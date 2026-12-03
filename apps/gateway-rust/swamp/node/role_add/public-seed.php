@@ -1,0 +1,201 @@
+<?php
+
+declare(strict_types=1);
+
+use App\Domain\WebSocket\WebSocketAppIssuer;
+use App\Domain\WebSocket\WebSocketRegistry;
+use App\Infrastructure\Caddy\Build\CaddySiteCertificates;
+use App\Infrastructure\WebSocket\WebSocketDnsTarget;
+use App\Models\Activity;
+use App\Models\Cluster;
+use App\Models\Node;
+use App\Models\NodeRole;
+use App\Models\Operation;
+use App\Models\WebSocketApp;
+use App\Models\WebSocketRuntime;
+use Illuminate\Contracts\Console\Kernel;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+use Orbit\Extensions\AiRouter\Domain\AiRouterState;
+
+require 'vendor/autoload.php';
+$app = require 'bootstrap/app.php';
+$app->make(Kernel::class)->bootstrap();
+
+[$script, $action, $suite] = $argv;
+
+if ($action === 'seed-reverb') {
+    $gateway = Node::query()->whereHas('roles', static fn ($q) => $q->where('role', 'gateway'))->sole();
+    $realtime = Node::withoutEvents(static fn (): Node => Node::query()->create([
+        'name' => 'realtime-gateway',
+        'wireguard_ip' => '127.0.0.4',
+        'status' => 'active',
+        'platform' => 'linux',
+        'architecture' => 'x86_64',
+        'public_ssh_host' => '127.0.0.4',
+        'ssh_host_fingerprint' => 'SHA256:fixture-realtime',
+        'ssh_host_key_type' => 'ssh-ed25519',
+        'ssh_host_key' => base64_encode(pack('N', 11).'ssh-ed25519'.pack('N', 32).str_repeat('R', 32)),
+        'user' => 'orbit',
+    ]));
+    $realtime->accessibleNodes()->attach($gateway);
+    $realtime->roles()->create(['role' => 'websocket', 'status' => 'active']);
+    (new WebSocketDnsTarget)->markServing($realtime->id);
+    $issued = (new WebSocketAppIssuer)->issue(WebSocketApp::GatewayName);
+    WebSocketRuntime::create([
+        'id' => (string) Str::uuid(),
+        'node_id' => $realtime->id,
+        'slot' => 'default',
+        'registry_token' => Str::random(64),
+        'required' => true,
+        'boot_id' => (string) Str::uuid(),
+        'epoch' => (new WebSocketRegistry)->version()['epoch'],
+        'applied_revision' => 1,
+        'state' => 'serving',
+        'reported_at' => now(),
+    ]);
+    echo 'REVERB_APP_ID=', escapeshellarg($issued->app_id), PHP_EOL;
+    echo 'REVERB_APP_KEY=', escapeshellarg($issued->key), PHP_EOL;
+    echo 'REVERB_APP_SECRET=', escapeshellarg($issued->secret), PHP_EOL;
+    exit(0);
+}
+
+if ($action === 'seed' && $suite === 'node_roles') {
+    $cluster = Cluster::query()->create(['name' => 'demo', 'state' => 'active']);
+    $make = static fn (string $name, string $ip, ?int $clusterId = null, string $status = 'active', ?string $lan = null): Node => Node::withoutEvents(
+        static fn (): Node => Node::query()->create([
+            'name' => $name,
+            'wireguard_ip' => $ip,
+            'lan_ip' => $lan,
+            'status' => $status,
+            'platform' => 'linux',
+            'architecture' => 'x86_64',
+            'public_ssh_host' => $ip,
+            'ssh_host_fingerprint' => 'SHA256:fixture-'.$name,
+            'ssh_host_key_type' => 'ssh-ed25519',
+            'ssh_host_key' => base64_encode(pack('N', 11).'ssh-ed25519'.pack('N', 32).str_repeat('R', 32)),
+            'user' => 'orbit',
+            'cluster_id' => $clusterId,
+        ])
+    );
+
+    $caller = $make('caller', '127.0.0.1');
+    $caller->roles()->create(['role' => 'gateway', 'status' => 'active']);
+
+    $target = $make('target', '127.0.0.2', $cluster->id, 'active', '192.0.2.2');
+    $neighbor = $make('neighbor', '127.0.0.3');
+    $inactive = $make('inactive', '127.0.0.5', null, 'provisioning');
+    $target2 = $make('target2', '127.0.0.7', $cluster->id, 'active', '192.0.2.7');
+    $swamp = $make('swamp', '127.0.0.8');
+    $swamp->roles()->create(['role' => 'swamp', 'status' => 'active']);
+
+    $caller->accessibleNodes()->attach([$target->id, $target2->id, $swamp->id]);
+
+    // Enable the built-in ai-router extension on target and mark its certificate published
+    // so both PHP and Rust whole-Node Caddy renders must keep its contributed site block.
+    app(AiRouterState::class)->enable(
+        nodeId: $target->id,
+        cacheConnection: 'redis-fixture',
+        routerUrl: 'http://127.0.0.1:8317',
+        managementKey: 'fixture-mgmt-key',
+        readToken: 'fixture-read-token',
+        controlToken: 'fixture-control-token',
+    );
+    app(CaddySiteCertificates::class)->record($target->id, 'ai-router');
+
+    echo json_encode([
+        'cluster_id' => $cluster->id,
+        'caller_id' => $caller->id,
+        'target_id' => $target->id,
+        'target2_id' => $target2->id,
+        'neighbor_id' => $neighbor->id,
+        'inactive_id' => $inactive->id,
+        'swamp_id' => $swamp->id,
+    ], JSON_THROW_ON_ERROR);
+    exit(0);
+}
+
+if ($action === 'settle-role' && $suite === 'node_roles') {
+    $opId = (int) $argv[3];
+    $nodeId = (int) $argv[4];
+    $role = $argv[5];
+    DB::table('operations')->where('id', $opId)->update([
+        'status' => 'succeeded',
+        'lock_key' => null,
+        'updated_at' => now(),
+    ]);
+    DB::table('route_publication_holds')->where('operation_id', $opId)->delete();
+    DB::table('node_roles')->where('node_id', $nodeId)->where('role', $role)->update([
+        'status' => 'active',
+        'node_untouched' => 0,
+        'updated_at' => now(),
+    ]);
+    exit(0);
+}
+
+if ($action === 'observe') {
+    $operations = Operation::query()->orderBy('id')->get()->map(static function (Operation $op): array {
+        $input = is_array($op->input) ? $op->input : [];
+        $caddies = [];
+        $extract = static function (mixed $pubs, string $prefix) use (&$caddies): void {
+            if (! is_array($pubs)) {
+                return;
+            }
+            foreach ($pubs as $entry) {
+                if (! is_array($entry)) {
+                    continue;
+                }
+                $after = $entry['after']['caddy'] ?? null;
+                if (is_array($after) && is_string($after['content'] ?? null)) {
+                    $caddies[$prefix.':'.$entry['node_id']] = [
+                        'sha256' => $after['sha256'] ?? null,
+                        'content' => $after['content'],
+                    ];
+                }
+            }
+        };
+        $extract($input['native_role']['publications'] ?? null, 'native_role');
+        $extract($input['intent']['publications'] ?? null, 'intent');
+        $extract($input['intent']['ingress']['publications'] ?? null, 'ingress');
+        $extract($input['intent']['source']['publications'] ?? null, 'source');
+
+        return [
+            'id' => $op->id,
+            'kind' => $op->kind,
+            'status' => $op->status->value,
+            'sequence' => $op->sequence,
+            'target_type' => $op->target_type,
+            'target_id' => $op->target_id,
+            'node_id' => $op->node_id,
+            'lock_key' => $op->lock_key,
+            'caddies' => $caddies,
+        ];
+    })->all();
+
+    $activities = Activity::query()->where('log_name', 'commands')->orderBy('id')->get()->map(static fn (Activity $a): array => [
+        'id' => $a->id,
+        'request_id' => $a->request_id,
+        'command' => $a->command,
+        'status' => $a->status,
+        'error_code' => $a->error_code,
+        'caller_node_id' => $a->caller_node_id,
+        'target_node_id' => $a->target_node_id,
+    ])->all();
+
+    $roles = NodeRole::query()->orderBy('id')->get()->map(static fn (NodeRole $r): array => [
+        'node_id' => $r->node_id,
+        'role' => $r->role->value,
+        'status' => $r->status->value,
+    ])->all();
+
+    echo json_encode([
+        'operations' => $operations,
+        'activities' => $activities,
+        'roles' => $roles,
+        'starts' => DB::table('rust_firewall_starts')->pluck('operation_id')->all(),
+    ], JSON_THROW_ON_ERROR);
+    exit(0);
+}
+
+fwrite(STDERR, "Unsupported action/suite: {$action} {$suite}\n");
+exit(2);

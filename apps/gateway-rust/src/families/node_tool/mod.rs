@@ -29,22 +29,11 @@ pub(crate) mod converge;
 mod inventory_receipt;
 mod public_ssh_access;
 pub(crate) mod remove;
-#[allow(
-    dead_code,
-    reason = "host role claims are staged ahead of public admission"
-)]
 mod role_claim;
-#[allow(
-    dead_code,
-    reason = "role publication snapshots are staged ahead of public admission"
-)]
 mod role_publication;
 pub(crate) mod role_relocate;
 mod role_relocate_dns;
-#[allow(
-    dead_code,
-    reason = "native role workflow binding is staged ahead of public admission"
-)]
+pub(crate) mod role_worker;
 mod role_workflow;
 mod roles;
 mod scope;
@@ -69,8 +58,12 @@ pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
 
 pub(crate) fn register(routing: &mut Routing) {
     routing.api(|route| {
-        route.post("/v1/nodes/{node}/roles", roles::add_or_converge);
-        route.delete("/v1/nodes/{node}/roles/{role}", roles::remove);
+        route.post("/v1/nodes/{node}/roles", roles::dispatch_add);
+        route.delete("/v1/nodes/{node}/roles/{role}", roles::dispatch_remove);
+        route.post(
+            "/v1/nodes/{node}/roles/{role}/relocate",
+            roles::public_relocate,
+        );
     });
 }
 
@@ -78,6 +71,10 @@ pub(crate) fn register_public_roles(routing: &mut Routing) {
     routing.api(|route| {
         route.post("/v1/nodes/{node}/roles", roles::public_add);
         route.delete("/v1/nodes/{node}/roles/{role}", roles::public_remove);
+        route.post(
+            "/v1/nodes/{node}/roles/{role}/relocate",
+            roles::public_relocate,
+        );
     });
 }
 

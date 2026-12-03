@@ -66,6 +66,8 @@ final readonly class RouteRustFamily
             'node:executor:proof' => ['executor', 'executor.proof'],
 
             'node:ssh-access:converge' => ['node', 'node.ssh_access_converge'],
+            'node:role:add' => ['node_roles', 'node.role_add'],
+            'node:role:relocate' => ['node_roles', 'node.role_relocate'],
             'vault:sync' => ['vault', 'vault.sync'],
 
             'conn:launch:create' => ['conn', 'conn.launch'],
@@ -87,6 +89,7 @@ final readonly class RouteRustFamily
         'DELETE' => [
             'database:destroy' => ['database', 'database.destroy'],
             'database:server:destroy' => ['database_server', 'database_server.destroy'],
+            'node:role:remove' => ['node_roles', 'node.role_remove'],
             'tool:apt-repository-remove' => ['tool', 'tool.apt_repository_remove'],
             'vault:destroy' => ['vault', 'vault.teardown'],
         ],

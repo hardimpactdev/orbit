@@ -68,9 +68,9 @@ Rust's `gateway_config::enabled_families` parses the switch. The managed router 
 | `DELETE /api/v1/instances/{instance}/analytics` | analytics | Direct /api/v1/analytics-disable-r2 | Instance, eligibility, caller, admission capture | Rust teardown admission and plan | L |
 | `POST /api/v1/instances/{instance}/analytics` | analytics | PHP receipt plan | Provider eligibility, route/site configuration and credentials | Rust analytics enable engine | L |
 | `POST /api/v1/analytics/update` | analytics | Forward configured; PHP worker admission exists | Provider/account/credential lookup and fleet update plan | Rust receipt plan. Public Rust route missing | L |
-| `POST /api/v1/nodes/{node}/roles` | node_roles | Direct public path, RustNodeRoles | Bound Node, role/add-vs-converge validation, config/caller and replay | Rust role plan, mutation and notices | L |
-| `DELETE /api/v1/nodes/{node}/roles/{role}` | node_roles | Direct public path, RustNodeRoles | Role resolution and permitted removal, actor, revision | Rust role removal and notices | L |
-| `POST /api/v1/nodes/{node}/roles/{role}/relocate` | node_roles | PHP admission + /engine/role-relocate/manifest | Source/destination access, locked assignment and validated manifest capture | Rust manifest and relocation worker | L |
+| `POST /api/v1/nodes/{node}/roles` | node_roles | Public pass-through when `node_roles` is enabled | Bound Node, role/add-vs-converge validation, config/caller and replay | Paired HTTP, MCP, Reverb and byte-identical Caddy proof (with extension sites kept) | L |
+| `DELETE /api/v1/nodes/{node}/roles/{role}` | node_roles | Public pass-through when `node_roles` is enabled | Role resolution and permitted removal, actor, revision | Paired HTTP, MCP, Reverb and byte-identical Caddy proof (with extension sites kept) | L |
+| `POST /api/v1/nodes/{node}/roles/{role}/relocate` | node_roles | Public pass-through when `node_roles` is enabled | Source/destination access, locked assignment and validated manifest capture | Paired HTTP, MCP, Reverb and byte-identical Caddy proof (with extension sites kept) | L |
 
 ### Instance
 

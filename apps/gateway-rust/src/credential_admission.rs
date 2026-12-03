@@ -22,6 +22,7 @@ use crate::families::database::{
     server_create, user_create,
 };
 use crate::families::gateway::release_facts::ReleaseFact;
+use crate::families::node_tool::role_worker;
 use crate::route_publication::contributions::{Contributions, MAX_BYTES};
 
 pub(crate) const PATH: &str = "/engine/credential-admission";
@@ -109,6 +110,9 @@ pub(crate) enum Operation {
     Vault {
         input: vault_public::Admission,
     },
+    NodeRole {
+        input: role_worker::Request,
+    },
 }
 
 async fn request_worker(request: &Request) -> Option<reqwest::Response> {
@@ -120,6 +124,8 @@ async fn request_worker(request: &Request) -> Option<reqwest::Response> {
         .timeout(Duration::from_secs(
             if matches!(request.operation, Operation::ProjectMergeEvidence { .. }) {
                 120
+            } else if matches!(request.operation, Operation::NodeRole { .. }) {
+                20
             } else {
                 8
             },
@@ -341,6 +347,10 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
             }
             Operation::Vault { input } => {
                 vault_public::commit(&request.request_id, request.caller, request.replay, input)
+                    .await
+            }
+            Operation::NodeRole { input } => {
+                role_worker::commit(&request.request_id, request.caller, request.replay, input)
                     .await
             }
             Operation::ServerDestroy { slug, server } => {

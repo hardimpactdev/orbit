@@ -214,7 +214,7 @@ it('keeps Tool and Cluster requests on the public Gateway admission path', funct
 
 it('serves Node and Gateway release phase two routes in PHP when their families are enabled', function (): void {
     $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
-    config(['orbit.rust_families' => 'node,gateway', 'orbit.rust_socket' => '/test/backend.sock']);
+    config(['orbit.rust_families' => 'node,node_roles,gateway', 'orbit.rust_socket' => '/test/backend.sock']);
     Http::fake();
 
     $node = '/api/v1/nodes/'.$this->target->id;
@@ -224,6 +224,32 @@ it('serves Node and Gateway release phase two routes in PHP when their families 
     $this->getJson('/api/v1/gateway/release-automation')->assertOk();
 
     Http::assertNothingSent();
+});
+
+it('passes Node role add, remove and relocate unchanged to Rust', function (): void {
+    config(['orbit.rust_families' => 'node_roles', 'orbit.rust_socket' => '/test/roles.sock']);
+    Http::fake(fn () => Http::response(['data' => ['id' => 77]], 202));
+    $base = '/api/v1/nodes/'.$this->target->id.'/roles';
+
+    foreach ([
+        ['POST', $base, '{"role":"app-dev"}', 'node:role:add'],
+        ['DELETE', $base.'/app-dev', '{"force":true}', 'node:role:remove'],
+        ['POST', $base.'/ingress/relocate', '{"force":true}', 'node:role:relocate'],
+    ] as [$method, $url, $body, $command]) {
+        $this->call($method, $url, server: [
+            'REMOTE_ADDR' => '192.0.2.123',
+            'HTTP_ACCEPT' => 'application/json',
+            'CONTENT_TYPE' => 'application/json',
+            'HTTP_IDEMPOTENCY_KEY' => 'role-proof',
+        ], content: $body)->assertAccepted()->assertJsonPath('data.id', 77);
+
+        Http::assertSent(fn (Request $request): bool => $request->method() === $method
+            && $request->url() === 'http://127.0.0.1'.$url
+            && $request->body() === $body
+            && $request->header('X-Orbit-Ingress-Peer') === ['192.0.2.123']
+            && $request->header('Idempotency-Key') === ['role-proof']);
+        expect(Activity::query()->where('command', $command)->count())->toBe(0);
+    }
 });
 
 it('keeps node add on PHP when the Node family is enabled', function (): void {

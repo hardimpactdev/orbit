@@ -28,6 +28,7 @@ impl RoleChange<'_> {
     }
 }
 
+#[allow(dead_code, reason = "retained for unit and listener catalog callers")]
 #[derive(Serialize)]
 pub(super) struct RoleCaddy {
     pub(super) before: Value,
@@ -35,6 +36,7 @@ pub(super) struct RoleCaddy {
 }
 
 /// Fetch extension facts before the transaction that claims the role.
+#[allow(dead_code, reason = "retained for listener catalog callers")]
 pub(super) async fn contributions(
     request_id: &str,
     caller: i64,
@@ -53,6 +55,7 @@ pub(super) async fn catalog<'a>(
 }
 
 /// The writer captures both stored views around the assignment change.
+#[allow(dead_code, reason = "retained for unit and listener catalog callers")]
 pub(super) fn capture_caddy(
     before: &StoredCatalog<'_>,
     after: &StoredCatalog<'_>,

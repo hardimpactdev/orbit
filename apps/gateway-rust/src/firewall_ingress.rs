@@ -323,6 +323,8 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
         );
     let public_database_connection = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
         && public_database_connection_write(request.method(), path);
+    let public_node_roles = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
+        && public_node_role_route(request.method(), path);
     let public_analytics_metrics = request.method() == laravel::axum::http::Method::POST
         && matches!(
             path,
@@ -375,6 +377,7 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
         && !public_database_server
         && !public_vault
         && !public_database_connection
+        && !public_node_roles
         && !public_tool
         && !public_release
     {
@@ -450,6 +453,31 @@ fn public_database_connection_write(method: &axum::http::Method, path: &str) -> 
             && path
                 .strip_prefix("/api/v1/database-connections/")
                 .is_some_and(|slug| !slug.is_empty() && !slug.contains('/')))
+}
+
+fn public_node_role_route(method: &axum::http::Method, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/nodes/") else {
+        return false;
+    };
+    let Some((node, tail)) = rest.split_once('/') else {
+        return false;
+    };
+    if node.is_empty() || !node.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    match *method {
+        axum::http::Method::POST => {
+            tail == "roles"
+                || tail
+                    .strip_prefix("roles/")
+                    .and_then(|s| s.strip_suffix("/relocate"))
+                    .is_some_and(|role| !role.is_empty() && !role.contains('/'))
+        }
+        axum::http::Method::DELETE => tail
+            .strip_prefix("roles/")
+            .is_some_and(|role| !role.is_empty() && !role.contains('/')),
+        _ => false,
+    }
 }
 
 #[cfg(test)]

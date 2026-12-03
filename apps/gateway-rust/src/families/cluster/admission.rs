@@ -400,7 +400,7 @@ fn unique_ids(ids: impl IntoIterator<Item = i64>) -> Vec<i64> {
 
 /// Keep this handle alive until the admission transaction commits or rolls back. The
 /// lock is also taken by PHP role removal and the release running the previous front door.
-pub(super) async fn lock_router(
+pub(in crate::families) async fn lock_router(
     orbit_home: &Path,
     cluster: i64,
     wait: Duration,

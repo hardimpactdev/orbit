@@ -1,0 +1,401 @@
+#!/usr/bin/env python3
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import uuid
+from http.client import HTTPConnection
+from pathlib import Path
+
+FAMILIES = {
+    "node_roles": "node_roles",
+    "cluster_router": "cluster",
+    "fleet": "fleet",
+    "fleet_peer_dns": "fleet",
+    "tool": "tool",
+}
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def http_req(method, path, body=None, key=None, req_id=None, source="127.0.0.1", mcp=False):
+    headers = {"Accept": "application/json, text/event-stream" if mcp else "application/json"}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    if key is not None:
+        headers["Idempotency-Key"] = key
+    if req_id is not None:
+        headers["X-Orbit-Request-Id"] = req_id
+    conn = HTTPConnection("127.0.0.1", 18431, timeout=20, source_address=(source, 0))
+    try:
+        raw = None if body is None else (body.encode() if isinstance(body, str) else json.dumps(body).encode())
+        conn.request(method, "/mcp" if mcp else "/api/v1/" + path, body=raw, headers=headers)
+        resp = conn.getresponse()
+        text = resp.read().decode("utf-8", errors="replace")
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Non-JSON HTTP {resp.status} for {method} {path}: {text[:200]}") from exc
+        return resp.status, data
+    finally:
+        conn.close()
+
+
+def mcp_call(tool_name, arguments, req_id=None, source="127.0.0.1"):
+    status, payload = http_req(
+        "POST",
+        "",
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": tool_name, "arguments": arguments},
+        },
+        req_id=req_id,
+        source=source,
+        mcp=True,
+    )
+    require(status == 200 and "result" in payload, f"MCP {tool_name} returned HTTP {status}: {payload}")
+    result = payload["result"]
+    parsed = json.loads(result["content"][0]["text"])
+    return bool(result.get("isError", False)), parsed
+
+
+def observe(bundle, suite):
+    raw = subprocess.check_output(["php", str(bundle / "public-seed.php"), "observe", suite])
+    return json.loads(raw)
+
+
+def read_reverb(fixture):
+    path = fixture / "reverb.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def wait_reverb(fixture, min_count, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        frames = read_reverb(fixture)
+        if len(frames) >= min_count:
+            return frames
+        time.sleep(0.05)
+    return read_reverb(fixture)
+
+
+def check_one_activity(before, after, command, expected_error=None, req_id=None):
+    new_acts = [a for a in after["activities"] if a["id"] not in {x["id"] for x in before["activities"]}]
+    matching = [a for a in new_acts if a["command"] == command]
+    require(
+        len(matching) == 1,
+        f"Expected exactly 1 Activity for {command}, got {len(matching)} (all new: {new_acts})",
+    )
+    act = matching[0]
+    if expected_error is not None:
+        require(
+            act["error_code"] == expected_error,
+            f"Expected Activity error_code {expected_error} for {command}, got {act['error_code']}",
+        )
+    if req_id is not None:
+        require(act["request_id"] == req_id, f"Request ID mismatch: {act['request_id']} != {req_id}")
+    return act
+
+
+def run_node_roles(bundle, fixture):
+    seed = json.loads((fixture / "seed.json").read_text())
+    target = seed["target_id"]
+    target2 = seed["target2_id"]
+    owner = os.environ["PROOF_OWNER"]
+    results = {"owner": owner, "probes": {}, "caddies": {}}
+
+    # 1. Peer refusals & 404 (1 Activity each)
+    for name, src, path, status_exp, code_exp in [
+        ("unknown_peer", "127.0.0.6", f"nodes/{target}/roles", 403, "peer.identity_unknown"),
+        ("inactive_peer", "127.0.0.5", f"nodes/{target}/roles", 403, "peer.identity_unknown"),
+        ("no_access_peer", "127.0.0.3", f"nodes/{target}/roles", 403, "node_access.required"),
+        ("missing_node", "127.0.0.1", "nodes/999999/roles", 404, "http.404"),
+    ]:
+        before = observe(bundle, "node_roles")
+        rid = str(uuid.uuid4())
+        st, body = http_req("POST", path, {"role": "agent"}, req_id=rid, source=src)
+        require((st, body.get("error", {}).get("code")) == (status_exp, code_exp), f"{name}: got {st} {body}")
+        after = observe(bundle, "node_roles")
+        check_one_activity(before, after, "node:role:add", code_exp, rid)
+        results["probes"][name] = {"status": st, "code": code_exp}
+
+    # 2. Validation refusals
+    for name, method, path, payload, cmd in [
+        ("add_unknown_field", "POST", f"nodes/{target}/roles", {"role": "agent", "bogus": 1}, "node:role:add"),
+        ("add_protected_vpn", "POST", f"nodes/{target}/roles", {"role": "vpn"}, "node:role:add"),
+        ("remove_no_force", "DELETE", f"nodes/{target}/roles/ingress", {}, "node:role:remove"),
+        ("relocate_no_force", "POST", f"nodes/{target2}/roles/ingress/relocate", {}, "node:role:relocate"),
+    ]:
+        before = observe(bundle, "node_roles")
+        rid = str(uuid.uuid4())
+        st, body = http_req(method, path, payload, req_id=rid)
+        require((st, body.get("error", {}).get("code")) == (422, "validation.failed"), f"{name}: got {st} {body}")
+        after = observe(bundle, "node_roles")
+        check_one_activity(before, after, cmd, "validation.failed", rid)
+        results["probes"][name] = {"status": st, "code": "validation.failed"}
+
+    # 3. Host-backed role add (ingress on target with ai-router extension site!)
+    before = observe(bundle, "node_roles")
+    rid = str(uuid.uuid4())
+    st, body = http_req("POST", f"nodes/{target}/roles", {"role": "ingress"}, key="role-add-ingress", req_id=rid)
+    require(st == 202, f"host role add failed: {st} {body}")
+    op_add = body["data"]
+    require(op_add["kind"] == "node.role_add" and op_add["status"] == "queued", f"bad op_add: {op_add}")
+    after = observe(bundle, "node_roles")
+    check_one_activity(before, after, "node:role:add", None, rid)
+    require(len(after["operations"]) == len(before["operations"]) + 1, "expected 1 new op for host add")
+
+    # Check Caddyfile keeps ai-router extension site!
+    op_row = next(o for o in after["operations"] if o["id"] == op_add["id"])
+    add_caddy = op_row["caddies"].get(f"native_role:{target}")
+    require(add_caddy is not None and "ai-router.orbit" in add_caddy["content"], f"missing ai-router site in add caddy: {op_row['caddies'].keys()}")
+    results["caddies"]["add_target"] = add_caddy
+
+    # HTTP replay & MCP replay & key conflict
+    before_rep = observe(bundle, "node_roles")
+    rid_rep = str(uuid.uuid4())
+    st, rep = http_req("POST", f"nodes/{target}/roles", {"role": "ingress"}, key="role-add-ingress", req_id=rid_rep)
+    require(st == 202 and rep["data"]["id"] == op_add["id"], f"HTTP replay mismatch: {st} {rep}")
+    after_rep = observe(bundle, "node_roles")
+    check_one_activity(before_rep, after_rep, "node:role:add", None, rid_rep)
+    require(len(after_rep["operations"]) == len(before_rep["operations"]), "replay created duplicate op")
+
+    before_mcp = observe(bundle, "node_roles")
+    is_err, mcp_rep = mcp_call("node-role-add", {"node": target, "role": "ingress", "Idempotency-Key": "role-add-ingress"})
+    require(not is_err and mcp_rep["operation"]["id"] == op_add["id"], f"MCP replay mismatch: {is_err} {mcp_rep}")
+    after_mcp = observe(bundle, "node_roles")
+    check_one_activity(before_mcp, after_mcp, "node:role:add")
+    require(len(after_mcp["operations"]) == len(before_mcp["operations"]), "MCP replay created duplicate op")
+
+    before_conf = observe(bundle, "node_roles")
+    st, conf = http_req("POST", f"nodes/{target}/roles", {"role": "app-dev"}, key="role-add-ingress")
+    require((st, conf.get("error", {}).get("code")) == (409, "operation.idempotency_conflict"), f"conflict expected: {st} {conf}")
+    check_one_activity(before_conf, observe(bundle, "node_roles"), "node:role:add", "operation.idempotency_conflict")
+
+    # Settle ingress add so target holds active ingress
+    subprocess.check_call(["php", str(bundle / "public-seed.php"), "settle-role", "node_roles", str(op_add["id"]), str(target), "ingress"])
+
+    # 4. Record-only agent role add + converge + remove (emits node.updated on Reverb!)
+    st, ag_add = http_req("POST", f"nodes/{target}/roles", {"role": "agent", "clients": ["claude"]}, key="agent-add-1")
+    require(st == 202 and ag_add["data"]["status"] == "succeeded", f"agent add failed: {st} {ag_add}")
+    st, ag_conv = http_req("POST", f"nodes/{target}/roles", {"role": "agent", "converge_existing": True, "clients": ["codex"]}, key="agent-conv-1")
+    require(st == 202 and ag_conv["data"]["kind"] == "node.role_converge" and ag_conv["data"]["status"] == "succeeded", f"agent converge failed: {st} {ag_conv}")
+    st, ag_rem = http_req("DELETE", f"nodes/{target}/roles/agent", {"force": True}, key="agent-rem-1")
+    require(st == 202 and ag_rem["data"]["kind"] == "node.role_remove" and ag_rem["data"]["status"] == "succeeded", f"agent remove failed: {st} {ag_rem}")
+
+    # 5. Host-backed role relocate (ingress target -> target2) + MCP replay + Caddy parity
+    before = observe(bundle, "node_roles")
+    rid = str(uuid.uuid4())
+    st, body = http_req("POST", f"nodes/{target2}/roles/ingress/relocate", {"force": True}, key="role-relocate-ingress", req_id=rid)
+    require(st == 202, f"relocate failed: {st} {body}")
+    op_rel = body["data"]
+    require(op_rel["kind"] == "node.role_relocate" and op_rel["status"] == "queued", f"bad op_rel: {op_rel}")
+    after = observe(bundle, "node_roles")
+    check_one_activity(before, after, "node:role:relocate", None, rid)
+    op_rel_row = next(o for o in after["operations"] if o["id"] == op_rel["id"])
+    rel_src_caddy = op_rel_row["caddies"].get(f"source:{target}")
+    require(rel_src_caddy is not None and "ai-router.orbit" in rel_src_caddy["content"], f"missing ai-router in relocate source caddy: {op_rel_row['caddies'].keys()}")
+    results["caddies"]["relocate_source_target"] = rel_src_caddy
+
+    is_err, mcp_rel = mcp_call("node-role-relocate", {"node": target2, "role": "ingress", "force": True, "Idempotency-Key": "role-relocate-ingress"})
+    require(not is_err and mcp_rel["operation"]["id"] == op_rel["id"], f"MCP relocate replay mismatch: {is_err} {mcp_rel}")
+
+    subprocess.check_call(["php", str(bundle / "public-seed.php"), "settle-role", "node_roles", str(op_rel["id"]), str(target2), "ingress"])
+
+    # 6. Host-backed role remove (ingress on target2) + MCP replay + Caddy parity
+    before = observe(bundle, "node_roles")
+    rid = str(uuid.uuid4())
+    st, body = http_req("DELETE", f"nodes/{target2}/roles/ingress", {"force": True}, key="role-remove-ingress", req_id=rid)
+    require(st == 202, f"remove failed: {st} {body}")
+    op_rem = body["data"]
+    require(op_rem["kind"] == "node.role_remove" and op_rem["status"] == "queued", f"bad op_rem: {op_rem}")
+    after = observe(bundle, "node_roles")
+    check_one_activity(before, after, "node:role:remove", None, rid)
+    op_rem_row = next(o for o in after["operations"] if o["id"] == op_rem["id"])
+    results["caddies"]["remove_target2"] = op_rem_row["caddies"]
+
+    is_err, mcp_rem = mcp_call("node-role-remove", {"node": target2, "role": "ingress", "force": True, "Idempotency-Key": "role-remove-ingress"})
+    require(not is_err and mcp_rem["operation"]["id"] == op_rem["id"], f"MCP remove replay mismatch: {is_err} {mcp_rem}")
+
+    # Capture Reverb frames for the paired portion before outage/switchback!
+    # Wait briefly for all Reverb frames to arrive
+    time.sleep(1.5)
+    pre_outage_obs = observe(bundle, "node_roles")
+    pre_outage_reverb = read_reverb(fixture)
+    results["pre_outage_operations"] = [
+        {"kind": o["kind"], "status": o["status"], "sequence": o["sequence"], "target_type": o["target_type"], "target_id": o["target_id"]}
+        for o in pre_outage_obs["operations"]
+    ]
+    results["pre_outage_activities"] = [
+        {"command": a["command"], "status": a["status"], "error_code": a["error_code"], "caller_node_id": a["caller_node_id"], "target_node_id": a["target_node_id"]}
+        for a in pre_outage_obs["activities"]
+    ]
+    results["reverb_frames"] = pre_outage_reverb
+
+    # 7. On Rust leg: verify Rust-down 503 + 1 Activity, AND switch back to PHP!
+    if owner == "rust":
+        rust_pid = int((fixture / "rust.pid").read_text().strip())
+        os.kill(rust_pid, signal.SIGTERM)
+        for _ in range(50):
+            try:
+                os.kill(rust_pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                break
+        if Path(os.environ["ORBIT_RUST_SOCKET"]).exists():
+            Path(os.environ["ORBIT_RUST_SOCKET"]).unlink(missing_ok=True)
+
+        before_down = observe(bundle, "node_roles")
+        rid_down = str(uuid.uuid4())
+        st, down = http_req("POST", f"nodes/{target}/roles", {"role": "agent"}, req_id=rid_down)
+        require((st, down.get("error", {}).get("code")) == (503, "node_roles.gateway_unavailable"), f"Expected 503 when Rust down, got {st} {down}")
+        after_down = observe(bundle, "node_roles")
+        check_one_activity(before_down, after_down, "node:role:add", "node_roles.gateway_unavailable", rid_down)
+        require(len(after_down["operations"]) == len(before_down["operations"]), "503 created an Operation")
+        results["rust_down_503"] = True
+
+        # Switch back to PHP by restarting php -S with ORBIT_RUST_FAMILIES=""
+        php_pid = int((fixture / "php.pid").read_text().strip())
+        os.kill(php_pid, signal.SIGTERM)
+        for _ in range(50):
+            try:
+                os.kill(php_pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                break
+        env_php = dict(os.environ)
+        env_php["ORBIT_RUST_FAMILIES"] = ""
+        env_php["ORBIT_RUST_DIRECT_BROADCAST"] = "false"
+        with open(fixture / "http-switchback.log", "wb") as logf:
+            proc = subprocess.Popen(
+                ["php", "-S", "127.0.0.1:18431", "-t", "public", "public/index.php"],
+                env=env_php,
+                stdout=logf,
+                stderr=logf,
+            )
+        (fixture / "php.pid").write_text(str(proc.pid))
+        for _ in range(50):
+            try:
+                conn = HTTPConnection("127.0.0.1", 18431, timeout=1)
+                conn.request("GET", "/up")
+                if conn.getresponse().status == 200:
+                    conn.close()
+                    break
+                conn.close()
+            except OSError:
+                time.sleep(0.1)
+
+        # Replay Rust-admitted key on PHP -> same Operation ID!
+        before_sb = observe(bundle, "node_roles")
+        st, sb_rep = http_req("DELETE", f"nodes/{target2}/roles/ingress", {"force": True}, key="role-remove-ingress")
+        require(st == 202 and sb_rep["data"]["id"] == op_rem["id"], f"Switchback replay mismatch: {st} {sb_rep}")
+        check_one_activity(before_sb, observe(bundle, "node_roles"), "node:role:remove")
+
+        # Fresh write on PHP -> succeeds + 1 Activity!
+        before_fresh = observe(bundle, "node_roles")
+        rid_fresh = str(uuid.uuid4())
+        st, fresh = http_req("POST", f"nodes/{target}/roles", {"role": "agent"}, key="switchback-agent", req_id=rid_fresh)
+        require(st == 202 and fresh["data"]["status"] == "succeeded", f"Switchback fresh write failed: {st} {fresh}")
+        check_one_activity(before_fresh, observe(bundle, "node_roles"), "node:role:add", None, rid_fresh)
+        results["switchback_to_php"] = True
+
+    print(json.dumps(results, sort_keys=True))
+
+
+def normalize_frames(frames):
+    out = []
+    for frame in frames:
+        ev = frame.get("type")
+        data = frame.get("data", {})
+        if ev in ("activity.created", "activity.updated"):
+            out.append((ev, data.get("command"), data.get("status"), data.get("error_code"), data.get("caller_node_id"), data.get("target_node_id")))
+        elif ev in ("operation.created", "operation.updated"):
+            out.append((ev, data.get("kind"), data.get("status"), data.get("sequence"), data.get("target_type"), data.get("target_id")))
+        elif ev == "node.updated":
+            roles = sorted((a["role"], a["status"]) for a in data.get("assignments", []))
+            out.append((ev, data.get("id"), roles))
+    return out
+
+
+def compare(suite, php_path, rust_path):
+    php = json.loads(Path(php_path).read_text())
+    rust = json.loads(Path(rust_path).read_text())
+
+    require(php["probes"] == rust["probes"], f"Probes differ: php={php['probes']} rust={rust['probes']}")
+    require(
+        php["pre_outage_operations"] == rust["pre_outage_operations"],
+        f"Operations differ:\nPHP: {php['pre_outage_operations']}\nRUST: {rust['pre_outage_operations']}",
+    )
+    require(
+        php["pre_outage_activities"] == rust["pre_outage_activities"],
+        f"Activities differ:\nPHP: {php['pre_outage_activities']}\nRUST: {rust['pre_outage_activities']}",
+    )
+    require(
+        php["caddies"] == rust["caddies"],
+        f"Caddy output is NOT byte-identical!\nPHP keys: {list(php['caddies'])}\nRUST keys: {list(rust['caddies'])}",
+    )
+    require(rust.get("rust_down_503") is True, "Rust down 503 not verified")
+    require(rust.get("switchback_to_php") is True, "Switchback to PHP not verified")
+
+    php_frames = normalize_frames(php["reverb_frames"])
+    rust_frames = normalize_frames(rust["reverb_frames"])
+    require(len(php_frames) > 0, "No Reverb frames captured on PHP leg")
+    # Compare exact counts & normalized frame multisets per event category, plus exact order for operations and node.updated.
+    php_ops = [f for f in php_frames if f[0].startswith("operation.")]
+    rust_ops = [f for f in rust_frames if f[0].startswith("operation.")]
+    require(php_ops == rust_ops, f"Operation Reverb frames differ:\nPHP: {php_ops}\nRUST: {rust_ops}")
+    php_nodes = [f for f in php_frames if f[0] == "node.updated"]
+    rust_nodes = [f for f in rust_frames if f[0] == "node.updated"]
+    require(php_nodes == rust_nodes, f"NodeUpdated Reverb frames differ:\nPHP: {php_nodes}\nRUST: {rust_nodes}")
+    act_key = lambda row: tuple("" if v is None else str(v) for v in row)
+    php_acts = sorted((f for f in php_frames if f[0].startswith("activity.")), key=act_key)
+    rust_acts = sorted((f for f in rust_frames if f[0].startswith("activity.")), key=act_key)
+    require(php_acts == rust_acts, f"Activity Reverb frames differ:\nPHP: {php_acts}\nRUST: {rust_acts}")
+
+    print(
+        json.dumps(
+            {
+                "suite": suite,
+                "paired": True,
+                "reverb_parity": True,
+                "caddy_byte_identical": True,
+                "extension_sites_kept": True,
+                "rust_down_503": True,
+                "switchback_to_php": True,
+                "operations": len(rust["pre_outage_operations"]),
+                "activities": len(rust["pre_outage_activities"]),
+                "reverb_frames": len(rust_frames),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    )
+
+
+def main():
+    cmd = sys.argv[1]
+    if cmd == "family":
+        print(FAMILIES[sys.argv[2]])
+    elif cmd == "run":
+        suite, bundle, fixture = sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4])
+        if suite == "node_roles":
+            run_node_roles(bundle, fixture)
+        else:
+            raise SystemExit(f"Unknown suite: {suite}")
+    elif cmd == "compare":
+        compare(sys.argv[2], sys.argv[3], sys.argv[4])
+    else:
+        raise SystemExit(2)
+
+
+if __name__ == "__main__":
+    main()

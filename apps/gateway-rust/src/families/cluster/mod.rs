@@ -3,6 +3,7 @@
     reason = "Router authorization and fences are staged ahead of public admission"
 )]
 mod admission;
+pub(in crate::families) use admission::lock_router;
 #[allow(
     dead_code,
     reason = "Router publication snapshots are staged ahead of public admission"
