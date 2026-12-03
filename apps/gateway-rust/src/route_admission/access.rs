@@ -142,3 +142,55 @@ fn not_found() -> Answer {
         json!({}),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_cluster_route_and_its_receipt_require_each_serving_node() -> laravel::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let path = format!("sqlite://{}", file.path().display());
+        let app = laravel::Application::configure()
+            .with_config(move |config, _| {
+                config.database.add_connection(
+                    "gateway",
+                    laravel::config::database::ConnectionConfig::new(path),
+                );
+            })
+            .create();
+        app.scope(async || {
+            let db = crate::activity_http::gateway_db()?;
+            for sql in [
+                "create table nodes (id integer primary key,name text,cluster_id integer,status text)",
+                "create table node_roles (id integer primary key,node_id integer,role text,status text,cluster_id integer,failed_step text)",
+                "create table node_access (consumer_node_id integer,serving_node_id integer)",
+                "create table settings (scope_type text,scope_id integer,key text,value text,is_secret integer)",
+                "create table clusters (id integer primary key)",
+                "create table routes (id integer primary key,kind text,cluster_id integer,node_id integer)",
+                "create table route_custom_proxies (route_id integer,node_id integer)",
+                "create table operations (kind text,target_type text,target_id integer,idempotency_key text,input text,node_id integer)",
+                "insert into nodes values (1,'gateway',null,'active'), (2,'east',5,'active'), (3,'west',5,'active'), (7,'caller',null,'active')",
+                "insert into node_roles (node_id,role,status) values (1,'gateway','active')",
+                "insert into clusters values (5)",
+                "insert into routes values (11,'app',5,null)",
+                "insert into node_access values (7,2)",
+                r#"insert into operations values ('route.destroy','route',12,'key','{"access_node_ids":[2,3]}',2)"#,
+            ] {
+                db.query(sql).statement().await?;
+            }
+            let caller = NodeRow { id: 7, name: "caller".into() };
+            let mut tx = db.begin().await?;
+            let denied = check(&mut tx, &caller, 11, None).await?.unwrap_err();
+            assert_eq!(denied.0, StatusCode::FORBIDDEN);
+            assert_eq!(denied.1["error"]["details"]["serving_node"]["id"], 3);
+            let replay = Replay { kind: "route.destroy", key: "key" };
+            let denied = check(&mut tx, &caller, 12, Some(replay)).await?.unwrap_err();
+            assert_eq!(denied.0, StatusCode::FORBIDDEN);
+            assert_eq!(denied.1["error"]["details"]["serving_node"]["id"], 3);
+            assert_eq!(check(&mut tx, &caller, 12, None).await?.unwrap_err().0, StatusCode::NOT_FOUND);
+            Ok(())
+        })
+        .await
+    }
+}
