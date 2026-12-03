@@ -123,6 +123,9 @@ if [[ $owner == rust ]]; then
     "$base/worker" engine:worker >"$base/rust.log" 2>&1 &
     timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
     curl --noproxy '*' -fsS -H 'Accept: application/json' --unix-socket "$ORBIT_RUST_ENGINE_SOCKET" http://127.0.0.1/engine/local-plans >"$base/plans.json"
+    if [[ $proof == remove ]]; then
+        jq -e --argjson dev "$(stat -c %d "$DB_DATABASE")" --argjson inode "$(stat -c %i "$DB_DATABASE")"             '(.plans | index("node.remove.r1") != null) and .store == {device: $dev, inode: $inode}'             "$base/plans.json" >/dev/null
+    fi
     if [[ $proof == remove || $proof == agent_rekey || $proof == converge ]]; then
         export ORBIT_RUST_RECEIPT_PLANS="node.$proof"
         if [[ $proof == agent_rekey ]]; then
@@ -148,9 +151,6 @@ sudo -n nft -f "$base/executor/bus-guard.nft" >"$base/nft.log" 2>&1 || { echo gu
 if [[ $proof != add ]]; then
     sudo -n "$base/agent" execute serve >"$base/executor.log" 2>&1 &
     php "$base/bus.php" ready "$base" >"$base/bus-ready.log" 2>&1 || { echo no-engine-capability-report; exit 1; }
-fi
-if [[ $proof == remove && $owner == rust ]]; then
-    php "$base/bus.php" remove-preflight "$base" >"$base/remove-preflight.log" 2>&1
 fi
 php "$base/delivery.php" "$base" >"$base/wire.log" 2>&1 &
 export WIRE="$base/wire.log"
