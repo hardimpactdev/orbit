@@ -439,7 +439,7 @@ Projects that opt into automated review and merge allow Orbit to review incoming
 
 `tasks.pr_merge` needs the reviewer's GitHub approval of the exact head. The approval of any commit of the head check's validated chain also counts ([A carried approval](#a-carried-approval)). Otherwise it refuses `tasks_pr.approval_missing`.
 
-Before dispatching a task merge, the Gateway reads every page of the effective GitHub rulesets for the pull request's actual base branch. When a `SQUASH` merge queue is required, Orbit adopts an existing queue entry on the admitted head or enqueues it via GraphQL `enqueuePullRequest` with `expectedHeadOid` and reconciles the durable pending record via `task:pr-merge-queue-poll`, same-key idempotency replay, and `task:copy-settle` until GitHub confirms the merge. Unreadable rulesets fail closed (`tasks_pr.github_unreadable`) and never default to direct squash. See [`task:pr-merge`](/cli/task/pr-merge) and [`project:pr-merge`](/cli/project/pr-merge).
+Before dispatching a task merge, the Gateway reads every page of the effective GitHub rulesets for the pull request's actual base branch. When a `SQUASH` merge queue is required, Orbit adopts an existing queue entry on the admitted head or enqueues it via GraphQL `enqueuePullRequest` with `expectedHeadOid`. The Gateway then reconciles the durable pending record via `task:pr-merge-queue-poll`, same-key HTTP replay, and subsequent merge requests on the group until GitHub confirms the merge. Unreadable rulesets or queue queries fail closed (`tasks_pr.github_unreadable`) and never default to direct squash. See [`task:pr-merge`](/cli/task/pr-merge) and [`project:pr-merge`](/cli/project/pr-merge).
 
 ### No merge
 
