@@ -130,7 +130,7 @@ pub(super) async fn cancel(
                 .await
                 .unwrap_or_else(|_| unhandled());
                 if audit
-                    .finish(
+                    .finish_subject(
                         subject.map(|(id, node)| ("App\\Models\\Operation", id, node)),
                         answer.0.as_u16(),
                         &answer.1,

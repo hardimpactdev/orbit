@@ -134,8 +134,8 @@ async fn record(
     }
     let target = match control {
         Control::Cancel => {
-            if let Err(message) = crate::public_http::strict_object(body, &[]) {
-                return refusal(input::validation(json!({"body": [message]})));
+            if let Err(answer) = crate::public_http::strict_body(body, &[], false) {
+                return refusal(answer);
             }
             None
         }
@@ -225,8 +225,7 @@ async fn record(
 }
 
 fn retry_target(body: &[u8]) -> Result<&'static str, Answer> {
-    let fields = crate::public_http::strict_object(body, &["target"])
-        .map_err(|message| input::validation(json!({"body": [message]})))?;
+    let fields = crate::public_http::strict_body(body, &["target"], false)?;
     let message = match fields.get("target") {
         Some(Value::String(target)) if target == "launch" => return Ok("launch"),
         Some(Value::String(target)) if target == "application" => return Ok("application"),

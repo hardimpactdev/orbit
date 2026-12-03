@@ -87,9 +87,9 @@ fn seal_launch(
     if body.get("expected_node_id").and_then(Value::as_i64) != Some(caller) {
         return Ok(super::invalid());
     }
-    let inner = crate::public_http::operation_fingerprint(
-        "[]",
+    let inner = crate::public_http::operation_fingerprint_preserving_fractions(
         Some((caller, "conn:launch:create")),
+        "[]",
         private_request.as_bytes(),
     );
     let mut mac =

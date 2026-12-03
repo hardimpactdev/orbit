@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use laravel::axum::{
     body::Bytes,
     extract::{ConnectInfo, Path},
-    http::{HeaderMap, Method, StatusCode, Uri},
+    http::{HeaderMap, StatusCode, Uri},
     response::Response,
 };
 use serde_json::{Value, json};
@@ -13,8 +13,8 @@ use crate::activity_http::{
     Answer, active_peer, error, gateway_access, gateway_db, request_id, respond,
 };
 use crate::public_http::{
-    CommandAudit, PublicInput, accepted_operation, operation_fingerprint, operation_key,
-    operation_replay, unique_json,
+    CommandAudit, PublicInput, accepted_operation, idempotency_key,
+    operation_fingerprint_preserving_fractions, replay_operation_answer, unique_json,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -93,14 +93,7 @@ async fn maintenance(
     let response_id = request_id.clone();
     laravel::task::spawn(async move {
         let input = PublicInput::from_http(&headers, &uri, content);
-        let audit = CommandAudit::start_for(
-            mode.command(),
-            &Method::POST,
-            &request_id,
-            peer,
-            &uri,
-            &input.fields,
-        )
+        let audit = CommandAudit::start(mode.command(), &request_id, peer, &uri, &input.fields)
         .await;
         let mut subject = None;
         let (status, body, _) = match &audit {
@@ -130,7 +123,7 @@ async fn maintenance(
         };
         if let Ok(audit) = audit
             && audit
-                .finish(
+                .finish_subject(
                     subject.map(|id| ("App\\Models\\Project", id, None)),
                     status.as_u16(),
                     &body,
@@ -176,17 +169,21 @@ async fn admit(
         return Ok(answer);
     }
 
-    let values = headers
-        .get_all("idempotency-key")
-        .iter()
-        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
-        .collect::<Vec<_>>();
-    let key = match operation_key(&values, mode == Maintenance::Routine) {
+    let key = match if mode == Maintenance::Routine {
+        crate::public_http::required_idempotency_key(headers).map(Some)
+    } else {
+        idempotency_key(headers)
+    } {
         Ok(key) => key,
         Err(answer) => return Ok(answer),
     };
-    let fingerprint =
-        key.map(|_| operation_fingerprint(&format!(r#"{{"project":{id}}}"#), None, &input.bytes));
+    let fingerprint = key.map(|_| {
+        operation_fingerprint_preserving_fractions(
+            None,
+            &format!(r#"{{"project":{id}}}"#),
+            &input.bytes,
+        )
+    });
     let worker_configured = std::env::var("ORBIT_ENGINE_KINDS")
         .unwrap_or_default()
         .split(',')
@@ -197,7 +194,7 @@ async fn admit(
     crate::engine::claim(&mut tx, 0).await?;
     if let Some((key, fingerprint)) = key.zip(fingerprint.as_deref())
         && let Some(answer) =
-            operation_replay(&mut tx, mode.kind(), key, fingerprint, request_id).await?
+            replay_operation_answer(&mut tx, mode.kind(), key, fingerprint, request_id).await?
     {
         return Ok(answer);
     }

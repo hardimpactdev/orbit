@@ -20,7 +20,7 @@ pub(crate) use super::completion::{
 )]
 pub(crate) use super::default_readiness::{ReadyDefault, default_for_conn, ready_default};
 use crate::engine::{ensure_node, node_report};
-use crate::public_http::strict_object;
+use crate::public_http::strict_body;
 
 /// The capability report can arrive before the Node starts consuming orders.
 pub(crate) async fn signed_power_available(node: i64, action: &str) -> laravel::Result<bool> {
@@ -122,9 +122,13 @@ pub(crate) async fn registration_reservation_matches(
 }
 
 /// The command-specific Activity input projection in the PHP Gateway.
+#[allow(
+    dead_code,
+    reason = "The Instance public routes select this projection at cutover"
+)]
 pub(crate) fn activity_input(command: &str, body: &[u8]) -> Option<Value> {
     let fields = match command {
-        "instance:register" => strict_object(
+        "instance:register" => strict_body(
             body,
             &[
                 "source_path",
@@ -136,6 +140,7 @@ pub(crate) fn activity_input(command: &str, body: &[u8]) -> Option<Value> {
                 "root",
                 "domain",
             ],
+            false,
         )
         .map(|mut fields| {
             fields.remove("source_path");
@@ -148,7 +153,7 @@ pub(crate) fn activity_input(command: &str, body: &[u8]) -> Option<Value> {
             } else {
                 "force"
             };
-            strict_object(body, &[key])
+            strict_body(body, &[key], false)
                 .ok()
                 .filter(|fields| fields.get(key).is_none_or(Value::is_boolean))
                 .unwrap_or_default()

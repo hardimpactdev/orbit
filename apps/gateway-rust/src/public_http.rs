@@ -230,6 +230,23 @@ pub fn idempotency_key(headers: &HeaderMap) -> Result<Option<&str>, Answer> {
 }
 
 pub fn operation_fingerprint(caller: Option<(i64, &str)>, target: &str, bytes: &[u8]) -> String {
+    fingerprint(caller, target, bytes, false)
+}
+
+pub fn operation_fingerprint_preserving_fractions(
+    caller: Option<(i64, &str)>,
+    target: &str,
+    bytes: &[u8],
+) -> String {
+    fingerprint(caller, target, bytes, true)
+}
+
+fn fingerprint(
+    caller: Option<(i64, &str)>,
+    target: &str,
+    bytes: &[u8],
+    preserve_fractions: bool,
+) -> String {
     use sha2::Digest as _;
     let caller = caller.map_or_else(String::new, |(id, command)| {
         format!(
@@ -240,7 +257,7 @@ pub fn operation_fingerprint(caller: Option<(i64, &str)>, target: &str, bytes: &
     let identity = format!(
         r#"{{{caller}"target":{},"input":{}}}"#,
         target,
-        crate::php_json::encode(&json!(fingerprint_input(bytes))),
+        crate::php_json::encode(&json!(fingerprint_input(bytes, preserve_fractions))),
     );
     hex::encode(sha2::Sha256::digest(identity))
 }
@@ -272,7 +289,7 @@ pub async fn operation_replay(
     })
 }
 
-fn fingerprint_input(content: &[u8]) -> String {
+fn fingerprint_input(content: &[u8], preserve_fractions: bool) -> String {
     use sha2::Digest as _;
     fn canonical(value: &Value) -> Value {
         match value {
@@ -290,12 +307,40 @@ fn fingerprint_input(content: &[u8]) -> String {
         }
     }
     match crate::public_http::unique_json(content) {
+        Some(value) if preserve_fractions => {
+            crate::php_json::encode_preserving_fractions(&canonical(&value))
+        }
         Some(value) => crate::php_json::encode(&canonical(&value)),
         None => format!(
             "invalid-json:{}",
             hex::encode(sha2::Sha256::digest(content))
         ),
     }
+}
+
+pub async fn replay_operation_answer(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    kind: &str,
+    key: &str,
+    fingerprint: &str,
+    request_id: &str,
+) -> laravel::Result<Option<Answer>> {
+    match operation_replay(tx, kind, key, fingerprint).await? {
+        Ok(Some(id)) => accepted_operation(tx, id, true, request_id).await.map(Some),
+        Ok(None) => Ok(None),
+        Err(answer) => Ok(Some(answer)),
+    }
+}
+
+pub fn required_idempotency_key(headers: &HeaderMap) -> Result<&str, Answer> {
+    idempotency_key(headers)?.ok_or_else(|| {
+        error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+            "The request data is invalid.",
+            json!({"Idempotency-Key": ["Idempotency-Key is required."]}),
+        )
+    })
 }
 
 pub async fn accepted_operation(
@@ -396,6 +441,16 @@ impl CommandAudit {
     }
 
     pub async fn finish(self, node: Option<i64>, status: u16, body: &Value) -> laravel::Result<()> {
+        self.finish_subject(node.map(|id| ("App\\Models\\Node", id, node)), status, body)
+            .await
+    }
+
+    pub async fn finish_subject(
+        self,
+        subject: Option<(&str, i64, Option<i64>)>,
+        status: u16,
+        body: &Value,
+    ) -> laravel::Result<()> {
         let code = if status >= 400 {
             Some(
                 body["error"]["code"]
@@ -408,16 +463,16 @@ impl CommandAudit {
         gateway_db()?
             .query(
                 "update activity_log set status = ?, duration_ms = ?, error_code = ?, properties = ?,
-                subject_type = case when ? is null then null else 'App\\Models\\Node' end,
+                subject_type = ?,
                 subject_id = ?, target_node_id = ?, updated_at = datetime('now') where id = ? and status = 'running'",
             )
             .bind(if status >= 400 { "failed" } else { "succeeded" })
             .bind(i64::try_from(self.started.elapsed().as_millis()).unwrap_or(i64::MAX))
             .bind(code)
             .bind(crate::php_json::encode(&self.properties))
-            .bind(node)
-            .bind(node)
-            .bind(node)
+            .bind(subject.map(|(model, _, _)| model))
+            .bind(subject.map(|(_, id, _)| id))
+            .bind(subject.and_then(|(_, _, node)| node))
             .bind(self.id)
             .statement()
             .await?;

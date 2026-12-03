@@ -13,8 +13,8 @@ use crate::activity_http::{
     Answer, active_peer, error, gateway_access, gateway_db, request_id, respond,
 };
 use crate::public_http::{
-    CommandAudit, PublicInput, accepted_operation, operation_fingerprint, operation_key,
-    operation_replay,
+    CommandAudit, PublicInput, accepted_operation, idempotency_key,
+    operation_fingerprint_preserving_fractions, replay_operation_answer,
 };
 
 const KIND: &str = "conn.gateway_sessions_revoke";
@@ -104,26 +104,22 @@ async fn admit(
     if let Some(answer) = gateway_access(&caller).await? {
         return Ok(answer);
     }
-    let keys = headers
-        .get_all("idempotency-key")
-        .iter()
-        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
-        .collect::<Vec<_>>();
-    let key = match operation_key(&keys, false) {
+    let key = match idempotency_key(headers) {
         Ok(key) => key,
         Err(answer) => return Ok(answer),
     };
     let fingerprint = key.map(|_| {
-        operation_fingerprint(
-            &format!(r#"{{"environment":{id}}}"#),
+        operation_fingerprint_preserving_fractions(
             Some((caller.id, COMMAND)),
+            &format!(r#"{{"environment":{id}}}"#),
             body,
         )
     });
     let mut tx = db.begin().await?;
     crate::engine::claim(&mut tx, 0).await?;
     if let Some((key, digest)) = key.zip(fingerprint.as_deref())
-        && let Some(answer) = operation_replay(&mut tx, KIND, key, digest, request_id).await?
+        && let Some(answer) =
+            replay_operation_answer(&mut tx, KIND, key, digest, request_id).await?
     {
         return Ok(answer);
     }

@@ -12,8 +12,8 @@ use crate::activity_http::{
     Answer, NodeRow, active_peer, allows_serving, error, gateway_db, request_id, respond,
 };
 use crate::public_http::{
-    CommandAudit, PublicInput, accepted_operation, operation_fingerprint, operation_key,
-    operation_replay,
+    CommandAudit, PublicInput, accepted_operation, idempotency_key,
+    operation_fingerprint_preserving_fractions, replay_operation_answer,
 };
 
 mod revoke;
@@ -142,25 +142,20 @@ async fn admit(
         .bind(selector).select_one_as::<Environment>().await? else {
         return Ok(super::missing());
     };
-    let keys = headers
-        .get_all("idempotency-key")
-        .iter()
-        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
-        .collect::<Vec<_>>();
-    let key = match operation_key(&keys, false) {
+    let key = match idempotency_key(headers) {
         Ok(key) => key,
         Err(answer) => return Ok(answer),
     };
     let fingerprint = key.map(|_| {
-        operation_fingerprint(
-            &format!(r#"{{"environment":{}}}"#, environment.id),
+        operation_fingerprint_preserving_fractions(
             Some((caller.id, command.name())),
+            &format!(r#"{{"environment":{}}}"#, environment.id),
             &body.bytes,
         )
     });
     if let Some((key, digest)) = key.zip(fingerprint.as_deref())
         && let Some(answer) =
-            operation_replay(&mut tx, command.kind(), key, digest, request_id).await?
+            replay_operation_answer(&mut tx, command.kind(), key, digest, request_id).await?
     {
         return Ok(answer);
     }

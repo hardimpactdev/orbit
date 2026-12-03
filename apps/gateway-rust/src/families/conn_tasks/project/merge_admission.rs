@@ -15,8 +15,8 @@ use crate::activity_http::{
 };
 use crate::credential_admission::{self, project_merge::repository};
 use crate::public_http::{
-    CommandAudit, PublicInput, accepted_operation, operation_fingerprint, operation_key,
-    operation_replay, stage_native_start, strict_object,
+    CommandAudit, PublicInput, accepted_operation, operation_fingerprint_preserving_fractions,
+    replay_operation_answer, required_idempotency_key, stage_native_start, strict_body,
 };
 
 const KIND: &str = "project.pr_merge";
@@ -63,7 +63,7 @@ pub(super) async fn merge(
         };
         if let Ok(audit) = audit
             && audit
-                .finish(
+                .finish_subject(
                     subject.map(|id| ("App\\Models\\Project", id, None)),
                     status.as_u16(),
                     &body,
@@ -113,23 +113,19 @@ async fn admit(
     if let Some(denial) = gateway_access(&caller).await? {
         return Ok(denial);
     }
-    let keys = headers
-        .get_all("idempotency-key")
-        .iter()
-        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
-        .collect::<Vec<_>>();
-    let key = match operation_key(&keys, true) {
-        Ok(Some(key)) => key,
-        Ok(None) => unreachable!("a required operation key either exists or returns an error"),
+    let key = match required_idempotency_key(headers) {
+        Ok(key) => key,
         Err(answer) => return Ok(answer),
     };
-    let fingerprint = operation_fingerprint(
-        &format!(r#"{{"project":{id}}}"#),
+    let fingerprint = operation_fingerprint_preserving_fractions(
         Some((caller.id, COMMAND)),
+        &format!(r#"{{"project":{id}}}"#),
         body,
     );
     let mut tx = db.begin().await?;
-    if let Some(answer) = operation_replay(&mut tx, KIND, key, &fingerprint, request_id).await? {
+    if let Some(answer) =
+        replay_operation_answer(&mut tx, KIND, key, &fingerprint, request_id).await?
+    {
         return Ok(answer);
     }
     let (number, head) = match parse(body) {
@@ -198,7 +194,9 @@ async fn admit(
 
     let mut tx = db.begin().await?;
     crate::engine::claim(&mut tx, 0).await?;
-    if let Some(answer) = operation_replay(&mut tx, KIND, key, &fingerprint, request_id).await? {
+    if let Some(answer) =
+        replay_operation_answer(&mut tx, KIND, key, &fingerprint, request_id).await?
+    {
         return Ok(answer);
     }
     let current = tx
@@ -380,8 +378,7 @@ async fn task_refusal(
 }
 
 fn parse(body: &[u8]) -> Result<(i64, String), Answer> {
-    let fields = strict_object(body, &["pull_request", "head_sha"])
-        .map_err(|message| validation(json!({"body": [message]})))?;
+    let fields = strict_body(body, &["pull_request", "head_sha"], false)?;
     let mut errors = serde_json::Map::new();
     let number = fields.get("pull_request").and_then(|value| {
         value.as_i64().or_else(|| {
