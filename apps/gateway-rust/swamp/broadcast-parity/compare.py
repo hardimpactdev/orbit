@@ -186,13 +186,17 @@ if len(sys.argv) == 2:
             for row in actual:
                 assert canonical(row) in permitted, ("Unexpected Rust progress frame", row)
 merge_only = len(sys.argv) > 2 and sys.argv[2] == "broadcast-project-merge"
-project_actions = ("merge",) if merge_only else ("inspect", "routine")
+cleanup_only = len(sys.argv) > 2 and sys.argv[2] == "broadcast-conn-cleanup"
+project_actions = ("cleanup",) if cleanup_only else ("merge",) if merge_only else ("inspect", "routine")
 project_samples = sorted((base / "project").glob("[0-9]*"))
 assert len(project_samples) >= 3, "The comparison requires at least three Project captures"
 for path in project_samples:
     php_project = project_capture(path / "php")
     rust_project = project_capture(path / "rust")
     assert canonical(php_project) == canonical(rust_project), ("Project frames differ", php_project, rust_project)
-print("project-merge-broadcast-parity=matched" if merge_only else "project-admission-broadcast-parity=matched")
+if cleanup_only:
+    print("conn-cleanup-broadcast-parity=matched")
+else:
+    print("project-merge-broadcast-parity=matched" if merge_only else "project-admission-broadcast-parity=matched")
 if len(sys.argv) == 2:
     print("broadcast-parity=matched replay=matched unauthorized=denied")

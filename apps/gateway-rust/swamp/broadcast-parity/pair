@@ -61,6 +61,13 @@ fi
 
 merge=0
 if [[ $mode == broadcast-project-merge ]]; then merge=1; fi
+if [[ $mode == broadcast-conn-cleanup ]]; then
+    conn_fixture="$root/apps/gateway-rust/swamp/conn/session_cleanup/fixture.php"
+    project=$(as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" "$conn_fixture" setup "$proof/cleanup-fixture.json" "$address")
+    cleanup_conn_session() {
+        as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" "$conn_fixture" cleanup "$proof/cleanup-fixture.json"
+    }
+else
 project=$(as_gateway env APP_CONFIG_CACHE="$proof/config.php" PROJECT_MERGE_PARITY="$merge" "$php" <<'PHP'
 <?php
 require 'vendor/autoload.php';
@@ -93,21 +100,25 @@ Illuminate\Support\Facades\DB::transaction(static function () use ($id): void {
 PHP
 }
 
+fi
+
 capture_project() {
-    local action request key operation body prior_key prior_id suffix
+    local action request key operation body prior_key prior_id path
     local actions=(inspect routine)
     if [[ $merge == 1 ]]; then actions=(merge); fi
+    if [[ $mode == broadcast-conn-cleanup ]]; then actions=(cleanup); fi
     for action in "${actions[@]}"; do
         body='{}'
-        suffix="maintenance/$action"
+        path="/api/v1/projects/$project/maintenance/$action"
         if [[ $action == inspect ]]; then body='{"open":false}'; fi
         if [[ $action == merge ]]; then
             body='{"pull_request":42,"head_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}'
-            suffix=pr-merge
+            path="/api/v1/projects/$project/pr-merge"
         fi
+        if [[ $action == cleanup ]]; then path="/api/v1/conn/environments/$project/sessions/cleanup"; fi
         key=$(cat /proc/sys/kernel/random/uuid)
         request=$(cat /proc/sys/kernel/random/uuid)
-        expect_status 202 "/api/v1/projects/$project/$suffix" \
+        expect_status 202 "$path" \
             -H 'Content-Type: application/json' -H "Idempotency-Key: $key" \
             -H "X-Orbit-Request-Id: $request" --data "$body"
         operation=$(field data id)
@@ -121,13 +132,13 @@ capture_project() {
             printf '%s %s\n' "$request" "$prior_id" >>"$capture/project-cross-owner"
         fi
         printf '%s %s\n' "$key" "$operation" >"$replay_file"
-        if [[ $action == merge ]]; then
+        if [[ $action == merge || $action == cleanup ]]; then
             # Keep admitted rows for cross-owner replay while allowing the next isolated admission.
             as_gateway python3 - "$operation" <<'PYTHON'
 import sqlite3
 import sys
 with sqlite3.connect("/home/orbit/.orbit/gateway.sqlite") as db:
-    changed = db.execute("UPDATE operations SET lock_key = NULL WHERE id = ? AND kind = 'project.pr_merge' AND status = 'queued'", (int(sys.argv[1]),))
+    changed = db.execute("UPDATE operations SET lock_key = NULL WHERE id = ? AND kind IN ('project.pr_merge', 'conn.gateway_sessions_revoke') AND status = 'queued'", (int(sys.argv[1]),))
     assert changed.rowcount == 1
 PYTHON
         fi
@@ -229,7 +240,13 @@ capture_project_leg() {
     local replicate=$1 leg=$2
     local capture="$proof/project/$replicate/$leg"
     install -d -o orbit -g orbit -m 0700 "$capture"
-    if [[ $leg == rust ]]; then cache_config project; else cache_config ''; fi
+    if [[ $leg == php ]]; then
+        cache_config ''
+    elif [[ $mode == broadcast-conn-cleanup ]]; then
+        cache_config conn
+    else
+        cache_config project
+    fi
     systemctl restart "$web"
     wait_web
     setpriv --reuid=orbit --regid=orbit --init-groups env HOME=/home/orbit "$php" "$subscriber" "$capture" "http://$address:18080" "$address" "$address" /home/orbit/.orbit/ca/root.pem \
@@ -246,6 +263,10 @@ capture_project_leg() {
 
 systemctl kill --kill-whom=all --signal=STOP orbit-gateway-horizon.service
 horizon_paused=1
+if [[ $mode == broadcast-conn-cleanup ]]; then
+    systemctl kill --kill-whom=all --signal=STOP orbit-gateway-schedule.service
+    schedule_paused=1
+fi
 
 if [[ $mode == broadcast-parity ]]; then
     for replicate in 1 2 3; do

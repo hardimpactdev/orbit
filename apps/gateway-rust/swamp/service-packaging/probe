@@ -33,9 +33,11 @@ chown orbit:orbit "$proof"
 chmod 0700 "$proof"
 
 cleanup() {
+    if declare -F cleanup_conn_session >/dev/null; then cleanup_conn_session; fi
     if declare -F cleanup_project >/dev/null; then cleanup_project; fi
     if declare -F cleanup_project_merge_forge >/dev/null; then cleanup_project_merge_forge; fi
     if declare -F cleanup_held_session >/dev/null; then cleanup_held_session; fi
+    if [[ ${schedule_paused:-0} == 1 ]]; then systemctl kill --kill-whom=all --signal=CONT orbit-gateway-schedule.service || true; fi
     if [[ ${horizon_paused:-0} == 1 ]]; then systemctl kill --kill-whom=all --signal=CONT orbit-gateway-horizon.service || true; fi
     if [[ ${engine_paused:-0} == 1 ]]; then systemctl kill --kill-whom=all --signal=CONT "$engine" || true; fi
     if [[ ${reverb_paused:-0} == 1 ]]; then systemctl kill --kill-whom=all --signal=CONT orbit-websocket.service || true; fi
@@ -67,6 +69,9 @@ cache_config() {
         export APP_CONFIG_CACHE="$1/config.php" ORBIT_RUST_FAMILIES="$2"
         export APP_PACKAGES_CACHE="$1/packages.php" APP_SERVICES_CACHE="$1/services.php"
         export ORBIT_RUST_DIRECT_BROADCAST="$4"
+        if [[ "$5" == broadcast-conn-cleanup ]]; then
+            export ORBIT_RUST_CONN_OPERATIONS_SOCKET="$1/stock-provider.sock"
+        fi
         if [[ "$5" == broadcast-parity ]]; then
             export ORBIT_ENGINE_KINDS=firewall.allow,firewall.remove
         fi
@@ -132,7 +137,7 @@ for unit in "$web" "$api" "$worker" "$engine"; do
     dir=/run/systemd/system/$unit.d
     install -d "$dir"
     printf '[Service]\nEnvironment=APP_CONFIG_CACHE=%s/config.php APP_PACKAGES_CACHE=%s/packages.php APP_SERVICES_CACHE=%s/services.php\n' "$proof" "$proof" "$proof" >"$dir/90-orbit-proof.conf"
-    if [[ $mode == broadcast-parity || $mode == broadcast-project || $mode == broadcast-conn-held || $mode == broadcast-project-merge || $mode == database-query-import ]]; then
+    if [[ $mode == broadcast-parity || $mode == broadcast-project || $mode == broadcast-conn-held || $mode == broadcast-project-merge || $mode == broadcast-conn-cleanup || $mode == database-query-import ]]; then
         printf 'Environment=ORBIT_TRACE_RECORD_BROADCAST=1\n' >>"$dir/90-orbit-proof.conf"
     fi
     if [[ $mode == broadcast-project-merge && ( $unit == "$web" || $unit == "$worker" ) ]]; then
@@ -186,7 +191,7 @@ wait_web() {
 wait_web
 systemctl is-active --quiet "$api"
 systemctl is-active --quiet "$worker"
-if [[ $mode == broadcast-parity || $mode == broadcast-project || $mode == broadcast-project-merge ]]; then
+if [[ $mode == broadcast-parity || $mode == broadcast-project || $mode == broadcast-project-merge || $mode == broadcast-conn-cleanup ]]; then
     source "$root/apps/gateway-rust/swamp/broadcast-parity/pair"
     exit
 elif [[ ${1:-} == broadcast-conn-held ]]; then

@@ -92,6 +92,12 @@ final readonly class RustConnOperations
     {
         $intent = ValidatedData::object($operation->input['intent']);
         $engine = ValidatedData::object($operation->state['engine'] ?? []);
+        if (($engine['conn_public_admission'] ?? false) === true) {
+            $this->request($operation, self::Paths[$operation->kind], $identity, pending: true);
+
+            return;
+        }
+
         $server = ['url' => $intent['url'], 'admin_session' => Crypt::decryptString(ValidatedData::string($engine['conn_admin_snapshot'] ?? null))];
         $path = self::Paths[$operation->kind];
         if (in_array($operation->kind, ['conn.pairing_create', 'conn.session_hold'], true)) {
@@ -194,11 +200,12 @@ final readonly class RustConnOperations
     {
         $engine = ValidatedData::object($operation->state['engine'] ?? []);
         $socket = ValidatedData::string($engine['conn_socket'] ?? null);
+        $prefix = ($engine['conn_public_admission'] ?? false) === true ? '/engine/conn/' : '/api/v1/private/conn/';
         try {
             $response = Http::withoutRedirecting()->connectTimeout(1)->timeout(20)
                 ->withOptions(['proxy' => '', 'curl' => [CURLOPT_UNIX_SOCKET_PATH => $socket]])
                 ->withHeader('X-Orbit-Ingress-Peer', '127.0.0.1')
-                ->post('http://127.0.0.1/api/v1/private/conn/'.$path, $body);
+                ->post('http://127.0.0.1'.$prefix.$path, $body);
         } catch (ConnectionException) {
             throw new RuntimeException('The private Conn Rust listener is unavailable.');
         }

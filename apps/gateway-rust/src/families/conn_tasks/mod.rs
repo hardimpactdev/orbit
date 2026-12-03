@@ -29,6 +29,10 @@ pub(super) fn register_conn_provider(routing: &mut Routing) {
     conn::register(routing);
 }
 
+pub(crate) fn register_conn_worker(routing: &mut Routing) {
+    conn::register_worker(routing);
+}
+
 pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
     project::ENGINE_HANDLER,
     tasks_sync::ENGINE_HANDLER,

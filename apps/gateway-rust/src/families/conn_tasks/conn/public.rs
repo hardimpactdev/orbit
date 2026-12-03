@@ -1,5 +1,6 @@
 mod cancel;
 mod cancel_create;
+mod cleanup;
 mod held_session;
 mod launch;
 
@@ -19,6 +20,10 @@ pub(in crate::families::conn_tasks) fn register(routing: &mut laravel::routing::
         route.post(
             "/v1/conn/launches/{operation_id}/retry",
             launch::control::retry,
+        );
+        route.post(
+            "/v1/conn/environments/{environment}/sessions/cleanup",
+            cleanup::cleanup,
         );
         route.get(
             "/v1/conn/environments/{environment}/session",
