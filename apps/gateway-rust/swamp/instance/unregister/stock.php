@@ -7,6 +7,7 @@ use App\Domain\WireGuard\VpnSettings;
 use App\Infrastructure\AgentView\CacheAgentStateView;
 use App\Infrastructure\Swamp\SwampCommandStep;
 use App\Jobs\Operations\ReconcileSwampOperations;
+use App\Models\Activity;
 use App\Models\Instance;
 use App\Models\Node;
 use App\Models\NodeFact;
@@ -26,6 +27,7 @@ set_exception_handler(static function (Throwable $exception): never {
 $base = getenv('PROOF_BASE');
 $data = $base.'/runtime-state/data';
 $scenario = getenv('PROOF_SCENARIO');
+$registration = in_array($scenario, ['register', 'register-sync'], true);
 
 function requireFact(bool $condition, string $label): void
 {
@@ -60,15 +62,15 @@ if ($argv[1] === 'seed') {
     }
     $project = Project::query()->create([
         'name' => 'Fixture', 'slug' => 'fixture', 'type' => 'node-package',
-        'repository_url' => 'https://github.com/example/fixture.git', 'default_branch' => 'main', 'root' => $scenario === 'register' ? '.' : 'public',
+        'repository_url' => 'https://github.com/example/fixture.git', 'default_branch' => 'main', 'root' => $registration ? '.' : 'public',
     ]);
     $instance = Instance::query()->create([
         'project_id' => $project->id, 'node_id' => $node->id, 'name' => 'default',
         'checkout_path' => getenv('PROOF_CHECKOUT'), 'status' => 'active', 'source_layout' => 'checkout',
-        'root' => $scenario === 'register' ? '.' : 'public', 'branch' => 'main', 'starting_commit' => trim(file_get_contents($data.'/head')),
+        'root' => $registration ? '.' : 'public', 'branch' => 'main', 'starting_commit' => trim(file_get_contents($data.'/head')),
     ]);
     requireFact($instance->id === 1, 'fixture instance ID');
-    if ($scenario === 'register') {
+    if ($registration) {
         $path = $instance->checkout_path;
         $instance->update(['status' => 'reserved', 'registration_request_id' => 'proof-reservation',
             'first_setup_pending' => true]);
@@ -76,7 +78,7 @@ if ($argv[1] === 'seed') {
             'top_level' => $path, 'application' => $path, 'common_dir' => $path.'/.git',
             'linked' => false, 'worktrees' => [$path], 'origin' => $project->repositoryUrl(),
             'head' => $instance->starting_commit, 'branch' => 'main', 'owner' => 'orbit',
-            'env' => ['kind' => 'regular', 'owner' => 'orbit', 'mode' => '0644'],
+            'env' => ['kind' => 'regular', 'owner' => 'orbit', 'mode' => $scenario === 'register-sync' ? '0600' : '0644'],
         ];
         NodeFact::query()->create([
             'node_id' => $node->id, 'kind' => 'checkout', 'subject' => $path,
@@ -91,6 +93,18 @@ if ($argv[1] === 'seed') {
 }
 
 $response = json_decode(file_get_contents($data.'/http.json'), true, 512, JSON_THROW_ON_ERROR);
+if ($scenario === 'register-sync' && $argv[1] === 'observe') {
+    $instance = Instance::query()->sole();
+    requireFact($response['data']['id'] === $instance->id && $instance->registration_request_id === 'proof-reservation', 'reservation changed');
+    requireFact($instance->status->value === 'active' && ! $instance->first_setup_pending
+        && $instance->starting_commit === trim(file_get_contents($data.'/head')), 'activation state differs');
+    requireFact(Operation::query()->count() === 0, 'synchronous registration created an Operation');
+    requireFact(Activity::query()->where('request_id', $response['meta']['request_id'])->count() === 1, 'registration Activity count differs');
+    requireFact(Route::query()->count() === 0 && Process::query()->count() === 0, 'registration created a Route or Process');
+    echo json_encode(['http_status' => 201, 'synchronous_activation' => true, 'instance_id' => $instance->id,
+        'operations' => 0, 'activities' => 1], JSON_THROW_ON_ERROR)."\n";
+    exit;
+}
 $id = $response['data']['id'];
 $operation = Operation::query()->findOrFail($id);
 if ($argv[1] === 'poll') {
