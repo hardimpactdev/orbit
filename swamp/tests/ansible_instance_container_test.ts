@@ -595,6 +595,30 @@ Deno.test({
 });
 
 Deno.test({
+  name: "container checkout waits for guest exec and shutdown forces a wedged guest",
+  ignore: !hasAnsible,
+  fn() {
+    const f = fixture();
+    try {
+      const setup = f.phases(["container", "workspace", "fetch"]);
+      assert(setup.ok, setup.output);
+      Deno.writeTextFileSync(`${f.folder}/state.json`, JSON.stringify({ ...f.state(), checkout_probe_failures: 2 }));
+      const checkout = f.run("checkout");
+      assert(checkout.ok, checkout.output);
+      assertEquals(f.state().checkout_probe_failures, 0);
+      assertEquals(f.workspace("rev-parse", "HEAD"), git(f.source, "rev-parse", "HEAD"));
+
+      Deno.writeTextFileSync(`${f.folder}/state.json`, JSON.stringify({ ...f.state(), graceful_stop_fails: true }));
+      const stopped = f.run("stop");
+      assert(stopped.ok, stopped.output);
+      assertEquals(f.state().containers["instance-7"].status, "Stopped");
+    } finally {
+      f.cleanup();
+    }
+  },
+});
+
+Deno.test({
   name: "a deployment checks out the branch's new commit, seeds it and deletes the older seed",
   ignore: !hasAnsible,
   fn() {
@@ -614,9 +638,6 @@ Deno.test({
       for (const name of ["tmp_pack_old", "tmp_idx_old", "tmp_pack_new"]) Deno.writeTextFileSync(`${packFolder}/${name}`, "x");
       for (const name of ["tmp_pack_old", "tmp_idx_old"]) Deno.utimeSync(`${packFolder}/${name}`, new Date(Date.now() - 61 * 60_000), new Date(Date.now() - 61 * 60_000));
       for (const phases of [["start", "fetch"], ["checkout"], ["seed", "check"]]) {
-        if (phases[0] === "checkout") {
-          Deno.writeTextFileSync(`${f.folder}/state.json`, JSON.stringify({ ...f.state(), checkout_probe_failures: 2 }));
-        }
         const result = f.phases(phases);
         assert(result.ok, `${phases}: ${result.output}`);
         // The start converges the CLI-only PHP settings against the Node's runtime folder.
@@ -624,7 +645,6 @@ Deno.test({
         // The checkout's repack passed (one that did not names itself in an `orbit-workspace-repack=` line) and rolled the fetched
         // pack into the first one; it removed only the hour-old temporary files.
         if (phases[0] === "checkout") {
-          assertEquals(f.state().checkout_probe_failures, 0);
           assert(!result.output.includes("orbit-workspace-repack="), result.output);
           const names = [...Deno.readDirSync(packFolder)].map((entry) => entry.name);
           assertEquals(names.filter((name) => name.endsWith(".pack")).length, 1);
@@ -637,11 +657,6 @@ Deno.test({
       // Only what the workspace lacks travelled: the bundle's prerequisite is the workspace's HEAD before the fetch.
       assertEquals(f.state().bundles.at(-1).prerequisites, [first]);
       assertEquals(f.state().containers["instance-7"].snapshots, [`seed-${second}`]);
-      Deno.writeTextFileSync(`${f.folder}/state.json`, JSON.stringify({ ...f.state(), graceful_stop_fails: true }));
-      const stopped = f.run("stop");
-      assert(stopped.ok, stopped.output);
-      assertEquals(f.state().containers["instance-7"].status, "Stopped");
-
 
     } finally {
       f.cleanup();
