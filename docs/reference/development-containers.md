@@ -247,7 +247,7 @@ Containers have no direct DNS (`raw.dnsmasq=port=0`). All outbound HTTP/HTTPS go
 
 Three files in each container name that proxy: apt's `90orbit-egress`, and `90-orbit-runtime.conf` and `90-orbit-runtime.sh`, the environment of units and of login shells. They come from `InstanceImage::proxyFiles`, with the address of the Node's own Instance bridge. A clone writes them before its first start. A clone made from a seed of another Node, such as a CI Node's copy of the default's seed, so names its own Node's proxy and never the seed's.
 
-The Node converge writes them into every existing container too, running, stopped or frozen. A running container's units read the new environment at their next start; apt and login shells read it at once.
+The Node converge writes them into every existing container too, running, stopped or frozen. In a running container it also asks the manager what it holds (`systemctl show-environment`), and when that lacks an assignment of the environment file it runs `systemctl daemon-reload`, which makes systemd read `DefaultEnvironment` again. Units that start afterwards take the new environment; a unit that already runs, T3 and its agents among them, keeps its old one until its restart. A container that was frozen at the write, or whose reload failed, is reloaded by the next converge that finds it running. A stopped container reads the file at its next boot. Apt and login shells read their files at once.
 
 ### GitHub read token
 
