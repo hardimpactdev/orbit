@@ -26,6 +26,7 @@ use App\Domain\Tasks\TaskGroupStatus;
 use App\Domain\Tasks\TaskOrchestration;
 use App\Domain\Tasks\TaskPullRequestMergeProjection;
 use App\Infrastructure\GitHub\HttpGitHubApi;
+use App\Infrastructure\Swamp\SwampCommandStep;
 use App\Jobs\Operations\ReconcileSwampOperations;
 use App\Models\Node;
 use App\Models\Operation;
@@ -867,7 +868,7 @@ it('(blocker 6) keeps an adopted merge-queue entry waiting across the 31-minute 
     expect($operation->status)->toBe(OperationStatus::Waiting);
 
     $this->travel(31)->minutes();
-    app(ReconcileSwampOperations::class)->handle(app(\App\Infrastructure\Swamp\SwampCommandStep::class), app(ExpireOperationAction::class));
+    app(ReconcileSwampOperations::class)->handle(app(SwampCommandStep::class), app(ExpireOperationAction::class));
 
     expect($operation->refresh()->status)->toBe(OperationStatus::Waiting)
         ->and($operation->error_code)->toBeNull();
