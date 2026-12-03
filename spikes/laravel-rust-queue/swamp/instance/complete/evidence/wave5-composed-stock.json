@@ -1,0 +1,35 @@
+{
+  "case_id": "instance-complete-composed-stock",
+  "owner": "php",
+  "php_vs_rust_parity": false,
+  "stock_revision": "ad44a2995adf4fc0f1aa7aedc99521dba3d56526",
+  "worker_ssh_passed": true,
+  "shared_instance_present": true,
+  "first_unused_fixture_id": 1217452818,
+  "leftovers": 0,
+  "default_create": {
+    "status": "succeeded",
+    "error_code": null,
+    "run_id": "4c962bee-b142-40c4-95e5-deb76f9b8191",
+    "failed_step": null,
+    "instance_id": 1217452818,
+    "operation_id": 1
+  },
+  "default_deploy": {
+    "status": "succeeded",
+    "error_code": null,
+    "run_id": "4113d8fb-3094-4e5c-9c17-4e0a058a5219",
+    "failed_step": null,
+    "instance_id": 1217452818,
+    "operation_id": 2
+  },
+  "composed_completion": {
+    "clone_id": 1217452819,
+    "completion_id": 4,
+    "unit": "orbit-process-1-complete-proof.service",
+    "unit_sha256": "4926cc4fcd4cb3a2718745ea6b56a191e092ae66254a91e5ebc34da7442f0187",
+    "run_id": "8b7880b0-1afa-48f1-ab68-607ff7ffabef",
+    "unit_matches_and_runs": true,
+    "original_t3_live": true
+  }
+}
