@@ -86,7 +86,12 @@ if ($action === 'bus-config') {
 if ($action === 'capabilities') {
     $required = ['instance.clone', 'instance.fetch_branch', 'instance.prepare', 'instance.start',
         'instance.checkout', 'instance.t3', 'instance.stop'];
-    exit(array_diff($required, app(EngineBus::class)->nodeActions(2)) === [] ? 0 : 3);
+    $missing = array_diff($required, app(EngineBus::class)->nodeActions(2));
+    if ($missing !== []) {
+        fwrite(STDERR, 'Fixture executor is missing: '.implode(', ', $missing)."\n");
+        exit(3);
+    }
+    exit;
 }
 
 if (in_array($action, ['queued-completion', 'cancelled-completion'], true)) {

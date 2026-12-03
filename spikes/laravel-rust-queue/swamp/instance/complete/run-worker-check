@@ -209,6 +209,10 @@ orbit bash -euo pipefail -c '
         cp -a --reflink=auto "$package/vendor" "$base/source/$package/"
     done
     mkdir -p "$base"/{deno,storage,orbit-home}
+    install -d -m 700 "$base/orbit-home/ssh"
+    install -m 600 "$base/identity" "$base/orbit-home/ssh/id_ed25519"
+    install -m 644 "$base/identity.pub" "$base/orbit-home/ssh/id_ed25519.pub"
+    { printf "127.0.0.2 "; cat "$base/host.pub"; } >"$base/orbit-home/ssh/known_hosts"
     cp -a --reflink=auto /home/orbit/.swamp/deno-cache/{npm,remote} "$base/deno/"
     for extension in ssh cfgmgmt; do
         mkdir -p "$base/source/swamp/extensions/models/$extension"
