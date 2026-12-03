@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# Check whether the app-dev Node can host a private Incus daemon, pool and bridge for Complete.
+set -euo pipefail
+umask 077
+mode=${1:-placement}
+[[ $# -le 1 && $mode =~ ^(placement|image)$ ]]
+exec 9>/run/lock/mig-instance-fleet-proof.lock
+flock -w 60 9
+df -P / /srv/inner-pool | awk 'NR > 1 {sub(/%/,"",$5); if ($5 >= 75) exit 1}'
+node() { incus exec nested-app-dev -- "$@"; }
+node df -P / | awk 'NR == 2 {sub(/%/,"",$5); if ($5 >= 75) exit 1}'
+
+base=$(node mktemp -d /var/lib/mig-complete-probe-XXXXXXXX)
+[[ $base =~ ^/var/lib/mig-complete-probe-[A-Za-z0-9]{8}$ ]]
+unit="${base##*/}.service"
+cleanup() {
+    local status=$?
+    trap - EXIT
+    node systemctl stop "$unit" 2>/dev/null || true
+    node systemctl reset-failed "$unit" 2>/dev/null || true
+    if [[ $(node systemctl show "$unit" -p LoadState --value) != not-found ]]; then
+        printf '%s\n' 'Could not verify the private daemon unit was removed.' >&2
+        exit 1
+    fi
+    node python3 -c 'from shutil import rmtree; import sys; rmtree(sys.argv[1])' "$base"
+    node test ! -e "$base"
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+if [[ $mode == image ]]; then
+    usage=$(node df -P / | awk 'NR == 2 { print $2, $3 }')
+    read -r blocks used <<< "$usage"
+    size=$(node incus image list --project orbit-instances --format json |
+        jq -er '[.[] | select(any(.aliases[]?; .name == "orbit-instance"))] | if length == 1 then .[0].size else error("stock image missing") end')
+    # Leave room for the archive, its private copy and the unpacked guest.
+    (( (used + 8 * (size / 1024 + 1)) * 100 < blocks * 75 ))
+    node incus image export orbit-instance "$base/image" --project orbit-instances >/dev/null
+fi
+
+node sh -ec 'umask 077; cat >"$1/probe"; chmod 700 "$1/probe"' _ "$base" <<'PROBE'
+#!/usr/bin/env bash
+set -euo pipefail
+base=$1
+mode=$2
+[[ $base =~ ^/var/lib/mig-complete-probe-[A-Za-z0-9]{8}$ ]]
+mount --make-rprivate /
+for path in /var/lib/incus /run/incus /var/log/incus /var/cache/incus; do
+    private="$base/${path//\//_}"
+    mkdir "$private"
+    mount --bind "$private" "$path"
+done
+# The sysfs view must match the new network, while the systemd cgroup view stays intact.
+mkdir "$base/cgroup" "$base/daemon-state" "$base/client"
+mount --rbind /sys/fs/cgroup "$base/cgroup"
+mount -t sysfs sysfs /sys
+mount --rbind "$base/cgroup" /sys/fs/cgroup
+export INCUS_DIR="$base/daemon-state" INCUS_SOCKET="$base/daemon-state/unix.socket" INCUS_CONF="$base/client"
+export HOME="$base/client" XDG_CONFIG_HOME="$base/client"
+test ! -e "$INCUS_SOCKET"
+ip link set lo up
+/opt/incus/lib/systemd/incusd --group root >"$base/daemon.log" 2>&1 &
+daemon=$!
+retire() {
+    local status=$? failed=0
+    trap - EXIT
+    if [[ ${ready:-} == yes ]]; then
+        if /usr/bin/incus --force-local info complete-probe --project orbit-instances >/dev/null 2>&1; then
+            /usr/bin/incus --force-local delete complete-probe --force --project orbit-instances >/dev/null 2>&1 || failed=1
+        fi
+        if /usr/bin/incus --force-local image info orbit-instance --project orbit-instances >/dev/null 2>&1; then
+            /usr/bin/incus --force-local image delete orbit-instance --project orbit-instances >/dev/null 2>&1 || failed=1
+        fi
+        if /usr/bin/incus --force-local project show orbit-instances >/dev/null 2>&1; then
+            /usr/bin/incus --force-local project delete orbit-instances >/dev/null 2>&1 || failed=1
+        fi
+        if /usr/bin/incus --force-local network show orbitinst0 >/dev/null 2>&1; then
+            /usr/bin/incus --force-local network delete orbitinst0 >/dev/null 2>&1 || failed=1
+        fi
+        if /usr/bin/incus --force-local storage show orbit-instances >/dev/null 2>&1; then
+            /usr/bin/incus --force-local storage delete orbit-instances >/dev/null 2>&1 || failed=1
+        fi
+    fi
+    kill "$daemon" 2>/dev/null || true
+    wait "$daemon" 2>/dev/null || true
+    if (( failed )); then
+        printf '%s\n' 'A private Incus resource required filesystem teardown.' >&2
+        exit 2
+    fi
+    exit "$status"
+}
+trap retire EXIT
+for _ in {1..80}; do
+    kill -0 "$daemon" 2>/dev/null || break
+    if /usr/bin/incus --force-local query /1.0 >/dev/null 2>&1; then
+        ready=yes
+        break
+    fi
+    sleep .25
+done
+
+diagnostic() {
+    LC_ALL=C sed -nE 's#([a-z]+://)[^ /@]+@#\1<redacted>@#g; s#[A-Za-z0-9/+_=:-]{40,}#<redacted>#g; /^Error: /p' "$base/$1.log" |
+        cut -c 1-300
+}
+if [[ ${ready:-} != yes ]]; then
+    printf '%s\n' 'Independent daemon did not become ready.'
+    diagnostic daemon
+    exit 1
+fi
+printf '%s\n' 'Independent daemon ready.'
+
+check() {
+    local stage=$1
+    shift
+    if ! /usr/bin/incus --force-local "$@" >"$base/$stage.log" 2>&1; then
+        printf 'Independent %s failed.\n' "$stage"
+        diagnostic "$stage"
+        if [[ $stage == boot ]]; then
+            /usr/bin/incus --force-local info complete-probe --project orbit-instances --show-log >"$base/guest.log" 2>&1 || true
+            LC_ALL=C sed -nE 's#[A-Za-z0-9/+_=:-]{40,}#<redacted>#g; /ERROR|WARN/p' "$base/guest.log" | cut -c 1-300
+        fi
+        exit 1
+    fi
+    printf 'Independent %s ready.\n' "$stage"
+}
+check storage storage create orbit-instances btrfs "source=$base/storage"
+check bridge network create orbitinst0 ipv4.address=10.253.1.1/24 ipv4.nat=false ipv6.address=none
+if [[ $mode == image ]]; then
+    df -P / "$base/storage" | awk 'NR > 1 {sub(/%/,"",$5); if ($5 >= 75) exit 1}'
+    check project project create orbit-instances -c features.images=true
+    shopt -s nullglob
+    image=("$base"/image.*)
+    (( ${#image[@]} >= 1 && ${#image[@]} <= 2 ))
+    check image image import "${image[@]}" --project orbit-instances --alias orbit-instance
+    check guest init orbit-instance complete-probe --project orbit-instances --no-profiles --storage orbit-instances \
+        -c security.idmap.isolated=true -c boot.autostart=false
+    check boot start complete-probe --project orbit-instances
+    check guest-system exec complete-probe --project orbit-instances -- /usr/bin/test -d /etc/systemd
+    check guest-cleanup delete complete-probe --force --project orbit-instances
+    [[ -z $(/usr/bin/incus --force-local list --project orbit-instances --format csv -c n) ]]
+    df -P / "$base/storage" | awk 'NR > 1 {sub(/%/,"",$5); if ($5 >= 75) exit 1}'
+fi
+PROBE
+
+node systemd-run --quiet --wait --collect --pipe --unit="$unit" --property=RuntimeMaxSec=45s \
+    /usr/bin/unshare --mount --net --pid --fork --mount-proc "$base/probe" "$base" "$mode"
