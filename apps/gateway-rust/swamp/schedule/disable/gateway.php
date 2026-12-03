@@ -20,13 +20,12 @@ config(['swamp.run_token' => trim(file_get_contents(getenv('SWAMP_SERVER_TOKEN_F
 $id = '55ef0acc-8d20-416f-9080-473422752da6';
 
 if ($mode === 'worker') {
+    $directory = dirname(getenv('DB_DATABASE'));
     $seed = NatsCredentials::userSeed(NatsCredentials::newSeed(), 'schedule-proof');
-    file_put_contents('worker.seed', $seed);
-    file_put_contents('nats.conf', json_encode([
-        'host' => '127.0.0.1',
-        'port' => (int) getenv('NATS_FIXTURE_PORT'),
-        'authorization' => ['users' => [['nkey' => NatsCredentials::publicKey($seed)]]],
-    ], JSON_THROW_ON_ERROR));
+    file_put_contents($directory.'/worker.seed', $seed);
+    $port = (int) getenv('NATS_FIXTURE_PORT');
+    $public = NatsCredentials::publicKey($seed);
+    file_put_contents($directory.'/nats.conf', "listen: 127.0.0.1:$port\nauthorization { users: [{ nkey: $public }] }\n");
     exit;
 }
 

@@ -749,6 +749,7 @@ fn main() -> ExitCode {
                 routing.routes(|route| {
                     route.post("/engine/event", engine_worker::event);
                     route.post(credential_admission::PATH, credential_admission::admit);
+                    route.post(swamp_schedule::CONTROL, swamp_schedule::control);
                     route.post(
                         swamp_schedule::REMOVE_TRIGGER,
                         swamp_schedule::remove_trigger,

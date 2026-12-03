@@ -255,7 +255,6 @@ async fn remove_native_trigger(
     Ok(digest)
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
