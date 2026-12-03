@@ -67,11 +67,17 @@ pub fn serve(app: io::Result<Application>, path: &Path, forward_peer: bool) -> E
                 let app = app?;
                 app.boot().await.map_err(io::Error::other)?;
                 let (listener, _lock) = bind_private(path)?;
-                let mut router = app.into_router();
                 if forward_peer {
-                    router = router.layer(middleware::from_fn(original_peer));
+                    let router = app.into_router().layer(middleware::from_fn(original_peer));
+                    return axum::serve(listener, router).await;
                 }
-                axum::serve(listener, router).await
+                let recovery = app
+                    .scope(async || laravel::task::spawn(crate::engine::recover_worker_runs()))
+                    .await;
+                tokio::select! {
+                    result = axum::serve(listener, app.into_router()) => result,
+                    result = recovery => Err(io::Error::other(format!("engine recovery stopped: {result:?}"))),
+                }
             })
         });
     match result {

@@ -175,6 +175,125 @@ jobs:
         steps["fresh-php-firewall"].outputs.stdout.contains('"operations": 3')
       message: A fresh ordinary firewall request must finish on PHP with the Rust worker offline and remove both rules.
       severity: high
+  - name: enable-with-php-work
+    dependsOn: [{step: rollback-proved, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "wr-enable-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: |-
+          set -eu
+          D=$("$B/fx" path "$N")
+          "$B/fx" in "$N" -- "$B/control" "$D" "$B" stop-consumer
+          "$B/fx" in "$N" -- python3 "$B/probe.py" "$D" php-queued
+          "$B/fx" in "$N" -- "$B/control" "$D" "$B" rust
+          "$B/fx" target "$N" -- pkill -STOP -x orbit-agent
+          "$B/fx" in "$N" -- "$B/control" "$D" "$B" start-consumer
+          "$B/fx" in "$N" -- python3 "$B/probe.py" "$D" php-running
+          "$B/fx" in "$N" -- "$B/control" "$D" "$B" stop-consumer
+          "$B/fx" target "$N" -- pkill -CONT -x orbit-agent
+          "$B/fx" in "$N" -- "$B/control" "$D" "$B" start-consumer
+          "$B/fx" in "$N" -- python3 "$B/probe.py" "$D" php-drained
+  - name: php-drain-proved
+    dependsOn: [{step: enable-with-php-work, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["enable-with-php-work"].outputs.stdout.contains('"php_queued":') &&
+        steps["enable-with-php-work"].outputs.stdout.contains('firewall_owner=rust') &&
+        steps["enable-with-php-work"].outputs.stdout.contains('"php_running":') &&
+        steps["enable-with-php-work"].outputs.stdout.contains('"php_drained":') &&
+        steps["enable-with-php-work"].outputs.stdout.contains('"after_http": ["200", 0]')
+      message: The PHP-owned Operation must drain across Rust enablement and PHP subscriber restart.
+      severity: high
+  - name: process-rollback
+    dependsOn: [{step: php-drain-proved, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "wr-process-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: |-
+          set -eu
+          D=$("$B/fx" path "$N")
+          "$B/fx" in "$N" -- "$B/control" "$D" "$B" restart
+          "$B/fx" in "$N" -- "$B/control" "$D" "$B" rust-process
+          "$B/fx" in "$N" -- "$B/control" "$D" "$B" stop-consumer
+          "$B/fx" in "$N" -- "$B/control" "$D" "$B" pause-queue
+          "$B/fx" in "$N" -- python3 "$B/probe.py" "$D" rust-process-queued
+          "$B/fx" in "$N" -- "$B/control" "$D" "$B" php
+          "$B/fx" in "$N" -- "$B/control" "$D" "$B" stop
+          "$B/fx" in "$N" -- "$B/control" "$D" "$B" start-consumer
+          "$B/fx" in "$N" -- "$B/control" "$D" "$B" resume-queue
+          "$B/fx" in "$N" -- "$B/control" "$D" "$B" restart
+          "$B/fx" in "$N" -- python3 "$B/probe.py" "$D" rust-process-drained
+          "$B/fx" target "$N" -- systemctl show -p ActiveState -p UnitFileState orbit-process-1-worker.service
+  - name: process-drain-proved
+    dependsOn: [{step: process-rollback, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["process-rollback"].outputs.stdout.contains('"rust_process_queued":') &&
+        steps["process-rollback"].outputs.stdout.contains('"rust_process_drained":') &&
+        steps["process-rollback"].outputs.stdout.contains('ActiveState=inactive') &&
+        steps["process-rollback"].outputs.stdout.contains('UnitFileState=disabled')
+      message: The Rust Process stop must complete through the restarted worker after its admission switch is off.
+      severity: high
+  - name: process-enable
+    dependsOn: [{step: process-drain-proved, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "wr-process-enable-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: |-
+          set -eu
+          D=$("$B/fx" path "$N")
+          "$B/fx" in "$N" -- "$B/control" "$D" "$B" pause-queue
+          "$B/fx" in "$N" -- python3 "$B/probe.py" "$D" php-process-queued
+          "$B/fx" in "$N" -- "$B/control" "$D" "$B" stop-queue
+          "$B/fx" in "$N" -- "$B/control" "$D" "$B" rust-process
+          "$B/fx" in "$N" -- "$B/control" "$D" "$B" start-queue
+          "$B/fx" in "$N" -- python3 "$B/probe.py" "$D" php-process-drained
+          "$B/fx" target "$N" -- systemctl show -p ActiveState -p UnitFileState orbit-process-1-worker.service
+  - name: process-enable-proved
+    dependsOn: [{step: process-enable, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["process-enable"].outputs.stdout.contains('"php_process_queued":') &&
+        steps["process-enable"].outputs.stdout.contains('"php_process_drained":') &&
+        steps["process-enable"].outputs.stdout.contains('ActiveState=active') &&
+        steps["process-enable"].outputs.stdout.contains('UnitFileState=enabled')
+      message: A PHP Process start must retain its owner after Rust enablement and a PHP queue restart.
+      severity: high
+  - name: recover-unpublished-start
+    dependsOn: [{step: process-enable-proved, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "wr-lost-start-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: |-
+          set -eu
+          D=$("$B/fx" path "$N")
+          "$B/fx" in "$N" -- "$B/control" "$D" "$B" stop
+          "$B/fx" in "$N" -- "$B/control" "$D" "$B" fault-ingress
+          "$B/fx" in "$N" -- python3 "$B/probe.py" "$D" lost-start
+          "$B/fx" in "$N" -- "$B/control" "$D" "$B" php
+          "$B/fx" in "$N" -- "$B/control" "$D" "$B" restart
+          "$B/fx" in "$N" -- python3 "$B/probe.py" "$D" recovered-start
+  - name: recovery-owner-proved
+    dependsOn: [{step: recover-unpublished-start, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["recover-unpublished-start"].outputs.stdout.contains('"start_missing":') &&
+        steps["recover-unpublished-start"].outputs.stdout.contains('firewall_owner=php') &&
+        steps["recover-unpublished-start"].outputs.stdout.contains('"start_recovered":')
+      message: The restarted Rust worker must recover its committed admission without an initial JetStream start.
+      severity: high
 - name: cleanup
   dependsOn:
   - {job: setup, condition: &finished {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}

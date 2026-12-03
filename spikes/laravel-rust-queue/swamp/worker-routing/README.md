@@ -1,5 +1,13 @@
 # Rehearse shared worker ownership
 
+## Firewall and Process handover
+
+On the nested Gateway, run `c2dad4c5-ab6c-439b-8b70-e7828fb0b94c` passed 23 steps and 11 assertions. Firewall and signed systemd Process writes drained in both directions. The workflow restarted the PHP subscriber, PHP start queue and Rust worker at different points. A PHP Process start completed while the Rust worker was offline. The Rust worker also recovered a committed firewall write whose ingress deliberately omitted the start publish. All seven admitted Operations succeeded, released their locks and retained their IDs on keyed replays. The tap counted one executor order and one applied receipt per Operation. Cleanup removed the disposable fixture. [Run observations and staged hashes](handover-evidence.json)
+
+The Process legs use the existing `ORBIT_RUST_HOST_CONTROL` setting. The Rust Stop case checks the locked engine graph while the PHP start queue is paused. The PHP Start case admits with the setting cleared, then restarts the PHP queue with the setting enabled.
+
+## Earlier firewall rehearsal
+
 On Beast instance 4225, the ordinary PHP Gateway admitted three public HTTPS Operations against one SQLite database. Its Laravel database queue started PHP Operations. One PHP machine-bus subscriber handled both JetStream durable delivery subjects and the executor auth callout. PHP delivered work for an Operation marked `state.engine.owner=rust` to the separate Rust worker over a Unix socket.
 
 | Public Operation | Native observation |
