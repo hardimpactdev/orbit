@@ -1,0 +1,34 @@
+---
+# The Gateway binds the first request to the registration's signed Process
+# member. Repeating the same request reads its receipt through that binding.
+- name: Settle the signed Process member
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tags: [install]
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+    run: "{{ lookup('ansible.builtin.env', 'ORBIT_RUN') }}"
+    intent: "{{ lookup('ansible.builtin.file', run ~ '/intent.json') | from_json }}"
+    member_status: "{{ (member_reply.json | default({})).get('data', {}).get('status', '') }}"
+  tasks:
+    - name: Request the bound installation and wait for its receipt
+      ansible.builtin.uri:
+        url: "https://gateway.orbit/api/v1/direct-operations/{{ intent.operation_id }}/process-install-member"
+        method: POST
+        body_format: json
+        body:
+          run_id: "{{ intent.run_id }}"
+          process_id: "{{ intent.process_id }}"
+        headers:
+          Accept: application/json
+        ca_path: /usr/local/share/ca-certificates/orbit-managed-root-ca.crt
+        follow_redirects: none
+        use_proxy: false
+        timeout: 8
+      register: member_reply
+      until: member_status in ['succeeded', 'failed', 'cancelled']
+      retries: 60
+      delay: 2
+      failed_when: member_status != 'succeeded'
+      changed_when: false
