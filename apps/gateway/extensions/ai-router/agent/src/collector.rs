@@ -219,6 +219,19 @@ impl<C: Cache, A: Api> Collector<C, A> {
                 Some(json!({"name": file["name"], "disabled": disabled})),
             )
             .await?;
+        let key = format!("{ACCOUNT_PREFIX}{account}");
+        if let Some(raw) = self.cache.get(&key).await? {
+            let mut cached: Value = serde_json::from_str(&raw).map_err(|_| Error::Cache)?;
+            if !cached.is_object() {
+                return Err(Error::Cache);
+            }
+            cached["disabled"] = json!(disabled);
+            cached["error"] = Value::Null;
+            if let Some(object) = cached.as_object_mut() {
+                object.remove("status");
+            }
+            self.cache.set(&key, &cached.to_string(), None).await?;
+        }
         let snapshot = self.snapshot(now).await?;
         let mut accounts = array(&snapshot["accounts"]).to_vec();
         let mut result = json!({"id": account, "disabled": disabled});
@@ -226,6 +239,7 @@ impl<C: Cache, A: Api> Collector<C, A> {
             if item["id"] == account {
                 item["disabled"] = json!(disabled);
                 item["status"] = json!(if disabled { "disabled" } else { "enabled" });
+                item["error"] = Value::Null;
                 result = item.clone();
             }
         }
@@ -289,7 +303,9 @@ impl<C: Cache, A: Api> Collector<C, A> {
                     (
                         array(&previous[name])
                             .iter()
-                            .filter(|m| !text(&m["id"]).is_empty() && !text(&m["provider"]).is_empty())
+                            .filter(|m| {
+                                !text(&m["id"]).is_empty() && !text(&m["provider"]).is_empty()
+                            })
                             .map(|m| json!({"id": m["id"], "provider": m["provider"]}))
                             .collect(),
                         fallback_ids
@@ -363,8 +379,10 @@ impl<C: Cache, A: Api> Collector<C, A> {
             .and_then(|s| s.parse::<u64>().ok())
             .is_some_and(|until| until as f64 > now.floor());
         if number(&previous["next_check_at"]).unwrap_or(0.) > now || backed_off {
-            if let Some(status) = previous.get("status") {
-                account["status"] = status.clone();
+            if previous["error"].is_string()
+                && matches!(text(&previous["status"]), "backoff" | "error")
+            {
+                account["status"] = previous["status"].clone();
             }
             return Ok(Some(account));
         }
