@@ -22,6 +22,7 @@ $app->make(Kernel::class)->bootstrap();
 $read = static fn (string $file): string => trim(file_get_contents("$base/$file"));
 $require = static function (bool $condition, string $check): void {
     if (! $condition) {
+        fwrite(STDERR, "Release proof assertion failed: {$check}\n");
         throw new RuntimeException($check);
     }
 };
