@@ -267,16 +267,13 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
                 "/api/v1/vault"
             ) | (&axum::http::Method::POST, "/api/v1/vault/sync")
         );
-    let public_database_update = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
-        && request.method() == axum::http::Method::PATCH
-        && path
-            .strip_prefix("/api/v1/database-connections/")
-            .is_some_and(|slug| !slug.is_empty() && !slug.contains('/'));
+    let public_database_connection = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
+        && public_database_connection_write(request.method(), path);
     if !public_write && !public_websocket
         && !public_database_user
         && !public_database_server
         && !public_vault
-        && !public_database_update
+        && !public_database_connection
     {
         let ingress = PhpIngress::from_headers(request.headers())?;
         request.extensions_mut().insert(ingress);
@@ -339,5 +336,35 @@ mod tests {
         assert_eq!(ingress.fingerprint.as_deref(), Some(digest.as_str()));
         headers.remove("idempotency-key");
         assert!(PhpIngress::from_headers(&headers).is_err());
+    }
+}
+
+fn public_database_connection_write(method: &axum::http::Method, path: &str) -> bool {
+    use axum::http::Method;
+
+    (*method == Method::POST && path == "/api/v1/database-connections")
+        || (matches!(*method, Method::PATCH | Method::DELETE)
+            && path
+                .strip_prefix("/api/v1/database-connections/")
+                .is_some_and(|slug| !slug.is_empty() && !slug.contains('/')))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::Method;
+
+    #[test]
+    fn public_database_writes_do_not_require_a_php_ingress_fingerprint() {
+        let collection = "/api/v1/database-connections";
+        let record = "/api/v1/database-connections/work";
+        assert!(public_database_connection_write(&Method::POST, collection));
+        assert!(public_database_connection_write(&Method::PATCH, record));
+        assert!(public_database_connection_write(&Method::DELETE, record));
+        assert!(!public_database_connection_write(&Method::GET, record));
+        assert!(!public_database_connection_write(
+            &Method::DELETE,
+            "/api/v1/database-connections/work/users"
+        ));
     }
 }

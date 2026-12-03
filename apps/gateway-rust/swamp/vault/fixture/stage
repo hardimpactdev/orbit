@@ -154,9 +154,9 @@ for owner in ("stock-php", "rust"):
         path = base / "bundle" / f"{owner}{suffix}.json"
         if path.is_file():
             data = json.loads(path.read_text())
-        if "broadcasts" in data:
-            data["reverb_frames"] = len(data.pop("broadcasts"))
-        print(json.dumps(data))
+            if "broadcasts" in data:
+                data["reverb_frames"] = len(data.pop("broadcasts"))
+            print(json.dumps(data))
 PYTHON
 cleanup
 trap - EXIT
