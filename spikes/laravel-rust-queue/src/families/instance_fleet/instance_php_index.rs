@@ -772,7 +772,14 @@ async fn advance(id: i64, deadline: bool) -> Result<()> {
         order
     };
     if let Some(sequence) = continuation {
-        engine::schedule_deadline(id, "index-observe", sequence, engine::now_ms()).await?;
+        engine::publish(
+            orbit_nats::subjects::ENGINE_DEADLINE.to_owned(),
+            engine::headers(&[("Nats-Msg-Id", format!("index-observe-{id}-{sequence}"))]),
+            json!({"operation":id,"step":"index-observe"})
+                .to_string()
+                .into_bytes(),
+        )
+        .await?;
     }
     if let Some((step, input)) = order {
         publish(id, &operation, &step, input).await?;

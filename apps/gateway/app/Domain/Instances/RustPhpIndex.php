@@ -14,6 +14,7 @@ use App\Models\InstanceRuntime;
 use App\Models\Operation;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Http;
+use RuntimeException;
 
 final readonly class RustPhpIndex
 {
@@ -39,7 +40,11 @@ final readonly class RustPhpIndex
             || ($container['mail_units'] ?? null) !== [] || ! $this->plans->available(PhpSymbolIndexRefresh::Kind, $instance->node_id, self::Actions, self::Features)) {
             return null;
         }
-        $ca = app(LeafCertificateSigner::class)->rootCertificate();
+        try {
+            $ca = app(LeafCertificateSigner::class)->rootCertificate();
+        } catch (RuntimeException) {
+            return null;
+        }
         $cert = openssl_x509_parse($ca);
         if (! is_array($cert) || ! is_string($cert['hash'] ?? null)) {
             return null;
