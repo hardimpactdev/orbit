@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use App\Console\Commands\EngineProcessCreateTargetCommand;
 use App\Domain\DatabaseServers\DatabaseDestroySafety;
 use App\Domain\Engine\Engine;
 use App\Domain\Nodes\RoleName;
@@ -108,6 +109,76 @@ it('normalizes parsed multipart Process create fields to urlencoded form bytes',
         && $request->hasHeader('Idempotency-Key', 'process-create-multipart')
         && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
     expect(Activity::query()->where('command', 'process:create')->count())->toBe(0);
+});
+
+it('preserves empty multipart Process create fields so empty user fails validation with 422', function (): void {
+    $this->target->roles()->create(['role' => RoleName::AppDev, 'status' => 'active']);
+    config(['orbit.rust_families' => 'process', 'orbit.rust_socket' => '/test/process.sock']);
+
+    Http::fake(function (Request $request): PromiseInterface {
+        $envelope = json_encode([
+            'raw_body' => $request->body(),
+            'content_type' => $request->header('Content-Type')[0] ?? 'application/json',
+            'caller_node_id' => $this->caller->id,
+            'resolved_target_id' => null,
+        ], JSON_THROW_ON_ERROR);
+
+        /** @var array{status: int, body: mixed}|null $outcome */
+        $outcome = app()->call([app(EngineProcessCreateTargetCommand::class), 'evaluate'], ['raw' => $envelope]);
+        expect($outcome)->not->toBeNull();
+
+        return Http::response(
+            json_encode($outcome['body'], JSON_THROW_ON_ERROR),
+            $outcome['status'],
+            ['Content-Type' => 'application/json'],
+        );
+    });
+
+    $emptyUserFields = [
+        'target_type' => 'node',
+        'target_id' => (string) $this->target->id,
+        'name' => 'worker',
+        'runtime' => 'systemd',
+        'command' => ['/bin/true'],
+        'user' => '',
+    ];
+
+    $this->call('POST', '/api/v1/processes', parameters: $emptyUserFields, server: [
+        'REMOTE_ADDR' => $this->caller->wireguard_ip,
+        'HTTP_ACCEPT' => 'application/json',
+        'CONTENT_TYPE' => 'multipart/form-data; boundary=orbit-fields',
+        'HTTP_IDEMPOTENCY_KEY' => 'process-create-multipart-empty-user',
+    ])->assertUnprocessable()
+        ->assertJsonPath('error.code', 'validation.failed')
+        ->assertJsonStructure(['error' => ['details' => ['user']]]);
+
+    $emptyNestedFields = [
+        'target_type' => 'node',
+        'target_id' => (string) $this->target->id,
+        'name' => 'worker',
+        'runtime' => 'systemd',
+        'command' => ['/bin/true', ''],
+    ];
+
+    $nestedResponse = $this->call('POST', '/api/v1/processes', parameters: $emptyNestedFields, server: [
+        'REMOTE_ADDR' => $this->caller->wireguard_ip,
+        'HTTP_ACCEPT' => 'application/json',
+        'CONTENT_TYPE' => 'multipart/form-data; boundary=orbit-fields',
+        'HTTP_IDEMPOTENCY_KEY' => 'process-create-multipart-empty-nested',
+    ])->assertUnprocessable()
+        ->assertJsonPath('error.code', 'validation.failed');
+
+    expect($nestedResponse->json('error.details'))->toHaveKey('command.1');
+
+    Http::assertSent(fn (Request $request): bool => $request->method() === 'POST'
+        && $request->url() === 'http://127.0.0.1/api/v1/processes'
+        && $request->hasHeader('Content-Type', 'application/x-www-form-urlencoded')
+        && $request->body() === http_build_query($emptyUserFields, '', '&', PHP_QUERY_RFC3986));
+
+    Http::assertSent(fn (Request $request): bool => $request->method() === 'POST'
+        && $request->url() === 'http://127.0.0.1/api/v1/processes'
+        && $request->hasHeader('Content-Type', 'application/x-www-form-urlencoded')
+        && $request->body() === http_build_query($emptyNestedFields, '', '&', PHP_QUERY_RFC3986));
 });
 
 it('forwards public Process update unchanged while leaving Process start and restart on PHP', function (): void {

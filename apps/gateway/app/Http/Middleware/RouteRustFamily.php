@@ -175,6 +175,27 @@ final readonly class RouteRustFamily
         return false;
     }
 
+    /**
+     * @param  array<array-key, mixed>  $fields
+     * @return array<array-key, mixed>
+     */
+    private static function preserveEmptyMultipartFields(array $fields): array
+    {
+        $normalized = [];
+
+        foreach ($fields as $key => $value) {
+            if ($value === null) {
+                $normalized[$key] = '';
+            } elseif (is_array($value)) {
+                $normalized[$key] = self::preserveEmptyMultipartFields($value);
+            } else {
+                $normalized[$key] = $value;
+            }
+        }
+
+        return $normalized;
+    }
+
     public function passThrough(Request $request, string $family, string $socket): Response
     {
         RustRecordOutbox::deferUntilResponse();
@@ -190,7 +211,7 @@ final readonly class RouteRustFamily
         if ($request->routeIs('process:create') && $this->isMultipartFormData($request)) {
             $post = $request->post();
             if ($post !== []) {
-                $body = http_build_query($post, '', '&', PHP_QUERY_RFC3986);
+                $body = http_build_query(self::preserveEmptyMultipartFields($post), '', '&', PHP_QUERY_RFC3986);
                 $headers['Content-Type'] = ['application/x-www-form-urlencoded'];
             }
         }
