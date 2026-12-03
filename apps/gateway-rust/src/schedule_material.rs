@@ -109,3 +109,42 @@ fn open(ciphertext: &str, key: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
         .ok()
         .map(Zeroizing::new)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn checks_the_sealed_command_digest_and_schedule_identity() {
+        let master = [1_u8; 32];
+        let record = [2_u8; 32];
+        let seal = |key: &[u8], plaintext: &[u8]| {
+            let nonce = [3_u8; 24];
+            let ciphertext = XSalsa20Poly1305::new_from_slice(key)
+                .unwrap()
+                .encrypt((&nonce).into(), plaintext)
+                .unwrap();
+            STANDARD.encode([nonce.as_slice(), &ciphertext].concat())
+        };
+        let command = "printf fixture";
+        let document = json!({"uuid":"fixture", "node":1, "owner":r"App\Models\Node",
+            "owner_id":1, "revision":"one", "command":command});
+        let mut snapshot = document.clone();
+        snapshot.as_object_mut().unwrap().remove("command");
+        snapshot["wrapped_key"] = seal(&master, &record).into();
+        snapshot["content"] = seal(&record, &serde_json::to_vec(&document).unwrap()).into();
+        snapshot["digest"] = hex::encode(Sha256::digest(command)).into();
+        let mut sealed: Sealed = serde_json::from_value(snapshot).unwrap();
+        assert_eq!(
+            sealed.open(&master).as_deref().map(String::as_str),
+            Some(command)
+        );
+        assert!(sealed.open(&[0_u8; 32]).is_none());
+        sealed.identity.revision = "another".into();
+        assert!(sealed.open(&master).is_none());
+        sealed.identity.revision = "one".into();
+        sealed.digest = "invalid".into();
+        assert!(sealed.open(&master).is_none());
+    }
+}
