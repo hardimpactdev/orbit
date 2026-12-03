@@ -10,6 +10,7 @@ pub(crate) mod proof;
 pub mod proof_warm_pool;
 pub mod task_copy_cancel;
 pub mod task_copy_complete;
+pub mod task_copy_completion;
 pub(crate) mod task_sync_admission;
 pub(crate) mod tasks_check;
 pub(crate) mod tasks_copy_turn;
