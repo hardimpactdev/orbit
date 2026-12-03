@@ -2,9 +2,12 @@
 # Stage a new private bundle on nested-gateway. Build the candidate with CARGO_TARGET_DIR=/home/agent/cargo-target first.
 set -euo pipefail
 
-name=${1:?usage: stage-parity BUNDLE_NAME GATEWAY_BINARY COMPOSER_VENDOR}
+name=${1:?usage: stage-parity BUNDLE_NAME GATEWAY_BINARY COMPOSER_VENDOR EXECUTOR_BINARY}
 binary=$(realpath "${2:?matching Gateway binary}")
 vendor=$(realpath "${3:?Gateway vendor directory}")
+executor=$(realpath "${4:?matching executor binary}")
+test -x "$binary"
+test -x "$executor"
 [[ $name =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]]
 checkout=$(git rev-parse --show-toplevel)
 swamp_dir="$checkout/spikes/laravel-rust-queue/swamp"
@@ -39,7 +42,7 @@ tar -C pkg-root -cf - . | run tar -xf - -C "$bundle/artifacts/pkg-root"
 tar -C "$swamp_dir" -cf - fixture firewall/parity-gateway | run tar -xf - -C "$bundle"
 put "$bundle/artifacts/nats-server" 755 "$archive/nats-server"
 put "$bundle/artifacts/orbit-gateway-laravel-rust-queue" 755 "$binary"
-run cp /usr/local/bin/orbit-agent "$bundle/artifacts/"
+put "$bundle/artifacts/orbit-agent" 755 "$executor"
 put "$bundle/artifacts/bin/jq" 755 /usr/bin/jq
 while read -r library; do
     put "$bundle/artifacts/lib/${library##*/}" 644 "$library"
