@@ -65,6 +65,15 @@ struct FirewallDeleted {
 }
 
 #[derive(Deserialize, Serialize)]
+struct TaskGroupUpdated {
+    id: i64,
+    status: String,
+    lines_added: Option<i64>,
+    lines_deleted: Option<i64>,
+    line_diff: Option<i64>,
+}
+
+#[derive(Deserialize, Serialize)]
 struct RouteTarget {
     id: i64,
     instance_id: i64,
@@ -182,6 +191,7 @@ impl Row {
             }
             "firewall.created" => payload!(FirewallCreated),
             "firewall.deleted" => payload!(FirewallDeleted),
+            "task_group.updated" => payload!(TaskGroupUpdated),
             "route.created" | "route.updated" => payload!(Route),
             "route.deleted" => payload!(RouteDeleted),
             "schedule.updated" => {
@@ -493,6 +503,18 @@ mod tests {
             at: "2026-01-01T12:00:00+00:00".into(),
         };
         let expected = r#"{"type":"schedule.updated","id":"schedule-1","at":"2026-01-01T12:00:00+00:00","data":{"id":"schedule-1","target_type":"node","target_id":2,"name":"test","calendar":"daily","command":"\/bin\/true","timeout_seconds":30,"desired_timer_state":"disabled","status":"active","failed_step":null,"error_code":null,"last_run_at":null,"last_run_status":null}}"#;
+        assert_eq!(row.payload().unwrap().as_deref(), Some(expected));
+    }
+    #[test]
+    fn task_group_update_matches_php_payload() {
+        let row = super::Row {
+            id: 1,
+            event: "task_group.updated".into(),
+            channel: "orbit".into(),
+            snapshot: r#"[7,"reserved",null,2,-2]"#.into(),
+            at: "2026-01-01T12:00:00+00:00".into(),
+        };
+        let expected = r#"{"type":"task_group.updated","id":7,"at":"2026-01-01T12:00:00+00:00","data":{"id":7,"status":"reserved","lines_added":null,"lines_deleted":2,"line_diff":-2}}"#;
         assert_eq!(row.payload().unwrap().as_deref(), Some(expected));
     }
 }

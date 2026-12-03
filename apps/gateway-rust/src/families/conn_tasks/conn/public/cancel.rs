@@ -12,9 +12,9 @@ use orbit_nats::subjects;
 use serde_json::{Value, json};
 
 use crate::activity_http::{Answer, active_peer, error, gateway_db, request_id, respond};
+use crate::families::conn_tasks::task_copy_completion::TaskCompletionAssistance;
 use crate::families::instance::admission::{
-    CancellationOutcome, CompleteCancellation, CompletionFailure, CompletionFailureAssistance,
-    cancel_complete,
+    CancellationOutcome, CompleteCancellation, cancel_complete,
 };
 use crate::public_http::{CommandAudit, PublicInput, unique_json};
 
@@ -29,24 +29,11 @@ trait InstanceCancellation {
     ) -> impl Future<Output = laravel::Result<Result<(), Answer>>> + Send;
 }
 
-struct SharedInstanceCancellation;
-
-struct PendingTaskAssistance;
-
-impl CompletionFailureAssistance for PendingTaskAssistance {
-    async fn record_completion_failure(
-        &self,
-        _tx: &mut AnyTransaction<'_>,
-        _failure: CompletionFailure,
-    ) -> laravel::Result<()> {
-        Err(laravel::abort_with(
-            503,
-            "Conn Task completion assistance is unavailable",
-        ))
-    }
+struct SharedInstanceCancellation<'a> {
+    request_id: &'a str,
 }
 
-impl InstanceCancellation for SharedInstanceCancellation {
+impl InstanceCancellation for SharedInstanceCancellation<'_> {
     async fn settle_unstarted(
         &self,
         tx: &mut AnyTransaction<'_>,
@@ -62,7 +49,9 @@ impl InstanceCancellation for SharedInstanceCancellation {
                 tx,
                 operation,
                 CompleteCancellation::Request,
-                &PendingTaskAssistance,
+                &TaskCompletionAssistance {
+                    request_id: Some(self.request_id.to_owned()),
+                },
             )
             .await?;
             if outcome == CancellationOutcome::Settled {
@@ -212,7 +201,14 @@ async fn admit(
     if !owns(&mut tx, &row, caller.id).await? {
         return Ok(super::missing());
     }
-    let pending = match transition(&mut tx, id, &row, &SharedInstanceCancellation).await? {
+    let pending = match transition(
+        &mut tx,
+        id,
+        &row,
+        &SharedInstanceCancellation { request_id },
+    )
+    .await?
+    {
         Ok(pending) => pending,
         Err(answer) => return Ok(answer),
     };
