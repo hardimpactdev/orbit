@@ -19,6 +19,8 @@ async def main():
     async def accept(client, response):
         upstream = None
         try:
+            if mode == "nats-outer" and response.get_extra_info("peername")[0] != "10.45.0.2":
+                return
             if mode == "outer":
                 remote, upstream = await asyncio.open_connection("10.45.0.2", int(port))
             elif mode == "nats-inner":
