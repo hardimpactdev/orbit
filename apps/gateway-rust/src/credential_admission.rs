@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::activity_http::{self, Answer};
-use crate::families::core_ops::websocket_admission;
+use crate::families::{core_ops::websocket_admission, database::user_create};
 
 pub(crate) const PATH: &str = "/engine/credential-admission";
 
@@ -32,8 +32,17 @@ pub(crate) struct Replay {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Operation {
-    WebsocketAppCreate { name: String },
-    WebsocketAppRotate { name: String },
+    DatabaseUserCreate {
+        slug: String,
+        connection: i64,
+        input: user_create::Input,
+    },
+    WebsocketAppCreate {
+        name: String,
+    },
+    WebsocketAppRotate {
+        name: String,
+    },
 }
 
 pub(crate) async fn send(request: &Request) -> Option<Answer> {
@@ -78,6 +87,20 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
         });
     let result = if valid {
         match request.operation {
+            Operation::DatabaseUserCreate {
+                slug,
+                connection,
+                input,
+            } => user_create::commit(
+                &request.request_id,
+                request.caller,
+                request.replay,
+                connection,
+                slug,
+                input,
+            )
+            .await
+            .unwrap_or_else(|_| unavailable()),
             Operation::WebsocketAppCreate { name } => {
                 websocket_admission::commit_create(&name, request.caller, request.replay).await
             }
@@ -96,6 +119,15 @@ fn invalid() -> Answer {
         StatusCode::BAD_REQUEST,
         "operation.admission_invalid",
         "The worker admission request is invalid.",
+        json!({}),
+    )
+}
+
+fn unavailable() -> Answer {
+    activity_http::error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "operation.admission_unavailable",
+        "The Gateway could not reach the handler for this family.",
         json!({}),
     )
 }

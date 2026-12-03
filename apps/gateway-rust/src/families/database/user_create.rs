@@ -17,7 +17,7 @@ use laravel::{
     },
     routing::Routing,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::server_create::{accepted, invalid, key, missing, outside_scope, parse, reject, replay};
 use super::{engine as worker, read};
@@ -33,31 +33,25 @@ pub(super) fn register(routing: &mut Routing) {
     routing.api(|route| {
         route.post(
             "/v1/database-connections/{database_connection}/users",
-            admit,
+            super::user_public::dispatch,
         );
     });
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Input {
-    username: String,
-    password: String,
+pub(crate) struct Input {
+    pub(super) username: String,
+    pub(super) password: String,
     #[serde(default)]
-    read_only: bool,
+    pub(super) read_only: bool,
     #[serde(default)]
-    replication: bool,
+    pub(super) replication: bool,
 }
 
 impl Input {
-    fn validate(self) -> Result<Self, Answer> {
-        let mut username = self.username.bytes();
-        if self.username.len() > 32
-            || !username
-                .next()
-                .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
-            || !username.all(|c| c.is_ascii_alphanumeric() || c == b'_')
-        {
+    pub(super) fn validate(self) -> Result<Self, Answer> {
+        if !valid_username(&self.username) {
             return Err(invalid("username", "The username format is invalid."));
         }
         if self.password.trim().is_empty()
@@ -89,7 +83,7 @@ struct Target {
     server_revision: Option<String>,
 }
 
-async fn admit(
+pub(super) async fn admit(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(slug): Path<String>,
     Extension(ingress): Extension<PhpIngress>,
@@ -246,7 +240,7 @@ async fn admit(
     }.await)
 }
 
-fn reserved(driver: &str, username: &str) -> bool {
+pub(super) fn reserved(driver: &str, username: &str) -> bool {
     let name = username.to_ascii_lowercase();
     match driver {
         "mysql" => matches!(
@@ -348,7 +342,14 @@ struct Process {
     updated_at: Option<String>,
 }
 
-fn valid_identifier(name: &str, max: usize) -> bool {
+pub(super) fn valid_username(name: &str) -> bool {
+    name.as_bytes()
+        .first()
+        .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+        && valid_identifier(name, 32)
+}
+
+pub(super) fn valid_identifier(name: &str, max: usize) -> bool {
     !name.is_empty()
         && name.len() <= max
         && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
@@ -870,3 +871,5 @@ pub(super) fn after_inventory(proof: &Value) -> laravel::Result<Vec<worker::Step
     ]);
     Ok(steps)
 }
+
+pub(crate) use super::user_public::commit;

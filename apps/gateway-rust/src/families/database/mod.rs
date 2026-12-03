@@ -10,7 +10,8 @@ mod server_close;
 mod server_create;
 mod server_destroy;
 mod update;
-mod user_create;
+pub(crate) mod user_create;
+mod user_public;
 mod write;
 
 pub(super) fn register(routing: &mut Routing) {
