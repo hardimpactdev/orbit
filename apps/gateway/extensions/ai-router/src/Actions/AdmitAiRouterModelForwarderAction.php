@@ -32,26 +32,34 @@ final readonly class AdmitAiRouterModelForwarderAction
         return $this->apply($node, $bridge, $address, $remove, $triggeredBy, $requestId);
     }
 
-    /** Reapply one installed forwarder whose Gateway routes changed. */
-    public function ifChanged(Node $router, string $triggeredBy): ?Operation
+    /**
+     * Reapply one installed forwarder whose Gateway routes changed.
+     *
+     * @param  list<int>  $failedNodeIds
+     */
+    public function ifChanged(Node $router, string $triggeredBy, array $failedNodeIds): ?Operation
     {
-        if ($this->changed($router) === null) {
+        if ($this->changed($router, $failedNodeIds) === null) {
             return null;
         }
         $secrets = $this->guard->executionSecrets($router);
 
         // Recheck the applied state in the writer that takes the guard's lock, after the vault copies are ready.
-        return DB::transaction(function () use ($router, $triggeredBy, $secrets): ?Operation {
-            $changed = $this->changed($router);
+        return DB::transaction(function () use ($router, $triggeredBy, $failedNodeIds, $secrets): ?Operation {
+            $changed = $this->changed($router, $failedNodeIds);
 
             return $changed === null ? null : $this->apply($changed['node'], $changed['bridge'], $changed['address'], false, $triggeredBy, null, $secrets);
         });
     }
 
-    /** @return array{node: Node, bridge: string, address: string, caddyfile: string}|null */
-    private function changed(Node $router): ?array
+    /**
+     * @param  list<int>  $failedNodeIds
+     * @return array{node: Node, bridge: string, address: string, caddyfile: string}|null
+     */
+    private function changed(Node $router, array $failedNodeIds): ?array
     {
-        $present = $this->guard->applied($router) ? $this->forwarder->present($router) : [];
+        $present = $this->guard->applied($router)
+            ? array_diff_key($this->forwarder->present($router), array_fill_keys($failedNodeIds, true)) : [];
         if ($present === []) {
             return null;
         }

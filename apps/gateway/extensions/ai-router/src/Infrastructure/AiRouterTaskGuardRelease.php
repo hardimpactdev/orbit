@@ -44,19 +44,42 @@ final readonly class AiRouterTaskGuardRelease implements GatewayReleaseFollowUp
         if (! in_array($previous['status'] ?? null, [null, 'pending'], true)) {
             return $previous;
         }
+        $failedNodeIds = ValidatedData::integerList($previous['failed_node_ids'] ?? []);
+        $firstFailure = ValidatedData::object($previous['first_forwarder_failure'] ?? []);
         $completed = [];
         if (isset($previous['operation_id'])) {
             $operation = Operation::query()->findOrFail(ValidatedData::integer($previous['operation_id']));
             if (! $operation->status->terminal()) {
                 return $previous;
             }
-            if ($operation->status !== OperationStatus::Succeeded) {
-                $default = $operation->kind === AiRouterModelForwarder::Kind ? 'ai_router.forwarder_failed' : 'ai_router.guard_failed';
+            if ($operation->status === OperationStatus::Succeeded) {
+                $completed = ['operation_id' => $operation->id];
+            } elseif ($operation->kind === AiRouterModelForwarder::Kind) {
+                $failedNodeIds[] = $operation->target_id;
+                $firstFailure = $firstFailure ?: ['operation_id' => $operation->id, 'error_code' => $operation->error_code ?? 'ai_router.forwarder_failed'];
+            } else {
+                $failure = $firstFailure ?: ['error_code' => $operation->error_code ?? 'ai_router.guard_failed'];
 
-                return [...$previous, 'status' => 'failed', 'error_code' => $operation->error_code ?? $default];
+                return [...$previous, ...$failure, 'status' => 'failed'];
             }
-            $completed = ['operation_id' => $operation->id];
         }
+
+        $next = $this->admitNext($release, $previous, $failedNodeIds);
+        if ($firstFailure === []) {
+            return $next['status'] === 'current' ? [...$next, ...$completed] : $next;
+        }
+        $progress = ['failed_node_ids' => $failedNodeIds, 'first_forwarder_failure' => $firstFailure];
+
+        return $next['status'] === 'pending' ? [...$next, ...$progress] : [...$next, ...$progress, ...$firstFailure, 'status' => 'failed'];
+    }
+
+    /**
+     * @param  array<string, mixed>  $previous
+     * @param  list<int>  $failedNodeIds
+     * @return array<string, mixed>
+     */
+    private function admitNext(GatewayRelease $release, array $previous, array $failedNodeIds): array
+    {
         $router = $this->guard->node();
         if (! $this->extensions->enabled('ai-router') || ! $this->state->enabled() || $router === null) {
             return ['status' => 'disabled'];
@@ -68,9 +91,9 @@ final readonly class AiRouterTaskGuardRelease implements GatewayReleaseFollowUp
             if ($guard['status'] !== 'current') {
                 return $guard;
             }
-            $forwarder = $this->forwarders->ifChanged($router, $trigger);
+            $forwarder = $this->forwarders->ifChanged($router, $trigger, $failedNodeIds);
 
-            return $forwarder === null ? [...$guard, ...$completed] : [...$guard, 'status' => 'pending', 'operation_id' => $forwarder->id];
+            return $forwarder === null ? $guard : [...$guard, 'status' => 'pending', 'operation_id' => $forwarder->id];
         } catch (ResourceOperationException $refused) {
             if ($refused->errorCode !== 'operation.target_busy') {
                 return ['status' => 'failed', 'error_code' => $refused->errorCode];

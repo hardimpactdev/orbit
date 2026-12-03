@@ -105,7 +105,9 @@ Apply or remove the guard with `orbit ai-router:task-guard [--remove]` (`POST /a
 
 ### The guard follows its config
 
-After a Gateway release's fleet phase settles, the `ai_router_guard` [follow-up phase](/reference/gateway-recovery#follow-up-phases) compares the installed guard's config digest and reapplies the guard if it changed. It then compares each installed Node forwarder's Caddyfile with the release's version and reapplies changed forwarders one at a time. This updates routes such as the GitHub token route even when the guard itself is current. The phase reports `current`, `pending`, `absent`, `disabled`, or `failed`, with `release_follow_up_failed` on error.
+After a Gateway release's fleet phase settles, the `ai_router_guard` [follow-up phase](/reference/gateway-recovery#follow-up-phases) compares the installed guard's config digest and reapplies the guard if it changed. It then compares each installed Node forwarder's Caddyfile with the release's version and reapplies changed forwarders one at a time. This updates routes such as the GitHub token route even when the guard itself is current.
+
+After a forwarder fails, the phase stays `pending` while the release attempts the remaining Nodes. It then reaches `failed` and raises `release_follow_up_failed` for the first failure. A later release can retry the failed Nodes. The other settled states are `current`, `absent`, and `disabled`.
 
 ## Routed agent clients
 
