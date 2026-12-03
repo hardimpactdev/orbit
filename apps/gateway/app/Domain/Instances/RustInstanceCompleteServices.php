@@ -8,8 +8,17 @@ use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Operation;
+use App\Support\ValidatedData;
 
-/** Captures the bounded Complete lane for a current app account, a prepared Node store and one non-Node Process. */
+/**
+ * Captures the bounded Complete lane for a current app account, a prepared Node store and one non-Node Process.
+ *
+ * @phpstan-type Fields array<string, mixed>
+ * @phpstan-type Observations array<string, Fields>
+ * @phpstan-type Request array{string, Fields}
+ * @phpstan-type Requests array<string, Request>
+ * @phpstan-type Read \Closure(Requests): (Observations|null)
+ */
 final readonly class RustInstanceCompleteServices
 {
     private const string Mark = '/var/lib/orbit/workspace-checkout';
@@ -34,8 +43,8 @@ final readonly class RustInstanceCompleteServices
         $node = $runtime->node_id;
         $deadline = hrtime(true) / 1e9 + 5;
         $read = fn (array $requests): ?array => $this->receipts->read($node, $requests, $deadline);
-        $plan = $input['direct_provisioning'];
-        $container = $plan['container'];
+        $plan = ValidatedData::object($input['direct_provisioning']);
+        $container = ValidatedData::object($plan['container']);
         $processes = $container['processes'] ?? [];
         if (! in_array('instance.complete', config()->array('orbit.rust_receipt_plans'), true)
             || $caller !== 'node:'.$node || $instance->name === 'default' || $instance->task_workspace_owner_id !== null
@@ -59,7 +68,7 @@ final readonly class RustInstanceCompleteServices
             return null;
         }
         $at = ['instance' => ['project' => $runtime->incus_project, 'name' => $runtime->container_name]];
-        $unit = $process['name'];
+        $unit = ValidatedData::string($process['name']);
         $unitPath = self::UnitRoot.'/'.$unit;
         $agent = [...$at, 'user' => 'agent'];
         $requests = [
@@ -85,17 +94,17 @@ final readonly class RustInstanceCompleteServices
             || ($observed['php-cli']['state'] ?? null) !== 'absent'
             || ($observed['unit']['state'] ?? null) !== 'absent'
             || ! is_string($mark = $this->content($observed['mark']))
-            || (json_decode($mark, true)['instance_id'] ?? null) !== $input['instance_id']
+            || data_get(json_decode($mark, true), 'instance_id') !== $input['instance_id']
             || ! is_string($markDigest = $observed['mark']['sha256'] ?? null)
             || ! $this->preparedStore($read, $at, $observed)
             || ! $this->currentUnits($read, $at, $observed)) {
             return null;
         }
-        $workspaceChanges = $this->workspace($read, $at, $workspace);
+        $workspaceChanges = $this->workspace($read, $at, ValidatedData::string($workspace));
         if ($workspaceChanges === null) {
             return null;
         }
-        $helper = app(CloneStage::class)->payload($container, 'orbit')['bundle']['node'];
+        $helper = ValidatedData::string(data_get(app(CloneStage::class)->payload($container, 'orbit'), 'bundle.node'));
         $owner = ['uid' => 0, 'gid' => 0, 'mode' => '0644'];
         $file = static fn (string $path, string $text, string $mode): array => [
             'action' => 'file.ensure', 'input' => ['at' => $at, 'state' => 'file', 'path' => $path,
@@ -106,7 +115,7 @@ final readonly class RustInstanceCompleteServices
         return [
             'node-helper' => $file('/usr/local/libexec/orbit-instance-node-runtime.py', $helper, '0755'),
             ...$workspaceChanges,
-            'write-unit' => $file($unitPath, $process['content'], '0644'),
+            'write-unit' => $file($unitPath, ValidatedData::string($process['content']), '0644'),
             'reload-manager' => ['action' => 'systemd.manager.ensure', 'input' => ['at' => $at, 'force' => true, 'budget_ms' => 2000]],
             'start-unit' => ['action' => 'systemd.unit.ensure', 'input' => [...$unitRequest, 'strict' => true, 'enabled' => true, 'state' => 'running']],
             'check-mark' => ['action' => 'file.read', 'input' => ['at' => $at, 'path' => self::Mark], 'expect' => ['sha256' => $markDigest]],
@@ -115,7 +124,7 @@ final readonly class RustInstanceCompleteServices
         ];
     }
 
-    /** @param array<string,mixed> $process */
+    /** @param array<mixed> $process */
     private function supportedProcess(array $process): bool
     {
         return is_string($process['name'] ?? null)
@@ -127,7 +136,7 @@ final readonly class RustInstanceCompleteServices
             && ! str_contains($process['content'], 'EnvironmentFile=');
     }
 
-    /** @param array<string,mixed> $observed */
+    /** @param Observations $observed */
     private function currentAccount(array $observed): bool
     {
         $groups = $this->content($observed['groups']);
@@ -153,10 +162,11 @@ final readonly class RustInstanceCompleteServices
         return $agentMember;
     }
 
-    /** @param array<string,mixed> $at
-     * @param array<string,mixed> $observed
+    /** @param Read $read
+     * @param  array<string,mixed>  $at
+     * @param  Observations  $observed
      */
-    private function currentUnits(callable $read, array $at, array $observed): bool
+    private function currentUnits(\Closure $read, array $at, array $observed): bool
     {
         $units = $this->names($observed['units']);
         $processes = $this->names($observed['processes'], allowAbsent: true);
@@ -191,10 +201,11 @@ final readonly class RustInstanceCompleteServices
         return true;
     }
 
-    /** @param array<string,mixed> $at
-     * @param list<string> $names
+    /** @param Read $read
+     * @param  array<string,mixed>  $at
+     * @param  list<string>  $names
      */
-    private function accountUnitFiles(callable $read, array $at, string $root, array $names): bool
+    private function accountUnitFiles(\Closure $read, array $at, string $root, array $names): bool
     {
         $paths = array_map(static fn (string $name): string => $root.'/'.$name, $names);
         $visited = 0;
@@ -241,10 +252,11 @@ final readonly class RustInstanceCompleteServices
         return true;
     }
 
-    /** @param array<string,mixed> $at
-     * @param array<string,mixed> $observed
+    /** @param Read $read
+     * @param  array<string,mixed>  $at
+     * @param  Observations  $observed
      */
-    private function preparedStore(callable $read, array $at, array $observed): bool
+    private function preparedStore(\Closure $read, array $at, array $observed): bool
     {
         $store = $this->names($observed['store']);
         $versions = $this->names($observed['node']);
@@ -253,7 +265,7 @@ final readonly class RustInstanceCompleteServices
         }
         $runtime = self::Runtime;
         if (($observed['runtime']['type'] ?? null) === 'symlink') {
-            $target = $observed['runtime']['listing']['target'] ?? null;
+            $target = data_get($observed['runtime'], 'listing.target');
             if (! is_string($target)) {
                 return false;
             }
@@ -303,10 +315,11 @@ final readonly class RustInstanceCompleteServices
         return $locals !== null && array_all($locals, fn (array $value): bool => $this->names($value) !== null);
     }
 
-    /** @param array<string,mixed> $at
+    /** @param Read $read
+     * @param  array<string,mixed>  $at
      * @return array<string,array<string,mixed>>|null
      */
-    private function workspace(callable $read, array $at, string $workspace): ?array
+    private function workspace(\Closure $read, array $at, string $workspace): ?array
     {
         $frontier = [$workspace => [false, []]];
         $changes = [];
@@ -335,11 +348,11 @@ final readonly class RustInstanceCompleteServices
                 if ($kind === 'directory') {
                     $dirs[$path] = $this->entries($at, $path);
                     $runtime = $runtime || in_array([], $candidates, true);
-                    $frontier[$path] = [$runtime, array_values(array_filter($candidates))];
+                    $frontier[$path] = [$runtime, $candidates];
                 }
-                $bits = $stat['metadata']['mode'] ?? null;
-                $uid = $stat['metadata']['uid'] ?? null;
-                $links = $stat['metadata']['links'] ?? null;
+                $bits = data_get($stat, 'metadata.mode');
+                $uid = data_get($stat, 'metadata.uid');
+                $links = data_get($stat, 'metadata.links');
                 if (! is_string($bits) || preg_match('/\A[0-7]{4}\z/', $bits) !== 1 || ! is_int($uid) || ! is_int($links)) {
                     return null;
                 }
@@ -357,7 +370,7 @@ final readonly class RustInstanceCompleteServices
                     $desired |= 0060 | (($mode & 0111) !== 0 ? 0010 : 0);
                 }
                 if ($give || $desired !== $mode) {
-                    $revision = $stat['metadata']['revision'] ?? null;
+                    $revision = data_get($stat, 'metadata.revision');
                     if (! is_array($revision) || ! is_int($revision['device'] ?? null) || ! is_int($revision['inode'] ?? null)) {
                         return null;
                     }
@@ -398,7 +411,7 @@ final readonly class RustInstanceCompleteServices
                 foreach ($names as $name) {
                     $rest = [];
                     foreach ($candidates as $candidate) {
-                        if ($candidate[0] === $name) {
+                        if ($candidate !== [] && $candidate[0] === $name) {
                             $rest[] = array_slice($candidate, 1);
                         }
                     }
@@ -411,13 +424,17 @@ final readonly class RustInstanceCompleteServices
         return $changes;
     }
 
-    /** @param array<string,mixed> $at */
+    /** @param array<string,mixed> $at
+     * @return Request
+     */
     private function entries(array $at, string $path): array
     {
         return ['file.read', ['at' => $at, 'path' => $path, 'entries' => ['limit' => 64]]];
     }
 
-    /** @param array<string,mixed> $at */
+    /** @param array<string,mixed> $at
+     * @return Request
+     */
     private function stat(array $at, string $path): array
     {
         return ['file.stat', ['at' => $at, 'path' => $path, 'revision' => true, 'metadata' => true]];
@@ -431,20 +448,26 @@ final readonly class RustInstanceCompleteServices
         if ($allowAbsent && ($reply['state'] ?? null) === 'absent') {
             return [];
         }
-        $names = $reply['listing']['names'] ?? null;
-        if (($reply['type'] ?? null) !== 'directory' || ($reply['listing']['truncated'] ?? null) !== false || ! is_array($names)
-            || ! array_all($names, fn (mixed $name): bool => is_string($name) && $name !== ''
-                && ! in_array($name, ['.', '..'], true) && ! str_contains($name, '/') && ! preg_match('/[[:cntrl:]]/', $name))) {
+        $names = data_get($reply, 'listing.names');
+        if (($reply['type'] ?? null) !== 'directory' || data_get($reply, 'listing.truncated') !== false || ! is_array($names)) {
             return null;
         }
+        $valid = [];
+        foreach ($names as $name) {
+            if (! is_string($name) || $name === '' || in_array($name, ['.', '..'], true)
+                || str_contains($name, '/') || preg_match('/[[:cntrl:]]/', $name)) {
+                return null;
+            }
+            $valid[] = $name;
+        }
 
-        return $names;
+        return $valid;
     }
 
     /** @param array<string,mixed> $reply */
     private function content(array $reply): ?string
     {
-        $raw = $reply['content']['base64'] ?? null;
+        $raw = data_get($reply, 'content.base64');
         if (! is_string($raw) || ($reply['size'] ?? 4097) > 4096) {
             return null;
         }
