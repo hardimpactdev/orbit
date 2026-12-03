@@ -36,6 +36,35 @@ case 'configuration':
     file_put_contents("$base/executor/bus-guard.nft", $intent['bus_guard']);
     file_put_contents("$base/nats.conf", str_replace('/var/lib/nats', "$base/jetstream", GatewayBus::config()));
     break;
+case 'remove-preflight':
+    $kind = 'node.remove';
+    $bus = app(EngineBus::class);
+    $worker = app(App\Infrastructure\Engine\RustEngineWorker::class);
+    $removal = app(App\Domain\Nodes\RustNodeRemoval::class);
+    $node = Node::findOrFail(2);
+    $snapshot = app(App\Domain\Nodes\NodeRemovalPlan::class)->build($node, true);
+    $hub = $removal->hub($node, $snapshot);
+    $steps = null;
+    if ($hub !== null) {
+        Illuminate\Support\Facades\DB::beginTransaction();
+        try {
+            $input = app(App\Domain\Nodes\NodeRemovalInput::class)->capture($snapshot);
+            $steps = $removal->steps($node, $hub, $input['intent']);
+        } finally {
+            Illuminate\Support\Facades\DB::rollBack();
+        }
+    }
+    $actions = ['wireguard.key.read', 'wireguard.link.read', 'wireguard.peers.read', 'wireguard.peers.ensure',
+        'file.read', 'file.ensure', 'systemd.unit.read', 'systemd.unit.ensure', 'config.apply', 'dns.private.query'];
+    file_put_contents("$base/remove-preflight.json", json_encode([
+        'enabled' => in_array($kind, config()->array('orbit.rust_receipt_plans'), true),
+        'local_plan' => $worker->supportsLocalPlan($kind.'.r1'),
+        'missing_actions' => array_values(array_diff($actions, $bus->nodeTargetActions(1))),
+        'path_guard' => in_array('file.ensure.path_guard', $bus->nodeFeatures(1), true),
+        'hub_qualified' => $hub !== null,
+        'qualified_steps' => count($steps ?? []),
+    ], JSON_THROW_ON_ERROR));
+    break;
 case 'ready':
     $bus=app(EngineBus::class);
     $bus->ensureNode(1);

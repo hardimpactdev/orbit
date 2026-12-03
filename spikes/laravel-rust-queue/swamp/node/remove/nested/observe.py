@@ -64,6 +64,8 @@ def record_native_failure(op_id):
                     r"command not found|unknown host|host key verification failed|connection refused|"
                     r"failed to (?:compile|download)|denied|timed out|unsupported|invalid|"
                     r"not found|not allowed|cannot open|unrecognized|exit code [0-9]+|"
+                    r"workflow|validation|child|execution|missing|required|could not|failed|"
+                    r"invalid argument|authentication|nonzero|extension|version|resolve|worker|"
                     r"no module named [a-z_]+|[a-z_]+(?:[.][a-z_]+){1,2}_failed", serialized,
                 )
                 report.append({"step": step["name"], "fields": sorted(step), "signals": sorted(set(signals))})

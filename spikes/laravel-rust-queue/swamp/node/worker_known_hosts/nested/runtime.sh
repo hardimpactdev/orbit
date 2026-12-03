@@ -149,6 +149,9 @@ if [[ $proof != add ]]; then
     sudo -n "$base/agent" execute serve >"$base/executor.log" 2>&1 &
     php "$base/bus.php" ready "$base" >"$base/bus-ready.log" 2>&1 || { echo no-engine-capability-report; exit 1; }
 fi
+if [[ $proof == remove && $owner == rust ]]; then
+    php "$base/bus.php" remove-preflight "$base" >"$base/remove-preflight.log" 2>&1
+fi
 php "$base/delivery.php" "$base" >"$base/wire.log" 2>&1 &
 export WIRE="$base/wire.log"
 timeout 10 bash -c 'until grep -q "^ready" "$WIRE"; do sleep .1; done'

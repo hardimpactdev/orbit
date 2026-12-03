@@ -80,6 +80,8 @@ if ((base / "setup.sh").exists() or (base / "target.sh").exists()) and (base / "
         ]
     except sqlite3.Error:
         pass
+if (base / "remove-preflight.json").is_file():
+    diagnostics["admission"] = json.loads((base / "remove-preflight.json").read_text())
 if (base / "native-diagnostics.json").is_file():
     diagnostics["native"] = json.loads((base / "native-diagnostics.json").read_text())
 output.write_text(json.dumps(diagnostics))
