@@ -138,7 +138,9 @@ CADDY
             done
             [[ -S "$ORBIT_RUST_SOCKET" ]] || { echo 'Rust listener failed to bind' >&2; cat "$fixture/rust.log" >&2 || true; exit 1; }
 
-            SPIKE_NATIVE_DB="$fixture/worker.sqlite" ORBIT_TRACE_RECORD_BROADCAST=1 \
+            # The deployed release caches Laravel configuration before starting the private PHP providers.
+            APP_CONFIG_CACHE="$fixture/worker-config.php" php artisan config:cache --no-interaction --quiet
+            APP_CONFIG_CACHE="$fixture/worker-config.php" SPIKE_NATIVE_DB="$fixture/worker.sqlite" ORBIT_TRACE_RECORD_BROADCAST=1 \
                 "$bundle/candidate" engine:worker >"$fixture/worker.log" 2>&1 &
             echo "$!" >"$fixture/worker.pid"
             for ((attempt=0; attempt<50; attempt++)); do
