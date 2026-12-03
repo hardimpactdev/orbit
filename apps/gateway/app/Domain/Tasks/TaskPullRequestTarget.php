@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Domain\Tasks;
 
+use App\Domain\GitHub\GitHubMergeQueueEntry;
 use App\Domain\GitHub\GitHubPullRequest;
 use App\Domain\GitHub\GitHubRepository;
 use App\Models\Task;
@@ -18,6 +19,7 @@ final readonly class TaskPullRequestTarget
         public GitHubPullRequest $pull,
         public array $checks = [],
         public string $mergeMode = 'squash',
+        public ?GitHubMergeQueueEntry $queueEntry = null,
     ) {}
 
     /** @return array{project_id:int,group_id:int,repository:string,pr_number:int} */

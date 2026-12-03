@@ -7,6 +7,7 @@ namespace App\Domain\Tasks;
 use App\Domain\GitHub\GitHubApi;
 use App\Domain\GitHub\GitHubApiException;
 use App\Domain\GitHub\GitHubCheckRun;
+use App\Domain\GitHub\GitHubMergeQueueEntry;
 use App\Domain\GitHub\GitHubPullRequestState;
 use App\Domain\GitHub\GitHubRepository;
 use App\Domain\GitHub\GitHubReviewOverflowException;
@@ -49,16 +50,19 @@ final readonly class TaskPullRequestEvidence
             throw new ResourceOperationException('tasks_pr.draft', 'The pull request is still a draft; take it out of draft first.', 409);
         }
         $this->requireApproval($group, $target, $head);
-        $mergeMode = $this->mergeMode($target);
+        [$mergeMode, $queueEntry] = $this->mergeMode($target);
 
-        return new TaskPullRequestTarget($target->repository, $target->number, $target->pull, $target->checks, $mergeMode);
+        return new TaskPullRequestTarget($target->repository, $target->number, $target->pull, $target->checks, $mergeMode, $queueEntry);
     }
 
     /**
-     * Reads effective rulesets for the pull request's actual base ref. A required SQUASH merge queue admits an enqueue;
-     * a confirmed absence of a merge_queue rule admits direct squash; any read failure or non-SQUASH queue stops the write.
+     * Reads effective rulesets for the pull request's actual base ref. A required SQUASH merge queue admits an enqueue
+     * (or adopts an existing entry); a confirmed absence of a merge_queue rule admits direct squash; any read failure
+     * or non-SQUASH queue stops the write.
+     *
+     * @return array{0: string, 1: GitHubMergeQueueEntry|null}
      */
-    private function mergeMode(TaskPullRequestTarget $target): string
+    private function mergeMode(TaskPullRequestTarget $target): array
     {
         $baseRef = $target->pull->baseRef;
         if (! is_string($baseRef) || $baseRef === '') {
@@ -67,18 +71,18 @@ final readonly class TaskPullRequestEvidence
         try {
             $method = $this->github->branchMergeQueueMethod($this->access->metadataToken($target->repository), $target->repository, $baseRef);
             if ($method === null) {
-                return 'squash';
+                return ['squash', null];
             }
             if ($method !== 'SQUASH') {
                 throw new ResourceOperationException('tasks_pr.merge_queue_unsupported', 'The base branch merge queue requires '.$method.', not SQUASH.', 409);
             }
-            // Verify the merge queue state is readable before admitting an enqueue.
-            $this->github->pullRequestMergeQueueEntry($this->access->reviewsToken($target->repository), $target->repository, $target->number);
+            // Verify the merge queue state is readable before admitting an enqueue, and capture any preexisting entry.
+            $entry = $this->github->pullRequestMergeQueueEntry($this->access->reviewsToken($target->repository), $target->repository, $target->number);
         } catch (GitHubApiException $exception) {
             throw $this->unreadable($exception);
         }
 
-        return 'enqueue';
+        return ['enqueue', $entry];
     }
 
     /** The reviewer approved the head, or the approved commit whose approval carries to the head's check (docs/reference/tasks.md#a-carried-approval). */

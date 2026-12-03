@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Actions\Tasks;
 
 use App\Actions\Operations\StartOperationAction;
+use App\Domain\GitHub\GitHubMergeQueueEntry;
 use App\Domain\Nodes\SwampNode;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationKinds;
@@ -59,12 +60,12 @@ final readonly class StartTaskPullRequestStepAction
     {
         $this->extension->execute();
         if (($existing = $this->idempotency->replay($kind)) !== null) {
-            return $kind === OperationKinds::TasksPrMerge ? $this->mergeQueue->reconcileOperation($existing) : $existing;
+            return $kind === OperationKinds::TasksPrMerge ? $this->mergeQueue->reconcileOperation($existing, $head) : $existing;
         }
 
         return app(TaskExecutionLock::class)->synchronized($group->id, function () use ($kind, $group, $head, $prefix, $caller, $request, $read, $extra): Operation {
             if (($existing = $this->idempotency->replay($kind)) !== null) {
-                return $kind === OperationKinds::TasksPrMerge ? $this->mergeQueue->reconcileOperation($existing) : $existing;
+                return $kind === OperationKinds::TasksPrMerge ? $this->mergeQueue->reconcileOperation($existing, $head) : $existing;
             }
             $group->refresh();
             $this->groups->requireOpenExternal($group);
@@ -90,6 +91,51 @@ final readonly class StartTaskPullRequestStepAction
 
             return DB::transaction(function () use ($kind, $group, $head, $target, $intent, $secrets, $caller, $request): Operation {
                 Task::topLevel()->whereKey($group->id)->lockForUpdate()->firstOrFail();
+                if ($kind === OperationKinds::TasksPrMerge && $target->mergeMode === 'enqueue' && $target->queueEntry instanceof GitHubMergeQueueEntry) {
+                    // Adopt preexisting GitHub merge-queue entry for this approved head without dispatching a duplicate enqueue write.
+                    $entry = $target->queueEntry;
+                    $now = now();
+                    $operation = Operation::query()->create([
+                        'kind' => $kind,
+                        'target_type' => OperationKinds::TaskGroupTarget,
+                        'target_id' => $group->id,
+                        'node_id' => SwampNode::id(),
+                        'lock_key' => OperationStore::lockKey(OperationKinds::TaskGroupTarget, $group->id),
+                        'idempotency_key' => $this->idempotency->kind === $kind ? $this->idempotency->key : null,
+                        'idempotency_fingerprint' => $this->idempotency->kind === $kind ? $this->idempotency->fingerprint : null,
+                        'input' => $intent,
+                        'status' => OperationStatus::Waiting,
+                        'sequence' => 1,
+                        'attempts' => 1,
+                        'triggered_by' => $caller,
+                        'request_id' => $request,
+                        'started_at' => $now,
+                        'result' => [
+                            'pull_request_number' => $target->number,
+                            'head_sha' => $head,
+                            'merged' => false,
+                            'queued' => true,
+                            'queue_entry_id' => $entry->entryId,
+                            'queue_state' => $entry->state,
+                            'adopted' => true,
+                        ],
+                    ]);
+                    TaskPullRequestMergeQueue::query()->create([
+                        'operation_id' => $operation->id,
+                        'project_id' => $group->project_id,
+                        'task_id' => $group->id,
+                        'repository' => $target->repository->owner.'/'.$target->repository->name,
+                        'pr_number' => $target->number,
+                        'head_sha' => $head,
+                        'base_ref' => (string) $target->pull->baseRef,
+                        'status' => TaskPullRequestMergeQueue::Pending,
+                        'queue_entry_id' => $entry->entryId,
+                        'reconciled_at' => $now,
+                    ]);
+
+                    return $operation;
+                }
+
                 $operation = $this->operations->execute($kind, OperationKinds::TaskGroupTarget, $group->id,
                     SwampNode::id(), [...$intent, 'execution_secrets' => $secrets], $caller, $request,
                     lockKey: OperationStore::lockKey(OperationKinds::TaskGroupTarget, $group->id));

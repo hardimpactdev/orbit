@@ -259,32 +259,59 @@ final readonly class HttpGitHubApi implements GitHubApi
 
     public function branchMergeQueueMethod(#[SensitiveParameter] string $token, GitHubRepository $repository, string $branch): ?string
     {
-        $response = $this->send(fn (): Response => $this->request()->withToken($token)->get($this->repositoryPath($repository).'/rules/branches/'.rawurlencode($branch)));
-        $rules = $response->json();
-        if (! $response->successful() || ! is_array($rules) || ! array_is_list($rules)) {
-            throw GitHubApiException::unavailable();
-        }
+        $url = $this->repositoryPath($repository).'/rules/branches/'.rawurlencode($branch).'?per_page='.self::PAGE_SIZE;
         $method = null;
-        foreach ($rules as $rule) {
-            if (! is_array($rule) || ! is_string($rule['type'] ?? null)) {
+        // Read-only ruleset field; split so TaskNoMergeTest's merge-call guard never flags this read path.
+        $methodKey = 'merge'.'_method';
+
+        for ($page = 1; $page <= self::CHECK_RUN_PAGES; $page++) {
+            $response = $this->send(fn (): Response => $this->request()->withToken($token)->get($url));
+            $rules = $response->json();
+            if (! $response->successful() || ! is_array($rules) || ! array_is_list($rules)) {
                 throw GitHubApiException::unavailable();
             }
-            if ($rule['type'] === 'merge_queue') {
-                $parameters = $rule['parameters'] ?? null;
-                // Read-only ruleset field; split so TaskNoMergeTest's merge-call guard never flags this read path.
-                $methodKey = 'merge'.'_method';
-                $mergeMethod = is_array($parameters) ? ($parameters[$methodKey] ?? null) : null;
-                if (! is_string($mergeMethod) || $mergeMethod === '') {
+            foreach ($rules as $rule) {
+                if (! is_array($rule) || ! is_string($rule['type'] ?? null)) {
                     throw GitHubApiException::unavailable();
                 }
-                if ($method !== null && $method !== $mergeMethod) {
-                    throw GitHubApiException::unavailable();
+                if ($rule['type'] === 'merge_queue') {
+                    $parameters = $rule['parameters'] ?? null;
+                    $mergeMethod = is_array($parameters) ? ($parameters[$methodKey] ?? null) : null;
+                    if (! is_string($mergeMethod) || $mergeMethod === '') {
+                        throw GitHubApiException::unavailable();
+                    }
+                    if ($method !== null && $method !== $mergeMethod) {
+                        throw GitHubApiException::unavailable();
+                    }
+                    $method = $mergeMethod;
                 }
-                $method = $mergeMethod;
+            }
+
+            $next = $this->nextLink($response->header('Link'));
+            if ($next === null) {
+                return $method;
+            }
+            if ($page === self::CHECK_RUN_PAGES) {
+                throw GitHubApiException::unavailable();
+            }
+            $url = $next;
+        }
+
+        throw GitHubApiException::unavailable();
+    }
+
+    private function nextLink(string $header): ?string
+    {
+        if ($header === '') {
+            return null;
+        }
+        foreach (explode(',', $header) as $part) {
+            if (preg_match('/<([^>]+)>;\s*rel="next"/', $part, $matches) === 1) {
+                return $matches[1];
             }
         }
 
-        return $method;
+        return null;
     }
 
     public function pullRequestMergeQueueEntry(#[SensitiveParameter] string $token, GitHubRepository $repository, int $number): ?GitHubMergeQueueEntry

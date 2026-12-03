@@ -7,6 +7,7 @@ namespace App\Domain\Tasks;
 use App\Domain\GitHub\GitHubApi;
 use App\Domain\GitHub\GitHubApiException;
 use App\Domain\GitHub\GitHubMergeQueueEntry;
+use App\Domain\GitHub\GitHubPullRequest;
 use App\Domain\GitHub\GitHubPullRequestState;
 use App\Domain\GitHub\GitHubRepository;
 use App\Domain\GitHub\RepositoryPullRequestAccess;
@@ -66,11 +67,17 @@ final readonly class TaskPullRequestMergeQueueReconciler
         return $results;
     }
 
-    /** Reconciles a pending merge-queue record for an Operation before cached replay returns it. */
-    public function reconcileOperation(Operation $operation): Operation
+    /**
+     * Reconciles a pending merge-queue record for an Operation before cached replay returns it,
+     * and enforces that the replayed Operation is scoped to the requested head SHA.
+     */
+    public function reconcileOperation(Operation $operation, string $head): Operation
     {
         if ($operation->kind !== OperationKinds::TasksPrMerge) {
             return $operation;
+        }
+        if (($operation->input['head_sha'] ?? null) !== $head) {
+            throw new ResourceOperationException('tasks_pr.head_moved', 'The pull request head is not the admitted head.', 409);
         }
         $pending = TaskPullRequestMergeQueue::query()
             ->where('operation_id', $operation->id)
@@ -91,8 +98,8 @@ final readonly class TaskPullRequestMergeQueueReconciler
 
     /**
      * Reconciles any pending merge-queue record for a Task group before admission or the open-PR gate runs.
-     * Returns the existing Operation when still pending on the admitted head or newly confirmed merged.
-     * Throws on removal, moved head, closed PR, or unreadable GitHub. Returns null when no pending record exists.
+     * Returns the existing Operation when still pending on the admitted head or newly confirmed merged on that exact head.
+     * Throws on head mismatch, removal, moved head, closed PR, or unreadable GitHub. Returns null when no pending record exists.
      */
     public function reconcileGroup(Task $group, string $head): ?Operation
     {
@@ -111,11 +118,12 @@ final readonly class TaskPullRequestMergeQueueReconciler
             throw new ResourceOperationException('tasks_pr.github_unreadable', 'The Gateway could not read the pull request merge queue from GitHub.', 502);
         }
 
+        if ($reconciled->head_sha !== $head) {
+            throw new ResourceOperationException('tasks_pr.head_moved', 'The pull request head is not the admitted head.', 409);
+        }
+
         return match ($reconciled->status) {
-            TaskPullRequestMergeQueue::Merged => $reconciled->operation->refresh(),
-            TaskPullRequestMergeQueue::Pending => $reconciled->head_sha === $head
-                ? $reconciled->operation->refresh()
-                : throw new ResourceOperationException('tasks_pr.head_moved', 'The pull request head is not the admitted head.', 409),
+            TaskPullRequestMergeQueue::Merged, TaskPullRequestMergeQueue::Pending => $reconciled->operation->refresh(),
             TaskPullRequestMergeQueue::Removed => throw new ResourceOperationException('tasks_pr.merge_queue_removed', 'The pull request was removed from the merge queue without merging.', 409),
             TaskPullRequestMergeQueue::HeadMoved => throw new ResourceOperationException('tasks_pr.head_moved', 'The pull request head moved from the admitted head.', 409),
             TaskPullRequestMergeQueue::Closed => throw new ResourceOperationException('tasks_pr.no_pull_request', 'The pull request is closed without merging.', 409),
@@ -137,6 +145,42 @@ final readonly class TaskPullRequestMergeQueueReconciler
         $token = $this->access->reviewsToken($repository);
         $pull = $this->github->pullRequest($token, $repository, $pending->pr_number);
 
+        $terminal = $this->reconcilePullState($pending, $pull);
+        if ($terminal instanceof TaskPullRequestMergeQueue) {
+            return $terminal;
+        }
+
+        $entry = $this->github->pullRequestMergeQueueEntry($token, $repository, $pending->pr_number);
+        if ($entry instanceof GitHubMergeQueueEntry) {
+            // PR head OID already matched admitted head above; mergeQueueEntry.headCommit may be GitHub's synthesized merge-group commit.
+            return $this->keepPending($pending, $entry);
+        }
+
+        // Defer removal until enqueue is confirmed on GitHub (not while pre-dispatch / still running before receipt).
+        $operation = $pending->operation()->firstOrFail();
+        if ($pending->queue_entry_id === null && in_array($operation->status, [OperationStatus::Queued, OperationStatus::Running], true)) {
+            $pending->update(['reconciled_at' => now()]);
+
+            return $pending->refresh();
+        }
+
+        // Fresh GitHub read before declaring removal, to catch a merge that landed between the two reads.
+        $freshPull = $this->github->pullRequest($token, $repository, $pending->pr_number);
+        $freshTerminal = $this->reconcilePullState($pending, $freshPull);
+        if ($freshTerminal instanceof TaskPullRequestMergeQueue) {
+            return $freshTerminal;
+        }
+
+        return $this->fail($pending, TaskPullRequestMergeQueue::Removed, 'tasks_pr.merge_queue_removed');
+    }
+
+    /**
+     * Handles non-open PR states and head moves. Returns null when the PR is still open on the admitted head.
+     *
+     * @throws GitHubApiException
+     */
+    private function reconcilePullState(TaskPullRequestMergeQueue $pending, GitHubPullRequest $pull): ?TaskPullRequestMergeQueue
+    {
         if ($pull->state === GitHubPullRequestState::Merged) {
             if ($pull->headSha !== $pending->head_sha) {
                 return $this->fail($pending, TaskPullRequestMergeQueue::HeadMoved, 'tasks_pr.head_moved');
@@ -156,16 +200,7 @@ final readonly class TaskPullRequestMergeQueueReconciler
             return $this->fail($pending, TaskPullRequestMergeQueue::Closed, 'tasks_pr.no_pull_request');
         }
 
-        $entry = $this->github->pullRequestMergeQueueEntry($token, $repository, $pending->pr_number);
-        if ($entry instanceof GitHubMergeQueueEntry) {
-            if ($entry->headCommitOid !== null && $entry->headCommitOid !== $pending->head_sha) {
-                return $this->fail($pending, TaskPullRequestMergeQueue::HeadMoved, 'tasks_pr.head_moved');
-            }
-
-            return $this->keepPending($pending, $entry);
-        }
-
-        return $this->fail($pending, TaskPullRequestMergeQueue::Removed, 'tasks_pr.merge_queue_removed');
+        return null;
     }
 
     private function completeMerged(TaskPullRequestMergeQueue $pending, string $mergeSha): TaskPullRequestMergeQueue
@@ -173,7 +208,7 @@ final readonly class TaskPullRequestMergeQueueReconciler
         return DB::transaction(function () use ($pending, $mergeSha): TaskPullRequestMergeQueue {
             $locked = TaskPullRequestMergeQueue::query()->lockForUpdate()->findOrFail($pending->id);
             $operation = Operation::query()->lockForUpdate()->findOrFail($locked->operation_id);
-            if ($locked->status !== TaskPullRequestMergeQueue::Pending || $operation->status->terminal()) {
+            if ($locked->status !== TaskPullRequestMergeQueue::Pending || $operation->status === OperationStatus::Succeeded) {
                 return $locked;
             }
             $now = now();
@@ -208,7 +243,7 @@ final readonly class TaskPullRequestMergeQueueReconciler
         return DB::transaction(function () use ($pending, $entry): TaskPullRequestMergeQueue {
             $locked = TaskPullRequestMergeQueue::query()->lockForUpdate()->findOrFail($pending->id);
             $operation = Operation::query()->lockForUpdate()->findOrFail($locked->operation_id);
-            if ($locked->status !== TaskPullRequestMergeQueue::Pending || $operation->status->terminal()) {
+            if ($locked->status !== TaskPullRequestMergeQueue::Pending || $operation->status === OperationStatus::Succeeded) {
                 return $locked;
             }
             $now = now();
@@ -219,7 +254,10 @@ final readonly class TaskPullRequestMergeQueueReconciler
             $this->operations->change($operation, [
                 'status' => OperationStatus::Waiting,
                 'started_at' => $operation->started_at ?? $now,
+                'finished_at' => null,
                 'current_step' => null,
+                'failed_step' => null,
+                'error_code' => null,
                 'result' => [
                     'pull_request_number' => $locked->pr_number,
                     'head_sha' => $locked->head_sha,
@@ -239,7 +277,7 @@ final readonly class TaskPullRequestMergeQueueReconciler
         return DB::transaction(function () use ($pending, $queueStatus, $errorCode): TaskPullRequestMergeQueue {
             $locked = TaskPullRequestMergeQueue::query()->lockForUpdate()->findOrFail($pending->id);
             $operation = Operation::query()->lockForUpdate()->findOrFail($locked->operation_id);
-            if ($locked->status !== TaskPullRequestMergeQueue::Pending || $operation->status->terminal()) {
+            if ($locked->status !== TaskPullRequestMergeQueue::Pending || $operation->status === OperationStatus::Succeeded) {
                 return $locked;
             }
             $now = now();
