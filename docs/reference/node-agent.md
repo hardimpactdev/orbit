@@ -108,6 +108,8 @@ Check for `file.stat.guest_permissions` to observe ownership, mode and ACL prese
 
 The `systemd.manager.ensure_force_at` capability enables an explicit reload of the manager in a running local guest. See [the systemd manager](/reference/executor#the-systemd-manager).
 
+Check for `git.checkout.guarded_rename` to move a guest branch under Git's native locks. The executor verifies the guest identity and its helper binary before running the helper as the workspace account. See [the Git family](/reference/executor#the-git-family).
+
 The executor can issue a local guest server session with a recipient-bound receipt, including from the read-only agent folder of an unshifted guest. With `systemd.unit.read_guest_processes`, it reports the active invocation and process membership of a local guest unit. A guarded restart can require that invocation and the exact membership the Gateway observed. The host family reports these through its [action and feature lists](/reference/executor#the-host-family).
 
 ## Where it runs

@@ -170,6 +170,8 @@ The Gateway's own `.env` file and local contributor tooling variables are comple
 
 The PHP Index candidate uses `ORBIT_RUST_RECEIPT_PLANS` on the Gateway. Its guest build runs under the workspace account with the admitted PATH and home.
 
+Add `instance.finalize` to `ORBIT_RUST_RECEIPT_PLANS` to enable the candidate for eligible Conn reservations that take the default branch rename. Admission checks worker and executor capability before binding the operation.
+
 The Gateway's development worker settings belong to its own environment file. See [Gateway Rust development sockets](/reference/gateway-environment#rust-development-sockets). The Route, engine, and WebSocket socket settings select their respective development listeners. [WebSocket registry admission](/reference/websocket-apps#rust-development-admission)
 
 For Gateway self-releases, `ORBIT_GATEWAY_RELEASES_KEEP` defaults to `3` (minimum `2`), always retaining the current release, previous release, and the build served by `web/current`. Each release build requires 1 GiB plus a copy of the database above a floor of 2 GiB and 10% free disk, retains the two newest [database snapshots](/reference/gateway-recovery#migrations-and-the-snapshot) (plus any paused snapshot), and verifies `/up` and Gateway status at `https://gateway.orbit` using `/etc/caddy/orbit-cert-current/root-ca.pem`.
