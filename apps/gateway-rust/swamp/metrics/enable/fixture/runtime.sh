@@ -170,9 +170,10 @@ PYTHON
     as_orbit php "$bundle/observe.php" executor-ready "$base" >"$base/executor-ready.log" 2>&1
     export ORBIT_RUST_FAMILIES=metrics ORBIT_RUST_SOCKET="$base/engine/http.sock"
     install -o orbit -g orbit -m 0600 /dev/null "$base/rust-listener.log"
-    as_orbit env -u APP_KEY -u APP_PREVIOUS_KEYS -u ORBIT_RUST_CADDY_PROVIDER -u ORBIT_RUST_CADDY_PHP \
-        -u ORBIT_SWAMP_RUN_TOKEN -u ORBIT_SWAMP_READ_TOKEN -u ORBIT_RUST_SWAMP_ENVIRONMENT \
-        ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" SPIKE_TRACE_FAMILY_INGRESS=1 \
+    # The listener stages outbox rows. Only the worker can invoke the PHP projector.
+    as_orbit env -i PATH=/nonexistent DB_DATABASE="$DB_DATABASE" ORBIT_RUST_FAMILIES="$ORBIT_RUST_FAMILIES" \
+        ORBIT_RUST_ENGINE_SOCKET="$ORBIT_RUST_ENGINE_SOCKET" ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" \
+        ORBIT_RUST_BROADCAST_PROJECTOR=/nonexistent SPIKE_TRACE_FAMILY_INGRESS=1 \
         "$bundle/worker" serve >"$base/rust-listener.log" 2>&1 &
     timeout 15 bash -c 'until [[ -S $ORBIT_RUST_SOCKET ]]; do sleep .2; done'
 fi
