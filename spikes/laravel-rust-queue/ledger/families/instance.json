@@ -3,7 +3,7 @@
   "family": "instance",
   "branch": "feat/gateway-rust-migration",
   "owner_instance": "mig-instance-shark+deploy+provision",
-  "updated_at": "2026-12-03T03:01:09Z",
+  "updated_at": "2026-12-03T03:24:20Z",
   "operations": {
     "instance.clone": {
       "blockers": [],
@@ -967,9 +967,7 @@
     },
     "instance.start": {
       "blockers": [
-        "The ordinary Swamp pair verifies boot and postboot components through signed relay. A full NATS Start Operation proof is still missing. Stock Gateway admits instance.start only for kept-fleet clones and uses instance.wake for ordinary instances.",
-        "No tunnel-ready kept-fleet seed is present. The host maps 1,000,000 UIDs and GIDs, below the stock requirement of 1,165,536 for a converted runtime or 2,000,000 for a fresh runtime. Its cgroup caps memory and swap at 5 GiB each, and the stock guest intent specifies 12 GiB each.",
-        "Rust Start admission stays disabled until the Conn-owned wake slot, Club key delivery, nested firewall and work-group reconciliation, fleet resume, proxy/T3 restart and Doctor are verified against the kept-fleet case."
+        "The enclosing Shark container maps 1,000,000 UIDs and GIDs, below the 1,165,536 required for a converted kept-fleet guest. It caps memory and swap at 5 GiB each, below the stock 12 GiB settings, and has no tunnel-ready kept-fleet seed. Rust production admission remains disabled pending the Conn-owned kept-fleet proof."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:23:06Z",
@@ -983,16 +981,12 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": "6af48359e8db99a111c1feb8597ef0b4e11a5266",
-        "missing_primitives": [
-          "Verify the new scoped nested firewall and supplementary work-group reconciliation on a kept-fleet guest. Old images with the legacy firewall still use stock Start for conversion.",
-          "Verify production Start worker dispatch for the implemented changed-PHP service restarts. The live ordinary component proof covers the pinned restart primitive and independent invocation readback.",
-          "Verify kept-fleet proxy/T3 restart and Doctor readiness against stock fixtures. Focused Gateway tests cover bound lifecycle receipt projection."
-        ],
+        "commit": "4d93d55bca287a20829f49c8a7e6a62dc1c3c341",
+        "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/instance/start.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true,
         "verification": [
@@ -1005,11 +999,12 @@
           "The live ordinary Swamp component pair passed with 14 correlated candidate receipts, an independent guest readback and zero leftovers.",
           "Five focused Start planner tests passed on the resumed branch, including guarded guest settings and private host names, stopped boot preconditions, and enabled-unit ActiveState and Job readiness.",
           "Six focused Rust Start planner tests and 93 serial Gateway tests with 794 assertions passed. The added live component pair verified revision-guarded PHP settings, PHP-link convergence, changed running worker invocation and protected private names with 23 correlated receipts and zero leftovers.",
-          "Eight focused Start planner tests passed, including manager-only proxy changes and the Incus last-start gate for T3, Doctor agent readiness and operator uniqueness. The 25-receipt ordinary pair independently verified missing agent group membership was repaired, and the second signed mutation changed nothing."
+          "Eight focused Start planner tests passed, including manager-only proxy changes and the Incus last-start gate for T3, Doctor agent readiness and operator uniqueness. The 25-receipt ordinary pair independently verified missing agent group membership was repaired, and the second signed mutation changed nothing.",
+          "Nine focused Start planner tests passed, including the signed-read deadline for inner Incus readiness. A real disposable Gateway published a receipt-bound instance.start on JetStream. The Rust worker settled 25 durable mutations and 23 successful reads, including both group memberships, the PHP restart and T3 restart. The terminal fleet error followed independent confirmation of the missing inner socket, and released the operation fence."
         ]
       },
       "kind": "instance.start",
-      "stage": "in_progress",
+      "stage": "blocked",
       "swamp_proofs": [
         {
           "case_id": "instance-start-php-conn-owned-stopped-clone",
@@ -1040,6 +1035,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-03T02:57:08Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/start/ordinary-proof.yaml"
+        },
+        {
+          "case_id": "rust-worker-nats-kept-fleet-boundary",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/start/evidence/worker-nats-boundary.json",
+          "notes": "The persistent Swamp worker proof passed with 25 durable orders, 23 successful reads and zero leftovers. The fixture used Gateway internal admission, real JetStream and the normal Rust receipt worker. The expected terminal fleet error marks the missing inner socket after marker removal.",
+          "php_vs_rust_parity": false,
+          "run_id": "e0d6c9fa-3c5f-4dc7-b875-3349da26883f",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T03:22:04Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/start/worker-proof.yaml"
         }
       ]
     },

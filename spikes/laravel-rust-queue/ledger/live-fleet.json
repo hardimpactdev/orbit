@@ -1,17 +1,17 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T03:21:02Z",
+  "updated_at": "2026-12-03T03:24:20Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
     "approved_operations": 129,
-    "implemented_operations": 121,
+    "implemented_operations": 122,
     "proven_operations": 119,
     "passed_swamp_baselines": 122,
-    "active_instances": 4,
+    "active_instances": 5,
     "running_subagents": 1,
-    "in_progress_families_count": 2,
-    "in_progress_operations_count": 5,
+    "in_progress_families_count": 5,
+    "in_progress_operations_count": 4,
     "reviewed_families_approved": 19
   },
   "instances": [
@@ -23,8 +23,8 @@
       "env_id": "c094e895-c59e-4ec0-bf85-76e9dccc4470",
       "thread_id": "orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
-      "status": "idle",
-      "coordinator_run_status": "completed",
+      "status": "running",
+      "coordinator_run_status": "running",
       "root_disk_pct": "19%",
       "inner_pool_pct": "60%",
       "owned_families": [
@@ -36,11 +36,18 @@
         "vault",
         "ai_router"
       ],
-      "active_families": [],
-      "active_operations": [],
+      "active_families": [
+        "route",
+        "analytics",
+        "ai_router"
+      ],
+      "active_operations": [
+        "ai_router.model_forwarder",
+        "ai_router.task_guard"
+      ],
       "running_subagents": [],
       "completed_subagents_count": 6,
-      "summary": "c`. Both blockers are closed, and the ledger retains the two non-blocking follow-ups.  I narrowed the reviewer\u2019s branch-wide claim to Vault code. The AI Router TCP primitive and its executor registration changed before the proof pin. The working tree is clean."
+      "summary": "I\u2019ll start the Analytics review first and keep the Opus reviews serial. I\u2019ll also check the AI Router implementation and fixture prerequisites against the existing proofs."
     },
     {
       "name": "mig-tasks-sabre",
@@ -93,7 +100,7 @@
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "d8f43d8ec9",
+      "head_sha": "4ca6d1d5eb",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
@@ -110,20 +117,20 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 2,
-      "summary": "ion and installation, directory copying, and guarded publication. Finalize\u2019s descriptor-pinned helper passed the ten native Git tests. The stock Conn fixture reached reserve and returned HTTP 409. I\u2019m rerunning with diagnostics that report only the error code."
+      "summary": "eached the real executor and found that the repository-check budget exceeded its existing limit. That is corrected for the next build. The stock Conn fixture has a separate prerequisite: reserve requires an applied AI router task guard in the isolated Gateway."
     },
     {
       "name": "mig-instance-deploy",
       "instance_id": 4278,
       "branch": "migration/instance-deploy",
-      "head_sha": "ba4b1c9d57",
+      "head_sha": "b38d58949d",
       "env_id": "0da49e17-4911-4976-93da-f64b31de99c8",
       "thread_id": "orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
       "thread_url": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "25%",
-      "inner_pool_pct": "65%",
+      "inner_pool_pct": "62%",
       "owned_families": [
         "instance"
       ],
@@ -132,8 +139,8 @@
       ],
       "active_operations": [],
       "running_subagents": [],
-      "completed_subagents_count": 2,
-      "summary": "r removal. The absent inner socket exposed a second issue: the planner\u2019s readiness read could outlast NATS\u2019s four-second reply window. I\u2019ve changed Start to use short reads within its existing readiness deadline and will verify that it settles at the boundary."
+      "completed_subagents_count": 3,
+      "summary": "s, 23 successful reads, and zero leftovers. The Operation settled at the absent inner-fleet socket after the PHP and T3 restarts and marker removal, then released its fence. I\u2019ve committed the evidence and will send this snapshot for the read-only Opus review."
     },
     {
       "name": "mig-instance-provision",
@@ -146,7 +153,7 @@
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "24%",
-      "inner_pool_pct": "63%",
+      "inner_pool_pct": "60%",
       "owned_families": [
         "instance"
       ],
@@ -156,7 +163,7 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 0,
-      "summary": " and completed checkout and environment merge. Its Conn health check was blocked by the guest\u2019s UID-based firewall rule. The agent added a bounded loopback probe that runs as the admitted guest account, verified it in focused tests, and started a fresh replay."
+      "summary": "ed Swamp case as stock PHP, including two distinct authenticated Conn sessions, completion, and zero leftovers. I\u2019m checking the Create commit\u2019s shared-file changes so it includes only Create work and leaves the in-progress Migrate changes in the working tree."
     },
     {
       "name": "mig-conn-shark",
@@ -192,7 +199,7 @@
       "status": "running",
       "coordinator_run_status": "completed",
       "root_disk_pct": "47%",
-      "inner_pool_pct": "57%",
+      "inner_pool_pct": "60%",
       "owned_families": [
         "cluster",
         "tool",
@@ -240,13 +247,37 @@
     }
   ],
   "in_progress_families": {
+    "ai_router": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-03T03:24:20Z"
+    },
+    "analytics": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-03T03:24:20Z"
+    },
     "instance": {
       "instance": "mig-instance-shark",
       "branch": "migration/instance",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "activity": "Coordinator active on migration/instance",
       "status": "running",
-      "updated_at": "2026-12-03T03:21:02Z"
+      "updated_at": "2026-12-03T03:24:20Z"
+    },
+    "route": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-03T03:24:20Z"
     },
     "tool": {
       "instance": "mig-node-tool",
@@ -254,7 +285,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 16 \u2014 Disposable Relocate adapter and live proof",
       "status": "running",
-      "updated_at": "2026-12-03T03:21:02Z"
+      "updated_at": "2026-12-03T03:24:20Z"
     }
   },
   "in_progress_operations": {
@@ -283,13 +314,6 @@
       "instance": "mig-instance-shark",
       "family": "instance",
       "branch": "migration/instance",
-      "activity": "Active in ledger",
-      "status": "in_progress"
-    },
-    "instance.start": {
-      "instance": "mig-instance-deploy",
-      "family": "instance",
-      "branch": "migration/instance-deploy",
       "activity": "Active in ledger",
       "status": "in_progress"
     }

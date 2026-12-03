@@ -1,0 +1,49 @@
+id: 63fd3d3f-54d2-45aa-a6d2-3dd672610801
+name: instance-start-rust-worker-boundary
+version: 1
+description: Drive a disposable stopped guest through the real Start receipt worker to the kept-fleet boundary.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^ifp-start-[a-f0-9]{12}$'}
+  required: [fixture]
+jobs:
+- name: paired
+  steps:
+  - name: worker
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "ordinary-start-worker-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: timeout -k 10 330 "/home/orbit/orbit-start-proof/$FIXTURE/worker-gateway" worker
+  - name: assert-ordinary-boot
+    dependsOn: [{step: worker, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.worker.outputs.stdout.contains("worker-guest-effects=verified")'
+      message: Check independent guest effects after the Rust worker settled at the kept-fleet boundary.
+      severity: high
+- name: cleanup
+  dependsOn: [{job: paired, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}]
+  steps:
+  - name: cleanup
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "ordinary-start-worker-cleanup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: timeout -k 10 60 "/home/orbit/orbit-start-proof/$FIXTURE/worker-gateway" cleanup
+  - name: assert-cleanup
+    dependsOn: [{step: cleanup, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.cleanup.outputs.stdout.trim() == "guest-leftovers=0"'
+      message: Require the proof guest and ACL to be absent.
+      severity: high
