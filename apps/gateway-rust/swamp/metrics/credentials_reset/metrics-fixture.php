@@ -82,12 +82,57 @@ try {
     requireObservation($initial->status() === 200 && $initial->json('login') === 'admin'
         && $initial->json('isGrafanaAdmin') === true, 'initial-admin-login');
 
+    if ($owner === 'rust') {
+        $url = 'https://127.0.0.2:18443';
+        $client = static fn () => Http::acceptJson()->withoutRedirecting()->timeout(5)
+            ->withOptions(['verify' => "$base/cert.pem", 'proxy' => '']);
+        $activityCount = static fn (): int => DB::table('activity_log')->where('command', 'metrics:credentials:reset')->count();
+        $settings->delete($scope, $activeKey);
+        try {
+            $count = $activityCount();
+            $missing = $client()->withBody('{}', 'application/json')->send('POST', $url.'/api/v1/metrics/credentials/reset');
+            requireObservation($missing->status() === 409 && $missing->json('error.code') === 'metrics.credentials_missing'
+                && $activityCount() === $count + 1, 'credential-failure-with-one-activity');
+
+            $mcp = $client()->post($url.'/mcp', ['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/call',
+                'params' => ['name' => 'metrics-credentials-reset', 'arguments' => (object) []]]);
+            requireObservation($mcp->ok() && str_contains($mcp->body(), 'metrics.credentials_missing')
+                && $activityCount() === $count + 2, 'mcp-credential-failure-with-one-activity');
+        } finally {
+            $settings->put($scope, $activeKey, $old, SettingValueProtection::Secret);
+        }
+        $malformed = $client()->post($url.'/api/v1/metrics/credentials/reset', ['password' => 'fixture-redaction-marker']);
+        $activity = DB::table('activity_log')->where('request_id', $malformed->header('X-Orbit-Request-Id'))->sole();
+        requireObservation($malformed->status() === 422 && $malformed->json('error.code') === 'validation.failed'
+            && ! str_contains((string) $activity->properties, 'fixture-redaction-marker'), 'validation-redacts-activity');
+        $socket = getenv('ORBIT_RUST_SOCKET');
+        requireObservation(is_string($socket) && rename($socket, $socket.'.offline'), 'simulate-listener-outage');
+        try {
+            $count = $activityCount();
+            $down = $client()->withBody('{}', 'application/json')->send('POST', $url.'/api/v1/metrics/credentials/reset');
+            requireObservation($down->status() === 503 && $down->json('error.code') === 'metrics.gateway_unavailable'
+                && $activityCount() === $count + 1, 'outage-with-one-php-activity');
+        } finally {
+            rename($socket.'.offline', $socket);
+        }
+        requireObservation(Operation::query()->where('kind', 'metrics.credentials_reset')->count() === 0, 'refused-requests-did-not-admit');
+    }
+
     $start = hrtime(true);
     $response = gateway($base, 'metrics/credentials/reset', 'POST');
     $id = $response->json('data.id');
     requireObservation($response->status() === 202 && is_int($id) && $id > 0, 'ordinary-admission');
+    $requestId = $response->header('X-Orbit-Request-Id');
+    requireObservation(is_string($requestId) && $requestId !== '', 'response-request-id');
+    $activity = DB::table('activity_log')->where('request_id', $requestId)->where('command', 'metrics:credentials:reset')->get();
+    requireObservation($activity->count() === 1 && $activity->sole()->status === 'succeeded', 'single-admission-activity');
+
     $operation = Operation::query()->findOrFail($id);
     $rust = $owner === 'rust';
+    if ($rust) {
+        $trace = (string) file_get_contents("$base/rust-http.log");
+        requireObservation(str_contains($trace, '"POST","/api/v1/metrics/credentials/reset"'), 'rust-public-admission');
+    }
     requireObservation(($operation->state['engine']['owner'] ?? null) === ($rust ? 'rust' : null), 'expected-worker-owner');
     requireObservation($operation->kind === 'metrics.credentials_reset' && $operation->node_id === $target->id,
         'admitted-metrics-target');

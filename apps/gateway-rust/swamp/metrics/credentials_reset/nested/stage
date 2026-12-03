@@ -75,6 +75,8 @@ remote bash -ec '
         cd "$tree/apps/gateway"
         cmp composer.lock /home/orbit/orbit/apps/gateway/composer.lock
         cp -a --reflink=auto /home/orbit/orbit/apps/gateway/vendor .
+        mkdir -p resources/mcp
+        cp /home/orbit/orbit/apps/gateway/resources/mcp/tools.json resources/mcp/tools.json
         ln -s /home/orbit/orbit/packages/php-sdk/vendor "$tree/packages/php-sdk/vendor"
     done
 ' _ "$base"

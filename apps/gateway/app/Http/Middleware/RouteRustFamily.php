@@ -58,6 +58,7 @@ final readonly class RouteRustFamily
         'POST' => [
             'firewall:allow' => ['firewall', 'firewall.allow'],
             'firewall:deny' => ['firewall', 'firewall.deny'],
+            'metrics:credentials:reset' => ['metrics', 'metrics.credentials_reset'],
             'firewall:remove' => ['firewall', 'firewall.remove'],
             'database:query' => ['database', 'database.read'],
             'database:import' => ['database_import', 'database.import'],

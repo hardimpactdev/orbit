@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::activity_http::{self, Answer};
+use crate::families::core_ops::metrics_credential_admission;
 use crate::families::database::{public_sql, user_create};
 
 pub(crate) const PATH: &str = "/engine/credential-admission";
@@ -32,6 +33,7 @@ pub(crate) struct Replay {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Operation {
+    MetricsCredentialReset {},
     WebsocketAppCreate {
         name: String,
     },
@@ -104,6 +106,9 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
         });
     let result = if valid {
         match request.operation {
+            Operation::MetricsCredentialReset {} => {
+                metrics_credential_admission::commit(&request.request_id, request.replay).await
+            }
             Operation::WebsocketAppCreate { name } => Ok(
                 crate::families::core_ops::websocket_admission::commit_create(
                     &name,

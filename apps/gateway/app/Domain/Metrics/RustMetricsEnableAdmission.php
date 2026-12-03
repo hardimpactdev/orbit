@@ -7,6 +7,7 @@ namespace App\Domain\Metrics;
 use App\Domain\Certificates\LeafCertificateSigner;
 use App\Domain\Routes\RouteExecutionProof;
 use App\Domain\Routes\RouteHostSteps;
+use App\Infrastructure\Engine\RustEngineWorker;
 use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Metrics\MetricsFootprint;
 use App\Infrastructure\Metrics\PrometheusConfigRenderer;
@@ -36,14 +37,12 @@ final readonly class RustMetricsEnableAdmission
         $leaves = RouteExecutionProof::objects(ValidatedData::object($input['certificates'])['leaves']);
         $recipient = config('metrics.executor_recipients.'.$node->id);
         $public = is_string($recipient) ? base64_decode($recipient, true) : false;
-        $versions = config('metrics.rust_package_versions');
         if ($node->architecture !== 'x86_64' || $caddy['node_id'] !== $node->id || $publication['unserved']
             || count($fleet) !== 1 || $fleet[0]['exporter_node_id'] !== $node->id || $fleet[0]['enabled'] !== true
             || data_get($fleet[0], 'service.pools') !== [] || data_get($fleet[0], 'service.caddy') !== null
             || count($leaves) !== 1 || $leaves[0]['node_id'] !== $node->id || $leaves[0]['scope'] !== 'role-metrics'
             || ! array_all(RouteExecutionProof::objects($input['dns']), static fn (array $dns): bool => $dns['before'] === $dns['after'])
             || ! is_string($public) || strlen($public) !== SODIUM_CRYPTO_BOX_PUBLICKEYBYTES
-            || ! is_array($versions) || ! array_all(self::Packages, static fn (string $package): bool => is_string($versions[$package] ?? null) && $versions[$package] !== '')
             || ! $this->worker->available('metrics.enable', $node->id, [
                 'config.apply', 'docker.container.ensure', 'docker.image.ensure', 'docker.promtool.validate', 'docker.volume.ensure',
                 'file.create_if_absent', 'file.delete_if_digest', 'file.download.ensure', 'file.ensure', 'file.private.match',
@@ -60,15 +59,15 @@ final readonly class RustMetricsEnableAdmission
             'metrics-folder' => ['file.read', ['path' => '/etc/orbit/metrics']],
             'certificate-folder' => ['file.read', ['path' => '/etc/caddy/orbit-metrics-cert-current']],
         ];
-        foreach (self::Packages as $package) {
-            $reads[$package] = ['package.read', ['package' => $package]];
-        }
         $live = $this->worker->read($node->id, $reads);
         $from = $live['caddy']['sha256'] ?? null;
         if (! is_string($from) || ! preg_match('/\A[0-9a-f]{64}\z/D', $from)
             || ($live['recipient']['type'] ?? null) !== 'file' || ($live['recipient']['mode'] ?? null) !== '0600' || ($live['recipient']['uid'] ?? null) !== 0
-            || ($live['metrics-folder']['state'] ?? null) !== 'absent' || ($live['certificate-folder']['state'] ?? null) !== 'absent'
-            || ! array_all(self::Packages, static fn (string $package): bool => ($live[$package]['coordinate'] ?? null) === $versions[$package])) {
+            || ($live['metrics-folder']['state'] ?? null) !== 'absent' || ($live['certificate-folder']['state'] ?? null) !== 'absent') {
+            return null;
+        }
+        $versions = app(RustEngineWorker::class)->metricsPackageVersions($node->id);
+        if ($versions === null || ! array_all(self::Packages, static fn (string $package): bool => isset($versions[$package]) && $versions[$package] !== '')) {
             return null;
         }
         try {

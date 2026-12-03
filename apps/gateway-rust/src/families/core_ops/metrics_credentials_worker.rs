@@ -9,7 +9,7 @@ use tokio::sync::Mutex;
 use super::metrics_credentials_reset::{GatewayGrafana, Rotation, rotate};
 
 pub(super) const ACTIVE_KEY: &str = "metrics.grafana.admin_password";
-const PENDING_KEY: &str = "metrics.grafana.pending_admin_password";
+pub(super) const PENDING_KEY: &str = "metrics.grafana.pending_admin_password";
 const PLAN: &str = "metrics.credentials_reset";
 static ROTATION: Mutex<()> = Mutex::const_new(());
 

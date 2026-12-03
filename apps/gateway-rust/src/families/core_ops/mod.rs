@@ -1,3 +1,6 @@
+pub(crate) mod metrics_credential_admission;
+mod metrics_credentials_http;
+mod metrics_packages;
 mod metrics_credentials_reset;
 mod metrics_credentials_worker;
 mod metrics_disable;
@@ -35,6 +38,7 @@ pub(crate) fn register(routing: &mut Routing) {
             firewall_remove::remove,
         );
         route.get("/v1/firewall-rules", firewall_list::list);
+        route.post("/v1/metrics/credentials/reset", metrics_credentials_http::reset);
         route.post("/v1/websocket-apps", websocket_admission::public_create);
         route.post(
             "/v1/websocket-apps/{app}/rotate",
