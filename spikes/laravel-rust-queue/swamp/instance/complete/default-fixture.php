@@ -13,6 +13,7 @@ use App\Infrastructure\Swamp\SwampConnection;
 use App\Models\Instance;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Models\Process;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Support\Facades\DB;
 
@@ -100,16 +101,18 @@ if ($action === 'capabilities') {
     exit;
 }
 
-if (in_array($action, ['queued-completion', 'cancelled-completion'], true)) {
+if (in_array($action, ['queued-completion', 'cancelled-completion', 'composed-ready', 'composed-outcome'], true)) {
     $admission = json_decode(file_get_contents($base.'/admitted.json'), true, flags: JSON_THROW_ON_ERROR);
     $cloneId = (int) $admission['default_instance_id'] + 1;
     $create = Operation::query()->findOrFail((int) $argv[3]);
     $childId = $create->result['completion_operation_id'] ?? null;
     $clone = Instance::query()->with('runtime')->findOrFail($cloneId);
     $runtime = $clone->runtime;
+    $composed = str_starts_with($action, 'composed-');
+    $settled = $action === 'composed-outcome';
     if ($create->kind !== 'instance.create' || $create->status->value !== 'succeeded'
-        || $create->target_id !== $cloneId || ($create->result['services'] ?? null) !== 'seed'
-        || ! is_int($childId) || $clone->status->value !== 'source_resolved'
+        || $create->target_id !== $cloneId || (! $composed && ($create->result['services'] ?? null) !== 'seed')
+        || ! is_int($childId) || $clone->status->value !== ($settled ? 'active' : 'source_resolved')
         || $runtime === null || $runtime->clone_source_instance_id !== $admission['default_instance_id']
         || $runtime->power_state->value !== 'running' || $runtime->incus_project !== 'orbit-instances'
         || $runtime->t3_port === null || $runtime->fleet_start_pending) {
@@ -117,14 +120,33 @@ if (in_array($action, ['queued-completion', 'cancelled-completion'], true)) {
     }
 
     $child = Operation::query()->findOrFail($childId);
-    $queued = $action === 'queued-completion';
+    $queued = in_array($action, ['queued-completion', 'composed-ready'], true);
     if ($child->kind !== 'instance.complete' || $child->target_id !== $cloneId
         || $child->node_id !== $create->node_id || ($child->input['create_operation_id'] ?? null) !== $create->id
-        || $child->status->value !== ($queued ? 'queued' : 'cancelled')
-        || ($child->state['swamp_run_id'] ?? null) !== null
+        || $child->status->value !== ($settled ? 'succeeded' : ($queued ? 'queued' : 'cancelled'))
+        || (! $settled && ($child->state['swamp_run_id'] ?? null) !== null)
         || $child->lock_key !== ($queued ? 'instance:'.$cloneId : null)
         || DB::table('operation_engine_steps')->where('operation_id', $childId)->exists()) {
         exit(3);
+    }
+    if ($composed) {
+        $members = $child->input['direct_provisioning']['container']['processes'] ?? [];
+        $member = $members[0] ?? [];
+        $unit = $member['name'] ?? '';
+        $id = $member['id'] ?? null;
+        $process = is_int($id) ? Process::query()->find($id) : null;
+        if (count($members) !== 1 || ! is_string($unit) || preg_match('/\Aorbit-process-[a-zA-Z0-9._-]+[.]service\z/', $unit) !== 1
+            || $process?->owner_id !== $cloneId || $process->desired_state->value !== 'running'
+            || ! is_string($member['content'] ?? null) || ! str_contains($member['content'], '/usr/bin/sleep')
+            || ($settled && ($process->status->value !== 'active' || $clone->first_setup_pending
+                || ($child->result['ready'] ?? false) !== true
+                || preg_match('/\A[a-f0-9-]{36}\z/', (string) ($child->state['swamp_run_id'] ?? '')) !== 1))) {
+            exit(3);
+        }
+        echo json_encode(['clone_id' => $cloneId, 'completion_id' => $childId, 'unit' => $unit,
+            'unit_sha256' => hash('sha256', $member['content']), 'run_id' => $child->state['swamp_run_id'] ?? null],
+            JSON_THROW_ON_ERROR);
+        exit;
     }
     echo json_encode(['clone_id' => $cloneId, 'completion_id' => $childId, 't3_port' => $runtime->t3_port], JSON_THROW_ON_ERROR);
     exit;

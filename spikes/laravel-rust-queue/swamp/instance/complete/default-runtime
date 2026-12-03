@@ -148,10 +148,44 @@ if [[ $phase == services ]]; then
     exit 1
 fi
 
-[[ $phase =~ ^(create|deploy|clone|cancel-first-completion|retry)$ ]]
+[[ $phase =~ ^(create|deploy|clone|cancel-first-completion|retry|composed-definition|composed-complete)$ ]]
 field() {
     python3 -c 'import json,sys; value=json.load(sys.stdin); print(value[sys.argv[1]])' "$1"
 }
+if [[ $phase == composed-definition ]]; then
+    project=$(field project_id <"$base/admitted.json")
+    [[ $project =~ ^[1-9][0-9]*$ ]]
+    response=$(api -H 'Content-Type: application/json' -w '%{http_code}' -o "$base/composed-definition.json" \
+        -d '{"name":"complete-proof","environments":["development"],"spec":{"runtime":"systemd","command":["/usr/bin/sleep","infinity"]}}' \
+        "http://127.0.0.1:18431/api/v1/projects/$project/process-definitions")
+    [[ $response == 201 ]]
+    touch "$base/composed"
+    exit
+fi
+
+if [[ $phase == composed-complete ]]; then
+    [[ -f $base/composed ]]
+    original=$(field clone_operation_id <"$base/clone-admitted.json")
+    fixture_php composed-ready "$original" >"$base/composed-ready.json"
+    ao=$(field completion_id <"$base/composed-ready.json")
+    di=$(field clone_id <"$base/composed-ready.json")
+    [[ $ao =~ ^[1-9][0-9]*$ && $di =~ ^[1-9][0-9]*$ ]]
+    echo composed-dispatch >"$base/stage"
+    php artisan queue:work gateway --queue=operation-starts --stop-when-empty --tries=1 --timeout=150 >"$base/composed-dispatch.log" 2>&1
+    echo composed-settle >"$base/stage"
+    for _ in {1..120}; do
+        fixture_php settle >>"$base/composed-settle.log" 2>&1
+        fixture_php state "$ao" >"$base/composed-state.json"
+        status=$(field status <"$base/composed-state.json")
+        if [[ $status == succeeded ]]; then
+            fixture_php composed-outcome "$original"
+            exit
+        fi
+        [[ $status =~ ^(queued|running|waiting)$ ]] || { cat "$base/composed-state.json" >&2; exit 1; }
+        sleep 2
+    done
+    exit 1
+fi
 if [[ $phase == retry ]]; then
     echo retry-request >"$base/stage"
     [[ -f $base/first-completion.json ]]
@@ -245,7 +279,11 @@ for _ in {1..240}; do
     case $status in
         succeeded)
             if [[ $phase == clone ]]; then
-                fixture_php queued-completion "$ao"
+                if [[ -f $base/composed ]]; then
+                    fixture_php composed-ready "$ao"
+                else
+                    fixture_php queued-completion "$ao"
+                fi
                 exit
             fi
             python3 -c 'import json,re,sys; d=json.load(sys.stdin); assert re.fullmatch(r"[a-f0-9-]{36}",d["run_id"]); print(json.dumps({**d,"instance_id":int(sys.argv[1]),"operation_id":int(sys.argv[2])}))' "$iid" "$ao" <"$base/$phase-state.json"
