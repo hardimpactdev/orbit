@@ -114,8 +114,10 @@ pub(super) async fn evidence(
         let setting = settings.iter().find(|setting| setting.key == key)?;
         if setting.is_secret {
             encrypter.decrypt_string(&setting.value).ok()
-        } else {
+        } else if key == "github.app" {
             Some(setting.value.clone())
+        } else {
+            None
         }
     };
     let app = value("github.app").and_then(|value| serde_json::from_str::<Value>(&value).ok());
@@ -251,7 +253,10 @@ async fn observe(
             ))
             .json(&json!({"repositories":[name], "permissions":{permission:"read"}}))
     };
-    let Some(token) = send(mint("pull_requests"), jwt).await.and_then(token) else {
+    let Some(token) = send(mint("pull_requests"), jwt)
+        .await
+        .and_then(|reply| read_token(&reply, "pull_requests"))
+    else {
         return unreadable();
     };
     let Some(pull) = send(client.get(format!("{base}/pulls/{number}")), &token).await else {
@@ -266,7 +271,10 @@ async fn observe(
             "The pull request head is not the admitted head.",
         );
     }
-    let Some(check_token) = send(mint("checks"), jwt).await.and_then(self::token) else {
+    let Some(check_token) = send(mint("checks"), jwt)
+        .await
+        .and_then(|reply| read_token(&reply, "checks"))
+    else {
         return check_refusal("unreadable");
     };
     let mut runs = Vec::new();
@@ -355,7 +363,18 @@ async fn send(request: reqwest::RequestBuilder, token: &str) -> Option<Value> {
         .ok()
 }
 
-fn token(reply: Value) -> Option<String> {
+fn read_token(reply: &Value, permission: &str) -> Option<String> {
+    let expires: jiff::Timestamp = reply["expires_at"].as_str()?.parse().ok()?;
+    let lifetime = expires.as_second() - jiff::Timestamp::now().as_second();
+    let grants = reply["permissions"].as_object()?;
+    if !(1..=3600).contains(&lifetime)
+        || reply["permissions"][permission] != "read"
+        || grants
+            .iter()
+            .any(|(name, level)| (name != permission && name != "metadata") || level != "read")
+    {
+        return None;
+    }
     reply["token"]
         .as_str()
         .filter(|token| !token.is_empty())
@@ -432,6 +451,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn read_grant_requires_short_expiry_and_only_requested_access() {
+        let now = jiff::Timestamp::now().as_second();
+        let expiry = |seconds| {
+            jiff::Timestamp::from_second(now + seconds)
+                .unwrap()
+                .to_string()
+        };
+        let mut reply = json!({
+            "token": "fixture",
+            "permissions": {"checks": "read", "metadata": "read"},
+            "expires_at": expiry(1800),
+        });
+        assert!(read_token(&reply, "checks").is_some());
+        assert!(read_token(&reply, "pull_requests").is_none());
+        reply["permissions"]["contents"] = json!("write");
+        assert!(read_token(&reply, "checks").is_none());
+        reply["permissions"] = json!({"checks": "read"});
+        for seconds in [-1, 7200] {
+            reply["expires_at"] = json!(expiry(seconds));
+            assert!(read_token(&reply, "checks").is_none());
+        }
+    }
+
     #[tokio::test]
     async fn forge_evidence_uses_separate_read_grants_and_returns_only_public_facts() {
         use laravel::axum::{
@@ -457,7 +500,13 @@ mod tests {
                     "checks" => "fixture-check-read",
                     _ => panic!("unexpected grant"),
                 };
-                Json(json!({"token": issued}))
+                Json(json!({
+                    "token": issued,
+                    "permissions": permissions,
+                    "expires_at": jiff::Timestamp::from_second(
+                        jiff::Timestamp::now().as_second() + 1800
+                    ).unwrap().to_string()
+                }))
             }))
             .route("/repos/Orbit/Project/pulls/3", get(|headers: HeaderMap| async move {
                 assert!(headers.get("authorization").is_some_and(|header| header == "Bearer fixture-pull-read"));
