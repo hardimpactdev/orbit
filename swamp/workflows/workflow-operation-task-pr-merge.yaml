@@ -1,7 +1,7 @@
 id: 129e8c85-7b81-4202-bc2c-3e463c51160b
 name: operation-task-pr-merge
 autoContinue: false
-description: Squash one admitted pull request, a task pull request or one that no Task group watches, on its expected head with native GitHub commands.
+description: Squash or enqueue one admitted pull request, a task pull request or one that no Task group watches, on its expected head with native GitHub commands.
 inputs:
   type: object
   properties:
@@ -36,6 +36,16 @@ inputs:
           type: string
           minLength: 1
           pattern: ^[a-f0-9]{40}$
+        merge_mode:
+          type: string
+          enum:
+          - squash
+          - enqueue
+          description: Admitted merge mode; omitted by Project intents, which default to squash.
+        base_ref:
+          type: string
+          minLength: 1
+          description: Admitted pull request base branch ref.
       required:
       - node_id
       - project_id
@@ -99,14 +109,112 @@ jobs:
       methodName: execute
       inputs:
         run: |
-          timeout 60 gh api --method PUT "$ORBIT_PATH" -f merge_method=squash -f sha="$ORBIT_HEAD"
+          set -euo pipefail
+          case "${ORBIT_MERGE_MODE:-}" in
+            squash)
+              timeout 60 gh api --method PUT "$ORBIT_PATH" -f merge_method=squash -f sha="$ORBIT_HEAD"
+              ;;
+            enqueue)
+              pr_json="$(timeout 60 gh api "repos/${ORBIT_REPOSITORY}/pulls/${ORBIT_PR_NUMBER}")"
+              pr_node_id="$(printf '%s' "$pr_json" | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          if not isinstance(data, dict):
+              sys.stderr.write("invalid pull request response\n")
+              sys.exit(1)
+          node_id = data.get("node_id")
+          if not isinstance(node_id, str) or not node_id.strip():
+              sys.stderr.write("missing pull request node_id\n")
+              sys.exit(1)
+          sys.stdout.write(node_id)
+          ')"
+              query="$(cat <<'GRAPHQL'
+          mutation($pullRequestId: ID!, $expectedHeadOid: GitObjectID!) {
+            enqueuePullRequest(input: {pullRequestId: $pullRequestId, expectedHeadOid: $expectedHeadOid}) {
+              mergeQueueEntry {
+                id
+                state
+                headCommit { oid }
+                pullRequest { id number }
+              }
+            }
+          }
+          GRAPHQL
+          )"
+              enqueue_json="$(timeout 60 gh api graphql -f query="$query" -f pullRequestId="$pr_node_id" -f expectedHeadOid="$ORBIT_HEAD")"
+              printf '%s' "$enqueue_json" | ORBIT_PR_NODE_ID="$pr_node_id" python3 -c '
+          import json, os, sys
+          raw = sys.stdin.read()
+          try:
+              payload = json.loads(raw)
+          except Exception as exc:
+              sys.stderr.write(f"invalid enqueue response JSON: {exc}\n")
+              sys.exit(1)
+          if not isinstance(payload, dict):
+              sys.stderr.write("invalid enqueue response object\n")
+              sys.exit(1)
+          errors = payload.get("errors")
+          if isinstance(errors, list) and len(errors) > 0:
+              messages = [str(e.get("message", e)) if isinstance(e, dict) else str(e) for e in errors]
+              sys.stderr.write("enqueuePullRequest rejected: " + "; ".join(messages) + "\n")
+              sys.exit(1)
+          data = payload.get("data")
+          enq = data.get("enqueuePullRequest") if isinstance(data, dict) else None
+          entry = enq.get("mergeQueueEntry") if isinstance(enq, dict) else None
+          if not isinstance(entry, dict):
+              sys.stderr.write("enqueuePullRequest missing mergeQueueEntry\n")
+              sys.exit(1)
+          entry_id = entry.get("id")
+          state = entry.get("state")
+          if not isinstance(entry_id, str) or not entry_id.strip():
+              sys.stderr.write("enqueuePullRequest missing mergeQueueEntry.id\n")
+              sys.exit(1)
+          if not isinstance(state, str) or not state.strip():
+              sys.stderr.write("enqueuePullRequest missing mergeQueueEntry.state\n")
+              sys.exit(1)
+          expected_head = os.environ["ORBIT_HEAD"]
+          head_commit = entry.get("headCommit")
+          if isinstance(head_commit, dict) and isinstance(head_commit.get("oid"), str) and head_commit["oid"]:
+              actual_head = head_commit["oid"]
+              if actual_head != expected_head:
+                  sys.stderr.write(f"enqueuePullRequest head mismatch: {actual_head} != {expected_head}\n")
+                  sys.exit(1)
+          expected_pr = int(os.environ["ORBIT_PR_NUMBER"])
+          pr_obj = entry.get("pullRequest")
+          if isinstance(pr_obj, dict) and pr_obj.get("number") is not None:
+              actual_pr = int(pr_obj["number"])
+              if actual_pr != expected_pr:
+                  sys.stderr.write(f"enqueuePullRequest PR mismatch: {actual_pr} != {expected_pr}\n")
+                  sys.exit(1)
+          receipt = {
+              "queued": True,
+              "merged": False,
+              "status": "pending",
+              "repository": os.environ["ORBIT_REPOSITORY"],
+              "pull_request_number": expected_pr,
+              "pull_request_id": os.environ["ORBIT_PR_NODE_ID"],
+              "head_sha": expected_head,
+              "queue_entry_id": entry_id,
+              "queue_state": state,
+          }
+          sys.stdout.write(json.dumps(receipt) + "\n")
+          '
+              ;;
+            *)
+              printf 'unsupported merge_mode: %s\n' "${ORBIT_MERGE_MODE:-}" >&2
+              exit 1
+              ;;
+          esac
         env:
           GH_TOKEN: ${{ vault.get(inputs.execution_secrets.write_token.vault, inputs.execution_secrets.write_token.key) }}
           GH_CONFIG_DIR: ${{ "/tmp/orbit-pr-merge-" + run.id + "-gh" }}
           GH_PROMPT_DISABLED: '1'
           GH_NO_UPDATE_NOTIFIER: '1'
+          ORBIT_REPOSITORY: ${{ inputs.intent.repository }}
+          ORBIT_PR_NUMBER: ${{ string(inputs.intent.pr_number) }}
           ORBIT_PATH: ${{ "repos/" + inputs.intent.repository + "/pulls/" + string(inputs.intent.pr_number) + "/merge" }}
           ORBIT_HEAD: ${{ inputs.intent.head_sha }}
+          ORBIT_MERGE_MODE: '${{ "merge_mode" in inputs.intent && inputs.intent.merge_mode != null ? inputs.intent.merge_mode : "squash" }}'
     dependsOn:
     - step: Mint the token
       condition:
