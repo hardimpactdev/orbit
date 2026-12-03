@@ -103,7 +103,7 @@ try {
         $environment['ORBIT_RUST_BROADCAST_PROJECTOR'], $environment['ORBIT_RUST_BROADCAST_PHP'],
         $environment['ORBIT_SWAMP_RUN_TOKEN'], $environment['ORBIT_SWAMP_READ_TOKEN'],
         $environment['ORBIT_RUST_SWAMP_ENVIRONMENT'], $environment['ORBIT_RUST_CADDY_PROVIDER'],
-        $environment['ORBIT_RUST_CADDY_PHP']);
+        $environment['ORBIT_RUST_CADDY_PHP'], $environment['SWAMP_SERVER_TOKEN']);
     $environment = array_replace($environment, [
         'DB_DATABASE' => config()->string('database.connections.sqlite.database'),
         'ORBIT_ENGINE_KINDS' => implode(',', config()->array('orbit.engine.kinds')),
@@ -122,6 +122,7 @@ try {
         $environment['ORBIT_RUST_BROADCAST_PHP'] = PHP_BINARY;
     }
     if ($command === 'serve') {
+        unset($environment['SWAMP_SERVER_TOKEN_FILE']);
         $environment['ORBIT_RUST_LISTEN_SOCKET'] = config()->string('orbit.rust_socket');
     } else {
         $layout = $app->make(GatewayReleaseLayout::class);
@@ -132,6 +133,9 @@ try {
             : $layout->environmentPath();
         $environment['ORBIT_SWAMP_ADDRESS'] = config()->string('swamp.address');
         $environment['ORBIT_SWAMP_CA_PATH'] = config()->string('swamp.ca_path');
+        $environment['SWAMP_SERVE_URL'] ??= 'wss://'.config()->string('swamp.address');
+        $environment['SWAMP_CA_CERT'] ??= config()->string('swamp.ca_path');
+        $environment['SWAMP_SERVER_TOKEN_FILE'] ??= '/home/orbit/.config/swamp/serve-driver-token';
         $environment['ORBIT_ANALYTICS_PLAUSIBLE_VERSION'] = config()->string('orbit.analytics.plausible_version');
         $environment['ORBIT_RUST_RECEIPT_PLANS'] = implode(',', config()->array('orbit.rust_receipt_plans'));
         $environment['APP_KEY'] = config()->string('app.key');

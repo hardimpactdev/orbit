@@ -26,10 +26,13 @@ enum Action {
 
 /// Called after replication-slot preflight and before the removal write transaction.
 pub async fn cleanup(instance: i64) -> laravel::Result<Option<Answer>> {
+    let Ok(worker) = laravel::resolve::<swamp_schedule::Worker>().await else {
+        return Ok(Some(unavailable("The Schedule runtime is unavailable.")));
+    };
     cleanup_with(instance, async |action, id| match action {
-        Action::RemoveTrigger => swamp_schedule::remove_trigger(id).await,
-        Action::DeleteWorkflow => swamp_schedule::delete_workflow(id).await,
-        Action::DeleteCommand => swamp_schedule::delete_command(id).await,
+        Action::RemoveTrigger => worker.remove_trigger(id).await,
+        Action::DeleteWorkflow => worker.delete_workflow(id).await,
+        Action::DeleteCommand => worker.delete_command(id).await,
     })
     .await
 }
@@ -122,6 +125,13 @@ mod tests {
             }
 
             let calls = RefCell::new(Vec::new());
+            assert_eq!(cleanup(41).await?.unwrap().2, Some(UNAVAILABLE));
+            assert_eq!(
+                db.query("select count(*) from schedules where status='active'")
+                    .scalar::<i64>()
+                    .await?,
+                Some(4)
+            );
             let failed = cleanup_with(41, async |action, id| {
                 calls.borrow_mut().push((action, id.to_owned()));
                 action != Action::DeleteWorkflow

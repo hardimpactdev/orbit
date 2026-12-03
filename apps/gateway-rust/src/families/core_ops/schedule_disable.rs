@@ -183,7 +183,19 @@ async fn admit(
         };
         command_hash
     } else {
-        if !crate::swamp_schedule::remove_trigger(&id).await {
+        let response = crate::credential_admission::post(
+            crate::swamp_schedule::REMOVE_TRIGGER,
+            &id,
+            std::time::Duration::from_secs(12),
+        )
+        .await;
+        let removed = match response {
+            Some(response) if response.status().is_success() => {
+                response.json::<bool>().await.unwrap_or(false)
+            }
+            _ => false,
+        };
+        if !removed {
             return Ok(Err(error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "swamp.schedule_publish_unavailable",

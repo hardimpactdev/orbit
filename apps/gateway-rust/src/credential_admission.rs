@@ -103,7 +103,11 @@ pub(crate) enum Operation {
     },
 }
 
-pub(crate) async fn send(request: &Request) -> Option<Answer> {
+pub(crate) async fn post(
+    path: &str,
+    body: &impl Serialize,
+    timeout: Duration,
+) -> Option<reqwest::Response> {
     let Some(socket) = std::env::var_os("ORBIT_RUST_ENGINE_SOCKET").filter(|p| !p.is_empty())
     else {
         eprintln!("Credential admission socket is unconfigured");
@@ -113,21 +117,26 @@ pub(crate) async fn send(request: &Request) -> Option<Answer> {
         .unix_socket(std::path::PathBuf::from(socket))
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(8))
+        .timeout(timeout)
         .build()
     else {
         eprintln!("Could not configure the credential admission client");
         return None;
     };
     let Ok(response) = client
-        .post(format!("http://127.0.0.1{PATH}"))
-        .json(request)
+        .post(format!("http://127.0.0.1{path}"))
+        .json(body)
         .send()
         .await
     else {
         eprintln!("Credential admission worker did not answer");
         return None;
     };
+    Some(response)
+}
+
+pub(crate) async fn send(request: &Request) -> Option<Answer> {
+    let response = post(PATH, request, Duration::from_secs(8)).await?;
     let status = response.status();
     match response.json().await {
         Ok(body) => Some((status, body, None)),

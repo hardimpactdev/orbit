@@ -686,6 +686,9 @@ fn main() -> ExitCode {
             config.server.port = http_port;
         })
         .with_services(move |services| {
+            if worker {
+                services.singleton(|_| async { Ok::<_, laravel::Error>(swamp_schedule::Worker) });
+            }
             if worker
                 && let (Some(environment), Ok(address), Some(ca)) = (
                     std::env::var_os("ORBIT_RUST_SWAMP_ENVIRONMENT"),
@@ -744,6 +747,10 @@ fn main() -> ExitCode {
                 routing.routes(|route| {
                     route.post("/engine/event", engine_worker::event);
                     route.post(credential_admission::PATH, credential_admission::admit);
+                    route.post(
+                        swamp_schedule::REMOVE_TRIGGER,
+                        swamp_schedule::remove_trigger,
+                    );
                     route.post(
                         "/engine/metrics/packages",
                         families::core_ops::metrics_packages::qualify,

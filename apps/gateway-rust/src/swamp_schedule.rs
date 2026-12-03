@@ -5,33 +5,54 @@ use std::{process::Stdio, time::Duration};
 use serde_json::Value;
 use tokio::{io::AsyncReadExt, process::Command};
 
-pub(crate) async fn remove_trigger(id: &str) -> bool {
-    let workflow = format!("schedule-{id}");
-    run(&["workflow", "trigger", "remove", &workflow], None).await
+pub(crate) const REMOVE_TRIGGER: &str = "/engine/schedule/remove-trigger";
+
+/// Registered exclusively on the private engine worker.
+pub(crate) struct Worker;
+
+pub(crate) async fn remove_trigger(
+    laravel::axum::Json(id): laravel::axum::Json<uuid::Uuid>,
+) -> laravel::axum::Json<bool> {
+    laravel::axum::Json(match laravel::resolve::<Worker>().await {
+        Ok(worker) => worker.remove_trigger(&id.to_string()).await,
+        Err(_) => false,
+    })
 }
 
-pub(crate) async fn delete_workflow(id: &str) -> bool {
-    let workflow = format!("schedule-{id}");
-    run(
-        &["workflow", "delete", &workflow, "--force"],
-        Some(&workflow),
-    )
-    .await
-}
+impl Worker {
+    pub(crate) async fn remove_trigger(&self, id: &str) -> bool {
+        let workflow = format!("schedule-{id}");
+        self.run(&["workflow", "trigger", "remove", &workflow], None)
+            .await
+    }
 
-pub(crate) async fn delete_command(id: &str) -> bool {
-    let command = format!("schedule-command-{id}");
-    run(
-        &[
-            "vault",
-            "delete",
-            "orbit-control-inputs",
-            &command,
-            "--force",
-        ],
-        None,
-    )
-    .await
+    pub(crate) async fn delete_workflow(&self, id: &str) -> bool {
+        let workflow = format!("schedule-{id}");
+        self.run(
+            &["workflow", "delete", &workflow, "--force"],
+            Some(&workflow),
+        )
+        .await
+    }
+
+    pub(crate) async fn delete_command(&self, id: &str) -> bool {
+        let command = format!("schedule-command-{id}");
+        self.run(
+            &[
+                "vault",
+                "delete",
+                "orbit-control-inputs",
+                &command,
+                "--force",
+            ],
+            None,
+        )
+        .await
+    }
+
+    async fn run(&self, args: &[&str], deleting_workflow: Option<&str>) -> bool {
+        run(args, deleting_workflow).await
+    }
 }
 
 async fn run(args: &[&str], deleting_workflow: Option<&str>) -> bool {
