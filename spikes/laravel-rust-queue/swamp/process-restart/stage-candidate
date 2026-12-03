@@ -38,8 +38,8 @@ release="$base/$name"
         printf 'server_sha=%s\nworker_sha=%s\n' "$binary_sha" "$binary_sha"
         cat <<'LAUNCH'
 export ORBIT_ENGINE_KINDS=process.restart
-export ORBIT_RUST_PROCESS_SOCKET="$D/private/process.sock" ORBIT_RUST_ENGINE_SOCKET="$D/private/engine.sock"
-handler_socket=$ORBIT_RUST_PROCESS_SOCKET
+export ORBIT_RUST_FAMILIES=process ORBIT_RUST_SOCKET="$D/private/process.sock" ORBIT_RUST_ENGINE_SOCKET="$D/private/engine.sock"
+handler_socket=$ORBIT_RUST_SOCKET
 server=(env SPIKE_PROCESS_SOCKET="$handler_socket" SPIKE_TRACE_FAMILY_INGRESS=1 "$release/gateway" serve)
 worker=(env SPIKE_TRACE_ENGINE_DELIVERIES=1 "$release/gateway" engine:worker)
 LAUNCH

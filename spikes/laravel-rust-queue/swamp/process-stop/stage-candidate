@@ -37,7 +37,7 @@ jq -e --arg gateway "$gateway" --arg sdk "$sdk" --arg commit "$commit" '
     .launch.shared_environment.SPIKE_NATS_SEED_FILE == "$D/keys/user" and
     .launch.shared_environment.DB_DATABASE == "$D/gateway.sqlite" and
     .launch.shared_environment.SPIKE_NATIVE_DB == "$D/native.sqlite" and
-    .launch.php_environment == {"ORBIT_RUST_PROCESS_SOCKET":"$D/private/process.sock","ORBIT_RUST_ENGINE_SOCKET":"$D/private/engine.sock"} and
+    .launch.php_environment == {"ORBIT_RUST_FAMILIES":"process","ORBIT_RUST_SOCKET":"$D/private/process.sock","ORBIT_RUST_ENGINE_SOCKET":"$D/private/engine.sock"} and
     .launch.server == {"args":["serve"],"environment":{"SPIKE_PROCESS_SOCKET":"$D/private/process.sock","SPIKE_TRACE_FAMILY_INGRESS":"1"}} and
     .launch.worker == {"args":["engine:worker"],"environment":{"ORBIT_RUST_ENGINE_SOCKET":"$D/private/engine.sock","SPIKE_TRACE_ENGINE_DELIVERIES":"1"}} and
     .launch.php_subscriber == ["php","artisan","orbit:engine-consume"] and
@@ -57,8 +57,8 @@ archive_sha=$(jq -er '.source_archive.sha256 | select(test("^[0-9a-f]{64}$"))' "
         printf 'server_sha=%s\nworker_sha=%s\n' "$binary_sha" "$binary_sha"
         cat <<'LAUNCH'
 export ORBIT_ENGINE_KINDS=process.start,process.stop
-export ORBIT_RUST_PROCESS_SOCKET="$D/private/process.sock" ORBIT_RUST_ENGINE_SOCKET="$D/private/engine.sock"
-handler_socket=$ORBIT_RUST_PROCESS_SOCKET
+export ORBIT_RUST_FAMILIES=process ORBIT_RUST_SOCKET="$D/private/process.sock" ORBIT_RUST_ENGINE_SOCKET="$D/private/engine.sock"
+handler_socket=$ORBIT_RUST_SOCKET
 server=(env SPIKE_PROCESS_SOCKET="$handler_socket" SPIKE_TRACE_FAMILY_INGRESS=1 "$release/gateway" serve)
 worker=(env SPIKE_TRACE_ENGINE_DELIVERIES=1 "$release/gateway" engine:worker)
 LAUNCH

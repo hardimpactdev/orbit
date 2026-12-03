@@ -66,6 +66,25 @@ release_runtime() (
 )
 check_release() { src bin/gateway-release-check | bash -se -- "$@"; }
 private_ready() { check_release "$sha" "$(ctl address gateway "$id")"; }
+rust_release_policy() {
+  # Positional parameters are expanded by the guest shell.
+  # shellcheck disable=SC2016
+  user "$1" sh -ec 'cd "$1"; exec "$2" "$3" check-release' rust-release "$app" "$runtime/php/8.5/bin/php" \
+    "$checkout/swamp/ansible/files/gateway-web/orbit-gateway-rust-start.php"
+}
+start_rust() {
+  local machine=$1 action=$2 policy
+  policy=$(rust_release_policy "$machine") || fail 'Rust Gateway configuration check failed'
+  case "$policy" in
+    required) enter "$machine" systemctl "$action" "${rust_units[@]}" || fail 'enabled Rust Gateway failed readiness' ;;
+    optional)
+      if ! enter "$machine" systemctl "$action" "${rust_units[@]}"; then
+        printf '%s\n' 'Gateway release continuing with PHP: optional Rust Gateway failed to start' >&2
+      fi
+      ;;
+    *) fail 'invalid Rust Gateway readiness policy' ;;
+  esac
+}
 verify_candidate() {
   local bind_changed=$1 desired cached fresh
   /usr/local/libexec/orbit-gateway-environment refresh
@@ -74,11 +93,12 @@ verify_candidate() {
   if [[ $desired != "$cached" || $bind_changed == true ]] || ! enter "$candidate" systemctl is-active --quiet orbit-gateway-web.service; then
     user "$candidate" rm -f -- "$root/.gateway-env-digest"
     fresh=$(set -e; cache_config "$candidate")
-    enter "$candidate" systemctl restart "${rust_units[@]}"
+    start_rust "$candidate" restart
     enter "$candidate" systemctl restart orbit-gateway-web.service
     printf '%s\n' "$fresh" | user "$candidate" tee "$root/.gateway-env-digest" >/dev/null
+  else
+    start_rust "$candidate" start
   fi
-  enter "$candidate" systemctl start "${rust_units[@]}"
   private_ready
   # The child interpreter expands this program.
   # shellcheck disable=SC2016
@@ -899,6 +919,7 @@ case "$action" in
     enter "$prep" systemctl daemon-reload
     user "$prep" rm -f -- "$root/.gateway-env-digest"
     cache_config "$prep" >/dev/null
+    rust_release_policy "$prep" >/dev/null || fail 'Rust Gateway configuration check failed during prepare'
     /usr/local/libexec/orbit-gateway-unit apply-preparation "$operation" >&2
     grants "$prep"
     ;;

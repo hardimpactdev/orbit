@@ -2,12 +2,13 @@
 
 declare(strict_types=1);
 
+use App\Domain\Operations\RustGatewayRouting;
 use App\Infrastructure\Engine\GatewayBus;
 use Illuminate\Contracts\Console\Kernel;
 
 try {
     $command = $argv[1] ?? '';
-    if (! in_array($command, ['serve', 'engine:worker'], true)) {
+    if (! in_array($command, ['serve', 'engine:worker', 'check-release'], true)) {
         throw new RuntimeException('Invalid Rust Gateway service command.');
     }
 
@@ -15,13 +16,29 @@ try {
     $app = require 'bootstrap/app.php';
     $app->make(Kernel::class)->bootstrap();
 
-    $address = GatewayBus::address();
-    if ($address === null || GatewayBus::seed() === '') {
-        throw new RuntimeException('Gateway machine bus is unconfigured.');
+    if ($command === 'check-release' && RustGatewayRouting::enabledFamilies() === []) {
+        echo "optional\n";
+        exit(0);
     }
+
     $signingKey = config('orbit.executor.signing_key');
     if (! is_string($signingKey) || $signingKey === '') {
-        throw new RuntimeException('Gateway signing key is unconfigured.');
+        fwrite(STDERR, "Gateway Rust needs ORBIT_EXECUTOR_SIGNING_KEY.\n");
+        exit(1);
+    }
+    if (GatewayBus::seed() === '') {
+        fwrite(STDERR, "Gateway Rust needs ORBIT_NATS_SEED.\n");
+        exit(1);
+    }
+    if ($command === 'check-release') {
+        echo "required\n";
+        exit(0);
+    }
+
+    $address = GatewayBus::address();
+    if ($address === null) {
+        fwrite(STDERR, "Gateway Rust needs an active Gateway WireGuard address.\n");
+        exit(1);
     }
     $runtime = getenv('RUNTIME_DIRECTORY');
     if ($runtime === false) {

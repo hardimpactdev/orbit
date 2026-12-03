@@ -60,7 +60,7 @@ manifest = {
                                'SPIKE_NATS_URL': 'nats://10.231.0.1:14222', 'SPIKE_NATS_SEED_FILE': '$D/keys/user',
                                'ORBIT_EXECUTOR_SIGNING_KEY': 'Provided by the disposable fixture environment',
                                'ORBIT_ENGINE_KINDS': 'process.start,process.stop'},
-        'php_environment': {'ORBIT_RUST_PROCESS_SOCKET': '$D/private/process.sock', 'ORBIT_RUST_ENGINE_SOCKET': '$D/private/engine.sock'},
+        'php_environment': {'ORBIT_RUST_FAMILIES': 'process', 'ORBIT_RUST_SOCKET': '$D/private/process.sock', 'ORBIT_RUST_ENGINE_SOCKET': '$D/private/engine.sock'},
         'server': {'args': ['serve'], 'environment': {'SPIKE_PROCESS_SOCKET': '$D/private/process.sock', 'SPIKE_TRACE_FAMILY_INGRESS': '1'}},
         'worker': {'args': ['engine:worker'], 'environment': {'ORBIT_RUST_ENGINE_SOCKET': '$D/private/engine.sock', 'SPIKE_TRACE_ENGINE_DELIVERIES': '1'}},
         'php_subscriber': ['php', 'artisan', 'orbit:engine-consume'],
