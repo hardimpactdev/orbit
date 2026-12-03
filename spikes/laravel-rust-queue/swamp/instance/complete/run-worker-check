@@ -4,7 +4,7 @@ umask 077
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 repo=$(git -C "$here" rev-parse --show-toplevel)
 mode=${1:-check}
-[[ $# -le 1 && $mode =~ ^(check|default|clone)$ ]]
+[[ $# -le 1 && $mode =~ ^(check|default|clone|r5-php|r5-rust)$ ]]
 revision=$(git -C "$here" rev-parse --verify "${MIG_GATEWAY_REVISION:-HEAD}^{commit}")
 exec 9>/run/lock/mig-instance-fleet-proof.lock
 flock -w 60 9
@@ -98,10 +98,11 @@ cleanup() {
     fi
     if (( status == 0 )); then
         jq -n --arg revision "$revision" --argjson first_id "$high_id" \
-            --argjson create "${create:-null}" --argjson deploy "${deploy:-null}" --argjson clone "${clone:-null}" \
+            --argjson create "${create:-null}" --argjson deploy "${deploy:-null}" --argjson clone "${clone:-null}" --argjson retry "${retry:-null}" \
             '{stock_revision:$revision,worker_ssh_passed:true,shared_instance_present:true,first_unused_fixture_id:$first_id,leftovers:0}
                 + (if $create == null then {} else {default_create:$create,default_deploy:$deploy} end)
-                + (if $clone == null then {} else {clone_preparation:$clone} end)'
+                + (if $clone == null then {} else {clone_preparation:$clone} end)
+                + (if $retry == null then {} else {r5_retry:$retry} end)'
     fi
     exit "$status"
 }
@@ -143,7 +144,7 @@ if [[ $mode != check ]]; then
     done
     node sh -ec 'umask 077; cat > "$1/git-origin"; chmod 700 "$1/git-origin"' _ "$node_base" < "$here/git-origin"
 fi
-if [[ $mode == clone ]]; then
+if [[ $mode == clone || $mode == r5-* ]]; then
     bus_port=$((20000 + 16#${fixture:0:4} % 10000))
     broker=${MIG_COMPLETE_NATS:-/home/agent/.cache/orbit-instance-proof/nats-server}
     [[ -x $broker ]]
@@ -154,6 +155,11 @@ if [[ $mode == clone ]]; then
     done
     orbit sh -ec 'umask 077; cat > "$1/nats-server"; chmod 700 "$1/nats-server"' _ "$gateway_base" < "$broker"
     orbit sh -ec 'umask 077; cat > "$1/node-bus"' _ "$gateway_base" < "$here/node-bus"
+    if [[ $mode == r5-rust ]]; then
+        rust_worker=${MIG_COMPLETE_RUST:?Provide a tracked Rust Gateway binary for the R5 Rust leg.}
+        [[ -x $rust_worker ]]
+        orbit sh -ec 'umask 077; cat > "$1/rust-worker"; chmod 700 "$1/rust-worker"' _ "$gateway_base" < "$rust_worker"
+    fi
 fi
 node systemd-run --quiet --unit="$unit" --property=RuntimeMaxSec=22min \
     /usr/bin/unshare --mount "$node_base/node-worker" "$node_base" "$port"
@@ -231,7 +237,7 @@ orbit env HTTPS_PROXY=http://127.0.0.1:38081 https_proxy=http://127.0.0.1:38081 
     timeout -k 5 90 "$gateway_base/default-runtime" "$gateway_base" provision
 gateway systemd-run --quiet --uid=orbit --unit="$ssh_relay_unit" --property=RuntimeMaxSec=22min \
     /usr/bin/python3 "$gateway_base/ssh-relay.py" outer "$gateway_base" "$port"
-if [[ $mode == clone ]]; then
+if [[ $mode == clone || $mode == r5-* ]]; then
     gateway systemd-run --quiet --uid=orbit --unit="$bus_unit" --property=RuntimeMaxSec=22min \
         /usr/bin/python3 "$gateway_base/node-bus" outer "$gateway_base" "$bus_port"
 fi
@@ -245,7 +251,7 @@ done
 [[ $(orbit cat "$gateway_base/stage") == ready ]]
 pid=$(gateway systemctl show "$gateway_unit" -p MainPID --value)
 [[ $pid =~ ^[1-9][0-9]*$ ]]
-if [[ $mode == clone ]]; then
+if [[ $mode == clone || $mode == r5-* ]]; then
     orbit cat "$gateway_base/signing.pub" |
         node sh -ec 'umask 077; cat > "$1/signing.pending"; mv "$1/signing.pending" "$1/signing.pub"' _ "$node_base"
 fi
@@ -257,7 +263,7 @@ create=$(run_phase create)
 deploy=$(run_phase deploy)
 node incus exec "instance-$high_id" --project orbit-instances -- \
     python3 -c 'import json; d=json.load(open("/etc/orbit/seed-manifest.json")); assert d["services_digest"] and d["agent_digest"]'
-if [[ $mode == clone ]]; then
+if [[ $mode == clone || $mode == r5-* ]]; then
     if node ss -ltn 'sport = :3800' | grep -q ':3800' ||
         node incus list --project orbit-instances --format json |
             jq -e 'any(.[].expanded_devices[]?; .type == "proxy" and (.listen // "" | endswith(":3800")))' >/dev/null; then
@@ -265,4 +271,18 @@ if [[ $mode == clone ]]; then
     fi
     run_phase clone
     clone=$(run_phase cancel-first-completion)
+    if [[ $mode == r5-* ]]; then
+        node_facts() {
+            local name="instance-$((high_id + 1))"
+            node incus exec --project orbit-instances --cwd /srv/workspace "$name" -- \
+                runuser -u agent -- git rev-parse HEAD
+            node incus exec --project orbit-instances "$name" -- \
+                python3 -c 'from urllib.request import urlopen; import json,hashlib; response=json.load(urlopen("http://127.0.0.1:3773/.well-known/t3/environment",timeout=5)); identity=response["environmentId"]; assert identity; print(hashlib.sha256(identity.encode()).hexdigest())'
+        }
+        before=$(node_facts)
+        retry=$(run_phase retry)
+        [[ $(node_facts) == "$before" ]]
+        expected_owner=${mode#r5-}
+        retry=$(jq -ce --arg owner "$expected_owner" 'select(.owner == $owner) | . + {checkout_unchanged:true,original_t3_live:true}' <<<"$retry")
+    fi
 fi

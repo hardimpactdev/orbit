@@ -78,7 +78,7 @@ if ($action === 'bus-config') {
     if ($config === null) {
         exit(3);
     }
-    file_put_contents($base.'/nats.conf', str_replace('/var/lib/nats', $base.'/jetstream', $config));
+    file_put_contents($base.'/nats.conf', "http: 127.0.0.1:8222\n".str_replace('/var/lib/nats', $base.'/jetstream', $config));
     file_put_contents($base.'/nats-worker', GatewayBus::gatewaySeed());
     exit;
 }
@@ -121,6 +121,26 @@ if (in_array($action, ['queued-completion', 'cancelled-completion'], true)) {
         exit(3);
     }
     echo json_encode(['clone_id' => $cloneId, 'completion_id' => $childId, 't3_port' => $runtime->t3_port], JSON_THROW_ON_ERROR);
+    exit;
+}
+
+if ($action === 'retry-outcome') {
+    $retry = Operation::query()->findOrFail((int) $argv[3]);
+    $original = Operation::query()->findOrFail((int) $argv[4]);
+    $instance = Instance::query()->with('runtime')->findOrFail($original->target_id);
+    if ($retry->kind !== 'instance.complete' || $retry->target_id !== $instance->id
+        || ($retry->input['create_operation_id'] ?? null) !== $original->id
+        || $retry->status->value !== 'succeeded' || $retry->triggered_by !== 'node:2'
+        || ($retry->state['swamp_run_id'] ?? null) !== 'engine-'.$retry->id
+        || $retry->result !== ['instance_id' => $instance->id, 'ready' => true]
+        || $retry->lock_key !== null || $instance->status->value !== 'active'
+        || $instance->first_setup_pending || $instance->runtime?->fleet_start_pending !== false
+        || DB::table('operation_engine_steps')->where('operation_id', $retry->id)->exists()) {
+        exit(3);
+    }
+    echo json_encode(['status' => 'succeeded', 'engine_bound' => true, 'zero_engine_steps' => true,
+        'same_create' => true, 'instance_active' => true, 'first_setup_cleared' => true,
+        'ready' => true, 'owner' => $retry->state['engine']['owner'] ?? 'php'], JSON_THROW_ON_ERROR);
     exit;
 }
 
