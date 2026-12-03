@@ -5,6 +5,7 @@ declare(strict_types=1);
 use App\Actions\Nodes\AllocateInstanceBridgeAction;
 use App\Domain\Instances\InstanceContainer;
 use App\Domain\Instances\Power\InstanceSleep;
+use App\Domain\Nodes\NodeExecutorInput;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Projects\ProjectType;
@@ -63,7 +64,10 @@ beforeEach(function (): void {
             expect($command->arguments[0])->toBe('sh')->and($command->arguments[2])->toContain('sha256sum /usr/local/libexec/orbit-executor')
                 ->and($command->arguments[2])->toContain('sudo -n sha256sum "/proc/$pid/exe"');
 
-            return $this->reports[$connection->host] ?? new CommandResult(255, '', 'unreachable', 1, false);
+            // app-prod runs the executor for the firewall family alone, and reports the pinned build unless a test says otherwise.
+            $healthy = new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\ncaddy:\n", '', 1, false);
+
+            return $this->reports[$connection->host] ?? ($connection->host === '10.45.0.3' ? $healthy : new CommandResult(255, '', 'unreachable', 1, false));
         }));
 });
 
@@ -71,7 +75,7 @@ afterEach(function (): void {
     @unlink($this->manifest);
 });
 
-it('passes when every app-dev Node runs the pinned executor build, and reads no other Node', function (): void {
+it('passes when every managed Linux Node runs the pinned executor build, app-prod included', function (): void {
     $this->reports = ['10.45.0.2' => new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\ncaddy:\n", '', 1, false),
         '10.45.0.4' => new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\ncaddy:\n", '', 1, false),
         // The Gateway's own Node runs the executor too.
@@ -119,8 +123,37 @@ it('refuses a Node whose service still runs another build than the installed pin
         ->assertFailed();
 });
 
+it('reads a Node with no role and refuses it while its executor is missing, but never reads a macOS Node', function (): void {
+    $bare = parityNode('bare', '10.45.0.5', RoleName::Agent);
+    $bare->roles()->delete();
+    Node::withoutEvents(fn (): Node => Node::query()->create(['name' => 'mac', 'status' => 'active', 'platform' => 'macos', 'architecture' => 'arm64',
+        'wireguard_ip' => '10.45.0.6', 'public_ssh_host' => '10.45.0.6', 'user' => 'orbit', 'ssh_host_key_type' => 'ssh-ed25519', 'ssh_host_key' => 'mac-key',
+        'ssh_host_fingerprint' => 'SHA256:mac']));
+    $healthy = new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\ncaddy:\n", '', 1, false);
+    $this->reports = ['10.45.0.2' => $healthy, '10.45.0.4' => $healthy, '10.45.0.1' => $healthy];
+
+    $this->artisan('orbit:executor-parity')
+        ->expectsOutputToContain("bare (#{$bare->id}): executor.node_unreachable")
+        ->doesntExpectOutputToContain('mac (')
+        ->assertFailed();
+
+    $this->reports['10.45.0.5'] = $healthy;
+    $this->artisan('orbit:executor-parity', ['--json' => true])->expectsOutputToContain('"ok":true')->assertSuccessful();
+});
+
+it('gives a Linux Node with no role the firewall family and a macOS Node no executor at all', function (): void {
+    $bare = parityNode('bare', '10.45.0.5', RoleName::Agent);
+    $bare->roles()->delete();
+    $mac = parityNode('mac', '10.45.0.6', RoleName::Agent);
+    $mac->update(['platform' => 'macos']);
+
+    expect(NodeExecutorInput::for($bare->refresh())['enabled'] ?? null)->toBe("firewall\n")
+        ->and(NodeExecutorInput::for($this->first->refresh())['enabled'] ?? null)->toContain("firewall\n")
+        ->and(NodeExecutorInput::for($mac->refresh()))->toBeNull();
+});
+
 it('refuses when it checked no executor Node', function (): void {
-    Node::query()->whereIn('id', [$this->first->id, $this->second->id])->update(['status' => 'removing']);
+    Node::query()->update(['status' => 'removing']);
 
     $this->artisan('orbit:executor-parity')->expectsOutputToContain('checked no executor Node')->assertFailed();
     $this->artisan('orbit:executor-parity', ['--json' => true])->expectsOutputToContain('"ok":false')->assertFailed();

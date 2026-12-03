@@ -69,8 +69,8 @@ function proofKey(string $secretPath, string $envPath): array
 }
 
 /**
- * The executor install of each named Node (`{role: node id}`), as NodeExecutorInput plans a converge's, with no machine bus: null for a
- * Node whose roles enable no family.
+ * The executor install of each named Node (`{role: node id}`), as NodeExecutorInput plans a converge's, with no machine bus: null only while
+ * the delivery's executor knows no family the Node enables.
  *
  * @return array{nodes: array<string, array<string, mixed>|null>}
  */

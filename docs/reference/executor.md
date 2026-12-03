@@ -17,7 +17,7 @@ covers:
 
 ## Where it runs
 
-Node convergence installs the executor on any Linux Node whose roles enable at least one action family: `app-dev` enables `docker`, `firewall`, `host`, `incus`, `instance`, `power`, `process`, `proof`, and `route`; `vpn` enables `dns` and `host`; `gateway` enables `proof`.
+Node convergence installs the executor on every managed Linux Node, because every such Node enables the `firewall` family whatever its roles (`NodeExecutorInput::LinuxFamilies`): [`node:add`](/reference/node-provisioning) installs and enables ufw on each one. A macOS Node runs no executor. A Node's roles add their families to that one: `app-dev` adds `docker`, `git`, `host`, `incus`, `instance`, `power`, `process`, `proof`, and `route`; `vpn` adds `dns` and `host`; `gateway` adds `proof`. So a Node with no role, or with `app-prod`, enables `firewall` alone, and the Gateway's own Node enables `firewall` and `proof`.
 
 | Path | Content |
 | --- | --- |
@@ -368,7 +368,7 @@ Each list of actions holds one entry per line in wire-name order, ending in its 
 | The dispatch in `apps/agent/crates/executor/src/lib.rs` | `Action::Variant => family(order, crate::primitive, answer),` in `Families::run`, which names each action's own primitive |
 | `ExecutorOrderSigner::Actions` in the Gateway | `'wire.name',` |
 | The catalogue above | Its own row, marked Built |
-| `NodeExecutorInput::RoleFamilies` and `FamilySince` | Only for a new family: `'family',` under each role that enables it, and `'family' => 'x.y.z',` |
+| `NodeExecutorInput::RoleFamilies` (or `LinuxFamilies` for a family every Linux Node needs) and `FamilySince` | Only for a new family: `'family',` under each role that enables it, and `'family' => 'x.y.z',` |
 
 A new primitive ships in an agent release and reaches a Node through the pin. A flow that uses only existing primitives ships in a Gateway release alone.
 
@@ -458,6 +458,8 @@ An executor with the `route` family reports these features (`orbit_executor_rout
 | `tls.csr_input` | `tls.ensure_csr` | The folder, owner, modes and subject in the input |
 
 ### The firewall family
+
+Every managed Linux Node enables the family, with or without a role, once the pinned agent is `0.16.0` or later, so each one reports `ufw.ensure_rule` and `ufw.rule.list` and a firewall order never finds a Node without them ([Where it runs](#where-it-runs)). The Node has ufw from its base packages (`NodeBootstrapPackageCatalog::forNode`, installed and enabled by `node:add`).
 
 `ufw.ensure_rule` has two forms. An input that names any tuple field (`route`, `interface_in`, `interface_out`, `destination` or `position`) takes the exact form.
 
@@ -3515,7 +3517,9 @@ A leased proof fixture can select the private Rust worker for one no-op or one s
 
 ## Proof key
 
-Nested proof runs (`swamp/proof/node/converge.cases.yaml`) generate a throwaway Ed25519 key pair on the nested Gateway via `tools/swamp-proof-guest/executor-order.php` (`storage/app/private/executor-proof.key`, mode `0600`). The suite tests relay execution, order tampering, replay rejection, round-trip latency, and lost-result recovery. Its `install` mode plans each proof batch's executor install. For each nested Node it answers what the nested Gateway's converge would install from its delivery (`NodeExecutorInput::intent`). The install is keyed by the proof key's public half and has no machine bus. A Node whose roles enable no family gets null. The batch setup applies it with the converge's own `swamp/ansible/tasks/node-executor.yml` through `swamp/ansible/proof-executors.yml` ([the agent under test](/cli/proof/proof#the-agent-under-test)).
+Nested proof runs (`swamp/proof/node/converge.cases.yaml`) generate a throwaway Ed25519 key pair on the nested Gateway via `tools/swamp-proof-guest/executor-order.php` (`storage/app/private/executor-proof.key`, mode `0600`). The suite tests relay execution, order tampering, replay rejection, round-trip latency, and lost-result recovery. Its `install` mode plans each proof batch's executor install. For each nested Node it answers what the nested Gateway's converge would install from its delivery (`NodeExecutorInput::intent`).
+
+The install is keyed by the proof key's public half and has no machine bus. Every Linux Node gets an install, as a converge plans it, because each enables the `firewall` family; it is null only before the pinned delivery's executor knows a family the Node enables. The batch setup applies it with the converge's own `swamp/ansible/tasks/node-executor.yml` through `swamp/ansible/proof-executors.yml` ([the agent under test](/cli/proof/proof#the-agent-under-test)).
 
 ## Rust sleep and discard
 
