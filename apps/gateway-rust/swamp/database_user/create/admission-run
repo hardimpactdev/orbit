@@ -1,0 +1,133 @@
+#!/bin/bash
+# Uses the ordinary PHP front controller with an isolated Rust listener and worker.
+set -euo pipefail
+umask 077
+proof=$(cd -- "$(dirname -- "$0")" && pwd)
+gateway=$HOME/orbit/apps/gateway
+dir=$(mktemp -d "$proof/run.XXXXXX")
+pids=()
+cleanup() {
+    for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+    for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+    rm -rf -- "$dir"
+}
+trap cleanup EXIT
+mode=${1:-admission}
+case "$mode" in
+admission)
+    export DB_CONNECTION=sqlite DB_DATABASE="$dir/gateway.sqlite"
+    export APP_ENV=testing APP_DEBUG=false APP_CONFIG_CACHE="$dir/config.php" CACHE_STORE=array
+    export APP_PACKAGES_CACHE="$dir/packages.php" APP_SERVICES_CACHE="$dir/services.php"
+    export APP_ROUTES_CACHE="$dir/routes.php" APP_EVENTS_CACHE="$dir/events.php"
+    export LARAVEL_STORAGE_PATH="$dir/storage" ORBIT_GATEWAY_QUEUE_DRIVER=database LOG_CHANNEL=stderr
+    export APP_KEY="base64:$(openssl rand -base64 32)"
+    mkdir -p "$dir/storage"/{logs,framework/{cache,views,sessions}}
+    touch "$DB_DATABASE"
+    php "$gateway/artisan" migrate --force --no-interaction >"$dir/migrate.log" 2>&1 || { echo "Disposable schema could not migrate" >&2; exit 1; }
+    php "$proof/admission-seed.php" "$gateway" >"$dir/seed.log" 2>&1
+    grep -qx "Database user seed ready" "$dir/seed.log" || { echo "Disposable seed failed" >&2; exit 1; }
+    bind_ip=127.0.0.1
+    export ORBIT_RUST_FAMILIES=database_user,database_server,database
+    ;;
+terminal)
+    stock=${2:?Stock Gateway URL required}
+    bind_ip=${3:?Candidate Gateway WireGuard address required}
+    export DB_CONNECTION=sqlite DB_DATABASE="$HOME/.orbit/gateway.sqlite"
+    scenario=${4:-user-pass-through}
+    case "$scenario" in
+        user-pass-through)
+            workflow=database-user-terminal-pass-through
+            export ORBIT_RUST_FAMILIES=database_user
+            ;;
+        update-pass-through|connection-create-pass-through|connection-destroy-pass-through)
+            workflow=database-server-terminal-pass-through
+            export ORBIT_RUST_FAMILIES=database
+            ;;
+        close-pass-through|create-pass-through|destroy-pass-through)
+            workflow=database-server-terminal-pass-through
+            export ORBIT_RUST_FAMILIES=database_server
+            ;;
+        *)
+            echo "Unexpected terminal proof scenario" >&2
+            exit 2
+            ;;
+    esac
+    (cd "$gateway" && php "$proof/encryption.php") >"$dir/keys"
+    source "$dir/keys"
+    rm "$dir/keys"
+    ;;
+*)
+    echo "Expected admission or terminal" >&2
+    exit 2
+    ;;
+esac
+read -r nats_port php_port stock_port < <(python3 - <<'PY'
+import socket
+with socket.socket() as a, socket.socket() as b, socket.socket() as c:
+    for s in (a, b, c):
+        s.bind(("127.0.0.1", 0))
+    print(a.getsockname()[1], b.getsockname()[1], c.getsockname()[1])
+PY
+)
+export SPIKE_NATS_URL="nats://127.0.0.1:$nats_port" SPIKE_NATIVE_DB="$dir/native.sqlite"
+export ORBIT_RUST_ENGINE_SOCKET="$dir/worker.sock" ORBIT_RUST_SOCKET="$dir/listener.sock"
+export SPIKE_NATS_SEED_FILE="$dir/nats.seed"
+php -r '
+require $argv[1]."/vendor/autoload.php";
+$class = \App\Infrastructure\Engine\NatsCredentials::class;
+$seed = $class::userSeed($class::newSeed(), "proof");
+file_put_contents($argv[2]."/nats.seed", $seed);
+file_put_contents($argv[2]."/nats.conf", "authorization { users: [ { nkey: ".$class::publicKey($seed)." } ] }\n");
+' "$gateway" "$dir"
+"$proof/nats-server" -c "$dir/nats.conf" -a 127.0.0.1 -p "$nats_port" -js -sd "$dir/jetstream" >"$dir/nats.log" 2>&1 &
+pids+=("$!")
+python3 - "$nats_port" <<'PY'
+import socket
+import sys
+import time
+for _ in range(50):
+    try:
+        with socket.create_connection(("127.0.0.1", int(sys.argv[1])), 0.1):
+            break
+    except OSError:
+        time.sleep(0.1)
+else:
+    raise SystemExit("Disposable bus did not start")
+PY
+cd "$gateway"
+"$proof/orbit-gateway" engine:worker >"$dir/worker.log" 2>&1 &
+pids+=("$!")
+env -u APP_KEY -u APP_PREVIOUS_KEYS ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" \
+    "$proof/orbit-gateway" serve >"$dir/listener.log" 2>&1 &
+pids+=("$!")
+listener_pid=$!
+for _ in {1..100}; do test -S "$ORBIT_RUST_SOCKET" && test -S "$ORBIT_RUST_ENGINE_SOCKET" && break; sleep .1; done
+test -S "$ORBIT_RUST_SOCKET" && test -S "$ORBIT_RUST_ENGINE_SOCKET" || { echo "Rust fixture did not start" >&2; exit 1; }
+export PROOF_GATEWAY="$gateway" PROOF_ROUTE_MIDDLEWARE="$proof/RouteRustFamily.php"
+cat >"$dir/router.php" <<'PHP'
+<?php
+$gateway = getenv('PROOF_GATEWAY');
+require $gateway.'/vendor/autoload.php';
+require getenv('PROOF_ROUTE_MIDDLEWARE');
+require $gateway.'/public/index.php';
+PHP
+cd "$gateway"
+php -S "$bind_ip:$php_port" -t public "$dir/router.php" >"$dir/php.log" 2>&1 &
+pids+=("$!")
+candidate="http://$bind_ip:$php_port"
+wait_http() {
+    for _ in {1..100}; do curl --noproxy '*' -fsS "$1/up" >/dev/null 2>&1 && return; sleep .1; done
+    curl --noproxy '*' -fsS "$1/up" >/dev/null
+}
+wait_http "$candidate"
+if [[ $mode == terminal ]]; then
+    cd "$proof"
+    swamp workflow run "$workflow" --input stage="$proof" --input stock="$stock" \
+        --input candidate="$candidate" --input scenario="$scenario" --json
+    exit
+fi
+ORBIT_RUST_FAMILIES='' php -S "127.0.0.1:$stock_port" -t public "$dir/router.php" >"$dir/stock.log" 2>&1 &
+pids+=("$!")
+stock="http://127.0.0.1:$stock_port"
+wait_http "$stock"
+python3 "$proof/admission-probe.py" "$candidate" "$stock" "$DB_DATABASE" "$listener_pid"

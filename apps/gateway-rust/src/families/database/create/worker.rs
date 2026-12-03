@@ -217,19 +217,14 @@ pub(in crate::families::database) static ENGINE: engine::Definition = engine::De
             if proof["authenticated"] != true {
                 return Err(read::intent_invalid());
             }
-            if std::env::var_os("ORBIT_RUST_ENGINE_SOCKET").is_some_and(|path| !path.is_empty()) {
-                tx.query(
-                    "insert into rust_firewall_notices (type, fleet, notice)
-                values ('database.created', 1, json_object('id', ?))",
-                )
-                .bind(
-                    intent["connection_id"]
-                        .as_i64()
-                        .ok_or_else(read::intent_invalid)?,
-                )
-                .statement()
-                .await?;
-            }
+            super::super::notices::connection(
+                tx,
+                "database.created",
+                intent["connection_id"]
+                    .as_i64()
+                    .ok_or_else(read::intent_invalid)?,
+            )
+            .await?;
             Ok(json!({"backend":"active"}))
         })
     },

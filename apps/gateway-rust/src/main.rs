@@ -443,6 +443,9 @@ struct EngineConsume;
 #[laravel::console::command]
 impl EngineConsume {
     async fn handle(self, _console: &mut Console) -> laravel::Result<()> {
+        if broadcast_stage::enabled() {
+            laravel::task::spawn(record_broadcast::drain());
+        }
         engine::consume().await
     }
 }

@@ -1,0 +1,36 @@
+{
+  "run_id": "9a2eea91-a817-4db4-bc13-adaf7872e0c1",
+  "workflow": "vault-setup-sync-paired",
+  "candidate_head": "a3f24945af",
+  "fixture_head": "a12e6af565",
+  "stock": {
+    "owner": "stock-php",
+    "setup_run": "3b0044d0-740e-4e7e-b9a7-5abd9cf4dfd5",
+    "sync_run": "ac9e97c9-b0ad-4db6-ada3-f1a71bb8c7cc",
+    "setup": "configured",
+    "sync": "synced",
+    "probe_leftovers": 0,
+    "verified_database_items": 1,
+    "released": true,
+    "multi_item_reconciliation": true,
+    "teardown_deleted": true,
+    "teardown_retained": true,
+    "reverb_frames": 16
+  },
+  "candidate": {
+    "owner": "rust",
+    "setup_run": "755af0ef-594e-4bf1-995b-7c494e51ee6b",
+    "sync_run": "814878e9-81fb-4b35-8889-79f70264f318",
+    "setup": "configured",
+    "sync": "synced",
+    "probe_leftovers": 0,
+    "verified_database_items": 1,
+    "released": true,
+    "multi_item_reconciliation": true,
+    "teardown_deleted": true,
+    "teardown_retained": true,
+    "reverb_frames": 16
+  },
+  "paired_reverb_match": true,
+  "leftovers": 0
+}
