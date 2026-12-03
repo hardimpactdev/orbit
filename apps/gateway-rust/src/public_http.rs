@@ -3,10 +3,10 @@ use std::net::SocketAddr;
 use std::time::Instant;
 
 use laravel::axum::body::Bytes;
-use laravel::axum::http::{HeaderMap, Method, Uri};
-use serde_json::{Value, json};
+use laravel::axum::http::{HeaderMap, Method, StatusCode, Uri};
+use serde_json::{Map, Value, json};
 
-use crate::activity_http::gateway_db;
+use crate::activity_http::{Answer, error, gateway_db};
 
 pub struct PublicInput {
     pub bytes: Bytes,
@@ -94,6 +94,48 @@ pub fn unique_json(content: &[u8]) -> Option<Value> {
     } else {
         Some(value)
     }
+}
+
+/// Laravel TopLevelJsonObjectInspector, with the empty-list exception used by
+/// the empty Schedule and Route request classes.
+pub fn strict_body(
+    bytes: &[u8],
+    allowed: &[&str],
+    accepts_empty_list: bool,
+) -> Result<Map<String, Value>, Answer> {
+    let is_trimmed = |b: &u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0 | 0x0b);
+    let Some(start) = bytes.iter().position(|byte| !is_trimmed(byte)) else {
+        return Ok(Map::new());
+    };
+    if accepts_empty_list
+        && bytes[start..]
+            .strip_prefix(b"[]")
+            .is_some_and(|tail| tail.iter().all(is_trimmed))
+    {
+        return Ok(Map::new());
+    }
+    let invalid = |message| {
+        error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+            "The request data is invalid.",
+            json!({"body": [message]}),
+        )
+    };
+    if !matches!(serde_json::from_slice::<Value>(bytes), Ok(Value::Object(_))) {
+        return Err(invalid("The request body must be a valid JSON object."));
+    }
+    let Some(Value::Object(fields)) = unique_json(bytes) else {
+        return Err(invalid(
+            "The request body contains duplicate top-level keys.",
+        ));
+    };
+    if fields.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(invalid(
+            "The request body contains unsupported top-level keys.",
+        ));
+    }
+    Ok(fields)
 }
 
 pub fn fingerprint_input(content: &[u8]) -> String {
@@ -185,5 +227,38 @@ impl CommandAudit {
             .statement()
             .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_body_distinguishes_invalid_shape_duplicate_and_unknown_keys() {
+        for (input, message) in [
+            (
+                r#"{"unknown":"#,
+                "The request body must be a valid JSON object.",
+            ),
+            (
+                r#"{"unknown":1,"\u0075nknown":2}"#,
+                "The request body contains duplicate top-level keys.",
+            ),
+            (
+                r#"{"unknown":1}"#,
+                "The request body contains unsupported top-level keys.",
+            ),
+        ] {
+            let (status, body, _) = strict_body(input.as_bytes(), &["name"], false).unwrap_err();
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(body["error"]["details"]["body"][0], message);
+        }
+        assert!(strict_body(b"\t[]\r\n", &[], true).unwrap().is_empty());
+        assert!(strict_body(b"[]", &[], false).is_err());
+        assert_eq!(
+            strict_body(br#"{"name":"web"}"#, &["name"], false).unwrap()["name"],
+            "web"
+        );
     }
 }
