@@ -8,6 +8,7 @@ mod held_session;
 pub(crate) mod launch;
 mod pairing;
 mod provider;
+pub(crate) mod renew;
 
 use laravel::axum::http::StatusCode;
 use serde_json::json;
@@ -42,6 +43,7 @@ pub(in crate::families::conn_tasks) fn register(routing: &mut laravel::routing::
             "/v1/conn/environments/{environment}/sessions/cleanup",
             cleanup::cleanup,
         );
+        route.post("/v1/conn/environments/{environment}/renew", renew::renew);
         route.post(
             "/v1/conn/environments/{environment}/pairings",
             pairing::create,

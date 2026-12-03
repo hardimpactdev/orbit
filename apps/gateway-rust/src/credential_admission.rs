@@ -83,6 +83,9 @@ pub(crate) enum Operation {
         instance_id: i64,
         acknowledge_unsaved: bool,
     },
+    ConnEnvironmentRenew {
+        environment_id: String,
+    },
     ProjectMergeEvidence {
         project: i64,
         number: i64,
@@ -136,6 +139,7 @@ async fn request_worker(request: &Request) -> Option<reqwest::Response> {
                 Operation::ConnAliasCreate { .. }
                     | Operation::ConnAliasComplete { .. }
                     | Operation::ConnAliasDestroy { .. }
+                    | Operation::ConnEnvironmentRenew { .. }
             ) {
                 14
             } else {
@@ -341,6 +345,15 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                     request.replay,
                     instance_id,
                     acknowledge_unsaved,
+                )
+                .await
+            }
+            Operation::ConnEnvironmentRenew { environment_id } => {
+                crate::families::conn_tasks::conn::public::renew::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    &environment_id,
                 )
                 .await
             }
