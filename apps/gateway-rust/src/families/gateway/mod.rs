@@ -1,6 +1,7 @@
 mod public_release;
 pub(crate) mod release;
 mod release_artifact;
+pub(crate) mod release_facts;
 mod release_grants;
 mod release_layout;
 mod release_lock;

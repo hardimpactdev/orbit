@@ -46,6 +46,12 @@ switch ($action) {
         foreach (['vpn', 'gateway', 'swamp'] as $role) {
             $node->roles()->create(['role' => $role, 'status' => 'active']);
         }
+        foreach (['inactive' => ['127.0.0.2', 'failed'], 'no-access' => ['127.0.0.3', 'active']] as $name => [$address, $status]) {
+            Node::withoutEvents(static fn () => Node::query()->create([
+                'name' => $name, 'wireguard_ip' => $address, 'status' => $status,
+                'platform' => 'linux', 'architecture' => 'x86_64', 'user' => 'orbit',
+            ]));
+        }
         app(GatewayServingHost::class)->remember($node);
         $live = $read('live');
         GatewayRelease::query()->create([
@@ -73,6 +79,13 @@ switch ($action) {
         break;
     case 'migrations':
         echo json_encode(DB::table('migrations')->orderBy('id')->get(), JSON_THROW_ON_ERROR);
+        break;
+    case 'request-activity':
+        [, , , $requestId, $command, $code] = $argv;
+        $activity = DB::table('activity_log')->where('request_id', $requestId)->sole();
+        $require($activity->command === $command && $activity->error_code === $code && $activity->status === 'failed',
+            'one Activity for release probe');
+        Operation::query()->sole();
         break;
     case 'inspect':
         set_exception_handler(static function (Throwable $failure): never {

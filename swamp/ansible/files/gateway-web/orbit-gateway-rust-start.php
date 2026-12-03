@@ -4,17 +4,19 @@ declare(strict_types=1);
 
 use App\Domain\Broadcasting\RealtimeConnection;
 use App\Domain\Broadcasting\RealtimeConnectionData;
-use App\Domain\GatewayReleases\GatewayReleaseLayout;
 use App\Domain\Executor\ExecutorProofOperation;
 use App\Domain\GatewayReleases\GatewayReleaseException;
+use App\Domain\GatewayReleases\GatewayReleaseLayout;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\RustGatewayRouting;
 use App\Infrastructure\Caddy\Build\CaddyContributions;
 use App\Infrastructure\Engine\GatewayBus;
-use App\Models\Node;
 use App\Infrastructure\Engine\RustFirewallNotices;
+use App\Infrastructure\Gateway\GatewayHorizon;
+use App\Infrastructure\Gateway\GatewayQueueRedis;
 use App\Infrastructure\GatewayReleases\RustReleaseFacts;
 use App\Infrastructure\GitHub\GitHubActionsUnavailable;
+use App\Models\Node;
 use App\Models\Operation;
 use App\Support\ValidatedData;
 use Illuminate\Contracts\Console\Kernel;
@@ -171,7 +173,8 @@ try {
         $environment['ORBIT_RUST_BROADCAST_PROJECTOR'], $environment['ORBIT_RUST_BROADCAST_PHP'],
         $environment['ORBIT_SWAMP_RUN_TOKEN'], $environment['ORBIT_SWAMP_READ_TOKEN'],
         $environment['ORBIT_RUST_SWAMP_ENVIRONMENT'], $environment['ORBIT_RUST_CADDY_PROVIDER'],
-        $environment['ORBIT_RUST_CADDY_PHP']);
+        $environment['ORBIT_RUST_CADDY_PHP'],
+        $environment['ORBIT_RUST_RELEASE_FACTS_SCRIPT'], $environment['ORBIT_RUST_RELEASE_FACTS_PHP']);
     $environment = array_replace($environment, [
         'DB_DATABASE' => config()->string('database.connections.sqlite.database'),
         'ORBIT_ENGINE_KINDS' => implode(',', config()->array('orbit.engine.kinds')),
@@ -194,14 +197,14 @@ try {
             $environment['ORBIT_RUST_EXECUTOR_PROOF_PROVIDER'] = __FILE__;
             $environment['ORBIT_RUST_EXECUTOR_PROOF_PHP'] = PHP_BINARY;
         }
-        $environment['ORBIT_RUST_RELEASE_FACTS_SCRIPT'] = __FILE__;
-        $environment['ORBIT_RUST_RELEASE_FACTS_PHP'] = PHP_BINARY;
         $environment['ORBIT_GATEWAY_RELEASE_CHECKOUT'] = config()->string('orbit.gateway_checkout');
         $environment['ORBIT_GATEWAY_RELEASE_KEEP'] = (string) config()->integer('orbit.gateway_releases.keep');
-        $environment['ORBIT_GATEWAY_HORIZON_DRAIN'] = (string) \App\Infrastructure\Gateway\GatewayHorizon::drainSeconds();
-        $environment['ORBIT_GATEWAY_HORIZON_CONFIGURED'] = \App\Infrastructure\Gateway\GatewayQueueRedis::configured() ? '1' : '0';
+        $environment['ORBIT_GATEWAY_HORIZON_DRAIN'] = (string) GatewayHorizon::drainSeconds();
+        $environment['ORBIT_GATEWAY_HORIZON_CONFIGURED'] = GatewayQueueRedis::configured() ? '1' : '0';
         $environment['ORBIT_RUST_LISTEN_SOCKET'] = config()->string('orbit.rust_socket');
     } else {
+        $environment['ORBIT_RUST_RELEASE_FACTS_SCRIPT'] = __FILE__;
+        $environment['ORBIT_RUST_RELEASE_FACTS_PHP'] = PHP_BINARY;
         $layout = $app->make(GatewayReleaseLayout::class);
         $environment['ORBIT_RUST_CADDY_PROVIDER'] = __FILE__;
         $environment['ORBIT_RUST_CADDY_PHP'] = PHP_BINARY;

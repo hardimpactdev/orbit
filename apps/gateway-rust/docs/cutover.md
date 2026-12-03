@@ -26,6 +26,10 @@ Keep PHP as the single authenticated subscriber and acknowledger. The owner reco
 
 Watch the age of queued and running rows by recorded owner, lock release, pending acknowledgements and redeliveries on both durables, and unavailable worker errors. Match orders and receipts by Operation and step. Restart each runtime during the rehearsal, exercise an unrelated PHP family throughout, and require every admitted Operation to settle with one target effect.
 
+### Gateway release admission
+
+The `gateway` switch selects release deploy and rollback. Rust checks the caller and release intent. The private Rust worker invokes the Gateway PHP provider for agent delivery and GitHub Actions facts. The public listener receives the resulting release facts over the worker socket. Both routes use the release fence to admit one active release and evaluate repeated requests against current release state.
+
 ### Bodyless executor proof
 
 The `executor` switch selects `POST /api/v1/nodes/{node}/executor/proof`. Rust validates the ordinary caller and input, admits the unkeyed Operation, and settles the result from the private signed-order provider. The provider receives only the admitted Operation ID and request ID over stdin.

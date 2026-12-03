@@ -1,5 +1,5 @@
 //! Own the public Gateway release request and freeze a native workflow's intent.
-use std::{net::SocketAddr, path::PathBuf, process::Stdio};
+use std::{net::SocketAddr, path::PathBuf};
 
 use laravel::axum::{
     body::Bytes,
@@ -8,10 +8,10 @@ use laravel::axum::{
     response::Response,
 };
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt as _;
 
 use super::{
     release_artifact::{self, SelectionError},
+    release_facts::ReleaseFact,
     release_layout::Layout,
     release_lock,
     release_records::{self, NativeRelease},
@@ -21,6 +21,7 @@ use crate::{
     activity_http::{
         Answer, active_peer, error, gateway_access, gateway_db, gateway_response, request_id,
     },
+    credential_admission::{self, Operation, Request},
     engine,
     public_http::{CommandAudit, PublicInput},
 };
@@ -182,7 +183,7 @@ async fn admit(
         }
         json!({"reconcile": true, "grants": super::release_grants::capture(root).await?})
     } else {
-        match artifacts(commit, gateway).await {
+        match artifacts(commit, gateway, caller.id, request_id).await {
             Ok(publication) => publication,
             Err(answer) => return Ok(answer),
         }
@@ -229,14 +230,14 @@ async fn admit(
             }),
         )
     } else {
-        let ssh = match crate::firewall_swamp::capture_ssh(&mut tx, gateway).await? {
+        let ssh = match crate::firewall_swamp::ssh_input(&mut tx, gateway).await? {
             Ok(ssh) => ssh,
             Err(answer) => return Ok(answer),
         };
         let swamp = ssh["control_node_id"]
             .as_i64()
             .ok_or_else(|| engine::fail("Swamp Node disappeared"))?;
-        let swamp_ssh = match crate::firewall_swamp::capture_ssh(&mut tx, swamp).await? {
+        let swamp_ssh = match crate::firewall_swamp::ssh_input(&mut tx, swamp).await? {
             Ok(ssh) => ssh,
             Err(answer) => return Ok(answer),
         };
@@ -306,7 +307,22 @@ async fn admit(
     ))
 }
 
-async fn artifacts(commit: &str, gateway: i64) -> Result<Value, Answer> {
+async fn artifacts(
+    commit: &str,
+    gateway: i64,
+    caller: i64,
+    request_id: &str,
+) -> Result<Value, Answer> {
+    let facts = |fact| async move {
+        let request = Request {
+            request_id: request_id.to_owned(),
+            caller,
+            replay: None,
+            operation: Operation::GatewayReleaseFacts { fact },
+        };
+        let (status, body, _) = credential_admission::send(&request).await?;
+        (status == StatusCode::OK).then_some(body)
+    };
     let unavailable = || {
         error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -315,9 +331,12 @@ async fn artifacts(commit: &str, gateway: i64) -> Result<Value, Answer> {
             json!({}),
         )
     };
-    let delivery = facts(json!({"kind":"delivery", "commit": commit, "gateway": gateway}))
-        .await
-        .ok_or_else(unavailable)?;
+    let delivery = facts(ReleaseFact::Delivery {
+        commit: commit.to_owned(),
+        gateway,
+    })
+    .await
+    .ok_or_else(unavailable)?;
     let Some(manifest) = delivery["data"]["manifest"].as_str() else {
         let status = delivery["status"]
             .as_u64()
@@ -336,14 +355,19 @@ async fn artifacts(commit: &str, gateway: i64) -> Result<Value, Answer> {
         }
         return Err(unavailable());
     };
-    let listed = facts(json!({"kind":"listing","commit":commit}))
-        .await
-        .ok_or_else(unavailable)?;
+    let listed = facts(ReleaseFact::Listing {
+        commit: commit.to_owned(),
+    })
+    .await
+    .ok_or_else(unavailable)?;
     let repository = listed["data"]["repository"]
         .as_str()
         .ok_or_else(unavailable)?;
     let web = release_artifact::select(commit, &listed["data"]["listing"], |id| async move {
-        facts(json!({"kind":"run","id":id})).await.and_then(|mut response| response.as_object_mut()?.remove("data"))
+        let id = i64::try_from(id).map_err(|_| SelectionError::Unavailable)?;
+        facts(ReleaseFact::Run { id })
+            .await
+            .and_then(|mut response| response.as_object_mut()?.remove("data"))
             .ok_or(SelectionError::Unavailable)
     }).await.map_err(|failure| {
         let name = format!("web-dist-{commit}");
@@ -357,29 +381,4 @@ async fn artifacts(commit: &str, gateway: i64) -> Result<Value, Answer> {
         error(StatusCode::UNPROCESSABLE_ENTITY, code, &message, json!({}))
     })?;
     Ok(json!({"manifest": manifest, "repository": repository, "web": web}))
-}
-
-async fn facts(input: Value) -> Option<Value> {
-    let php = std::env::var_os("ORBIT_RUST_RELEASE_FACTS_PHP")?;
-    let script = std::env::var_os("ORBIT_RUST_RELEASE_FACTS_SCRIPT")?;
-    let mut child = tokio::process::Command::new(php)
-        .arg(script)
-        .arg("release-facts")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .ok()?;
-    child
-        .stdin
-        .take()?
-        .write_all(input.to_string().as_bytes())
-        .await
-        .ok()?;
-    let output = child.wait_with_output().await.ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    serde_json::from_slice(&output.stdout).ok()
 }

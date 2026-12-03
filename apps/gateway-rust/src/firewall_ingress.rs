@@ -296,7 +296,12 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
             path,
             "/api/v1/metrics/credentials/reset" | "/api/v1/analytics/update"
         );
-    if !public_write && !public_websocket && !public_tool && !public_analytics_metrics && !public_release {
+    if !public_write
+        && !public_websocket
+        && !public_tool
+        && !public_analytics_metrics
+        && !public_release
+    {
         let ingress = PhpIngress::from_headers(request.headers())?;
         request.extensions_mut().insert(ingress);
     }

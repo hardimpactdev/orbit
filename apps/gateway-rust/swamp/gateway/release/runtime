@@ -90,7 +90,8 @@ if [[ $owner == rust ]]; then
     "$base/nats" -c "$base/nats.conf" >"$base/nats.log" 2>&1 &
     runtime_pids+=("$!")
     timeout 10 bash -c 'until (exec 3<>/dev/tcp/192.0.2.1/14222) 2>/dev/null; do sleep .1; done'
-    "$base/worker" engine:worker >"$base/rust.log" 2>&1 &
+    ORBIT_RUST_RELEASE_FACTS_SCRIPT="$base/source/swamp/ansible/files/gateway-web/orbit-gateway-rust-start.php" \
+        ORBIT_RUST_RELEASE_FACTS_PHP="$(command -v php)" "$base/worker" engine:worker >"$base/rust.log" 2>&1 &
     runtime_pids+=("$!")
     timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
     php artisan orbit:engine-consume >"$base/consumer.log" 2>&1 &
@@ -100,6 +101,7 @@ if [[ $owner == rust ]]; then
     export ORBIT_RUST_FAMILIES=gateway ORBIT_RUST_SOCKET="$base/gateway.sock"
     env -u APP_KEY -u APP_PREVIOUS_KEYS ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" SPIKE_NATIVE_DB="$base/public.sqlite" "$base/worker" serve >"$base/rust-gateway.log" 2>&1 &
     runtime_pids+=("$!")
+    printf '%s\n' "$!" >"$base/listener-pid"
     timeout 10 bash -c 'until [[ -S $ORBIT_RUST_SOCKET ]]; do sleep .1; done'
     touch "$base/bus-ready"
     php "$base/audit.php" ready "$base" >"$base/receipt-ready.log" 2>&1

@@ -11,6 +11,7 @@ use serde_json::json;
 use crate::activity_http::{self, Answer};
 use crate::families::core_ops::{analytics_http, analytics_update, metrics_credential_admission};
 use crate::families::database::{public_sql, user_create};
+use crate::families::gateway::release_facts::ReleaseFact;
 use crate::route_publication::contributions::{Contributions, MAX_BYTES};
 
 pub(crate) const PATH: &str = "/engine/credential-admission";
@@ -40,6 +41,9 @@ pub(crate) enum Operation {
     MetricsCredentialReset {},
     CaddyContributions {
         node: i64,
+    },
+    GatewayReleaseFacts {
+        fact: ReleaseFact,
     },
     WebsocketAppCreate {
         name: String,
@@ -164,6 +168,16 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                         .map(|body| (StatusCode::OK, body, None))
                 }
             }
+            Operation::GatewayReleaseFacts { fact } => {
+                if request.replay.is_some() || !fact.valid() {
+                    Ok(invalid())
+                } else {
+                    Ok(fact
+                        .read()
+                        .await
+                        .map_or_else(unavailable, |body| (StatusCode::OK, body, None)))
+                }
+            }
             Operation::WebsocketAppCreate { name } => Ok(
                 crate::families::core_ops::websocket_admission::commit_create(
                     &name,
@@ -263,6 +277,31 @@ mod tests {
                 encoded["operation"],
                 json!({"kind":"caddy_contributions","node":node})
             );
+            assert_eq!(
+                admit(Ok(Json(request))).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn release_facts_reject_invalid_inputs_before_running_php() {
+        for fact in [
+            ReleaseFact::Delivery {
+                commit: "a".repeat(40),
+                gateway: 0,
+            },
+            ReleaseFact::Listing {
+                commit: "not-a-sha".into(),
+            },
+            ReleaseFact::Run { id: 0 },
+        ] {
+            let request = Request {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                caller: 1,
+                replay: None,
+                operation: Operation::GatewayReleaseFacts { fact },
+            };
             assert_eq!(
                 admit(Ok(Json(request))).await.status(),
                 StatusCode::BAD_REQUEST

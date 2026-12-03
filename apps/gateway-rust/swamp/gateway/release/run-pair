@@ -71,6 +71,8 @@ run_owner() (
                     {run_id:(.id // .runId),status,failed_steps:[.jobs[]?.steps[]? | select(.status=="failed") | .name]}' >&2 || true
                 orbit grep -hEo 'paired Activity frames|Gateway Node updates bracket the release|release starts with a frozen update|[45][0-9][0-9] HTTP|[Tt]imed out|[Cc]onnection refused|[Nn]o such file'                     "$guest/observe.log" "$guest/reverb-proof/subscriber.log" "$guest/rust-gateway.log" >&2 2>/dev/null || true
                 orbit grep -hEo 'Operation identity|operation identity|retained intent|serving release record|Rust owner|signed refusal evidence|receipt plan steps|retained read receipts|one Activity per HTTP and MCP request|Release proof assertion failed: [A-Za-z ]+|Release audit exception [A-Za-z]+ at line [0-9]+|paired Activity frames|Gateway Node updates bracket the release|Release fixture Activity count: [0-9]+|Release fixture Activity: [{][^}]*[}]'                     "$guest/terminal.log" >&2 2>/dev/null || true
+                orbit grep -hEo 'PHP (Fatal|Parse) error|Uncaught [A-Za-z]+|Release proof assertion failed: [A-Za-z ]+' \
+                    "$guest/terminal.log" "$guest/observe.log" >&2 2>/dev/null || true
                 orbit cat "$guest/history.json" 2>/dev/null >&2
                 orbit sh -c 'for name in create before request terminal observe cleanup audit.json; do
                     path="$1/$name"

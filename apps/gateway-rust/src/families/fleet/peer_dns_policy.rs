@@ -81,7 +81,7 @@ pub(super) async fn intent(
             "The private DNS routing domains are invalid or exceed the 512-domain limit.",
         )));
     };
-    let ssh = match crate::firewall_swamp::capture_ssh(tx, node).await? {
+    let ssh = match crate::firewall_swamp::ssh_input(tx, node).await? {
         Ok(ssh) => ssh,
         Err(answer) => return Ok(Err(answer)),
     };
