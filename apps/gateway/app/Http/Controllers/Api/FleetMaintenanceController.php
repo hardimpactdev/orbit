@@ -27,7 +27,7 @@ final class FleetMaintenanceController extends Controller
     #[StartsOperation('fleet.rollout')]
     public function rollout(AdmitFleetReleaseRequest $request, AdmitFleetRolloutAction $action): JsonResponse
     {
-        $operation = $action->execute($request->validated('node_ids') === null ? null : ValidatedData::integerList($request->validated('node_ids')));
+        $operation = $action->execute(self::nodeIds($request));
 
         return response()->json(['data' => OperationData::fromModel($operation)->toArray(), 'meta' => ['request_id' => $request->attributes->getString('orbit.request_id')]], 202);
     }
@@ -35,7 +35,7 @@ final class FleetMaintenanceController extends Controller
     #[StartsOperation('fleet.reboot')]
     public function reboot(AdmitFleetReleaseRequest $request, AdmitFleetRebootAction $action): JsonResponse
     {
-        $operation = $action->execute($request->validated('node_ids') === null ? null : ValidatedData::integerList($request->validated('node_ids')));
+        $operation = $action->execute(self::nodeIds($request));
 
         return response()->json(['data' => OperationData::fromModel($operation)->toArray(), 'meta' => ['request_id' => $request->attributes->getString('orbit.request_id')]], 202);
     }
@@ -43,7 +43,7 @@ final class FleetMaintenanceController extends Controller
     #[StartsOperation('fleet.cli_converge')]
     public function cli(AdmitFleetReleaseRequest $request, AdmitFleetCliAction $action): JsonResponse
     {
-        $operation = $action->fleet($request->validated('node_ids') === null ? null : ValidatedData::integerList($request->validated('node_ids')));
+        $operation = $action->fleet(self::nodeIds($request));
 
         return response()->json(['data' => OperationData::fromModel($operation)->toArray(), 'meta' => ['request_id' => $request->attributes->getString('orbit.request_id')]], 202);
     }
@@ -54,7 +54,7 @@ final class FleetMaintenanceController extends Controller
     {
         $caller = $request->getUserResolver()();
         $operation = $rollout->admit($request->boolean('dry_run'), $request->string('scope')->value(),
-            $request->validated('node_ids') === null ? null : ValidatedData::integerList($request->validated('node_ids')), $caller instanceof Node ? $caller->name : null, $request->attributes->getString('orbit.request_id'),
+            self::nodeIds($request), $caller instanceof Node ? $caller->name : null, $request->attributes->getString('orbit.request_id'),
             $request->validated('version') === null ? null : $request->string('version')->value(), $request->boolean('withdraw'),
             $request->validated('canary_operation_id') === null ? null : $request->integer('canary_operation_id'),
             $request->validated('retry_operation_id') === null ? null : $request->integer('retry_operation_id'));
@@ -65,5 +65,22 @@ final class FleetMaintenanceController extends Controller
         }
 
         return response()->json(['data' => OperationData::fromModel($operation)->toArray(), 'meta' => ['request_id' => $request->attributes->getString('orbit.request_id')]], 202);
+    }
+
+    /** @return list<int>|null */
+    private static function nodeIds(AdmitFleetReleaseRequest|AdmitConnServerRolloutRequest $request): ?array
+    {
+        $ids = $request->validated('node_ids');
+        if ($ids === null) {
+            return null;
+        }
+        if (! is_array($ids) || ! array_is_list($ids)) {
+            return ValidatedData::integerList($ids);
+        }
+
+        return array_map(
+            static fn (mixed $id): int => is_int($id) ? $id : (int) ValidatedData::string($id),
+            $ids,
+        );
     }
 }

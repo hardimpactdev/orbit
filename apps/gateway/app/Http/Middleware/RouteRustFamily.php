@@ -172,11 +172,24 @@ final readonly class RouteRustFamily
             }
         }
 
+        $body = $request->getContent();
         $mediaType = trim(explode(';', $request->headers->get('Content-Type') ?? '', 2)[0]);
         $originalLength = $request->server->getString('CONTENT_LENGTH');
-        if (strcasecmp($mediaType, 'multipart/form-data') === 0 && ctype_digit($originalLength)) {
-            // HTTP framing uses the available bytes. The trusted listener keeps the original entity length separately.
-            $headers['X-Orbit-Ingress-Multipart-Length'] = $originalLength;
+        if (strcasecmp($mediaType, 'multipart/form-data') === 0) {
+            $post = $request->post();
+            if ($body === '' && $post !== []) {
+                // PHP's SAPI can consume php://input for multipart requests while keeping parsed POST fields.
+                $encoded = json_encode((object) $post);
+                if (is_string($encoded)) {
+                    $body = $encoded;
+                    $headers['Content-Type'] = 'application/json';
+                } elseif (ctype_digit($originalLength)) {
+                    $headers['X-Orbit-Ingress-Multipart-Length'] = $originalLength;
+                }
+            } elseif (ctype_digit($originalLength)) {
+                // HTTP framing uses the available bytes. The trusted listener keeps the original entity length separately.
+                $headers['X-Orbit-Ingress-Multipart-Length'] = $originalLength;
+            }
         }
 
         $connectionError = null;
@@ -196,7 +209,7 @@ final readonly class RouteRustFamily
                         $connectionError = $stats->getHandlerErrorData();
                     },
                     'curl' => [CURLOPT_UNIX_SOCKET_PATH => $socket],
-                    'body' => $request->getContent(),
+                    'body' => $body,
                 ])->withHeaders($headers)->send($request->method(), 'http://127.0.0.1'.$target);
         } catch (ConnectionException|RequestException $exception) {
             // These failures occur before the request can reach Rust.

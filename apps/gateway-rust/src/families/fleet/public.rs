@@ -171,12 +171,9 @@ async fn admit(
         tx.commit().await?;
     }
 
-    if input.has_unparsed_multipart(headers) {
+    if let Some(message) = input.body_error.as_deref() {
         let mut errors = Map::new();
-        errors.insert(
-            "body".into(),
-            json!(["The multipart request body could not be parsed."]),
-        );
+        errors.insert("body".into(), json!([message]));
         return Ok(validation_failed(errors));
     }
 
@@ -544,6 +541,7 @@ mod tests {
             "CREATE TABLE nodes (id INTEGER PRIMARY KEY, name TEXT, wireguard_ip TEXT, status TEXT);
              CREATE TABLE node_roles (node_id INTEGER, role TEXT, status TEXT);
              CREATE TABLE settings (scope_type TEXT, scope_id INTEGER, key TEXT, value TEXT);
+             CREATE TABLE operations (id INTEGER PRIMARY KEY, kind TEXT);
              INSERT INTO nodes VALUES (1, 'gateway', '10.44.0.1', 'active');
              INSERT INTO nodes VALUES (7, 'node-a', '10.44.0.7', 'active');
              INSERT INTO nodes VALUES (8, 'node-b', '10.44.0.8', 'active');
@@ -585,7 +583,7 @@ mod tests {
             );
             let uri: Uri = "/api/v1/fleet/reboot".parse().unwrap();
             let input = PublicInput::from_http(&headers, &uri, Bytes::from_static(body.as_bytes()));
-            assert!(!input.has_unparsed_multipart(&headers));
+            assert!(input.body_error.is_none());
 
             let parsed = validate_release_nodes(&input.fields)
                 .await
@@ -643,6 +641,97 @@ mod tests {
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
             assert_eq!(code, Some("validation.failed"));
             assert_eq!(body["error"]["code"], "validation.failed");
+
+            let count: i64 = gateway_db()
+                .unwrap()
+                .query("select count(*) from operations")
+                .scalar()
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(count, 0);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn malformed_json_body_is_rejected_with_422_and_zero_admitted_operations() {
+        let (_dir, app) = fleet_test_app().await;
+        app.scope(async || {
+            let peer: SocketAddr = "10.44.0.1:4000".parse().unwrap();
+            let uri: Uri = "/api/v1/fleet/reboot".parse().unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", "application/json".parse().unwrap());
+            let input =
+                PublicInput::from_http(&headers, &uri, Bytes::from_static(br#"{"node_ids":[7"#));
+            assert!(input.body_error.is_some());
+
+            let (status, body, code) = admit(
+                Endpoint::Reboot,
+                peer,
+                &headers,
+                &input,
+                "11111111-2222-4333-8444-555555555557",
+            )
+            .await
+            .unwrap();
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(code, Some("validation.failed"));
+            assert_eq!(body["error"]["code"], "validation.failed");
+            assert!(body["error"]["details"]["body"][0].is_string());
+
+            let count: i64 = gateway_db()
+                .unwrap()
+                .query("select count(*) from operations")
+                .scalar()
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(count, 0);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn over_limit_url_encoded_node_ids_is_rejected_with_422_and_zero_admitted_operations() {
+        let (_dir, app) = fleet_test_app().await;
+        app.scope(async || {
+            let peer: SocketAddr = "10.44.0.1:4000".parse().unwrap();
+            let uri: Uri = "/api/v1/fleet/reboot".parse().unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "content-type",
+                "application/x-www-form-urlencoded".parse().unwrap(),
+            );
+            let form_body = (1..=1001)
+                .map(|id| format!("node_ids[]={id}"))
+                .collect::<Vec<_>>()
+                .join("&");
+            let input = PublicInput::from_http(&headers, &uri, Bytes::from(form_body));
+            assert!(input.body_error.is_some());
+
+            let (status, body, code) = admit(
+                Endpoint::Reboot,
+                peer,
+                &headers,
+                &input,
+                "11111111-2222-4333-8444-555555555558",
+            )
+            .await
+            .unwrap();
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(code, Some("validation.failed"));
+            assert_eq!(body["error"]["code"], "validation.failed");
+            assert!(body["error"]["details"]["body"][0].is_string());
+
+            let count: i64 = gateway_db()
+                .unwrap()
+                .query("select count(*) from operations")
+                .scalar()
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(count, 0);
         })
         .await;
     }

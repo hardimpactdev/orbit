@@ -91,31 +91,54 @@ pub fn has_request_body(
 pub struct PublicInput {
     pub bytes: Bytes,
     pub fields: Value,
-    pub multipart_invalid: bool,
+    pub body_error: Option<String>,
 }
 
 impl PublicInput {
     pub fn from_http(headers: &HeaderMap, uri: &Uri, bytes: Bytes) -> Self {
+        let is_trimmed = |b: &u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0 | 0x0b);
         let media = headers
             .get("content-type")
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let mut multipart_invalid = false;
+        let mut body_error = None;
         let body = if media.contains("/json") || media.contains("+json") {
-            serde_json::from_slice(&bytes).unwrap_or_default()
+            if bytes.iter().all(is_trimmed) {
+                Value::Null
+            } else {
+                match serde_json::from_slice::<Value>(&bytes) {
+                    Ok(Value::Object(map)) => Value::Object(map),
+                    Ok(Value::Array(items)) if items.is_empty() => Value::Null,
+                    Ok(_) | Err(_) => {
+                        body_error =
+                            Some("The request body must be a valid JSON object.".to_owned());
+                        Value::Null
+                    }
+                }
+            }
         } else if media.split(';').next().map(str::trim)
             == Some("application/x-www-form-urlencoded")
         {
-            match crate::read_audit::query_values(std::str::from_utf8(&bytes).ok()) {
-                Ok(mut value) => {
-                    collapse_php_lists_nested(&mut value);
-                    value
+            match std::str::from_utf8(&bytes) {
+                Ok(text) => match crate::read_audit::query_values(Some(text)) {
+                    Ok(mut value) => {
+                        collapse_php_lists_nested(&mut value);
+                        value
+                    }
+                    Err(err) => {
+                        body_error = Some(err);
+                        Value::Null
+                    }
+                },
+                Err(_) => {
+                    body_error = Some("The form request body could not be parsed.".to_owned());
+                    Value::Null
                 }
-                Err(_) => Value::Null,
             }
         } else if is_multipart(headers) {
             if bytes.is_empty() {
+                body_error = Some("The multipart request body could not be parsed.".to_owned());
                 Value::Null
             } else {
                 match multipart_fields(headers, &bytes) {
@@ -123,21 +146,31 @@ impl PublicInput {
                         collapse_php_lists_nested(&mut value);
                         value
                     }
-                    Err(_) => {
-                        multipart_invalid = true;
+                    Err(err) => {
+                        body_error = Some(err);
                         Value::Null
                     }
                 }
             }
         } else {
+            if !bytes.iter().all(is_trimmed) {
+                body_error = Some("The request body media type is unsupported.".to_owned());
+            }
             Value::Null
         };
         let mut fields = body.as_object().cloned().unwrap_or_default();
-        if let Ok(mut query_value) = crate::read_audit::query_values(uri.query()) {
-            collapse_php_lists_nested(&mut query_value);
-            if let Value::Object(query) = query_value {
-                for (name, value) in query {
-                    fields.entry(name).or_insert(value);
+        match crate::read_audit::query_values(uri.query()) {
+            Ok(mut query_value) => {
+                collapse_php_lists_nested(&mut query_value);
+                if let Value::Object(query) = query_value {
+                    for (name, value) in query {
+                        fields.entry(name).or_insert(value);
+                    }
+                }
+            }
+            Err(err) => {
+                if body_error.is_none() {
+                    body_error = Some(err);
                 }
             }
         }
@@ -146,12 +179,8 @@ impl PublicInput {
         Self {
             bytes,
             fields,
-            multipart_invalid,
+            body_error,
         }
-    }
-
-    pub fn has_unparsed_multipart(&self, headers: &HeaderMap) -> bool {
-        is_multipart(headers) && (self.multipart_invalid || self.bytes.is_empty())
     }
 }
 
@@ -986,21 +1015,18 @@ mod tests {
         );
         let uri: Uri = "/api/v1/fleet/reboot".parse().unwrap();
         let input = PublicInput::from_http(&headers, &uri, Bytes::from_static(body.as_bytes()));
-        assert!(!input.multipart_invalid);
-        assert!(!input.has_unparsed_multipart(&headers));
+        assert!(input.body_error.is_none());
         assert_eq!(input.fields["node_ids"], json!(["7", "11"]));
 
-        // Truncated multipart body (missing closing boundary) must be flagged invalid.
+        // Truncated multipart body (missing closing boundary) must record a body error.
         let truncated = "------OrbitBoundary42\r\nContent-Disposition: form-data; name=\"node_ids[]\"\r\n\r\n7\r\n";
         let bad = PublicInput::from_http(&headers, &uri, Bytes::from_static(truncated.as_bytes()));
-        assert!(bad.multipart_invalid);
-        assert!(bad.has_unparsed_multipart(&headers));
+        assert!(bad.body_error.is_some());
 
         // Consumed multipart body (empty bytes from PHP ingress, with or without Content-Length)
-        // must also be flagged unparsed so optional target lists never become None.
+        // must also record a body error so optional target lists never become None.
         let consumed = PublicInput::from_http(&headers, &uri, Bytes::new());
-        assert!(!consumed.multipart_invalid);
-        assert!(consumed.has_unparsed_multipart(&headers));
+        assert!(consumed.body_error.is_some());
 
         // URL-encoded form arrays also collapse to JSON arrays for validation.
         let mut form_headers = HeaderMap::new();
@@ -1009,6 +1035,48 @@ mod tests {
             "application/x-www-form-urlencoded".parse().unwrap(),
         );
         let form = PublicInput::from_http(&form_headers, &uri, Bytes::from_static(b"node_ids[]=7"));
+        assert!(form.body_error.is_none());
         assert_eq!(form.fields["node_ids"], json!(["7"]));
+    }
+
+    #[test]
+    fn public_input_records_malformed_json_and_over_limit_form_errors() {
+        let uri: Uri = "/api/v1/fleet/reboot".parse().unwrap();
+
+        let mut json_headers = HeaderMap::new();
+        json_headers.insert("content-type", "application/json".parse().unwrap());
+        for valid in [b"".as_slice(), b"   ", b"{}", b"[]", br#"{"node_ids":[7]}"#] {
+            let input = PublicInput::from_http(&json_headers, &uri, Bytes::copy_from_slice(valid));
+            assert!(
+                input.body_error.is_none(),
+                "expected valid JSON body {:?} to have no body_error",
+                String::from_utf8_lossy(valid),
+            );
+        }
+        for invalid in [br#"{"node_ids":[7"#.as_slice(), b"[7]", b"123", b"not-json"] {
+            let input =
+                PublicInput::from_http(&json_headers, &uri, Bytes::copy_from_slice(invalid));
+            assert!(
+                input.body_error.is_some(),
+                "expected invalid JSON body {:?} to record body_error",
+                String::from_utf8_lossy(invalid),
+            );
+        }
+
+        let mut form_headers = HeaderMap::new();
+        form_headers.insert(
+            "content-type",
+            "application/x-www-form-urlencoded".parse().unwrap(),
+        );
+        let over_limit = (1..=1001)
+            .map(|id| format!("node_ids[]={id}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        let over_limit_input = PublicInput::from_http(&form_headers, &uri, Bytes::from(over_limit));
+        assert!(over_limit_input.body_error.is_some());
+
+        let invalid_utf8_input =
+            PublicInput::from_http(&form_headers, &uri, Bytes::from_static(b"node_ids[]=\xff"));
+        assert!(invalid_utf8_input.body_error.is_some());
     }
 }

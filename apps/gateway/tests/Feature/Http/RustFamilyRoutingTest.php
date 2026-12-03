@@ -333,6 +333,24 @@ it('passes Fleet maintenance routes through untouched when the fleet capability 
     }
 });
 
+it('serializes consumed multipart POST fields when relaying Fleet reboot to Rust', function (): void {
+    config(['orbit.rust_families' => 'fleet', 'orbit.rust_socket' => '/test/fleet.sock']);
+    Http::fake(fn () => Http::response(['data' => ['id' => 92]], 202));
+
+    $this->call('POST', '/api/v1/fleet/reboot', parameters: ['node_ids' => [(string) $this->target->id]], server: [
+        'REMOTE_ADDR' => '192.0.2.125',
+        'HTTP_ACCEPT' => 'application/json',
+        'CONTENT_TYPE' => 'multipart/form-data; boundary=orbit',
+        'CONTENT_LENGTH' => '138',
+    ], content: '')->assertAccepted()->assertJsonPath('data.id', 92);
+
+    Http::assertSent(fn (Request $request): bool => $request->method() === 'POST'
+        && $request->url() === 'http://127.0.0.1/api/v1/fleet/reboot'
+        && $request->body() === json_encode(['node_ids' => [(string) $this->target->id]])
+        && $request->header('Content-Type') === ['application/json']
+        && ! $request->hasHeader('X-Orbit-Ingress-Multipart-Length'));
+});
+
 it('keeps node add on PHP when the Node family is enabled', function (): void {
     $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
     config(['orbit.rust_families' => 'node', 'orbit.rust_socket' => '/test/node.sock']);
