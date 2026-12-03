@@ -20,6 +20,7 @@ use App\Models\InstanceRuntime;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Project;
+use App\Models\Schedule;
 use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\DB;
@@ -297,6 +298,16 @@ describe('switching a container server to conn', function (): void {
 
     it('gives the wake that applies a deferred switch the import wait and keeps the switch pending until a wake reports the recorded server', function (): void {
         ['instance' => $instance, 'environment' => $environment] = serverSwitchFixture(ContainerServer::T3, InstanceRuntimePowerState::Stopped);
+        $schedule = Schedule::query()->create([
+            'target_type' => $instance->getMorphClass(), 'target_id' => $instance->id, 'host_node_id' => $instance->node_id,
+            'name' => 'scheduled-work', 'calendar' => '*-*-* *:*:00', 'command' => 'true', 'timeout_seconds' => 60,
+            'status' => 'active', 'desired_timer_state' => 'enabled', 'trigger' => 'container',
+        ]);
+        Operation::query()->create([
+            'kind' => 'instance.sleep', 'target_type' => 'instance', 'target_id' => $instance->id,
+            'node_id' => $instance->node_id, 'status' => OperationStatus::Succeeded,
+            'input' => ['signed_power' => true, 'container_schedule_power' => true], 'result' => ['sleep' => 'frozen'],
+        ]);
         Queue::fake([StartAdmittedSwampRun::class]);
         $this->postJson('/api/v1/instances/'.$instance->id.'/server-switch')->assertAccepted();
         $wake = fn (): Operation => Operation::query()->findOrFail(
@@ -305,6 +316,7 @@ describe('switching a container server to conn', function (): void {
 
         $first = $wake();
         expect($first->input['server_import_seconds'])->toBe(InstanceServerSwitch::ImportSeconds)
+            ->and($first->input)->not->toHaveKey('container_schedule_power')
             ->and($first->input['container']['clone']['t3']['t3'])->toBe(ContainerServer::Conn->program())
             ->and($first->input['container']['clone']['t3']['version_pattern'])->toBe(ContainerServer::Conn->versionPattern());
 
@@ -319,8 +331,9 @@ describe('switching a container server to conn', function (): void {
         switchRun($second, 'succeeded', ['wake' => 'started', 'marker_found' => false, 'server_version' => '0.1.10']);
 
         expect($environment->refresh()->server_version)->toBe('0.1.10')
-            ->and(InstanceServerSwitch::pendingForWake($instance))->toBeFalse()
-            ->and(array_key_exists('server_import_seconds', $wake()->input))->toBeFalse();
+            ->and(InstanceServerSwitch::pendingForWake($instance))->toBeFalse();
+        $schedule->delete();
+        expect($wake()->input)->not->toHaveKey('server_import_seconds');
     });
 
     it('names the contract version in the T3 program version line', function (): void {

@@ -56,7 +56,8 @@ final class ExecutorPowerIntent
 
     public static function action(Operation $operation, string $phase = 'power'): ?string
     {
-        if ($operation->target_type !== 'instance') {
+        // Schedule power graphs own the signed step and its receipt through the Rust engine.
+        if ($operation->target_type !== 'instance' || ($operation->input['container_schedule_power'] ?? false) === true) {
             return null;
         }
         $deployment = $operation->input['deployment'] ?? null;

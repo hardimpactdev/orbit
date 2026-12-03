@@ -71,6 +71,8 @@ def power(verb):
             failure = db.execute("SELECT name,error_code FROM operation_engine_steps WHERE operation_id=? AND status='failed'", [accepted["id"]]).fetchall()
             raise RuntimeError(f"{verb} ended {operation['status']} ({operation.get('error_code')}, {failure})")
         if operation["status"] == "succeeded":
+            intent = json.loads(db.execute("SELECT input FROM operations WHERE id=?", [accepted["id"]]).fetchone()[0])
+            assert intent["signed_power"] is True and intent["container_schedule_power"] is True
             rows = db.execute("SELECT name,status FROM operation_engine_steps WHERE operation_id=? AND status <> 'pending' ORDER BY id", [accepted["id"]]).fetchall()
             assert all(row[1] == "done" for row in rows)
             return [row[0] for row in rows]

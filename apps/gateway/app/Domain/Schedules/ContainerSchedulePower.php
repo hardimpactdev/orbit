@@ -27,10 +27,13 @@ final readonly class ContainerSchedulePower
         if ($schedules->isEmpty() || ($action === 'sleep' && $runtime->power_state === InstanceRuntimePowerState::Stopped)) {
             return null;
         }
-        // A stopped guest starts its enabled timers at boot. Only an actual managed freeze needs a thaw graph.
+        // The signed wake primitive resumes a freeze. Cold boot belongs to the ordinary lifecycle path.
         if ($action === 'wake' && ($runtime->power_state !== InstanceRuntimePowerState::Stopped
             || ExecutorPowerIntent::frozenSleep($instance, $runtime) === null)) {
             return null;
+        }
+        if (! ExecutorPowerIntent::forInstance($instance, $runtime)) {
+            throw new ResourceOperationException('schedule.target_unavailable', 'Managed executor power is required to quiesce or re-arm container Schedule timers.', 503);
         }
         if (! $this->receipts->available('schedule.container', $instance->node_id, ['systemd.unit.ensure', 'incus.instance.read'], ['systemd.unit.ensure_at'], owned: true)) {
             throw new ResourceOperationException('schedule.target_unavailable', 'The container Schedule timer worker is unavailable.', 503);
@@ -38,7 +41,7 @@ final readonly class ContainerSchedulePower
         $steps = self::steps($action, $instance->id, $runtime->incus_project, $runtime->container_name, $schedules,
             ($input['route'] ?? false) === true, data_get($input, 'container.web_config') !== null);
         $operation = $this->operations->execute('instance.'.$action, 'instance', $instance->id, $instance->node_id,
-            [...$input, 'container_schedule_power' => true], $caller, $requestId,
+            [...$input, ExecutorPowerIntent::Managed => true, 'container_schedule_power' => true], $caller, $requestId,
             lockKey: OperationStore::lockKey('instance', $instance->id), start: false);
         $this->receipts->bind($operation, $steps);
 
