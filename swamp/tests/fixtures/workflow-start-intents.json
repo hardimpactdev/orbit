@@ -82,7 +82,7 @@
                     "acl": "instance-2",
                     "nic_acl": "orbitinst0-proxy",
                     "bridge_cidr": "10.253.0.0/24",
-                    "bridge_admitted_at": 1795433627679094,
+                    "bridge_admitted_at": 1796335907803475,
                     "bridge_endpoints": [],
                     "acl_rules": {
                         "description": "Orbit Instance 2",
@@ -247,6 +247,27 @@
                             {
                                 "path": "/etc/systemd/system/timers.target.d/90-orbit-github-token.conf",
                                 "content": "# Managed by Orbit.\n[Unit]\nWants=orbit-github-token.timer\n",
+                                "uid": 0,
+                                "gid": 0,
+                                "mode": "0644"
+                            },
+                            {
+                                "path": "/etc/apt/apt.conf.d/90orbit-egress",
+                                "content": "// Managed by Orbit.\nAcquire::http::Proxy \"http://10.253.0.1:3128\";\nAcquire::https::Proxy \"http://10.253.0.1:3128\";\n",
+                                "uid": 0,
+                                "gid": 0,
+                                "mode": "0644"
+                            },
+                            {
+                                "path": "/etc/systemd/system.conf.d/90-orbit-runtime.conf",
+                                "content": "# Managed by Orbit.\n[Manager]\nDefaultEnvironment=PATH=/opt/orbit-runtime/current/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin VP_HOME=/var/lib/orbit/vite-plus-home VP_NO_UPDATE_CHECK=1 HTTP_PROXY=http://10.253.0.1:3128 HTTPS_PROXY=http://10.253.0.1:3128 NO_PROXY=localhost,127.0.0.1,::1,10.253.0.1 http_proxy=http://10.253.0.1:3128 https_proxy=http://10.253.0.1:3128 no_proxy=localhost,127.0.0.1,::1,10.253.0.1 NODE_USE_ENV_PROXY=1\n",
+                                "uid": 0,
+                                "gid": 0,
+                                "mode": "0644"
+                            },
+                            {
+                                "path": "/etc/profile.d/90-orbit-runtime.sh",
+                                "content": "# Managed by Orbit.\nexport PATH=/opt/orbit-runtime/current/bin:/usr/local/bin:$PATH VP_HOME=/var/lib/orbit/vite-plus-home VP_NO_UPDATE_CHECK=1 HTTP_PROXY=http://10.253.0.1:3128 HTTPS_PROXY=http://10.253.0.1:3128 NO_PROXY=localhost,127.0.0.1,::1,10.253.0.1 http_proxy=http://10.253.0.1:3128 https_proxy=http://10.253.0.1:3128 no_proxy=localhost,127.0.0.1,::1,10.253.0.1 NODE_USE_ENV_PROXY=1\n",
                                 "uid": 0,
                                 "gid": 0,
                                 "mode": "0644"
@@ -585,7 +606,7 @@
                         "acl": "instance-2",
                         "nic_acl": "orbitinst0-proxy",
                         "bridge_cidr": "10.253.0.0/24",
-                        "bridge_admitted_at": 1795433627679094,
+                        "bridge_admitted_at": 1796335907803475,
                         "bridge_endpoints": [],
                         "acl_rules": {
                             "description": "Orbit Instance 2",
@@ -750,6 +771,27 @@
                                 {
                                     "path": "/etc/systemd/system/timers.target.d/90-orbit-github-token.conf",
                                     "content": "# Managed by Orbit.\n[Unit]\nWants=orbit-github-token.timer\n",
+                                    "uid": 0,
+                                    "gid": 0,
+                                    "mode": "0644"
+                                },
+                                {
+                                    "path": "/etc/apt/apt.conf.d/90orbit-egress",
+                                    "content": "// Managed by Orbit.\nAcquire::http::Proxy \"http://10.253.0.1:3128\";\nAcquire::https::Proxy \"http://10.253.0.1:3128\";\n",
+                                    "uid": 0,
+                                    "gid": 0,
+                                    "mode": "0644"
+                                },
+                                {
+                                    "path": "/etc/systemd/system.conf.d/90-orbit-runtime.conf",
+                                    "content": "# Managed by Orbit.\n[Manager]\nDefaultEnvironment=PATH=/opt/orbit-runtime/current/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin VP_HOME=/var/lib/orbit/vite-plus-home VP_NO_UPDATE_CHECK=1 HTTP_PROXY=http://10.253.0.1:3128 HTTPS_PROXY=http://10.253.0.1:3128 NO_PROXY=localhost,127.0.0.1,::1,10.253.0.1 http_proxy=http://10.253.0.1:3128 https_proxy=http://10.253.0.1:3128 no_proxy=localhost,127.0.0.1,::1,10.253.0.1 NODE_USE_ENV_PROXY=1\n",
+                                    "uid": 0,
+                                    "gid": 0,
+                                    "mode": "0644"
+                                },
+                                {
+                                    "path": "/etc/profile.d/90-orbit-runtime.sh",
+                                    "content": "# Managed by Orbit.\nexport PATH=/opt/orbit-runtime/current/bin:/usr/local/bin:$PATH VP_HOME=/var/lib/orbit/vite-plus-home VP_NO_UPDATE_CHECK=1 HTTP_PROXY=http://10.253.0.1:3128 HTTPS_PROXY=http://10.253.0.1:3128 NO_PROXY=localhost,127.0.0.1,::1,10.253.0.1 http_proxy=http://10.253.0.1:3128 https_proxy=http://10.253.0.1:3128 no_proxy=localhost,127.0.0.1,::1,10.253.0.1 NODE_USE_ENV_PROXY=1\n",
                                     "uid": 0,
                                     "gid": 0,
                                     "mode": "0644"
