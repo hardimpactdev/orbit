@@ -110,7 +110,8 @@ final readonly class RustPhpIndex
     public function admit(Instance $instance, InstanceRuntime $runtime, array $input, ?array $prepared, ?string $caller, ?string $requestId): ?Operation
     {
         if ($prepared === null || $prepared['runtime_id'] !== $runtime->id || $prepared['seed_taken_at'] !== $runtime->seed_taken_at?->getTimestampMs()
-            || $prepared['container'] !== $input['container'] || ($prepared['target']['seed_commit'] ?? null) !== $runtime->seed_commit) {
+            || self::seedIntent($prepared['container']) !== self::seedIntent(ValidatedData::object($input['container']))
+            || ($prepared['target']['seed_commit'] ?? null) !== $runtime->seed_commit) {
             if ($prepared !== null) {
                 Log::debug('php_index.rust_qualification', ['phase' => 'admission_changed']);
             }
@@ -123,6 +124,15 @@ final readonly class RustPhpIndex
         $this->admission->bind($op, ['instance_plan' => self::Plan, 'receipt_plan' => ['kind' => PhpSymbolIndexRefresh::Kind]]);
 
         return $op;
+    }
+
+    /** @param array<string, mixed> $container */
+    private static function seedIntent(array $container): string
+    {
+        // The bridge timestamp changes at every render. Index and seed never act on the bridge.
+        unset($container['bridge_admitted_at']);
+
+        return json_encode($container, JSON_THROW_ON_ERROR);
     }
 
     public static function owns(Operation $operation): bool
