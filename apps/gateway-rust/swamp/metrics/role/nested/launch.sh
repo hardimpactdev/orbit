@@ -24,16 +24,9 @@ if [[ $owner == stock-php ]]; then
     cp -a "$bundle/swamp/extensions" .
     cp "$bundle/grants/"*.yaml grants/
     printf 'trustedCollectives: [swamp, nckrtl]\n' >>.swamp.yaml
-    pulled=.swamp/pulled-extensions/@swamp
-    mkdir -p "$pulled"
-    for extension in ssh cfgmgmt; do
-        source=/home/orbit/orbit/swamp/$pulled/$extension
-        version=$(python3 -c 'import json,sys; print(json.load(open("extensions/models/upstream_extensions.json"))["@swamp/"+sys.argv[1]]["version"])' "$extension")
-        grep -Fxq "version: $version" "$source/manifest.yaml"
-        cp -a "$source" "$pulled/"
-    done
-    # Swamp reuses compiled bundles for these pinned, pulled extensions.
-    cp -a --reflink=auto /home/orbit/orbit/swamp/.swamp/bundles .swamp/
+    # Restore the installed artifacts, then let Swamp verify the fixture lockfile.
+    cp -a --reflink=auto /home/orbit/orbit/swamp/.swamp/{pulled-extensions,bundles} .swamp/
+    swamp extension install --json >"$base/extensions.log" 2>&1
     swamp vault create local_encryption orbit-control-inputs --config '{"auto_generate":true}' --json >"$base/vault.log" 2>&1
     for token in serve-driver user-run user-read worker-access; do
         case "$token" in
