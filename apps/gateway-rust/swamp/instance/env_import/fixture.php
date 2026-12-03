@@ -120,36 +120,8 @@ $checks = [
 ];
 if ($owner === 'rust') {
     $replay = json_decode(file_get_contents($base.'/replay.json'), true, flags: JSON_THROW_ON_ERROR)['data'];
-    $accepted = json_decode(file_get_contents($base.'/accepted.json'), true, flags: JSON_THROW_ON_ERROR);
-    $rpc = json_decode(file_get_contents($base.'/mcp-replay.json'), true, flags: JSON_THROW_ON_ERROR);
-    $mcp = json_decode($rpc['result']['content'][0]['text'], true, flags: JSON_THROW_ON_ERROR);
-    $checks['mcp_replays_same_operation'] = ($mcp['poll']['tool'] ?? null) === 'operation-show'
-        && ($mcp['operation']['id'] ?? null) === $operation->id
-        && ($mcp['operation']['kind'] ?? null) === 'instance.env_import';
-    $requests = [$accepted['meta']['request_id'], $mcp['meta']['request_id']];
-    foreach (['unknown', 'inactive', 'no-access', 'invalid', 'outage', 'rollback'] as $name) {
-        $response = json_decode(file_get_contents($base.'/'.$name.'.json'), true, flags: JSON_THROW_ON_ERROR);
-        $headers = file_get_contents($base.'/'.$name.'.headers');
-        requireFact(preg_match('/^X-Orbit-Request-Id: ([-a-z0-9]+)\r?$/im', $headers, $matches) === 1, 'request_id_'.$name);
-        $requests[] = $matches[1];
-        if ($name === 'rollback') {
-            $checks['php_switchback_replays_same_operation'] = $response['data']['id'] === $operation->id;
-        } else {
-            $code = match ($name) {
-                'unknown', 'inactive' => 'peer.identity_unknown',
-                'no-access' => 'node_access.required',
-                'invalid' => 'validation.failed',
-                'outage' => 'instance.gateway_unavailable',
-            };
-            $checks[str_replace('-', '_', $name).'_error'] = $response['error']['code'] === $code;
-        }
-    }
-    $checks['one_activity_per_request'] = count(array_unique($requests)) === count($requests)
-        && array_all($requests, static fn (string $id): bool => DB::table('activity_log')->where('request_id', $id)->count() === 1);
-    $checks['rust_served_http_and_mcp'] = substr_count(
-        file_get_contents($base.'/instance.log'),
-        'family-ingress ["POST","/api/v1/instances/1/environment/import","127.0.0.1",202]',
-    ) === 3;
+    require $base.'/public-checks.php';
+    $checks += publicInstanceChecks($base, $operation, 'instance.env_import', 'environment/import', 'validation.failed');
     $outcome = $operation->state['engine']['instance_outcome'] ?? [];
     $checks['idempotent_replay'] = $replay['id'] === $operation->id;
     $checks['owner_bound_at_public_admission'] = ($operation->state['engine']['owner'] ?? null) === 'rust'

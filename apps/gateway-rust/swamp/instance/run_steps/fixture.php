@@ -66,6 +66,8 @@ $checks = [
         : preg_match('/\A[a-f0-9-]{36}\z/', $run) === 1,
 ];
 if ($owner === 'rust') {
+    require $base.'/public-checks.php';
+    $checks += publicInstanceChecks($base, $operation, 'instance.run_steps', 'setup', 'http.404');
     $checks['owner_bound_at_public_admission'] = ($operation->state['engine']['owner'] ?? null) === 'rust'
         && ($operation->state['engine']['local_plan'] ?? null) === 'instance.run_steps.empty_setup';
 }

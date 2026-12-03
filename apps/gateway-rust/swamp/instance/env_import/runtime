@@ -298,7 +298,7 @@ act)
         status=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["status"])' <terminal.json)
         if [[ $status == succeeded ]]; then
             date +%s%3N >terminal.ms
-            if [[ $case_name == env_import && $owner == rust ]]; then
+            if [[ ( $case_name == env_import || $case_name == run_steps ) && $owner == rust ]]; then
                 echo http-replay >stage
                 api --fail -X POST -H 'Content-Type: application/json' -H "Idempotency-Key: ${base##*/}"                     --data "$data" "http://127.0.0.1:18431/api/v1/instances/1/$suffix" >replay.json
 
@@ -311,16 +311,30 @@ act)
                     printf "public-probe-%s-http-%s\n" "$name" "$actual" >stage
                     [[ $actual == "$expected" ]]
                 }
-                url=http://127.0.0.1:18431/api/v1/instances/1/environment/import
+                url="http://127.0.0.1:18431/api/v1/instances/1/$suffix"
                 probe 403 unknown --interface 127.0.0.5 --data "$data" "$url"
                 probe 403 inactive --interface 127.0.0.3 --data "$data" "$url"
                 probe 403 no-access --interface 127.0.0.4 --data "$data" "$url"
-                probe 422 invalid --data '{"replace":"1"}' "$url"
+                case $case_name in
+                    env_import)
+                        probe 422 invalid --data '{"replace":"1"}' "$url"
+                        tool=env-import
+                        arguments='{"instance":"1","replace":false}'
+                        ;;
+                    run_steps)
+                        probe 404 invalid --data '{}' http://127.0.0.1:18431/api/v1/instances/999/setup
+                        tool=instance-setup
+                        arguments='{"instance":1}'
+                        ;;
+                esac
 
                 echo mcp-replay >stage
-                rpc=$(php -r 'echo json_encode(["jsonrpc" => "2.0", "id" => 1, "method" => "tools/call",
-                    "params" => ["name" => "env-import", "arguments" => ["instance" => "1", "replace" => false, "Idempotency-Key" => $argv[1]]]],
-                    JSON_THROW_ON_ERROR);' "${base##*/}")
+                rpc=$(php -r '
+                    $arguments = json_decode($argv[2], true, flags: JSON_THROW_ON_ERROR);
+                    $arguments["Idempotency-Key"] = $argv[3];
+                    echo json_encode(["jsonrpc" => "2.0", "id" => 1, "method" => "tools/call",
+                        "params" => ["name" => $argv[1], "arguments" => $arguments]], JSON_THROW_ON_ERROR);
+                ' "$tool" "$arguments" "${base##*/}")
                 mcp_status=$(api -o mcp-replay.json -w '%{http_code}' -H 'Content-Type: application/json' --data "$rpc" http://127.0.0.1:18431/mcp)
                 mcp_code=$(python3 -c 'import json,sys; code=json.load(sys.stdin).get("error",{}).get("code","none"); print(code if isinstance(code,int) or code in ("none","peer.identity_unknown","gateway.unhandled") else "other")' <mcp-replay.json)
                 printf "mcp-http-%s-code-%s\n" "$mcp_status" "$mcp_code" >stage
@@ -340,7 +354,7 @@ act)
                     if api --fail http://127.0.0.1:18432/up >/dev/null 2>&1; then break; fi
                     sleep .1
                 done
-                probe 202 rollback -H "Idempotency-Key: ${base##*/}" --data "$data"                     http://127.0.0.1:18432/api/v1/instances/1/environment/import
+                probe 202 rollback -H "Idempotency-Key: ${base##*/}" --data "$data"                     "http://127.0.0.1:18432/api/v1/instances/1/$suffix"
             fi
             exit 0
         fi
