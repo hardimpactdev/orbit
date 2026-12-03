@@ -3020,13 +3020,40 @@ pub fn archive_member_read(
     let mut expanded = flate2::read::MultiGzDecoder::new(bytes.as_slice()).take(EXPANDED_LIMIT + 1);
     let mut archive = tar::Archive::new(&mut expanded);
     let mut found = false;
-    for (index, entry) in archive.entries().map_err(|_| failure())?.raw(true).enumerate() {
-        let entry = entry.map_err(|_| failure())?;
+    let mut long_name = None;
+    for (index, entry) in archive
+        .entries()
+        .map_err(|_| failure())?
+        .raw(true)
+        .enumerate()
+    {
+        let mut entry = entry.map_err(|_| failure())?;
         let kind = entry.header().entry_type();
-        if index >= 4096 || !(kind.is_file() || kind.is_dir() || kind.is_symlink() || kind.is_hard_link()) {
+        if index >= 4096 {
             return Err(failure());
         }
-        if entry.path_bytes() == input.member.as_bytes() {
+        if kind.is_gnu_longname() {
+            if long_name.is_some()
+                || entry.path_bytes().as_ref() != b"././@LongLink"
+                || !(2..=4097).contains(&entry.size())
+            {
+                return Err(failure());
+            }
+            let mut path = Vec::new();
+            entry.read_to_end(&mut path).map_err(|_| failure())?;
+            if path.pop() != Some(0) || path.contains(&0) {
+                return Err(failure());
+            }
+            long_name = Some(path);
+            continue;
+        }
+        if !(kind.is_file() || kind.is_dir() || kind.is_symlink() || kind.is_hard_link()) {
+            return Err(failure());
+        }
+        let path = long_name
+            .take()
+            .map_or_else(|| entry.path_bytes(), std::borrow::Cow::Owned);
+        if path == input.member.as_bytes() {
             if found || !kind.is_file() {
                 return Err(failure());
             }
@@ -3036,7 +3063,7 @@ pub fn archive_member_read(
 
     // Consume the remainder to validate gzip trailers and enforce the total expansion limit.
     io::copy(&mut expanded, &mut io::sink()).map_err(|_| failure())?;
-    if !found || expanded.limit() == 0 {
+    if !found || long_name.is_some() || expanded.limit() == 0 {
         return Err(failure());
     }
     Ok(serde_json::json!({"member": input.member, "sha256": input.sha256}).to_string())
