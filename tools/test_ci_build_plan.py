@@ -595,7 +595,7 @@ apps/**                            skip
 bin/**                             skip
 swamp/**                           none: no case yet
 **/*.md                            skip
-swamp/extensions/behaviors/operations/firewall/**   firewall:allow firewall:deny
+apps/gateway-rust/swamp/firewall/executor-roles/**   firewall:allow firewall:deny firewall:remove
 swamp/proof/firewall/**            firewall:allow
 swamp/proof/firewall/*.md          skip
 apps/gateway/app/Actions/Firewall/**   firewall:allow
