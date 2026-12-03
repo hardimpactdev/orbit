@@ -118,7 +118,7 @@ host systemd-run --quiet --unit="$unit" --property=RuntimeMaxSec=5min \
     /usr/bin/caddy run --config "$route_dir/Caddyfile" --adapter caddyfile
 check_route
 before_pid=$(guest_state | jq -er '.pid | select(. > 0)')
-before=$(node exec "$guest" -- systemctl show orbit-wake-proof-web.service -p InvocationID --value)
+before=$(node exec "$guest" -- systemctl show orbit-frankenphp.service -p InvocationID --value)
 node stop "$guest" --timeout 20
 node start "$guest"
 wait_system
@@ -127,5 +127,5 @@ check_route
 [[ $(guest_address) == "$address" ]]
 after_pid=$(guest_state | jq -er '.pid | select(. > 0)')
 [[ $before_pid != "$after_pid" ]]
-after=$(node exec "$guest" -- systemctl show orbit-wake-proof-web.service -p InvocationID --value)
+after=$(node exec "$guest" -- systemctl show orbit-frankenphp.service -p InvocationID --value)
 [[ -n $before && -n $after && $before != "$after" ]]

@@ -10,7 +10,7 @@ name=instance-$id
 unit=$fixture.service
 project=orbit-instances
 read -r case_name step extra <<<"${SSH_ORIGINAL_COMMAND:-$*}"
-[[ $case_name =~ ^(sleep|wake|container-schedule|container-native)$ && -z $extra ]]
+[[ $case_name =~ ^(sleep|wake|wake-stopped|container-schedule|container-native)$ && -z $extra ]]
 image=0b121a91976b4101a5dabf56cf8198d19fa119e617f235fec562f84e56b55155
 memory=128MiB
 if [[ $case_name == container-native ]]; then
@@ -36,7 +36,12 @@ case "$step" in
     setup)
         guests=$(inc list -f csv -c n)
         if grep -Fxq "$name" <<<"$guests"; then exit 1; fi
-        inc init "$image" "$name" --no-profiles --storage orbit-instances \
+        placement=(--no-profiles --storage orbit-instances)
+        if [[ $case_name == wake-stopped ]]; then
+            placement=(--profile default)
+            image=orbit-instance
+        fi
+        inc init "$image" "$name" "${placement[@]}" \
             -c security.idmap.isolated=true -c "limits.memory=$memory" \
             -c user.orbit.power-proof="$fixture" >"$base/incus.log" 2>&1
         if [[ $case_name == container-native ]]; then
@@ -52,11 +57,32 @@ case "$step" in
                 [[ $ready == active ]] && break
             else
                 ready=$(timeout 2 incus --project "$project" exec "$name" -- systemctl is-system-running || true)
-                [[ $ready == running || $ready == degraded ]] && break
+                [[ $ready == running || $ready == degraded || ($case_name == wake-stopped && $ready == starting) ]] && break
             fi
             sleep .5
         done
-        [[ $ready == active || $ready == running || $ready == degraded ]]
+        [[ $ready == active || $ready == running || $ready == degraded || ($case_name == wake-stopped && $ready == starting) ]]
+        if [[ $case_name == wake-stopped ]]; then
+            inc exec "$name" -- /bin/bash -s -- install <"$base/reboot-web"
+            for _ in {1..30}; do
+                if address=$(incus query "/1.0/instances/$name/state?project=$project" |
+                    python3 -c 'import ipaddress,json,sys
+entries=json.load(sys.stdin)["network"].get("eth0", {}).get("addresses", [])
+ips=[address["address"] for address in entries if address["family"] == "inet" and address["scope"] == "global"]
+assert len(ips) == 1 and ipaddress.IPv4Address(ips[0]) in ipaddress.IPv4Network("10.253.1.0/24")
+print(ips[0])'); then break; fi
+                sleep 1
+            done
+            [[ -n ${address:-} ]]
+            printf '%s\n' "$address" >"$base/address"
+            systemd-run --quiet --unit="$fixture-web.service" --property=RuntimeMaxSec=15min \
+                /usr/bin/python3 "$base/bridge.py" host "$base" "$address"
+            for _ in {1..20}; do
+                [[ ! -S $base/web.sock ]] || break
+                sleep .25
+            done
+            [[ -S $base/web.sock ]]
+        fi
         systemd-run --quiet --unit="$unit" --property=RuntimeMaxSec=15min \
             --property="WorkingDirectory=$base" --property="StandardOutput=append:$base/services.log" \
             --property="StandardError=append:$base/services.log" \
@@ -108,6 +134,11 @@ case "$step" in
         ;;
     cleanup)
         failed=0
+        if [[ $(systemctl show "$fixture-web.service" -p LoadState --value) != not-found ]]; then
+            systemctl stop "$fixture-web.service" || failed=1
+            systemctl reset-failed "$fixture-web.service" 2>/dev/null || true
+        fi
+        [[ $(systemctl show "$fixture-web.service" -p LoadState --value) == not-found ]] || failed=1
         if [[ $(systemctl show "$unit" -p LoadState --value) != not-found ]]; then
             systemctl stop "$unit" || failed=1
         fi
