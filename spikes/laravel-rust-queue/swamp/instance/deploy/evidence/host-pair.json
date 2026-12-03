@@ -1,0 +1,66 @@
+{
+  "scenario_id": "host-checkout-fast-forward-with-script",
+  "php_vs_rust_parity": true,
+  "leftovers": 0,
+  "php": {
+    "operation_id": 1,
+    "product_run_id": "9f407332-596d-4724-8ac4-3c65b275b9aa",
+    "http_status": 202,
+    "result": {
+      "commit": "7fd1a60b01f91b314f59955a4e4d4e80d8edf11d",
+      "failed_step": null
+    },
+    "elapsed_ms": 30886,
+    "checks": {
+      "owner_verified": true,
+      "terminal_projection": true,
+      "deployment_history": true,
+      "seed_projection": true,
+      "no_database_target_hold": true,
+      "branch_preserved": true,
+      "checkout_fast_forwarded": true,
+      "unrelated_file_preserved": true,
+      "project_script_observed_head": true
+    },
+    "owner": "php",
+    "gateway_build": "d718914d7adfda0b4df3cd514a3d8ad309ea4b88",
+    "run_id": "f44685a2-ad35-49da-b3de-fd475e45b8ac",
+    "job": "stock",
+    "assert_step": "check-observe",
+    "cleanup_assert_step": "check-cleanup",
+    "leftovers": 0
+  },
+  "rust": {
+    "operation_id": 1,
+    "product_run_id": "engine-1",
+    "http_status": 202,
+    "result": {
+      "commit": "7fd1a60b01f91b314f59955a4e4d4e80d8edf11d",
+      "failed_step": null
+    },
+    "elapsed_ms": 25536,
+    "checks": {
+      "owner_verified": true,
+      "terminal_projection": true,
+      "deployment_history": true,
+      "seed_projection": true,
+      "no_database_target_hold": true,
+      "branch_preserved": true,
+      "checkout_fast_forwarded": true,
+      "unrelated_file_preserved": true,
+      "project_script_observed_head": true
+    },
+    "project_script_run_id": "fd5b918e-3ce1-4202-be3e-728a6e463caa",
+    "orders": 2,
+    "reads": 6,
+    "owner": "rust",
+    "gateway_build": "d718914d7adfda0b4df3cd514a3d8ad309ea4b88",
+    "run_id": "63339d2d-54ac-4fcb-81d6-9024e3f93d26",
+    "job": "stock",
+    "assert_step": "check-observe",
+    "cleanup_assert_step": "check-cleanup",
+    "executor_sha256": "915b3463adaddb75ed51192f02aa157f1f37d4b81fa86db439ef26930246adcd",
+    "rust_worker_sha256": "337324866a0c6c967ff83a7ac233f4bca733ee5f931ea0d9c982ce7f3bb94295",
+    "leftovers": 0
+  }
+}
