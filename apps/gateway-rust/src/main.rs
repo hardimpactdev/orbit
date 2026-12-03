@@ -19,6 +19,7 @@ mod activity_list;
 mod analytics_disable_r2;
 mod broadcast_stage;
 mod ci_runners;
+mod credential_admission;
 mod doctor_role;
 mod engine;
 mod engine_worker;
@@ -721,6 +722,7 @@ fn main() -> ExitCode {
             if worker {
                 routing.routes(|route| {
                     route.post("/engine/event", engine_worker::event);
+                    route.post(credential_admission::PATH, credential_admission::admit);
                     route.post("/engine/receipt", engine_worker::receipt);
                     route.get("/engine/local-plans", engine_worker::local_plans);
                     route.post(

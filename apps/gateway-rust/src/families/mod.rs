@@ -7,7 +7,7 @@ use serde_json::Value;
 mod cluster;
 pub(crate) mod conn_tasks;
 pub(crate) mod core_ops;
-mod database;
+pub(crate) mod database;
 pub(crate) mod fleet;
 pub(crate) mod gateway;
 pub(crate) mod instance;

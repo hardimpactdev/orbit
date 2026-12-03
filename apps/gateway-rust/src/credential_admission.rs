@@ -1,0 +1,126 @@
+//! One closed request envelope for admission on the key-holding worker.
+//! The private worker listener checks the Unix peer UID before this route is reached.
+use std::time::Duration;
+
+use laravel::axum::{
+    Json, extract::rejection::JsonRejection, http::StatusCode, response::Response,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::activity_http::{self, Answer};
+use crate::families::database::user_create;
+
+pub(crate) const PATH: &str = "/engine/credential-admission";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Request {
+    pub(crate) request_id: String,
+    pub(crate) caller: i64,
+    pub(crate) replay: Option<Replay>,
+    pub(crate) operation: Operation,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Replay {
+    pub(crate) key: String,
+    pub(crate) fingerprint: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Operation {
+    DatabaseUserCreate {
+        slug: String,
+        connection: i64,
+        input: user_create::Input,
+    },
+}
+
+pub(crate) async fn send(request: &Request) -> Option<Answer> {
+    let socket = std::env::var_os("ORBIT_RUST_ENGINE_SOCKET").filter(|p| !p.is_empty())?;
+    let Ok(client) = reqwest::Client::builder()
+        .unix_socket(std::path::PathBuf::from(socket))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(8))
+        .build()
+    else {
+        return None;
+    };
+    let Ok(response) = client
+        .post(format!("http://localhost{PATH}"))
+        .json(request)
+        .send()
+        .await
+    else {
+        return None;
+    };
+    let status = response.status();
+    match response.json().await {
+        Ok(body) => Some((status, body, None)),
+        Err(_) => None,
+    }
+}
+
+pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Response {
+    let Ok(Json(request)) = request else {
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let (status, body, _) = invalid();
+        return activity_http::respond(status, &request_id, body);
+    };
+    let valid = uuid::Uuid::parse_str(&request.request_id).is_ok()
+        && request.caller > 0
+        && request.replay.as_ref().is_none_or(|value| {
+            (1..=128).contains(&value.key.len())
+                && value
+                    .key
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
+                && value.fingerprint.len() == 64
+                && value.fingerprint.bytes().all(|c| c.is_ascii_hexdigit())
+        });
+    let result = if valid {
+        match request.operation {
+            Operation::DatabaseUserCreate {
+                slug,
+                connection,
+                input,
+            } => {
+                user_create::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    connection,
+                    slug,
+                    input,
+                )
+                .await
+            }
+        }
+        .unwrap_or_else(|_| unavailable())
+    } else {
+        invalid()
+    };
+    activity_http::respond(result.0, &request.request_id, result.1)
+}
+
+fn invalid() -> Answer {
+    activity_http::error(
+        StatusCode::BAD_REQUEST,
+        "operation.admission_invalid",
+        "The worker admission request is invalid.",
+        json!({}),
+    )
+}
+
+fn unavailable() -> Answer {
+    activity_http::error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "operation.admission_unavailable",
+        "The Gateway could not reach the handler for this family.",
+        json!({}),
+    )
+}
