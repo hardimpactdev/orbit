@@ -41,12 +41,23 @@ stage() {
 for item in adapter launch.sh runtime.sh observe.php stack.sh; do stage "$here/$item" "$item"; done
 spike="$root/apps/gateway-rust"
 stage "$spike/swamp/fixture/tls-front.php" tls-front.php
+if [[ ${ORBIT_PROVE_REVERB:-0} == 1 ]]; then
+    stage "$spike/swamp/metrics/credentials_reset/nested/reverb.sh" reverb.sh
+    stage "$spike/swamp/metrics/credentials_reset/reverb-subscriber.php" reverb-subscriber.php
+    stage "$spike/swamp/dashboard-routing/stage-reverb" stage-reverb
+    git show "$candidate:swamp/ansible/files/gateway-web/orbit-gateway-rust-start.php" \
+        | remote sh -ec 'umask 077; cat >"$1/bundle/broadcast-projector.php"' _ "$base"
+    remote bash "$base/bundle/stage-reverb" "$base/bundle" > /dev/null
+fi
 stage "$spike/swamp/metrics/credentials_reset/nested/registry.py" registry.py
 stage "$spike/swamp/node/worker_known_hosts/nested/bus.php" bus.php
 [[ $(sha256sum <"$assets/docker-29.1.3.tgz" | cut -d' ' -f1) == c019c608ba2bb009dd673f3230e4d743f36a78d36166c6c2444c05d0aa9ff0d9 ]]
 remote tar -xzf - -C "$base/bundle" <"$assets/docker-29.1.3.tgz"
 tar -C "$assets" -cf - analytics-images analytics-clickhouse | remote tar -xf - -C "$base/bundle"
 remote mkdir "$base/bundle/stock-swamp"
+if [[ ${ORBIT_PROVE_SSH:-0} == 1 ]]; then
+    remote touch "$base/bundle/native-candidate"
+fi
 remote chmod 700 "$base/bundle/adapter"
 git archive "$stock" apps/gateway packages/php-sdk | remote tar -xf - -C "$base/bundle/stock-php"
 if [[ $mode == pair ]]; then
@@ -85,6 +96,8 @@ remote bash -ec '
         cd "$tree/apps/gateway"
         cmp composer.lock /home/orbit/orbit/apps/gateway/composer.lock
         cp -a --reflink=auto /home/orbit/orbit/apps/gateway/vendor .
+        mkdir -p resources/mcp
+        cp /home/orbit/orbit/apps/gateway/resources/mcp/tools.json resources/mcp/tools.json
         ln -s /home/orbit/orbit/packages/php-sdk/vendor "$tree/packages/php-sdk/vendor"
     done
 ' _ "$base"

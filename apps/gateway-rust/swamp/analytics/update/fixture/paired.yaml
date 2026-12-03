@@ -51,12 +51,15 @@ jobs:
               assert observed["result"] == {"ready": True, "version": "3.2.1", "previous_version": "3.2.0"}
               for check in ("same_receipt", "fence_released", "version_projected", "container_unchanged", "health_verified"):
                   assert observed[check] is True
-              if owner == "stock-php":
+              if observed["native"]:
                   UUID(observed["run_id"])
                   assert observed["engine_steps"] == 0
               else:
                   assert observed["run_id"].startswith("engine-")
                   assert observed["engine_steps"] == 2
+          if len(sys.argv[2:]) == 2:
+              stock, rust = [json.loads((base / f"{owner}.json").read_text()) for owner in sys.argv[2:]]
+              assert stock.get("reverb_lifecycle") == rust.get("reverb_lifecycle"), "Analytics Reverb lifecycle differs"
           print("analytics update verified")
           PYTHON
   - name: assert-comparison

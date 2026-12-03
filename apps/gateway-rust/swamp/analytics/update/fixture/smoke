@@ -10,7 +10,7 @@ done
 [[ $(sha256sum <"$assets/docker-29.1.3.tgz" | cut -d' ' -f1) == c019c608ba2bb009dd673f3230e4d743f36a78d36166c6c2444c05d0aa9ff0d9 ]]
 remote() { sudo -n incus exec nested-gateway -- "$@"; }
 [[ $(df --output=pcent /srv/inner-pool | tail -1 | tr -dc 0-9) -lt 65 ]]
-fixture=$(remote mktemp -d /tmp/wave1-analytics-XXXXXXXX)
+fixture=$(remote mktemp -d /home/orbit/wave1-analytics-XXXXXXXX)
 trap 'remote rm -rf -- "$fixture"; remote test ! -e "$fixture"' EXIT
 remote tar -xzf - -C "$fixture" < "$assets/docker-29.1.3.tgz"
 tar -C "$assets" -cf - analytics-images analytics-clickhouse | remote tar -xf - -C "$fixture"

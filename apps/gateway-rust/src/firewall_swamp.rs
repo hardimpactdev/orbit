@@ -22,6 +22,19 @@ pub async fn plan(
     if routed {
         return Ok(Ok(None));
     }
+    match ssh_input(tx, node).await? {
+        Ok(ssh) => {
+            input["firewall"]["ssh"] = ssh;
+            Ok(Ok(Some("operation-firewall-direct")))
+        }
+        Err(answer) => Ok(Err(answer)),
+    }
+}
+
+pub(crate) async fn ssh_input(
+    tx: &mut AnyTransaction<'_>,
+    node: i64,
+) -> laravel::Result<Result<Value, Answer>> {
     let target = tx
         .query("select wireguard_ip, user, ssh_host_key_type, ssh_host_key from nodes where id = ?")
         .bind(node)
@@ -71,14 +84,13 @@ pub async fn plan(
             json!({}),
         )));
     };
-    input["firewall"]["ssh"] = json!({
+    Ok(Ok(json!({
         "control_node_id": control.node_id,
         "identity_file": "/etc/orbit/swamp-role-worker/ssh-identity",
         "public_key": public_key,
         "target": {"name": "target", "node_id": node, "host": host, "user": user, "port": 22,
             "host_keys": [format!("{key_type} {key}")]}
-    });
-    Ok(Ok(Some("operation-firewall-direct")))
+    })))
 }
 
 pub(crate) fn valid_identity(key: &str) -> bool {

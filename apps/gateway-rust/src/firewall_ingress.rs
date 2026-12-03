@@ -118,6 +118,22 @@ pub fn serve(app: io::Result<Application>, path: &Path, forward_peer: bool) -> E
                             .await,
                     )
                 };
+                if !forward_peer && std::env::var_os("ORBIT_RUST_SWAMP_ENVIRONMENT").is_some() {
+                    app.scope(async || laravel::task::spawn(async move {
+                        let Ok(transport) = laravel::resolve::<orbit_gateway::swamp_vault::VaultTransport>().await else {
+                            tracing::error!("The Swamp execution copy transport is unavailable");
+                            return;
+                        };
+                        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+                        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        loop {
+                            tick.tick().await;
+                            if crate::swamp_execution_copies::drain(&transport).await.is_err() {
+                                tracing::error!("The Swamp execution copy handoff drain failed");
+                            }
+                        }
+                    })).await;
+                }
                 if !forward_peer && crate::broadcast_stage::enabled() {
                     app.scope(async || laravel::task::spawn(crate::record_broadcast::drain()))
                         .await;
@@ -245,6 +261,11 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
             .is_some_and(|app| !app.is_empty() && !app.contains('/')),
         _ => false,
     };
+    let public_analytics_metrics = request.method() == laravel::axum::http::Method::POST
+        && matches!(
+            path,
+            "/api/v1/metrics/credentials/reset" | "/api/v1/analytics/update"
+        );
     let public_conn_held_session = matches!(
         *request.method(),
         laravel::axum::http::Method::GET | laravel::axum::http::Method::HEAD
@@ -286,6 +307,7 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
         && !public_conn_held_session
         && !public_conn_cancel
         && !public_conn_launch
+        && !public_analytics_metrics
         && !public_conn_provider
     {
         let ingress = PhpIngress::from_headers(request.headers())?;

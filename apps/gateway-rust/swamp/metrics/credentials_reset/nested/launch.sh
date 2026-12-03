@@ -29,6 +29,10 @@ if [[ $owner == stock-php ]]; then
         swamp access token mint "$name" --principal "$principal" --duration 1d --json >>"$base/mint.log" 2>&1
         swamp access token reveal "$name" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/$name.token"
     done
+    if [[ -x $base/vault-probe ]]; then
+        swamp access token mint rotated-run --principal user:orbit-gateway --duration 1d --json >>"$base/mint.log" 2>&1
+        swamp access token reveal rotated-run --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/rotated-run.token"
+    fi
     swamp worker token create firstpin-worker --duration 1d --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/enrollment.token"
 fi
 timeout --kill-after=5 200 sudo -n unshare --net --mount --pid --fork --mount-proc --kill-child bash -s "$base" "$owner" <<'INNER'
