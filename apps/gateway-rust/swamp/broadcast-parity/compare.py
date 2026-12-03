@@ -111,11 +111,13 @@ def capture(path):
 
 
 def project_capture(path):
-    requests, operations = {}, {}
+    requests, operations, targets = {}, {}, {}
     for line in (path / "projects").read_text().splitlines():
-        action, attempt, request, identifier = line.split()
+        action, attempt, request, identifier, *target = line.split()
         requests[request] = (action, attempt)
         operations[int(identifier)] = action
+        if target and target[0] != "-":
+            targets[int(identifier)] = int(target[0])
     publishers = Counter()
     for line in (path.parents[2] / "publishers").read_text().splitlines():
         _, runtime, notice = line.split(" ", 2)
@@ -129,6 +131,9 @@ def project_capture(path):
         if event == "operation.created" and identifier in operations:
             action, attempt = operations[identifier], "no"
             data["id"] = payload["id"] = action
+            if identifier in targets:
+                assert data["target_id"] == targets[identifier] and data["target_type"] == "conn_pairing"
+                data["target_id"] = "pairing"
         elif event.startswith("activity.") and data["request_id"] in requests:
             action, attempt = requests[data["request_id"]]
             data["request_id"] = f"{action}-{attempt}"
@@ -187,7 +192,14 @@ if len(sys.argv) == 2:
                 assert canonical(row) in permitted, ("Unexpected Rust progress frame", row)
 merge_only = len(sys.argv) > 2 and sys.argv[2] == "broadcast-project-merge"
 cleanup_only = len(sys.argv) > 2 and sys.argv[2] == "broadcast-conn-cleanup"
-project_actions = ("cleanup",) if cleanup_only else ("merge",) if merge_only else ("inspect", "routine")
+pairing_only = len(sys.argv) > 2 and sys.argv[2] == "broadcast-conn-pairing-create"
+project_actions = ("inspect", "routine")
+if cleanup_only:
+    project_actions = ("cleanup",)
+elif pairing_only:
+    project_actions = ("pairing-create",)
+elif merge_only:
+    project_actions = ("merge",)
 project_samples = sorted((base / "project").glob("[0-9]*"))
 assert len(project_samples) >= 3, "The comparison requires at least three Project captures"
 for path in project_samples:
@@ -196,6 +208,8 @@ for path in project_samples:
     assert canonical(php_project) == canonical(rust_project), ("Project frames differ", php_project, rust_project)
 if cleanup_only:
     print("conn-cleanup-broadcast-parity=matched")
+elif pairing_only:
+    print("conn-pairing-create-broadcast-parity=matched")
 else:
     print("project-merge-broadcast-parity=matched" if merge_only else "project-admission-broadcast-parity=matched")
 if len(sys.argv) == 2:

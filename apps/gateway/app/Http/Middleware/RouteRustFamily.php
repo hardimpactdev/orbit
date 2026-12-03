@@ -70,6 +70,7 @@ final readonly class RouteRustFamily
             'conn:launch:retry' => ['conn', 'conn.launch'],
             'conn:operation:cancel' => ['conn', 'conn.operation_cancel'],
             'conn:environment:cleanup' => ['conn', 'conn.gateway_sessions_revoke'],
+            'conn:pairing:create' => ['conn', 'conn.pairing_create'],
 
             'project:maintenance:inspect' => ['project', 'project.detect'],
             'project:maintenance:routine' => ['project', 'project.routine'],

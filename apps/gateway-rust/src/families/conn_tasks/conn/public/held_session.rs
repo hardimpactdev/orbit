@@ -19,7 +19,7 @@ use crate::read_audit::Read;
 const KIND: &str = "conn.session_hold";
 const COMMAND: &str = "conn:environment:session";
 const WORKFLOW: &str = "operation-conn-session-hold";
-const SCOPES: &[&str] = &[
+pub(super) const SCOPES: &[&str] = &[
     "orchestration:read",
     "orchestration:operate",
     "settings:write",

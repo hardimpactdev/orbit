@@ -39,6 +39,7 @@ pub(in crate::families::conn_tasks) fn register(routing: &mut Routing) {
 pub(in crate::families::conn_tasks) fn register_worker(routing: &mut Routing) {
     routing.routes(|router| {
         router.post("/engine/conn/gateway-sessions-revoke", admitted_cleanup);
+        router.post("/engine/conn/pairing-create", admitted_pairing);
         router.post("/engine/conn/terminal-attempt", worker_terminal);
         router.post("/engine/conn/retire-attempts", worker_retire);
     });
@@ -78,6 +79,37 @@ async fn admitted_cleanup(input: Body<AttemptOwner>) -> Response {
     request["server"]["admin_session"] =
         json!(crypt::decrypt_string(secret).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?);
     execute_cleanup(serde_json::from_value(request).map_err(|_| StatusCode::CONFLICT)?).await
+}
+
+async fn admitted_pairing(input: Body<AttemptOwner>) -> Response {
+    let owner = body(input)?;
+    let db = crate::activity_http::gateway_db().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let request = db.query("select json_object(
+        'run', json_extract(state,'$.swamp_run_id'),
+        'owner', json_object('operation_id', id, 'environment_id', json_extract(input,'$.conn_environment_id'),
+            'pairing_id', target_id, 'caller_node_id', json_extract(input,'$.caller_node_id')),
+        'server', json_object('url', json_extract(input,'$.intent.url'),
+            'admin_session', json_extract(state,'$.engine.conn_admin_snapshot')),
+        'label', json_extract(input,'$.intent.label'),
+        'scopes', json_extract(input,'$.intent.request_body') -> '$.scopes',
+        'session_ttl', json_extract(json_extract(input,'$.intent.request_body'), '$.sessionTtl'))
+        from operations where id = ? and kind = 'conn.pairing_create'
+        and json_extract(state,'$.engine.conn_public_admission') = 1
+        and json_extract(state,'$.swamp_run_id') = ?")
+        .bind(owner.operation_id).bind(&owner.run).scalar::<String>().await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .ok_or(StatusCode::CONFLICT)?;
+    let mut request: Value = serde_json::from_str(&request).map_err(|_| StatusCode::CONFLICT)?;
+    let secret = request["server"]["admin_session"]
+        .as_str()
+        .ok_or(StatusCode::CONFLICT)?;
+    request["server"]["admin_session"] =
+        json!(crypt::decrypt_string(secret).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?);
+    issue(
+        serde_json::from_value(request).map_err(|_| StatusCode::CONFLICT)?,
+        Purpose::Pairing,
+    )
+    .await
 }
 
 type Body<T> = Result<Json<T>, JsonRejection>;

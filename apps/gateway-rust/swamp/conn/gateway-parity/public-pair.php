@@ -96,8 +96,8 @@ try {
         $admitted = $call($method, $route, 202, $payload, $key);
         $operation = Operation::query()->findOrFail($admitted['id']);
         check($operation->kind === $kind && ($operation->state['engine']['owner'] ?? null) === ($rust ? 'rust' : null), $kind.' owner');
-        if ($rust && $kind === 'conn.gateway_sessions_revoke' && getenv('CONN_PROOF_PUBLIC_CLEANUP') === '1') {
-            check(($operation->state['engine']['conn_public_admission'] ?? false) === true, 'public cleanup ingress');
+        if ($rust && in_array($kind, ['conn.gateway_sessions_revoke', 'conn.pairing_create'], true) && getenv('CONN_PROOF_PUBLIC_CLEANUP') === '1') {
+            check(($operation->state['engine']['conn_public_admission'] ?? false) === true, $kind.' public ingress');
             app(ConnProviderStarts::class)->dispatch();
         }
         $direct = app(DirectOperation::class);

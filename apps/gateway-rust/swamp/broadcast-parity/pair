@@ -61,7 +61,7 @@ fi
 
 merge=0
 if [[ $mode == broadcast-project-merge ]]; then merge=1; fi
-if [[ $mode == broadcast-conn-cleanup ]]; then
+if [[ $mode == broadcast-conn-cleanup || $mode == broadcast-conn-pairing-create ]]; then
     conn_fixture="$root/apps/gateway-rust/swamp/conn/session_cleanup/fixture.php"
     project=$(as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" "$conn_fixture" setup "$proof/cleanup-fixture.json" "$address")
     cleanup_conn_session() {
@@ -107,6 +107,7 @@ capture_project() {
     local actions=(inspect routine)
     if [[ $merge == 1 ]]; then actions=(merge); fi
     if [[ $mode == broadcast-conn-cleanup ]]; then actions=(cleanup); fi
+    if [[ $mode == broadcast-conn-pairing-create ]]; then actions=(pairing-create); fi
     for action in "${actions[@]}"; do
         body='{}'
         path="/api/v1/projects/$project/maintenance/$action"
@@ -116,13 +117,16 @@ capture_project() {
             path="/api/v1/projects/$project/pr-merge"
         fi
         if [[ $action == cleanup ]]; then path="/api/v1/conn/environments/$project/sessions/cleanup"; fi
+        if [[ $action == pairing-create ]]; then path="/api/v1/conn/environments/$project/pairings"; fi
         key=$(cat /proc/sys/kernel/random/uuid)
         request=$(cat /proc/sys/kernel/random/uuid)
         expect_status 202 "$path" \
             -H 'Content-Type: application/json' -H "Idempotency-Key: $key" \
             -H "X-Orbit-Request-Id: $request" --data "$body"
         operation=$(field data id)
-        printf '%s %s %s %s\n' "$action" no "$request" "$operation" >>"$capture/projects"
+        local target_field=-
+        if [[ $action == pairing-create ]]; then target_field=$(field data target_id); fi
+        printf '%s %s %s %s %s\n' "$action" no "$request" "$operation" "$target_field" >>"$capture/projects"
         request=$(python3 "$root/apps/gateway-rust/swamp/broadcast-parity/project-replay.py" "$address" "$project" "$action" "$key" "$operation")
         printf '%s %s %s %s\n' "$action" yes "$request" "$operation" >>"$capture/projects"
         local replay_file="$proof/project/$action.previous"
@@ -242,7 +246,7 @@ capture_project_leg() {
     install -d -o orbit -g orbit -m 0700 "$capture"
     if [[ $leg == php ]]; then
         cache_config ''
-    elif [[ $mode == broadcast-conn-cleanup ]]; then
+    elif [[ $mode == broadcast-conn-cleanup || $mode == broadcast-conn-pairing-create ]]; then
         cache_config conn
     else
         cache_config project
@@ -263,7 +267,7 @@ capture_project_leg() {
 
 systemctl kill --kill-whom=all --signal=STOP orbit-gateway-horizon.service
 horizon_paused=1
-if [[ $mode == broadcast-conn-cleanup ]]; then
+if [[ $mode == broadcast-conn-cleanup || $mode == broadcast-conn-pairing-create ]]; then
     systemctl kill --kill-whom=all --signal=STOP orbit-gateway-schedule.service
     schedule_paused=1
 fi

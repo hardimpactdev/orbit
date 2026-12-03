@@ -174,44 +174,22 @@ async fn admit(
         "intent": {"url": environment.url, "labels": ["Orbit Gateway"], "links": [], "revision": environment.cleanup_version},
         "execution_secrets": {"admin_session": {"vault": "orbit-control-inputs", "key": format!("conn-pairing-revoke-{}", uuid::Uuid::new_v4())}},
     });
-    let now = crate::engine::now();
-    let inserted = tx.query("insert into operations (operation_version, kind, target_type, target_id, node_id,
-        input, state, status, sequence, attempts, triggered_by, idempotency_key, idempotency_fingerprint, lock_key, created_at, updated_at)
-        values (1, ?, 'conn_environment', ?, ?, ?, '[]', 'queued', 1, 0, 'operator', ?, ?, ?, ?, ?) returning id")
-        .bind(KIND).bind(environment.id).bind(gateway).bind(input.to_string())
-        .bind(key).bind(fingerprint).bind(format!("conn_environment:{}", environment.id)).bind(&now).bind(&now)
-        .insert_returning_id().await;
-    let operation = match inserted {
-        Ok(Some(id)) => id,
-        Err(reason) if reason.to_string().contains("operations.lock_key") => {
-            return Ok(conflict(
-                "operation.target_busy",
-                "Another Operation owns this target.",
-            ));
-        }
-        Err(reason) if reason.to_string().contains("operation.version_deprecated") => {
-            return Ok(conflict(
-                "operation.version_deprecated",
-                "This Gateway cannot admit the selected Operation version.",
-            ));
-        }
-        Err(reason) => return Err(reason),
-        Ok(None) => return Err(std::io::Error::other("Conn cleanup insert returned no ID").into()),
+    let operation = super::provider::Operation {
+        kind: KIND,
+        target_type: "conn_environment",
+        target_id: environment.id,
+        gateway,
+        input,
+        key,
+        fingerprint: fingerprint.as_deref(),
+        lock: Some(format!("conn_environment:{}", environment.id)),
+        socket: &socket,
+        admin_snapshot: &environment.admin_session,
     };
-    // Preserve the existing Laravel ciphertext, so the public listener never opens the credential.
-    let state = json!({
-        "swamp_run_id": format!("engine-{operation}"),
-        "engine": {"owner": "rust", "conn_socket": socket, "conn_admin_snapshot": environment.admin_session, "conn_public_admission": true},
-    });
-    tx.query("update operations set state = ?, sequence = 2 where id = ?")
-        .bind(state.to_string())
-        .bind(operation)
-        .statement()
-        .await?;
-    tx.query("insert into conn_provider_starts (operation_id) values (?)")
-        .bind(operation)
-        .statement()
-        .await?;
+    let operation = match operation.stage(&mut tx).await? {
+        Ok(id) => id,
+        Err(answer) => return Ok(answer),
+    };
     let answer = accepted_operation(&mut tx, operation, false, request_id).await?;
     tx.commit().await?;
     Ok(answer)
