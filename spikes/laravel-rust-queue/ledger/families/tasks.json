@@ -582,7 +582,7 @@
       },
       "family": "tasks",
       "implementation": {
-        "commit": "8bdee04fc12fdf76f21b43ab64f9602c84177370",
+        "commit": "375787115666f0c3b5ef3fb073c0c3f62a7eedc5",
         "missing_primitives": [],
         "rust_modules": [
           "apps/agent/crates/git/src/bundle.rs",
@@ -635,6 +635,16 @@
           "run_id": "0b9e49d8-b0f6-4b2a-94bf-b8102334bbbf",
           "verdict": "passed",
           "verified_at": "2026-12-03T02:36:40Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/publish/live/proof.yaml"
+        },
+        {
+          "case_id": "tasks-publish-live-docs-waiver",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/publish/evidence/docs-waiver-pair.json",
+          "notes": "The read provider and stock workflow shared one Operation. Both legs sent exactly one push and one docs waiver PATCH, retired grants and matched on keyed replay with zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "6761fa90-083c-44c7-be1b-c21d7dda6c77",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T03:01:24Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/publish/live/proof.yaml"
         }
       ]

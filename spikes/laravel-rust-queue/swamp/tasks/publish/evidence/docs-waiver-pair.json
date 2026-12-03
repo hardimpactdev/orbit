@@ -1,0 +1,109 @@
+{
+  "assert_step": "public-result-and-signed-effects",
+  "binary_sha256": {
+    "executor": "fc16d9a3d54910251dd8ff654a7b2b99a712d141b67017e3e17ded92bd39f833",
+    "gh": "2a50166c5728e8fdbe5ea924c008c7ba09b476dfe448f6af17c1b3ecb471a791",
+    "nats-server": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66",
+    "worker": "da80f1e4109ecdeaf5541723fc73241262de0ff18e03106504c85b346280237a"
+  },
+  "case_id": "tasks-publish-live-docs-waiver",
+  "expected": {
+    "grants_retired": true,
+    "head_updated": true,
+    "result": {
+      "base_commit": "aab821c5bef5925d1c2161a67a40b8fed911bfab",
+      "behind_by": 0,
+      "branch": "task-1",
+      "commit": "f84672d0a943a59abb370f7651413341b1a0664c",
+      "default_commit": "aab821c5bef5925d1c2161a67a40b8fed911bfab",
+      "merged_default": null,
+      "overlapping_more": 0,
+      "overlapping_paths": [],
+      "pull_request_number": 7,
+      "pull_request_url": "https://github.com/example/proof/pull/7"
+    },
+    "waiver_published_once": true
+  },
+  "job": "publish",
+  "observations": {
+    "cleanup": {
+      "leftovers": 0
+    },
+    "rust": {
+      "result": {
+        "keyed_replay": true,
+        "native_assert": "Confirm publication",
+        "native_cleanup": [
+          "Discard the copy scratch",
+          "Remove local scratch"
+        ],
+        "observed": {
+          "grants_retired": true,
+          "head_updated": true,
+          "result": {
+            "base_commit": "aab821c5bef5925d1c2161a67a40b8fed911bfab",
+            "behind_by": 0,
+            "branch": "task-1",
+            "commit": "f84672d0a943a59abb370f7651413341b1a0664c",
+            "default_commit": "aab821c5bef5925d1c2161a67a40b8fed911bfab",
+            "merged_default": null,
+            "overlapping_more": 0,
+            "overlapping_paths": [],
+            "pull_request_number": 7,
+            "pull_request_url": "https://github.com/example/proof/pull/7"
+          },
+          "waiver_published_once": true
+        },
+        "operation": 2,
+        "owner": "rust",
+        "provider_run": "18880679-6b7c-4bf4-af44-15a6a126c36b",
+        "seconds": 101.81,
+        "signed_steps": [],
+        "stock_run": "81244051-396b-416c-a5d8-72a42c9dccdb",
+        "stock_start_key": "operation:2:publish-waivers"
+      },
+      "workflow_run": "6761fa90-083c-44c7-be1b-c21d7dda6c77"
+    },
+    "stock": {
+      "result": {
+        "keyed_replay": true,
+        "native_assert": "Confirm publication",
+        "native_cleanup": [
+          "Discard the copy scratch",
+          "Remove local scratch"
+        ],
+        "observed": {
+          "grants_retired": true,
+          "head_updated": true,
+          "result": {
+            "base_commit": "aab821c5bef5925d1c2161a67a40b8fed911bfab",
+            "behind_by": 0,
+            "branch": "task-1",
+            "commit": "f84672d0a943a59abb370f7651413341b1a0664c",
+            "default_commit": "aab821c5bef5925d1c2161a67a40b8fed911bfab",
+            "merged_default": null,
+            "overlapping_more": 0,
+            "overlapping_paths": [],
+            "pull_request_number": 7,
+            "pull_request_url": "https://github.com/example/proof/pull/7"
+          },
+          "waiver_published_once": true
+        },
+        "operation": 2,
+        "owner": "stock",
+        "provider_run": null,
+        "seconds": 59.75,
+        "signed_steps": [],
+        "stock_run": "5b3cd9af-7bfc-4146-96e5-59beefef8fd1",
+        "stock_start_key": "operation:2"
+      },
+      "workflow_run": "9ba15aec-e773-49ac-8bb1-8a14040bc29e"
+    }
+  },
+  "run_id": "6761fa90-083c-44c7-be1b-c21d7dda6c77",
+  "rust_source_commit": "3e47cbd82d491f0978a469751e14023b849cfce5",
+  "scenario": "Publish a matching draft after the checked copy adds a docs waiver to its proposed PR body",
+  "source_commit": "375787115666f0c3b5ef3fb073c0c3f62a7eedc5",
+  "status": "succeeded",
+  "verified_at": "2026-12-03T03:01:24Z"
+}
