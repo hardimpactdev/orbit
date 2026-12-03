@@ -20,11 +20,14 @@ use super::read::{Candidate, handle, outside_scope, validation};
 
 pub(super) fn register(routing: &mut Routing) {
     routing.api(|route| {
-        route.patch("/v1/database-connections/{database_connection}", update);
+        route.patch(
+            "/v1/database-connections/{database_connection}",
+            super::public_update::dispatch,
+        );
     });
 }
 
-async fn update(
+pub(super) async fn admit(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(slug): Path<String>,
     ingress: Option<Extension<PhpIngress>>,

@@ -102,6 +102,27 @@ for endpoint in (base, stock):
 assert db.execute("select status from activity_log where request_id=? and command='database:server:destroy'",
                   (request_id,)).fetchall() == [("succeeded",)], "server destroy Activity"
 
+update_route = "/api/v1/database-connections/proof-external"
+patch = {"host": "current.orbit", "password": password}
+code, updated, update_request = request(update_route, patch, "proof-update", method="PATCH")
+assert code == 202 and updated["data"]["status"] == "succeeded", "record-only update"
+update_id = updated["data"]["id"]
+assert db.execute("select host,instr(password,?) from database_connections where slug='proof-external'",
+                  (password,)).fetchone() == ("current.orbit", 0), "updated connection and sealed password"
+code, mcp, _ = request("/mcp", {
+    "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+    "params": {"name": "database-update", "arguments": {
+        "database_connection": "proof-external", "Idempotency-Key": "proof-update", **patch,
+    }},
+})
+assert code == 200 and not mcp.get("result", {}).get("isError"), "MCP update replay"
+assert json.loads(mcp["result"]["content"][0]["text"])["operation"]["id"] == update_id
+assert db.execute("select count(*) from activity_log where command='database:update'").fetchone()[0] == 2
+assert db.execute("select count(*) from activity_log where command='database:update' and instr(properties,?)<>0",
+                  (password,)).fetchone()[0] == 0
+code, refused, _ = request("/api/v1/database-connections/shop-pgsql", {"host": "other.orbit"}, method="PATCH")
+assert code == 409 and refused["error"]["code"] == "database.server_connection_managed"
+
 os.kill(int(listener_pid), signal.SIGTERM)
 for _ in range(20):
     code, response, id_ = request(route, payload, "proof-mysql")
@@ -115,6 +136,6 @@ activity(id_, "failed")
 code, response, id_ = request(route, payload, "proof-mysql", endpoint=stock)
 assert code == 202 and response["data"]["id"] == op, "PHP switchback replay"
 activity(id_, "succeeded")
-assert db.execute("select count(*) from operations").fetchone()[0] == 4, "switchback replay admitted another Operation"
+assert db.execute("select count(*) from operations").fetchone()[0] == 5, "switchback replay admitted another Operation"
 print(json.dumps({"verified": True, "http": 202, "mcp": 200, "replay": True, "denied_peers": 3,
-                  "validation": 422, "admitted": 2, "sealed": True, "rust_down": 503, "php_switchback_replay": True, "server_close_http": 202, "server_destroy_http": 202}))
+                  "validation": 422, "admitted": 2, "sealed": True, "rust_down": 503, "php_switchback_replay": True, "server_close_http": 202, "server_destroy_http": 202, "database_update_http": 202, "database_update_mcp_replay": True}))

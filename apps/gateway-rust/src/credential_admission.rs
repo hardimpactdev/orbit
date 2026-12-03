@@ -10,7 +10,7 @@ use serde_json::json;
 
 use crate::activity_http::{self, Answer};
 use crate::families::core_ops::vault_public;
-use crate::families::database::{public_sql, server_close, user_create};
+use crate::families::database::{public_sql, public_update, server_close, user_create};
 
 pub(crate) const PATH: &str = "/engine/credential-admission";
 
@@ -58,6 +58,11 @@ pub(crate) enum Operation {
     ServerDestroy {
         slug: String,
         server: i64,
+    },
+    DatabaseUpdate {
+        slug: String,
+        connection: i64,
+        fields: serde_json::Map<String, serde_json::Value>,
     },
     Vault {
         input: vault_public::Admission,
@@ -171,6 +176,21 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                     request.replay,
                     server,
                     slug,
+                )
+                .await
+            }
+            Operation::DatabaseUpdate {
+                slug,
+                connection,
+                fields,
+            } => {
+                public_update::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    slug,
+                    connection,
+                    fields,
                 )
                 .await
             }

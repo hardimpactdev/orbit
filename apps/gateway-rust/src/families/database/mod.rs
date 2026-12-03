@@ -7,6 +7,7 @@ mod engine;
 mod import;
 mod notices;
 pub(crate) mod public_sql;
+pub(crate) mod public_update;
 mod read;
 pub(crate) mod server_close;
 mod server_close_public;

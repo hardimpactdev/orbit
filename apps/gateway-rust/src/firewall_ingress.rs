@@ -269,7 +269,17 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
                 "/api/v1/vault"
             ) | (&axum::http::Method::POST, "/api/v1/vault/sync")
         );
-    if !public_write && !public_websocket && !public_database_user && !public_database_server && !public_vault {
+    let public_database_update = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
+        && request.method() == axum::http::Method::PATCH
+        && path
+            .strip_prefix("/api/v1/database-connections/")
+            .is_some_and(|slug| !slug.is_empty() && !slug.contains('/'));
+    if !public_write && !public_websocket
+        && !public_database_user
+        && !public_database_server
+        && !public_vault
+        && !public_database_update
+    {
         let ingress = PhpIngress::from_headers(request.headers())?;
         request.extensions_mut().insert(ingress);
     }

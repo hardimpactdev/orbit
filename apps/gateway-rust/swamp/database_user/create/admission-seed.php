@@ -52,4 +52,10 @@ DatabaseServer::query()->create([
     'root_password' => bin2hex(random_bytes(16)),
 ]);
 
+DatabaseConnection::query()->create([
+    'slug' => 'proof-external', 'driver' => 'pgsql', 'host' => 'legacy.orbit',
+    'port' => 5432, 'database' => 'shop', 'username' => 'shop_owner',
+    'password' => bin2hex(random_bytes(16)),
+]);
+
 echo "Database user seed ready\n";

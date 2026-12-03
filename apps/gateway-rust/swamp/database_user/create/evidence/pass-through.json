@@ -58,5 +58,12 @@
     "cleanup": {
       "leftovers": 0
     }
+  },
+  "connection_update_admission": {
+    "run": "aa5865a2-66d1-4d8d-afcc-035288ff9eb3",
+    "http_status": 202,
+    "mcp_replay": true,
+    "password_sealed": true,
+    "managed_identity_change_refused": true
   }
 }

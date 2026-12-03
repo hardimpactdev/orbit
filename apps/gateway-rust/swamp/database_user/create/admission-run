@@ -27,7 +27,7 @@ admission)
     php "$proof/admission-seed.php" "$gateway" >"$dir/seed.log" 2>&1
     grep -qx "Database user seed ready" "$dir/seed.log" || { echo "Disposable seed failed" >&2; exit 1; }
     bind_ip=127.0.0.1
-    export ORBIT_RUST_FAMILIES=database_user,database_server
+    export ORBIT_RUST_FAMILIES=database_user,database_server,database
     ;;
 terminal)
     stock=${2:?Stock Gateway URL required}

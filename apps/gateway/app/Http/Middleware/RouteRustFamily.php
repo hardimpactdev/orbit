@@ -64,6 +64,7 @@ final readonly class RouteRustFamily
             'vault:sync' => ['vault', 'vault.sync'],
         ],
         'PATCH' => [
+            'database:update' => ['database', 'database.update'],
             'database:server:update' => ['database_server', 'database_server.close'],
         ],
         'DELETE' => [
