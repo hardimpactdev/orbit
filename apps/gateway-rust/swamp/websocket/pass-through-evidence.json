@@ -1,0 +1,83 @@
+{
+  "gateway_revision": "cc711de473c070f529f5d848f9cb8a116c5c0338",
+  "rust_binary_sha256": "698567e52907d4c245447cd72b59df2811987d389e9c409dabb9c737421c0753",
+  "paired_proofs": {
+    "app_create": {
+      "run_id": "82e2957e-74a8-4d1d-ab03-7aaba91a768d",
+      "status": "succeeded",
+      "http": 202,
+      "mcp_replay": true,
+      "terminal": "succeeded",
+      "signed_events_delivered": true,
+      "activity_events": [
+        "activity.created",
+        "activity.updated"
+      ],
+      "activity_frames": 6,
+      "operation_transitions": [
+        {
+          "event": "operation.created",
+          "status": "queued"
+        },
+        {
+          "event": "operation.updated",
+          "status": "succeeded"
+        }
+      ]
+    },
+    "app_destroy": {
+      "run_id": "def709a8-d7a7-47e9-aca7-29c7435fbf3a",
+      "status": "succeeded",
+      "http": 202,
+      "mcp_replay": true,
+      "terminal": "succeeded",
+      "signed_events_delivered": true,
+      "activity_events": [
+        "activity.created",
+        "activity.updated"
+      ],
+      "activity_frames": 6,
+      "operation_transitions": [
+        {
+          "event": "operation.created",
+          "status": "queued"
+        },
+        {
+          "event": "operation.updated",
+          "status": "succeeded"
+        }
+      ]
+    },
+    "sync": {
+      "run_id": "572fe1d5-a263-46a6-9315-c3a7597e8cc2",
+      "status": "succeeded",
+      "http": 202,
+      "mcp_replay": true,
+      "terminal": "succeeded",
+      "signed_events_delivered": true,
+      "activity_events": [
+        "activity.created",
+        "activity.updated"
+      ],
+      "activity_frames": 6,
+      "operation_transitions": [
+        {
+          "event": "operation.created",
+          "status": "queued"
+        },
+        {
+          "event": "operation.updated",
+          "status": "succeeded"
+        }
+      ]
+    }
+  },
+  "create_first_record_parity_attempt": {
+    "run_id": "bf7139fa-58cc-4dfe-a0f1-239bf5081722",
+    "status": "failed",
+    "observations": [
+      "PHP Operation poll timed out",
+      "Rust observation missed expected Activity frames"
+    ]
+  }
+}
