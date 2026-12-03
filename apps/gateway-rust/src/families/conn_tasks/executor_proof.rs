@@ -76,7 +76,20 @@ pub async fn diagnose(
     let response_id = request_id.clone();
     let task = laravel::task::spawn(async move {
         let has_body = has_request_body(&headers, original.map(|Extension(value)| value), &bytes);
-        let input = match PublicInput::from_http(&headers, &uri, bytes) { Ok(input) => input, Err(answer) => return Ok(CommandAudit::refuse_unparsed("node:executor:proof", &request_id, peer, &Method::POST, &uri, answer).await) };
+        let input = match PublicInput::from_http(&headers, &uri, bytes) {
+            Ok(input) => input,
+            Err(answer) => {
+                return Ok(CommandAudit::refuse_unparsed(
+                    "node:executor:proof",
+                    &request_id,
+                    peer,
+                    &Method::POST,
+                    &uri,
+                    answer,
+                )
+                .await);
+            }
+        };
         let audit = CommandAudit::start_for(
             "node:executor:proof",
             &request_id,
@@ -176,6 +189,27 @@ async fn admit_public(
         ));
     }
 
+    Ok(
+        crate::credential_admission::send(&crate::credential_admission::Request {
+            request_id: request_id.to_owned(),
+            caller: caller.id,
+            replay: None,
+            operation: crate::credential_admission::Operation::ExecutorProof { node: node.id },
+        })
+        .await
+        .unwrap_or_else(|| {
+            error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "executor.gateway_unavailable",
+                "The private Gateway worker is unavailable.",
+                json!({}),
+            )
+        }),
+    )
+}
+
+pub(crate) async fn run_public_proof(node: i64, request_id: &str) -> laravel::Result<Answer> {
+    let db = gateway_db()?;
     let mut tx = db.begin().await?;
     let now = crate::firewall::now();
     let operation = tx
@@ -188,8 +222,8 @@ async fn admit_public(
             'queued', 1, 0, 'executor-proof', ?, ?, ?) returning id"#,
         )
         .bind(KIND)
-        .bind(node.id)
-        .bind(node.id)
+        .bind(node)
+        .bind(node)
         .bind(request_id)
         .bind(&now)
         .bind(&now)

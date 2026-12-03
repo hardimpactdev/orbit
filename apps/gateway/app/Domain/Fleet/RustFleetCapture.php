@@ -12,10 +12,12 @@ use App\Domain\Gateway\GatewayServingHost;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Nodes\SwampNode;
 use App\Domain\Operations\OperationIdempotency;
+use App\Domain\Operations\OperationRunBudgets;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\AgentCommands\AgentDelivery;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Logging\GatewayExceptionStatus;
 use App\Models\GatewayRelease;
 use App\Models\Node;
@@ -132,7 +134,9 @@ final readonly class RustFleetCapture
                 'nodes' => $nodes,
                 'participant_node_ids' => array_values(array_unique([$root, SwampNode::id(), ...array_column($nodes, 'node_id')])),
             ],
-            'rust_plan' => $steps,
+            'rust_plan' => $steps === null ? null : RustReceiptPlan::stepRows($swampId, $steps),
+            'publication_nodes' => $steps === null ? FleetPublicationLease::fleetNodes('fleet.rollout', $nodes) : [],
+            'budget_seconds' => $steps === null ? null : OperationRunBudgets::executionSeconds('fleet.rollout', []),
             'instance_plan' => null,
             'record_result' => null,
             'existing_operation_id' => null,
@@ -203,6 +207,7 @@ final readonly class RustFleetCapture
                 'participant_node_ids' => array_values(array_unique([$root, SwampNode::id(), ...$order])),
             ],
             'rust_plan' => null,
+            'budget_seconds' => $rust ? OperationRunBudgets::executionSeconds(FleetReboot::Kind, []) : null,
             'instance_plan' => $rust ? 'fleet.reboot.held.r1' : null,
             'record_result' => null,
             'existing_operation_id' => null,
@@ -249,7 +254,9 @@ final readonly class RustFleetCapture
                 'nodes' => $members,
                 'participant_node_ids' => array_values(array_unique([$root, SwampNode::id(), ...array_map(static fn (Node $node): int => $node->id, $nodes)])),
             ],
-            'rust_plan' => $steps,
+            'rust_plan' => $steps === null ? null : RustReceiptPlan::stepRows($swampId, $steps),
+            'publication_nodes' => $steps === null ? FleetPublicationLease::fleetNodes('fleet.cli_converge', $members) : [],
+            'budget_seconds' => $steps === null ? null : OperationRunBudgets::executionSeconds('fleet.cli_converge', []),
             'instance_plan' => null,
             'record_result' => null,
             'existing_operation_id' => null,
@@ -320,9 +327,7 @@ final readonly class RustFleetCapture
                 ];
             }
 
-            $engineSteps = data_get($operation->state, 'engine.plan') === 'receipt_plan'
-                ? data_get($operation->state, 'engine.steps')
-                : null;
+            $engineSteps = data_get($operation->state, 'engine.receipt_plan.steps');
 
             return [
                 'ok' => true,
@@ -335,7 +340,8 @@ final readonly class RustFleetCapture
                 'triggered_by' => $operation->triggered_by,
                 'swamp_workflow' => 'operation-fleet-conn-server-rollout',
                 'input' => $operation->input,
-                'rust_plan' => is_array($engineSteps) ? $engineSteps : null,
+                'rust_plan' => is_array($engineSteps) ? RustReceiptPlan::stepRows($operation->node_id, array_map(ValidatedData::object(...), ValidatedData::object($engineSteps))) : null,
+                'budget_seconds' => data_get($operation->state, 'engine.budget_seconds'),
                 'instance_plan' => null,
                 'record_result' => $operation->status === OperationStatus::Succeeded ? $operation->result : null,
                 'existing_operation_id' => null,

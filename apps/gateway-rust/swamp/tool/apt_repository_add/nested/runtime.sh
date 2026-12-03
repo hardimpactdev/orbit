@@ -116,10 +116,13 @@ if [[ -f $base/reverb-pair ]]; then
 fi
 if [[ $owner == rust || -f $base/reverb-pair ]]; then
     export ORBIT_RUST_ENGINE_SOCKET="$base/private/engine.sock"
+    export ORBIT_RUST_RECEIPT_PLANS="$(cat "$base/case")"
+    if [[ $ORBIT_RUST_RECEIPT_PLANS == cluster.router_set ]]; then
+        export ORBIT_RUST_CADDY_PROVIDER="$base/projector.php" ORBIT_RUST_CADDY_PHP="$(command -v php)"
+    fi
     "$base/worker" engine:worker >"$base/rust.log" 2>&1 &
     timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
     curl --noproxy '*' -fsS -H 'Accept: application/json' --unix-socket "$ORBIT_RUST_ENGINE_SOCKET" http://127.0.0.1/engine/local-plans >"$base/plans.json"
-    export ORBIT_RUST_RECEIPT_PLANS="$(cat "$base/case")"
     case $ORBIT_RUST_RECEIPT_PLANS in
         cluster.router_set)
             python3 -c 'import json,sys; assert "cluster.router_set.r2" in json.load(open(sys.argv[1]))["plans"]' "$base/plans.json"
@@ -150,9 +153,11 @@ fi
 php "$base/delivery.php" "$base" >"$base/wire.log" 2>&1 &
 export WIRE="$base/wire.log"
 timeout 10 bash -c 'until grep -q "^ready" "$WIRE"; do sleep .1; done'
-if [[ $owner == rust && $(cat "$base/case") == tool.apt_repository_remove ]]; then
-    export ORBIT_RUST_FAMILIES=tool ORBIT_RUST_SOCKET="$base/private/gateway.sock"
-    env -u APP_KEY -u APP_PREVIOUS_KEYS ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" SPIKE_TRACE_FAMILY_INGRESS=1 \
+if [[ $owner == rust && ( $(cat "$base/case") == tool.apt_repository_remove || $(cat "$base/case") == cluster.router_set ) ]]; then
+    export ORBIT_RUST_FAMILIES="${ORBIT_RUST_RECEIPT_PLANS%%.*}" ORBIT_RUST_SOCKET="$base/private/gateway.sock"
+    env -i PATH="$PATH" HOME="$HOME" ORBIT_HOME="$ORBIT_HOME" DB_DATABASE="$DB_DATABASE" \
+        ORBIT_RUST_ENGINE_SOCKET="$ORBIT_RUST_ENGINE_SOCKET" ORBIT_RUST_DIRECT_BROADCAST="${ORBIT_RUST_DIRECT_BROADCAST:-}" \
+        ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" SPIKE_TRACE_FAMILY_INGRESS=1 \
         "$base/worker" serve >"$base/rust-ingress.log" 2>&1 &
     timeout 10 bash -c 'until [[ -S $ORBIT_RUST_SOCKET ]]; do sleep .1; done'
 fi

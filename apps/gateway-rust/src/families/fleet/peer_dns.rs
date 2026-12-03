@@ -40,7 +40,20 @@ pub(super) async fn start(
     let id = request_id(&headers);
     let response_id = id.clone();
     let task = laravel::task::spawn(async move {
-        let input = match PublicInput::from_http(&headers, &uri, body) { Ok(input) => input, Err(answer) => return Ok(CommandAudit::refuse_unparsed(COMMAND, &id, peer, &laravel::axum::http::Method::POST, &uri, answer).await) };
+        let input = match PublicInput::from_http(&headers, &uri, body) {
+            Ok(input) => input,
+            Err(answer) => {
+                return Ok(CommandAudit::refuse_unparsed(
+                    COMMAND,
+                    &id,
+                    peer,
+                    &laravel::axum::http::Method::POST,
+                    &uri,
+                    answer,
+                )
+                .await);
+            }
+        };
         let audit = CommandAudit::start(COMMAND, &id, peer, &uri, &input.fields).await?;
         let mut subject = None;
         let (status, body, _) =
@@ -63,12 +76,12 @@ pub(super) async fn start(
                 }
             };
         audit.finish(subject, status.as_u16(), &body).await?;
-        Ok((status, body, None))
+        Ok(crate::activity_http::respond(status, &id, body))
     });
     let outcome = task
         .await
         .unwrap_or_else(|_| Err(engine::fail("Peer DNS admission task did not complete")));
-    gateway_response(COMMAND, &response_id, outcome)
+    outcome.unwrap_or_else(|err| gateway_response(COMMAND, &response_id, Err(err)))
 }
 
 async fn admit(

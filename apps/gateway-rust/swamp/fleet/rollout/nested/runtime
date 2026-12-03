@@ -115,6 +115,14 @@ if [[ $owner == rust ]]; then
             ;;
         *) exit 2 ;;
     esac
+    export ORBIT_RUST_SOCKET="$base/public.sock" ORBIT_RUST_FAMILIES=fleet
+    export ORBIT_RUST_CADDY_PROVIDER="$base/source/swamp/ansible/files/gateway-web/orbit-gateway-rust-start.php"
+    export ORBIT_RUST_CADDY_PHP
+    ORBIT_RUST_CADDY_PHP=$(command -v php)
+    env -i PATH="$PATH" HOME="$HOME" ORBIT_HOME="$ORBIT_HOME" DB_DATABASE="$DB_DATABASE" \
+        ORBIT_RUST_ENGINE_SOCKET="$ORBIT_RUST_ENGINE_SOCKET" ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" \
+        SPIKE_NATIVE_DB="$base/public.sqlite" "$base/worker" serve >"$base/public.log" 2>&1 &
+    timeout 10 bash -c 'until [[ -S $ORBIT_RUST_SOCKET ]]; do sleep .1; done'
     "$base/worker" engine:worker >"$base/rust.log" 2>&1 &
     timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
 fi

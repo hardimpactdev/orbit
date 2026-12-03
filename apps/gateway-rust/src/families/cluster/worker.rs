@@ -6,9 +6,10 @@ use std::{
     time::Duration,
 };
 
+use crate::families::receipt_plan::{self, CapturedStep};
 use laravel::{axum::http::StatusCode, db::AnyTransaction};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::{
@@ -63,7 +64,8 @@ struct CaptureReply {
     cluster_id: Option<i64>,
     node_id: Option<i64>,
     input: Option<Value>,
-    rust_plan: Option<Map<String, Value>>,
+    rust_plan: Option<Vec<CapturedStep>>,
+    budget_seconds: Option<i64>,
     caddy_config: Option<CaddyConfigPayload>,
 }
 
@@ -201,7 +203,7 @@ pub(crate) async fn admit(
     let fingerprint = replay.map(|r| r.fingerprint.as_str());
     let bound_cluster = capture.cluster_id.unwrap_or(cluster_id);
 
-    let (operation_id, publish_engine) = if !unset && let Some(plan) = capture.rust_plan.as_ref() {
+    let (operation_id, publish_engine) = if !unset && let Some(plan) = capture.rust_plan {
         match admit_rust_set(
             &mut tx,
             bound_cluster,
@@ -211,6 +213,9 @@ pub(crate) async fn admit(
             fingerprint,
             &input,
             plan,
+            capture
+                .budget_seconds
+                .ok_or_else(|| engine::fail("missing Router budget"))?,
         )
         .await?
         {
@@ -260,7 +265,8 @@ async fn admit_rust_set(
     key: Option<&str>,
     fingerprint: Option<&str>,
     input: &Value,
-    plan: &Map<String, Value>,
+    plan: Vec<CapturedStep>,
+    budget: i64,
 ) -> laravel::Result<Result<i64, Answer>> {
     if tx
         .query("select 1 from deprecated_operation_versions where kind = 'cluster.router_set' and version = 1")
@@ -308,32 +314,7 @@ async fn admit_rust_set(
     crate::route_publication::acquire(tx, id, node, &at).await?;
     crate::firewall_notices::operation(tx, id, true, true).await?;
 
-    let order: Vec<&str> = plan.keys().map(String::as_str).collect();
-    let state = json!({
-        "engine": {"owner": "rust", "plan": "receipt_plan", "order": order, "steps": plan},
-        "swamp_run_id": format!("engine-{id}"),
-    });
-    tx.query(
-        "update operations set state = ?, sequence = sequence + 1, updated_at = ? where id = ?",
-    )
-    .bind(state.to_string())
-    .bind(&at)
-    .bind(id)
-    .statement()
-    .await?;
-    for step in &order {
-        tx.query(
-            "insert into operation_engine_steps (operation_id, step, node_id, status, sends, created_at, updated_at)
-             values (?, ?, ?, 'pending', 0, ?, ?)",
-        )
-        .bind(id)
-        .bind(*step)
-        .bind(node)
-        .bind(&at)
-        .bind(&at)
-        .statement()
-        .await?;
-    }
+    receipt_plan::bind_capture(tx, id, "cluster.router_set", &lock, budget, plan).await?;
     Ok(Ok(id))
 }
 

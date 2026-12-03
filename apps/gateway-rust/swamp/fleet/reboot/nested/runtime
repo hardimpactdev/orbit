@@ -61,6 +61,14 @@ php "$base/seed.php" bus "$base" >"$base/bus-configuration.log" 2>&1
 timeout 10 bash -c 'until (exec 3<>/dev/tcp/192.0.2.1/14222) 2>/dev/null; do sleep .1; done'
 if [[ $owner == rust ]]; then
     export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock" ORBIT_RUST_HELD_FLEET_REBOOT=true
+    export ORBIT_RUST_SOCKET="$base/public.sock" ORBIT_RUST_FAMILIES=fleet
+    export ORBIT_RUST_CADDY_PROVIDER="$base/source/swamp/ansible/files/gateway-web/orbit-gateway-rust-start.php"
+    export ORBIT_RUST_CADDY_PHP
+    ORBIT_RUST_CADDY_PHP=$(command -v php)
+    env -i PATH="$PATH" HOME="$HOME" ORBIT_HOME="$ORBIT_HOME" DB_DATABASE="$DB_DATABASE" \
+        ORBIT_RUST_ENGINE_SOCKET="$ORBIT_RUST_ENGINE_SOCKET" ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" \
+        SPIKE_NATIVE_DB="$base/public.sqlite" "$base/worker" serve >"$base/public.log" 2>&1 &
+    timeout 10 bash -c 'until [[ -S $ORBIT_RUST_SOCKET ]]; do sleep .1; done'
     "$base/worker" engine:worker >"$base/rust.log" 2>&1 &
     timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
 fi

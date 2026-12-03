@@ -6,6 +6,7 @@ namespace App\Domain\Clusters;
 
 use App\Domain\Gateway\GatewayServingHost;
 use App\Domain\Nodes\RoleName;
+use App\Domain\Operations\OperationRunBudgets;
 use App\Domain\Routes\ClusterRouterReplacementStep;
 use App\Domain\Routes\NativeClusterRouterIntent;
 use App\Domain\Routes\NativeClusterRouterPublicationInput;
@@ -17,6 +18,7 @@ use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Shared\StoredInteger;
 use App\Infrastructure\Caddy\Build\NodeCaddyBuildException;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Logging\GatewayExceptionStatus;
 use App\Models\Cluster;
 use App\Models\Node;
@@ -122,7 +124,8 @@ final readonly class RustClusterRouterCapture
                     'cluster_id' => $cluster->id,
                     'node_id' => $node->id,
                     'input' => $input,
-                    'rust_plan' => $plan,
+                    'rust_plan' => $plan === null ? null : RustReceiptPlan::stepRows($node->id, $plan),
+                    'budget_seconds' => $plan === null ? null : OperationRunBudgets::executionSeconds('cluster.router_set', $input),
                     'caddy_config' => $this->caddyConfig(),
                 ];
             } finally {

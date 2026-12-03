@@ -24,18 +24,29 @@ final readonly class FleetPublicationLease
             return;
         }
 
-        $intent = array_map(ValidatedData::object(...), (array) ($operation->input['nodes'] ?? []));
-        if ($operation->kind === 'fleet.cli_converge') {
-            $intent = array_filter($intent, static fn (array $node): bool => ($node['release'] ?? null) !== null
-                && ($node['skip_reason'] ?? null) === null && ($node['plan_error'] ?? null) === null);
-        }
-        $nodes = $operation->kind === 'node.converge' ? [$operation->target_id] : array_map(ValidatedData::integer(...), array_column($intent, 'node_id'));
-        sort($nodes, SORT_NUMERIC);
-        foreach (array_unique($nodes) as $node) {
+        $nodes = $operation->kind === 'node.converge' ? [$operation->target_id]
+            : self::fleetNodes($operation->kind, array_map(ValidatedData::object(...), (array) ($operation->input['nodes'] ?? [])));
+        foreach ($nodes as $node) {
             if (DB::table('fleet_publication_leases')->insertOrIgnore(['node_id' => $node, 'operation_id' => $operation->id]) !== 1) {
                 throw new ResourceOperationException('operation.target_busy', 'A Node publication is already running.', 409);
             }
         }
+    }
+
+    /**
+     * @param  array<array-key,array<string,mixed>>  $intent
+     * @return list<int>
+     */
+    public static function fleetNodes(string $kind, array $intent): array
+    {
+        if ($kind === 'fleet.cli_converge') {
+            $intent = array_filter($intent, static fn (array $node): bool => ($node['release'] ?? null) !== null
+                && ($node['skip_reason'] ?? null) === null && ($node['plan_error'] ?? null) === null);
+        }
+        $nodes = array_map(ValidatedData::integer(...), array_column($intent, 'node_id'));
+        sort($nodes, SORT_NUMERIC);
+
+        return array_values(array_unique($nodes));
     }
 
     /** Keep native leases while the run may still be writing after a timeout. */

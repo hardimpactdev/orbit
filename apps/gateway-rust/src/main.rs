@@ -758,6 +758,10 @@ fn main() -> ExitCode {
         .with_routing(move |routing, _| {
             if worker {
                 routing.routes(|route| {
+                    route.get(
+                        "/engine/signer-fingerprint",
+                        engine_worker::signer_fingerprint,
+                    );
                     route.post("/engine/bus", worker_rpc::bus);
                     route.post("/engine/analytics-disable", analytics_disable_r2::worker);
                     route.post("/engine/event", engine_worker::event);

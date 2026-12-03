@@ -74,7 +74,15 @@ async fn handle(
     let id = request_id(&headers);
     let response_id = id.clone();
     let task = laravel::task::spawn(async move {
-        let input = match PublicInput::from_http(&headers, &uri, bytes) { Ok(input) => input, Err(answer) => return Ok(CommandAudit::refuse_unparsed(command, &id, peer, &method, &uri, answer).await) };
+        let input = match PublicInput::from_http(&headers, &uri, bytes) {
+            Ok(input) => input,
+            Err(answer) => {
+                return Ok(CommandAudit::refuse_unparsed(
+                    command, &id, peer, &method, &uri, answer,
+                )
+                .await);
+            }
+        };
         let audit =
             CommandAudit::start_for(command, &id, peer, &method, &uri, &input.fields).await?;
         let mut target = None;

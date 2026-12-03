@@ -310,7 +310,7 @@ pub(crate) async fn supports_local_plan(plan: &str) -> bool {
 }
 
 /// ExecutorOrderSigner's key: ORBIT_EXECUTOR_SIGNING_KEY, a base64 libsodium Ed25519 secret key (seed and public key).
-pub(crate) fn signing_key() -> laravel::Result<ed25519_dalek::SigningKey> {
+fn signing_key() -> laravel::Result<ed25519_dalek::SigningKey> {
     use base64::Engine as _;
     let text = std::env::var("ORBIT_EXECUTOR_SIGNING_KEY")
         .map_err(|_| fail("executor.signing_key_missing"))?;
@@ -328,9 +328,14 @@ pub(crate) fn signing_key() -> laravel::Result<ed25519_dalek::SigningKey> {
     Ok(key)
 }
 
+pub(crate) fn signer_fingerprint() -> laravel::Result<String> {
+    Ok(hex::encode(Sha256::digest(
+        signing_key()?.verifying_key().as_bytes(),
+    )))
+}
+
 pub(crate) fn check_signer(expected: &str) -> laravel::Result<()> {
-    let key = signing_key()?;
-    if hex::encode(Sha256::digest(key.verifying_key().as_bytes())) != expected {
+    if signer_fingerprint()? != expected {
         return Err(fail("engine.signer_mismatch"));
     }
     Ok(())

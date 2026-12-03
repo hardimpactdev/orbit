@@ -6,7 +6,7 @@ use orbit_executor_core::action::Action;
 use crate::families::core_ops::{route_caddy, route_target_set};
 use serde_json::{Value, json};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Deserialize)]
 pub(crate) struct Step {
     pub name: String,
     pub node_id: i64,

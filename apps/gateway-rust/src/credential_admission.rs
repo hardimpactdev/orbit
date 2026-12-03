@@ -49,6 +49,9 @@ pub(crate) struct Replay {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Operation {
+    ExecutorProof {
+        node: i64,
+    },
     AnalyticsUpdate {
         version: String,
     },
@@ -140,6 +143,7 @@ async fn request_worker(request: &Request) -> Option<reqwest::Response> {
                 request.operation,
                 Operation::NodeRole { .. }
                     | Operation::ClusterRouter { .. }
+                    | Operation::ExecutorProof { .. }
                     | Operation::Fleet { .. }
                     | Operation::Tool { .. }
             ) {
@@ -374,6 +378,11 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
             Operation::ClusterRouter { input } => {
                 cluster_worker::admit(&request.request_id, request.replay.as_ref(), input).await
             }
+            Operation::ExecutorProof { node } if node > 0 && request.replay.is_none() => {
+                crate::families::conn_tasks::executor::run_public_proof(node, &request.request_id)
+                    .await
+            }
+            Operation::ExecutorProof { .. } => Ok(invalid()),
             Operation::Fleet { input } => {
                 fleet_worker::admit(&request.request_id, request.replay.as_ref(), input).await
             }

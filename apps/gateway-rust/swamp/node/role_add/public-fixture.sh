@@ -126,8 +126,8 @@ CADDY
             php "$bundle/fixture.php" worker-seed "$suite" >"$SPIKE_NATS_SEED_FILE"
 
             # Keyless public listener: no APP_KEY, no APP_PREVIOUS_KEYS, no CADDY_PROVIDER.
-            env -u APP_KEY -u APP_PREVIOUS_KEYS -u ORBIT_RUST_CADDY_PROVIDER -u ORBIT_RUST_CADDY_PHP \
-                ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" \
+            env -u ORBIT_EXECUTOR_SIGNING_KEY -u SPIKE_NATS_SEED_FILE -u ORBIT_NATS_SEED -u ORBIT_RUST_BROADCAST_PROJECTOR -u ORBIT_RUST_BROADCAST_PHP -u APP_KEY -u APP_PREVIOUS_KEYS -u ORBIT_RUST_CADDY_PROVIDER -u ORBIT_RUST_CADDY_PHP \
+                ORBIT_RUST_DIRECT_BROADCAST=1 ORBIT_RUST_BUS_ENABLED=1 ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" \
                 SPIKE_HTTP_PORT=18432 SPIKE_NATIVE_DB="$fixture/listener.sqlite" \
                 SPIKE_TRACE_FAMILY_INGRESS=1 \
                 "$bundle/candidate" serve >"$fixture/rust.log" 2>&1 &

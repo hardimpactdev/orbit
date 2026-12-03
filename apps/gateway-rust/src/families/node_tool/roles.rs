@@ -166,6 +166,17 @@ pub(super) async fn public_relocate(
     let req_id = request_id(&headers);
     let response_id = req_id.clone();
     let task = laravel::task::spawn(async move {
+        if let Err(answer) = crate::public_http::parse_body(&headers, &body) {
+            return Ok(CommandAudit::refuse_unparsed(
+                command,
+                &req_id,
+                peer,
+                &Method::POST,
+                &uri,
+                answer,
+            )
+            .await);
+        }
         let activity_fields = relocate_activity_input(&body, &role);
         let audit = CommandAudit::start_for(
             command,
@@ -202,6 +213,17 @@ async fn public_add_inner(
     let req_id = request_id(&headers);
     let response_id = req_id.clone();
     let task = laravel::task::spawn(async move {
+        if let Err(answer) = crate::public_http::parse_body(&headers, &body) {
+            return Ok(CommandAudit::refuse_unparsed(
+                command,
+                &req_id,
+                peer,
+                &Method::POST,
+                &uri,
+                answer,
+            )
+            .await);
+        }
         let activity_fields = add_activity_input(&body);
         let audit = CommandAudit::start_for(
             command,
@@ -239,6 +261,17 @@ async fn public_remove_inner(
     let req_id = request_id(&headers);
     let response_id = req_id.clone();
     let task = laravel::task::spawn(async move {
+        if let Err(answer) = crate::public_http::parse_body(&headers, &body) {
+            return Ok(CommandAudit::refuse_unparsed(
+                command,
+                &req_id,
+                peer,
+                &Method::DELETE,
+                &uri,
+                answer,
+            )
+            .await);
+        }
         let activity_fields = remove_activity_input(&body, &role);
         let audit = CommandAudit::start_for(
             command,

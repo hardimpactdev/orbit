@@ -138,6 +138,9 @@ for owner in php rust; do
     if [[ $operation == tool.apt_repository_remove && ${ORBIT_TOOL_STANDALONE_EXECUTOR:-0} == 1 ]]; then
         private touch "$leg/standalone-executor"
     fi
+    if [[ $operation == cluster.router_set && $owner == rust ]]; then
+        git show "$candidate:swamp/ansible/files/gateway-web/orbit-gateway-rust-start.php" | private tee "$leg/projector.php" >/dev/null
+    fi
     if [[ $operation == tool.apt_repository_remove && ${ORBIT_TOOL_PROOF_REVERB:-0} == 1 ]]; then
         private touch "$leg/reverb-pair"
         role_proof="$root/apps/gateway-rust/swamp/node/role_add"

@@ -1,9 +1,10 @@
 //! Private worker admission for Fleet rollout, reboot, CLI converge, and Conn Server rollout.
 use std::{process::Stdio, time::Duration};
 
+use crate::families::receipt_plan::{self, CapturedStep};
 use laravel::axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::{
@@ -63,7 +64,9 @@ struct CaptureReply {
     triggered_by: Option<String>,
     swamp_workflow: Option<String>,
     input: Option<Value>,
-    rust_plan: Option<Map<String, Value>>,
+    rust_plan: Option<Vec<CapturedStep>>,
+    budget_seconds: Option<i64>,
+    publication_nodes: Option<Vec<i64>>,
     instance_plan: Option<String>,
     record_result: Option<Value>,
     existing_operation_id: Option<i64>,
@@ -144,15 +147,12 @@ pub(crate) async fn admit(
         if let Some(replay) = replay {
             tx.query(
                 "insert or ignore into operation_idempotency_aliases
-                 (operation_id, kind, idempotency_key, idempotency_fingerprint, created_at, updated_at)
-                 values (?, ?, ?, ?, ?, ?)",
+                 (operation_id, kind, key, fingerprint) values (?, ?, ?, ?)",
             )
             .bind(existing_id)
             .bind(kind)
             .bind(&replay.key)
             .bind(&replay.fingerprint)
-            .bind(&at)
-            .bind(&at)
             .statement()
             .await?;
         }
@@ -181,6 +181,10 @@ pub(crate) async fn admit(
             "This Gateway cannot admit the selected Operation version.",
             json!({}),
         ));
+    }
+
+    if let Some(answer) = maintenance_conflict(&mut tx, kind).await? {
+        return Ok(answer);
     }
 
     if let Some(lock_key) = capture.lock_key.as_deref()
@@ -248,15 +252,12 @@ pub(crate) async fn admit(
     {
         tx.query(
             "insert or ignore into operation_idempotency_aliases
-             (operation_id, kind, idempotency_key, idempotency_fingerprint, created_at, updated_at)
-             values (?, ?, ?, ?, ?, ?)",
+             (operation_id, kind, key, fingerprint) values (?, ?, ?, ?)",
         )
         .bind(op_id)
         .bind(kind)
         .bind(&replay.key)
         .bind(&replay.fingerprint)
-        .bind(&at)
-        .bind(&at)
         .statement()
         .await?;
     }
@@ -277,45 +278,50 @@ pub(crate) async fn admit(
         .await?;
         crate::firewall_notices::operation(&mut tx, op_id, false, true).await?;
     } else if let Some(plan) = capture.rust_plan {
-        let order: Vec<&str> = plan.keys().map(String::as_str).collect();
-        let state = json!({
-            "engine": {"owner": "rust", "plan": "receipt_plan", "order": order, "steps": plan},
-            "swamp_run_id": format!("engine-{op_id}"),
-        });
-        tx.query("update operations set state=?, sequence=sequence+1, updated_at=? where id=?")
-            .bind(state.to_string())
-            .bind(&at)
-            .bind(op_id)
-            .statement()
-            .await?;
-        for (step_name, step_spec) in &plan {
-            let step_node = step_spec["node"].as_i64().unwrap_or(node_id);
-            tx.query(
-                "insert into operation_engine_steps (operation_id, step, node_id, status, sends, created_at, updated_at)
-                 values (?, ?, ?, 'pending', 0, ?, ?)",
-            )
-            .bind(op_id)
-            .bind(step_name)
-            .bind(step_node)
-            .bind(&at)
-            .bind(&at)
-            .statement()
-            .await?;
-        }
+        receipt_plan::bind_capture(
+            &mut tx,
+            op_id,
+            kind,
+            capture
+                .lock_key
+                .as_deref()
+                .ok_or_else(|| engine::fail("missing Fleet fence"))?,
+            capture
+                .budget_seconds
+                .ok_or_else(|| engine::fail("missing Fleet budget"))?,
+            plan,
+        )
+        .await?;
         publish_engine = true;
     } else if let Some(instance_plan) = capture.instance_plan {
-        let state = json!({
-            "engine": {"owner": "rust", "instance_plan": instance_plan, "reboot_observations": []},
-            "swamp_run_id": format!("engine-{op_id}"),
-        });
-        tx.query("update operations set state=?, sequence=sequence+1, updated_at=? where id=?")
-            .bind(state.to_string())
-            .bind(&at)
-            .bind(op_id)
-            .statement()
-            .await?;
+        receipt_plan::bind_state(
+            &mut tx,
+            op_id,
+            capture
+                .budget_seconds
+                .ok_or_else(|| engine::fail("missing reboot budget"))?,
+            json!({"instance_plan":instance_plan,"reboot_observations":[]}),
+        )
+        .await?;
         publish_engine = true;
     } else {
+        if matches!(kind, "fleet.rollout" | "fleet.cli_converge") {
+            for node in capture
+                .publication_nodes
+                .ok_or_else(|| engine::fail("missing Fleet lease targets"))?
+            {
+                let acquired = tx.query("insert into fleet_publication_leases (node_id, operation_id) values (?, ?) on conflict(node_id) do nothing")
+                    .bind(node).bind(op_id).statement().await?;
+                if acquired.rows_affected() != 1 {
+                    return Ok(error(
+                        StatusCode::CONFLICT,
+                        "operation.target_busy",
+                        "A Node publication is already running.",
+                        json!({}),
+                    ));
+                }
+            }
+        }
         let workflow = capture.swamp_workflow.as_deref();
         crate::firewall_swamp::start(&mut tx, op_id, node_id, workflow).await?;
     }
@@ -335,6 +341,52 @@ pub(crate) async fn admit(
         json!({"data": data, "meta": {"request_id": request_id}}),
         None,
     ))
+}
+
+async fn maintenance_conflict(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    kind: &str,
+) -> laravel::Result<Option<Answer>> {
+    if !matches!(kind, "fleet.reboot" | "fleet.rollout") {
+        return Ok(None);
+    }
+    let busy = |code, message| Some(error(StatusCode::CONFLICT, code, message, json!({})));
+    if tx.query("select id from operations where kind='fleet.reboot' and status not in ('succeeded','failed','cancelled','interrupted') limit 1")
+        .scalar::<i64>().await?.is_some() {
+        return Ok(if kind == "fleet.reboot" { busy("fleet.reboot_busy", "A fleet reboot pass is already running.") }
+            else { busy("fleet.rollout_busy", "A fleet reboot pass is running.") });
+    }
+    let rollout = tx
+        .query(
+            "select id from operations where status in ('queued','running','waiting') and
+        (kind='fleet.rollout' or json_extract(input,'$._converge.intent.automatic')=1) limit 1",
+        )
+        .scalar::<i64>()
+        .await?
+        .is_some();
+    if kind == "fleet.rollout" {
+        return Ok(if rollout {
+            busy(
+                "fleet.rollout_busy",
+                "A fleet maintenance Operation is running.",
+            )
+        } else {
+            None
+        });
+    }
+    // GatewayRelease::awaitingPublication allows a queued automatic release to wait alongside a reboot.
+    let release = tx.query("select id from gateway_releases where outcome in ('running','queued') and
+        not coalesce(outcome='queued' and trigger='auto' and json_extract(phases,'$.publication.outcome')='waiting'
+        and json_type(phases,'$.publication.since')='text' and json_type(phases,'$.publication.alerted') in ('true','false'), 0) limit 1")
+        .scalar::<i64>().await?.is_some();
+    Ok(if rollout || release {
+        busy(
+            "fleet.reboot_waiting",
+            "A fleet rollout or a Gateway release runs; the pass waits for it.",
+        )
+    } else {
+        None
+    })
 }
 
 async fn run_capture(payload: &Value) -> laravel::Result<Result<CaptureReply, Answer>> {

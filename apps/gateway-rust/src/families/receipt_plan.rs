@@ -18,6 +18,66 @@ use crate::{
 
 use super::instance_fleet::instance_finalize as finalize;
 
+/// Ordered rows from RustReceiptPlan::stepRows. Keep PHP's implicit dependency order.
+#[derive(serde::Deserialize)]
+pub(crate) struct CapturedStep {
+    #[serde(flatten)]
+    step: crate::route_engine::Step,
+    spec: Value,
+    optional: bool,
+    success: String,
+}
+
+pub(crate) async fn bind_capture(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    id: i64,
+    kind: &str,
+    fence: &str,
+    budget: i64,
+    rows: Vec<CapturedStep>,
+) -> laravel::Result<()> {
+    let mut specs = serde_json::Map::new();
+    let mut graph = Vec::with_capacity(rows.len());
+    for row in &rows {
+        specs.insert(row.step.name.clone(), row.spec.clone());
+        graph.push(row.step.clone());
+    }
+    crate::route_engine::bind_steps(tx, id, &graph).await?;
+    for row in rows {
+        tx.query("update operation_engine_steps set optional=?, success=? where operation_id=? and name=?")
+            .bind(row.optional).bind(row.success).bind(id).bind(row.step.name).statement().await?;
+    }
+    bind_state(
+        tx,
+        id,
+        budget,
+        json!({"receipt_plan":{"kind":kind,"fence":fence,"steps":specs}}),
+    )
+    .await
+}
+
+pub(crate) async fn bind_state(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    id: i64,
+    budget: i64,
+    mut engine: Value,
+) -> laravel::Result<()> {
+    let admitted = crate::engine::now_ms();
+    engine["owner"] = json!("rust");
+    engine["start_pending"] = json!(true);
+    engine["admitted_ms"] = json!(admitted);
+    engine["budget_seconds"] = json!(budget);
+    engine["deadline_ms"] = json!(admitted + 1000 * budget);
+    let state = json!({"engine":engine,"swamp_run_id":format!("engine-{id}")});
+    tx.query("update operations set state=?, sequence=sequence+1, updated_at=? where id=?")
+        .bind(state.to_string())
+        .bind(crate::engine::now())
+        .bind(id)
+        .statement()
+        .await?;
+    Ok(())
+}
+
 pub(super) enum Next {
     Step { name: String, spec: Value },
     Finish(Value),

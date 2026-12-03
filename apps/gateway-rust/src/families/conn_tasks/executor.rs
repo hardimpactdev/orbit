@@ -4,6 +4,7 @@ use laravel::routing::Routing;
 
 #[path = "executor_proof.rs"]
 mod executor_proof;
+pub(crate) use executor_proof::run_public_proof;
 
 use crate::firewall_notices;
 

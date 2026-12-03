@@ -354,6 +354,7 @@ if ($action === 'settle-op') {
         'lock_key' => null,
         'updated_at' => now(),
     ]);
+    app(\App\Domain\Fleet\FleetPublicationLease::class)->settle(Operation::query()->findOrFail($opId));
     exit(0);
 }
 

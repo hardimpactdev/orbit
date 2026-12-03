@@ -451,3 +451,77 @@ async fn analytics_disable_asks_the_worker_without_spawning_php_from_serve() {
     assert!(response.starts_with("HTTP/1.1 204"));
     assert!(!marker.exists());
 }
+
+async fn assert_refused_fleet_multipart(path: &str) {
+    assert_refused_input(path, "multipart/form-data; boundary=example",
+        b"--example\r\nContent-Disposition: form-data; name=\"node_ids[]\"\r\n\r\n2\r\n--example--\r\n").await;
+}
+
+#[tokio::test]
+async fn fleet_reboot_refuses_multipart_targets() {
+    assert_refused_fleet_multipart("/api/v1/fleet/reboot").await;
+}
+
+#[tokio::test]
+async fn fleet_rollout_refuses_multipart_targets() {
+    assert_refused_fleet_multipart("/api/v1/fleet/rollout").await;
+}
+
+#[tokio::test]
+async fn fleet_cli_converge_refuses_multipart_targets() {
+    assert_refused_fleet_multipart("/api/v1/fleet/cli/converge").await;
+}
+
+#[tokio::test]
+async fn fleet_conn_server_refuses_multipart_targets() {
+    assert_refused_fleet_multipart("/api/v1/fleet/conn-server/rollout").await;
+}
+
+#[tokio::test]
+async fn executor_proof_is_admitted_by_the_private_worker() {
+    let mut gateway = Gateway::start().await;
+    sqlx::raw_sql(
+        "CREATE TABLE node_roles (node_id INTEGER, role TEXT, status TEXT);
+        INSERT INTO node_roles VALUES (1,'gateway','active');",
+    )
+    .execute(&mut gateway.db)
+    .await
+    .unwrap();
+    let worker = tokio::net::UnixListener::bind(gateway.dir.path().join("evidence.sock")).unwrap();
+    let mut client = gateway
+        .request("/api/v1/nodes/1/executor/proof", "127.0.0.1", 0)
+        .await;
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(3), worker.accept())
+        .await
+        .expect("public proof must forward admission to the private worker")
+        .unwrap();
+    let mut wire = Vec::new();
+    let mut chunk = [0; 4096];
+    loop {
+        let n = stream.read(&mut chunk).await.unwrap();
+        assert_ne!(n, 0);
+        wire.extend_from_slice(&chunk[..n]);
+        if let Some(end) = wire.windows(4).position(|w| w == b"\r\n\r\n")
+            && let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&wire[end + 4..])
+        {
+            assert!(wire.starts_with(b"POST /engine/credential-admission "));
+            assert_eq!(
+                payload["operation"],
+                serde_json::json!({"kind":"executor_proof","node":1})
+            );
+            assert_eq!(payload["caller"], 1);
+            break;
+        }
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM operations")
+            .fetch_one(&mut gateway.db)
+            .await
+            .unwrap(),
+        0
+    );
+    stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
+    let mut response = String::new();
+    client.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 503"));
+}

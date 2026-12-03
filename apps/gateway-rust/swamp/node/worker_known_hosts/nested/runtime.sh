@@ -184,7 +184,7 @@ timeout 10 bash -c 'until grep -q "^ready" "$WIRE"; do sleep .1; done'
 if [[ $owner == rust && $proof == worker_known_hosts ]]; then python3 "$base/scope.py" "$base"; fi
 if [[ $owner == rust && $proof == ssh_access_converge ]]; then
     export ORBIT_RUST_FAMILIES=node ORBIT_RUST_SOCKET="$base/private/gateway.sock"
-    env -u APP_KEY -u APP_PREVIOUS_KEYS ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" SPIKE_TRACE_FAMILY_INGRESS=1 \
+    env -u ORBIT_EXECUTOR_SIGNING_KEY -u SPIKE_NATS_SEED_FILE -u ORBIT_NATS_SEED -u ORBIT_RUST_BROADCAST_PROJECTOR -u ORBIT_RUST_BROADCAST_PHP -u APP_KEY -u APP_PREVIOUS_KEYS ORBIT_RUST_DIRECT_BROADCAST=1 ORBIT_RUST_BUS_ENABLED=1 ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" SPIKE_TRACE_FAMILY_INGRESS=1 \
         "$base/worker" serve >"$base/rust-ingress.log" 2>&1 &
     ingress_pid=$!
     timeout 10 bash -c 'until [[ -S $ORBIT_RUST_SOCKET ]]; do sleep .1; done'

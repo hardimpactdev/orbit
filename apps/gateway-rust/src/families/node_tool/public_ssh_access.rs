@@ -49,7 +49,20 @@ pub(super) async fn start(
     let request_id = request_id(&headers);
     let response_id = request_id.clone();
     let task = laravel::task::spawn(async move {
-        let input = match PublicInput::from_http(&headers, &uri, bytes) { Ok(input) => input, Err(answer) => return Ok(CommandAudit::refuse_unparsed(COMMAND, &request_id, peer, &Method::POST, &uri, answer).await) };
+        let input = match PublicInput::from_http(&headers, &uri, bytes) {
+            Ok(input) => input,
+            Err(answer) => {
+                return Ok(CommandAudit::refuse_unparsed(
+                    COMMAND,
+                    &request_id,
+                    peer,
+                    &Method::POST,
+                    &uri,
+                    answer,
+                )
+                .await);
+            }
+        };
         let audit = CommandAudit::start_for(
             COMMAND,
             &request_id,
@@ -212,7 +225,20 @@ async fn admit(
             json!({}),
         ));
     }
-    let worker = qualify_worker(&node, &intent, control).await;
+    let mut worker = qualify_worker(&node, &intent, control).await;
+    if let Some(worker) = &mut worker {
+        let fingerprint = crate::worker_rpc::client(Duration::from_secs(2))?
+            .get("http://127.0.0.1/engine/signer-fingerprint")
+            .send()
+            .await
+            .map_err(engine::fail)?
+            .error_for_status()
+            .map_err(engine::fail)?
+            .json::<String>()
+            .await
+            .map_err(engine::fail)?;
+        worker["signer_sha256"] = json!(fingerprint);
+    }
     let participants = if control == node.id {
         vec![control]
     } else {
@@ -312,7 +338,6 @@ async fn qualify_worker(node: &Node, intent: &Value, control: i64) -> Option<Val
     if fingerprint != format!("SHA256:{pin}") {
         return None;
     }
-    let signing = engine::signing_key().ok()?;
     let report = tokio::time::timeout(Duration::from_secs(1), engine::node_report(node.id))
         .await
         .ok()?
@@ -332,7 +357,6 @@ async fn qualify_worker(node: &Node, intent: &Value, control: i64) -> Option<Val
     Some(json!({
         "target": target, "fingerprint": fingerprint, "public_key": intent["public_key"],
         "control_node_id": control,
-        "signer_sha256": hex::encode(Sha256::digest(signing.verifying_key().as_bytes())),
     }))
 }
 
