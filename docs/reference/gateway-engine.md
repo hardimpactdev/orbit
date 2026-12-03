@@ -5,8 +5,7 @@ covers:
   - apps/gateway/app/{Domain/Engine/**,Infrastructure/Engine/**,Domain/Firewall/FirewallEngineFlow.php,Domain/Routes/RouteEngineFlow.php,Domain/Processes/ProcessControlEngineFlow.php,Domain/Schedules/ScheduleEnableEngineFlow.php,Domain/Instances/{InstanceCreateEngineFlow,InstanceDestroyEngineFlow,InstanceFleetEngineFlow,InstanceFleetOperation,RustDevelopmentInstanceCreate,RustInstanceAdmission,RustInstanceSettlement}.php,Domain/Tasks/TaskSyncEngineFlow.php}
   - apps/gateway/app/{Console/Commands/{EngineConsumeCommand.php,EngineSetupCommand.php,EngineKeysCommand.php},Http/Middleware/RouteRustFamily.php}
   - apps/gateway/database/migrations/{{2027_03_10_000000_create_operation_engine_steps_table,2027_03_21_000000_add_fleet_readiness_to_instance_runtimes,2027_04_03_000003_create_fleet_publication_leases}.php,{2027_04_02_00000{0_create_rust_firewall_notices,1_create_rust_firewall_starts},2027_04_03_000100_create_rust_cluster_router_unset_notices}.php}
-  - apps/gateway-rust/src/families/{fleet/{rollout,cli_converge}.rs,core_ops/{process_control,schedule_enable}.rs,instance_fleet/{complete,instance_finalize,instance_php_index,instance_php_index_policy,power,run_steps,unregister}.rs,instance/{clone,create,migrate,restore,seed_copy,transfer}.rs}
-  - apps/gateway-rust/src/{families/conn_tasks/project/settlement.rs,families/node_tool/{add.rs,agent_rekey.rs,converge.rs,worker_known_hosts_runtime.rs,ssh_operations.rs,role_relocate.rs,role_relocate/**,role_relocate_dns.rs},families/{receipt_plan.rs,tool/**,cluster/**},{engine,engine_worker,engine_receipt_bound}.rs}
+  - apps/gateway-rust/{Cargo.toml,Cargo.lock,src/**/*.rs,src/*.rs}
   - apps/gateway-rust/swamp/{instance/{run_steps/fixture.php,complete/default-fixture.php},database/destroy/{fixture.py,evidence/signed-managed-pair.json},database/import/evidence/signed-managed-pair.json}
   - apps/agent/contract/fixtures/ufw-ensure-rule-input.json
   - swamp/ansible/tasks/gateway-nats.yml

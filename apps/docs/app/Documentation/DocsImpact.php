@@ -122,6 +122,13 @@ final readonly class DocsImpact
                 }
             }
 
+            // The Rust Gateway keeps archived experiments and proof inputs alongside the crate.
+            // These can have explicit path coverage above. Only compiled source declares API surfaces.
+            if (str_starts_with($path, 'apps/gateway-rust/')
+                && preg_match('#^apps/gateway-rust/(?:src/.+\.rs|build\.rs)$#', $path) !== 1) {
+                continue;
+            }
+
             $source = is_file($this->root.'/'.$path) ? $this->read($path) : null;
             $baseSource = $base === null ? null : $this->gitAllowMissing(['show', $base.':'.$path]);
             if (str_contains($source ?? '', "\0") || str_contains($baseSource ?? '', "\0")) {

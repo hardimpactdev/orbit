@@ -411,8 +411,7 @@ class BuildPlanTest(unittest.TestCase):
     def test_proof_run_follows_the_selection_list_the_gateway_reads(self):
         selection = SELECTION
         for path in ('swamp/extensions/behaviors/operations/firewall/x.ts', 'apps/gateway/app/Actions/Firewall/A.php',
-                     'tools/swamp-proof-guest/terminal.py', 'apps/gateway-rust/src/firewall_list.rs',
-                     'apps/gateway-rust/swamp/service-packaging/probe'):
+                     'tools/swamp-proof-guest/terminal.py'):
             with self.subTest(path=path):
                 self.assertTrue(self.proof_run([path], selection))
         for path in ('docs/cli/firewall/allow.mmd', 'docs/cli/firewall/allow.mdx', 'README.md', 'apps/web/src/a.ts',
@@ -420,6 +419,13 @@ class BuildPlanTest(unittest.TestCase):
                      'swamp/proof/selection.txt'):
             with self.subTest(path=path):
                 self.assertFalse(self.proof_run([path], selection))
+
+    def test_the_moved_rust_gateway_selects_its_fleet_command_cases(self):
+        selection = (plan.ROOT / 'swamp/proof/selection.txt').read_text()
+        for path in ('apps/gateway-rust/src/firewall_list.rs', 'apps/gateway-rust/swamp/service-packaging/probe'):
+            with self.subTest(path=path):
+                self.assertTrue(self.proof_run([path], selection))
+        self.assertFalse(self.proof_run(['apps/gateway-rust/ledger/live-fleet.json'], selection))
 
     def test_the_last_matching_line_wins_and_one_path_is_enough(self):
         self.assertTrue(self.proof_run(['docs/a.md', 'swamp/proof/firewall/x.sh'], SELECTION))
