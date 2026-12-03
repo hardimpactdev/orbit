@@ -721,10 +721,7 @@ fn main() -> ExitCode {
         .with_routing(move |routing, _| {
             if worker {
                 routing.routes(|route| {
-                    route.post(
-                        "/engine/credential-admission/websocket",
-                        families::core_ops::websocket_admission::credential_worker,
-                    );
+                    route.post(credential_admission::PATH, credential_admission::admit);
                     route.post("/engine/event", engine_worker::event);
                     route.post("/engine/receipt", engine_worker::receipt);
                     route.get("/engine/local-plans", engine_worker::local_plans);

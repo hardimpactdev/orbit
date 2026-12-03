@@ -1,19 +1,42 @@
-//! Transport for authenticated listener-to-worker credential admission.
+//! One closed request envelope for admission on the key-holding worker.
+//! The private worker listener checks the Unix peer UID before this route is reached.
 use std::time::Duration;
 
-use laravel::axum::http::StatusCode;
+use laravel::axum::{
+    Json, extract::rejection::JsonRejection, http::StatusCode, response::Response,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::json;
+
+use crate::activity_http::{self, Answer};
+use crate::families::core_ops::websocket_admission;
+
+pub(crate) const PATH: &str = "/engine/credential-admission";
 
 #[derive(Deserialize, Serialize)]
-pub struct Authorized<T> {
-    pub actor_node_id: i64,
-    pub key: String,
-    pub fingerprint: Option<String>,
-    pub command: T,
+#[serde(deny_unknown_fields)]
+pub(crate) struct Request {
+    pub(crate) request_id: String,
+    pub(crate) caller: i64,
+    pub(crate) replay: Option<Replay>,
+    pub(crate) operation: Operation,
 }
 
-pub async fn send(path: &str, request: &Authorized<impl Serialize>) -> Option<(StatusCode, Value)> {
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Replay {
+    pub(crate) key: String,
+    pub(crate) fingerprint: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Operation {
+    WebsocketAppCreate { name: String },
+    WebsocketAppRotate { name: String },
+}
+
+pub(crate) async fn send(request: &Request) -> Option<Answer> {
     let socket = std::env::var_os("ORBIT_RUST_ENGINE_SOCKET").filter(|p| !p.is_empty())?;
     let client = reqwest::Client::builder()
         .unix_socket(std::path::PathBuf::from(socket))
@@ -21,11 +44,11 @@ pub async fn send(path: &str, request: &Authorized<impl Serialize>) -> Option<(S
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(1))
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(8))
         .build()
         .ok()?;
     let response = client
-        .post(format!("http://127.0.0.1{path}"))
+        .post(format!("http://127.0.0.1{PATH}"))
         .header("content-type", "application/json")
         .body(serde_json::to_vec(request).ok()?)
         .send()
@@ -33,5 +56,46 @@ pub async fn send(path: &str, request: &Authorized<impl Serialize>) -> Option<(S
         .ok()?;
     let status = response.status();
     let body = serde_json::from_slice(&response.bytes().await.ok()?).ok()?;
-    Some((status, body))
+    Some((status, body, None))
+}
+
+pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Response {
+    let Ok(Json(request)) = request else {
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let (status, body, _) = invalid();
+        return activity_http::respond(status, &request_id, body);
+    };
+    let valid = uuid::Uuid::parse_str(&request.request_id).is_ok()
+        && request.caller > 0
+        && request.replay.as_ref().is_none_or(|value| {
+            (1..=128).contains(&value.key.len())
+                && value
+                    .key
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
+                && value.fingerprint.len() == 64
+                && value.fingerprint.bytes().all(|c| c.is_ascii_hexdigit())
+        });
+    let result = if valid {
+        match request.operation {
+            Operation::WebsocketAppCreate { name } => {
+                websocket_admission::commit_create(&name, request.caller, request.replay).await
+            }
+            Operation::WebsocketAppRotate { name } => {
+                websocket_admission::commit_rotate(&name, request.caller, request.replay).await
+            }
+        }
+    } else {
+        invalid()
+    };
+    activity_http::respond(result.0, &request.request_id, result.1)
+}
+
+fn invalid() -> Answer {
+    activity_http::error(
+        StatusCode::BAD_REQUEST,
+        "operation.admission_invalid",
+        "The worker admission request is invalid.",
+        json!({}),
+    )
 }
