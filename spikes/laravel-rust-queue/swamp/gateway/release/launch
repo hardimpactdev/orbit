@@ -23,7 +23,7 @@ if [[ $(<"$base/owner") == stock-php ]]; then
     cp -a /home/orbit/orbit/swamp/.swamp/pulled-extensions .swamp/
     sed -i '/^trustedCollectives:/d' .swamp.yaml
     printf 'trustedCollectives: [swamp, nckrtl]\n' >>.swamp.yaml
-    mkdir grants
+    mkdir -p grants
     php -r '
         require $argv[1]."/apps/gateway/vendor/autoload.php";
         foreach ((new App\Infrastructure\GatewayReleases\SwampGrantRenderer)->render($argv[1]."/swamp") as $path => $data) {
