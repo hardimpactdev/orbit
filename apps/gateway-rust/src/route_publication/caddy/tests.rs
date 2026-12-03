@@ -186,11 +186,37 @@ async fn certificate_capture_and_caddy_bytes_match_php_for_all_callers() -> lara
                 ingress: case.ingress,
                 expects_caddy: true,
             };
+            let routes = if case.name == "analytics_tracking_after" {
+                use super::tracking::{TrackingRoute, TrackingRouter};
+
+                let mut routes = case.catalog.routes;
+                routes.retain(|route| route.scope != "route-58-router");
+                let router = TrackingRouter {
+                    node: case.node_id,
+                    ingress_upstream: "10.44.0.10".to_owned(),
+                };
+                routes.extend(
+                    TrackingRoute {
+                        id: 58,
+                        domain: "analytics.checkout.orbit",
+                        sites_published: true,
+                        retiring: false,
+                        analytics_upstream: Some("10.44.0.10:8000"),
+                        router: Some(&router),
+                        ingress: None,
+                        secondary: &[],
+                    }
+                    .sites_on(case.node_id),
+                );
+                routes
+            } else {
+                case.catalog.routes
+            };
             let catalog = Catalog {
                 gateway: case.catalog.gateway,
                 metrics: &case.catalog.metrics,
                 service_metrics: case.catalog.service_metrics,
-                routes: &case.catalog.routes,
+                routes: &routes,
                 websocket: case.catalog.websocket,
                 analytics: case.catalog.analytics,
                 activation: case.catalog.activation,
