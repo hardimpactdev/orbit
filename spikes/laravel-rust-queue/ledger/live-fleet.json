@@ -1,17 +1,17 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T03:41:09Z",
+  "updated_at": "2026-12-03T03:51:07Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
     "approved_operations": 129,
     "implemented_operations": 123,
-    "proven_operations": 120,
-    "passed_swamp_baselines": 123,
+    "proven_operations": 121,
+    "passed_swamp_baselines": 124,
     "active_instances": 4,
     "running_subagents": 3,
     "in_progress_families_count": 2,
-    "in_progress_operations_count": 5,
+    "in_progress_operations_count": 6,
     "reviewed_families_approved": 22
   },
   "instances": [
@@ -19,14 +19,14 @@
       "name": "mig-core-ops-sabre",
       "instance_id": 4262,
       "branch": "migration/core-ops",
-      "head_sha": "5920d00868",
+      "head_sha": "66407d4d04",
       "env_id": "c094e895-c59e-4ec0-bf85-76e9dccc4470",
       "thread_id": "orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "status": "running",
       "coordinator_run_status": "running",
-      "root_disk_pct": "19%",
-      "inner_pool_pct": "73%",
+      "root_disk_pct": "21%",
+      "inner_pool_pct": "66%",
       "owned_families": [
         "firewall",
         "route",
@@ -55,7 +55,7 @@
         }
       ],
       "completed_subagents_count": 8,
-      "summary": "oved Analytics and Metrics with no blocking findings. Both approvals are committed at their reviewed source pin. For AI Router, the host and receipt work has passed targeted tests, and the task guard proof harness is being prepared for a distinct witness Node."
+      "summary": "s. The AI Router guard fixture has the live slot now. A separate disposable check confirmed that the forwarder\u2019s bridge, veth, namespace, and return-route topology works in the nested kernel. Durable orchestration and the paired forwarder proof are still open."
     },
     {
       "name": "mig-tasks-sabre",
@@ -108,7 +108,7 @@
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "2142907e24",
+      "head_sha": "fe6a033203",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
@@ -169,7 +169,7 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 0,
-      "summary": "The first Rust run stalled during trust setup. The worker matched the bundle read but discarded the digest needed for the next order. The worker now keeps that receipt data and fails explicitly if a binding cannot be resolved. A fresh fixture is running."
+      "summary": "t verified ordinary Gateway admission, the exact guest checkout and retained tree, the first seed, guest Process readiness, host unit removal, and trusted HTTPS. Cleanup reported zero leftovers. The stock leg is now running with the same strengthened observer."
     },
     {
       "name": "mig-conn-shark",
@@ -198,36 +198,40 @@
       "name": "mig-node-tool",
       "instance_id": 4255,
       "branch": "migration/node-tool",
-      "head_sha": "f54bb1a5d3",
+      "head_sha": "ff43327a81",
       "env_id": "01643a52-b386-49b0-a4bb-34353be4f5fc",
       "thread_id": "orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "status": "running",
       "coordinator_run_status": "completed",
       "root_disk_pct": "47%",
-      "inner_pool_pct": "60%",
+      "inner_pool_pct": "57%",
       "owned_families": [
         "cluster",
         "tool",
         "node"
       ],
       "active_families": [
-        "tool"
+        "node"
       ],
-      "active_operations": [],
+      "active_operations": [
+        "node.add"
+      ],
       "running_subagents": [
         {
-          "id": "node:delegated-task:command:mcp:65c6479b-8000-4d92-9c40-681b111a51cc:delegate-task:08707370-84a0-418a-971a-0693b32b25c7",
-          "title": "Wave 16 \u2014 Disposable Relocate adapter and live proof",
+          "id": "node:delegated-task:command:mcp:3380adbd-dcd4-4b95-b6c4-44f13c9759d8:delegate-task:ffc60fad-8bc5-4e4f-9b2b-6c9091cb1162",
+          "title": "Read-only Node Relocate blocker re-review",
           "status": "running",
           "families": [
-            "tool"
+            "node"
           ],
-          "operations": []
+          "operations": [
+            "node.add"
+          ]
         }
       ],
-      "completed_subagents_count": 47,
-      "summary": "on `/`** and **57% on `/srv/inner-pool`** at dispatch. Node remains **10/12 proven** while the Relocate pair is pending. The read-only Opus review follows a passing pair or a measured environment blocker. Cluster, Tool, and Node Add are outside the assignment."
+      "completed_subagents_count": 49,
+      "summary": " is clean. The [Read-only Node Relocate blocker re-review](conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/thread:delegated-task:command:mcp:3380adbd-dcd4-4b95-b6c4-44f13c9759d8:delegate-task:ffc60fad-8bc5-4e4f-9b2b-6c9091cb1162) is running against the fix."
     },
     {
       "name": "mig-instance-fleet",
@@ -259,15 +263,15 @@
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "activity": "Coordinator active on migration/instance",
       "status": "running",
-      "updated_at": "2026-12-03T03:41:09Z"
+      "updated_at": "2026-12-03T03:51:07Z"
     },
-    "tool": {
+    "node": {
       "instance": "mig-node-tool",
       "branch": "migration/node-tool",
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
-      "activity": "Wave 16 \u2014 Disposable Relocate adapter and live proof",
+      "activity": "Read-only Node Relocate blocker re-review",
       "status": "running",
-      "updated_at": "2026-12-03T03:41:09Z"
+      "updated_at": "2026-12-03T03:51:07Z"
     }
   },
   "in_progress_operations": {
@@ -305,6 +309,15 @@
       "branch": "migration/instance",
       "activity": "Active in ledger",
       "status": "in_progress"
+    },
+    "node.add": {
+      "instance": "mig-node-tool",
+      "family": "node",
+      "branch": "migration/node-tool",
+      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
+      "activity": "Read-only Node Relocate blocker re-review",
+      "status": "running",
+      "updated_at": "2026-12-03T03:51:07Z"
     }
   },
   "family_reviews": {
@@ -323,7 +336,8 @@
         "Enable proof 97514a4f-d6bf-4366-b485-85f09af47bad verified the actual owners, matching script and terminal result, provider Stats, unchanged original Route, replay, released locks and holds, terminal redaction and zero leftovers.",
         "Update remains scoped to an already healthy container with the target image, labels and spec. The plan reuses the process fence and omits the SSH and environment execution copies. Proof 2c28681d-1fcf-46c1-b3c6-aa70980239b1 checked owner, steps, unchanged container identity and start time, health, projected version, replay and cleanup.",
         "Later shared receipt-plan drift at the reviewed commit is limited to enable handling and an equivalent read extraction. The approval is pinned to 32a57bea8c and does not cover subsequent AI Router receipt infrastructure changes.",
-        "Coverage is limited to the admitted Rust slices. Enable redaction proof covers the terminal response. The reviewer noted minor family ledger provenance gaps and an unlisted failed update attempt as non-blocking."
+        "Coverage is limited to the admitted Rust slices. Enable redaction proof covers the terminal response. The reviewer noted minor family ledger provenance gaps and an unlisted failed update attempt as non-blocking.",
+        "Coordinator compatibility recheck after the multi-Node receipt changes: paired Analytics enable run 3993544e-82e8-47d4-994a-10dcfadbd97d succeeded at candidate 8b7d41e280, including the stock and Rust terminal assertions and removal of all Analytics fixture bundles. The Opus verdict remains pinned to the original reviewed commit."
       ],
       "branch": "migration/core-ops"
     },
@@ -605,6 +619,19 @@
         "Limit accepted by the chart scope: Rust handles only clean singleton Linux x86_64 cases. Every other case returns a null plan and runs on the native PHP path."
       ],
       "branch": "migration/core-ops"
+    },
+    "node": {
+      "schema_version": 1,
+      "family": "node",
+      "status": "changes_requested",
+      "reviewer": "claude-opus-5-5",
+      "reviewed_at": "2026-12-03T03:49:55Z",
+      "commit": "b100c68ec7c738852cc8dd098f155981dc336650",
+      "blocking_findings": [
+        "Relocate needs receipt projection coverage for preparation failure, source withdrawal failure, cancellation, and expiry. Live stop coverage is limited."
+      ],
+      "notes": "The review accepted ten proven scopes. Node Add remains gated on a physical macOS peer.",
+      "branch": "migration/node-tool"
     },
     "process": {
       "schema_version": 1,
