@@ -394,9 +394,41 @@ elif [[ $mode == composed-* ]]; then
     node incus exec --project orbit-instances "instance-$high_id" -- runuser -u www-data -- /usr/bin/python3 -c "$runtime_prepare" prepare '{}' |
         jq -e '.status == "converted" or .status == "unchanged"' >/dev/null
 fi
+assert_pinned_version_absent() {
+    if ! node incus exec "$1" --project orbit-instances -- sh -ec '
+        test -L /var/lib/orbit/vite-plus-home/js_runtime
+        test ! -e "/var/lib/orbit/vite-plus-home/js_runtime/node/$1"
+        test ! -e "/opt/orbit-runtime/current/vite-plus-home/js_runtime/node/$1"
+    ' _ "$node_version"; then
+        printf '%s\n' 'The fetch fixture requires a version absent from the inherited store and recipe.' >&2
+        return 1
+    fi
+}
+if [[ $mode == composed-runtime-fetch-* ]]; then
+    relay_port=38082
+    [[ -z $(node ss -H -ltn "sport = :$relay_port") ]]
+    node_egress="$fixture-node-egress"
+    sudo -n incus config device add nested-app-dev "$node_egress" proxy bind=instance \
+        "listen=tcp:127.0.0.1:$relay_port" "connect=tcp:$parent_proxy" >/dev/null
+    node incus config device add "instance-$high_id" complete-fetch-egress proxy --project orbit-instances bind=instance \
+        "listen=tcp:127.0.0.1:$relay_port" "connect=tcp:127.0.0.1:$relay_port" >/dev/null
+    relay="http://127.0.0.1:$relay_port"
+    node incus config set "instance-$high_id" --project orbit-instances \
+        "environment.HTTP_PROXY=$relay" "environment.HTTPS_PROXY=$relay" \
+        "environment.http_proxy=$relay" "environment.https_proxy=$relay"
+    if ! node incus exec "instance-$high_id" --project orbit-instances -- runuser -u www-data -- \
+        curl --noproxy '' --silent --fail --head --max-time 10 \
+        "https://nodejs.org/dist/v$node_version/SHASUMS256.txt" >/dev/null; then
+        printf '%s\n' 'The disposable guest could not reach the Node release through its fixture relay.' >&2
+        exit 1
+    fi
+fi
 deploy=$(run_phase deploy)
 if [[ $mode == composed-runtime-* ]]; then
     node incus exec --project orbit-instances "instance-$high_id" -- test -L /var/lib/orbit/vite-plus-home/js_runtime
+fi
+if [[ $mode == composed-runtime-fetch-* ]]; then
+    assert_pinned_version_absent "instance-$high_id"
 fi
 node incus exec "instance-$high_id" --project orbit-instances -- \
     python3 -c 'import json; d=json.load(open("/etc/orbit/seed-manifest.json")); assert d["services_digest"] and d["agent_digest"]'
@@ -495,36 +527,12 @@ assert line.split()[1:] == [label, "finalize-proof", guest]
         run_phase clone >&2
         before=$(node_facts)
         guest="instance-$((high_id + 1))"
-        if [[ $mode == composed-runtime-fetch-* ]]; then
-            if ! node incus exec "$guest" --project orbit-instances -- sh -ec '
-                test -L /var/lib/orbit/vite-plus-home/js_runtime
-                test ! -e "/var/lib/orbit/vite-plus-home/js_runtime/node/$1"
-                test ! -e "/opt/orbit-runtime/current/vite-plus-home/js_runtime/node/$1"
-            ' _ "$node_version"; then
-                printf '%s\n' 'The fetch fixture requires a version absent from the inherited store and recipe.' >&2
-                exit 1
-            fi
-        fi
-        if [[ $mode == composed-runtime-fetch-* ]]; then
-            relay_port=38082
-            [[ -z $(node ss -H -ltn "sport = :$relay_port") ]]
-            node_egress="$fixture-node-egress"
-            sudo -n incus config device add nested-app-dev "$node_egress" proxy bind=instance \
-                "listen=tcp:127.0.0.1:$relay_port" "connect=tcp:$parent_proxy" >/dev/null
-            node incus config device add "$guest" complete-fetch-egress proxy --project orbit-instances bind=instance \
-                "listen=tcp:127.0.0.1:$relay_port" "connect=tcp:127.0.0.1:$relay_port" >/dev/null
-            relay="http://127.0.0.1:$relay_port"
-            node incus config set "$guest" --project orbit-instances \
-                "environment.HTTP_PROXY=$relay" "environment.HTTPS_PROXY=$relay" \
-                "environment.http_proxy=$relay" "environment.https_proxy=$relay"
-            if ! node incus exec "$guest" --project orbit-instances -- runuser -u www-data -- \
-                curl --noproxy '' --silent --fail --head --max-time 10 \
-                "https://nodejs.org/dist/v$node_version/SHASUMS256.txt" >/dev/null; then
-                printf '%s\n' 'The disposable guest could not reach the Node release through its fixture relay.' >&2
-                exit 1
-            fi
-        fi
         expected_owner=${mode##*-}
+        if [[ $mode == composed-runtime-fetch-* ]]; then
+            [[ $(node incus config get "$guest" --project orbit-instances environment.HTTPS_PROXY) == "$relay" ]]
+            node incus config device get "$guest" --project orbit-instances complete-fetch-egress bind | grep -Fxq instance
+            if [[ $expected_owner == php ]]; then assert_pinned_version_absent "$guest"; fi
+        fi
         native_run=$(native_case await-composed "$expected_owner" instance-complete-prepared-services proof-composed-paired.yaml)
         composed=$(orbit cat "$gateway_base/native-composed.json")
         [[ $(node_facts) == "$before" ]]
