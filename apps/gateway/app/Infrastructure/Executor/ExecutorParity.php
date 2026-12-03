@@ -5,11 +5,11 @@ declare(strict_types=1);
 namespace App\Infrastructure\Executor;
 
 use App\Domain\Instances\Power\ExecutorPowerIntent;
-use App\Domain\Nodes\ManagedNodeEligibility;
 use App\Domain\Nodes\NodeExecutorInput;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Shared\LifecycleStatus;
 use App\Infrastructure\AppDev\DevelopmentCaddyConfigRenderer;
+use App\Infrastructure\Fleet\Footprint\CaddyFootprintArtifact;
 use App\Infrastructure\Ssh\KnownHostsStore;
 use App\Infrastructure\Ssh\RemoteCommand;
 use App\Infrastructure\Ssh\SshConnection;
@@ -122,11 +122,11 @@ final readonly class ExecutorParity
         PY;
 
     public function __construct(
-        private ManagedNodeEligibility $eligibility,
         private SshExecutor $ssh,
         private SshKeyProvider $keys,
         private KnownHostsStore $knownHosts,
         private DevelopmentCaddyConfigRenderer $routes,
+        private CaddyFootprintArtifact $caddy,
     ) {}
 
     /**
@@ -147,7 +147,7 @@ final readonly class ExecutorParity
                 continue;
             }
             $expected = is_string($intent['sha256']) ? $intent['sha256'] : null;
-            [$reported, $running, $state, $frozen, $proxies, $readProblem] = $this->eligibility->allows($node) ? $this->read($node) : [null, null, null, [], null, 'executor.node_unmanaged'];
+            [$reported, $running, $state, $frozen, $proxies, $readProblem] = $this->read($node);
             $unrecorded = $this->unrecorded($node, $frozen);
             $wrong = $this->wrongProxies($proxies ?? [], is_string($gateway) ? $gateway : null);
             $problem = match (true) {
@@ -159,7 +159,7 @@ final readonly class ExecutorParity
                 $state !== 'active' => 'executor.inactive',
                 $running !== $expected => 'executor.running_build_differs',
                 $unrecorded !== [] => 'instance.frozen_unrecorded',
-                $proxies === null => 'caddy.config_unreadable',
+                $proxies === null && $this->caddy->applies($node) => 'caddy.config_unreadable',
                 $wrong !== [] => 'caddy.activation_proxy_wrong',
                 default => null,
             };
