@@ -1154,10 +1154,12 @@ class WebCheckTest(unittest.TestCase):
     def test_web_check_is_not_selected_when_ci_does_not_select_web_job(self):
         calls = []
         jobs = {**JOBS, 'api-reference': False, 'web': False}
-        stubs = self._stubs(['docs/reference/tasks.md'], jobs, lambda *a, **kw: (calls.append(a), (0, ''))[1])
         output = io.StringIO()
-        with patch.dict(check['main'].__globals__, stubs), redirect_stdout(output):
-            code = check['main'](['--only', 'web-check'])
+        with tempfile.TemporaryDirectory() as scratch:
+            stubs = self._stubs(['docs/reference/tasks.md'], jobs,
+                                lambda *a, **kw: (calls.append(a), (0, ''))[1], root=Path(scratch))
+            with patch.dict(check['main'].__globals__, stubs), redirect_stdout(output):
+                code = check['main'](['--only', 'web-check'])
         self.assertEqual(code, 0)
         self.assertIn('==> web-check: not selected', output.getvalue())
         self.assertEqual(calls, [])
