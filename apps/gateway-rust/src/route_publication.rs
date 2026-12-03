@@ -39,6 +39,37 @@ pub(crate) async fn acquire(
     Ok(())
 }
 
+/// Discover stored Routes eligible to contribute sites, in catalog order.
+pub async fn discover_route_ids(tx: &mut AnyTransaction<'_>) -> laravel::Result<Vec<i64>> {
+    #[derive(laravel::db::FromRow)]
+    struct RouteId {
+        id: i64,
+    }
+
+    // A replacement under preparation can render before it becomes authoritative.
+    // Once a transfer cuts over, its retiring source must leave the fresh catalog.
+    let rows = tx
+        .query(
+            "select r.id from routes r
+             where (r.sites_published = 1 or (r.status = 'pending' and r.replaces_route_id is not null))
+               and (r.status <> 'retiring'
+                 or (r.replacement_step = 'database-cutover' and exists (
+                     select 1 from routes replacement
+                     where replacement.id = r.replaced_by_route_id
+                       and replacement.replacement_step = 'database-cutover'
+                 ))
+                 or (r.replaced_by_route_id is null and not exists (
+                     select 1 from instance_transfers transfer
+                     where transfer.source_route_id = r.id and transfer.cutover_at is not null
+                       and transfer.source_route_id <> transfer.destination_route_id
+                 )))
+             order by r.id",
+        )
+        .select_as::<RouteId>()
+        .await?;
+    Ok(rows.into_iter().map(|route| route.id).collect())
+}
+
 /// Verify the rendered configuration against its version and listener metadata.
 pub(crate) fn validate_caddy_snapshot(caddy: &Value) -> laravel::Result<(&str, String)> {
     let content = text(caddy, "content")?;
@@ -440,6 +471,46 @@ mod tests {
             .is_err()
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn route_discovery_keeps_live_replacements_and_omits_transferred_sources()
+    -> laravel::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let path = format!("sqlite://{}", file.path().display());
+        let app = laravel::Application::configure()
+            .with_config(move |config, _| {
+                config.database.add_connection(
+                    "gateway",
+                    laravel::config::database::ConnectionConfig::new(path),
+                );
+            })
+            .create();
+        app.scope(async || {
+            let db = crate::activity_http::gateway_db()?;
+            for sql in [
+                "create table routes (id integer primary key, sites_published integer, status text,
+                    replaces_route_id integer, replaced_by_route_id integer, replacement_step text)",
+                "create table instance_transfers (source_route_id integer, destination_route_id integer, cutover_at text)",
+                "insert into routes values
+                    (1,1,'active',null,null,null),
+                    (2,1,'retiring',null,3,'database-cutover'),
+                    (3,1,'active',2,null,'database-cutover'),
+                    (4,1,'retiring',null,null,null),
+                    (5,1,'retiring',null,null,null),
+                    (6,0,'pending',1,null,null),
+                    (7,0,'failed',1,null,null),
+                    (8,0,'pending',null,null,null),
+                    (9,1,'retiring',null,7,'database-cutover')",
+                "insert into instance_transfers values (4,1,'2026-01-01'), (5,5,'2026-01-01')",
+            ] {
+                db.query(sql).statement().await?;
+            }
+            let mut tx = db.begin().await?;
+            assert_eq!(discover_route_ids(&mut tx).await?, [1, 2, 3, 5, 6]);
+            Ok(())
+        })
+        .await
     }
 
     #[tokio::test]
