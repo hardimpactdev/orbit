@@ -1,4 +1,4 @@
-use std::fs::{Permissions, set_permissions};
+use std::fs::{File, Permissions, read_to_string, set_permissions};
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -8,6 +8,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 const REQUEST_ID: &str = "11111111-2222-4333-8444-555555555555";
+const ALLOW: &str = "/api/v1/nodes/1/firewall-rules/allow";
+const QUERY: &str = "/api/v1/database-connections/sample/query";
+const IMPORT: &str = "/api/v1/database-connections/sample/import";
 
 struct Gateway {
     child: Child,
@@ -30,8 +33,9 @@ impl Gateway {
             "CREATE TABLE operations (id INTEGER PRIMARY KEY, kind TEXT, target_type TEXT, target_id INTEGER,
                 status TEXT, sequence INTEGER, current_step TEXT, cancel_requested_at TEXT);
              CREATE TABLE firewall_rules (id INTEGER PRIMARY KEY);
-             CREATE TABLE nodes (id INTEGER PRIMARY KEY, name TEXT, wireguard_ip TEXT, status TEXT);
-             INSERT INTO nodes VALUES (1,'caller','127.0.0.1','active');
+             CREATE TABLE nodes (id INTEGER PRIMARY KEY, name TEXT, wireguard_ip TEXT, status TEXT,
+                platform TEXT, public_ssh_port INTEGER);
+             INSERT INTO nodes VALUES (1,'caller','127.0.0.1','active','linux',22);
              CREATE TABLE activity_log (id INTEGER PRIMARY KEY, log_name TEXT, description TEXT, event TEXT,
                 properties TEXT, request_id TEXT, command TEXT, caller_node_id INTEGER, caller_ip TEXT, status TEXT,
                 created_at TEXT, updated_at TEXT, duration_ms INTEGER, error_code TEXT, subject_type TEXT,
@@ -51,12 +55,13 @@ impl Gateway {
             .env("ORBIT_RUST_LISTEN_SOCKET", dir.path().join("gateway.sock"))
             .env("ORBIT_RUST_BROADCAST_PROJECTOR", "1")
             .stdout(Stdio::null())
+            .stderr(File::create(dir.path().join("gateway.stderr")).unwrap())
             .spawn()
             .unwrap();
         Self { child, dir, db }
     }
 
-    async fn request(&self, peer: &str, content_length: usize) -> UnixStream {
+    async fn request(&self, path: &str, peer: &str, content_length: usize) -> UnixStream {
         let socket = self.dir.path().join("gateway.sock");
         let mut stream = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
@@ -71,7 +76,7 @@ impl Gateway {
         stream
             .write_all(
                 format!(
-                    "POST /api/v1/nodes/1/firewall-rules/allow HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {content_length}\r\nX-Orbit-Ingress-Peer: {peer}\r\nX-Orbit-Request-Id: {REQUEST_ID}\r\nConnection: close\r\n\r\n"
+                    "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {content_length}\r\nX-Orbit-Ingress-Peer: {peer}\r\nX-Orbit-Request-Id: {REQUEST_ID}\r\nConnection: close\r\n\r\n"
                 )
                 .as_bytes(),
             )
@@ -95,6 +100,110 @@ impl Gateway {
     }
 }
 
+#[tokio::test]
+async fn listener_reports_one_redacted_internal_error_without_changing_the_response() {
+    assert_internal_failure(
+        ALLOW,
+        "/api/v1/nodes/{node}/firewall-rules/allow",
+        r#"{"password":"[REDACTED]"}"#,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn database_query_and_import_report_one_redacted_internal_error() {
+    assert_internal_failure(
+        QUERY,
+        "/api/v1/database-connections/{database_connection}/query",
+        "[]",
+    )
+    .await;
+    assert_internal_failure(
+        IMPORT,
+        "/api/v1/database-connections/{database_connection}/import",
+        r#"{"password":"[REDACTED]"}"#,
+    )
+    .await;
+}
+
+async fn assert_internal_failure(path: &str, route: &str, expected_input: &str) {
+    let mut gateway = Gateway::start().await;
+    sqlx::raw_sql(
+        r#"CREATE VIEW node_roles AS
+            SELECT node_id, role, status FROM "fixture private database identifier";
+           CREATE VIEW database_connections AS
+            SELECT id, slug FROM "fixture private database identifier";"#,
+    )
+    .execute(&mut gateway.db)
+    .await
+    .unwrap();
+    let input: &[u8] = if path == QUERY {
+        br#"{"sql":"fixture private request body"}"#
+    } else {
+        br#"{"password":"fixture private request body"}"#
+    };
+    let mut stream = gateway.request(path, "127.0.0.1", input.len()).await;
+    stream.write_all(input).await.unwrap();
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(3), stream.read_to_string(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 500 "));
+    assert!(headers.contains(&format!("x-orbit-request-id: {REQUEST_ID}\r\n")));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(body).unwrap(),
+        serde_json::json!({"error": {
+            "code": "gateway.unhandled",
+            "message": "The gateway could not complete the request.",
+            "details": {}
+        }})
+    );
+    let rows: Vec<(String, String, String, String)> =
+        sqlx::query_as("SELECT request_id, status, error_code, properties FROM activity_log")
+            .fetch_all(&mut gateway.db)
+            .await
+            .unwrap();
+    let [(request_id, status, code, properties)] = rows.as_slice() else {
+        panic!("expected one Activity, got {}", rows.len());
+    };
+    assert_eq!(request_id, REQUEST_ID);
+    assert_eq!(status, "failed");
+    assert_eq!(code, "gateway.unhandled");
+    let properties: serde_json::Value = serde_json::from_str(properties).unwrap();
+    assert_eq!(
+        properties["input"],
+        serde_json::from_str::<serde_json::Value>(expected_input).unwrap()
+    );
+
+    let journal = read_to_string(gateway.dir.path().join("gateway.stderr")).unwrap();
+    for private in [
+        "fixture private",
+        "select null as value from node_roles",
+        "select id from database_connections",
+    ] {
+        assert!(!journal.contains(private));
+    }
+    let [line]: [&str; 1] = journal.lines().collect::<Vec<_>>().try_into().unwrap();
+    let record: serde_json::Value =
+        serde_json::from_str(line.strip_prefix("<3>").unwrap()).unwrap();
+    assert_eq!(record["level"], "error");
+    assert_eq!(record["runtime"], "rust");
+    assert_eq!(record["request_id"], REQUEST_ID);
+    assert_eq!(record["route"], route);
+    assert_eq!(record["status"], 500);
+    assert_eq!(record["code"], "gateway.unhandled");
+    let chain = record["error_chain"].as_array().unwrap();
+    assert!(
+        chain.iter().any(|cause| cause["type"] == "database"
+            && cause["code"] == 1
+            && cause["reason"] == "no such table"),
+        "{record}"
+    );
+}
+
 impl Drop for Gateway {
     fn drop(&mut self) {
         self.stop();
@@ -103,8 +212,18 @@ impl Drop for Gateway {
 
 #[tokio::test]
 async fn listener_killed_while_reading_the_body_leaves_one_running_activity_and_no_admission() {
+    assert_activity_after_kill(ALLOW, "firewall:allow").await;
+}
+
+#[tokio::test]
+async fn database_query_and_import_start_audit_before_reading_the_body() {
+    assert_activity_after_kill(QUERY, "database:query").await;
+    assert_activity_after_kill(IMPORT, "database:import").await;
+}
+
+async fn assert_activity_after_kill(path: &str, command: &str) {
     let mut gateway = Gateway::start().await;
-    let _stream = gateway.request("127.0.0.1", 20).await;
+    let _stream = gateway.request(path, "127.0.0.1", 20).await;
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let count: i64 = sqlx::query_scalar("SELECT count(*) FROM activity_log")
@@ -121,12 +240,21 @@ async fn listener_killed_while_reading_the_body_leaves_one_running_activity_and_
     .unwrap();
     gateway.stop();
 
-    let rows: Vec<(String, String, i64)> =
-        sqlx::query_as("SELECT request_id, status, caller_node_id FROM activity_log")
+    let rows: Vec<(String, String, i64, String, String)> =
+        sqlx::query_as("SELECT request_id, status, caller_node_id, command, json_extract(properties, '$.input') FROM activity_log")
             .fetch_all(&mut gateway.db)
             .await
             .unwrap();
-    assert_eq!(rows, [(REQUEST_ID.into(), "running".into(), 1)]);
+    assert_eq!(
+        rows,
+        [(
+            REQUEST_ID.into(),
+            "running".into(),
+            1,
+            command.into(),
+            "[]".into()
+        )]
+    );
     assert_eq!(
         gateway.notices().await,
         [("activity.created".into(), "running".into())]
@@ -144,7 +272,7 @@ async fn listener_killed_while_reading_the_body_leaves_one_running_activity_and_
 async fn listener_finishes_the_same_activity_with_sanitized_input_and_an_ordered_update() {
     let mut gateway = Gateway::start().await;
     let input = br#"{"port":"9001","password":"sensitive fixture value"}"#;
-    let mut stream = gateway.request("127.0.0.2", input.len()).await;
+    let mut stream = gateway.request(ALLOW, "127.0.0.2", input.len()).await;
     stream.write_all(input).await.unwrap();
     let mut response = String::new();
     tokio::time::timeout(Duration::from_secs(3), stream.read_to_string(&mut response))

@@ -45,7 +45,7 @@ pub enum Kind {
 impl Kind {
     pub fn name(self) -> &'static str {
         match self {
-            Self::Allow => "firewall.allow",
+            Self::Allow => KIND,
             Self::Deny => "firewall.deny",
             Self::Remove => "firewall.remove",
         }
@@ -63,6 +63,22 @@ impl Kind {
     /// The rule action of a store (allow or deny).
     pub fn action(self) -> &'static str {
         self.route_action().unwrap_or("remove")
+    }
+
+    fn report_failure(
+        self,
+        request_id: &str,
+        status: StatusCode,
+        code: Option<&str>,
+        error: Option<&laravel::Error>,
+    ) {
+        crate::public_http::report_failure(
+            request_id,
+            &format!("/api/v1/nodes/{{node}}/firewall-rules/{}", self.action()),
+            status,
+            code,
+            error,
+        );
     }
 }
 
@@ -148,18 +164,26 @@ pub async fn allow(
 pub async fn http(kind: Kind, peer: SocketAddr, node: String, mut request: Request) -> Response {
     // The Unix ingress has already consumed its relay header. A TCP copy stays outside the public handler.
     request.headers_mut().remove("x-orbit-ingress-peer");
+    let request_id = request_id(request.headers());
     // A disconnected PHP relay must not cancel an admission or leave its Activity running.
-    let response = laravel::task::spawn(http_command(kind, peer, node, request)).await;
+    let response =
+        laravel::task::spawn(http_command(kind, peer, node, request, request_id.clone())).await;
     response.unwrap_or_else(|error| {
-        tracing::error!(%error, "Firewall request task failed");
-        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        let status = StatusCode::INTERNAL_SERVER_ERROR;
+        kind.report_failure(&request_id, status, None, Some(&error.into()));
+        status.into_response()
     })
 }
 
-async fn http_command(kind: Kind, peer: SocketAddr, node: String, request: Request) -> Response {
+async fn http_command(
+    kind: Kind,
+    peer: SocketAddr,
+    node: String,
+    request: Request,
+    request_id: String,
+) -> Response {
     use crate::public_http::{CommandAudit, PublicInput};
 
-    let request_id = request_id(request.headers());
     let command = match kind {
         Kind::Allow => "firewall:allow",
         Kind::Deny => "firewall:deny",
@@ -170,7 +194,7 @@ async fn http_command(kind: Kind, peer: SocketAddr, node: String, request: Reque
         match CommandAudit::start(command, &request_id, peer, request.uri(), &json!({})).await {
             Ok(audit) => audit,
             Err(error) => {
-                let (status, body) = started(Err(error), kind.name()).await;
+                let (status, body) = started(Err(error), kind, &request_id).await;
                 return respond(status, &request_id, body);
             }
         };
@@ -229,17 +253,26 @@ pub async fn admitted(
     key: Admission,
     request_id: &str,
 ) -> (StatusCode, Value) {
-    started(admit(peer, node, content, key, request_id).await, KIND).await
+    started(
+        admit(peer, node, content, key, request_id).await,
+        Kind::Allow,
+        request_id,
+    )
+    .await
 }
 
 /// The end of every firewall mutation: for a newly admitted run, its start event before the 202 (the durable start); an
 /// unhandled error is the API's 500.
 pub async fn started(
     admission: laravel::Result<(Answer, Option<i64>)>,
-    kind: &str,
+    kind: Kind,
+    request_id: &str,
 ) -> (StatusCode, Value) {
     match admission {
-        Ok(((status, body, _), started)) => {
+        Ok(((status, body, code), started)) => {
+            if status.is_server_error() {
+                kind.report_failure(request_id, status, code, None);
+            }
             if let Some(operation) = started {
                 // The run and its step committed with the Operation; the start event goes out before the 202. A lost or
                 // unacknowledged publish still answers 202: the persisted run is the intent, and the reconciler republishes
@@ -253,10 +286,12 @@ pub async fn started(
             (status, body)
         }
         Err(e) => {
-            tracing::error!(error = %e, kind, "firewall mutation failed");
+            let status = StatusCode::INTERNAL_SERVER_ERROR;
+            let code = "gateway.unhandled";
+            kind.report_failure(request_id, status, Some(code), Some(&e));
             let (status, body, _) = error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "gateway.unhandled",
+                status,
+                code,
                 "The gateway could not complete the request.",
                 json!({}),
             );

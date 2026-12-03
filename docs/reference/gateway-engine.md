@@ -877,7 +877,9 @@ Add a family to `ORBIT_RUST_FAMILIES` to select the Rust HTTP listener for suppo
 
 For `firewall`, only the public allow, deny and remove POST routes pass through the Unix socket. PHP forwards the request with the original caller's WireGuard address in `X-Orbit-Ingress-Peer`, replacing any client copy. Rust uses the header only on the private listener and performs peer and directed Node access checks, validation, keyed replay and Activity recording. PHP serves firewall lists and public Operation reads. PHP also adds `X-Orbit-Cli-Version` to eligible firewall write responses using its cached desired fleet state.
 
-Rust saves a running Activity when the firewall handler receives the request headers, before reading the body or admitting an Operation. It finishes that row with the sanitized input and request outcome. The Gateway sweeps running rows after the same age limit it uses for PHP requests and marks them `failed` with `activity.interrupted`.
+The Rust firewall, database query and database import handlers save a running Activity when they receive the request headers, before reading the body or admitting an Operation. They finish that row with the sanitized input and request outcome. Database query Activities always store an empty input list to keep SQL out of the audit. The Gateway sweeps running rows after the same age limit it uses for PHP requests and marks them `failed` with `activity.interrupted`.
+
+For a 5xx from those Rust handlers, the `orbit-gateway-rust` service journal records one error with the request ID, route, runtime and status. The record uses typed exception causes and excludes raw messages, SQL and request data.
 
 A failed socket connect returns HTTP 503 `firewall.gateway_unavailable` and records one failed PHP Activity. An ambiguous socket failure returns 503 and leaves Activity ownership with Rust. A connection whose request never reaches the Rust handler may have no Activity. An Operation may already exist if Rust admitted the write before the reply was lost. A client can retry with the same idempotency key and request body across a switchback. Keep the engine worker available until its admitted work settles.
 

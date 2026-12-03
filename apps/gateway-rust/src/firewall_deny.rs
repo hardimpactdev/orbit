@@ -40,7 +40,8 @@ pub async fn admitted(
 ) -> (StatusCode, Value) {
     firewall::started(
         admit(peer, node, content, key, request_id).await,
-        Kind::Deny.name(),
+        Kind::Deny,
+        request_id,
     )
     .await
 }

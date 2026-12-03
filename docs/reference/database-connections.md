@@ -20,6 +20,8 @@ The [development Gateway engine](/reference/gateway-engine#receipt-bound-databas
 
 PHP keeps list, detail, schema and describe requests. With the database family enabled, Rust admits both read and write SQL queries through one route. The Operation uses the existing Swamp workflow with the database placement and the protected intent recorded at admission.
 
+The Rust query and import routes record a running Activity before reading the request body. Query Activities keep their input empty. For a server error, use the request ID to find the redacted diagnostic in the `orbit-gateway-rust` service journal.
+
 ## Drivers and fields
 
 Each record has a unique slug: lowercase words joined by hyphens, at most 63 characters. Each driver takes its own fields.

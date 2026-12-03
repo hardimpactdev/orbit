@@ -1,12 +1,72 @@
 //! Public request input and command audit shared by HTTP operation handlers.
+use std::error::Error as StdError;
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::time::Instant;
 
 use laravel::axum::body::Bytes;
-use laravel::axum::http::{HeaderMap, Uri};
+use laravel::axum::http::{HeaderMap, StatusCode, Uri};
+use laravel::db::sqlx;
 use serde_json::{Value, json};
 
 use crate::activity_http::gateway_db;
+
+/// The managed Unix listener uses stderr for its journal. The syslog priority prefix makes this an
+/// error in systemd. The chain uses typed diagnostics because free-form error messages can include
+/// SQL, bound values, or upstream response bodies.
+pub(crate) fn report_failure(
+    request_id: &str,
+    route: &str,
+    status: StatusCode,
+    code: Option<&str>,
+    error: Option<&laravel::Error>,
+) {
+    let record = json!({
+        "message": "Gateway front door request failed",
+        "level": "error",
+        "runtime": "rust",
+        "request_id": request_id,
+        "route": route,
+        "status": status.as_u16(),
+        "code": code,
+        "error_type": error.map(laravel::Error::type_name),
+        "origin": error.and_then(laravel::Error::location).map(ToString::to_string),
+        "error_chain": error.map(|error| error.chain().map(diagnostic_cause).collect::<Vec<_>>()),
+    });
+    let _ = writeln!(std::io::stderr().lock(), "<3>{record}");
+}
+
+fn diagnostic_cause(cause: &(dyn StdError + 'static)) -> Value {
+    if let Some(error) = cause.downcast_ref::<sqlx::Error>() {
+        if let Some(database) = error.as_database_error() {
+            let reason = ["no such table", "no such column", "database is locked"]
+                .into_iter()
+                .find(|prefix| database.message().starts_with(prefix));
+            return json!({
+                "type": "database",
+                "code": database.code().and_then(|code| code.parse::<u32>().ok()),
+                "kind": format!("{:?}", database.kind()),
+                "reason": reason,
+            });
+        }
+        let reason = match error {
+            sqlx::Error::PoolTimedOut => "connection pool timed out",
+            sqlx::Error::PoolClosed => "connection pool closed",
+            sqlx::Error::ColumnDecode { .. } => "column decode failed",
+            sqlx::Error::ColumnNotFound(_) => "column not found",
+            sqlx::Error::RowNotFound => "row not found",
+            _ => "SQLx error",
+        };
+        return json!({"type": "database", "reason": reason});
+    }
+    if let Some(error) = cause.downcast_ref::<std::io::Error>() {
+        return json!({"type": "io", "kind": format!("{:?}", error.kind()), "os_code": error.raw_os_error()});
+    }
+    if let Some(error) = cause.downcast_ref::<tokio::task::JoinError>() {
+        return json!({"type": "task", "panicked": error.is_panic(), "cancelled": error.is_cancelled()});
+    }
+    json!({"type": "redacted"})
+}
 
 pub struct PublicInput {
     pub bytes: Bytes,
