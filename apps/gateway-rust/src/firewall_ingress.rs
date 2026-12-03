@@ -350,7 +350,7 @@ fn public_database_connection_write(method: &axum::http::Method, path: &str) -> 
 }
 
 #[cfg(test)]
-mod tests {
+mod database_connection_tests {
     use super::*;
     use axum::http::Method;
 
