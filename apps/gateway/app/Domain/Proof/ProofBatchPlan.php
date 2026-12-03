@@ -33,7 +33,7 @@ final readonly class ProofBatchPlan
      */
     public function read(string $commit, array $commands): array
     {
-        $definitions = $this->yaml($commit, 'swamp/proof/batches.yaml')['batches'] ?? null;
+        $definitions = $this->definition($commit, ProofSelection::BatchesFile)['batches'] ?? null;
         if (! is_array($definitions) || $definitions === []) {
             throw $this->invalid('The proof batch list is empty or malformed.');
         }
@@ -43,7 +43,7 @@ final readonly class ProofBatchPlan
         $fallback = $measured === [] ? 1.0 : ($measured[intdiv(count($measured) - 1, 2)] + $measured[intdiv(count($measured), 2)]) / 2;
         $batches = [];
         foreach ($commands as $command) {
-            $spec = $this->yaml($commit, $command['file']);
+            $spec = $this->definition($commit, $command['file']);
             if (($spec['command'] ?? null) !== $command['command'] || ! is_array($spec['cases'] ?? null) || $spec['cases'] === []) {
                 throw $this->invalid('Selected command '.$command['command'].' has no valid cases.');
             }
@@ -335,7 +335,7 @@ final readonly class ProofBatchPlan
     }
 
     /** @return array<string,mixed> */
-    private function yaml(string $commit, string $path): array
+    public function definition(string $commit, string $path): array
     {
         try {
             $value = Yaml::parse($this->source->file($commit, $path) ?? '');

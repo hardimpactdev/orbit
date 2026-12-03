@@ -326,6 +326,13 @@ class RequiredGateTest(unittest.TestCase):
         self.assertIn('ref: ${{ github.sha }}', outside)
         self.assertIn('pull_request_target:', outside)
 
+    def test_pr_proof_runs_from_the_pull_request_base_to_its_head(self):
+        import yaml
+        workflow = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
+        step, = [step for step in workflow['jobs']['proof-run']['steps'] if step.get('run') == 'python3 -I bin/ci-proof-run']
+        self.assertEqual(step['env']['PROOF_BASE'], '${{ github.event.pull_request.base.sha }}')
+        self.assertEqual(step['env']['PROOF_SHA'], '${{ github.event.pull_request.head.sha }}')
+
     def test_proof_admission_requires_explicit_enablement(self):
         import yaml
         for filename, jobs in [('ci.yml', ('proof-eligibility', 'proof-run')),

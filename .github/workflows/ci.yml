@@ -899,7 +899,7 @@ jobs:
       cancel-in-progress: true
     steps:
       # Only same-repository code supplies these scripts. The outside workflow uses its trusted base.
-      # Pass the head SHA and an idempotency key; Orbit chooses the cases.
+      # Pass both ends of the PR range and an idempotency key. Orbit chooses the cases.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
@@ -912,6 +912,7 @@ jobs:
         id: report
         env:
           PROOF_SHA: ${{ github.event.pull_request.head.sha }}
+          PROOF_BASE: ${{ github.event.pull_request.base.sha }}
           GH_TOKEN: ${{ github.token }}
           PROOF_CHECK_ELIGIBILITY: 'true'
           PROOF_RECEIPT: ${{ runner.temp }}/proof-receipt.json

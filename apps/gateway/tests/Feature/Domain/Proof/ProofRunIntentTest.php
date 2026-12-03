@@ -444,6 +444,36 @@ describe('proof:run admission', function (): void {
         expect($proof->error_code)->toBe('proof.execution_disabled')->and($proof->input['cases'])->toHaveCount(1);
     });
 
+    it('plans the declared commands with cases when the changed file list is incomplete', function (): void {
+        $source = proofSource();
+        $source->complete = false;
+        $deploy = 'swamp/proof/gateway/release-deploy.cases.yaml';
+        $import = 'swamp/proof/database/import.cases.yaml';
+        $source->paths = [$deploy, $import];
+        $source->documents[PROOF_SHA.':'.$deploy] = "command: gateway:release:deploy\ncases:\n  - {id: deploy, batch: fresh-fleet}\n";
+        $source->documents[PROOF_SHA.':'.$import] = "command: database:import\ncases: []\n";
+        proofWorld($source);
+
+        $proof = proofAdmitted();
+
+        expect($proof->input['everything_because'])->toBe('file_list_incomplete')
+            ->and($proof->input['selected_commands'])->toBe(['gateway:release:deploy'])
+            ->and(array_column($proof->input['batches'], 'command'))->toBe(['gateway:release:deploy'])
+            ->and($proof->input['uncovered'])->toBe([['path' => $import, 'reason' => 'none: no case yet']]);
+    });
+
+    it('refuses an explicitly mapped command when its cases file declares a different command', function (): void {
+        $source = proofSource();
+        $source->files = [new ProofChangedFile('swamp/workflows/workflow-firewall-direct.yaml', 'modified')];
+        $source->documents[PROOF_SHA.':swamp/proof/firewall/allow.cases.yaml'] = "command: firewall:deny\ncases:\n  - {id: deny, batch: fresh-fleet}\n";
+        proofWorld($source);
+
+        $proof = proofAdmitted();
+
+        expect($proof->error_code)->toBe('proof.selection_invalid')
+            ->and(proofFailureDetail($proof))->toBe('Selected command firewall:allow has no valid cases.');
+    });
+
     it('lists a cases file with no case as uncovered, for --all and when its command code changed', function (): void {
         config(['proof.execution' => false]);
         $source = proofSource();
@@ -641,6 +671,7 @@ it('honors validated empty execution coverage alongside another selected command
     $source->files = [new ProofChangedFile('swamp/ansible/instance-migrate.yml', 'modified'),
         new ProofChangedFile('swamp/workflows/workflow-firewall-direct.yaml', 'modified')];
     $source->paths[] = $migrateFile;
+    $source->documents[PROOF_SHA.':'.$migrateFile] = "command: instance:migrate\ncases:\n  - {id: migrate, batch: fresh-fleet}\n";
     $source->selection = ['version' => 1, 'base' => str_repeat('a', 40), 'head' => $artifact === 'stale' ? str_repeat('f', 40) : PROOF_SHA,
         'files' => [
             ['command' => 'instance:migrate', 'file' => $migrateFile, 'only' => [], 'reasons' => []],

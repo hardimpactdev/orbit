@@ -32,8 +32,6 @@ use App\Support\ValidatedData;
 use Closure;
 use Illuminate\Contracts\Bus\Dispatcher;
 use Illuminate\Support\Facades\DB;
-use Symfony\Component\Yaml\Exception\ParseException;
-use Symfony\Component\Yaml\Yaml;
 use Throwable;
 
 /**
@@ -45,16 +43,13 @@ use Throwable;
  */
 final readonly class ProofRunIntent
 {
-    /** Why a selected cases file that holds no case yet is listed as uncovered (docs/reference/feature-flow.md#choose-the-cases). */
-    private const string NoCaseYet = 'none: no case yet';
-
     /** The total admission budget, including capacity waits. */
     public const int WaitSeconds = 7200;
 
     public const int RetrySeconds = 20;
 
     public function __construct(private ProofCommitTrust $trust, private ProofCommitSource $source, private ProofSettings $settings,
-        private OperationIdempotency $idempotency, private OperationStore $store, private ProofGroup $groups) {}
+        private OperationIdempotency $idempotency, private OperationStore $store, private ProofGroup $groups, private ProofBatchPlan $plan) {}
 
     /**
      * Records the proof and queues its admission, then answers. The request does one insert; the checks of the commit, the reads of GitHub,
@@ -128,7 +123,7 @@ final readonly class ProofRunIntent
                 }
                 $this->assertExecutionEnabled();
                 // Record all children together, after the trust check above: only then may a copy, which holds the nested fleet's Club key, be made.
-                $batches = app(ProofBatchPlan::class)->read($commit, $selection->cases);
+                $batches = $this->plan->read($commit, $selection->cases);
                 $intent = [...$intent, 'batches' => $batches];
                 if (! $this->whileOpen($proof->id, fn (Operation $current) => $current->input['runs'] !== [] ? null : $this->store->change($current, ['input' => $intent]))) {
                     return;
@@ -452,8 +447,8 @@ final readonly class ProofRunIntent
 
                     continue;
                 }
-                $spec = ValidatedData::object(Yaml::parse($this->source->file($commit, $file) ?? ''));
-                $case['command'] = ValidatedData::string($spec['command'] ?? null);
+                $spec = $this->plan->definition($commit, $file);
+                $case['command'] = ProofSelection::declaredCommand($spec);
                 $ids = array_keys(ProofBatchPlan::population($spec));
                 if (isset($case['only'])) {
                     foreach (array_diff($case['only'], $ids) as $gone) {
@@ -466,7 +461,7 @@ final readonly class ProofRunIntent
                     }
                 } elseif ($ids === []) {
                     // The file is there but holds no case yet at the tested commit.
-                    $uncovered[$file] = ['path' => $file, 'reason' => self::NoCaseYet];
+                    $uncovered[$file] = ['path' => $file, 'reason' => ProofSelection::NoCaseYet];
 
                     continue;
                 }
@@ -476,8 +471,6 @@ final readonly class ProofRunIntent
             return new ProofSelectionResult($selected, array_values($uncovered), $everything, $base);
         } catch (GitHubApiException $exception) {
             throw ProofGitHubRefusal::from($exception, 'the cases cannot be selected');
-        } catch (ParseException) {
-            throw new ResourceOperationException('proof.selection_invalid', 'Malformed proof YAML.', 409);
         }
     }
 
@@ -487,38 +480,18 @@ final readonly class ProofRunIntent
             $changes ??= $this->source->changes($commit);
             $list = $this->source->file($commit, ProofSelectionList::Path);
             $casesFiles = ProofSelection::casesFiles($this->source->proofPaths($commit));
-        } catch (GitHubApiException $exception) {
-            throw ProofGitHubRefusal::from($exception, 'the cases cannot be selected');
-        }
-
-        $selection = ProofSelection::select($list, $changes, $all, $casesFiles);
-        try {
-            $batchPath = 'swamp/proof/batches.yaml';
-            $candidates = $selection->cases;
-            if (in_array($batchPath, $changes->paths(), true)) {
-                foreach (array_diff($casesFiles, $selection->files()) as $file) {
-                    $spec = Yaml::parse($this->source->file($commit, $file) ?? '');
-                    $candidates[] = ['command' => ValidatedData::string(ValidatedData::object($spec)['command'] ?? null), 'file' => $file];
-                }
-            }
-            if ($candidates === []) {
+            $selection = ProofSelection::select($list, $changes, $all, $casesFiles, fn (string $file): array => $this->plan->definition($commit, $file));
+            if ($selection->cases === []) {
                 return $selection;
             }
-            $result = $this->source->caseSelection($changes->mergeBase, $commit);
+            $result = $selection->everythingBecause === null ? $this->source->caseSelection($changes->mergeBase, $commit) : null;
             $rules = $list === null ? null : ProofSelectionList::parse($list);
             $selected = [];
-            $uncovered = $selection->uncovered;
-            foreach ($candidates as $candidate) {
-                // A cases file that holds no case yet selects no command, however it was selected; it is listed as uncovered.
-                if (self::holdsNoCase($this->source->file($commit, $candidate['file']))) {
-                    $uncovered[] = ['path' => $candidate['file'], 'reason' => self::NoCaseYet];
-
-                    continue;
-                }
-                $codeChanged = $selection->everythingBecause !== null || array_any($changes->paths(), static function (string $path) use ($rules, $candidate, $batchPath): bool {
+            foreach ($selection->cases as $candidate) {
+                $codeChanged = $selection->everythingBecause !== null || array_any($changes->paths(), static function (string $path) use ($rules, $candidate): bool {
                     $rule = $rules?->match($path);
 
-                    return $path !== $candidate['file'] && $path !== $batchPath && $rule?->kind === ProofRuleKind::Commands && in_array($candidate['command'], $rule->commands, true);
+                    return $path !== $candidate['file'] && $path !== ProofSelection::BatchesFile && $rule?->kind === ProofRuleKind::Commands && in_array($candidate['command'], $rule->commands, true);
                 });
                 // The runner also decides code changes, including explicit execution-coverage gaps.
                 // Only an all-cases request or uncertain path inventory overrides its validated result.
@@ -530,19 +503,9 @@ final readonly class ProofRunIntent
                 }
             }
 
-            return new ProofSelectionResult($selected, $uncovered, $selection->everythingBecause, $selection->mergeBase);
-        } catch (ParseException) {
-            throw new ResourceOperationException('proof.selection_invalid', 'Malformed proof YAML.', 409);
+            return new ProofSelectionResult($selected, $selection->uncovered, $selection->everythingBecause, $selection->mergeBase);
         } catch (GitHubApiException $exception) {
             throw ProofGitHubRefusal::from($exception, 'the cases cannot be selected');
         }
-    }
-
-    /** Whether a cases file states `cases: []`: it has no case yet. Any other shape is for the batch plan to accept or refuse. */
-    private static function holdsNoCase(?string $file): bool
-    {
-        $spec = Yaml::parse($file ?? '');
-
-        return is_array($spec) && array_key_exists('cases', $spec) && $spec['cases'] === [];
     }
 }

@@ -126,7 +126,8 @@ class EligibilityTest(unittest.TestCase):
             orbit.write_text('#!/bin/sh\ntouch ' + str(marker) + '\n' + ('echo ' + "'" + json.dumps(orbit_payload) + "'\nexit 1\n" if orbit_payload else 'exit 99\n'))
             orbit.chmod(0o755)
             env = {**os.environ, 'PATH': str(tmp) + ':/usr/bin:/bin', 'GITHUB_REPOSITORY': 'hardimpactdev/orbit',
-                   'PROOF_SHA': SHA, 'PROOF_CHECK_ELIGIBILITY': 'true', 'GITHUB_OUTPUT': str(tmp / 'outputs'),
+                   'PROOF_SHA': SHA, 'PROOF_BASE': 'b' * 40, 'GITHUB_EVENT_NAME': 'pull_request',
+                   'PROOF_CHECK_ELIGIBILITY': 'true', 'GITHUB_OUTPUT': str(tmp / 'outputs'),
                    'GITHUB_STEP_SUMMARY': str(tmp / 'summary'), 'PROOF_RECEIPT': str(tmp / 'receipt')}
             start = time.monotonic()
             done = subprocess.run(['python3', '-I', str(ROOT / 'bin' / script)], env=env, capture_output=True, text=True, timeout=5)
