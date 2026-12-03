@@ -13,5 +13,11 @@
     "head": "52e474cf2118e108622c8133a16688e55eaac483",
     "run_id": "0ddb6066-e9bf-439e-9422-da799da1843f",
     "status": "succeeded"
+  },
+  "control_base_rerun": {
+    "base": "93dfc13e0e9fabc1886dc61676b0149655a438c6",
+    "head": "07fd97442255c415952cf544ed2fcf160e8a1e4f",
+    "run_id": "369c64f4-fb05-4819-8161-36ee3b9ceadd",
+    "status": "succeeded"
   }
 }
