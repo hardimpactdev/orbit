@@ -436,7 +436,6 @@ final readonly class ProofRunIntent
             }
             $selections[] = $this->select($commit, false, $range->changes);
             $wanted = [];
-            $mapped = [];
             $uncovered = [];
             $everything = null;
             foreach ($selections as $selection) {
@@ -447,9 +446,6 @@ final readonly class ProofRunIntent
                 foreach ($selection->cases as $case) {
                     $file = $case['file'];
                     $wanted[$file] = isset($wanted[$file]) ? self::unionCase($wanted[$file], $case) : $case;
-                    if (in_array($file, $selection->mapped, true)) {
-                        $mapped[$file][$case['command']] = true;
-                    }
                 }
             }
             $current = ProofSelection::casesFiles($this->source->proofPaths($commit));
@@ -461,13 +457,8 @@ final readonly class ProofRunIntent
                     continue;
                 }
                 $spec = $this->plan->definition($commit, $file);
-                // Every command the selection list names must be the one the file declares; entries collapse by file only after this check.
+                // Each commit's selection already checked its explicit names against its own cases file; the range runs the head's command.
                 $case['command'] = ProofSelection::declaredCommand($spec);
-                foreach (array_keys($mapped[$file] ?? []) as $named) {
-                    if ($named !== $case['command']) {
-                        throw new ResourceOperationException('proof.selection_invalid', 'Selected command '.$named.' has no valid cases.', 409);
-                    }
-                }
                 $ids = array_keys(ProofBatchPlan::population($spec));
                 if (isset($case['only'])) {
                     foreach (array_diff($case['only'], $ids) as $gone) {
@@ -522,7 +513,7 @@ final readonly class ProofRunIntent
                 }
             }
 
-            return new ProofSelectionResult($selected, $selection->uncovered, $selection->everythingBecause, $selection->mergeBase, $selection->mapped);
+            return new ProofSelectionResult($selected, $selection->uncovered, $selection->everythingBecause, $selection->mergeBase);
         } catch (GitHubApiException $exception) {
             throw ProofGitHubRefusal::from($exception, 'the cases cannot be selected');
         }

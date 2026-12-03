@@ -73,7 +73,7 @@ final readonly class ProofSelection
             }
         }
 
-        // Every explicit mapping keeps its name, also when every cases file is selected, so the batch plan refuses a file that declares another one.
+        // Every explicit mapping keeps its name, also when every cases file is selected, so a file that declares another one is refused below.
         $cases = [];
         ksort($commands);
         foreach ($commands as $command => $path) {
@@ -94,6 +94,10 @@ final readonly class ProofSelection
         $selected = [];
         foreach ($cases as $case) {
             $spec = $readSpec($case['file']);
+            // An explicit name must be the command its cases file declares at this commit, also when the file holds no case yet.
+            if (isset($case['command']) && ($spec['command'] ?? null) !== $case['command']) {
+                throw new ResourceOperationException('proof.selection_invalid', 'Selected command '.$case['command'].' has no valid cases.', 409);
+            }
             if (($spec['cases'] ?? null) === []) {
                 $uncovered[] = ['path' => $case['file'], 'reason' => self::NoCaseYet];
 
@@ -102,9 +106,7 @@ final readonly class ProofSelection
             $selected[] = ['command' => $case['command'] ?? self::declaredCommand($spec), 'file' => $case['file']];
         }
 
-        $mapped = array_column(array_filter($cases, static fn (array $case): bool => isset($case['command'])), 'file');
-
-        return new ProofSelectionResult($selected, $uncovered, $everything, $changes->mergeBase, $mapped);
+        return new ProofSelectionResult($selected, $uncovered, $everything, $changes->mergeBase);
     }
 
     /** @param  array<string,mixed>  $spec */
