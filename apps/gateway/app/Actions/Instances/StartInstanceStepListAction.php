@@ -59,6 +59,7 @@ final readonly class StartInstanceStepListAction
             'configuration_digest' => $this->configurationDigest($instance->project, $phase),
             ...$this->appStepAdmission($instance, $phase),
         ];
+
         return $this->operations->execute('instance.run_steps', 'instance', $instance->id, $instance->node_id, $input, $triggeredBy, $requestId);
     }
 }

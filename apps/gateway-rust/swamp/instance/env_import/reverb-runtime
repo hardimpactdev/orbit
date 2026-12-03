@@ -38,8 +38,11 @@ CADDY
 }
 
 start_subscriber() {
-    php "$base/subscriber.php" "$base/capture" http://127.0.0.1:18431 127.0.0.1 \
-        127.0.0.9 "$ORBIT_HOME/ca/root.pem" 127.0.0.5 >"$base/subscriber.log" 2>&1 &
+    (
+        cd "$base/source/apps/gateway"
+        php "$base/subscriber.php" "$base/capture" http://127.0.0.1:18431 127.0.0.1 \
+            127.0.0.9 "$ORBIT_HOME/ca/root.pem" 127.0.0.5
+    ) >"$base/subscriber.log" 2>&1 &
     for ((i=0;i<80;i++)); do
         if [[ -f $base/capture/subscribed-private-orbit ]]; then return; fi
         sleep .1

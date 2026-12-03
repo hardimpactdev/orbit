@@ -129,7 +129,7 @@ if sys.argv[1] == "diagnostic":
                 r"cannot assign requested address|ssh key|host key|eacces|econnreset|disconnect",
                 read(name), re.IGNORECASE)))
             for name in ("services.err", "migrate.log", "sshd.log", "vault.log", "serve.log",
-                         "worker.log", "token.err", "queue.log", "act.err", "observe.err", "run.err", "ready.err", "engine.log", "executor.log", "nats.log", "holder.err", "consumer.log", "terminal.json", "accepted.json")
+                         "worker.log", "token.err", "queue.log", "act.err", "observe.err", "run.err", "ready.err", "engine.log", "executor.log", "nats.log", "holder.err", "consumer.log", "terminal.json", "accepted.json", "subscriber.log", "reverb.log", "caddy.log")
         },
         "readiness_http_status": read("ready.status").strip(),
         "http_status": read("accepted.status").strip(),
