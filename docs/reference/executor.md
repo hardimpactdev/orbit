@@ -3282,6 +3282,8 @@ The fenced `docker.container.configured.health` order takes that same `profile` 
 
 `docker.promtool.validate` takes the disposable container `name`, a local digest-pinned `image`, the absolute `path` of one regular configuration file, and `timeout_seconds`. It also accepts `socket`. The time budget must exceed five seconds to leave time for cleanup. The executor runs the image's fixed `/bin/promtool check config` command with the configuration mounted read-only and networking disabled.
 
+The `docker.promtool.validate_rules` feature accepts an absolute regular file at `rules_path`. The validator mounts it read-only at `/etc/prometheus/rules.yml` so promtool checks the referenced alert rules.
+
 A nonzero validator exit returns `docker.promtool_invalid_config`. The executor removes the disposable container and its anonymous volumes before returning the result. A repeat can reclaim a container labeled for the same operation reference. A name owned by another operation returns `docker.promtool_name_in_use`.
 
 #### docker.volume.ensure

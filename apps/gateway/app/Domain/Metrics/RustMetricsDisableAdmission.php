@@ -137,6 +137,14 @@ final readonly class RustMetricsDisableAdmission
         $steps['remove-exporter-drop-in'] = self::delete(MetricsFootprint::ExporterDropIn, hash('sha256', $exporterDropIn));
         $steps['remove-cadvisor-unit'] = self::delete(MetricsFootprint::CadvisorUnitPath, hash('sha256', ValidatedData::string($exporterFiles[1]['content'])));
         $steps['remove-cadvisor-binary'] = self::delete(MetricsFootprint::CadvisorBinaryPath, MetricsFootprint::CadvisorSha256);
+        foreach ($exporterFiles as $index => $file) {
+            $path = ValidatedData::string($file['path']);
+            if ($path === MetricsFootprint::ZfsSamples) {
+                $steps['remove-zfs-samples'] = self::step('file.ensure', RouteHostSteps::absent($path));
+            } elseif (in_array($path, MetricsFootprint::ZfsFiles, true)) {
+                $steps['remove-zfs-collector-'.$index] = self::delete($path, hash('sha256', ValidatedData::string($file['content'])));
+            }
+        }
         $steps['reload-systemd'] = self::step('systemd.manager.ensure', ['reloaded' => true, 'budget_ms' => 30_000]);
         $steps['remove-exporter-package'] = self::step('package.ensure', ['package' => MetricsFootprint::ExporterPackage, 'state' => 'absent']);
 

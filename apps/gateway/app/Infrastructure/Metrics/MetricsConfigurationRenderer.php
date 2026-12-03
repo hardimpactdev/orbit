@@ -47,6 +47,7 @@ final readonly class MetricsConfigurationRenderer
     {
         $prometheusFiles = [
             '/etc/orbit/metrics/prometheus.yml' => $this->prometheus->render($targets, $services),
+            PrometheusConfigRenderer::HostPoolRulesPath => (string) file_get_contents(resource_path('metrics/zfs-pools.rules.yml')),
         ];
         $grafanaFiles = [
             '/etc/orbit/metrics/grafana/grafana.ini' => $this->grafana->rootUrl(),

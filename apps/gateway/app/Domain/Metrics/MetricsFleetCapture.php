@@ -236,13 +236,16 @@ final readonly class MetricsFleetCapture
             ['path' => '/etc/systemd/system/orbit-cadvisor.service', 'ensure' => $enabled ? 'present' : 'absent', 'content' => $cadvisor],
             ['path' => '/etc/systemd/system/orbit-fpm-exporter.service', 'ensure' => $state['active'] ? 'present' : 'absent', 'content' => $state['unit'] ?? ''],
             ['path' => '/etc/orbit/service-metrics/fpm.yml', 'ensure' => $state['active'] ? 'present' : 'absent', 'content' => $state['config'] ?? '', 'mode' => '0600'],
+            ...$this->zfsCollectorFiles($enabled),
             ...($enabled ? [] : [['path' => '/usr/local/bin/orbit-cadvisor', 'ensure' => 'absent']]),
             ...($state['active'] ? [] : [['path' => '/usr/local/bin/orbit-fpm-exporter', 'ensure' => 'absent']]),
         ];
         $units = [
-            ['service' => 'prometheus-node-exporter.service', 'enabled' => $enabled],
-            ['service' => 'orbit-cadvisor.service', 'enabled' => $enabled],
-            ['service' => 'orbit-fpm-exporter.service', 'enabled' => $state['active']],
+            ['service' => MetricsFootprint::ExporterService.'.service', 'enabled' => $enabled],
+            ['service' => MetricsFootprint::CadvisorService.'.service', 'enabled' => $enabled],
+            ['service' => MetricsFootprint::FpmUnit, 'enabled' => $state['active']],
+            ['service' => MetricsFootprint::ZfsTimer, 'enabled' => $enabled],
+            ...($enabled ? [] : [['service' => MetricsFootprint::ZfsService, 'enabled' => false]]),
         ];
         $downloads = [
             ...($enabled ? [['url' => 'https://github.com/google/cadvisor/releases/download/v0.60.5/cadvisor-v0.60.5-linux-amd64', 'path' => MetricsFootprint::CadvisorBinaryPath, 'checksum' => MetricsFootprint::CadvisorSha256]] : []),
@@ -272,6 +275,24 @@ final readonly class MetricsFleetCapture
             'pools' => array_map(static fn (array $pool): array => ['node_id' => $target->id, ...$connection, 'php_runtime' => $pool[$node->fpm ? 'enabled' : 'disabled']], $this->pools($node)),
             'caddy' => CaddySiteRoles::nodeExpectsCaddy($target->id) ? app(NativeCaddyPublicationInput::class)->forNode($target) : null,
         ];
+    }
+
+    /** @return list<array<string,string>> */
+    private function zfsCollectorFiles(bool $enabled): array
+    {
+        $script = MetricsFootprint::ZfsScript;
+        $output = MetricsFootprint::ZfsSamples;
+        $files = [
+            $script => (string) file_get_contents(resource_path('metrics/zfs-pools.sh')),
+            '/etc/systemd/system/'.MetricsFootprint::ZfsTimer => "[Unit]\nDescription=Sample ZFS pool capacity\n[Timer]\nOnActiveSec=1s\nOnUnitInactiveSec=30s\nAccuracySec=1s\n[Install]\nWantedBy=timers.target\n",
+            '/etc/systemd/system/'.MetricsFootprint::ZfsService => "[Unit]\nDescription=Sample ZFS pool capacity\n[Service]\nType=oneshot\nTimeoutStartSec=15s\nExecStartPre=/usr/bin/install -d -m 0755 ".dirname($output)."\nExecStart=/bin/sh {$script} {$output}\nExecStopPost=/bin/sh -c 'test \"\$SERVICE_RESULT\" = success || rm -f -- {$output}'\n",
+        ];
+        $retired = $enabled ? [] : [['path' => $output, 'ensure' => 'absent']];
+        foreach ($files as $path => $content) {
+            $retired[] = ['path' => $path, 'ensure' => $enabled ? 'present' : 'absent', 'content' => $content];
+        }
+
+        return $retired;
     }
 
     /** @return array{config:?string,unit:?string,rules:list<list<string|null>>,active:bool,enabled:bool,binary:bool} */

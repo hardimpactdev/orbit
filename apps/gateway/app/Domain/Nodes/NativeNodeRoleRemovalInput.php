@@ -153,10 +153,10 @@ final readonly class NativeNodeRoleRemovalInput
                 $target = $member->node;
                 $connection = app(SwampSshExecutionInput::class)->forNode($target);
                 if ($desiredAssignment === null) {
-                    foreach (['prometheus-node-exporter.service', 'orbit-cadvisor.service', 'orbit-fpm-exporter.service'] as $unit) {
+                    $paths = NodeRemovalResources::footprints($connection);
+                    foreach ($paths['units'] as $unit) {
                         $unitsForFleet[] = ['ssh' => $connection, 'input' => ['unit' => $unit]];
                     }
-                    $paths = NodeRemovalResources::footprints($connection);
                     $files = [...$files, ...$paths['files']];
                     $directories = [...$directories, ...$paths['directories']];
                     $reloads[] = ['ssh' => $connection, 'input' => []];

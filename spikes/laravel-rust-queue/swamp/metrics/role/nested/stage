@@ -9,6 +9,12 @@ agent=${3:?built orbit-agent}
 worker=${4:?built Rust worker}
 assets=${5:?offline Docker, NATS and registry assets}
 mode=${6:-paired}
+scenario=${7:-role}
+case "$scenario" in
+    role) workflow=metrics-role-paired; definition=paired.yaml ;;
+    zfs) workflow=metrics-role-zfs-paired; definition=zfs-paired.yaml ;;
+    *) exit 2 ;;
+esac
 [[ $mode == paired || $mode == stock || $mode == rust ]]
 if [[ ${METRICS_DEBUG_STOCK_DISABLE:-0} == 1 ]]; then [[ $mode == stock ]]; fi
 for path in / /srv/inner-pool; do
@@ -33,7 +39,8 @@ cleanup() {
             remote "$base/bundle/adapter" down "$fixture" "$owner" >/dev/null || return 1
         done
     fi
-    remote rm -rf -- "$base"
+    [[ $base =~ ^/home/orbit/metrics-role-[A-Za-z0-9]{8}$ ]] || return 1
+    remote sudo -n rm -rf -- "$base"
     remote test ! -e "$base"
 }
 trap cleanup EXIT
@@ -43,6 +50,7 @@ stage() {
 }
 for file in adapter launch.sh namespace.sh runtime.sh observe.php; do stage "$here/$file" "$file"; done
 stage "$here/../../credentials_reset/nested/registry.py" registry.py
+if [[ $scenario == zfs ]]; then remote touch "$base/bundle/zfs-proof"; fi
 remote chmod 700 "$base/bundle/adapter"
 stage "$agent" agent
 remote chmod 700 "$base/bundle/agent"
@@ -137,10 +145,10 @@ php -r '
     }
 ' "$root" "$grants"
 tar -C "$grants/grants" -cf - . | remote tar -xf - -C "$base/bundle/grants"
-remote sh -ec 'umask 077; cat >"$1/paired.yaml"' _ "$base" <"$here/../paired.yaml"
+remote sh -ec 'umask 077; cat >"$1/paired.yaml"' _ "$base" <"$here/../$definition"
 status=0
 remote bash -ec '
-    base=$1; fixture=$2; name=metrics-role-paired
+    base=$1; fixture=$2; name=$4
     export SWAMP_HOME="$base/runner-home" SWAMP_CONFIG_DIR="$base/runner-config"
     export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
     export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
@@ -150,7 +158,7 @@ remote bash -ec '
     cp ../paired.yaml "workflows/workflow-$name.yaml"
     swamp workflow validate "$name" --json >../validation.json 2>../validation.log
     swamp workflow run "$name" --input "fixture=$fixture" --input "adapter=$base/bundle/adapter" --input "mode=$3" --json >../pair.json 2>../pair.log
-' _ "$base" "$fixture" "$mode" || status=$?
+' _ "$base" "$fixture" "$mode" "$workflow" || status=$?
 remote python3 - "$base" <<'PYTHON'
 import json
 import re
