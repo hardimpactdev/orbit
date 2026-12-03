@@ -288,10 +288,6 @@
    "Read the PR": "unreviewed",
    "Read workflow definitions": "unreviewed"
   },
-  "operation-firewall-direct": {
-   "Read the result": "read-only",
-   "Read the rules": "read-only"
-  },
   "operation-fleet-peer-dns": {
    "Check resolution": "read-only"
   },

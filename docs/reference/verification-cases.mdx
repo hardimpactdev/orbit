@@ -15,6 +15,7 @@ A verification case proves one command behavior on the nested test fleet ([stage
 The proof copy is the trust boundary: candidate code runs inside its disposable, credential-free, egress-restricted nested fleet. Every `runner.py batch`, `runner.py case`, and `runner.py setup` prepares the fleet before running cases, with no preparation caching between commands:
 
 - Reads `apps/gateway/resources/agent/frozen-manifest.json` from the candidate checkout and installs the pinned observer with checksum verification on all three nested Nodes (`proof-gateway.yml`, `proof-observers.yml`).
+- Installs the pinned executor on every nested Node with the same tasks used by Node converge. Every managed Linux Node enables the firewall family, including a Node with no role. Setup verifies the installed and running executor against the pinned digest.
 - Restarts observers, discards stale receipts, and waits up to 18 checks (every 5 seconds) for the nested Gateway to record matching versions, digests, and fresh host facts.
 - Enforces a 330-second hard preparation deadline (`timeout 330`) and a separate 120-second setup budget; failures stop cases as `infrastructure`.
 

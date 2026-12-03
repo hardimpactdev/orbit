@@ -47,7 +47,7 @@ uncovered:
   "render:channels": "Need separate stdout/stderr and ANSI assertions to verify the CLI standard for human pipes and JSON."
   "prompt:end-of-input": "Need EOF input in the PTY step to check input.cancelled without an Operation at either prompt."
   "case:repair-misplaced-record": "Need setup-time ufw_delete, which plan currently refuses, to move an active recorded allow below a deny before repeating it. Check one reused active record, restored order and connectivity, and no duplicate lines."
-  "case:node-down": "Need the node_down setup step, which plan currently refuses, to prove an unreachable target leaves one failed rule and an operation.native_failed result."
+  "case:node-down": "The executor-roles fixture covers admission without a current report. To prove loss of a live Node, wait for its report to expire and check for firewall.executor_unavailable with reason no_report and unchanged rules and Operations."
   "case:node-access-required": "Need cli.as and node_access_remove, which the current runner lacks, to execute as a caller without a grant and prove refusal leaves UFW, rules and Operations unchanged."
 
 cases:
@@ -109,7 +109,7 @@ cases:
       - probe: {from: gateway, to: app-dev, proto: tcp, port: "${port}", expect: connect}
       - probe: {from: gateway, to: app-dev, proto: udp, port: "${port}", expect: blocked}
     act:
-      - cli: {run: [firewall:allow, "@rule"], expect: {exit: 0, status: succeeded, steps: {name: "Change the rules", count: 1}}}
+      - cli: {run: [firewall:allow, "@rule"], expect: {exit: 0, status: succeeded, steps: {name: ensure-0, count: 1}}}
     expect:
       - probe: {id: gateway-connects, from: gateway, to: app-dev, proto: [tcp, udp], port: "${port}", expect: connect}
       - probe: {from: app-prod, to: app-dev, proto: [tcp, udp], port: "${port}", expect: blocked}
@@ -249,7 +249,7 @@ cases:
       - fault: {on: app-dev, command: ufw, fail_after: {match: allow, count: 1}}
     stages:
       - act:
-          - cli: {run: [firewall:allow, "@rule"], expect: {exit: 1, status: failed, code: operation.native_failed}}
+          - cli: {run: [firewall:allow, "@rule"], expect: {exit: 1, status: failed, code: firewall.apply_failed}}
         expect:
           - record: {list: firewall:list, node: app-dev, where: {port: "${port}", status: failed}, count: 1}
           - ufw: {on: app-dev, family: 4, rows: [{to: "${port}/tcp", action: ALLOW, from: "${gateway.src}"}, {ref: deny}], absent: [{to: "${port}/udp", action: ALLOW, from: "${gateway.src}"}]}
