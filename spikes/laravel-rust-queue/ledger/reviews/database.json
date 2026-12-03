@@ -1,13 +1,10 @@
 {
   "schema_version": 1,
   "family": "database",
-  "status": "changes_requested",
+  "status": "approved",
   "reviewer": "claude-opus-5-5",
-  "reviewed_at": "2026-12-02T23:56:21Z",
-  "commit": "5bfd158bc8f8a34435a6b43703989f64a7ffb7d0",
-  "blocking_findings": [
-    "Normal Rust removal cannot settle definitively failed create reservations if the role or database was never committed.",
-    "The executor contract omits the journaled connection fence and new guard and role-drop inputs."
-  ],
-  "notes": "The remediation re-review closed routing and partial database drop findings. Add a live proof of normal removal after an early definitive create failure."
+  "reviewed_at": "2026-12-03T00:23:59Z",
+  "commit": "29ffe2e901cc50b174c219f435efa8105061c29f",
+  "blocking_findings": [],
+  "notes": "Re-review confirmed ordinary routed removal of definitively failed create reservations, exact attempt and OID binding, and accurate executor contracts. All six pinned live pairs passed with zero leftovers."
 }
