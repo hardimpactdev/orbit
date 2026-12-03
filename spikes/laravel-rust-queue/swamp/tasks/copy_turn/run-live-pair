@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+here=$(realpath "$(dirname "$0")")
+root=$(git -C "$here" rev-parse --show-toplevel)
+worker=$(realpath "${1:?Pass the Rust Gateway binary}")
+executor=$(realpath "${2:?Pass the Orbit executor binary}")
+nats=$(realpath "${3:?Pass the NATS binary}")
+legs=("${4:-rust}")
+if [[ $# -lt 4 ]]; then legs+=(stock); fi
+for owner in "${legs[@]}"; do [[ $owner == rust || $owner == stock ]]; done
+disk() {
+    for volume in / /srv/inner-pool; do
+        [[ $(df --output=pcent "$volume" | tail -1 | tr -dc 0-9) -lt 75 ]]
+    done
+}
+disk
+gateway=(sudo -n incus exec nested-gateway --)
+target=(sudo -n incus exec nested-app-dev --)
+managed() {
+    "${gateway[@]}" runuser -u orbit -- env HOME=/home/orbit         SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 "$@"
+}
+bundle=
+node_stage=
+unit=
+runtime=
+fixtures=()
+cleanup() {
+    local status=$? failed=0
+    trap - EXIT
+    if [[ -n $unit ]] && "${target[@]}" systemctl is-active --quiet "$unit"; then
+        "${target[@]}" systemctl stop "$unit" || failed=1
+    fi
+    if [[ -n $runtime ]]; then
+        for owner in "${legs[@]}"; do
+            managed bash -ec '
+                test -f "$1/runtime.pid" || exit 0
+                pid=$(<"$1/runtime.pid")
+                [[ $pid =~ ^[0-9]+$ ]]
+                kill -TERM "$pid"
+            ' _ "$bundle/$owner" || failed=1
+        done
+        wait "$runtime" || true
+    fi
+    for instance in "${fixtures[@]}"; do
+        "${target[@]}" bash -euc '
+            id=$1
+            project=orbit-instances
+            if incus info "instance-$id" --project "$project" >/dev/null 2>&1; then
+                incus delete "instance-$id" --project "$project" --force >/dev/null
+            fi
+            ! incus info "instance-$id" --project "$project" >/dev/null 2>&1
+            ! incus storage volume list orbit-instances --project "$project" --format csv -c n | grep -Fxq "instance-$id"
+            runtime="/run/incus/orbit-instances_instance-$id"
+            if [[ -d $runtime ]]; then
+                rm -f -- "$runtime/lxc.conf"
+                rmdir -- "$runtime"
+            fi
+        ' _ "$instance" || failed=1
+    done
+    [[ -z $node_stage ]] || { "${target[@]}" rm -rf -- "$node_stage" && "${target[@]}" test ! -e "$node_stage"; } || failed=1
+    [[ -z $bundle ]] || { managed rm -rf -- "$bundle" && managed test ! -e "$bundle"; } || failed=1
+    disk || failed=1
+    if ((failed == 0)); then printf 'disposable_fixtures_removed=yes\n' >&2; else status=1; fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+bundle=$(managed mktemp -d /home/orbit/tasks-copy-turn-live.XXXXXXXX)
+node_stage=$("${target[@]}" mktemp -d /var/tmp/tasks-copy-turn-live.XXXXXXXX)
+read -r stock_id rust_id nats_port gateway_port swamp_port < <(python3 - <<'PY'
+import secrets
+index = secrets.randbelow(4000)
+print(72000 + index * 2, 72001 + index * 2, 22000 + index, 54000 + index, 58000 + index)
+PY
+)
+git -C "$root" archive HEAD apps/gateway packages/php-sdk | managed tar -xf - -C "$bundle"
+if [[ " ${legs[*]} " == *' stock '* ]]; then
+    managed mkdir "$bundle/stock-workflows"
+    git -C "$root" archive HEAD swamp | managed tar -xf - --strip-components=1 -C "$bundle/stock-workflows"
+fi
+managed bash -euc '
+    gw=$1/apps/gateway
+    vendor=/home/orbit/orbit/apps/gateway/vendor
+    cmp "$gw/composer.lock" /home/orbit/orbit/apps/gateway/composer.lock
+    mkdir "$gw/vendor" "$1/cache"
+    for entry in "$vendor"/*; do
+        case "${entry##*/}" in
+            composer|autoload.php) cp -a "$entry" "$gw/vendor/" ;;
+            *) ln -s "$entry" "$gw/vendor/" ;;
+        esac
+    done
+    ln -s /home/orbit/orbit/packages/php-sdk/vendor "$1/packages/php-sdk/vendor"
+    cd "$1"
+    ssh-keygen -y -f /etc/orbit/swamp-role-worker/ssh-identity >ssh.pub
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1         -addext "basicConstraints=critical,CA:TRUE" -subj /CN=task-check-private-ca -keyout ca.key -out ca.pem >/dev/null 2>&1
+    openssl req -new -newkey rsa:2048 -nodes -subj /CN=swamp.orbit -keyout forge.key -out forge.csr >/dev/null 2>&1
+    printf "subjectAltName=DNS:swamp.orbit,IP:127.0.0.1\nbasicConstraints=CA:FALSE\n" >forge.ext
+    openssl x509 -req -in forge.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 1         -extfile forge.ext -out forge.crt >/dev/null 2>&1
+    rm ca.key
+    openssl genpkey -algorithm ED25519 -outform DER -out key.der
+    openssl pkey -inform DER -in key.der -pubout -outform DER | tail -c 32 | base64 -w0 >gateway.pub
+    (tail -c 32 key.der; base64 -d gateway.pub) | base64 -w0 >signing.key
+    rm key.der
+' _ "$bundle"
+stage() {
+    managed sh -ec 'umask 077; cat >"$1/$2"; chmod "$3" "$1/$2"' _ "$bundle" "$2" "$3" <"$1"
+}
+for file in runtime scenario.php observe.py; do stage "$here/live/$file" "$file" 700; done
+stage "$here/live/proof.yaml" live.yaml 600
+stage "$worker" worker 700
+stage "$nats" nats 700
+managed php -r '
+    $pair = sodium_crypto_box_keypair();
+    file_put_contents($argv[1]."/recipient.json", json_encode([210 => base64_encode(sodium_crypto_box_publickey($pair))]));
+    file_put_contents($argv[1]."/recipient.key", base64_encode(sodium_crypto_box_secretkey($pair)));
+' "$bundle"
+managed cat "$bundle/recipient.key" | "${target[@]}" sh -ec 'umask 077; cat >"$1/recipient.key"' _ "$node_stage"
+managed rm "$bundle/recipient.key"
+managed cat "$bundle/gateway.pub" | "${target[@]}" tee "$node_stage/gateway.pub" >/dev/null
+"${target[@]}" tee "$node_stage/executor" <"$executor" >/dev/null
+"${target[@]}" chmod 700 "$node_stage/executor"
+host_key=$("${target[@]}" awk '{print $2}' /etc/ssh/ssh_host_ed25519_key.pub)
+for owner in "${legs[@]}"; do
+    disk
+    instance=$stock_id
+    [[ $owner == stock ]] || instance=$rust_id
+    base=$bundle/$owner
+    if "${target[@]}" incus info "instance-$instance" --project orbit-instances >/dev/null 2>&1; then exit 1; fi
+    fixtures+=("$instance")
+    "${target[@]}" incus launch orbit-instance-70ed2119683a "instance-$instance" --project orbit-instances         --no-profiles -s orbit-instances -c security.idmap.isolated=true -c limits.cpu=2 >/dev/null
+    "${target[@]}" incus exec "instance-$instance" --project orbit-instances -- bash -euc '
+        rm -rf /srv/workspace
+        install -d -o agent -g agent /srv/workspace
+        runuser -u agent -- bash -euc "
+            cd /srv/workspace
+            git init -q -b task-1
+            git config user.name Fixture
+            git config user.email turn@example.invalid
+            printf baseline > content
+            git add content
+            GIT_AUTHOR_DATE=2026-01-01T00:00:00Z GIT_COMMITTER_DATE=2026-01-01T00:00:00Z git commit -qm baseline
+        "
+    '
+    guest=("${target[@]}" incus exec "instance-$instance" --project orbit-instances -- runuser -u agent --)
+    head=$("${guest[@]}" git -C /srv/workspace rev-parse HEAD)
+    tree=$("${guest[@]}" git -C /srv/workspace rev-parse 'HEAD^{tree}')
+    thread=$(cat /proc/sys/kernel/random/uuid)
+    "${target[@]}" incus exec "instance-$instance" --project orbit-instances -- install -d -o agent -g agent /home/agent/turn-fixture
+    for fixture_file in provider.py guest; do
+        "${guest[@]}" tee "/home/agent/turn-fixture/$fixture_file" <"$here/live/$fixture_file" >/dev/null
+    done
+    python3 "$here/live/thread.py" "$root/apps/agent/crates/instance/src/t3_thread.mjs" |
+        "${guest[@]}" tee /home/agent/turn-fixture/create.mjs >/dev/null
+    jq -nc --arg thread "$thread" '{workspace:"/srv/workspace",thread_id:$thread,message_id:"unseen",provider:"codexMedium",model:"gpt-5.2",runtime_mode:"full-access",options:{reasoningEffort:"medium"}}' |
+        "${guest[@]}" tee /home/agent/turn-fixture/request.json >/dev/null
+    "${guest[@]}" bash /home/agent/turn-fixture/guest
+    managed mkdir -p "$base"/{private,repo}
+    managed chmod 700 "$base/private"
+    managed bash -euc '
+        printf "%s\n" "$6" >"$1/gateway-port"
+        printf "{\"thread\":\"%s\",\"instance\":%s,\"head\":\"%s\",\"tree\":\"%s\",\"host_key\":\"%s\"}\n" "$7" "$2" "$3" "$4" "$5" >"$1/fixture.json"
+    ' _ "$base" "$instance" "$head" "$tree" "$host_key" "$gateway_port" "$thread"
+    stage_node=$node_stage/$owner
+    runtime_env=(HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+        SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1)
+    if [[ $owner == stock ]]; then
+        "${gateway[@]}" systemd-run --quiet --pipe --wait --collect --uid=orbit --gid=orbit --property=PrivateTmp=yes \
+            env "${runtime_env[@]}" timeout -k 10 220 bash "$bundle/runtime" "$bundle" "$owner" "$nats_port" "$gateway_port" "$swamp_port" &
+    else
+        managed timeout -k 10 220 bash "$bundle/runtime" "$bundle" "$owner" "$nats_port" "$gateway_port" "$swamp_port" &
+    fi
+    runtime=$!
+    for _ in {1..120}; do
+        managed test -f "$base/gateway-ready" && break
+        kill -0 "$runtime" 2>/dev/null || { wait "$runtime"; exit 1; }
+        sleep .25
+    done
+    managed test -f "$base/gateway-ready"
+    if [[ $owner == rust ]]; then
+        "${target[@]}" bash -euc '
+            mkdir -p "$1"/{config,journal}
+            printf "incus\ninstance\nhost\n" >"$1/config/enabled"
+            printf "16\n" >"$1/config/restore-threads"
+            printf "210\n" >"$1/config/node"
+            printf "{\"url\":\"nats://10.45.0.1:%s\"}\n" "$3" >"$1/config/nats.json"
+            cp "$2/gateway.pub" "$1/config/"
+            install -m 600 "$2/recipient.key" "$1/config/transient.key"
+        ' _ "$stage_node" "$node_stage" "$nats_port"
+        unit=tasks-copy-turn-$instance.service
+        "${target[@]}" systemd-run --quiet --collect --unit="$unit" --property=CPUQuota=200%             --property="BindReadOnlyPaths=$stage_node/config:/etc/orbit/executor"             --property="TemporaryFileSystem=/run /etc/orbit /var/lib/orbit"             --property="BindPaths=$stage_node/journal:/var/lib/orbit/executor" "$node_stage/executor" serve
+    fi
+    wait "$runtime"
+    runtime=
+    if [[ -n $unit ]]; then "${target[@]}" systemctl stop "$unit"; unit=; fi
+    [[ $("${guest[@]}" git -C /srv/workspace rev-parse HEAD) == "$head" ]]
+    [[ -z $("${guest[@]}" git -C /srv/workspace status --porcelain) ]]
+    [[ $("${guest[@]}" cat /home/agent/turn-fixture/provider-calls) == matched ]]
+    units=$("${target[@]}" incus exec "instance-$instance" --project orbit-instances -- systemctl list-units --all 'task-check-*.service' --no-legend)
+    [[ -z $units ]]
+done
+if (( ${#legs[@]} == 2 )); then
+    managed python3 -c '
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+stock, rust = [json.loads((root / leg / "result.json").read_text()) for leg in ("stock", "rust")]
+assert stock["observed"] == rust["observed"]
+print("php_vs_rust_parity=passed")
+' "$bundle"
+fi

@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd /home/agent
+mkdir -p .t3/userdata .codex
+printf '%s\n' '{"providerInstances":{"codexMedium":{"driver":"codex","displayName":"Codex Medium","enabled":true,"settings":{}}}}' >.t3/userdata/settings.json
+cat >.codex/config.toml <<'TOML'
+check_for_update_on_startup = false
+model_provider = "fixture"
+[model_providers.fixture]
+name = "Fixture"
+base_url = "http://127.0.0.1:49188/v1"
+wire_api = "responses"
+supports_websockets = false
+[projects."/srv/workspace"]
+trust_level = "trusted"
+TOML
+export PATH=/opt/orbit-agent/current/agent/bin:/opt/orbit-runtime/current/bin:/usr/bin:/bin
+export NO_PROXY=127.0.0.1 no_proxy=127.0.0.1
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+python3 turn-fixture/provider.py >turn-fixture/provider.log 2>&1 &
+program=$(command -v conn-server)
+"$program" serve --host 127.0.0.1 --port 49189 --no-browser --project /srv/workspace >turn-fixture/server.log 2>&1 &
+for _ in {1..100}; do
+    if [[ -f .t3/userdata/server-runtime.json ]]; then break; fi
+    sleep .1
+done
+node --input-type=module -e "$(cat turn-fixture/create.mjs)" -- "$program" create <turn-fixture/request.json >turn-fixture/created.json
+jq -e '.settings_match and .idle' turn-fixture/created.json >/dev/null

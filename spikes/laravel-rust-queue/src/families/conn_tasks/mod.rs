@@ -9,6 +9,7 @@ mod tasks_sync;
 mod tasks_maintenance_finish;
 pub(crate) mod tasks_pull_request;
 pub(crate) mod tasks_check;
+pub(crate) mod tasks_copy_turn;
 mod tasks_sync_plan;
 
 pub(super) fn register(_routing: &mut Routing) {}
@@ -22,6 +23,7 @@ pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
     tasks_sync::ENGINE_HANDLER,
     tasks_pull_request::ENGINE_HANDLER,
     tasks_check::ENGINE_HANDLER,
+    tasks_copy_turn::ENGINE_HANDLER,
     environment_renew::ENGINE_HANDLER,
     environment_restart::ENGINE_HANDLER,
 ];

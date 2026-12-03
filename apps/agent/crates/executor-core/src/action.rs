@@ -463,6 +463,12 @@ actions! {
     /// Send one signal from a fixed set to one systemd unit's main process at most once per order (ADR 0271 N3). Its target
     /// is the Node.
     SystemdUnitSignal = "systemd.unit.signal", Host, Node, fenced, at_most_once;
+    /// Interrupt the run attributed to one exact guest thread message.
+    T3RunStop = "t3.run.stop", Incus, Node, fenced, once_per_order;
+    /// Read one guest thread and the run attributed to a selected message.
+    T3ThreadRead = "t3.thread.read", Incus, Node, read_only;
+    /// Dispatch one message to an idle guest thread with matching admitted settings.
+    T3ThreadSend = "t3.thread.send", Incus, Node, fenced, once_per_order;
     /// Read the listeners on one address or one port (ADR 0271 N3). Read-only. Its target is the Node.
     TcpListenRead = "tcp.listen.read", Host, Node, read_only;
     /// Make a Route leaf's key once and answer a certificate request for it (ADR 0271). Its target is the Node.

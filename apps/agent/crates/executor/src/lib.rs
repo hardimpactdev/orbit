@@ -217,6 +217,14 @@ impl Run for Families {
             Action::SystemdUnitRead => host(order, orbit_executor_host::unit_read, output),
             Action::SystemdUnitRestart => unit_restart(order, &|_| Err("no journal".to_owned())),
             Action::SystemdUnitSignal => host(order, orbit_executor_host::unit_signal, output),
+            Action::T3RunStop => instance(order, orbit_executor_instance::t3_thread_stop, json),
+            Action::T3ThreadRead => instance(order, orbit_executor_instance::t3_thread_read, json),
+            Action::T3ThreadSend => {
+                let system = orbit_executor_instance::NodeSystem::new(bus::BLOBS_PATH);
+                let (_, recipient) = transient_paths();
+                orbit_executor_instance::t3_thread_send(&system, order, std::path::Path::new(&recipient))
+                    .map_or_else(|failure| Outcome::failed(failure.code), json)
+            }
             Action::TcpListenRead => host(order, orbit_executor_host::tcp_listen_read, json),
             Action::TlsEnsureCsr => route(order, orbit_executor_route::ensure_csr, output),
             Action::UfwEnsureRule => ufw(order),

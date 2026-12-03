@@ -253,6 +253,9 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `systemd.unit.read` | The load, active and boot state of one unit and its run's `InvocationID`, read only; with `replay` (feature `systemd.unit.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#systemdunitread-and-restart-parity) | `process.read_instance` for units |
 | `systemd.unit.restart` | One run of one unit, restarted at most once per order; with `parity` (feature `systemd.unit.restart_parity`) once per order, as `process.restart` restarts a unit | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
 | `systemd.unit.signal` | One run of one unit, signalled at most once per order | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
+| `t3.run.stop` | Interrupt one run attributed to an exact thread message in an identified guest | Built ([contract](#guest-t3-thread-actions)) | |
+| `t3.thread.read` | Read one guest thread and the run attributed to a selected message | Built ([contract](#guest-t3-thread-actions)) | |
+| `t3.thread.send` | Dispatch one identified message to an idle guest thread at the admitted settings | Built ([contract](#guest-t3-thread-actions)) | |
 | `tcp.listen.read` | The listeners on one address or one port, read only, at most 32 | Built | The listening socket a caller reads before it binds |
 | `tls.ensure_csr` | One private key and its signing request | Built; its folder, owner, modes and certificate subject arrive in the input (feature `tls.csr_input`) | |
 | `ufw.ensure_rule` | One ufw rule, port or route; with the tuple fields its full tuple, owned by its exact comment (feature `ufw.ensure_rule_tuple`); receipt-fenced (feature `ufw.ensure_rule_fenced`); with a deny, a CIDR and a position (feature `ufw.ensure_rule_placed`) | Built; [its contract](#the-firewall-family) | The `ufw route allow` call inside `instance.clone`; the rule removals of `instance.destroy` |
@@ -779,6 +782,18 @@ Only an account or group that neither NSS nor its local file holds is absent and
 An `absent` order that also names a `gid` fails `host.input_invalid`. An older executor refuses `state: group`. Accounts the order does not name, such as `root` and `www-data`, stay on every outcome: existing, absent and conflict.
 
 So `account.ensure` meets the [five conditions](#what-a-primitive-may-be). It is one account and its primary group, or one standalone group. The name holds no Orbit path. The Gateway sends every name, path and numbered id. It reads, changes only a difference, and reads back. The shadow tools are fixed in Rust. When the order omits a number, the shadow tool assigns it and the read-back records that id.
+
+### Guest T3 thread actions
+
+These actions address a single thread in a running Incus instance. The input names the Incus project, instance and generation, the guest account, numeric UID and home, the workspace, and the paths of the installed Node and T3 programs. The executor checks the current generation and account before running a bundled client as that account. The client connects to the guest's loopback orchestration API with a scoped one-minute session and revokes it at exit. T3 still applies its managed runtime policy to every command.
+
+| Action | Additional input | Result |
+| --- | --- | --- |
+| `t3.thread.read` | The request names the thread, message, provider instance, model, options and runtime mode. Set `capture` with a Gateway X25519 `seal_to` key to include the final reply. | Thread and run identity, status, idle state and whether the admitted settings match. A captured reply is sealed and bounded. |
+| `t3.thread.send` | The same request and a `sealed_text` content blob. The sealed object binds the message to the signed action, step, Node and complete input with `sealed_text` set to null. The executor opens it with its enrolled `transient.key`. | A busy thread or changed settings decline before dispatch. The message ID is also the T3 command ID, so a replay reads the original run. |
+| `t3.run.stop` | The same request with the exact `run_id` and an interrupt `command_id`. | Interrupts only the run linked to the named message. The reply reports its observed status, including a run already over. |
+
+The three actions use fixed API methods on one guest T3 resource. Inputs carry the target identifiers and desired message or run state. The send and stop receipts are journaled by order, and T3 uses the same durable command IDs if an executor restart causes a replay. The Gateway owns the Operation, its timing, its stop decisions and its projection. An invalid request answers `t3.thread_input_invalid`, a replaced guest answers `t3.thread_guest_changed`, and failed account or T3 readback answers `t3.thread_unavailable`.
 
 #### Bounded host reads
 
