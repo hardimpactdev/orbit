@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T08:13:33Z",
+  "updated_at": "2026-12-03T08:22:40Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -12,7 +12,7 @@
     "running_subagents": 0,
     "in_progress_families_count": 0,
     "in_progress_operations_count": 0,
-    "reviewed_families_approved": 29
+    "reviewed_families_approved": 30
   },
   "instances": [
     {
@@ -160,10 +160,10 @@
       "env_id": "3f394d82-20f6-4047-b75e-c085fe542ca0",
       "thread_id": "orch-8fac396c-a766-43e4-82b9-cfca2e4eecea",
       "thread_url": "conn://thread/3f394d82-20f6-4047-b75e-c085fe542ca0/orch-8fac396c-a766-43e4-82b9-cfca2e4eecea",
-      "status": "idle",
-      "coordinator_run_status": "completed",
-      "root_disk_pct": "23%",
-      "inner_pool_pct": "57%",
+      "status": "sleeping",
+      "coordinator_run_status": "sleeping",
+      "root_disk_pct": null,
+      "inner_pool_pct": null,
       "owned_families": [
         "conn",
         "proof",
@@ -172,8 +172,8 @@
       "active_families": [],
       "active_operations": [],
       "running_subagents": [],
-      "completed_subagents_count": 4,
-      "summary": "ws/executor.json) as `0fe8a0d322` on `migration/conn-proof`. JSON validation and `git diff --check` passed. The worktree is clean, and source files and family ledgers are untouched.  Conn and Executor are approved. Proof is awaiting the central review verdict."
+      "completed_subagents_count": 0,
+      "summary": ""
     },
     {
       "name": "mig-node-tool",
@@ -784,6 +784,53 @@
       "blocking_findings": [],
       "notes": "Paired live I/O faults verified settled publication, lock retention and cleanup on both sides of link publication. Live cancellation, timeout and lost-receipt recovery remain unverified.",
       "branch": "migration/node-tool"
+    },
+    "unified-integration": {
+      "schema_version": 1,
+      "family": "unified-integration",
+      "status": "approved",
+      "reviewer": "claude-opus-5-5",
+      "reviewed_at": "2026-12-03T08:15:28.619Z",
+      "commit": "53089c94b7b2df39b0dda25785247f73239993cb",
+      "blocking_findings": [],
+      "notes": "Read-only Opus spot-check approved the PR #4512 merge. It verified admission-time host-control ownership, drain and recovery by recorded Operation owner, retained Instance Destroy and Task Sync plans, PHP Node add admission, and the unchanged Instance ledger with 25 proven operations. The reviewer relied on coordinator test results.",
+      "follow_up": {
+        "finding": "The PHP signer catalogue dropped postgres.database.journal.clear during conflict resolution. Instance Restore already signs this action in Rust.",
+        "commit": "833629541453efa280060f14973720f55ac0aa60",
+        "verification": "PHP lint, exact parity across 201 executor actions, and all 44 signer tests passed."
+      },
+      "verification": {
+        "rust_gateway_tests_passed": 316,
+        "final_executor_and_docker_tests_passed": 126,
+        "final_affected_gateway_tests_passed": 406,
+        "agent_workspace_exception": "Shark rejects mknod with Operation not permitted. The host rerun passed 681 tests with that case filtered, and all other workspace targets passed.",
+        "other_checks": [
+          "Cargo checks after every merge",
+          "PHP lint",
+          "check-flows",
+          "check-operation-kinds",
+          "git diff --check",
+          "Swamp shape lint",
+          "Recall checkout fixture",
+          "Prometheus ZFS alert rule tests"
+        ],
+        "pr_4512_merge": {
+          "rust_gateway_suite": "passed",
+          "serial_gateway_tests_passed": 593,
+          "checks_passed": [
+            "PHP lint",
+            "check-operation-kinds",
+            "check-flows",
+            "git diff --check"
+          ]
+        }
+      },
+      "prior_review": {
+        "commit": "102516cac1d2d6c6dc94ea5acc07898d119a46d3",
+        "reviewed_at": "2026-12-03T07:52:36.793Z",
+        "notes": "Read-only audit of all nine final migration refs, shared Rust and PHP dispatch, native workflow bindings, PHP fallback and idempotency, executor capabilities, and authoritative ledgers. Verified 129 approved, implemented and proven operations, all 25 Instance records, four hardware acceptances and the three reviews covering the four Recall fixes. The reviewer relied on the integration coordinator\u2019s test results."
+      },
+      "branch": "feat/gateway-rust-migration"
     },
     "vault": {
       "schema_version": 1,
