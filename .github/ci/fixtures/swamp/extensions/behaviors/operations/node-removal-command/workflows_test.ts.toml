@@ -1,0 +1,9 @@
+file = "swamp/extensions/behaviors/operations/node-removal-command/workflows_test.ts"
+cost = 2
+cases = ["native Node removal definitions match their source and ship no programs"]
+inputs = [
+  "swamp/bin/check-swamp-shape.ts",
+  "swamp/extensions/behaviors/operations/node-removal-command/workflows.ts",
+  "swamp/workflows/workflow-node-role-remove.yaml",
+  "swamp/workflows/workflow-operation-node-remove.yaml",
+]

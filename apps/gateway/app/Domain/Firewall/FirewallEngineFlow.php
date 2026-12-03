@@ -41,10 +41,26 @@ final readonly class FirewallEngineFlow implements EngineDefinition
         $intent = ValidatedData::object($operation->input['firewall'] ?? []);
         $rule = ValidatedData::object($intent['rule'] ?? []);
 
+        $protocol = ValidatedData::string($rule['protocol']);
+        $retain = $rule['retain'] ?? false;
+        if (is_array($retain)) {
+            $tcp = ($retain['tcp'] ?? false) === true;
+            $udp = ($retain['udp'] ?? false) === true;
+            // The executor's existing order can target just the unowned protocol.
+            if ($protocol === 'any' && $tcp !== $udp) {
+                $protocol = $tcp ? 'udp' : 'tcp';
+            }
+            $retain = match ($protocol) {
+                'tcp' => $tcp,
+                'udp' => $udp,
+                default => $tcp && $udp,
+            };
+        }
+
         return ['action' => ValidatedData::string($rule['action']), 'port' => ValidatedData::string($rule['port']),
-            'protocol' => ValidatedData::string($rule['protocol']), 'source' => ValidatedData::string($rule['source']),
+            'protocol' => $protocol, 'source' => ValidatedData::string($rule['source']),
             'comment' => ValidatedData::string($rule['comment']), 'ensure' => ValidatedData::string($intent['ensure']),
-            'retain' => ($rule['retain'] ?? false) === true];
+            'retain' => $retain === true];
     }
 
     public function local(Operation $operation, string $step, EngineRun $run): string

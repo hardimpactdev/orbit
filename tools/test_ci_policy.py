@@ -70,13 +70,15 @@ class RequiredGateTest(unittest.TestCase):
     def test_agent_lock_changes_reuse_cache_only_with_the_same_toolchain_and_platform(self):
         import re
         import yaml
-        action = yaml.safe_load((ROOT / '.github/actions/agent-cargo-cache/action.yml').read_text())['runs']['steps']
-        restore = next(step for step in action if step.get('uses', '').startswith('actions/cache/restore@'))['with']
+        action = yaml.safe_load((ROOT / '.github/actions/agent-cargo-cache/action.yml').read_text())
+        steps = action['runs']['steps']
+        restore = next(step for step in steps if step.get('uses', '').startswith('actions/cache/restore@'))['with']
         primary = restore['key']
         prefixes = restore['restore-keys'].splitlines()
 
-        def render(template, os='Linux', arch='X64', compiler='rust-A', lock='lock-A'):
-            values = {'runner.os': os, 'runner.arch': arch, 'steps.rust.outputs.version': compiler}
+        def render(template, os='Linux', arch='X64', compiler='rust-A', lock='lock-A', prefix=action['inputs']['key-prefix']['default']):
+            values = {'runner.os': os, 'runner.arch': arch, 'steps.rust.outputs.version': compiler,
+                      'inputs.key-prefix': prefix}
             return re.sub(r'\$\{\{\s*(.*?)\s*\}\}',
                           lambda match: lock if match[1].startswith('hashFiles(') else values[match[1]], template)
 
@@ -85,7 +87,7 @@ class RequiredGateTest(unittest.TestCase):
         self.assertNotEqual(previous, current)
         restore = [render(prefix, lock='lock-B') for prefix in prefixes]
         self.assertTrue(any(previous.startswith(prefix) for prefix in restore), 'lock change loses the warm dependency cache')
-        for changed in ({'os': 'macOS'}, {'arch': 'ARM64'}, {'compiler': 'rust-B'}):
+        for changed in ({'os': 'macOS'}, {'arch': 'ARM64'}, {'compiler': 'rust-B'}, {'prefix': 'agent-release-ci-x86_64-unknown-linux-musl'}):
             with self.subTest(changed=changed):
                 incompatible = render(primary, **changed)
                 self.assertFalse(any(incompatible.startswith(prefix) for prefix in restore))
@@ -152,6 +154,34 @@ class RequiredGateTest(unittest.TestCase):
         ], build['run'].splitlines())
         # The agent job's limit stays; the job on main alone may take the minutes of a build from nothing and its save.
         self.assertEqual(5, warm['timeout-minutes'])
+
+    def test_agent_release_rehearses_delivery_even_on_cache_hits_and_only_main_warms_it(self):
+        import yaml
+        jobs = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())['jobs']
+        release = jobs['agent-release']
+        self.assertEqual(jobs['agent']['if'], release['if'])
+        self.assertEqual('changes', release['needs'])
+        self.assertIn('agent-release', jobs['required']['needs'])
+        uses = './.github/actions/agent-linux-delivery'
+        self.assertIn({'uses': uses}, release['steps'])
+        warm = jobs['agent-release-cache']
+        self.assertEqual(jobs['agent-test-caches']['if'], warm['if'])
+        self.assertIn({'uses': uses, 'with': {'warm-cache': 'true'}}, warm['steps'])
+        self.assertFalse(any('agent-release-cache' in job.get('needs', []) for job in jobs.values()))
+
+        action = yaml.safe_load((ROOT / uses / 'action.yml').read_text())
+        self.assertEqual('false', action['inputs']['warm-cache']['default'])
+        cache, build, clean = action['runs']['steps']
+        self.assertEqual('./.github/actions/agent-cargo-cache', cache['uses'])
+        self.assertEqual({'key-prefix': 'agent-release-ci-x86_64-unknown-linux-musl',
+                          'save': '${{ inputs.warm-cache }}'}, cache['with'])
+        miss = f"steps.{cache['id']}.outputs.cache-hit != 'true'"
+        self.assertEqual(f"inputs.warm-cache != 'true' || {miss}", build['if'])
+        self.assertEqual('apps/agent', build['working-directory'])
+        self.assertEqual('scripts/build-delivery "$RUNNER_TEMP/agent-delivery" --commit "$GITHUB_SHA" '
+                         '--target x86_64-unknown-linux-musl', build['run'].splitlines()[-1])
+        self.assertEqual(f"inputs.warm-cache == 'true' && {miss}", clean['if'])
+        self.assertEqual('cargo clean --locked --workspace --release --target x86_64-unknown-linux-musl', clean['run'])
 
     def test_the_merge_queue_run_is_the_one_run_on_the_tree_that_reaches_main(self):
         import yaml
