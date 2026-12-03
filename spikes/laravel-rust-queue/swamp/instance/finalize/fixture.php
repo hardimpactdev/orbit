@@ -187,10 +187,10 @@ if ($action === 'finalized') {
     if ($rust !== $expectedRust || ($rust && (
         $steps->where('name', 'rename-branch')->where('status', 'done')->where('sends', 1)->count() !== 1
         || $steps->where('name', 'signal-reload')->where('status', 'done')->where('sends', 1)->count() !== 1
-        || $steps->where('name', 'verify-reload')->where('status', 'done')->where('sends', 1)->count() !== 1
+        || $steps->where('name', 'verify-reload')->where('status', 'done')->where('sends', '>=', 1)->count() !== 1
         || $steps->where('name', 'restart')->where('status', 'skipped')->where('sends', 0)->count() !== 1
         || $steps->where('name', 'verify-restart')->where('status', 'skipped')->where('sends', 0)->count() !== 1
-        || $steps->where('status', 'done')->contains(static fn (OperationEngineStep $row): bool => $row->sends !== 1)
+        || $steps->where('status', 'done')->contains(static fn (OperationEngineStep $row): bool => $row->name !== 'verify-reload' && $row->sends !== 1)
     ))) {
         exit(2);
     }

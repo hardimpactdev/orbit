@@ -72,17 +72,30 @@ pub(crate) async fn read(id: i64, step: &StepRow, spec: &Value, deadline: i64) -
     }
     let mut input = spec["input"].clone();
     input["budget_ms"] = json!(left.min(1_500));
-    if let Ok(Some(line)) =
-        engine::request_read(id, step.node_id, &step.name, &step.action, input).await
-        && line["status"] == "output"
-        && line["stdout"]
-            .as_str()
-            .is_some_and(|body| probe_evidence(&spec["expect"]["finalize_label"], body))
-        && engine::now_ms() <= deadline
-    {
-        return Some(Receipt::Done(String::new()));
-    }
-    (step.name == "verify-reload" || engine::now_ms() >= deadline).then(unmet)
+    let observed = engine::request_read(id, step.node_id, &step.name, &step.action, input).await;
+    let diagnostic = match observed {
+        Ok(Some(line)) if line["status"] == "output" => {
+            if line["stdout"]
+                .as_str()
+                .is_some_and(|body| probe_evidence(&spec["expect"]["finalize_label"], body))
+                && engine::now_ms() <= deadline
+            {
+                return Some(Receipt::Done(String::new()));
+            }
+            "label-mismatch"
+        }
+        Ok(Some(line)) => match line["code"].as_str() {
+            Some("http.probe_too_large") => "response-too-large",
+            Some("http.probe_body_invalid") => "invalid-response-body",
+            Some("http.probe_unmet") => "probe-unmet",
+            Some("host.input_invalid") => "invalid-probe",
+            _ => "no-output",
+        },
+        Ok(None) => "read-refused",
+        Err(_) => "read-failed",
+    };
+    eprintln!("instance.finalize label read {diagnostic}");
+    (engine::now_ms() >= deadline).then(unmet)
 }
 
 #[cfg(test)]

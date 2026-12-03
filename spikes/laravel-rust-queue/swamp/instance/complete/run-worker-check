@@ -448,7 +448,20 @@ if [[ $mode == clone || $mode == r5-* || $mode == composed-* || $mode == finaliz
             kill -0 "$proof_pid"
             sleep 1
         done
-        [[ $(orbit cat "$gateway_base/native-exit") == 0 ]]
+        if [[ $(orbit cat "$gateway_base/native-exit") != 0 ]]; then
+            label="finalize-proof.mig-$fixture"
+            if verified=$(session verify); then
+                if jq -e --arg label "$label" '.label == $label' <<<"$verified" >/dev/null; then
+                    printf '%s\n' 'Conn answered with the final label through its original session.' >&2
+                else
+                    printf '%s\n' 'Conn answered with a different label.' >&2
+                fi
+            fi
+            orbit sh -ec 'grep -oE "instance[.]finalize label read [a-z-]+" "$1/rust-engine.log" | sort | uniq -c' _ "$gateway_base" >&2 || :
+            node sh -ec 'grep -oE "http[.]probe [0-9]+:verify-[a-z]+ failed: [a-z_.]+ [A-Za-z ]+" "$1/executor.log" | sort | uniq -c' _ "$node_base" >&2 || :
+            orbit cat "$gateway_base/finalize-state.json" >&2 || :
+            exit 1
+        fi
         finalized=$(orbit cat "$gateway_base/native-finalize.json")
         [[ $(branch) == finalize-proof && $(node_facts) == "$before" && $(guest_identity) == "$original_guest" && $(invocation) == "$original_server" ]]
         verified=$(session verify)
