@@ -182,7 +182,10 @@ if (in_array($action, ['queued-completion', 'cancelled-completion', 'composed-re
         }
         $chosen = $steps->firstWhere('name', 'node-select');
         $selected = $chosen === null || ! is_string($chosen->output) ? null : json_decode($chosen->output, true);
-        if ($composedRuntime && $composedRust && $settled && $selected !== trim(file_get_contents($base.'/node-version'))) {
+        $install = $steps->firstWhere('name', 'node-install');
+        $installed = $install === null || ! is_string($install->output) ? null : json_decode($install->output, true);
+        if ($composedRuntime && $composedRust && $settled
+            && ($selected !== trim(file_get_contents($base.'/node-version')) || ! in_array($installed, [0, 1], true))) {
             fwrite(STDERR, "Complete fixture runtime-refused\n");
             exit(3);
         }
@@ -191,7 +194,8 @@ if (in_array($action, ['queued-completion', 'cancelled-completion', 'composed-re
             'owner' => $composedRust ? 'rust' : 'php', 'engine_steps' => $steps->count(), 'signed_steps' => $signed->count(),
             'create_handover' => true, 'ready' => $settled, 'instance_active' => $settled,
             'captured_member_projected' => $settled, 'used_signed_services' => $composedRust && $settled,
-            ...($composedRuntime && $composedRust && $settled ? ['node_version' => $selected, 'converted_store' => true] : [])],
+            ...($composedRuntime && $composedRust && $settled
+                ? ['node_version' => $selected, 'converted_store' => true, 'node_install_changes' => $installed] : [])],
             JSON_THROW_ON_ERROR);
         exit;
     }

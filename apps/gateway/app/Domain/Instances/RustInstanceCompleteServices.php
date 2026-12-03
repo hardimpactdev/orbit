@@ -315,7 +315,8 @@ final readonly class RustInstanceCompleteServices
                 'owner' => ['uid' => InstanceHostIntent::AppUid, 'gid' => InstanceHostIntent::AppGid, 'mode' => '0775']]],
             'node-select' => ['action' => 'vite.node.select', 'input' => $context,
                 'expect' => ['source' => ($pin['type'] ?? null) === 'file' ? '.node-version' : 'default'], 'capture' => 'node_version'],
-            'node-install' => ['action' => 'vite.node.install', 'input' => ['context' => $context], 'from_step' => 'node-select'],
+            'node-install' => ['action' => 'vite.node.install', 'input' => ['context' => $context],
+                'from_step' => 'node-select', 'receipt_expect' => ['integer_changes' => true]],
         ];
     }
 

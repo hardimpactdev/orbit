@@ -268,6 +268,7 @@ it('binds a direct Node consumer to the Vite version read and refuses unknown pi
     expect($graph['node-select']['expect'])->toBe(['source' => '.node-version'])
         ->and($graph['node-select']['capture'])->toBe('node_version')
         ->and($graph['node-install']['from_step'])->toBe('node-select')
+        ->and($graph['node-install']['receipt_expect'])->toBe(['integer_changes' => true])
         ->and($method->invoke($services, fn () => [...$facts, 'manifest' => ['type' => 'file']], [], '/srv/workspace', $unit))->toBeNull()
         ->and($method->invoke($services, fn () => [...$facts, 'environment' => ['found' => true]], [], '/srv/workspace', $unit))->toBeNull();
 });

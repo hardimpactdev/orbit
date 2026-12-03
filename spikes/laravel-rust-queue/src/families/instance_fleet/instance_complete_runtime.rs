@@ -31,13 +31,22 @@ fn spec<'a>(plan: &'a Value, step: &StepRow) -> &'a Value {
 }
 
 fn result(step: &StepRow, line: &Value, id: i64) -> Option<receipt_bound::Receipt> {
+    let response = match (step.action.as_str(), step.success.as_deref()) {
+        ("vite.node.install", Some("output")) => "output",
+        (_, Some("applied")) => "applied",
+        _ => return None,
+    };
     receipt_bound::result(
         step,
         line,
         &format!("{id}:{}", step.name),
-        "applied",
-        |_| false,
+        response,
+        install_changes,
     )
+}
+
+fn install_changes(stdout: &str) -> bool {
+    serde_json::from_str::<u32>(stdout).is_ok_and(|changes| changes <= 1)
 }
 
 pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
@@ -287,4 +296,16 @@ pub(super) async fn on_receipt(id: i64, node: i64, line: Value, name: &str) -> l
         tx.commit().await?;
     }
     advance(id, false).await
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn vite_version_install_reports_one_exact_numeric_change_count() {
+        assert!(super::install_changes("0"));
+        assert!(super::install_changes("1"));
+        for invalid in ["2", "-1", "\"1\"", "{\"changes\":1}"] {
+            assert!(!super::install_changes(invalid));
+        }
+    }
 }
