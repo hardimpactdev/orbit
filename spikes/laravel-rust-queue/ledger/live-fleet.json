@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T02:51:24Z",
+  "updated_at": "2026-12-03T02:54:27Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -8,10 +8,10 @@
     "implemented_operations": 120,
     "proven_operations": 118,
     "passed_swamp_baselines": 121,
-    "active_instances": 6,
+    "active_instances": 7,
     "running_subagents": 4,
-    "in_progress_families_count": 5,
-    "in_progress_operations_count": 5,
+    "in_progress_families_count": 4,
+    "in_progress_operations_count": 7,
     "reviewed_families_approved": 17
   },
   "instances": [
@@ -25,8 +25,8 @@
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "status": "running",
       "coordinator_run_status": "running",
-      "root_disk_pct": "18%",
-      "inner_pool_pct": "63%",
+      "root_disk_pct": "19%",
+      "inner_pool_pct": "65%",
       "owned_families": [
         "firewall",
         "route",
@@ -58,12 +58,12 @@
       "name": "mig-tasks-sabre",
       "instance_id": 4273,
       "branch": "migration/tasks",
-      "head_sha": "3dde52445f",
+      "head_sha": "b4918a6eed",
       "env_id": "b18a7665-0877-44da-9b37-571b11ab2b8e",
       "thread_id": "orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
       "thread_url": "conn://thread/b18a7665-0877-44da-9b37-571b11ab2b8e/orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
       "status": "running",
-      "coordinator_run_status": "completed",
+      "coordinator_run_status": "running",
       "root_disk_pct": "27%",
       "inner_pool_pct": "58%",
       "owned_families": [
@@ -73,23 +73,19 @@
         "database_server",
         "database_user"
       ],
-      "active_families": [
-        "tasks"
-      ],
+      "active_families": [],
       "active_operations": [],
       "running_subagents": [
         {
-          "id": "node:delegated-task:command:mcp:30f03ac9-0353-475e-9b13-aede498853d0:delegate-task:7a1ecbd4-4ecb-418a-8dd2-7bfff7939c6c",
-          "title": "Read-only Tasks remediation re-review",
+          "id": "node:provider:codex:native-item:call_7f60d462d49e4a5e803c7e7183a7a581%3A01a239b9-60b1-71a2-869e-20537e573c21",
+          "title": "/root/publish_review_fixes",
           "status": "running",
-          "families": [
-            "tasks"
-          ],
+          "families": [],
           "operations": []
         }
       ],
       "completed_subagents_count": 14,
-      "summary": "review](conn://thread/b18a7665-0877-44da-9b37-571b11ab2b8e/thread:delegated-task:command:mcp:30f03ac9-0353-475e-9b13-aede498853d0:delegate-task:7a1ecbd4-4ecb-418a-8dd2-7bfff7939c6c) is running. The review record remains `changes_requested` pending its verdict."
+      "summary": "Claude confirmed the earlier fixes and found one remaining waiver case. I\u2019ll update the review record and address the publish path that keeps refusing the same draft on retry."
     },
     {
       "name": "mig-process-schedule",
@@ -102,7 +98,7 @@
       "status": "running",
       "coordinator_run_status": "completed",
       "root_disk_pct": "24%",
-      "inner_pool_pct": "64%",
+      "inner_pool_pct": "57%",
       "owned_families": [
         "process",
         "schedule"
@@ -133,15 +129,21 @@
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
-      "status": "idle",
-      "coordinator_run_status": "completed",
+      "status": "running",
+      "coordinator_run_status": "running",
       "root_disk_pct": "30%",
       "inner_pool_pct": "60%",
       "owned_families": [
         "instance"
       ],
-      "active_families": [],
-      "active_operations": [],
+      "active_families": [
+        "instance"
+      ],
+      "active_operations": [
+        "instance.complete",
+        "instance.finalize",
+        "instance.fleet"
+      ],
       "running_subagents": [],
       "completed_subagents_count": 2,
       "summary": "ound one lingering composed proof worker. It was stopped, teardown was hardened and smoke-tested, and the final check found zero disposable resources. The shared `instance-2` remained running. Disk usage finished at **30% on `/` and 60% on `/srv/inner-pool`**."
@@ -180,17 +182,19 @@
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "24%",
-      "inner_pool_pct": "61%",
+      "inner_pool_pct": "63%",
       "owned_families": [
         "instance"
       ],
       "active_families": [
         "instance"
       ],
-      "active_operations": [],
+      "active_operations": [
+        "instance.transfer"
+      ],
       "running_subagents": [],
       "completed_subagents_count": 0,
-      "summary": "s observer then checked the wrong `.env` path, which I corrected before queuing the next run. The Rust operation has reached Caddy validation, and the next attempt will capture the validator\u2019s refusal. Migrate\u2019s stock fixture passed its HTTPS Git branch check."
+      "summary": "passed the full Swamp proof with zero leftovers. It preserved the Instance and Route IDs, Git identity, untracked file, and protected destination environment, then retired the source and served the destination over trusted TLS. The Rust confirmation is queued."
     },
     {
       "name": "mig-conn-shark",
@@ -226,7 +230,7 @@
       "status": "running",
       "coordinator_run_status": "completed",
       "root_disk_pct": "47%",
-      "inner_pool_pct": "60%",
+      "inner_pool_pct": "57%",
       "owned_families": [
         "cluster",
         "tool",
@@ -258,10 +262,10 @@
       "env_id": "2393c89f-51ab-4173-b8d3-e6cee1a2a047",
       "thread_id": "orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
-      "status": "idle",
-      "coordinator_run_status": "completed",
-      "root_disk_pct": "59%",
-      "inner_pool_pct": "58%",
+      "status": "sleeping",
+      "coordinator_run_status": "sleeping",
+      "root_disk_pct": null,
+      "inner_pool_pct": null,
       "owned_families": [
         "fleet",
         "gateway"
@@ -269,8 +273,8 @@
       "active_families": [],
       "active_operations": [],
       "running_subagents": [],
-      "completed_subagents_count": 38,
-      "summary": "proof](/srv/workspace/spikes/laravel-rust-queue/swamp/fleet/reboot/evidence/held-boot-assessment-recheck.json)  The final scoped task check passed. `migration/instance-fleet` is clean at `999439cdb7`, with disk usage at 59% on `/` and 57% on `/srv/inner-pool`."
+      "completed_subagents_count": 0,
+      "summary": ""
     }
   ],
   "in_progress_families": {
@@ -280,15 +284,15 @@
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "activity": "/root/analytics_resume",
       "status": "running",
-      "updated_at": "2026-12-03T02:51:24Z"
+      "updated_at": "2026-12-03T02:54:27Z"
     },
     "instance": {
-      "instance": "mig-instance-deploy",
-      "branch": "migration/instance-deploy",
-      "thread_url": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
-      "activity": "Coordinator active on migration/instance-deploy",
+      "instance": "mig-instance-shark",
+      "branch": "migration/instance",
+      "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
+      "activity": "Coordinator active on migration/instance",
       "status": "running",
-      "updated_at": "2026-12-03T02:51:24Z"
+      "updated_at": "2026-12-03T02:54:27Z"
     },
     "schedule": {
       "instance": "mig-process-schedule",
@@ -296,15 +300,7 @@
       "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
       "activity": "Prove Container Schedules native wake and deploy",
       "status": "running",
-      "updated_at": "2026-12-03T02:51:24Z"
-    },
-    "tasks": {
-      "instance": "mig-tasks-sabre",
-      "branch": "migration/tasks",
-      "thread_url": "conn://thread/b18a7665-0877-44da-9b37-571b11ab2b8e/orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
-      "activity": "Read-only Tasks remediation re-review",
-      "status": "running",
-      "updated_at": "2026-12-03T02:51:24Z"
+      "updated_at": "2026-12-03T02:54:27Z"
     },
     "tool": {
       "instance": "mig-node-tool",
@@ -312,7 +308,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 16 \u2014 Disposable Relocate adapter and live proof",
       "status": "running",
-      "updated_at": "2026-12-03T02:51:24Z"
+      "updated_at": "2026-12-03T02:54:27Z"
     }
   },
   "in_progress_operations": {
@@ -337,6 +333,15 @@
       "activity": "Active in ledger",
       "status": "in_progress"
     },
+    "instance.finalize": {
+      "instance": "mig-instance-shark",
+      "family": "instance",
+      "branch": "migration/instance",
+      "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
+      "activity": "Coordinator active on migration/instance",
+      "status": "running",
+      "updated_at": "2026-12-03T02:54:27Z"
+    },
     "instance.fleet": {
       "instance": "mig-instance-shark",
       "family": "instance",
@@ -350,6 +355,15 @@
       "branch": "migration/instance-deploy",
       "activity": "Active in ledger",
       "status": "in_progress"
+    },
+    "instance.transfer": {
+      "instance": "mig-instance-provision",
+      "family": "instance",
+      "branch": "migration/instance-provision",
+      "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
+      "activity": "Coordinator active on migration/instance-provision",
+      "status": "running",
+      "updated_at": "2026-12-03T02:54:27Z"
     }
   },
   "family_reviews": {
@@ -637,17 +651,12 @@
       "family": "tasks",
       "status": "changes_requested",
       "reviewer": "claude-opus-5-5",
-      "reviewed_at": "2026-12-03T02:26:13Z",
-      "commit": "818771968f2d0d19d3ee01f516fa121facdad73d",
+      "reviewed_at": "2026-12-03T02:51:58Z",
+      "commit": "3dde52445f20a1118ee73359e65766698e89214c",
       "blocking_findings": [
-        "Publish draft reuse can omit docs waiver lines from the proposed PR body.",
-        "Publish stable-base workflow refusal loses the stock code and refused paths.",
-        "Publish may report failure after a confirmed push if the base or PR body changes before settlement.",
-        "Copy-turn timeout interrupts the bound run and settles it as ended instead of leaving it for later stock settlement.",
-        "Copy-turn proof omits most projected receipt and thread fields and hides the thought-level mismatch.",
-        "Cancel proof and ledger reference unreachable candidate source."
+        "Routed publish repeatedly refuses drafts when the checked copy adds docs waiver lines. Stock publishes the waiver-adjusted body."
       ],
-      "notes": "Pinned read-only family review. Rust routing is off by default. Resolve these findings and re-verify the affected operations before approval.",
+      "notes": "Re-review confirmed the prior fixes. Publish must preserve stock behavior for a checked waiver-adjusted body.",
       "branch": "migration/tasks"
     },
     "tool": {
