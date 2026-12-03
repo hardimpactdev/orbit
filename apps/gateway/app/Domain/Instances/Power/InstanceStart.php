@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Domain\Instances\Power;
 
 use App\Actions\Operations\StartOperationAction;
+use App\Domain\Engine\EngineRun;
 use App\Domain\Instances\InstanceContainer;
 use App\Domain\Instances\InstanceFleetOperation;
 use App\Domain\Instances\InstanceRuntimePowerState;
@@ -19,13 +20,16 @@ use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Schedules\ContainerSchedulePower;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Swamp\NativeStepFailure;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
+use RuntimeException;
 
 /**
  * The start of a nested-fleet clone (docs/reference/development-containers.md#a-stopped-nested-fleet-clone-starts): `instance:wake`
@@ -56,11 +60,13 @@ final readonly class InstanceStart implements DirectOperationProjection, DirectO
             InstancePower::assertIdle($instance, 'Only an active copy starts: a copy whose create or set-up did not finish is not startable this way.');
             $fleet = app(NestedFleetIntent::class)->forClone($instance, $runtime);
 
-            return app(StartOperationAction::class)->execute(self::Kind, 'instance', $instance->id, $instance->node_id,
-                ['container' => app(InstanceContainer::class)->intent($instance, $runtime), 'fleet' => $fleet,
-                    ...ExecutorPowerIntent::lifecycle($instance, $runtime),
-                    'asleep_marker' => InstancePower::markerPath($instance)],
-                $caller, $requestId, lockKey: OperationStore::lockKey('instance', $instance->id));
+            $input = ['container' => app(InstanceContainer::class)->intent($instance, $runtime), 'fleet' => $fleet,
+                ...ExecutorPowerIntent::lifecycle($instance, $runtime),
+                'asleep_marker' => InstancePower::markerPath($instance)];
+
+            return app(RustInstanceStart::class)->admit($instance, $runtime, $input, $caller, $requestId)
+                ?? app(StartOperationAction::class)->execute(self::Kind, 'instance', $instance->id, $instance->node_id, $input,
+                    $caller, $requestId, lockKey: OperationStore::lockKey('instance', $instance->id));
         });
     }
 
@@ -79,6 +85,57 @@ final readonly class InstanceStart implements DirectOperationProjection, DirectO
         return ['intent' => [...$operation->input, 'container' => $club['container'],
             'ssh_execution' => app(SwampSshExecutionInput::class)->forNode($instance->node)],
             'execution_secrets' => $club['copies']];
+    }
+
+    public function applyReceipt(Operation $operation): void
+    {
+        DB::transaction(function () use ($operation): void {
+            $current = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            if ($current->status->terminal() || $current->kind !== self::Kind || ! RustReceiptPlan::owns($current)) {
+                return;
+            }
+            $engine = ValidatedData::object($current->state['engine'] ?? []);
+            $outcome = ValidatedData::object($engine['receipt_outcome'] ?? []);
+            $status = $outcome['status'] ?? null;
+            $started = $engine['started_ms'] ?? null;
+            $finished = $engine['finished_ms'] ?? null;
+            if (! is_int($started) || ! is_int($finished) || $finished < $started
+                || ! in_array($status, ['succeeded', 'failed', 'cancelled'], true)) {
+                throw new RuntimeException('engine.start_outcome_invalid');
+            }
+            $phase = ValidatedData::object($engine['receipt_result'] ?? []);
+            $failedName = $outcome['failed_step'] ?? null;
+            $failedName = is_string($failedName) ? $failedName : '';
+            $steps = OperationEngineStep::query()->where('operation_id', $current->id)
+                ->whereIn('name', ['discard', 'club-key', $failedName])->get()->keyBy('name');
+            $discard = $steps->get('discard');
+            if ($discard?->action === 'discard' && $discard->node_id === $current->node_id
+                && $discard->target === (string) $current->target_id && $discard->first_order_expires_ms !== null
+                && in_array($discard->status, ['done', 'failed'], true)) {
+                $phase['executor'] = [
+                    'action' => 'discard', 'operation' => (string) $current->id, 'target' => $discard->target,
+                    'status' => $discard->status, ...($discard->error_code === null ? [] : ['code' => $discard->error_code]),
+                ];
+            }
+            $club = $steps->get('club-key');
+            if ($club?->action === 'instance.club_key' && $club->status === 'done' && $club->output !== null) {
+                $word = data_get(json_decode($club->output, true), 'club_key');
+                if (in_array($word, ['changed', 'changed_serve_pending', 'unchanged'], true)) {
+                    $phase['club_key'] = $word;
+                }
+            }
+            $stepError = $steps->get($failedName)?->error_code;
+            $error = match (true) {
+                ($outcome['timed_out'] ?? false) === true => 'operation.timed_out',
+                $status === 'failed' => $outcome['error_code']
+                    ?? $stepError ?? 'operation.native_failed',
+                default => null,
+            };
+            $this->apply($current, [
+                ...(new EngineRun($current->id, [], $started, $finished))->times(),
+                'status' => $status, 'error_code' => $error, 'result' => $phase,
+            ]);
+        });
     }
 
     /**

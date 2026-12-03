@@ -20,6 +20,8 @@ The Git capability report includes `git.bundle.from_guest` for bounded guest exp
 
 The Gateway selects the [receipt-bound Tool and Router plans](/reference/gateway-engine#receipt-bound-tool-and-router-plans) only for Nodes whose executor reports the actions and optional inputs each plan uses. A Conn Server dry run also needs the Node system bus to expose systemd’s loaded service command to the executor. See [the ExecStart read contract](/reference/executor#systemdunitread-and-restart-parity).
 
+The executor can check the first rule of a guest nftables output chain and add a local guest account to a supplementary group. It verifies the named account and group's numeric IDs before changing membership. [Action primitives](/reference/executor#action-primitives)
+
 The executor's authenticated PostgreSQL and Valkey actions connect inside the named Docker run. They use a separate Node encryption key for inbound credentials. The Gateway signing key verifies order authority. The Valkey endpoint probe checks Docker's published TCP binding for the named run and sends PING over a fresh unauthenticated socket. [Database actions bound to a container run](/reference/executor#database-actions-bound-to-a-container-run)
 
 Fresh Valkey provisioning requires the Docker and host actions for a dedicated volume, exclusive ACL creation, configured container health and both published endpoint checks. The Node reports each action in its executor capabilities. [Fresh Valkey provisioning](/reference/gateway-engine#fresh-valkey-provisioning-in-the-development-spike)
@@ -122,6 +124,10 @@ Check a Node's report for the action or feature you need. Look for `file.downloa
 
 The `wireguard.link.read` action reports the administrative link state, installed public key, listen port and firewall mark. The `dns.private.query` action reports the private resolver’s response code and authoritative flag alongside the exact-address check. The `machine.kernel.read` action reports the running kernel release. Look for `systemd.unit.ensure_try_restart_at` to try-restart the observed service invocation inside a running guest. [Executor action contracts](/reference/executor#primitives)
 
+The Instance executor bounds graceful container shutdown and forces a still-running guest off if the grace period expires. Its checkout action waits for guest exec before running Git. [Executor action contracts](/reference/executor#the-incus-family)
+
+Host checkout cleanup uses `git.worktree.others_page` to observe ignored paths and directory boundaries. Each `git.cleanup_entry` order changes one untracked entry under the worktree lock.
+
 The host executor advertises `file.stat` for a file’s modification time and `systemd.unit.failed_list` for the local system manager’s failed units. See [bounded host reads](/reference/executor#bounded-host-reads).
 
 Check for `phpactor.index.ensure` to build an index under a non-root account in a local guest. The `file.read.guest_entries` feature lists a single guest directory or returns a symlink target for the named path. See [executor action contracts](/reference/executor#primitives).
@@ -133,6 +139,8 @@ The `systemd.manager.ensure_force_at` capability enables an explicit reload of t
 Check for `git.checkout.guarded_rename` to move a guest branch under Git's native locks. The executor verifies the guest identity and its helper binary before running the helper as the workspace account. See [the Git family](/reference/executor#the-git-family).
 
 The executor can issue a local guest server session with a recipient-bound receipt, including from the read-only agent folder of an unshifted guest. With `systemd.unit.read_guest_processes`, it reports the active invocation and process membership of a local guest unit. A guarded restart can require that invocation and the exact membership the Gateway observed. The host family reports these through its [action and feature lists](/reference/executor#the-host-family).
+
+A Node that advertises `program.version.read` can read an executable's version from a verified read-only guest mount as the named account. The Gateway uses the reported version to check the pinned server during a live switch.
 
 ## Where it runs
 

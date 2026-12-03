@@ -119,7 +119,9 @@ Orbit never merges into `.env.testing` and never deletes it (even after the Inst
 
 ### Production runtime refresh
 
-Development synchronization writes files only. Production synchronization refreshes the runtime on every request, even when `.env` is unchanged:
+On a development host checkout, synchronization writes files only. In a development container, a changed `.env` clears Laravel's config cache as the app account when PHP and `artisan` exist. Orbit then asks systemd to restart the running web and Process units.
+
+Production synchronization refreshes the runtime on every request, even when `.env` is unchanged:
 
 1. If the current release contains `bootstrap/cache/config.php`, Orbit runs `php artisan config:cache` as the Instance user. Uncached applications stay uncached, and a missing current release skips this step.
 2. Orbit reloads the Instance's PHP runtime (resetting OPcache).
@@ -226,7 +228,7 @@ Pulling ad-hoc edits from a Node during a write would overwrite stored intent wi
 
 ### Synchronization runs no framework
 
-Development synchronization must work before dependencies are installed, so it only writes files. Production PHP disables OPcache timestamp validation, so writing `.env` alone cannot activate a cached Laravel config. Production synchronization therefore rebuilds any existing config cache before reloading PHP and restarting opted-in Processes.
+Development synchronization works before dependencies are installed. A development container skips the Laravel cache clear when its app has no `artisan` file. Production PHP disables OPcache timestamp validation, so production synchronization rebuilds any existing config cache before reloading PHP and restarting opted-in Processes.
 
 ### The Node role decides isolation
 

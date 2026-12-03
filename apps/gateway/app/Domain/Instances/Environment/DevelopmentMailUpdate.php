@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Domain\Instances\Environment;
 
 use App\Actions\Operations\StartOperationAction;
+use App\Domain\Engine\EngineRun;
 use App\Domain\Instances\ContainerProcessCommands;
 use App\Domain\Instances\DevelopmentMail;
 use App\Domain\Instances\InstanceContainer;
@@ -12,18 +13,22 @@ use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\InstanceState;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Processes\SystemdProcessRenderer;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
 use App\Models\Instance;
 use App\Models\Operation;
+use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
+use RuntimeException;
 
 /** Admission and terminal projection for the narrow current-file update, never a general environment sync. */
-final readonly class DevelopmentMailUpdate implements DirectOperationProjection
+final readonly class DevelopmentMailUpdate implements DirectOperationProjection, DirectOperationReceiptProjection
 {
     public const string Kind = 'instance.mail_update';
 
@@ -66,9 +71,30 @@ final readonly class DevelopmentMailUpdate implements DirectOperationProjection
             $refresh = ['php' => $container['php'], 'application' => InstanceContainer::application($instance),
                 'units' => array_values(array_unique($units))];
 
-            return app(StartOperationAction::class)->execute(self::Kind, 'instance', $instance->id, $instance->node_id,
+            $receipts = app(RustReceiptPlan::class);
+            $rust = $receipts->available(self::Kind, $instance->node_id,
+                ['account.read', 'file.read', 'file.ensure', 'systemd.unit.read', 'systemd.unit.ensure', 'systemd.manager.ensure',
+                    'tcp.listen.read', 'incus.acl.read', 'incus.acl.ensure', 'incus.bridge_endpoint.ensure', 'dotenv.ensure', 'laravel.config.clear'],
+                ['file.read_at', 'file.read_content', 'file.read_guest_prefix', 'file.ensure.guest_path_guard', 'file.ensure.path_guard',
+                    'systemd.unit.read_effective', 'systemd.unit.ensure_at', 'systemd.unit.ensure_try_restart_at', 'systemd.unit.ensure_preserve_enabled',
+                    'systemd.manager.ensure_force_at', 'tcp.listen.read_at', 'incus.acl.ensure_etag', 'dotenv.ensure_guest_literal']);
+            if ($rust) {
+                $at = ['instance' => ['project' => $container['project'], 'name' => $container['name']]];
+                $accounts = $receipts->read($instance->node_id, [
+                    'app' => ['account.read', ['at' => $at, 'user' => 'www-data']],
+                    'old' => ['account.read', ['at' => $at, 'user' => 'orbit']],
+                ]);
+                $rust = ($accounts['app']['state'] ?? null) === 'present' && ($accounts['app']['uid'] ?? null) === 33
+                    && ($accounts['old']['state'] ?? null) === 'absent';
+            }
+            $operation = app(StartOperationAction::class)->execute(self::Kind, 'instance', $instance->id, $instance->node_id,
                 ['container' => $container, 'mail_refresh' => $refresh], $caller, $requestId,
-                lockKey: OperationStore::lockKey('instance', $instance->id));
+                lockKey: OperationStore::lockKey('instance', $instance->id), start: ! $rust);
+            if ($rust) {
+                $receipts->bind($operation, [], dynamic: true);
+            }
+
+            return $operation;
         });
     }
 
@@ -86,5 +112,44 @@ final readonly class DevelopmentMailUpdate implements DirectOperationProjection
 
         return app(DirectOperation::class)->project($operation,
             [...$data, 'error_code' => $result['error_code'] ?? $data['error_code'] ?? null], $result);
+    }
+
+    public function applyReceipt(Operation $operation): void
+    {
+        DB::transaction(function () use ($operation): void {
+            $current = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            if ($current->status->terminal() || $current->kind !== self::Kind || ! RustReceiptPlan::owns($current)) {
+                return;
+            }
+            $engine = ValidatedData::object($current->state['engine'] ?? []);
+            $outcome = ValidatedData::object($engine['receipt_outcome'] ?? []);
+            $status = ValidatedData::nullableString($outcome['status'] ?? null);
+            $started = $engine['started_ms'] ?? null;
+            $finished = $engine['finished_ms'] ?? null;
+            if (! is_int($started) || ! is_int($finished) || $finished < $started
+                || ! in_array($status, ['succeeded', 'failed', 'cancelled'], true)) {
+                throw new RuntimeException('engine.mail_update_outcome_invalid');
+            }
+            $code = null;
+            $result = [];
+            if ($status === 'succeeded') {
+                $result = ValidatedData::object($engine['receipt_result'] ?? []);
+                if (! is_array($result['mail'] ?? null) || ($result['mail']['ports'] ?? null) !== [1025, 2525]) {
+                    throw new RuntimeException('engine.mail_update_outcome_invalid');
+                }
+            } elseif ($status === 'failed') {
+                $code = match (true) {
+                    ($outcome['timed_out'] ?? false) === true => 'operation.timed_out',
+                    ($outcome['failed_step'] ?? null) === 'edit-mailer' => 'env.configuration_invalid',
+                    ($outcome['failed_step'] ?? null) === 'check-proxy-binary' => 'instance.host_unavailable',
+                    default => ValidatedData::nullableString($outcome['error_code'] ?? null) ?? 'instance.mail_update_failed',
+                };
+                $result['error_code'] = $code;
+            }
+            $this->apply($current, [
+                ...(new EngineRun($current->id, [], $started, $finished))->times(),
+                'status' => $status, 'error_code' => $code, 'result' => $result,
+            ]);
+        });
     }
 }

@@ -34,6 +34,25 @@ pub(crate) async fn publish_step_before(
     fence: &str,
     first_dispatch_deadline: i64,
 ) -> laravel::Result<bool> {
+    publish_bound_step(id, step, input, Some(fence), first_dispatch_deadline).await
+}
+
+pub(crate) async fn publish_plan_step(
+    id: i64,
+    step: &StepRow,
+    input: Value,
+    fence: Option<&str>,
+) -> laravel::Result<bool> {
+    publish_bound_step(id, step, input, fence, i64::MAX).await
+}
+
+async fn publish_bound_step(
+    id: i64,
+    step: &StepRow,
+    input: Value,
+    fence: Option<&str>,
+    first_dispatch_deadline: i64,
+) -> laravel::Result<bool> {
     let signed = if step.name == "power-transition" && matches!(step.action.as_str(), "sleep" | "wake") {
         use orbit_nats::machine::PowerCheck;
         let check = match (step.action.as_str(), input["power_check"].as_str()) {
@@ -80,7 +99,12 @@ pub(crate) async fn publish_step_before(
         let changed = tx.query("update operation_engine_steps
             set first_order_expires_ms=coalesce(first_order_expires_ms,?), updated_at=?
             where id=? and status='sent' and sends=? and resend_at_ms is not null
-            and exists (select 1 from operations where id=? and lock_key=? and status='running'
+            and exists (select 1 from operations where id=? and lock_key is ? and status='running'
+                and (lock_key is not null or (kind='instance.deploy'
+                    and json_extract(input, '$.deployment.variant')='development'
+                    and json_type(input, '$.origin') is null
+                    and json_extract(state, '$.engine.receipt_plan.dynamic')=1
+                    and json_type(state, '$.engine.receipt_plan.fence')='null'))
                 and json_extract(state,'$.engine.owner')='rust'
                 and (json_extract(state,'$.swamp_run_id')='engine-' || operations.id
                     or (operations.kind='instance.register'
@@ -178,6 +202,7 @@ pub(crate) fn result(
         Outcome::Done | Outcome::Partial { .. } if success == "schedule-power" && step.action == "wake" => {
             Some(Receipt::Done("{}".into()))
         }
+        Outcome::Done if success == "done" => Some(Receipt::Done(String::new())),
         Outcome::Applied { changes } if success == "applied" => {
             Some(Receipt::Done(changes.to_string()))
         }

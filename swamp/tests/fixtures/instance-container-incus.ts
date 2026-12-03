@@ -273,6 +273,7 @@ if (family === "list") {
     save();
     Deno.exit(0);
   }
+  if (family === "stop" && state.graceful_stop_fails && !args.includes("--force")) fail("Failed shutting down instance");
   if (family === "stop" && state.stop_fails) fail("Failed shutting down instance");
   // A stop that fails with the given stderr, such as a long one with many lines.
   if (family === "stop" && typeof state.stop_stderr === "string") {
@@ -386,6 +387,12 @@ if (family === "list") {
   if (command[0] === "runuser") command = command.slice(command.indexOf("--") + 1);
   const commandTimeout = command[0] === "timeout" ? Number(command[1]) : null;
   if (command[0] === "timeout") command = command.slice(2);
+  if (command[0] === "/usr/bin/true" && state.checkout_probe_failures > 0) {
+    state.checkout_probe_failures--;
+    save();
+    fail("Instance is not running");
+  }
+  if (cwd === "/srv/workspace" && state.checkout_probe_failures > 0) fail("checkout raced guest readiness");
   // Who runs each call in the workspace, and what (ADR 0268: `agent` owns it).
   if (cwd === "/srv/workspace") {
     state.workspace_calls ??= [];

@@ -67,12 +67,12 @@ final readonly class RustReceiptPlan
     }
 
     /** @param array<string, array<string, mixed>> $steps */
-    public function bind(Operation $operation, array $steps): void
+    public function bind(Operation $operation, array $steps, bool $dynamic = false): void
     {
         if (! $operation->wasRecentlyCreated) {
             return;
         }
-        $this->bindSteps($operation, $steps, null);
+        $this->bindSteps($operation, $steps, null, dynamic: $dynamic);
     }
 
     /**
@@ -171,9 +171,12 @@ final readonly class RustReceiptPlan
     /** @param array<string, array<string, mixed>> $steps
      * @param  list<int>  $participants
      */
-    private function bindSteps(Operation $operation, array $steps, ?string $nativeRun, ?int $providerDeadline = null, bool $deferred = false, array $participants = []): void
+    private function bindSteps(Operation $operation, array $steps, ?string $nativeRun, ?int $providerDeadline = null, bool $deferred = false, array $participants = [], bool $dynamic = false): void
     {
-        if ($operation->lock_key === null || ($steps === [] && ! $deferred)) {
+        $hostDeploy = $dynamic && $operation->kind === 'instance.deploy'
+            && data_get($operation->input, 'deployment.variant') === 'development'
+            && ! array_key_exists('origin', $operation->input);
+        if (($operation->lock_key === null && ! $hostDeploy) || ($steps === [] && ! $dynamic && ! $deferred)) {
             throw new RuntimeException('engine.fence_missing');
         }
         $after = [];
@@ -204,7 +207,8 @@ final readonly class RustReceiptPlan
             'owner' => 'rust', 'start_pending' => true, 'admitted_ms' => $now, 'budget_seconds' => $seconds,
             'deadline_ms' => $deadline,
             ...($operation->status === OperationStatus::Running || $nativeRun !== null || $providerDeadline !== null ? ['started_ms' => $operation->started_at?->getTimestampMs() ?? $now] : []),
-            'receipt_plan' => ['kind' => $operation->kind, 'fence' => $operation->lock_key, 'steps' => $steps,
+            'receipt_plan' => ['kind' => $operation->kind, 'fence' => $operation->lock_key, 'steps' => $steps === [] ? (object) [] : $steps,
+                ...($dynamic ? ['dynamic' => true] : []),
                 ...($participants === [] ? [] : ['participants' => $participants]),
                 ...($nativeRun === null ? [] : ['native_run' => $nativeRun])],
         ];

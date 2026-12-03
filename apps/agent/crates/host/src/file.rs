@@ -46,7 +46,7 @@ enum Input {
     /// A folder, made with its parents when missing.
     Directory { path: String, owner: Owner },
     /// A link to `target`, replaced atomically when it differs; an empty folder in its place is removed, a full one fails.
-    Link { path: String, target: String, user: String, group: String, expected: Option<LinkRevision> },
+    Link { path: String, target: String, user: String, group: String, expected: Option<LinkRevision>, guard: Option<conditional::LinkGuard> },
     /// Nothing at the path. A folder goes with its content only when `recursive` is set.
     Absent {
         path: String,
@@ -72,13 +72,33 @@ struct FileRevision {
     mode: String,
 }
 
+impl FileRevision {
+    fn ids(&self) -> Option<crate::Ids> {
+        let mode = crate::mode(&self.mode)?;
+        DIGEST.is_match(&self.sha256).then_some(crate::Ids { uid: self.uid, gid: self.gid, mode })
+    }
+}
+
 /// What an order with `at` asks for inside the instance.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 enum InInput {
     /// A plain file with this content, owner and mode, written whole when any of them differs. A `node_file` must hash to
     /// `source_sha256` when it is set.
-    File { at: At, path: String, content: InContent, source_sha256: Option<String>, owner: Ids },
+    File {
+        at: At,
+        path: String,
+        content: InContent,
+        source_sha256: Option<String>,
+        owner: Ids,
+        from_revision: Option<FileRevision>,
+        #[serde(default)]
+        expect_absent: bool,
+        #[serde(default)]
+        require_stopped: bool,
+    },
+    /// Converge a link without replacing an entry of another kind.
+    Link { at: At, path: String, target: Option<String>, uid: u32, gid: u32 },
     /// Atomically publish one staged file under a sibling name as a numeric guest account.
     Move { at: At, path: String, staged: String, sha256: String, uid: u32, gid: u32 },
     /// Converge ownership or mode on the observed guest inode without replacing it.
@@ -89,13 +109,20 @@ enum InInput {
     CopyDirectory { at: At, copy: crate::guest_directory::Copy },
     /// A folder, made with the owner and mode when missing; its parent must be a folder. A folder that is there answers 0
     /// without an owner or mode check.
-    Directory { at: At, path: String, owner: Ids },
+    Directory {
+        at: At,
+        path: String,
+        owner: Ids,
+        #[serde(default)]
+        require_stopped: bool,
+    },
     /// Nothing at the path. A folder goes with its tree only when `recursive` is set.
     Absent {
         at: At,
         path: String,
         #[serde(default)]
         recursive: bool,
+        from_revision: Option<FileRevision>,
     },
 }
 
@@ -215,12 +242,18 @@ pub fn file_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
             }
             Ok(changes)
         }
-        Input::Link { path, target, user, group, expected } => {
+        Input::Link { path, target, user, group, expected, guard } => {
             if !absolute(&path) || target.is_empty() || target.contains(['\n', '\0']) || !crate::NAME.is_match(&user) || !crate::NAME.is_match(&group) {
                 return Err(invalid("link"));
             }
             let uid = system.user(&user).map_err(failed)?;
             let gid = system.group(&group).map_err(failed)?;
+            if expected.is_some() && guard.is_some() {
+                return Err(invalid("expected and guard cannot combine"));
+            }
+            if let Some(guard) = guard {
+                return conditional::replace_link(system, &path, &target, uid, gid, &guard);
+            }
             let dest = system.path(&path);
             if let Some(expected) = expected {
                 if matches!(&expected, LinkRevision::Symlink { sha256 } if !DIGEST.is_match(sha256)) {
@@ -297,8 +330,8 @@ fn ensure_metadata(path: &Path, ids: crate::Ids) -> std::io::Result<u32> {
 /// remove without `recursive`; the source and blob failures of the content; `file.ensure_failed` for a failed `incus file`
 /// call or read-back, a link or another type than the one asked for, and a parent that is not a folder.
 fn file_in(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
-    if !objects(input, &[&["at"], &["at", "instance"], &["owner"], &["content"], &["content", "blob"]]) {
-        return Err(invalid("at, owner and content are objects"));
+    if !objects(input, &[&["at"], &["at", "instance"], &["owner"], &["content"], &["content", "blob"], &["from_revision"]]) {
+        return Err(invalid("at, owner, content and from_revision are objects"));
     }
     let input: InInput = parse(input)?;
     let failed = |detail: String| Failure::new("file.ensure_failed", detail);
@@ -310,7 +343,10 @@ fn file_in(system: &impl System, input: &serde_json::Value) -> Result<u32, Failu
         }
     };
     match input {
-        InInput::File { at, path, content, source_sha256, owner } => {
+        InInput::File { at, path, content, source_sha256, owner, from_revision, expect_absent, require_stopped } => {
+            if require_stopped && (from_revision.is_some() || expect_absent) {
+                return Err(invalid("stopped file writes cannot use running guest revision guards"));
+            }
             let digest = source_sha256.as_ref().is_some_and(|digest| !DIGEST.is_match(digest));
             let (true, true, false, Some(mode)) = (at.valid(), absolute(&path), digest, owner.bits()) else {
                 return Err(invalid("file"));
@@ -327,6 +363,12 @@ fn file_in(system: &impl System, input: &serde_json::Value) -> Result<u32, Failu
                 _ => return Err(invalid("file content")),
             };
             let wanted = Held { sha256: sha256(&bytes), uid: owner.uid, gid: owner.gid, mode };
+            if from_revision.is_some() || expect_absent {
+                if expect_absent && from_revision.is_some() {
+                    return Err(invalid("expect_absent and from_revision are mutually exclusive"));
+                }
+                return guarded_guest_file(system, &at, &path, from_revision.as_ref(), Some((&bytes, &wanted)));
+            }
             match at.kind(system, &path).map_err(failed)? {
                 Some(Kind::File) => {
                     if at.held(system, &path).map_err(failed)?.as_ref() == Some(&wanted) {
@@ -336,11 +378,17 @@ fn file_in(system: &impl System, input: &serde_json::Value) -> Result<u32, Failu
                 Some(kind) => return Err(failed(format!("{path} is a {kind:?}, not a file"))),
                 None => parent(&at, &path)?,
             }
+            if require_stopped {
+                check_stopped(system, &at)?;
+            }
             at.push(system, &path, &bytes, owner.uid, owner.gid, mode).map_err(failed)?;
             if at.kind(system, &path).map_err(failed)? != Some(Kind::File) || at.held(system, &path).map_err(failed)? != Some(wanted) {
                 return Err(failed(format!("{path} read-back")));
             }
             Ok(1)
+        }
+        InInput::Link { at, path, target, uid, gid } => {
+            ensure_guest_link(system, &at, &path, target.as_deref(), uid, gid)
         }
         InInput::Move { at, path, staged, sha256, uid, gid } => {
             crate::guest_file_move::publish(system, &at, &path, &staged, &sha256, uid, gid)
@@ -350,7 +398,7 @@ fn file_in(system: &impl System, input: &serde_json::Value) -> Result<u32, Failu
         }
         InInput::PublishDirectory { at, publication } => crate::guest_directory::publish(system, &at, publication),
         InInput::CopyDirectory { at, copy } => crate::guest_directory::copy(system, &at, copy),
-        InInput::Directory { at, path, owner } => {
+        InInput::Directory { at, path, owner, require_stopped } => {
             let (true, true, Some(mode)) = (at.valid(), absolute(&path), owner.bits()) else {
                 return Err(invalid("directory"));
             };
@@ -359,15 +407,24 @@ fn file_in(system: &impl System, input: &serde_json::Value) -> Result<u32, Failu
                 Some(kind) => return Err(failed(format!("{path} is a {kind:?}, not a folder"))),
                 None => parent(&at, &path)?,
             }
+            if require_stopped {
+                check_stopped(system, &at)?;
+            }
             at.directory(system, &path, owner.uid, owner.gid, mode).map_err(failed)?;
             if at.kind(system, &path).map_err(failed)? != Some(Kind::Folder) || at.folder(system, &path).map_err(failed)? != (owner.uid, owner.gid, mode) {
                 return Err(failed(format!("{path} read-back")));
             }
             Ok(1)
         }
-        InInput::Absent { at, path, recursive } => {
+        InInput::Absent { at, path, recursive, from_revision } => {
             if !at.valid() || !absolute(&path) {
                 return Err(invalid("absent"));
+            }
+            if let Some(revision) = &from_revision {
+                if recursive {
+                    return Err(invalid("guarded absence"));
+                }
+                return guarded_guest_file(system, &at, &path, Some(revision), None);
             }
             match at.kind(system, &path).map_err(failed)? {
                 None => return Ok(0),
@@ -381,6 +438,160 @@ fn file_in(system: &impl System, input: &serde_json::Value) -> Result<u32, Failu
             Ok(1)
         }
     }
+}
+
+fn ensure_guest_link(
+    system: &impl System,
+    at: &At,
+    path: &str,
+    target: Option<&str>,
+    uid: u32,
+    gid: u32,
+) -> Result<u32, Failure> {
+    use crate::guest;
+    use rustix::fs::{self, AtFlags, FileType, RenameFlags};
+    use rustix::io::Errno;
+    use std::time::Duration;
+
+    if !at.valid() || !crate::bounded(path) || target.is_some_and(|target| {
+        target.is_empty() || target.len() > 4096 || target.contains(['\0', '\n'])
+    }) {
+        return Err(invalid("guest link"));
+    }
+    let (parent, leaf) = guest::split(path).ok_or_else(|| invalid("guest link path"))?;
+    let failed = |detail| Failure::new("file.ensure_failed", detail);
+    let fs_failed = |error: Errno| failed(error.to_string());
+    let query = |argv: &[String]| At::query_local(system, Duration::from_secs(5), argv);
+    let guest = at.guest_with(system, query).map_err(failed)?;
+    let parent = guest.folder(parent).map_err(failed)?.ok_or_else(|| failed("guest link parent is missing".into()))?;
+    let ids = guest.host_ids(crate::Ids { uid, gid, mode: 0 }).map_err(failed)?;
+    let still = || at.still_with(&guest, query).map_err(failed);
+    let stat = || match fs::statat(&parent, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(info) => Ok(Some(info)),
+        Err(Errno::NOENT) => Ok(None),
+        Err(error) => Err(fs_failed(error)),
+    };
+    let current = stat()?;
+    if current.as_ref().is_some_and(|entry| FileType::from_raw_mode(entry.st_mode) != FileType::Symlink) {
+        return Ok(0);
+    }
+    let points = |target: &str| {
+        fs::readlinkat(&parent, leaf, Vec::new()).is_ok_and(|link| link.as_bytes() == target.as_bytes())
+    };
+    if let Some(target) = target {
+        if current.as_ref().is_some_and(|entry| (entry.st_uid, entry.st_gid) == (ids.uid, ids.gid)) && points(target) {
+            return Ok(0);
+        }
+        let temporary = guest::temporary(leaf);
+        fs::symlinkat(target, &parent, temporary.as_str()).map_err(fs_failed)?;
+        let result = (|| {
+            fs::chownat(&parent, temporary.as_str(), Some(rustix::process::Uid::from_raw(ids.uid)),
+                Some(rustix::process::Gid::from_raw(ids.gid)), AtFlags::SYMLINK_NOFOLLOW).map_err(fs_failed)?;
+            still()?;
+            check_link_revision(current.as_ref(), stat()?.as_ref())?;
+            let flags = if current.is_none() { RenameFlags::NOREPLACE } else { RenameFlags::empty() };
+            fs::renameat_with(&parent, temporary.as_str(), &parent, leaf, flags).map_err(fs_failed)
+        })();
+        if result.is_err() {
+            let _ = fs::unlinkat(&parent, temporary.as_str(), AtFlags::empty());
+        }
+        result?;
+        if !points(target) || !stat()?.is_some_and(|entry| (entry.st_uid, entry.st_gid) == (ids.uid, ids.gid)) {
+            return Err(failed("guest link read-back differs".into()));
+        }
+    } else {
+        let Some(current) = current.as_ref() else { return Ok(0) };
+        still()?;
+        check_link_revision(Some(current), stat()?.as_ref())?;
+        fs::unlinkat(&parent, leaf, AtFlags::empty()).map_err(fs_failed)?;
+        if stat()?.is_some() {
+            return Err(failed("guest link is present after removal".into()));
+        }
+    }
+    fs::fsync(&parent).map_err(fs_failed)?;
+    still()?;
+    Ok(1)
+}
+
+fn check_link_revision(before: Option<&rustix::fs::Stat>, after: Option<&rustix::fs::Stat>) -> Result<(), Failure> {
+    let identity = |entry: &rustix::fs::Stat| (entry.st_dev, entry.st_ino, entry.st_ctime, entry.st_ctime_nsec);
+    if before.map(identity) == after.map(identity) {
+        return Ok(());
+    }
+    Err(Failure::new("owned_revision_conflict", "the guest link changed"))
+}
+
+fn check_stopped(system: &impl System, at: &At) -> Result<(), Failure> {
+    let failed = |_| Failure::new("file.guest_state_unmet", "the guest state could not be verified");
+    let state = At::query_local(system, std::time::Duration::from_secs(5), &at.state()).map_err(failed)?;
+    let state: serde_json::Value = serde_json::from_str(&state)
+        .map_err(|_| Failure::new("file.guest_state_unmet", "invalid guest state response"))?;
+    if state["status"] != "Stopped" {
+        return Err(Failure::new("file.guest_state_unmet", "the guest must be stopped before writing"));
+    }
+    Ok(())
+}
+
+fn guarded_guest_file(
+    system: &impl System,
+    at: &At,
+    path: &str,
+    revision: Option<&FileRevision>,
+    desired: Option<(&[u8], &Held)>,
+) -> Result<u32, Failure> {
+    use crate::guest::{self, Entry, Swap, EDIT_BOUND};
+    use std::time::Duration;
+
+    let failed = |detail| Failure::new("file.ensure_failed", detail);
+    let conflict = || Failure::new("owned_revision_conflict", format!("{path} changed outside this render"));
+    if !crate::bounded(path) || desired.is_some_and(|(bytes, _)| bytes.len() > EDIT_BOUND) {
+        return Err(invalid("guarded guest file"));
+    }
+    let revision_ids = revision.map(|value| value.ids().ok_or_else(|| invalid("from_revision"))).transpose()?;
+    let query = |argv: &[String]| At::query_local(system, Duration::from_secs(10), argv);
+    let guest = at.guest_with(system, query).map_err(failed)?;
+    let still = || at.still_with(&guest, query).map_err(failed);
+    let (parent, leaf) = guest::split(path).ok_or_else(|| invalid("path"))?;
+    let Some(folder) = guest.folder(parent).map_err(failed)? else {
+        still()?;
+        return if desired.is_none() { Ok(0) } else { Err(failed(format!("the parent of {path} is missing"))) };
+    };
+    let Some((bytes, wanted)) = desired else {
+        let (Some(revision), Some(ids)) = (revision, revision_ids) else { return Err(invalid("from_revision")); };
+        let ids = guest.host_ids(ids).map_err(failed)?;
+        let entry = conditional::Entry::at(stdfs::File::from(folder), leaf.as_ref());
+        still()?;
+        let changes = conditional::delete_entry(&entry, &revision.sha256, Some(ids))?;
+        still()?;
+        return Ok(changes);
+    };
+    let ids = guest.host_ids(crate::Ids { uid: wanted.uid, gid: wanted.gid, mode: wanted.mode }).map_err(failed)?;
+    let revision_ids = revision_ids.map(|ids| guest.host_ids(ids).map_err(failed)).transpose()?;
+    let read = || guest::read_entry(system, &folder, leaf, EDIT_BOUND).map_err(failed);
+    let matches = |file: &guest::GuestFile| file.links == 1
+        && (file.uid, file.gid, file.mode) == (ids.uid, ids.gid, ids.mode)
+        && file.bytes == bytes;
+    let before = match read()? {
+        Entry::File(file) if matches(&file) => {
+            still()?;
+            return Ok(0);
+        }
+        Entry::Absent if revision.is_none() => None,
+        Entry::File(file) if revision.zip(revision_ids).is_some_and(|(rev, ids)| {
+            (file.uid, file.gid, file.mode, file.links) == (ids.uid, ids.gid, ids.mode, 1)
+                && sha256(&file.bytes) == rev.sha256
+        }) => Some(file),
+        _ => return Err(conflict()),
+    };
+    still()?;
+    let Swap::Replaced(acl) = guest::replace_entry(system, &folder, leaf, bytes, ids, before.as_ref(), EDIT_BOUND).map_err(failed)? else {
+        return Err(conflict());
+    };
+    still()?;
+    if !matches!(read()?, Entry::File(file) if matches(&file) && file.acl == acl) {
+        return Err(conflict());
+    }
+    Ok(1)
 }
 
 /// The bytes and identity of the plain file at `source`, opened without following a link. A source that cannot be read

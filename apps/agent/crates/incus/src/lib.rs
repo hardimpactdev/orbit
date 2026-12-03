@@ -195,7 +195,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // The incus writes are receipt-fenced: an expiry before the target lock settles nothing, and the answer goes back only
         // after its `done` record.
         (9, "incus.acl.ensure", &["incus.acl.ensure_fenced"]),
-        (9, "incus.device.ensure", &["incus.device.ensure_fenced"]),
+        (9, "incus.device.ensure", &["incus.device.ensure_fenced", "incus.device.grow_only"]),
         (9, "incus.volume.ensure", &["incus.volume.ensure_fenced"]),
         // `incus.instance.read` takes `expanded: true`: the type, `ephemeral` and the expanded disk devices.
         (9, "incus.instance.read", &["incus.instance.read_expanded"]),
@@ -214,7 +214,8 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `incus.instance.ensure` takes `config` with `source`: keys set in the copy's create, converged on an existing copy.
         (9, "incus.instance.ensure", &["incus.instance.ensure_config"]),
         // `incus.instance.read` takes `devices: true`: the expanded configuration and every expanded device.
-        (9, "incus.instance.read", &["incus.instance.read_devices"]),
+        (9, "incus.instance.read", &["incus.instance.read_devices", "incus.instance.read_ipv4"]),
+        (9, "incus.instance.read", &["incus.instance.read_last_used_at"]),
         (9, "incus.snapshot.ensure", &["incus.snapshot.ensure_created_at"]),
         // `incus.volume.ensure` takes `take_from` on `present`: a missing volume is first renamed from that one of the same source.
         (9, "incus.volume.ensure", &["incus.volume.ensure_take"]),

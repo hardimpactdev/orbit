@@ -9,7 +9,12 @@ use App\Domain\Engine\RustHostControl;
 use App\Domain\Engine\RustLocalOperation;
 use App\Domain\Fleet\RustFleetReboot;
 use App\Domain\GatewayReleases\RustRetainedRelease;
+use App\Domain\Instances\Deployment\RustHostDeploy;
+use App\Domain\Instances\Deployment\RustRetainedRollback;
+use App\Domain\Instances\Environment\ContainerConnectionEnvironment;
 use App\Domain\Instances\Environment\RustInstanceEnvironmentSync;
+use App\Domain\Instances\Power\InstanceStart;
+use App\Domain\Instances\Power\RustInstanceStart;
 use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Instances\RustInstanceDestroy;
 use App\Domain\Instances\RustInstanceSettlement;
@@ -128,6 +133,22 @@ final readonly class RustEngineWorker
             && ! app(RustInstanceEnvironmentSync::class)->publish($operation)) {
             return true;
         }
+        if ($endpoint === 'event' && $operation->kind === ContainerConnectionEnvironment::Kind
+            && ! app(ContainerConnectionEnvironment::class)->publish($operation)) {
+            return true;
+        }
+        $hostDeploy = $operation->kind === 'instance.deploy' && RustReceiptPlan::owns($operation);
+        if ($endpoint === 'event' && $hostDeploy) {
+            app(RustHostDeploy::class)->prepare($operation);
+            app(RustHostDeploy::class)->pump($operationId);
+        }
+        if ($endpoint === 'event' && $operation->kind === 'instance.rollback' && RustReceiptPlan::owns($operation)) {
+            app(RustRetainedRollback::class)->prepare($operation);
+        }
+        if ($endpoint === 'event' && $operation->kind === InstanceStart::Kind && RustReceiptPlan::owns($operation)
+            && ! app(RustInstanceStart::class)->prepare($operation)) {
+            return true;
+        }
         if ($endpoint === 'event' && ($payload['subject'] ?? null) === 'orbit.engine.deadline') {
             app(RustInstanceSettlement::class)->observePowerJournal($operationId, $operation->kind);
             if ((RustHostControl::owns($operation) || RustNodeSshPlan::owns($operation)) && ! $operation->status->terminal()) {
@@ -141,6 +162,9 @@ final readonly class RustEngineWorker
             app(TaskRustForge::class)->prepare($operation);
         }
         $this->deliver($socket, $endpoint, $payload, $this->deliveryTimeout($operation));
+        if ($hostDeploy && ($endpoint !== 'event' || $operation->current_step !== 'project-script')) {
+            app(RustHostDeploy::class)->pump($operationId);
+        }
         if (RustInstanceDestroy::owns($operation)) {
             while (app(RustInstanceDestroy::class)->resolveWithdrawal($operationId)) {
                 $this->deliver($socket, 'event', ['subject' => 'orbit.engine.start', 'operation' => $operationId]);

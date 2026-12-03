@@ -2,6 +2,7 @@
 
 use serde::Deserialize;
 use serde_json::Value;
+use std::time::Duration;
 
 use crate::{Failure, Incus, System};
 
@@ -12,8 +13,8 @@ struct StopInput {
     name: String,
 }
 
-/// Stops a running copy, as Swamp's `stop` phase does after a failed create: `incus stop --timeout 30`. A copy that is not
-/// running, or no longer exists, is left as it is. Answers how many changes it made.
+/// Stops a running copy with a 30-second graceful shutdown, then forces it off if it remains running.
+/// A copy that is not running, or no longer exists, is left as it is.
 ///
 /// # Errors
 ///
@@ -24,10 +25,25 @@ pub fn stop(system: &impl System, input: &Value) -> Result<u32, Failure> {
         return Err(Failure::new("instance.stop_input_invalid", "project or name is not a name"));
     }
     let incus = Incus { system, code: "instance.stop_failed" };
-    let copy = incus.query(&format!("/1.0/instances/{}?project={}", input.name, input.project))?;
-    if copy.as_ref().and_then(|copy| copy.get("status")).and_then(Value::as_str) != Some("Running") {
+    let url = format!("/1.0/instances/{}?project={}", input.name, input.project);
+    let read = || incus.query(&url);
+    if !read()?.is_some_and(|copy| copy["status"] == "Running") {
         return Ok(0);
     }
-    incus.change(&["--project", &input.project, "stop", "--timeout", "30", &input.name])?;
+    let run = |seconds, flags: &[&str]| {
+        let argv = [crate::INCUS, "--project", &input.project, "stop"]
+            .into_iter().chain(flags.iter().copied()).chain([input.name.as_str()])
+            .map(str::to_owned).collect::<Vec<_>>();
+        system.run_for(Duration::from_secs(seconds), &argv, None)
+    };
+    if let Err(detail) = run(32, &["--timeout", "30"]) {
+        match read()?.as_ref().and_then(|copy| copy["status"].as_str()) {
+            None | Some("Stopped") => {}
+            Some("Running" | "Stopping") => {
+                run(15, &["--force"]).map_err(|detail| Failure::new(incus.code, format!("forced stop failed: {detail}")))?;
+            }
+            _ => return Err(Failure::new(incus.code, format!("graceful stop failed: {detail}"))),
+        }
+    }
     Ok(1)
 }

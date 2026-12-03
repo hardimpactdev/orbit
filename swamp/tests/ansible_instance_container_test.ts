@@ -595,6 +595,30 @@ Deno.test({
 });
 
 Deno.test({
+  name: "container checkout waits for guest exec and shutdown forces a wedged guest",
+  ignore: !hasAnsible,
+  fn() {
+    const f = fixture();
+    try {
+      const setup = f.phases(["container", "workspace", "fetch"]);
+      assert(setup.ok, setup.output);
+      Deno.writeTextFileSync(`${f.folder}/state.json`, JSON.stringify({ ...f.state(), checkout_probe_failures: 2 }));
+      const checkout = f.run("checkout");
+      assert(checkout.ok, checkout.output);
+      assertEquals(f.state().checkout_probe_failures, 0);
+      assertEquals(f.workspace("rev-parse", "HEAD"), git(f.source, "rev-parse", "HEAD"));
+
+      Deno.writeTextFileSync(`${f.folder}/state.json`, JSON.stringify({ ...f.state(), graceful_stop_fails: true }));
+      const stopped = f.run("stop");
+      assert(stopped.ok, stopped.output);
+      assertEquals(f.state().containers["instance-7"].status, "Stopped");
+    } finally {
+      f.cleanup();
+    }
+  },
+});
+
+Deno.test({
   name: "a deployment checks out the branch's new commit, seeds it and deletes the older seed",
   ignore: !hasAnsible,
   fn() {

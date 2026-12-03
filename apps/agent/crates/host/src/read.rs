@@ -71,6 +71,13 @@ struct Entries {
     after: Option<String>,
 }
 
+/// A bounded glob for immediate children of a running guest directory.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestEntries {
+    pattern: String,
+}
+
 /// What `entries` adds. A symlink's `target` is the stored text. A directory's `names` are its own names, at most `limit`,
 /// sorted. `truncated` is a target or a directory that does not fit. `absent` is any other type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -120,6 +127,27 @@ pub enum Read {
         /// A line starts with the requested prefix.
         found: bool,
     },
+    /// One guest entry checked for a supplied byte prefix, with no file content in the answer.
+    #[serde(rename = "present")]
+    Prefix {
+        /// Filesystem entry type.
+        #[serde(rename = "type")]
+        kind: &'static str,
+        /// Digest of a regular file.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
+        /// Digest of the stored target of a symlink.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        link_sha256: Option<String>,
+        /// Numeric owner in the guest.
+        uid: u32,
+        /// Numeric group in the guest.
+        gid: u32,
+        /// Octal permission bits.
+        mode: String,
+        /// Whether a regular file starts with the requested bytes.
+        prefix_matches: bool,
+    },
     /// Something is at the path.
     Present {
         /// `file`, `directory`, `symlink`, `fifo`, `socket`, `char_device` or `block_device`.
@@ -162,6 +190,12 @@ pub enum Read {
         kind: &'static str,
         /// Only direct names or a stored symlink target.
         listing: Listing,
+    },
+    /// Immediate matching names under a running guest directory.
+    #[serde(rename = "present")]
+    GuestEntries {
+        /// Matched names, sorted and never truncated.
+        names: Vec<String>,
     },
     /// Something is at the path inside an instance (`at`): `file`, `directory` or `symlink`, the entry itself. Only a plain
     /// file has a digest, owner, group and mode, which no `incus file` subcommand reads for a folder or a link.
@@ -235,6 +269,27 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
             return Err(invalid("line_prefix: a bounded path and prefix"));
         }
         return guest_line_prefix(system, at, &path, &line_prefix);
+    }
+    if let Some(prefix) = input.get("prefix") {
+        let at = at.as_ref().filter(|_| input.as_object().is_some_and(|fields| fields.len() == 2));
+        let path = input["path"].as_str().filter(|path| crate::bounded(path));
+        let prefix = prefix.as_str().filter(|prefix| !prefix.is_empty() && prefix.len() <= 256);
+        let (Some(at), Some(path), Some(prefix)) = (at, path, prefix) else {
+            return Err(invalid("prefix requires a guest file path and 1 to 256 bytes"));
+        };
+        return guest_prefix(system, at, path, prefix.as_bytes());
+    }
+    if let Some(entries) = input.get("guest_entries") {
+        let path = input.get("path").and_then(serde_json::Value::as_str);
+        let at = at.as_ref().filter(|_| input.as_object().is_some_and(|fields| fields.len() == 2));
+        let (Some(at), Some(path)) = (at, path.filter(|path| crate::bounded(path))) else {
+            return Err(invalid("guest_entries requires a guest directory path alone"));
+        };
+        if !entries.is_object() {
+            return Err(invalid("guest_entries is an object"));
+        }
+        let entries: GuestEntries = parse(entries)?;
+        return read_guest_entries(system, at, path, &entries.pattern);
     }
     if let Some(revision) = input.get("link_revision") {
         let path = input.get("path").and_then(serde_json::Value::as_str);
@@ -355,6 +410,45 @@ fn guest_line_prefix(system: &impl System, at: &At, path: &str, prefix: &str) ->
     }
 }
 
+fn guest_prefix(system: &impl System, at: &At, path: &str, prefix: &[u8]) -> Result<Read, Failure> {
+    use rustix::fs::{fstat, readlinkat, FileType};
+    use std::time::Duration;
+
+    let failed = || Failure::new("file.read_failed", "cannot inspect the named guest path");
+    let query = |argv: &[String]| At::query_local(system, Duration::from_secs(10), argv);
+    let guest = at.guest_with(system, query).map_err(|_| failed())?;
+    let Some(entry) = guest.entry_across_mounts(path).map_err(|_| failed())? else {
+        at.still_with(&guest, query).map_err(|_| failed())?;
+        return Ok(Read::Absent);
+    };
+    let info = fstat(&entry).map_err(|_| failed())?;
+    let kind = FileType::from_raw_mode(info.st_mode);
+    let link_sha256 = if kind == FileType::Symlink {
+        let target = readlinkat(&entry, "", Vec::new()).map_err(|_| failed())?;
+        Some(crate::sha256(target.as_bytes()))
+    } else {
+        None
+    };
+    let (sha256, prefix_matches) = if kind == FileType::RegularFile {
+        let file = stdfs::File::options().read(true).custom_flags(NONBLOCK | NOATIME)
+            .open(format!("/proc/self/fd/{}", entry.as_raw_fd())).map_err(|_| failed())?;
+        let mut bytes = Vec::new();
+        file.take(STAGED).read_to_end(&mut bytes).map_err(|_| failed())?;
+        if bytes.len() as u64 >= STAGED {
+            return Err(failed());
+        }
+        (Some(crate::sha256(&bytes)), bytes.starts_with(prefix))
+    } else {
+        (None, false)
+    };
+    let (uid, gid) = guest.guest_ids(info.st_uid, info.st_gid).map_err(|_| failed())?;
+    at.still_with(&guest, query).map_err(|_| failed())?;
+    Ok(Read::Prefix {
+        kind: crate::guest::kind_name(kind), sha256, link_sha256, uid, gid,
+        mode: format!("{:04o}", info.st_mode & 0o7777), prefix_matches,
+    })
+}
+
 /// A sealed range inside a verified local container ([`At::guest`]): the parent folder opens from the init's root with no
 /// link on the way and no mount crossed, and the entry itself is read with [`crate::guest::read_plain`], never followed and
 /// only as a regular file of at most 1 MiB, so a link, device, FIFO or folder at the path is refused and nothing else is read.
@@ -468,6 +562,34 @@ fn read_node(system: &impl System, shown: &str, range: Option<&Range>, guard: Op
 
 /// The Node path with `entries`: a symlink answers its stored target, a directory its own names up to `limit`, and any
 /// other type answers the listing absent. The open does not follow a final link, and a name is never joined onto the path.
+fn read_guest_entries(system: &impl System, at: &At, path: &str, pattern: &str) -> Result<Read, Failure> {
+    const LIMIT_SECONDS: u32 = 10;
+    const MAX_BYTES: usize = 32 * 1024;
+    if !one_name(pattern) || pattern.contains(['\n', '\r']) {
+        return Err(invalid("guest_entries pattern: one name glob"));
+    }
+    let limit = std::time::Duration::from_secs(u64::from(LIMIT_SECONDS));
+    let argv = crate::strings(&[
+        "/usr/bin/find", path, "-mindepth", "1", "-maxdepth", "1", "-name", pattern, "-printf", "%f\\0",
+    ]);
+    let answer = system.exec_bounded(LIMIT_SECONDS, &at.exec_local(limit, &argv), MAX_BYTES)
+        .map_err(|detail| Failure::new("file.read_failed", detail))?;
+    if answer.code != Some(0) {
+        return Err(Failure::new("file.read_failed", "guest directory enumeration failed"));
+    }
+    let names = String::from_utf8(answer.stdout)
+        .map_err(|_| Failure::new("file.read_failed", "guest directory has a non-UTF-8 name"))?;
+    if !names.is_empty() && !names.ends_with('\0') {
+        return Err(Failure::new("file.read_failed", "guest directory enumeration is incomplete"));
+    }
+    let mut names: Vec<_> = names.split_terminator('\0').map(str::to_owned).collect();
+    if names.iter().any(|name| !one_name(name)) {
+        return Err(Failure::new("file.read_failed", "invalid guest directory entry"));
+    }
+    names.sort_unstable();
+    Ok(Read::GuestEntries { names })
+}
+
 fn read_listed(system: &impl System, shown: &str, entries: &Entries) -> Result<Read, Failure> {
     let failed = |error: std::io::Error| Failure::new("file.read_failed", format!("{shown}: {error}"));
     let path = system.path(shown);

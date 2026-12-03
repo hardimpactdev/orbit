@@ -511,6 +511,8 @@ Each task copy receives `ORBIT_COPY_KEY` and `ORBIT_COPY_API` so it can call the
 
 Container Schedule mutations require a running guest and return `schedule.target_inactive` for a stopped or sleeping Instance. Sleep refuses while a Schedule operation is applying unit changes or submitting a manual trigger. Work already started by a Schedule does not hold that admission fence. The service uses the workspace account and environment. Managed sleep stops its timer before freezing the guest. Managed wake re-arms enabled recurring timers after thaw, so elapsed calendar slots stay skipped. [Container timers](/reference/schedules#container-timers)
 
+Container checkout waits for the guest to accept a command before it touches the workspace. A guest that stays unavailable fails with `instance.container_checkout_not_ready`.
+
 Idle development containers sleep by freezing and reclaiming memory to swap (via either the [Rust executor](/reference/executor#rust-sleep-and-discard) when signed power is enabled or the [Python power helper](/reference/prepared-restore)).
 
 ### The Node resumes a frozen container
@@ -548,6 +550,8 @@ The nested Gateway's Swamp Club key is delivered during the `start` phase of `St
 ### A stopped nested-fleet clone starts
 
 Starting a stopped nested-fleet clone (`instance.start`) boots the outer container, verifies fleet rules, and brings up all three inner Nodes and the operator tunnel.
+
+The boot installs the recorded server drop-in before the container starts. Orbit waits for FrankenPHP and the boot-enabled Processes to be active with no systemd job pending before it removes the asleep marker.
 
 ### Reset
 

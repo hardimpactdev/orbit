@@ -598,6 +598,14 @@ fn checkout_input() -> Value {
 }
 
 #[test]
+fn checkout_refuses_an_unready_guest_before_any_git_command() {
+    let fake = Fake::new(&[("/usr/bin/true", Err("Instance is not running"))]);
+    let failure = crate::checkout::wait_for_guest(&fake, "orbit-instances", "instance-12", || {}).expect_err("not ready");
+    assert_eq!(failure.code, "instance.container_checkout_not_ready");
+    assert_eq!(fake.calls(), vec!["--project orbit-instances exec instance-12 -- /usr/bin/true"; 10]);
+}
+
+#[test]
 fn a_checked_out_workspace_only_gets_its_env_merged() {
     let fake = Fake::new(&[
         (
@@ -1337,6 +1345,16 @@ fn a_failed_creates_copy_stops_and_stays() {
             Ok(0)
         );
     }
+}
+
+#[test]
+fn a_failed_graceful_cli_stop_falls_back_to_force() {
+    let fake = Fake::new(&[
+        ("query /1.0/instances/instance-12?", Ok(json!({"status": "Running"}))),
+        ("stop --timeout", Err("shutdown timed out")),
+    ]);
+    assert_eq!(stop(&fake, &json!({"project": "orbit-instances", "name": "instance-12"})), Ok(1));
+    assert_eq!(fake.calls().last().map(String::as_str), Some("--project orbit-instances stop --force instance-12"));
 }
 
 fn nested_start(copy: &Value, volume: &Value) -> Fake {

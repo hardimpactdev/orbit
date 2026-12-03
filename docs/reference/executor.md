@@ -183,6 +183,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `git.blob.read` | A UTF-8 byte range from one regular blob at a full commit ID | Built ([contract](#read-a-blob-at-a-pinned-commit)) | Retained Gateway release compatibility reads |
 | `git.bundle.ensure` | One bundle file of one ref, written on the Node from a local or guest repository | Built ([the git family](#the-git-family)) | The bundle export of `instance.sync_base` |
 | `git.checkout` | The branch of one work tree: checked out, renamed, reset or cleaned | Built | `instance.checkout`, the branch rename of `instance.names` |
+| `git.cleanup_entry` | One untracked worktree entry: remove it or make its directory writable | Built | Host checkout cleanup |
 | `git.config.ensure` | One key of a user's global Git configuration, present with its values or absent | Built ([the git family](#the-git-family)) | The global `safe.directory` and the missing `user.name` and `user.email` of `instance.create`'s checkout |
 | `git.config.read` | Whether one guest account has a nonblank global Git identity setting | Built ([the git family](#the-git-family)) | Verify the guest Git identity after Instance completion |
 | `git.export.scan` | Whether one repository's outgoing objects hold a named source value or a private key, read only | Built ([the git family](#the-git-family)) | The outgoing-object check that runs before a publish token is minted |
@@ -190,12 +191,14 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `git.history.read` | Answers about one repository's commit graph, read only | Built ([the git family](#the-git-family)) | The graph reads of `instance.sync_base` and `instance.work_read` |
 | `git.ref.ensure` | One ref, set only from an expected old value, or absent | Built | The ref moves of `instance.sync_base` and `instance.clear_base` |
 | `git.ref.push` | Fast-forward one HTTPS remote branch under an expected-head lease | Built ([contract](#push-one-remote-git-branch)) | |
+| `git.tree.read` | One commit’s directory paths as paginated hex-encoded bytes | Built ([contract](#the-git-family)) | The target tree read of `instance.deploy` |
 | `git.worktree.read` | The state of one work tree, read only | Built | `instance.work_read`, the evidence reads of `instance.sync_base` |
 | `hostname.ensure` | The host name of the machine the executor runs on: the kernel's and `/etc/hostname` | Built; [its contract](#the-host-name) | The host name steps of `instance.start` and `instance.names` |
 | `http.local_bearer.read` | One status from a local IPv4 endpoint using a protected bearer credential | Built | Local credential-backed guard checks |
 | `http.probe` | One HTTP answer, read with a bounded wait and a typed expectation, on the Node or in one Incus instance's network namespace (feature `http.probe.at`) | Built | The Caddy read-back of `route.withdraw_site`; the readiness waits of `instance.t3` and `instance.fleet_ready` |
 | `incus.acl.ensure` | One network ACL | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.acl.read` | One network ACL: its owner, description, configuration, rules, users and ETag, or its absence, read only | Built; [its contract](#incusaclread) | The read a flow takes before it writes that ACL |
+| `incus.bridge_endpoint.ensure` | One network ACL endpoint and its confirmed generation record | Built | Shared bridge endpoint admission |
 | `incus.config.ensure` | Sets the given keys on one existing instance and does not clear omitted keys | Built; [its contract](#incusconfigensure) | The `environment.NO_PROXY` and `environment.no_proxy` keys `instance.node_service_detach` sets on a running instance |
 | `incus.device.ensure` | One device of one Incus instance | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.instance.ensure` | One Incus instance: copied from a snapshot, running, stopped or absent. Features: a forced stop from `Frozen` (`incus.instance.stop_frozen`), a socket inside a root (`incus.socket_root`), `config` (`incus.instance.ensure_config`), [the id-map shift](#the-id-map-shift) (`incus.instance.unshift`) | Built; [its contract](#the-incus-family) | The copy in `instance.clone`, `instance.start`, `instance.stop`, the removal in `instance.destroy`, the guest starts of `instance.fleet_ready` |
@@ -215,6 +218,8 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `ipv4.address.ensure` | One IPv4 host address on an owned veth in a pinned namespace | Built | Give a private network witness its source address |
 | `ipv4.route.ensure` | One direct IPv4 host route or an on-link default route in a pinned namespace | Built | Establish the private witness path and its bridge return route |
 | `json.ensure` | Keys of one JSON file, each present with a value or absent | Built | The JSON merges of `instance.prepare` |
+| `laravel.config.cache` | One existing Laravel configuration cache in a running local guest | Built | Retained release preparation |
+| `laravel.config.clear` | One Laravel application's configuration cache in a running local guest | Built | The best-effort configuration clear before refreshing a guest web unit |
 | `machine.boot.read` | The kernel boot id of the machine the executor runs on | Built; [its contract](#the-machine-boot-id) | The boot-id read of `fleet.reboot` |
 | `machine.kernel.read` | The running kernel release of the machine | Built; [its contract](#the-machine-boot-id) | Fleet reboot assessment |
 | `machine.reboot` | One reboot of that machine, once for the step reference its order carries | Built; [its contract](#the-machine-boot-id) | The reboot of `fleet.reboot` |
@@ -224,10 +229,12 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `mysql.restore` | One MySQL database replaced from a snapshot file | Built | The database install of `instance.clone` |
 | `mysql.role.ensure` | One MySQL role, present or absent | Built | The owner of `database.create` and `database_user.create` |
 | `netns.ensure` | One privately owned Linux network namespace pin, present or absent | Built | Isolate a network path observation |
+| `nft.chain.read` | Compare the base policy and first rule of one inet chain in a guest | Built; [its contract](#one-nftables-table) | The nested app-account guard |
 | `nft.counter.read` | The anonymous counters on the rules of one nftables table, read only | Built; [its contract](#one-nftables-table) | The counter reads of the model forwarder |
 | `nft.table.ensure` | One inet nftables table: present with its typed sets, chains and rules, or absent | Built; [its contract](#one-nftables-table) | The nftables tables of the model forwarder and the instance egress proxy |
 | `package.ensure` | One Debian package at one exact version, or absent | Built; [its contract](#one-debian-package) | The pinned apt install and removal of `tool.install`, `tool.update`, `tool.remove` and `tool.converge` |
 | `package.read` | Read one Debian package coordinate and hold state. | Built ([contract](#conditional-files-and-apt-observations)) | |
+| `php.extensions.read` | The loaded extensions of one pinned PHP CLI in a local guest | Built ([contract](#reading-a-guest-executable)) | The PHP verification of `instance.rollback` |
 | `php.version.read` | Run the nominated PHP CLI with `-v` as a non-root account in one verified guest. | Built; [its contract](#bounded-host-reads) | Check the PHP runtime for composed Instance completion |
 | `phpactor.index.ensure` | Build one Phpactor index in a verified local guest, with checked `user`, `uid`, `gid` and `home`, and the account's supplementary groups. | Built | The Phpactor build of `instance.php_index` |
 | `platform.read` | Host OS release and machine architecture | Built ([contract](#host-identity-and-network-checks)) | Platform check of `node.converge` |
@@ -253,6 +260,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `postgres.role.read` | One PostgreSQL role in one exact container run | Built | |
 | `postgres.row.update` | One integer column of one PostgreSQL row in one exact container run | Built | |
 | `postgres.schema_acl.read` | One PostgreSQL schema and its bounded relation inventory | Built | |
+| `program.version.read` | The version of one executable on a read-only mount in a guest, read as the admitted account | Built | The pinned server version read of `instance.server_switch` |
 | `proof.noop` | Nothing: it proves the order path | Built | |
 | `resolved.link.ensure` | The DNS servers, routing domains and default-route flag of one link | Built; [its contract](#one-resolved-link) | The live resolver settings of `fleet.peer_dns` |
 | `resolved.query.read` | The link used by one uncached DNS lookup | Built ([contract](#host-identity-and-network-checks)) | Verify split resolution of `fleet.peer_dns` |
@@ -279,6 +287,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `t3.thread.send` | Dispatch one identified message to an idle guest thread at the admitted settings | Built ([contract](#guest-t3-thread-actions)) | |
 | `tcp.connect.read` | One TCP handshake from an explicit local address | Built | Witness-side reachability of a single endpoint |
 | `tcp.listen.read` | The listeners on one address or one port, read only, at most 32 | Built | The listening socket a caller reads before it binds |
+| `tcp.send_queue.read` | Queued send bytes on one local guest TCP port | Built ([contract](#reading-a-guest-tcp-send-queue)) | The former live response drain of `instance.rollback` |
 | `tls.ensure_csr` | One private key and its signing request | Built; its folder, owner, modes and certificate subject arrive in the input (feature `tls.csr_input`) | |
 | `ufw.ensure_rule` | One ufw rule, port or route; with the tuple fields its full tuple, owned by its exact comment (feature `ufw.ensure_rule_tuple`); receipt-fenced (feature `ufw.ensure_rule_fenced`); with a deny, a CIDR and a position (feature `ufw.ensure_rule_placed`) | Built; [its contract](#the-firewall-family) | The `ufw route allow` call inside `instance.clone`; the rule removals of `instance.destroy` |
 | `ufw.rule.list` | The ufw rules whose comment starts with one prefix, each a typed rule or unaddressable, read only | Built; [its contract](#the-firewall-family) | The rule list of `instance.destroy` |
@@ -555,6 +564,8 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `file.line.ensure` | Path, `state` `present` or `absent`, exactly one of `line` (with an optional `key`, `existing` or `first_key`), `key` alone when absent, and `block`; optional `from_sha256` and `at` (feature `file.line.ensure_at`) | See [One line of a file](#one-line-of-a-file). |
 | `dotenv.ensure` | Path, the user who must own the file, and key/value pairs; optionally `at` (feature `dotenv.ensure_at`) | Replaces each named key and copies a value as text. See below. |
 | `json.ensure` | Path, owner and mode, and `keys`: each a `pointer` with `state` `present` and a `value`, or `absent`; optionally `at` (feature `json.ensure_at`) | Sets or removes each key, writes a changed file as `file.ensure` does, and reads it back. See below. |
+| `laravel.config.cache` | Guest `at`, absolute `application` and `php` paths, non-root `user`, and `timeout_seconds` from 1 to 30 | Refreshes an existing `bootstrap/cache/config.php` with `artisan config:cache --no-interaction` as that account. A missing cache returns zero changes. An unsuccessful refresh fails with `laravel.config_cache_failed`. |
+| `laravel.config.clear` | Guest `at`, absolute `application` and `php` paths, non-root `user`, and `timeout_seconds` from 1 to 30 | Runs `artisan config:clear` as that account with its supplementary groups. Skips missing executables or artisan files. Reports zero changes and omits command output. |
 | `machine.boot.read` | No fields | Reads `/proc/sys/kernel/random/boot_id` and answers `{"boot_id"}`. Changes nothing. See [The machine boot id](#the-machine-boot-id). |
 | `machine.kernel.read` | No fields | Reads `/proc/sys/kernel/osrelease` and answers `{"release"}`. Changes nothing. |
 | `machine.reboot` | `marker`, one absolute path | Writes the order's `operation` value and the current boot id, syncs that file, then runs `/usr/bin/systemctl reboot` once for that step. See [The machine boot id](#the-machine-boot-id). |
@@ -564,6 +575,7 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `mysql.restore` | The session fields, `server`, `connection`, `database`, `source`, `path` and `sha256` | Replaces that database after the digest, engine, server, connection and source match. See [Databases](#databases). |
 | `mysql.role.ensure` | The session fields, `role`, `state`, and `credential_file` when `present` | Creates the account locked, installs that credential, then unlocks it, or drops it. See [Databases](#databases). |
 | `netns.ensure` | Absolute pin path, owner, state and optional prior identity | Claims or removes one owned namespace pin. See [Network observation](#network-observation). |
+| `nft.chain.read` | Guest `at`, inet `table`, `chain`, and the expected numeric `base` and `first_rule` lines | Reports `{"matched":true}` only when both lines match in order. Other rule text stays on the Node. |
 | `nft.counter.read` | `family` `inet` and `table` | Reads the anonymous counters of that table and answers `{"counters": [{"chain", "rule", "packets", "bytes"}]}`. See [One nftables table](#one-nftables-table). |
 | `nft.table.ensure` | `family` `inet`, `table`, and `state` `present` or `absent`. Present adds `chains` and may add `sets` | Converges that one table, or deletes it. A repeat answers `0`. See [One nftables table](#one-nftables-table). |
 | `package.ensure` | `package`, and `state` `present` with one `version` or `absent` | Reads the installed version with `dpkg-query`, installs or removes only that package, and reads it back. See [One Debian package](#one-debian-package). |
@@ -573,6 +585,7 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `postgres.grant.ensure` | The session fields, `database`, `role`, `state`, and for `present` a `privileges` list | Grants or revokes that privilege set and reads it back. See [Databases](#databases). |
 | `postgres.restore` | The session fields, `server`, `connection`, `database`, `source`, `path` and `sha256` | Replaces that database after the digest, engine, server, connection and source match. See [Databases](#databases). |
 | `postgres.role.ensure` | The session fields, `role`, `state`, and optional `expected_role` | Creates the role, changes its rights only when `expected_role` matches, or drops it. See [Databases](#databases). |
+| `program.version.read` | Guest `at`, `trusted_root`, executable `path`, account `home`, `uid`, `gid`, and `budget_seconds` from 1 to 30 | Runs `--version` as that account from the verified read-only mount. Returns one version line, up to 512 bytes. |
 | `ca.trust.ensure` | A `<name>.crt`, exactly one PEM certificate and its owner and mode, or `absent` | Places a certificate that openssl reads in `/usr/local/share/ca-certificates/` and runs the plain updater after a change |
 | `systemd.manager.ensure` | `reloaded: true` and `budget_ms` from 1 s to 300 s; optionally `files` (feature `systemd.manager.ensure_files`) | Reads `NeedDaemonReload` for units in memory, and one `yes`, or an unrecorded nonce for an omitted unit, runs `daemon-reload` once. A repeat answers 0. See [The systemd manager](#the-systemd-manager). |
 | `systemd.unit.ensure` | Unit, `enabled`, `state` `running` or `stopped`, and `budget_ms` from 1 s to 300 s; with `strict` (features `systemd.unit.strict` and `systemd.unit.strict_parity`) also `report`, `final_stop` and an absent `state`, and `at` (feature `systemd.unit.ensure_at`, [Row 2 options](#row-2-options)); `reset_failed` (feature `systemd.unit.ensure_reset_failed`); `try_restart` with `from_invocation` (feature `systemd.unit.ensure_try_restart`) | Reads the unit with `systemctl show`, changes only what differs, reads it back; an unreadable unit fails. See below for `strict`, and [The systemd manager](#the-systemd-manager) for `reset_failed` and `try_restart`. |
@@ -1130,6 +1143,7 @@ Both actions validate the typed input before the first `nft` command. Invalid in
 | `nft.ensure_failed` | `nft` or `getent` fails, or the check refuses the script |
 | `nft.not_converged` | The table read back is not the one asked for, or a deleted table is still there |
 | `nft.table_absent` | `nft.counter.read` names a table that is not there |
+| `nft.chain_read_failed` | The executor could not read a complete numeric listing of the named guest chain |
 | `nft.counter_read_failed` | The counter read fails, or the table has more than 256 counters |
 
 The commands are fixed in Rust. The order carries no script, no `nft` argument and no ruleset text. Each `nft` command runs within 10 seconds on `PATH=/usr/sbin:/usr/bin:/sbin:/bin`.
@@ -1366,6 +1380,8 @@ The `systemd.manager.ensure_force` feature accepts `force: true` with `reloaded:
 `systemd.manager.ensure` converges the one systemd manager on the machine. The input is `{"reloaded": true, "budget_ms"}`, and optionally `files` (feature `systemd.manager.ensure_files`). `budget_ms` is from 1 s to 300 s, and each `systemctl` call may take that long. `reloaded: false`, `null`, a missing field, a null `files` or any other shape fails `host.input_invalid` before a call.
 
 The read is `systemctl show --property=Id --property=NeedDaemonReload -- '*'`. It lists units the manager already holds. Every unit's `NeedDaemonReload` is `yes` or `no`. `yes` means that unit's file changed since the manager loaded it, or that an enable or disable left the manager's unit-file state outdated, which systemd then reports on every unit. Any other line, or a show with no such line, fails `manager.ensure_failed`.
+
+With `force: true` and `at` naming a local Incus guest (feature `systemd.manager.ensure_force_at`), the action verifies that the guest is running, runs a bounded `systemctl daemon-reload` inside it, and requires a successful exit. The `files` marker mode is available on the host.
 
 | Answer | When |
 | --- | --- |
@@ -1717,6 +1733,16 @@ The `stdin` object names the `recipient` public-key digest, `command_sha256`, an
 
 `systemd.transient.exec.stop` takes the same identity as the read, with a required invocation ID and a budget of 3,000 to 300,000 ms. It refuses to stop a pending or mismatched invocation. It verifies quiescence after the manager completes the stop. Each launch must have its own service name and keep that name under the same fence through retirement.
 
+#### Reading a guest TCP send queue
+
+`tcp.send_queue.read` takes `at`, `port` and `budget_seconds` from 1 to 10 seconds. It answers `pending` when a connected or closing socket holds queued send bytes and `drained` when the complete read finds none. The read excludes listening and time-wait sockets. An unreadable table fails with `tcp.send_queue.read_failed`.
+
+#### Reading a guest executable
+
+`program.version.read` and `php.extensions.read` each take `at`, `trusted_root`, `path`, `home`, `uid`, `gid` and `budget_seconds`. The bound is 1 to 30 seconds. The path must resolve within a root-owned, read-only guest mount. The executor verifies the guest and executable before and after the call. The account must have a nonzero UID and GID.
+
+`program.version.read` runs `--version` on `conn-server` or `t3` and returns one line in `version`. `php.extensions.read` runs the pinned `php -m` and returns the loaded module names in `extensions`. Names are lowercase, sorted and unique. An unverified answer fails with `program.version_unreadable` or `php.extensions_unreadable`, respectively.
+
 #### systemd.unit.read and restart parity
 
 `systemd.unit.exec_start.read` takes `unit`, `address_option` such as `--host`, and `budget_ms` up to 20,000. It reads the loaded systemd service's typed `ExecStart` property over the system bus and requires one command with exactly one numeric IP argument matching that option. It returns `{"program", "address"}` and keeps other arguments private.
@@ -1789,9 +1815,11 @@ A failed write, read-back or validation puts every file back to its recorded pri
 
 #### Staged Caddy publication
 
+A Node that reports `config.apply_guarded_link` accepts one `guarded_link` in the configuration set. Supply its absolute `path`, desired `target`, the prior link-text digest `from_link_sha256`, and the numeric owner `uid` and `gid`. The executor checks the configuration lock’s owner and inode before it reads the existing link. After the files validate, it replaces the link before loading the units. The recovery record keeps the prior link target with the prior file bytes, so a failed load or replay restores both before reloading the previous configuration.
+
 A Node that reports `config.caddy_staged_publication` accepts a `config.apply` order with a single member, `caddy_publication`. This form manages one Caddyfile. The order supplies the absolute live `path`, an absolute sibling `lock`, a `content` blob, an `owner` with mode `0640`, a `validator_user`, a service `unit` and a `replace` policy. The containing folder must belong to the requested file owner and allow writes only by its owner.
 
-The `guard` is `{"state":"absent"}`, `{"state":"present","type":"file","sha256":"…"}` or `{"state":"present","type":"symlink","link_sha256":"…"}`. Send `link_revision: true` with only the Node `path` to `file.read` to obtain the digest of a symlink's stored target. This read leaves the link and its referent untouched.
+The `guard` is `{"state":"absent"}`, `{"state":"present","type":"file","sha256":"…"}` or `{"state":"present","type":"symlink","link_sha256":"…"}`. A Node that reports `file.read_link_revision` accepts `link_revision: true` with only the Node `path` to `file.read` to obtain the digest of a symlink's stored target. This read leaves the link and its referent untouched.
 
 Under the lock, publication accepts the guarded revision or a regular file that already has the desired digest, owner and mode. It validates a reserved sibling with the fixed Caddy validator, checks the candidate and live revision again, and promotes by rename. `replace: "if_different"` preserves an already matching inode. `replace: "always"` promotes the validated file even when its bytes and metadata match. Both policies reload the named unit and verify the installed inode, bytes and metadata. The answer counts promotions.
 
@@ -1853,6 +1881,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | Feature | Action | Input it admits |
 | --- | --- | --- |
 | `account.ensure_assigned` | `account.ensure` | `assign` when a uid or gid is omitted, and `state: group` for one standalone group |
+| `account.ensure_guest_member` | `account.ensure` | `state: member` adds one local guest user to a group. The executor pins both IDs against NSS and reads back the membership. |
 | `posix.acl.tree` | `posix.acl.ensure` | `scope: tree`, one entry over one folder tree |
 | `posix.acl.tree_options` | `posix.acl.ensure` | The tree options `mask`, `owner` and `walk` |
 | `posix.acl.tree_hard_links` | `posix.acl.ensure` | `hard_links: change` |
@@ -1874,7 +1903,12 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `http.probe.expect` | `http.probe` | `method: "HEAD"`, `status`, `ca` and `resolve` |
 | `http.probe.status_mode` | `http.probe` | Final HTTP status policy `"any"` or `"non5xx"` |
 | `file.read_at` | `file.read` | `at`: the path inside one Incus instance, read through `incus file` alone |
+| `file.read_guest_prefix` | `file.read` | `at` with `prefix` returns the prefix match and metadata of the exact entry, without file content |
+| `file.ensure.guest_path_guard` | `file.ensure` | `at` with `expect_absent` or `from_revision` guards plain-file mutations by the digest and numeric guest owner and mode |
+| `file.ensure.link_guard` | `file.ensure` | `guard: {link_sha256, lock}` replaces an owned host symlink under the named publication lock. The old target must match the digest. The desired target is a no-op. |
 | `systemd.unit.read_at` | `systemd.unit.read` | `at`: the unit inside one running Incus instance, read as root through `incus exec` |
+| `systemd.unit.read_effective` | `systemd.unit.read` | `effective: true` reads one service or socket's loaded paths, listener, running state and invocation |
+| `tcp.listen.read_at` | `tcp.listen.read` | `at` reads matching TCP listeners inside one running local guest |
 | `systemd.unit.restart_at` | `systemd.unit.restart` | `at`: the unit inside one running Incus instance, restarted as root through `incus exec` |
 | `systemd.unit.restart_reset_failed` | `systemd.unit.restart` | `reset_failed: true`: a `failed` unit is reset before its restart |
 | `systemd.unit.signal_at` | `systemd.unit.signal` | `at`: the unit inside one running Incus instance, signalled as root through `incus exec` |
@@ -1885,6 +1919,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `file.line.ensure_at` | `file.line.ensure` | `at`: one regular file in a local container, bounded, staged, then renamed |
 | `json.ensure_at` | `json.ensure` | `at`: one JSON file in a local container; numeric guest owner |
 | `systemd.unit.ensure_at` | `systemd.unit.ensure` | `at` with `strict`: the unit inside one running Incus instance, with `daemon-reload` there on `NeedDaemonReload=yes` |
+| `systemd.unit.ensure_preserve_enabled` | `systemd.unit.ensure` | `preserve_enabled: true` with `strict: true` and `enabled: false` keeps the observed boot policy during an activity change or a failed-state reset |
 | `systemd.unit.ensure_reset_failed` | `systemd.unit.ensure` | `reset_failed: true`: a `failed` unit is cleared, and a missing or inactive unit is not started |
 | `systemd.unit.ensure_try_restart` | `systemd.unit.ensure` | `try_restart` with `from_invocation`: the read just before `try-restart` must still be that invocation, and a stopped unit stays stopped |
 | `systemd.unit.ensure_try_restart_at` | `systemd.unit.ensure` | `try_restart` with `from_invocation` for one unit inside a running Incus instance |
@@ -1895,14 +1930,24 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `file.read_resolve` | `file.read` | `resolve: true` reads the canonical host path |
 | `archive.unpack_owner` | `archive.unpack` | `owner: {uid, gid}` sets tree ownership in protected sibling staging |
 | `file.read.guest_entries` | `file.read` | `entries: {limit, after}` with `at` for one path in a verified local guest |
+| `file.read_guest_entries` | `file.read` | `guest_entries: {pattern}` and `at` return sorted immediate names matching one glob. The read fails after 10 s, above 32 KiB, or on a directory read error. |
+| `file.ensure.guest_stopped` | `file.ensure` | `require_stopped: true` on a guest file or directory checks its local Incus state before changing it. Revision guards and expected-absent file writes require a running guest and cannot combine with this option. |
+| `file.ensure.guest_link` | `file.ensure` | Guest `state: "link"` takes `target`, `uid`, and `gid`. A null target removes a link. An existing entry of another kind is kept. |
+| `incus.device.grow_only` | `incus.device.ensure` | `grow_only: true` raises an existing local root disk to a whole GiB minimum. Other fields must match, and growth requires a current Incus revision. |
+| `systemd.manager.ensure_environment_at` | `systemd.manager.ensure` | `environment: {name, value}`, `at` and `budget_ms` converge `NO_PROXY` or `no_proxy` in the guest manager and verify it after a change. |
 | `hostname.ensure_at` | `hostname.ensure` | `at`: one running Incus instance's `/etc/hostname` and its kernel name in its init's UTS namespace |
 | `dotenv.ensure_at` | `dotenv.ensure` | `at`: one file of at most 1 MiB; owner from the open file; the original stays linked until verified |
+| `dotenv.ensure_guest_report` | `dotenv.ensure` | `content`: a private blob of rendered lines, with a receipt of key names and status |
+| `dotenv.ensure_guest_literal` | `dotenv.ensure` | `literal_exchange`: exact alternatives for one dotenv key after a safe assignment prefix |
 | `systemd.unit.read_guest_processes` | `systemd.unit.read` | `processes: true` with local `at` returns facts for one active invocation |
+| `systemd.unit.read_guest_runtime` | `systemd.unit.read` | `runtime: true` with `at` returns the unit runtime properties from one bounded guest call, including `active_state` and `job`. |
+| `systemd.unit.read_guest_active_services` | `systemd.unit.read` | `active_services: "prefix-*.service"` with `at` returns up to 64 sorted names of loaded active services. Budget is 1–10 seconds. |
 | `systemd.unit.restart_guest_guard` | `systemd.unit.restart` | `expect_invocation` with local `at`: journaled restart of the expected active invocation |
 | `systemd.unit.restart_guest_members` | `systemd.unit.restart` | `expect_members` on a guarded guest restart |
 | `systemd.unit.restart_at_nested` | `systemd.unit.restart` | `at: {instance, socket_root, socket}`: a unit of an instance of an inner Incus, through its exec API |
 | `systemd.manager.ensure_files` | `systemd.manager.ensure` | `files`: one nonce for unit files `show '*'` omits, reloaded once and recorded on the marker the Gateway names |
 | `systemd.manager.ensure_force` | `systemd.manager.ensure` | `force: true`: one explicit reload without checking for changed units |
+| `systemd.manager.ensure_force_at` | `systemd.manager.ensure` | `force: true` with `at` reloads the systemd manager inside a running local guest |
 
 ### The git family
 
@@ -1915,6 +1960,8 @@ The `git` family (`crates/git`, agent 0.42.0, app-dev Nodes) holds the Git primi
 | `git.config.ensure` | `scope` (`global` or `file`), `key`, `state`, `values`, `at` required for `global`, `file` with `scope` `file` (feature `git.config.file`), optional `keep_existing` | `{"values", "changes"}`, and `"reason"` on a `keep_existing` no-op |
 | `git.config.read` | Guest account `at` and `key` set to `user.name` or `user.email` | `{"present": true}` for a nonblank value. No value bytes are returned. |
 | `git.ref.ensure` | `repository`, `ref`, `state`, `commit` with `present`, and the required `expect` | `{"commit", "changes"}` |
+| `git.cleanup_entry` | `worktree`, pinned host `account`, observed `branch` and full `head`, `entry_hex`, and `change` of `make_writable` or `remove` | `{"changes": 1}`. An already absent removal returns `{"changes": 0}`. |
+| `git.tree.read` | `repository`, a full `commit` ID, `budget_ms`, `limit` from 1 to 128, optional `skip` and `account` | Lists directories in tree order as `directories_hex`, with `next_skip` null at the end. An incomplete listing or a scan above 8 MiB fails. |
 | `git.worktree.read` | `worktree`, optional `against`, `budget_ms`, `renames` (feature `git.worktree.renames`), `counts_only` (feature `git.worktree.counts_only`), `lossy_names`, `untracked_except`, `heads_bound` and `stashes_except` (features `git.worktree.lossy_names`, `git.worktree.untracked_except`, `git.worktree.heads_bound`, `git.worktree.stashes_except`), `excludes_file` (feature `git.worktree.excludes_file`) | `{"state": "absent"}`, or the state of the work tree, or with `counts_only` its counts |
 | `git.bundle.ensure` | `repository`, `ref`, `exclude`, `path`, `mode` | `{"path", "sha256", "bytes", "heads", "prerequisites", "changes"}` |
 | `git.history.read` | `repository`, `budget_ms`, `queries`; the `ref`, `common_paths`, `count_set` and `reached` queries need features `git.history.ref`, `git.history.common_paths`, `git.history.count_set` and `git.history.reached`, and `reachable`'s `not_remotes`, `skip`, and `tips_refs` with blob lists need `git.history.reachable_not_remotes`, `git.history.reachable_skip` and `git.history.reachable_sets` | `{"answers"}` |
@@ -1922,9 +1969,15 @@ The `git` family (`crates/git`, agent 0.42.0, app-dev Nodes) holds the Git primi
 
 `git.fetch`, `git.checkout`, `git.config.ensure`, `git.ref.ensure`, `git.worktree.read` and `git.history.read` also take an optional `at`, described in [Git inside an instance](#git-inside-an-instance).
 
+Use `git.cleanup_entry` to change one entry below the worktree root from the `others_page` listing. Keep the trailing slash for a directory. Each call takes the nonblocking worktree lock, checks the branch, HEAD and tracked state, and rechecks the exact untracked entry. A held lock returns `git.checkout_busy`. The action opens the entry's parent without following links and runs the fixed mutation as the pinned account within 10 seconds. Split a directory cleanup into `make_writable` followed by `remove`.
+
+Set `others_page: {"limit": 128, "skip": 0}` on `git.worktree.read` with a pinned host `account` and `budget_ms`. The executor reports this mode as `git.worktree.others_page`. It returns `{"state": "others", "entries_hex", "next_skip"}` for one page of untracked entries, including ignored entries. The entry bytes retain Git's trailing slash for directories. Keep the same work tree and options and use the returned `next_skip` until it is null. The limit accepts 1 through 128, and a complete scan must fit within 8 MiB.
+
 An executor with the git family reports the `git.history.ref`, `git.history.common_paths`, `git.history.count_set`, `git.history.reached`, `git.history.reachable_not_remotes`, `git.history.reachable_skip`, `git.history.reachable_sets` `git.fetch.objects_only` and `git.at_safe_directory` features. Earlier agents do not report them, and refuse `reachable`'s `not_remotes`, `skip`, `tips_refs` and blob lists with `git.input_invalid`. An agent whose `git.fetch` requires `into` answers `git.input_invalid` for a fetch without it, and an agent without `git.history.read` answers `unknown_action`. So the Gateway sends such a query or fetch only to a Node that reports the feature.
 
 `git.fetch` fetches `+<ref>:<into>`, both full refs, from a `source` that is either `{"url": {"url", "credential"}}`, with the credential optional, or `{"bundle": {"path"}}`. It reads the source's ref first, with `ls-remote` or `bundle list-heads`. A source that lacks `ref` answers `commit: null`, changes nothing and makes no repository.
+
+For HTTPS fetches on the Node, Git can use the executor service's `HTTPS_PROXY`. The value must name a plain `http://host:port` relay without credentials. A repository's own HTTP or credential settings still refuse before contacting the remote.
 
 `into` may be left out with a bundle source, on the Node or with `at`. An explicit `"into": null`, a URL source or `create: true` then fails `git.input_invalid`. Without `into`, the fetch imports the bundle's objects for `ref` into the existing repository and writes no ref and no `FETCH_HEAD`. It runs `fetch --quiet --no-tags --no-write-fetch-head --no-recurse-submodules -- <bundle> <ref>`, with no destination. That call also sets `gc.auto=0` and `maintenance.auto=false`, beside the fixed settings and the bundle transport.
 
@@ -2363,6 +2416,9 @@ An executor with the `git` family reports these features (`orbit_executor_git::f
 
 | Feature | Action | Input it admits |
 | --- | --- | --- |
+| `git.host_account` | `git.fetch`, `git.checkout`, `git.history.read`, `git.worktree.read`, `git.tree.read` | `account: {name, uid, gid, home}` pins the non-root checkout identity against the current host passwd entry. A mismatch fails with `git.account_changed`. |
+| `git.checkout.lock_worktree` | `git.checkout` | `lock_worktree: true` holds the host checkout directory's nonblocking flock through checkout. Contention fails with `git.checkout_busy`. |
+| `git.checkout.guard_head` | `git.checkout` | `from_checkout: {branch, head}` guards a locked recreation at a full commit. A changed revision or tracked change fails with `git.checkout_changed`. |
 | `git.worktree.renames` | `git.worktree.read` | `renames` |
 | `git.worktree.counts_only` | `git.worktree.read` | `counts_only` |
 | `git.worktree.head_tree` | `git.worktree.read` | `head_tree` with `counts_only` |
@@ -2397,6 +2453,8 @@ The `incus` family (`crates/incus`) holds the Incus primitives of the [catalogue
 | `incus.instance.read` | `project`, `name`, `timeout_seconds` (1 to 600), and optionally `socket`, `socket_root`, `expanded`, `devices` and `ready` | Answers the instance's status, configuration and snapshots, or `absent`, as JSON (`output`); with `expanded` its type, `ephemeral` and disks; with `devices` its expanded configuration and devices; with `ready` it first waits for Incus. Reads only. |
 
 The input refuses an unknown field, so it carries no command and no argument list. Every name is one Incus name with no wildcard or separator: an instance is `[A-Za-z][A-Za-z0-9-]{0,62}`, a project, snapshot or profile `[A-Za-z0-9][A-Za-z0-9_.-]{0,62}`. `source` needs at least one profile and is refused with `absent`. `socket` is an absolute path, and the Incus default `/var/lib/incus/unix.socket` without it. Anything else fails `incus.input_invalid` before any request.
+
+A stop uses at most 30 seconds for graceful shutdown and reserves part of the order budget for a forced stop and final state read. If graceful shutdown fails, the executor reads the instance again and forces it off only if it is still running and non-ephemeral.
 
 ##### The socket inside a root
 
@@ -2527,6 +2585,10 @@ A version 3 file capability goes back to the namespace root, which the nested No
 Without `unshift`, every request, body and answer is byte-identical to an executor without the feature. An earlier executor refuses the unknown field with `incus.input_invalid`, so the Gateway sends it only to a Node that reports `incus.instance.unshift`. The feature has no version gate.
 
 #### incus.instance.read
+
+With `ipv4_interface`, the executor also reads the instance's current state and returns `ipv4_addresses` for the one named interface. The list includes only global IPv4 addresses. Each reported address must parse as IPv4. This option requires `incus.instance.read_ipv4`.
+
+With `last_used_at: true`, the instance read includes Incus's recorded start time. This option requires `incus.instance.read_last_used_at`.
 
 `incus.instance.read` takes the same `project`, `name`, `socket` and `timeout_seconds` checks as `incus.instance.ensure`; an unknown field fails `incus.input_invalid` before any request. It never writes. It reads in three steps, none of them recursive:
 

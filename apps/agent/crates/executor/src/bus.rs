@@ -333,7 +333,7 @@ impl Job {
             Err(refused) => (with_unverified_identity(refused, &wire), format!("refused-{}", short_digest(&wire))),
             Ok(verified) => {
                 let dedup = verified.nonce().to_string();
-                let blob = if private_account_file(verified.action(), verified.input()) {
+                let blob = if needs_private_blob(verified.action(), verified.input()) {
                     let left = verified.expires_ms().saturating_sub(server::now_ms());
                     tokio::time::timeout(Duration::from_millis(left), self.fetch_private_blob(verified.input())).await
                         .unwrap_or(Err(orbit_executor_core::executor::ORDER_EXPIRED))
@@ -524,8 +524,10 @@ fn prefetched(action: orbit_executor_core::action::Action, input: &serde_json::V
     action != Action::FileRead && (action != Action::GitHistoryRead || !orbit_executor_git::history_shape_refused(input))
 }
 
-fn private_account_file(action: orbit_executor_core::action::Action, input: &serde_json::Value) -> bool {
-    action == orbit_executor_core::action::Action::FileEnsure && input["state"] == "account_file"
+fn needs_private_blob(action: orbit_executor_core::action::Action, input: &serde_json::Value) -> bool {
+    use orbit_executor_core::action::Action;
+    (action == Action::FileEnsure && input["state"] == "account_file")
+        || (action == Action::DotenvEnsure && input.get("content").is_some())
 }
 
 fn collect_blobs(value: &serde_json::Value, digests: &mut Vec<String>) {
@@ -786,23 +788,30 @@ mod tests {
         ]),
         ("host", &[
             "account.ensure_assigned",
+            "account.ensure_guest_member",
             "account.read_group",
             "posix.acl.tree",
             "posix.acl.tree_options",
             "posix.acl.tree_hard_links",
             "config.apply_sudoers",
             "config.caddy_staged_publication",
+            "config.apply_guarded_link",
             "systemd.unit.strict",
             "systemd.unit.strict_parity",
             "systemd.unit.restart_parity",
             "systemd.unit.restart_guest_guard",
             "systemd.unit.restart_guest_members",
             "systemd.unit.read_replay",
+            "systemd.unit.read_effective",
+            "tcp.listen.read_at",
             "systemd.unit.read_runtime",
+            "systemd.unit.read_guest_runtime",
+            "systemd.unit.read_guest_active_services",
             "systemd.unit.read_guest_processes",
             "systemd.unit.read_stability",
             "file.download.ensure_expected_digest",
             "file.read_content",
+            "file.read_link_revision",
             "file.read_root",
             "http.probe.at",
             "http.probe.namespace",
@@ -816,6 +825,7 @@ mod tests {
             "http.probe.expect",
             "http.probe.status_mode",
             "file.read_at",
+            "file.read_guest_prefix",
             "file.ensure_metadata",
             "file.ensure.path_guard",
             "file.sealed.ensure_numeric_owner",
@@ -828,6 +838,10 @@ mod tests {
             "file.ensure.guest_metadata",
             "file.ensure.guest_directory_publish_account",
             "file.ensure.guest_directory_copy",
+            "file.ensure.link_guard",
+            "file.ensure.guest_path_guard",
+            "file.ensure.guest_stopped",
+            "file.ensure.guest_link",
             "file.ensure.account",
             "systemd.unit.read_at",
             "systemd.unit.restart_at",
@@ -841,6 +855,7 @@ mod tests {
             "json.ensure_at",
             "systemd.unit.ensure_at",
             "systemd.unit.ensure_activity_at",
+            "systemd.unit.ensure_preserve_enabled",
             "systemd.unit.ensure_reset_failed",
             "systemd.unit.ensure_try_restart",
             "systemd.unit.ensure_try_restart_at",
@@ -854,6 +869,7 @@ mod tests {
             "file.read.guest_entries",
             "file.read.guest_line_prefix",
             "vite.node.guest_proxy",
+            "file.read_guest_entries",
             "file.stat.guest_revision",
             "file.stat.guest_permissions",
             "file.stat.guest_metadata",
@@ -863,15 +879,22 @@ mod tests {
             "package.ensure_verify_only",
             "hostname.ensure_at",
             "dotenv.ensure_at",
+            "dotenv.ensure_guest_report",
+            "dotenv.ensure_guest_literal",
             "systemd.unit.restart_at_nested",
             "systemd.manager.ensure_files",
             "systemd.manager.ensure_force",
             "systemd.manager.ensure_force_at",
+            "systemd.manager.ensure_environment_at",
         ]),
         ("git", &[
+            "git.host_account",
+            "git.checkout.lock_worktree",
+            "git.checkout.guard_head",
             "git.worktree.renames",
             "git.worktree.counts_only",
             "git.worktree.index_flags",
+            "git.worktree.others_page",
             "git.worktree.lossy_names",
             "git.worktree.untracked_except",
             "git.worktree.heads_bound",
@@ -912,6 +935,7 @@ mod tests {
         ("incus", &[
             "incus.acl.ensure_fenced",
             "incus.device.ensure_fenced",
+            "incus.device.grow_only",
             "incus.volume.ensure_fenced",
             "incus.instance.read_expanded",
             "incus.instance.stop_frozen",
@@ -922,6 +946,8 @@ mod tests {
             "incus.instance.ensure_config",
             "incus.instance.read_devices",
             "incus.snapshot.ensure_created_at",
+            "incus.instance.read_ipv4",
+            "incus.instance.read_last_used_at",
             "incus.volume.ensure_take",
             "incus.acl.ensure_etag",
         ]),

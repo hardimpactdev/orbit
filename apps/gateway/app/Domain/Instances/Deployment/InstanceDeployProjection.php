@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Domain\Instances\Deployment;
 
+use App\Domain\Engine\EngineRun;
 use App\Domain\Instances\ContainerProcesses;
 use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\InstanceSeedFact;
@@ -21,6 +22,7 @@ use App\Domain\Operations\DirectOperationWorkflowInput;
 use App\Domain\Operations\NativeOperationProjection;
 use App\Domain\Schedules\ContainerSchedulePower;
 use App\Domain\Tools\VpEnvironment;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Swamp\SwampLockTimeout;
 use App\Jobs\Instances\RefreshDefaultAgentInstructions;
 use App\Models\Instance;
@@ -81,11 +83,56 @@ final readonly class InstanceDeployProjection implements DirectOperationProjecti
 
     public function apply(Operation $operation, array $data): Operation
     {
+        return $this->project($operation, $data);
+    }
+
+    public function applyReceipt(Operation $operation): void
+    {
+        $deployment = ValidatedData::object($operation->input['deployment'] ?? []);
+        if ($operation->kind !== 'instance.deploy' || ! RustReceiptPlan::owns($operation)
+            || ($deployment['variant'] ?? null) !== 'development') {
+            throw new \RuntimeException('engine.receipt_outcome_invalid');
+        }
+        $engine = ValidatedData::object($operation->state['engine'] ?? []);
+        $outcome = ValidatedData::object($engine['receipt_outcome'] ?? []);
+        $status = ValidatedData::string($outcome['status'] ?? '');
+        $result = ValidatedData::object($engine['receipt_result'] ?? []);
+        $commit = $result['commit'] ?? null;
+        if (! in_array($status, ['succeeded', 'failed', 'cancelled'], true)
+            || ($status === 'succeeded' && (! is_string($commit) || preg_match('/\A[a-f0-9]{40}\z/D', $commit) !== 1))) {
+            throw new \RuntimeException('engine.receipt_outcome_invalid');
+        }
+        $code = match (true) {
+            ($outcome['timed_out'] ?? null) === true => 'operation.timed_out',
+            $status === 'failed' => ValidatedData::nullableString($outcome['error_code'] ?? null) ?? 'deployment.source_failed',
+            default => null,
+        };
+        $failed = match ($code) {
+            'instance.lifecycle_busy' => 'Check the checkout lock',
+            'deployment.checkout_dirty' => 'Check tracked changes',
+            'deployment.branch_diverged' => 'Check the local branch',
+            'deployment.branch_changed' => 'Check the checkout',
+            'deployment.step_failed' => 'Run the deploy steps',
+            'deployment.source_failed' => 'Check out the commit',
+            default => null,
+        };
+        $this->project($operation, [
+            ...(new EngineRun($operation->id, [], ValidatedData::integer($engine['started_ms']),
+                ValidatedData::integer($engine['finished_ms'])))->times(),
+            'status' => $status, 'error_code' => $code,
+            ...($failed === null ? [] : ['failure' => ['failed_step' => $failed, 'stderr_recorded' => false]]),
+            'result' => ['commit' => $status === 'succeeded' ? $commit : null, 'failed_step' => $failed],
+        ], fromReceipt: true);
+    }
+
+    /** @param array<string,mixed> $data */
+    private function project(Operation $operation, array $data, bool $fromReceipt = false): Operation
+    {
         if (isset($operation->input['production_release'])) {
             return app(ProductionContainerRelease::class)->apply($operation, $data);
         }
 
-        return DB::transaction(function () use ($operation, $data): Operation {
+        return DB::transaction(function () use ($operation, $data, $fromReceipt): Operation {
             $locked = Operation::query()->lockForUpdate()->findOrFail($operation->id);
             if (isset($locked->state['container_schedule_rearm'])) {
                 app(ContainerSchedulePower::class)->assertNativeRun($locked, ValidatedData::string($data['run_id']));
@@ -97,7 +144,7 @@ final readonly class InstanceDeployProjection implements DirectOperationProjecti
             $terminal = $locked->status->terminal();
             $status = ValidatedData::string($data['status']);
             $payload = ValidatedData::object($data['result'] ?? []);
-            if ($status !== 'running') {
+            if ($status !== 'running' && ! $fromReceipt) {
                 $native = $data;
                 $variant = ValidatedData::string(ValidatedData::object($locked->input['deployment'])['variant']);
                 $admittedSteps = ValidatedData::object($locked->input['deployment'])['steps'] ?? [];

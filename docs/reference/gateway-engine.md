@@ -875,6 +875,10 @@ The worker checks both published files and the DNS socket on each publisher. The
 
 With `node.update` in `ORBIT_RUST_RECEIPT_PLANS`, PHP can bind the Rust worker for a standalone explicit apps-root patch on an active managed Linux app-dev Node. PHP qualifies the executor, account and root-owned parent directories. The worker rechecks that evidence, sends a signed directory write and checks the final UID, GID and mode. PHP applies the settings patch and releases the Node hold after settlement.
 
+A Rust receipt plan can choose later steps from the results of earlier ones. PHP binds the worker and resource lock at admission. Rust records each selected step before sending it, and uses the same step identity for any resend. Cancellation or timeout stops new orders while the worker settles any order it may have published. PHP applies the existing result projection before acknowledging the delivery.
+
+The manual development host checkout deploy plan can bind a Rust owner with no database target lock. The Node's worktree flock governs each mutation. The Gateway still records the bound plan and waits for each published order to settle.
+
 #### Task publication receipt plan
 
 The optional task copy publication uses the native read provider for the stock copy and dotenv checks. The provider reports the exact start, head, tree and checked object-set digest after scratch cleanup. The Gateway keeps the task-group fence and provider deadline when binding the signed plan. The Node stages a bundle in private scratch and imports the verified candidate. The worker verifies the scope through the branch lease and base observation, then removes the scratch. The Gateway re-reads the open draft and retires the scoped push grant before terminal settlement.
@@ -932,6 +936,10 @@ When Rust removes a Database Server, it keeps the resource fence until the Rust 
 With `ORBIT_RUST_DATABASE_SOCKET` set, deleting a registered database connection without a Database Server still uses PHP. PHP checks the removal guards, deletes the connection record and returns it with HTTP 200.
 
 The consumer also relays notices for the private Task cancel writer. It takes the group's execution lock before claiming the committed batch. Each batch holds the creation and completion snapshots and schedules one Task board update. [Gateway settings](/reference/gateway-environment#task-cancel-writer)
+
+The `instance.deploy` receipt plan covers the manual, unpinned host fast-forward with one required non-Vite Project step. Admission writes the Rust owner with no database target hold. The Node takes the checkout flock independently for each guarded cleanup mutation and checkout. Rust verifies the checkout again after the [private script step](/reference/swamp-command-steps#kinds-on-the-gateway-engine) before the Gateway projects seed and history. Stage `instance-deploy-project-script` in the Swamp repository before enabling this receipt plan.
+
+The `instance.rollback` receipt plan selects a retained AppProd guest on an already converted Node. PHP binds the Instance hold, running deployment history and Node-scoped material. Rust owns candidate verification, guarded Caddy and selector publication, worker handover, reversal before verification, and the final independently observed selection. Enable it only on a Node that advertises every required primitive. Supported requests omit database listeners, a separate testing environment and scheduled timers.
 
 #### Node operations using the Swamp SSH identity
 

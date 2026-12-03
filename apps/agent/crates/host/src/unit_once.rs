@@ -277,6 +277,11 @@ pub(crate) fn template_instance(name: &str) -> bool {
     INSTANCE.is_match(name) && name.len() <= MAX_UNIT && !name.starts_with(['-', '.'])
 }
 
+pub(crate) fn concrete_service(name: &str) -> bool {
+    name.ends_with(".service") && (plain(name)
+        || template_instance(name))
+}
+
 /// The unit, checked, and the order's absolute deadline.
 fn unit<'a, S: System>(system: &'a S, name: &'a str, names: Names, budget_ms: u64, at: Option<&'a At>) -> Result<Unit<'a, S>, Failure> {
     let deadline = system.now() + Duration::from_millis(budget_ms);

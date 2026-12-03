@@ -1,0 +1,26 @@
+{
+    "operation_id": 1,
+    "product_run_id": "64114dec-f8af-4a79-9537-7553000a6769",
+    "http_status": 202,
+    "result": {
+        "commit": "1e43d8d44c95474f51956be9447e80e6e30ab77d",
+        "selected_release": "1e43d8d44c95"
+    },
+    "checks": {
+        "owner_verified": true,
+        "terminal_projection": true,
+        "rollback_history": true,
+        "fence_released": true,
+        "selector_and_inventory_verified": true,
+        "retained_a_worker_active": true,
+        "former_live_parked": true,
+        "upstream_verified": true
+    },
+    "owner": "php",
+    "gateway_build": "d1f4ee3ec998ff1872d4c310f2eeb9335f3ed41b",
+    "run_id": "aa0bb3e8-861a-4d1a-9feb-5e89c9283d03",
+    "job": "stock",
+    "assert_step": "check-observe",
+    "cleanup_assert_step": "check-cleanup",
+    "leftovers": 0
+}

@@ -4,12 +4,15 @@ declare(strict_types=1);
 
 namespace App\Domain\Instances\Deployment;
 
+use App\Domain\Engine\EngineRun;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Operations\DirectOperationStartRefusal;
 use App\Domain\Operations\DirectOperationTimeout;
 use App\Domain\Operations\DirectOperationWorkflowChoice;
 use App\Domain\Operations\DirectOperationWorkflowInput;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
 use App\Models\Instance;
 use App\Models\InstanceDeployment;
@@ -21,7 +24,7 @@ use Illuminate\Support\Facades\DB;
  * The full rollback intent for the native run, and its outcome from Swamp's own run data (docs/cli/instance/rollback.mmd).
  * The rollback row records the result; its commit and the commits it moved away from come from admission and history.
  */
-final readonly class InstanceRollbackProjection implements DirectOperationProjection, DirectOperationStartRefusal, DirectOperationTimeout, DirectOperationWorkflowChoice, DirectOperationWorkflowInput
+final readonly class InstanceRollbackProjection implements DirectOperationProjection, DirectOperationReceiptProjection, DirectOperationStartRefusal, DirectOperationTimeout, DirectOperationWorkflowChoice, DirectOperationWorkflowInput
 {
     /** Each chart step and the error code its failure records. */
     private const array Codes = [
@@ -83,6 +86,40 @@ final readonly class InstanceRollbackProjection implements DirectOperationProjec
             'php_input' => $operation->input['php_input'], 'runtime_definitions' => $operation->input['runtime_definitions'],
             'ssh_execution' => $this->ssh->forNode($instance->node),
         ], 'execution_secrets' => []];
+    }
+
+    public function applyReceipt(Operation $operation): void
+    {
+        if ($operation->kind !== 'instance.rollback' || ! RustReceiptPlan::owns($operation) || ! isset($operation->input['production_release'])) {
+            throw new \RuntimeException('engine.receipt_outcome_invalid');
+        }
+        $engine = ValidatedData::object($operation->state['engine'] ?? []);
+        $outcome = ValidatedData::object($engine['receipt_outcome'] ?? []);
+        $status = ValidatedData::string($outcome['status'] ?? '');
+        if (! in_array($status, ['succeeded', 'failed', 'cancelled'], true)) {
+            throw new \RuntimeException('engine.receipt_outcome_invalid');
+        }
+        $observed = ValidatedData::object($engine['receipt_result'] ?? []);
+        $receipt = $observed === [] ? null : json_encode([
+            ...$observed, 'instance_id' => $operation->target_id, 'node_id' => $operation->node_id,
+            'operation_id' => $operation->id, 'best_effort_steps' => [],
+        ], JSON_THROW_ON_ERROR);
+        $failure = ValidatedData::nullableString($outcome['error_code'] ?? null);
+        $failed = match ($failure) {
+            'deployment.selection_invalid' => 'Check release ownership',
+            'deployment.not_ready' => 'Check the Instance candidate',
+            'deployment.switch_failed' => 'Hand over the release',
+            'deployment.selection_unconfirmed' => 'Read the serving release',
+            default => null,
+        };
+        app(ProductionContainerRelease::class)->apply($operation, [
+            ...(new EngineRun($operation->id, [], ValidatedData::integer($engine['started_ms']),
+                ValidatedData::integer($engine['finished_ms'])))->times(),
+            'status' => $status,
+            'error_code' => ($outcome['timed_out'] ?? null) === true ? 'operation.timed_out' : $failure,
+            'result' => ['receipt' => $receipt],
+            ...$failed === null ? [] : ['failure' => ['failed_step' => $failed, 'stderr_recorded' => false]],
+        ]);
     }
 
     public function apply(Operation $operation, array $data): Operation

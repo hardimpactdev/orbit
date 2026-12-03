@@ -267,6 +267,8 @@ actions! {
     GitBundleEnsure = "git.bundle.ensure", Git, Node, fenced;
     /// Put one work tree on its branch: checked out, renamed, reset or cleaned (ADR 0271 N3). Its target is the Node.
     GitCheckout = "git.checkout", Git, Node, fenced;
+    /// One untracked worktree entry: remove it or make its directory writable while holding the worktree lock.
+    GitCleanupEntry = "git.cleanup_entry", Git, Node, fenced;
     /// Converge one key of one Git configuration file, present with its values or absent (ADR 0271 N3). Its target is the
     /// Node.
     GitConfigEnsure = "git.config.ensure", Git, Node, fenced;
@@ -284,6 +286,8 @@ actions! {
     GitRefEnsure = "git.ref.ensure", Git, Node, fenced;
     /// Fast-forward one remote Git branch under an expected-head lease.
     GitRefPush = "git.ref.push", Git, Node, fenced;
+    /// Read bounded pages of the original directory path bytes of one Git commit.
+    GitTreeRead = "git.tree.read", Git, Node, read_only;
     /// Read the HEAD, branch and change counts of one work tree (ADR 0271 N3). Read-only. Its target is the Node.
     GitWorktreeRead = "git.worktree.read", Git, Node, read_only;
     /// Converge the host name of the machine the executor runs on: the kernel's and `/etc/hostname` (ADR 0271 N3). Its target is
@@ -298,6 +302,8 @@ actions! {
     /// Read one network ACL's description, configuration, rules and users through the Incus API (ADR 0271 N3). Read-only.
     /// Its target is the Node, because the ACL may not exist.
     IncusAclRead = "incus.acl.read", Incus, Node, read_only;
+    /// Converge one translated endpoint of a network ACL under its writer lock.
+    IncusBridgeEndpointEnsure = "incus.bridge_endpoint.ensure", Host, Node, fenced;
     /// Selected configuration keys of one existing Incus instance, through the Incus API (ADR 0271 N3). Its target is the Node.
     IncusConfigEnsure = "incus.config.ensure", Incus, Node, fenced;
     /// One device key of one Incus instance, or absent, through the Incus API (ADR 0271 N3). Its target is the Node.
@@ -375,6 +381,10 @@ actions! {
     Ipv4RouteEnsure = "ipv4.route.ensure", Host, Node, fenced;
     /// Converge keys of one JSON file, each present with a value or absent (ADR 0271 N3). Its target is the Node.
     JsonEnsure = "json.ensure", Host, Node, fenced;
+    /// One existing Laravel configuration cache inside a guest, refreshed as its application account.
+    LaravelConfigCache = "laravel.config.cache", Host, Node, fenced;
+    /// Attempt to clear one Laravel application's configuration cache under its guest account.
+    LaravelConfigClear = "laravel.config.clear", Host, Node, fenced;
     /// Read the kernel boot id (ADR 0271 N3). Read-only. Its target is the Node.
     MachineBootRead = "machine.boot.read", Host, Node, read_only;
     /// Read the running kernel release.
@@ -394,6 +404,8 @@ actions! {
     MysqlRoleEnsure = "mysql.role.ensure", Host, Node, fenced;
     /// Converge one privately owned network namespace pin, with optional identity guarding.
     NetnsEnsure = "netns.ensure", Host, Node, fenced;
+    /// Compare one guest inet chain's base policy and first rule. Its target is the Node.
+    NftChainRead = "nft.chain.read", Host, Node, read_only;
     /// Read the anonymous counters of one inet nftables table (ADR 0271 N3). Read-only. Its target is the Node.
     NftCounterRead = "nft.counter.read", Host, Node, read_only;
     /// Converge one inet nftables table, or delete it (ADR 0271 N3). Its target is the Node.
@@ -402,6 +414,8 @@ actions! {
     PackageEnsure = "package.ensure", Host, Node, fenced;
     /// Read one Debian package coordinate and hold state. Its target is the Node.
     PackageRead = "package.read", Host, Node, read_only;
+    /// One pinned PHP interpreter's loaded extensions in a verified guest.
+    PhpExtensionsRead = "php.extensions.read", Host, Node, read_only;
     /// Read one guest PHP CLI version under a non-root account.
     PhpVersionRead = "php.version.read", Host, Node, read_only;
     /// Build one Phpactor index in a verified local guest under a non-root account.
@@ -452,6 +466,8 @@ actions! {
     PostgresRowUpdate = "postgres.row.update", Host, Node, fenced, once_per_order;
     /// One PostgreSQL schema and its bounded relation inventory.
     PostgresSchemaAclRead = "postgres.schema_acl.read", Host, Node, fenced, once_per_order;
+    /// One shipped executable version as an admitted guest account.
+    ProgramVersionRead = "program.version.read", Host, Node, read_only;
     /// Does nothing and reports `done`. Its target is the Node itself.
     ProofNoop = "proof.noop", Proof, Node;
     /// Converge the DNS servers, routing domains and default-route flag of one link (ADR 0271 N3). Its target is the Node.
@@ -507,6 +523,8 @@ actions! {
     TcpConnectRead = "tcp.connect.read", Host, Node, read_only;
     /// Read the listeners on one address or one port (ADR 0271 N3). Read-only. Its target is the Node.
     TcpListenRead = "tcp.listen.read", Host, Node, read_only;
+    /// Whether a local guest TCP port has queued send bytes on connected or closing sockets.
+    TcpSendQueueRead = "tcp.send_queue.read", Host, Node, read_only;
     /// Make a Route leaf's key once and answer a certificate request for it (ADR 0271). Its target is the Node.
     TlsEnsureCsr = "tls.ensure_csr", Route, Node, fenced;
     /// Converge one ufw rule to its desired state (ADR 0271). Its target is the Node itself, so the Node's firewall

@@ -72,7 +72,7 @@ For a nested-fleet clone:
 
 ### Proposed executor path
 
-On the Gateway engine, the start of a stopped nested-fleet clone reuses the `instance` and `power` primitives of `instance:create`. This design awaits implementation and runtime proof. When the Gateway engine does not admit the whole Operation, it runs the Swamp flow above.
+The stopped nested-fleet start uses the flow above. Its receipt-bound Gateway engine path awaits live proof of the kept-fleet start. Clone images with the older nftables guard use the stock start so it can update the guard before granting the app account access to the shared workspace.
 
 <div className="flow-at" data-chart="instance/container/start-engine"></div>
 
@@ -88,7 +88,7 @@ A signed Wake that finds the container stopped can continue with a boot under th
 | `instance.sleep_unsupported` | The Instance is not a development Instance, or it is a nested-fleet default that its last sleep did not freeze. Such a default starts only through its deployment. |
 | `instance.nested_fleet_stopped` | The wake found a nested-fleet container stopped, for example after a host reboot. Nothing booted, and the marker stays. Wake a clone again to start it; deploy a default. |
 | `instance.start_unsupported` | The start of a nested-fleet clone was called for another Instance. |
-| `instance.nested_club_key_missing` | The start of a nested-fleet clone found no Club key on the Gateway. Its inner fleet cannot become ready, so the run did not start. |
+| `instance.nested_club_key_missing` | The Gateway has no Club key for the nested fleet. Orbit refuses the start before booting the clone. |
 | `instance.container_fleet_check_failed`, `instance.container_fleet_resume_failed` | The inner fleet of a nested-fleet clone did not start or did not become ready. The failure's detail says why. |
 | `instance.lifecycle_busy`, `operation.target_busy` | Other lifecycle work runs on the Instance. A Node converge never causes it. |
 | `instance.container_start_failed` | The container or one of its units did not start, or the asleep marker could not be removed. |

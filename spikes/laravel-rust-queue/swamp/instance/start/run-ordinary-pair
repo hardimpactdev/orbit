@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(git -C "$here" rev-parse --show-toplevel)
+revision=$(git -C "$repo" rev-parse --verify "${MIG_GATEWAY_REVISION:-HEAD}^{commit}")
+harness_revision=$(git -C "$repo" rev-parse HEAD)
+git -C "$repo" diff --quiet "$harness_revision" -- "$here"
+agent=$(realpath "${MIG_START_AGENT:?Pass the rebuilt orbit-agent}")
+binary_revision=$(git -C "$repo" rev-parse --verify "${MIG_START_BINARY_REVISION:?Pass the exact Agent source revision}^{commit}")
+mode=${1:-components}
+workflow=instance-start-ordinary-boot-components
+if [[ $mode == worker ]]; then
+    [[ $revision == "$harness_revision" && $binary_revision == "$harness_revision" ]]
+    worker=$(realpath "${MIG_START_WORKER:?Pass the rebuilt worker}")
+    nats=$(realpath "${MIG_START_NATS:?Pass the verified nats-server}")
+    workflow=instance-start-rust-worker-boundary
+elif [[ $mode == outage ]]; then
+    workflow=instance-recall-outage-bounded-restart
+else
+    [[ $mode == components ]]
+fi
+proxy=${HTTPS_PROXY:-${https_proxy:-}}
+[[ $proxy =~ ^http://([[:alnum:].-]+:[0-9]+)/?$ ]]
+proxy_target=${BASH_REMATCH[1]}
+tag=ifp-start-$(openssl rand -hex 6)
+port=$((35000 + 16#${tag: -4} % 20000))
+remote="/var/lib/orbit-start-proof/$tag"
+gateway="/home/orbit/orbit-start-proof/$tag"
+unit="$tag-ssh.service"
+relay="$tag-egress"
+node_created=false gateway_created=false ssh_started=false relay_created=false
+node() { sudo -n incus exec nested-app-dev -- "$@"; }
+gw() { sudo -n incus exec nested-gateway -- "$@"; }
+managed() { gw runuser -u orbit -- "$@"; }
+exec 9>/run/lock/mig-instance-fleet-proof.lock
+flock -w 60 9
+within_disk_limit() { awk 'NR > 1 { sub(/%/, "", $5); if ($5 + 0 >= 75) exit 1 }'; }
+df -P / /srv/inner-pool | within_disk_limit
+node df -P / | within_disk_limit
+gw df -P / | within_disk_limit
+cleanup() {
+    local status=$?
+    trap - EXIT
+    set +e
+    if "$gateway_created" && ((status != 0)); then
+        managed sh -c 'if test -f "$1/gateway-stage"; then cat "$1/gateway-stage"; fi
+            if test -f "$1/history"; then
+                python3 -c "import json,sys; row=json.load(sys.stdin); print(row[\"status\"], [(job[\"name\"], [(step[\"name\"], step[\"status\"]) for step in job[\"steps\"]]) for job in row[\"jobs\"]])" <"$1/history"
+            fi
+            if test -f "$1/stock/ansible.log"; then
+                awk "/^TASK / { step=\$0 } /fatal: |UNREACHABLE/ { print step }" "$1/stock/ansible.log"
+                grep -oEi "instance\.[a-z_]+|permission denied|command not found|collection .ansible.posix. was not found|missing required|[a-z_]+[^a-z]+is undefined|has no attribute[^a-z]+[a-z_]+|unreachable=[1-9][0-9]*" "$1/stock/ansible.log" | sort -u
+            fi
+            for name in init validate run; do
+                if test -s "$1/$name.err"; then
+                    printf "%s diagnostics available\n" "$name"
+                    grep -oEi "parse error|invalid expression|validation failed|not found|permission denied|address already in use|connection refused|network is unreachable|operation timed out|failed to fetch|unknown field" "$1/$name.err" | sort -u
+                fi
+            done' _ "$gateway" >&2
+    fi
+    if "$node_created"; then
+        if ((status != 0)); then
+            node sh -c 'if test -f "$1/phase"; then cat "$1/phase"; fi' _ "$remote" >&2
+        fi
+        if node test -x "$remote/worker-node"; then
+            node "$remote/worker-node" stop >/dev/null || status=1
+        fi
+        if node test -x "$remote/ordinary-node"; then
+            node "$remote/ordinary-node" cleanup >/dev/null || status=1
+        fi
+    fi
+    if "$ssh_started"; then
+        node systemctl stop "$unit" >/dev/null || status=1
+        node systemctl reset-failed "$unit" >/dev/null 2>&1 || :
+        [[ $(node systemctl show "$unit" -p LoadState --value) == not-found ]] || status=1
+    fi
+    if "$node_created"; then
+        node rm -rf -- "$remote" && node test ! -e "$remote" || status=1
+    fi
+    if "$gateway_created"; then
+        managed rm -rf -- "$gateway" && managed test ! -e "$gateway" || status=1
+    fi
+    if "$relay_created"; then
+        sudo -n incus config device remove nested-gateway "$relay" >/dev/null || status=1
+    fi
+    if ((status == 0)); then
+        if [[ $mode == worker ]]; then
+            jq -ce --arg run "$run_id" --arg revision "$revision" --arg agent "$agent_sha" --arg worker "$worker_sha" \
+                '. + {run_id:$run, source:$revision, executor_sha256:$agent, worker_sha256:$worker, assert_step:"assert-ordinary-boot", cleanup_assert_step:"assert-cleanup", leftovers:0}' \
+                <<<"$worker_evidence" || status=1
+        elif [[ $mode == outage ]]; then
+            jq -cen --arg run "$run_id" --arg revision "$revision" --arg source "$binary_revision" --arg digest "$agent_sha" \
+                '{scenario_id:"recall-outage-stop-and-checkout",run_id:$run,stock_source:$revision,binary_source:$source,executor_sha256:$digest,assert_step:"assert-ordinary-boot",cleanup_assert_step:"assert-cleanup",leftovers:0}'
+        else
+        jq -cen --arg run "$run_id" --arg revision "$revision" --arg harness "$harness_revision" --arg source "$binary_revision" --arg digest "$agent_sha" \
+            '{scenario_id:"ordinary-stopped-boot",scope:"stock Ansible start phase versus signed executor boot components",run_id:$run,stock_source:$revision,harness_source:$harness,binary_source:$source,executor_sha256:$digest,assert_step:"assert-ordinary-boot",cleanup_assert_step:"assert-cleanup",correlated_receipts:25,checked:["stopped file guard","server drop-in bytes and mode","autostart convergence","Btrfs root observation","bridge egress check","enabled boot-unit links","active units with empty Job","guest app-group membership and idempotent retry","PHP link and settings","active PHP worker invocation replaced","guarded private names","marker removal"],leftovers:0}'
+        fi
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'printf "Ordinary Start launcher failed at line %s\n" "$LINENO" >&2' ERR
+trap 'exit 143' TERM
+trap 'exit 130' INT
+node install -d -m 0711 /var/lib/orbit-start-proof
+gw install -d -o orbit -g orbit -m 0700 /home/orbit/orbit-start-proof
+node mkdir -m 711 "$remote"
+node_created=true
+managed mkdir -m 700 "$gateway"
+gateway_created=true
+sudo -n incus config device add nested-gateway "$relay" proxy bind=instance listen=tcp:127.0.0.1:38081 "connect=tcp:$proxy_target" >/dev/null
+relay_created=true
+for filename in ordinary-node ordinary-signed ordinary-wire.php; do
+    node sh -ec 'umask 077; cat >"$1/$2"; chmod 700 "$1/$2"' _ "$remote" "$filename" <"$here/$filename"
+done
+node sh -ec 'umask 077; cat >"$1/agent"; chmod 755 "$1/agent"' _ "$remote" <"$agent"
+agent_sha=$(node sha256sum "$remote/agent" | cut -d ' ' -f1)
+node ssh-keygen -q -t ed25519 -N '' -f "$remote/ssh-host"
+managed ssh-keygen -q -t ed25519 -N '' -f "$gateway/client"
+managed cat "$gateway/client.pub" | node sh -ec 'umask 077; { printf "restrict "; cat; } >"$1/authorized_keys"' _ "$remote"
+{ printf '[10.45.0.2]:%s ' "$port"; node cat "$remote/ssh-host.pub"; } |
+    managed sh -ec 'umask 077; cat >"$1/known_hosts"' _ "$gateway"
+printf '%s\n' "$port" | managed sh -ec 'umask 077; cat >"$1/port"' _ "$gateway"
+node sh -ec 'umask 077; cat >"$1/sshd.conf"' _ "$remote" <<CONFIG
+Port $port
+ListenAddress 10.45.0.2
+HostKey $remote/ssh-host
+PidFile $remote/sshd.pid
+AuthorizedKeysFile $remote/authorized_keys
+PubkeyAuthentication yes
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AllowUsers root
+UsePAM no
+PrintMotd no
+PrintLastLog no
+AllowAgentForwarding no
+AllowTcpForwarding no
+X11Forwarding no
+CONFIG
+node systemd-run --quiet --unit="$unit" --property=RuntimeMaxSec=12min /usr/sbin/sshd -D -f "$remote/sshd.conf" -E "$remote/sshd.log"
+ssh_started=true
+git -C "$repo" archive "$revision" swamp/ansible | managed tar -xf - -C "$gateway"
+managed sh -ec 'umask 077; cat >"$1/ordinary-gateway"; chmod 700 "$1/ordinary-gateway"' _ "$gateway" <"$here/ordinary-gateway"
+managed sh -ec 'umask 077; cat >"$1/ordinary-proof.yaml"' _ "$gateway" <"$here/ordinary-proof.yaml"
+if [[ $mode == worker ]]; then
+    managed mkdir -p "$gateway/source"
+    git -C "$repo" archive "$revision" apps/gateway packages/php-sdk | managed tar -xf - -C "$gateway/source"
+    managed sh -ec '
+        base=$1; cd /home/orbit/orbit
+        cp apps/agent/delivery/manifest.json "$base/delivery.json"
+        for package in apps/gateway packages/php-sdk; do
+            cmp "$base/source/$package/composer.lock" "$package/composer.lock"
+            cp -a --reflink=auto "$package/vendor" "$base/source/$package/"
+        done
+    ' _ "$gateway"
+    for filename in worker-gateway worker-fixture.php; do
+        managed sh -ec 'cat >"$1/$2"; chmod 700 "$1/$2"' _ "$gateway" "$filename" <"$here/$filename"
+    done
+    managed sh -ec 'cat >"$1/ordinary-proof.yaml"' _ "$gateway" <"$here/worker-proof.yaml"
+    managed sh -ec 'cat >"$1/rust-gateway"; chmod 700 "$1/rust-gateway"' _ "$gateway" <"$worker"
+    managed sh -ec 'cat >"$1/nats-server"; chmod 700 "$1/nats-server"' _ "$gateway" <"$nats"
+    node sh -ec 'cat >"$1/worker-node"; chmod 700 "$1/worker-node"' _ "$remote" <"$here/worker-node"
+    worker_sha=$(managed sha256sum "$gateway/rust-gateway" | cut -d ' ' -f1)
+fi
+if [[ $mode == outage ]]; then
+    node sh -ec 'cat >"$1/outage-node"; chmod 700 "$1/outage-node"' _ "$remote" <"$here/outage-node"
+    managed sh -ec 'cat >"$1/ordinary-proof.yaml"' _ "$gateway" <"$here/outage-proof.yaml"
+fi
+run_id=$(managed env HOME=/home/orbit SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 \
+    SWAMP_HOME="$gateway/swamp-home" SWAMP_CONFIG_DIR="$gateway/swamp-config" \
+    SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key HTTPS_PROXY=http://127.0.0.1:38081 https_proxy=http://127.0.0.1:38081 \
+    bash -euo pipefail -c '
+        cd "$1"; swamp repo init repo --tool none --no-vault --json >init.out 2>init.err
+        cp ordinary-proof.yaml repo/workflows/workflow-start.yaml
+        cd repo; swamp workflow validate "$3" --json >../validate.out 2>../validate.err
+        swamp workflow run "$3" --input "fixture=$2" --skip-reports --timeout 7m --json >../run.json 2>../run.err || test -s ../run.json
+        id=$(python3 -c "import json; row=json.load(open(\"../run.json\")); print(row.get(\"id\") or row[\"runId\"])")
+        swamp workflow history get "$id" --json >../history
+        python3 -c "
+import json
+row = json.load(open(\"../history\"))
+assert row[\"status\"] == \"succeeded\"
+jobs = {job[\"name\"]:{step[\"name\"]:step[\"status\"] for step in job[\"steps\"]} for job in row[\"jobs\"]}
+assert jobs[\"paired\"][\"assert-ordinary-boot\"] == jobs[\"cleanup\"][\"assert-cleanup\"] == \"succeeded\"
+"
+        printf "%s\n" "$id"
+    ' _ "$gateway" "$tag" "$workflow")
+[[ $run_id =~ ^[0-9a-f-]{36}$ ]]
+
+if [[ $mode == worker ]]; then
+    worker_evidence=$(managed cat "$gateway/worker-evidence.json")
+    jq -e 'type == "object" and .production_start_gated and .fence_released' <<<"$worker_evidence" >/dev/null
+fi

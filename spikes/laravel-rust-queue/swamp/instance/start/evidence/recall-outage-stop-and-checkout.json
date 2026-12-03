@@ -1,0 +1,17 @@
+{
+  "scenario_id": "recall-outage-stop-and-checkout",
+  "run_id": "dfce30b3-bab2-4ae1-9b0b-dd69c776a74b",
+  "stock_source": "73a0966aa4fb006957cdf7b8800879a48f5893bf",
+  "binary_source": "73a0966aa4fb006957cdf7b8800879a48f5893bf",
+  "executor_sha256": "27fc3ac1d8b7d0cf09794e0015b09ab88dfe5de49865e5d79152e214ebf541d3",
+  "assert_step": "assert-ordinary-boot",
+  "cleanup_assert_step": "assert-cleanup",
+  "leftovers": 0,
+  "checked": [
+    "fixture service remained active after SIGTERM",
+    "signed stop completed within 12 seconds and the guest read as Stopped",
+    "signed checkout waited through the delayed reboot and completed within 30 seconds",
+    "guest read as Running; independent Git branch and commit matched"
+  ],
+  "scope": "Live signed executor and independent guest checks on nested-app-dev. The legacy deploy checkout and stop tasks have separate Ansible fixture coverage."
+}

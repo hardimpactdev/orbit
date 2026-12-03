@@ -240,6 +240,8 @@ Protected units (`orbit-swamp-*`, `orbit-gateway-*`, `orbit-process-*`, `orbit-a
 
 Long-draining units (Gateway Horizon, Swamp workers with 75-minute drain, Swamp serve with 6-minute drain) include a shared `ExecStop` guard (`ShutdownFastStop`). When `systemctl is-system-running` reports `stopping`, the guard kills the unit immediately so host shutdown never stalls on dead WireGuard or SSH links; normal restarts still drain fully.
 
+Instance container stops use a separate bound at the Incus layer. Failed graceful shutdown falls back to a forced stop so a guest service cannot hold a container operation open. [Incus actions](/reference/executor#the-incus-family)
+
 ### Break-glass recovery for Services and Swamp 209
 
 If Swamp serve or its control workers on the Swamp Node are down, restore their systemd units and credential files directly over SSH or the provider console. Never copy or log credential files, and inspect any open Operation before re-admitting work.

@@ -167,6 +167,64 @@ fn at() -> Value {
     json!({"instance": {"project": "copies", "name": "copy-1"}})
 }
 
+#[test]
+fn guarded_guest_file_replaces_and_deletes_only_the_admitted_revision() {
+    let guest = Box::new();
+    let path = guest.guest("/etc/live.conf");
+    std::fs::write(&path, "original").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let meta = std::fs::metadata(&path).unwrap();
+    guest.write("/proc/4242/uid_map", format!("0 {} 1\n", meta.uid()).as_bytes());
+    guest.write("/proc/4242/gid_map", format!("0 {} 1\n", meta.gid()).as_bytes());
+    guest.write("/candidate", b"desired");
+    let revision = |bytes| json!({"sha256": crate::sha256(bytes), "uid": 0, "gid": 0, "mode": "0644"});
+    let mut write = json!({
+        "state": "file", "at": at(), "path": "/etc/live.conf", "content": {"node_file": "/candidate"},
+        "owner": {"uid": 0, "gid": 0, "mode": "0644"}, "from_revision": revision(b"foreign"),
+    });
+    assert_eq!(crate::file_ensure(&guest, &write).unwrap_err().code, "owned_revision_conflict");
+    assert_eq!(std::fs::read(&path).unwrap(), b"original");
+    write["from_revision"] = revision(b"original");
+    assert_eq!(crate::file_ensure(&guest, &write), Ok(1));
+    assert_eq!(crate::file_ensure(&guest, &write), Ok(0));
+    let mut delete = json!({"state": "absent", "at": at(), "path": "/etc/live.conf", "from_revision": revision(b"original")});
+    assert_eq!(crate::file_ensure(&guest, &delete).unwrap_err().code, "owned_revision_conflict");
+    delete["from_revision"] = revision(b"desired");
+    assert_eq!(crate::file_ensure(&guest, &delete), Ok(1));
+    assert_eq!(crate::file_ensure(&guest, &delete), Ok(0));
+    let fields = write.as_object_mut().unwrap();
+    fields.remove("from_revision");
+    fields.insert("expect_absent".to_owned(), true.into());
+    std::os::unix::fs::symlink("/candidate", &path).unwrap();
+    assert_eq!(crate::file_ensure(&guest, &write).unwrap_err().code, "owned_revision_conflict");
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(crate::file_ensure(&guest, &write), Ok(1));
+    assert_eq!(crate::file_ensure(&guest, &write), Ok(0));
+}
+
+#[test]
+fn guest_service_file_prefix_reports_only_metadata() {
+    let guest = Box::new();
+    let path = guest.guest("/etc/live.conf");
+    let bytes = b"# Marker\nkey=private-value\n";
+    std::fs::write(&path, bytes).unwrap();
+    let meta = std::fs::metadata(&path).unwrap();
+    guest.write("/proc/4242/uid_map", format!("0 {} 1\n", meta.uid()).as_bytes());
+    guest.write("/proc/4242/gid_map", format!("0 {} 1\n", meta.gid()).as_bytes());
+    let answer = file_read(&guest, &json!({"at": at(), "path": "/etc/live.conf", "prefix": "# Marker\n"})).unwrap();
+    let answer = serde_json::to_value(answer).unwrap();
+    assert_eq!(answer["prefix_matches"], true);
+    assert_eq!(answer["sha256"], crate::sha256(bytes));
+    assert!(!answer.to_string().contains("private-value"));
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink("/other", path).unwrap();
+    let answer = file_read(&guest, &json!({"at": at(), "path": "/etc/live.conf", "prefix": "# Marker\n"})).unwrap();
+    let answer = serde_json::to_value(answer).unwrap();
+    assert_eq!(answer["type"], "symlink");
+    assert_eq!(answer["prefix_matches"], false);
+    assert!(answer["sha256"].is_null());
+}
+
 fn fifo(path: &Path) {
     rustix::fs::mknodat(rustix::fs::CWD, path, rustix::fs::FileType::Fifo, rustix::fs::Mode::from_raw_mode(0o600), 0).expect("a FIFO");
 }

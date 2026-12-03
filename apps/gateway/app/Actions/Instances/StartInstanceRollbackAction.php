@@ -10,11 +10,13 @@ use App\Domain\Instances\Deployment\InstanceDeploymentRecorder;
 use App\Domain\Instances\Deployment\InstanceRuntimeDefinitions;
 use App\Domain\Instances\Deployment\ProductionContainerRelease;
 use App\Domain\Instances\Deployment\RecordedReleases;
+use App\Domain\Instances\Deployment\RustRetainedRollback;
 use App\Domain\Instances\ProductionPhpRuntimeIdentity;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Instance;
 use App\Models\InstanceDeployment;
 use App\Models\Operation;
@@ -38,7 +40,10 @@ final readonly class StartInstanceRollbackAction
 
     public function execute(Instance $instance, string $release, string $triggeredBy, ?string $requestId): Operation
     {
-        return DB::transaction(function () use ($instance, $release, $triggeredBy, $requestId): Operation {
+        $node = $instance->node_id;
+        $rustAvailable = $instance->production_release !== null && app(RustRetainedRollback::class)->available((int) $node);
+
+        return DB::transaction(function () use ($instance, $release, $triggeredBy, $requestId, $node, $rustAvailable): Operation {
             $instance = Instance::query()->with(['node', 'project'])->lockForUpdate()->findOrFail($instance->id);
             if (! $instance->placedOnAppProd()) {
                 throw new ResourceOperationException('deployment_config.unavailable', 'Only a production Instance can be rolled back.', 409);
@@ -68,14 +73,18 @@ final readonly class StartInstanceRollbackAction
                     'runtime_definitions' => ['restart' => $this->restart($instance)],
                 ];
             }
+            $rust = $rustAvailable && $instance->node_id === $node && app(RustRetainedRollback::class)->eligible($instance, $input);
             $operation = $this->operations->execute(OperationKinds::InstanceRollback, OperationKinds::InstanceTarget, $instance->id, $instance->node_id,
-                $input, $triggeredBy, $requestId, lockKey: OperationStore::lockKey(OperationKinds::InstanceTarget, $instance->id));
+                $input, $triggeredBy, $requestId, lockKey: OperationStore::lockKey(OperationKinds::InstanceTarget, $instance->id), start: ! $rust);
             if (! $operation->wasRecentlyCreated) {
                 return $operation;
             }
             // The running row pauses automatic deployment now, not when the run ends.
             $row = $this->history->start($instance, $triggeredBy, kind: InstanceDeployment::Rollback);
             $operation->forceFill(['state' => [...($operation->state ?? []), 'deployment_id' => $row->id]])->save();
+            if ($rust) {
+                app(RustReceiptPlan::class)->bind($operation, [], dynamic: true);
+            }
 
             return $operation;
         });

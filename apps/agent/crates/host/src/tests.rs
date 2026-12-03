@@ -796,6 +796,32 @@ fn file_ensure_converges_links_folders_and_absence() {
     assert_eq!(file_ensure(&fake, &json!({"state": "absent", "path": "/srv/../etc"})).expect_err("dots").code, "host.input_invalid");
 }
 
+#[test]
+fn guarded_link_replaces_only_the_observed_owned_selector() {
+    let fake = Fake::new();
+    let path = "/srv/current";
+    fs::create_dir(fake.path("/srv")).expect("parent directory");
+    std::os::unix::fs::symlink("previous", fake.path(path)).expect("previous link");
+    let mut input = json!({"state": "link", "path": path, "target": "candidate", "user": "u", "group": "g",
+        "guard": {"link_sha256": sha256(b"unrelated"), "lock": "/srv/publication.lock"}});
+    assert_eq!(file_ensure(&fake, &input).expect_err("stale predecessor").code, "owned_revision_conflict");
+    assert_eq!(fs::read_link(fake.path(path)).expect("preserved link"), Path::new("previous"));
+
+    input["guard"]["link_sha256"] = json!(sha256(b"previous"));
+    assert_eq!(file_ensure(&fake, &input), Ok(1));
+    assert_eq!(file_ensure(&fake, &input), Ok(0));
+    assert_eq!(fs::read_link(fake.path(path)).expect("candidate link"), Path::new("candidate"));
+
+    input["target"] = json!("previous");
+    input["guard"]["link_sha256"] = json!(sha256(b"candidate"));
+    assert_eq!(file_ensure(&fake, &input), Ok(1));
+    fake.write("/srv/hostile-lock", b"do not replace");
+    std::os::unix::fs::symlink("hostile-lock", fake.path("/srv/other.lock")).expect("foreign lock path");
+    input["guard"]["lock"] = json!("/srv/other.lock");
+    assert_eq!(file_ensure(&fake, &input).expect_err("refuse linked lock").code, "host.lock_invalid");
+    assert_eq!(fake.read("/srv/hostile-lock"), b"do not replace");
+}
+
 fn copy(source: &str, dest: &str, mode: &str) -> serde_json::Value {
     json!({"state": "file", "path": dest, "source_path": source, "owner": {"user": "someone", "group": "someone", "mode": mode}})
 }
@@ -3153,4 +3179,40 @@ fn apt_candidates_install_refuses_apt_errors_and_a_success_below_the_floor() {
     assert_eq!(host.ran.borrow().last().unwrap(), &[
         "/usr/bin/dpkg", "--compare-versions", "2.1", "ge", "2.2",
     ]);
+}
+
+#[test]
+#[test]
+fn config_apply_guarded_link_restores_with_the_configuration_and_replays() {
+    let mut fake = Fake::new();
+    lock_folder(&fake);
+    fake.write("/conf/site.conf", b"before\n");
+    let selector = fake.path("/conf/live");
+    std::os::unix::fs::symlink("old-release", &selector).unwrap();
+    let (uid, gid) = me();
+    let content = fake.put(b"after\n");
+    let mut order = json!({
+        "lock": "/tmp-lock/given.lock", "recovery_dir": "/recovery",
+        "files": [{"path": "/conf/site.conf", "content": content, "from_sha256": sha256(b"before\n"), "owner": owner()}],
+        "guarded_link": {"path": "/conf/live", "target": "new-release",
+            "from_link_sha256": sha256(b"unrelated-release"), "uid": uid, "gid": gid},
+        "validators": [{"kind": "caddy", "config": "/conf/site.conf", "user": "web"}],
+        "units": [{"unit": "web.service", "load": "reload"}],
+    });
+    let selected = || fs::read_link(&selector).unwrap();
+    assert_eq!(config_apply(&fake, &order).unwrap_err().code, "owned_revision_conflict");
+    assert_eq!(fake.read("/conf/site.conf"), b"before\n");
+    assert_eq!(selected(), std::path::Path::new("old-release"));
+
+    order["guarded_link"]["from_link_sha256"] = json!(sha256(b"old-release"));
+    fake.fail.borrow_mut().push("web.service");
+    assert_eq!(config_apply(&fake, &order).unwrap_err().code, "config.restore_failed");
+    assert_eq!(fake.read("/conf/site.conf"), b"before\n");
+    assert_eq!(selected(), std::path::Path::new("old-release"));
+
+    fake.fail.borrow_mut().clear();
+    assert_eq!(config_apply(&fake, &order), Ok(2));
+    assert_eq!(fake.read("/conf/site.conf"), b"after\n");
+    assert_eq!(selected(), std::path::Path::new("new-release"));
+    assert_eq!(config_apply(&fake, &order), Ok(0));
 }

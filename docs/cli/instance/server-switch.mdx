@@ -34,6 +34,8 @@ The API is `POST /api/v1/instances/{instance}/server-switch`; it starts an `inst
 
 On success, the Operation's result holds `container_server: "conn"`, `switch` (`"switched"` for a live switch or `"deferred"` for a stopped container), and `server_version` once the Conn Server has answered. The Instance's Conn environment keeps its URL and pairings and reports the Conn Server version.
 
+For a live switch, Orbit reads the pinned Conn executable's version as the Instance's `agent` account. The answering server must report that same version before Orbit marks the switch successful.
+
 ## How it works
 
 <div className="flow-at" data-chart="instance/server-switch"></div>

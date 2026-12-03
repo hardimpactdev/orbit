@@ -33,6 +33,8 @@ struct FetchInput {
     /// The instance and user Git runs as, instead of the Node; a bundle path is then read inside the instance.
     #[serde(default, deserialize_with = "crate::given")]
     at: Option<crate::At>,
+    #[serde(default, deserialize_with = "crate::given")]
+    account: Option<crate::HostAccount>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -149,7 +151,7 @@ pub fn fetch(system: &NodeSystem, input: &Value) -> Result<Fetched, Failure> {
         Checked::Url(_, Some(credential)) => credential.masks.iter().map(String::as_str).collect(),
         _ => Vec::new(),
     };
-    let system = &system.targeted(input.at.as_ref(), None)?;
+    let system = &system.checkout_account(input.account.as_ref(), input.at.as_ref())?.targeted(input.at.as_ref(), None)?;
     if let (Checked::Bundle(bundle), false) = (&source, system.in_guest()) {
         let plain = std::fs::symlink_metadata(bundle)
             .map_err(|error| Failure::new(CODE, format!("bundle: {error}")))?
@@ -446,6 +448,27 @@ fn transport_failure(source: &Checked<'_>, what: &str, ran: &crate::Ran) -> Fail
     }
 }
 
+/// The service's plain HTTP relay, confined to Node HTTPS fetches. Its URL can carry no credentials.
+fn proxy_env(system: &NodeSystem, source: &Checked<'_>, env: &[(String, String)]) -> Vec<(String, String)> {
+    let mut env = env.to_vec();
+    if !system.in_guest() && matches!(source, Checked::Url(_, _)) {
+        if let Some(proxy) = std::env::var("HTTPS_PROXY").ok().filter(|proxy| plain_proxy(proxy)) {
+            env.push(("https_proxy".into(), proxy));
+        }
+    }
+    env
+}
+
+fn plain_proxy(value: &str) -> bool {
+    let Some((host, port)) = value.strip_prefix("http://")
+        .map(|authority| authority.strip_suffix('/').unwrap_or(authority))
+        .and_then(|authority| authority.rsplit_once(':')) else { return false };
+    !host.is_empty() && host.len() <= 253
+        && host.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+        && !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|port| port > 0)
+}
+
 /// The object the source's ref names, or `None` when the source lacks it.
 fn listed(
     system: &NodeSystem,
@@ -458,7 +481,7 @@ fn listed(
         Checked::Url(url, _) => (vec!["ls-remote", "--refs", "--", url, reference], '\t'),
         Checked::Bundle(bundle) => (vec!["bundle", "list-heads", "--", bundle], ' '),
     };
-    let ran = system.run(REMOTE_SECONDS, at, &settings, env, &args)?;
+    let ran = system.run(REMOTE_SECONDS, at, &settings, &proxy_env(system, source, env), &args)?;
     if ran.code != Some(0) {
         return Err(transport_failure(source, args[0], &ran));
     }
@@ -501,7 +524,7 @@ fn fetched(
         from,
         &refspec,
     ];
-    let ran = system.run(REMOTE_SECONDS, repository, &settings, env, &args)?;
+    let ran = system.run(REMOTE_SECONDS, repository, &settings, &proxy_env(system, source, env), &args)?;
     if ran.code != Some(0) {
         return Err(transport_failure(source, "fetch", &ran));
     }
@@ -595,6 +618,18 @@ mod unit {
 
     /// Git's own credential prompt, through the fixed askpass and the environment the fetch would set: the answers arrive
     /// only because Git asked, and no header or configuration carries them.
+    #[test]
+    fn executor_proxy_is_a_plain_relay_without_credentials_or_url_overrides() {
+        assert!(plain_proxy("http://10.253.4.1:3128"));
+        assert!(plain_proxy("http://relay.internal:3128/"));
+        for url in [
+            "https://relay.internal:3128", "http://secret@relay:3128", "http://user:secret@relay:3128",
+            "http://relay:0", "http://relay:65536", "http://relay/path:3128", "http://relay:3128?query",
+        ] {
+            assert!(!plain_proxy(url));
+        }
+    }
+
     #[test]
     fn git_asks_the_fixed_askpass_and_reads_the_answers_only_when_it_prompts() {
         let credential = askpass(

@@ -62,6 +62,7 @@ mod guest_file_move;
 mod guest_task;
 mod busy;
 mod tcp_connect;
+mod bridge_endpoint;
 mod conn;
 mod caddy_publish;
 mod config;
@@ -90,6 +91,7 @@ mod fs;
 mod package;
 mod hostname;
 mod json;
+mod laravel_cache;
 mod machine;
 mod netns;
 mod veth;
@@ -101,6 +103,7 @@ mod lock;
 mod nft;
 mod local_bearer;
 mod probe;
+mod program_version;
 mod read;
 mod resolved;
 mod statfs;
@@ -174,12 +177,13 @@ use regex::Regex;
 use serde::Deserialize;
 
 pub use account::{account_read, Account};
-pub use nft::{nft_counter_read, nft_table_ensure, Counter, Counters};
+pub use nft::{nft_chain_read, nft_counter_read, nft_table_ensure, Counter, Counters};
 pub use account_ensure::account_ensure;
 pub use acl::{acl_ensure, Acl, Reason, Skipped};
 pub use archive::{archive_member_read, archive_pack, archive_unpack, Packed};
 pub use conn::{guest_session_issue, pairing_issue, project_ensure, session_issue, IssuedPairing, IssuedSession};
-pub use busy::{cgroup_busy_read, tcp_listen_read, user_tty_read};
+pub use busy::{cgroup_busy_read, tcp_listen_read, tcp_send_queue_read, user_tty_read};
+pub use bridge_endpoint::bridge_endpoint_ensure;
 pub use tcp_connect::{tcp_connect_read, TcpConnect};
 pub use bridge::{bridge_link_read, BridgeIdentity};
 pub use netns::{netns_ensure, Namespace};
@@ -188,7 +192,7 @@ pub use ipv4_address::{ipv4_address_ensure, Ipv4Address};
 pub use ipv4_route::{ipv4_route_ensure, Ipv4Route};
 pub use config::config_apply;
 pub use mysql::{mysql_database_ensure, mysql_dump, mysql_grant_ensure, mysql_restore, mysql_role_ensure};
-pub use dotenv::dotenv_ensure;
+pub use dotenv::{dotenv_ensure, dotenv_ensure_report};
 pub use download::download_ensure;
 pub use file_version::file_version_check;
 pub use file::file_ensure;
@@ -204,12 +208,14 @@ pub use wireguard::{wireguard_dns_hook_ensure, wireguard_key_read, wireguard_lin
 pub use package::{package_ensure, package_read, PackageRead};
 pub use hostname::hostname_ensure;
 pub use json::json_ensure;
+pub use laravel_cache::{laravel_config_cache, laravel_config_clear};
 pub use machine::{boot_read, kernel_read, machine_reboot, BootId, KernelRelease, Reboot};
 pub use line::line_ensure;
 pub use local_bearer::{local_bearer_read, LocalBearerStatus};
 pub use probe::{body_output, probe, Probed, MAX_BODY as PROBE_MAX_BODY};
 pub use executable::{executable_inspect, Inspection};
 pub use read::{file_read, Content, Read};
+pub use program_version::{php_extensions_read, program_version_read};
 pub use resolved::{link_ensure, query_read as resolved_query_read};
 pub use trust::trust_ensure;
 pub use unit::{manager_ensure, unit_ensure, unit_ensure_answer, Ensured};
@@ -889,6 +895,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
     &[
         // `account.ensure` takes `assign` when a uid or gid is omitted, and `state: group` for one standalone group.
         (5, "account.ensure", &["account.ensure_assigned"]),
+        (5, "account.ensure", &["account.ensure_guest_member"]),
         (5, "account.read", &["account.read_group"]),
         // `posix.acl.ensure` takes `scope: tree`, one entry over one folder tree (docs/reference/executor.md#primitives).
         (5, "posix.acl.ensure", &["posix.acl.tree"]),
@@ -897,7 +904,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `posix.acl.ensure` takes `hard_links: change`: the tree walk changes a plain file of more than one name, as `setfacl -R`.
         (5, "posix.acl.ensure", &["posix.acl.tree_hard_links"]),
         // `config.apply` takes a `sudoers` validator: `visudo -c -f` on the candidate set, before any live write, with no command from the order.
-        (5, "config.apply", &["config.apply_sudoers", "config.caddy_staged_publication"]),
+        (5, "config.apply", &["config.apply_sudoers", "config.caddy_staged_publication", "config.apply_guarded_link"]),
         // `systemd.unit.ensure` takes `strict` and its fields `report` and `final_stop`, and an absent `state` with it. A strict
         // order runs the process family's calls, each with its own limit (`strict_parity`), which an executor without it does not.
         (5, "systemd.unit.ensure", &["systemd.unit.strict", "systemd.unit.strict_parity"]),
@@ -910,8 +917,12 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "systemd.unit.read", &["systemd.unit.read_stability"]),
         (5, "file.download.ensure", &["file.download.ensure_expected_digest"]),
         (5, "systemd.unit.read", &["systemd.unit.read_guest_diagnostics"]),
+        (5, "systemd.unit.read", &["systemd.unit.read_effective"]),
+        (5, "tcp.listen.read", &["tcp.listen.read_at"]),
+        (5, "systemd.unit.read", &["systemd.unit.read_guest_runtime"]),
+        (5, "systemd.unit.read", &["systemd.unit.read_guest_active_services"]),
         // `file.read` takes `content: {offset, length}`: one range of a plain file's bytes, beside the whole file's digest.
-        (5, "file.read", &["file.read_content"]),
+        (5, "file.read", &["file.read_content", "file.read_link_revision"]),
         (5, "file.read", &["file.read_root"]),
         // `http.probe` takes `at`: the Node's curl reads the answer in one Incus instance's network namespace, without a proxy.
         (5, "http.probe", &["http.probe.at", "http.probe.namespace"]),
@@ -928,6 +939,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "http.probe", &["http.probe.status_mode"]),
         // `file.read` takes `at`: the path inside one Incus instance on the Node, read through `incus file` alone.
         (5, "file.read", &["file.read_at"]),
+        (5, "file.read", &["file.read_guest_prefix"]),
         (5, "file.ensure", &["file.ensure_metadata"]),
         // `file.ensure` takes `expect_absent` for publication and `from_revision` for removal.
         (5, "file.ensure", &["file.ensure.path_guard"]),
@@ -941,6 +953,9 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "file.ensure", &["file.ensure.guest_metadata"]),
         (5, "file.ensure", &["file.ensure.guest_directory_publish_account"]),
         (5, "file.ensure", &["file.ensure.guest_directory_copy"]),
+        (5, "file.ensure", &["file.ensure.link_guard"]),
+        (5, "file.ensure", &["file.ensure.guest_path_guard"]),
+        (5, "file.ensure", &["file.ensure.guest_stopped", "file.ensure.guest_link"]),
         (5, "file.ensure", &["file.ensure.account"]),
         // `systemd.unit.read` takes `at`: the unit inside one running Incus instance, read as root through `incus exec`.
         (5, "systemd.unit.read", &["systemd.unit.read_at"]),
@@ -960,6 +975,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `daemon-reload` there when systemd reports `NeedDaemonReload=yes` for it.
         (5, "systemd.unit.ensure", &["systemd.unit.ensure_at"]),
         (5, "systemd.unit.ensure", &["systemd.unit.ensure_activity_at"]),
+        (5, "systemd.unit.ensure", &["systemd.unit.ensure_preserve_enabled"]),
         // `systemd.unit.ensure` takes `reset_failed`: a failed unit is cleared and not started, including one systemd has not loaded.
         (5, "systemd.unit.ensure", &["systemd.unit.ensure_reset_failed"]),
         // `systemd.unit.ensure` takes `try_restart` and `from_invocation`: the read immediately before `try-restart` must still be
@@ -972,7 +988,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "file.read", &["file.read_sealed"]),
         (5, "file.read", &["file.read_sealed_guard"]),
         // `file.read` takes `entries`: the stored symlink target or a directory's names, bounded, without following the path.
-        (5, "file.read", &["file.read_entries"]),
+        (5, "file.read", &["file.read_entries", "file.read_guest_entries"]),
         (5, "file.read", &["file.read_resolve"]),
         (5, "file.executable.version", &["file.executable.version_typed_probe"]),
         (5, "archive.unpack", &["archive.unpack_owner"]),
@@ -992,12 +1008,12 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "hostname.ensure", &["hostname.ensure_at"]),
         // `dotenv.ensure` takes `at`: one regular file inside one local container. The user's id is that instance's own.
         (5, "dotenv.ensure", &["dotenv.ensure_at"]),
+        (5, "dotenv.ensure", &["dotenv.ensure_guest_report", "dotenv.ensure_guest_literal"]),
         // `systemd.unit.restart` takes `at: {instance, socket_root, socket}`: the unit inside an instance of an inner Incus,
         // restarted through that Incus's exec API.
         (5, "systemd.unit.restart", &["systemd.unit.restart_at_nested"]),
         // `systemd.manager.ensure` takes `files`: one nonce for unit files `show '*'` omits, reloaded once and recorded.
         (5, "systemd.manager.ensure", &["systemd.manager.ensure_files"]),
-        (5, "systemd.manager.ensure", &["systemd.manager.ensure_force"]),
-        (5, "systemd.manager.ensure", &["systemd.manager.ensure_force_at"]),
+        (5, "systemd.manager.ensure", &["systemd.manager.ensure_force", "systemd.manager.ensure_force_at", "systemd.manager.ensure_environment_at"]),
     ]
 }

@@ -54,6 +54,9 @@ struct Input {
     /// The `InvocationID` `try_restart` still has to replace. Required with `try_restart`, and only then.
     #[serde(default)]
     from_invocation: Option<String>,
+    /// Converge activity without changing how the unit is enabled.
+    #[serde(default)]
+    preserve_enabled: bool,
 }
 
 /// The fields the positional form takes: `unit`, `enabled`, `state` and `budget_ms`.
@@ -105,7 +108,7 @@ pub fn unit_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
 pub fn unit_ensure_answer(system: &impl System, input: &serde_json::Value) -> Result<Ensured, Failure> {
     // `null` is not absence: only an omitted field takes its default. The positional form keeps its four fields, so a
     // new field is only ever named.
-    if ["enabled", "state", "report", "final_stop", "reset_failed", "try_restart", "from_invocation"]
+    if ["enabled", "state", "report", "final_stop", "reset_failed", "try_restart", "from_invocation", "preserve_enabled"]
         .iter()
         .any(|field| input.get(field).is_some_and(serde_json::Value::is_null))
         || input.as_array().is_some_and(|fields| fields.len() > POSITIONAL)
@@ -114,14 +117,19 @@ pub fn unit_ensure_answer(system: &impl System, input: &serde_json::Value) -> Re
     }
     let (input, at) = crate::at::take(input)?;
     let input: Input = parse(&input)?;
-    if input.enabled.is_none() && !(at.is_some() && input.strict && input.state.is_some()
+    if input.preserve_enabled && (!input.strict || input.enabled == Some(true) || (input.state.is_none() && input.reset_failed != Some(true))) {
+        return Err(invalid("preserve_enabled requires strict activity or reset"));
+    }
+    if input.enabled.is_none() && !input.preserve_enabled && !(at.is_some() && input.strict && input.state.is_some()
         && input.reset_failed.is_none() && input.try_restart.is_none()) {
         return Err(invalid("enabled: required except for a strict guest start or stop"));
     }
     if at.is_some() && !input.strict && input.try_restart != Some(true) {
         return Err(invalid("at takes strict"));
     }
-    if !UNIT.is_match(&input.unit) || input.unit.starts_with('-') || input.budget_ms < MIN_BUDGET_MS || input.budget_ms > MAX_BUDGET_MS {
+    let named = UNIT.is_match(&input.unit)
+        || input.try_restart == Some(true) && crate::unit_once::concrete_service(&input.unit);
+    if !named || input.unit.starts_with('-') || input.budget_ms < MIN_BUDGET_MS || input.budget_ms > MAX_BUDGET_MS {
         return Err(invalid("unit"));
     }
     if input.from_invocation.is_some() != (input.try_restart == Some(true)) {
@@ -236,7 +244,7 @@ fn strict(system: &impl System, input: &Input, at: Option<&At>) -> Result<Ensure
     let systemctl = |args: &[&str], code| commands.systemctl(args, code);
     let mut changes = 0;
     let mut before = shown(&systemctl, input, at, "unit.apply_failed")?;
-    if input.enabled.is_some() && before.reload {
+    if input.enabled.is_some() && !input.preserve_enabled && before.reload {
         // `daemon-reload` takes no unit: systemd loads every changed unit file again.
         let exit = commands.run(strings(&[SYSTEMCTL, "daemon-reload"]), "unit.apply_failed")?;
         if exit.code != Some(0) {
@@ -264,7 +272,7 @@ fn strict(system: &impl System, input: &Input, at: Option<&At>) -> Result<Ensure
         }
         return Err(Failure::new("unit.missing", format!("{} load state {}", input.unit, before.load)));
     }
-    let file = input.enabled.map(|enabled| if enabled { "enabled" } else { "disabled" });
+    let file = input.enabled.filter(|_| !input.preserve_enabled).map(|enabled| if enabled { "enabled" } else { "disabled" });
     let active = input.state.map(|state| if state == State::Running { "active" } else { "inactive" });
     if let Some(file) = file.filter(|file| before.file != *file) {
         systemctl(&[if file == "enabled" { "enable" } else { "disable" }], "unit.apply_failed")?;
@@ -506,6 +514,56 @@ struct ManagerInput {
     force: bool,
 }
 
+/// One exposed variable in the system manager's environment.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagerVariable {
+    name: String,
+    value: String,
+}
+
+/// Converge one variable of the manager in a bounded guest exec.
+fn ensure_manager_variable(
+    system: &impl System,
+    input: &serde_json::Value,
+    at: Option<&At>,
+) -> Result<u32, Failure> {
+    let details = input.as_object().filter(|fields| fields.len() == 2).ok_or_else(|| invalid("manager environment input"))?;
+    let at = at.ok_or_else(|| invalid("manager environment needs a guest"))?;
+    let budget = details.get("budget_ms").and_then(serde_json::Value::as_u64)
+        .filter(|value| (MIN_BUDGET_MS..=MAX_BUDGET_MS).contains(value))
+        .ok_or_else(|| invalid("manager environment budget"))?;
+    let value = details.get("environment").filter(|value| value.is_object())
+        .ok_or_else(|| invalid("manager environment must be an object"))?;
+    let ManagerVariable { name, value } = parse(value)?;
+    if !matches!(name.as_str(), "NO_PROXY" | "no_proxy")
+        || value.len() > 4096
+        || !value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_.,:/-%+@[]".contains(&byte))
+    {
+        return Err(invalid("manager environment variable"));
+    }
+    let limit = Duration::from_millis(budget);
+    // The full show-environment output and error text can contain unrelated secret values.
+    let execute = |args: &[&str]| {
+        let argv = at.exec_local(limit, &strings(args));
+        system.run_for(limit, &argv).ok().filter(|exit| exit.code == Some(0))
+            .ok_or_else(|| Failure::new("manager.ensure_failed", "guest manager environment call failed"))
+    };
+    let assignment = format!("{name}={value}");
+    let matches = || -> Result<bool, Failure> {
+        let answer = execute(&[SYSTEMCTL, "show-environment"])?;
+        Ok(answer.stdout.split(|byte| *byte == b'\n').any(|line| line == assignment.as_bytes()))
+    };
+    if matches()? {
+        return Ok(0);
+    }
+    execute(&[SYSTEMCTL, "set-environment", "--", &assignment])?;
+    if !matches()? {
+        return Err(Failure::new("manager.state_mismatch", "guest manager environment read-back differs"));
+    }
+    Ok(1)
+}
+
 /// What one `systemctl show '*'` said about a reload.
 struct Reload {
     /// Some returned unit answered `NeedDaemonReload=yes`.
@@ -534,6 +592,10 @@ struct Reload {
 /// not `NeedDaemonReload=yes` or `no` for each unit, or the marker cannot be recorded. `manager.state_mismatch` when a unit
 /// still needs a reload after the read-back.
 pub fn manager_ensure(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
+    let (input, at) = crate::at::take(input)?;
+    if input.get("environment").is_some() {
+        return ensure_manager_variable(system, &input, at.as_ref());
+    }
     if let Some(force) = input.get("force") {
         if force != &serde_json::Value::Bool(true) || input.get("files").is_some() {
             return Err(invalid("force: true, without files"));
@@ -547,7 +609,6 @@ pub fn manager_ensure(system: &impl System, input: &serde_json::Value) -> Result
     if input.get("reloaded").is_some_and(serde_json::Value::is_null) || input.get("budget_ms").is_some_and(serde_json::Value::is_null) {
         return Err(invalid("reloaded"));
     }
-    let (input, at) = crate::at::take(input)?;
     let input: ManagerInput = parse(&input)?;
     if !input.reloaded || input.budget_ms < MIN_BUDGET_MS || input.budget_ms > MAX_BUDGET_MS {
         return Err(invalid("reloaded"));
@@ -555,26 +616,26 @@ pub fn manager_ensure(system: &impl System, input: &serde_json::Value) -> Result
     if input.files.as_ref().is_some_and(|files| !files_ok(files)) {
         return Err(invalid("files"));
     }
-    let limit = Duration::from_millis(input.budget_ms);
-    if let Some(at) = &at {
-        if !input.force {
-            return Err(invalid("at takes force: true"));
-        }
-        require_running(system, at, limit, "manager.ensure_failed")?;
+    if at.is_some() && !input.force {
+        return Err(invalid("at requires force: true"));
     }
-    let run = |argv: &[&str]| {
-        let command = strings(argv);
-        let command = match &at {
-            Some(at) => at.exec(limit, &command),
-            None => command,
-        };
-        let exit = system.run_for(limit, &command).map_err(|error| Failure::new("manager.ensure_failed", error))?;
+    let limit = Duration::from_millis(input.budget_ms);
+    let execute = |argv: &[String]| {
+        let exit = system.run_for(limit, argv).map_err(|error| Failure::new("manager.ensure_failed", error))?;
         match exit.code {
             Some(0) => Ok(String::from_utf8_lossy(&exit.stdout).into_owned()),
-            Some(124 | 137) => Err(Failure::new("manager.ensure_failed", format!("systemctl {} outlasted {} ms", argv.get(1).copied().unwrap_or("show"), input.budget_ms))),
+            Some(124 | 137) => Err(Failure::new("manager.ensure_failed", format!("manager command outlasted {} ms", input.budget_ms))),
             _ => Err(Failure::new("manager.ensure_failed", String::from_utf8_lossy(&exit.stderr).trim().to_owned())),
         }
     };
+    let run = |argv: &[&str]| execute(&strings(argv));
+    if let Some(at) = at {
+        let mut query = at.state();
+        query[2].insert_str(0, "local:");
+        at.running(&execute(&query)?).map_err(|error| Failure::new("manager.ensure_failed", error))?;
+        execute(&at.exec_local(limit, &strings(&[SYSTEMCTL, "daemon-reload"])))?;
+        return Ok(1);
+    }
     if input.force {
         run(&[SYSTEMCTL, "daemon-reload"])?;
         return Ok(1);

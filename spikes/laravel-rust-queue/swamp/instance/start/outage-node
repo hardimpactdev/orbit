@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+here=$(dirname "$(realpath "$0")")
+tag=${here##*/}
+[[ $EUID == 0 && $tag =~ ^ifp-start-[a-f0-9]{12}$ && $here == "/var/lib/orbit-start-proof/$tag" ]]
+guest=$("$here/ordinary-node" prepare signed)
+inc() { incus --force-local --project orbit-instances "$@"; }
+inside() { inc exec "$guest" -- "$@"; }
+inc start "$guest"
+for _ in {1..20}; do
+    if inside /usr/bin/true; then break; fi
+    sleep .25
+done
+if ! inside test -x /usr/bin/git; then
+    while read -r library source; do
+        [[ $library =~ ^[A-Za-z0-9._+-]+$ && $source == /* ]]
+        if ! inside test -r "$source" </dev/null; then
+            inc file push --uid 0 --gid 0 --mode 0644 "$(readlink -f -- "$source")" "$guest/usr/local/lib/$library"
+        fi
+    done < <(ldd /usr/bin/git | awk '$2 == "=>" && $3 ~ /^\// {print $1, $3}')
+    inc file push --uid 0 --gid 0 --mode 0755 /usr/bin/git "$guest/usr/bin/git"
+    inside ldconfig
+fi
+inside install -d -o agent -g www-data /srv/workspace /home/agent
+inside runuser -u agent -- git -C /srv/workspace init --quiet -b seed
+inside runuser -u agent -- git -C /srv/workspace -c user.name=Proof -c user.email=proof@example.invalid commit --quiet --allow-empty -m initial
+inside runuser -u agent -- git -C /srv/workspace rev-parse HEAD >"$here/outage-commit"
+inc file push --uid 0 --gid 0 --mode 0644 - "$guest/etc/systemd/system/recall-proof-wedged.service" <<'UNIT'
+[Service]
+Type=simple
+ExecStart=/bin/sh -c 'trap "" TERM; while :; do sleep 1; done'
+TimeoutStopSec=infinity
+UNIT
+inside systemctl daemon-reload
+inside systemctl start recall-proof-wedged.service
+sleep 1
+inside systemctl kill --signal=TERM recall-proof-wedged.service
+inside systemctl is-active --quiet recall-proof-wedged.service
+unshare --mount "$here/ordinary-signed" "$guest" outage
+inside runuser -u agent -- git -C /srv/workspace symbolic-ref --short HEAD | grep -Fxq checked-out
+inside runuser -u agent -- git -C /srv/workspace rev-parse HEAD | cmp -s - "$here/outage-commit"
+printf 'outage-stop-and-checkout=verified\n'
