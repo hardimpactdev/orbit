@@ -231,6 +231,8 @@ final readonly class SwampCommandStep
 
             return app(ExpireOperationAction::class)->execute($operation);
         }
+        app(NativeRunProgress::class)->recordTerminalHistory($operation->id, $runId, $run);
+        $operation->refresh();
         if ($operation->kind === 'instance.migrate') {
             try {
                 $result = $this->terminalOutput($run, $selector, requireOutput: true);
