@@ -171,6 +171,13 @@ final readonly class RouteRustFamily
             }
             if ($request->routeIs('instance:analytics:*', 'metrics:enable', 'metrics:disable', 'metrics:exporter:*')) {
                 $headers['X-Orbit-Admission-Deadline-Ms'] = (string) (int) ((microtime(true) + $timeout - 0.25) * 1000);
+                // Caddy supplies a default FastCGI form type on bodyless writes. HTTP_CONTENT_TYPE records the wire header.
+                if (str_starts_with($request->server->getString('SERVER_SOFTWARE'), 'Caddy/')
+                    && ! $request->server->has('HTTP_CONTENT_TYPE')
+                    && $request->server->getString('CONTENT_LENGTH') === '0'
+                    && $request->headers->get('Content-Type') === 'application/x-www-form-urlencoded') {
+                    unset($headers['Content-Type']);
+                }
             }
             $upstream = Http::withoutRedirecting()->connectTimeout(1)->timeout($timeout)
                 ->setHandler(new CurlHandler(['handle_factory' => new PassThroughCurlFactory($target)]))

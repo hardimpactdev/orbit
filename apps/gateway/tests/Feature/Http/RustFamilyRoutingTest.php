@@ -293,6 +293,16 @@ it('dispatches a bodyless MCP publication without declaring JSON', function (str
     ['metrics-exporter-disable', ['node' => 1]],
 ]);
 
+it('preserves an absent wire content type when Caddy supplies an empty form to FastCGI', function (string $method, string $path): void {
+    config(['orbit.rust_families' => 'analytics,metrics', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(fn () => Http::response([], 202));
+    $this->call($method, $path, server: [
+        'SERVER_SOFTWARE' => 'Caddy/v2.11.7', 'CONTENT_TYPE' => 'application/x-www-form-urlencoded', 'CONTENT_LENGTH' => '0',
+    ], content: '')->assertAccepted();
+
+    Http::assertSent(fn (Request $request) => $request->body() === '' && ! $request->hasHeader('Content-Type'));
+})->with('publication writes');
+
 it('sets the Analytics and Metrics admission cutoff from the remaining relay budget', function (string $method, string $path): void {
     config(['orbit.rust_families' => 'analytics,metrics', 'orbit.rust_socket' => '/test/backend.sock']);
     Http::fake(fn () => Http::response(['data' => ['id' => 77]], 202));
