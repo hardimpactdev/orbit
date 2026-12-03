@@ -76,6 +76,8 @@ enum InInput {
     Move { at: At, path: String, staged: String, sha256: String, uid: u32, gid: u32 },
     /// Converge ownership or mode on the observed guest inode without replacing it.
     Metadata { at: At, path: String, from_revision: crate::GuestRevision, uid: Option<u32>, mode: Option<String> },
+    /// Publish an observed guest directory, leaving any exchanged symlink at the staged name.
+    PublishDirectory { at: At, publication: crate::guest_directory::Publish },
     /// A folder, made with the owner and mode when missing; its parent must be a folder. A folder that is there answers 0
     /// without an owner or mode check.
     Directory { at: At, path: String, owner: Ids },
@@ -330,6 +332,7 @@ fn file_in(system: &impl System, input: &serde_json::Value) -> Result<u32, Failu
         InInput::Metadata { at, path, from_revision, uid, mode } => {
             crate::guest_metadata::ensure(system, &at, &path, &from_revision, uid, mode.as_deref())
         }
+        InInput::PublishDirectory { at, publication } => crate::guest_directory::publish(system, &at, publication),
         InInput::Directory { at, path, owner } => {
             let (true, true, Some(mode)) = (at.valid(), absolute(&path), owner.bits()) else {
                 return Err(invalid("directory"));

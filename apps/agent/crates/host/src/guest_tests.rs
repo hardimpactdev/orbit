@@ -627,6 +627,40 @@ fn guest_metadata_changes_only_the_observed_inode_and_preserves_its_content() {
 }
 
 #[test]
+fn guest_directory_publish_exchanges_only_the_observed_sibling_symlink() {
+    let guest = Box::new();
+    guest.write("/proc/4242/root/srv/source/marker", b"private");
+    guest.write("/proc/4242/root/shared/marker", b"shared");
+    let folder = guest.guest("/srv").metadata().unwrap();
+    guest.write("/proc/4242/uid_map", format!("1000 {} 1\n", folder.uid()).as_bytes());
+    guest.write("/proc/4242/gid_map", format!("1001 {} 1\n", folder.gid()).as_bytes());
+    let live = guest.guest("/srv/live");
+    std::os::unix::fs::symlink("../shared", &live).unwrap();
+    let revision = |path| {
+        let input = json!({"at": at(), "revision": true, "metadata": true, "path": path});
+        json!(crate::file_stat(&guest, &input).unwrap())["metadata"]["revision"].clone()
+    };
+    let source = revision("/srv/source");
+    let old = revision("/srv/live");
+    let mut order = json!({"at": at(), "state":"publish_directory", "publication":{
+        "path":"/srv/live","staged":"/srv/source","from_revision":source,"replacing":source,"uid":1000
+    }});
+    assert_eq!(crate::file_ensure(&guest, &order).unwrap_err().code, "owned_revision_conflict");
+    assert_eq!(std::fs::read(live.join("marker")).unwrap(), b"shared");
+    order["publication"]["replacing"] = old;
+    assert_eq!(crate::file_ensure(&guest, &order).unwrap(), 1);
+    assert_eq!(std::fs::read(live.join("marker")).unwrap(), b"private");
+    assert_eq!(std::fs::read(guest.guest("/shared/marker")).unwrap(), b"shared");
+    assert_eq!(std::fs::read_link(guest.guest("/srv/source")).unwrap(), Path::new("../shared"));
+    assert_eq!(crate::file_ensure(&guest, &order).unwrap(), 0);
+
+    order["publication"] = json!({"path":"/srv/new","staged":"/srv/live","from_revision":revision("/srv/live"),"uid":1000});
+    assert_eq!(crate::file_ensure(&guest, &order).unwrap(), 1);
+    assert!(!live.exists());
+    assert_eq!(std::fs::read(guest.guest("/srv/new/marker")).unwrap(), b"private");
+}
+
+#[test]
 fn guest_file_move_uses_the_admitted_account_and_verifies_publication() {
     fn move_file(guest: &Box, argv: &[String]) -> Result<Exit, String> {
         assert_eq!(
