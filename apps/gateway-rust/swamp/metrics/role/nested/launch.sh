@@ -32,6 +32,8 @@ if [[ $owner == stock-php ]]; then
         grep -Fxq "version: $version" "$source/manifest.yaml"
         cp -a "$source" "$pulled/"
     done
+    # Swamp reuses compiled bundles for these pinned, pulled extensions.
+    cp -a --reflink=auto /home/orbit/orbit/swamp/.swamp/bundles .swamp/
     swamp vault create local_encryption orbit-control-inputs --config '{"auto_generate":true}' --json >"$base/vault.log" 2>&1
     for token in serve-driver user-run user-read worker-access; do
         case "$token" in
