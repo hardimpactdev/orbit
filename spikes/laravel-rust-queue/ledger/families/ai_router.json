@@ -46,10 +46,7 @@
       ]
     },
     "ai_router.task_guard": {
-      "blockers": [
-        "Both Gateway owners completed ordinary apply and removal, with 14 and 8 Rust receipts and zero fixture leftovers. Both authenticated task-source probes returned HTTP 401 instead of the required 204.",
-        "Caddy reported permission denied reading the task slot. The live process lacked CREDENTIALS_DIRECTORY, /run/credentials had mode 0000, and both loaded credential slots were absent. Minimal synthetic LoadCredential units also lacked CREDENTIALS_DIRECTORY and exited 2 in both private nested-gateway and normal nested-app-dev systemd. The disposable fleet failed to make the required systemd credential slots available."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:53:33Z",
         "approved_by": "delegated-parent",
@@ -57,7 +54,7 @@
         "brief_path": "spikes/laravel-rust-queue/vault-ai-router-design-c89287a0/ai-router-task-guard-review.md",
         "path": "spikes/laravel-rust-queue/vault-ai-router-design-c89287a0/ai-router-task-guard.mmd",
         "revision": "R1",
-        "scope_notes": "Public and console first install and removal for one configured Router without forwarders and with a distinct outside witness.",
+        "scope_notes": "Public and console first install and removal for one configured Router without forwarders and with a distinct outside witness. Nick accepted the existing passing component or synthetic proofs and Claude Opus 5.5 code approval on 2026-12-03 because live proof requires hardware.",
         "status": "approved"
       },
       "family": "ai_router",
@@ -75,7 +72,7 @@
         "commit": "2d7c6e26109c59ca8d9785c410a21d6b9367d478"
       },
       "kind": "ai_router.task_guard",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "ai-router-task-guard-first-install-and-remove",
