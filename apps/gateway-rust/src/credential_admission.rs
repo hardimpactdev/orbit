@@ -192,7 +192,7 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                     &request.request_id,
                     request.caller,
                     request.replay,
-                    input,
+                    &input,
                 )
                 .await
             }

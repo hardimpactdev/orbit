@@ -56,7 +56,7 @@ pub(super) async fn admit(
         if let Some(answer) = replay(&mut tx, KIND, &headers, &ingress, &request).await? {
             return Ok(answer);
         }
-        let input = match parse::<Input>(&raw).and_then(Input::validate) {
+        let input = match parse::<Input>(&raw).and_then(|input| input.validate()) {
             Ok(input) => input,
             Err(answer) => return Ok(answer),
         };
@@ -202,7 +202,7 @@ pub(super) struct Create {
 }
 
 impl Input {
-    pub(super) fn validate(self) -> Result<Create, Answer> {
+    pub(super) fn validate(&self) -> Result<Create, Answer> {
         if self.slug.len() > 63
             || !self.slug.split('-').all(|segment| {
                 !segment.is_empty()
@@ -222,12 +222,12 @@ impl Input {
             "redis" => ("8.1", 6379),
             _ => return Err(invalid("driver", "The selected driver is invalid.")),
         };
-        let tag = match self.tag {
+        let tag = match &self.tag {
             None => tag.to_owned(),
-            Some(Value::String(tag)) if valid_tag(&tag, &self.driver) => tag,
+            Some(Value::String(tag)) if valid_tag(tag, &self.driver) => tag.clone(),
             _ => return Err(invalid("tag", "The tag format is invalid.")),
         };
-        let port = if let Some(value) = self.port {
+        let port = if let Some(value) = &self.port {
             value
                 .as_u64()
                 .and_then(|n| u16::try_from(n).ok())
@@ -242,9 +242,9 @@ impl Input {
             port
         };
         Ok(Create {
-            slug: self.slug,
+            slug: self.slug.clone(),
             node_id: self.node_id,
-            driver: self.driver,
+            driver: self.driver.clone(),
             tag,
             port,
         })

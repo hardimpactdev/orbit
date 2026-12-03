@@ -102,6 +102,9 @@ async fn prepare(
         Ok(input) => input,
         Err(answer) => return Ok(answer),
     };
+    if let Err(answer) = input.validate() {
+        return Ok(answer);
+    }
     Ok(credential_admission::send(&Request {
         request_id: id.to_owned(),
         caller: caller.id,
@@ -412,7 +415,7 @@ pub(crate) async fn commit(
     id: &str,
     caller: i64,
     replay: Option<Replay>,
-    input: Input,
+    input: &Input,
 ) -> laravel::Result<Answer> {
     let input = match input.validate() {
         Ok(input) => input,
