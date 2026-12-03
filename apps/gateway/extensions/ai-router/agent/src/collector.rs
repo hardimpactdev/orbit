@@ -226,6 +226,7 @@ impl<C: Cache, A: Api> Collector<C, A> {
                 return Err(Error::Cache);
             }
             cached["disabled"] = json!(disabled);
+            cached["error"] = Value::Null;
             if let Some(object) = cached.as_object_mut() {
                 object.remove("status");
             }
@@ -238,6 +239,7 @@ impl<C: Cache, A: Api> Collector<C, A> {
             if item["id"] == account {
                 item["disabled"] = json!(disabled);
                 item["status"] = json!(if disabled { "disabled" } else { "enabled" });
+                item["error"] = Value::Null;
                 result = item.clone();
             }
         }
@@ -377,7 +379,9 @@ impl<C: Cache, A: Api> Collector<C, A> {
             .and_then(|s| s.parse::<u64>().ok())
             .is_some_and(|until| until as f64 > now.floor());
         if number(&previous["next_check_at"]).unwrap_or(0.) > now || backed_off {
-            if matches!(text(&previous["status"]), "backoff" | "error") {
+            if previous["error"].is_string()
+                && matches!(text(&previous["status"]), "backoff" | "error")
+            {
                 account["status"] = previous["status"].clone();
             }
             return Ok(Some(account));
