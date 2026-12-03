@@ -69,6 +69,31 @@ pub struct Publication {
     pub retired: serde_json::Value,
 }
 
+impl Publication {
+    /// Preserve the field order of the native PHP publication artifact.
+    pub(crate) fn native_artifact(
+        &self,
+        node_id: i64,
+    ) -> serde_json::Result<Box<serde_json::value::RawValue>> {
+        #[derive(serde::Serialize)]
+        struct Artifact<'a> {
+            node_id: i64,
+            records: &'a str,
+            catalog: &'a str,
+            digest: &'a str,
+            retired: &'a serde_json::Value,
+        }
+
+        serde_json::value::to_raw_value(&Artifact {
+            node_id,
+            records: &self.records,
+            catalog: &self.catalog,
+            digest: &self.digest,
+            retired: &self.retired,
+        })
+    }
+}
+
 fn normalize(name: &str) -> String {
     name.trim_end_matches('.').to_ascii_lowercase()
 }

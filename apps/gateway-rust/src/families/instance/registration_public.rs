@@ -9,7 +9,7 @@ use super::{registration_checkout, registration_request::RegistrationRequest};
 use crate::{
     activity_http::{Answer, active_peer, allows_serving, error, gateway_db},
     credential_admission, public_http,
-    route_publication::contributions::Contributions,
+    route_publication::{contributions::Contributions, dns},
 };
 
 const KIND: &str = "instance.register";
@@ -75,6 +75,35 @@ pub(super) enum Preflight {
     Checkout(Box<Prepared>),
 }
 
+#[allow(dead_code, reason = "Captured before opening the registration writer")]
+pub(super) struct VpnPublication {
+    pub(super) node: i64,
+    pub(super) caddy: Contributions,
+    pub(super) dns: Vec<dns::Hostname>,
+}
+
+impl VpnPublication {
+    /// Render both fleet projections with a single observation of extension hostnames.
+    /// The Route plan compares the artifacts before admitting its read-only VPN capture.
+    #[allow(
+        dead_code,
+        reason = "The native registration writer supplies both fleet catalogs"
+    )]
+    pub(super) async fn capture_dns(
+        &self,
+        tx: &mut laravel::db::AnyTransaction<'_>,
+        before: &[dns::Site<'_>],
+        after: &[dns::Site<'_>],
+    ) -> laravel::Result<[Box<serde_json::value::RawValue>; 2]> {
+        let before = dns::capture(tx, before, &self.dns).await?;
+        let after = dns::capture(tx, after, &self.dns).await?;
+        Ok([
+            before.native_artifact(self.node)?,
+            after.native_artifact(self.node)?,
+        ])
+    }
+}
+
 #[allow(
     dead_code,
     reason = "Registration consumes prepared inputs in its writer"
@@ -85,7 +114,7 @@ pub(super) struct Prepared {
     pub(super) report: Value,
     pub(super) key: Option<(String, String)>,
     pub(super) contributions: Option<Contributions>,
-    pub(super) vpn: Option<(i64, Contributions)>,
+    pub(super) vpn: Option<VpnPublication>,
     pub(super) signed_protection_qualified: bool,
 }
 
@@ -198,10 +227,12 @@ pub(super) async fn preflight(
             .await?;
         match nodes.as_slice() {
             [] => None,
-            [node] if node.id != placement.node => Some((
-                node.id,
-                credential_admission::caddy_contributions(request_id, caller.id, node.id).await?,
-            )),
+            [node] if node.id != placement.node => Some(VpnPublication {
+                node: node.id,
+                caddy: credential_admission::caddy_contributions(request_id, caller.id, node.id)
+                    .await?,
+                dns: credential_admission::dns_contributions(request_id, caller.id).await?,
+            }),
             _ => {
                 return Ok(Err(unavailable(
                     "This Gateway cannot capture the Route publication for those Nodes.",

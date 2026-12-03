@@ -790,6 +790,82 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn vpn_plan_matches_php_with_dns_rendered_from_stored_facts() -> laravel::Result<()> {
+        use crate::route_publication::dns::{Site, capture};
+
+        let database = tempfile::NamedTempFile::new()?;
+        let url = format!("sqlite://{}", database.path().display());
+        let application = laravel::Application::configure()
+            .with_config(move |config, _| {
+                config.database.add_connection(
+                    "gateway",
+                    laravel::config::database::ConnectionConfig::new(url),
+                );
+            })
+            .create();
+        application
+            .scope(async || {
+                let mut tx = crate::activity_http::gateway_db()?.begin().await?;
+                let fixture = include_str!("../tests/fixtures/private-dns-publication.sql");
+                for statement in fixture
+                    .split(';')
+                    .take_while(|sql| !sql.trim_start().starts_with("insert"))
+                {
+                    tx.query(laravel::db::sqlx::AssertSqlSafe(statement))
+                        .statement()
+                        .await?;
+                }
+                tx.query(
+                    "insert into nodes values
+                (1,null,'active','dev.test','10.44.0.9',null,null),
+                (2,null,'active',null,'10.44.0.209',null,null)",
+                )
+                .statement()
+                .await?;
+                tx.query(
+                    "insert into node_roles values
+                (1,1,null,'app-dev','active',null,null),
+                (2,2,null,'swamp','active',null,null),
+                (3,2,null,'vpn','active',null,null)",
+                )
+                .statement()
+                .await?;
+
+                let mut case: Case = serde_json::from_str(VPN)?;
+                let vpn = case.input.readonly_vpn.as_mut().unwrap();
+                let before = capture(&mut tx, &[], &[]).await?.native_artifact(2)?;
+                let after = capture(
+                    &mut tx,
+                    &[Site {
+                        domain: &case.input.domain,
+                        node: 1,
+                        proxy: false,
+                        secondary: false,
+                    }],
+                    &[],
+                )
+                .await?
+                .native_artifact(2)?;
+                assert_eq!(
+                    crate::php_json::encode_ordered(&before)?,
+                    vpn.before.dns.as_ref().unwrap().get()
+                );
+                assert_eq!(
+                    crate::php_json::encode_ordered(&after)?,
+                    vpn.after.dns.as_ref().unwrap().get()
+                );
+                vpn.before.dns = Some(before);
+                vpn.after.dns = Some(after);
+                assert_eq!(
+                    crate::php_json::encode_ordered(&build(&case.input)?)?,
+                    case.expected.get()
+                );
+                Ok(())
+            })
+            .await
+    }
+
     #[test]
     fn only_changed_caddy_groups_enter_the_compact_artifact() {
         let caddy = |content: String| Caddy {
