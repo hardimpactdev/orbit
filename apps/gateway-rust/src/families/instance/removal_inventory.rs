@@ -246,13 +246,14 @@ mod tests {
                     name text, checkout_path text, status text, updated_at text)",
                 "create table routes(id integer primary key, status text, sites_published integer, updated_at text)",
                 "create table route_targets(route_id integer, instance_id integer)",
-                "create table route_publication_holds(node_id integer primary key, operation_id integer, created_at text)",
-                "create table route_withdrawal_holds(node_id integer, operation_id integer)",
+                "create table route_publication_holds(node_id integer primary key, operation_id integer, created_at text, lease_until text)",
+                "create table route_withdrawal_holds(node_id integer, operation_id integer, created_at text)",
                 "create table operations(id integer primary key, target_id integer, node_id integer,
                     input text, triggered_by text, state text, kind text, operation_version integer,
                     target_type text, status text, started_at text, cancel_requested_at text,
                     lock_key text, parent_operation_id integer, child_versions text, sequence integer,
-                    attempts integer, request_id text, created_at text, updated_at text)",
+                    attempts integer, request_id text, created_at text, updated_at text,
+                    error_code text, finished_at text)",
                 "create table operation_engine_steps(operation_id integer)",
                 "create table rust_firewall_starts(operation_id integer primary key)",
                 "create table instance_removals(id text primary key, requested_instance_id integer, requested_name text,
@@ -281,7 +282,7 @@ mod tests {
                     "source_layout":"clone","linked_worktree_paths":[],"source_digest":"pending","runtime_published":true}]
             });
             let mut tx = db.begin().await?;
-            tx.query("insert into route_withdrawal_holds values (4,8)").statement().await?;
+            tx.query("insert into route_withdrawal_holds(node_id,operation_id) values (4,8)").statement().await?;
             assert!(reserve_nodes(&mut tx, 9, &input).await.is_err());
             assert_eq!(tx.query("select count(*) from route_publication_holds").scalar::<i64>().await?, Some(0));
             tx.query("delete from route_withdrawal_holds").statement().await?;
@@ -292,24 +293,69 @@ mod tests {
             assert!(record(&mut tx, &stale).await.is_err());
             let mut native = input.clone();
             native.as_object_mut().unwrap().remove("route_engine");
-            native["direct_destroy"]["database"] = json!({"intent_id":17});
-            native["native_destroy"] = json!({"ssh_execution":{}});
-            native["run_budget_seconds"] = json!(150);
             use super::super::admission::{PreparedPlan, bind_prepared, record_native_destroy};
+            use super::super::native_destroy::{Captured, intent};
+            let native = intent(native, Captured {
+                ssh_execution: json!({"target":{"node_id":3,"user":"agent"}}),
+                runtime: json!({"processes":[],"schedules":[]}),
+                native_processes: vec![],
+                teardown: json!([]),
+                route_mutations: json!({"restore":{"routes":[{"route_id":7,"publications":[
+                    {"node_id":5,"serves_routes":true}
+                ]}]}}),
+                execution_secrets: json!({}),
+                publication_nodes: vec![5],
+                database: json!({"intent_id":17,"owner_instance_id":41,"connection_ids":[100]}),
+            })?;
+            assert_eq!(native["run_budget_seconds"], 1110);
             let mut changed = native.clone();
             changed["members"][0]["route_id"] = Value::Null;
-            assert!(record_native_destroy(&mut tx, &changed, "proof", None, async |_, _| Ok(())).await.is_err());
+            assert!(record_native_destroy(&mut tx, &changed, "proof", None).await.is_err());
             assert_eq!(tx.query("select count(*) from operations").scalar::<i64>().await?, Some(0));
-            let operation = record_native_destroy(&mut tx, &native, "proof", None, async |_, _| Ok(())).await?;
-            assert!(bind_prepared(&mut tx, operation, PreparedPlan::NativeDestroy, 150).await.is_err());
+            let operation = record_native_destroy(&mut tx, &native, "proof", None).await?;
+            assert!(bind_prepared(&mut tx, operation, PreparedPlan::NativeDestroy, 1110).await.is_err());
             assert_eq!(tx.query("select json_extract(state,'$.swamp_start.workflow') from operations where id=?")
                 .bind(operation)
                 .scalar::<String>().await?.as_deref(), Some("operation-instance-destroy"));
             assert_eq!(tx.query("select operation_id from rust_firewall_starts").scalar::<i64>().await?, Some(operation));
+            assert_eq!(tx.query("select operation_id from route_withdrawal_holds where node_id=5").scalar::<i64>().await?, Some(operation));
             tx.rollback().await?;
             assert_eq!(db.query("select count(*) from instance_removals").scalar::<i64>().await?, Some(0));
             assert_eq!(db.query("select count(*) from rust_firewall_starts").scalar::<i64>().await?, Some(0));
             assert_eq!(db.query("select count(*) from operations").scalar::<i64>().await?, Some(0));
+            assert_eq!(db.query("select count(*) from route_withdrawal_holds").scalar::<i64>().await?, Some(0));
+
+            let mut tx = db.begin().await?;
+            tx.query("insert into operations(id,kind,node_id,status,input,state) values
+                (10,'instance.destroy',3,'running','{\"instance_id\":105}','{}'),
+                (11,'route.update',5,'waiting','{}','{\"hold_nodes\":[5]}')")
+                .statement().await?;
+            let operation = record_native_destroy(&mut tx, &native, "proof", None).await?;
+            assert_eq!(tx.query("select status,json_extract(state,'$.hold_wait_reason') from operations where id=?")
+                .bind(operation).select_one_as::<(String,String)>().await?,
+                Some(("waiting".into(),"waiter_first".into())));
+            assert_eq!(tx.query("select count(*) from rust_firewall_starts").scalar::<i64>().await?, Some(0));
+            tx.rollback().await?;
+
+            let mut tx = db.begin().await?;
+            tx.query("insert into operations(id,kind,node_id,status,input,state) values
+                (10,'instance.destroy',3,'running','{\"instance_id\":105}','{}')")
+                .statement().await?;
+            let operation = record_native_destroy(&mut tx, &native, "proof", None).await?;
+            assert_eq!(tx.query("select json_extract(state,'$.hold_wait_reason') from operations where id=?")
+                .bind(operation).scalar::<String>().await?.as_deref(), Some("instance_slot"));
+            tx.rollback().await?;
+
+            let mut tx = db.begin().await?;
+            tx.query("insert into operations(id,kind,node_id,status,input,state) values
+                (10,'instance.destroy',3,'running','{\"instance_id\":106,\"native_destroy\":{\"route_mutations\":{\"restore\":{\"routes\":[{\"route_id\":23}]}}}}','{}')")
+                .statement().await?;
+            tx.query("insert into route_withdrawal_holds(node_id,operation_id) values (5,10)")
+                .statement().await?;
+            let operation = record_native_destroy(&mut tx, &native, "proof", None).await?;
+            assert_eq!(tx.query("select json_extract(state,'$.hold_wait_reason') from operations where id=?")
+                .bind(operation).scalar::<String>().await?.as_deref(), Some("removal_slot"));
+            tx.rollback().await?;
 
             let mut tx = db.begin().await?;
             record(&mut tx, &input).await?;
