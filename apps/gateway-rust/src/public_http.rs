@@ -312,6 +312,11 @@ fn audit_input(fields: &Value) -> Value {
     }
 }
 
+pub struct ActivitySubject {
+    pub model: &'static str,
+    pub id: i64,
+}
+
 impl CommandAudit {
     pub async fn start(
         command: &str,
@@ -363,6 +368,21 @@ impl CommandAudit {
     }
 
     pub async fn finish(self, node: Option<i64>, status: u16, body: &Value) -> laravel::Result<()> {
+        self.finish_subject(
+            node.map(|id| ActivitySubject { model: "App\\Models\\Node", id }),
+            node,
+            status,
+            body,
+        ).await
+    }
+
+    pub async fn finish_subject(
+        self,
+        subject: Option<ActivitySubject>,
+        target_node: Option<i64>,
+        status: u16,
+        body: &Value,
+    ) -> laravel::Result<()> {
         let code = if status >= 400 {
             Some(
                 body["error"]["code"]
@@ -375,16 +395,16 @@ impl CommandAudit {
         gateway_db()?
             .query(
                 "update activity_log set status = ?, duration_ms = ?, error_code = ?, properties = ?,
-                subject_type = case when ? is null then null else 'App\\Models\\Node' end,
+                subject_type = ?,
                 subject_id = ?, target_node_id = ?, updated_at = datetime('now') where id = ? and status = 'running'",
             )
             .bind(if status >= 400 { "failed" } else { "succeeded" })
             .bind(i64::try_from(self.started.elapsed().as_millis()).unwrap_or(i64::MAX))
             .bind(code)
             .bind(crate::php_json::encode(&self.properties))
-            .bind(node)
-            .bind(node)
-            .bind(node)
+            .bind(subject.as_ref().map(|subject| subject.model))
+            .bind(subject.map(|subject| subject.id))
+            .bind(target_node)
             .bind(self.id)
             .statement()
             .await?;
