@@ -105,7 +105,7 @@ async fn exchange(destination: SocketAddrV4, path: &str, credential: &[u8]) -> O
     // bind and connect. Keep the entire request on the loopback interface.
     socket.bind_device(Some(b"lo")).ok()?;
     socket
-        .bind(SocketAddrV4::new(*destination.ip(), 0).into())
+        .bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into())
         .ok()?;
     let mut stream = socket.connect(destination.into()).await.ok()?;
     let mut request = Zeroizing::new(Vec::with_capacity(path.len() + 256));
@@ -156,7 +156,7 @@ mod tests {
     }
 
     #[test]
-    fn uses_same_local_source_and_reports_only_response_status() {
+    fn uses_loopback_source_and_reports_only_response_status() {
         let listener = TcpListener::bind("127.0.0.2:0").unwrap();
         let std::net::SocketAddr::V4(destination) = listener.local_addr().unwrap() else {
             unreachable!();
@@ -176,7 +176,7 @@ mod tests {
                     Err(error) => panic!("listener: {error}"),
                 }
             };
-            assert_eq!(source.ip(), *destination.ip());
+            assert_eq!(source.ip(), Ipv4Addr::LOCALHOST);
             stream
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();

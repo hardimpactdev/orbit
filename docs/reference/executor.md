@@ -3076,7 +3076,7 @@ The response contains `state`, the CIDR `destination` and the route `metric`.
 
 ### Local HTTP observation
 
-`http.local_bearer.read` takes a local IPv4 `destination`, an origin-relative `path`, a `credential_path` and `budget_ms` up to 15 seconds. It sends one empty POST from the destination's own address over loopback and returns `{"status"}`.
+`http.local_bearer.read` takes a local IPv4 `destination`, an origin-relative `path`, a `credential_path` and `budget_ms` up to 15 seconds. It sends one empty POST from `127.0.0.1` over loopback and returns `{"status"}`.
 
 The token comes from a root-owned mode-0600 file and must be 64 lowercase hexadecimal digits. The action follows no redirects and keeps the token out of orders, command lines and replies.
 
