@@ -16,7 +16,10 @@
     - name: Check selected role identities and units
       ansible.builtin.import_tasks: check-runtime.yml
     - name: Check selected role endpoints
-      ansible.builtin.uri: { url: "{{ item.url }}", use_proxy: false, status_code: "{{ [200] if item.require_success else range(100, 600) | list }}" }
+      ansible.builtin.uri:
+        url: "{{ item.url }}"
+        use_proxy: "{{ (item.url | urlsplit('hostname')) not in ['127.0.0.1', 'localhost', '::1'] }}"
+        status_code: "{{ [200] if item.require_success else range(100, 600) | list }}"
       loop: "{{ rt.probes }}"
     - name: Check selected Metrics containers without writes
       when: rt.metrics is not none

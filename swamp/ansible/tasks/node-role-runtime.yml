@@ -141,7 +141,9 @@
   vars: { metrics_check_only: false, metrics_config_changed: "{{ runtime_files is changed or private_files is changed }}" }
 - name: Wait for Metrics
   when: rt.metrics is not none
-  ansible.builtin.uri: { url: "{{ item.url }}", use_proxy: false }
+  ansible.builtin.uri:
+    url: "{{ item.url }}"
+    use_proxy: "{{ (item.url | urlsplit('hostname')) not in ['127.0.0.1', 'localhost', '::1'] }}"
   loop: "{{ rt.probes }}"
   register: metrics_ready
   until: metrics_ready is succeeded
