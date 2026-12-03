@@ -163,11 +163,20 @@ exit(strlen($secret) === 40 && ctype_alnum($secret) ? 0 : 1);
 
         php_read()
         original_ciphertext = db.execute("select secret from websocket_apps where name='target'").fetchone()[0]
-        status, rotated, _ = exchange(worker_socket, "POST", "/engine/credential-admission", {
-            "request_id": str(uuid.uuid4()), "caller": 2,
-            "replay": {"key": "rotate", "fingerprint": "a" * 64},
-            "operation": {"kind": "websocket_app_rotate", "name": "target"},
-        }, peer=None)
+        def rotate(**options):
+            status, reply, request_id = exchange(
+                listener_socket, "POST", "/api/v1/websocket-apps/target/rotate", None, **options,
+            )
+            assert db.execute("select count(*) from activity_log where request_id=?", (request_id,)).fetchone() == (1,)
+            return status, reply
+
+        for peer, code in [("10.232.0.9", "peer.identity_unknown"), ("10.232.0.4", "peer.identity_unknown"),
+                           ("10.232.0.3", "node_access.required")]:
+            status, rejected = rotate(peer=peer)
+            assert (status, rejected["error"]["code"]) == (403, code)
+        status, rejected = rotate(key="invalid!")
+        assert (status, rejected["error"]["code"]) == (422, "validation.failed")
+        status, rotated = rotate(key="rotate")
         assert status == 202, (status, rotated.get("error", {}).get("code"))
         php_read()
         rotated_ciphertext, generation = db.execute(
@@ -176,17 +185,15 @@ exit(strlen($secret) === 40 && ctype_alnum($secret) ? 0 : 1);
         assert rotated_ciphertext != original_ciphertext and generation == 2
         for data in [initial, rotated]:
             assert original_ciphertext not in json.dumps(data) and rotated_ciphertext not in json.dumps(data)
-        status, replayed, _ = exchange(worker_socket, "POST", "/engine/credential-admission", {
-            "request_id": str(uuid.uuid4()), "caller": 2,
-            "replay": {"key": "rotate", "fingerprint": "a" * 64},
-            "operation": {"kind": "websocket_app_rotate", "name": "target"},
-        }, peer=None)
+        status, replayed = rotate(key="rotate")
         assert status == 202 and replayed["data"]["id"] == rotated["data"]["id"]
         assert db.execute("select credential_generation from websocket_apps where name='target'").fetchone() == (2,)
         worker.terminate()
         worker.wait(timeout=10)
         assert create({"name": "target"}, key="create")[1]["data"]["id"] == operation
         status, unavailable = create({"name": "unavailable"}, key="unavailable")
+        assert (status, unavailable["error"]["code"]) == (503, "websocket.gateway_unavailable")
+        status, unavailable = rotate(key="worker-down")
         assert (status, unavailable["error"]["code"]) == (503, "websocket.gateway_unavailable")
         assert db.execute("select count(*) from operations").fetchone() == (2,)
 
@@ -198,7 +205,7 @@ exit(strlen($secret) === 40 && ctype_alnum($secret) ? 0 : 1);
         assert destroy()[1]["data"]["id"] == removed["data"]["id"]
         assert db.execute("select count(*) from websocket_apps where name='target'").fetchone() == (0,)
         assert db.execute("select count(*) from operations").fetchone() == (3,)
-    print("WebSocket create and private rotate committed; PHP decrypted both; peer, replay, Activity and worker outage checks passed.")
+    print("WebSocket create and public rotate committed; PHP decrypted both; peer, replay, Activity and worker outage checks passed.")
 
 
 if __name__ == "__main__":
