@@ -83,7 +83,7 @@ cleanup() {
         if (( status != 0 )) && [[ $mode != check ]]; then
             orbit sh -ec '
                 cd "$1"; if [ -f stage ]; then printf "Stock default stage: "; cat stage; fi
-                for log in holder.log seed.log php.log swamp.log worker.log token.err create-dispatch.log; do
+                for log in holder.log seed.log php.log swamp.log worker.log token.err create-dispatch.log retry-init.log retry-validate.log retry-run.log retry-history.log retry-dispatch.log; do
                   if [ -r "$log" ]; then
                     grep -oE "SQLSTATE\[[A-Z0-9]+\]|Permission denied|Connection refused|No such file or directory|ErrorException|InvalidArgumentException|no such table|extension asset not found|certificate verify failed|unknown authority|Failed to bind|Address already in use|unsupported worker|[A-Za-z]+Exception|TypeError|[A-Za-z0-9_]+[.]php:[0-9]+|configuration value [a-z_.]+" "$log" | sort -u || :
                   fi
