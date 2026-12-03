@@ -8,6 +8,8 @@ The [Complete fixture](../complete/README.md) already creates a non-web Project 
 
 Read the reservation as the reserving device and profile. Consume the returned pairing credential using the fixture Conn client, and retain its resulting session only inside the fixture. The observation must reuse that session after Finalize to verify continuity. Compare the draft and final branch against the same checkout commit from the guest. Keep raw pairing and session responses out of runner output, and use the run-owned guest ID to verify the teardown.
 
+Run `../complete/run-worker-check finalize-php` for the reservation ingress preflight. It builds and deploys a real disposable default, seeds the fixture device and profile, then submits reserve from the device address. The current isolated Gateway returns `ai_router.disabled` before it admits the reserved Create. The Conn route checks that the fixture has a model router with an applied task guard. The preflight expects the real guard check to pass before testing the rename. Both attempts removed their default guests and fixture resources.
+
 ## Bound Git mutation
 
 The default rename needs to compare both the symbolic source branch and its commit at mutation time. An unrelated branch at the same commit also has to refuse. Replay can accept the destination only at the expected commit.
