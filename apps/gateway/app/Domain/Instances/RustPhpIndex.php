@@ -12,6 +12,7 @@ use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Operation;
+use App\Support\ValidatedData;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Http;
 use RuntimeException;
@@ -30,7 +31,7 @@ final readonly class RustPhpIndex
     public function __construct(private RustReceiptPlan $plans, private RustInstanceAdmission $admission) {}
 
     /** @param array<string, mixed> $container
-     * @return array<string, mixed>|null
+     * @return array{runtime_id: int, seed_taken_at: int, container: array<string, mixed>, target: array<string, mixed>}|null
      */
     public function prepare(Instance $instance, InstanceRuntime $runtime, array $container): ?array
     {
@@ -50,12 +51,14 @@ final readonly class RustPhpIndex
             return null;
         }
         $at = ['instance' => ['project' => $runtime->incus_project, 'name' => $runtime->container_name]];
-        $runtimePath = $container['php_index']['runtime'];
-        $search = collect($container['environment'])->first(static fn (string $var): bool => str_starts_with($var, 'PATH='));
+        $runtimePath = ValidatedData::string($container['php_index']['runtime'] ?? null);
+        $environment = ValidatedData::stringList($container['environment'] ?? null);
+        $search = collect($environment)->first(static fn (string $var): bool => str_starts_with($var, 'PATH='));
         if (! is_string($search)) {
             return null;
         }
-        $units = array_column($container['units'], 'name');
+        $units = array_map(static fn (mixed $unit): string => ValidatedData::string(ValidatedData::object($unit)['name'] ?? null),
+            is_array($container['units'] ?? null) ? $container['units'] : []);
         try {
             $reply = Http::withoutRedirecting()->connectTimeout(1)->timeout(60)
                 ->withOptions(['proxy' => '', 'curl' => [CURLOPT_UNIX_SOCKET_PATH => config()->string('orbit.rust_engine_socket')]])
@@ -86,12 +89,12 @@ final readonly class RustPhpIndex
     }
 
     /** @param array<string, mixed> $input
-     * @param array<string, mixed>|null $prepared
+     * @param  array{runtime_id: int, seed_taken_at: int, container: array<string, mixed>, target: array<string, mixed>}|null  $prepared
      */
     public function admit(Instance $instance, InstanceRuntime $runtime, array $input, ?array $prepared, ?string $caller, ?string $requestId): ?Operation
     {
         if ($prepared === null || $prepared['runtime_id'] !== $runtime->id || $prepared['seed_taken_at'] !== $runtime->seed_taken_at?->getTimestampMs()
-            || $prepared['container'] !== $input['container'] || $prepared['target']['seed_commit'] !== $runtime->seed_commit) {
+            || $prepared['container'] !== $input['container'] || ($prepared['target']['seed_commit'] ?? null) !== $runtime->seed_commit) {
             return null;
         }
         $op = app(StartOperationAction::class)->execute(PhpSymbolIndexRefresh::Kind, 'instance', $instance->id, $instance->node_id,

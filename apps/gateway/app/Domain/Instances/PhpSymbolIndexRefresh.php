@@ -84,6 +84,7 @@ final readonly class PhpSymbolIndexRefresh implements DirectOperationProjection
             if (($owned = $rust->admit($instance, $runtime, $input, $prepared, $caller, $requestId)) !== null) {
                 return $owned;
             }
+
             return app(StartOperationAction::class)->execute(self::Kind, 'instance', $instance->id, $instance->node_id, $input, $caller, $requestId,
                 lockKey: OperationStore::lockKey('instance', $instance->id));
         });
