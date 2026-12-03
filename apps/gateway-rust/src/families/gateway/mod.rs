@@ -1,6 +1,11 @@
 pub(crate) mod release;
 #[allow(
     dead_code,
+    reason = "artifact provenance is staged ahead of public admission"
+)]
+mod release_artifact;
+#[allow(
+    dead_code,
     reason = "release layout is staged ahead of public admission"
 )]
 mod release_layout;
