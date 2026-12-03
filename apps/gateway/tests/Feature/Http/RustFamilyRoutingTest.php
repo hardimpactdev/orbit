@@ -6,6 +6,7 @@ use App\Domain\DatabaseServers\DatabaseDestroySafety;
 use App\Domain\Engine\Engine;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Shared\ResourceOperationException;
+use App\Http\Middleware\RouteRustFamily;
 use App\Infrastructure\AgentCommands\AgentDelivery;
 use App\Infrastructure\Engine\RustFirewallStarts;
 use App\Jobs\Operations\StartAdmittedSwampRun;
@@ -20,6 +21,7 @@ use GuzzleHttp\Promise\PromiseInterface;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Request;
+use Illuminate\Http\Request as GatewayRequest;
 use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -46,6 +48,18 @@ it('serves Process reads in PHP with the Process family enabled', function (): v
 
     Http::assertNothingSent();
 });
+it('keeps routes that can admit a fleet readiness Operation on PHP', function (string $path, string $name): void {
+    config(['orbit.rust_families' => 'tasks,proof,instance', 'orbit.rust_socket' => '/test/backend.sock', 'orbit.rust_excluded_operations' => 'instance.fleet']);
+    $request = GatewayRequest::create($path, 'POST');
+    $route = app('router')->getRoutes()->match($request);
+    $request->setRouteResolver(fn () => $route);
+
+    expect($route->getName())->toBe($name)
+        ->and(RouteRustFamily::publicBackend($request))->toBeNull();
+})->with([
+    'Tasks start' => ['/api/v1/tasks/1/start', 'task:start'],
+    'Proof pool resume' => ['/api/v1/proof/pool/resume', 'proof:pool:resume'],
+]);
 
 it('holds the broadcast drain until the forwarded response completes', function (): void {
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock', 'orbit.rust_direct_broadcast' => true]);
