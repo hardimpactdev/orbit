@@ -6,7 +6,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 
-def check(repo):
+def check(repo, packed):
     def git(*args):
         return subprocess.run(
             ["git", "-C", repo, "-c", "user.name=Proof", "-c",
@@ -21,6 +21,10 @@ def check(repo):
     source = git("rev-parse", "HEAD").stdout.strip()
 
     gitdir = Path(repo) / ".git"
+    if packed:
+        assert git("pack-refs", "--all").returncode == 0
+        assert (gitdir / "packed-refs").is_file()
+        assert not (gitdir / "refs/heads/draft").exists()
     with TemporaryDirectory(dir=gitdir) as stage_dir:
         stages = Path(stage_dir)
         locks = [
@@ -40,6 +44,8 @@ def check(repo):
             assert git("symbolic-ref", "HEAD").stdout.strip() == "refs/heads/draft"
             assert git("rev-parse", "refs/heads/draft").stdout.strip() == source
             assert git("show-ref", "--verify", "refs/heads/final").returncode != 0
+            blocked = git("pack-refs", "--all")
+            assert blocked.returncode != 0 and "packed-refs.lock" in blocked.stderr
 
             destination = gitdir / "refs/heads/final"
             published = stages / "destination"
@@ -56,6 +62,7 @@ def check(repo):
 
 
 if __name__ == "__main__":
-    with TemporaryDirectory() as worktree:
-        check(worktree)
-    print("Native Git writers are blocked until the lockfiles are released.")
+    for packed in (False, True):
+        with TemporaryDirectory() as worktree:
+            check(worktree, packed)
+    print("Native Git writers are blocked with both loose and packed source refs.")
