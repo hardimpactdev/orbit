@@ -71,8 +71,7 @@
     },
     "metrics.disable": {
       "blockers": [
-        "Diagnose the stock Gateway's Swamp start failure after a successful stock enable.",
-        "Run the guarded retain-data removal through matched disposable PHP and Rust Gateway legs, verify the retained volume contents and exact host cleanup, and record passing Swamp evidence."
+        "Run the corrected paired lifecycle proof to verify the dedicated Caddy host matcher and live Metrics TLS withdrawal, with both data volumes retained and exact fixture cleanup."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:55:47Z",
@@ -115,12 +114,22 @@
           "verdict": "failed",
           "verified_at": "2026-12-03T01:40:21Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/role/paired.yaml"
+        },
+        {
+          "case_id": "metrics-role-paired-caddy-observer",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/metrics/role/evidence/sabre-paired-caddy-observer.json",
+          "notes": "Both ordinary Gateway owners completed enable and guarded retain-data disable. The post-disable site substring assertion matched the unrelated Gateway Grafana proxy reference. A corrected matcher and live TLS check require a clean rerun.",
+          "php_vs_rust_parity": false,
+          "run_id": "c13352ac-4a12-49c5-b7bb-616661a8a18e",
+          "verdict": "failed",
+          "verified_at": "2026-12-03T01:52:19Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/role/paired.yaml"
         }
       ]
     },
     "metrics.enable": {
       "blockers": [
-        "Complete the paired lifecycle proof after resolving stock disable dispatch. Run the Rust Gateway leg with the pinned packages and enrolled executor recipient and record authenticated login, scrapes, HTTPS and cleanup."
+        "Run the corrected paired lifecycle proof to verify the dedicated Caddy host matcher and live Metrics TLS withdrawal, with both data volumes retained and exact fixture cleanup."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:55:47Z",
@@ -253,6 +262,16 @@
           "verdict": "failed",
           "verified_at": "2026-12-03T00:03:02Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/role/paired.yaml"
+        },
+        {
+          "case_id": "metrics-role-paired-caddy-observer",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/metrics/role/evidence/sabre-paired-caddy-observer.json",
+          "notes": "Both ordinary Gateway owners completed enable and guarded retain-data disable. The post-disable site substring assertion matched the unrelated Gateway Grafana proxy reference. A corrected matcher and live TLS check require a clean rerun.",
+          "php_vs_rust_parity": false,
+          "run_id": "c13352ac-4a12-49c5-b7bb-616661a8a18e",
+          "verdict": "failed",
+          "verified_at": "2026-12-03T01:52:19Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/role/paired.yaml"
         }
       ]
     },
@@ -331,5 +350,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T20:44:26Z"
+  "updated_at": "2026-12-03T01:52:19Z"
 }

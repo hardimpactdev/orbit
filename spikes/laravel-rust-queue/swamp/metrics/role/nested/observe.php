@@ -190,6 +190,21 @@ function exporterTargets(): bool
     return false;
 }
 
+function caddyServesMetrics(): bool
+{
+    $adapt = Process::timeout(5)->run(['/usr/bin/caddy', 'adapt', '--config', '/etc/caddy/Caddyfile', '--adapter', 'caddyfile']);
+    requireObservation($adapt->successful(), 'caddy-adapt');
+    $document = json_decode($adapt->output(), true, flags: JSON_THROW_ON_ERROR);
+    $hostMatchers = data_get($document, 'apps.http.servers.*.routes.*.match.*.host', []);
+    foreach ($hostMatchers as $hosts) {
+        if (is_array($hosts) && in_array('metrics.orbit', $hosts, true)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 try {
     [$script, $mode, $base] = $argv;
     $address = getenv('GATEWAY_ADDRESS');
@@ -269,8 +284,11 @@ try {
     $settings = app(SettingRepository::class);
     $scope = new SettingScope(SettingScopeType::Node, $node->id);
     $key = NativeMetricsCredentialManager::ActivePasswordKey;
+    $baselineCaddy = file_get_contents('/etc/caddy/Caddyfile');
+    requireObservation(is_string($baselineCaddy) && ! caddyServesMetrics(), 'caddy-baseline');
     file_put_contents('/etc/orbit/metrics-fixture-unrelated', 'unrelated sentinel');
     $enabled = follow('enable', $node->id, $owner, $app);
+    requireObservation(caddyServesMetrics(), 'caddy-metrics-site-enabled');
     $password = $settings->get($scope, $key);
     requireObservation(is_string($password) && $password !== '', 'protected-credential');
     $login = Http::withoutRedirecting()->withOptions(['proxy' => ''])->timeout(5)
@@ -313,6 +331,11 @@ try {
         }
     }
     $caddy = file_get_contents('/etc/caddy/Caddyfile');
+    $tls = Process::timeout(7)->run(['/usr/bin/curl', '--noproxy', '*', '--silent', '--output', '/dev/null',
+        '--connect-timeout', '3', '--max-time', '5', '--cacert', "$base/orbit/ca/root.pem",
+        '--resolve', "metrics.orbit:443:$address", 'https://metrics.orbit/']);
+    $gatewayStillServed = Http::withoutRedirecting()->withOptions(['proxy' => '', 'verify' => "$base/orbit/ca/root.pem"])
+        ->timeout(5)->get('https://gateway.orbit/up');
     $rules = Process::timeout(5)->run(['/usr/sbin/ufw', 'status']);
     $exporter = Process::timeout(5)->run(['/usr/bin/dpkg-query', '-W', '-f', '${db:Status-Abbrev}', 'prometheus-node-exporter']);
     $disabled['host'] = [
@@ -322,7 +345,10 @@ try {
         'protected_credential_retained' => $settings->get($scope, $key) === $password,
         'configuration_absent' => ! file_exists('/etc/orbit/metrics'),
         'metrics_certificate_absent' => ! file_exists('/etc/caddy/orbit-metrics-cert-current'),
-        'site_withdrawn' => is_string($caddy) && ! str_contains($caddy, 'metrics.orbit'),
+        'site_withdrawn' => ! caddyServesMetrics(),
+        'metrics_tls_withdrawn' => in_array($tls->exitCode(), [35, 60], true),
+        'caddy_restored' => $caddy === $baselineCaddy,
+        'gateway_still_served' => $gatewayStillServed->status() === 200,
         'unrelated_retained' => file_get_contents('/etc/orbit/metrics-fixture-unrelated') === 'unrelated sentinel',
         'firewall_cleared' => $rules->successful() && ! preg_match('/\b(?:3000|9100|9102|9103|9114)\/tcp\b/', $rules->output()),
         'exporter_removed' => ! str_starts_with($exporter->output(), 'ii')

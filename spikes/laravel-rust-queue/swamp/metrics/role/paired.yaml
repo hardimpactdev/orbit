@@ -73,7 +73,8 @@ jobs:
               assert leg["disable"]["host"] == {
                   "owned_containers": 0, "owned_volumes": 2, "retained_sentinels": 2,
                   "protected_credential_retained": True, "configuration_absent": True,
-                  "metrics_certificate_absent": True, "site_withdrawn": True, "unrelated_retained": True,
+                  "metrics_certificate_absent": True, "site_withdrawn": True, "metrics_tls_withdrawn": True,
+                  "caddy_restored": True, "gateway_still_served": True, "unrelated_retained": True,
                   "firewall_cleared": True, "exporter_removed": True, "exporter_directories_retained": True,
               }
               comparable.append([(leg[kind]["result"], leg[kind]["host"]) for kind in ("enable", "disable")])
