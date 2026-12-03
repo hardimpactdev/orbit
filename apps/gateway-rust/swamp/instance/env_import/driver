@@ -106,6 +106,10 @@ if sys.argv[1] == "diagnostic":
         "runs": [{"run_id": run["id"], "status": run["status"], "steps": facts(run)} for run in runs],
         "operations": operations,
         "fixture_stage": read("stage").strip(),
+        "php_exception_types": sorted(set(re.findall(
+            r'\[object\] +\(([A-Za-z0-9_\\]+)\(code:',
+            read("php.log")))),
+
         "error_codes": sorted(set(re.findall(r'"error_code":"([a-z0-9_.]+)"', read("act.err") + read("php.log")))),
         "diagnostics": {
             name: sorted(set(re.findall(
