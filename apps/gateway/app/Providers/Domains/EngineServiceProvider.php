@@ -6,6 +6,7 @@ namespace App\Providers\Domains;
 
 use App\Console\Commands\EngineConsumeCommand;
 use App\Console\Commands\EngineKeysCommand;
+use App\Console\Commands\EngineProcessRemovalGuardCommand;
 use App\Console\Commands\EngineSetupCommand;
 use App\Domain\Engine\MachineBus;
 use App\Domain\Engine\NodeReadBus;
@@ -26,7 +27,7 @@ final class EngineServiceProvider extends ServiceProvider
     public function boot(): void
     {
         if ($this->app->runningInConsole()) {
-            $this->commands([EngineConsumeCommand::class, EngineKeysCommand::class, EngineSetupCommand::class]);
+            $this->commands([EngineConsumeCommand::class, EngineKeysCommand::class, EngineProcessRemovalGuardCommand::class, EngineSetupCommand::class]);
         }
     }
 }

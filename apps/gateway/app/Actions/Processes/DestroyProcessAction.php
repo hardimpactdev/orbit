@@ -9,7 +9,7 @@ use App\Domain\Broadcasting\RecordEventType;
 use App\Domain\Processes\DesiredProcessState;
 use App\Domain\Processes\ProcessOperationAdmission;
 use App\Domain\Processes\ProcessOperationException;
-use App\Domain\Processes\ProcessRemovalGuard;
+use App\Domain\Processes\ProcessRemovalGuards;
 use App\Domain\Processes\ProcessRuntimeLease;
 use App\Domain\Processes\ProcessRuntimeManager;
 use App\Domain\Processes\ProcessTargetResolver;
@@ -19,7 +19,6 @@ use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Process;
 use App\Models\RouteCustomProxy;
-use Illuminate\Container\Attributes\Tag;
 use Illuminate\Support\Facades\DB;
 use SensitiveParameter;
 
@@ -31,11 +30,10 @@ final readonly class DestroyProcessAction
 
     private RecordEventBroadcaster $broadcaster;
 
-    /** @param iterable<ProcessRemovalGuard> $guards */
     public function __construct(
         private ProcessRuntimeManager $runtime,
         private ProcessTargetResolver $targets,
-        #[Tag(ProcessRemovalGuard::class)] private iterable $guards,
+        private ProcessRemovalGuards $guards,
         ?ProcessRuntimeLease $lease = null,
         ?RecordEventBroadcaster $broadcaster = null,
     ) {
@@ -48,9 +46,7 @@ final readonly class DestroyProcessAction
     {
         return $this->lease->run($process, function (Process $fresh) use ($removedByOwningRole): Process {
             if (! $removedByOwningRole) {
-                foreach ($this->guards as $guard) {
-                    $guard->assertRemovable($fresh);
-                }
+                $this->guards->check($fresh);
             }
 
             if (RouteCustomProxy::query()->where('process_id', $fresh->id)->exists()) {
@@ -90,9 +86,7 @@ final readonly class DestroyProcessAction
         return DB::transaction(function () use ($process, $removedByOwningRole, $caller, $requestId, $instanceId): Operation {
             $fresh = Process::query()->whereKey($process->id)->lockForUpdate()->firstOrFail();
             if (! $removedByOwningRole) {
-                foreach ($this->guards as $guard) {
-                    $guard->assertRemovable($fresh);
-                }
+                $this->guards->check($fresh);
             }
 
             if (RouteCustomProxy::query()->where('process_id', $fresh->id)->exists()) {
