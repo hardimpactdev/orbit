@@ -26,6 +26,7 @@ mod export;
 mod fetch;
 mod history;
 mod read;
+mod ref_move;
 mod reference;
 #[cfg(test)]
 mod tests;
@@ -48,6 +49,7 @@ pub use export::{bind_export, export_scan};
 pub use fetch::fetch;
 pub use history::{history_read, history_shape_refused};
 pub use read::worktree_read;
+pub use ref_move::guarded_branch_rename;
 pub use reference::ref_ensure;
 
 const GIT: &str = "/usr/bin/git";

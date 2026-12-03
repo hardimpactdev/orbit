@@ -374,19 +374,20 @@ fn log(line: &str) {
     eprintln!("{line}");
 }
 
-/// Runs the executor mode with its arguments (`serve` or `relay`) and returns the process's exit code, as the agent's
-/// other modes do.
+/// Runs the executor service, relay, or typed guest helper and returns its exit code.
 pub fn main(args: &[String]) -> i32 {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
         ["serve"] => serve(),
+        ["git-guarded-branch-rename"] =>
+            orbit_executor_git::guarded_branch_rename(io::stdin().lock()).map_err(str::to_owned),
         ["relay"] => relay::relay(
             Path::new(SOCKET_PATH),
             io::stdin().lock(),
             io::stdout().lock(),
         )
         .map_err(|error| error.to_string()),
-        _ => Err("usage: orbit-agent execute serve | orbit-agent execute relay".to_owned()),
+        _ => Err("usage: orbit-agent execute serve | relay | git-guarded-branch-rename".to_owned()),
     };
     match result {
         Ok(()) => 0,
