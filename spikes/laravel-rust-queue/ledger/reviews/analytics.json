@@ -13,6 +13,7 @@
     "Enable proof 97514a4f-d6bf-4366-b485-85f09af47bad verified the actual owners, matching script and terminal result, provider Stats, unchanged original Route, replay, released locks and holds, terminal redaction and zero leftovers.",
     "Update remains scoped to an already healthy container with the target image, labels and spec. The plan reuses the process fence and omits the SSH and environment execution copies. Proof 2c28681d-1fcf-46c1-b3c6-aa70980239b1 checked owner, steps, unchanged container identity and start time, health, projected version, replay and cleanup.",
     "Later shared receipt-plan drift at the reviewed commit is limited to enable handling and an equivalent read extraction. The approval is pinned to 32a57bea8c and does not cover subsequent AI Router receipt infrastructure changes.",
-    "Coverage is limited to the admitted Rust slices. Enable redaction proof covers the terminal response. The reviewer noted minor family ledger provenance gaps and an unlisted failed update attempt as non-blocking."
+    "Coverage is limited to the admitted Rust slices. Enable redaction proof covers the terminal response. The reviewer noted minor family ledger provenance gaps and an unlisted failed update attempt as non-blocking.",
+    "Coordinator compatibility recheck after the multi-Node receipt changes: paired Analytics enable run 3993544e-82e8-47d4-994a-10dcfadbd97d succeeded at candidate 8b7d41e280, including the stock and Rust terminal assertions and removal of all Analytics fixture bundles. The Opus verdict remains pinned to the original reviewed commit."
   ]
 }

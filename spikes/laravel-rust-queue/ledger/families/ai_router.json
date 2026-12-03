@@ -4,8 +4,9 @@
   "operations": {
     "ai_router.model_forwarder": {
       "blockers": [
-        "Multi-Node binding, witness journal recovery and source-bound Incus namespace TCP observation are available; the forwarder still needs a durable operation plan for bridge resources, counter readback and cleanup.",
-        "Read-only nested topology check found no bridge on nested-gateway. Both nested-app-dev and nested-app-prod have docker0 and orbitinst0. No external topology limit has been established."
+        "Guard-off withdrawal plan and stock fallback are implemented behind capability admission. Focused serial Pest passed 16 tests with 144 assertions and two skips. The Rust worker advertisement remains disabled pending apply, terminal projection and paired live proof.",
+        "A disposable mount/network namespace on nested-app-dev successfully created a bridge, an isolated guest namespace and veth, the guest 169.254.254.2/32 address and a host return route. Both directions were checked and resource removal was verified. No external topology limit has been established.",
+        "Durable per-resource bridge stages with exact before/after nftables counters and proof cleanup are outstanding."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:53:33Z",
@@ -69,5 +70,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-03T03:36:52Z"
+  "updated_at": "2026-12-03T03:44:32Z"
 }
