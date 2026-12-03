@@ -25,7 +25,7 @@ final readonly class RustPeerDnsAdmission
     {
         if (! $this->worker->available('fleet.peer_dns', $node, [
             'wireguard.link.read', 'file.read', 'wireguard.dns_hook.ensure', 'file.ensure', 'resolved.link.ensure', 'resolved.query.read',
-        ], [])) {
+        ], ['wireguard.dns_hook.insert'])) {
             return null;
         }
         $key = ValidatedData::string($intent['public_key']);

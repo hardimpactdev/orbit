@@ -609,7 +609,7 @@ These actions take signed orders targeted to the Node itself and require the hos
 | `symlink.digest.read` | `path`, absolute `target_path` and `sha256` | Returns the stored `target` text and verified `sha256`. The link must resolve to the regular file opened for hashing and still resolve to it after hashing. The file limit is 128 MiB. |
 | `dns.private.query` | IP literal `server`, DNS `name`, expected IP `address` | Runs `/usr/bin/dig` with a three-second command limit. Returns `matches` for a single direct A or AAAA answer for that name. |
 | `wireguard.key.read` | `path` | Derives and returns only `public_key` from the root-owned mode-0600 WireGuard key file. Absence or a different owner/mode gives null. |
-| `wireguard.dns_hook.ensure` | `interface`, `configuration`, `lock`, `recovery_markers`, expected live `public_key`, `from_sha256`, DNS `server` and ordered `domains` | Under the peer lock, checks for pending recovery and updates the managed hook or inserts it after the Interface header. Preserves other bytes and file metadata. |
+| `wireguard.dns_hook.ensure` | `interface`, `configuration`, `lock`, `recovery_markers`, expected live `public_key`, `from_sha256`, DNS `server` and ordered `domains` | Under the peer lock, checks for pending recovery and updates the managed hook or inserts it after the Interface header (feature `wireguard.dns_hook.insert`). Preserves other bytes and file metadata. |
 | `resolved.query.read` | DNS `name` and comparison `link` | Resolves the name with caching disabled and returns `on_link`. A failed lookup fails the action. |
 | `wireguard.link.read` | `interface` | Returns `up` from the administrative UP flag and `public_key` from the installed WireGuard key. A live interface without an installed key returns null for `public_key`. Unavailable or malformed state fails with `wireguard.command_failed`. |
 | `wireguard.peers.ensure` | `interface`, expected interface `public_key` and a list of `peers` with each `public_key` and `allowed_ips` | Uses `/usr/bin/wg` to remove omitted peers and set changed allowed IPs. The installed interface key stays in the kernel. Endpoints, preshared keys and keepalive settings are outside this action's input. |
@@ -1287,7 +1287,7 @@ The rename of an existing name has the same window as on the Node: a name replac
 | --- | --- | --- |
 | `line` | Appends the exact line unless a line equals it | Removes every line that equals it |
 | `line` and `key` | The one line whose first field is `key` becomes `line`, keeping its line ending; with no such line, `line` is appended | Refused |
-| `line` and `existing` | Replaces exactly one existing line whose bytes start with `existing.prefix` inside the single `[section]` named by `existing.section`. Requires `from_sha256` and a replacement with the same prefix. Set `existing.insert_if_missing` to insert after the section header when no line matches. | Refused |
+| `line` and `existing` | Replaces exactly one existing line whose bytes start with `existing.prefix` inside the single `[section]` named by `existing.section`. Requires `from_sha256` and a replacement with the same prefix. With `file.line.ensure_section_insert`, set `existing.insert_if_missing` to insert after the section header when no line matches. | Refused |
 | `line` and `first_key` | Requires `from_sha256` and UTF-8. Replaces the first line whose first whitespace-delimited field is `first_key`, or prepends `line` if there is no match. A changed file uses LF endings and a final newline. | Refused |
 | `key` alone | Refused | Removes every line whose first field is `key` |
 | `block`: `begin`, `end` and `lines` | Replaces the lines from `begin` to `end` with `begin`, `lines` and `end`; with no markers, the block is appended | `begin` and `end` only: removes the block from `begin` to `end` |
@@ -1331,7 +1331,7 @@ It joins the host family and the Gateway's signable actions. No flow sends it ye
 
 `resolved.link.ensure` converges the DNS servers, the routing domains and the default-route flag of one link. The order names the link, the servers, the domains and the flag. It reads that link, changes only the setting that differs, reads the link back, and answers how many of the three changed. A repeat answers `0`.
 
-`fleet.peer_dns` uses `wireguard.dns_hook.ensure` to persist the boot hook under the peer writer lock and `file.ensure` to write the DNS marker. It uses `resolved.link.ensure` for the live settings and checks uncached private and public resolution with `resolved.query.read`. The Gateway selects this plan on Nodes that report the required actions.
+`fleet.peer_dns` uses `wireguard.dns_hook.ensure` to persist the boot hook under the peer writer lock and `file.ensure` to write the DNS marker. It uses `resolved.link.ensure` for the live settings and checks uncached private and public resolution with `resolved.query.read`. The Gateway selects this plan on Nodes that report the required actions and `wireguard.dns_hook.insert`.
 
 The input is an object `{"link", "servers", "domains", "default_route"}`. `link` is an interface name of 1 to 15 bytes. It starts with a letter or digit, holds only letters, digits, `_`, `.`, `:` and `-`, and is not all digits. `servers` holds up to 8 IP addresses, in order, with no duplicate. `domains` holds up to 512 routing domains, in order, with no duplicate. Each domain is `~.` or `~` plus a lower-case DNS name of at most 253 bytes. `default_route` is a boolean. Any other shape, an array included, refuses `host.input_invalid` before a command runs.
 
@@ -1712,6 +1712,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `systemd.unit.signal_at` | `systemd.unit.signal` | `at`: the unit inside one running Incus instance, signalled as root through `incus exec` |
 | `file.line.ensure_first_key` | `file.line.ensure` | `first_key` replaces the first match or prepends a missing line |
 | `file.line.ensure_existing` | `file.line.ensure` | `existing`: guarded replacement of one literal prefix inside a named section |
+| `file.line.ensure_section_insert` | `file.line.ensure` | `existing.insert_if_missing` inserts after the section header |
 | `file.line.ensure_at` | `file.line.ensure` | `at`: one regular file in a local container, bounded, staged, then renamed |
 | `json.ensure_at` | `json.ensure` | `at`: one JSON file in a local container; numeric guest owner |
 | `systemd.unit.ensure_at` | `systemd.unit.ensure` | `at` with `strict`: the unit inside one running Incus instance, with `daemon-reload` there on `NeedDaemonReload=yes` |

@@ -802,6 +802,8 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "systemd.unit.signal", &["systemd.unit.signal_at"]),
         // `file.line.ensure` takes `at`: one file inside one Incus instance, through `incus file` alone.
         (5, "file.line.ensure", &["file.line.ensure_at", "file.line.ensure_existing", "file.line.ensure_first_key"]),
+        (5, "file.line.ensure", &["file.line.ensure_section_insert"]),
+        (5, "wireguard.dns_hook.ensure", &["wireguard.dns_hook.insert"]),
         // `json.ensure` takes `at`: one JSON file inside one Incus instance, through `incus file` alone.
         (5, "json.ensure", &["json.ensure_at"]),
         // `systemd.unit.ensure` takes `at` with `strict`: the unit inside one running Incus instance, through `incus exec`, with
