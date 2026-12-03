@@ -2,6 +2,8 @@
 
 Snapshot `c707098ffd` from `origin/cutover/rust-service-packaging`. Rust has no direct Reverb publisher here. Some Rust commits already reach Reverb through PHP, including firewall's durable notice relay. Preserve those notifications during cutover and assign one publisher to each committed transition.
 
+With direct broadcasts enabled, Rust record-only agent-role additions and removals stage `node.updated` in the same transaction as the role change. The broadcaster asks the Gateway projector to render `NodeData` from the saved role and primary-agent fields and then sends the ordered envelope to Reverb and JetStream. The worker keeps the old relay available for notices staged before the switch.
+
 ## PHP wire contracts
 
 **Record** means `RecordBroadcast` (`ShouldBroadcastNow`), with `broadcastAs = RecordEventType.value` and ordered `broadcastWith = {type,id,at,data}`. `id` is an integer unless the producer uses a string ID, and `at` is the commit-time ATOM timestamp with numeric offset. DTO names below specify the complete PHP `fromModel(...)->toArray()` projection, including nulls and redaction. Default wire channel is `private-orbit`. **Commit** means `RecordEventBroadcaster` captures the snapshot, waits for outer commit and sends after the HTTP response, or inline in jobs, console and immediate shutdown contexts. Orbit records also mirror to NATS EVENTS. The CLI's `RealtimeSubscriber` reads the orbit stream generically. Panel use below refers to `apps/web/src/realtime/{connect,apply,operation}.ts`.

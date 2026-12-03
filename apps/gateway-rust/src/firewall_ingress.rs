@@ -221,6 +221,20 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
     request
         .extensions_mut()
         .insert(ConnectInfo(SocketAddr::new(ip, 0)));
+    if let Some(length) = request
+        .headers_mut()
+        .remove("x-orbit-ingress-multipart-length")
+        && crate::public_http::is_multipart(request.headers())
+    {
+        let length = length
+            .to_str()
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        request
+            .extensions_mut()
+            .insert(crate::public_http::OriginalMultipartLength(length));
+    }
     let path = request.uri().path();
     let public_write = request.method() == laravel::axum::http::Method::POST
         && [
@@ -230,6 +244,8 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
                     "firewall-rules/allow",
                     "firewall-rules/deny",
                     "firewall-rules/remove",
+                    "executor/proof",
+                    "ssh-access/converge",
                 ][..],
             ),
             ("/api/v1/database-connections/", &["query", "import"][..]),
@@ -241,6 +257,12 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
                 .is_some_and(|(_, action)| actions.contains(&action))
         });
 
+    let public_tool = request.method() == laravel::axum::http::Method::DELETE
+        && request
+            .uri()
+            .path()
+            .strip_prefix("/api/v1/apt-repositories/")
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()));
     let public_websocket = match *request.method() {
         laravel::axum::http::Method::POST => {
             let path = request.uri().path();
@@ -262,7 +284,7 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
             path,
             "/api/v1/metrics/credentials/reset" | "/api/v1/analytics/update"
         );
-    if !public_write && !public_websocket && !public_analytics_metrics {
+    if !public_write && !public_websocket && !public_tool && !public_analytics_metrics {
         let ingress = PhpIngress::from_headers(request.headers())?;
         request.extensions_mut().insert(ingress);
     }

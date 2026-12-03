@@ -68,6 +68,26 @@ fn diagnostic_cause(cause: &(dyn StdError + 'static)) -> Value {
     json!({"type": "redacted"})
 }
 
+/// The PHP SAPI can consume multipart bytes before Laravel forwards the request.
+#[derive(Clone, Copy)]
+pub struct OriginalMultipartLength(pub u64);
+
+pub fn is_multipart(headers: &HeaderMap) -> bool {
+    headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("multipart/form-data"))
+}
+
+pub fn has_request_body(
+    headers: &HeaderMap,
+    original: Option<OriginalMultipartLength>,
+    bytes: &[u8],
+) -> bool {
+    !bytes.is_empty() || (is_multipart(headers) && original.is_some_and(|length| length.0 > 0))
+}
+
 pub struct PublicInput {
     pub bytes: Bytes,
     pub fields: Value,
@@ -350,6 +370,7 @@ pub struct CommandAudit {
     id: i64,
     started: Instant,
     properties: Value,
+    tool_command: bool,
 }
 
 fn audit_input(fields: &Value) -> Value {
@@ -381,11 +402,16 @@ impl CommandAudit {
     ) -> laravel::Result<Self> {
         let started = Instant::now();
         let caller = crate::activity_http::active_peer(peer).await?.ok();
-        let properties = json!({
-            "method": method.as_str(),
-            "path": uri.path().trim_matches('/'),
-            "input": audit_input(fields)
-        });
+        let tool_command = command.starts_with("tool:");
+        let properties = if tool_command {
+            json!({"input": []})
+        } else {
+            json!({
+                "method": method.as_str(),
+                "path": uri.path().trim_matches('/'),
+                "input": audit_input(fields)
+            })
+        };
         let id = gateway_db()?
             .query("insert into activity_log (log_name, description, event, properties, request_id, command,
                 caller_node_id, caller_ip, status, created_at, updated_at)
@@ -403,11 +429,14 @@ impl CommandAudit {
             id,
             started,
             properties,
+            tool_command,
         })
     }
 
     pub fn record_input(&mut self, fields: &Value) {
-        self.properties["input"] = audit_input(fields);
+        if !self.tool_command {
+            self.properties["input"] = audit_input(fields);
+        }
     }
 
     pub async fn finish(self, node: Option<i64>, status: u16, body: &Value) -> laravel::Result<()> {
@@ -430,8 +459,8 @@ impl CommandAudit {
             .bind(i64::try_from(self.started.elapsed().as_millis()).unwrap_or(i64::MAX))
             .bind(code)
             .bind(crate::php_json::encode(&self.properties))
-            .bind(node)
-            .bind(node)
+            .bind(node.filter(|_| !self.tool_command))
+            .bind(node.filter(|_| !self.tool_command))
             .bind(node)
             .bind(self.id)
             .statement()
@@ -442,6 +471,36 @@ impl CommandAudit {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn multipart_uses_original_length_only_from_trusted_ingress() {
+        let mut headers = super::HeaderMap::new();
+        headers.insert(
+            "content-type",
+            "Multipart/Form-Data; boundary=orbit".parse().unwrap(),
+        );
+        headers.insert("x-orbit-ingress-multipart-length", "99".parse().unwrap());
+
+        assert!(!super::has_request_body(&headers, None, b""));
+        assert!(!super::has_request_body(
+            &headers,
+            Some(super::OriginalMultipartLength(0)),
+            b""
+        ));
+        assert!(super::has_request_body(
+            &headers,
+            Some(super::OriginalMultipartLength(99)),
+            b""
+        ));
+        assert!(super::has_request_body(&headers, None, b"bytes"));
+
+        headers.insert("content-type", "application/json".parse().unwrap());
+        assert!(!super::has_request_body(
+            &headers,
+            Some(super::OriginalMultipartLength(99)),
+            b""
+        ));
+    }
+
     use super::*;
 
     #[test]

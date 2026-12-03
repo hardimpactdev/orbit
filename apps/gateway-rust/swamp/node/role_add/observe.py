@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -29,7 +30,17 @@ def observe(expected_events=None):
                 ]
                 if stream == events and (expected_events is None or len(events) == expected_events):
                     break
-                require(time.monotonic() < limit, "JetStream and Reverb notice envelopes or counts differ")
+                if time.monotonic() >= limit:
+                    worker = Path.home() / "worker.log"
+                    diagnostics = [] if not worker.exists() else [
+                        line.split(" broadcast_failures=", 1)[0]
+                        for line in worker.read_text().splitlines()
+                        if " broadcast_failures=" in line
+                    ]
+                    raise RuntimeError(
+                        f"NodeUpdated count: JetStream {len(stream)}, Reverb {len(events)}, "
+                        f"expected {expected_events or 0}; broadcaster {diagnostics}"
+                    )
                 time.sleep(0.05)
                 refreshed = subprocess.check_output(["php", str(bundle / "fixture.php"), "observe", case])
                 stream = [event for event in json.loads(refreshed)["jetstream_events"] if event["id"] == node_id]
@@ -66,6 +77,40 @@ def request(method, path, body=None, key=None, source="127.0.0.1", *, mcp=False)
         connection.close()
 
 
+
+def verify_rust_access(method, path, body):
+    if os.environ["PROOF_OWNER"] != "rust":
+        return
+
+    class UnixConnection(HTTPConnection):
+        def connect(self):
+            self.sock = socket.socket(socket.AF_UNIX)
+            self.sock.settimeout(self.timeout)
+            self.sock.connect(os.environ["ORBIT_RUST_SOCKET"])
+
+    for source, code in (
+        ("127.0.0.6", "peer.identity_unknown"),
+        ("127.0.0.5", "peer.identity_unknown"),
+        ("127.0.0.3", "node_access.required"),
+    ):
+        with_body = json.dumps(body).encode()
+        connection = UnixConnection("127.0.0.1", timeout=5)
+        try:
+            connection.request(method, "/api/v1/" + path, body=with_body, headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "X-Orbit-Ingress-Peer": source,
+            })
+            response = connection.getresponse()
+            try:
+                payload = json.load(response)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise RuntimeError(f"Rust peer check returned non-JSON HTTP {response.status}") from None
+            require((response.status, payload.get("error", {}).get("code")) == (403, code),
+                    f"Rust peer check for {source} returned HTTP {response.status}")
+        finally:
+            connection.close()
+
 def role_tool(method, target, body, key, source="127.0.0.1"):
     removing = method == "DELETE"
     arguments = {"node": target, "Idempotency-Key": key, **body}
@@ -91,18 +136,23 @@ def refusal(method, path, body, status, code, key=None):
     require(observe() == before, "refusal preserved persisted state")
 
 
+def has_mcp_catalogue():
+    return Path("resources/mcp/tools.json").is_file()
+
+
 def exercise(method, path, body, expected_target, expected_result):
     before = observe()
+    verify_rust_access(method, path, body)
     key = f"php-baseline-{len(before['operations'])}"
     denied_status, denied = request(method, path, body, key, source="127.0.0.3")
     require((denied_status, denied.get("error", {}).get("code")) == (403, "node_access.required"),
-            "ordinary PHP rejected caller without a directed grant")
+            "ordinary Gateway rejected caller without a directed grant")
     require(observe() == before, "denied caller preserved persisted state")
     fixture = ["php", str(bundle / "fixture.php")]
     subprocess.check_call([*fixture, "hold", case])
     try:
         refusal(method, path, body, 409, "operation.target_busy", key)
-        if before.get("live_notices_verified"):
+        if has_mcp_catalogue():
             failed, held = role_tool(method, before["target"]["id"], body, key)
             require(failed and (held.get("status"), held.get("error", {}).get("code")) == (409, "operation.target_busy"),
                     "MCP used the shared Node writer hold")
@@ -116,6 +166,12 @@ def exercise(method, path, body, expected_target, expected_result):
     receipt = payload["data"]
     expected_events = len(before.get("node_events", [])) + 1
     after = observe(expected_events)
+    if os.environ["PROOF_OWNER"] == "rust" and after.get("live_notices_verified"):
+        lines = (Path.home() / "worker.log").read_text().splitlines()
+        expected = ["orbit", "node.updated", after["target"]["id"], None]
+        require(sum(json.loads(line.removeprefix("record-broadcast rust ")) == expected
+                    for line in lines if line.startswith("record-broadcast rust ")) == 1,
+                "shared Rust Reverb broadcaster sent one NodeUpdated event")
     operation = after["operations"][-1]
     require(len(after["operations"]) == len(before["operations"]) + 1, "one new Operation")
     require(operation["owner"] == os.environ["PROOF_OWNER"], "stored admission owner")
@@ -143,7 +199,7 @@ def exercise(method, path, body, expected_target, expected_result):
 
     replay_status, replay = request(method, path, body, key)
     require(replay_status == 202 and replay["data"] == receipt, "keyed replay")
-    if after.get("live_notices_verified"):
+    if has_mcp_catalogue():
         failed, tool = role_tool(method, before["target"]["id"], body, key)
         require(not failed and tool.get("operation") == receipt, "MCP replay returned the HTTP receipt")
         time.sleep(0.3)
@@ -159,7 +215,8 @@ def exercise(method, path, body, expected_target, expected_result):
         "neighbor_unchanged": True, "product_swamp_run": False,
         "queued_jobs": after["jobs"],
         "engine_steps": after["engine_steps"],
-        **({"live_notices_verified": True, "mcp_parity_verified": True} if after.get("live_notices_verified") else {}),
+        **({"live_notices_verified": True} if after.get("live_notices_verified") else {}),
+        **({"mcp_parity_verified": True} if has_mcp_catalogue() else {}),
         **({"node_updated": event_payload} if event_payload is not None else {}),
     }
 

@@ -788,6 +788,8 @@ fn main() -> ExitCode {
                 families::core_ops::register_analytics_disable(routing);
                 families::core_ops::register_vault(routing);
                 families::node_tool::register(routing);
+                families::node_tool::register_public(routing);
+                families::conn_tasks::executor::register_public_route(routing);
                 return;
             }
             if private_executor_proof {
@@ -866,6 +868,9 @@ fn main() -> ExitCode {
                 route.get("/v1/operations/{operation}", operation_show::show);
             });
             families::register(routing);
+            families::conn_tasks::executor::register_public_route(routing);
+            families::node_tool::register_public(routing);
+            families::node_tool::register_public_roles(routing);
             // No route group: the MCP endpoint has its own peer check, as routes/ai.php gives it.
             routing.routes(|route| {
                 route.post("/mcp", mcp::handle);

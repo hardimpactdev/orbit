@@ -243,15 +243,26 @@ pub async fn gateway_nodes_access(consumer: &NodeRow) -> laravel::Result<Option<
         )));
     }
     let gateway = &gateways[0];
-    if !allows_serving(consumer.id, gateway.id).await? {
-        return Ok(Some(error(
+    target_access(consumer, gateway.id, &gateway.name).await
+}
+
+/// RequireNodeAccess for a route with one identified serving Node.
+pub async fn target_access(
+    caller: &NodeRow,
+    target_id: i64,
+    target_name: &str,
+) -> laravel::Result<Option<Answer>> {
+    Ok((!allows_serving(caller.id, target_id).await?).then(|| {
+        error(
             StatusCode::FORBIDDEN,
             "node_access.required",
             "Node access is required.",
-            json!({"consumer_node": consumer_ref, "serving_node": {"id": gateway.id, "name": gateway.name}}),
-        )));
-    }
-    Ok(None)
+            json!({
+                "consumer_node": {"id": caller.id, "name": caller.name},
+                "serving_node": {"id": target_id, "name": target_name}
+            }),
+        )
+    }))
 }
 
 /// NodeAccessAuthorizer::allows(consumer, serving), for a consumer already found active. Ids come typed (i64) from
@@ -263,6 +274,14 @@ pub async fn allows_serving(consumer: i64, serving: i64) -> laravel::Result<bool
     if consumer <= 0 || serving <= 0 {
         return Ok(false);
     }
+    if has_gateway_authority(consumer).await? {
+        return Ok(true);
+    }
+    has_direct_edge(consumer, serving).await
+}
+
+/// Gateway authority for an active caller, independent of any particular target Node.
+pub async fn has_gateway_authority(consumer: i64) -> laravel::Result<bool> {
     let gateway_role = gateway_db()?
         .query("select null as value from node_roles where node_id = ? and role = 'gateway' and status = 'active' limit 1")
         .bind(consumer)
@@ -292,18 +311,20 @@ pub async fn allows_serving(consumer: i64, serving: i64) -> laravel::Result<bool
         )
         .select_one_as::<NodeRow>()
         .await?;
-    for target in active_gateway.map(|g| g.id).into_iter().chain([serving]) {
-        let edge = gateway_db()?
-            .query("select null as value from node_access where consumer_node_id = ? and serving_node_id = ? limit 1")
-            .bind(consumer)
-            .bind(target)
-            .select_one_as::<One>()
-            .await?;
-        if edge.is_some() {
-            return Ok(true);
-        }
+    match active_gateway {
+        Some(gateway) => has_direct_edge(consumer, gateway.id).await,
+        None => Ok(false),
     }
-    Ok(false)
+}
+
+async fn has_direct_edge(consumer: i64, serving: i64) -> laravel::Result<bool> {
+    let edge = gateway_db()?
+        .query("select null as value from node_access where consumer_node_id = ? and serving_node_id = ? limit 1")
+        .bind(consumer)
+        .bind(serving)
+        .select_one_as::<One>()
+        .await?;
+    Ok(edge.is_some())
 }
 
 /// ActivityData::fromModel()->toArray(), with the properties sanitizer.

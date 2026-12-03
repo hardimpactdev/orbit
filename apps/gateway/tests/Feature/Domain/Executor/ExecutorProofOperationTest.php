@@ -404,7 +404,7 @@ it('keeps generic start and direct Operation paths closed for both executor proo
         ->map(fn (RoutingRoute $route): ?StartsOperation => StartsOperation::forRoute($route))->filter()
         ->flatMap(fn (StartsOperation $start): array => [$start->kind, ...array_values($start->kindWhenTrue)]);
     $operation = $this->proof->run($this->node, fn (Closure $start): Operation => $start());
-    // The diagnostic controller is the sole API caller. The power proof stays inside the nested proof support.
+    // The diagnostic controller and its public relay entry are the API boundary. The power proof stays inside nested proof support.
     $naming = collect([...glob(app_path('{,*/,*/*/,*/*/*/,*/*/*/*/}*.php'), GLOB_BRACE), ...glob(base_path('routes/{,*/}*.php'), GLOB_BRACE)])
         ->filter(fn (string $path): bool => preg_match('/executor\.(?:proof|power_proof)\b|Executor(?:Power)?Proof\b|ExecutorProofOperation\b/', (string) file_get_contents($path)) === 1)
         ->map(fn (string $path): string => str_replace(base_path().'/', '', $path))->sort()->values()->all();
@@ -421,6 +421,7 @@ it('keeps generic start and direct Operation paths closed for both executor proo
         'app/Domain/Executor/RustExecutorProof.php',
         'app/Domain/Operations/OperationKinds.php',
         'app/Http/Controllers/Api/NodeExecutorProofController.php',
+        'app/Http/Middleware/RouteRustFamily.php',
         'app/Infrastructure/Executor/ExecutorResults.php',
     ]);
 });

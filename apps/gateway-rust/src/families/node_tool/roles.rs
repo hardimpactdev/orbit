@@ -1,14 +1,22 @@
+use std::net::SocketAddr;
+
 use laravel::axum::body::Bytes;
-use laravel::axum::extract::{Extension, Path};
-use laravel::axum::http::{HeaderMap, StatusCode};
+use laravel::axum::extract::{ConnectInfo, Extension, Path};
+use laravel::axum::http::{HeaderMap, Method, StatusCode, Uri};
 use laravel::axum::response::Response;
 use laravel::db::AnyTransaction;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::activity_http::{Answer, error, gateway_db, gateway_response, request_id};
+use crate::activity_http::{
+    Answer, NodeRow, active_peer, error, gateway_access, gateway_db, gateway_response, request_id,
+    target_access,
+};
 use crate::firewall::{now, operation_data};
 use crate::firewall_ingress::PhpIngress;
+use crate::public_http::{
+    CommandAudit, PublicInput, idempotency_key, operation_fingerprint, operation_replay,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -74,24 +82,125 @@ struct Assignment {
 }
 
 pub(super) async fn add_or_converge(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Extension(ingress): Extension<PhpIngress>,
     Path(node): Path<i64>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    handle(ingress, node, None, headers, body).await
+    handle(peer, ingress, node, None, headers, body).await
 }
 
 pub(super) async fn remove(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Extension(ingress): Extension<PhpIngress>,
     Path((node, role)): Path<(i64, String)>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    handle(ingress, node, Some(&role), headers, body).await
+    handle(peer, ingress, node, Some(&role), headers, body).await
+}
+
+pub(super) async fn public_add(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(node): Path<i64>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    public(peer, node, None, uri, headers, body).await
+}
+
+pub(super) async fn public_remove(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path((node, role)): Path<(i64, String)>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    public(peer, node, Some(role), uri, headers, body).await
+}
+
+async fn public(
+    peer: SocketAddr,
+    node: i64,
+    role: Option<String>,
+    uri: Uri,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let (method, command) = if role.is_some() {
+        (Method::DELETE, "node:role:remove")
+    } else {
+        (Method::POST, "node:role:add")
+    };
+    let request_id = request_id(&headers);
+    let response_id = request_id.clone();
+    let task = laravel::task::spawn(async move {
+        let input = PublicInput::from_http(&headers, &uri, bytes);
+        let audit =
+            CommandAudit::start_for(command, &request_id, peer, &method, &uri, &input.fields)
+                .await?;
+        let mut target = None;
+        let result = async {
+            if let Some(denied) = authorize_scope(peer, node, role.as_deref(), &mut target).await? {
+                return Ok(denied);
+            }
+            let parameters = match &role {
+                Some(role) => format!(
+                    r#"{{"node":{node},"role":{}}}"#,
+                    crate::php_json::encode(&json!(role))
+                ),
+                None => format!(r#"{{"node":{node}}}"#),
+            };
+            let fingerprint = headers
+                .contains_key("Idempotency-Key")
+                .then(|| operation_fingerprint(None, &parameters, &input.bytes));
+            let (status, mut body, code) = admit(
+                fingerprint,
+                node,
+                role.as_deref(),
+                &headers,
+                &input.bytes,
+                &request_id,
+            )
+            .await?;
+            if status == StatusCode::ACCEPTED {
+                body["meta"] = json!({"request_id": request_id});
+            }
+            Ok((status, body, code))
+        }
+        .await;
+        let (status, body, _) = result.unwrap_or_else(|error: laravel::Error| {
+            tracing::error!(%error, command, "Node role admission failed");
+            crate::activity_http::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "gateway.unhandled",
+                "The gateway could not complete the request.",
+                json!({}),
+            )
+        });
+        if let Err(error) = audit.finish(target, status.as_u16(), &body).await {
+            tracing::error!(%error, command, "Node role Activity completion failed");
+        }
+        Ok::<_, laravel::Error>(crate::activity_http::respond(status, &request_id, body))
+    });
+    match task.await {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => gateway_response(command, &response_id, Err(error)),
+        Err(error) => {
+            tracing::error!(%error, command, "Node role request task failed");
+            gateway_response(
+                command,
+                &response_id,
+                Err(crate::engine::fail("Node role request task failed")),
+            )
+        }
+    }
 }
 
 async fn handle(
+    peer: SocketAddr,
     ingress: PhpIngress,
     node: i64,
     role: Option<&str>,
@@ -99,12 +208,63 @@ async fn handle(
     body: Bytes,
 ) -> Response {
     let request_id = request_id(&headers);
-    let response = admit(ingress, node, role, &headers, &body, &request_id).await;
+    let response = match authorize(peer, node).await {
+        Ok(None) => {
+            admit(
+                ingress.fingerprint,
+                node,
+                role,
+                &headers,
+                &body,
+                &request_id,
+            )
+            .await
+        }
+        Ok(Some(denied)) => Ok(denied),
+        Err(error) => Err(error),
+    };
     gateway_response("node role", &request_id, response)
 }
 
+async fn authorize(peer: SocketAddr, node: i64) -> laravel::Result<Option<Answer>> {
+    authorize_scope(peer, node, None, &mut None).await
+}
+
+async fn authorize_scope(
+    peer: SocketAddr,
+    node: i64,
+    role: Option<&str>,
+    activity_target: &mut Option<i64>,
+) -> laravel::Result<Option<Answer>> {
+    let caller = match active_peer(peer).await? {
+        Ok(caller) => caller,
+        Err(denied) => return Ok(Some(denied)),
+    };
+    let target = gateway_db()?
+        .query("select id, name from nodes where id = ?")
+        .bind(node)
+        .select_one_as::<NodeRow>()
+        .await?;
+    match target {
+        Some(target) => {
+            *activity_target = Some(target.id);
+            if role == Some("metrics") {
+                gateway_access(&caller).await
+            } else {
+                target_access(&caller, target.id, &target.name).await
+            }
+        }
+        None => Ok(Some(error(
+            StatusCode::NOT_FOUND,
+            "http.404",
+            "Resource not found.",
+            json!({}),
+        ))),
+    }
+}
+
 async fn admit(
-    ingress: PhpIngress,
+    fingerprint: Option<String>,
     node: i64,
     role: Option<&str>,
     headers: &HeaderMap,
@@ -120,7 +280,6 @@ async fn admit(
     };
     let input = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
     let kind = Kind::from_request(role.is_some(), &input);
-    let fingerprint = ingress.fingerprint;
 
     let mut tx = gateway_db()?.begin().await?;
     // Claim the SQLite writer before reading the replay key, Node hold or assignment generation.
@@ -142,7 +301,7 @@ async fn settle(
     body: &[u8],
 ) -> laravel::Result<Answer> {
     if let Some((key, fingerprint)) = key.zip(fingerprint.as_deref()) {
-        match crate::public_http::operation_replay(tx, kind.name(), key, fingerprint).await? {
+        match operation_replay(tx, kind.name(), key, fingerprint).await? {
             Ok(Some(id)) => return accepted(tx, id).await,
             Ok(None) => {}
             Err(answer) => return Ok(answer),
@@ -256,13 +415,19 @@ async fn settle(
     .await?;
     crate::firewall_notices::operation(tx, id, false, true).await?;
     if kind != Kind::Converge {
-        tx.query("insert into rust_firewall_notices (type, fleet, notice)
-            select 'node.updated', 1, json_object('id', nodes.id, 'primary_agent', primary_agent,
+        let snapshot = tx.query("select json_object('id', nodes.id, 'primary_agent', primary_agent,
                 'assignments', json((select json_group_array(json_object(
                     'id', id, 'role', role, 'status', status, 'failed_step', failed_step, 'error_code', error_code))
                     from node_roles where node_id = nodes.id)))
             from nodes where id = ?")
-            .bind(node).statement().await?;
+            .bind(node).scalar::<String>().await?.ok_or_else(missing_write)?;
+        if crate::broadcast_stage::enabled() {
+            tx.query("insert into rust_broadcast_outbox (event, channel, snapshot) values ('node.updated', 'orbit', ?)")
+                .bind(snapshot).statement().await?;
+        } else {
+            tx.query("insert into rust_firewall_notices (type, fleet, notice) values ('node.updated', 1, ?)")
+                .bind(snapshot).statement().await?;
+        }
     }
     accepted(tx, id).await
 }
@@ -367,15 +532,6 @@ fn validate(kind: Kind, body: &[u8]) -> Result<Change, Answer> {
         )),
         (_, clients) => Ok(Change::Add(clients)),
     }
-}
-
-fn idempotency_key(headers: &HeaderMap) -> Result<Option<&str>, Answer> {
-    crate::public_http::idempotency_key(headers).map_err(|_| {
-        validation(
-            "The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -.",
-            json!({}),
-        )
-    })
 }
 
 async fn accepted(tx: &mut AnyTransaction<'_>, id: i64) -> laravel::Result<Answer> {

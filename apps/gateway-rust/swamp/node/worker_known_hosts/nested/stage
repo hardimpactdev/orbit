@@ -69,6 +69,10 @@ if [[ $proof == base_inventory || $proof == ssh_access_converge ]]; then
     cp "$here/../../ssh-operation-fixture/"{observe.py,setup.sh} "$stage/"
     git archive "$base_commit" swamp/extensions swamp/ansible swamp/scripts swamp/proof swamp/manifest.yaml | tar -xf - -C "$stage"
 fi
+if [[ $proof == ssh_access_converge ]]; then
+    cp "$here/../../role_add/"{fixture.php,subscribe.php,start-reverb.sh} "$stage/"
+    git show "$base_commit:swamp/ansible/files/gateway-web/orbit-gateway-rust-start.php" >"$stage/projector.php"
+fi
 if [[ $proof == remove ]]; then
     cp "$proof_dir/nested/"{observe.py,hub.sh,hub.php} "$stage/"
     cp "$here/../../agent_rekey/nested/target.sh" "$stage/"
@@ -131,6 +135,9 @@ php -r '
     }
 ' "$vendor" "$stage"
 rm -r -- "$stage/config"
+if [[ $proof == ssh_access_converge && ${agent##*/} == orbit-executor ]]; then
+    touch "$stage/standalone-executor"
+fi
 objcopy --strip-debug "$agent" "$stage/agent"
 objcopy --strip-debug "$worker" "$stage/worker"
 tar -xOf "$nats_archive" nats-server-v2.15.2-linux-amd64/nats-server >"$stage/nats"
@@ -153,6 +160,19 @@ PYTHON
 remote mkdir "$base/bundle" "$base/bundle/source"
 tar -C "$stage" -cf - . | remote tar -xf - -C "$base/bundle"
 git archive "$base_commit" apps/gateway packages/php-sdk | remote tar -xf - -C "$base/bundle/source"
+if [[ $proof == ssh_access_converge ]]; then
+    remote bash -ec '
+        src=$(readlink -f /opt/orbit/websocket)
+        dst="$1/bundle/reverb"
+        mkdir -p "$dst/bootstrap/cache"
+        for path in vendor artisan app config composer.lock routes; do
+            cp -a --reflink=auto "$src/$path" "$dst/"
+        done
+        cp "$src/bootstrap/app.php" "$dst/bootstrap/"
+        echo "<?php return [];" >"$dst/bootstrap/providers.php"
+        cp "$dst/vendor/laravel/reverb/config/reverb.php" "$dst/config/reverb.php"
+    ' _ "$base"
+fi
 if [[ $proof == converge ]]; then
     git archive "$base_commit" apps/gateway-rust/swamp/node/converge/phase-digests.ts | remote tar -xf - -C "$base/bundle/source"
 fi
@@ -161,6 +181,10 @@ remote bash -ec '
     cmp composer.lock /home/orbit/orbit/apps/gateway/composer.lock
     cp -a --reflink=auto /home/orbit/orbit/apps/gateway/vendor .
     ln -s /home/orbit/orbit/packages/php-sdk/vendor ../../packages/php-sdk/vendor
+    if [[ $(cat "$1/bundle/proof") == ssh_access_converge ]]; then
+        mkdir -p resources/mcp
+        cp /home/orbit/orbit/apps/gateway/resources/mcp/tools.json resources/mcp/tools.json
+    fi
 ' _ "$base"
 paired="$proof_dir/paired.yaml"
 if [[ $proof == update ]]; then paired="$proof_dir/proof.yaml"; fi

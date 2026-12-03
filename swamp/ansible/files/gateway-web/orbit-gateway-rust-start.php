@@ -5,15 +5,20 @@ declare(strict_types=1);
 use App\Domain\Broadcasting\RealtimeConnection;
 use App\Domain\Broadcasting\RealtimeConnectionData;
 use App\Domain\GatewayReleases\GatewayReleaseLayout;
+use App\Domain\Executor\ExecutorProofOperation;
+use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\RustGatewayRouting;
 use App\Infrastructure\Caddy\Build\CaddyContributions;
 use App\Infrastructure\Engine\GatewayBus;
 use App\Models\Node;
+use App\Infrastructure\Engine\RustFirewallNotices;
+use App\Models\Operation;
+use App\Support\ValidatedData;
 use Illuminate\Contracts\Console\Kernel;
 
 try {
     $command = $argv[1] ?? '';
-    if (! in_array($command, ['serve', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions'], true)) {
+    if (! in_array($command, ['serve', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions', 'executor-proof-observe'], true)) {
         throw new RuntimeException('Invalid Rust Gateway service command.');
     }
 
@@ -29,6 +34,29 @@ try {
 
         $sites = $app->make(CaddyContributions::class)->sites(Node::query()->findOrFail($id));
         echo json_encode(['node_id' => $id, 'sites' => $sites], JSON_THROW_ON_ERROR);
+        exit(0);
+    }
+
+    if ($command === 'executor-proof-observe') {
+        $binding = ValidatedData::object(json_decode(stream_get_contents(STDIN, 2048), true, flags: JSON_THROW_ON_ERROR));
+        $operation = Operation::query()
+            ->whereKey(ValidatedData::integer($binding['operation']))
+            ->where('kind', 'executor.proof')
+            ->where('status', OperationStatus::Running)
+            ->where('request_id', ValidatedData::string($binding['request_id']))
+            ->where('triggered_by', ExecutorProofOperation::TriggeredBy)
+            ->where('target_type', 'node')
+            ->whereColumn('target_id', 'node_id')
+            ->where('input->action', ExecutorProofOperation::Action)
+            ->where('state->executor_proof_owner', 'rust')
+            ->where('state->executor_proof_public', true)
+            ->firstOrFail();
+        $result = $app->make(ExecutorProofOperation::class)->observe($operation);
+        echo json_encode([
+            'status' => $result->status->value,
+            'accepted_ms' => $result->acceptedMs,
+            'line_json' => $result->line === null ? null : json_encode($result->line, JSON_THROW_ON_ERROR),
+        ], JSON_THROW_ON_ERROR);
         exit(0);
     }
 
@@ -50,7 +78,24 @@ try {
             'ca' => $connection->caCertificatePath,
             'address' => $connection->resolveAddress,
         ], $connections);
+        $inputs = stream_get_contents(STDIN, 262144);
+        $records = [];
+        foreach (json_decode($inputs === '' ? '[]' : $inputs, true, flags: JSON_THROW_ON_ERROR) as $entry) {
+            try {
+                $snapshot = ValidatedData::object($entry['snapshot']);
+                $id = ValidatedData::integer($snapshot['id']);
+                $record = RustFirewallNotices::nodeSnapshot($id, $snapshot);
+                if ($record !== null) {
+                    $records[$entry['row']] = json_encode([
+                        'type' => 'node.updated', 'id' => $id, 'at' => $entry['at'], 'data' => $record,
+                    ], JSON_THROW_ON_ERROR);
+                }
+            } catch (Throwable) {
+                // Leave this record absent so the worker can report it and deliver the rest of the batch.
+            }
+        }
         echo json_encode([
+            'records' => (object) $records,
             'destinations' => $destinations,
             'reverb_error' => $reverbError,
             'nats_seed' => GatewayBus::enabled() ? GatewayBus::realtimeSeed() : null,
@@ -100,6 +145,7 @@ try {
     $environment = getenv();
     // Public WebSocket admission receives ciphertext prepared by PHP and runs without the encryption keys.
     unset($environment['APP_KEY'], $environment['APP_PREVIOUS_KEYS'],
+        $environment['ORBIT_RUST_EXECUTOR_PROOF_PROVIDER'], $environment['ORBIT_RUST_EXECUTOR_PROOF_PHP'],
         $environment['ORBIT_RUST_BROADCAST_PROJECTOR'], $environment['ORBIT_RUST_BROADCAST_PHP'],
         $environment['ORBIT_SWAMP_RUN_TOKEN'], $environment['ORBIT_SWAMP_READ_TOKEN'],
         $environment['ORBIT_RUST_SWAMP_ENVIRONMENT'], $environment['ORBIT_RUST_CADDY_PROVIDER'],
@@ -122,6 +168,10 @@ try {
         $environment['ORBIT_RUST_BROADCAST_PHP'] = PHP_BINARY;
     }
     if ($command === 'serve') {
+        if (in_array('executor', RustGatewayRouting::enabledFamilies(), true)) {
+            $environment['ORBIT_RUST_EXECUTOR_PROOF_PROVIDER'] = __FILE__;
+            $environment['ORBIT_RUST_EXECUTOR_PROOF_PHP'] = PHP_BINARY;
+        }
         $environment['ORBIT_RUST_LISTEN_SOCKET'] = config()->string('orbit.rust_socket');
     } else {
         $layout = $app->make(GatewayReleaseLayout::class);

@@ -61,6 +61,13 @@ final readonly class RouteRustFamily
             'firewall:remove' => ['firewall', 'firewall.remove'],
             'database:query' => ['database', 'database.read'],
             'database:import' => ['database_import', 'database.import'],
+
+            'node:executor:proof' => ['executor', 'executor.proof'],
+
+            'node:ssh-access:converge' => ['node', 'node.ssh_access_converge'],
+        ],
+        'DELETE' => [
+            'tool:apt-repository-remove' => ['tool', 'tool.apt_repository_remove'],
         ],
     ];
 
@@ -125,6 +132,13 @@ final readonly class RouteRustFamily
             if ($request->headers->has($name)) {
                 $headers[$name] = $request->headers->all($name);
             }
+        }
+
+        $mediaType = trim(explode(';', $request->headers->get('Content-Type') ?? '', 2)[0]);
+        $originalLength = $request->server->getString('CONTENT_LENGTH');
+        if (strcasecmp($mediaType, 'multipart/form-data') === 0 && ctype_digit($originalLength)) {
+            // HTTP framing uses the available bytes. The trusted listener keeps the original entity length separately.
+            $headers['X-Orbit-Ingress-Multipart-Length'] = $originalLength;
         }
 
         $connectionError = null;

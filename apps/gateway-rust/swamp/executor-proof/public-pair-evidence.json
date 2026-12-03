@@ -1,0 +1,164 @@
+{
+  "baseline": {
+    "assert_step": "effects",
+    "job": "baseline",
+    "status": "succeeded"
+  },
+  "case_id": "node-executor-proof-pair-live-notices",
+  "cleanup": {
+    "assert_step": "retired",
+    "job": "cleanup",
+    "leftovers": 0,
+    "status": "succeeded"
+  },
+  "completed_at": "2026-12-03T14:38:21.444Z",
+  "duration_ms": 33638,
+  "effects": [
+    {
+      "activities": 2,
+      "activity_frames": [
+        {
+          "data": {
+            "caller_node_id": 1,
+            "command": "node:executor:proof",
+            "error_code": null,
+            "status": "running",
+            "target_node_id": null
+          },
+          "request": 0,
+          "type": "activity.created"
+        },
+        {
+          "data": {
+            "caller_node_id": 1,
+            "command": "node:executor:proof",
+            "error_code": null,
+            "status": "succeeded",
+            "target_node_id": 2
+          },
+          "request": 0,
+          "type": "activity.updated"
+        },
+        {
+          "data": {
+            "caller_node_id": 1,
+            "command": "node:executor:proof",
+            "error_code": null,
+            "status": "running",
+            "target_node_id": null
+          },
+          "request": 1,
+          "type": "activity.created"
+        },
+        {
+          "data": {
+            "caller_node_id": 1,
+            "command": "node:executor:proof",
+            "error_code": null,
+            "status": "succeeded",
+            "target_node_id": 2
+          },
+          "request": 1,
+          "type": "activity.updated"
+        }
+      ],
+      "http": 200,
+      "live_notices_verified": true,
+      "mcp": 200,
+      "operation_frames": [
+        {
+          "data": {
+            "current_step": null,
+            "id": 1,
+            "kind": "executor.proof",
+            "sequence": 1,
+            "status": "queued",
+            "target_id": 2,
+            "target_type": "node"
+          },
+          "id": 1,
+          "type": "operation.created"
+        },
+        {
+          "data": {
+            "current_step": null,
+            "id": 1,
+            "kind": "executor.proof",
+            "sequence": 2,
+            "status": "running",
+            "target_id": 2,
+            "target_type": "node"
+          },
+          "id": 1,
+          "type": "operation.updated"
+        },
+        {
+          "data": {
+            "current_step": null,
+            "id": 1,
+            "kind": "executor.proof",
+            "sequence": 3,
+            "status": "succeeded",
+            "target_id": 2,
+            "target_type": "node"
+          },
+          "id": 1,
+          "type": "operation.updated"
+        },
+        {
+          "data": {
+            "current_step": null,
+            "id": 2,
+            "kind": "executor.proof",
+            "sequence": 1,
+            "status": "queued",
+            "target_id": 2,
+            "target_type": "node"
+          },
+          "id": 2,
+          "type": "operation.created"
+        },
+        {
+          "data": {
+            "current_step": null,
+            "id": 2,
+            "kind": "executor.proof",
+            "sequence": 2,
+            "status": "running",
+            "target_id": 2,
+            "target_type": "node"
+          },
+          "id": 2,
+          "type": "operation.updated"
+        },
+        {
+          "data": {
+            "current_step": null,
+            "id": 2,
+            "kind": "executor.proof",
+            "sequence": 3,
+            "status": "succeeded",
+            "target_id": 2,
+            "target_type": "node"
+          },
+          "id": 2,
+          "type": "operation.updated"
+        }
+      ],
+      "operations": 2,
+      "signed_noop_receipts": 2
+    }
+  ],
+  "instance": "p1-fam-host",
+  "operation": "node.executor_proof",
+  "php_owner": "stock",
+  "php_vs_rust_parity": true,
+  "run_id": "82e9f7ef-a4ca-42c0-a7a9-d01baace7b4a",
+  "runner": "nested-gateway",
+  "rust_sha256": "5aca94557082de3ff59b6011983a5b7e04ac490bd52d8b49f7b67a2562142c45",
+  "rust_source_commit": "bfa96a6f7d0ba2f3e7ee1b9825e678c2d2b33af6",
+  "source_commit": "f9f06d2cb1917ed750371897a5805e0af5b797fe",
+  "started_at": "2026-12-03T14:37:47.806Z",
+  "status": "succeeded",
+  "workflow_id": "8a593aae-2ee7-49bf-bfe8-14a55ddc75b1"
+}

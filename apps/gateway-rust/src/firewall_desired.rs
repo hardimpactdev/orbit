@@ -764,6 +764,10 @@ fn subnet(value: &str) -> Desired<(String, u32, u32, u32)> {
     Ok((address.to_owned(), prefix, start, start | !mask))
 }
 
+pub(crate) fn bridge_gateway(value: &str) -> Desired<Ipv4Addr> {
+    subnet(value).map(|(_, _, start, _)| Ipv4Addr::from(start + 1))
+}
+
 /// FILTER_VALIDATE_INT: surrounding whitespace, an optional sign, no leading zero.
 fn php_filter_int(text: &str) -> Option<i64> {
     let t = text.trim_matches([' ', '\t', '\n', '\r', '\x0b', '\0']);

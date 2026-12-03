@@ -135,12 +135,37 @@ for owner in php rust; do
         private sh -c 'cat >"$1/stock-mv"; chmod 0500 "$1/stock-mv"' _ "$leg" <"$release_proof/stock-mv"
         private cp "$base/release-scenario" "$leg/release-scenario"
     fi
+    if [[ $operation == tool.apt_repository_remove && ${ORBIT_TOOL_STANDALONE_EXECUTOR:-0} == 1 ]]; then
+        private touch "$leg/standalone-executor"
+    fi
+    if [[ $operation == tool.apt_repository_remove && ${ORBIT_TOOL_PROOF_REVERB:-0} == 1 ]]; then
+        private touch "$leg/reverb-pair"
+        role_proof="$root/apps/gateway-rust/swamp/node/role_add"
+        tar -C "$role_proof" -cf - start-reverb.sh fixture.php subscribe.php | private tar -xf - -C "$leg"
+        git show "$candidate:swamp/ansible/files/gateway-web/orbit-gateway-rust-start.php" |
+            private sh -c 'cat >"$1/projector.php"' _ "$leg"
+        private bash -ec '
+            src=$(readlink -f /opt/orbit/websocket)
+            dst="$1/reverb"
+            mkdir -p "$dst/bootstrap/cache"
+            for path in vendor artisan app config composer.lock routes; do
+                cp -a --reflink=auto "$src/$path" "$dst/"
+            done
+            cp "$src/bootstrap/app.php" "$dst/bootstrap/"
+            echo "<?php return [];" >"$dst/bootstrap/providers.php"
+            cp "$dst/vendor/laravel/reverb/config/reverb.php" "$dst/config/reverb.php"
+        ' _ "$leg"
+    fi
     private bash -ec '
         leg=$1 base=$2
         cd "$leg"
         cp -a --reflink=auto "$3/vendor" source/apps/gateway/vendor
         ln -s /home/orbit/orbit/packages/php-sdk/vendor source/packages/php-sdk/vendor
         for item in "$base"/bundle/* "$base/observe.py" "$base/baseline.py"; do ln -s "$item"; done
+        if [[ $4 == tool.apt_repository_remove ]]; then
+            mkdir -p source/apps/gateway/resources/mcp
+            cp "$3/resources/mcp/tools.json" source/apps/gateway/resources/mcp/tools.json
+        fi
         python3 configure.py "$leg" "$4" "$5" "$6"
     ' _ "$leg" "$base" "$installed" "$operation" "$owner" "$scenario"
     sed -e 's/10\.231\.0\.1/127.0.0.1/' \

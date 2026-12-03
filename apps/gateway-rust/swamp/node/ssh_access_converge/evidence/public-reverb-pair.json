@@ -1,0 +1,61 @@
+{
+  "run_id": "9cd4db89-ffc8-4446-a7c0-1e1d336607c4",
+  "workflow": "node-ssh-access-converge-paired",
+  "status": "succeeded",
+  "source": "f2776528ac",
+  "signed_orders_per_leg": 1,
+  "signed_receipts_per_leg": 1,
+  "activity_rows_per_leg": 4,
+  "activity_events_per_leg": 8,
+  "operation_events": [
+    {
+      "type": "operation.created",
+      "id": 0,
+      "data": {
+        "id": 0,
+        "kind": "node.ssh_access_converge",
+        "target_type": "node",
+        "target_id": 1,
+        "status": "queued",
+        "sequence": 1,
+        "current_step": null
+      }
+    },
+    {
+      "type": "operation.updated",
+      "id": 0,
+      "data": {
+        "id": 0,
+        "kind": "node.ssh_access_converge",
+        "target_type": "node",
+        "target_id": 1,
+        "status": "running",
+        "sequence": 3,
+        "current_step": "append-authorized-key"
+      }
+    },
+    {
+      "type": "operation.updated",
+      "id": 0,
+      "data": {
+        "id": 0,
+        "kind": "node.ssh_access_converge",
+        "target_type": "node",
+        "target_id": 1,
+        "status": "succeeded",
+        "sequence": 6,
+        "current_step": null
+      }
+    }
+  ],
+  "fixture_leftovers": 0,
+  "extended_run_id": "5839fb54-c320-4d1e-9932-b121d5c9e959",
+  "public_refusals": [
+    "peer.identity_unknown",
+    "peer.identity_unknown",
+    "node_access.required",
+    "validation.failed"
+  ],
+  "rust_outage_503_with_one_activity": true,
+  "php_switchback_replays_with_one_activity": true
+}

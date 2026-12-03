@@ -111,7 +111,20 @@ proof=$(<"$base/proof")
 if [[ -f $base/converge-setup.sh ]]; then
     source "$base/converge-setup.sh"
 fi
-if [[ $owner == rust ]]; then
+if [[ $proof == ssh_access_converge ]]; then
+    export PROOF_CASE="$proof"
+    php "$base/fixture.php" seed-reverb "$proof" >"$base/reverb.env"
+    set -a
+    source "$base/reverb.env"
+    set +a
+    fixture=$base bundle=$base
+    source "$base/start-reverb.sh"
+    printf 'APP_KEY=%s\n' "$APP_KEY" > .env
+    export ORBIT_RUST_DIRECT_BROADCAST=true ORBIT_RUST_BROADCAST_PROJECTOR="$base/projector.php"
+    export ORBIT_RUST_BROADCAST_PHP
+    ORBIT_RUST_BROADCAST_PHP=$(command -v php)
+fi
+if [[ $owner == rust || $proof == ssh_access_converge ]]; then
     if [[ $proof == base_inventory || $proof == ssh_access_converge ]]; then
         export ORBIT_RUST_NODE_SSH_CONTROL_NODE=1
         [[ $proof != ssh_access_converge ]] || export ORBIT_RUST_NODE_SSH_ACCESS_NODE=1
@@ -158,14 +171,26 @@ if [[ -f $base/target.sh ]]; then
 fi
 sudo -n nft -f "$base/executor/bus-guard.nft" >"$base/nft.log" 2>&1 || { echo guard-failed; exit 1; }
 if [[ $proof != add ]]; then
-    sudo -n "$base/agent" execute serve >"$base/executor.log" 2>&1 &
+    executor_args=(execute serve)
+    if [[ -f $base/standalone-executor ]]; then
+        executor_args=(serve)
+    fi
+    sudo -n "$base/agent" "${executor_args[@]}" >"$base/executor.log" 2>&1 &
     php "$base/bus.php" ready "$base" >"$base/bus-ready.log" 2>&1 || { echo no-engine-capability-report; exit 1; }
 fi
 php "$base/delivery.php" "$base" >"$base/wire.log" 2>&1 &
 export WIRE="$base/wire.log"
 timeout 10 bash -c 'until grep -q "^ready" "$WIRE"; do sleep .1; done'
 if [[ $owner == rust && $proof == worker_known_hosts ]]; then python3 "$base/scope.py" "$base"; fi
+if [[ $owner == rust && $proof == ssh_access_converge ]]; then
+    export ORBIT_RUST_FAMILIES=node ORBIT_RUST_SOCKET="$base/private/gateway.sock"
+    env -u APP_KEY -u APP_PREVIOUS_KEYS ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" SPIKE_TRACE_FAMILY_INGRESS=1 \
+        "$base/worker" serve >"$base/rust-ingress.log" 2>&1 &
+    ingress_pid=$!
+    timeout 10 bash -c 'until [[ -S $ORBIT_RUST_SOCKET ]]; do sleep .1; done'
+fi
 php -S 127.0.0.2:18431 -t public public/index.php >"$base/http.log" 2>&1 &
+http_pid=$!
 php artisan queue:work gateway --queue=operation-starts,operations --sleep=1 >"$base/queue.log" 2>&1 &
 for i in {1..15}; do
     if curl --noproxy '*' --cacert "$base/cert.pem" -sf -o /dev/null https://127.0.0.2:18443/up; then break; fi
@@ -177,4 +202,21 @@ fi
 if [[ -f $base/target.sh && $proof != remove ]]; then
     sudo -n systemctl start orbit-agent.service
 fi
-python3 "$base/observe.py" "$base" "$owner"
+if [[ $proof == ssh_access_converge ]]; then
+    timeout 15 bash -c 'until (exec 3<>/dev/tcp/127.0.0.1/18080) 2>/dev/null; do sleep .1; done'
+    php "$base/subscribe.php" "$base" 18431 127.0.0.2 >"$base/subscriber.log" 2>&1 &
+    export SSH_PROOF_DIR="$base"
+    timeout 15 bash -c 'until [[ -f $SSH_PROOF_DIR/subscribed ]]; do sleep .1; done'
+fi
+python3 "$base/observe.py" "$base" "$owner" >"$base/observation.json"
+if [[ $proof == ssh_access_converge && $owner == rust ]]; then
+    kill "$ingress_pid"
+    wait "$ingress_pid" || true
+    python3 "$base/observe.py" "$base" "$owner" outage
+    kill "$http_pid"
+    wait "$http_pid" || true
+    ORBIT_RUST_FAMILIES='' php -S 127.0.0.2:18431 -t public public/index.php >"$base/http-switchback.log" 2>&1 &
+    timeout 10 bash -c 'until curl --noproxy "*" -sf -o /dev/null http://127.0.0.2:18431/up; do sleep .1; done'
+    python3 "$base/observe.py" "$base" "$owner" switchback
+fi
+cat "$base/observation.json"

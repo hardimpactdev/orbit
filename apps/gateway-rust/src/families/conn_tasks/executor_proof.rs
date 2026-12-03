@@ -1,13 +1,23 @@
-//! Managed fixture proof settlement. PHP admits the bound row and runs the existing wire path.
+//! Public no-op proof admission and shared settlement for private proof fixtures.
+use std::{net::SocketAddr, process::Stdio};
+
+use crate::activity_http::{
+    Answer, NodeRow, active_peer, error, gateway_db, gateway_response, has_gateway_authority,
+    request_id, respond, target_access,
+};
+use crate::public_http::{CommandAudit, OriginalMultipartLength, PublicInput, has_request_body};
 use laravel::axum::{
     Json,
-    http::StatusCode,
+    body::Bytes,
+    extract::{ConnectInfo, Extension, Path},
+    http::{HeaderMap, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
 use laravel::db::AnyTransaction;
 use orbit_executor_core::action::Action;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
 
 pub const KIND: &str = "executor.proof";
 pub const POWER_KIND: &str = "executor.power_proof";
@@ -52,6 +62,191 @@ impl Operation {
             "succeeded" | "failed" | "cancelled" | "interrupted"
         )
     }
+}
+
+pub async fn diagnose(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(node): Path<String>,
+    uri: Uri,
+    headers: HeaderMap,
+    original: Option<Extension<OriginalMultipartLength>>,
+    bytes: Bytes,
+) -> Response {
+    let request_id = request_id(&headers);
+    let response_id = request_id.clone();
+    let task = laravel::task::spawn(async move {
+        let has_body = has_request_body(&headers, original.map(|Extension(value)| value), &bytes);
+        let input = PublicInput::from_http(&headers, &uri, bytes);
+        let audit = CommandAudit::start_for(
+            "node:executor:proof",
+            &request_id,
+            peer,
+            &Method::POST,
+            &uri,
+            &input.fields,
+        )
+        .await?;
+        let mut target = None;
+        let (status, body, _) = admit_public(
+            peer,
+            &node,
+            has_body
+                || input
+                    .fields
+                    .as_object()
+                    .is_some_and(|fields| !fields.is_empty()),
+            &request_id,
+            &mut target,
+        )
+        .await
+        .unwrap_or_else(|error| {
+            tracing::error!(%error, "Executor proof admission failed");
+            crate::activity_http::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "gateway.unhandled",
+                "The gateway could not complete the request.",
+                json!({}),
+            )
+        });
+        if let Err(error) = audit.finish(target, status.as_u16(), &body).await {
+            tracing::error!(%error, "Executor proof Activity completion failed");
+        }
+        Ok::<_, laravel::Error>(respond(status, &request_id, body))
+    });
+    match task.await {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => gateway_response("node:executor:proof", &response_id, Err(error)),
+        Err(error) => {
+            tracing::error!(%error, "Executor proof request task failed");
+            gateway_response(
+                "node:executor:proof",
+                &response_id,
+                Err(laravel::abort_with(
+                    500,
+                    "executor proof request task failed",
+                )),
+            )
+        }
+    }
+}
+
+async fn admit_public(
+    peer: SocketAddr,
+    node: &str,
+    has_input: bool,
+    request_id: &str,
+    target: &mut Option<i64>,
+) -> laravel::Result<Answer> {
+    let caller = match active_peer(peer).await? {
+        Ok(caller) => caller,
+        Err(denied) => return Ok(denied),
+    };
+    let db = gateway_db()?;
+    let Some(node) = db
+        .query("select id, name from nodes where id = ?")
+        .bind(node)
+        .select_one_as::<NodeRow>()
+        .await?
+    else {
+        return Ok(error(
+            StatusCode::NOT_FOUND,
+            "http.404",
+            "Resource not found.",
+            json!({}),
+        ));
+    };
+    *target = Some(node.id);
+    if let Some(denied) = target_access(&caller, node.id, &node.name).await? {
+        return Ok(denied);
+    }
+    if !has_gateway_authority(caller.id).await? {
+        return Ok(error(
+            StatusCode::FORBIDDEN,
+            "node_access.required",
+            "Gateway access is required.",
+            json!({}),
+        ));
+    }
+    if has_input {
+        return Ok(error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+            "The request data is invalid.",
+            json!({"input": ["The executor diagnostic requires an empty body and no query parameters."]}),
+        ));
+    }
+
+    let mut tx = db.begin().await?;
+    let now = crate::firewall::now();
+    let operation = tx
+        .query(
+            r#"insert into operations
+        (operation_version, child_versions, kind, target_type, target_id, node_id, input, state,
+         status, sequence, attempts, triggered_by, request_id, created_at, updated_at)
+        values (1, '[]', ?, 'node', ?, ?, '{"action":"proof.noop"}',
+            '{"executor_proof_owner":"rust","executor_proof_public":true}',
+            'queued', 1, 0, 'executor-proof', ?, ?, ?) returning id"#,
+        )
+        .bind(KIND)
+        .bind(node.id)
+        .bind(node.id)
+        .bind(request_id)
+        .bind(&now)
+        .bind(&now)
+        .insert_returning_id()
+        .await?
+        .ok_or_else(|| laravel::abort_with(500, "executor proof admission vanished"))?;
+    super::firewall_notices::operation(&mut tx, operation, true, true).await?;
+    tx.commit().await?;
+
+    let mut transition = Transition {
+        operation,
+        request_id: request_id.to_owned(),
+        wait: None,
+    };
+    mark_running(&transition).await?;
+    transition.wait = observe_bound(&transition).await;
+    settle(transition).await?;
+
+    let mut tx = db.begin().await?;
+    let mut data = crate::firewall::operation_data(&mut tx, operation, false).await?;
+    data["steps"] = json!([]);
+    tx.commit().await?;
+    Ok((
+        StatusCode::OK,
+        json!({"data": data, "meta": {"request_id": request_id}}),
+        None,
+    ))
+}
+
+/// The private provider signs and waits for one already admitted proof. It can neither select a target nor admit one.
+async fn observe_bound(transition: &Transition) -> Option<Wait> {
+    let script = std::env::var_os("ORBIT_RUST_EXECUTOR_PROOF_PROVIDER")?;
+    let php = std::env::var_os("ORBIT_RUST_EXECUTOR_PROOF_PHP")?;
+    let input = serde_json::to_vec(&json!({
+        "operation": transition.operation,
+        "request_id": transition.request_id,
+    }))
+    .ok()?;
+    let mut child = tokio::process::Command::new(php)
+        .arg(script)
+        .arg("executor-proof-observe")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    child.stdin.take()?.write_all(&input).await.ok()?;
+    let output = child.wait_with_output().await.ok()?;
+    if !output.status.success() {
+        tracing::warn!(
+            operation = transition.operation,
+            "Executor proof provider did not return a receipt"
+        );
+        return None;
+    }
+    serde_json::from_slice(&output.stdout).ok()
 }
 
 pub async fn start(Json(request): Json<Transition>) -> StatusCode {
@@ -240,6 +435,50 @@ fn verdict(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn public_proof_requires_gateway_authority_before_validating_input() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let uri = format!("sqlite://{}", file.path().display());
+        let app = laravel::Application::configure()
+            .with_config(move |config, _| {
+                config.database.add_connection(
+                    "gateway",
+                    laravel::config::database::ConnectionConfig::new(uri),
+                );
+            })
+            .create();
+        app.scope(async || {
+            let db = gateway_db().unwrap();
+            for statement in [
+                "create table nodes (id integer primary key, name text, wireguard_ip text, status text)",
+                "create table node_roles (node_id integer, role text, status text)",
+                "create table node_access (consumer_node_id integer, serving_node_id integer)",
+                "create table settings (scope_type text, scope_id integer, key text, value text, is_secret integer)",
+                "insert into nodes values (1,'caller','127.0.0.1','active'),(2,'target','127.0.0.2','active'),(3,'inactive','127.0.0.3','inactive')",
+                "insert into node_access values (1,2)",
+            ] {
+                db.query(statement).statement().await.unwrap();
+            }
+            let mut target = None;
+            let (status, body, _) = admit_public("127.0.0.3:0".parse().unwrap(), "2", true, "", &mut target).await.unwrap();
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(body["error"]["code"], "peer.identity_unknown");
+            assert_eq!(target, None);
+
+            let peer = "127.0.0.1:0".parse().unwrap();
+            let (status, body, _) = admit_public(peer, "2", true, "", &mut target).await.unwrap();
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(body["error"]["message"], "Gateway access is required.");
+            assert_eq!(target, Some(2));
+
+            db.query("insert into node_roles values (1,'gateway','active')").statement().await.unwrap();
+            let (status, body, _) = admit_public(peer, "2", true, "", &mut target).await.unwrap();
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(body["error"]["details"]["input"][0], "The executor diagnostic requires an empty body and no query parameters.");
+        }).await;
+    }
+
     use serde_json::json;
 
     fn done(target: &str) -> String {

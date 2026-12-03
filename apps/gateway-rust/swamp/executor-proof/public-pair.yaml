@@ -1,0 +1,43 @@
+id: 8a593aae-2ee7-49bf-bfe8-14a55ddc75b1
+name: node-executor-proof-pair
+version: 1
+description: Compare stock PHP and Rust for node.executor_proof and its persisted agent role effects.
+inputs:
+  type: object
+  properties:
+    runner: {type: string}
+  required: [runner]
+jobs:
+  - name: baseline
+    steps:
+      - name: exercise
+        task:
+          <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+          behaviorName: executor-proof-public-pair-exercise
+          inputs:
+            env: &env {RUNNER: '${{ inputs.runner }}'}
+            run: 'bash "$RUNNER" pair executor_proof'
+      - name: effects
+        dependsOn: [{step: exercise, condition: &ok {type: succeeded}}]
+        task:
+          type: assert
+          expr: 'steps.exercise.outputs.stdout.contains(''"parity":true'')'
+          message: PHP and Rust receipts, replays and persisted effects match.
+          severity: high
+  - name: cleanup
+    dependsOn: [{job: baseline, condition: {type: always}}]
+    steps:
+      - name: retire
+        task:
+          <<: *command
+          behaviorName: executor-proof-public-pair-retire
+          inputs:
+            env: *env
+            run: 'bash "$RUNNER" cleanup executor_proof'
+      - name: retired
+        dependsOn: [{step: retire, condition: *ok}]
+        task:
+          type: assert
+          expr: 'steps.retire.outputs.stdout.contains(''"leftovers":0'')'
+          message: The disposable fixture directory is absent.
+          severity: high
