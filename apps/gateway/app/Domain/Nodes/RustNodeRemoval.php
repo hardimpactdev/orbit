@@ -42,7 +42,7 @@ final readonly class RustNodeRemoval
             || ! $this->worker->available(self::Kind, $hub->id, [
                 'wireguard.key.read', 'wireguard.link.read', 'wireguard.peers.read', 'wireguard.peers.ensure',
                 'file.read', 'file.ensure', 'systemd.unit.read', 'systemd.unit.ensure', 'config.apply', 'dns.private.query',
-            ], [])) {
+            ], ['file.ensure.path_guard'])) {
             return null;
         }
 
