@@ -448,3 +448,88 @@ pub(crate) fn summary(row: &OperationRow) -> Value {
         "ready_at": result.get("ready_at").filter(|v| v.is_string()).cloned().unwrap_or(Value::Null),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(kind: &str, target_type: &str, triggered_by: Option<&str>, input: &str) -> OperationRow {
+        OperationRow {
+            id: 1,
+            kind: kind.into(),
+            target_type: target_type.into(),
+            target_id: 9,
+            node_id: Some(5),
+            input: input.into(),
+            state: None,
+            result: None,
+            status: "running".into(),
+            sequence: 1,
+            current_step: None,
+            failed_step: None,
+            error_code: None,
+            attempts: 1,
+            triggered_by: triggered_by.map(Into::into),
+            cancel_requested_at: None,
+            started_at: None,
+            finished_at: None,
+            created_at: None,
+            caller_node_name: None,
+        }
+    }
+
+    /// OperationRequester::follows() and the any-access edge of RequireNodeAccess, as the PHP access tests pin them.
+    #[tokio::test]
+    async fn the_requester_reads_with_an_edge_to_any_node() -> laravel::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let url = format!("sqlite://{}", file.path().display());
+        let application = laravel::Application::configure()
+            .replace_env(laravel::config::Env::default())
+            .with_config(move |config, _| {
+                config.database.add_connection(
+                    "gateway",
+                    laravel::config::database::ConnectionConfig::new(url),
+                );
+            })
+            .create();
+        application
+            .scope(async || {
+                let db = gateway_db()?;
+                db.query("create table node_access (consumer_node_id integer, serving_node_id integer)")
+                    .statement()
+                    .await?;
+                db.query("create table operations (id integer primary key, kind text, target_type text, target_id integer, triggered_by text)")
+                    .statement()
+                    .await?;
+                db.query("insert into node_access values (21, 9)").statement().await?;
+                db.query("insert into operations values (2, 'instance.create', 'instance', 9, 'node:21')")
+                    .statement()
+                    .await?;
+
+                let pairing = row("conn.pairing_create", "conn_pairing", None, r#"{"caller_node_id":21}"#);
+                assert!(requested_with_access(&pairing, 21).await?);
+                // Not its requester, or the requester without an edge, or a target type of another kind.
+                assert!(!requested_with_access(&pairing, 22).await?);
+                assert!(!requested_with_access(&row("conn.pairing_create", "conn_pairing", None, r#"{"caller_node_id":23}"#), 23).await?);
+                assert!(!requested_with_access(&row("conn.pairing_create", "instance", None, r#"{"caller_node_id":21}"#), 21).await?);
+                assert!(!requested_with_access(&row("database.create", "database", Some("node:21"), r#"{"caller_node_id":21}"#), 21).await?);
+
+                let create = row("instance.create", "instance", Some("node:21"), "{}");
+                assert!(requested_with_access(&create, 21).await?);
+                assert!(!requested_with_access(&create, 22).await?);
+
+                // A completion is read by the Node that started it and by the Node whose create admitted the clone.
+                let complete = row("instance.complete", "instance", Some("node:30"), "{}");
+                assert!(requested_with_access(&complete, 21).await?);
+                assert!(!requested_with_access(&complete, 22).await?);
+
+                // A removal only for the Node that started it through Conn.
+                let mut destroy = row("instance.destroy", "instance", Some("node:21"), "{}");
+                assert!(!requested_with_access(&destroy, 21).await?);
+                destroy.state = Some(r#"{"conn_destroy_caller_node_id":21}"#.into());
+                assert!(requested_with_access(&destroy, 21).await?);
+                Ok(())
+            })
+            .await
+    }
+}
