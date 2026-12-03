@@ -4,13 +4,13 @@
   "leftovers": 0,
   "php": {
     "operation_id": 1,
-    "product_run_id": "61294c44-467a-427f-bb8a-0370ed533470",
+    "product_run_id": "2cd17427-b2a7-4c3d-bf8b-89db796751fb",
     "http_status": 202,
     "result": {
       "commit": "7fd1a60b01f91b314f59955a4e4d4e80d8edf11d",
       "failed_step": null
     },
-    "elapsed_ms": 25146,
+    "elapsed_ms": 44450,
     "checks": {
       "owner_verified": true,
       "terminal_projection": true,
@@ -23,8 +23,8 @@
       "project_script_observed_head": true
     },
     "owner": "php",
-    "gateway_build": "645889c9fa60fabf3420288aa701b85b24a04020",
-    "run_id": "374bbb31-1057-45a5-9ffa-a81916c884ce",
+    "gateway_build": "d2f438592c016fa337babe7f88022d99001044e7",
+    "run_id": "97ab0bef-fbb8-4d74-ac45-8ee9cb4950fa",
     "job": "stock",
     "assert_step": "check-observe",
     "cleanup_assert_step": "check-cleanup",
@@ -38,7 +38,7 @@
       "commit": "7fd1a60b01f91b314f59955a4e4d4e80d8edf11d",
       "failed_step": null
     },
-    "elapsed_ms": 27550,
+    "elapsed_ms": 27123,
     "checks": {
       "owner_verified": true,
       "terminal_projection": true,
@@ -50,12 +50,12 @@
       "unrelated_file_preserved": true,
       "project_script_observed_head": true
     },
-    "project_script_run_id": "70ae74e9-0c27-49f9-9580-1917501deddd",
+    "project_script_run_id": "26ff2b08-23dc-4803-ad72-78ddf55f52d9",
     "orders": 2,
     "reads": 6,
     "owner": "rust",
-    "gateway_build": "645889c9fa60fabf3420288aa701b85b24a04020",
-    "run_id": "65dff957-abf2-457c-9cda-1853b69aabf7",
+    "gateway_build": "d2f438592c016fa337babe7f88022d99001044e7",
+    "run_id": "ba414ba3-b783-4b52-a541-218a28cba193",
     "job": "stock",
     "assert_step": "check-observe",
     "cleanup_assert_step": "check-cleanup",
