@@ -67,10 +67,14 @@ class HostAdmission(unittest.TestCase):
                                                  "steps": {s["name"]: s["spec"] for s in plan}})
 
     def test_ssh_signer_fingerprint_is_private(self):
-        def fingerprint(socket):
-            return exchange(socket, "GET", "/engine/signer-fingerprint", None)[:2]
-        self.assertEqual(fingerprint(self.worker), (200, self.fingerprint))
-        self.assertEqual(fingerprint(self.root / "http.sock")[0], 404)
+        status, reply, _ = exchange(self.worker, "GET", "/engine/signer-fingerprint", None)
+        self.assertEqual((status, reply), (200, self.fingerprint))
+        status = subprocess.check_output([
+            "curl", "--silent", "--show-error", "--max-time", "5", "--noproxy", "*",
+            "--unix-socket", str(self.root / "http.sock"), "-H", "X-Orbit-Ingress-Peer: 10.232.0.2",
+            "-o", "/dev/null", "-w", "%{http_code}", "http://127.0.0.1/engine/signer-fingerprint",
+        ], text=True)
+        self.assertEqual(status, "404")
 
     def test_release_stage_replay_aliases(self):
         self.capture("cli", stage_key="release-stage", stage_fingerprint="c" * 64,
