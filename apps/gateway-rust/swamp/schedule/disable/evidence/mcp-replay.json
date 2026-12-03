@@ -1,0 +1,13 @@
+{
+  "gateway_revision": "c84728ca93ac2f2d636cb76707fb8f733e1dce71",
+  "rust_binary_sha256": "211f5a6ee313c4073c8e180770d7a0c653a922a95004d11848a9d62465425ca5",
+  "run_id": "56a749da-9f21-4cd4-bc63-b46b69c3aa20",
+  "status": "succeeded",
+  "ingress": "ordinary Laravel HTTP kernel with the existing Schedule disable pass-through adapter",
+  "http_acceptance": 202,
+  "mcp_replay": true,
+  "operation_count": 1,
+  "schedule_status": "active",
+  "desired_timer_state": "disabled",
+  "swamp_override_removed": true
+}

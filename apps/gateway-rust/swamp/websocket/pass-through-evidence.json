@@ -97,5 +97,16 @@
         "status": "succeeded"
       }
     }
+  },
+  "switchback_recheck": {
+    "gateway_revision": "c84728ca93ac2f2d636cb76707fb8f733e1dce71",
+    "rust_binary_sha256": "211f5a6ee313c4073c8e180770d7a0c653a922a95004d11848a9d62465425ca5",
+    "run_id": "d4647f87-9f8f-4f43-afa6-70ccb987272c",
+    "status": "succeeded",
+    "mcp_replay": true,
+    "fresh_php_sync": true,
+    "php_rotation_applied": true,
+    "superseded_credential_refused": true,
+    "signed_event_after_switchback": true
   }
 }
