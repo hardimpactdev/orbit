@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-export HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+export HOME=/home/orbit
 base=$(cd -- "$(dirname -- "$0")" && pwd)
 [[ $base =~ ^/home/orbit/schedule-disable-[a-zA-Z0-9]{8}$ ]]
 cd "$base"
@@ -66,7 +66,7 @@ for owner in php rust; do
       printf 'subjectAltName=DNS:swamp.orbit,IP:%s\nbasicConstraints=critical,CA:FALSE\n' "$addr" >cert.ext
       openssl x509 -req -in cert.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 -extfile cert.ext -out cert.pem
     ) >tls.log 2>&1
-    swamp serve --repo-dir serve --host "$addr" --port 443 --trusted-hosts swamp.orbit \
+    /usr/local/lib/orbit-swamp/swamp-env swamp serve --repo-dir serve --host "$addr" --port 443 --trusted-hosts swamp.orbit \
       --cert-file "$PWD/cert.pem" --key-file "$PWD/key.pem" --auth-mode token --admins user:fixture --no-telemetry >serve.log 2>&1 &
     echo $! >serve.pid
     export SWAMP_SERVE_URL="wss://$addr"

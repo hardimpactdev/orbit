@@ -54,6 +54,27 @@ if ($admission !== 202) {
 }
 $op = $body['data'];
 [$replay, $again] = callApi($kernel, 'POST', $path, 'schedule-disable-proof');
+$mcp = Request::create('/mcp', 'POST', server: [
+    'REMOTE_ADDR' => '127.0.0.1',
+    'HTTP_ACCEPT' => 'application/json',
+    'CONTENT_TYPE' => 'application/json',
+], content: json_encode([
+    'jsonrpc' => '2.0',
+    'id' => 1,
+    'method' => 'tools/call',
+    'params' => [
+        'name' => 'schedule-disable',
+        'arguments' => ['schedule' => $id, 'Idempotency-Key' => 'schedule-disable-proof'],
+    ],
+], JSON_THROW_ON_ERROR));
+$mcpResponse = $kernel->handle($mcp);
+$kernel->terminate($mcp, $mcpResponse);
+$mcpResult = json_decode($mcpResponse->getContent(), true, flags: JSON_THROW_ON_ERROR)['result'] ?? [];
+$mcpPayload = json_decode($mcpResult['content'][0]['text'] ?? '{}', true, flags: JSON_THROW_ON_ERROR);
+if ($mcpResponse->getStatusCode() !== 200 || ($mcpResult['isError'] ?? false)
+    || ($mcpPayload['operation']['id'] ?? null) !== $op['id']) {
+    throw new RuntimeException('MCP replay did not return the same Schedule Operation.');
+}
 [$read, $compact] = callApi($kernel, 'GET', '/api/v1/operations/'.$op['id']);
 if ($replay !== 202 || $again['data']['id'] !== $op['id'] || $read !== 200 || $compact['data']['result'] !== ['ready' => true]) {
     throw new RuntimeException('Replay or compact Operation read differed');
@@ -62,7 +83,7 @@ $row = Operation::query()->findOrFail($op['id']);
 $schedule = Schedule::query()->findOrFail($id);
 unset($op['created_at'], $op['started_at'], $op['finished_at']);
 echo json_encode([
-    'post' => $admission, 'replay' => $replay, 'read' => $read, 'operation' => $op,
+    'post' => $admission, 'replay' => $replay, 'mcp_replay' => true, 'read' => $read, 'operation' => $op,
     'state' => $row->state, 'version' => $row->operation_version,
     'schedule_status' => $schedule->status->value, 'desired' => $schedule->desired_timer_state->value,
     'operations' => Operation::query()->count(),
