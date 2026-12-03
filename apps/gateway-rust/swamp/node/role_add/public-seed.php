@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use App\Domain\Fleet\FleetPublicationLease;
 use App\Domain\Gateway\GatewayServingHost;
 use App\Domain\WebSocket\WebSocketAppIssuer;
 use App\Domain\WebSocket\WebSocketRegistry;
@@ -354,7 +355,7 @@ if ($action === 'settle-op') {
         'lock_key' => null,
         'updated_at' => now(),
     ]);
-    app(\App\Domain\Fleet\FleetPublicationLease::class)->settle(Operation::query()->findOrFail($opId));
+    app(FleetPublicationLease::class)->settle(Operation::query()->findOrFail($opId));
     exit(0);
 }
 
