@@ -107,10 +107,13 @@ switch ($action) {
             $require(is_string($native) && preg_match('/^[a-f0-9-]{36}$/D', $native) === 1 && $steps->isEmpty(), 'stock Swamp owner');
         }
         $activityQuery = DB::table('activity_log')->where('command', 'gateway:release:rollback');
-        $requests = ['2ff69ead-2376-4b46-bfc3-5ad3039acb01', '2ff69ead-2376-4b46-bfc3-5ad3039acb02'];
-        $activities = (clone $activityQuery)->whereIn('request_id', $requests)->orderBy('id')->get();
-        $require($activities->pluck('request_id')->all() === $requests, 'one Activity per HTTP and MCP request');
-        $terminal = $activityQuery->whereNotIn('request_id', $requests)->sole();
+        // MCP assigns a fresh request ID to its internal API call.
+        $activities = (clone $activityQuery)->whereNotNull('caller_node_id')->orderBy('id')->get();
+        $require($activities->count() === 2
+            && $activities[0]->error_code === 'gateway.release_already_current' && $activities[0]->status === 'failed'
+            && $activities[1]->request_id === '2ff69ead-2376-4b46-bfc3-5ad3039acb02' && $activities[1]->status === 'succeeded',
+            'one Activity per HTTP and MCP request');
+        $terminal = $activityQuery->whereNull('caller_node_id')->sole();
         $require($terminal->error_code === 'gateway.release_recovery_incompatible'
             && (json_decode((string) $terminal->properties, true, flags: JSON_THROW_ON_ERROR)['sha'] ?? null) === $read('old'),
             'release recorder has one terminal Activity');
