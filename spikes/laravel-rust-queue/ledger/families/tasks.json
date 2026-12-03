@@ -150,9 +150,7 @@
       ]
     },
     "tasks.copy_turn": {
-      "blockers": [
-        "The pinned T3 guest MCP endpoint accepted a scoped local session in a disposable probe. That session defaults to an approval-required runtime ceiling while stock copy turns use full-access. The candidate needs guest-local typed dispatch, exact message and run readback, and stop with the admitted runtime mode."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:38:17Z",
         "approved_by": "delegated-parent",
@@ -165,17 +163,18 @@
       },
       "family": "tasks",
       "implementation": {
-        "commit": null,
-        "missing_primitives": [
-          "Typed guest-local T3 transport for an exact thread, message and run as the admitted agent, including observation and stop."
+        "commit": "124e2b5e801be46578a3d9cc1c2fe50f5fec2927",
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/conn_tasks/tasks_copy_turn.rs",
+          "apps/agent/crates/instance/src/t3_thread.rs"
         ],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "tasks.copy_turn",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "tasks-copy-turn-stock-contract",
@@ -186,6 +185,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T13:35:38.291Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/copy_turn/proof.yaml"
+        },
+        {
+          "case_id": "tasks-copy-turn-live",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/copy_turn/evidence/live-pair.json",
+          "notes": "One exact implementer continuation per leg on disposable real guests. Rust used a signed send and exact signed read. The keyed replay sent nothing further. Public results and admitted settings matched, with zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "48d287b4-0583-443c-aa91-7c9fa5d81305",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T01:46:42Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/copy_turn/live/proof.yaml"
         }
       ]
     },

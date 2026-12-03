@@ -1,0 +1,65 @@
+{
+  "case_id": "tasks-copy-turn-live",
+  "run_id": "48d287b4-0583-443c-aa91-7c9fa5d81305",
+  "verified_at": "2026-12-03T01:46:42Z",
+  "source_commit": "124e2b5e801be46578a3d9cc1c2fe50f5fec2927",
+  "rust_source_commit": "17ffd1049f50f0ac3db878746b5de703708b951e",
+  "binary_sha256": {
+    "orbit-executor": "40da3423379f43cdbb7008fa9bd08ac8ca7ab6c2c34db4bc0aae17edd406a06c",
+    "orbit-gateway-laravel-rust-queue": "8ac7167e7e1e592e12d3399189dccafb9ec8cc121fd841f98e24af896559de0a",
+    "nats-server": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66"
+  },
+  "job": "turn",
+  "assert_step": "public-result-and-signed-effects",
+  "scenario": "Continue one idle full-access implementer thread at the admitted settings, then replay the keyed request.",
+  "provider_fixture": "Real guest Conn Server and Codex process against an isolated deterministic Responses endpoint.",
+  "expected": {
+    "state": "done",
+    "provider_instance": "codexMedium",
+    "model": "gpt-5.2",
+    "effort": "medium",
+    "reply": "Paired continuation.",
+    "provider_requests_per_leg": 1
+  },
+  "observations": {
+    "stock": {
+      "result": {
+        "operation": 1,
+        "owner": "stock",
+        "observed": {
+          "state": "done",
+          "provider_instance": "codexMedium",
+          "model": "gpt-5.2",
+          "effort": "medium",
+          "reply": "Paired continuation."
+        },
+        "signed_steps": [],
+        "seconds": 27.08
+      },
+      "workflow_run": "048d76a2-47f5-4fcc-a184-ab7aa7103566"
+    },
+    "rust": {
+      "result": {
+        "operation": 1,
+        "owner": "rust",
+        "observed": {
+          "state": "done",
+          "provider_instance": "codexMedium",
+          "model": "gpt-5.2",
+          "effort": "medium",
+          "reply": "Paired continuation."
+        },
+        "signed_steps": [
+          "send-turn",
+          "observe-turn"
+        ],
+        "seconds": 9.46
+      },
+      "workflow_run": "48d287b4-0583-443c-aa91-7c9fa5d81305"
+    },
+    "matched": true,
+    "cleanup": {
+      "leftovers": 0
+    }
+  }
+}
