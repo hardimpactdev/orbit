@@ -32,7 +32,7 @@ A copy turn, [`task:turn`](/cli/task/turn), records its input without `prompt`: 
 
 `firewall:allow`, `firewall:deny` and `firewall:remove` record the target Node, the rule's port, protocol and source, the outcome and the request ID. A refusal before the rule exists still identifies the path-bound Node.
 
-When the firewall write routes use Rust, the Rust handler records the request's Activity. PHP records the failed attempt if it cannot connect to the Unix listener. If the socket reply times out after Rust accepted the request, the Rust Activity can still show `succeeded`.
+When firewall writes or database query and import Operations route to Rust, the Rust handler records the request's Activity. PHP records the failed attempt if it cannot connect to the Unix listener. If the socket reply times out after Rust accepted the request, the Rust Activity can still show `succeeded`.
 
 ## Commands
 

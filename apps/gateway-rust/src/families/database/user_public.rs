@@ -125,7 +125,7 @@ async fn prepare(
     };
     if let Some(identity) = &replay {
         let mut tx = gateway_db()?.begin().await?;
-        if let Some(answer) = find_replay(&mut tx, identity, id).await? {
+        if let Some(answer) = replay_kind(KIND, &mut tx, identity, id).await? {
             return Ok(answer);
         }
     }
@@ -153,7 +153,8 @@ async fn prepare(
     }))
 }
 
-async fn find_replay(
+pub(super) async fn replay_kind(
+    kind: &str,
     tx: &mut laravel::db::AnyTransaction<'_>,
     identity: &Replay,
     request_id: &str,
@@ -165,7 +166,7 @@ async fn find_replay(
     let ingress = PhpIngress {
         fingerprint: Some(identity.fingerprint.clone()),
     };
-    replay(tx, KIND, &headers, &ingress, request_id).await
+    replay(tx, kind, &headers, &ingress, request_id).await
 }
 
 fn parse(body: &[u8]) -> Result<Input, Answer> {
@@ -226,10 +227,14 @@ fn parse(body: &[u8]) -> Result<Input, Answer> {
 }
 
 fn fingerprint(connection: i64, body: &[u8]) -> String {
+    request_fingerprint(connection, body, Some("password"))
+}
+
+pub(super) fn request_fingerprint(connection: i64, body: &[u8], secret: Option<&str>) -> String {
     let input = match unique_json(body) {
         Some(mut value) => {
-            if let Some(fields) = value.as_object_mut() {
-                fields.remove("password");
+            if let (Some(fields), Some(secret)) = (value.as_object_mut(), secret) {
+                fields.remove(secret);
             }
             crate::php_json::encode(&canonical(value))
         }
@@ -311,7 +316,7 @@ pub(crate) async fn commit(
         return Ok(answer);
     }
     if let Some(identity) = &identity
-        && let Some(answer) = find_replay(&mut tx, identity, id).await?
+        && let Some(answer) = replay_kind(KIND, &mut tx, identity, id).await?
     {
         return Ok(answer);
     }

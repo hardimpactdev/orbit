@@ -111,10 +111,17 @@ impl CommandAudit {
     ) -> laravel::Result<Self> {
         let started = Instant::now();
         let caller = crate::activity_http::active_peer(peer).await?.ok();
+        let input = match fields {
+            // Some PHP command policies redact the entire input to an empty list.
+            Value::Array(values) if values.is_empty() => fields.clone(),
+            _ => crate::sanitizer::sanitize_properties(
+                fields.as_object().cloned().unwrap_or_default(),
+            ),
+        };
         let properties = json!({
             "method": "POST",
             "path": uri.path().trim_matches('/'),
-            "input": crate::sanitizer::sanitize_properties(fields.as_object().cloned().unwrap_or_default())
+            "input": input
         });
         let id = gateway_db()?
             .query("insert into activity_log (log_name, description, event, properties, request_id, command,

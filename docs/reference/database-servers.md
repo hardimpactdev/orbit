@@ -216,7 +216,7 @@ Admin batches run via `docker exec -i` inside the server container, reading the 
 
 [`database:import`](/cli/database/import) loads a plain or gzipped SQL dump into an empty database on a MySQL or PostgreSQL server as the database's owner, without using the admin password.
 
-The optional Rust import path supports an empty standalone managed PostgreSQL database and a restricted plain pg_dump on its server Node. Stock PHP supports a wider set of dumps and drivers. [Managed PostgreSQL import](/reference/gateway-engine#managed-postgresql-import-in-the-development-spike)
+The Rust Gateway admits the same MySQL and PostgreSQL plain or gzip imports. It streams the dump through the existing Swamp workflow on the server Node. [SQL query and database import](/reference/gateway-engine#sql-query-and-database-import)
 
 ## Remove a database
 

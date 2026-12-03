@@ -329,6 +329,26 @@
           "verdict": "passed",
           "verified_at": "2026-12-03T00:16:17Z",
           "workflow_path": "apps/gateway-rust/swamp/database/import/paired.yaml"
+        },
+        {
+          "case_id": "gateway-database-query-import",
+          "evidence_path": "apps/gateway-rust/swamp/database/query-import/evidence/mysql-gzip.json",
+          "notes": "PostgreSQL plain dump over 2 MiB and MySQL gzip. Native query and import admission matched through HTTP and MCP, including Reverb and switchback.",
+          "php_vs_rust_parity": true,
+          "run_id": "96fd4cdc-146a-4b9d-b339-e7eada12f38a",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T14:02:49.810Z",
+          "workflow_path": "apps/gateway-rust/swamp/database/query-import/proof.yaml"
+        },
+        {
+          "case_id": "gateway-database-query-import",
+          "evidence_path": "apps/gateway-rust/swamp/database/query-import/evidence/pgsql-gzip.json",
+          "notes": "PostgreSQL gzip and MySQL plain dump over 2 MiB. Native query and import admission matched through HTTP and MCP, including Reverb and switchback.",
+          "php_vs_rust_parity": true,
+          "run_id": "316cb782-20b7-42d9-9514-0a8446b254cc",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T14:04:08.356Z",
+          "workflow_path": "apps/gateway-rust/swamp/database/query-import/proof.yaml"
         }
       ]
     },
@@ -438,6 +458,26 @@
           "verdict": "passed",
           "verified_at": "2026-12-03T00:18:44Z",
           "workflow_path": "apps/gateway-rust/swamp/database/read/signed.yaml"
+        },
+        {
+          "case_id": "gateway-database-query-import",
+          "evidence_path": "apps/gateway-rust/swamp/database/query-import/evidence/mysql-gzip.json",
+          "notes": "PostgreSQL plain dump over 2 MiB and MySQL gzip. Native query and import admission matched through HTTP and MCP, including Reverb and switchback.",
+          "php_vs_rust_parity": true,
+          "run_id": "96fd4cdc-146a-4b9d-b339-e7eada12f38a",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T14:02:49.810Z",
+          "workflow_path": "apps/gateway-rust/swamp/database/query-import/proof.yaml"
+        },
+        {
+          "case_id": "gateway-database-query-import",
+          "evidence_path": "apps/gateway-rust/swamp/database/query-import/evidence/pgsql-gzip.json",
+          "notes": "PostgreSQL gzip and MySQL plain dump over 2 MiB. Native query and import admission matched through HTTP and MCP, including Reverb and switchback.",
+          "php_vs_rust_parity": true,
+          "run_id": "316cb782-20b7-42d9-9514-0a8446b254cc",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T14:04:08.356Z",
+          "workflow_path": "apps/gateway-rust/swamp/database/query-import/proof.yaml"
         }
       ]
     },
@@ -616,6 +656,26 @@
           "verdict": "passed",
           "verified_at": "2026-12-03T00:20:43Z",
           "workflow_path": "apps/gateway-rust/swamp/database/read/signed.yaml"
+        },
+        {
+          "case_id": "gateway-database-query-import",
+          "evidence_path": "apps/gateway-rust/swamp/database/query-import/evidence/mysql-gzip.json",
+          "notes": "PostgreSQL plain dump over 2 MiB and MySQL gzip. Native query and import admission matched through HTTP and MCP, including Reverb and switchback.",
+          "php_vs_rust_parity": true,
+          "run_id": "96fd4cdc-146a-4b9d-b339-e7eada12f38a",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T14:02:49.810Z",
+          "workflow_path": "apps/gateway-rust/swamp/database/query-import/proof.yaml"
+        },
+        {
+          "case_id": "gateway-database-query-import",
+          "evidence_path": "apps/gateway-rust/swamp/database/query-import/evidence/pgsql-gzip.json",
+          "notes": "PostgreSQL gzip and MySQL plain dump over 2 MiB. Native query and import admission matched through HTTP and MCP, including Reverb and switchback.",
+          "php_vs_rust_parity": true,
+          "run_id": "316cb782-20b7-42d9-9514-0a8446b254cc",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T14:04:08.356Z",
+          "workflow_path": "apps/gateway-rust/swamp/database/query-import/proof.yaml"
         }
       ]
     }

@@ -5,10 +5,12 @@ pub(super) mod credentials;
 mod destroy;
 mod engine;
 mod import;
+pub(crate) mod public_sql;
 mod read;
 mod server_close;
 mod server_create;
 mod server_destroy;
+mod sql_validation;
 mod update;
 pub(crate) mod user_create;
 mod user_public;
@@ -17,14 +19,13 @@ mod write;
 pub(super) fn register(routing: &mut Routing) {
     create::register(routing);
     destroy::register(routing);
-    import::register(routing);
+    public_sql::register(routing);
     read::register(routing);
     server_close::register(routing);
     server_create::register(routing);
     server_destroy::register(routing);
     update::register(routing);
     user_create::register(routing);
-    write::register(routing);
 }
 
 // A definition becomes routable only alongside its guarded admission and host contract.

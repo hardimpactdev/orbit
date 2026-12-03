@@ -34,10 +34,10 @@ Route::middleware([
         ->middleware(RouteRustFamily::class.':database')->name('database:destroy');
     Route::post('database-connections/{database_connection}/query', [DatabaseConnectionsController::class, 'query'])
         ->where('database_connection', '[a-z0-9]+(?:-[a-z0-9]+)*')
-        ->middleware(RouteRustFamily::class.':database')->name('database:query');
+        ->name('database:query');
     Route::post('database-connections/{database_connection}/import', [DatabaseConnectionsController::class, 'import'])
         ->where('database_connection', '[a-z0-9]+(?:-[a-z0-9]+)*')
-        ->middleware(RouteRustFamily::class.':database_import')->name('database:import');
+        ->name('database:import');
     Route::get('database-connections/{database_connection}/tables', [DatabaseConnectionsController::class, 'tables'])
         ->where('database_connection', '[a-z0-9]+(?:-[a-z0-9]+)*')
         ->middleware(RouteRustFamily::class.':database')->name('database:tables');

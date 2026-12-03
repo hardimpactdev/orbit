@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::activity_http::{self, Answer};
-use crate::families::database::user_create;
+use crate::families::database::{public_sql, user_create};
 
 pub(crate) const PATH: &str = "/engine/credential-admission";
 
@@ -32,6 +32,11 @@ pub(crate) struct Replay {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Operation {
+    DatabaseSql {
+        slug: String,
+        connection: i64,
+        input: public_sql::Sql,
+    },
     DatabaseUserCreate {
         slug: String,
         connection: i64,
@@ -40,7 +45,11 @@ pub(crate) enum Operation {
 }
 
 pub(crate) async fn send(request: &Request) -> Option<Answer> {
-    let socket = std::env::var_os("ORBIT_RUST_ENGINE_SOCKET").filter(|p| !p.is_empty())?;
+    let Some(socket) = std::env::var_os("ORBIT_RUST_ENGINE_SOCKET").filter(|p| !p.is_empty())
+    else {
+        eprintln!("Credential admission socket is unconfigured");
+        return None;
+    };
     let Ok(client) = reqwest::Client::builder()
         .unix_socket(std::path::PathBuf::from(socket))
         .no_proxy()
@@ -48,20 +57,25 @@ pub(crate) async fn send(request: &Request) -> Option<Answer> {
         .timeout(Duration::from_secs(8))
         .build()
     else {
+        eprintln!("Could not configure the credential admission client");
         return None;
     };
     let Ok(response) = client
-        .post(format!("http://localhost{PATH}"))
+        .post(format!("http://127.0.0.1{PATH}"))
         .json(request)
         .send()
         .await
     else {
+        eprintln!("Credential admission worker did not answer");
         return None;
     };
     let status = response.status();
     match response.json().await {
         Ok(body) => Some((status, body, None)),
-        Err(_) => None,
+        Err(_) => {
+            eprintln!("Credential admission worker returned an invalid envelope (HTTP {status})");
+            None
+        }
     }
 }
 
@@ -84,6 +98,21 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
         });
     let result = if valid {
         match request.operation {
+            Operation::DatabaseSql {
+                slug,
+                connection,
+                input,
+            } => {
+                public_sql::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    slug,
+                    connection,
+                    input,
+                )
+                .await
+            }
             Operation::DatabaseUserCreate {
                 slug,
                 connection,

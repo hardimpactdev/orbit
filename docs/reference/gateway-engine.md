@@ -110,7 +110,7 @@ The `instance.create` receipt plan covers a new non-web, same-Node development c
 
 ## Receipt-bound database operations in the development spike
 
-Include `database` in `ORBIT_RUST_FAMILIES` to route the managed PostgreSQL table list and guarded integer row update, or the managed Valkey index update, to Rust. The `database_server` entry also selects closure of an open managed Valkey default user. The private Rust listener and worker share the Gateway SQLite store. Each admitted Operation records its Rust owner, its resource fence and its ordered steps before the Gateway publishes the start to NATS.
+Include `database` in `ORBIT_RUST_FAMILIES` to route the managed PostgreSQL table list or the managed Valkey index update, to Rust. The `database_server` entry also selects closure of an open managed Valkey default user. The private Rust listener and worker share the Gateway SQLite store. Each admitted Operation records its Rust owner, its resource fence and its ordered steps before the Gateway publishes the start to NATS.
 
 The Node must report journaled Docker inspection and the operation's database action. Set `SPIKE_DATABASE_RECIPIENT_<node-id>` to the enrolled executor X25519 public key for the Node. PostgreSQL table listing also requires `SPIKE_DATABASE_CATALOG_PUBLIC` and `SPIKE_DATABASE_CATALOG_KEY_FILE` for the Gateway's own X25519 pair. The file holds the standard-base64 private key. Use separate pairs for these two directions and keep the private key files at mode `0600`. The Gateway uses its Laravel application key to read the stored credentials and seals each credential to the action, step, Node, nonce and public input of its signed order.
 
@@ -136,9 +136,11 @@ Removal of a definitively failed create binds the original attempt and carries i
 
 Set `ORBIT_DATABASE_RECIPIENTS` to a JSON object mapping Node IDs to their enrolled base64 X25519 public keys. The worker reads the admin credential from the encrypted server record and binds its sealed order input to the signed nonce. See [the executor input contract](/reference/executor#database-actions-bound-to-a-container-run).
 
-## Managed PostgreSQL import in the development spike
+## SQL query and database import
 
-With `database_import` enabled, the PHP API validates the import request and forwards it to the private listener. The Rust worker holds the server and binds the inspection, PostgreSQL guard, and file load to one running container and database identity. It sends the encrypted server and owner credentials to the Node's enrolled recipient and only projects a successful result after receiving the byte and table counts. [Plain load scope](/reference/executor#database-actions-bound-to-a-container-run)
+The `database` family routes the full SQL query endpoint through Rust. The `database_import` family routes the import endpoint. The Rust listener checks access, validates the request and owns idempotent admission. The private Rust worker reads credentials and commits the protected intent, Operation and native Swamp start together.
+
+The existing database workflows execute on the admitted Node, or on the Swamp Node for external SQL connections. Imports stream plain or gzip dumps on the Database server's Node through the existing MySQL or PostgreSQL client. Operation progress and Activity use the same public channels and payloads throughout settlement.
 
 ## Task pull request plans
 
