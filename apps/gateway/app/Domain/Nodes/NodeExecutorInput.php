@@ -10,9 +10,9 @@ use App\Models\Node;
 use App\Models\NodeRole;
 
 /**
- * The executor install of a converge (ADR 0266 slice 1, ADR 0267 P10; docs/reference/executor.md). Only a Node whose roles enable
- * an action family gets it: the pinned binary from the agent delivery, its plain service, the relay user's one sudo rule, the
- * pinned Gateway keys, the Node id and the per-role allowlist. A Node with several roles enables the union of their families.
+ * The executor install of a converge (ADR 0266 slice 1, ADR 0267 P10; docs/reference/executor.md). Every managed Linux Node gets
+ * it: the pinned binary from the agent delivery, its plain service, the relay user's one sudo rule, the pinned Gateway keys, the
+ * Node id and the allowlist. The allowlist is the families of every Linux Node plus those of each of its roles, as a union.
  */
 final readonly class NodeExecutorInput
 {
@@ -42,7 +42,6 @@ final readonly class NodeExecutorInput
     public const array RoleFamilies = [
         RoleName::AppDev->value => [
             'docker',
-            'firewall',
             'git',
             'host',
             'incus',
@@ -61,6 +60,15 @@ final readonly class NodeExecutorInput
             'host',
         ],
     ];
+
+    /**
+     * The families every managed Linux Node enables, whatever its roles. `firewall` holds the ufw primitives (`ufw.ensure_rule`,
+     * `ufw.rule.list`): `node:add` installs and enables ufw on every Linux Node (`NodeBootstrapPackageCatalog::forNode`), and a
+     * firewall rule can name any Node, so the family does not depend on a role. A Node with no role gets the executor for it alone.
+     *
+     * @var list<string>
+     */
+    public const array LinuxFamilies = ['firewall'];
 
     /**
      * The first agent delivery whose executor knows each newer family. An older executor refuses to start on an unknown family,
@@ -83,6 +91,11 @@ final readonly class NodeExecutorInput
     /** @return array<string,mixed>|null */
     public static function for(Node $node): ?array
     {
+        // A macOS Node runs no executor: the families below are Linux host primitives.
+        if ($node->platform !== 'linux') {
+            return null;
+        }
+
         $roles = array_values($node->roles()->get()->map(static fn (NodeRole $assignment): RoleName => $assignment->role)->all());
         $keys = config('orbit.executor.public_keys');
 
@@ -109,7 +122,7 @@ final readonly class NodeExecutorInput
      */
     public static function intent(string $nodeId, string $user, string $artifactKey, array $roles, array $artifacts, array $keys, string $version): ?array
     {
-        $families = [];
+        $families = self::LinuxFamilies;
         foreach ($roles as $role) {
             array_push($families, ...(self::RoleFamilies[$role->value] ?? []));
         }
