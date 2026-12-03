@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# Stage matching binaries and committed PHP/Swamp sources, then run paired.yaml.
+set -euo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+root=$(git -C "$here" rev-parse --show-toplevel)
+revision=$(git -C "$root" rev-parse "${1:?Gateway source commit}^{commit}")
+agent=${2:?matching orbit-agent binary}
+worker=${3:?matching Rust Gateway binary}
+archive=${4:?NATS 2.15.2 release archive}
+caddy_archive=${5:?Caddy 2.11.7 Debian package}
+[[ $(sha256sum <"$caddy_archive" | cut -d' ' -f1) == a22b914ffd1958da42bc7ab13b7b62c6100634e0798ab594891d2d61d53ba749 ]]
+[[ $(sha256sum <"$archive" | cut -d' ' -f1) == 67cb8e10bc6f0c4b47f75a728529a20953dbae2a4f9a4a52ae8517d65ae303ff ]]
+check_disks() {
+    df -P / /srv/inner-pool | awk 'NR > 1 {sub(/%$/, "", $5); if ($5 >= 75) bad=1} END {exit (NR != 3 || bad)}'
+}
+check_disks
+remote() { sudo -n incus exec nested-gateway -- runuser -u orbit -- "$@"; }
+host_lock=$(stat -Lc '%d:%i' /srv/workspace/.git/wave12-nested-gateway.lock)
+nested_lock=$(sudo -n incus exec nested-gateway -- stat -Lc '%d:%i' /home/orbit/orbit/.git/wave12-nested-gateway.lock)
+[[ $host_lock == "$nested_lock" ]]
+stage=$(mktemp -d)
+base=
+cleanup() {
+    local status=$?
+    trap - EXIT
+    rm -rf -- "$stage"
+    if [[ -n $base ]]; then
+        exec 9</srv/workspace/.git/wave12-nested-gateway.lock
+        flock -w 60 9
+        local owner
+        for owner in rust stock-php; do
+            if remote test -x "$base/bundle/adapter"; then
+                remote "$base/bundle/adapter" down role-relocate-dedicated-ingress "$fixture" "$owner" >/dev/null || exit 1
+            fi
+        done
+        remote rm -rf -- "$base"
+        remote test ! -e "$base"
+    fi
+    check_disks
+    printf 'staging left=0\n'
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+base=$(remote mktemp -d /home/orbit/relocate-XXXXXXXX)
+fixture=${base##*-}
+fixture="relocate-${fixture,,}"
+mkdir "$stage/config" "$stage/grants"
+cp "$here/"{adapter,fleet.sh,gateway.sh,isolate.sh,launch.sh,member.sh,network.sh,observe.py,seed.php,wire.php} "$stage/"
+cp "$here/../../worker_known_hosts/nested/bus.php" "$stage/"
+cp "$caddy_archive" "$stage/caddy_2.11.7_linux_amd64.deb"
+for type in serve gateway-workflow; do
+    git -C "$root" show "$revision:swamp/config/$type-grants.json" >"$stage/config/$type-grants.json"
+done
+php -r '
+    require "/srv/workspace/apps/gateway/vendor/autoload.php";
+    foreach ((new App\Infrastructure\GatewayReleases\SwampGrantRenderer)->render($argv[1]) as $path => $data) {
+        file_put_contents($argv[1]."/".$path, $data);
+    }
+' "$stage"
+rm -r "$stage/config"
+objcopy --strip-debug "$agent" "$stage/agent"
+objcopy --strip-debug "$worker" "$stage/worker"
+python3 - "$stage" "$revision" <<'PYTHON'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+stage, revision = Path(sys.argv[1]), sys.argv[2]
+with (stage / "agent").open("rb") as binary:
+    digest = hashlib.file_digest(binary, "sha256").hexdigest()
+(stage / "agent-manifest.json").write_text(json.dumps({
+    "commit": revision, "version": "0.56.0",
+    "artifacts": {name: {"sha256": digest, "path": "agent", "url": "https://swamp.orbit/agent"}
+                  for name in ("executor-linux-x86_64", "linux-x86_64")},
+}))
+PYTHON
+tar -xOf "$archive" nats-server-v2.15.2-linux-amd64/nats-server >"$stage/nats"
+chmod 700 "$stage/"{agent,worker,nats}
+remote mkdir -p "$base/bundle/source" "$base/bundle/product"
+tar -C "$stage" -cf - . | remote tar -xf - -C "$base/bundle"
+git -C "$root" archive "$revision" apps/gateway packages/php-sdk | remote tar -xf - -C "$base/bundle/source"
+git -C "$root" archive "$revision:swamp" extensions workflows scripts ansible proof manifest.yaml | remote tar -xf - -C "$base/bundle/product"
+remote bash -ec '
+    cd "$1/bundle/source/apps/gateway"
+    cmp composer.lock /home/orbit/orbit/apps/gateway/composer.lock
+    cp -a --reflink=auto /home/orbit/orbit/apps/gateway/vendor .
+    ln -s /home/orbit/orbit/packages/php-sdk/vendor ../../packages/php-sdk/vendor
+' _ "$base"
+remote sh -c 'cat >"$1/paired.yaml"' _ "$base" <"$here/../paired.yaml"
+status=0
+remote bash -ec '
+    export SWAMP_HOME="$1/runner-home" SWAMP_CONFIG_DIR="$1/runner-config"
+    export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+    export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
+    mkdir "$1/outer" "$SWAMP_CONFIG_DIR"
+    cd "$1/outer"
+    swamp repo init . --tool none --no-vault --no-telemetry >../runner-init.log 2>&1
+    name=node-role-relocate-paired
+    cp ../paired.yaml "workflows/workflow-$name.yaml"
+    swamp workflow validate "$name" --json >../validation.json 2>../validation.log
+    swamp workflow run "$name" --input "fixture=$2" --input "adapter=$1/bundle/adapter" --json >../pair.json 2>../pair.log
+' _ "$base" "$fixture" || status=$?
+remote python3 - "$base" "$status" <<'PYTHON'
+import json
+import re
+import sys
+from pathlib import Path
+
+base = Path(sys.argv[1])
+pair = base / "pair.json"
+if pair.exists() and pair.stat().st_size:
+    data = json.loads(pair.read_text())
+    fields = ("runId", "id", "workflowName", "status", "jobs", "steps", "name")
+    def summary(value):
+        if isinstance(value, dict):
+            return {key: summary(value[key]) for key in fields if key in value}
+        if isinstance(value, list):
+            return [summary(item) for item in value]
+        return value
+    print(json.dumps(summary(data)))
+for owner in ("stock-php", "rust"):
+    verdict = base / "bundle" / f"{owner}.json"
+    if verdict.is_file():
+        print(json.dumps(json.loads(verdict.read_text())))
+    checkpoint = base / "bundle" / f"{owner}.checkpoint"
+    if checkpoint.is_file() and re.fullmatch(r"[a-z-]+\n", checkpoint.read_text()):
+        print(json.dumps({"owner": owner, "checkpoint": checkpoint.read_text().strip()}))
+    diagnostics = base / "bundle" / f"{owner}.diagnostics"
+    if diagnostics.is_file() and diagnostics.stat().st_size:
+        print(json.dumps({"owner": owner, "diagnostics": json.loads(diagnostics.read_text())}))
+PYTHON
+exit "$status"

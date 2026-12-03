@@ -29,16 +29,26 @@ jobs:
               set -eu
               export CARGO_TARGET_DIR=/home/agent/cargo-target CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
               export PATH=/home/agent/.cargo/bin:$PATH ORBIT_CHECK_PROCESSES=1 CARGO_INCREMENTAL=0
-              flock -w 60 /srv/workspace/.git/wave12-nested-gateway.lock bash -s <<'PAIR'
+              if [ -e /srv/workspace/.git/wave12-nested-gateway.lock ]; then
+                root_volume=/ inner_volume=/srv/inner-pool
+                lock=/srv/workspace/.git/wave12-nested-gateway.lock
+                set -- flock -w 60 "$lock"
+              else
+                root_volume=/home/orbit/orbit inner_volume=/
+                lock=/home/orbit/orbit/.git/wave12-nested-gateway.lock
+                set -- sudo -n flock -w 60 "$lock" runuser -u orbit -- env \
+                  ADAPTER="$ADAPTER" CASE="$CASE" FIXTURE="$FIXTURE"
+              fi
+              "$@" bash -s "$root_volume" "$inner_volume" <<'PAIR'
               set -eu
               umask 077
               check_disks() {
-                for volume in / /srv/inner-pool; do
+                for volume in "$@"; do
                   used=$(df -P "$volume" | awk 'NR == 2 { sub(/%$/, "", $5); print $5 }')
                   test -n "$used" && test "$used" -lt 75 || return 1
                 done
               }
-              check_disks
+              check_disks "$@"
               observations=$(mktemp -d)
               cleanup() {
                 result=$?
@@ -54,43 +64,53 @@ jobs:
                 rm -rf -- "$observations" || left=1
                 test "$left" = 0 || exit 1
                 printf 'both fixtures left=0\n'
-                check_disks || exit 1
+                check_disks "$@" || exit 1
                 exit "$result"
               }
-              trap cleanup EXIT
+              trap 'cleanup "$@"' EXIT
               trap 'exit 1' HUP INT TERM
+              failed=0
               for owner in stock-php rust; do
-                check_disks
-                status=$(timeout -k 5 120 "$ADAPTER" prepare "$CASE" "$FIXTURE" "$owner" 2>/dev/null)
-                test "$status" = "ready $FIXTURE $owner disposable"
-                timeout -k 5 540 "$ADAPTER" observe "$CASE" "$FIXTURE" "$owner" >"$observations/$owner.json" 2>/dev/null
+                check_disks "$@"
+                if status=$(timeout -k 5 120 "$ADAPTER" prepare "$CASE" "$FIXTURE" "$owner" 2>/dev/null) &&
+                    test "$status" = "ready $FIXTURE $owner disposable"; then
+                  timeout -k 5 540 "$ADAPTER" observe "$CASE" "$FIXTURE" "$owner" >"$observations/$owner.json" 2>/dev/null || failed=1
+                else
+                  failed=1
+                fi
               done
-              jq -e -s '
-                def positive_count: type == "number" and . > 0 and . == floor;
-                def observations_match:
-                  .status == "succeeded" and
-                  .secret_spill == false and
-                  .hold_through_withdrawal == true and
-                  .hold_released_after_settlement == true and
-                  .target_ready_before_dns == true and
-                  .source_served_through_grace == true and
-                  .source_cleanup_verified == true and
-                  .assignment_matches == true and
-                  .neighbors_unchanged == true and
-                  .replay_same_operation == true;
-                length == 2 and
-                (.[0] | observations_match and .owner == "stock-php" and
-                  .native_job == "confirm" and .native_step == "Confirm the move" and
-                  .native_step_status == "succeeded" and
-                  (.native_run_id | strings | test("^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")) and
-                  .signed_orders == 0 and .signed_receipts == 0 and .signed_reads == 0) and
-                (.[1] | observations_match and .owner == "rust" and
-                  (.signed_orders | positive_count) and .signed_receipts == .signed_orders and
-                  (.signed_reads | positive_count) and
-                  .manifest_verified == true) and
-                (.[0].normalized_result | type == "object" and length > 0) and
-                .[0].normalized_result == .[1].normalized_result
-              ' "$observations/stock-php.json" "$observations/rust.json" >/dev/null 2>&1
+              test "$failed" = 0
+              python3 - "$observations" <<'PYTHON'
+              import json
+              import sys
+              from pathlib import Path
+              from uuid import UUID
+
+              directory = Path(sys.argv[1])
+              php, rust = [json.loads((directory / f"{owner}.json").read_text())
+                           for owner in ("stock-php", "rust")]
+              for owner, result in (("stock-php", php), ("rust", rust)):
+                  assert result["owner"] == owner
+                  assert result["status"] == "succeeded"
+                  assert result["secret_spill"] is False
+                  for field in ("hold_through_withdrawal", "hold_released_after_settlement",
+                                "target_ready_before_dns", "source_served_through_grace",
+                                "source_cleanup_verified", "assignment_matches",
+                                "neighbors_unchanged", "replay_same_operation"):
+                      assert result[field] is True, field
+
+              assert php["native_job"] == "confirm"
+              assert php["native_step"] == "Confirm the move"
+              assert php["native_step_status"] == "succeeded"
+              assert str(UUID(php["native_run_id"])) == php["native_run_id"]
+              assert php["signed_orders"] == php["signed_receipts"] == php["signed_reads"] == 0
+              assert type(rust["signed_orders"]) is int and rust["signed_orders"] > 0
+              assert rust["signed_receipts"] == rust["signed_orders"]
+              assert type(rust["signed_reads"]) is int and rust["signed_reads"] > 0
+              assert rust["manifest_verified"] is True
+              assert isinstance(php["normalized_result"], dict) and php["normalized_result"]
+              assert php["normalized_result"] == rust["normalized_result"]
+              PYTHON
               printf 'paired observations verified\n'
               PAIR
       - name: parity-and-cleanup

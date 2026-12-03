@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# The staged bundle is writable only by the nested Gateway's orbit user.
+set -euo pipefail
+umask 077
+bundle=$(cd -- "$(dirname -- "$0")" && pwd -P)
+[[ $bundle =~ ^/home/orbit/relocate-[a-zA-Z0-9]+/bundle$ && "$(id -un)" == orbit ]]
+[[ $# == 4 && $2 == role-relocate-dedicated-ingress && $3 =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]]
+action=$1 fixture=$3 owner=$4
+[[ $owner == stock-php || $owner == rust ]]
+base="$bundle/runs/$fixture-$owner"
+case "$action" in
+    prepare)
+        mkdir -p "$bundle/runs"
+        mkdir "$base"
+        cp -a --reflink=auto "$bundle/source" "$base/source"
+        printf 'ready %s %s disposable\n' "$fixture" "$owner"
+        ;;
+    observe)
+        [[ -d $base/source ]]
+        bash "$bundle/launch.sh" "$bundle" "$base" "$owner" >"$base/verdict.json" 2>"$base/runtime.log" || {
+                # Logs can contain enrollment material. Export only the last named checkpoint.
+                cp "$base/checkpoint" "$bundle/$owner.checkpoint"
+                python3 - "$base" >"$bundle/$owner.diagnostics" <<'PYTHON'
+import json
+import re
+import sqlite3
+import sys
+from pathlib import Path
+
+base = Path(sys.argv[1])
+patterns = re.compile(
+    r"AssertionError|RuntimeException|TypeError|Permission denied|Operation not permitted|"
+    r"Read-only file system|No such file or directory|Connection refused|"
+    r"No space left on device|extension_not_found|Authorization Violation|"
+    r"no matching worker|no ready worker|Address already in use|Host key verification failed|Permission denied|"
+    r"Module not found|was not shipped|Network is unreachable|operation[.][a-z_]+|node[.]relocation_[a-z_]+|"
+    r"observe[.]py.{0,3}line [0-9]+"
+)
+diagnostics = {}
+for path in sorted(base.glob("*.log")):
+    try:
+        log = path.read_text(errors="replace")
+    except PermissionError:
+        continue
+    matches = sorted(set(patterns.findall(log)))
+    if matches:
+        diagnostics[path.name] = matches
+if (base / "gateway.sqlite").is_file():
+    def safe(row):
+        return [value if value is None or re.fullmatch(r"[a-zA-Z0-9._ -]{1,100}", value) else "redacted"
+                for value in row]
+    with sqlite3.connect(base / "gateway.sqlite") as db:
+        try:
+            diagnostics["operations"] = [safe(row) for row in db.execute(
+                "select kind,status,error_code,failed_step from operations"
+            )]
+            failure_markers = re.compile(
+                r"UNREACHABLE|ERROR|Permission denied|Operation not permitted|No such file or directory|"
+                r"Could not resolve|Connection refused|Read-only file system|ModuleNotFoundError|"
+                r"Syntax error|ANSIBLE|Command exited with code [0-9]+"
+            )
+            diagnostics["native_failure_indicators"] = sorted({
+                marker for state, in db.execute("select state from operations")
+                for marker in failure_markers.findall(json.dumps(json.loads(state).get("native_failure")))
+            })
+            diagnostics["engine_steps"] = [safe(row) for row in db.execute(
+                "select name,status,error_code from operation_engine_steps where status!='pending' order by id"
+            )]
+        except sqlite3.Error:
+            pass
+print(json.dumps(diagnostics))
+PYTHON
+                exit 1
+            }
+        cat "$base/verdict.json"
+        cp "$base/verdict.json" "$bundle/$owner.json"
+        ;;
+    down)
+        if [[ -f $base/cgroup ]]; then
+            read -r group <"$base/cgroup"
+            [[ $group == /sys/fs/cgroup/*/"$fixture-$owner" && $group != */../* ]]
+            if sudo -n test -d "$group"; then
+                printf 1 | sudo -n tee "$group/cgroup.kill" >/dev/null
+                sudo -n find "$group" -depth -type d -exec rmdir {} +
+                sudo -n test ! -e "$group"
+            fi
+        fi
+        if [[ -f $base/namespace ]]; then
+            read -r namespace <"$base/namespace"
+            [[ $namespace =~ ^pid:\[([0-9]+)\]$ ]]
+            namespace_id=${BASH_REMATCH[1]}
+            namespaces=$(sudo -n lsns -t pid -n -o NS)
+            ! grep -Fxq "$namespace_id" <<<"$namespaces" || exit 1
+        fi
+        rm -rf -- "$base"
+        [[ ! -e $base ]]
+        printf 'down %s %s left=0\n' "$fixture" "$owner"
+        ;;
+    *) exit 2 ;;
+esac
