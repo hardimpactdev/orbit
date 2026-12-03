@@ -265,6 +265,8 @@ function carryMergeWorld(string $approved): TaskDoneFixture
         $github->shouldReceive('repositoryInstallation')->andReturn(7);
         $github->shouldReceive('repositoryReviewsToken')->andReturn('reviews-token');
         $github->shouldReceive('repositoryChecksToken')->andReturn('checks-token');
+        $github->shouldReceive('repositoryMetadataToken')->andReturn('metadata-token');
+        $github->shouldReceive('branchMergeQueueMethod')->andReturn(null);
         $github->shouldReceive('pullRequest')->andReturn(new GitHubPullRequest(GitHubPullRequestState::Open, true, 'clean', CarryCommit, 'main', draft: false, authorLogin: 'someone', fromFork: false));
         $github->shouldReceive('checkRuns')->andReturn([new GitHubCheckRun('Required checks', 'success', null, status: 'completed', headSha: CarryCommit, appSlug: 'github-actions')]);
         $github->shouldReceive('reviews')->andReturn([new GitHubReview(1, 2, 'nick', GitHubReviewState::Approved, $approved, new DateTimeImmutable('2026-11-29T10:00:00Z'), 'https://github.com/example/trial/pull/7#review-1', '')]);

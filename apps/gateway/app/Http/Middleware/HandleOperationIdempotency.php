@@ -8,6 +8,7 @@ use App\Data\Operations\OperationData;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationRequestFingerprint;
+use App\Domain\Tasks\TaskPullRequestMergeQueueReconciler;
 use App\Http\Requests\Operations\StartsOperation;
 use App\Models\Node;
 use App\Models\Task;
@@ -63,6 +64,11 @@ final readonly class HandleOperationIdempotency
 
         return $this->idempotency->under($kind, $key, $fingerprint, function () use ($kind, $next, $request): Response {
             $operation = $this->idempotency->replay($kind);
+            if ($operation !== null && $operation->kind === OperationKinds::TasksPrMerge) {
+                $head = $request->input('head_sha');
+                $expectedHead = is_string($head) ? $head : (is_string($operation->input['head_sha'] ?? null) ? $operation->input['head_sha'] : '');
+                $operation = app(TaskPullRequestMergeQueueReconciler::class)->reconcileOperation($operation, $expectedHead);
+            }
 
             return $operation === null ? $next($request) : response()->json([
                 'data' => (in_array($operation->kind, ['tasks.cancel', 'node.add'], true)
