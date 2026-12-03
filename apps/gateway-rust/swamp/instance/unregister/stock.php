@@ -224,7 +224,7 @@ requireFact(in_array($argv[1], ['observe', 'observe-rust', 'replay'], true), 'un
 $kind = $scenario === 'peer_dns' ? 'fleet.peer_dns' : 'instance.'.$scenario;
 requireFact($operation->kind === $kind && $operation->target_id === 1, 'wrong Operation');
 $operations = Operation::query();
-if ($registration) {
+if ($registration || $scenario === 'unregister') {
     $operations->where('kind', $kind);
 }
 requireFact($operations->count() === 1, 'expected one Operation');

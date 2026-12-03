@@ -15,14 +15,18 @@ trap 'rm -rf -- "$scratch"' EXIT
 "$here/../unregister/run-stock" "$scenario" >"$scratch/php.json"
 "$here/../unregister/run-stock" "$scenario-rust" >"$scratch/rust.json"
 
-jq -en --slurpfile php "$scratch/php.json" --slurpfile rust "$scratch/rust.json" '
+jq -n --slurpfile php "$scratch/php.json" --slurpfile rust "$scratch/rust.json" '
     $php[0] as $stock | $rust[0] as $candidate |
-    select($stock.status == "succeeded" and $candidate.status == "succeeded"
+    {source_commit:$stock.source_commit, instance_record_snapshot_sha256:$stock.observed.instance_record_snapshot_sha256,
+        php:$stock, rust_worker:$candidate}' >"$scratch/pair.json"
+cat "$scratch/pair.json"
+jq -e '
+    .php as $stock | .rust_worker as $candidate |
+    $stock.status == "succeeded" and $candidate.status == "succeeded"
         and $stock.leftovers == 0 and $candidate.leftovers == 0
         and $stock.source_commit == $candidate.source_commit
         and $stock.observed.instance_record_reverb_parity == true
         and $candidate.observed.instance_record_reverb_parity == true
         and $candidate.observed.rust_published_instance_record == true
-        and $stock.observed.instance_record_snapshot_sha256 == $candidate.observed.instance_record_snapshot_sha256)
-    | {source_commit:$stock.source_commit, instance_record_snapshot_sha256:$stock.observed.instance_record_snapshot_sha256,
-        php:$stock, rust_worker:$candidate}'
+        and $stock.observed.instance_record_snapshot_sha256 == $candidate.observed.instance_record_snapshot_sha256
+' "$scratch/pair.json" >/dev/null
