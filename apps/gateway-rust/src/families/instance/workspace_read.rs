@@ -4,7 +4,7 @@ use std::{path::PathBuf, time::Duration};
 
 use base64::Engine as _;
 use serde_json::{Value, json};
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::{Instant, timeout_at};
 
 use crate::{
     activity_http::gateway_db,
@@ -98,7 +98,10 @@ struct Placement {
 
 /// The legacy signed and pinned SSH branches share the stock workspace shape.
 /// Composed reads that need history observations are fenced until those are available.
-#[allow(dead_code, reason = "This reader is shared with the separate Tasks admission layer")]
+#[allow(
+    dead_code,
+    reason = "This reader is shared with the separate Tasks admission layer"
+)]
 pub async fn read(instance: i64, published: &[String]) -> laravel::Result<Value> {
     let started = Instant::now();
     let db = gateway_db()?;
@@ -171,24 +174,187 @@ pub async fn read(instance: i64, published: &[String]) -> laravel::Result<Value>
             )
             .await
         }
-        Transport::Composed => {
-            composed(
-                &row,
-                &copy,
-                fallback.as_ref(),
-                &baseline,
-                published,
-                deadline,
-            )
-            .await?
-        }
+        Transport::Composed => composed(
+            &row,
+            &copy,
+            fallback.as_ref(),
+            &baseline,
+            published,
+            deadline,
+        )
+        .await
+        .unwrap_or_else(unknown),
         Transport::Ssh => ssh(&row, &copy, fallback.as_ref(), &baseline, published).await,
     };
     Ok(shape(instance, &raw, started))
 }
 
-fn composed_unavailable() -> laravel::Error {
-    laravel::abort_with(503, "instance.workspace_composed_unavailable")
+type Observation<T> = Result<T, &'static str>;
+
+async fn signed(
+    row: &Placement,
+    action: &str,
+    target: i64,
+    deadline: Instant,
+    slice: Option<Duration>,
+    input: impl Fn(u64) -> Value,
+) -> Observation<Value> {
+    let mut sends = 0;
+    let mut failed = 0;
+    for _ in 0..2 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left <= REPLY {
+            break;
+        }
+        let budget = slice.unwrap_or(left).min(left - REPLY);
+        let budget_ms = u64::try_from(budget.as_millis()).unwrap_or_default().max(1);
+        let expiry = u64::try_from(left.as_nanos().div_ceil(1_000_000)).unwrap_or_default();
+        sends += 1;
+        match timeout_at(
+            deadline.min(Instant::now() + budget + REPLY),
+            engine::request_read_expiring(
+                row.instance,
+                row.node,
+                action,
+                &target.to_string(),
+                input(budget_ms),
+                expiry,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(reply)) => return Ok(reply),
+            Ok(Err(_)) => failed += 1,
+            Err(_) => {}
+        }
+    }
+    Err(if sends > 0 && sends == failed {
+        "unreachable"
+    } else {
+        "timeout"
+    })
+}
+
+fn strings(field: &Value) -> Vec<String> {
+    field
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn oid(id: &str) -> bool {
+    matches!(id.len(), 40 | 64)
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn sorted_oids(mut ids: Vec<String>) -> Vec<String> {
+    ids.retain(|id| oid(id));
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+async fn carry(row: &Placement, deadline: Instant, values: &[String]) -> Observation<Value> {
+    let content = json!(values).to_string();
+    if content.len() <= 200 {
+        return Ok(json!(values));
+    }
+    let mut reference = json!({"blob":{"content":content}});
+    timeout_at(deadline, engine::put_content(row.node, &mut reference))
+        .await
+        .map_err(|_| "timeout")?
+        .map_err(|_| "unreachable")?;
+    Ok(reference)
+}
+
+async fn observe(
+    row: &Placement,
+    action: &str,
+    deadline: Instant,
+    failure: &'static str,
+    input: impl Fn(u64) -> Value,
+) -> Observation<Value> {
+    let reply = signed(row, action, row.node, deadline, None, input).await?;
+    if (reply["status"] == "failed" && reply["code"] == "executor.order_expired")
+        || (reply["status"] == "refused" && reply["reason"] == "expired")
+    {
+        return Err("timeout");
+    }
+    if reply["status"] == "failed" {
+        return Err(match reply["code"].as_str() {
+            Some("git.instance_unavailable") => "git.instance_unavailable",
+            Some("git.instance_unreachable") => "git.instance_unreachable",
+            _ => failure,
+        });
+    }
+    reply["stdout"]
+        .as_str()
+        .filter(|_| reply["status"] == "output")
+        .and_then(|output| serde_json::from_str(output).ok())
+        .ok_or("unreachable")
+}
+
+async fn worktree(
+    row: &Placement,
+    runtime: &Runtime,
+    deadline: Instant,
+    opts: &Value,
+    failure: &'static str,
+) -> Observation<Value> {
+    let answer = observe(row, "git.worktree.read", deadline, failure, |ms| {
+        let mut input = json!({
+            "worktree":"/srv/workspace","at":{"instance":runtime.destination(),"user":"agent"},
+            "budget_ms":ms.min(10_000),"lossy_names":true,
+        });
+        if let Some(fields) = opts.as_object() {
+            input
+                .as_object_mut()
+                .expect("worktree input is an object")
+                .extend(fields.clone());
+        }
+        input
+    })
+    .await?;
+    (answer["state"] == "present")
+        .then_some(answer)
+        .ok_or(failure)
+}
+
+fn heads(tree: &Value) -> Vec<(String, String)> {
+    tree["heads"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|head| {
+            let name = head["ref"].as_str()?.strip_prefix("refs/heads/")?;
+            let commit = head["commit"].as_str()?.to_owned();
+            oid(&commit).then_some((name.to_owned(), commit))
+        })
+        .collect()
+}
+
+async fn stopped(row: &Placement, deadline: Instant) -> &'static str {
+    let path = format!(
+        "/data/caddy/orbit/hibernation/app-instance-{}.asleep",
+        row.instance
+    );
+    match observe(
+        row,
+        "file.read",
+        deadline,
+        "stopped",
+        |_| json!({"path":path}),
+    )
+    .await
+    {
+        Ok(value) if value["state"] == "present" => "asleep",
+        _ => "stopped",
+    }
 }
 
 async fn composed(
@@ -198,97 +364,138 @@ async fn composed(
     baseline: &Value,
     published: &[String],
     deadline: Instant,
-) -> laravel::Result<Value> {
-    if default.is_some() {
-        return Err(composed_unavailable());
-    }
-    let strings = |field: &Value| {
-        field
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-    };
+) -> Observation<Value> {
     let mut untracked = strings(&baseline["untracked"]);
     for orbit_file in [".env", ".env.testing"] {
         if !untracked.iter().any(|name| name == orbit_file) {
             untracked.push(orbit_file.into());
         }
     }
-    let contents = json!(untracked).to_string();
-    let mut except = if contents.len() <= 200 {
-        json!(untracked)
-    } else {
-        json!({"blob":{"content":contents}})
+    let except = json!({"untracked_except":carry(row,deadline,&untracked).await?});
+    let (observed, default_tree) = tokio::join!(
+        worktree(row, copy, deadline, &except, "not_a_repository"),
+        async {
+            if let Some(default) = default {
+                match worktree(row, default, deadline, &Value::Null, "unreadable").await {
+                    Ok(tree) => Ok(Some(tree)),
+                    Err("unreadable" | "git.instance_unavailable" | "git.instance_unreachable") => {
+                        Ok(None)
+                    }
+                    Err(reason) => Err(reason),
+                }
+            } else {
+                Ok(None)
+            }
+        },
+    );
+    let tree = match observed {
+        Ok(tree) => tree,
+        Err("git.instance_unavailable") => return Err(stopped(row, deadline).await),
+        Err("git.instance_unreachable") => {
+            let state = observe(row, "incus.instance.read", deadline, "unreachable", |ms| {
+                let mut input = copy.destination();
+                input["timeout_seconds"] = json!(ms.div_ceil(1000));
+                input
+            })
+            .await?;
+            if state["state"] != "present" {
+                return Err("unreachable");
+            }
+            return Err(if state["status"] == "Running" {
+                "not_a_repository"
+            } else {
+                stopped(row, deadline).await
+            });
+        }
+        Err(reason) => return Err(reason),
     };
-    if except.is_object() {
-        match timeout_at(deadline, engine::put_content(row.node, &mut except)).await {
-            Err(_) => return Ok(unknown("timeout")),
-            Ok(Err(_)) => return Ok(unknown("unreachable")),
-            Ok(Ok(())) => {}
+    let default_tree = default_tree?;
+    let default_heads = default_tree
+        .as_ref()
+        .map(|tree| sorted_oids(heads(tree).into_iter().map(|(_, oid)| oid).collect()));
+    let baseline_kind = if !baseline.is_null() {
+        "recorded"
+    } else if default_tree.is_some() {
+        "default_now"
+    } else {
+        "none"
+    };
+    let mut exclusions = default_heads
+        .clone()
+        .unwrap_or_else(|| strings(&baseline["heads"]));
+    exclusions.extend(published.iter().cloned());
+    let mut branches = heads(&tree);
+    branches.sort();
+    let tips = sorted_oids(branches.iter().map(|(_, id)| id.clone()).collect());
+    let width = tips.first().map_or(0, String::len);
+    let exclusions = sorted_oids(
+        exclusions
+            .into_iter()
+            .filter(|id| id.len() == width)
+            .collect(),
+    );
+
+    let mut branch = tree["branch"].as_str().map(str::to_owned);
+    let has_stashes = tree["stashes"]
+        .as_array()
+        .is_some_and(|stashes| !stashes.is_empty());
+    if branch.as_deref().is_some_and(|name| {
+        name.starts_with("heads/")
+            || (name == "stash" && has_stashes)
+            || (!name.is_empty() && name.bytes().all(|c| c.is_ascii_uppercase() || c == b'_'))
+    }) {
+        let result = observe(row, "git.worktree.read", deadline, "unreadable", |ms| {
+            json!({
+                "worktree":"/srv/workspace","at":{"instance":copy.destination(),"user":"agent"},
+                "budget_ms":ms.min(10_000),"counts_only":true,
+            })
+        })
+        .await;
+        match result {
+            Ok(value) if value["state"] == "present" => {
+                branch = value["branch"].as_str().map(str::to_owned)
+            }
+            Ok(_) | Err("unreadable") => {}
+            Err(reason) => return Err(reason),
         }
     }
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left <= REPLY {
-        return Ok(unknown("timeout"));
-    }
-    let input = json!({
-        "worktree":"/srv/workspace","at":{"instance":copy.destination(),"user":"agent"},
-        "budget_ms":(left-REPLY).as_millis(),"lossy_names":true,"untracked_except":except,
-    });
-    let result = timeout_at(
-        deadline,
-        engine::request_read(
-            row.instance,
-            row.node,
-            "workspace-tree",
-            "git.worktree.read",
-            input,
-        ),
-    )
-    .await;
-    let tree: Value = match result {
-        Err(_) | Ok(Ok(None)) => return Ok(unknown("timeout")),
-        Ok(Err(_)) => return Ok(unknown("unreachable")),
-        Ok(Ok(Some(answer))) if answer["status"] == "output" => answer["stdout"]
-            .as_str()
-            .and_then(|output| serde_json::from_str(output).ok())
-            .ok_or_else(composed_unavailable)?,
-        Ok(Ok(Some(_))) => return Err(composed_unavailable()),
+    let branch = branch.as_deref().filter(|name| !name.trim().is_empty());
+    let current = branches
+        .iter()
+        .find(|(name, _)| Some(name.as_str()) == branch)
+        .map(|(_, commit)| commit.as_str());
+    let commits = if tips.iter().all(|tip| exclusions.binary_search(tip).is_ok()) {
+        json!({"count":0,"branch_count":0,"branches":[],"head":0})
+    } else {
+        History {
+            row,
+            copy,
+            deadline,
+        }
+        .count(
+            default.zip(default_heads.as_deref()),
+            &branches,
+            &tips,
+            &exclusions,
+            current,
+        )
+        .await?
     };
-    if tree["state"] != "present" {
-        return Err(composed_unavailable());
-    }
-    let mut exclusions = strings(&baseline["heads"]);
-    exclusions.extend(published.iter().cloned());
-    let heads = tree["heads"].as_array().ok_or_else(composed_unavailable)?;
-    if !all_tips_excluded(heads, &exclusions) {
-        return Err(composed_unavailable());
-    }
-    let branch = tree["branch"]
-        .as_str()
-        .filter(|name| !name.trim().is_empty());
-    if branch.is_some_and(|name| {
-        name.starts_with("heads/")
-            || name == "stash"
-            || name.bytes().all(|c| c.is_ascii_uppercase() || c == b'_')
-    }) {
-        return Err(composed_unavailable());
-    }
-    let head_commit = branch.and_then(|branch| {
-        heads.iter().find_map(|head| {
-            (head["ref"].as_str()?.strip_prefix("refs/heads/")? == branch)
-                .then(|| head["commit"].as_str())
-                .flatten()
-        })
-    });
-    let seen = strings(&baseline["stashes"]);
+    let seen = if let Some(default) = &default_tree {
+        default["stashes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|stash| stash["commit"].as_str())
+            .map(str::to_owned)
+            .collect()
+    } else {
+        strings(&baseline["stashes"])
+    };
     let stashes = tree["stashes"]
         .as_array()
-        .ok_or_else(composed_unavailable)?
-        .iter()
+        .into_iter()
+        .flatten()
         .filter_map(|stash| {
             let commit = stash["commit"].as_str()?;
             (!seen.iter().any(|seen| seen == commit))
@@ -298,32 +505,333 @@ async fn composed(
     let paths = |value: &Value| {
         let count = value["count"].as_i64().filter(|count| *count >= 0)?;
         let paths = strings(&value["paths"]);
-        if paths.len() < usize::try_from(count.min(5)).ok()? {
-            return None;
-        }
-        Some(
-            json!({"count":count,"names":paths.iter().take(5).map(|p| shorten(p)).collect::<Vec<_>>()}),
-        )
+        Some((count, paths))
     };
+    let (mut modified, mut untracked) = (
+        paths(&tree["modified"]).ok_or("not_a_repository")?,
+        paths(&tree["untracked"]).ok_or("not_a_repository")?,
+    );
+    let cut = |(count, paths): &(i64, Vec<String>)| paths.len() < (*count).min(5) as usize;
+    if cut(&modified) || cut(&untracked) {
+        let mut options = except;
+        options["heads_bound"] = json!({"first":0,"heads":[],"stashes":[]});
+        let named = worktree(row, copy, deadline, &options, "not_a_repository").await?;
+        modified = paths(&named["modified"]).ok_or("not_a_repository")?;
+        untracked = paths(&named["untracked"]).ok_or("not_a_repository")?;
+    }
+    let names = |(count, paths): (i64, Vec<String>)| json!({"count":count,"names":paths.iter().take(5).map(|p| shorten(p)).collect::<Vec<_>>()});
     Ok(json!({
-        "state":"clean","reason":null,"baseline":if baseline.is_null() {"none"} else {"recorded"},
-        "head":branch.map(shorten),"head_commit":head_commit,
-        "modified":paths(&tree["modified"]).ok_or_else(composed_unavailable)?,
-        "untracked":paths(&tree["untracked"]).ok_or_else(composed_unavailable)?,
-        "commits":{"count":0,"branch_count":0,"branches":[],"head":0},
+        "state":"clean","reason":null,"baseline":baseline_kind,"head":branch.map(shorten),"head_commit":current,
+        "modified":names(modified),"untracked":names(untracked),"commits":commits,
         "stashes":{"count":stashes.len(),"names":stashes.iter().take(5).collect::<Vec<_>>()},
     }))
 }
 
-fn all_tips_excluded(heads: &[Value], exclusions: &[String]) -> bool {
-    heads.iter().all(|head| {
-        head["ref"]
-            .as_str()
-            .is_some_and(|name| name.starts_with("refs/heads/"))
-            && head["commit"]
-                .as_str()
-                .is_some_and(|commit| exclusions.iter().any(|excluded| excluded == commit))
-    })
+struct History<'a> {
+    row: &'a Placement,
+    copy: &'a Runtime,
+    deadline: Instant,
+}
+
+impl History<'_> {
+    async fn queries(
+        &self,
+        runtime: &Runtime,
+        queries: &[Value],
+        failure: &'static str,
+    ) -> Observation<Vec<Value>> {
+        let mut result = Vec::new();
+        let mut start = 0;
+        while start < queries.len() {
+            let mut end = start;
+            let mut bytes = 0;
+            while end < queries.len() && end - start < 64 {
+                let size = queries[end].to_string().len() + 1;
+                if end > start && bytes + size > 2400 {
+                    break;
+                }
+                bytes += size;
+                end += 1;
+            }
+            let batch = &queries[start..end];
+            let out = observe(self.row,"git.history.read",self.deadline,failure,|ms| json!({
+                "repository":"/srv/workspace","at":{"instance":runtime.destination(),"user":"agent"},
+                "budget_ms":ms.min(10_000),"queries":batch,
+            })).await?;
+            let answers = out["answers"]
+                .as_array()
+                .filter(|answers| answers.len() == batch.len())
+                .ok_or(failure)?;
+            result.extend(answers.iter().cloned());
+            start = end;
+        }
+        Ok(result)
+    }
+
+    async fn listed_exclusions(&self, exclusions: &[String]) -> Observation<Value> {
+        if exclusions.len() <= 5000 {
+            return carry(self.row, self.deadline, exclusions).await;
+        }
+        let mut self_checks = Vec::new();
+        for part in exclusions.chunks(5000) {
+            let list = carry(self.row, self.deadline, part).await?;
+            self_checks.push(json!({"reached":{"commits":list,"from":list}}));
+        }
+        let answers = self
+            .queries(self.copy, &self_checks, "not_a_repository")
+            .await?;
+        let mut held = exclusions
+            .chunks(5000)
+            .zip(answers.iter())
+            .flat_map(|(part, reply)| masked(part, reply))
+            .collect::<Vec<_>>();
+        for pass in 0..3 {
+            if held.len() <= 5000 {
+                break;
+            }
+            let count = held.len().div_ceil(5000);
+            let mut parts = vec![vec![]; count];
+            for (index, id) in held.iter().enumerate() {
+                let part = match pass {
+                    0 => index / 5000,
+                    1 => index % count,
+                    _ => ((index + 2500) % held.len()) / 5000 % count,
+                };
+                parts[part].push(id.clone());
+            }
+            let mut references = Vec::new();
+            for part in &parts {
+                references.push(carry(self.row, self.deadline, part).await?);
+            }
+            let mut pairs = Vec::new();
+            let mut owners = Vec::new();
+            for (one, list) in references.iter().enumerate() {
+                for (other, from) in references.iter().enumerate() {
+                    if one != other {
+                        pairs.push(json!({"reached":{"commits":list,"from":from}}));
+                        owners.push(one);
+                    }
+                }
+            }
+            let answers = self.queries(self.copy, &pairs, "not_a_repository").await?;
+            let dropped = owners
+                .into_iter()
+                .zip(&answers)
+                .flat_map(|(owner, reply)| masked(&parts[owner], reply))
+                .collect::<std::collections::BTreeSet<_>>();
+            held.retain(|id| !dropped.contains(id));
+        }
+        if held.len() > 5000 {
+            return Err("not_a_repository");
+        }
+        carry(self.row, self.deadline, &held).await
+    }
+
+    async fn inherited(
+        &self,
+        total: i64,
+        not: &Value,
+        default: &Runtime,
+        default_heads: &[String],
+    ) -> Observation<Vec<String>> {
+        if !(1..=5000).contains(&total) || default_heads.is_empty() {
+            return Ok(vec![]);
+        }
+        let from = carry(
+            self.row,
+            self.deadline,
+            &default_heads[..default_heads.len().min(5000)],
+        )
+        .await?;
+        let observed = self
+            .queries(
+                self.copy,
+                &[json!({"reached":{"commits":from,"from":from}})],
+                "not_a_repository",
+            )
+            .await?;
+        if masked(
+            &default_heads[..default_heads.len().min(5000)],
+            &observed[0],
+        )
+        .len()
+            == default_heads.len().min(5000)
+        {
+            return Ok(vec![]);
+        }
+        let mut lost = vec![];
+        let mut skip = 0;
+        loop {
+            let pages = self
+                .queries(
+                    self.copy,
+                    &[json!({"reachable":{
+                        "tips":[],"tips_refs":["heads"],"not":not,"not_remotes":true,"skip":skip,
+                    }})],
+                    "not_a_repository",
+                )
+                .await?;
+            let page = &pages[0];
+            lost.extend(strings(&page["commits"]).into_iter().filter(|id| oid(id)));
+            if lost.len() > 5000 {
+                return Ok(vec![]);
+            }
+            let next = page["next_skip"].as_i64().filter(|next| *next > skip);
+            match (page["truncated"] == true, next) {
+                (true, Some(next)) => skip = next,
+                _ => break,
+            }
+        }
+        let lost = sorted_oids(lost);
+        if lost.is_empty() {
+            return Ok(vec![]);
+        }
+        let commits = carry(self.row, self.deadline, &lost).await?;
+        match self
+            .queries(
+                default,
+                &[json!({"reached":{"commits":commits,"from":from}})],
+                "unreadable",
+            )
+            .await
+        {
+            Ok(held) => Ok(masked(&lost, &held[0])),
+            Err("unreadable" | "git.instance_unavailable" | "git.instance_unreachable") => {
+                Ok(vec![])
+            }
+            Err(reason) => Err(reason),
+        }
+    }
+
+    async fn count(
+        &self,
+        default: Option<(&Runtime, &[String])>,
+        branches: &[(String, String)],
+        tips: &[String],
+        exclusions: &[String],
+        current: Option<&str>,
+    ) -> Observation<Value> {
+        let not = self.listed_exclusions(exclusions).await?;
+        let query = |tips: &[&str], all: bool, minus: Value| {
+            let mut count = json!({"tips":tips,"not":not,"not_remotes":true,"ignore_missing":true});
+            if all {
+                count["tips_refs"] = json!(["heads"]);
+            }
+            if minus != json!([]) {
+                count["minus"] = minus;
+            }
+            json!({"count_set":count})
+        };
+        let mut batch = vec![query(&[], true, json!([]))];
+        for tip in tips {
+            batch.push(query(&[], true, json!([tip])));
+            batch.push(query(&[tip], false, json!([])));
+        }
+        let folded = batch.len() <= 64
+            && batch.iter().map(|q| q.to_string().len() + 1).sum::<usize>() <= 2400;
+        let before = self
+            .queries(
+                self.copy,
+                if folded { &batch } else { &batch[..1] },
+                "not_a_repository",
+            )
+            .await?;
+        let total = number(&before[0])?;
+        if total == 0 {
+            return Ok(json!({"count":0,"branch_count":0,"branches":[],"head":0}));
+        }
+        let inherited = if let Some((default, default_heads)) = default {
+            let width = tips[0].len();
+            let compatible = default_heads
+                .iter()
+                .filter(|id| id.len() == width)
+                .cloned()
+                .collect::<Vec<_>>();
+            self.inherited(total, &not, default, &compatible).await?
+        } else {
+            vec![]
+        };
+        let mut members = std::collections::BTreeMap::new();
+        let count = if folded && inherited.is_empty() {
+            for (i, tip) in tips.iter().enumerate() {
+                if total - number(&before[1 + 2 * i])? == 1 {
+                    members.insert(tip.as_str(), number(&before[2 + 2 * i])?);
+                }
+            }
+            total
+        } else {
+            let minus = carry(self.row, self.deadline, &inherited).await?;
+            let mut batch = vec![query(&[], true, minus.clone())];
+            for tip in tips {
+                let mut skip = inherited.clone();
+                skip.push(tip.clone());
+                batch.push(query(
+                    &[],
+                    true,
+                    carry(self.row, self.deadline, &sorted_oids(skip)).await?,
+                ));
+            }
+            let answers = self.queries(self.copy, &batch, "not_a_repository").await?;
+            let count = number(&answers[0])?;
+            for (tip, answer) in tips.iter().zip(&answers[1..]) {
+                if count - number(answer)? == 1 {
+                    members.insert(tip.as_str(), 0);
+                }
+            }
+            let mut named = branches
+                .iter()
+                .filter(|(_, id)| members.contains_key(id.as_str()))
+                .take(5)
+                .map(|(_, id)| id.as_str())
+                .collect::<std::collections::BTreeSet<_>>();
+            if let Some(current) = current.filter(|id| members.contains_key(*id)) {
+                named.insert(current);
+            }
+            let own = named
+                .iter()
+                .map(|tip| query(&[tip], false, minus.clone()))
+                .collect::<Vec<_>>();
+            let answers = self.queries(self.copy, &own, "not_a_repository").await?;
+            for (id, answer) in named.into_iter().zip(&answers) {
+                members.insert(id, number(answer)?);
+            }
+            count
+        };
+        let named = branches
+            .iter()
+            .filter_map(|(name, id)| {
+                members
+                    .get(id.as_str())
+                    .map(|count| json!({"name":shorten(name),"count":count}))
+            })
+            .collect::<Vec<_>>();
+        Ok(json!({"count":count,"branch_count":named.len(),
+            "branches":named.iter().take(5).collect::<Vec<_>>(),
+            "head":current.and_then(|id| members.get(id)).copied().unwrap_or_default(),
+        }))
+    }
+}
+
+fn masked(ids: &[String], answer: &Value) -> Vec<String> {
+    let mask = answer["mask"].as_str().unwrap_or_default().as_bytes();
+    ids.iter()
+        .enumerate()
+        .filter(|(index, _)| {
+            let code = mask
+                .get(index / 4)
+                .and_then(|byte| (*byte as char).to_digit(16))
+                .unwrap_or_default();
+            code & (8 >> (index % 4)) != 0
+        })
+        .map(|(_, id)| id.clone())
+        .collect()
+}
+
+fn number(value: &Value) -> Observation<i64> {
+    value
+        .as_i64()
+        .filter(|count| *count >= 0)
+        .ok_or("not_a_repository")
 }
 
 fn shorten(name: &str) -> String {
@@ -355,48 +863,33 @@ async fn legacy(
             Ok(Ok(())) => {}
         }
     }
-    let mut sent = 0;
-    let mut failed = 0;
-    for _ in 0..2 {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left <= REPLY {
-            break;
-        }
-        let budget = SLICE.min(left - REPLY);
-        sent += 1;
-        input["budget_ms"] = json!(budget.as_millis().max(1));
-        match timeout(
-            budget + REPLY,
-            engine::request_read_at(
-                row.instance,
-                row.node,
-                "workspace-read",
-                LEGACY,
-                &row.instance.to_string(),
-                input.clone(),
-            ),
-        )
-        .await
-        {
-            Ok(Ok(Some(answer))) => {
-                if answer["status"] == "failed" && answer["code"] == "executor.order_expired" {
-                    return unknown("timeout");
-                }
-                return answer["stdout"]
-                    .as_str()
-                    .and_then(|s| serde_json::from_str(s).ok())
-                    .filter(|_| answer["status"] == "output")
-                    .unwrap_or_else(|| unknown("unreachable"));
-            }
-            Ok(Err(_)) => failed += 1,
-            _ => {}
-        }
+    let answer = match signed(
+        row,
+        LEGACY,
+        row.instance,
+        deadline,
+        Some(SLICE),
+        |budget_ms| {
+            let mut input = input.clone();
+            input["budget_ms"] = json!(budget_ms);
+            input
+        },
+    )
+    .await
+    {
+        Ok(answer) => answer,
+        Err(reason) => return unknown(reason),
+    };
+    if (answer["status"] == "failed" && answer["code"] == "executor.order_expired")
+        || (answer["status"] == "refused" && answer["reason"] == "expired")
+    {
+        return unknown("timeout");
     }
-    unknown(if sent > 0 && sent == failed {
-        "unreachable"
-    } else {
-        "timeout"
-    })
+    answer["stdout"]
+        .as_str()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .filter(|_| answer["status"] == "output")
+        .unwrap_or_else(|| unknown("unreachable"))
 }
 
 async fn ssh(
@@ -557,6 +1050,30 @@ fn shape(instance: i64, raw: &Value, started: Instant) -> Value {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    #[ignore = "requires the live workspace parity fixture"]
+    async fn read_live_workspace() -> laravel::Result<()> {
+        let instance = std::env::var("ORBIT_WORKSPACE_PROOF_INSTANCE")
+            .map_err(engine::fail)?
+            .parse::<i64>()
+            .map_err(engine::fail)?;
+        let path = std::env::var("DB_DATABASE").map_err(engine::fail)?;
+        let app = laravel::Application::configure()
+            .with_config(move |config, _| {
+                config.database.add_connection(
+                    "gateway",
+                    laravel::config::database::ConnectionConfig::new(format!("sqlite://{path}")),
+                );
+            })
+            .create();
+        app.scope(async || {
+            let result = read(instance, &[]).await?;
+            println!("{}", result);
+            Ok(())
+        })
+        .await
+    }
+
     #[test]
     fn selects_the_same_transport_priority_and_requires_every_composed_feature() {
         let mut report = json!({"actions":COMPOSED_ACTIONS,"features":COMPOSED_FEATURES});
@@ -572,12 +1089,13 @@ mod tests {
 
     #[test]
     fn checks_all_exclusions_before_needing_history() {
-        let heads = [json!({"ref":"refs/heads/task","commit":"kept"})];
+        let tips = ["kept".to_owned()];
         let mut exclusions = (0..5_200).map(|id| id.to_string()).collect::<Vec<_>>();
         exclusions.push("kept".into());
-        assert!(all_tips_excluded(&heads, &exclusions));
+        exclusions.sort_unstable();
+        assert!(tips.iter().all(|tip| exclusions.binary_search(tip).is_ok()));
         exclusions.pop();
-        assert!(!all_tips_excluded(&heads, &exclusions));
+        assert!(!tips.iter().all(|tip| exclusions.binary_search(tip).is_ok()));
     }
 
     #[test]

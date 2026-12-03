@@ -1,0 +1,31 @@
+id: c288a156-8f32-48ae-a828-45f1e7a39874
+name: gateway-workspace-read-ssh
+version: 1
+description: Compare the stock and Rust workspace readers against one live copy over pinned SSH.
+inputs:
+  type: object
+  properties:
+    baseline: {type: string, pattern: '^[a-f0-9]{40}$'}
+  required: [baseline]
+jobs:
+- name: parity
+  steps:
+  - name: compare
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: gateway-workspace-read-ssh
+      methodName: execute
+      inputs:
+        env:
+          ORBIT_HOME: /home/orbit/.orbit
+          WORKSPACE_BASELINE: '${{ inputs.baseline }}'
+        timeout: 30000
+        run: '/home/orbit/orbit/apps/gateway-rust/swamp/instance/workspace-read/compare-ssh 2 91001 "$WORKSPACE_BASELINE" /tmp/orbit-workspace-read-proof'
+  - name: verdict
+    dependsOn: [{step: compare, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.compare.outputs.stdout.contains("workspace-ssh-live=byte-equal")'
+      message: The live workspace evidence must match byte for byte after normalizing read timing.
+      severity: high

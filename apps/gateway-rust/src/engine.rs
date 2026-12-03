@@ -1284,6 +1284,50 @@ pub(crate) async fn request_read_at(
     Ok(Some(line))
 }
 
+/// One point read with a caller-provided expiry. The caller owns the deadline
+/// and retry policy. Keep refusals in the reply for readers that distinguish
+/// an expired order from a transport failure.
+pub(crate) async fn request_read_expiring(
+    operation: i64,
+    node: i64,
+    action: &str,
+    target: &str,
+    input: Value,
+    expires_after_ms: u64,
+) -> laravel::Result<Value> {
+    let expires_ms = u64::try_from(now_ms())
+        .map_err(fail)?
+        .checked_add(expires_after_ms.min(10_000))
+        .ok_or_else(|| fail("engine.order_invalid"))?;
+    let reference = format!("read:{target}");
+    let (wire, _, _) = sign_order_with(
+        operation,
+        "workspace-read",
+        node,
+        action,
+        target,
+        input,
+        |payload| {
+            payload.expires_ms = expires_ms;
+            payload.operation = reference.parse().map_err(fail)?;
+            Ok(())
+        },
+    )?;
+    if wire.len() > 4096 {
+        return Err(fail("engine.order_invalid"));
+    }
+    let (client, _) = bus().await?;
+    let reply = client
+        .request(subjects::node_reads(&node_id(node)?), wire.into())
+        .await
+        .map_err(fail)?;
+    let line: Value = serde_json::from_slice(&reply.payload).map_err(fail)?;
+    if line["operation"] != reference || line["action"] != action || line["target"] != target {
+        return Err(fail("engine.receipt_mismatch"));
+    }
+    Ok(line)
+}
+
 /// Engine::onReceipt: the receipt's Node comes from its subject; its line names `<id>:<step>`.
 pub(crate) async fn on_receipt_core(node: i64, line: Value) -> laravel::Result<()> {
     let Some((id, name)) = receipt_step(&line)? else {
