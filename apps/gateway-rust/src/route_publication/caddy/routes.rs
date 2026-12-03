@@ -46,7 +46,7 @@ pub struct RouteSite {
 }
 
 /// The two public identifiers used by Caddy's Reverb request matchers.
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, laravel::db::FromRow)]
 pub struct WebSocketAttachment {
     pub key: String,
     pub app_id: String,

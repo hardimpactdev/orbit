@@ -7,6 +7,7 @@ use App\Domain\Operations\OperationStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\AgentView\WebSocketClient;
 use App\Infrastructure\Swamp\StartSwampRun;
+use App\Infrastructure\Swamp\SwampCommandStep;
 use App\Infrastructure\Swamp\SwampDispatch;
 use App\Jobs\Operations\ReconcileSwampOperations;
 use App\Jobs\Operations\StartAdmittedSwampRun;
@@ -16,6 +17,7 @@ use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
+use Tests\Support\HandshakeCountingServe;
 use Tests\Support\SwampNodeFixture;
 
 uses(LazilyRefreshDatabase::class);
@@ -152,6 +154,32 @@ it('bounds an interrupted start by the existing admission budget without submitt
     expect($operation->refresh()->status)->toBe(OperationStatus::Failed)
         ->and($operation->error_code)->toBe('operation.timed_out');
 });
+
+it('recovers the accepted Analytics run by its start identity across a Rust handoff', function (bool $matchingKey): void {
+    $node = SwampNodeFixture::ensure();
+    $operation = Operation::query()->create(['kind' => 'analytics.update', 'target_type' => 'process', 'target_id' => 42,
+        'node_id' => $node->id, 'input' => [], 'status' => OperationStatus::Running, 'error_code' => 'swamp.start_uncertain']);
+    $workflow = 'operation-analytics-update-direct';
+    $key = 'operation:'.$operation->id;
+    $start = ['owner' => 'swamp', 'workflow' => $workflow, 'key' => $matchingKey ? $key : 'operation:0', 'broadcast' => 'rust'];
+    $operation->update(['state' => ['swamp_start' => $start]]);
+    $run = '0198e15c-bf97-7c23-8f1f-61b8fe67a844';
+    $serve = new HandshakeCountingServe;
+    $serve->answer = static fn (array $frame): array => ['id' => $frame['id'], 'type' => $frame['type'], 'payload' => ['total' => 1,
+        'data' => ['results' => [['workflowName' => $workflow, 'runId' => $run, 'tags' => ['orbit_start_key' => $key],
+            'inputs' => ['operation_id' => $operation->id, 'node_id' => $node->id, 'kind' => 'analytics.update']]]]]];
+    config(['swamp.address' => 'swamp.test', 'swamp.ca_path' => __FILE__, 'swamp.read_token' => 'read-token']);
+    app()->instance(WebSocketClient::class, $serve);
+
+    $step = app(SwampCommandStep::class);
+    $step->recoverUnbound($operation);
+    $step->recoverUnbound($operation->refresh());
+
+    expect(array_column($serve->frames, 'type'))->toBe($matchingKey ? ['workflow.run.search'] : [])
+        ->and($operation->state['swamp_run_id'] ?? null)->toBe($matchingKey ? $run : null)
+        ->and($operation->state['swamp_start'])->toBe($start)
+        ->and($operation->error_code)->toBe($matchingKey ? null : 'swamp.start_uncertain');
+})->with(['accepted start' => true, 'different start key' => false]);
 
 it('pushes admission copies after commit before queuing any start and discards rolled back work', function (): void {
     Queue::fake([StartAdmittedSwampRun::class]);
