@@ -20,6 +20,9 @@ macro_rules! object {
     };
 }
 
+mod clustered;
+pub(crate) use clustered::Clustered;
+
 fn ordered<'a>(fields: impl IntoIterator<Item = (&'a str, Raw)>) -> serde_json::Result<Raw> {
     use serde::ser::{SerializeMap, Serializer};
     struct Map<'a>(Vec<(&'a str, Raw)>);
@@ -44,6 +47,8 @@ pub(crate) struct Input {
     pub(crate) relative_root: String,
     pub(crate) application: String,
     pub(crate) laravel: bool,
+    #[serde(default)]
+    pub(crate) container: bool,
     pub(crate) wake: bool,
     pub(crate) serving_nodes: Vec<i64>,
     pub(crate) ingress: Option<i64>,
@@ -62,6 +67,24 @@ pub(crate) struct Snapshot {
     /// Versions are in the renderer's order, with the whole pool file for each.
     pub(crate) pools: Vec<(String, String)>,
     pub(crate) dns: Option<Raw>,
+}
+
+impl Snapshot {
+    /// Capture the full DNS snapshot from the same prospective site catalog as Caddy.
+    pub(crate) async fn capture_private_dns(
+        &mut self,
+        tx: &mut laravel::db::AnyTransaction<'_>,
+        node: i64,
+        sites: &[crate::route_publication::dns::Site<'_>],
+        contributions: &[crate::route_publication::dns::Hostname],
+    ) -> laravel::Result<()> {
+        let dns = crate::route_publication::dns::capture(tx, sites, contributions).await?;
+        self.dns = Some(object! {
+            "node_id": node, "records": dns.records, "catalog": dns.catalog,
+            "digest": dns.digest, "retired": dns.retired
+        });
+        Ok(())
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -100,7 +123,11 @@ pub(crate) struct Payload {
     execution_secrets: [(); 0],
 }
 
-fn unavailable() -> laravel::Error {
+pub(crate) fn build_clustered(input: &Input, placement: &Clustered) -> laravel::Result<Payload> {
+    clustered::build(input, placement)
+}
+
+pub(crate) fn unavailable() -> laravel::Error {
     laravel::abort_with(503, "operation.kind_unavailable")
 }
 
@@ -132,18 +159,7 @@ pub(crate) fn build(input: &Input) -> laravel::Result<Payload> {
         || input.ssh.target.host_keys.is_empty()
         || input.probe_ssh.control_node_id != input.ssh.control_node_id
         || input.probe_ssh.target.node_id != input.ssh.control_node_id
-        || !valid_directory(&input.checkout)
-        || !valid_directory(&input.application)
-        || !(input.application == input.checkout
-            || input
-                .application
-                .strip_prefix(&input.checkout)
-                .is_some_and(|suffix| suffix.starts_with('/')))
-        || input.relative_root.starts_with('/')
-        || input
-            .relative_root
-            .split('/')
-            .any(|part| matches!(part, "" | "." | ".."))
+        || (!input.container && !valid_checkout(input))
         || !crate::route_engine::valid_domain(&input.domain)
         || input.previous_leaf.as_ref().is_some_and(|prior| {
             prior.placement.node_id != node
@@ -216,9 +232,20 @@ pub(crate) fn build(input: &Input) -> laravel::Result<Payload> {
     };
     let mutations = object! { "schema_version": 2, "artifacts": artifacts, "forward": forward, "restore": restore };
 
-    let acl = acl_commands(input)?;
-    let site_access = object! { "checkout": input.checkout, "relative_root": input.relative_root, "application": input.application };
-    let access = object! { "user": user, "sites": [site_access] };
+    let sites = if input.container {
+        Vec::new()
+    } else {
+        vec![object! {
+            "checkout": input.checkout, "relative_root": input.relative_root,
+            "application": input.application
+        }]
+    };
+    let acl = if input.container {
+        Vec::new()
+    } else {
+        acl_commands(input)?
+    };
+    let access = object! { "user": user, "sites": sites };
     let phase = object! {
         "source_access": access, "served_roots": None::<()>, "runtime": None::<()>, "acl": acl, "links": EMPTY
     };
@@ -336,12 +363,22 @@ struct ArtifactIndexes {
 }
 
 fn intern(pair: [Raw; 2]) -> ([usize; 2], Vec<Raw>) {
-    let [first, second] = pair;
-    if first.get() == second.get() {
-        ([0, 0], vec![first])
-    } else {
-        ([0, 1], vec![first, second])
+    let mut artifacts = Vec::new();
+    let indexes = pair.map(|artifact| intern_artifact(&mut artifacts, artifact));
+    (indexes, artifacts)
+}
+
+/// Use one deterministic index across the Nodes of a publication.
+fn intern_artifact(artifacts: &mut Vec<Raw>, artifact: Raw) -> usize {
+    if let Some(index) = artifacts
+        .iter()
+        .position(|stored| stored.get() == artifact.get())
+    {
+        return index;
     }
+    let index = artifacts.len();
+    artifacts.push(artifact);
+    index
 }
 
 /// Preserve renderer order and group multiple blocks belonging to one site.
@@ -474,6 +511,21 @@ fn php_snapshot(pools: &[(String, String)], user: &str) -> laravel::Result<Raw> 
         .map(|(version, content)| Ok((version.as_str(), to_raw_value(content)?)))
         .collect::<Result<Vec<_>, serde_json::Error>>()?;
     Ok(object! { "configurations": ordered(configurations)?, "account_user": user })
+}
+
+fn valid_checkout(input: &Input) -> bool {
+    valid_directory(&input.checkout)
+        && valid_directory(&input.application)
+        && (input.application == input.checkout
+            || input
+                .application
+                .strip_prefix(&input.checkout)
+                .is_some_and(|suffix| suffix.starts_with('/')))
+        && !input.relative_root.starts_with('/')
+        && !input
+            .relative_root
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".."))
 }
 
 fn valid_directory(path: &str) -> bool {
@@ -630,6 +682,85 @@ mod tests {
     const STATIC: &str = include_str!("../tests/fixtures/native-route-static.json");
     const LARAVEL: &str = include_str!("../tests/fixtures/native-route-laravel.json");
 
+    #[tokio::test]
+    async fn clustered_container_plans_match_php_byte_for_byte() -> laravel::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let url = format!("sqlite://{}", file.path().display());
+        let application = laravel::Application::configure()
+            .replace_env(laravel::config::Env::default())
+            .with_config(move |config, _| {
+                config.database.add_connection(
+                    "gateway",
+                    laravel::config::database::ConnectionConfig::new(url),
+                );
+            })
+            .create();
+        application
+            .scope(async || {
+                let db = crate::activity_http::gateway_db()?;
+                for statement in include_str!("../tests/fixtures/native-route-clustered-dns.sql")
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|statement| !statement.is_empty())
+                {
+                    db.query(statement).statement().await?;
+                }
+                let mut tx = db.begin().await?;
+                for fixture in [
+                    include_str!("../tests/fixtures/native-route-clustered.json"),
+                    include_str!("../tests/fixtures/native-route-clustered-dns.json"),
+                ] {
+                    #[derive(Deserialize)]
+                    struct Fixture {
+                        input: Raw,
+                        expected: Raw,
+                    }
+                    let case: Fixture = serde_json::from_str(fixture).unwrap();
+                    let input: Input = serde_json::from_str(case.input.get()).unwrap();
+                    let mut placement: Clustered = serde_json::from_str(case.input.get()).unwrap();
+                    let sites = input
+                        .serving_nodes
+                        .iter()
+                        .map(|&node| crate::route_publication::dns::Site {
+                            domain: &input.domain,
+                            node,
+                            proxy: true,
+                            secondary: false,
+                        })
+                        .collect::<Vec<_>>();
+                    for publication in &mut placement.nodes {
+                        if publication.before.dns.is_some() {
+                            let node = publication.ssh.target.node_id;
+                            publication
+                                .before
+                                .capture_private_dns(&mut tx, node, &[], &[])
+                                .await?;
+                            publication
+                                .after
+                                .capture_private_dns(&mut tx, node, &sites, &[])
+                                .await?;
+                        }
+                    }
+                    let actual =
+                        crate::php_json::encode_ordered(&build_clustered(&input, &placement)?)
+                            .unwrap();
+                    let expected = case.expected.get();
+                    let offset = actual
+                        .bytes()
+                        .zip(expected.bytes())
+                        .position(|(a, b)| a != b);
+                    assert!(
+                        actual == expected,
+                        "PHP byte difference at {offset:?}: actual {:?}; expected {:?}",
+                        offset.map(|i| &actual[i.saturating_sub(40)..actual.len().min(i + 80)]),
+                        offset.map(|i| &expected[i.saturating_sub(40)..expected.len().min(i + 80)])
+                    );
+                }
+                Ok(())
+            })
+            .await
+    }
+
     #[test]
     fn private_checkout_plans_match_php_byte_for_byte() {
         for fixture in [STATIC, LARAVEL] {
@@ -649,6 +780,35 @@ mod tests {
                 "PHP byte difference at {first_difference:?}"
             );
         }
+    }
+
+    #[test]
+    fn container_publication_leaves_checkout_access_and_acl_empty() {
+        let mut input = serde_json::from_str::<Case>(STATIC).unwrap().input;
+        input.container = true;
+        input.checkout.clear();
+        input.application.clear();
+        input.relative_root.clear();
+        let value = serde_json::to_value(build(&input).unwrap()).unwrap();
+        for phase in ["prepare", "selected", "restore"] {
+            let workload = &value["route_lifecycle"]["workloads"][0][phase];
+            assert_eq!(workload["source_access"]["sites"], serde_json::json!([]));
+            assert_eq!(workload["acl"], serde_json::json!([]));
+        }
+        assert_eq!(value["route_create"]["acl"], serde_json::json!([]));
+        assert_eq!(
+            value["route_create"]["caddy"][0]["content"],
+            input.after.caddy.content
+        );
+    }
+
+    #[test]
+    fn clustered_publications_share_identical_artifact_indexes() {
+        let mut artifacts = Vec::new();
+        let indices = ["before", "workload", "before", "router", "workload"]
+            .map(|value| intern_artifact(&mut artifacts, to_raw_value(&value).unwrap()));
+        assert_eq!(indices, [0, 1, 0, 2, 1]);
+        assert_eq!(artifacts.len(), 3);
     }
 
     #[test]

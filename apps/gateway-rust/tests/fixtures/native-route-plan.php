@@ -1,17 +1,21 @@
 <?php
 declare(strict_types=1);
 
+use App\Actions\Routes\CreateRouteAction;
 use App\Domain\Certificates\LeafCertificateSigner;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Routes\NativeRouteAdmission;
 use App\Domain\Routes\NativeRouteLifecycleInput;
+use App\Domain\Routes\NativeRouteLanInput;
 use App\Domain\Routes\NativeRoutePublicationInput;
 use App\Infrastructure\AppDev\DevelopmentSite;
 use App\Infrastructure\AppDev\DevelopmentSiteRepository;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
 use App\Infrastructure\AgentCommands\AgentDelivery;
 use App\Infrastructure\Certificates\FilesystemRootCertificate;
+use App\Models\Cluster;
 use App\Models\Instance;
+use App\Models\InstanceRuntime;
 use App\Models\Node;
 use App\Models\Project;
 use App\Models\Route;
@@ -70,9 +74,48 @@ $instance = Instance::query()->create(['project_id' => $project->id, 'node_id' =
     'registration_request_id' => 'fixture-registration', 'branch' => 'main', 'starting_commit' => str_repeat('a',40),
     'selected_php_version' => ($argv[1] ?? '') === 'laravel-app' ? '8.5' : null,
     'source_is_laravel' => ($argv[1] ?? '') === 'laravel-app']);
-$route = Route::query()->create(['kind' => 'app', 'project_id' => $project->id, 'node_id' => $node->id,
-    'provenance' => 'explicit', 'publication' => 'private', 'domain' => 'fixture.dev.test', 'status' => 'pending']);
-$route->targets()->create(['instance_id' => $instance->id, 'position' => 0]);
+$clustered = in_array($argv[2] ?? '', ['clustered', 'clustered-dns'], true);
+$router = $vpn = $cluster = null;
+if ($clustered) {
+    $cluster = Cluster::query()->create(['name' => 'dev-fixture', 'tld' => 'dev.test', 'state' => 'active']);
+    $node->forceFill(['cluster_id' => $cluster->id, 'lan_ip' => '192.0.2.9', 'instance_bridge' => '10.150.1.0/24'])->save();
+    $router = Node::withoutEvents(fn (): Node => Node::query()->create([
+        'name' => 'fixture-router', 'status' => 'active', 'platform' => 'linux', 'architecture' => 'x86_64',
+        'cluster_id' => $cluster->id, 'wireguard_ip' => '10.44.0.10', 'public_ssh_host' => '10.44.0.10', 'lan_ip' => '192.0.2.10',
+        'user' => 'orbit', 'ssh_host_key_type' => 'ssh-ed25519', 'ssh_host_key' => 'fixture-router-key',
+    ]));
+    $router->roles()->create(['role' => RoleName::Router, 'status' => 'active', 'cluster_id' => $cluster->id]);
+    $source = Instance::query()->create([
+        'project_id' => $project->id, 'node_id' => $node->id, 'name' => 'default',
+        'checkout_path' => '/home/orbit/apps/route-fixture/default', 'status' => 'active', 'source_layout' => 'checkout',
+        'branch' => 'main', 'starting_commit' => str_repeat('a', 40),
+    ]);
+    $runtime = [
+        'node_id' => $node->id, 'incus_project' => 'orbit-instances', 'runtime_version' => 'fixture',
+        'agent_version' => 'fixture', 'power_state' => 'stopped',
+    ];
+    InstanceRuntime::query()->create([...$runtime, 'instance_id' => $source->id,
+        'container_name' => 'instance-'.$source->id, 'bridge_address' => '10.150.1.2']);
+    InstanceRuntime::query()->create([...$runtime, 'instance_id' => $instance->id,
+        'container_name' => 'instance-'.$instance->id, 'bridge_address' => '10.150.1.3',
+        't3_port' => 3800, 'container_server' => 'conn', 'clone_source_instance_id' => $source->id]);
+    if ($argv[2] === 'clustered-dns') {
+        $vpn = Node::withoutEvents(fn (): Node => Node::query()->create([
+            'name' => 'fixture-vpn', 'status' => 'active', 'platform' => 'linux', 'architecture' => 'x86_64',
+            'wireguard_ip' => '10.44.0.11', 'public_ssh_host' => '10.44.0.11', 'user' => 'orbit',
+            'ssh_host_key_type' => 'ssh-ed25519', 'ssh_host_key' => 'fixture-vpn-key',
+        ]));
+        $vpn->roles()->create(['role' => RoleName::Vpn, 'status' => 'active']);
+    }
+}
+
+if ($clustered) {
+    $route = app(CreateRouteAction::class)->ensureForInstance($instance, null);
+} else {
+    $route = Route::query()->create(['kind' => 'app', 'project_id' => $project->id, 'node_id' => $node->id,
+        'provenance' => 'explicit', 'publication' => 'private', 'domain' => 'fixture.dev.test', 'status' => 'pending']);
+    $route->targets()->create(['instance_id' => $instance->id, 'position' => 0]);
+}
 
 $domain = $route->domain;
 $sites = app(DevelopmentSiteRepository::class);
@@ -80,7 +123,7 @@ $candidate = app(NativeRouteLifecycleInput::class)->candidate($route->fresh(), f
 $previous = $sites->all();
 $desired = $previous->reject(static fn (DevelopmentSite $site): bool => $site->domain === $domain)
     ->values()->merge($sites->routeSites($candidate));
-$snapshot = static function ($catalog) use ($node): array {
+$snapshot = static function ($catalog, Node $node): array {
     $render = app(NativeRoutePublicationInput::class)->snapshot($node, $catalog, true);
     return [
         'caddy' => array_diff_key($render['caddy'], ['blocks' => true]),
@@ -90,16 +133,38 @@ $snapshot = static function ($catalog) use ($node): array {
     ];
 };
 $expected = app(NativeRouteAdmission::class)->capture('route.create', $route->fresh(), ['mode' => 'converge'], $node->id,
-    preserveEnvironment: true, preparedWorkloads: true, wakePreparedWorkloads: true);
+    preserveEnvironment: true, preparedWorkloads: true, wakePreparedWorkloads: ! $clustered);
 $case = ['input' => [
     'route' => $route->id, 'instance' => $instance->id, 'domain' => $domain,
     'checkout' => $instance->checkout_path, 'relative_root' => $instance->effectiveRoot(),
     'application' => $instance->applicationDirectory(), 'laravel' => $instance->source_is_laravel,
-    'wake' => true, 'serving_nodes' => [$node->id], 'ingress' => null,
-    'before' => $snapshot($previous), 'after' => $snapshot($desired),
+    'wake' => ! $clustered, 'serving_nodes' => $router === null ? [$node->id] : [$node->id, $router->id], 'ingress' => null,
+    'before' => $snapshot($previous, $node), 'after' => $snapshot($desired, $node),
     'previous_leaf' => null, 'leaf' => $expected['certificates'][0],
     'root_certificate' => app(LeafCertificateSigner::class)->rootCertificate(),
     'ssh' => app(SwampSshExecutionInput::class)->forNode($node),
     'probe_ssh' => app(SwampSshExecutionInput::class)->forNode($swamp),
 ], 'expected' => $expected];
-echo json_encode($case, JSON_THROW_ON_ERROR)."\n";
+if ($clustered) {
+    $case['input']['container'] = true;
+    $case['input']['router'] = $router->id;
+    $case['input']['leaves'] = $expected['certificates'];
+    $case['input']['nodes'] = array_values(array_map(static fn (Node $publication): array => [
+        'before' => $snapshot($previous, $publication),
+        'after' => $snapshot($desired, $publication),
+        'ssh' => app(SwampSshExecutionInput::class)->forNode($publication),
+        'before_scopes' => app(NativeRoutePublicationInput::class)->snapshot($publication, $previous, true)['certificate_scopes'],
+        'before_lan' => app(NativeRouteLanInput::class)->forSites($publication, $previous),
+        'after_lan' => app(NativeRouteLanInput::class)->forSites($publication, $desired),
+    ], array_filter([$node, $router, $vpn])));
+}
+$output = json_encode($case, JSON_THROW_ON_ERROR);
+if ($clustered) {
+    // Pin the random leaf versions consistently across caller inputs and native payloads.
+    $versions = [];
+    foreach ($expected['certificates'] as $index => $leaf) {
+        $versions[$leaf['version']] = str_pad(dechex($index + 1), 16, '0', STR_PAD_LEFT);
+    }
+    $output = strtr($output, $versions);
+}
+echo $output."\n";
