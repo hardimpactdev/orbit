@@ -1,5 +1,6 @@
 //! Resolve the serving Node for a Schedule operation from the public target.
 
+pub mod broadcast;
 pub mod request;
 
 use laravel::{axum::http::StatusCode, db::AnyTransaction};
@@ -129,8 +130,8 @@ fn positive_id(value: &Value) -> Option<i64> {
 fn not_found() -> Answer {
     error(
         StatusCode::NOT_FOUND,
-        "resource.not_found",
-        "The requested resource was not found.",
+        "http.404",
+        "Resource not found.",
         json!({}),
     )
 }

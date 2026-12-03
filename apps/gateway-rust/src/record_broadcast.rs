@@ -120,6 +120,12 @@ struct Schedule {
     last_run_status: Option<String>,
 }
 
+#[derive(Deserialize, Serialize)]
+struct ScheduleDeleted {
+    id: String,
+    name: String,
+}
+
 #[derive(Serialize)]
 struct Record<'a, I, T> {
     r#type: &'a str,
@@ -166,8 +172,12 @@ impl Row {
             "firewall.deleted" => payload!(FirewallDeleted),
             "route.created" | "route.updated" => payload!(Route),
             "route.deleted" => payload!(RouteDeleted),
-            "schedule.updated" => {
+            "schedule.created" | "schedule.updated" => {
                 let data: Schedule = serde_json::from_str(&self.snapshot)?;
+                encode(self, &data.id, &data).map(Some)
+            }
+            "schedule.deleted" => {
+                let data: ScheduleDeleted = serde_json::from_str(&self.snapshot)?;
                 encode(self, &data.id, &data).map(Some)
             }
             _ => Ok(None),
