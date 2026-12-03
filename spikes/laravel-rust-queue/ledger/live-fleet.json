@@ -1,17 +1,17 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T00:11:04Z",
+  "updated_at": "2026-12-03T00:14:47Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
     "approved_operations": 129,
     "implemented_operations": 110,
     "proven_operations": 106,
-    "passed_swamp_baselines": 110,
+    "passed_swamp_baselines": 111,
     "active_instances": 7,
     "running_subagents": 3,
-    "in_progress_families_count": 6,
-    "in_progress_operations_count": 10,
+    "in_progress_families_count": 4,
+    "in_progress_operations_count": 9,
     "reviewed_families_approved": 11
   },
   "instances": [
@@ -19,14 +19,14 @@
       "name": "mig-core-ops-sabre",
       "instance_id": 4262,
       "branch": "migration/core-ops",
-      "head_sha": "e9cd4bd5fa",
+      "head_sha": "896495d184",
       "env_id": "c094e895-c59e-4ec0-bf85-76e9dccc4470",
       "thread_id": "orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "status": "running",
       "coordinator_run_status": "queued",
       "root_disk_pct": "13%",
-      "inner_pool_pct": "62%",
+      "inner_pool_pct": "58%",
       "owned_families": [
         "firewall",
         "route",
@@ -53,7 +53,7 @@
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "22%",
-      "inner_pool_pct": "66%",
+      "inner_pool_pct": "64%",
       "owned_families": [
         "tasks",
         "project",
@@ -90,26 +90,35 @@
       "name": "mig-process-schedule",
       "instance_id": 4264,
       "branch": "migration/process-schedule",
-      "head_sha": "2d775a92f0",
+      "head_sha": "5fa64f2e03",
       "env_id": "fffc849a-b5c9-4e20-96cc-2f2233f694f5",
       "thread_id": "orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
       "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
       "status": "running",
-      "coordinator_run_status": "running",
+      "coordinator_run_status": "completed",
       "root_disk_pct": "24%",
-      "inner_pool_pct": "62%",
+      "inner_pool_pct": "57%",
       "owned_families": [
         "process",
         "schedule"
       ],
       "active_families": [
-        "process",
         "schedule"
       ],
       "active_operations": [],
-      "running_subagents": [],
+      "running_subagents": [
+        {
+          "id": "node:delegated-task:command:mcp:6a72ca2a-a37b-4651-b30d-dfd22b8d4582:delegate-task:b8d72d8d-cd17-4231-a895-1c5f38348d36",
+          "title": "Read-only Container Schedules blocker re-review",
+          "status": "running",
+          "families": [
+            "schedule"
+          ],
+          "operations": []
+        }
+      ],
       "completed_subagents_count": 7,
-      "summary": "ed-switch wake now keep their original Instance lock while the Rust worker verifies the guest is running and re-arms desired-enabled timers. The focused PHP tests pass for both paths. I\u2019m checking the worker handoff and what the nested fixture can verify live."
+      "summary": " approval record awaits its verdict. [Read-only Container Schedules blocker re-review](conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/thread:delegated-task:command:mcp:6a72ca2a-a37b-4651-b30d-dfd22b8d4582:delegate-task:b8d72d8d-cd17-4231-a895-1c5f38348d36)"
     },
     {
       "name": "mig-instance-shark",
@@ -119,30 +128,32 @@
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
-      "status": "idle",
-      "coordinator_run_status": "completed",
+      "status": "running",
+      "coordinator_run_status": "running",
       "root_disk_pct": "29%",
       "inner_pool_pct": "59%",
       "owned_families": [
         "instance"
       ],
-      "active_families": [],
+      "active_families": [
+        "instance"
+      ],
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 2,
-      "summary": "nstance/fleet/evidence/wave4-component.json)  Task check passed. Teardown found zero disposable fixtures, and disk usage finished at **29% on `/` and 59% on `/srv/inner-pool`**. The `claude-opus-5-5` review remains gated on all 12 operations reaching `proven`."
+      "summary": "I\u2019ll use the Gateway migration skill and resume the two Wave 5 workstreams. Complete will use the existing Incus daemon with run-owned guests, and I\u2019ll sequence live Swamp runs. Fleet stays on hold."
     },
     {
       "name": "mig-instance-deploy",
       "instance_id": 4278,
       "branch": "migration/instance-deploy",
-      "head_sha": "3a3d5eb779",
+      "head_sha": "3484de276e",
       "env_id": "0da49e17-4911-4976-93da-f64b31de99c8",
       "thread_id": "orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
       "thread_url": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
       "status": "running",
       "coordinator_run_status": "running",
-      "root_disk_pct": "23%",
+      "root_disk_pct": "24%",
       "inner_pool_pct": "59%",
       "owned_families": [
         "instance"
@@ -165,8 +176,8 @@
       "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
       "status": "running",
       "coordinator_run_status": "running",
-      "root_disk_pct": "20%",
-      "inner_pool_pct": "59%",
+      "root_disk_pct": "23%",
+      "inner_pool_pct": "61%",
       "owned_families": [
         "instance"
       ],
@@ -176,7 +187,7 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 0,
-      "summary": "I\u2019m continuing Wave 1 with the `migrate-gateway-operation` skill and the two existing agents. I\u2019ll check the current branch and fleet state, then resume the Clone proof."
+      "summary": "The Clone fixture now passes admission and runs the stock Swamp workflow. The first run reached source fetch and failed there. I added a local HTTPS Git check to verify repository access before the next run starts."
     },
     {
       "name": "mig-conn-shark",
@@ -205,53 +216,37 @@
       "name": "mig-node-tool",
       "instance_id": 4255,
       "branch": "migration/node-tool",
-      "head_sha": "126c5eb0fc",
+      "head_sha": "2a899bd7e9",
       "env_id": "01643a52-b386-49b0-a4bb-34353be4f5fc",
       "thread_id": "orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
-      "status": "running",
+      "status": "idle",
       "coordinator_run_status": "completed",
-      "root_disk_pct": "34%",
+      "root_disk_pct": "33%",
       "inner_pool_pct": "57%",
       "owned_families": [
         "cluster",
         "tool",
         "node"
       ],
-      "active_families": [
-        "node"
-      ],
-      "active_operations": [
-        "node.role_relocate"
-      ],
-      "running_subagents": [
-        {
-          "id": "node:delegated-task:command:mcp:b0dcfb4f-1bf1-4b6f-83e7-e2f1f3281c7d:delegate-task:96738ba4-cb2e-4936-b905-c207aca73622",
-          "title": "Wave 13 \u2014 Finish Node Role Relocate",
-          "status": "running",
-          "families": [
-            "node"
-          ],
-          "operations": [
-            "node.role_relocate"
-          ]
-        }
-      ],
-      "completed_subagents_count": 42,
-      "summary": "locked** on PHP admission, durable worker binding, stock terminal settlement, and a live paired proof. Node remains **9/12 proven** while Role Relocate continues.  The completed worktree was removed. Disk use is **34% on `/`** and **57% on `/srv/inner-pool`**."
+      "active_families": [],
+      "active_operations": [],
+      "running_subagents": [],
+      "completed_subagents_count": 43,
+      "summary": "th slices. Integration passed `git diff --check`, and both worktrees were removed. Disk use is **34% on `/`** and **57% on `/srv/inner-pool`**.  `node.add` is unchanged pending the synthetic Darwin acceptance decision. Cluster and Tool approvals remain intact."
     },
     {
       "name": "mig-instance-fleet",
       "instance_id": 4257,
       "branch": "migration/instance-fleet",
-      "head_sha": "e5a5aa4d5b",
+      "head_sha": "171607dfc7",
       "env_id": "2393c89f-51ab-4173-b8d3-e6cee1a2a047",
       "thread_id": "orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "status": "running",
       "coordinator_run_status": "running",
-      "root_disk_pct": "58%",
-      "inner_pool_pct": "59%",
+      "root_disk_pct": "59%",
+      "inner_pool_pct": "58%",
       "owned_families": [
         "fleet",
         "gateway"
@@ -264,7 +259,7 @@
       ],
       "running_subagents": [],
       "completed_subagents_count": 33,
-      "summary": "attempts stopped during fixture staging. I fixed two launcher bugs: the fixture overwrote the stock source revision, and the launcher lacked read access to the private inventory. The retry is running with the stock revision and inventory permissions preserved."
+      "summary": "t Swamp workflow. Its stock leg fails the SSH-backed host observation before public rollback admission. I\u2019ve added a diagnostic that reports the failed assertion without exposing fixture data. The Conn Server diagnostic rerun is using the nested Gateway first."
     }
   ],
   "in_progress_families": {
@@ -274,7 +269,7 @@
       "thread_url": "conn://thread/b18a7665-0877-44da-9b37-571b11ab2b8e/orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
       "activity": "/root/database_publish",
       "status": "running",
-      "updated_at": "2026-12-03T00:11:04Z"
+      "updated_at": "2026-12-03T00:14:47Z"
     },
     "gateway": {
       "instance": "mig-instance-fleet",
@@ -282,39 +277,23 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Coordinator active on migration/instance-fleet",
       "status": "running",
-      "updated_at": "2026-12-03T00:11:04Z"
+      "updated_at": "2026-12-03T00:14:47Z"
     },
     "instance": {
-      "instance": "mig-instance-deploy",
-      "branch": "migration/instance-deploy",
-      "thread_url": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
-      "activity": "Coordinator active on migration/instance-deploy",
+      "instance": "mig-instance-shark",
+      "branch": "migration/instance",
+      "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
+      "activity": "Coordinator active on migration/instance",
       "status": "running",
-      "updated_at": "2026-12-03T00:11:04Z"
-    },
-    "node": {
-      "instance": "mig-node-tool",
-      "branch": "migration/node-tool",
-      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
-      "activity": "Wave 13 \u2014 Finish Node Role Relocate",
-      "status": "running",
-      "updated_at": "2026-12-03T00:11:04Z"
-    },
-    "process": {
-      "instance": "mig-process-schedule",
-      "branch": "migration/process-schedule",
-      "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
-      "activity": "Coordinator active on migration/process-schedule",
-      "status": "running",
-      "updated_at": "2026-12-03T00:11:04Z"
+      "updated_at": "2026-12-03T00:14:47Z"
     },
     "schedule": {
       "instance": "mig-process-schedule",
       "branch": "migration/process-schedule",
       "thread_url": "conn://thread/fffc849a-b5c9-4e20-96cc-2f2233f694f5/orch-47db8ab6-5e62-48e2-8b16-3a0cd6d7fb8d",
-      "activity": "Coordinator active on migration/process-schedule",
+      "activity": "Read-only Container Schedules blocker re-review",
       "status": "running",
-      "updated_at": "2026-12-03T00:11:04Z"
+      "updated_at": "2026-12-03T00:14:47Z"
     }
   },
   "in_progress_operations": {
@@ -339,7 +318,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Coordinator active on migration/instance-fleet",
       "status": "running",
-      "updated_at": "2026-12-03T00:11:04Z"
+      "updated_at": "2026-12-03T00:14:47Z"
     },
     "instance.complete": {
       "instance": "mig-instance-shark",
@@ -382,15 +361,6 @@
       "branch": "migration/instance-deploy",
       "activity": "Active in ledger",
       "status": "in_progress"
-    },
-    "node.role_relocate": {
-      "instance": "mig-node-tool",
-      "family": "node",
-      "branch": "migration/node-tool",
-      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
-      "activity": "Wave 13 \u2014 Finish Node Role Relocate",
-      "status": "running",
-      "updated_at": "2026-12-03T00:11:04Z"
     }
   },
   "family_reviews": {

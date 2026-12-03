@@ -22,7 +22,7 @@ jobs:
         run: |
           set -eu
           ulimit -c 0
-          test "$(df -P / | awk 'NR == 2 {sub(/%/, "", $5); print $5}')" -lt 80
+          test "$(df -P / | awk 'NR == 2 {sub(/%/, "", $5); print $5}')" -lt 75
           verdict="$(timeout --kill-after=10s 180s /home/orbit/instance-phase1/driver start "$FIXTURE" setup 2>/dev/null)"
           test "$verdict" = "incus_stopped kept_fleet tunnel_seed no_qualifying_freeze"
           printf '%s\n' "incus_stopped kept_fleet tunnel_seed no_qualifying_freeze"
@@ -46,7 +46,7 @@ jobs:
         run: |
           set -eu
           ulimit -c 0
-          test "$(df -P / | awk 'NR == 2 {sub(/%/, "", $5); print $5}')" -lt 80
+          test "$(df -P / | awk 'NR == 2 {sub(/%/, "", $5); print $5}')" -lt 75
           verdict="$(timeout --kill-after=10s 900s /home/orbit/instance-phase1/driver start "$FIXTURE" request-and-poll 2>/dev/null)"
           test "$verdict" = "http_202 kind_start succeeded php_owner owned_wake_slot bound_parent_and_target"
           printf '%s\n' "http_202 kind_start succeeded php_owner owned_wake_slot bound_parent_and_target"
@@ -70,7 +70,7 @@ jobs:
         run: |
           set -eu
           ulimit -c 0
-          test "$(df -P / | awk 'NR == 2 {sub(/%/, "", $5); print $5}')" -lt 80
+          test "$(df -P / | awk 'NR == 2 {sub(/%/, "", $5); print $5}')" -lt 75
           verdict="$(timeout --kill-after=10s 180s /home/orbit/instance-phase1/driver start "$FIXTURE" observe 2>/dev/null)"
           test "$verdict" = "incus_running units_active_idle key_in_tmpfs marker_absent inner_guests_running doctor_healthy nodes_online fleet_ready fence_released"
           printf '%s\n' "incus_running units_active_idle key_in_tmpfs marker_absent inner_guests_running doctor_healthy nodes_online fleet_ready fence_released"

@@ -1,0 +1,60 @@
+id: 5d4fe06e-8ced-405c-b500-e8d672511901
+name: instance-start-ordinary-boot-components
+version: 1
+description: Compare the stock start phase and signed boot components on disposable stopped ordinary guests.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^ifp-start-[a-f0-9]{12}$'}
+  required: [fixture]
+jobs:
+- name: paired
+  steps:
+  - name: stock
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "ordinary-start-stock-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: timeout -k 10 210 "/home/orbit/orbit-start-proof/$FIXTURE/ordinary-gateway" stock
+  - name: signed
+    dependsOn: [{step: stock, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "ordinary-start-signed-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: timeout -k 10 210 "/home/orbit/orbit-start-proof/$FIXTURE/ordinary-gateway" signed
+  - name: assert-ordinary-boot
+    dependsOn: [{step: signed, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.stock.outputs.stdout.trim() == "booted drop-in active-idle enabled-only marker-removed" && steps.signed.outputs.stdout.contains("signed-boot-receipts=14") && steps.signed.outputs.stdout.contains(steps.stock.outputs.stdout.trim())'
+      message: Check stopped boot effects and correlated executor replies in both guests.
+      severity: high
+- name: cleanup
+  dependsOn: [{job: paired, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}]
+  steps:
+  - name: cleanup
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "ordinary-start-cleanup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: timeout -k 10 60 "/home/orbit/orbit-start-proof/$FIXTURE/ordinary-gateway" cleanup
+  - name: assert-cleanup
+    dependsOn: [{step: cleanup, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.cleanup.outputs.stdout.trim() == "guest-leftovers=0"'
+      message: Require both proof guests and their ACLs to be absent.
+      severity: high
