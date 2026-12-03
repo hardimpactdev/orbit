@@ -56,6 +56,19 @@ jobs:
               request -w '\n%{http_code}' -X PATCH -H 'Content-Type: application/json' -H "Idempotency-Key: $name" \
                 -d '{"domain":"new.parity.test"}' "$url/routes/1"
             }
+            # Hold the target's publication lock until the running replay returns.
+            fx target -- timeout 45 bash -ec '
+              exec 9>/etc/caddy/.orbit-publish.lock
+              flock -x 9
+              touch /run/route-replay-held
+              until test -e /run/route-replay-release; do sleep .1; done
+            ' >/dev/null &
+            publication_lock=$!
+            for attempt in {1..100}; do
+              if fx target -- test -e /run/route-replay-held; then break; fi
+              sleep .1
+            done
+            fx target -- test -e /run/route-replay-held
             response=$(submit)
             status=$(tail -n1 <<<"$response")
             test "$status" = 202 || { jq -c '{status: $status, error: .error.code}' --arg status "$status" <<<"$(sed '$d' <<<"$response")"; exit 1; }
@@ -66,11 +79,15 @@ jobs:
             assert_replay() {
               local response expected=$1
               response=$(submit)
-              test "$(tail -n1 <<<"$response")" = 202
-              sed '$d' <<<"$response" | jq -e --argjson id "$id" --arg expected "$expected" '
-                .data.id == $id and
-                (.data.status == $expected)
-              ' >/dev/null
+              local status body
+              status=$(tail -n1 <<<"$response")
+              body=$(sed '$d' <<<"$response")
+              if [[ $status != 202 ]] || ! jq -e --argjson id "$id" --arg expected "$expected" '
+                .data.id == $id and .data.status == $expected
+              ' <<<"$body" >/dev/null; then
+                jq -c --arg http "$status" --arg expected "$expected"                   '{http: $http, phase: $expected, status: .data.status, error: .error.code}' <<<"$body" >&2
+                return 1
+              fi
             }
             deadline=$((SECONDS + 120))
             while (( SECONDS < deadline )); do
@@ -78,8 +95,13 @@ jobs:
               [[ $running == queued ]] || break
               sleep .1
             done
-            test "$running" = running
+            if [[ $running != running ]]; then
+              jq -c '{phase: "await-running", status: .data.status, error: .data.error_code}' <<<"$(request "$url/operations/$id")" >&2
+              exit 1
+            fi
             assert_replay running
+            fx target -- touch /run/route-replay-release
+            wait "$publication_lock"
             while (( SECONDS < deadline )); do
               show=$(request "$url/operations/$id")
               if jq -e '.data.status | IN("succeeded","failed","cancelled","interrupted")' <<<"$show" >/dev/null; then break; fi
