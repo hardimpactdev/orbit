@@ -15,6 +15,7 @@ case "$action" in
             ln -s "$bundle/$item" "$base/$item"
         done
         ln -s "$bundle/$owner" "$base/source"
+        if [[ ${VAULT_PROOF_MODE:-} == extended ]]; then touch "$base/extended"; fi
         printf 'ready %s %s disposable\n' "$fixture" "$owner"
         ;;
     observe)

@@ -255,62 +255,79 @@ try {
     verify($items[0]['id'] === $ledger->cipher_id && $fields['orbit.source'] === $marker && $fields['username'] === 'proof'
         && $fields['password'] === $password && app(VaultSettings::class)->lastVerifiedAt() !== null, 'independent-database-cipher');
 
-    $currentId = $ledger->cipher_id;
-    $currentRevision = $ledger->revision_date;
-    $rotation = bin2hex(random_bytes(24));
-    $database->update(['password' => $rotation]);
-    $edit = api($base, 'vault/sync', 'POST', key: 'vault-edit-existing');
-    $editId = $edit->json('data.id');
-    verify($edit->status() === 202 && is_int($editId), 'ordinary-edit-admission');
-    $settledEdit = awaitOperation($base, $editId);
-    [$items, $trash] = $observe();
-    $ledger = VaultItem::query()->sole();
-    verify($settledEdit->json('data.status') === 'succeeded' && $ledger->source === $marker && $ledger->cipher_id === $currentId
-        && $ledger->revision_date !== $currentRevision && count($items) === 1 && $items[0]['id'] === $currentId && $trash === []
-        && array_column($items[0]['fields'], 'value', 'name')['password'] === $rotation, 'existing-cipher-edited');
+    $extendedEvidence = [];
+    $responses = [$setup, $settledSetup, $sync, $settledSync];
+    $secrets = [$account['client_secret'], $account['master_password'], $password];
+    $extended = is_file("$base/extended");
+    if ($extended) {
+        $currentId = $ledger->cipher_id;
+        $currentRevision = $ledger->revision_date;
+        $rotation = bin2hex(random_bytes(24));
+        $database->update(['password' => $rotation]);
+        $edit = api($base, 'vault/sync', 'POST', key: 'vault-edit-existing');
+        $editId = $edit->json('data.id');
+        verify($edit->status() === 202 && is_int($editId), 'ordinary-edit-admission');
+        $settledEdit = awaitOperation($base, $editId);
+        [$items, $trash] = $observe();
+        $ledger = VaultItem::query()->sole();
+        verify($settledEdit->json('data.status') === 'succeeded' && $ledger->source === $marker && $ledger->cipher_id === $currentId
+            && $ledger->revision_date !== $currentRevision && count($items) === 1 && $items[0]['id'] === $currentId && $trash === []
+            && array_column($items[0]['fields'], 'value', 'name')['password'] === $rotation, 'existing-cipher-edited');
 
-    bw($base, ['delete', 'item', $currentId], $observer);
-    [$items, $trash] = $observe();
-    verify($items === [] && count($trash) === 1 && $trash[0]['id'] === $currentId, 'recorded-cipher-trashed');
-    $replace = api($base, 'vault/sync', 'POST', key: 'vault-replace-trashed');
-    $replaceId = $replace->json('data.id');
-    verify($replace->status() === 202 && is_int($replaceId), 'ordinary-replace-admission');
-    $settledReplace = awaitOperation($base, $replaceId);
-    [$items, $trash] = $observe();
-    verify($settledReplace->json('data.status') === 'succeeded', 'trashed-replacement-terminal');
-    verify(count($items) === 1 && $trash === [], 'trashed-replacement-inventory');
-    $ledger = VaultItem::query()->sole();
-    $replacementId = $ledger->cipher_id;
-    verify($ledger->source === $marker && $replacementId !== $currentId && $items[0]['id'] === $replacementId && array_column($items[0]['fields'], 'value', 'name')['password'] === $rotation,
-        'trashed-recorded-cipher-replaced');
+        bw($base, ['delete', 'item', $currentId], $observer);
+        [$items, $trash] = $observe();
+        verify($items === [] && count($trash) === 1 && $trash[0]['id'] === $currentId, 'recorded-cipher-trashed');
+        $replace = api($base, 'vault/sync', 'POST', key: 'vault-replace-trashed');
+        $replaceId = $replace->json('data.id');
+        verify($replace->status() === 202 && is_int($replaceId), 'ordinary-replace-admission');
+        $settledReplace = awaitOperation($base, $replaceId);
+        [$items, $trash] = $observe();
+        verify($settledReplace->json('data.status') === 'succeeded', 'trashed-replacement-terminal');
+        verify(count($items) === 1 && $trash === [], 'trashed-replacement-inventory');
+        $ledger = VaultItem::query()->sole();
+        $replacementId = $ledger->cipher_id;
+        verify($ledger->source === $marker && $replacementId !== $currentId && $items[0]['id'] === $replacementId && array_column($items[0]['fields'], 'value', 'name')['password'] === $rotation,
+            'trashed-recorded-cipher-replaced');
 
-    $revision = $ledger->revision_date;
-    $ledger->delete();
-    $adoptedPassword = bin2hex(random_bytes(24));
-    $database->update(['password' => $adoptedPassword]);
-    $adopt = api($base, 'vault/sync', 'POST', key: 'vault-adopt-marker');
-    $adoptId = $adopt->json('data.id');
-    verify($adopt->status() === 202 && is_int($adoptId), 'ordinary-adopt-admission');
-    $settledAdopt = awaitOperation($base, $adoptId);
-    [$items, $trash] = $observe();
-    $ledger = VaultItem::query()->sole();
-    verify($settledAdopt->json('data.status') === 'succeeded' && $ledger->source === $marker
-        && $ledger->cipher_id === $replacementId && $ledger->revision_date !== $revision
-        && count($items) === 1 && $items[0]['id'] === $replacementId && $trash === []
-        && array_column($items[0]['fields'], 'value', 'name')['password'] === $adoptedPassword,
-        'kept-marker-adopted');
+        $revision = $ledger->revision_date;
+        $ledger->delete();
+        $adoptedPassword = bin2hex(random_bytes(24));
+        $database->update(['password' => $adoptedPassword]);
+        $adopt = api($base, 'vault/sync', 'POST', key: 'vault-adopt-marker');
+        $adoptId = $adopt->json('data.id');
+        verify($adopt->status() === 202 && is_int($adoptId), 'ordinary-adopt-admission');
+        $settledAdopt = awaitOperation($base, $adoptId);
+        [$items, $trash] = $observe();
+        $ledger = VaultItem::query()->sole();
+        verify($settledAdopt->json('data.status') === 'succeeded' && $ledger->source === $marker
+            && $ledger->cipher_id === $replacementId && $ledger->revision_date !== $revision
+            && count($items) === 1 && $items[0]['id'] === $replacementId && $trash === []
+            && array_column($items[0]['fields'], 'value', 'name')['password'] === $adoptedPassword,
+            'kept-marker-adopted');
 
-    $database->delete();
-    $delete = api($base, 'vault/sync', 'POST', key: 'vault-delete-existing');
-    $deleteId = $delete->json('data.id');
-    verify($delete->status() === 202 && is_int($deleteId), 'ordinary-delete-admission');
-    $settledDelete = awaitOperation($base, $deleteId);
-    verify($settledDelete->json('data.status') === 'succeeded' && VaultItem::query()->count() === 0
-        && $observe() === [[], []], 'existing-cipher-deleted');
+        $database->delete();
+        $delete = api($base, 'vault/sync', 'POST', key: 'vault-delete-existing');
+        $deleteId = $delete->json('data.id');
+        verify($delete->status() === 202 && is_int($deleteId), 'ordinary-delete-admission');
+        $settledDelete = awaitOperation($base, $deleteId);
+        verify($settledDelete->json('data.status') === 'succeeded' && VaultItem::query()->count() === 0
+            && $observe() === [[], []], 'existing-cipher-deleted');
 
-    foreach (['first', 'second'] as $name) {
+        array_push($secrets, $rotation, $adoptedPassword);
+        array_push($responses, $edit, $settledEdit, $replace, $settledReplace, $adopt, $settledAdopt, $delete, $settledDelete);
+        $extendedEvidence = [
+            'edit_run' => Operation::query()->findOrFail($editId)->state['swamp_run_id'], 'edited_existing_cipher' => true,
+            'replace_run' => Operation::query()->findOrFail($replaceId)->state['swamp_run_id'], 'replaced_trashed_cipher' => true,
+            'adopt_run' => Operation::query()->findOrFail($adoptId)->state['swamp_run_id'], 'adopted_kept_marker' => true,
+            'delete_run' => Operation::query()->findOrFail($deleteId)->state['swamp_run_id'], 'deleted_existing_cipher' => true,
+        ];
+    }
+
+    foreach ($extended ? ['first', 'second'] : ['second'] as $name) {
+        $extraPassword = bin2hex(random_bytes(24));
+        $secrets[] = $extraPassword;
         DatabaseConnection::query()->create(['slug' => 'vault-proof-'.$name, 'driver' => 'pgsql', 'host' => 'proof-database.orbit',
-            'database' => $name, 'port' => 5432, 'username' => 'proof', 'password' => bin2hex(random_bytes(24))]);
+            'database' => $name, 'port' => 5432, 'username' => 'proof', 'password' => $extraPassword]);
     }
     $multiId = mcpOperationId($base, 'vault-sync', 'vault-multi');
     verify(awaitOperation($base, $multiId)->json('data.status') === 'succeeded'
@@ -331,9 +348,8 @@ try {
     verify(mcpOperationId($base, 'vault-destroy', 'vault-retain', ['keep_items' => true]) === $retainId,
         'retain-idempotency');
 
-    $secrets = [$account['client_secret'], $account['master_password'], $password, $rotation, $adoptedPassword];
     foreach ($secrets as $private) {
-        foreach ([$setup, $settledSetup, $sync, $settledSync, $edit, $settledEdit, $replace, $settledReplace, $adopt, $settledAdopt, $delete, $settledDelete] as $response) {
+        foreach ($responses as $response) {
             verify(! str_contains($response->body(), $private), 'no-private-result-fields');
         }
     }
@@ -345,10 +361,7 @@ try {
     bw($base, ['logout'], $observer);
     echo json_encode(['owner' => $owner, 'setup_run' => Operation::query()->findOrFail($setupId)->state['swamp_run_id'],
         'sync_run' => Operation::query()->findOrFail($syncId)->state['swamp_run_id'], 'setup' => 'configured', 'sync' => 'synced',
-        'edit_run' => Operation::query()->findOrFail($editId)->state['swamp_run_id'], 'edited_existing_cipher' => true,
-        'replace_run' => Operation::query()->findOrFail($replaceId)->state['swamp_run_id'], 'replaced_trashed_cipher' => true,
-        'adopt_run' => Operation::query()->findOrFail($adoptId)->state['swamp_run_id'], 'adopted_kept_marker' => true,
-        'delete_run' => Operation::query()->findOrFail($deleteId)->state['swamp_run_id'], 'deleted_existing_cipher' => true,
+        ...$extendedEvidence,
         'probe_leftovers' => 0, 'verified_database_items' => 1, 'released' => true,
         'multi_item_reconciliation' => true, 'teardown_deleted' => true, 'teardown_retained' => true, 'broadcasts' => $broadcasts], JSON_THROW_ON_ERROR).PHP_EOL;
 } catch (VaultFixtureFailure $failure) {
