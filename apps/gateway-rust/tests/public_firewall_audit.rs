@@ -106,6 +106,59 @@ impl Gateway {
 }
 
 #[tokio::test]
+async fn analytics_and_metrics_refuse_multipart_before_admission() {
+    let mut gateway = Gateway::start().await;
+    sqlx::raw_sql(
+        "CREATE TABLE node_roles (node_id INTEGER, role TEXT, status TEXT);
+         INSERT INTO node_roles VALUES (1,'gateway','active');
+         CREATE TABLE instances (id INTEGER, node_id INTEGER, source_layout TEXT, branch_override TEXT);
+         INSERT INTO instances VALUES (1,1,'checkout',NULL);
+         ALTER TABLE nodes ADD COLUMN architecture TEXT DEFAULT 'x86_64';
+         ALTER TABLE nodes ADD COLUMN user TEXT DEFAULT 'orbit';
+         ALTER TABLE nodes ADD COLUMN ssh_host_fingerprint TEXT;",
+    )
+    .execute(&mut gateway.db)
+    .await
+    .unwrap();
+
+    let mut unexpected = Vec::new();
+    for (method, path) in [
+        ("POST", "/api/v1/instances/1/analytics"),
+        ("DELETE", "/api/v1/instances/1/analytics"),
+        ("POST", "/api/v1/metrics"),
+        ("DELETE", "/api/v1/metrics"),
+        ("PUT", "/api/v1/metrics/exporters/1"),
+        ("DELETE", "/api/v1/metrics/exporters/1"),
+    ] {
+        // PHP-FPM can consume multipart before the Unix handoff. The media type survives.
+        let mut client = gateway.connect().await;
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Orbit-Ingress-Peer: 127.0.0.1\r\n\
+             Content-Type: multipart/form-data; boundary=fixture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(3), client.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        let status = response.lines().next().unwrap();
+        if !status.starts_with("HTTP/1.1 415 ")
+            && !(status.starts_with("HTTP/1.1 422 ")
+                && response.to_lowercase().contains("multipart"))
+        {
+            unexpected.push(format!("{method} {path}: {status}"));
+        }
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM operations")
+        .fetch_one(&mut gateway.db)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    assert!(unexpected.is_empty(), "{unexpected:?}");
+}
+
+#[tokio::test]
 async fn late_project_merge_evidence_cannot_admit_an_operation() {
     let mut gateway = Gateway::start().await;
     sqlx::raw_sql(
