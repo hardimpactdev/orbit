@@ -1532,15 +1532,6 @@ async fn carried_approval_commits(
     group: &GroupRow,
     head: &str,
 ) -> laravel::Result<Vec<String>> {
-    let has_final_review = tx
-        .query("select 1 from tasks where parent_id = ? and type = 'final_review' limit 1")
-        .bind(group.id)
-        .scalar::<i64>()
-        .await?
-        .is_some();
-    if has_final_review {
-        return Ok(Vec::new());
-    }
     let Some(check) = tx
         .query(
             "select tc.id, tc.task_id, tc.kind, tc.status, tc.commit_sha, tc.merge_facts,
@@ -1557,6 +1548,50 @@ async fn carried_approval_commits(
     else {
         return Ok(Vec::new());
     };
+    carried_approval_for_check(tx, group.id, group.handoffs_gated, &check).await
+}
+
+pub(super) async fn has_carried_approval(
+    tx: &mut AnyTransaction<'_>,
+    group_id: i64,
+    handoffs_gated: bool,
+    check_id: i64,
+) -> laravel::Result<bool> {
+    let Some(check) = tx
+        .query(
+            "select id, task_id, kind, status, commit_sha, merge_facts,
+                    review_receipt_operation_id, review_receipt,
+                    approval_carried_from_check_id, pr_text_operation_id
+             from task_checks where id = ?",
+        )
+        .bind(check_id)
+        .select_one_as::<CheckRow>()
+        .await?
+    else {
+        return Ok(false);
+    };
+    Ok(
+        !carried_approval_for_check(tx, group_id, handoffs_gated, &check)
+            .await?
+            .is_empty(),
+    )
+}
+
+async fn carried_approval_for_check(
+    tx: &mut AnyTransaction<'_>,
+    group_id: i64,
+    handoffs_gated: bool,
+    check: &CheckRow,
+) -> laravel::Result<Vec<String>> {
+    let has_final_review = tx
+        .query("select 1 from tasks where parent_id = ? and type = 'final_review' limit 1")
+        .bind(group_id)
+        .scalar::<i64>()
+        .await?
+        .is_some();
+    if has_final_review {
+        return Ok(Vec::new());
+    }
     if check.kind != "handoff" || check.status != "passed" || check.commit_sha.is_none() {
         return Ok(Vec::new());
     }
@@ -1568,7 +1603,7 @@ async fn carried_approval_commits(
                and json_extract(input, '$.subtask') = ?
              order by id desc limit 1",
         )
-        .bind(group.id)
+        .bind(group_id)
         .bind(check.task_id)
         .select_one_as::<ReviewerTurnRow>()
         .await?
@@ -1618,7 +1653,7 @@ async fn carried_approval_commits(
     {
         return Ok(Vec::new());
     }
-    if group.handoffs_gated {
+    if handoffs_gated {
         let handoffs = tx
             .query(
                 "select receipt from task_handoffs
@@ -1740,7 +1775,7 @@ async fn carried_approval_commits(
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_else(|| json!({}));
         let props = json!({
-            "task_group_id": group.id,
+            "task_group_id": group_id,
             "check_id": check.id,
             "commit": check.commit_sha,
             "source_check_id": source.id,
@@ -1757,7 +1792,7 @@ async fn carried_approval_commits(
               (log_name, description, subject_type, subject_id, properties, request_id, command, status, created_at, updated_at)
               values ('tasks', 'approval carried', 'App\Models\Task', ?, ?, ?, 'task:check', 'completed', ?, ?)",
         )
-        .bind(group.id)
+        .bind(group_id)
         .bind(crate::php_json::encode(&props))
         .bind(uuid::Uuid::new_v4().to_string())
         .bind(&now)

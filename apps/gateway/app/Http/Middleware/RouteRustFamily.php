@@ -64,6 +64,8 @@ final readonly class RouteRustFamily
             'task:dependency-merge' => ['tasks', 'tasks.dependency_merge'],
             'task:pr-ready' => ['tasks', 'tasks.pr_ready'],
             'task:pr-merge' => ['tasks', 'tasks.pr_merge'],
+            'task:publish' => ['tasks', 'tasks.publish'],
+            'task:check' => ['tasks', 'tasks.check'],
             'proof' => ['proof', 'proof.verify'],
             'proof:pool:drain' => ['proof', 'proof.pool_drain'],
             'vault:sync' => ['vault', 'vault.sync'],

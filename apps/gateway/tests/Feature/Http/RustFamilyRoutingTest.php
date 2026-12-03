@@ -658,6 +658,8 @@ it('forwards task PR ready, PR merge, and dependency merge unchanged when tasks 
     'pr-ready' => ['pr-ready', ['head_sha' => str_repeat('a', 40), 'mode' => 'manual'], 'task:pr-ready'],
     'pr-merge' => ['pr-merge', ['head_sha' => str_repeat('a', 40)], 'task:pr-merge'],
     'dependency-merge' => ['dependency-merge', ['publish_operation_id' => 12, 'head_sha' => str_repeat('a', 40)], 'task:dependency-merge'],
+    'publish' => ['publish', ['check' => 15], 'task:publish'],
+    'check' => ['check', ['phase' => 'handoff'], 'task:check'],
 ]);
 
 it('forwards database server creation input unchanged', function (string $driver): void {

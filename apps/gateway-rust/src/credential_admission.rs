@@ -135,6 +135,17 @@ pub(crate) enum Operation {
         group: i64,
         head_sha: String,
     },
+    TaskPublish {
+        group: i64,
+        check: Option<i64>,
+        pull_request:
+            Option<crate::families::conn_tasks::task_publish_check_admission::PublishPullRequest>,
+    },
+    TaskCheck {
+        group: i64,
+        subtask: i64,
+        phase: String,
+    },
     TaskSync {
         group: i64,
     },
@@ -464,6 +475,38 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 .await
             }
             Operation::TaskPrMerge { .. } => Ok(invalid()),
+            Operation::TaskPublish {
+                group,
+                check,
+                pull_request,
+            } if group > 0 => {
+                crate::families::conn_tasks::task_publish_check_admission::commit_publish(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    group,
+                    check,
+                    pull_request,
+                )
+                .await
+            }
+            Operation::TaskPublish { .. } => Ok(invalid()),
+            Operation::TaskCheck {
+                group,
+                subtask,
+                phase,
+            } if group > 0 && subtask > 0 => {
+                crate::families::conn_tasks::task_publish_check_admission::commit_check(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    group,
+                    subtask,
+                    phase,
+                )
+                .await
+            }
+            Operation::TaskCheck { .. } => Ok(invalid()),
             Operation::TaskSync { group } => {
                 crate::families::conn_tasks::task_sync_admission::commit(
                     &request.request_id,

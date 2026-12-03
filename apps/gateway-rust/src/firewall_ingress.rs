@@ -246,6 +246,8 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
                     "dependency-merge",
                     "pr-ready",
                     "pr-merge",
+                    "publish",
+                    "check",
                 ][..],
             ),
             (
