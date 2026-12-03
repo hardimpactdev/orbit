@@ -232,8 +232,7 @@ fn retains(rule: &RuleRow, desired: &[crate::firewall_desired::DesiredRule]) -> 
     })
 }
 
-/// The Operation's input as RemoveFirewallRuleAction records it (without PHP's Swamp `firewall.ssh`, which the engine
-/// does not read).
+/// The Operation's input as RemoveFirewallRuleAction records it.
 pub fn intent(rule: &RuleRow, node: i64, caller: i64, retain: bool) -> Value {
     json!({"rule_id": rule.id, "node_id": node, "label": rule.label, "action": rule.action, "source": rule.source,
         "protocol": rule.protocol, "port": rule.port, "caller_node_id": caller,

@@ -459,7 +459,7 @@ An executor with the `route` family reports these features (`orbit_executor_rout
 
 ### The firewall family
 
-Every managed Linux Node enables the family, with or without a role, once the pinned agent is `0.16.0` or later, so each one reports `ufw.ensure_rule` and `ufw.rule.list` and a firewall order never finds a Node without them ([Where it runs](#where-it-runs)). The Node has ufw from its base packages (`NodeBootstrapPackageCatalog::forNode`, installed and enabled by `node:add`).
+Every managed Linux Node enables the family, with or without a role, once the pinned agent is `0.16.0` or later, so a running executor reports `ufw.ensure_rule` and `ufw.rule.list`. Firewall admission requires a current report listing `ufw.ensure_rule` ([Where it runs](#where-it-runs)). The Node has ufw from its base packages (`NodeBootstrapPackageCatalog::forNode`, installed and enabled by `node:add`).
 
 `ufw.ensure_rule` has two forms. An input that names any tuple field (`route`, `interface_in`, `interface_out`, `destination` or `position`) takes the exact form.
 

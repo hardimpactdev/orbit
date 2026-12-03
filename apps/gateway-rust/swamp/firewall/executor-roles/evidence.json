@@ -1,0 +1,115 @@
+{
+  "instance": 4306,
+  "workflow": "firewall-executor-roles",
+  "candidate": "5770498e16",
+  "executables": {
+    "orbit-agent": "de04dee08a8243ddb9bddef596d7d7fb168effd24820a88a6715f4df7f2f2274",
+    "orbit-gateway": "7faab7ffca9a8b69bf65c987f72f4f6eeeefa6cfa40fe84cbfdcabc595ed485d"
+  },
+  "runs": {
+    "gateway": {
+      "id": "697a6a7e-6f45-4c7f-91db-6cbca06560d0",
+      "status": "succeeded",
+      "observations": [
+        "gateway php allow 48441 operation=2 succeeded",
+        "gateway php deny 48442 operation=3 succeeded",
+        "gateway php remove 48441 operation=4 succeeded",
+        "gateway php remove 48442 operation=5 succeeded",
+        "gateway php allow no_report 409 unchanged",
+        "gateway php deny no_report 409 unchanged",
+        "gateway php remove no_report 409 unchanged",
+        "gateway php allow unsupported 409 unchanged",
+        "gateway php deny unsupported 409 unchanged",
+        "gateway php remove unsupported 409 unchanged",
+        "gateway rust allow 48441 operation=2 succeeded",
+        "gateway rust deny 48442 operation=3 succeeded",
+        "gateway rust remove 48441 operation=4 succeeded",
+        "gateway rust remove 48442 operation=5 succeeded",
+        "gateway rust allow no_report 409 unchanged",
+        "gateway rust deny no_report 409 unchanged",
+        "gateway rust remove no_report 409 unchanged",
+        "gateway rust allow unsupported 409 unchanged",
+        "gateway rust deny unsupported 409 unchanged",
+        "gateway rust remove unsupported 409 unchanged"
+      ]
+    },
+    "vpn": {
+      "id": "54217d49-b467-440f-8f6f-5c72974ad9dc",
+      "status": "succeeded",
+      "observations": [
+        "vpn php allow 48441 operation=2 succeeded",
+        "vpn php deny 48442 operation=3 succeeded",
+        "vpn php remove 48441 operation=4 succeeded",
+        "vpn php remove 48442 operation=5 succeeded",
+        "vpn php allow no_report 409 unchanged",
+        "vpn php deny no_report 409 unchanged",
+        "vpn php remove no_report 409 unchanged",
+        "vpn php allow unsupported 409 unchanged",
+        "vpn php deny unsupported 409 unchanged",
+        "vpn php remove unsupported 409 unchanged",
+        "vpn rust allow 48441 operation=2 succeeded",
+        "vpn rust deny 48442 operation=3 succeeded",
+        "vpn rust remove 48441 operation=4 succeeded",
+        "vpn rust remove 48442 operation=5 succeeded",
+        "vpn rust allow no_report 409 unchanged",
+        "vpn rust deny no_report 409 unchanged",
+        "vpn rust remove no_report 409 unchanged",
+        "vpn rust allow unsupported 409 unchanged",
+        "vpn rust deny unsupported 409 unchanged",
+        "vpn rust remove unsupported 409 unchanged"
+      ]
+    },
+    "app-dev": {
+      "id": "3cd124fb-9c1e-4c72-9a41-3953856e74b8",
+      "status": "succeeded",
+      "observations": [
+        "app-dev php allow 48441 operation=2 succeeded",
+        "app-dev php deny 48442 operation=3 succeeded",
+        "app-dev php remove 48441 operation=4 succeeded",
+        "app-dev php remove 48442 operation=5 succeeded",
+        "app-dev php allow no_report 409 unchanged",
+        "app-dev php deny no_report 409 unchanged",
+        "app-dev php remove no_report 409 unchanged",
+        "app-dev php allow unsupported 409 unchanged",
+        "app-dev php deny unsupported 409 unchanged",
+        "app-dev php remove unsupported 409 unchanged",
+        "app-dev rust allow 48441 operation=2 succeeded",
+        "app-dev rust deny 48442 operation=3 succeeded",
+        "app-dev rust remove 48441 operation=4 succeeded",
+        "app-dev rust remove 48442 operation=5 succeeded",
+        "app-dev rust allow no_report 409 unchanged",
+        "app-dev rust deny no_report 409 unchanged",
+        "app-dev rust remove no_report 409 unchanged",
+        "app-dev rust allow unsupported 409 unchanged",
+        "app-dev rust deny unsupported 409 unchanged",
+        "app-dev rust remove unsupported 409 unchanged"
+      ]
+    },
+    "roleless": {
+      "id": "a0197ec9-19cc-4bbb-ae43-b591b26894e9",
+      "status": "succeeded",
+      "observations": [
+        "roleless php allow 48441 operation=2 succeeded",
+        "roleless php deny 48442 operation=3 succeeded",
+        "roleless php remove 48441 operation=4 succeeded",
+        "roleless php remove 48442 operation=5 succeeded",
+        "roleless php allow no_report 409 unchanged",
+        "roleless php deny no_report 409 unchanged",
+        "roleless php remove no_report 409 unchanged",
+        "roleless php allow unsupported 409 unchanged",
+        "roleless php deny unsupported 409 unchanged",
+        "roleless php remove unsupported 409 unchanged",
+        "roleless rust allow 48441 operation=2 succeeded",
+        "roleless rust deny 48442 operation=3 succeeded",
+        "roleless rust remove 48441 operation=4 succeeded",
+        "roleless rust remove 48442 operation=5 succeeded",
+        "roleless rust allow no_report 409 unchanged",
+        "roleless rust deny no_report 409 unchanged",
+        "roleless rust remove no_report 409 unchanged",
+        "roleless rust allow unsupported 409 unchanged",
+        "roleless rust deny unsupported 409 unchanged",
+        "roleless rust remove unsupported 409 unchanged"
+      ]
+    }
+  }
+}

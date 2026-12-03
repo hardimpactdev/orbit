@@ -6,6 +6,7 @@ namespace App\Actions\Operations;
 
 use App\Domain\Engine\Engine;
 use App\Domain\Engine\RustLocalOperation;
+use App\Domain\Firewall\FirewallEngineFlow;
 use App\Domain\Instances\Power\ExecutorFence;
 use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Nodes\PeerConfigurationFence;
@@ -30,7 +31,7 @@ final readonly class ExpireOperationAction
             return $operation;
         }
         $deadline = OperationRunBudgets::deadline($operation);
-        if ($operation->status->terminal() || $deadline === null || $deadline->isFuture() || ! DirectOperation::owns($operation) || Engine::requiresReceipt($operation)) {
+        if ($operation->status->terminal() || $deadline === null || $deadline->isFuture() || (! DirectOperation::owns($operation) && ! FirewallEngineFlow::owns($operation)) || Engine::requiresReceipt($operation)) {
             return $operation;
         }
 
@@ -68,7 +69,7 @@ final readonly class ExpireOperationAction
                 'current_step' => null, 'failed_step' => $step, 'state' => $state,
                 'result' => [...($current->result ?? []), 'error_code' => 'operation.timed_out'],
             ]);
-            $projection = app(DirectOperation::class)->projection($current);
+            $projection = DirectOperation::owns($current) ? app(DirectOperation::class)->projection($current) : null;
             if ($projection instanceof DirectOperationTimeout) {
                 $projection->timedOut($current);
             }
@@ -215,7 +216,7 @@ final readonly class ExpireOperationAction
                 return $current;
             }
             app(DirectOperation::class)->assertRun($current, $runId);
-            $projection = app(DirectOperation::class)->projection($current);
+            $projection = DirectOperation::owns($current) ? app(DirectOperation::class)->projection($current) : null;
             if ($current->error_code === 'operation.timed_out' && $projection instanceof DirectOperationLateResult) {
                 $projection->late($current, $status, $result, $run);
             }

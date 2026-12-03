@@ -5,7 +5,7 @@ description: Restore or build what the Gateway Pest suite needs before the API c
 runs:
   using: composite
   steps:
-    - name: Set the firewall dependency cache directory
+    - name: Set the Deno dependency cache directory
       shell: bash
       run: echo "DENO_DIR=$RUNNER_TEMP/gateway-tests-deno" >> "$GITHUB_ENV"
     - name: Cache Gateway test dependencies
@@ -55,15 +55,14 @@ runs:
         with open(os.environ['GITHUB_PATH'], 'a') as output:
             output.write(str(binary.parent) + '\n')
         PYTHON
-    - name: Cache firewall Deno dependencies
+    - name: Cache Gateway Deno dependencies
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ env.DENO_DIR }}
-        key: gateway-tests-deno-${{ runner.os }}-${{ runner.arch }}-2.9.8-${{ hashFiles('swamp/deno.lock', 'swamp/extensions/behaviors/operations/firewall/**', 'swamp/extensions/behaviors/_lib/**') }}
-    - name: Warm firewall imports
-      working-directory: swamp
+        key: gateway-tests-deno-${{ runner.os }}-${{ runner.arch }}-2.9.8-${{ hashFiles('apps/gateway/tests/Support/RouteDestroyExpressions.ts') }}
+    - name: Warm route workflow imports
       shell: bash
-      run: deno cache --no-lock extensions/behaviors/operations/firewall/firewall_test.ts
+      run: deno cache --no-lock apps/gateway/tests/Support/RouteDestroyExpressions.ts
     - name: Cache pinned Caddy download
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:

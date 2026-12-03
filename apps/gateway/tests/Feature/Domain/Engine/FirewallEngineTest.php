@@ -11,6 +11,7 @@ use App\Domain\Operations\OperationStatus;
 use App\Domain\Shared\LifecycleStatus;
 use App\Infrastructure\AgentView\WebSocketClient;
 use App\Infrastructure\Swamp\SwampConnection;
+use App\Jobs\Operations\ReconcileSwampOperations;
 use App\Jobs\Operations\StartAdmittedSwampRun;
 use App\Models\FirewallRule;
 use App\Models\Node;
@@ -141,7 +142,6 @@ it('starts a firewall allow on the state machine, signs one ufw.ensure_rule step
 
     expect($operation->state['swamp_run_id'])->toBe('engine-'.$operation->id)
         ->and($this->bus->starts)->toBe([$operation->id])
-
         ->and(OperationEngineStep::query()->where('operation_id', $operation->id)->pluck('name')->all())->toBe(['ensure-0']);
 
     app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $operation->id]);
@@ -326,7 +326,7 @@ it('fails a step whose order cannot be made instead of trying it again', functio
 
 it('nudges an Operation whose start was lost, and leaves one that waits on its own deadline', function (): void {
     $operation = ($this->allow)();
-    app(Engine::class)->nudgeIfStalled($operation);
+    app()->call([new ReconcileSwampOperations, 'handle']);
     expect($this->bus->nudges)->toHaveCount(1);
 
     app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $operation->id]);

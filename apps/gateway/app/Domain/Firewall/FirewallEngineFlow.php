@@ -32,6 +32,11 @@ final readonly class FirewallEngineFlow implements EngineDefinition
 
     public function __construct(private FirewallIntentProjection $projection) {}
 
+    public static function owns(Operation $operation): bool
+    {
+        return isset(self::Binding[$operation->kind]) && Engine::owns($operation);
+    }
+
     public function requireExecutor(int $node): void
     {
         $report = app(NodeReadBus::class)->capabilities($node, hrtime(true) / 1e9 + 2);

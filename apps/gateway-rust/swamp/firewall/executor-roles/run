@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# One isolated target with a real executor and UFW. Run inside a staged nested-gateway.
+set -euo pipefail
+export FX_ROOT="$BUNDLE/runs" FX_FIREWALL_ROLE="$ROLE" FX_FIREWALL_PARITY_BACKEND="$BACKEND" FX_ENGINE_KINDS=''
+export PATH="$BUNDLE/artifacts/bin:$PATH" LD_LIBRARY_PATH="$BUNDLE/artifacts/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+name="$FIXTURE-$ROLE-$BACKEND"
+fx() { bash "$BUNDLE/fixture/fx" "$1" "$name" "${@:2}"; }
+trap 'fx down >/dev/null' EXIT
+[[ $(fx up) == "ready $name" ]]
+[[ $(fx target -- readlink /proc/self/ns/net) != "$(readlink /proc/self/ns/net)" ]]
+dir=$(fx path)
+db="$dir/gateway.sqlite"
+url=http://10.231.0.1:18431/api/v1
+request() { fx in -- curl --noproxy '*' -sS --max-time 15 -H 'Accept: application/json' "$@"; }
+post() {
+    request -w '\n%{http_code}' -H 'Content-Type: application/json' -d "{\"port\":\"$3\",\"protocol\":\"tcp\",\"source\":\"10.231.0.1\"}" "$url/nodes/$1/firewall-rules/$2"
+}
+sql() { sqlite3 -batch "$db" "$1"; }
+mutate() {
+    local verb=$1 port=$2 response id terminal
+    response=$(post 2 "$verb" "$port")
+    [[ ${response##*$'\n'} == 202 ]] || { jq -c '.error' <<<"${response%$'\n'*}" >&2; return 1; }
+    id=$(jq -er '.data.id' <<<"${response%$'\n'*}")
+    for _ in {1..100}; do
+        terminal=$(request "$url/operations/$id")
+        case $(jq -r '.data.status' <<<"$terminal") in succeeded) break ;; failed|cancelled|interrupted) break ;; esac
+        sleep .2
+    done
+    jq -e --arg kind "firewall.$verb" '.data | .kind==$kind and .status=="succeeded"' <<<"$terminal" >/dev/null
+    [[ $(sql "SELECT action||':'||status FROM operation_engine_steps WHERE operation_id=$id") == ufw.ensure_rule:done ]]
+    [[ $(sql "SELECT coalesce(json_extract(state,'$.engine.owner'),'php') FROM operations WHERE id=$id AND json_type(state,'$.engine')='object' AND json_type(state,'$.swamp_start') IS NULL") == "$BACKEND" ]]
+    echo "$ROLE $BACKEND $verb $port operation=$id succeeded"
+}
+rule_lines() { fx target -- ufw status numbered; }
+mutate allow 48441
+grep -Eq '48441/tcp +ALLOW IN +10\.231\.0\.1' <<<"$(rule_lines)"
+mutate deny 48442
+grep -Eq '48442/tcp +DENY IN +10\.231\.0\.1' <<<"$(rule_lines)"
+for port in 48441 48442; do
+    mutate remove "$port"
+    if grep -Fq "$port/tcp" <<<"$(rule_lines)"; then exit 1; fi
+done
+[[ $(sql "SELECT count(*) FROM firewall_rules WHERE node_id=2 AND port IN ('48441','48442')") == 0 ]]
+
+# Node 4 has no executor. A synthetic report in this fixture's private bus covers a live report without the primitive.
+sql "INSERT INTO firewall_rules(node_id,action,source,protocol,port,status,created_at,updated_at) VALUES (4,'allow','10.231.0.1','tcp','48443','active',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
+snapshot() {
+    sql "SELECT * FROM firewall_rules ORDER BY id; SELECT id,kind,status,state FROM operations ORDER BY id; SELECT * FROM rust_firewall_starts ORDER BY operation_id;"
+}
+before=$(snapshot)
+for reason in no_report unsupported; do
+    if [[ $reason == unsupported ]]; then
+        fx in -- env SPIKE_NATS_SEED_FILE="$dir/keys/user" SPIKE_NATS_URL=nats://10.231.0.1:14222 \
+            "$BUNDLE/artifacts/orbit-gateway" bus:publish '$KV.NODES.n4' "report-$name" <<< '{"actions":[]}' >/dev/null
+    fi
+    for verb in allow deny remove; do
+        port=48444
+        [[ $verb != remove ]] || port=48443
+        response=$(post 4 "$verb" "$port")
+        [[ ${response##*$'\n'} == 409 ]]
+        jq -e --arg reason "$reason" '.error.code=="firewall.executor_unavailable" and .error.details.reason==$reason' <<<"${response%$'\n'*}" >/dev/null
+        [[ $(snapshot) == "$before" ]]
+        echo "$ROLE $BACKEND $verb $reason 409 unchanged"
+    done
+done

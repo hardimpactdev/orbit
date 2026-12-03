@@ -48,7 +48,7 @@ git -C "$checkout" archive HEAD apps/gateway packages/php-sdk | run tar -xf - -C
     --exclude='*.env*' --exclude='apps/gateway/storage' --exclude='apps/gateway/bootstrap/cache/*.php'
 tar -C "$(dirname "$vendor")" -cf - "$(basename "$vendor")" | run tar -xf - -C "$bundle/artifacts/php/apps/gateway"
 tar -C pkg-root -cf - . | run tar -xf - -C "$bundle/artifacts/pkg-root"
-tar -C "$swamp_dir" -cf - fixture firewall/parity-gateway | run tar -xf - -C "$bundle"
+tar -C "$swamp_dir" -cf - fixture firewall/parity-gateway firewall/executor-roles | run tar -xf - -C "$bundle"
 put "$bundle/artifacts/nats-server" 755 "$archive/nats-server"
 put "$bundle/artifacts/orbit-gateway" 755 "$binary"
 put "$bundle/artifacts/orbit-agent" 755 "$executor"
@@ -73,4 +73,6 @@ run bash -euc '
 for operation in allow deny remove; do
     put "$bundle/repo/workflows/workflow-core-firewall-$operation-paired.yaml" 644 "$swamp_dir/firewall/$operation/proof.yaml"
 done
+sed -nE '/^name = "orbit-agent"$/{n;s/^version = "([^"]+)"$/\1/p;q;}' "$checkout/apps/agent/Cargo.toml" | run tee "$bundle/artifacts/agent-version" >/dev/null
+put "$bundle/repo/workflows/workflow-firewall-executor-roles.yaml" 644 "$swamp_dir/firewall/executor-roles/proof.yaml"
 complete=true

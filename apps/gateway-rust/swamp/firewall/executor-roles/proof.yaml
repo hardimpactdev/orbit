@@ -1,0 +1,40 @@
+id: afe3178d-0616-41d3-bdd1-1efbdefb200d
+name: firewall-executor-roles
+description: Exercise both public Gateway writers against a managed Linux executor with the selected role.
+version: 1
+tags: {proof: firewall}
+inputs:
+  type: object
+  properties:
+    bundle: {type: string}
+    fixture: {type: string, pattern: '^[a-z0-9][a-z0-9-]{0,16}$'}
+    role: {type: string, enum: [gateway, vpn, app-dev, roleless]}
+  required: [bundle, fixture, role]
+  additionalProperties: false
+jobs:
+- name: firewall
+  steps:
+  - name: PHP and Rust
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "firewall-role-" + inputs.role + "-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          BUNDLE: '${{ inputs.bundle }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          ROLE: '${{ inputs.role }}'
+        run: |
+          set -eu
+          for backend in php rust; do
+            BACKEND="$backend" bash "$BUNDLE/firewall/executor-roles/run"
+          done
+          echo "both writers passed"
+  - name: Verify both writers
+    dependsOn: [{step: PHP and Rust, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["PHP and Rust"].outputs.stdout.trim().endsWith("both writers passed")'
+      message: Each writer must converge the rules and refuse both unavailable executors without recording work.
+      severity: high

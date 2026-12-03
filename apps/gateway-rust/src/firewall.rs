@@ -16,8 +16,7 @@
 //! before the Form Request: a malformed key is a 422; a key this kind already has replays that Operation with a 202 when the
 //! fingerprint matches, else 409 `operation.idempotency_conflict`; a new key is stored on the Operation it admits.
 //!
-//! Not reproduced (see README): key aliases (no firewall path makes one), the top-level JSON inspector, the role and managed rules among the protected entries (only 22, the
-//! public SSH port and the VPN port), and the Swamp SSH intent (`input.firewall.ssh`).
+//! Every write requires a current capability report listing the firewall primitive, including a protected-access skip.
 
 use std::net::SocketAddr;
 

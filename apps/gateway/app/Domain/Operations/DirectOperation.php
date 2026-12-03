@@ -459,8 +459,7 @@ final readonly class DirectOperation
     private function record(Operation $operation, array $data, array $result): Operation
     {
         $operation->refresh();
-        if (! self::owns($operation) && ! (isset(FirewallEngineFlow::Binding[$operation->kind])
-            && isset($operation->state['engine']))) {
+        if (! self::owns($operation) && ! FirewallEngineFlow::owns($operation)) {
             throw new ResourceOperationException('operation.direct_invalid', 'A declared direct Swamp intent is required.', 422);
         }
         $this->assertRun($operation, ValidatedData::string($data['run_id']));

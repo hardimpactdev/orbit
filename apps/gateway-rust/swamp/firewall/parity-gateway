@@ -13,15 +13,6 @@ export VIEW_COMPILED_PATH="$D/storage/framework/views"
 export LOG_CHANNEL=stderr CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database ORBIT_DOCUMENT_CLEANUP_RUNTIME="$D/documents"
 # Use the same address for the Gateway identity and its bus. All addresses are private to the fixture.
 sqlite3 "$DB_DATABASE" "UPDATE nodes SET wireguard_ip='10.231.0.1' WHERE id=1"
-# PHP captures the SSH identity at admission even when the signed engine will execute the rule.
-ssh-keygen -q -t ed25519 -N '' -f "$D/keys/fixture-ssh"
-read -r key_type host_key _ <"$D/keys/fixture-ssh.pub"
-export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat "$D/keys/fixture-ssh.pub")"
-sqlite3 "$DB_DATABASE" "
-    UPDATE nodes SET user='orbit', ssh_host_key_type='$key_type', ssh_host_key='$host_key' WHERE id IN (1,2);
-    INSERT INTO node_roles(node_id,role,status,created_at,updated_at)
-      VALUES (1,'swamp','active',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
-"
 php -r 'require "vendor/autoload.php"; use App\Infrastructure\Engine\NatsCredentials as N; $seed=N::newSeed(); file_put_contents($argv[1],$seed); file_put_contents($argv[2],N::userSeed($seed,"gateway"));' "$D/keys/account" "$D/keys/user"
 export ORBIT_NATS_SEED="$(cat "$D/keys/account")" ORBIT_NATS_PORT=14222 SPIKE_NATS_SEED_FILE="$D/keys/user"
 launch() { local name=$1; shift; setsid "$@" </dev/null >"$D/$name.log" 2>&1 & }

@@ -48,7 +48,11 @@ chown -R root:root "$M/etc/ufw" "$M/etc/default/ufw" "$M/usr/sbin/ufw" "$M/usr/l
 install -m 0755 "$AGENT" "$M/usr/local/bin/orbit-agent"
 mkdir -p "$M/etc/orbit/executor" "$M/var/lib/orbit/executor"
 install -m 0644 "$PUB" "$M/etc/orbit/executor/gateway.pub"
-printf 'firewall\n' >"$M/etc/orbit/executor/enabled"
+if [[ -f $E/enabled ]]; then
+    install -m 0644 "$E/enabled" "$M/etc/orbit/executor/enabled"
+else
+    printf 'firewall\n' >"$M/etc/orbit/executor/enabled"
+fi
 printf '2\n' >"$M/etc/orbit/executor/node"
 printf '16\n' >"$M/etc/orbit/executor/restore-threads"
 printf '{"url":"nats://10.231.0.1:14222"}\n' >"$M/etc/orbit/executor/nats.json"

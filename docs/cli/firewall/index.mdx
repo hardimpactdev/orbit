@@ -175,7 +175,7 @@ Every command accepts `--json` and requires `--node` with a numeric Node ID. In 
 
 ## Error codes
 
-The CLI validates the port, source, and protocol before it sends a request. Orbit returns admission errors. A failure while applying appears in the Operation's history. If execution stops before the final check, the final Operation reports `operation.native_failed`. The rule stays visible as `failed`; [`firewall:list --json`](/cli/firewall/list) shows its recorded failed step and error code.
+The CLI validates the port, source, and protocol before it sends a request. Orbit returns admission errors. A failure while applying appears in the Operation's history. The Operation records a failed executor step and its error code. The rule stays visible as `failed`; [`firewall:list --json`](/cli/firewall/list) shows its recorded failed step and error code.
 
 | Error code | Meaning |
 | --- | --- |
@@ -193,10 +193,9 @@ The CLI validates the port, source, and protocol before it sends a request. Orbi
 | `firewall.rule_ambiguous` | More than one rule matches the removal; `details.matches` lists them. |
 | `firewall.protected_port` | A deny, with any source, would cover SSH, recovery SSH, WireGuard, or a managed role port. |
 | `firewall.backend_inactive` | UFW is inactive on the Node. |
-| `firewall.platform_unsupported` | The Node is not a Linux Node. macOS is refused before SSH and before a rule is stored. |
+| `firewall.platform_unsupported` | The Node is not a Linux Node. Orbit refuses macOS before recording a rule. |
 | `firewall.apply_failed`, `firewall.verify_failed` | UFW did not accept the rule, or the check did not find its lines in the required order. |
 | `firewall.remove_failed`, `firewall.remove_verify_failed` | UFW did not remove the rule or the verification still found it. |
-| `firewall.node_unreachable` | The Gateway could not reach the Node over SSH. |
 
 ## Why it works this way
 

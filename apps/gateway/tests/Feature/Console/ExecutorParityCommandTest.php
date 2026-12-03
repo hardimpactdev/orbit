@@ -283,12 +283,12 @@ function parityFrozenRead(string $sudo, ?string $incus, string $part = 'Frozen',
 {
     $bin = sys_get_temp_dir().'/parity-bin-'.bin2hex(random_bytes(4));
     mkdir($bin);
-    foreach (['sh', 'true', 'grep', 'cut', 'sha256sum', 'printf'] as $tool) {
+    foreach (['sh', 'true', 'grep', 'cut', 'printf'] as $tool) {
         symlink((string) (new ExecutableFinder)->find($tool), "{$bin}/{$tool}");
     }
     file_put_contents("{$bin}/sudo", "#!/bin/sh\n{$sudo}\n");
     chmod("{$bin}/sudo", 0755);
-    foreach (['incus' => $incus, 'systemctl' => $systemctl] as $tool => $script) {
+    foreach (['sha256sum' => 'exit 1', 'incus' => $incus, 'systemctl' => $systemctl] as $tool => $script) {
         if ($script !== null) {
             file_put_contents("{$bin}/{$tool}", "#!/bin/sh\n{$script}\n");
             chmod("{$bin}/{$tool}", 0755);

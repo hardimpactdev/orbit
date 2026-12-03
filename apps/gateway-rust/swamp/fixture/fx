@@ -41,6 +41,11 @@ up)
         *) die "unknown firewall parity backend" ;;
     esac
     cp "$A/gateway.sqlite" "$E/gateway.sqlite" && sqlite3 "$E/gateway.sqlite" <"$HERE/fixtures.sql" || die "database"
+    if [[ -n ${FX_FIREWALL_ROLE:-} ]]; then
+        case "$FX_FIREWALL_ROLE" in gateway|vpn|app-dev|roleless) ;; *) die "unknown role" ;; esac
+        php "$HERE/../firewall/executor-roles/enable.php" "$A/php/apps/gateway" "$E/gateway.sqlite" "$FX_FIREWALL_ROLE" \
+            "$(cat "$A/agent-version")" >"$E/enabled" || die "executor install intent"
+    fi
     mkdir -m 0700 "$E/keys" "$E/nats"
     # A test key of this fixture only: the Gateway's libsodium secret key and the public half the executor pins.
     openssl genpkey -algorithm ED25519 -outform DER -out "$E/keys/gateway.der" 2>/dev/null || die "key"
@@ -50,7 +55,7 @@ up)
     cat >"$E/env.sh" <<ENV
 export DB_DATABASE=$E/gateway.sqlite SPIKE_NATIVE_DB=$E/native.sqlite B=${FX_GATEWAY_BIN:-$A/orbit-gateway}
 export SPIKE_PKG_ROOT=$A/pkg-root SPIKE_NATS_BIN=$A/nats-server SPIKE_AGENT_BIN=$A/orbit-agent SPIKE_TARGET_SCRIPT=$HERE/target.sh
-export SPIKE_HTTP_HOST=127.0.0.1 SPIKE_HTTP_PORT=18431 ORBIT_ENGINE_KINDS=firewall.allow,firewall.deny,firewall.remove
+export SPIKE_HTTP_HOST=127.0.0.1 SPIKE_HTTP_PORT=18431 ORBIT_ENGINE_KINDS=${FX_ENGINE_KINDS-firewall.allow,firewall.deny,firewall.remove}
 export FX_FIREWALL_PARITY_BACKEND=${FX_FIREWALL_PARITY_BACKEND:-}
 export ORBIT_HOME=$E
 # The bus of this fixture runs, so the Gateway role intends its NATS port, as PHP decides from a configured seed
