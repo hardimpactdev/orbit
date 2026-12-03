@@ -1,7 +1,7 @@
 {
-  "run_id": "c39335cd-8e02-4232-af99-2a2603b50fc5",
+  "run_id": "dd8f5cf2-5f5d-4855-bbe3-c4db38098b44",
   "workflow": "database-server-terminal-pass-through",
-  "candidate_head": "840e4cd6ac",
+  "candidate_head": "a3f24945af",
   "comparison": {
     "admission": {
       "candidate": "rust",
@@ -15,8 +15,8 @@
     },
     "matched": true,
     "operation_ids": {
-      "php": 574,
-      "rust": 576
+      "php": 594,
+      "rust": 596
     },
     "reverb_frames_per_runtime": 5,
     "scenario": "connection-destroy",
