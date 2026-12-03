@@ -127,6 +127,8 @@
       ansible.builtin.assert: { that: exporters | length == 1, quiet: true }
     - { name: Add the exporter, ansible.builtin.import_tasks: tasks/exporter.yml }
   handlers:
+    - name: Reload systemd after retiring exporter files
+      ansible.builtin.systemd: { daemon_reload: true }
     - name: Reload exporter Caddy
       ansible.builtin.systemd: { name: caddy, state: reloaded }
 - name: Prometheus

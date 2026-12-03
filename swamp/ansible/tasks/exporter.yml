@@ -47,10 +47,9 @@
   ansible.builtin.file: { path: "{{ item.path }}", state: absent }
   loop: "{{ exporter.service.files | selectattr('ensure', 'equalto', 'absent') | list }}"
   loop_control: { label: "{{ item.path }}" }
-  register: retired_files
-- name: Reload systemd after retiring exporter files
-  ansible.builtin.systemd: { daemon_reload: true }
-  when: retired_files is changed
+  notify: Reload systemd after retiring exporter files
+- name: Apply exporter unit removals before starting services
+  ansible.builtin.meta: flush_handlers
 - name: Start exporters, restarting them when their files changed
   ansible.builtin.systemd:
     name: "{{ item.service }}"
