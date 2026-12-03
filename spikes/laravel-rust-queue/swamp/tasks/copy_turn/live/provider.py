@@ -1,6 +1,8 @@
 """A deterministic Responses endpoint for the real guest Codex process."""
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import os
+import time
 from pathlib import Path
 
 
@@ -44,9 +46,13 @@ class Provider(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
+        if os.environ.get("COPY_TURN_PROOF_MODE") == "timeout":
+            time.sleep(95)
         for sequence, (name, data) in enumerate(events):
             self.wfile.write(f"event: {name}\ndata: ".encode() +
                              json.dumps({"type": name, "sequence_number": sequence, **data}).encode() + b"\n\n")
+        self.wfile.flush()
+        Path("/home/agent/turn-fixture/provider-completed").touch()
 
 
 HTTPServer(("127.0.0.1", 49188), Provider).serve_forever()

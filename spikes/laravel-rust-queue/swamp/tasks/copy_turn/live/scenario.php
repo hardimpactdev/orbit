@@ -48,6 +48,16 @@ if ($action === 'capability') {
 }
 
 $fixture = json_decode(file_get_contents($base.'/fixture.json'), true, flags: JSON_THROW_ON_ERROR);
+if ($fixture['mode'] === 'timeout') {
+    // Exercise the real 60-second minimum through both workers without waiting an hour.
+    Illuminate\Support\Facades\DB::unprepared(<<<'SQL'
+        CREATE TRIGGER proof_copy_turn_bound AFTER INSERT ON operations
+        WHEN NEW.kind = 'tasks.copy_turn'
+        BEGIN
+            UPDATE operations SET input = json_set(input, '$.turn.seconds', 60) WHERE id = NEW.id;
+        END
+        SQL);
+}
 foreach ([
     [209, 'proof-gateway', '10.45.0.1', 'gateway'],
     [210, 'proof-app-dev', '10.45.0.2', 'app-dev'],

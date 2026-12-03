@@ -82,7 +82,12 @@ async fn finish(
 ) -> laravel::Result<()> {
     let (timeout, asked) = flags;
     let sent = step.first_order_expires_ms.is_some() && output(step)["declined"] != true;
-    let run = result["run_id"].as_str();
+    // Stock's bounded wait has no run receipt when cut. Leave the thread for the next turn to settle.
+    let run = if timeout {
+        None
+    } else {
+        result["run_id"].as_str()
+    };
     let ended = !sent
         || (run.is_some()
             && run_over(&result)
@@ -93,36 +98,46 @@ async fn finish(
         && ended
         && result["settings_match"] == true
         && (result["run_status"] == "completed" || asked);
-    let error = if succeeded {
-        Value::Null
-    } else if timeout {
-        json!("tasks.turn_timeout")
-    } else if asked {
-        json!("tasks.copy_question_unstopped")
-    } else if result["pending"] == true {
-        json!("tasks.copy_question_unread")
-    } else if ended && sent {
-        json!("tasks.turn_failed")
-    } else {
-        json!("tasks.copy_turn_failed")
-    };
     state["engine"]["receipt_plan"]["steps"] = Value::Null;
     state["engine"]["receipt_publication"] = Value::Null;
     state["engine"]["receipt_journal"] = Value::Null;
     state["engine"]["finished_ms"] = json!(engine::now_ms());
     // When cancellation leaves an unverified run, keep a failed turn result for the stock
     // earlier-turn reconciliation. A cancelled result is never used to update the thread.
+    let thought_level = spec["options"].as_array().and_then(|options| {
+        options
+            .iter()
+            .find(|option| option["id"] == "thought_level")
+            .and_then(|option| option["value"].as_str())
+            .filter(|value| !value.is_empty())
+    });
+    let mut turn = json!({
+        "state": if asked && !timeout { "asking_for_input" } else if succeeded { "done" } else { "failed" },
+        "sent":sent, "launched":run.is_some(), "ended":ended,
+        "t3_thread_id":spec["thread_id"], "run_id":run,
+        "provider_instance":spec["provider"], "model":spec["model"],
+        "questions":[], "settled":[], "spent":[], "transcript":[], "usage":result["usage"],
+        "sealed_result":result["sealed_result"],
+    });
+    if let Some(thought_level) = thought_level {
+        turn["thought_level"] = json!(thought_level);
+    }
+    if !succeeded {
+        turn["error_code"] = json!(if timeout {
+            "tasks.turn_timeout"
+        } else if asked {
+            "tasks.copy_question_unstopped"
+        } else if result["pending"] == true {
+            "tasks.copy_question_unread"
+        } else if ended && sent {
+            "tasks.turn_failed"
+        } else {
+            "tasks.copy_turn_failed"
+        });
+    }
     state["engine"]["receipt_outcome"] = json!({
         "status": if succeeded { "succeeded" } else if cancel && ended { "cancelled" } else { "failed" },
-        "turn": {
-            "state": if asked { "asking_for_input" } else if succeeded { "done" } else { "failed" }, "error_code":error,
-            "sent":sent, "launched":run.is_some(), "ended":ended,
-            "t3_thread_id":spec["thread_id"], "run_id":run,
-            "provider_instance":spec["provider"], "model":spec["model"],
-            "thought_level":spec["options"]["thought_level"], "questions":[], "settled":[],
-            "spent":[], "transcript":[], "usage":result["usage"],
-            "sealed_result":result["sealed_result"],
-        },
+        "turn": turn,
     });
     engine::change(tx, row.id, false, "state=?, current_step=null", vec![state]).await
 }
@@ -206,7 +221,16 @@ async fn advance(id: i64) -> laravel::Result<()> {
             } else {
                 prior.clone()
             };
-            let work = if (!send_done && ending && send.first_order_expires_ms.is_none())
+            // Wait out any in-flight dispatch order before releasing the fence for a bound cut.
+            let publication_pending = !send_done
+                && state["engine"]["receipt_publication"]["step"] == SEND
+                && state["engine"]["receipt_publication"]["expires_ms"]
+                    .as_i64()
+                    .is_some_and(|expires| now < expires);
+            let work = if timed_out && publication_pending {
+                None
+            } else if timed_out
+                || (!send_done && ending && send.first_order_expires_ms.is_none())
                 || (send_done
                     && (send.first_order_expires_ms.is_none() || output(send)["declined"] == true))
                 || (send_done && run_over(&result))
@@ -237,7 +261,7 @@ async fn advance(id: i64) -> laravel::Result<()> {
                         (started + duration * 1_000).min(deadline),
                     ))
                 }
-            } else if (ending || asked)
+            } else if (row.cancel_requested_at.is_some() || asked)
                 && result["run_id"].is_string()
                 && matches!(stop.status.as_str(), "pending" | "sent")
             {
