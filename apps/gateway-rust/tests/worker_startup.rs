@@ -51,3 +51,35 @@ async fn worker_requires_an_existing_gateway_database_and_a_readable_bus_seed() 
     );
     assert!(!socket.exists());
 }
+
+#[test]
+fn managed_listener_launcher_executes_without_private_credentials_or_php_providers() {
+    let dir = tempdir().unwrap();
+    // Intercept only the final exec and service account lookup. Boot the real Gateway.
+    let probe = dir.path().join("probe.php");
+    std::fs::write(&probe, r#"<?php
+function posix_getpwnam($name) { return ['uid' => 1000]; }
+function pcntl_exec($file, $argv, $env) {
+    foreach (['ORBIT_EXECUTOR_SIGNING_KEY','APP_KEY','SPIKE_NATS_SEED_FILE','ORBIT_NATS_SEED',
+        'ORBIT_RUST_CADDY_PROVIDER','ORBIT_RUST_BROADCAST_PROJECTOR','ORBIT_RUST_EXECUTOR_PROOF_PROVIDER'] as $name) {
+        if (array_key_exists($name, $env)) { exit(5); }
+    }
+    exit($argv === ['serve'] && isset($env['ORBIT_RUST_LISTEN_SOCKET'], $env['ORBIT_RUST_ENGINE_SOCKET']) ? 0 : 6);
+}"#).unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let status = Command::new("php")
+        .current_dir(root.join("../gateway"))
+        .args(["-d", "disable_functions=pcntl_exec,posix_getpwnam", "-d"])
+        .arg(format!("auto_prepend_file={}", probe.display()))
+        .arg(root.join("../../swamp/ansible/files/gateway-web/orbit-gateway-rust-start.php"))
+        .arg("serve")
+        .env("RUNTIME_DIRECTORY", dir.path())
+        .env("ORBIT_EXECUTOR_SIGNING_KEY", "fixture")
+        .env("ORBIT_NATS_SEED", "fixture")
+        .env("ORBIT_RUST_EXECUTOR_PROOF_PROVIDER", "fixture")
+        .env("ORBIT_RUST_DIRECT_BROADCAST", "true")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(!dir.path().join("nats.seed").exists());
+}

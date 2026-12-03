@@ -94,10 +94,23 @@ async fn public(
     body: Bytes,
     id: String,
 ) -> Response {
-    let input = PublicInput::from_http(&headers, &uri, body);
     let method = match command {
         ServerCommand::Close => laravel::axum::http::Method::PATCH,
         ServerCommand::Destroy => laravel::axum::http::Method::DELETE,
+    };
+    let input = match PublicInput::from_http(&headers, &uri, body) {
+        Ok(input) => input,
+        Err(answer) => {
+            return CommandAudit::refuse_unparsed(
+                command.command(),
+                &id,
+                peer,
+                &method,
+                &uri,
+                answer,
+            )
+            .await;
+        }
     };
     let audit =
         match CommandAudit::start_for(command.command(), &id, peer, &method, &uri, &input.fields)

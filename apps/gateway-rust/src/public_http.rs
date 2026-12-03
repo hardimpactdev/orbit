@@ -74,28 +74,71 @@ pub struct PublicInput {
 }
 
 impl PublicInput {
-    pub fn from_http(headers: &HeaderMap, uri: &Uri, bytes: Bytes) -> Self {
-        let media = headers
-            .get("content-type")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let body = if media.contains("/json") || media.contains("+json") {
-            serde_json::from_slice(&bytes).unwrap_or_default()
-        } else if media.split(';').next() == Some("application/x-www-form-urlencoded") {
-            crate::read_audit::query_values(std::str::from_utf8(&bytes).ok()).unwrap_or_default()
-        } else {
-            Value::Null
-        };
-        let mut fields = body.as_object().cloned().unwrap_or_default();
-        if let Ok(Value::Object(query)) = crate::read_audit::query_values(uri.query()) {
+    pub fn from_http(headers: &HeaderMap, uri: &Uri, bytes: Bytes) -> Result<Self, Answer> {
+        let mut fields = parse_body(headers, &bytes)?;
+        if let Value::Object(query) =
+            crate::read_audit::query_values(uri.query()).map_err(|reason| {
+                error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "validation.failed",
+                    "The request data is invalid.",
+                    json!({"query":[reason]}),
+                )
+            })?
+        {
             for (name, value) in query {
                 fields.entry(name).or_insert(value);
             }
         }
         let mut fields = Value::Object(fields);
         clean(&mut fields);
-        Self { bytes, fields }
+        Ok(Self { bytes, fields })
+    }
+}
+
+/// Parse the formats the public Gateway can forward losslessly. PHP may consume
+/// multipart bytes before forwarding, so even an empty multipart body is refused.
+pub(crate) fn parse_body(headers: &HeaderMap, bytes: &[u8]) -> Result<Map<String, Value>, Answer> {
+    let invalid = |message: &str| {
+        error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+            "The request data is invalid.",
+            json!({"body": [message]}),
+        )
+    };
+    let mut types = headers.get_all("content-type").iter();
+    let media = types
+        .next()
+        .map(|value| value.to_str())
+        .transpose()
+        .map_err(|_| invalid("The request content type is invalid."))?
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if types.next().is_some() || media.starts_with("multipart/") {
+        return Err(invalid("The request content type is unsupported."));
+    }
+    if bytes.is_empty() {
+        return Ok(Map::new());
+    }
+    let body = if media == "application/json" || media.ends_with("+json") {
+        unique_json(bytes).ok_or_else(|| {
+            invalid("The request body must be a valid JSON object with unique fields.")
+        })?
+    } else if media == "application/x-www-form-urlencoded" {
+        let form = std::str::from_utf8(bytes).map_err(|_| invalid("The form body is invalid."))?;
+        crate::read_audit::query_values(Some(form)).map_err(|reason| invalid(&reason))?
+    } else {
+        return Err(invalid("The request content type is unsupported."));
+    };
+    match body {
+        Value::Object(fields) => Ok(fields),
+        Value::Array(values) if values.is_empty() => Ok(Map::new()),
+        _ => Err(invalid("The request body must be a JSON object.")),
     }
 }
 
@@ -486,6 +529,31 @@ impl CommandAudit {
 
     pub fn record_input(&mut self, fields: &Value) {
         self.properties["input"] = audit_input(fields);
+    }
+
+    pub async fn refuse_input(
+        self,
+        id: &str,
+        (status, body, _): Answer,
+    ) -> laravel::axum::response::Response {
+        if let Err(error) = self.finish(None, status.as_u16(), &body).await {
+            tracing::error!(%error, "Activity completion failed");
+        }
+        crate::activity_http::respond(status, id, body)
+    }
+
+    pub async fn refuse_unparsed(
+        command: &str,
+        id: &str,
+        peer: SocketAddr,
+        method: &Method,
+        uri: &Uri,
+        answer: Answer,
+    ) -> laravel::axum::response::Response {
+        match Self::start_for(command, id, peer, method, uri, &json!({})).await {
+            Ok(audit) => audit.refuse_input(id, answer).await,
+            Err(error) => crate::activity_http::gateway_response(command, id, Err(error)),
+        }
     }
 
     pub async fn finish(self, node: Option<i64>, status: u16, body: &Value) -> laravel::Result<()> {

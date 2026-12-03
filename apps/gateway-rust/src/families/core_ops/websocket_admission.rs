@@ -301,7 +301,10 @@ async fn public_http(
                 return response;
             }
         };
-        let input = PublicInput::from_http(&headers, &uri, body);
+        let input = match PublicInput::from_http(&headers, &uri, body) {
+            Ok(input) => input,
+            Err(answer) => return audit.refuse_input(&request_id, answer).await,
+        };
         audit.record_input(&input.fields);
         let (status, body, _) = match public_admit(
             action,

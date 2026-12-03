@@ -79,24 +79,26 @@ try {
         exit(0);
     }
 
-    $signingKey = config('orbit.executor.signing_key');
-    if (! is_string($signingKey) || $signingKey === '') {
-        fwrite(STDERR, "Gateway Rust needs ORBIT_EXECUTOR_SIGNING_KEY.\n");
-        exit(1);
-    }
-    if (GatewayBus::seed() === '') {
-        fwrite(STDERR, "Gateway Rust needs ORBIT_NATS_SEED.\n");
-        exit(1);
-    }
-    if ($command === 'check-release') {
-        echo "required\n";
-        exit(0);
-    }
+    if ($command !== 'serve') {
+        $signingKey = config('orbit.executor.signing_key');
+        if (! is_string($signingKey) || $signingKey === '') {
+            fwrite(STDERR, "Gateway Rust needs ORBIT_EXECUTOR_SIGNING_KEY.\n");
+            exit(1);
+        }
+        if (GatewayBus::seed() === '') {
+            fwrite(STDERR, "Gateway Rust needs ORBIT_NATS_SEED.\n");
+            exit(1);
+        }
+        if ($command === 'check-release') {
+            echo "required\n";
+            exit(0);
+        }
 
-    $address = GatewayBus::address();
-    if ($address === null) {
-        fwrite(STDERR, "Gateway Rust needs an active Gateway WireGuard address.\n");
-        exit(1);
+        $address = GatewayBus::address();
+        if ($address === null) {
+            fwrite(STDERR, "Gateway Rust needs an active Gateway WireGuard address.\n");
+            exit(1);
+        }
     }
     $runtime = getenv('RUNTIME_DIRECTORY');
     if ($runtime === false) {
@@ -107,13 +109,14 @@ try {
         throw new RuntimeException('Gateway web worker account is missing.');
     }
 
-    $seedFile = tempnam($runtime, 'nats-');
-    if ($seedFile === false || file_put_contents($seedFile, GatewayBus::gatewaySeed(), LOCK_EX) === false
-        || ! rename($seedFile, $runtime.'/nats.seed')) {
-        throw new RuntimeException('Gateway bus credential could not be staged.');
-    }
-
-    $environment = getenv();
+    $environment = $command === 'serve'
+        ? array_intersect_key(getenv(), array_flip([
+            'PATH', 'HOME', 'ORBIT_HOME', 'NOTIFY_SOCKET', 'RUST_LOG',
+            'ORBIT_RUST_CONN_OPERATIONS_SOCKET', 'ORBIT_RUST_RECEIPT_PLANS',
+            'ORBIT_CONN_LAUNCH_RECIPIENTS', 'ORBIT_DATABASE_RECIPIENTS',
+            'ORBIT_RUST_NODE_SSH_CONTROL_NODE',
+        ]))
+        : getenv();
     // Public WebSocket admission receives ciphertext prepared by PHP and runs without the encryption keys.
     unset($environment['APP_KEY'], $environment['APP_PREVIOUS_KEYS'],
         $environment['ORBIT_RUST_BROADCAST_PROJECTOR'], $environment['ORBIT_RUST_BROADCAST_PHP'],
@@ -122,24 +125,36 @@ try {
         $environment['ORBIT_RUST_CADDY_PHP']);
     $environment = array_replace($environment, [
         'DB_DATABASE' => config()->string('database.connections.sqlite.database'),
+        'ORBIT_RUST_BUS_ENABLED' => GatewayBus::enabled() ? '1' : '0',
         'ORBIT_ENGINE_KINDS' => implode(',', config()->array('orbit.engine.kinds')),
         'ORBIT_RUST_FAMILIES' => config()->string('orbit.rust_families'),
         'ORBIT_RUST_METRICS_PACKAGE_VERSIONS' => json_encode(config('metrics.rust_package_versions'), JSON_THROW_ON_ERROR),
         'ORBIT_SWAMP_SSH_PUBLIC_KEY' => config()->string('swamp.ssh_public_key'),
         'ORBIT_RUST_ENGINE_SOCKET' => config()->string('orbit.rust_engine_socket'),
         'ORBIT_RUST_PHP_UID' => (string) $peer['uid'],
-        'ORBIT_EXECUTOR_SIGNING_KEY' => $signingKey,
-        'SPIKE_NATS_URL' => 'nats://'.$address.':'.GatewayBus::port(),
-        'SPIKE_NATS_SEED_FILE' => $runtime.'/nats.seed',
         'SPIKE_NATIVE_DB' => $runtime.'/native.sqlite',
     ]);
     if (config()->boolean('orbit.rust_direct_broadcast')) {
-        $environment['ORBIT_RUST_BROADCAST_PROJECTOR'] = __FILE__;
-        $environment['ORBIT_RUST_BROADCAST_PHP'] = PHP_BINARY;
+        $environment['ORBIT_RUST_DIRECT_BROADCAST'] = '1';
     }
     if ($command === 'serve') {
         $environment['ORBIT_RUST_LISTEN_SOCKET'] = config()->string('orbit.rust_socket');
     } else {
+        $seedFile = tempnam($runtime, 'nats-');
+        if ($seedFile === false || file_put_contents($seedFile, GatewayBus::gatewaySeed(), LOCK_EX) === false
+            || ! rename($seedFile, $runtime.'/nats.seed')) {
+            throw new RuntimeException('Gateway bus credential could not be staged.');
+        }
+
+        $environment = array_replace($environment, [
+            'ORBIT_EXECUTOR_SIGNING_KEY' => $signingKey,
+            'SPIKE_NATS_URL' => 'nats://'.$address.':'.GatewayBus::port(),
+            'SPIKE_NATS_SEED_FILE' => $runtime.'/nats.seed',
+        ]);
+        if (config()->boolean('orbit.rust_direct_broadcast')) {
+            $environment['ORBIT_RUST_BROADCAST_PROJECTOR'] = __FILE__;
+            $environment['ORBIT_RUST_BROADCAST_PHP'] = PHP_BINARY;
+        }
         $layout = $app->make(GatewayReleaseLayout::class);
         $environment['ORBIT_RUST_CADDY_PROVIDER'] = __FILE__;
         $environment['ORBIT_RUST_CADDY_PHP'] = PHP_BINARY;

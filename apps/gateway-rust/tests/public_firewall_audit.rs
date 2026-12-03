@@ -50,6 +50,7 @@ impl Gateway {
         let child = Command::new(executable)
             .arg("serve")
             .env_clear()
+            .env("SPIKE_ANALYTICS_DISABLE_GATEWAY", dir.path())
             .env("DB_DATABASE", database)
             .env("SPIKE_NATIVE_DB", dir.path().join("native.sqlite"))
             .env("ORBIT_RUST_LISTEN_SOCKET", dir.path().join("gateway.sock"))
@@ -369,4 +370,84 @@ async fn listener_finishes_the_same_activity_with_sanitized_input_and_an_ordered
             ("activity.updated".into(), "failed".into()),
         ]
     );
+}
+
+async fn assert_refused_input(path: &str, media: &str, input: &[u8]) {
+    let mut gateway = Gateway::start().await;
+    let mut stream = gateway.connect().await;
+    stream.write_all(format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Orbit-Ingress-Peer: 127.0.0.1\r\nX-Orbit-Request-Id: {REQUEST_ID}\r\nContent-Type: {media}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        input.len()).as_bytes()).await.unwrap();
+    stream.write_all(input).await.unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 422"), "{path}: {response}");
+    assert!(response.contains("validation.failed"));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM operations")
+            .fetch_one(&mut gateway.db)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM activity_log WHERE error_code='validation.failed'"
+        )
+        .fetch_one(&mut gateway.db)
+        .await
+        .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn public_listener_refuses_unparseable_input_before_admission() {
+    for (media, body) in [
+        ("multipart/form-data; boundary=example", &b""[..]),
+        ("application/octet-stream", b"x"),
+        ("application/json", br#"{"port":"#),
+        ("application/json", b"42"),
+        ("application/x-www-form-urlencoded", &[0xff]),
+    ] {
+        assert_refused_input(ALLOW, media, body).await;
+    }
+}
+
+#[tokio::test]
+async fn analytics_disable_asks_the_worker_without_spawning_php_from_serve() {
+    let gateway = Gateway::start().await;
+    std::fs::create_dir(gateway.dir.path().join("bin")).unwrap();
+    let marker = gateway.dir.path().join("spawned");
+    std::fs::write(
+        gateway.dir.path().join("bin/analytics-disable-r2-plan.php"),
+        format!(
+            "<?php touch('{}'); echo '{{\"decision\":\"stock\"}}';",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    let worker = tokio::net::UnixListener::bind(gateway.dir.path().join("evidence.sock")).unwrap();
+    let payload = serde_json::json!({"instance_id":1,"instance_node_id":1,
+        "database":gateway.dir.path().join("gateway.sqlite"),"gateway":gateway.dir.path()})
+    .to_string();
+    let mut client = gateway
+        .request("/api/v1/analytics-disable-r2", "127.0.0.1", payload.len())
+        .await;
+    client.write_all(payload.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    tokio::select! {
+        result = worker.accept() => {
+            let (mut stream, _) = result.unwrap();
+            let mut wire = vec![0; 4096];
+            let n = stream.read(&mut wire).await.unwrap();
+            assert!(wire[..n].starts_with(b"POST /engine/analytics-disable "));
+            stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await.unwrap();
+        }
+        _ = client.read_to_string(&mut response) => panic!("serve completed without calling the worker"),
+        _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("private worker call timed out"),
+    }
+    client.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 204"));
+    assert!(!marker.exists());
 }
