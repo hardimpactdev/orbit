@@ -1,0 +1,12 @@
+name: Install cargo-nextest
+description: Install the pinned Linux x86_64 nextest release without building it.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p "$RUNNER_TEMP/nextest"
+        curl --fail --silent --show-error --location --retry 3 https://get.nexte.st/0.9.105/linux \
+          | tar -xz -C "$RUNNER_TEMP/nextest" cargo-nextest
+        echo "$RUNNER_TEMP/nextest" >> "$GITHUB_PATH"

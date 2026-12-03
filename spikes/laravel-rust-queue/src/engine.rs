@@ -923,10 +923,10 @@ pub(crate) async fn on_receipt_core(node: i64, line: Value) -> laravel::Result<(
                 step_update(&mut tx, step.id, "status = 'failed', done_ms = ?, error_code = 'config.verify_failed'",
                     vec![json!(now_ms())]).await?;
             } else {
-                record(&mut tx, &step, &line).await?;
+                record(&mut tx, step, &line).await?;
             }
         } else {
-            record(&mut tx, &step, &line).await?;
+            record(&mut tx, step, &line).await?;
         }
         tx.commit().await?;
     }

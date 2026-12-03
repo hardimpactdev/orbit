@@ -230,8 +230,8 @@ fn verdict(
     let matches = result.line_json.as_deref().is_some_and(|line| {
         matches!(
             serde_json::from_str::<Value>(line),
-            Ok(line) if line["operation"] == id.to_string()
-                && line["target"] == target.to_string() && line["action"] == Action::ProofNoop.name()
+            Ok(line) if line["operation"].as_str() == Some(id.to_string().as_str())
+                && line["target"].as_str() == Some(target.to_string().as_str()) && line["action"] == Action::ProofNoop.name()
         )
     });
     (!matches).then_some("executor.proof_result_mismatch")
@@ -297,9 +297,7 @@ mod tests {
         let raw = Wait {
             status: WaitStatus::Failed,
             accepted_ms: Some(0.0),
-            line_json: Some(
-                json!({"status": "failed"}).to_string(),
-            ),
+            line_json: Some(json!({"status": "failed"}).to_string()),
         };
         let first = done("8");
         let result = observed(raw, Some(&first));

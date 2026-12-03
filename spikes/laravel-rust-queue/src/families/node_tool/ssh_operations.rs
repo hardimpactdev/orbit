@@ -201,7 +201,7 @@ async fn on_receipt(node: i64, line: Value) -> laravel::Result<()> {
 
 enum Work {
     Idle,
-    Append(StepRow),
+    Append(Box<StepRow>),
     Read,
 }
 
@@ -256,7 +256,7 @@ async fn advance(id: i64, deadline_event: bool) -> laravel::Result<()> {
                         step.sends += 1;
                         step.first_sent_ms.get_or_insert(time);
                         step.resend_at_ms = Some(resend);
-                        work = Work::Append(step.clone());
+                        work = Work::Append(Box::new(step.clone()));
                     }
                 }
             }

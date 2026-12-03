@@ -1,12 +1,15 @@
 """Fast CI scope selection protects downstream consumers and explicit skips."""
 import contextlib
 import json
+import os
 import subprocess
 import tempfile
 import importlib.machinery
 import importlib.util
 from pathlib import Path
 import unittest
+
+import yaml
 
 loader = importlib.machinery.SourceFileLoader('ci_build_plan', str(Path(__file__).resolve().parents[1] / 'bin/ci-build-plan'))
 spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -282,7 +285,7 @@ class BuildPlanTest(unittest.TestCase):
         self.assertEqual({'php', 'gateway-static', 'gateway-tests'}, self.selected(['apps/gateway/tests/Feature/ThingTest.php']))
 
     def test_agent_sources_select_required_component_checks(self):
-        for path in ('apps/agent/src/main.rs', 'apps/agent/Cargo.toml', 'apps/agent/Cargo.lock',
+        for path in ('apps/agent/src/main.rs', 'apps/agent/Cargo.lock',
                      'apps/agent/tests/binary_input.rs', 'apps/agent/crates/contract/src/lib.rs'):
             with self.subTest(path=path):
                 self.assertEqual({'agent'}, self.selected([path]))
@@ -291,6 +294,61 @@ class BuildPlanTest(unittest.TestCase):
             self.assertIn('agent', self.selected([path]))
         for path in ('apps/web/src/main.ts', 'apps/agent/AGENTS.md'):
             self.assertNotIn('agent', self.selected([path]), path)
+
+    def test_rust_gateway_branch_push_falls_back_when_the_previous_head_is_unreachable(self):
+        workflow = yaml.safe_load((plan.ROOT / '.github/workflows/rust-gateway-push.yml').read_text())
+        step = next(step for step in workflow['jobs']['changes']['steps'] if step.get('id') == 'plan')
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+
+            def git(*args):
+                return subprocess.check_output(['git', *args], cwd=root, text=True).strip()
+
+            git('init', '-q', '-b', 'main')
+            git('config', 'user.name', 'CI fixture')
+            git('config', 'user.email', 'ci@example.invalid')
+            git('commit', '-q', '--allow-empty', '-m', 'main')
+            main = git('rev-parse', 'HEAD')
+            git('update-ref', 'refs/remotes/origin/main', main)
+            git('commit', '-q', '--allow-empty', '-m', 'unrelated previous head')
+            divergent = git('rev-parse', 'HEAD')
+            git('switch', '-q', '-c', 'rebased', main)
+            source = root / 'spikes/laravel-rust-queue/src/main.rs'
+            source.parent.mkdir(parents=True)
+            source.write_text('fn main() {}\n')
+            git('add', '.')
+            git('commit', '-qm', 'change Rust')
+            previous = git('rev-parse', 'HEAD')
+            git('commit', '-q', '--allow-empty', '-m', 'push without a Rust change')
+            head = git('rev-parse', 'HEAD')
+            (root / 'bin').mkdir()
+            (root / 'bin/ci-build-plan').symlink_to(plan.ROOT / 'bin/ci-build-plan')
+            output = root / 'output'
+
+            for before, base, selected in (
+                ('0' * 40, main, True), ('1' * 40, main, True),
+                (divergent, main, True), (previous, previous, False),
+            ):
+                with self.subTest(before=before):
+                    output.write_text('')
+                    subprocess.run(['bash', '-eu', '-o', 'pipefail', '-c', step['run']], cwd=root,
+                                   env=os.environ | dict(BASE=before, DEFAULT_BRANCH='main',
+                                                         GITHUB_SHA=head, GITHUB_OUTPUT=str(output)),
+                                   capture_output=True, check=True)
+                    outputs = dict(line.split('=', 1) for line in output.read_text().splitlines())
+                    self.assertEqual(base, outputs['base'])
+                    self.assertIs(selected, json.loads(outputs['jobs'])['rust-gateway'])
+
+    def test_rust_gateway_checks_follow_the_crate_and_local_dependencies(self):
+        for path in ('spikes/laravel-rust-queue/src/main.rs', 'spikes/laravel-rust-queue/Cargo.lock',
+                     'spikes/laravel-rust-queue/swamp/release/prove.sh', 'bin/build-rust-gateway'):
+            with self.subTest(path=path):
+                self.assertEqual({'rust-gateway'}, self.selected([path]))
+        for path in ('apps/agent/Cargo.toml', 'apps/agent/crates/orbit-nats/src/lib.rs',
+                     'apps/agent/crates/executor-core/src/lib.rs'):
+            with self.subTest(path=path):
+                self.assertEqual({'agent', 'rust-gateway'}, self.selected([path]))
+        self.assertNotIn('rust-gateway', self.selected(['apps/gateway/app/Example.php']))
 
     def test_each_frozen_pin_file_runs_the_published_binary_contract_check(self):
         for name in ('frozen-manifest.json', 'frozen-commands.json', 'frozen-commands-source.json'):

@@ -246,7 +246,9 @@ fn cleanup_entries(untracked: &[String], directories: Vec<String>) -> laravel::R
         let path = raw.strip_suffix("2f").unwrap_or(raw);
         let slash = path
             .as_bytes()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .rposition(|pair| pair == b"2f");
         if let Some(slash) = slash {
             let parent = &path[..slash * 2];

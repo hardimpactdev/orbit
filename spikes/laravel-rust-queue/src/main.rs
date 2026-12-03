@@ -425,6 +425,11 @@ fn var(name: &str, default: &str) -> String {
 }
 
 fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        let version = option_env!("ORBIT_RUST_GATEWAY_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+        println!("{} {version}", env!("CARGO_PKG_NAME"));
+        return ExitCode::SUCCESS;
+    }
     let redis = var("REDIS_URL", "redis://127.0.0.1:6379");
     let database: u32 = var("REDIS_DB", "2").parse().unwrap_or(2);
     let gateway_db = var("DB_DATABASE", "gateway.sqlite");

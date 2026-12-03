@@ -320,7 +320,7 @@ mod tests {
 
     #[test]
     fn the_intent_removes_the_rules_own_lines() {
-        let mut input = intent(&row(4, "any", "10.231.0.1"), 2, 1, false);
+        let input = intent(&row(4, "any", "10.231.0.1"), 2, 1, false);
         assert_eq!(input["firewall"], json!({"rule": {"node_id": 2, "action": "allow", "port": "8447", "protocol": "any",
             "source": "10.231.0.1", "comment": "orbit proof", "retain": false}, "ensure": "absent"}));
         assert_eq!((input["rule_id"].clone(), input["caller_node_id"].clone()), (json!(4), json!(1)));

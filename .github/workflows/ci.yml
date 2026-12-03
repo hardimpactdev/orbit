@@ -625,6 +625,22 @@ jobs:
         if: matrix.duty == 'check and lint'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
+  rust-gateway:
+    name: Rust Gateway
+    needs: changes
+    if: ${{ toJSON(fromJSON(needs.changes.outputs.jobs)['rust-gateway']) != 'false' }}
+    uses: ./.github/workflows/rust-gateway.yml
+    with:
+      base: ${{ needs.changes.outputs.delivery_base || github.event.pull_request.base.sha || github.event.before || 'HEAD^' }}
+
+  main-rust-gateway:
+    name: Build the Rust Gateway for main delivery
+    needs: changes
+    if: github.ref == 'refs/heads/main' && contains(fromJSON('["push", "workflow_dispatch"]'), github.event_name)
+    uses: ./.github/workflows/rust-gateway-binary.yml
+    with:
+      commit: ${{ github.sha }}
+
   ci-policy:
     name: CI policy
     # Main runs no check again: the merge queue run required this job on the same commit.
@@ -704,11 +720,15 @@ jobs:
           HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           if [ "$MAIN" = true ]; then
-            python3 - <<'PYTHON'
-          import json, os, runpy
-          jobs = runpy.run_path('bin/ci-build-plan')['JOBS']
+            if [[ "$BASE" =~ ^0+$ ]]; then BASE=HEAD^; fi
+            python3 - "$BASE" "$HEAD" <<'PYTHON'
+          import json, os, runpy, sys
+          planner = runpy.run_path('bin/ci-build-plan')
+          _, paths = planner['changed_inputs'](*sys.argv[1:])
+          jobs = dict.fromkeys(planner['JOBS'], False)
+          jobs['rust-gateway'] = 'rust-gateway' in planner['selected_checks'](paths)[0]
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              output.write('jobs=' + json.dumps(dict.fromkeys(jobs, False)) + '\n')
+              output.write('jobs=' + json.dumps(jobs) + '\n')
               output.write('proof_run=false\nswamp_checks={}\n')
           PYTHON
             exit 0
@@ -969,7 +989,7 @@ jobs:
   required:
     name: ${{ github.ref == 'refs/heads/main' && 'PR required checks' || 'Required checks' }}
     if: always() && github.ref != 'refs/heads/main'
-    needs: [ci-policy, php, gateway-static, gateway-tests, gateway-real-clients, cli, cli-static, cli-tests, sdk-static, sdk-tests, docs, api-reference, web, agent, proof, gateway-release, changes, swamp, fixtures, self-hosted-fixtures]
+    needs: [ci-policy, php, gateway-static, gateway-tests, gateway-real-clients, cli, cli-static, cli-tests, sdk-static, sdk-tests, docs, api-reference, web, agent, rust-gateway, proof, gateway-release, changes, swamp, fixtures, self-hosted-fixtures]
     runs-on: ubuntu-26.04
     timeout-minutes: ${{ vars.ORBIT_PROOF_ENABLED == 'true' && github.event_name == 'pull_request' && needs.changes.outputs.proof_run == 'true' && 275 || 2 }}
     permissions:
@@ -1032,7 +1052,7 @@ jobs:
   delivery:
     name: Main delivery checks
     if: always() && github.ref == 'refs/heads/main' && contains(fromJSON('["push", "workflow_dispatch"]'), github.event_name)
-    needs: changes
+    needs: [changes, rust-gateway, main-rust-gateway]
     runs-on: ubuntu-26.04
     timeout-minutes: 2
     steps:
@@ -1040,7 +1060,14 @@ jobs:
         env:
           CHANGES: ${{ needs.changes.result }}
           REUSE: ${{ needs.changes.outputs.reuse }}
+          RUST_RELEASE: ${{ needs.main-rust-gateway.result }}
+          RUST_CHECKS: ${{ needs.rust-gateway.result }}
+          RUST_REQUIRED: ${{ fromJSON(needs.changes.outputs.jobs || '{}')['rust-gateway'] }}
         run: |
+          if [[ "$RUST_RELEASE" != success || ("$RUST_REQUIRED" == true && "$RUST_CHECKS" != success) ]]; then
+            echo "::error::Main delivery requires the Rust Gateway release artifact and any selected Rust checks."
+            exit 1
+          fi
           if [[ "$CHANGES" != success || "$REUSE" != true ]]; then
             echo "::error::Main delivery requires the green merge queue run of this commit and its promoted web build."
             exit 1

@@ -701,20 +701,20 @@ async fn nss_held(observer: &Observer<'_>, item: &Value, manifest: &Value) -> Re
         .ok_or_else(observation_failed)?;
     let version = package_version(&status, package);
     let held = observer.bounded_bytes(path, 64 * 1024).await?;
-    if let Some(version) = version.filter(|version| item["version"] == *version) {
-        if observer.entries(home).await?.is_some() {
-            let rule = item["entry"]
-                .as_str()
-                .and_then(|entry| entry.lines().next())
-                .ok_or_else(observation_failed)?;
-            let held = held
-                .as_deref()
-                .and_then(|bytes| std::str::from_utf8(bytes).ok())
-                .ok_or_else(observation_failed)?;
-            let lines = held.lines().collect::<Vec<_>>();
-            return Ok(lines.contains(&rule)
-                && manifest["nss"][path] == json!({"lines":lines,"version":version}));
-        }
+    if let Some(version) = version.filter(|version| item["version"] == *version)
+        && observer.entries(home).await?.is_some()
+    {
+        let rule = item["entry"]
+            .as_str()
+            .and_then(|entry| entry.lines().next())
+            .ok_or_else(observation_failed)?;
+        let held = held
+            .as_deref()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .ok_or_else(observation_failed)?;
+        let lines = held.lines().collect::<Vec<_>>();
+        return Ok(lines.contains(&rule)
+            && manifest["nss"][path] == json!({"lines":lines,"version":version}));
     }
     match held {
         None => Ok(manifest["nss"][path].is_null()),
@@ -989,7 +989,7 @@ mod tests {
             PromotionStep::Delete(&old)
         );
         assert_eq!(
-            promotion.next(&[next.clone()]).unwrap(),
+            promotion.next(std::slice::from_ref(&next)).unwrap(),
             PromotionStep::Rename(&next, &old.name)
         );
         let promoted = Snapshot {
@@ -997,10 +997,10 @@ mod tests {
             created_at: next.created_at.clone(),
         };
         assert_eq!(
-            promotion.next(&[promoted.clone()]).unwrap(),
+            promotion.next(std::slice::from_ref(&promoted)).unwrap(),
             PromotionStep::Promoted
         );
-        assert!(promotion.next(&[old.clone()]).is_err());
+        assert!(promotion.next(std::slice::from_ref(&old)).is_err());
         assert!(promotion.next(&[promoted, next]).is_err());
         assert!(
             promotion

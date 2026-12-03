@@ -164,6 +164,10 @@ fn verify_dns(neighbor: &DnsObservation, departing: &DnsObservation) -> Result<(
 
 /// Qualify the exact admitted /32 peer set against independent Hub observations.
 /// The returned payload retains the worker's bound addressing and nonce.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the signed peer update inputs explicit"
+)]
 fn peer_update(
     mut order: OrderPayload,
     hub_key: &str,

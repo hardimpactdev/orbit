@@ -203,6 +203,7 @@ def main():
     parser.add_argument('command', choices=['verify'])
     parser.add_argument('--sha', required=True)
     parser.add_argument('--release', action='store_true', help='Also require Gateway release inputs of the same run')
+    parser.add_argument('--github-output', type=Path, help='Write the verified source run ID')
     args = parser.parse_args()
     github = GitHub(os.environ['GITHUB_REPOSITORY'])
     try:
@@ -210,6 +211,9 @@ def main():
             raise ValueError('Pass a full commit SHA')
         run, jobs = delivery_evidence(github, args.sha, os.environ.get('SOURCE_RUN_ID'), args.release)
         write_summary(release_summary(run, jobs))
+        if args.github_output:
+            with args.github_output.open('a') as output:
+                print(f'run_id={run["id"]}', file=output)
     except (ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         write_summary(f'CI delivery verification failed: {error}')
         sys.exit(str(error))

@@ -289,7 +289,7 @@ pub(super) async fn receipt(node: i64, line: Value) -> laravel::Result<()> {
     };
     if result["operation"] != format!("{id}:{name}")
         || result["action"] != ENSURE
-        || result["target"] != row.node_id.to_string()
+        || result["target"].as_str() != Some(row.node_id.to_string().as_str())
     {
         return Ok(());
     }

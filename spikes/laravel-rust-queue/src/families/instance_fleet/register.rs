@@ -175,7 +175,7 @@ async fn receipt(node: i64, line: Value) -> laravel::Result<()> {
     };
     if result["operation"] != format!("{id}:{STEP}")
         || result["action"] != ACTION
-        || result["target"] != node.to_string()
+        || result["target"].as_str() != Some(node.to_string().as_str())
     {
         return Ok(());
     }

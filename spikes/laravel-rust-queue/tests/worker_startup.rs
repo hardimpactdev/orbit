@@ -8,8 +8,10 @@ async fn worker_requires_an_existing_gateway_database_and_a_readable_bus_seed() 
     let dir = tempdir().unwrap();
     let socket = dir.path().join("worker.sock");
     let gateway = dir.path().join("gateway.sqlite");
+    let executable = std::env::var_os("NEXTEST_BIN_EXE_orbit-gateway-laravel-rust-queue")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_orbit-gateway-laravel-rust-queue").into());
     let start = || {
-        Command::new(env!("CARGO_BIN_EXE_orbit-gateway-laravel-rust-queue"))
+        Command::new(&executable)
             .arg("engine:worker")
             .env("ORBIT_RUST_ENGINE_SOCKET", &socket)
             .env("SPIKE_NATS_SEED_FILE", dir.path().join("missing.seed"))

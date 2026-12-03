@@ -326,6 +326,22 @@ inputs = [
 cost = 11
 ceiling = 240
 
+[check.rust-gateway]
+inputs = [
+  "spikes/laravel-rust-queue/**",
+  "apps/agent/Cargo.toml",
+  "apps/agent/crates/executor-core/**",
+  "apps/agent/crates/orbit-nats/**",
+  ".github/workflows/rust-gateway*.yml",
+  ".github/actions/rust-gateway-cargo/**",
+  ".github/actions/nextest/**",
+  "bin/build-rust-gateway",
+  "bin/check-rust-gateway-format",
+]
+# Initial planning estimate. Hosted build and shard timings are recorded in CI.
+cost = 600
+ceiling = 1800
+
 [check.swamp]
 inputs = [
 ]

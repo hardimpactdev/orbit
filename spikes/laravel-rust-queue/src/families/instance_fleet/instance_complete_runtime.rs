@@ -94,22 +94,22 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             let mut steps = engine::steps(&mut tx, id).await?;
             let journal = &state["engine"]["receipt_journal"];
             let publication = &state["engine"]["receipt_publication"];
-            if publication.is_object() && journal["publication"] == *publication {
-                if let Some(sent) = steps
+            if publication.is_object()
+                && journal["publication"] == *publication
+                && let Some(sent) = steps
                     .iter()
                     .find(|step| step.status == "sent" && publication["step"] == step.name)
-                {
-                    let recovered = if journal["result"] == "absent" {
-                        Some(receipt_bound::Receipt::Failed {
-                            code: "engine.order_not_run".into(),
-                        })
-                    } else {
-                        result(sent, &journal["result"], id)
-                    };
-                    if let Some(recovered) = recovered {
-                        receipt_bound::record(&mut tx, sent, recovered).await?;
-                        steps = engine::steps(&mut tx, id).await?;
-                    }
+            {
+                let recovered = if journal["result"] == "absent" {
+                    Some(receipt_bound::Receipt::Failed {
+                        code: "engine.order_not_run".into(),
+                    })
+                } else {
+                    result(sent, &journal["result"], id)
+                };
+                if let Some(recovered) = recovered {
+                    receipt_bound::record(&mut tx, sent, recovered).await?;
+                    steps = engine::steps(&mut tx, id).await?;
                 }
             }
 
@@ -265,17 +265,17 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
 }
 
 fn observed(spec: &Value, line: &Value) -> receipt_bound::Receipt {
-    if spec["process_id"].is_i64() && line["status"] == "output" {
-        if let Some(output) = line["stdout"]
+    if spec["process_id"].is_i64()
+        && line["status"] == "output"
+        && let Some(output) = line["stdout"]
             .as_str()
             .and_then(|stdout| serde_json::from_str::<Value>(stdout).ok())
             .filter(|value| value["active_state"].is_string())
-        {
-            if output["active_state"] == "active" {
-                return receipt_bound::Receipt::Done(String::new());
-            }
-            return receipt_bound::Receipt::Done(process_failure(spec, &output).to_string());
+    {
+        if output["active_state"] == "active" {
+            return receipt_bound::Receipt::Done(String::new());
         }
+        return receipt_bound::Receipt::Done(process_failure(spec, &output).to_string());
     }
     let accepted = line["stdout"]
         .as_str()
@@ -334,10 +334,9 @@ pub(super) async fn on_receipt(id: i64, node: i64, line: Value, name: &str) -> l
             .await?
             .into_iter()
             .find(|step| step.name == name && step.node_id == node && step.status == "sent")
+            && let Some(receipt) = result(&step, &line, id)
         {
-            if let Some(receipt) = result(&step, &line, id) {
-                receipt_bound::record(&mut tx, &step, receipt).await?;
-            }
+            receipt_bound::record(&mut tx, &step, receipt).await?;
         }
         tx.commit().await?;
     }

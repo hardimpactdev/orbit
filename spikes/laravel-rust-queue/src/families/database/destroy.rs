@@ -349,6 +349,7 @@ pub(super) async fn connection(
 }
 
 #[cfg(test)]
+#[expect(clippy::items_after_test_module, reason = "Keep the migration module layout until the formatting follow-up")]
 mod tests {
     use super::*;
 
@@ -616,9 +617,10 @@ pub(super) fn run_evidence(intent: &Value, _: Option<&Value>, outcome: Outcome) 
     let start = seen["started_at"]
         .as_str()
         .filter(|start| start.ends_with('Z'))?;
+    let process_id = intent["process_id"].as_i64()?.to_string();
     if seen["labels"][LABELS[0]] != "true"
         || seen["labels"][LABELS[1]] != "process"
-        || seen["labels"][LABELS[2]] != intent["process_id"].as_i64()?.to_string()
+        || seen["labels"][LABELS[2]] != process_id.as_str()
         || seen["status"] != "running"
         || seen["image"] != intent["image"]
     {

@@ -210,9 +210,9 @@ fn send_descriptor(socket: RawFd, fd: RawFd) {
     message.msg_control = control.as_mut_ptr().cast();
     // The aligned buffer holds one integer right. sendmsg retains the open description in the queue.
     unsafe {
-        message.msg_controllen = libc::CMSG_SPACE(size_of::<RawFd>() as u32) as usize;
+        message.msg_controllen = libc::CMSG_SPACE(size_of::<RawFd>() as u32) as _;
         let header = libc::CMSG_FIRSTHDR(&raw const message);
-        (*header).cmsg_len = libc::CMSG_LEN(size_of::<RawFd>() as u32) as usize;
+        (*header).cmsg_len = libc::CMSG_LEN(size_of::<RawFd>() as u32) as _;
         (*header).cmsg_level = libc::SOL_SOCKET;
         (*header).cmsg_type = libc::SCM_RIGHTS;
         libc::CMSG_DATA(header).cast::<RawFd>().write(fd);

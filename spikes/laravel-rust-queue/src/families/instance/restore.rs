@@ -212,11 +212,12 @@ pub(crate) fn order(
             let seen = observation(outputs, &format!("inspect-{}", server.server_id))?;
             let id = text(&seen, "id")?;
             let started = text(&seen, "started_at")?;
+            let process_id = server.process_id.to_string();
             if !digest(id)
                 || !started.ends_with('Z')
                 || seen["labels"][LABELS[0]] != "true"
                 || seen["labels"][LABELS[1]] != "process"
-                || seen["labels"][LABELS[2]] != server.process_id.to_string()
+                || seen["labels"][LABELS[2]] != process_id.as_str()
                 || seen["status"] != "running"
                 || seen["image"] != server.image
             {

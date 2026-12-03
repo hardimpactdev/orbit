@@ -292,6 +292,8 @@ Load runs under `set -euo pipefail`, preserves `swamp` stderr on failure, and ne
 
 ### Build and seal a release
 
+Main CI builds the Linux x86_64 Rust Gateway before marking the PHP release commit ready. Download the `rust-gateway-linux-x86_64` artifact from that run, or use the matching GitHub release with [signed checksums](/reference/cli-binaries#provenance). The binary is linked statically with musl and bundled SQLite. Its metadata records the exact source SHA and the shared `0.N.0` release version. A deploy can stage the binary alongside the PHP checkout and configure the private family listener separately.
+
 Admission reads the target commit's pin from `apps/gateway/resources/agent/frozen-manifest.json`, verifies its published manifest, `SHA256SUMS`, and [provenance](#release-provenance) offline in PHP, and fails with `gateway.release_agent_delivery_unavailable` or `gateway.release_provenance_invalid` if invalid.
 
 The build step verifies free disk space (database size plus 1 GiB), creates the worktree, links shared `.env` and storage, runs `composer install --no-dev` and `composer check-platform-reqs --no-dev` in `apps/cli` and `apps/gateway`, writes the agent manifest, seals source permissions with `REVISION`, and caches config at mode `0600`. Existing sealed releases of the same commit are reused.
