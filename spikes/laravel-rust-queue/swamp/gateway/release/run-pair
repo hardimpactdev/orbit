@@ -58,6 +58,8 @@ run_owner() (
         if (( status != 0 )); then
             printf 'Gateway Release proof failed for %s (%s)\n' "$owner" "$fixture" >&2
             if (( owns_guest )); then
+                orbit grep -hEio 'permission denied|no such file or directory|command not found|not authenticated|authentication required|access denied|invalid argument|repository already initialized|connection refused|connection timed out|failed to fetch|not permitted|network is unreachable|not a git repository|file name too long|failed to resolve' \
+                    "$guest/driver-init.log" "$guest/init.log" "$guest/launch.log" "$guest/stage-error" >&2 2>/dev/null || true
                 orbit cat "$guest/history.json" 2>/dev/null >&2
                 orbit grep -hE '^(Gateway Release (launch|runtime|fixture) failed at line [0-9]+|stage=(create|before|request|terminal|observe|cleanup))$' \
                     "$guest/launch.log" "$guest/stage" "$guest/stage-error" >&2 2>/dev/null
@@ -163,7 +165,7 @@ JQ
     disk
     [[ $(nested systemctl show -p LoadState --value "$unit") == not-found ]]
     owns_unit=1
-    nested systemd-run --quiet --unit="$unit" --property=RuntimeMaxSec=850 \
+    nested systemd-run --setenv=HTTP_PROXY --setenv=HTTPS_PROXY --setenv=NO_PROXY --setenv=http_proxy --setenv=https_proxy --setenv=no_proxy --quiet --unit="$unit" --property=RuntimeMaxSec=850 \
         runuser -u orbit -- bash -c 'exec "$1/launch" "$1" >"$1/launch.out" 2>"$1/launch.log"' _ "$guest"
     for ((attempt=0; attempt<100; attempt++)); do
         if orbit test -s "$guest/net-namespace"; then break; fi
