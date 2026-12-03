@@ -76,3 +76,34 @@ pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
     environment_renew::ENGINE_HANDLER,
     environment_restart::ENGINE_HANDLER,
 ];
+
+// libtest runs several tests in one process. Give admissions their own PHP-compatible
+// lock directory and broadcast configuration without changing another test's environment.
+#[cfg(test)]
+fn run_in_isolated_task_home(broadcast: bool) -> bool {
+    let thread = std::thread::current();
+    let test = thread.name().expect("expected a named libtest thread");
+    const CHILD: &str = "ORBIT_TASK_ADMISSION_TEST";
+    if std::env::var(CHILD).as_deref() == Ok(test) {
+        return true;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .args(["--exact", test])
+        .env(CHILD, test)
+        .env("ORBIT_HOME", directory.path())
+        .env_remove("ORBIT_RUST_BROADCAST_PROJECTOR");
+    if broadcast {
+        child.env("ORBIT_RUST_BROADCAST_PROJECTOR", "1");
+    }
+    let output = child.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed;"),
+        "{stdout} {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}

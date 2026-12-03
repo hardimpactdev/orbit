@@ -1558,11 +1558,6 @@ mod tests {
 
     async fn setup_app() -> (tempfile::TempDir, Application) {
         let dir = tempfile::tempdir().unwrap();
-        // SAFETY: nextest runs each test in its own process.
-        unsafe {
-            std::env::set_var("ORBIT_HOME", dir.path());
-            std::env::set_var("ORBIT_RUST_BROADCAST_PROJECTOR", "1");
-        }
         let path = dir.path().join("gateway.sqlite");
         let app = Application::configure()
             .replace_env(Env::default())
@@ -1612,6 +1607,9 @@ mod tests {
 
     #[tokio::test]
     async fn completes_settling_group_without_copy_ends_open_work_and_clears_removal_failure() {
+        if !super::super::run_in_isolated_task_home(true) {
+            return;
+        }
         let (_dir, app) = setup_app().await;
         app.scope(async || {
             let db = gateway_db().unwrap();
@@ -1657,6 +1655,9 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_todo_group_and_completes_legacy_workspace_with_removal_failure_assistance() {
+        if !super::super::run_in_isolated_task_home(true) {
+            return;
+        }
         let (_dir, app) = setup_app().await;
         app.scope(async || {
             let db = gateway_db().unwrap();

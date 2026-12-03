@@ -268,10 +268,6 @@ mod tests {
 
     async fn setup_app() -> (tempfile::TempDir, Application) {
         let dir = tempfile::tempdir().unwrap();
-        // SAFETY: nextest runs each test in its own process.
-        unsafe {
-            std::env::set_var("ORBIT_HOME", dir.path());
-        }
         let path = dir.path().join("gateway.sqlite");
         let app = Application::configure()
             .replace_env(Env::default())
@@ -321,6 +317,9 @@ mod tests {
 
     #[tokio::test]
     async fn drain_sets_flag_cancels_idle_warm_copy_and_preserves_running_proof_copy() {
+        if !super::super::run_in_isolated_task_home(false) {
+            return;
+        }
         let (_dir, app) = setup_app().await;
         app.scope(async || {
             let db = gateway_db().unwrap();
