@@ -6616,6 +6616,39 @@ fn guarded_push_refuses_a_non_fast_forward_before_transport() {
 }
 
 #[test]
+fn guarded_push_does_not_send_when_the_remote_base_changed() {
+    use sha2::Digest as _;
+
+    let mut s = scratch();
+    let (tree, first, second) = work(&s);
+    let credential = b"https://fixture:synthetic@push.example.invalid\n";
+    let sha256 = format!("{:x}", sha2::Sha256::digest(credential));
+    std::fs::write(s.at("blobs").join(&sha256), credential).expect("fixture credential");
+    let range = format!("{first}..{second}");
+    let objects = git(&tree, &["rev-list", "--objects", "--no-object-names", &range]);
+    let ids = objects.lines().collect::<std::collections::BTreeSet<_>>();
+    let mut digest = sha2::Sha256::new();
+    for id in ids {
+        digest.update(id);
+        digest.update(b"\n");
+    }
+    s.system.script = Some(Script {
+        rules: vec![("ls-remote --refs -- https://push.example.invalid/fixture.git refs/heads/main".into(),
+            Some(0), format!("{second}\trefs/heads/main\n"), String::new())],
+        real: Some(vec![]),
+        ..Script::default()
+    });
+    let input = json!({
+        "repository":tree, "url":"https://push.example.invalid/fixture.git", "ref":"refs/heads/task-1",
+        "head":second, "expected_remote":first, "credential":{"blob":{"sha256":sha256}}, "budget_ms":2000,
+        "start":first, "objects_sha256":format!("{:x}", digest.finalize()),
+        "stable_base":{"ref":"refs/heads/main","commit":first},
+    });
+    assert_eq!(code(crate::ref_push(&s.system, &input)), "git.push_base_changed");
+    assert!(calls(&s.system).iter().all(|argv| !argv.iter().any(|arg| arg == "push")));
+}
+
+#[test]
 fn untracked_except_counts_three_thousand_untracked_minus_the_baseline_as_main_work_read() {
     let s = scratch();
     let (tree, _, _) = work(&s);
