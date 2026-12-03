@@ -69,9 +69,10 @@
           "apps/agent/crates/host/src/local_bearer.rs",
           "apps/agent/crates/host/src/tcp_connect.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
-        "uses_orbit_nats": true
+        "uses_orbit_nats": true,
+        "commit": "2d7c6e26109c59ca8d9785c410a21d6b9367d478"
       },
       "kind": "ai_router.task_guard",
       "stage": "blocked",
@@ -91,5 +92,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-03T04:33:23Z"
+  "updated_at": "2026-12-03T05:15:09Z"
 }
