@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T07:01:27Z",
+  "updated_at": "2026-12-03T07:03:21Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -10,8 +10,8 @@
     "passed_swamp_baselines": 127,
     "active_instances": 4,
     "running_subagents": 0,
-    "in_progress_families_count": 2,
-    "in_progress_operations_count": 3,
+    "in_progress_families_count": 8,
+    "in_progress_operations_count": 1,
     "reviewed_families_approved": 26
   },
   "instances": [
@@ -37,12 +37,18 @@
         "ai_router"
       ],
       "active_families": [
-        "metrics"
+        "firewall",
+        "route",
+        "websocket",
+        "analytics",
+        "metrics",
+        "vault",
+        "ai_router"
       ],
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 12,
-      "summary": "y shares its exporter file and unit definitions between the PHP workflow and Rust receipt plan. I\u2019ll add the ZFS collector there and render the alert rules through the shared Prometheus configuration. I\u2019ll use the documentation skill for the Metrics reference."
+      "summary": "The shared renderer now adds a periodic collector for all visible ZFS pools and two Prometheus rules. At 95%, critical replaces warning. I\u2019ll use the Swamp workflow skill for the validator changes so the PHP path checks the same rules as the Rust path."
     },
     {
       "name": "mig-tasks-sabre",
@@ -118,14 +124,14 @@
       "name": "mig-instance-deploy",
       "instance_id": 4278,
       "branch": "migration/instance-deploy",
-      "head_sha": "3523e6145b",
+      "head_sha": "73a0966aa4",
       "env_id": "0da49e17-4911-4976-93da-f64b31de99c8",
       "thread_id": "orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
       "thread_url": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "25%",
-      "inner_pool_pct": "60%",
+      "inner_pool_pct": "62%",
       "owned_families": [
         "instance"
       ],
@@ -155,13 +161,10 @@
       "active_families": [
         "instance"
       ],
-      "active_operations": [
-        "instance.clone",
-        "instance.create"
-      ],
+      "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 2,
-      "summary": "Both image definitions now carry the mask, and the cached-image paths install it before boot. Rust `instance.clone` handles a host checkout. Guest seed cloning uses the stopped preparation path shared with Create."
+      "summary": "The live Rust Migrate proof passed. The booted guest reported the unit as masked and reached `network-online.target` within 30 seconds. Cleanup found zero leftovers. I\u2019ll replay the same check through stock PHP and Ansible."
     },
     {
       "name": "mig-conn-shark",
@@ -233,13 +236,37 @@
     }
   ],
   "in_progress_families": {
+    "ai_router": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-03T07:03:21Z"
+    },
+    "analytics": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-03T07:03:21Z"
+    },
+    "firewall": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-03T07:03:21Z"
+    },
     "instance": {
       "instance": "mig-instance-shark",
       "branch": "migration/instance",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "activity": "Coordinator active on migration/instance",
       "status": "running",
-      "updated_at": "2026-12-03T07:01:27Z"
+      "updated_at": "2026-12-03T07:03:21Z"
     },
     "metrics": {
       "instance": "mig-core-ops-sabre",
@@ -247,28 +274,34 @@
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "activity": "Coordinator active on migration/core-ops",
       "status": "running",
-      "updated_at": "2026-12-03T07:01:27Z"
+      "updated_at": "2026-12-03T07:03:21Z"
+    },
+    "route": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-03T07:03:21Z"
+    },
+    "vault": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-03T07:03:21Z"
+    },
+    "websocket": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Coordinator active on migration/core-ops",
+      "status": "running",
+      "updated_at": "2026-12-03T07:03:21Z"
     }
   },
   "in_progress_operations": {
-    "instance.clone": {
-      "instance": "mig-instance-provision",
-      "family": "instance",
-      "branch": "migration/instance-provision",
-      "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
-      "activity": "Coordinator active on migration/instance-provision",
-      "status": "running",
-      "updated_at": "2026-12-03T07:01:27Z"
-    },
-    "instance.create": {
-      "instance": "mig-instance-provision",
-      "family": "instance",
-      "branch": "migration/instance-provision",
-      "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
-      "activity": "Coordinator active on migration/instance-provision",
-      "status": "running",
-      "updated_at": "2026-12-03T07:01:27Z"
-    },
     "instance.wake": {
       "instance": "mig-instance-shark",
       "family": "instance",
