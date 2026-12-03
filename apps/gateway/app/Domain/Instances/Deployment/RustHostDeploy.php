@@ -211,6 +211,9 @@ final readonly class RustHostDeploy
      */
     private function save(Operation $operation, array $binding, array $result): void
     {
+        if (isset($result['exit_code'])) {
+            $this->steps->forget($operation, 0);
+        }
         DB::transaction(function () use ($operation, $binding, $result): void {
             $current = Operation::query()->lockForUpdate()->findOrFail($operation->id);
             $state = $current->state ?? [];

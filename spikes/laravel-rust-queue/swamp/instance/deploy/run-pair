@@ -51,6 +51,15 @@ if result.exists():
     print({key: row.get(key) for key in ("status", "error_code", "failed_step")})
 elif (base / "accepted.json").exists():
     print(json.loads((base / "accepted.json").read_text()).get("error", {}).get("code"))
+runtime = base / "runtime.log"
+if runtime.exists():
+    print(re.findall(r"phase [a-z]+ failed at line [0-9]+", runtime.read_text()))
+engine = base / "gateway.sqlite"
+if engine.exists():
+    import sqlite3
+    with sqlite3.connect(f"file:{engine}?mode=ro", uri=True) as db:
+        print(db.execute("select status,current_step,error_code from operations").fetchall())
+        print(db.execute("select name,status,error_code from operation_engine_steps").fetchall())
 known = re.compile(r"engine[.][a-z_]+|authorization violation|thread pool|permission denied|address already in use|connection refused|not found|database is locked|database schema|private Gateway listener|version .{0,6}GLIBC_[0-9.]+|unhandled|error while loading shared libraries", re.I)
 for name in ("runtime.log", "provision.log", "rust.log", "nats.log", "consumer.log", "swamp.log", "swamp-worker.log", "queue.log"):
     file = base / name

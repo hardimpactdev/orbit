@@ -806,6 +806,8 @@ With `ORBIT_RUST_DATABASE_SOCKET` set, deleting a registered database connection
 
 The consumer also relays notices for the private Task cancel writer. It takes the group's execution lock before claiming the committed batch. Each batch holds the creation and completion snapshots and schedules one Task board update. [Gateway settings](/reference/gateway-environment#task-cancel-writer)
 
+The `instance.deploy` receipt plan covers the manual, unpinned host fast-forward with one required non-Vite Project step. Admission writes the Rust owner with no database target hold. The Node takes the checkout flock independently for each guarded cleanup mutation and checkout. Rust verifies the checkout again after the [private script step](/reference/swamp-command-steps#kinds-on-the-gateway-engine) before the Gateway projects seed and history. Stage `instance-deploy-project-script` in the Swamp repository before enabling this receipt plan.
+
 ### Where the consumer runs
 
 With the machine bus configured, exactly one consumer runs per Gateway: two releases must never apply the same events. Without the bus, no release starts one.

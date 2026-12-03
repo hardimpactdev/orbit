@@ -34,8 +34,8 @@ sequenceDiagram
   GW->>EN: Deliver durable start
   %%> 7. Rust resolves private execution copies, validates material against snapshot and target. Do not copy credential, .env, Club key or scripts into public history. Preflight every required branch capability.
   alt development host checkout
-  Note over EN: Gate before fetch<br/>Selected host case blocked at pin
-  %%> 8. Check the complete plan, including host checkout identity, bounded target-tree read, flock/conflict handling, script execution and final read. At the spike dispatch zero orders, including credential-bound fetch. The sequence below identifies dependencies of the proposed case.
+  Note over EN: Gate before fetch<br/>Check the host plan
+  %%> 8. Check the complete plan, including host checkout identity, bounded target-tree read, flock/conflict handling, script execution and final read. Refuse Rust before fetch when its worker, private script transport or Node capabilities are unavailable.
   opt only with the complete host contract
   EN->>N: Fetch the branch
   %%> 9. One git.fetch with private HTTPS credential and the recorded ref. Use the actual fetched commit B. The checkout owner must be the effective account for this host path.
@@ -43,20 +43,20 @@ sequenceDiagram
   %%> 10. One git.worktree.read on the admitted home for tracked changes, local branch tip and untracked paths. Refuse dirty or truncated observations. Stock cleanup also needs directory boundaries and ignored entries where present.
   EN->>N: Check local ancestry
   %%> 11. One git.history.read on the two observed commits. Require the existing local branch at A to be an ancestor of B. An explicit commit separately needs the first-parent check.
-  Note over EN,N: First gap at pin<br/>Read target tree directories
+  Note over EN,N: Read target tree directories
   %%> 12. One required bounded, lossless read of directories in commit B before planning cleanup. Even a plan that removes nothing needs the target tree. The working directory and history diff cannot answer this read.
   Note over EN: Plan scoped cleanup
   %%> 13. Compare entries with the observed target directory set. Preserve the unrelated sentinel. Only a stale path selected by the stock rule may be removed.
-  Note over EN,N: Blocked at pin<br/>Check the checkout flock
+  Note over EN,N: Check the checkout flock
   %%> 14. Stock probes the admitted home with nonblocking flock, conflict exit 73. The proposal folds the mutation-time lock check into the guarded checkout when the cleanup plan is empty. Success of an earlier probe cannot authorize a later unlocked mutation.
   opt stale entries only
   Note over EN,N: Guard each cleanup call
   %%> 15. For each selected directory, chmod then remove in separate calls. A selected file needs only removal. Each call acquires the same home flock with conflict exit 73. The proposed case has zero such calls.
   end
-  Note over EN,N: Blocked at pin<br/>Recreate under checkout flock
-  %%> 16. One checkout at B under the same nonblocking flock, as the checkout owner. Require the recreate behavior and preserve tracked changes and unrelated untracked work. The pinned checkout lacks the lock contract.
-  Note over EN,N: Blocked at pin<br/>Run each script as checkout owner
-  %%> 17. One bounded call per admitted step in order, reacquiring the home flock with conflict exit 73. Bind cwd, private script digest, account and sanitized environment. Record required failure or the best-effort exit. This case has one non-Vite step and no OS package requirement.
+  Note over EN,N: Recreate under checkout flock
+  %%> 16. One checkout at B under the same nonblocking flock, as the checkout owner. Require the recreate behavior and preserve tracked changes and unrelated untracked work.
+  Note over EN,N: Run the Project script
+  %%> 17. Rust requests one bounded native Swamp step using a private vault reference and its own durable run identity. The pinned checkout account reacquires the home flock with conflict exit 73 and verifies branch and commit before execution. Rust consumes only the bound exit result. This case has one required non-Vite step and no OS package requirement.
   EN->>N: Read final branch and HEAD
   %%> 18. One fresh git.worktree.read after the last script receipt. Compare the observed branch with the admitted branch and HEAD with B. A mismatch fails the deployment before history can report success.
   end
