@@ -124,13 +124,18 @@ pub(crate) async fn registration_reservation_matches(
 /// Validate an import request using the raw body, as ImportInstanceEnvironmentRequest does.
 pub(super) fn environment_import_fields(
     body: &[u8],
-) -> Result<Map<String, Value>, (&'static str, &'static str)> {
-    let fields = strict_object(body, &["replace"]).map_err(|message| ("body", message))?;
+) -> Result<Map<String, Value>, crate::activity_http::Answer> {
+    let fields = strict_body(body, &["replace"], false)?;
     if fields
         .get("replace")
         .is_some_and(|value| !value.is_boolean())
     {
-        return Err(("replace", "The replace field must be true or false."));
+        return Err(crate::activity_http::error(
+            laravel::axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+            "The request data is invalid.",
+            json!({"replace": ["The replace field must be true or false."]}),
+        ));
     }
     Ok(fields)
 }
@@ -562,18 +567,17 @@ mod tests {
             br#"{"replace":0}"#,
             br#"{"replace":"1"}"#,
         ] {
+            let (_, answer, _) = super::environment_import_fields(body).unwrap_err();
             assert_eq!(
-                super::environment_import_fields(body),
-                Err(("replace", "The replace field must be true or false."))
+                answer["error"]["details"]["replace"][0],
+                "The replace field must be true or false."
             );
         }
         let duplicate = br#"{"replace":false,"replace":true}"#;
+        let (_, answer, _) = super::environment_import_fields(duplicate).unwrap_err();
         assert_eq!(
-            super::environment_import_fields(duplicate),
-            Err((
-                "body",
-                "The request body contains duplicate top-level keys."
-            ))
+            answer["error"]["details"]["body"][0],
+            "The request body contains duplicate top-level keys."
         );
         assert_eq!(
             super::environment_import_fields(br#"{"replace":true}"#).unwrap()["replace"],

@@ -6,6 +6,7 @@ namespace App\Domain\Activity;
 
 use App\Domain\Broadcasting\RecordEventBroadcaster;
 use App\Domain\Broadcasting\RecordEventType;
+use App\Domain\Broadcasting\RustRecordOutbox;
 use App\Domain\Operations\RustGatewayRouting;
 use App\Models\Activity;
 use DateTimeInterface;
@@ -68,29 +69,11 @@ final readonly class ActivityBroadcaster
             && RustGatewayRouting::socket('firewall') !== '';
     }
 
-    public static function deferRoutedBroadcasts(string $command, bool $publicPassThrough): void
+    public static function deferRoutedBroadcasts(string $command): void
     {
-        if (! self::usesRustOutbox($command) && ! ($publicPassThrough && config()->boolean('orbit.rust_direct_broadcast'))) {
-            return;
+        if (self::usesRustOutbox($command)) {
+            RustRecordOutbox::deferUntilResponse();
         }
-
-        // Match PHP's post-response delivery. The drain takes an exclusive lock only while
-        // claiming rows, so this never makes an HTTP response wait for Reverb.
-        $lock = @fopen(config()->string('orbit.home').'/rust-broadcast-response.lock', 'c');
-        if ($lock === false) {
-            Log::warning('Could not defer routed record broadcasts.', ['broadcast_failures' => 1]);
-
-            return;
-        }
-
-        if (! flock($lock, LOCK_SH)) {
-            fclose($lock);
-            Log::warning('Could not defer routed record broadcasts.', ['broadcast_failures' => 1]);
-
-            return;
-        }
-
-        app()->terminating(static fn () => fclose($lock));
     }
 
     private function send(RecordEventType $type, Activity $activity): void

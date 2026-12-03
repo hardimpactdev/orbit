@@ -241,7 +241,8 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
             .is_some_and(|app| !app.is_empty() && !app.contains('/')),
         _ => false,
     };
-    let public_instance = crate::families::instance::public_ingress(request.method(), request.uri());
+    let public_instance =
+        crate::families::instance::public_ingress(request.method(), request.uri());
     if !public_write && !public_websocket && !public_instance {
         let ingress = PhpIngress::from_headers(request.headers())?;
         request.extensions_mut().insert(ingress);

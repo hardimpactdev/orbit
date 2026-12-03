@@ -20,7 +20,7 @@ use laravel::axum::{
 
 use crate::{
     activity_http::{active_peer, allows_serving, gateway_db, request_id, respond},
-    public_http::{self, ActivitySubject, CommandAudit, PublicInput},
+    public_http::{self, ActivitySubject, CommandAudit},
 };
 
 #[derive(Clone, Copy)]
@@ -92,22 +92,21 @@ pub(super) async fn serve(
         Endpoint::EnvironmentImport
     };
     let request = request_id(&headers);
-    let input = PublicInput::from_http(&headers, &uri, bytes);
+    let fields = admission::activity_input(endpoint.command(), &bytes).unwrap_or_else(|| json!([]));
     let outcome = async {
-        let audit = CommandAudit::start(
+        let audit = CommandAudit::start_for(
             endpoint.command(),
             &request,
             peer,
-            Method::POST,
+            &Method::POST,
             &uri,
-            &input,
+            &fields,
         )
         .await?;
-        let admitted =
-            match admit(endpoint, peer, &selector, &request, &headers, &input.bytes).await {
-                Ok(admitted) => admitted,
-                Err(_) => Admission::denied(unhandled()),
-            };
+        let admitted = match admit(endpoint, peer, &selector, &request, &headers, &bytes).await {
+            Ok(admitted) => admitted,
+            Err(_) => Admission::denied(unhandled()),
+        };
         if let Some(id) = admitted.engine_start
             && engine::publish_start(id).await.is_err()
         {
@@ -122,7 +121,7 @@ pub(super) async fn serve(
             id,
         });
         if audit
-            .finish(subject, admitted.node, status.as_u16(), &body)
+            .finish_subject(subject, admitted.node, status.as_u16(), &body)
             .await
             .is_err()
         {
@@ -136,6 +135,27 @@ pub(super) async fn serve(
         (status, body)
     });
     respond(status, &request, body)
+}
+
+async fn replay(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    kind: &str,
+    key: &str,
+    fingerprint: &str,
+    request: &str,
+) -> laravel::Result<Option<Answer>> {
+    match public_http::operation_replay(tx, kind, key, fingerprint).await? {
+        Ok(Some(id)) => {
+            let data = crate::firewall::operation_data(tx, id, true).await?;
+            Ok(Some((
+                StatusCode::ACCEPTED,
+                json!({"data": data, "meta": {"request_id": request}}),
+                None,
+            )))
+        }
+        Ok(None) => Ok(None),
+        Err(answer) => Ok(Some(answer)),
+    }
 }
 
 fn unhandled() -> Answer {
@@ -209,24 +229,23 @@ async fn admit(
         ));
     }
 
-    let keys: Vec<String> = headers
-        .get_all("idempotency-key")
-        .iter()
-        .map(|value| value.to_str().unwrap_or_default().to_owned())
-        .collect();
-    let keyed = if keys.is_empty() {
-        None
-    } else {
-        let key = match public_http::idempotency_key(&keys) {
-            Ok(key) => key,
-            Err(answer) => return Ok(Admission::for_target(answer, &target, None)),
-        };
-        let fingerprint =
-            public_http::operation_fingerprint(&format!(r#"{{"instance":{}}}"#, target.id), body);
-        if let Some(answer) = public_http::replay(kind, key, &fingerprint, request).await? {
-            return Ok(Admission::for_target(answer, &target, None));
+    let keyed = match public_http::idempotency_key(headers) {
+        Ok(Some(key)) => {
+            let fingerprint = public_http::operation_fingerprint(
+                None,
+                &format!(r#"{{"instance":{}}}"#, target.id),
+                body,
+            );
+            let mut tx = db.begin().await?;
+            let answer = replay(&mut tx, kind, key, &fingerprint, request).await?;
+            tx.commit().await?;
+            if let Some(answer) = answer {
+                return Ok(Admission::for_target(answer, &target, None));
+            }
+            Some((key, fingerprint))
         }
-        Some((key, fingerprint))
+        Ok(None) => None,
+        Err(answer) => return Ok(Admission::for_target(answer, &target, None)),
     };
     let replace = match endpoint {
         Endpoint::Setup => false,
@@ -235,18 +254,7 @@ async fn admit(
                 .get("replace")
                 .and_then(Value::as_bool)
                 .unwrap_or_default(),
-            Err((field, message)) => {
-                return Ok(Admission::for_target(
-                    error(
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        "validation.failed",
-                        "The request data is invalid.",
-                        json!({field: [message]}),
-                    ),
-                    &target,
-                    None,
-                ));
-            }
+            Err(answer) => return Ok(Admission::for_target(answer, &target, None)),
         },
     };
 
@@ -261,7 +269,7 @@ async fn admit(
     let mut tx = db.begin().await?;
     engine::claim(&mut tx, 0).await?;
     if let Some((key, fingerprint)) = &keyed
-        && let Some(answer) = public_http::replay(kind, key, fingerprint, request).await?
+        && let Some(answer) = replay(&mut tx, kind, key, fingerprint, request).await?
     {
         return Ok(Admission::for_target(answer, &target, None));
     }
@@ -335,7 +343,7 @@ async fn admit(
         crate::firewall_swamp::start(&mut tx, id, target.node, Some(workflow)).await?;
     }
     crate::firewall_notices::operation(&mut tx, id, true, true).await?;
-    let data = crate::operation_show::admission_data(&mut tx, id, false).await?;
+    let data = crate::firewall::operation_data(&mut tx, id, false).await?;
     tx.commit().await?;
     Ok(Admission::for_target(
         (

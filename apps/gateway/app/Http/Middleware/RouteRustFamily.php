@@ -61,6 +61,11 @@ final readonly class RouteRustFamily
             'firewall:remove' => ['firewall', 'firewall.remove'],
             'database:query' => ['database', 'database.read'],
             'database:import' => ['database_import', 'database.import'],
+        ],
+    ];
+
+    private const array INSTANCE_OPERATIONS = [
+        'POST' => [
             'env:import' => ['instance', 'instance.env_import'],
             'instance:setup' => ['instance', 'instance.run_steps'],
         ],
@@ -87,6 +92,7 @@ final readonly class RouteRustFamily
 
         $name = $route->getName();
         $capability = $name === null ? null : (self::PUBLIC_OPERATIONS[$request->method()][$name]
+            ?? self::INSTANCE_OPERATIONS[$request->method()][$name]
             ?? self::WEBSOCKET_OPERATIONS[$request->method()][$name]
             ?? null);
         if ($capability === null) {

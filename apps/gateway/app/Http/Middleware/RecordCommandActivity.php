@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Http\Middleware;
 
 use App\Data\Instances\InstanceRemovalData;
+use App\Domain\Activity\ActivityBroadcaster;
 use App\Domain\Activity\ActivityInputRedaction;
 use App\Domain\AppDev\RuntimeConvergenceException;
 use App\Domain\Doctor\DoctorFamily;
@@ -99,8 +100,8 @@ final readonly class RecordCommandActivity
         $startedAt = microtime(true);
         $route = $request->route();
         $backend = RouteRustFamily::publicBackend($request);
-        if ($route instanceof Route) {
-            ActivityBroadcaster::deferRoutedBroadcasts($route->getName() ?? '', $backend !== null);
+        if ($backend === null && $route instanceof Route) {
+            ActivityBroadcaster::deferRoutedBroadcasts($route->getName() ?? '');
         }
         if ($backend !== null) {
             try {

@@ -369,11 +369,15 @@ impl CommandAudit {
 
     pub async fn finish(self, node: Option<i64>, status: u16, body: &Value) -> laravel::Result<()> {
         self.finish_subject(
-            node.map(|id| ActivitySubject { model: "App\\Models\\Node", id }),
+            node.map(|id| ActivitySubject {
+                model: "App\\Models\\Node",
+                id,
+            }),
             node,
             status,
             body,
-        ).await
+        )
+        .await
     }
 
     pub async fn finish_subject(
