@@ -70,9 +70,7 @@
       ]
     },
     "metrics.disable": {
-      "blockers": [
-        "Run the corrected paired lifecycle proof to verify the dedicated Caddy host matcher and live Metrics TLS withdrawal, with both data volumes retained and exact fixture cleanup."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:55:47Z",
         "approved_by": "delegated-parent",
@@ -88,12 +86,12 @@
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/core_ops/metrics_disable.rs"
         ],
-        "status": "blocked",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true
       },
       "kind": "metrics.disable",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "metrics-disable-paired-preflight",
@@ -124,13 +122,21 @@
           "verdict": "failed",
           "verified_at": "2026-12-03T01:52:19Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/role/paired.yaml"
+        },
+        {
+          "case_id": "metrics-role-paired-retain-data",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/metrics/role/evidence/sabre-paired.json",
+          "notes": "Both ordinary Gateway owners enabled Metrics and performed retain-data removal. Grafana login, both exporter scrapes, HTTPS, replay, and fence release passed. Removal withdrew the exact Caddy host and TLS, restored the baseline Caddyfile, removed both containers, and retained both volume sentinels. Zero fixtures remained.",
+          "php_vs_rust_parity": true,
+          "run_id": "20705ecc-d068-47e7-99e8-d99a8f6b57f3",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T02:11:57Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/role/paired.yaml"
         }
       ]
     },
     "metrics.enable": {
-      "blockers": [
-        "Run the corrected paired lifecycle proof to verify the dedicated Caddy host matcher and live Metrics TLS withdrawal, with both data volumes retained and exact fixture cleanup."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:55:47Z",
         "approved_by": "delegated-parent",
@@ -146,12 +152,12 @@
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/core_ops/metrics_enable.rs"
         ],
-        "status": "blocked",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true
       },
       "kind": "metrics.enable",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "metrics-enable-paired-preflight",
@@ -272,6 +278,16 @@
           "verdict": "failed",
           "verified_at": "2026-12-03T01:52:19Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/role/paired.yaml"
+        },
+        {
+          "case_id": "metrics-role-paired-retain-data",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/metrics/role/evidence/sabre-paired.json",
+          "notes": "Both ordinary Gateway owners enabled Metrics and performed retain-data removal. Grafana login, both exporter scrapes, HTTPS, replay, and fence release passed. Removal withdrew the exact Caddy host and TLS, restored the baseline Caddyfile, removed both containers, and retained both volume sentinels. Zero fixtures remained.",
+          "php_vs_rust_parity": true,
+          "run_id": "20705ecc-d068-47e7-99e8-d99a8f6b57f3",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T02:11:57Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/role/paired.yaml"
         }
       ]
     },
@@ -350,5 +366,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-03T01:52:19Z"
+  "updated_at": "2026-12-03T02:11:57Z"
 }

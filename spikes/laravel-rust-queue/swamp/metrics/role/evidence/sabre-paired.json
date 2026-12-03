@@ -1,0 +1,134 @@
+{
+  "case_id": "metrics-role-paired-retain-data",
+  "run_id": "20705ecc-d068-47e7-99e8-d99a8f6b57f3",
+  "workflow": "metrics-role-paired",
+  "job": "compare",
+  "assertion": "verify-comparison",
+  "cleanup_job": "cleanup",
+  "cleanup_step": "verify-empty",
+  "mode": "paired",
+  "verified_at": "2026-12-03T02:11:57Z",
+  "verdict": "passed",
+  "php_vs_rust_parity": true,
+  "stock_gateway": "e39758c985",
+  "candidate_gateway": "a817512445364c3502232987aec9eec56668df59",
+  "observed": {
+    "stock-php": {
+      "metrics.enable": {
+        "run_id": "16f98b16-a10a-4c18-af01-a7c9bcd1ceab",
+        "terminal_ms": 90779,
+        "host_engine_steps": 0,
+        "http_status": 202,
+        "terminal_status": "succeeded",
+        "result": {
+          "node_id": 1,
+          "ready": true,
+          "status": "active",
+          "publication_cleanup": null
+        },
+        "same_receipt": true,
+        "fences_released": true,
+        "host": {
+          "grafana_login": true,
+          "prometheus_ready": true,
+          "exporters_ready": true,
+          "https_verified": true,
+          "owned_containers": 2,
+          "owned_volumes": 2
+        }
+      },
+      "metrics.disable": {
+        "run_id": "ea81607d-57d6-41a1-8455-b434e31606ae",
+        "terminal_ms": 36658,
+        "host_engine_steps": 0,
+        "http_status": 202,
+        "terminal_status": "succeeded",
+        "result": {
+          "node_id": 1,
+          "ready": true,
+          "status": "removed",
+          "publication_cleanup": "cleaned"
+        },
+        "same_receipt": true,
+        "fences_released": true,
+        "host": {
+          "owned_containers": 0,
+          "owned_volumes": 2,
+          "retained_sentinels": 2,
+          "protected_credential_retained": true,
+          "configuration_absent": true,
+          "metrics_certificate_absent": true,
+          "site_withdrawn": true,
+          "metrics_tls_withdrawn": true,
+          "caddy_restored": true,
+          "gateway_still_served": true,
+          "unrelated_retained": true,
+          "firewall_cleared": true,
+          "exporter_removed": true,
+          "exporter_directories_retained": true
+        }
+      }
+    },
+    "rust": {
+      "metrics.enable": {
+        "run_id": "engine-1",
+        "terminal_ms": 33982,
+        "host_engine_steps": 58,
+        "http_status": 202,
+        "terminal_status": "succeeded",
+        "result": {
+          "node_id": 1,
+          "ready": true,
+          "status": "active",
+          "publication_cleanup": null
+        },
+        "same_receipt": true,
+        "fences_released": true,
+        "host": {
+          "grafana_login": true,
+          "prometheus_ready": true,
+          "exporters_ready": true,
+          "https_verified": true,
+          "owned_containers": 2,
+          "owned_volumes": 2
+        }
+      },
+      "metrics.disable": {
+        "run_id": "engine-2",
+        "terminal_ms": 11513,
+        "host_engine_steps": 48,
+        "http_status": 202,
+        "terminal_status": "succeeded",
+        "result": {
+          "node_id": 1,
+          "ready": true,
+          "status": "removed",
+          "publication_cleanup": "cleaned"
+        },
+        "same_receipt": true,
+        "fences_released": true,
+        "host": {
+          "owned_containers": 0,
+          "owned_volumes": 2,
+          "retained_sentinels": 2,
+          "protected_credential_retained": true,
+          "configuration_absent": true,
+          "metrics_certificate_absent": true,
+          "site_withdrawn": true,
+          "metrics_tls_withdrawn": true,
+          "caddy_restored": true,
+          "gateway_still_served": true,
+          "unrelated_retained": true,
+          "firewall_cleared": true,
+          "exporter_removed": true,
+          "exporter_directories_retained": true
+        }
+      }
+    }
+  },
+  "cleanup": {
+    "product_fixtures_left": 0,
+    "outer_fixtures_left": 0,
+    "matching_cgroups_left": 0
+  }
+}
