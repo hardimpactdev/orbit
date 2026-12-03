@@ -9,6 +9,9 @@ use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Shared\LifecycleStatus;
 use App\Infrastructure\AgentView\WebSocketClient;
+use App\Infrastructure\Firewall\ContributedNodeFirewallRules;
+use App\Infrastructure\Firewall\UfwManagedRule;
+use App\Infrastructure\Firewall\UfwRuleShape;
 use App\Infrastructure\Swamp\StartSwampRun;
 use App\Infrastructure\Swamp\SwampConnection;
 use App\Models\FirewallRule;
@@ -280,6 +283,38 @@ it('records a remove that found no line as already removed', function (): void {
     expect($remove->refresh()->status)->toBe(OperationStatus::Succeeded)
         ->and($remove->result)->toBe(['backend' => 'absent', 'skipped' => 'firewall.rule_absent']);
 });
+
+it('targets only the unowned protocols when removing a rule for any protocol', function (bool $tcp, bool $udp, string $protocol, bool $retain): void {
+    $rules = [];
+    foreach (['tcp' => $tcp, 'udp' => $udp] as $ownedProtocol => $owned) {
+        if ($owned) {
+            $rules[] = new UfwManagedRule(new UfwRuleShape('orbit:managed', 'allow', 'in', '192.0.2.1', 'any', '8447', $ownedProtocol, null, null, 'v4'), []);
+        }
+    }
+    $contribution = Mockery::mock(ContributedNodeFirewallRules::class);
+    $contribution->shouldReceive('forNode')->andReturn($rules);
+    app()->instance($contribution::class, $contribution);
+    app()->tag([$contribution::class], ContributedNodeFirewallRules::class);
+
+    FirewallRule::query()->create([
+        'node_id' => $this->node->id, 'action' => 'allow', 'port' => '8447', 'protocol' => 'any',
+        'source' => '192.0.2.1', 'status' => LifecycleStatus::Active,
+    ]);
+    $response = $this->postJson('/api/v1/nodes/'.$this->node->id.'/firewall-rules/remove', ['port' => '8447', 'protocol' => 'any', 'source' => '192.0.2.1']);
+    $response->assertStatus(202);
+    $remove = Operation::query()->findOrFail($response->json('data.id'));
+    expect($remove->input['firewall']['rule'])->toMatchArray(['protocol' => 'any', 'retain' => ['tcp' => $tcp, 'udp' => $udp]]);
+
+    app(StartSwampRun::class)->start($remove);
+    app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $remove->id]);
+    expect($this->bus->orders)->toHaveCount(1)
+        ->and($this->bus->payload(0)['input'])->toMatchArray(['protocol' => $protocol, 'ensure' => 'absent', 'retain' => $retain]);
+})->with([
+    'only tcp owned' => [true, false, 'udp', false],
+    'only udp owned' => [false, true, 'tcp', false],
+    'both owned' => [true, true, 'any', true],
+    'neither owned' => [false, false, 'any', false],
+]);
 
 it('keeps what happened on the Node when a cancel came after the step ended', function (): void {
     $operation = ($this->allow)();

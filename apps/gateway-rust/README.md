@@ -601,6 +601,9 @@ A read that complements alert investigation: the overdue alert's payload carries
 (`src/firewall.rs`). They share one handler, `firewall::admitted`. The engine is `src/engine.rs`; `engine:consume` handles
 the `ENGINE` events and the `RECEIPTS`, and runs the reconciler. PHP stays the reference and is not changed.
 
+Firewall allow, deny and remove share CIDR source validation. A prefix is `0` or an unsigned decimal number without leading zeros.
+The maximum is 32 for IPv4 and 128 for IPv6. An invalid prefix returns `422 validation.failed` on `source`.
+
 **Durable start (approved chart revision 2, `docs/cli/firewall/allow.mmd`, branch "proposed: durable start").**
 - **One transaction:** admission commits the Operation, its bound run (`swamp_run_id = engine-<id>`, `state.engine`) and the
   step `ensure-0` together (`engine::record_start`).
