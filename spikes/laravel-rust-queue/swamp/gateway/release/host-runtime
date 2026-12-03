@@ -21,7 +21,7 @@ fi
 # Stock Swamp runs the retained-refusal commands as the disposable SSH account.
 # Keep these grants inside the private /etc overlay.
 cat >/etc/sudoers.d/release-proof <<'SUDOERS'
-orbit ALL=(root) NOPASSWD: /usr/local/libexec/orbit-proof-observe *, /usr/bin/timeout 2400 /usr/local/libexec/orbit-production-release-phase gateway build-checked *, /usr/bin/timeout 165 /usr/local/libexec/orbit-production-release-phase gateway park-preparation *, /usr/bin/timeout 240 /usr/local/libexec/orbit-production-release-phase gateway release-unused *, /usr/bin/timeout 60 /usr/local/libexec/orbit-production-release-phase gateway readback *
+orbit ALL=(root) NOPASSWD: /usr/local/libexec/orbit-proof-observe *, /usr/bin/timeout 2400 /usr/local/libexec/orbit-production-release-phase gateway build-checked *, /usr/bin/timeout 165 /usr/local/libexec/orbit-production-release-phase gateway park-preparation *, /usr/bin/timeout 240 /usr/local/libexec/orbit-production-release-phase gateway release-unused *, /usr/bin/timeout 60 /usr/local/libexec/orbit-production-release-phase gateway readback *, /usr/bin/timeout 8 /usr/local/libexec/orbit-gateway-release-phase retained-refusal-acquire *, /usr/bin/timeout 8 /usr/local/libexec/orbit-gateway-release-phase retained-refusal-release *
 SUDOERS
 chmod 0440 /etc/sudoers.d/release-proof
 mkdir -p /etc/orbit/executor
