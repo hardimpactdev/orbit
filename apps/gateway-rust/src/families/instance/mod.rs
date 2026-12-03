@@ -10,6 +10,7 @@ mod public;
 mod registration_checkout;
 mod registration_process;
 mod registration_request;
+mod registration_response;
 pub(crate) mod registration_route;
 pub(crate) mod restore;
 pub(crate) mod seed_copy;
