@@ -316,6 +316,9 @@ class BuildPlanTest(unittest.TestCase):
             source = root / 'spikes/laravel-rust-queue/src/main.rs'
             source.parent.mkdir(parents=True)
             source.write_text('fn main() {}\n')
+            archived = root / 'spikes/laravel-rust-queue/beast4225-archive/dirty-worktrees/src/main.rs'
+            archived.parent.mkdir(parents=True)
+            archived.write_text('fn main( ){ }\n')
             git('add', '.')
             git('commit', '-qm', 'change Rust')
             previous = git('rev-parse', 'HEAD')
@@ -323,6 +326,9 @@ class BuildPlanTest(unittest.TestCase):
             head = git('rev-parse', 'HEAD')
             (root / 'bin').mkdir()
             (root / 'bin/ci-build-plan').symlink_to(plan.ROOT / 'bin/ci-build-plan')
+            rustfmt = root / 'bin/rustfmt'
+            rustfmt.write_text("#!/usr/bin/env bash\n! grep -Fq 'fn main( )' \"${@: -1}\"\n")
+            rustfmt.chmod(0o755)
             output = root / 'output'
 
             for before, base, selected in (
@@ -338,6 +344,10 @@ class BuildPlanTest(unittest.TestCase):
                     outputs = dict(line.split('=', 1) for line in output.read_text().splitlines())
                     self.assertEqual(base, outputs['base'])
                     self.assertIs(selected, json.loads(outputs['jobs'])['rust-gateway'])
+                    if selected:
+                        subprocess.run([str(plan.ROOT / 'bin/check-rust-gateway-format'), outputs['base'], head],
+                                       cwd=root, env=os.environ | {'PATH': f"{root / 'bin'}:{os.environ['PATH']}"},
+                                       capture_output=True, check=True)
 
     def test_rust_gateway_checks_follow_the_crate_and_local_dependencies(self):
         for path in ('spikes/laravel-rust-queue/src/main.rs', 'spikes/laravel-rust-queue/Cargo.lock',

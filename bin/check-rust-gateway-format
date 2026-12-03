@@ -18,7 +18,10 @@ fi
 base=$(git merge-base "$base" "$2")
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
-git diff --name-only --diff-filter=ACMRT -z "$base" "$2" -- ':(glob)spikes/laravel-rust-queue/**/*.rs' |
+git diff --name-only --diff-filter=ACMRT -z "$base" "$2" -- \
+    ':(glob)spikes/laravel-rust-queue/src/**/*.rs' \
+    ':(glob)spikes/laravel-rust-queue/tests/**/*.rs' \
+    'spikes/laravel-rust-queue/build.rs' |
     while IFS= read -r -d '' file; do
         if git cat-file -e "$base:$file" 2>/dev/null; then
             git show "$base:$file" > "$scratch/base.rs"
