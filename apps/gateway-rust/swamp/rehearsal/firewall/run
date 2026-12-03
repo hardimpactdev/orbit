@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""Exercise the prepared phase-one stack from inside the disposable nested Gateway."""
+import contextlib
+import fcntl
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+GATEWAY = "10.45.0.1"
+APP = Path("/home/orbit/orbit/apps/gateway")
+DB = "/home/orbit/.orbit/gateway.sqlite"
+SSH = ["runuser", "-u", "orbit", "--", "ssh", "-o", "BatchMode=yes", "-o",
+       "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=15", "-i",
+       "/etc/orbit/swamp-role-worker/ssh-identity", "orbit@10.45.0.2"]
+PORT = int(os.environ.get("FIREWALL_REHEARSAL_HTTP_PORT", "18080"))
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def passed(name, detail):
+    print(f"PASS {name}  {detail}", flush=True)
+
+
+def call(path, body=None, key=None):
+    connection = http.client.HTTPConnection(GATEWAY, PORT, timeout=15, source_address=(GATEWAY, 0))
+    headers = {"Accept": "application/json", "Content-Type": "application/json",
+               "X-Orbit-Request-Id": str(uuid.uuid4())}
+    if key:
+        headers["Idempotency-Key"] = key
+    try:
+        connection.request("GET" if body is None else "POST", path,
+                           None if body is None else json.dumps(body), headers)
+        response = connection.getresponse()
+        return response.status, json.loads(response.read())
+    finally:
+        connection.close()
+
+
+def mcp(tool, arguments):
+    status, reply = call("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                  "params": {"name": tool, "arguments": arguments}})
+    result = reply.get("result", {})
+    require(status == 200 and result.get("content"), f"{tool} MCP envelope HTTP {status}")
+    data = json.loads(result["content"][0]["text"])
+    require(not result.get("isError"), f"{tool} refused {data.get('error', {}).get('code')}")
+    return data
+
+
+def admit(verb, body, key, surface):
+    if surface == "mcp":
+        reply = mcp("firewall-" + verb, {"node": 3, **body, "Idempotency-Key": key})
+        require(reply["poll"]["tool"] == "operation-show", "missing operation-show hint")
+        return reply["operation"]
+    status, reply = call("/api/v1/nodes/3/firewall-rules/" + verb, body, key)
+    require(status == 202, f"{verb} HTTP {status} {reply.get('error', {}).get('code')}")
+    return reply["data"]
+
+
+def follow(op):
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        record = mcp("operation-show", {"operation": op["id"]})["data"]
+        require(record["id"] == op["id"] and record["kind"] == op["kind"], "wrong Operation")
+        if record["status"] == "succeeded":
+            return record
+        require(record["status"] in ("running", "queued"),
+                f"operation={op['id']} {record['status']} {record.get('error_code')}")
+        time.sleep(record.get("poll_after_seconds") or 1)
+    raise RuntimeError(f"operation={op['id']} timed out")
+
+
+def ufw(*args):
+    return subprocess.check_output([*SSH, "sudo", "-n", "ufw", *args], text=True, timeout=45)
+
+
+def lines(port):
+    output = ufw("status")
+    require("Status: active" in output, "app-dev UFW inactive")
+    return [line for line in output.splitlines() if re.match(rf"^{port}(?:/|\s)", line)]
+
+
+def protocols(port, action, source):
+    rows = lines(port)
+    pattern = rf"^{port}/(tcp|udp)\s+{action.upper()}\s+{re.escape(source)}(?:\s|$)"
+    return {match[1] for row in rows if (match := re.search(pattern, row))}
+
+
+def listed(managed=False):
+    data = mcp("firewall-list", {"node": 3, "managed": managed})["data"]
+    return next(row for row in data if row["node_id"] == 3)
+
+
+def matching_rule(body, action):
+    return [rule for rule in listed()["rules"] if rule["action"] == action and
+            all(rule[k] == body[k] for k in ("port", "protocol", "source"))]
+
+
+@contextlib.contextmanager
+def ingress(db, name):
+    # Same desired-rule fixture as workflow-fw-proof-remove. Only our temporary
+    # assignment and the Node must belong to the same cluster.
+    with db:
+        cluster = db.execute("INSERT INTO clusters(name,state) VALUES (?,'active')", (name,)).lastrowid
+        require(db.execute("UPDATE nodes SET cluster_id=? WHERE id=3 AND cluster_id IS NULL", (cluster,)).rowcount == 1,
+                "retain fixture requires an unclustered app-dev Node")
+        role = db.execute("INSERT INTO node_roles(node_id,role,status,cluster_id) "
+                          "VALUES (3,'ingress','active',?)", (cluster,)).lastrowid
+        route = db.execute("INSERT INTO routes(kind,cluster_id,domain,provenance,publication,status) "
+                           "VALUES ('custom_proxy',?,?,'explicit','public','pending')",
+                           (cluster, name + ".invalid")).lastrowid
+        db.execute("UPDATE routes SET status='active',replacement_step='public-activated' WHERE id=?", (route,))
+    try:
+        yield
+    finally:
+        with db:
+            db.execute("DELETE FROM routes WHERE id=?", (route,))
+            db.execute("DELETE FROM node_roles WHERE id=?", (role,))
+            db.execute("UPDATE nodes SET cluster_id=NULL WHERE id=3 AND cluster_id=?", (cluster,))
+            db.execute("DELETE FROM clusters WHERE id=?", (cluster,))
+
+
+def wait_file(path, subscriber):
+    for _ in range(120):
+        if path.exists():
+            return
+        require(subscriber.poll() is None, "Reverb subscriber exited")
+        time.sleep(0.1)
+    raise RuntimeError(f"Reverb missing {path.name}")
+
+
+def check_run(db, capture):
+    require(db.execute("SELECT name,wireguard_ip FROM nodes WHERE id=3").fetchone()
+            == ("app-dev", "10.45.0.2"), "unexpected target Node")
+    require(not db.execute("SELECT id FROM node_roles WHERE node_id=3 AND role='ingress'").fetchone(),
+            "fixture requires app-dev without ingress assignment")
+    name = "fw-" + uuid.uuid4().hex[:12]
+    allow = {"port": "49285", "protocol": "tcp", "source": GATEWAY}
+    deny = {"port": "49286", "protocol": "udp", "source": GATEWAY}
+    retain = {"port": "80", "protocol": "any", "source": "any"}
+    for body in (allow, deny, retain):
+        require(not lines(body["port"]) and not any(r["port"] == body["port"] for r in listed()["rules"]),
+                f"fixture port {body['port']} already in use")
+    for verb, body, error in (
+        ("deny", {**deny, "port": "22"}, "firewall.protected_port"),
+        ("allow", {**allow, "source": "192.0.2.1/33"}, "validation.failed"),
+    ):
+        status, reply = call("/api/v1/nodes/3/firewall-rules/" + verb, body, str(uuid.uuid4()))
+        require(status == 422 and reply.get("error", {}).get("code") == error,
+                f"{verb} refusal HTTP {status}, expected 422 {error}")
+        if error == "validation.failed":
+            require("source" in reply["error"]["details"], "validation error on wrong field")
+        passed("protected port" if verb == "deny" else "invalid CIDR", f"HTTP {status} {error}")
+
+    subscriber_path = Path(__file__).resolve().parents[2] / "broadcast-parity/subscriber.php"
+    subscriber = subprocess.Popen(["php", str(subscriber_path), str(capture), f"http://{GATEWAY}:{PORT}",
+                                   GATEWAY, GATEWAY, "/home/orbit/.orbit/ca/root.pem", "--wireguard-only"],
+                                  cwd=APP, stderr=subprocess.DEVNULL)
+    operations = []
+    rule_ids = set()
+    own = {}
+    try:
+        wait_file(capture / "subscribed-private-orbit", subscriber)
+
+        def mutate(verb, body, surface, action, watch=False):
+            key = str(uuid.uuid4())
+            fields = body if verb == "remove" else {**body, "label": name}
+            if verb != "remove" and fields["protocol"] == "any":
+                del fields["protocol"]  # Store requests select both protocols by omitting the field.
+            # As in broadcast-parity/pair, hold the receipt consumer only until
+            # Reverb acknowledges the channel for the newly allocated Operation.
+            if watch:
+                subprocess.run(["systemctl", "kill", "--kill-whom=all", "--signal=STOP",
+                                "orbit-gateway-engine.service"], check=True)
+            try:
+                op = admit(verb, fields, key, surface)
+                if verb != "remove":
+                    own[body["port"]] = body
+                if watch:
+                    (capture / f"watch-{op['id']}").touch()
+                    wait_file(capture / f"subscribed-private-operation.{op['id']}", subscriber)
+            finally:
+                if watch:
+                    subprocess.run(["systemctl", "kill", "--kill-whom=all", "--signal=CONT",
+                                    "orbit-gateway-engine.service"], check=True)
+            final = follow(op)
+            row = db.execute("SELECT state,request_id FROM operations WHERE id=?", (op["id"],)).fetchone()
+            state = json.loads(row[0])
+            step = db.execute("SELECT node_id,action,status,sends FROM operation_engine_steps "
+                              "WHERE operation_id=?", (op["id"],)).fetchall()
+            require(state.get("engine", {}).get("owner") == "rust" and "swamp_start" not in state
+                    and state.get("swamp_run_id") == f"engine-{op['id']}" and len(step) == 1
+                    and step[0][:3] == (3, "ufw.ensure_rule", "done") and step[0][3] > 0,
+                    f"operation={op['id']} expected Rust executor path")
+            operations.append((op["id"], verb, row[1]))
+            rules = matching_rule(body, action)
+            if verb == "remove":
+                require(not rules, f"firewall-list retained {body['port']}")
+                own.pop(body["port"], None)
+            else:
+                require(len(rules) == 1 and rules[0]["status"] == "active" and rules[0]["label"] == name,
+                        f"firewall-list missing active {action} {body['port']}")
+                rule_ids.add(rules[0]["id"])
+            passed(verb + " operation", f"{surface} id={op['id']} {final['status']} "
+                   f"owner=rust run={state['swamp_run_id']} action={step[0][1]} sends={step[0][3]}")
+            return op, key, fields
+
+        op, key, fields = mutate("allow", allow, "http", "allow", watch=True)
+        require(protocols("49285", "allow", GATEWAY) == {"tcp"}, "allow absent in UFW")
+        passed("allow", "49285/tcp ALLOW on app-dev and active in firewall-list")
+        replay = admit("allow", fields, key, "http")
+        require(replay["id"] == op["id"] and db.execute("SELECT count(*) FROM operations WHERE idempotency_key=?",
+                                                        (key,)).fetchone()[0] == 1, "idempotency replay differed")
+        passed("idempotency", f"replayed operation={replay['id']}")
+        mutate("deny", deny, "mcp", "deny")
+        require(protocols("49286", "deny", GATEWAY) == {"udp"}, "deny absent in UFW")
+        passed("deny", "49286/udp DENY on app-dev and active in firewall-list")
+        for action, body, surface in (("allow", allow, "mcp"), ("deny", deny, "http")):
+            mutate("remove", body, surface, action)
+            require(not lines(body["port"]), f"{action} remains in UFW")
+            passed("remove " + action, f"port={body['port']} absent from UFW and firewall-list")
+
+        mutate("allow", retain, "http", "allow")
+        require(protocols("80", "allow", "Anywhere") == {"tcp", "udp"}, "expected both port 80 protocols")
+        with ingress(db, name):
+            managed = [r for r in listed(True)["managed"] if r["role"] == "ingress" and r["port"] == "80"]
+            require([r["protocol"] for r in managed] == ["tcp"], "ingress did not claim 80/tcp alone")
+            mutate("remove", retain, "mcp", "allow")
+            require(protocols("80", "allow", "Anywhere") == {"tcp"} and not any("/udp" in l for l in lines("80")),
+                    "UFW did not retain only TCP")
+            passed("per-protocol retain", "80/tcp remained, 80/udp closed, operator record removed")
+
+        for op_id, verb, request in operations:
+            rows = db.execute("SELECT id FROM activity_log WHERE command=? AND request_id=? AND status='succeeded'",
+                              ("firewall:" + verb, request)).fetchall()
+            require(rows, f"activity missing operation={op_id}")
+            passed("activity", f"operation={op_id} row={rows[0][0]} firewall:{verb}")
+        expected = {("private-orbit", e, i) for e in ("firewall.created", "firewall.deleted") for i in rule_ids}
+        expected.add((f"private-operation.{op['id']}", "operation.updated", op["id"]))
+        seen = set()
+        for _ in range(100):
+            frames = capture / "frames.jsonl"
+            if frames.exists():
+                for line in frames.read_bytes().splitlines(keepends=True):
+                    if line.endswith(b"\n"):
+                        frame = json.loads(line)
+                        data = json.loads(frame["data"])
+                        seen.add((frame["channel"], frame["event"], data.get("id")))
+            if expected <= seen:
+                break
+            time.sleep(.1)
+        require(expected <= seen, f"missing Reverb frames {sorted(expected - seen)}")
+        passed("Reverb", f"private-operation.{op['id']} operation.updated; private-orbit "
+               f"firewall.created/deleted rule_ids={sorted(rule_ids)}")
+    finally:
+        subscriber.terminate()
+        subscriber.wait(timeout=10)
+        for body in own.values():
+            if any(r["label"] == name and r["port"] == body["port"] for r in listed()["rules"]):
+                follow(admit("remove", body, str(uuid.uuid4()), "http"))
+        # The role fixture is gone. Remove only the retained line this run created.
+        for proto in ("tcp", "udp"):
+            if any(re.match(rf"^80/{proto}\s", line) and line.endswith("# orbit " + name) for line in lines("80")):
+                ufw("--force", "delete", "allow", "80/" + proto)
+        require(not any(lines(p) for p in ("80", "49285", "49286")), "UFW cleanup incomplete")
+
+
+def main():
+    require(socket.gethostname() == "nested-gateway" and os.geteuid() == 0,
+            "run as root inside nested-gateway")
+    with open("/run/lock/orbit-firewall-rehearsal.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with contextlib.closing(sqlite3.connect(f"file:{DB}?mode=rw", uri=True, timeout=10)) as db:
+            db.execute("PRAGMA foreign_keys=ON")
+            with tempfile.TemporaryDirectory(prefix="rehearsal-firewall-") as capture:
+                check_run(db, Path(capture))
+    passed("cleanup", "fixture rules and temporary ingress assignment removed")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as error:
+        print(f"FAIL {error}", file=sys.stderr)
+        sys.exit(1)
