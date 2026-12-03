@@ -35,6 +35,12 @@ pub(super) async fn check(caller: i64, group: i64) -> laravel::Result<Answer> {
     if let Some(refusal) = activity_http::gateway_access(&node).await? {
         return Ok(refusal);
     }
+    assert_on_origin(group).await
+}
+
+/// The lifecycle admission calls this while it owns the task execution lock.
+pub(crate) async fn assert_on_origin(group: i64) -> laravel::Result<Answer> {
+    let store = gateway_db()?;
     let Some(review) = store.query(
         r"select p.repository_url,t.pr_branch,t.pr_url,
              case when coalesce(t.pr_branch,'')<>'' or

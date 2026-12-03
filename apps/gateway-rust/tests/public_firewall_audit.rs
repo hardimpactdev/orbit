@@ -304,3 +304,88 @@ async fn listener_finishes_the_same_activity_with_sanitized_input_and_an_ordered
         ]
     );
 }
+
+#[tokio::test]
+async fn task_cancel_audits_validation_and_the_unavailable_worker() {
+    let mut gateway = Gateway::start().await;
+    sqlx::raw_sql(
+        "create table tasks (id integer primary key, parent_id integer, type text);
+         insert into tasks values (7,null,null),(8,7,'implementation');
+         create table node_roles (node_id integer, role text, status text);
+         insert into node_roles values (1,'gateway','active');
+         create table settings (scope_type text, scope_id integer, key text, value text, is_secret integer);
+         insert into settings values ('gateway',0,'extension.tasks.enabled','1',0);",
+    )
+    .execute(&mut gateway.db)
+    .await
+    .unwrap();
+
+    for (peer, path, body, status, code, subject) in [
+        (
+            "127.0.0.2",
+            "/api/v1/tasks/8/cancel",
+            "{}",
+            403,
+            "peer.identity_unknown",
+            None,
+        ),
+        (
+            "127.0.0.1",
+            "/api/v1/tasks/7/cancel",
+            "{}",
+            422,
+            "validation.failed",
+            Some(7),
+        ),
+        (
+            "127.0.0.1",
+            "/api/v1/tasks/8/cancel",
+            r#"{"discard":"yes"}"#,
+            422,
+            "validation.failed",
+            Some(8),
+        ),
+        (
+            "127.0.0.1",
+            "/api/v1/tasks/8/cancel",
+            "{}",
+            503,
+            "tasks.gateway_unavailable",
+            Some(8),
+        ),
+    ] {
+        let mut stream = gateway.request(path, peer, body.len()).await;
+        stream.write_all(body.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+        let (_, payload) = response.split_once("\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(json["error"]["code"], code);
+        let audit = sqlx::query_as::<_, (String, String, String, Option<i64>)>(
+            "select command,status,error_code,subject_id from activity_log where request_id=?
+             order by id desc limit 1",
+        )
+        .bind(REQUEST_ID)
+        .fetch_one(&mut gateway.db)
+        .await
+        .unwrap();
+        assert_eq!(
+            audit,
+            (
+                "task:cancel".to_owned(),
+                "failed".to_owned(),
+                code.to_owned(),
+                subject
+            )
+        );
+    }
+    let count = sqlx::query_scalar::<_, i64>("select count(*) from activity_log")
+        .fetch_one(&mut gateway.db)
+        .await
+        .unwrap();
+    assert_eq!(count, 4);
+}

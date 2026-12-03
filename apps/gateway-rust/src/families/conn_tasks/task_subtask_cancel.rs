@@ -258,6 +258,42 @@ async fn resolve_assistance(
     Ok(())
 }
 
+pub(super) async fn reconcile_group_assistance(
+    tx: &mut AnyTransaction<'_>,
+    group: i64,
+    request_id: &str,
+    now: &str,
+) -> laravel::Result<()> {
+    let Some(previous) = tx
+        .query(
+            "select assistance_requested as requested, assistance_kind as kind,
+         assistance_question as question, assistance_reason as reason from tasks where id=?",
+        )
+        .bind(group)
+        .select_one_as::<Assistance>()
+        .await?
+    else {
+        return Err(crate::engine::fail("tasks.cancel.group_missing"));
+    };
+    let next = if previous.kind.as_deref() == Some("removal_failure") {
+        Assistance {
+            requested: true,
+            kind: previous.kind.clone(),
+            question: None,
+            reason: previous.reason.clone(),
+        }
+    } else {
+        Assistance {
+            reason: previous.reason.clone(),
+            ..Assistance::default()
+        }
+    };
+    if previous != next {
+        apply_assistance(tx, group, group, &previous, &next, request_id, now).await?;
+    }
+    Ok(())
+}
+
 async fn apply_assistance(
     tx: &mut AnyTransaction<'_>,
     task: i64,

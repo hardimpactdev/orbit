@@ -13,6 +13,7 @@ pub mod instance_admission;
 pub(crate) mod project;
 pub(crate) mod proof;
 pub mod proof_warm_pool;
+mod task_cancel_admission;
 pub mod task_copy_cancel;
 pub mod task_copy_complete;
 pub mod task_copy_completion;
@@ -23,6 +24,7 @@ pub mod task_copy_runtime;
 pub mod task_copy_schedules;
 pub mod task_copy_seed;
 mod task_execution_lock;
+pub(crate) mod task_group_cancel;
 pub mod task_operation_stop;
 pub(crate) mod task_subtask_cancel;
 pub(crate) mod task_sync_admission;
@@ -35,6 +37,7 @@ mod tasks_sync;
 mod tasks_sync_plan;
 
 pub(super) fn register(routing: &mut Routing) {
+    task_cancel_admission::register(routing);
     task_sync_admission::register(routing);
     project::register(routing);
     conn::public::register(routing);

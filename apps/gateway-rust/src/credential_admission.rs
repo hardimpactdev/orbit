@@ -2,7 +2,7 @@
 //! The private worker listener checks the Unix peer UID before this route is reached.
 pub(crate) mod conn;
 pub(crate) mod project_merge;
-mod task_final_review;
+pub(crate) mod task_final_review;
 
 use std::time::Duration;
 
@@ -108,6 +108,9 @@ pub(crate) enum Operation {
         name: String,
     },
     TaskFinalReview {
+        group: i64,
+    },
+    TaskGroupCancel {
         group: i64,
     },
     TaskSubtaskCancel {
@@ -342,6 +345,21 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 task_final_review::check(request.caller, group).await
             }
             Operation::TaskFinalReview { .. } => Ok(invalid()),
+            Operation::TaskGroupCancel { group } if group > 0 && request.replay.is_some() => {
+                match request.replay {
+                    Some(replay) => {
+                        crate::families::conn_tasks::task_group_cancel::admit(
+                            request.caller,
+                            group,
+                            replay,
+                            &request.request_id,
+                        )
+                        .await
+                    }
+                    None => Ok(invalid()),
+                }
+            }
+            Operation::TaskGroupCancel { .. } => Ok(invalid()),
             Operation::TaskSubtaskCancel { group, task }
                 if group > 0 && task > 0 && request.replay.is_none() =>
             {
