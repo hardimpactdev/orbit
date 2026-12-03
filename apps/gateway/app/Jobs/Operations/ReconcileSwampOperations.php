@@ -261,16 +261,17 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
 
             return $operation->refresh();
         }
+        // Once a tasks.pr_merge Operation is waiting with a durable pending merge-queue record (adopted, receipt-confirmed,
+        // or recovered from GitHub), GitHub owns its lifecycle until task:pr-merge-queue-poll reconciles a terminal outcome.
+        if ($operation->kind === OperationKinds::TasksPrMerge
+            && $operation->status === OperationStatus::Waiting
+            && TaskPullRequestMergeQueue::query()
+                ->where('operation_id', $operation->id)
+                ->where('status', TaskPullRequestMergeQueue::Pending)
+                ->exists()) {
+            return $operation;
+        }
         if (! isset($operation->state['swamp_run_id'])) {
-            // An adopted merge-queue entry has no Swamp run; GitHub owns the queue until task:pr-merge-queue-poll reconciles it.
-            if ($operation->kind === OperationKinds::TasksPrMerge
-                && $operation->status === OperationStatus::Waiting
-                && TaskPullRequestMergeQueue::query()
-                    ->where('operation_id', $operation->id)
-                    ->where('status', TaskPullRequestMergeQueue::Pending)
-                    ->exists()) {
-                return $operation;
-            }
             $operation = $expire->execute($operation)->refresh();
             if ($operation->error_code === 'swamp.start_uncertain' || ExpireOperationAction::needsTerminalReceipt($operation) || InstanceMigrateProjection::unsettled($operation)) {
                 $step->recoverUnbound($operation);

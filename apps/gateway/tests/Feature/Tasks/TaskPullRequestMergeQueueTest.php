@@ -873,3 +873,84 @@ it('(blocker 6) keeps an adopted merge-queue entry waiting across the 31-minute 
     expect($operation->refresh()->status)->toBe(OperationStatus::Waiting)
         ->and($operation->error_code)->toBeNull();
 });
+
+it('(round 3a) preserves waiting across 31-minute Swamp timeout when a bound swamp_run_id has unreadable history', function (): void {
+    $group = mqExternalGroup(defaultBranch: 'main', prNumber: 67);
+    mqBindGitHub(function (MockInterface $github): void {
+        $github->shouldReceive('pullRequest')->andReturn(mqApprovedOpenPr(baseRef: 'release/2026', head: MQ_HEAD));
+        $github->shouldReceive('checkRuns')->andReturn([
+            new GitHubCheckRun('Required checks', 'success', null, status: 'completed', headSha: MQ_HEAD, appSlug: 'github-actions'),
+        ]);
+        $github->shouldReceive('reviews')->andReturn([
+            new GitHubReview(1, 2, 'reviewer-bot', GitHubReviewState::Approved, MQ_HEAD, new DateTimeImmutable('2026-12-01T00:00:00Z'), 'https://github.com/example/trial/pull/67#review-1', ''),
+        ]);
+        $github->shouldReceive('branchMergeQueueMethod')->once()->andReturn('SQUASH');
+        $github->shouldReceive('pullRequestMergeQueueEntry')->once()->andReturn(null);
+    });
+
+    $operation = app(StartTaskPullRequestStepAction::class)->merge($group, MQ_HEAD, 'test', (string) Str::uuid());
+    $operation->update(['state' => ['swamp_run_id' => 'run-bound-67'], 'status' => OperationStatus::Running]);
+
+    // GitHub confirms queued -> poll moves Operation to Waiting.
+    mqBindGitHub(function (MockInterface $github): void {
+        $github->shouldReceive('pullRequest')->once()->andReturn(mqApprovedOpenPr(baseRef: 'release/2026', head: MQ_HEAD));
+        $github->shouldReceive('pullRequestMergeQueueEntry')->once()->andReturn(new GitHubMergeQueueEntry('QUEUED', str_repeat('e', 40), 1, 'MQE_67'));
+    });
+    expect(Artisan::call('task:pr-merge-queue-poll'))->toBe(0)
+        ->and($operation->refresh()->status)->toBe(OperationStatus::Waiting);
+
+    // Advance 31 minutes and make Swamp history unreadable -> ReconcileSwampOperations must preserve Waiting.
+    $this->travel(31)->minutes();
+    Http::fake(['*' => Http::response([], 502)]);
+    app(ReconcileSwampOperations::class)->handle(app(SwampCommandStep::class), app(ExpireOperationAction::class));
+
+    expect($operation->refresh()->status)->toBe(OperationStatus::Waiting)
+        ->and($operation->error_code)->toBeNull()
+        ->and(TaskPullRequestMergeQueue::query()->where('operation_id', $operation->id)->sole()->status)->toBe(TaskPullRequestMergeQueue::Pending);
+});
+
+it('(round 3b) preserves GitHub-confirmed AWAITING_CHECKS when Swamp settlement replays an older QUEUED enqueue receipt', function (): void {
+    $group = mqExternalGroup(defaultBranch: 'main', prNumber: 68);
+    mqBindGitHub(function (MockInterface $github): void {
+        $github->shouldReceive('pullRequest')->andReturn(mqApprovedOpenPr(baseRef: 'release/2026', head: MQ_HEAD));
+        $github->shouldReceive('checkRuns')->andReturn([
+            new GitHubCheckRun('Required checks', 'success', null, status: 'completed', headSha: MQ_HEAD, appSlug: 'github-actions'),
+        ]);
+        $github->shouldReceive('reviews')->andReturn([
+            new GitHubReview(1, 2, 'reviewer-bot', GitHubReviewState::Approved, MQ_HEAD, new DateTimeImmutable('2026-12-01T00:00:00Z'), 'https://github.com/example/trial/pull/68#review-1', ''),
+        ]);
+        $github->shouldReceive('branchMergeQueueMethod')->once()->andReturn('SQUASH');
+        $github->shouldReceive('pullRequestMergeQueueEntry')->once()->andReturn(null);
+    });
+
+    $operation = app(StartTaskPullRequestStepAction::class)->merge($group, MQ_HEAD, 'test', (string) Str::uuid());
+    $operation->update(['state' => ['swamp_run_id' => 'run-bound-68'], 'status' => OperationStatus::Running]);
+
+    // GitHub poll updates queue_state to AWAITING_CHECKS.
+    mqBindGitHub(function (MockInterface $github): void {
+        $github->shouldReceive('pullRequest')->once()->andReturn(mqApprovedOpenPr(baseRef: 'release/2026', head: MQ_HEAD));
+        $github->shouldReceive('pullRequestMergeQueueEntry')->once()->andReturn(new GitHubMergeQueueEntry('AWAITING_CHECKS', str_repeat('e', 40), 1, 'MQE_68'));
+    });
+    expect(Artisan::call('task:pr-merge-queue-poll'))->toBe(0)
+        ->and($operation->refresh()->status)->toBe(OperationStatus::Waiting)
+        ->and($operation->result['queue_state'])->toBe('AWAITING_CHECKS');
+
+    // Replaying the older Swamp QUEUED receipt must preserve Waiting and AWAITING_CHECKS.
+    $projected = app(TaskPullRequestMergeProjection::class)->apply($operation->refresh(), [
+        'run_id' => 'run-bound-68',
+        'status' => OperationStatus::Succeeded->value,
+        'started_at' => '2026-12-02T23:00:00Z',
+        'finished_at' => '2026-12-02T23:00:05Z',
+        'result' => [
+            'pr_receipt' => json_encode([
+                'queued' => true,
+                'head_sha' => MQ_HEAD,
+                'queue_entry_id' => 'MQE_68',
+                'queue_state' => 'QUEUED',
+            ], JSON_THROW_ON_ERROR),
+        ],
+    ]);
+
+    expect($projected->status)->toBe(OperationStatus::Waiting)
+        ->and($projected->result['queue_state'])->toBe('AWAITING_CHECKS');
+});

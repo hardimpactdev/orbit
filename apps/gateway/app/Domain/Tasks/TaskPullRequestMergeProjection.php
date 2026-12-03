@@ -17,6 +17,17 @@ final readonly class TaskPullRequestMergeProjection extends TaskPullRequestProje
     #[\Override]
     public function apply(Operation $operation, array $data): Operation
     {
+        // Once an enqueue Operation is already waiting with a pending queue record, GitHub owns its state;
+        // replaying any older Swamp receipt (succeeded, failed or interrupted) must preserve waiting and its GitHub state.
+        if (($operation->input['merge_mode'] ?? 'squash') === 'enqueue'
+            && $operation->status === OperationStatus::Waiting
+            && TaskPullRequestMergeQueue::query()
+                ->where('operation_id', $operation->id)
+                ->where('status', TaskPullRequestMergeQueue::Pending)
+                ->exists()) {
+            return $operation;
+        }
+
         $status = OperationStatus::from(ValidatedData::string($data['status']));
         if ($status === OperationStatus::Succeeded) {
             $native = ValidatedData::object($data['result'] ?? []);
@@ -34,16 +45,6 @@ final readonly class TaskPullRequestMergeProjection extends TaskPullRequestProje
 
                 return app(DirectOperation::class)->project($operation, $data, $result);
             }
-        }
-
-        if (in_array($status, [OperationStatus::Failed, OperationStatus::Interrupted], true)
-            && ($operation->input['merge_mode'] ?? 'squash') === 'enqueue'
-            && $operation->status === OperationStatus::Waiting
-            && TaskPullRequestMergeQueue::query()
-                ->where('operation_id', $operation->id)
-                ->where('status', TaskPullRequestMergeQueue::Pending)
-                ->exists()) {
-            return $operation;
         }
 
         return parent::apply($operation, $data);
