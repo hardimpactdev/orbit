@@ -87,7 +87,7 @@ final readonly class RustAiRouterTaskGuardAdmission
             $steps += [
                 'withdraw-allow' => $this->rule($rules['allow']->shape, remove: true),
                 'withdraw-deny' => $this->rule($rules['deny']->shape, remove: true),
-                'stop-guard' => ['action' => 'systemd.unit.ensure', 'input' => ['unit' => $unit, 'enabled' => false, 'state' => 'stopped', 'budget_ms' => 30_000]],
+                'stop-guard' => ['action' => 'systemd.unit.ensure', 'input' => ['unit' => $unit, 'enabled' => false, 'state' => 'stopped', 'budget_ms' => 30_000, 'strict' => true]],
                 'remove-unit' => ['action' => 'file.ensure', 'input' => RouteHostSteps::absent($unitPath)],
                 'remove-directory' => ['action' => 'file.ensure', 'input' => [...RouteHostSteps::absent($directory), 'recursive' => true]],
                 'reload-systemd' => $reload,
@@ -114,7 +114,7 @@ final readonly class RustAiRouterTaskGuardAdmission
                     [RouteHostSteps::file($caddy, $caddyfile, null, 'root', 'root', '0644')], [['kind' => 'caddy', 'config' => $caddy, 'user' => 'root']])],
                 'install-unit' => RustReceiptPlan::createFile($unitPath, $unitBytes),
                 'reload-systemd' => $reload,
-                'start-guard' => ['action' => 'systemd.unit.ensure', 'input' => RouteHostSteps::running($unit)],
+                'start-guard' => ['action' => 'systemd.unit.ensure', 'input' => [...RouteHostSteps::running($unit), 'strict' => true]],
                 'place-deny' => $this->rule($rules['deny']->shape, position: 1),
                 'place-allow' => $this->rule($rules['allow']->shape, position: 1),
                 'verify-local-refusal' => ['action' => 'http.local_bearer.read', 'input' => [
