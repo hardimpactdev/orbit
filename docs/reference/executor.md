@@ -790,10 +790,10 @@ These actions address a single thread in a running Incus instance. The input nam
 | Action | Additional input | Result |
 | --- | --- | --- |
 | `t3.thread.read` | The request names the thread, message, provider instance, model, options and runtime mode. Set `capture` with a Gateway X25519 `seal_to` key to include the final reply. | Thread and run identity, status, idle state and whether the admitted settings match. A captured reply is sealed and bounded. |
-| `t3.thread.send` | The same request and a `sealed_text` content blob. The sealed object binds the message to the signed action, step, Node and complete input with `sealed_text` set to null. The executor opens it with its enrolled `transient.key`. | A busy thread or changed settings decline before dispatch. The message ID is also the T3 command ID, so a replay reads the original run. |
+| `t3.thread.send` | The same request and a `sealed_text` content blob opened with the enrolled `transient.key`. | A busy thread or changed settings decline before dispatch. The message ID is also the T3 command ID, so a replay reads the original run. |
 | `t3.run.stop` | The same request with the exact `run_id` and an interrupt `command_id`. | Interrupts only the run linked to the named message. The reply reports its observed status, including a run already over. |
 
-The three actions use fixed API methods on one guest T3 resource. Inputs carry the target identifiers and desired message or run state. The send and stop receipts are journaled by order, and T3 uses the same durable command IDs if an executor restart causes a replay. The Gateway owns the Operation, its timing, its stop decisions and its projection. An invalid request answers `t3.thread_input_invalid`, a replaced guest answers `t3.thread_guest_changed`, and failed account or T3 readback answers `t3.thread_unavailable`.
+The sealed message binds the signed action, step, Node and complete input with `sealed_text` set to null. The three actions use fixed API methods on one guest T3 resource. Inputs carry the target identifiers and desired message or run state. The send and stop receipts are journaled by order, and T3 uses the same durable command IDs if an executor restart causes a replay. The Gateway owns the Operation, its timing, its stop decisions and its projection. An invalid request answers `t3.thread_input_invalid`, a replaced guest answers `t3.thread_guest_changed`, and failed account or T3 readback answers `t3.thread_unavailable`.
 
 #### Bounded host reads
 
