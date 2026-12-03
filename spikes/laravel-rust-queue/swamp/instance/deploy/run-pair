@@ -200,7 +200,12 @@ if failed.exists():
             printf "16\n" >"$1/etc/executor/restore-threads"
             printf "{\"url\":\"nats://10.45.0.1:%s\"}\n" "$2" >"$1/etc/executor/nats.json"
         ' _ "$node_base" "$nats_port"
+        local checkout
+        checkout=$(orbit cat "$base/checkout.json" | jq -er .home)
+        node runuser -u orbit -- git -C "$checkout" config --unset http.proxy
+        node runuser -u orbit -- git -C "$checkout" config --unset credential.helper
         node systemd-run --quiet --unit="$executor" --property=RuntimeMaxSec=15min \
+            --setenv=HTTPS_PROXY=http://10.253.4.1:3128 \
             --property="StandardOutput=append:$node_base/executor.log" --property="StandardError=append:$node_base/executor.log" \
             unshare --mount sh -ec '
                 mount --make-rprivate /

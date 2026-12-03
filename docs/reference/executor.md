@@ -1737,6 +1737,8 @@ An executor with the git family reports the `git.history.ref`, `git.history.comm
 
 `git.fetch` fetches `+<ref>:<into>`, both full refs, from a `source` that is either `{"url": {"url", "credential"}}`, with the credential optional, or `{"bundle": {"path"}}`. It reads the source's ref first, with `ls-remote` or `bundle list-heads`. A source that lacks `ref` answers `commit: null`, changes nothing and makes no repository.
 
+For HTTPS fetches on the Node, Git can use the executor service's `HTTPS_PROXY`. The value must name a plain `http://host:port` relay without credentials. A repository's own HTTP or credential settings still refuse before contacting the remote.
+
 `into` may be left out with a bundle source, on the Node or with `at`. An explicit `"into": null`, a URL source or `create: true` then fails `git.input_invalid`. Without `into`, the fetch imports the bundle's objects for `ref` into the existing repository and writes no ref and no `FETCH_HEAD`. It runs `fetch --quiet --no-tags --no-write-fetch-head --no-recurse-submodules -- <bundle> <ref>`, with no destination. That call also sets `gc.auto=0` and `maintenance.auto=false`, beside the fixed settings and the bundle transport.
 
 Before any answer, `bundle verify --quiet` checks the bundle's prerequisites against the repository. A repository that lacks one fails `git.fetch_failed` with no change, also when the bundle lacks `ref` or the repository already holds its commit. A bundle that lacks `ref` then answers `commit: null` with no change, and a missing repository fails `git.repository_missing`.
