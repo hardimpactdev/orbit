@@ -1,5 +1,5 @@
 {
-  "branch": "migration/conn-tasks",
+  "branch": "migration/tasks",
   "family": "tasks",
   "operations": {
     "tasks.cancel": {
@@ -559,11 +559,7 @@
       ]
     },
     "tasks.publish": {
-      "blockers": [
-        "Run the additive operation-task-publish-read provider against an admitted copy, then bind its successful guard and cleanup result to the Rust publication range.",
-        "Implement durable publish admission and settlement, qualify stable base and matching draft reuse, and retire the scoped push grant.",
-        "Run the paired stock and Rust publish operation on disposable nested fixtures."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:38:17Z",
         "approved_by": "delegated-parent",
@@ -576,29 +572,40 @@
       },
       "family": "tasks",
       "implementation": {
-        "commit": "dd6e78fb8ea1a88f527172d1073eb5106d538187",
+        "commit": "63140dbfd74d420caa079149c7f8c14ef07b84ac",
         "missing_primitives": [],
         "rust_modules": [
           "apps/agent/crates/git/src/bundle.rs",
           "apps/agent/crates/git/src/export.rs",
-          "apps/agent/crates/git/src/push.rs"
+          "apps/agent/crates/git/src/push.rs",
+          "spikes/laravel-rust-queue/src/families/conn_tasks/tasks_publish.rs"
         ],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "tasks.publish",
-      "stage": "blocked",
+      "stage": "proven",
       "swamp_proofs": [
         {
           "case_id": "tasks-publish-stock-contract",
           "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/publish/evidence/stock-contract.json",
-          "notes": "Stock publish admission, draft request and projection contracts. Direct nested executor probes subsequently passed for bounded guest bundle export, authenticated leased HTTPS push bound to the scanned object-set digest, and readback-only replay. The disposable probe fixtures were removed. The additive operation-task-publish-read provider in 83da4bbefa derives its checks from stock and passed workflow validation in nested-gateway. Its runtime and Rust handoff remain unproven.",
+          "notes": "Stock publish admission, draft request and projection contracts. The additive publication read provider derives its checks from stock.",
           "php_vs_rust_parity": false,
           "run_id": "6f479e81-0be0-4325-913a-b81fe715ed42",
           "verdict": "passed",
           "verified_at": "2026-12-02T13:36:39.401Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/publish/proof.yaml"
+        },
+        {
+          "case_id": "tasks-publish-live",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/publish/evidence/live-pair.json",
+          "notes": "Matched public API and recorded Git effects on two disposable copies. The native read guard and cleanup qualified seven signed steps. Both grants retired. PHP sent one same-value draft PATCH and Rust reused the exact draft. Zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "0f0a7b47-5467-4fa0-a962-d5a41bf917e8",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T02:16:03Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/publish/live/proof.yaml"
         }
       ]
     },
@@ -724,5 +731,5 @@
   },
   "owner_instance": "mig-tasks-sabre",
   "schema_version": 1,
-  "updated_at": "2026-12-02T22:52:09.373Z"
+  "updated_at": "2026-12-03T02:16:03Z"
 }
