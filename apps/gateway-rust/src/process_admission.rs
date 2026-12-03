@@ -1,4 +1,6 @@
-//! Bind a qualified Process receipt plan to a running Instance registration.
+//! Process placement, unit projection and Instance registration admission.
+
+pub mod node;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use laravel::db::AnyTransaction;
 use serde_json::{Value, json};
@@ -139,15 +141,19 @@ pub async fn admit_registration_unit(
     admit_registration_member(tx, operation, unit.process, native_run, deadline_ms, &steps).await
 }
 
+fn service_name(id: i64, name: &str) -> Option<String> {
+    let bytes = name.as_bytes();
+    let alphanumeric = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    (id > 0
+        && bytes.first().is_some_and(alphanumeric)
+        && bytes.last().is_some_and(alphanumeric)
+        && bytes.iter().all(|byte| alphanumeric(byte) || *byte == b'-'))
+    .then(|| format!("orbit-process-{id}-{name}.service"))
+}
+
 fn installation_steps(unit: &RegistrationUnit<'_>) -> laravel::Result<Vec<(String, Value)>> {
     let invalid = || engine::fail("process.installation_input_invalid");
-    let name = unit.name.as_bytes();
-    let alphanumeric = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
-    if unit.process <= 0
-        || !name.first().is_some_and(alphanumeric)
-        || !name.last().is_some_and(alphanumeric)
-        || name.iter().any(|byte| !alphanumeric(byte) && *byte != b'-')
-        || unit.user.is_empty()
+    if unit.user.is_empty()
         || unit.user == "root"
         || unit.group.is_empty()
         || unit.uid == 0
@@ -157,7 +163,7 @@ fn installation_steps(unit: &RegistrationUnit<'_>) -> laravel::Result<Vec<(Strin
         return Err(invalid());
     }
 
-    let service = format!("orbit-process-{}-{}.service", unit.process, unit.name);
+    let service = service_name(unit.process, unit.name).ok_or_else(invalid)?;
     let path = format!("/etc/systemd/system/{service}");
     let marker = format!("/run/orbit-process-reload-{}", unit.process);
     let encoded = STANDARD.encode(unit.rendered_unit);
