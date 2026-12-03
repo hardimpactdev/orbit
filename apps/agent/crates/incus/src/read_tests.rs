@@ -158,7 +158,7 @@ fn answers_the_status_config_and_snapshots_of_one_instance_without_recursion() {
         &[("base", "2026-11-28T10:00:00Z", json!({})), ("after", "2026-11-28T11:00:00Z", json!({}))],
     );
     let read = instance_read(&fake.order()).expect("a read");
-    let InstanceRead::Present { status, config, snapshots, expanded, devices: None } = read else { panic!("present: {read:?}") };
+    let InstanceRead::Present { status, config, snapshots, expanded, devices: None, ipv4_addresses: None } = read else { panic!("present: {read:?}") };
     assert_eq!(expanded, None, "no expanded fields without the option");
     assert_eq!(status, "Stopped");
     assert_eq!(config.get("volatile.uuid").map(String::as_str), Some("0b8f"));
@@ -992,4 +992,24 @@ fn devices_reads_within_one_deadline_of_at_most_60_seconds() {
     assert_eq!(instance_read(&order).map_err(|failure| failure.code), Err("incus.operation_timeout"));
     assert!(started.elapsed() < std::time::Duration::from_millis(1_400), "it ends at the deadline: {:?}", started.elapsed());
     assert_eq!(fake.targets().len(), 3, "the deadline ends the read at its third answer");
+}
+
+#[test]
+fn instance_read_names_only_global_ipv4_addresses_on_the_requested_interface() {
+    let mut replies = routes(&expandable());
+    let state = INSTANCE.replace("?project=", "/state?project=");
+    replies.insert(state.clone(), sync(&json!({"network":{
+        "eth0":{"addresses":[
+            {"family":"inet","scope":"global","address":"10.253.6.10"},
+            {"family":"inet","scope":"local","address":"127.0.0.1"},
+            {"family":"inet6","scope":"global","address":"fd00::10"}
+        ]},
+        "eth1":{"addresses":[{"family":"inet","scope":"global","address":"10.253.7.10"}]}
+    }})));
+    let fake = Fake::new(replies);
+    let mut order = fake.order();
+    order["ipv4_interface"] = json!("eth0");
+    let read = serde_json::to_value(instance_read(&order).expect("a read")).unwrap();
+    assert_eq!(read["ipv4_addresses"], json!(["10.253.6.10"]));
+    assert_eq!(fake.targets(), [INSTANCE, &state, SNAPSHOTS]);
 }

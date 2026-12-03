@@ -230,7 +230,11 @@ pub fn config_apply(system: &impl System, input: &serde_json::Value) -> Result<u
     if places.len() != named {
         return Err(invalid("two names of one file, or of the lock"));
     }
-    let _lock = lock::exclusive(system, &input.lock, lock::WAIT)?;
+    let _lock = if input.guarded_link.is_some() {
+        lock::checked(system, &input.lock)?
+    } else {
+        lock::exclusive(system, &input.lock, lock::WAIT)?
+    };
 
     // A run under this lock that stopped before its end left its record. A replay of that same order restores the prior
     // state and loads it again in the units the record reached; any other order refuses and touches nothing.

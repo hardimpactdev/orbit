@@ -871,6 +871,7 @@ mod tests {
             "incus.instance.unshift",
             "incus.instance.ensure_config",
             "incus.instance.read_devices",
+            "incus.instance.read_ipv4",
             "incus.volume.ensure_take",
             "incus.acl.ensure_etag",
         ]),

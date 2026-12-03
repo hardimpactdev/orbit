@@ -26,6 +26,9 @@ struct Input {
     /// Also answer the expanded configuration and every expanded device.
     #[serde(default)]
     devices: bool,
+    /// Also read global IPv4 addresses of the named guest interface from current Incus state.
+    #[serde(default, deserialize_with = "given")]
+    ipv4_interface: Option<String>,
     /// Wait, within `timeout_seconds`, until Incus answers `GET /internal/ready`, then read.
     #[serde(default)]
     ready: bool,
@@ -49,6 +52,9 @@ pub enum InstanceRead {
         config: BTreeMap<String, String>,
         /// Its snapshots in the order Incus lists them.
         snapshots: Vec<Snapshot>,
+        /// With `ipv4_interface`: the currently observed global addresses on that interface.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ipv4_addresses: Option<Vec<std::net::Ipv4Addr>>,
         /// With `expanded` only: its type, whether it is ephemeral and its expanded disk devices.
         #[serde(flatten)]
         expanded: Option<Expanded>,
@@ -131,6 +137,12 @@ pub struct Snapshot {
 /// `incus.operation_timeout` past the deadline, an Incus that is still not ready with `ready` included.
 pub fn instance_read(input: &Value) -> Result<InstanceRead, Failure> {
     let input: Input = serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
+    if input.ipv4_interface.as_ref().is_some_and(|interface| {
+        interface.is_empty() || interface.len() > 15
+            || !interface.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    }) {
+        return Err(invalid("ipv4_interface must name a single network interface"));
+    }
     let socket = rooted_socket(&input.socket, input.socket_root.as_deref())?;
     validate_target(
         socket,
@@ -170,6 +182,17 @@ pub fn instance_read(input: &Value) -> Result<InstanceRead, Failure> {
         None
     };
 
+    let ipv4_addresses = if let Some(interface) = &input.ipv4_interface {
+        let state = format!("/1.0/instances/{}/state?project={}", input.name, input.project);
+        match incus.request("GET", &state, None)? {
+            Answer::Sync(value) => Some(global_ipv4(&value, interface)
+                .ok_or_else(|| malformed(&state, "invalid interface address data"))?),
+            other => return Err(unexpected(&state, &other)),
+        }
+    } else {
+        None
+    };
+
     // The list answers one URL per snapshot, `/1.0/instances/<name>/snapshots/<snapshot>`, its name not escaped.
     let list = format!("/1.0/instances/{}/snapshots?project={}", input.name, input.project);
     let prefix = format!("/1.0/instances/{}/snapshots/", input.name);
@@ -200,7 +223,17 @@ pub fn instance_read(input: &Value) -> Result<InstanceRead, Failure> {
         };
         snapshots.push(Snapshot { name, created_at });
     }
-    Ok(InstanceRead::Present { status: status.to_owned(), config, snapshots, expanded, devices })
+    Ok(InstanceRead::Present { status: status.to_owned(), config, snapshots, ipv4_addresses, expanded, devices })
+}
+
+fn global_ipv4(value: &Value, interface: &str) -> Option<Vec<std::net::Ipv4Addr>> {
+    let network = value["network"].as_object()?;
+    let Some(interface) = network.get(interface) else { return Some(Vec::new()) };
+    let entries = interface["addresses"].as_array()?;
+    entries.iter().filter_map(|entry| {
+        (entry["family"] == "inet" && entry["scope"] == "global")
+            .then(|| entry["address"].as_str()?.parse().ok())
+    }).collect()
 }
 
 /// The type, `ephemeral` and the expanded disk devices of one instance answer, or `None` when one of them is missing or a disk
