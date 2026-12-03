@@ -7,6 +7,10 @@ description: Port one PHP Gateway Operation to Rust (laravel-rust 0.1.2 + orbit-
 
 The family stays on PHP while its handlers are ported. Share the handler between caller paths. Keep MCP discovery and tool dispatch at the PHP front door. Include read-only routes in the family inventory even though they have no Operation. Once the whole family is ready, use [route a Gateway family](../route-gateway-family/SKILL.md) to exercise the switch through the public address.
 
+## Rust builds and disk use
+
+Build and test handlers with `CARGO_BUILD_JOBS=2`. Reuse one `target/` per checkout until the repo configures the shared `build-dir`. Follow the [repo build and cleanup instructions](../../../AGENTS.md#rust-builds-and-disk-use) through branch or instance teardown. Update this skill with new lessons about handler builds or disk use.
+
 ## 1. Self-review & Approve the Chart (Delegated)
 
 1. Start from the operation's existing `.mmd` chart in `apps/gateway-rust/` (and `docs/cli/` where present), plus current `origin/main` PHP entry points, queued jobs, engine flows (`apps/gateway/app/Domain/Engine/`), and landed executor primitives (`apps/agent/crates/`).
@@ -33,4 +37,4 @@ Swamp is our persistent end-to-end test runner. Every migrated operation MUST ha
 - **Persistent workflow structure:** Keep requests, bounded waits, state reads, PHP-vs-Rust parity assertions, and guaranteed teardown in the committed Swamp workflow (`proof.yaml` + small helper scripts only where private namespaces require entry).
 - **Clean up whatever happens:** Every run uses its own isolated fixture and tears it down unconditionally in a final job, asserting zero leftovers.
 - **Evidence:** Save sanitized parity evidence JSON (scenario id, run id, job, assert step, observed vs expected, timings, zero secrets) under `apps/gateway-rust/swamp/<family>/<op>/evidence/` and record it in `apps/gateway-rust/ledger/families/<family>.json` with `stage: "proven"`.
-- **Keep cargo/cache clean:** Avoid filling `/tmp` or `/`; reuse the shared cargo target dir inside `/home/agent` and clean temporary proof fixtures after each run.
+- Clean temporary proof fixtures after each run.

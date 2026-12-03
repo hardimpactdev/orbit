@@ -22,6 +22,15 @@ Run Pest, Bun and Cargo from the project folder. A command's flow starts at its 
 
 Build and prove every feature end to end in one Orbit container, a task copy with its nested fleet when the feature touches the fleet, before any PR opens. Then ship it in one PR. See [Build a feature in one copy](docs/reference/tasks.md#build-a-feature-in-one-copy).
 
+## Rust builds and disk use
+
+Follow these practices wherever you build the Rust Gateway, including Nick's Mac, Beast, Sabre and Shark.
+
+- Set `CARGO_BUILD_JOBS=2` for builds and tests. Until the repo configures a shared Cargo `build-dir`, reuse one `target/` per checkout. Once configured, use the shared directory for intermediate artifacts so each checkout's `target/` holds only final binaries.
+- Once configured in the repo, use `debug = "line-tables-only"` in `[profile.dev]` and `debug = false` in `[profile.dev.package."*"]`. Enable only the features you use. Build locally with `--release` only when the task needs a release binary.
+- When the instance or branch is done, run `cargo clean --workspace` from the Gateway crate. Run `cargo clean --release` if you built with `--release`, then remove any worktree `target/` directories you created.
+- After `rustup update`, clear stale build artifacts and uninstall unused toolchains with `rustup toolchain uninstall <toolchain>`. See [Managing Cargo build artifacts and disk space](https://laravel.com/rust/docs/development#managing-cargo-build-artifacts-and-disk-space).
+
 ## Quality bar
 
 - Fix the root cause from first principles. Add no fallback, compatibility path, or legacy branch.
