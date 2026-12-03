@@ -930,6 +930,7 @@ mod tests {
             "git.worktree.stashes_except",
         ]),
         ("docker", &[
+            "docker.promtool.validate_rules",
             "docker.container.parity",
             "docker.container.restart_parity",
             "docker.container.read_replay",
