@@ -1,0 +1,64 @@
+{
+  "run_id": "3576935b-3add-4f8a-bd6b-b991a310122a",
+  "workflow": "database-server-terminal-pass-through",
+  "candidate_head": "39d4e62a3b",
+  "http_and_mcp_replay": true,
+  "comparison": {
+    "admission": {
+      "candidate": "rust",
+      "stock": "php"
+    },
+    "candidate": {
+      "authenticated_ping": true,
+      "credential_redacted": true,
+      "dedicated_mount": true,
+      "healthy": true,
+      "http": 202,
+      "keyed_replay": true,
+      "kind": "database_server.create",
+      "php_spec_hash_matches": true,
+      "private_acl": true,
+      "private_publication": true,
+      "process_active": true,
+      "published_noauth": true,
+      "result": {
+        "backend": "active"
+      },
+      "server_active": true,
+      "status": "succeeded"
+    },
+    "elapsed_ms": {
+      "candidate": 27114,
+      "stock": 34504
+    },
+    "matched": true,
+    "operation_ids": {
+      "php": 547,
+      "rust": 548
+    },
+    "reverb_frames_per_runtime": 6,
+    "scenario": "create",
+    "stock": {
+      "authenticated_ping": true,
+      "credential_redacted": true,
+      "dedicated_mount": true,
+      "healthy": true,
+      "http": 202,
+      "keyed_replay": true,
+      "kind": "database_server.create",
+      "php_spec_hash_matches": true,
+      "private_acl": true,
+      "private_publication": true,
+      "process_active": true,
+      "published_noauth": true,
+      "result": {
+        "backend": "active"
+      },
+      "server_active": true,
+      "status": "succeeded"
+    }
+  },
+  "cleanup": {
+    "leftovers": 0
+  }
+}

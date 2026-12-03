@@ -31,50 +31,50 @@ beforeEach(function (): void {
     $this->route = '/api/v1/vault';
 });
 
-it('selects only the strict keep-items boolean in the request body', function (): void {
+it('passes Vault Operation requests through byte for byte', function (string $method, string $path, string $body): void {
     config(['orbit.rust_families' => 'vault', 'orbit.rust_socket' => '/test/vault.sock']);
     Http::fake(fn () => Http::response(['data' => ['id' => 77]], 202));
 
-    $this->deleteJson($this->route, ['keep_items' => 'true'])->assertUnprocessable();
-    $this->deleteJson($this->route, ['keep_items' => true, 'unknown' => true])->assertUnprocessable();
-    $this->settings->clear();
-    $this->deleteJson($this->route, ['keep_items' => false])->assertConflict()->assertJsonPath('error.code', 'vault.not_configured');
-    $this->deleteJson($this->route.'?keep_items=true')->assertConflict()->assertJsonPath('error.code', 'vault.not_configured');
-    Http::assertNothingSent();
-});
+    $this->call($method, $this->route.$path, server: ['CONTENT_TYPE' => 'application/json'], content: $body)
+        ->assertAccepted()->assertJsonPath('data.id', 77);
 
-it('forwards authorized retention with its keyed identity and a redacted capture', function (): void {
+    Http::assertSentCount(1);
+    Http::assertSent(fn (Request $request): bool => $request->method() === $method
+        && $request->url() === 'http://127.0.0.1'.$this->route.$path
+        && $request->body() === $body);
+})->with([
+    ['PUT', '', '{ "url":"https://vault.orbit","client_id":"test-id","client_secret":"fixture-secret","master_password":"fixture-password","organization":"Org","collection":"Shared" }'],
+    ['POST', '/sync', '{}'],
+    ['DELETE', '', '{"keep_items":false}'],
+    ['DELETE', '', '{"keep_items":true}'],
+    ['DELETE', '', '{"keep_items":"true","unknown":true}'],
+]);
+
+it('forwards authorized retention with its original body and key', function (): void {
     config(['orbit.rust_families' => 'vault', 'orbit.rust_socket' => '/test/vault.sock']);
     Http::fake(fn () => Http::response(['data' => ['id' => 77]], 202));
 
-    $this->caller->accessibleNodes()->detach();
-    $this->deleteJson($this->route, ['keep_items' => true])->assertForbidden()->assertJsonPath('error.code', 'node_access.required');
-    $this->caller->accessibleNodes()->attach($this->gateway);
-    app(ExtensionStore::class)->set('vault', false);
-    $this->deleteJson($this->route, ['keep_items' => true])->assertConflict()->assertJsonPath('error.code', 'extension.disabled');
-    app(ExtensionStore::class)->set('vault', true);
     $this->deleteJson($this->route, ['keep_items' => true], ['Idempotency-Key' => 'retain.1'])->assertAccepted()->assertJsonPath('data.id', 77);
 
     Http::assertSentCount(1);
     Http::assertSent(fn (Request $request): bool => $request->method() === 'DELETE'
         && $request->url() === 'http://127.0.0.1/api/v1/vault'
-        && $request->data() === ['keep_items' => true, 'configuration_revision' => $this->settings->retentionRevision(),
-            'gateway_id' => $this->gateway->id, 'operation_version' => 1]
+        && $request->data() === ['keep_items' => true]
         && $request->hasHeader('Idempotency-Key', 'retain.1')
         && $request->hasHeader('X-Orbit-Ingress-Peer', $this->caller->wireguard_ip));
 });
 
-it('replays a stock keep-items receipt through the common boundary even after configuration is cleared', function (): void {
-    Http::fake(['*' => Http::failedConnection()]);
+it('leaves a stock replay to Rust after enabling the Vault family', function (): void {
     $headers = ['Idempotency-Key' => 'retain.replay'];
     $body = ['keep_items' => true];
     $stock = $this->deleteJson($this->route, $body, $headers)->assertAccepted()->assertJsonPath('data.status', 'succeeded');
     expect($this->settings->configuration())->toBeNull();
     config(['orbit.rust_families' => 'vault', 'orbit.rust_socket' => '/test/vault.sock']);
 
+    Http::fake(fn () => Http::response(['data' => ['id' => $stock->json('data.id')]], 202));
     $this->deleteJson($this->route, $body, $headers)->assertAccepted()->assertJsonPath('data.id', $stock->json('data.id'));
-    $this->deleteJson($this->route, ['keep_items' => false], $headers)->assertConflict()->assertJsonPath('error.code', 'operation.idempotency_conflict');
-    Http::assertNothingSent();
+    Http::assertSent(fn (Request $request): bool => $request->hasHeader('Idempotency-Key', 'retain.replay')
+        && $request->data() === $body);
     expect(Operation::query()->count())->toBe(1);
 });
 

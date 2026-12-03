@@ -1,7 +1,7 @@
 id: 482f09bc-0f47-4531-8c11-05a70f90e4dc
 name: gateway-broadcast-parity
 version: 1
-description: Compare firewall events from PHP and the Rust Gateway on the nested Gateway's Reverb.
+description: Compare firewall and Project maintenance admission events from PHP and the Rust Gateway on the nested Gateway's Reverb.
 jobs:
   - name: compare
     steps:
@@ -18,6 +18,8 @@ jobs:
         dependsOn: [{ step: capture, condition: { type: succeeded } }]
         task:
           type: assert
-          expr: steps.capture.outputs.stdout.contains("broadcast-parity=matched replay=matched unauthorized=denied")
+          expr: >-
+            steps.capture.outputs.stdout.contains("broadcast-parity=matched replay=matched unauthorized=denied") &&
+            steps.capture.outputs.stdout.contains("project-admission-broadcast-parity=matched")
           message: PHP and Rust broadcast captures differ
           severity: high

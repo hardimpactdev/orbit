@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use App\Data\Instances\InstanceData;
 use App\Domain\Engine\Engine;
 use App\Domain\Instances\InstanceRegisterResult;
 use App\Domain\Operations\DirectOperation;
@@ -13,6 +14,7 @@ use App\Models\Operation;
 use App\Models\Process;
 use App\Models\Project;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Illuminate\Support\Facades\DB;
 
 uses(LazilyRefreshDatabase::class);
 
@@ -56,7 +58,8 @@ it('restricts a signed member callback to the bound registration, Process and Sw
     $this->assertDatabaseCount('operations', 1);
 });
 
-it('settles the indexed Process with its native registration after both results succeed', function (): void {
+it('settles the indexed Process with its native registration after both results succeed', function (bool $rustBroadcast): void {
+    config(['orbit.rust_direct_broadcast' => $rustBroadcast]);
     $node = Node::withoutEvents(fn () => Node::query()->create([
         'name' => 'dev', 'status' => 'active', 'platform' => 'linux', 'user' => 'orbit',
         'wireguard_ip' => '10.44.0.7', 'public_ssh_host' => '10.44.0.7',
@@ -99,6 +102,17 @@ it('settles the indexed Process with its native registration after both results 
     $state['engine']['finished_ms'] = 1_000;
     $state['engine']['receipt_outcome'] = ['status' => 'succeeded'];
     $operation->update(['state' => $state]);
+    if ($rustBroadcast) {
+        DB::beginTransaction();
+        $projection->apply($operation, $terminal);
+        expect(DB::table('rust_broadcast_outbox')->where('channel', 'orbit')->orderBy('id')->pluck('event')->all())
+            ->toBe(['operation.updated', 'instance.updated']);
+        $this->assertDatabaseCount('rust_broadcast_outbox', 3);
+        DB::rollBack();
+        $this->assertDatabaseCount('rust_broadcast_outbox', 0);
+        expect($operation->fresh()->status->value)->toBe('running')
+            ->and($instance->fresh()->status->value)->toBe('reserved');
+    }
     $projection->apply($operation, $terminal);
 
     expect($operation->fresh()->status->value)->toBe('succeeded')
@@ -107,5 +121,15 @@ it('settles the indexed Process with its native registration after both results 
         ->and($instance->fresh()->first_setup_pending)->toBeFalse()
         ->and($process->fresh()->status->value)->toBe('active')
         ->and($process->fresh()->systemd_activation_hash)->toBe($hash);
+    $projection->apply($operation, $terminal);
     $this->assertDatabaseCount('operations', 1);
-});
+    $outbox = DB::table('rust_broadcast_outbox')->where('event', 'instance.updated');
+    if ($rustBroadcast) {
+        $snapshot = $outbox->sole();
+        expect($snapshot->channel)->toBe('orbit')
+            ->and(json_decode($snapshot->snapshot, true, flags: JSON_THROW_ON_ERROR))
+            ->toBe(InstanceData::fromModel($instance->refresh())->toArray());
+    } else {
+        expect($outbox->exists())->toBeFalse();
+    }
+})->with([false, true]);

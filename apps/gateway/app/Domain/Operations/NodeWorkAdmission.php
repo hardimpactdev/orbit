@@ -152,6 +152,12 @@ final readonly class NodeWorkAdmission
             ARRAY_FILTER_USE_BOTH))]));
     }
 
+    /** @return list<int>|null */
+    public static function waitingHolders(int $nodeId): ?array
+    {
+        return self::wait($nodeId)['holders'] ?? null;
+    }
+
     /**
      * The wait of a refused automatic role converge on the Node, while it may still hold new work back.
      *

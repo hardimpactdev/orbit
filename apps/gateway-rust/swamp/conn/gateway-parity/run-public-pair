@@ -58,6 +58,15 @@ if [[ -n $live_binary ]]; then
     [[ $("$live_binary" --version) == "conn-server 0.7.0 ("* ]]
     managed sh -c 'umask 077; cat > "$1"; chmod 700 "$1"' _ "$fixture/conn-server" < "$live_binary"
 fi
+if [[ -n ${5:-} ]]; then
+    managed sh -c 'umask 077; cat > "$1"; chmod 700 "$1"' _ "$fixture/nats-server" < "$5"
+    managed sh -c 'umask 077; cat > "$1"' _ "$fixture/start-broker.php" < "$here/../../project/routine/start-broker.php"
+    for owner in stock rust; do
+        managed mkdir -p "$fixture/$owner/apps/gateway/resources/mcp"
+        managed sh -c 'umask 077; cat > "$1"' _ "$fixture/$owner/apps/gateway/resources/mcp/tools.json" \
+            < "$repo/apps/gateway/resources/mcp/tools.json"
+    done
+fi
 printf 'stock=%s candidate=%s binary_sha256=%s\n' "$stock" "$candidate" "$(sha256sum "$binary" | cut -d' ' -f1)" >&2
 managed swamp workflow validate conn-public-provider-pair --repo-dir "$fixture/repo" --json >&2
 namespace=(-m)

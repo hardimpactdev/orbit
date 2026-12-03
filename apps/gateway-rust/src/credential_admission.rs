@@ -1,16 +1,26 @@
 //! One closed request envelope for admission on the key-holding worker.
 //! The private worker listener checks the Unix peer UID before this route is reached.
+pub(crate) mod conn;
+pub(crate) mod project_merge;
+
 use std::time::Duration;
 
 use laravel::axum::{
-    Json, extract::rejection::JsonRejection, http::StatusCode, response::Response,
+    Json,
+    extract::rejection::JsonRejection,
+    http::{HeaderMap, StatusCode},
+    response::Response,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::activity_http::{self, Answer};
+use crate::families::core_ops::vault_public;
 use crate::families::core_ops::{analytics_http, analytics_update, metrics_credential_admission};
-use crate::families::database::{public_sql, user_create};
+use crate::families::database::{
+    public_create, public_destroy, public_server_create, public_sql, public_update, server_close,
+    server_create, user_create,
+};
 use crate::families::gateway::release_facts::ReleaseFact;
 use crate::route_publication::contributions::{Contributions, MAX_BYTES};
 
@@ -45,6 +55,9 @@ pub(crate) enum Operation {
     GatewayReleaseFacts {
         fact: ReleaseFact,
     },
+    NodeWorkWaits {
+        nodes: Vec<i64>,
+    },
     WebsocketAppCreate {
         name: String,
     },
@@ -56,10 +69,45 @@ pub(crate) enum Operation {
         connection: i64,
         input: public_sql::Sql,
     },
+    Conn {
+        input: conn::Request,
+    },
+    ProjectMergeEvidence {
+        project: i64,
+        number: i64,
+        head: String,
+    },
     DatabaseUserCreate {
         slug: String,
         connection: i64,
         input: user_create::Input,
+    },
+    #[serde(rename = "database_server_close")]
+    ServerClose {
+        slug: String,
+        server: i64,
+    },
+    #[serde(rename = "database_server_destroy")]
+    ServerDestroy {
+        slug: String,
+        server: i64,
+    },
+    DatabaseServerCreate {
+        input: server_create::Input,
+    },
+    DatabaseCreate {
+        fields: serde_json::Map<String, Value>,
+    },
+    DatabaseDestroy {
+        slug: String,
+    },
+    DatabaseUpdate {
+        slug: String,
+        connection: i64,
+        fields: serde_json::Map<String, serde_json::Value>,
+    },
+    Vault {
+        input: vault_public::Admission,
     },
 }
 
@@ -69,7 +117,13 @@ async fn request_worker(request: &Request) -> Option<reqwest::Response> {
         .unix_socket(std::path::PathBuf::from(socket))
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(
+            if matches!(request.operation, Operation::ProjectMergeEvidence { .. }) {
+                120
+            } else {
+                8
+            },
+        ))
         .build()
         .ok()?;
     client
@@ -149,6 +203,7 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 && value.fingerprint.len() == 64
                 && value.fingerprint.bytes().all(|c| c.is_ascii_hexdigit())
         });
+    let conn = matches!(&request.operation, Operation::Conn { .. });
     let result = if valid {
         match request.operation {
             Operation::AnalyticsUpdate { version } if analytics_http::valid_version(&version) => {
@@ -176,6 +231,18 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                         .read()
                         .await
                         .map_or_else(unavailable, |body| (StatusCode::OK, body, None)))
+                }
+            }
+            Operation::NodeWorkWaits { nodes } => {
+                if nodes.is_empty()
+                    || nodes.iter().any(|&node| node < 1)
+                    || request.replay.is_some()
+                {
+                    Ok(invalid())
+                } else {
+                    crate::node_work_admission::read_php_waits(&nodes)
+                        .await
+                        .map(|body| (StatusCode::OK, body, None))
                 }
             }
             Operation::WebsocketAppCreate { name } => Ok(
@@ -209,6 +276,12 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 )
                 .await
             }
+            Operation::Conn { input } => conn::apply(request.caller, request.replay, input).await,
+            Operation::ProjectMergeEvidence {
+                project,
+                number,
+                head,
+            } => project_merge::evidence(request.caller, project, number, head).await,
             Operation::DatabaseUserCreate {
                 slug,
                 connection,
@@ -224,12 +297,75 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 )
                 .await
             }
+            Operation::ServerClose { slug, server } => {
+                server_close::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    server,
+                    slug,
+                )
+                .await
+            }
+            Operation::DatabaseServerCreate { input } => {
+                public_server_create::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    &input,
+                )
+                .await
+            }
+            Operation::DatabaseCreate { fields } => {
+                public_create::commit(&request.request_id, request.caller, request.replay, fields)
+                    .await
+            }
+            Operation::DatabaseDestroy { slug } => {
+                public_destroy::commit(&request.request_id, request.caller, request.replay, &slug)
+                    .await
+            }
+            Operation::DatabaseUpdate {
+                slug,
+                connection,
+                fields,
+            } => {
+                public_update::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    slug,
+                    connection,
+                    fields,
+                )
+                .await
+            }
+            Operation::Vault { input } => {
+                vault_public::commit(&request.request_id, request.caller, request.replay, input)
+                    .await
+            }
+            Operation::ServerDestroy { slug, server } => {
+                server_close::destroy(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    server,
+                    slug,
+                )
+                .await
+            }
         }
         .unwrap_or_else(|_| unavailable())
     } else {
         invalid()
     };
-    activity_http::respond(result.0, &request.request_id, result.1)
+    let mut response = activity_http::respond(result.0, &request.request_id, result.1);
+    if conn {
+        response.headers_mut().insert(
+            laravel::axum::http::header::CACHE_CONTROL,
+            laravel::axum::http::HeaderValue::from_static("no-store"),
+        );
+    }
+    response
 }
 
 fn invalid() -> Answer {
@@ -248,6 +384,67 @@ fn unavailable() -> Answer {
         "The Gateway could not reach the handler for this family.",
         json!({}),
     )
+}
+
+pub(crate) fn untargeted_replay(
+    headers: &HeaderMap,
+    body: &[u8],
+    secrets: &[&str],
+) -> Result<Option<Replay>, Answer> {
+    let mut keys = headers.get_all("idempotency-key").iter();
+    let Some(key) = keys.next() else {
+        return Ok(None);
+    };
+    let Some(key) = key.to_str().ok().filter(|key| {
+        keys.next().is_none()
+            && (1..=128).contains(&key.len())
+            && key
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
+    }) else {
+        return Err(activity_http::error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+            "The request data is invalid.",
+            json!({"Idempotency-Key":["The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -."]}),
+        ));
+    };
+    use sha2::{Digest, Sha256};
+    let body = match crate::public_http::unique_json(body) {
+        Some(mut value) => {
+            if let Some(fields) = value.as_object_mut() {
+                for secret in secrets {
+                    fields.remove(*secret);
+                }
+            }
+            crate::php_json::encode(&canonical(value))
+        }
+        None => format!("invalid-json:{}", hex::encode(Sha256::digest(body))),
+    };
+    // Laravel fingerprints the route parameter array before the canonical input.
+    let fingerprint = hex::encode(Sha256::digest(format!(
+        "{{\"target\":[],\"input\":{}}}",
+        crate::php_json::encode(&json!(body))
+    )));
+    Ok(Some(Replay {
+        key: key.to_owned(),
+        fingerprint,
+    }))
+}
+
+fn canonical(value: Value) -> Value {
+    match value {
+        Value::Array(values) => Value::Array(values.into_iter().map(canonical).collect()),
+        Value::Object(fields) => Value::Object(
+            fields
+                .into_iter()
+                .map(|(key, value)| (key, canonical(value)))
+                .collect::<std::collections::BTreeMap<_, _>>()
+                .into_iter()
+                .collect(),
+        ),
+        value => value,
+    }
 }
 
 #[cfg(test)]

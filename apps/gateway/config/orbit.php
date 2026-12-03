@@ -24,8 +24,6 @@ if (is_string($configuredHome) && $configuredHome !== '') {
 $gatewayPath = static fn (string $path): string => str_starts_with($path, '/') ? $path : base_path($path);
 
 return [
-    'rust_database_create_server' => env('ORBIT_RUST_DATABASE_CREATE_SERVER', ''),
-    'rust_database_server_create_node' => env('ORBIT_RUST_DATABASE_SERVER_CREATE_NODE', ''),
     'rust_socket' => env('ORBIT_RUST_SOCKET', '/run/orbit-gateway-rust/http.sock'),
     'rust_direct_broadcast' => (bool) env('ORBIT_RUST_DIRECT_BROADCAST', false),
     'rust_families' => env('ORBIT_RUST_FAMILIES', ''),

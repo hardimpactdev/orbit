@@ -4,9 +4,6 @@ declare(strict_types=1);
 
 namespace App\Domain\Instances;
 
-use App\Data\Instances\InstanceData;
-use App\Domain\Broadcasting\RecordEventBroadcaster;
-use App\Domain\Broadcasting\RecordEventType;
 use App\Domain\DatabaseConnections\DatabaseDriver;
 use App\Domain\DatabaseServers\DatabaseStatements;
 use App\Domain\Engine\EngineRun;
@@ -35,7 +32,7 @@ final readonly class InstanceRestoreProjection implements DirectOperationProject
 {
     public const string ExecutionCopy = '^instance-restore-[1-9][0-9]*-[1-9][0-9]*-(check|clear)$';
 
-    public function __construct(private DirectOperation $direct, private RecordEventBroadcaster $broadcaster) {}
+    public function __construct(private DirectOperation $direct, private InstanceRecordBroadcaster $broadcaster) {}
 
     public function input(Operation $operation): array
     {
@@ -169,7 +166,6 @@ final readonly class InstanceRestoreProjection implements DirectOperationProject
         $removal->update(['status' => InstanceRemovalStatus::Abandoned, 'current_step' => null, 'failed_step' => null, 'error_code' => null]);
         $route->update(['status' => RouteStatus::Active, 'sites_published' => true, 'failed_step' => null, 'error_code' => null]);
         $instance->update(['status' => InstanceState::Active]);
-        $this->broadcaster->broadcast(RecordEventType::InstanceUpdated, $instance->id,
-            InstanceData::fromModel($instance->load(['project', 'node', 'routes.targets']))->toArray());
+        $this->broadcaster->updated($instance, data_get($operation->state, 'engine.owner') === 'rust');
     }
 }

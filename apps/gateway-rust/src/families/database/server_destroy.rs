@@ -26,11 +26,14 @@ const KIND: &str = "database_server.destroy";
 
 pub(super) fn register(routing: &mut Routing) {
     routing.api(|route| {
-        route.delete("/v1/database-servers/{slug}", admit);
+        route.delete(
+            "/v1/database-servers/{slug}",
+            super::server_close_public::dispatch,
+        );
     });
 }
 
-async fn admit(
+pub(super) async fn admit(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(slug): Path<String>,
     Extension(ingress): Extension<PhpIngress>,
@@ -349,7 +352,7 @@ fn timestamp() -> String {
         .to_string()
 }
 
-fn pending_message(kind: &str) -> &'static str {
+pub(super) fn pending_message(kind: &str) -> &'static str {
     if kind == "database_server.create" {
         "The server has an unfinished create intent."
     } else {

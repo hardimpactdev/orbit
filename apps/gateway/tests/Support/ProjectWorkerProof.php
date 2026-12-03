@@ -23,10 +23,17 @@ final readonly class ProjectWorkerProof
         RefreshDatabaseState::$migrated = true;
     }
 
+    public static function publicSocket(): string
+    {
+        $socket = getenv('PROJECT_PROOF_PUBLIC_SOCKET');
+
+        return $socket === false ? '' : $socket;
+    }
+
     public static function connect(string $socket, string $kind): self
     {
         config([
-            'orbit.rust_families' => 'project', 'orbit.rust_socket' => $socket,
+            'orbit.rust_families' => 'project', 'orbit.rust_socket' => self::publicSocket(),
             'orbit.rust_engine_socket' => $socket,
             'orbit.engine.kinds' => [$kind],
         ]);

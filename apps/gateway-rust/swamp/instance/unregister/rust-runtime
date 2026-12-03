@@ -40,8 +40,10 @@ wait_for() {
 }
 progress unregister-rust-nats
 wait_for curl -fsS http://127.0.0.1:18222/varz
+rust_broadcast_environment=()
+if [[ $case_name == unregister-rust ]]; then enable_rust_reverb; fi
 launch consumer as_orbit php artisan orbit:engine-consume
-launch rust-worker as_orbit "$base/rust-gateway" engine:worker
+launch rust-worker as_orbit env "${rust_broadcast_environment[@]}" "$base/rust-gateway" engine:worker
 wait_for test -S "$ORBIT_RUST_ENGINE_SOCKET"
 if [[ $case_name == peer_dns-rust ]]; then
     export ORBIT_RUST_FAMILIES=fleet
@@ -72,6 +74,7 @@ wait_for as_orbit php "$base/rust.php" report "$base" "$case_name"
 
 launch http as_orbit php -S 127.0.0.1:8080 -t public public/index.php
 wait_for curl -sS http://127.0.0.1:8080/
+if [[ $case_name == unregister-rust ]]; then subscribe_to_reverb; fi
 public() {
     as_orbit curl --interface "$request_address" --max-time 10 --silent --show-error -w '%{http_code}' \
         -H 'Accept: application/json' "$@"
@@ -137,5 +140,5 @@ done
 fi
 sha256sum --quiet -c "$state/data/checkout.sha256"
 [[ $(guest_orbit git -C "$checkout" rev-parse HEAD) == "$(cat "$state/data/head")" ]]
-as_orbit php "$base/stock.php" observe-rust >"$base/observed.json"
+as_orbit php "$base/stock.php" observe-rust >"$base/observed.json" 2>"$state/observe.log"
 chmod 0644 "$base/observed.json"

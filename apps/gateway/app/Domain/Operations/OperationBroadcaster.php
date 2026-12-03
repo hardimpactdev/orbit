@@ -7,6 +7,7 @@ namespace App\Domain\Operations;
 use App\Domain\Broadcasting\RecordEventBroadcaster;
 use App\Domain\Broadcasting\RecordEventType;
 use App\Domain\Broadcasting\RustRecordOutbox;
+use App\Domain\Instances\InstanceRecordBroadcaster;
 use App\Domain\Instances\Power\ExecutorPowerIntent;
 use App\Domain\Instances\Power\ExecutorWake;
 use App\Domain\Instances\Power\ExecutorWakeNotices;
@@ -59,8 +60,9 @@ final readonly class OperationBroadcaster
                 || data_get($operation->state, 'swamp_start.broadcast') === 'rust';
         }
 
-        return in_array($operation->kind, ['database.read', 'database.write', 'database.import'], true)
-            && data_get($operation->state, 'swamp_start.broadcast') === 'rust';
+        return InstanceRecordBroadcaster::usesRustOutbox($operation)
+            || (in_array($operation->kind, ['database.read', 'database.write', 'database.import'], true)
+                && data_get($operation->state, 'swamp_start.broadcast') === 'rust');
     }
 
     private function broadcast(Operation $operation, RecordEventType $type, string $channel = 'orbit'): void

@@ -1,0 +1,23 @@
+id: dbeffdf9-91fd-4548-9ba0-7dbd3812d029
+name: gateway-conn-pairing-create-broadcast-parity
+version: 1
+description: Compare Conn pairing creation admission events from PHP and the Rust Gateway on Reverb.
+jobs:
+  - name: compare
+    steps:
+      - name: capture
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: gateway-conn-pairing-create-broadcast-parity
+          methodName: execute
+          inputs:
+            timeout: 175000
+            run: sudo -n /bin/bash /home/orbit/orbit/apps/gateway-rust/swamp/service-packaging/probe broadcast-conn-pairing-create
+      - name: verdict
+        dependsOn: [{ step: capture, condition: { type: succeeded } }]
+        task:
+          type: assert
+          expr: steps.capture.outputs.stdout.contains("conn-pairing-create-broadcast-parity=matched")
+          message: PHP and Rust Conn pairing creation broadcasts differ
+          severity: high

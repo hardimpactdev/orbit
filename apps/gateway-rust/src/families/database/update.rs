@@ -20,11 +20,14 @@ use super::read::{Candidate, handle, outside_scope, validation};
 
 pub(super) fn register(routing: &mut Routing) {
     routing.api(|route| {
-        route.patch("/v1/database-connections/{database_connection}", update);
+        route.patch(
+            "/v1/database-connections/{database_connection}",
+            super::public_update::dispatch,
+        );
     });
 }
 
-async fn update(
+pub(super) async fn admit(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(slug): Path<String>,
     ingress: Option<Extension<PhpIngress>>,
@@ -148,6 +151,9 @@ pub(super) static ENGINE: worker::Definition = worker::Definition {
 
 async fn project(tx: &mut AnyTransaction<'_>, intent: &Value) -> laravel::Result<Value> {
     let index = intent["index"].as_u64().ok_or_else(read::intent_invalid)?;
+    let connection = intent["connection_id"]
+        .as_i64()
+        .ok_or_else(read::intent_invalid)?;
     let result = tx
         .query(
             "update database_connections set \"database\"=?,updated_at=?
@@ -155,11 +161,7 @@ async fn project(tx: &mut AnyTransaction<'_>, intent: &Value) -> laravel::Result
         )
         .bind(index.to_string())
         .bind(crate::engine::now())
-        .bind(
-            intent["connection_id"]
-                .as_i64()
-                .ok_or_else(read::intent_invalid)?,
-        )
+        .bind(connection)
         .bind(
             intent["server_id"]
                 .as_i64()
@@ -175,5 +177,6 @@ async fn project(tx: &mut AnyTransaction<'_>, intent: &Value) -> laravel::Result
     if result.rows_affected() != 1 {
         return Err(read::intent_invalid());
     }
+    super::notices::connection(tx, "database.updated", connection).await?;
     Ok(json!({"backend":"active"}))
 }

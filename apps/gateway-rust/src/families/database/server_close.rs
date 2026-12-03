@@ -37,7 +37,10 @@ const KIND: &str = "database_server.close";
 
 pub(super) fn register(routing: &mut Routing) {
     routing.api(|route| {
-        route.patch("/v1/database-servers/{slug}", admit);
+        route.patch(
+            "/v1/database-servers/{slug}",
+            super::server_close_public::dispatch,
+        );
     });
 }
 
@@ -58,7 +61,7 @@ fn validate(raw: &[u8]) -> Result<(), Answer> {
     Ok(())
 }
 
-async fn admit(
+pub(super) async fn admit(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(slug): Path<String>,
     Extension(ingress): Extension<PhpIngress>,
@@ -414,3 +417,5 @@ fn close_failure(code: Option<&str>) -> &'static str {
         "database.server_command_failed"
     }
 }
+
+pub(crate) use super::server_close_public::{commit, destroy};
