@@ -117,7 +117,7 @@ class RequiredGateTest(unittest.TestCase):
         self.assertNotIn('actions/cache', json.dumps(agent))
         self.assertEqual(4, agent['timeout-minutes'])
         self.assertIn('agent', workflow['required']['needs'])
-        self.assertEqual({'fail-fast': False, 'matrix': {'duty': ['check and lint', 'test']}}, agent['strategy'])
+        self.assertEqual({'fail-fast': False, 'matrix': {'duty': ['check and lint', 'test', 'release']}}, agent['strategy'])
         self.assertNotIn('continue-on-error', json.dumps(agent))
         commands = {step['run']: step['if'] for step in agent['steps'] if 'run' in step}
         self.assertEqual({
@@ -125,6 +125,7 @@ class RequiredGateTest(unittest.TestCase):
             'cargo clippy --locked --workspace --all-targets -- -D warnings': "matrix.duty == 'check and lint'",
             '../../bin/ci-runner-prerequisites dpkg-dev': "matrix.duty == 'test'",
             'scripts/check-crates test --locked': "matrix.duty == 'test'",
+            'cargo build --release --locked --workspace': "matrix.duty == 'release'",
         }, commands)
         runtimes = [step for step in agent['steps'] if step.get('uses', '').startswith(
             ('./.github/actions/php', 'actions/setup-node@', 'oven-sh/setup-bun@')

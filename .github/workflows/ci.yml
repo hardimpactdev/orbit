@@ -588,7 +588,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        duty: [check and lint, test]
+        duty: [check and lint, test, release]
     defaults:
       run:
         working-directory: apps/agent
@@ -624,6 +624,9 @@ jobs:
       - name: Lint the agent and executor crates
         if: matrix.duty == 'check and lint'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Build the agent workspace in release mode
+        if: matrix.duty == 'release'
+        run: cargo build --release --locked --workspace
 
   rust-gateway:
     name: Rust Gateway

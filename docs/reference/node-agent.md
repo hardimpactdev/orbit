@@ -360,7 +360,7 @@ The systemd unit runs as `root` with `NoNewPrivileges=yes`, `ProtectSystem=stric
 
 Run the Rust workspace checks (`cargo test`, `cargo clippy`) as a normal user; see [Bun and Rust projects](/reference/bun-and-rust-projects#node-agent).
 
-GitHub Actions builds the test profile without debug information to leave room for tests, Clippy, and cache saving in the four-minute agent job. Debug assertions, local builds, and release profiles stay unchanged.
+Pull requests that change agent inputs run a release build of the workspace alongside Clippy and the tests. CI omits debug information from the test profile and keeps debug assertions enabled.
 
 ## Releases
 
