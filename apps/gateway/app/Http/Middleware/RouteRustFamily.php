@@ -176,8 +176,20 @@ final readonly class RouteRustFamily
         $mediaType = trim(explode(';', $request->headers->get('Content-Type') ?? '', 2)[0]);
         $originalLength = $request->server->getString('CONTENT_LENGTH');
         if (strcasecmp($mediaType, 'multipart/form-data') === 0) {
-            $post = $request->post();
+            $post = $request->request->all();
             if ($body === '' && $post !== []) {
+                if (self::hasIncompleteConsumedMultipart($request, $post)) {
+                    $request->attributes->set('orbit.error_code', 'validation.failed');
+
+                    return ApiErrorResponse::make(
+                        $request,
+                        'validation.failed',
+                        'The request data is invalid.',
+                        ['body' => ['The multipart request body could not be parsed completely.']],
+                        422,
+                    );
+                }
+
                 // PHP's SAPI can consume php://input for multipart requests while keeping parsed POST fields.
                 $encoded = json_encode((object) $post);
                 if (is_string($encoded)) {
@@ -362,5 +374,52 @@ final readonly class RouteRustFamily
         }
 
         return response($upstream->body(), $upstream->status(), ['Content-Type' => 'application/json']);
+    }
+
+    /** @param array<array-key, mixed> $post */
+    private static function hasIncompleteConsumedMultipart(Request $request, array $post): bool
+    {
+        if ($request->allFiles() !== []) {
+            return true;
+        }
+
+        $lastError = error_get_last();
+        if ($lastError !== null && (
+            str_contains($lastError['message'], 'max_input_vars')
+            || str_contains($lastError['message'], 'max_multipart_body_parts')
+        )) {
+            return true;
+        }
+
+        $rawMaxInputVars = ini_get('max_input_vars');
+        $maxInputVars = is_string($rawMaxInputVars) && ctype_digit($rawMaxInputVars)
+            ? (int) $rawMaxInputVars
+            : 1000;
+
+        $rawMaxParts = ini_get('max_multipart_body_parts');
+        if (is_string($rawMaxParts) && ctype_digit($rawMaxParts)) {
+            $maxInputVars = min($maxInputVars, (int) $rawMaxParts);
+        }
+
+        return self::countInputVars($post) + self::countInputVars($request->query->all()) >= $maxInputVars;
+    }
+
+    /** @param array<array-key, mixed> $values */
+    private static function countInputVars(array $values): int
+    {
+        $count = 0;
+        $stack = [$values];
+        while ($stack !== []) {
+            $current = array_pop($stack);
+            foreach ($current as $item) {
+                if (is_array($item)) {
+                    $stack[] = $item;
+                } else {
+                    $count++;
+                }
+            }
+        }
+
+        return $count;
     }
 }

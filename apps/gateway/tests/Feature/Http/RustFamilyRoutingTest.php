@@ -351,6 +351,48 @@ it('serializes consumed multipart POST fields when relaying Fleet reboot to Rust
         && ! $request->hasHeader('X-Orbit-Ingress-Multipart-Length'));
 });
 
+it('rejects consumed multipart POST fields at or above max_input_vars without forwarding truncated JSON', function (): void {
+    config(['orbit.rust_families' => 'fleet', 'orbit.rust_socket' => '/test/fleet.sock']);
+    Http::fake(fn () => Http::response(['data' => ['id' => 92]], 202));
+
+    $limit = (int) ini_get('max_input_vars');
+    if ($limit <= 0) {
+        $limit = 1000;
+    }
+
+    $server = [
+        'REMOTE_ADDR' => '192.0.2.125',
+        'HTTP_ACCEPT' => 'application/json',
+        'CONTENT_TYPE' => 'multipart/form-data; boundary=orbit',
+        'CONTENT_LENGTH' => '65536',
+    ];
+
+    // PHP retains the first max_input_vars items after truncating 1,001 node_ids[] fields.
+    $atLimit = array_map(static fn (int $id): string => (string) $id, range(1, $limit));
+    $this->call('POST', '/api/v1/fleet/reboot', parameters: ['node_ids' => $atLimit], server: $server, content: '')
+        ->assertUnprocessable()
+        ->assertJsonPath('error.code', 'validation.failed')
+        ->assertJsonStructure(['error' => ['details' => ['body']]]);
+
+    // Above max_input_vars is also rejected before relay.
+    $aboveLimit = array_map(static fn (int $id): string => (string) $id, range(1, $limit + 1));
+    $this->call('POST', '/api/v1/fleet/reboot', parameters: ['node_ids' => $aboveLimit], server: $server, content: '')
+        ->assertUnprocessable()
+        ->assertJsonPath('error.code', 'validation.failed');
+
+    // A PHP max_input_vars warning rejects even when duplicate keys collapsed below the leaf limit.
+    try {
+        @trigger_error('Unknown: Input variables exceeded '.$limit.'. To increase the limit change max_input_vars in php.ini.', E_USER_WARNING);
+        $this->call('POST', '/api/v1/fleet/reboot', parameters: ['node_ids' => [(string) $this->target->id]], server: $server, content: '')
+            ->assertUnprocessable()
+            ->assertJsonPath('error.code', 'validation.failed');
+    } finally {
+        error_clear_last();
+    }
+
+    Http::assertNothingSent();
+});
+
 it('keeps node add on PHP when the Node family is enabled', function (): void {
     $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
     config(['orbit.rust_families' => 'node', 'orbit.rust_socket' => '/test/node.sock']);

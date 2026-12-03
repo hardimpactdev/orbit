@@ -163,3 +163,26 @@ it('preserves single-node multipart reboot targets through RouteRustFamily and o
         ->and($operation->input['intent']['order'])->toBe([$due->id])
         ->and($operation->input['intent']['order'])->not->toContain($other->id, $gateway->id);
 });
+
+it('rejects a truncated consumed multipart Fleet reboot at max_input_vars without forwarding to Rust', function (): void {
+    config(['orbit.rust_families' => 'fleet', 'orbit.rust_socket' => '/test/fleet.sock']);
+    Http::fake(fn () => Http::response(['data' => ['id' => 99]], 202));
+
+    $limit = (int) ini_get('max_input_vars');
+    if ($limit <= 0) {
+        $limit = 1000;
+    }
+
+    $nodeIds = array_map(static fn (int $id): string => (string) $id, range(1, $limit));
+    $this->call('POST', '/api/v1/fleet/reboot', parameters: ['node_ids' => $nodeIds], server: [
+        'REMOTE_ADDR' => '10.44.0.1',
+        'HTTP_ACCEPT' => 'application/json',
+        'CONTENT_TYPE' => 'multipart/form-data; boundary=orbit',
+        'CONTENT_LENGTH' => '65536',
+    ], content: '')
+        ->assertUnprocessable()
+        ->assertJsonPath('error.code', 'validation.failed')
+        ->assertJsonStructure(['error' => ['details' => ['body']]]);
+
+    Http::assertNothingSent();
+});
