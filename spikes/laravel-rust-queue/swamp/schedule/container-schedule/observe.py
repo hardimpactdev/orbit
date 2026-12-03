@@ -163,12 +163,32 @@ def main():
     assert guest("systemctl", "show", f"orbit-schedule-{disabled_uuid}.timer", "--property=ActiveState", "--value").strip() == "inactive"
     time.sleep(3)
     assert journal_count(prefix) == before
+    # Remove the enabled unit on a second disposable freeze to force a real Node rejection.
+    power("sleep")
+    assert power_state() == "Frozen"
+    subprocess.run(["incus", "--project", "orbit-instances", "file", "delete",
+                    f"instance-{instance}/etc/systemd/system/{prefix}.timer"],
+                   capture_output=True, timeout=15, check=True)
+    failed = request("POST", f"/instances/{instance}/wake", 202)
+    deadline = time.monotonic() + 85
+    while time.monotonic() < deadline:
+        outcome = request("GET", f"/operations/{failed['id']}", 200)
+        if outcome["status"] in ("failed", "cancelled", "interrupted", "succeeded"):
+            break
+        time.sleep(.25)
+    assert outcome["status"] == "failed" and outcome["error_code"] == "schedule.activation_failed"
+    assert db.execute("SELECT lock_key FROM operations WHERE id=?", [failed["id"]]).fetchone() == (None,)
+    assert db.execute("""
+        SELECT name, status FROM operation_engine_steps WHERE operation_id=? ORDER BY id
+    """, [failed["id"]]).fetchall() == [("power-transition", "done"), ("timer-1" if disabled_uuid < schedule else "timer-0", "failed")]
+    assert power_state() == "Running"
     apply("DELETE", f"/schedules/{disabled_uuid}", "destroy")
     observed["destroy"] = apply("DELETE", path, "destroy")
     assert db.execute("SELECT COUNT(*) FROM schedules WHERE id=?", [schedule]).fetchone() == (0,)
     guest("/bin/sh", "-ec", 'test -z "$(find /etc/systemd/system -name "$1*")"; test ! -f "/etc/orbit/schedules/$2.sh"', "_", prefix, schedule)
     (base / "container-schedule-evidence.json").write_text(json.dumps({
         "signed_controls": observed, "sleep_steps": sleep_steps, "wake_steps": wake_steps,
+        "activation_failure": {"error_code": outcome["error_code"], "lock_released": True},
         "no_catchup": True, "frozen_run_refused": True, "disabled_stayed_inactive": True, "workspace_environment": True, "service_account": "www-data",
         "persistent": False, "defer_reactivation": True, "handover_timer_discovered": True, "units_removed": True,
     }))
