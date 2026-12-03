@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::activity_http::{Answer, error};
 
-use super::instance_admission::{CopyOwner, InstanceAdmission, destroy_copy};
+use super::instance_admission::{CopyOwner, InstanceAdmission, destroy_copy, ensure_owned_copy};
 
 /// Capture the work evidence before acquiring the Task execution lock.
 pub async fn workspace(group: i64, instance: i64) -> laravel::Result<Value> {
@@ -135,6 +135,42 @@ impl CopyCancellation<'_> {
         tx: &mut AnyTransaction<'_>,
         instance_admission: &impl InstanceAdmission,
     ) -> laravel::Result<Cancellation> {
+        self.record_with(tx, async |tx| {
+            destroy_copy(tx, instance_admission, self.owner, self.instance, None).await
+        })
+        .await
+    }
+
+    #[allow(
+        dead_code,
+        reason = "The public cancel admission supplies the captured removal intent"
+    )]
+    pub(super) async fn record_native(
+        &self,
+        tx: &mut AnyTransaction<'_>,
+        intent: &Value,
+    ) -> laravel::Result<Cancellation> {
+        self.record_with(tx, async |tx| {
+            ensure_owned_copy(tx, self.owner, self.instance).await?;
+            if intent["instance_id"] != self.instance || intent["node_id"] != self.node {
+                return Err(crate::engine::fail("tasks.workspace_ownership_refused"));
+            }
+            super::super::instance::admission::record_native_destroy(
+                tx,
+                intent,
+                self.caller,
+                self.request_id,
+            )
+            .await
+        })
+        .await
+    }
+
+    async fn record_with(
+        &self,
+        tx: &mut AnyTransaction<'_>,
+        destroy: impl AsyncFnOnce(&mut AnyTransaction<'_>) -> laravel::Result<i64>,
+    ) -> laravel::Result<Cancellation> {
         // Acquire the writer before rechecking replay, so a concurrent retry gets the
         // original parent even when its child has already removed the copy.
         tx.query("update tasks set id=id where 0")
@@ -196,7 +232,7 @@ impl CopyCancellation<'_> {
             return Ok(Cancellation::Busy { operation: Some(id) });
         }
         let mut pair = tx.begin().await?;
-        match self.record_pair(&mut pair, instance_admission, &lock).await {
+        match self.record_pair(&mut pair, destroy, &lock).await {
             Ok(admission) => {
                 pair.commit().await?;
                 Ok(admission)
@@ -211,7 +247,7 @@ impl CopyCancellation<'_> {
     async fn record_pair(
         &self,
         tx: &mut AnyTransaction<'_>,
-        admission: &impl InstanceAdmission,
+        destroy: impl AsyncFnOnce(&mut AnyTransaction<'_>) -> laravel::Result<i64>,
         lock: &str,
     ) -> laravel::Result<Cancellation> {
         let input =
@@ -241,7 +277,7 @@ impl CopyCancellation<'_> {
             .ok_or_else(|| crate::engine::fail("tasks.cancel.operation_missing"))?;
         crate::firewall_notices::operation(tx, id, true, true).await?;
         // PHP relates the destroy through the result, with the cancel key suspended.
-        let destroy = destroy_copy(tx, admission, self.owner, self.instance, None).await?;
+        let destroy = destroy(tx).await?;
         let result = json!({
             "group_id":self.owner.task, "instance_id":self.instance, "workspace":self.workspace,
             "destroy_operation_id":destroy,

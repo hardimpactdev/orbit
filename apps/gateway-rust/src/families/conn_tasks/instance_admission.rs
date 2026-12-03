@@ -132,6 +132,15 @@ pub async fn destroy_copy(
     instance: i64,
     parent: Option<i64>,
 ) -> laravel::Result<i64> {
+    ensure_owned_copy(tx, owner, instance).await?;
+    admission.destroy(tx, owner, instance, parent).await
+}
+
+pub(super) async fn ensure_owned_copy(
+    tx: &mut AnyTransaction<'_>,
+    owner: CopyOwner,
+    instance: i64,
+) -> laravel::Result<()> {
     let owned = tx
         .query(
             r"select i.id from instances i join tasks t on t.id = i.task_workspace_owner_id
@@ -148,7 +157,7 @@ pub async fn destroy_copy(
     if owned.is_none() {
         return Err(crate::engine::fail("tasks.workspace_ownership_refused"));
     }
-    admission.destroy(tx, owner, instance, parent).await
+    Ok(())
 }
 
 #[cfg(test)]
@@ -370,6 +379,19 @@ mod tests {
             fingerprint: "request-1",
             workspace: &workspace,
         };
+        assert!(
+            cancel
+                .record_native(&mut tx, &serde_json::json!({"instance_id":41,"node_id":99}))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            tx.query("select count(*) from operations")
+                .scalar::<i64>()
+                .await
+                .unwrap(),
+            Some(0)
+        );
         assert_eq!(
             cancel.record(&mut tx, &Fake).await.unwrap(),
             Cancellation::Admitted {
