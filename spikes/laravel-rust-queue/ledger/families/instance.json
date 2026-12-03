@@ -46,8 +46,7 @@
     },
     "instance.complete": {
       "blockers": [
-        "Finish the paired composed live proof of the receipt-bound Create handover with a verified prepared private Node store.",
-        "Integrate the runtime store transition and demand actions into the composed graph for guests that need runtime changes."
+        "Extend the proven prepared-store, one-Process graph to inherited-store conversion and Vite+ demand contexts, then verify those Rust paths against stock."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:27:43Z",
@@ -61,7 +60,7 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": "eead7b77c9",
+        "commit": "68db9d7948",
         "missing_primitives": [
           "Compose the tested guarded directory publication and version copy actions for inherited private stores.",
           "Compose the tested Vite+ selection and installation actions for captured Process demand contexts."
@@ -115,6 +114,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-03T02:35:51Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/complete/proof-composed.yaml"
+        },
+        {
+          "case_id": "instance-complete-prepared-services",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/complete/evidence/wave6-prepared-composed-paired.json",
+          "notes": "Both runs matched unit bytes, workspace rights and retained T3 on the prepared-store one-Process handover. PHP proof 94ac6010-4dcc-4fb2-ba21-dcfef919800d. Two lingering transient workers were removed by the cleanup audit, and the launcher now verifies worker unload.",
+          "php_vs_rust_parity": true,
+          "run_id": "f9ae8e9c-f6b8-41a4-8da2-d9e7c52bde21",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T04:31:17Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/complete/proof-composed-paired.yaml"
         }
       ]
     },
