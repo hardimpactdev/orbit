@@ -58,6 +58,13 @@ impl Contributions {
         Ok(reply)
     }
 
+    pub(super) fn assert_node(&self, node: i64) -> laravel::Result<()> {
+        if self.node_id != node {
+            return Err(invalid("caddy.contributions_unavailable"));
+        }
+        Ok(())
+    }
+
     /// The provider reads the Node's extension facts from the committed Gateway store.
     pub async fn read(node: i64) -> laravel::Result<Self> {
         let unavailable = || invalid("caddy.contributions_unavailable");
