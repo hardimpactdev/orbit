@@ -44,6 +44,61 @@ final readonly class SwampCommandStep
         return $this->copies->synchronize($vault, $key, $value);
     }
 
+    /** @param array<string,string> $identity */
+    public function findClaimedStep(string $workflow, string $key, array $identity): ?string
+    {
+        $reply = $this->read('workflow.run.search', ['workflow' => $workflow, 'inputs' => $identity,
+            'tags' => ['orbit_start_key' => $key], 'limit' => 2]);
+        $rows = $reply['data']['results'] ?? null;
+        if (($reply['total'] ?? null) === 0 && $rows === []) {
+            return null;
+        }
+        $row = $rows[0] ?? null;
+        if (($reply['total'] ?? null) !== 1 || ! is_array($rows) || ! array_is_list($rows) || count($rows) !== 1
+            || ! is_array($row) || ($row['workflowName'] ?? null) !== $workflow || isset($row['parentRun'])
+            || ($row['tags']['orbit_start_key'] ?? null) !== $key || ! is_string($id = $row['runId'] ?? null) || ! Str::isUuid($id)
+            || ! $this->stepIdentity($row, $identity)) {
+            throw $this->unavailable();
+        }
+
+        return $id;
+    }
+
+    /**
+     * @param  array<string,string>  $identity
+     * @return array{exit_code:int}|null
+     */
+    public function claimedStepExit(string $id, array $identity, string $job, string $step): ?array
+    {
+        $run = $this->history($id);
+        if (($run['id'] ?? null) !== $id || isset($run['parentRun']) || ! $this->stepIdentity($run, $identity)) {
+            throw $this->unavailable();
+        }
+        if (in_array($run['status'] ?? null, ['failed', 'cancelled'], true)) {
+            return ['exit_code' => 125];
+        }
+        if (($run['status'] ?? null) !== 'succeeded') {
+            return null;
+        }
+        $terminal = $this->terminalOutput($run, ['job' => $job, 'step' => $step], requireOutput: true);
+        $exit = $terminal['exit_code'] ?? null;
+        if (array_keys($terminal) !== ['exit_code'] || ! is_int($exit) || $exit < 0 || $exit > 255) {
+            throw $this->unavailable();
+        }
+
+        return ['exit_code' => $exit];
+    }
+
+    /** @param array<string,mixed> $run
+     * @param  array<string,string>  $identity
+     */
+    private function stepIdentity(array $run, array $identity): bool
+    {
+        $inputs = $run['inputs'] ?? null;
+
+        return is_array($inputs) && array_all($identity, static fn (string $value, string $field): bool => ($inputs[$field] ?? null) === $value);
+    }
+
     /** One native lookup for a lost start confirmation. Missing evidence never permits resubmission. */
     public function recoverUnbound(Operation $operation): void
     {

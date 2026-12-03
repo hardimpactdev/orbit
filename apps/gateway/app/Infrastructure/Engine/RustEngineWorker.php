@@ -7,6 +7,7 @@ namespace App\Infrastructure\Engine;
 use App\Domain\Engine\Engine;
 use App\Domain\Engine\RustHostControl;
 use App\Domain\Engine\RustLocalOperation;
+use App\Domain\Instances\Deployment\RustHostDeploy;
 use App\Domain\Instances\Environment\ContainerConnectionEnvironment;
 use App\Domain\Instances\Environment\RustInstanceEnvironmentSync;
 use App\Domain\Instances\Power\InstanceStart;
@@ -87,6 +88,11 @@ final readonly class RustEngineWorker
             && ! app(ContainerConnectionEnvironment::class)->publish($operation)) {
             return true;
         }
+        $hostDeploy = $operation->kind === 'instance.deploy' && RustReceiptPlan::owns($operation);
+        if ($endpoint === 'event' && $hostDeploy) {
+            app(RustHostDeploy::class)->prepare($operation);
+            app(RustHostDeploy::class)->pump($operationId);
+        }
         if ($endpoint === 'event' && $operation->kind === InstanceStart::Kind && RustReceiptPlan::owns($operation)
             && ! app(RustInstanceStart::class)->prepare($operation)) {
             return true;
@@ -101,6 +107,9 @@ final readonly class RustEngineWorker
             }
         }
         $this->deliver($socket, $endpoint, $payload);
+        if ($hostDeploy && ($endpoint !== 'event' || $operation->current_step !== 'project-script')) {
+            app(RustHostDeploy::class)->pump($operationId);
+        }
         if (RustInstanceDestroy::owns($operation)) {
             while (app(RustInstanceDestroy::class)->resolveWithdrawal($operationId)) {
                 $this->deliver($socket, 'event', ['subject' => 'orbit.engine.start', 'operation' => $operationId]);

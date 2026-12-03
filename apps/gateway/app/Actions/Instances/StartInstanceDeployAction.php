@@ -14,6 +14,7 @@ use App\Domain\Instances\Deployment\DevelopmentDeployInput;
 use App\Domain\Instances\Deployment\InstanceDeploymentIntent;
 use App\Domain\Instances\Deployment\InstanceDeploymentRecorder;
 use App\Domain\Instances\Deployment\ProductionContainerRelease;
+use App\Domain\Instances\Deployment\RustHostDeploy;
 use App\Domain\Instances\InstanceContainer;
 use App\Domain\Instances\NestedFleetIntent;
 use App\Domain\Instances\PhpSymbolIndex;
@@ -24,6 +25,7 @@ use App\Domain\Proof\ProofSeeds;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\SourceControl\GitCommitSha;
 use App\Domain\SourceControl\GitRepositoryIdentity;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Instance;
 use App\Models\Node;
 use App\Models\Operation;
@@ -63,6 +65,9 @@ final readonly class StartInstanceDeployAction
             $this->assertRepositoryIdentity($instance);
         }
         $configuration = $read = $agentFolder = null;
+        $hostRust = ! $automatic && ! $release && $commit === null && $instance->placedOnAppDev() && ! $instance->runtime()->exists()
+            && app(RustHostDeploy::class)->available((int) $instance->node_id);
+        $hostNode = $instance->node_id;
         if ($instance->runtime()->exists()) {
             if (($existing = app(OperationIdempotency::class)->replay(OperationKinds::InstanceDeploy)) !== null) {
                 return $existing;
@@ -78,7 +83,7 @@ final readonly class StartInstanceDeployAction
             $agentFolder = app(InstanceContainer::class)->seedAgentFolder($project);
         }
 
-        return DB::transaction(function () use ($instance, $triggeredBy, $requestId, $commit, $callerNodeId, $automatic, $release, $configuration, $read, $agentFolder): Operation {
+        return DB::transaction(function () use ($instance, $triggeredBy, $requestId, $commit, $callerNodeId, $automatic, $release, $configuration, $read, $agentFolder, $hostRust, $hostNode): Operation {
             $instance = Instance::query()->with(['node.roles', 'project'])->lockForUpdate()->findOrFail($instance->id);
             if ($automatic) {
                 $this->writer->assertSwamp($instance);
@@ -148,8 +153,13 @@ final readonly class StartInstanceDeployAction
             if ($release || $automatic) {
                 $input['origin'] = $release ? ContainerDeployOutcome::ReleaseOrigin : ContainerDeployOutcome::AutomaticOrigin;
             }
+            $rust = $hostRust && $hostNode === $instance->node_id && app(RustHostDeploy::class)->eligible($input);
             $operation = $this->operations->execute(OperationKinds::InstanceDeploy, OperationKinds::InstanceTarget, $instance->id, $instance->node_id,
-                $input, $triggeredBy, $requestId, lockKey: $development && $deployment['variant'] !== 'container' ? null : OperationStore::lockKey(OperationKinds::InstanceTarget, $instance->id));
+                $input, $triggeredBy, $requestId, lockKey: $development && $deployment['variant'] !== 'container' ? null : OperationStore::lockKey(OperationKinds::InstanceTarget, $instance->id),
+                start: ! $rust);
+            if ($rust) {
+                app(RustReceiptPlan::class)->bind($operation, [], dynamic: true);
+            }
             if ($development || ! $operation->wasRecentlyCreated) {
                 return $operation;
             }

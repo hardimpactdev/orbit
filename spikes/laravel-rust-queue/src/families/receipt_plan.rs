@@ -125,12 +125,12 @@ pub(super) async fn advance_plan(
             };
             let waiting = steps.iter().find(|step| {
                 step.status == "sent"
-                    && (!stop || step.first_order_expires_ms.is_some() || cleanup(step))
+                    && (!stop || step.first_order_expires_ms.is_some() || cleanup(step) || project_script(&row.kind, step))
             });
             let next = match waiting {
                 _ if settled.is_some() => None,
                 Some(step)
-                    if (!stop || cleanup(step))
+                    if (!stop || cleanup(step) || project_script(&row.kind, step))
                         && deadline
                         && step.resend_at_ms.is_some_and(|at| now >= at) =>
                 {
@@ -193,10 +193,12 @@ pub(super) async fn advance_plan(
                         vec![json!(step.name)],
                     )
                     .await?;
+                    let external = project_script(&row.kind, &step);
                     Some((
                         step,
                         spec,
                         conn_restart,
+                        external,
                         plan["fence"].as_str().map(str::to_owned),
                     ))
                 }
@@ -274,7 +276,7 @@ pub(super) async fn advance_plan(
             tx.commit().await?;
             work
         };
-        let Some((step, spec, conn_restart, fence)) = work else {
+        let Some((step, spec, conn_restart, project_script, fence)) = work else {
             return Ok(());
         };
         if !is_read(&spec) {
@@ -284,7 +286,7 @@ pub(super) async fn advance_plan(
                 return Ok(());
             }
         } else {
-            if !read(id, &step, &spec, conn_restart).await? {
+            if !read(id, &step, &spec, conn_restart, project_script).await? {
                 return Ok(());
             }
         }
@@ -346,7 +348,11 @@ async fn append_step(
     engine::change(tx, row.id, false, "state=?", vec![state.clone()]).await
 }
 
-async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool) -> laravel::Result<bool> {
+fn project_script(kind: &str, step: &StepRow) -> bool {
+    kind == "instance.deploy" && step.name == "project-script" && step.action == "instance.deploy.project_script"
+}
+
+async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool, project_script: bool) -> laravel::Result<bool> {
     let schedule = if conn_restart && step.name == "label" {
         "label-watchdog"
     } else {
@@ -359,7 +365,9 @@ async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool) -> lara
         step.resend_at_ms.unwrap_or_default(),
     )
     .await?;
-    let result = if conn_restart {
+    let result = if project_script {
+        None
+    } else if conn_restart {
         restart::read(id, step, spec).await
     } else {
         let result = engine::request_read(
@@ -375,7 +383,7 @@ async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool) -> lara
             _ => None,
         }
     };
-    let result_recorded = result.is_some();
+    let mut result_recorded = result.is_some();
     let poll = conn_restart && step.name == "label" && result.is_none();
     let poll_at = engine::now_ms() + 1_000;
     {
@@ -389,6 +397,19 @@ async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool) -> lara
                 current.id == step.id && current.status == "sent" && current.sends == step.sends
             });
         if let Some(current) = current {
+            let result = if project_script {
+                let row = engine::operation(&mut tx, id).await?.ok_or_else(|| engine::fail("engine.plan_input_invalid"))?;
+                let state = engine::state_of(&row);
+                let bound = &state["engine"]["project_script"];
+                (bound["key"] == format!("operation:{id}:project-script") && bound["step_id"] == step.id)
+                    .then(|| bound["exit_code"].as_u64())
+                    .flatten()
+                    .filter(|code| *code <= 255)
+                    .map(|code| receipt_bound::Receipt::Done(json!({"exit_code": code}).to_string()))
+            } else {
+                result
+            };
+            result_recorded = result.is_some();
             if let Some(result) = result {
                 receipt_bound::record(&mut tx, &current, result).await?;
             } else if poll {

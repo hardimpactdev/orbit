@@ -1,4 +1,5 @@
 mod connection_environment;
+mod deploy;
 mod mail_update;
 mod node_service_detach;
 mod server_switch;
@@ -9,6 +10,7 @@ use receipt_plan::Next;
 
 pub(crate) const LOCAL_PLANS: &[&str] = &[
     "instance.connection_environment.r1",
+    "instance.deploy.r1",
     "instance.mail_update.r1",
     "instance.node_service_detach.r1",
     "instance.server_switch.r1",
@@ -38,6 +40,7 @@ macro_rules! handler {
 
 pub(super) const ENGINE_HANDLERS: &[EngineHandler] = &[
     handler!("instance.connection_environment", connection_environment),
+    handler!("instance.deploy", deploy),
     handler!("instance.mail_update", mail_update),
     handler!("instance.node_service_detach", node_service_detach),
     handler!("instance.server_switch", server_switch),
