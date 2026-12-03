@@ -32,6 +32,8 @@ final readonly class RustInstanceCompleteServices
     public function qualify(Instance $instance, InstanceRuntime $runtime, Operation $create, array $input, ?string $caller): ?array
     {
         $node = $runtime->node_id;
+        $deadline = hrtime(true) / 1e9 + 5;
+        $read = fn (array $requests): ?array => $this->receipts->read($node, $requests, $deadline);
         $plan = $input['direct_provisioning'];
         $container = $plan['container'];
         $processes = $container['processes'] ?? [];
@@ -76,7 +78,7 @@ final readonly class RustInstanceCompleteServices
             'node' => $this->entries($at, self::PrivateStore.'/node'),
             'runtime' => $this->entries($at, self::Runtime),
         ];
-        $observed = $this->receipts->read($node, $requests);
+        $observed = $read($requests);
         if ($observed === null || ! $this->currentAccount($observed)
             || ($observed['nested']['state'] ?? null) !== 'absent'
             || ($observed['git']['present'] ?? null) !== true
@@ -85,11 +87,11 @@ final readonly class RustInstanceCompleteServices
             || ! is_string($mark = $this->content($observed['mark']))
             || (json_decode($mark, true)['instance_id'] ?? null) !== $input['instance_id']
             || ! is_string($markDigest = $observed['mark']['sha256'] ?? null)
-            || ! $this->preparedStore($node, $at, $observed)
-            || ! $this->currentUnits($node, $at, $observed)) {
+            || ! $this->preparedStore($read, $at, $observed)
+            || ! $this->currentUnits($read, $at, $observed)) {
             return null;
         }
-        $workspaceChanges = $this->workspace($node, $at, $workspace);
+        $workspaceChanges = $this->workspace($read, $at, $workspace);
         if ($workspaceChanges === null) {
             return null;
         }
@@ -154,14 +156,14 @@ final readonly class RustInstanceCompleteServices
     /** @param array<string,mixed> $at
      * @param array<string,mixed> $observed
      */
-    private function currentUnits(int $node, array $at, array $observed): bool
+    private function currentUnits(callable $read, array $at, array $observed): bool
     {
         $units = $this->names($observed['units']);
         $processes = $this->names($observed['processes'], allowAbsent: true);
         if ($units === null || $processes !== []) {
             return false;
         }
-        if (! $this->accountUnitFiles($node, $at, self::UnitRoot, $units)) {
+        if (! $this->accountUnitFiles($read, $at, self::UnitRoot, $units)) {
             return false;
         }
         $requests = [];
@@ -176,7 +178,7 @@ final readonly class RustInstanceCompleteServices
         if ($requests === []) {
             return true;
         }
-        $answers = $this->receipts->read($node, $requests);
+        $answers = $read($requests);
         if ($answers === null) {
             return false;
         }
@@ -192,7 +194,7 @@ final readonly class RustInstanceCompleteServices
     /** @param array<string,mixed> $at
      * @param list<string> $names
      */
-    private function accountUnitFiles(int $node, array $at, string $root, array $names): bool
+    private function accountUnitFiles(callable $read, array $at, string $root, array $names): bool
     {
         $paths = array_map(static fn (string $name): string => $root.'/'.$name, $names);
         $visited = 0;
@@ -205,7 +207,7 @@ final readonly class RustInstanceCompleteServices
             foreach ($paths as $path) {
                 $requests[$path] = $this->entries($at, $path);
             }
-            $listings = $this->receipts->read($node, $requests);
+            $listings = $read($requests);
             if ($listings === null) {
                 return false;
             }
@@ -224,7 +226,7 @@ final readonly class RustInstanceCompleteServices
                     }
                 }
             }
-            $texts = $files === [] ? [] : $this->receipts->read($node, $files);
+            $texts = $files === [] ? [] : $read($files);
             if ($texts === null) {
                 return false;
             }
@@ -242,7 +244,7 @@ final readonly class RustInstanceCompleteServices
     /** @param array<string,mixed> $at
      * @param array<string,mixed> $observed
      */
-    private function preparedStore(int $node, array $at, array $observed): bool
+    private function preparedStore(callable $read, array $at, array $observed): bool
     {
         $store = $this->names($observed['store']);
         $versions = $this->names($observed['node']);
@@ -263,7 +265,7 @@ final readonly class RustInstanceCompleteServices
             return false;
         }
         $shared = $runtime.'/vite-plus-home/js_runtime/node';
-        $inventory = $this->receipts->read($node, ['versions' => $this->entries($at, $shared)]);
+        $inventory = $read(['versions' => $this->entries($at, $shared)]);
         $sharedVersions = $inventory === null ? null : $this->names($inventory['versions']);
         if ($sharedVersions === null) {
             return false;
@@ -277,7 +279,7 @@ final readonly class RustInstanceCompleteServices
         if ($requests === []) {
             return true;
         }
-        $versionsWithBinaries = $this->receipts->read($node, $requests);
+        $versionsWithBinaries = $read($requests);
         if ($versionsWithBinaries === null) {
             return false;
         }
@@ -296,7 +298,7 @@ final readonly class RustInstanceCompleteServices
         if ($requests === []) {
             return true;
         }
-        $locals = $this->receipts->read($node, $requests);
+        $locals = $read($requests);
 
         return $locals !== null && array_all($locals, fn (array $value): bool => $this->names($value) !== null);
     }
@@ -304,7 +306,7 @@ final readonly class RustInstanceCompleteServices
     /** @param array<string,mixed> $at
      * @return array<string,array<string,mixed>>|null
      */
-    private function workspace(int $node, array $at, string $workspace): ?array
+    private function workspace(callable $read, array $at, string $workspace): ?array
     {
         $frontier = [$workspace => [false, []]];
         $changes = [];
@@ -319,7 +321,7 @@ final readonly class RustInstanceCompleteServices
             foreach ($frontier as $path => $_) {
                 $requests[$path] = $this->stat($at, $path);
             }
-            $stats = $this->receipts->read($node, $requests);
+            $stats = $read($requests);
             if ($stats === null || ($visited === 1 && ($stats[$workspace]['kind'] ?? null) !== 'directory')) {
                 return null;
             }
@@ -372,7 +374,7 @@ final readonly class RustInstanceCompleteServices
                     ]];
                 }
             }
-            $listings = $dirs === [] ? [] : $this->receipts->read($node, $dirs);
+            $listings = $dirs === [] ? [] : $read($dirs);
             if ($listings === null) {
                 return null;
             }
@@ -385,7 +387,7 @@ final readonly class RustInstanceCompleteServices
                 [$runtime, $candidates] = $frontier[$path];
                 // An artisan file starts the local Laravel rules. A link at that name never does.
                 if (in_array('artisan', $names, true)) {
-                    $artisan = $this->receipts->read($node, ['artisan' => $this->stat($at, $path.'/artisan')]);
+                    $artisan = $read(['artisan' => $this->stat($at, $path.'/artisan')]);
                     if ($artisan === null) {
                         return null;
                     }

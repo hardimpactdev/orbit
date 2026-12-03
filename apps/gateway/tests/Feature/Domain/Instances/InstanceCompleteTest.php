@@ -29,6 +29,8 @@ use App\Domain\Projects\ProjectType;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\AgentView\WebSocketClient;
 use App\Infrastructure\AgentView\WebSocketEndpoint;
+use App\Infrastructure\Engine\RustReceiptPlan;
+use App\Infrastructure\Engine\RustReceiptSettlement;
 use App\Models\Activity;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
@@ -111,6 +113,28 @@ function runningCompletion(Instance $instance): Operation
 
     return $operation->refresh();
 }
+
+it('projects the signed services outcome through Complete and refuses expired qualification reads', function (): void {
+    [$instance] = clonePendingCompletion();
+    $operation = runningCompletion($instance);
+    $at = now()->getTimestampMs();
+    $operation->forceFill(['state' => [
+        ...$operation->state,
+        'swamp_run_id' => 'engine-'.$operation->id,
+        'engine' => ['owner' => 'rust', 'started_ms' => $at, 'finished_ms' => $at + 1,
+            'receipt_plan' => ['kind' => 'instance.complete'],
+            'receipt_outcome' => ['status' => 'failed', 'timed_out' => false, 'failed_step' => 'write-unit']],
+    ]])->save();
+
+    app(RustReceiptSettlement::class)->apply($operation->id);
+
+    expect($operation->refresh()->status)->toBe(OperationStatus::Failed)
+        ->and($operation->error_code)->toBe('instance.create_workspace_failed')
+        ->and($operation->result['failed_step'])->toBe('workspace')
+        ->and($operation->lock_key)->toBeNull()
+        ->and($instance->refresh()->status)->toBe(InstanceState::SourceResolved)
+        ->and(app(RustReceiptPlan::class)->read($instance->node_id, ['must-not-send' => ['file.stat', []]], hrtime(true) / 1e9 - 1))->toBeNull();
+});
 
 /** @param array<string, mixed> $result */
 function completionEnds(Operation $operation, string $status, array $result, ?string $code = null): Operation

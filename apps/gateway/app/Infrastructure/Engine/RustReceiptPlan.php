@@ -36,12 +36,16 @@ final readonly class RustReceiptPlan
     /** @param array<string, array{0: string, 1: array<string, mixed>}> $requests
      * @return array<string, array<string, mixed>>|null
      */
-    public function read(int $node, array $requests): ?array
+    public function read(int $node, array $requests, ?float $deadline = null): ?array
     {
+        $now = hrtime(true) / 1e9;
+        if ($deadline !== null && $now >= $deadline) {
+            return null;
+        }
         try {
             $signer = ExecutorOrderSigner::fromConfig();
             $orders = array_map(static fn (array $r) => $signer->signRead($node, $r[0], (string) $node, $r[1]), array_values($requests));
-            $replies = $this->bus->readAll($node, $orders, hrtime(true) / 1e9 + 4);
+            $replies = $this->bus->readAll($node, $orders, min($deadline ?? INF, $now + 4));
         } catch (RuntimeException) {
             return null;
         }
