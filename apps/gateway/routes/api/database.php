@@ -31,7 +31,7 @@ Route::middleware([
         ->name('database:update');
     Route::delete('database-connections/{database_connection}', [DatabaseConnectionsController::class, 'destroy'])
         ->where('database_connection', '[a-z0-9]+(?:-[a-z0-9]+)*')
-        ->middleware(RouteRustFamily::class.':database')->name('database:destroy');
+        ->name('database:destroy');
     Route::post('database-connections/{database_connection}/query', [DatabaseConnectionsController::class, 'query'])
         ->where('database_connection', '[a-z0-9]+(?:-[a-z0-9]+)*')
         ->name('database:query');

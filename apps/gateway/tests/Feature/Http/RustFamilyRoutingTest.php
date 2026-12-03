@@ -438,6 +438,19 @@ it('refuses PHP deletion of a Rust create reservation with a foreign name', func
     $safety->assertOwnsConnection($sibling);
 });
 
+it('forwards whole database removal requests and preserves a Rust refusal', function (): void {
+    config(['orbit.rust_families' => 'database', 'orbit.rust_socket' => '/test/database.sock']);
+    Http::fake(fn () => Http::response(['error' => ['code' => 'database.connection_attached', 'message' => 'Attached.']], 409));
+    $path = '/api/v1/database-connections/sample';
+
+    $this->deleteJson($path, headers: ['Idempotency-Key' => 'remove-connection'])
+        ->assertConflict()->assertJsonPath('error.code', 'database.connection_attached');
+
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1'.$path
+        && $request->hasHeader('Idempotency-Key', 'remove-connection')
+        && $request->hasHeader('X-Orbit-Ingress-Peer', $this->caller->wireguard_ip));
+});
+
 it('passes database query and import bodies through without narrowing the accepted inputs', function (string $family, string $action, string $body): void {
     config(['orbit.rust_families' => $family, 'orbit.rust_socket' => '/test/database.sock']);
     $url = '/api/v1/database-connections/sample/'.$action;

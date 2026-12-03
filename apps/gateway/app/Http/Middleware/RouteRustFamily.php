@@ -9,7 +9,6 @@ use App\Domain\Broadcasting\RecordEventBroadcaster;
 use App\Domain\Broadcasting\RecordEventType;
 use App\Domain\Broadcasting\RustRecordOutbox;
 use App\Domain\DatabaseConnections\DatabaseDriver;
-use App\Domain\DatabaseConnections\RustDatabaseScope;
 use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Operations\OperationVersions;
 use App\Domain\Operations\RustGatewayRouting;
@@ -65,6 +64,7 @@ final readonly class RouteRustFamily
             'database:server:update' => ['database_server', 'database_server.close'],
         ],
         'DELETE' => [
+            'database:destroy' => ['database', 'database.destroy'],
             'database:server:destroy' => ['database_server', 'database_server.destroy'],
             'vault:destroy' => ['vault', 'vault.teardown'],
         ],
@@ -182,30 +182,6 @@ final readonly class RouteRustFamily
             return $next($request);
         }
 
-        if ($family === 'database') {
-            return app(HandleOperationIdempotency::class)->handle(
-                $request, function (Request $request) use ($route, $socket, $next): Response {
-                    $input = RustDatabaseScope::input($route);
-                    if ($input === null) {
-                        return $next($request);
-                    }
-
-                    $reply = $this->forward($request, 'database', $socket, $input === [] ? null : $input);
-                    // The listener emits this only from pre-admission checks, before it records any Operation.
-                    if ($reply->getStatusCode() === 422 && in_array($request->attributes->get('orbit.error_code'), [
-                        'database.candidate_scope_unsupported', 'database.candidate_scope',
-                    ], true)) {
-                        $request->attributes->remove('orbit.error_code');
-                        $request->attributes->remove('orbit.error_message');
-
-                        return $next($request);
-                    }
-
-                    return $reply;
-                },
-            );
-        }
-
         if ($family === 'database_create') {
             $server = config()->string('orbit.rust_database_create_server');
             if ($server === '' || $request->input('server') !== $server) {
@@ -245,8 +221,7 @@ final readonly class RouteRustFamily
         return $this->forward($request, $family, $socket);
     }
 
-    /** @param array<string, mixed>|null $privateInput */
-    public function forward(Request $request, string $family, string $socket, ?array $privateInput = null, ?Schedule $schedule = null): Response
+    public function forward(Request $request, string $family, string $socket, ?Schedule $schedule = null): Response
     {
         $route = $request->route();
         if (! $route instanceof Route) {
@@ -258,10 +233,7 @@ final readonly class RouteRustFamily
             $path = str_replace('{'.$name.'}', rawurlencode((string) $route->originalParameter($name)), $path);
         }
         $contentType = 'application/json';
-        if ($privateInput !== null) {
-            $query = '';
-            $body = json_encode($privateInput, JSON_THROW_ON_ERROR);
-        } elseif ($schedule !== null) {
+        if ($schedule !== null) {
             app(EmptyScheduleRequest::class)->validated();
             $caller = $request->getUserResolver()();
             $query = '';

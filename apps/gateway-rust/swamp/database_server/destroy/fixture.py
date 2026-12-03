@@ -13,7 +13,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 stage_arg, stock, candidate, scenario, phase = sys.argv[1:]
 pass_through = scenario.endswith("-pass-through")
-scenario = {"close-pass-through": "close", "create-pass-through": "create", "destroy-pass-through": "container", "update-pass-through": "update"}.get(scenario, scenario)
+scenario = {"close-pass-through": "close", "create-pass-through": "create", "destroy-pass-through": "container", "update-pass-through": "update", "connection-destroy-pass-through": "connection-destroy"}.get(scenario, scenario)
 stage = Path(stage_arg)
 assert stage.parent == Path.home() and re.fullmatch(r"mdbd-[a-f0-9]{16}", stage.name)
 opener = build_opener(ProxyHandler({}))
@@ -383,6 +383,46 @@ def update(base, slug):
     }
 
 
+def destroy_connection(base, slug):
+    server, process = provision(slug)
+    connection_slug = f"{slug}-dependent"
+    username = "fixture-user"
+    container = f"orbit-process-{process}-{slug}"
+    php = r'require "vendor/autoload.php"; $app = require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); echo App\Models\DatabaseServer::where("slug", $argv[1])->firstOrFail()->root_password;'
+    password = subprocess.run(["php", "-r", php, slug], cwd=Path.home() / "orbit/apps/gateway",
+                              capture_output=True, text=True, timeout=15, check=True).stdout
+
+    def acl(*commands):
+        return docker("exec", "-i", container, "valkey-cli", "--raw",
+                      stdin=f"AUTH default {password}\n" + "\n".join(commands) + "\n")
+
+    assert acl(f"ACL SETUSER {username} on nopass ~* +ping", "ACL SAVE").stdout.splitlines() == ["OK", "OK", "OK"]
+    with db:
+        cursor = db.execute(
+            "insert into database_connections (slug,driver,database_server_id,username) values (?,'redis',?,?)",
+            (connection_slug, server, username),
+        )
+        connection_id = cursor.lastrowid
+    assert "on" in acl(f"ACL GETUSER {username}").stdout.splitlines()
+    route = f"database-connections/{connection_slug}"
+    status, admitted = api(base, "DELETE", route, key=slug)
+    assert status == 202, ("managed destroy admission", status, admitted if isinstance(admitted, str) else None)
+    dispatch_fixture(base, admitted, slug)
+    receipt = operation(admitted["id"])
+    assert receipt["status"] == "succeeded", ("managed destroy receipt", receipt["error_code"], receipt.get("failed_step"))
+    assert receipt["kind"] == "database.destroy" and receipt["target_id"] == server
+    assert receipt["result"] == {"backend": "absent"}
+    assert api(stock, "GET", route)[0] == 404
+    assert acl(f"ACL GETUSER {username}").stdout.strip() == "OK"
+    replay, same = mcp_start(base, "database-destroy", connection_slug, slug, selector_name="database_connection")
+    assert replay == 202 and same["id"] == admitted["id"]
+    return {
+        "server": {"status": "succeeded", "record_absent": True, "acl_absent": True, "keyed_mcp_replay": True},
+        "operation_id": admitted["id"], "admission": "rust" if base == candidate else "php",
+        "deleted_connection_id": connection_id,
+    }
+
+
 def compare_events(leg, slug, capture):
     operations = dict(db.execute(
         "select id,request_id from operations where idempotency_key in (?,?)",
@@ -392,7 +432,10 @@ def compare_events(leg, slug, capture):
     request_ids = {request: number for number, request in enumerate(operations.values(), 1)}
     ids = {identifier: number for number, identifier in enumerate(operations, 1)}
     record = (db.execute("select id from database_connections where slug=?", (f"{slug}-dependent",)).fetchone()[0]
-              if scenario == "update" else None)
+              if scenario == "update" else
+              json.loads((stage / f"{leg}.json").read_text())["deleted_connection_id"]
+              if scenario == "connection-destroy" else None)
+    record_event = "database.updated" if scenario == "update" else "database.deleted"
     for _ in range(50):
         records = []
         if (capture / "frames.jsonl").exists():
@@ -412,19 +455,20 @@ def compare_events(leg, slug, capture):
                     data["occurred_at"] = "timestamp"
                     if data["duration_ms"] is not None:
                         data["duration_ms"] = 0
-                elif event == "database.updated" and notice["id"] == record:
+                elif event == record_event and notice["id"] == record:
                     notice["id"] = data["id"] = "connection"
                     data["slug"] = "connection"
-                    data["server"] = "server"
-                    data["port"] = "published-port"
-                    assert data["database"] == "2" and not data["has_password"]
+                    if scenario == "update":
+                        data["server"] = "server"
+                        data["port"] = "published-port"
+                        assert data["database"] == "2" and not data["has_password"]
                 else:
                     continue
                 notice["at"] = "timestamp"
                 records.append(notice)
         if sum(item["type"] == "operation.updated" and item["data"]["status"] == "succeeded"
                for item in records) == len(operations) and (
-            record is None or any(item["type"] == "database.updated" for item in records)
+            record is None or any(item["type"] == record_event for item in records)
         ):
             break
         time.sleep(0.1)
@@ -433,7 +477,7 @@ def compare_events(leg, slug, capture):
     assert sum(item["type"] == "operation.updated" and item["data"]["status"] == "succeeded"
                for item in records) == len(operations), "terminal Reverb event"
     if record is not None:
-        assert sum(item["type"] == "database.updated" for item in records) == 1, "record Reverb event"
+        assert sum(item["type"] == record_event for item in records) == 1, "record Reverb event"
     records.sort(key=lambda item: (item["type"], item["id"], item["data"].get("sequence", 0)))
     for identifier, normalized in ids.items():
         changes = [item["data"] for item in records
@@ -480,6 +524,9 @@ def with_subscriber(runtime, listener):
 
 
 def exercise(runtime, listener):
+    if scenario == "connection-destroy":
+        emit(destroy_connection(listener, f"{stage.name}-{runtime}"), f"{runtime}.json")
+        return
     if scenario == "update":
         emit(update(listener, f"{stage.name}-{runtime}"), f"{runtime}.json")
         return
@@ -514,7 +561,7 @@ def compare():
     php, rust = (json.loads((stage / f"{runtime}.json").read_text()) for runtime in ("php", "rust"))
     assert php["server"] == rust["server"]
     data = {"scenario": scenario, "stock": php["server"], "candidate": rust["server"], "matched": True}
-    if scenario in ("close", "create", "update"):
+    if scenario in ("close", "create", "update", "connection-destroy"):
         data["operation_ids"] = {"php": php["operation_id"], "rust": rust["operation_id"]}
         if pass_through:
             data["admission"] = {"stock": php["admission"], "candidate": rust["admission"]}
@@ -534,7 +581,16 @@ def compare():
                                               "matched": stock_connection == rust_connection}
     if pass_through:
         php_events, rust_events = (json.loads((stage / f"{leg}-broadcast.json").read_text()) for leg in ("php", "rust"))
-        assert php_events == rust_events, "Database Server Reverb payloads differed"
+        if scenario in ("update", "connection-destroy"):
+            # Swamp progress reaches the two Gateway writers on independent schedules.
+            for index, events in enumerate((php_events, rust_events)):
+                stable = [item for item in events if item["type"] != "operation.updated"
+                          or item["data"]["status"] == "succeeded"]
+                if index == 0:
+                    php_events = stable
+                else:
+                    rust_events = stable
+        assert php_events == rust_events, "Database Reverb payloads differed"
         data["reverb_frames_per_runtime"] = len(php_events)
     emit(data, "comparison.json")
 
