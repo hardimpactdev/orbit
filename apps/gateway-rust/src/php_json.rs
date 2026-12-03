@@ -5,7 +5,7 @@ use serde_json::Value;
 /// `json_encode($value)` with PHP's default flags: `/` escaped as `\/`, non-ASCII as `\uXXXX` (UTF-16 pairs).
 pub fn encode(value: &Value) -> String {
     let mut out = String::new();
-    write_json(value, &mut out);
+    write_json(value, &mut out, false);
     out
 }
 
@@ -28,11 +28,45 @@ pub fn encode_ordered(value: &impl serde::Serialize) -> Result<String, serde_jso
     Ok(result)
 }
 
-fn write_json(value: &Value, out: &mut String) {
+pub fn encode_preserving_fractions(value: &Value) -> String {
+    let mut out = String::new();
+    write_json(value, &mut out, true);
+    out
+}
+
+fn write_fraction(value: f64, out: &mut String) {
+    use std::fmt::Write as _;
+    if value != 0.0 && !(0.0001..1e17).contains(&value.abs()) {
+        let scientific = format!("{value:e}");
+        let (mantissa, exponent) = scientific.split_once('e').expect("scientific float");
+        out.push_str(mantissa);
+        if !mantissa.contains('.') {
+            out.push_str(".0");
+        }
+        out.push('e');
+        if !exponent.starts_with('-') {
+            out.push('+');
+        }
+        out.push_str(exponent);
+    } else {
+        let _ = write!(out, "{value}");
+        if value.fract() == 0.0 {
+            out.push_str(".0");
+        }
+    }
+}
+
+fn write_json(value: &Value, out: &mut String, preserve_fractions: bool) {
     match value {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Number(n) => out.push_str(&n.to_string()),
+        Value::Number(n) => {
+            if preserve_fractions && (n.is_f64() || n.as_i64().is_none()) {
+                write_fraction(n.as_f64().expect("JSON number"), out);
+            } else {
+                out.push_str(&n.to_string());
+            }
+        }
         Value::String(s) => write_str(s, out),
         Value::Array(items) => {
             out.push('[');
@@ -40,7 +74,7 @@ fn write_json(value: &Value, out: &mut String) {
                 if i > 0 {
                     out.push(',');
                 }
-                write_json(v, out);
+                write_json(v, out, preserve_fractions);
             }
             out.push(']');
         }
@@ -52,7 +86,7 @@ fn write_json(value: &Value, out: &mut String) {
                 }
                 write_str(k, out);
                 out.push(':');
-                write_json(v, out);
+                write_json(v, out, preserve_fractions);
             }
             out.push('}');
         }

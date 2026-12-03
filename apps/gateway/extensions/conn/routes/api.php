@@ -6,7 +6,6 @@ use App\Http\Middleware\RecordCommandActivity;
 use App\Http\Middleware\RequireActiveWireGuardPeer;
 use App\Http\Middleware\RequireEnabledExtension;
 use App\Http\Middleware\RequireNodeAccess;
-use App\Http\Middleware\RouteRustFamily;
 use Illuminate\Support\Facades\Route;
 use Orbit\Extensions\Conn\Http\Controllers\ConnAttentionController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnEnvironmentRestartController;
@@ -41,9 +40,9 @@ Route::middleware([
     Route::post('environments', [ConnEnvironmentsController::class, 'store'])->name('conn:environment:register');
 
     Route::middleware(RequireNodeAccess::class)->group(function (): void {
-        Route::get('me', [ConnNodesController::class, 'show'])->middleware(RouteRustFamily::class.':conn')->name('conn:me');
-        Route::get('operations/{operation}', [ConnOperationsController::class, 'show'])->whereNumber('operation')->middleware(RouteRustFamily::class.':conn')->name('conn:operation:show');
-        Route::post('operations/{operation}/cancel', [ConnOperationsController::class, 'cancel'])->whereNumber('operation')->middleware(RouteRustFamily::class.':conn')->name('conn:operation:cancel');
+        Route::get('me', [ConnNodesController::class, 'show'])->name('conn:me');
+        Route::get('operations/{operation}', [ConnOperationsController::class, 'show'])->whereNumber('operation')->name('conn:operation:show');
+        Route::post('operations/{operation}/cancel', [ConnOperationsController::class, 'cancel'])->whereNumber('operation')->name('conn:operation:cancel');
         Route::withoutMiddleware(RecordCommandActivity::class)->group(function (): void {
             Route::get('launches', [ConnLaunchesController::class, 'index'])->name('conn:launch:list');
             Route::post('launches', [ConnLaunchesController::class, 'store'])->withoutMiddleware(RequireNodeAccess::class)->name('conn:launch:create');

@@ -4,6 +4,23 @@ use laravel::db::AnyTransaction;
 use serde_json::{Value, json};
 
 use super::instance_admission::stage_group;
+/// Tasks' concrete projector for Instance cancellation settlement.
+pub struct TaskCompletionAssistance {
+    pub(crate) request_id: Option<String>,
+}
+
+impl crate::families::instance::admission::CompletionFailureAssistance
+    for TaskCompletionAssistance
+{
+    async fn record_completion_failure(
+        &self,
+        tx: &mut AnyTransaction<'_>,
+        failure: crate::families::instance::admission::CompletionFailure,
+    ) -> laravel::Result<()> {
+        project_completion_failure(tx, failure.operation_id, self.request_id.as_deref()).await?;
+        Ok(())
+    }
+}
 
 #[derive(laravel::db::FromRow)]
 struct Completion {
@@ -120,6 +137,9 @@ mod tests {
     use laravel::db::sqlx::sqlite::SqliteConnectOptions;
 
     use super::*;
+    use crate::families::instance::admission::{
+        CancellationOutcome, CompleteCancellation, cancel_complete,
+    };
 
     #[tokio::test]
     async fn cancellation_keeps_the_copy_and_projects_assistance_atomically() {
@@ -135,32 +155,51 @@ mod tests {
             "create table tasks (id integer primary key, parent_id integer, taskable_type text, taskable_id integer,
                 status text, assistance_requested integer, assistance_kind text, assistance_question text, assistance_reason text,
                 capacity_wait_reason text, auto_queued_at text, updated_at text, lines_added integer, lines_deleted integer, line_diff integer)",
-            "create table instances (id integer primary key, task_workspace_owner_id integer, status text)",
+            "create table instances (id integer primary key, task_workspace_owner_id integer, status text, failed_step text, error_code text, updated_at text)",
             "create table instance_runtimes (instance_id integer)",
             "create table operations (id integer primary key, kind text, target_type text, target_id integer,
-                status text, failed_step text, error_code text, result text)",
+                status text, failed_step text, error_code text, result text, operation_version integer,
+                node_id integer, parent_operation_id integer, triggered_by text, lock_key text, state text,
+                started_at text, finished_at text, cancel_requested_at text, attempts integer, current_step text,
+                sequence integer, updated_at text)",
+            "create table route_publication_holds (operation_id integer)",
+            "create table route_withdrawal_holds (operation_id integer)",
             "create table activity_log (log_name text, description text, subject_type text, subject_id integer,
                 properties text, request_id text, command text, status text, created_at text, updated_at text)",
             "create table rust_broadcast_outbox (event text, channel text, snapshot text)",
             "insert into tasks (id,taskable_type,taskable_id,status,assistance_requested,assistance_kind,
                 assistance_reason,capacity_wait_reason,auto_queued_at)
              values (1,'instance',2,'reserved',1,'failure','old failure','waiting','scheduled')",
-            "insert into instances values (2,1,'source_resolved')",
+            "insert into instances (id,task_workspace_owner_id,status) values (2,1,'source_resolved')",
             "insert into instance_runtimes values (2)",
-            "insert into operations (id,kind,target_type,target_id,status) values (3,'instance.complete','instance',2,'running')",
+            "insert into operations (id,kind,target_type,target_id,status,operation_version,node_id,lock_key,attempts,sequence)
+                values (3,'instance.complete','instance',2,'queued',1,4,'instance:2',0,1)",
         ] {
             db.query(sql).statement().await.unwrap();
         }
 
         let mut tx = db.begin().await.unwrap();
-        tx.query("update operations set status='cancelled' where id=3")
-            .statement()
+        let assistance = TaskCompletionAssistance {
+            request_id: Some("request".into()),
+        };
+        let outcome = cancel_complete(&mut tx, 3, CompleteCancellation::Request, &assistance)
             .await
             .unwrap();
-        assert!(
-            project_completion_failure(&mut tx, 3, Some("request"))
+        assert_eq!(outcome, CancellationOutcome::Settled);
+        assert_eq!(
+            tx.query("select status from operations where id = 3")
+                .scalar::<String>()
                 .await
                 .unwrap()
+                .as_deref(),
+            Some("cancelled")
+        );
+        assert_eq!(
+            tx.query("select count(*) from activity_log")
+                .scalar::<i64>()
+                .await
+                .unwrap(),
+            Some(1)
         );
         tx.rollback().await.unwrap();
         assert_eq!(

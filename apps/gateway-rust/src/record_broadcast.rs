@@ -197,6 +197,7 @@ impl Row {
             }
             "firewall.created" => payload!(FirewallCreated),
             "firewall.deleted" => payload!(FirewallDeleted),
+            "task_group.updated" => payload!(TaskGroupUpdated),
             "route.created" | "route.updated" => payload!(Route),
             "route.deleted" => payload!(RouteDeleted),
             "schedule.updated" => {

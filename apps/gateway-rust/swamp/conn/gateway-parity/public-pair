@@ -6,7 +6,7 @@ export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
 trap 'printf "fixture step failed at line %s\n" "$LINENO" >&2' ERR
 fixture=$1
 
-export APP_ENV=testing APP_DEBUG=false DB_CONNECTION=sqlite DB_URL=
+export APP_ENV=testing APP_DEBUG=false APP_URL=http://gateway.orbit DB_CONNECTION=sqlite DB_URL=
 export CACHE_STORE=array SESSION_DRIVER=array QUEUE_CONNECTION=sync ORBIT_GATEWAY_QUEUE_DRIVER=database LOG_CHANNEL=stderr
 export NO_PROXY=127.0.0.1,127.0.0.2,swamp.orbit no_proxy=127.0.0.1,127.0.0.2,swamp.orbit
 unset ORBIT_RUST_ENGINE_SOCKET SWAMP_SERVE_URL SWAMP_SERVER_URL SWAMP_SERVER_TOKEN
@@ -104,6 +104,27 @@ for owner in stock rust; do
             sleep .05
         done
         test -S "$ORBIT_RUST_CONN_OPERATIONS_SOCKET"
+        if [[ -x "$fixture/nats-server" ]]; then
+            php "$fixture/start-broker.php" "$leg"
+            "$fixture/nats-server" -c "$leg/nats.conf" >"$leg/broker.log" 2>&1 &
+            broker=$!
+            pids+=("$broker")
+            port_file="$leg/nats-server_$broker.ports"
+            timeout 5 bash -c 'until test -s "$1"; do sleep .05; done' _ "$port_file"
+            export SPIKE_NATS_URL SPIKE_NATS_SEED_FILE="$leg/worker.seed"
+            SPIKE_NATS_URL=$(php -r 'echo json_decode(file_get_contents($argv[1]), true, flags: JSON_THROW_ON_ERROR)["nats"][0];' "$port_file")
+            export ORBIT_RUST_ENGINE_SOCKET="$leg/engine.sock" ORBIT_RUST_SOCKET="$leg/public.sock"
+            export ORBIT_RUST_FAMILIES=conn
+            export ORBIT_RUST_EXCLUDED_OPERATIONS=ai_router.task_guard,instance.start,node.add,instance.fleet,conn.session_hold,conn.launch,conn.operation_cancel
+            env -u ORBIT_RUST_CONN_OPERATIONS_SOCKET "$fixture/rust-gateway" engine:worker >"$leg/engine.log" 2>&1 &
+            pids+=("$!")
+            env -u ORBIT_RUST_CONN_OPERATIONS_SOCKET -u APP_KEY -u APP_PREVIOUS_KEYS \
+                ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" SPIKE_NATIVE_DB="$leg/public.sqlite" \
+                "$fixture/rust-gateway" serve >"$leg/listener.log" 2>&1 &
+            pids+=("$!")
+            timeout 5 bash -c 'until test -S "$ORBIT_RUST_ENGINE_SOCKET" && test -S "$ORBIT_RUST_SOCKET"; do sleep .05; done'
+            export CONN_PROOF_PUBLIC_CLEANUP=1
+        fi
     fi
     for ((attempt=0; attempt<100; attempt++)); do
         [[ -s "$leg/port" ]] && break
@@ -137,6 +158,13 @@ for owner in stock rust; do
         sleep .05
     done
     curl -fsS "$gateway/up" >/dev/null
+    if [[ ${CONN_PROOF_PUBLIC_CLEANUP:-} == 1 ]]; then
+        rollback_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+        export CONN_PROOF_SWITCHBACK_URL="http://127.0.0.1:$rollback_port"
+        ORBIT_RUST_FAMILIES= php -S "127.0.0.1:$rollback_port" -t public public/index.php >"$leg/php-switchback.log" 2>&1 &
+        pids+=("$!")
+        timeout 5 bash -c 'until curl -fsS "$CONN_PROOF_SWITCHBACK_URL/up" >/dev/null; do sleep .05; done'
+    fi
     port=$(head -1 "$leg/port")
     [[ "$port" =~ ^[0-9]+$ ]]
     php -d display_errors=0 -d log_errors=0 "$fixture/public-pair.php" "http://127.0.0.1:$port" "$owner" "$gateway" "${ingress[@]}" >"$leg/result.json"

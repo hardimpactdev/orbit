@@ -11,6 +11,7 @@ use App\Domain\Settings\SettingScopeType;
 use App\Domain\Tasks\TaskExtensionState;
 use App\Infrastructure\AgentView\WebSocketClient;
 use App\Infrastructure\Swamp\SwampCommandStep;
+use App\Models\Activity;
 use App\Models\Operation;
 use App\Models\Project;
 use App\Models\ProjectInspection;
@@ -81,6 +82,7 @@ it('compares Project squash projection across a TLS forge', function (string $mo
     Queue::fake();
     $gateway = SwampNodeFixture::ensure();
     $gateway->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
+    config(['app.url' => 'https://gateway.orbit']);
     $this->withServerVariables(['REMOTE_ADDR' => $gateway->wireguard_ip]);
     $project = Project::query()->create([
         'name' => 'launch', 'slug' => 'launch', 'repository_url' => 'https://github.com/nckrtl/launch.git',
@@ -91,7 +93,7 @@ it('compares Project squash projection across a TLS forge', function (string $mo
     app(GitHubAppStore::class)->put(new GitHubAppCredentials(4242, 'gate', 'gate', 'example', 'organization', 'https://github.com/apps/gate', $key));
     $serve = new HandshakeCountingServe;
     app()->instance(WebSocketClient::class, $serve);
-    config(['swamp.address' => '127.0.0.1', 'swamp.ca_path' => $fixture.'/forge.crt',
+    config(['swamp.address' => '127.0.0.1', 'swamp.ca_path' => $fixture.'/ca.crt',
         'swamp.run_token' => 'fixture-run', 'swamp.read_token' => 'fixture-read']);
 
     $head = str_repeat('b', 40);
@@ -100,7 +102,8 @@ it('compares Project squash projection across a TLS forge', function (string $mo
     foreach (['stock', 'rust'] as $owner) {
         $ready = $fixture.'/ready-'.$owner;
         $server = new Process(['python3', $fixture.'/forge-fixture.py', $ready,
-            '--cert', $fixture.'/forge.crt', '--key', $fixture.'/forge.key', '--mode', $mode]);
+            '--cert', $fixture.'/forge.crt', '--key', $fixture.'/forge.key', '--mode', $mode,
+            '--port', (string) getenv('PROJECT_PROOF_FORGE_PORT')]);
         $server->start();
         try {
             for ($attempt = 0; $attempt < 100 && ! is_file($ready) && $server->isRunning(); $attempt++) {
@@ -108,13 +111,43 @@ it('compares Project squash projection across a TLS forge', function (string $mo
             }
             $port = (int) file_get_contents($ready);
             expect($port)->toBeGreaterThan(0);
-            Http::globalOptions(['verify' => $fixture.'/forge.crt', 'proxy' => '',
+            Http::globalOptions(['verify' => $fixture.'/ca.crt', 'proxy' => '',
                 'curl' => [CURLOPT_CONNECT_TO => ['api.github.com:443:127.0.0.1:'.$port]]]);
             $proof = $owner === 'rust' ? ProjectWorkerProof::connect($socket, 'project.pr_merge') : null;
-            $admission = $this->postJson('/api/v1/projects/'.$project->id.'/pr-merge', [
-                'pull_request' => 42, 'head_sha' => $head,
-            ], ['Idempotency-Key' => 'forge-'.$owner])->assertAccepted();
+            $path = '/api/v1/projects/'.$project->id.'/pr-merge';
+            $input = ['pull_request' => 42, 'head_sha' => $head];
+            $headers = ['Idempotency-Key' => 'forge-'.$owner];
+            $admission = $this->postJson($path, $input, $headers);
+            expect($admission->status())->toBe(202, $owner.': '.(string) $admission->json('error.code'));
             $operation = Operation::query()->findOrFail($admission->json('data.id'));
+            expect(Activity::query()->where('request_id', $admission->json('meta.request_id'))
+                ->where('command', 'project:pr-merge')->count())->toBe(1);
+
+            $replay = function () use ($project, $input, $headers, $operation): void {
+                $before = Activity::query()->where('command', 'project:pr-merge')->count();
+                $mcp = $this->postJson('https://gateway.orbit/mcp', [
+                    'jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/call',
+                    'params' => [
+                        'name' => 'project-pr-merge',
+                        'arguments' => ['project' => $project->id, ...$input, ...$headers],
+                    ],
+                ])->assertOk();
+                $mcp->assertJsonPath('result.isError', false);
+                $data = json_decode($mcp->json('result.content.0.text'), true, flags: JSON_THROW_ON_ERROR);
+                expect($data['operation']['id'])->toBe($operation->id);
+                expect(Activity::query()->where('command', 'project:pr-merge')->count())->toBe($before + 1);
+            };
+            $replay();
+            if ($owner === 'rust') {
+                config(['orbit.rust_socket' => $fixture.'/absent.sock']);
+                $down = $this->postJson($path, $input, $headers)->assertStatus(503)
+                    ->assertJsonPath('error.code', 'project.gateway_unavailable');
+                expect(Activity::query()->where('request_id', $down->headers->get('X-Orbit-Request-Id'))
+                    ->where('command', 'project:pr-merge')->count())->toBe(1);
+                config(['orbit.rust_families' => '', 'orbit.rust_socket' => '']);
+                $replay();
+            }
+
             $run = (string) Str::uuid();
             $operation->update(['state' => [...$operation->state, 'swamp_run_id' => $run]]);
 
@@ -132,7 +165,7 @@ it('compares Project squash projection across a TLS forge', function (string $mo
                 'GH_NO_UPDATE_NOTIFIER' => '1',
                 'HTTPS_PROXY' => 'http://127.0.0.1:'.$port,
                 'NO_PROXY' => '',
-                'SSL_CERT_FILE' => $fixture.'/forge.crt',
+                'SSL_CERT_FILE' => $fixture.'/ca.crt',
                 'ORBIT_PATH' => 'repos/nckrtl/launch/pulls/42/merge',
                 'ORBIT_HEAD' => $head,
             ];
@@ -232,7 +265,7 @@ it('compares Project maintenance from the native forge reads', function (string 
         'https://github.com/apps/gate', file_get_contents($fixture.'/forge.key')));
     $serve = new HandshakeCountingServe;
     app()->instance(WebSocketClient::class, $serve);
-    config(['swamp.address' => '127.0.0.1', 'swamp.ca_path' => $fixture.'/forge.crt',
+    config(['swamp.address' => '127.0.0.1', 'swamp.ca_path' => $fixture.'/ca.crt',
         'swamp.run_token' => 'fixture-run', 'swamp.read_token' => 'fixture-read']);
 
     $comparison = [];
@@ -247,7 +280,7 @@ it('compares Project maintenance from the native forge reads', function (string 
             }
             $port = (int) file_get_contents($ready);
             expect($port)->toBeGreaterThan(0);
-            Http::globalOptions(['verify' => $fixture.'/forge.crt', 'proxy' => '',
+            Http::globalOptions(['verify' => $fixture.'/ca.crt', 'proxy' => '',
                 'curl' => [CURLOPT_CONNECT_TO => ['api.github.com:443:127.0.0.1:'.$port]]]);
             $proof = $owner === 'rust' ? ProjectWorkerProof::connect($socket, $kind) : null;
 
@@ -269,7 +302,7 @@ it('compares Project maintenance from the native forge reads', function (string 
             $intent = app(DirectOperation::class)->projection($operation)->input($operation)['intent'];
             $copy = collect($serve->frames)->sole('type', 'vault.put')['payload']['value'];
             $env = ['HTTPS_PROXY' => 'http://127.0.0.1:'.$port, 'https_proxy' => false, 'NO_PROXY' => '', 'no_proxy' => false,
-                'SSL_CERT_FILE' => $fixture.'/forge.crt', 'CURL_CA_BUNDLE' => $fixture.'/forge.crt'];
+                'SSL_CERT_FILE' => $fixture.'/ca.crt', 'CURL_CA_BUNDLE' => $fixture.'/ca.crt'];
             $root = $fixture.'/tree/'.$run;
             if ($kind === 'project.detect') {
                 $read = projectForgeCommand('project-maintenance-inspect', 'Read the manifest SHAs',

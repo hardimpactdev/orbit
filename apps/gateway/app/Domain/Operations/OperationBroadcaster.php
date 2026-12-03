@@ -60,8 +60,9 @@ final readonly class OperationBroadcaster
                 || data_get($operation->state, 'swamp_start.broadcast') === 'rust';
         }
 
-        return in_array($operation->kind, ['database.read', 'database.write', 'database.import'], true)
-            && data_get($operation->state, 'swamp_start.broadcast') === 'rust';
+        return InstanceRecordBroadcaster::usesRustOutbox($operation)
+            || (in_array($operation->kind, ['database.read', 'database.write', 'database.import'], true)
+                && data_get($operation->state, 'swamp_start.broadcast') === 'rust');
     }
 
     private function broadcast(Operation $operation, RecordEventType $type, string $channel = 'orbit'): void

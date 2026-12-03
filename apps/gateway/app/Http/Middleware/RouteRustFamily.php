@@ -55,6 +55,9 @@ final readonly class RouteRustFamily
     public function __construct(private CommandDeadline $deadline) {}
 
     private const array PUBLIC_OPERATIONS = [
+        'GET' => [
+            'conn:environment:session' => ['conn', 'conn.session_hold'],
+        ],
         'POST' => [
             'firewall:allow' => ['firewall', 'firewall.allow'],
             'firewall:deny' => ['firewall', 'firewall.deny'],
@@ -62,6 +65,18 @@ final readonly class RouteRustFamily
             'database:query' => ['database', 'database.read'],
             'database:import' => ['database_import', 'database.import'],
             'task:sync' => ['tasks', 'tasks.sync'],
+
+            'conn:launch:create' => ['conn', 'conn.launch'],
+            'conn:launch:cancel' => ['conn', 'conn.launch'],
+            'conn:launch:retry' => ['conn', 'conn.launch'],
+            'conn:operation:cancel' => ['conn', 'conn.operation_cancel'],
+            'conn:environment:cleanup' => ['conn', 'conn.gateway_sessions_revoke'],
+            'conn:pairing:create' => ['conn', 'conn.pairing_create'],
+            'conn:pairing:revoke' => ['conn', 'conn.pairing_revoke'],
+
+            'project:maintenance:inspect' => ['project', 'project.detect'],
+            'project:maintenance:routine' => ['project', 'project.routine'],
+            'project:pr-merge' => ['project', 'project.pr_merge'],
         ],
     ];
 

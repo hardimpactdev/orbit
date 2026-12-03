@@ -7,6 +7,7 @@ use App\Actions\Instances\StartDevelopmentInstanceCreateAction;
 use App\Actions\Operations\StartOperationAction;
 use App\Data\Instances\CreateInstanceData;
 use App\Domain\Broadcasting\NamedBroadcast;
+use App\Domain\Engine\Engine;
 use App\Domain\Engine\EngineRun;
 use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Instances\ContainerModelRoute;
@@ -38,6 +39,7 @@ use App\Domain\Operations\OperationVersions;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Swamp\StartSwampRun;
 use App\Jobs\Operations\DispatchExecutorWake;
+use App\Jobs\Operations\ReconcileSwampOperations;
 use App\Models\Activity;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
@@ -300,6 +302,22 @@ beforeEach(function (): void {
     $this->environment->forceFill(['instance_id' => $this->instance->id])->save();
     $this->key = (string) Str::uuid();
     $this->body = launchBody($this->phone, $this->profile);
+});
+
+it('wakes launch reconciliation from the durable engine start event', function (): void {
+    $launch = Operation::query()->create([
+        'kind' => OperationKinds::ConnLaunch, 'target_type' => 'conn_profile', 'target_id' => $this->profile->id,
+        'node_id' => $this->host->id, 'input' => [], 'state' => ['launch_phase' => 'preparing'],
+        'status' => OperationStatus::Queued, 'triggered_by' => 'node:'.$this->phone->id, 'request_id' => (string) Str::uuid(),
+    ]);
+    $engine = app(Engine::class);
+
+    $engine->onEvent('orbit.engine.deadline', ['operation' => $launch->id]);
+    Queue::assertNotPushed(ReconcileSwampOperations::class);
+
+    $engine->onEvent('orbit.engine.start', ['operation' => $launch->id]);
+    Queue::assertPushed(ReconcileSwampOperations::class, 1);
+    expect($launch->refresh()->status)->toBe(OperationStatus::Queued);
 });
 
 it('projects Conn launch receipt failures and retires the sealed step output', function (string $kind, string $fate, string $code): void {

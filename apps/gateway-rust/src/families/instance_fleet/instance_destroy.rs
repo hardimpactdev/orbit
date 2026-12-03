@@ -159,10 +159,6 @@ pub(crate) fn validates_inner_steps(input: &Value, steps: &[crate::route_engine:
         })
 }
 
-pub(crate) fn matches_admitted_clone(input: &Value, instance: i64, node: i64) -> bool {
-    Container::from(input, instance, node).is_ok()
-}
-
 /// Extend the prepared ordinary graph without changing the order of its existing steps.
 pub(crate) fn prepare_nested_cleanup(
     input: &Value,
@@ -234,6 +230,10 @@ pub(crate) fn prepare_nested_cleanup(
         return Err(invalid());
     }
     Ok(result)
+}
+
+pub(crate) fn matches_admitted_clone(input: &Value, instance: i64, node: i64) -> bool {
+    Container::from(input, instance, node).is_ok()
 }
 
 impl<'a> Container<'a> {
