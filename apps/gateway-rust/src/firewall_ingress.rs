@@ -301,7 +301,9 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
                 .strip_prefix("/api/v1/schedules/")
                 .and_then(|path| path.split_once('/'))
                 .is_some_and(|(id, action)| {
-                    !id.is_empty() && !id.contains('/') && matches!(action, "activate" | "disable")
+                    !id.is_empty()
+                        && !id.contains('/')
+                        && matches!(action, "activate" | "disable" | "run")
                 }));
     let public_conn_held_session = matches!(
         *request.method(),

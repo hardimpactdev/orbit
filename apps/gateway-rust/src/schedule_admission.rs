@@ -9,6 +9,7 @@ pub(crate) mod disable_target;
 pub(crate) mod enable_target;
 pub mod native_record;
 pub mod request;
+pub(crate) mod run_target;
 pub mod trigger;
 pub use crate::schedule_material::{Identity as MaterialIdentity, put as put_material};
 

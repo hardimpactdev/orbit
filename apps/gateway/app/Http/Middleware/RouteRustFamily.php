@@ -53,6 +53,7 @@ final readonly class RouteRustFamily
             'schedule:create' => ['schedule', 'schedule.create'],
             'schedule:enable' => ['schedule', 'schedule.enable'],
             'schedule:disable' => ['schedule', 'schedule.disable'],
+            'schedule:run' => ['schedule', 'schedule.run'],
             'firewall:allow' => ['firewall', 'firewall.allow'],
             'firewall:deny' => ['firewall', 'firewall.deny'],
             'firewall:remove' => ['firewall', 'firewall.remove'],

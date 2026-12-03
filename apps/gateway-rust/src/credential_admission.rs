@@ -16,7 +16,8 @@ use serde_json::{Value, json};
 
 use crate::activity_http::{self, Answer};
 use crate::families::core_ops::{
-    analytics_http, analytics_update, metrics_credential_admission, schedule_create, vault_public,
+    analytics_http, analytics_update, metrics_credential_admission, schedule_create,
+    schedule_run_public, vault_public,
 };
 use crate::families::database::{
     public_create, public_destroy, public_server_create, public_sql, public_update, server_close,
@@ -108,6 +109,9 @@ pub(crate) enum Operation {
     },
     ScheduleCronCreate {
         input: schedule_create::CronCreateInput,
+    },
+    ScheduleTransientRun {
+        input: schedule_run_public::TransientRunInput,
     },
 }
 
@@ -342,6 +346,10 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                     input,
                 )
                 .await
+            }
+            Operation::ScheduleTransientRun { input } => {
+                schedule_run_public::commit_transient(&request.request_id, request.replay, input)
+                    .await
             }
             Operation::ServerDestroy { slug, server } => {
                 server_close::destroy(

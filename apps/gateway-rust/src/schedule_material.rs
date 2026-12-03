@@ -91,6 +91,56 @@ pub async fn put(
     Ok(())
 }
 
+/// Open the current sealed command for a Gateway-owned cron Schedule inside the key-holding worker.
+pub(crate) async fn open_stored(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    schedule_id: &str,
+) -> laravel::Result<Option<Zeroizing<String>>> {
+    #[derive(laravel::db::FromRow)]
+    struct Row {
+        id: String,
+        host_node_id: i64,
+        target_type: String,
+        target_id: i64,
+        material_revision: String,
+        wrapped_key: String,
+        content: String,
+        command_sha256: String,
+    }
+
+    let Some(row) = tx
+        .query(
+            "select s.id, s.host_node_id, s.target_type, s.target_id,
+                d.material_revision, m.wrapped_key, m.content, d.command_sha256
+             from schedules s
+             join schedule_native_definitions d on d.schedule_id = s.id
+             join schedule_native_material m on m.schedule_id = d.schedule_id and m.revision = d.material_revision
+             where s.id = ?",
+        )
+        .bind(schedule_id)
+        .select_one_as::<Row>()
+        .await?
+    else {
+        return Ok(None);
+    };
+    let Some(master) = configured_key() else {
+        return Ok(None);
+    };
+    let sealed = Sealed {
+        identity: Identity {
+            uuid: row.id,
+            node: row.host_node_id,
+            owner: row.target_type,
+            owner_id: row.target_id,
+            revision: row.material_revision,
+        },
+        wrapped_key: row.wrapped_key,
+        content: row.content,
+        digest: row.command_sha256,
+    };
+    Ok(sealed.open(&master))
+}
+
 fn seal_material(identity: &Identity, command: &str, master: &[u8]) -> Option<(String, String)> {
     #[derive(Serialize)]
     struct Document<'a> {

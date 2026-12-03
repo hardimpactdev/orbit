@@ -18,6 +18,7 @@ pub(crate) mod schedule_enable;
 mod schedule_enable_public;
 pub(crate) mod schedule_install;
 pub(crate) mod schedule_run;
+pub(crate) mod schedule_run_public;
 mod vault_catalog;
 pub(crate) mod vault_public;
 mod vault_retention;
@@ -53,6 +54,12 @@ pub(crate) fn register(routing: &mut Routing) {
                 schedule_disable::public_disable,
             )
             .middleware(Timeout::after(Duration::from_secs(99)));
+        route
+            .post(
+                "/v1/schedules/{schedule}/run",
+                schedule_run_public::public_run,
+            )
+            .middleware(Timeout::after(Duration::from_secs(229)));
         route.post("/v1/analytics/update", analytics_http::update);
         route.post("/v1/nodes/{node}/firewall-rules/allow", firewall::allow);
         route.post("/v1/nodes/{node}/firewall-rules/deny", firewall_deny::deny);
