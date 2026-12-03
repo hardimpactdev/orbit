@@ -769,8 +769,9 @@ mod tests {
     #[tokio::test]
     async fn nested_removal_keeps_its_volume_and_ci_hold_in_the_intent() {
         use super::super::task_copy_removal::{
-            capture, capture_databases, capture_runtime, record_databases,
+            RouteWithdrawal, capture, capture_databases, capture_runtime, record_intent,
         };
+        use serde_json::json;
 
         let (_directory, writer, _db) = store("todo").await;
         let mut tx = writer.begin().await.unwrap();
@@ -812,7 +813,7 @@ mod tests {
             "update instances set checkout_path='/copy' where id=41",
             "create table processes (id integer primary key, name text, owner_type text, owner_id integer)",
             "create table schedules (id text primary key, host_node_id integer, trigger text, target_type text, target_id integer)",
-            "insert into processes values (2,'worker','instance',41),(3,'other','instance',42)",
+            r"insert into processes values (2,'worker','App\Models\Instance',41),(3,'other','instance',42)",
             "insert into schedules values ('node-timer',3,'node','instance',41),('in-copy',3,'container','instance',41)",
         ] {
             tx.query(sql).statement().await.unwrap();
@@ -825,7 +826,7 @@ mod tests {
         assert_eq!(
             runtime.runtime,
             serde_json::json!({
-                "processes":[{"process_id":2,"runtime":"container"}],
+                "processes":[{"process_id":2,"name":"worker","runtime":"container"}],
                 "schedules":[
                     {"id":"in-copy","group":"www-data","cascade":true},
                     {"id":"node-timer","group":"agent","cascade":true},
@@ -841,6 +842,10 @@ mod tests {
             .await
             .unwrap();
         assert!(capture_runtime(&mut tx, &intent).await.is_err());
+        tx.query("update schedules set host_node_id=3 where id='node-timer'")
+            .statement()
+            .await
+            .unwrap();
         for sql in [
             "create table database_connections (id integer primary key, owner_instance_id integer, node_id integer,
                 database_server_id integer, driver text, path text, database text, username text,
@@ -891,9 +896,22 @@ mod tests {
             .try_create()
             .unwrap();
         app.scope(async || {
-            let saved = record_databases(&mut tx, &intent, &databases)
-                .await
-                .unwrap();
+            let removal = record_intent(
+                &mut tx,
+                &intent,
+                json!({"instance_id":41,"node_id":3,"members":[{"route_id":null}],"additional_route_ids":[]}),
+                json!({"target":{"node_id":3,"user":"agent"}}),
+                RouteWithdrawal {
+                    mutations: json!({"restore":{"routes":[]}}),
+                    execution_secrets: json!({}),
+                    publication_nodes: vec![],
+                },
+                &databases,
+            ).await.unwrap();
+            assert_eq!(removal["container_destroy"]["ci_hold"], true);
+            assert_eq!(removal["native_destroy"]["native_runtime"], runtime.runtime);
+            assert_eq!(removal["run_budget_seconds"], 780);
+            let saved = &removal["direct_destroy"]["database"];
             assert_eq!(saved["owner_instance_id"], 41);
             assert_eq!(saved["intent_id"], 1);
             assert_eq!(saved["servers"], serde_json::json!(databases.servers));

@@ -5,6 +5,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::instance_admission::CopyOwner;
+use crate::families::instance::native_destroy;
 
 #[derive(Debug, Serialize)]
 pub struct ContainerRemoval {
@@ -91,6 +92,50 @@ pub async fn record_databases(
         "owner_instance_id":container.instance_id, "intent_id":intent,
         "connection_ids":snapshot.connection_ids,"servers":snapshot.servers,"sqlite":snapshot.sqlite,
     }))
+}
+
+pub(super) struct RouteWithdrawal {
+    pub mutations: Value,
+    pub execution_secrets: Value,
+    pub publication_nodes: Vec<i64>,
+}
+
+/// Assemble the native worker input from the qualified copy and the captured
+/// Route withdrawal, with the protected database intent in the same transaction.
+#[allow(
+    dead_code,
+    reason = "The lifecycle admission supplies the captured Route withdrawal"
+)]
+pub(super) async fn record_intent(
+    tx: &mut AnyTransaction<'_>,
+    container: &ContainerRemoval,
+    mut envelope: Value,
+    ssh_execution: Value,
+    route: RouteWithdrawal,
+    databases: &DatabaseRemoval,
+) -> laravel::Result<Value> {
+    if envelope["instance_id"] != container.instance_id || envelope["node_id"] != container.node {
+        return Err(laravel::abort_with(409, "instance.removal_conflict"));
+    }
+    let runtime = capture_runtime(tx, container).await?;
+    let mut capture = tx.begin().await?;
+    let database = record_databases(&mut capture, container, databases).await?;
+    envelope["container_destroy"] = serde_json::to_value(container)?;
+    let intent = native_destroy::intent(
+        envelope,
+        native_destroy::Captured {
+            ssh_execution,
+            runtime: runtime.runtime,
+            native_processes: runtime.native_processes,
+            teardown: runtime.teardown,
+            route_mutations: route.mutations,
+            execution_secrets: route.execution_secrets,
+            publication_nodes: route.publication_nodes,
+            database,
+        },
+    )?;
+    capture.commit().await?;
+    Ok(intent)
 }
 
 /// Read the owned database inventory and its credential-free removal inputs.
@@ -196,14 +241,14 @@ pub async fn capture_runtime(
 
     let processes = tx
         .query(
-            "select id, name from processes where owner_type='instance' and owner_id=? order by id",
+            r"select id, name from processes where owner_type in ('instance','App\Models\Instance') and owner_id=? order by id",
         )
         .bind(container.instance_id)
         .select_as::<(i64, String)>()
         .await?;
     let mut schedules = Vec::new();
     for (id, host, trigger) in tx
-        .query("select id, host_node_id, trigger from schedules where target_type='instance' and target_id=? order by id")
+        .query(r"select id, host_node_id, trigger from schedules where target_type in ('instance','App\Models\Instance') and target_id=? order by id")
         .bind(container.instance_id)
         .select_as::<(String, i64, String)>()
         .await?
@@ -222,7 +267,7 @@ pub async fn capture_runtime(
     }
     Ok(RuntimeRemoval {
         runtime: json!({
-            "processes": processes.iter().map(|(id, _)| json!({"process_id":id,"runtime":"container"})).collect::<Vec<_>>(),
+            "processes": processes.iter().map(|(id, name)| json!({"process_id":id,"runtime":"container","name":name})).collect::<Vec<_>>(),
             "schedules": schedules,
         }),
         native_processes: processes
