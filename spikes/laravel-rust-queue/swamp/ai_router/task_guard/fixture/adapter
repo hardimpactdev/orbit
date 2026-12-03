@@ -33,6 +33,7 @@ for path in sorted([*base.glob("*.log"), *(base / "source/apps/gateway/storage/l
         continue
     statuses = re.findall(
         r"task-guard (?:fixture: [a-z0-9_.-]+|launch line [0-9]+|runtime line [0-9]+)|"
+        r"model-forwarder fixture: [a-z0-9_.-]+|"
         r"operation\.(?:native_failed|timed_out)|swamp\.(?:start_unavailable|vault_sync_unavailable)|"
         r"Permission denied|Connection refused|no matching worker|no ready worker|"
         r"Host key verification failed|Connection closed|failed to mount|failed to start|"
@@ -74,8 +75,9 @@ for path in (base / "repo/.swamp/data/command/shell").glob("*/*/*/raw"):
 db = base / "gateway.sqlite"
 if db.is_file():
     with sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True) as conn:
-        for ident, status, error in conn.execute(
-            "select id,status,error_code from operations where kind = 'ai_router.task_guard' order by id"
+        for ident, kind, status, error in conn.execute(
+            "select id,kind,status,error_code from operations "
+            "where kind in ('ai_router.task_guard','ai_router.model_forwarder') order by id"
         ):
             steps = conn.execute(
                 "select name,action,status,error_code from operation_engine_steps where operation_id = ? order by id",
@@ -83,7 +85,7 @@ if db.is_file():
             )
             clean = lambda item: item if item is None or re.fullmatch(r"[a-z0-9._-]{1,120}", item) else None
             diagnostics.setdefault("operation_steps", []).append({
-                "status": clean(status), "error": clean(error),
+                "kind": clean(kind), "status": clean(status), "error": clean(error),
                 "steps": [list(map(clean, row)) for row in steps],
             })
 output.write_text(json.dumps(diagnostics))
