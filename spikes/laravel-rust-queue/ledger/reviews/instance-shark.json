@@ -3,12 +3,12 @@
   "family": "instance-shark",
   "status": "approved",
   "reviewer": "claude-opus-5-5",
-  "reviewed_at": "2026-12-03T06:12:59Z",
-  "commit": "5104570ded73976590b9866241319d6cc9192390",
+  "reviewed_at": "2026-12-03T07:20:08Z",
+  "commit": "9d5b3adca47a90f3ea4958026bb14f55a2308f51",
   "blocking_findings": [],
   "notes": [
-    "Read-only re-review resolved the sole Wake finding from e2a1b49653. The Gateway regression covers same-row lock and receipt preservation and one boot queue on replay. The reviewer did not rerun tests.",
-    "Approval covers ten proven operations, Wake in progress pending paired live stopped-guest boot evidence, and Fleet blocked on Shark nested-ZFS hardware with explicit opt-in admission and reviewed component evidence.",
-    "This verdict covers the revised Slice 1 ledger only. Release readiness and operations assigned to Slices 2 and 3 are outside its scope."
+    "Read-only Opus review confirmed the paired stopped-guest Wake recovery through genuine product Swamp, including same-row lock and receipt preservation, a single executed journal outcome, trusted HTTPS, the post-commit callback and zero leftovers.",
+    "The reviewed revision has 11 proven Slice 1 operations and Fleet hardware-blocked. Nick\u2019s later Fleet acceptance at 8240ac51da is outside this verdict.",
+    "Non-blocking notes concern directly checking the signed recovery state, the ledger updated_at timestamp, and the fixture volume-pool check."
   ]
 }
