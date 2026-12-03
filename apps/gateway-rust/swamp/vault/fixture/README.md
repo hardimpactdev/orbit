@@ -22,4 +22,3 @@ Stage the `vaultwarden` executable and `libmariadb.so.3` from the Linux AMD64 `v
 ```
 
 The stock-only run records baseline evidence. Both modes remove the namespaces and all staged files after a successful or failed run.
-
