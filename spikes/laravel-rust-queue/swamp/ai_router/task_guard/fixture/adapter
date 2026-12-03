@@ -98,9 +98,14 @@ for path in (base / "repo/.swamp/data/command/shell").glob("*/*/*/raw"):
         content, re.IGNORECASE,
     )
     if tasks and errors:
-        diagnostics.setdefault("stock_task_failures", []).append({
+        failure = {
             "tasks": list(dict.fromkeys(tasks)), "errors": sorted(set(errors)),
-        })
+        }
+        if "Check that the guard answers a container through the forwarder" in tasks:
+            failure["relay_statuses"] = sorted(set(re.findall(
+                r'\\?"stdout\\?"\s*:\s*\\?"([0-9]{3})\\?"', content
+            )))
+        diagnostics.setdefault("stock_task_failures", []).append(failure)
 db = base / "gateway.sqlite"
 if db.is_file():
     with sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True) as conn:

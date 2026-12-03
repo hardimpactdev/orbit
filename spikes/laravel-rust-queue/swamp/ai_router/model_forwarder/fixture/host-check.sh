@@ -9,7 +9,7 @@ table=orbit_ai_router_forwarder
 unit=orbit-ai-router-forwarder.service
 table_unit=orbit-ai-router-forwarder-table.service
 phase=${1:-apply}
-[[ $phase == apply || $phase == guard-off || $phase == withdrawn ]]
+[[ $phase == apply || $phase == guard-off || $phase == withdrawn || $phase == diagnostic ]]
 
 # The caller enters the disposable forwarder Node before invoking this check.
 address_matches() {
@@ -24,6 +24,28 @@ route_absent() {
 }
 address_matches "$bridge" "$address"
 address_matches orbit 10.44.0.4
+if [[ $phase == diagnostic ]]; then
+    if systemctl is-active --quiet "$unit"; then
+        printf 'model-forwarder fixture: diag-service-active\n' >&2
+        pid=$(systemctl show "$unit" -p MainPID --value)
+        if [[ $pid =~ ^[1-9][0-9]*$ && -r /proc/$pid/environ ]]; then
+            python3 -c '
+                from pathlib import Path
+                import sys
+                keys = {entry.partition(b"=")[0].lower() for entry in Path(sys.argv[1]).read_bytes().split(b"\0")}
+                for key in (b"http_proxy", b"https_proxy", b"all_proxy", b"no_proxy"):
+                    if key in keys:
+                        print("model-forwarder fixture: diag-service-" + key.decode(), file=sys.stderr)
+            ' "/proc/$pid/environ"
+        fi
+    fi
+    if getent passwd orbit-ai-router-forwarder >/dev/null; then
+        rc=0
+        code=$(runuser -u orbit-ai-router-forwarder -- curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --interface 10.44.0.4 --max-time 4 -X POST "http://$guard:8318/v1/responses") || rc=$?
+        if [[ $code =~ ^[0-9]{3}$ ]]; then printf 'model-forwarder fixture: diag-upstream-http-%s-rc-%s\n' "$code" "$rc" >&2; fi
+    fi
+    exit 0
+fi
 
 # Product proof resources must be gone before the independent witness starts.
 test -z "$(find /run -maxdepth 1 -name 'airp-*' -print)"
@@ -112,6 +134,9 @@ ip -4 route add "$probe/32" dev "$bridge"
 have_route=1
 
 relay=$(ip netns exec "$namespace" curl --noproxy '*' -s -o /dev/null -w '%{http_code}'     --max-time 4 -X POST "http://$address:8319/v1/responses")
+if [[ $relay =~ ^[0-9]{3}$ && $relay != 401 ]]; then
+    printf 'model-forwarder fixture: diag-audit-relay-http-%s\n' "$relay" >&2
+fi
 [[ $relay == 401 ]]
 before=$(counter forward)
 if ip netns exec "$namespace" curl --noproxy '*' -s --max-time 2 "http://$guard:8318/" >/dev/null; then exit 1; fi

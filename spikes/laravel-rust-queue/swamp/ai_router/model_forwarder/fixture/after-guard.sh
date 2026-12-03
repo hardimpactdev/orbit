@@ -6,7 +6,10 @@ base=$1 owner=$2 bundle=$3
 [[ $base =~ ^/home/orbit/task-guard-[A-Za-z0-9]{8}/legs/(stock-php|rust)$ ]]
 [[ $(readlink /proc/self/ns/pid) == "$(<"$base/namespace")" && $bundle == "${base%/legs/*}/bundle" ]]
 declare -F as_witness >/dev/null
-as_witness php "$bundle/forwarder-observe.php" apply "$base" "$owner" >"$base/forwarder-apply.json"
+if ! as_witness php "$bundle/forwarder-observe.php" apply "$base" "$owner" >"$base/forwarder-apply.json"; then
+    bash "$bundle/forwarder-agent-node.sh" verify "$base" "$owner" "$bundle" diagnostic || true
+    exit 1
+fi
 bash "$bundle/forwarder-agent-node.sh" verify "$base" "$owner" "$bundle" >"$base/forwarder-host.json"
 bash "$bundle/host-check.sh" apply >"$base/guard-after-forwarder.json"
 # Both legs use the ordinary stock workflow to remove a guard that still has
