@@ -69,6 +69,7 @@ run_owner() (
                 orbit grep -hE '^Gateway Release host observation failed at line [0-9]+$' "$guest/before.log" "$guest/observe.log" >&2 2>/dev/null || true
                 orbit cat "$guest/proof.json" 2>/dev/null | jq -ce 'select(type == "object") |
                     {run_id:(.id // .runId),status,failed_steps:[.jobs[]?.steps[]? | select(.status=="failed") | .name]}' >&2 || true
+                orbit grep -hEo 'paired Activity frames|Gateway Node updates bracket the release|release starts with a frozen update|[45][0-9][0-9] HTTP|[Tt]imed out|[Cc]onnection refused|[Nn]o such file'                     "$guest/observe.log" "$guest/reverb-proof/subscriber.log" "$guest/rust-gateway.log" >&2 2>/dev/null || true
                 orbit cat "$guest/history.json" 2>/dev/null >&2
                 orbit sh -c 'for name in create before request terminal observe cleanup audit.json; do
                     path="$1/$name"
@@ -252,13 +253,18 @@ JQ
     summary=$(jq -ce --arg code_revision "$revision" --argjson audit "$audit" '. + $audit + {code_revision:$code_revision}' <<<"$summary")
     disk
 )
-stock=$(run_owner stock-php "$(git -C "$repo" rev-parse f9f06d2cb1917ed750371897a5805e0af5b797fe)")
-printf '%s
-' "$stock"
-candidate=$(run_owner rust "$(git -C "$repo" rev-parse HEAD)")
-printf '%s
-' "$candidate"
-if [[ ${ORBIT_RELEASE_PROOF_REVERB:-0} == 1 ]]; then
-    jq -ne --argjson stock "$stock" --argjson candidate "$candidate" '
-        ($stock.reverb_activity | length) == 4 and $stock.reverb_activity == $candidate.reverb_activity' >/dev/null
+results=$(mktemp -d)
+trap 'rm -rf -- "$results"' EXIT
+mode=${ORBIT_RELEASE_PROOF_OWNER:-pair}
+if [[ $mode == pair || $mode == stock-php ]]; then
+    run_owner stock-php "$(git -C "$repo" rev-parse f9f06d2cb1917ed750371897a5805e0af5b797fe)" >"$results/stock"
+    cat "$results/stock"
+fi
+if [[ $mode == pair || $mode == rust ]]; then
+    run_owner rust "$(git -C "$repo" rev-parse HEAD)" >"$results/candidate"
+    cat "$results/candidate"
+fi
+if [[ $mode == pair && ${ORBIT_RELEASE_PROOF_REVERB:-0} == 1 ]]; then
+    jq -ne --slurpfile stock "$results/stock" --slurpfile candidate "$results/candidate" '
+        ($stock[0].reverb_activity | length) == 4 and $stock[0].reverb_activity == $candidate[0].reverb_activity' >/dev/null
 fi
