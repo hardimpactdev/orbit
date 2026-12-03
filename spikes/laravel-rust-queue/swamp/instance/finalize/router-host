@@ -39,10 +39,27 @@ if [[ $action == upstream ]]; then
         cat >/etc/finalize-proof-router.yaml
         install -d -m 0700 /var/lib/finalize-proof-router
         systemd-run --quiet --unit=finalize-proof-router \
-            /usr/local/bin/cli-proxy-api -config /etc/finalize-proof-router.yaml
+            /usr/local/bin/cli-proxy-api -local-model -config /etc/finalize-proof-router.yaml
     '
     for _ in {1..40}; do
-        if router ss -ltn 'sport = :8317' | grep -q '127.0.0.1:8317'; then exit 0; fi
+        if router ss -ltn 'sport = :8317' | grep -q '127.0.0.1:8317'; then
+            router python3 -c '
+import json, sys, urllib.request, urllib.error
+try:
+    with open("/etc/finalize-proof-router.yaml") as stream:
+        key, = json.load(stream)["access"]["api-keys"]
+    request = urllib.request.Request("http://127.0.0.1:8317/v1/models", headers={"Authorization": "Bearer " + key})
+    with urllib.request.urlopen(request, timeout=5) as response:
+        assert response.status == 200 and isinstance(json.load(response).get("data"), list)
+except urllib.error.HTTPError as error:
+    print("Fixture CLIProxyAPI returned HTTP", error.code, file=sys.stderr)
+    sys.exit(1)
+except (AssertionError, KeyError, ValueError, OSError):
+    print("Fixture CLIProxyAPI did not verify its model catalog endpoint.", file=sys.stderr)
+    sys.exit(1)
+'
+            exit
+        fi
         sleep .25
     done
     router systemctl show finalize-proof-router.service -p ActiveState -p SubState -p ExecMainStatus

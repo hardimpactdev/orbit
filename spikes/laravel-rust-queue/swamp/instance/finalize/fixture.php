@@ -75,9 +75,13 @@ if ($action === 'router-config') {
     $management = bin2hex(random_bytes(32));
     app(ExtensionStore::class)->set('ai-router', true);
     app(AiRouterState::class)->enable($router->id, 'fixture-no-collector', $origin, $management, bin2hex(random_bytes(32)), bin2hex(random_bytes(32)));
-    echo json_encode(['host' => '127.0.0.1', 'port' => 8317, 'auth-dir' => '/var/lib/finalize-proof-router',
-        'remote-management' => ['allow-remote' => false, 'secret-key' => $management, 'disable-control-panel' => true],
-        'api-keys' => [app(AiRouterSecrets::class)->anchor($origin)]], JSON_THROW_ON_ERROR);
+    echo json_encode([
+        'config-version' => 8,
+        'server' => ['host' => '127.0.0.1', 'port' => 8317],
+        'oauth' => ['auth-dir' => '/var/lib/finalize-proof-router'],
+        'management' => ['allow-remote' => false, 'secret-key' => $management, 'disable-control-panel' => true],
+        'access' => ['api-keys' => [app(AiRouterSecrets::class)->anchor($origin)]],
+    ], JSON_THROW_ON_ERROR);
     exit;
 }
 
