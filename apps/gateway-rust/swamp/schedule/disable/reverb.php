@@ -37,24 +37,14 @@ DB::table('schedule_native_triggers')->insert([
     'enabled_after' => time(), 'cursor' => time(), 'next_due' => time() + 3600,
 ]);
 $path = "/api/v1/schedules/$id/disable";
-$curl = curl_init(($backend === 'rust' ? 'http://127.0.0.1' : 'https://gateway.orbit').$path);
-$headers = ['Accept: application/json', 'Content-Type: application/json', 'Idempotency-Key: sealed-schedule-disable'];
-if ($backend === 'rust') {
-    // Exercise the existing trusted adapter while public Schedule ownership stays in PHP.
-    $headers[] = 'X-Orbit-Ingress-Peer: 10.232.0.2';
-    $headers[] = 'X-Orbit-Ingress-Fingerprint: '.str_repeat('a', 64);
-    curl_setopt($curl, CURLOPT_UNIX_SOCKET_PATH, "$dir/ws.sock");
-} else {
-    curl_setopt($curl, CURLOPT_CAINFO, "$dir/ca/root.pem");
-}
+$curl = curl_init('https://gateway.orbit'.$path);
 curl_setopt_array($curl, [
-    CURLOPT_POSTFIELDS => $backend === 'rust'
-        ? json_encode(['caller_node_id' => $actor->id, 'operation_version' => 1], JSON_THROW_ON_ERROR)
-        : '{}',
-    CURLOPT_HTTPHEADER => $headers,
+    CURLOPT_POSTFIELDS => '{}',
+    CURLOPT_HTTPHEADER => ['Accept: application/json', 'Content-Type: application/json', 'Idempotency-Key: sealed-schedule-disable'],
+    CURLOPT_CAINFO => "$dir/ca/root.pem",
     CURLOPT_PROXY => '',
     CURLOPT_RETURNTRANSFER => true,
-    CURLOPT_TIMEOUT => 8,
+    CURLOPT_TIMEOUT => 15,
 ]);
 $response = curl_exec($curl);
 if (curl_getinfo($curl, CURLINFO_RESPONSE_CODE) !== 202 || ! is_string($response)) {

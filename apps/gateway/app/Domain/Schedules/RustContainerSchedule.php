@@ -16,6 +16,7 @@ use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Instance;
+use App\Models\InstanceRuntime;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Schedule;
@@ -27,6 +28,27 @@ final readonly class RustContainerSchedule
     public function __construct(private RustReceiptPlan $receipts, private StartOperationAction $operations, private MigrateSchedules $commands) {}
 
     public function admit(Schedule $schedule, Instance $instance, string $verb, ?Node $caller, ?string $requestId, bool $created): Operation
+    {
+        $runtime = $this->qualify($schedule, $instance, $verb);
+        $command = $verb === 'create'
+            ? $this->commands->compileContainerCommand($schedule, $instance, InstanceContainer::application($instance))
+            : null;
+        $steps = self::steps($schedule, $instance, $runtime->incus_project, $runtime->container_name, $verb, $command);
+        $operation = $this->operations->execute('schedule.'.$verb, 'instance_schedules', $instance->id, $instance->node_id,
+            ['id' => $schedule->id, 'node_id' => $instance->node_id, 'caller_node_id' => $caller?->id, 'created' => $created,
+                'container_schedule' => true, 'command_hash' => hash('sha256', $schedule->command)],
+            'operator', $requestId, lockKey: EngineTargetFence::scheduleKey($schedule->id), start: false);
+        if ($operation->wasRecentlyCreated) {
+            if ($verb === 'destroy') {
+                $schedule->update(['status' => LifecycleStatus::Removing, 'failed_step' => null, 'error_code' => null]);
+            }
+            $this->receipts->bind($operation, $steps);
+        }
+
+        return $operation;
+    }
+
+    public function qualify(Schedule $schedule, Instance $instance, string $verb): InstanceRuntime
     {
         InstanceMigration::assertSettled($instance);
         $runtime = $instance->runtime()->first();
@@ -47,22 +69,8 @@ final readonly class RustContainerSchedule
         if (! $this->receipts->available('schedule.container', $instance->node_id, self::Actions, ['systemd.unit.ensure_at'])) {
             throw new ResourceOperationException('schedule.target_unavailable', 'The container Schedule worker is unavailable.', 503);
         }
-        $command = $verb === 'create'
-            ? $this->commands->compileContainerCommand($schedule, $instance, InstanceContainer::application($instance))
-            : null;
-        $steps = self::steps($schedule, $instance, $runtime->incus_project, $runtime->container_name, $verb, $command);
-        $operation = $this->operations->execute('schedule.'.$verb, 'instance_schedules', $instance->id, $instance->node_id,
-            ['id' => $schedule->id, 'node_id' => $instance->node_id, 'caller_node_id' => $caller?->id, 'created' => $created,
-                'container_schedule' => true, 'command_hash' => hash('sha256', $schedule->command)],
-            'operator', $requestId, lockKey: EngineTargetFence::scheduleKey($schedule->id), start: false);
-        if ($operation->wasRecentlyCreated) {
-            if ($verb === 'destroy') {
-                $schedule->update(['status' => LifecycleStatus::Removing, 'failed_step' => null, 'error_code' => null]);
-            }
-            $this->receipts->bind($operation, $steps);
-        }
 
-        return $operation;
+        return $runtime;
     }
 
     /** @return array<string,array<string,mixed>> */

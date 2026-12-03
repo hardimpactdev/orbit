@@ -56,6 +56,7 @@ final readonly class RouteRustFamily
 
     private const array PUBLIC_OPERATIONS = [
         'POST' => [
+            'schedule:disable' => ['schedule', 'schedule.disable'],
             'firewall:allow' => ['firewall', 'firewall.allow'],
             'firewall:deny' => ['firewall', 'firewall.deny'],
             'firewall:remove' => ['firewall', 'firewall.remove'],
@@ -122,7 +123,7 @@ final readonly class RouteRustFamily
         return $this->deadline->cap(match ($request->route()?->getName()) {
             'schedule:create', 'schedule:enable', 'schedule:run' => 230,
             'schedule:destroy' => 185,
-            'schedule:disable' => 85,
+            'schedule:disable' => 100,
             default => 15,
         });
     }

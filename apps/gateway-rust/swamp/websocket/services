@@ -31,6 +31,10 @@ case $action in
         timeout 15 bash -c 'until grep -q "consuming receipts" "$1/consumer.log"; do sleep .1; done' _ "$dir"
         if [[ $backend == rust ]]; then
             export ORBIT_RUST_FAMILIES=websocket ORBIT_RUST_SOCKET="$dir/ws.sock" ORBIT_RUST_ENGINE_SOCKET="$dir/engine.sock"
+            if [[ ${4:-websocket} == schedule ]]; then
+                export ORBIT_RUST_FAMILIES=schedule
+                export ORBIT_RUST_PROVIDER_PHP="$(command -v php)"
+            fi
             export SPIKE_NATIVE_DB="$dir/native.sqlite" ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET"
             export SPIKE_NATS_URL="nats://10.232.0.1:$ORBIT_NATS_PORT" SPIKE_NATS_SEED_FILE="$dir/rust-worker.seed"
             php -r '

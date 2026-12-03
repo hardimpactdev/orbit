@@ -751,6 +751,10 @@ fn main() -> ExitCode {
                     route.post(credential_admission::PATH, credential_admission::admit);
                     route.post(swamp_schedule::CONTROL, swamp_schedule::control);
                     route.post(
+                        schedule_admission::disable_target::PATH,
+                        schedule_admission::disable_target::qualify,
+                    );
+                    route.post(
                         swamp_schedule::REMOVE_TRIGGER,
                         swamp_schedule::remove_trigger,
                     );
@@ -795,7 +799,7 @@ fn main() -> ExitCode {
                     route.get("/v1/activities/{activity}", activity_http::from_gateway);
                 });
                 families::register(routing);
-                families::core_ops::register_private_routes(routing);
+                families::core_ops::register_private_routes(routing, false);
                 families::core_ops::register_analytics_disable(routing);
                 families::core_ops::register_vault(routing);
                 families::node_tool::register(routing);
@@ -861,7 +865,7 @@ fn main() -> ExitCode {
                 return;
             }
             if private_route {
-                families::core_ops::register_private_routes(routing);
+                families::core_ops::register_private_routes(routing, true);
                 return;
             }
             if private_activity {

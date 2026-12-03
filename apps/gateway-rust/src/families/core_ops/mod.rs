@@ -32,6 +32,10 @@ use crate::{firewall, firewall_deny, firewall_list, firewall_remove, route_creat
 
 pub(crate) fn register(routing: &mut Routing) {
     routing.api(|route| {
+        route.post(
+            "/v1/schedules/{schedule}/disable",
+            schedule_disable::public_disable,
+        );
         route.post("/v1/analytics/update", analytics_http::update);
         route.post("/v1/nodes/{node}/firewall-rules/allow", firewall::allow);
         route.post("/v1/nodes/{node}/firewall-rules/deny", firewall_deny::deny);
@@ -57,19 +61,21 @@ pub(crate) fn register(routing: &mut Routing) {
     });
 }
 
-pub(crate) fn register_private_routes(routing: &mut Routing) {
+pub(crate) fn register_private_routes(routing: &mut Routing, legacy_schedule: bool) {
     routing.routes(|route| {
         route.post("/internal/caddy-build", route_caddy::admit);
     });
-    routing.api(|route| {
+    routing.api(move |route| {
         route.post("/v1/routes", route_create::admit);
         route.delete("/v1/routes/{route}", route_ingress::destroy);
         route.patch("/v1/routes/{route}", route_ingress::update);
         route.put("/v1/routes/{route}/target", route_target_set::admit);
-        route.post(
-            "/v1/schedules/{schedule}/disable",
-            schedule_disable::disable,
-        );
+        if legacy_schedule {
+            route.post(
+                "/v1/schedules/{schedule}/disable",
+                schedule_disable::disable,
+            );
+        }
     });
 }
 

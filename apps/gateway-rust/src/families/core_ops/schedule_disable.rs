@@ -1,7 +1,8 @@
-//! Disable a Node-owned native Schedule through the existing Swamp trigger owner.
+//! Disable a Schedule through its recorded trigger owner.
 use laravel::axum::{
     Extension, Json,
-    extract::Path,
+    body::Bytes,
+    extract::{ConnectInfo, OriginalUri, Path},
     http::{HeaderMap, HeaderValue, StatusCode},
     response::Response,
 };
@@ -9,12 +10,15 @@ use laravel::db::AnyTransaction;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::net::SocketAddr;
 use uuid::Uuid;
 
 use crate::{
-    activity_http::{Answer, error, gateway_db, request_id, respond},
+    activity_http::{Answer, NodeRow, active_peer, error, gateway_db, request_id, respond},
     firewall::operation_data,
     firewall_ingress::PhpIngress,
+    public_http::{self, CommandAudit},
+    schedule_admission::{self, container, container_operation, disable_target::Target},
 };
 
 const KIND: &str = "schedule.disable";
@@ -85,20 +89,167 @@ pub(super) async fn disable(
     response
 }
 
+pub(super) async fn public_disable(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    OriginalUri(uri): OriginalUri,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let request = request_id(&headers);
+    let status = StatusCode::INTERNAL_SERVER_ERROR;
+    let internal = || {
+        error(
+            status,
+            "gateway.unhandled",
+            "The gateway could not complete the request.",
+            json!({}),
+        )
+    };
+    let audit =
+        match CommandAudit::start("schedule:disable", &request, peer, &uri, &json!([])).await {
+            Ok(audit) => audit,
+            Err(failure) => {
+                public_http::report_failure(
+                    &request,
+                    "schedule:disable",
+                    status,
+                    Some("gateway.unhandled"),
+                    Some(&failure),
+                );
+                return respond(status, &request, internal().1);
+            }
+        };
+    let (status, body, _) = match public_admit(peer, &id, &headers, &bytes, &request).await {
+        Ok(answer) => answer,
+        Err(failure) => {
+            public_http::report_failure(
+                &request,
+                "schedule:disable",
+                status,
+                Some("gateway.unhandled"),
+                Some(&failure),
+            );
+            internal()
+        }
+    };
+    if audit.finish(None, status.as_u16(), &body).await.is_err() {
+        tracing::error!("Schedule disable Activity completion failed");
+    }
+    respond(status, &request, body)
+}
+
+async fn public_admit(
+    peer: SocketAddr,
+    route_id: &str,
+    headers: &HeaderMap,
+    bytes: &[u8],
+    request: &str,
+) -> laravel::Result<Answer> {
+    let caller = match active_peer(peer).await? {
+        Ok(caller) => caller,
+        Err(answer) => return Ok(answer),
+    };
+    let Ok(id) = Uuid::parse_str(route_id) else {
+        return Ok(error(
+            StatusCode::NOT_FOUND,
+            "http.404",
+            "Resource not found.",
+            json!({}),
+        ));
+    };
+    if id.to_string() != route_id {
+        return Ok(error(
+            StatusCode::NOT_FOUND,
+            "http.404",
+            "Resource not found.",
+            json!({}),
+        ));
+    }
+
+    let guarded = match schedule_admission::change_lock::acquire(id).await {
+        Ok(guard) => guard,
+        Err(_) => return Ok(busy()),
+    };
+    let mut tx = gateway_db()?.begin().await?;
+    if let Err(answer) =
+        schedule_admission::check(&mut tx, &caller, Some(route_id), None, &Value::Null).await?
+    {
+        return Ok(answer);
+    }
+    let identity =
+        match public_http::operation_identity(headers, bytes, &json!({"schedule": route_id})) {
+            Ok(identity) => identity,
+            Err(answer) => return Ok(answer),
+        };
+    if let Some(identity) = &identity
+        && let Some(answer) =
+            public_http::operation_replay_receipt(&mut tx, KIND, identity, request).await?
+    {
+        return Ok(answer);
+    }
+    if let Err(answer) = schedule_admission::request::empty(bytes) {
+        return Ok(answer);
+    }
+    tx.commit().await?;
+    let target = match schedule_admission::disable_target::fetch(id).await {
+        Ok(target) => target,
+        Err(answer) => return Ok(answer),
+    };
+    let key = identity
+        .as_ref()
+        .map(|value| (value.key.as_str(), value.fingerprint.as_str()));
+    let answer = match admit_locked(
+        id,
+        Capture {
+            caller_node_id: Some(caller.id),
+            operation_version: 1,
+        },
+        key,
+        request,
+        Some((caller, target)),
+    )
+    .await?
+    {
+        Ok((data, _)) => (
+            StatusCode::ACCEPTED,
+            json!({"data":data,"meta":{"request_id":request}}),
+            None,
+        ),
+        Err(answer) => answer,
+    };
+    drop(guarded);
+    Ok(answer)
+}
+
+fn busy() -> Answer {
+    error(
+        StatusCode::CONFLICT,
+        "operation.target_busy",
+        "Another Operation owns this target.",
+        json!({}),
+    )
+}
+
 async fn admit(
     id: Uuid,
     capture: Capture,
     key: Option<(&str, &str)>,
     request: &str,
 ) -> laravel::Result<Result<(Value, bool), Answer>> {
-    let Ok(_guard) = crate::schedule_admission::change_lock::acquire(id).await else {
-        return Ok(Err(error(
-            StatusCode::CONFLICT,
-            "operation.target_busy",
-            "Another Operation owns this target.",
-            json!({}),
-        )));
+    let Ok(_guard) = schedule_admission::change_lock::acquire(id).await else {
+        return Ok(Err(busy()));
     };
+    admit_locked(id, capture, key, request, None).await
+}
+
+async fn admit_locked(
+    id: Uuid,
+    capture: Capture,
+    key: Option<(&str, &str)>,
+    request: &str,
+    public: Option<(NodeRow, Target)>,
+) -> laravel::Result<Result<(Value, bool), Answer>> {
     let db = gateway_db()?;
     let mut tx = db.begin().await?;
     if let Some((key, fingerprint)) = key {
@@ -132,40 +283,42 @@ async fn admit(
             json!({}),
         )));
     };
-    if row.trigger != "swamp" || row.status != "active" {
-        return Ok(Err(error(
-            StatusCode::CONFLICT,
-            "schedule.state_invalid",
-            "Only an active native Schedule can be disabled.",
-            json!({}),
-        )));
-    }
-    if row.target_type != r"App\Models\Node" || row.node_status.is_none() {
-        return Ok(Err(error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "schedule.target_invalid",
-            "The Schedule target is invalid.",
-            json!({}),
-        )));
-    }
-    if row.platform.as_deref() != Some("linux") {
-        return Ok(Err(error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "schedule.platform_unsupported",
-            "Schedules require a Linux node.",
-            json!({}),
-        )));
-    }
-    if row.target_id != row.host_node_id
-        || row.node_status.as_deref() != Some("active")
-        || row.wireguard_ip.as_deref().is_none_or(str::is_empty)
-    {
-        return Ok(Err(error(
-            StatusCode::CONFLICT,
-            "schedule.target_unavailable",
-            "The Schedule target is unavailable.",
-            json!({}),
-        )));
+    if public.is_none() {
+        if row.trigger != "swamp" || row.status != "active" {
+            return Ok(Err(error(
+                StatusCode::CONFLICT,
+                "schedule.state_invalid",
+                "Only an active native Schedule can be disabled.",
+                json!({}),
+            )));
+        }
+        if row.target_type != r"App\Models\Node" || row.node_status.is_none() {
+            return Ok(Err(error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "schedule.target_invalid",
+                "The Schedule target is invalid.",
+                json!({}),
+            )));
+        }
+        if row.platform.as_deref() != Some("linux") {
+            return Ok(Err(error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "schedule.platform_unsupported",
+                "Schedules require a Linux node.",
+                json!({}),
+            )));
+        }
+        if row.target_id != row.host_node_id
+            || row.node_status.as_deref() != Some("active")
+            || row.wireguard_ip.as_deref().is_none_or(str::is_empty)
+        {
+            return Ok(Err(error(
+                StatusCode::CONFLICT,
+                "schedule.target_unavailable",
+                "The Schedule target is unavailable.",
+                json!({}),
+            )));
+        }
     }
     if capture.operation_version != 1 {
         return Ok(Err(error(
@@ -179,6 +332,57 @@ async fn admit(
     // End the read transaction before waiting on Swamp, then acquire the
     // writer for the authoritative key check and record mutation.
     tx.commit().await?;
+    if let Some((
+        caller,
+        Target::Container {
+            project,
+            name,
+            directory,
+            environment,
+            path,
+            budget_seconds,
+        },
+    )) = public
+    {
+        let mut tx = db.begin().await?;
+        tx.query("update schedules set id=id where 0")
+            .statement()
+            .await?;
+        let op = container_operation::stage(
+            &mut tx,
+            &container::Schedule {
+                id: Uuid::parse_str(&id).map_err(std::io::Error::other)?,
+                calendar: &row.calendar,
+                timeout_seconds: row.timeout_seconds,
+            },
+            &container::Container {
+                project: &project,
+                name: &name,
+                directory: &directory,
+                environment: &environment,
+                path: &path,
+            },
+            container::Control::Disable,
+            container_operation::Admission {
+                instance: row.target_id,
+                node: row.host_node_id,
+                caller: caller.id,
+                request,
+                key,
+                created: false,
+                command_sha256: &hex::encode(Sha256::digest(row.command.as_bytes())),
+                budget_seconds,
+            },
+        )
+        .await?;
+        let data = operation_data(&mut tx, op, false).await?;
+        tx.commit().await?;
+        // The worker recovers a pending start if the immediate publish fails.
+        if crate::engine::publish_start(op).await.is_err() {
+            tracing::warn!(op, "Schedule start publication is pending");
+        }
+        return Ok(Ok((data, false)));
+    }
     let native = row.runtime_owner.as_deref() == Some("rust_schedule_v1");
     if !native {
         let response = crate::credential_admission::post(
@@ -242,7 +446,11 @@ async fn admit(
         &mut tx,
         crate::schedule_admission::native_record::Completed {
             kind: KIND,
-            owner: "node_schedules",
+            owner: if row.target_type == r"App\Models\Node" {
+                "node_schedules"
+            } else {
+                "instance_schedules"
+            },
             target: row.target_id,
             node: row.host_node_id,
             input: &input,

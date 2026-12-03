@@ -1,6 +1,6 @@
 id: b0d86a65-835e-4bd6-81d1-ed1e5799dfa4
 name: schedule-disable-record-paired
-description: Compare Schedule update records from PHP admission and the Rust private adapter over Reverb.
+description: Compare Schedule update records from PHP and Rust public admission over Reverb.
 version: 1
 tags: {proof: schedule.disable}
 inputs:
@@ -29,7 +29,7 @@ jobs:
           set -euo pipefail
           umask 077
           name="$FIXTURE-$BACKEND"
-          "$BUNDLE/fixture" "$name" "$BACKEND" up
+          "$BUNDLE/fixture" "$name" "$BACKEND" up schedule
           "$BUNDLE/fixture" "$name" "$BACKEND" observe schedule_record | tee "$FX_ROOT/$name/observation.json"
   - name: live result
     dependsOn: [{step: observe, condition: {type: succeeded}}]

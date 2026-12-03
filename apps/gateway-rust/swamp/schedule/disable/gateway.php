@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use App\Infrastructure\Engine\NatsCredentials;
+use App\Models\Activity;
 use App\Models\Node;
 use App\Models\NodeRole;
 use App\Models\Operation;
@@ -45,30 +46,49 @@ if ($mode === 'seed') {
 }
 
 $kernel = $app->make(Kernel::class);
-function callApi(Kernel $kernel, string $method, string $url, ?string $key = null): array
+function callApi(Kernel $kernel, string $method, string $url, ?string $key = null, ?string $content = null, string $peer = '127.0.0.1'): array
 {
-    $headers = ['REMOTE_ADDR' => '127.0.0.1', 'HTTP_ACCEPT' => 'application/json'];
+    $headers = ['REMOTE_ADDR' => $peer, 'HTTP_ACCEPT' => 'application/json'];
     if ($key !== null) {
         $headers['HTTP_IDEMPOTENCY_KEY'] = $key;
+        $content ??= '{}';
+    }
+    if ($content !== null) {
         $headers['CONTENT_TYPE'] = 'application/json';
     }
-    $request = Request::create($url, $method, server: $headers, content: $key === null ? null : '{}');
+    $request = Request::create($url, $method, server: $headers, content: $content);
     $response = $kernel->handle($request);
     $kernel->terminate($request, $response);
 
-    return [$response->getStatusCode(), json_decode($response->getContent(), true, flags: JSON_THROW_ON_ERROR)];
+    return [$response->getStatusCode(), json_decode($response->getContent(), true, flags: JSON_THROW_ON_ERROR), $response->headers->get('X-Orbit-Request-Id')];
 }
 
 $path = "/api/v1/schedules/$id/disable";
-if (in_array($mode, ['rust-disable', 'php-disable'], true)) {
-    [$status, $response] = callApi($kernel, 'POST', $path, 'schedule-concurrent-'.$mode);
-    if ($status !== 202) {
-        throw new RuntimeException('Unexpected concurrent disable '.$status.' '.($response['error']['code'] ?? ''));
+if (in_array($mode, ['down', 'rollback'], true)) {
+    [$status, $response, $requestId] = callApi($kernel, 'POST', $path, 'schedule-'.$mode);
+    $expected = $mode === 'down' ? 503 : 202;
+    if ($status !== $expected || ($mode === 'down' && ($response['error']['code'] ?? null) !== 'schedule.gateway_unavailable')) {
+        throw new RuntimeException('Unexpected '.$mode.' status '.$status.' '.($response['error']['code'] ?? ''));
     }
-    echo json_encode($response['data']['input']['desired'], JSON_THROW_ON_ERROR);
+    if (Activity::query()->where('request_id', $requestId)->where('command', 'schedule:disable')->count() !== 1) {
+        throw new RuntimeException('Expected exactly one Schedule Activity for '.$mode);
+    }
     exit;
 }
 
+foreach ([
+    [403, 'peer.identity_unknown', null, '127.0.0.2'],
+    [422, 'validation.failed', '{"unexpected":true}', '127.0.0.1'],
+] as [$expectedStatus, $expectedCode, $content, $peer]) {
+    [$status, $refusal, $requestId] = callApi($kernel, 'POST', $path, content: $content, peer: $peer);
+    if ($status !== $expectedStatus || ($refusal['error']['code'] ?? null) !== $expectedCode) {
+        throw new RuntimeException('Unexpected Schedule refusal '.$status.' '.($refusal['error']['code'] ?? ''));
+    }
+    $activity = Activity::query()->where('request_id', $requestId)->where('command', 'schedule:disable')->count();
+    if ($activity !== 1) {
+        throw new RuntimeException('Schedule refusal Activity count '.$activity);
+    }
+}
 [$admission, $body] = callApi($kernel, 'POST', $path, 'schedule-disable-proof');
 if ($admission !== 202) {
     throw new RuntimeException('Unexpected admission '.$admission.' '.($body['error']['code'] ?? ''));
@@ -99,6 +119,10 @@ if ($mcpResponse->getStatusCode() !== 200 || ($mcpResult['isError'] ?? false)
 [$read, $compact] = callApi($kernel, 'GET', '/api/v1/operations/'.$op['id']);
 if ($replay !== 202 || $again['data']['id'] !== $op['id'] || $read !== 200 || $compact['data']['result'] !== ['ready' => true]) {
     throw new RuntimeException('Replay or compact Operation read differed');
+}
+$activities = Activity::query()->where('command', 'schedule:disable')->where('status', 'succeeded');
+if ($activities->count() !== 3 || $activities->distinct()->count('request_id') !== 3) {
+    throw new RuntimeException('Schedule admission and retry Activity count differed.');
 }
 $row = Operation::query()->findOrFail($op['id']);
 $schedule = Schedule::query()->findOrFail($id);

@@ -17,14 +17,14 @@ jobs:
       inputs:
         env: &env {FIXTURE: '${{ inputs.fixture }}'}
         run: '/home/orbit/"$FIXTURE"/run-pair'
-        timeout: 200000
+        timeout: 140000
   - name: parity
     dependsOn: [{step: compare-gateways, condition: &ok {type: succeeded}}]
     task:
       type: assert
       expr: >-
         steps["compare-gateways"].outputs.stdout.contains("parity=passed")
-        && steps["compare-gateways"].outputs.stdout.contains("concurrency=passed")
+        && steps["compare-gateways"].outputs.stdout.contains("rollback=passed")
       message: Both owners removed their live Swamp override and recorded the same terminal Operation and Schedule state.
       severity: high
 - name: cleanup

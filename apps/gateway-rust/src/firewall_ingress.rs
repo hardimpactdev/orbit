@@ -262,7 +262,13 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
             path,
             "/api/v1/metrics/credentials/reset" | "/api/v1/analytics/update"
         );
-    if !public_write && !public_websocket && !public_analytics_metrics {
+    let public_schedule = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
+        && request.method() == laravel::axum::http::Method::POST
+        && path
+            .strip_prefix("/api/v1/schedules/")
+            .and_then(|path| path.strip_suffix("/disable"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'));
+    if !public_write && !public_websocket && !public_analytics_metrics && !public_schedule {
         let ingress = PhpIngress::from_headers(request.headers())?;
         request.extensions_mut().insert(ingress);
     }
