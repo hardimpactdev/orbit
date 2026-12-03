@@ -2494,8 +2494,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // bounded branch and stash lists, and stash entries left out.
         (6, "git.fetch", &["git.host_account"]),
         (6, "git.checkout", &["git.checkout.lock_worktree", "git.checkout.guard_head"]),
-        (6, "git.worktree.read", &["git.worktree.renames", "git.worktree.counts_only", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.worktree.stashes_except"]),
-            "git.worktree.others_page",
+        (6, "git.worktree.read", &["git.worktree.renames", "git.worktree.counts_only", "git.worktree.others_page", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.worktree.stashes_except"]),
         // `git.history.read` takes the queries `ref`, `common_paths`, `count_set` and `reached`, and `reachable` takes
         // `not_remotes`, `skip`, and `tips_refs` with blob lists.
         (8, "git.history.read", &["git.history.ref", "git.history.common_paths", "git.history.count_set", "git.history.reached", "git.history.reachable_not_remotes", "git.history.reachable_skip", "git.history.reachable_sets"]),
