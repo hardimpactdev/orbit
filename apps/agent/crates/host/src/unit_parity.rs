@@ -204,6 +204,9 @@ pub fn unit_read(system: &impl System, input: &Value) -> Result<String, Failure>
         return Err(invalid("unit read"));
     }
     let (mut input, at) = crate::at::take(&without_replay(input)?)?;
+    if input.get("active_services").is_some() {
+        return active_services(system, at.as_ref(), &input);
+    }
     let runtime = match input.as_object_mut().and_then(|fields| fields.remove("runtime")) {
         None => false,
         Some(Value::Bool(true)) => true,
@@ -263,6 +266,67 @@ pub fn unit_read(system: &impl System, input: &Value) -> Result<String, Failure>
         ));
     }
     Ok(serde_json::json!({"load_state": shown.load, "active_state": shown.active, "unit_file_state": shown.file, "invocation_id": id}).to_string())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActiveServicesInput {
+    active_services: String,
+    budget_ms: u64,
+}
+
+fn active_services(system: &impl System, at: Option<&At>, input: &Value) -> Result<String, Failure> {
+    let input: ActiveServicesInput = parse(input)?;
+    let prefix = input.active_services.strip_suffix("*.service").ok_or_else(|| invalid("active_services pattern"))?;
+    if prefix.is_empty() || prefix.len() > 128 || !prefix.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+        || !(1000..=10000).contains(&input.budget_ms) {
+        return Err(invalid("active_services pattern and budget_ms"));
+    }
+    let at = at.ok_or_else(|| invalid("active_services requires a local guest"))?;
+    let limit = Duration::from_millis(input.budget_ms);
+    let argv = strings(&[
+        SYSTEMCTL, "--system", "list-units", "--type=service", "--state=active",
+        "--plain", "--full", "--no-legend", "--no-pager", "--", &input.active_services,
+    ]);
+    let failed = || Failure::new("unit.read_failed", "cannot read a complete active service listing");
+    let exit = system.exec_bounded(input.budget_ms.div_ceil(1000) as u32, &at.exec_local(limit, &argv), 16 * 1024)
+        .map_err(|_| failed())?;
+    if exit.code != Some(0) {
+        return Err(failed());
+    }
+    let units = parse_active_services(&exit.stdout, prefix).ok_or_else(failed)?;
+    Ok(serde_json::json!({"units": units}).to_string())
+}
+
+fn parse_active_services<'a>(stdout: &'a [u8], prefix: &str) -> Option<Vec<&'a str>> {
+    let text = std::str::from_utf8(stdout).ok()?;
+    if !text.is_empty() && !text.ends_with('\n') {
+        return None;
+    }
+    let mut units = Vec::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let mut columns = line.split_ascii_whitespace();
+        let name = columns.next()?;
+        if units.len() == 64 || !name.starts_with(prefix) || !name.ends_with(".service")
+            || !crate::unit_once::plain(name)
+            || columns.next()? != "loaded" || columns.next()? != "active" || columns.next().is_none() {
+            return None;
+        }
+        units.push(name);
+    }
+    units.sort_unstable();
+    units.dedup();
+    Some(units)
+}
+
+#[cfg(test)]
+#[test]
+fn active_services_requires_a_complete_loaded_active_service_listing() {
+    let valid = b"app-worker.service loaded active running Worker\napp-web.service loaded active exited Web\n";
+    assert_eq!(parse_active_services(valid, "app-").unwrap(), ["app-web.service", "app-worker.service"]);
+    assert!(parse_active_services(valid, "other-").is_none());
+    assert!(parse_active_services(&valid[..valid.len() - 1], "app-").is_none());
+    assert!(parse_active_services(b"app-web.service loaded failed failed Web\n", "app-").is_none());
 }
 
 fn effective_snapshot(system: &impl System, at: Option<&At>, input: &ReadInput) -> Result<String, Failure> {

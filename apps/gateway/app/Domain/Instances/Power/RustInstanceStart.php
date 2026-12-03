@@ -38,13 +38,17 @@ final readonly class RustInstanceStart
             || ! $this->receipts->available(InstanceStart::Kind, $node, [
                 'file.ensure', 'file.read', 'http.probe', 'incus.config.ensure',
                 'incus.device.ensure', 'incus.instance.ensure', 'incus.instance.read', 'incus.pool.read',
-                'incus.volume.read', 'instance.club_key', 'systemd.unit.read', 'systemd.unit.restart',
+                'incus.volume.read', 'instance.club_key', 'systemd.manager.ensure',
+                'systemd.unit.ensure', 'systemd.unit.read', 'systemd.unit.restart',
             ], [
-                'discard.fenced', 'file.ensure.guest_stopped', 'file.read_at', 'file.read_content',
+                'discard.fenced', 'file.ensure.guest_stopped', 'file.ensure.guest_link',
+                'file.ensure.guest_path_guard', 'file.read_at', 'file.read_content',
                 'file.read_guest_entries', 'http.probe.at', 'http.probe.body', 'http.probe.prefix',
                 'http.probe.request', 'incus.device.grow_only', 'incus.instance.read_devices',
                 'incus.instance.read_expanded', 'incus.instance.read_ready', 'incus.socket_root',
-                'systemd.unit.read_at', 'systemd.unit.read_guest_runtime', 'systemd.unit.restart_at', 'systemd.unit.restart_reset_failed',
+                'systemd.manager.ensure_environment_at', 'systemd.unit.ensure_try_restart_at',
+                'systemd.unit.read_at', 'systemd.unit.read_guest_active_services', 'systemd.unit.read_guest_runtime',
+                'systemd.unit.restart_at', 'systemd.unit.restart_reset_failed',
             ]) || ! in_array('discard', $this->bus->nodeActions($node), true)) {
             return null;
         }

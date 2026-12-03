@@ -52,6 +52,7 @@ UNIT
     push /etc/systemd/system/orbit-process-881.service <<'UNIT'
 [Service]
 ExecStart=/usr/bin/sleep infinity
+ExecStartPost=/bin/sh -c 'echo started >> /var/lib/orbit-proof-php-restarts'
 [Install]
 WantedBy=multi-user.target
 UNIT
@@ -68,6 +69,8 @@ UNIT
         id -u agent >/dev/null 2>&1 || useradd -u 2750 -M agent
         usermod -a -G www-data agent
         mkdir -p /etc/orbit/php/conf.d
+        printf "memory_limit = 128M\n" >/etc/orbit/php/conf.d/99-orbit-runtime.ini
+        printf "\n# start-proof unmanaged line\n" >>/etc/hosts
     '
     inc stop "$name" --timeout 20 >/dev/null
     inc config set "$name" boot.autostart=true >/dev/null
@@ -87,8 +90,13 @@ observe() {
     if guest systemctl is-active --quiet orbit-process-882.service; then return 1; fi
     guest cat "$drop" | cmp -s - <(printf '[Service]\nExecStart=\nExecStart=/usr/bin/true\n')
     [[ $(guest stat -c '%u:%g:%a' "$drop") == 0:0:644 ]]
+    [[ $(guest readlink /usr/local/bin/php) == /usr/bin/true ]]
+    guest grep -Fxq 'zend.exception_ignore_args = 1' /etc/orbit/php/conf.d/99-orbit-runtime.ini
+    guest grep -Eq '^192\.0\.2\.41[[:blank:]]+start-private\.orbit$' /etc/hosts
+    guest grep -Fxq '# start-proof unmanaged line' /etc/hosts
+    [[ $(guest cat /var/lib/orbit-proof-php-restarts | wc -l) == 2 ]]
     test ! -e "$asleep"
-    printf 'booted drop-in active-idle enabled-only marker-removed\n'
+    printf 'booted drop-in active-idle enabled-only php-config restarted private-name marker-removed\n'
 }
 clear() {
     for mode in stock signed; do

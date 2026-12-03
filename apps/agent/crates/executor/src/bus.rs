@@ -769,6 +769,7 @@ mod tests {
             "tcp.listen.read_at",
             "systemd.unit.read_runtime",
             "systemd.unit.read_guest_runtime",
+            "systemd.unit.read_guest_active_services",
             "systemd.unit.read_guest_processes",
             "file.read_content",
             "file.read_link_revision",

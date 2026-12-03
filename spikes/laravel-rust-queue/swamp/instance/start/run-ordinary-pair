@@ -69,7 +69,7 @@ cleanup() {
     fi
     if ((status == 0)); then
         jq -cen --arg run "$run_id" --arg revision "$revision" --arg source "$binary_revision" --arg digest "$agent_sha" \
-            '{scenario_id:"ordinary-stopped-boot",scope:"stock Ansible start phase versus signed executor boot components",run_id:$run,stock_source:$revision,binary_source:$source,executor_sha256:$digest,assert_step:"assert-ordinary-boot",cleanup_assert_step:"assert-cleanup",correlated_receipts:14,checked:["stopped file guard","server drop-in bytes and mode","autostart convergence","Btrfs root observation","bridge egress check","enabled boot-unit links","active units with empty Job","marker removal"],leftovers:0}'
+            '{scenario_id:"ordinary-stopped-boot",scope:"stock Ansible start phase versus signed executor boot components",run_id:$run,stock_source:$revision,binary_source:$source,executor_sha256:$digest,assert_step:"assert-ordinary-boot",cleanup_assert_step:"assert-cleanup",correlated_receipts:23,checked:["stopped file guard","server drop-in bytes and mode","autostart convergence","Btrfs root observation","bridge egress check","enabled boot-unit links","active units with empty Job","PHP link and settings","active PHP worker invocation replaced","guarded private names","marker removal"],leftovers:0}'
     fi
     exit "$status"
 }

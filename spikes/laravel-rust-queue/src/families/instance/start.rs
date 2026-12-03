@@ -184,6 +184,14 @@ pub(super) fn next(input: &Value, steps: &[StepRow]) -> laravel::Result<Next> {
     if let Some(step) = boot_units(container, &at, steps)? {
         return Ok(step);
     }
+    if ["manager-proxy", "login-proxy"]
+        .iter()
+        .any(|name| done(steps, name))
+        && let Some(unit) = container["clone"]["t3"]["unit"].as_str()
+        && let Some(step) = try_restart(&at, steps, "restart-proxy-t3", &json!(unit))?
+    {
+        return Ok(step);
+    }
     if !done(steps, "remove-asleep-marker") {
         return Ok(mutation(
             "remove-asleep-marker",
@@ -286,6 +294,9 @@ fn postboot_files(
             return Ok(Some(step));
         }
     }
+    if let Some(step) = restart_after_php(at, steps)? {
+        return Ok(Some(step));
+    }
 
     let path = "/etc/hosts";
     let Some(seen) = output(steps, "read-private-names")? else {
@@ -303,6 +314,61 @@ fn postboot_files(
         return Ok(None);
     }
     converge_guest_text(steps, "converge-private-names", path, at, &seen, &desired)
+}
+
+fn restart_after_php(at: &Value, steps: &[StepRow]) -> laravel::Result<Option<Next>> {
+    if !["php-runtime", "php-cli"]
+        .iter()
+        .any(|name| done(steps, name))
+    {
+        return Ok(None);
+    }
+    let Some(listing) = output(steps, "php-active-services")? else {
+        return Ok(Some(read(
+            "php-active-services",
+            "systemd.unit.read",
+            json!({"at": at, "active_services": "orbit-*.service", "budget_ms": 5000}),
+        )));
+    };
+    for (index, unit) in listing["units"]
+        .as_array()
+        .ok_or_else(invalid)?
+        .iter()
+        .enumerate()
+    {
+        if let Some(step) = try_restart(at, steps, &format!("php-unit-{index}"), unit)? {
+            return Ok(Some(step));
+        }
+    }
+    Ok(None)
+}
+
+fn try_restart(
+    at: &Value,
+    steps: &[StepRow],
+    name: &str,
+    unit: &Value,
+) -> laravel::Result<Option<Next>> {
+    let checkpoint = format!("read-{name}");
+    let Some(seen) = output(steps, &checkpoint)? else {
+        return Ok(Some(read(
+            &checkpoint,
+            "systemd.unit.read",
+            json!({"at": at, "unit": unit, "budget_ms": 5000}),
+        )));
+    };
+    if seen["active_state"] != "active" || done(steps, name) {
+        return Ok(None);
+    }
+    Ok(Some(mutation(
+        name,
+        "systemd.unit.ensure",
+        json!({
+            "at": at, "unit": unit, "budget_ms": 60000, "enabled": false,
+            "try_restart": true, "from_invocation": field(&seen, "invocation_id")?,
+        }),
+        None,
+    )))
 }
 
 fn manager_proxy(
@@ -971,10 +1037,15 @@ fn online(probe: &Value, roles: &[&str]) -> bool {
         return false;
     };
     let named = |name| rows.iter().find(|row| row["name"] == name);
+    let mut operators = rows.iter().filter(|row| row["name"] == "operator");
+    let operator_key = operators
+        .next()
+        .is_some_and(|row| !row["wireguard_public_key"].is_null())
+        && operators.next().is_none();
     roles
         .iter()
         .all(|role| named(*role).is_some_and(|row| row["agent"]["state"] == "online"))
-        && named("operator").is_some_and(|row| !row["wireguard_public_key"].is_null())
+        && operator_key
 }
 
 #[cfg(test)]
@@ -1079,17 +1150,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn boot_readiness_ignores_disabled_processes_and_waits_for_an_empty_job() {
-        let container = json!({
-            "units": [{"name": "web.service"}],
-            "processes": [
-                {"name": "orbit-process-1.service", "desired": "running"},
-                {"name": "orbit-process-2.service", "desired": "running"}
-            ]
-        });
-        let at = json!({"instance": {"project": "instances", "name": "instance-42"}});
-        let receipt = |name: &str, action: &str, output: Value| StepRow {
+    fn receipt(name: &str, action: &str, output: Value) -> StepRow {
+        StepRow {
             id: 1,
             name: name.into(),
             node_id: 7,
@@ -1109,7 +1171,63 @@ mod tests {
             optional: 0,
             on_failure: 0,
             success: Some("output".into()),
+        }
+    }
+
+    #[test]
+    fn php_restart_pins_each_active_invocation_only_after_settings_change() {
+        let at = json!({"instance": {"project": "instances", "name": "instance-42"}});
+        assert!(restart_after_php(&at, &[]).unwrap().is_none());
+
+        let mut steps = vec![receipt("php-runtime", "file.ensure", Value::Null)];
+        let Some(Next::Step { spec, .. }) = restart_after_php(&at, &steps).unwrap() else {
+            panic!("expected active service enumeration");
         };
+        assert_eq!(spec["input"]["active_services"], "orbit-*.service");
+
+        steps.push(receipt(
+            "php-active-services",
+            "systemd.unit.read",
+            json!({
+                "units": ["orbit-process-1.service", "orbit-process-2.service"],
+            }),
+        ));
+        steps.push(receipt(
+            "read-php-unit-0",
+            "systemd.unit.read",
+            json!({
+                "active_state": "inactive",
+            }),
+        ));
+        steps.push(receipt(
+            "read-php-unit-1",
+            "systemd.unit.read",
+            json!({
+                "active_state": "active", "invocation_id": "expected-invocation",
+            }),
+        ));
+
+        let Some(Next::Step { name, spec }) = restart_after_php(&at, &steps).unwrap() else {
+            panic!("expected one pinned active restart");
+        };
+        assert_eq!(name, "php-unit-1");
+        assert_eq!(spec["input"]["unit"], "orbit-process-2.service");
+        assert_eq!(spec["input"]["from_invocation"], "expected-invocation");
+        assert_eq!(spec["input"]["try_restart"], true);
+        steps.push(receipt(&name, "systemd.unit.ensure", Value::Null));
+        assert!(restart_after_php(&at, &steps).unwrap().is_none());
+    }
+
+    #[test]
+    fn boot_readiness_ignores_disabled_processes_and_waits_for_an_empty_job() {
+        let container = json!({
+            "units": [{"name": "web.service"}],
+            "processes": [
+                {"name": "orbit-process-1.service", "desired": "running"},
+                {"name": "orbit-process-2.service", "desired": "running"}
+            ]
+        });
+        let at = json!({"instance": {"project": "instances", "name": "instance-42"}});
         let mut steps = vec![
             receipt(
                 "boot-links",

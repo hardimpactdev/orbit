@@ -43,5 +43,8 @@ for step in boot-links web enabled; do
     done
     "$passed"
 done
+for step in php-link read-php-settings php-settings active-services read-worker restart-worker read-restarted-worker read-private-names private-names; do
+    relay "$step"
+done
 relay remove-marker
-printf 'signed-boot-receipts=14\n'
+printf 'signed-boot-receipts=23\n'
