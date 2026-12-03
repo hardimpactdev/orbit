@@ -40,7 +40,10 @@ pub(crate) async fn acquire(
 }
 
 /// Discover stored Routes eligible to contribute sites, in catalog order.
-pub async fn discover_route_ids(tx: &mut AnyTransaction<'_>) -> laravel::Result<Vec<i64>> {
+pub async fn discover_route_ids(
+    tx: &mut AnyTransaction<'_>,
+    node_id: Option<i64>,
+) -> laravel::Result<Vec<i64>> {
     #[derive(laravel::db::FromRow)]
     struct RouteId {
         id: i64,
@@ -50,7 +53,22 @@ pub async fn discover_route_ids(tx: &mut AnyTransaction<'_>) -> laravel::Result<
     // Once a transfer cuts over, its retiring source must leave the fresh catalog.
     let rows = tx
         .query(
-            "select r.id from routes r
+            "with router_progress as (
+                 select id, cluster_id, node_id, status, failed_step, error_code,
+                        substr(failed_step,1,9) = 'rollback:' as restoring,
+                        case replacement_step_name
+                          when 'router-certificate' then 1 when 'firewall-policy' then 2
+                          when 'workload-verify' then 3 when 'router-caddy' then 4
+                          when 'dns-publication' then 5 when 'database' then 6 when 'cleanup' then 7
+                        end as step_rank
+                 from (
+                     select *, case when substr(failed_step,1,9) = 'rollback:'
+                                    then substr(failed_step,10) else failed_step end as replacement_step_name
+                     from node_roles where role = 'router' and cluster_id is not null
+                 )
+             ),
+             scoped_node as (select ? as id)
+             select r.id from routes r cross join scoped_node n
              where (r.sites_published = 1 or (r.status = 'pending' and r.replaces_route_id is not null))
                and (r.status <> 'retiring'
                  or (r.replacement_step = 'database-cutover' and exists (
@@ -63,8 +81,44 @@ pub async fn discover_route_ids(tx: &mut AnyTransaction<'_>) -> laravel::Result<
                      where transfer.source_route_id = r.id and transfer.cutover_at is not null
                        and transfer.source_route_id <> transfer.destination_route_id
                  )))
+               and (n.id is null or r.node_id = n.id or r.transition_node_id = n.id
+                 or exists (
+                     select 1 from route_targets t join instances i on i.id = t.instance_id
+                     where t.route_id = r.id and i.node_id = n.id
+                 )
+                 or exists (
+                     select 1 from node_roles role where role.node_id = n.id and (
+                         (role.role = 'router' and role.status = 'active'
+                            and role.cluster_id in (r.cluster_id, r.transition_cluster_id))
+                         or (role.role = 'ingress' and role.cluster_id = r.cluster_id and (
+                             role.status in ('active', 'provisioning')
+                             or (role.status = 'failed' and role.failed_step like 'converge:%')
+                         ))
+                     )
+                 )
+                 or exists (
+                     select 1 from instance_removal_members m where m.route_id = r.id and m.node_id = n.id
+                        and m.row_deleted_at is null and m.abandoned_at is null
+                 )
+                 or exists (
+                     select 1 from router_progress p where p.cluster_id = r.cluster_id and p.node_id = n.id
+                       and (
+                         (p.status = 'removing' and p.failed_step is null and (
+                             select active.step_rank from router_progress active where active.cluster_id = p.cluster_id
+                               and active.status = 'active' order by active.id desc limit 1
+                         ) >= 6)
+                         or (p.status in ('provisioning', 'failed') and p.step_rank is not null and (
+                             (p.restoring and p.status = 'provisioning')
+                             or (not p.restoring and (
+                                 (p.error_code is null and p.step_rank >= 3)
+                                 or (p.error_code is not null and p.step_rank > 5)
+                             ))
+                         ))
+                       )
+                 ))
              order by r.id",
         )
+        .bind(node_id)
         .select_as::<RouteId>()
         .await?;
     Ok(rows.into_iter().map(|route| route.id).collect())
@@ -490,9 +544,14 @@ mod tests {
             let db = crate::activity_http::gateway_db()?;
             for sql in [
                 "create table routes (id integer primary key, sites_published integer, status text,
-                    replaces_route_id integer, replaced_by_route_id integer, replacement_step text)",
+                    replaces_route_id integer, replaced_by_route_id integer, replacement_step text,
+                    node_id integer, transition_node_id integer, cluster_id integer, transition_cluster_id integer)",
+                "create table node_roles (id integer primary key, role text, status text, cluster_id integer, node_id integer, failed_step text, error_code text)",
+                "create table route_targets (route_id integer, instance_id integer)",
+                "create table instances (id integer, node_id integer)",
+                "create table instance_removal_members (route_id integer, node_id integer, row_deleted_at text, abandoned_at text)",
                 "create table instance_transfers (source_route_id integer, destination_route_id integer, cutover_at text)",
-                "insert into routes values
+                "insert into routes (id,sites_published,status,replaces_route_id,replaced_by_route_id,replacement_step) values
                     (1,1,'active',null,null,null),
                     (2,1,'retiring',null,3,'database-cutover'),
                     (3,1,'active',2,null,'database-cutover'),
@@ -503,11 +562,26 @@ mod tests {
                     (8,0,'pending',null,null,null),
                     (9,1,'retiring',null,7,'database-cutover')",
                 "insert into instance_transfers values (4,1,'2026-01-01'), (5,5,'2026-01-01')",
+                "update routes set cluster_id = 10 where id in (1,2,3)",
+                "update routes set transition_node_id = 50 where id = 5",
+                "insert into route_targets values (6,20)",
+                "insert into instances values (20,50)",
+                "insert into node_roles values
+                    (1,'router','active',10,40,'database',null),
+                    (2,'router','removing',10,51,null,null),
+                    (3,'router','provisioning',10,52,'workload-verify',null),
+                    (4,'router','failed',10,53,'dns-publication','route.failed'),
+                    (5,'router','provisioning',10,54,'rollback:router-certificate',null)",
             ] {
                 db.query(sql).statement().await?;
             }
             let mut tx = db.begin().await?;
-            assert_eq!(discover_route_ids(&mut tx).await?, [1, 2, 3, 5, 6]);
+            assert_eq!(discover_route_ids(&mut tx, None).await?, [1, 2, 3, 5, 6]);
+            assert_eq!(discover_route_ids(&mut tx, Some(50)).await?, [5, 6]);
+            for router in [40, 51, 52, 54] {
+                assert_eq!(discover_route_ids(&mut tx, Some(router)).await?, [1, 2, 3]);
+            }
+            assert!(discover_route_ids(&mut tx, Some(53)).await?.is_empty());
             Ok(())
         })
         .await
