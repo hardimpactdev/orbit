@@ -71,16 +71,14 @@ pub fn project<'a>(
             user,
             laravel,
         } => {
-            let mut releases = format!("{home}/releases/");
-            if !checkout.starts_with(&releases) {
+            if !checkout.starts_with(&format!("{home}/releases/")) {
                 return Err(invalid());
             }
-            releases.truncate(home.len());
-            releases.push_str("/current");
+            let current = format!("{home}/current");
             let directory = if laravel {
-                application(&releases, root)
+                application(&current, root)
             } else {
-                releases
+                current
             };
             (directory, format!("{home}/.env"), user, None, None)
         }
@@ -96,7 +94,8 @@ pub fn project<'a>(
             )
         }
         Placement::ProductionContainer { project, container } => {
-            let directory = application("/srv/workspace/current", root);
+            let production_root = root.filter(|root| root.ends_with("/public"));
+            let directory = application("/srv/workspace/current", production_root);
             let environment_file = format!("{directory}/.env");
             (
                 directory,
