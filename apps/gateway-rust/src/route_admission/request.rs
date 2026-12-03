@@ -260,7 +260,7 @@ async fn identifier(
     tx: &mut laravel::db::AnyTransaction<'_>,
     fields: &Map<String, Value>,
     key: &str,
-    existence_query: &str,
+    existence_query: &'static str,
     required: bool,
     errors: &mut Map<String, Value>,
 ) -> laravel::Result<Option<i64>> {
@@ -431,6 +431,42 @@ fn validation(details: Value) -> Answer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn create_checks_the_database_identity_for_each_target_type() -> laravel::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let path = format!("sqlite://{}", file.path().display());
+        let app = laravel::Application::configure()
+            .with_config(move |config, _| {
+                config.database.add_connection(
+                    "gateway",
+                    laravel::config::database::ConnectionConfig::new(path),
+                );
+            })
+            .create();
+        app.scope(async || {
+            let db = crate::activity_http::gateway_db()?;
+            for sql in [
+                "create table instances (id integer primary key)",
+                "create table nodes (id integer primary key)",
+                "create table processes (id integer primary key)",
+                "insert into instances values (2)",
+                "insert into nodes values (3)",
+                "insert into processes values (4)",
+            ] {
+                db.query(sql).statement().await?;
+            }
+            let mut tx = db.begin().await?;
+            let app = create(&mut tx, br#"{"domain":"Hosted.Example","instance_id":"2","web_root":"docs/public"}"#).await?.unwrap();
+            assert_eq!(app.domain, "hosted.example");
+            assert_eq!(app.target, CreateTarget::App { instance: 2, web_root: Some("docs/public".into()) });
+            let proxy = create(&mut tx, br#"{"domain":"service.example","publication":"public","process_id":4,"ingress_node_id":3}"#).await?.unwrap();
+            assert_eq!(proxy.target, CreateTarget::Proxy { node: None, ingress: Some(3), process: Some(4), upstream: None });
+            let error = create(&mut tx, br#"{"domain":"service.example","instance_id":4}"#).await?.unwrap_err();
+            assert_eq!(error.1["error"]["details"]["instance_id"][0], "The selected instance id is invalid.");
+            Ok(())
+        }).await
+    }
 
     #[test]
     fn distinguishes_unchanged_web_root_from_explicit_clear() {
