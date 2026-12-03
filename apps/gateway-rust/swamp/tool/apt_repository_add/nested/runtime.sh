@@ -110,7 +110,7 @@ if [[ -f $base/reverb-pair ]]; then
     fixture=$base bundle=$base
     source "$base/start-reverb.sh"
     printf 'APP_KEY=%s\n' "$APP_KEY" > .env
-    export ORBIT_RUST_DIRECT_BROADCAST=true ORBIT_RUST_BROADCAST_PROJECTOR="$base/projector.php"
+    export ORBIT_RUST_DIRECT_BROADCAST=1 ORBIT_RUST_BROADCAST_PROJECTOR="$base/projector.php"
     export ORBIT_RUST_BROADCAST_PHP
     ORBIT_RUST_BROADCAST_PHP=$(command -v php)
 fi
