@@ -13,8 +13,10 @@ use App\Infrastructure\AgentCommands\AgentDelivery;
 use App\Infrastructure\AppDev\DevelopmentCaddyConfigRenderer;
 use App\Infrastructure\AppDev\DevelopmentSite;
 use App\Infrastructure\AppDev\DevelopmentSiteRepository;
+use App\Infrastructure\Caddy\Build\CaddyContributions;
 use App\Infrastructure\Caddy\Build\CaddyListenerRule;
 use App\Infrastructure\Caddy\Build\CaddySite;
+use App\Infrastructure\Caddy\Build\ContributedCaddySiteSource;
 use App\Infrastructure\Caddy\Build\NodeCaddyfileRenderer;
 use App\Infrastructure\Caddy\Build\NodeCaddySiteSource;
 use App\Infrastructure\Caddy\Build\Sources\AnalyticsCaddySiteSource;
@@ -147,10 +149,12 @@ $roleSources = [
 ];
 
 $cases = [];
-$capture = static function (string $name, int $nodeId, array $sites, array $view = [], array $sources = [], ?string $plan = null, ?int $bridge = null) use (&$cases, $renderRoutes, $origin, $plans): void {
+$capture = static function (string $name, int $nodeId, array $sites, array $view = [], array $sources = [], ?string $plan = null, ?int $bridge = null) use (&$cases, $renderRoutes, $origin, $plans, $app): void {
     $node = Node::query()->findOrFail($nodeId);
     $routeSource = new PublicationFixtureSiteSource($renderRoutes->fromSites(collect($sites)), 40);
-    $render = static fn () => (new NodeCaddyfileRenderer([...$sources, $routeSource]))->render($node);
+    $contributions = str_starts_with($name, 'analytics_tracking_') ? $app->tagged(ContributedCaddySiteSource::class) : [];
+    $qualified = (new CaddyContributions($contributions))->sites($node);
+    $render = static fn () => (new NodeCaddyfileRenderer([...$sources, $routeSource], $contributions))->render($node);
     $file = $plan === null ? $render() : app(RouteRenderContext::class)->renderRoleCertificates($plans[$plan], $render);
     if (! $file->buildable()) {
         throw new RuntimeException(implode("\n", $file->problems));
@@ -161,6 +165,7 @@ $capture = static function (string $name, int $nodeId, array $sites, array $view
         'plan' => $plan, 'catalog' => [...$view, 'activation' => ['origin' => $origin, 'host' => 'gateway.orbit'],
             'routes' => array_map(routeFacts(...), $sites)],
         'expected' => CaddyPublicationPlan::input($file, $nodeId),
+        ...($qualified === [] ? [] : ['contributions' => ['node_id' => $nodeId, 'sites' => $qualified]]),
     ];
 };
 $capture('role_current', 10, [$checkout], $roleView, $roleSources);
@@ -168,6 +173,16 @@ $capture('role_add', 10, [$checkout], $roleView, $roleSources, 'add');
 DB::table('settings')->where('id', 4)->update(['value' => 'published']);
 $capture('role_remove', 10, [$checkout], $roleView, $roleSources, 'remove');
 DB::table('settings')->where('id', 4)->update(['value' => null]);
+
+DB::table('settings')->insert([
+    ['scope_type' => 'gateway', 'scope_id' => 0, 'key' => 'ai_router.enabled', 'value' => '1', 'is_secret' => 0],
+    ['scope_type' => 'gateway', 'scope_id' => 0, 'key' => 'ai_router.node_id', 'value' => '10', 'is_secret' => 0],
+    ['scope_type' => 'node', 'scope_id' => 10, 'key' => 'caddy.certificate.ai-router', 'value' => 'published', 'is_secret' => 0],
+]);
+$trackingWithExtension = new DevelopmentSite(10, '10.44.0.10', 'route-58', '', '', null, 'analytics.checkout.orbit',
+    analyticsUpstream: '10.44.0.10:8000');
+$capture('analytics_tracking_before', 10, [$checkout], $roleView, $roleSources);
+$capture('analytics_tracking_after', 10, [$checkout, $trackingWithExtension], $roleView, $roleSources);
 
 $router = new DevelopmentSite(11, '10.44.0.11', 'route-49-router', '/var/www/app/current', 'public', '8.5', 'cluster.orbit',
     upstreamAddresses: ['192.0.2.12', '10.44.0.13'], environment: 'production',
