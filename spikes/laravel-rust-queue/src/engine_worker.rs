@@ -68,6 +68,7 @@ pub async fn local_plans() -> Result<Json<serde_json::Value>, StatusCode> {
         crate::families::instance_fleet::instance_fleet_worker::PLAN,
         crate::families::instance_fleet::instance_php_index::PLAN,
         crate::families::instance_fleet::instance_sync_environment::PLAN,
+        crate::families::instance_fleet::instance_finalize::PLAN,
         crate::families::instance_fleet::peer_dns::PLAN,
         crate::families::node_tool::worker_known_hosts::PLAN,
         crate::families::node_tool::update::PLAN,

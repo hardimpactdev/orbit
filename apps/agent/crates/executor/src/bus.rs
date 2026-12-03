@@ -843,6 +843,7 @@ mod tests {
             "git.worktree.excludes_file",
             "git.checkout.detach",
             "git.checkout.worktree",
+            "git.checkout.guarded_rename",
             "git.fetch.init",
             "git.config.file",
             "git.at_overridden_keys",

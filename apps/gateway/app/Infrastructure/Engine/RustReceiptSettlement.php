@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace App\Infrastructure\Engine;
 
 use App\Domain\Engine\EngineRun;
+use App\Domain\Instances\InstanceFinalize;
+use App\Domain\Instances\RustInstanceFinalize;
 use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Nodes\NodeSettingsProjection;
 use App\Domain\Operations\DirectOperation;
@@ -67,6 +69,11 @@ final readonly class RustReceiptSettlement
         $operation = Operation::query()->findOrFail($id);
         $engine = $operation->state['engine'] ?? null;
         if ($operation->status->terminal() || ! RustReceiptPlan::owns($operation) || ! is_array($engine) || ! isset($engine['receipt_outcome'])) {
+            return;
+        }
+        if ($operation->kind === InstanceFinalize::Kind) {
+            app(RustInstanceFinalize::class)->settle($operation);
+
             return;
         }
         $projection = $this->direct->projection($operation);

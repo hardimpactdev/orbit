@@ -8,6 +8,8 @@ use crate::{
     engine::{self, OpRow, StepRow, WRITER, receipt_bound},
 };
 
+use super::instance_fleet::instance_finalize as finalize;
+
 fn plan(row: &OpRow, state: &Value) -> laravel::Result<Value> {
     let plan = state["engine"]["receipt_plan"].clone();
     if state["engine"]["owner"] != "rust"
@@ -27,6 +29,9 @@ fn evidence(spec: &Value, stdout: &str) -> bool {
     };
     spec["expect"].as_object().is_some_and(|fields| {
         fields.iter().all(|(key, expected)| {
+            if key == "finalize_label" {
+                return finalize::probe_evidence(expected, stdout);
+            }
             if key == "execute" {
                 return expected == true
                     && value["mode"]
@@ -82,7 +87,18 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                     .iter()
                     .any(|step| step.status == "failed" && step.optional == 0);
             let conn_restart = row.kind == restart::KIND;
-            let settled = conn_restart.then(|| restart::settled(&steps)).flatten();
+            let instance_finalize = row.kind == finalize::KIND;
+            if instance_finalize {
+                if let Some(index) = steps.iter().position(|step| finalize::skip_probe(&steps, step)) {
+                    engine::step_update(&mut tx, steps[index].id, "status='skipped', done_ms=?", vec![json!(now)]).await?;
+                    steps[index].status = "skipped".into();
+                }
+            }
+            let settled = if instance_finalize {
+                finalize::result(&steps)
+            } else {
+                conn_restart.then(|| restart::settled(&steps)).flatten()
+            };
             let spec = |step: &StepRow| &plan["steps"][&step.name];
             let cleanup = |step: &StepRow| {
                 spec(step)["cleanup_after"].as_str().is_some_and(|parent| {
@@ -157,26 +173,36 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         vec![json!(step.name)],
                     )
                     .await?;
+                    let finalize_probe = instance_finalize
+                        .then(|| finalize::probe_deadline(&steps, &step))
+                        .flatten();
                     Some((
                         step,
                         spec,
                         conn_restart,
+                        finalize_probe,
                         plan["fence"].as_str().unwrap_or_default().to_owned(),
                     ))
                 }
             } else {
                 let completed = steps.iter().all(|step| {
-                    matches!(step.status.as_str(), "done" | "failed")
+                    matches!(step.status.as_str(), "done" | "failed" | "skipped")
                         || spec(step)["only_before"].is_string()
                 });
                 if waiting.is_none() && (stop || completed || settled.is_some()) {
-                    let failed = steps.iter().find(|step| step.status == "failed");
+                    let failed = steps.iter().find(|step| {
+                        step.status == "failed" && (!instance_finalize || step.optional == 0)
+                    });
                     state["engine"]["receipt_plan"]["steps"] = Value::Null;
                     state["engine"]["receipt_publication"] = Value::Null;
                     state["engine"]["receipt_journal"] = Value::Null;
                     state["engine"]["finished_ms"] = json!(now);
                     if let Some(result) = &settled {
-                        state["engine"]["restart_result"] = result.clone();
+                        if instance_finalize {
+                            state["engine"]["finalize_result"] = result.clone();
+                        } else {
+                            state["engine"]["restart_result"] = result.clone();
+                        }
                         for step in steps.iter().filter(|step| step.status == "pending") {
                             engine::step_update(
                                 &mut tx,
@@ -208,7 +234,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             tx.commit().await?;
             work
         };
-        let Some((step, spec, conn_restart, fence)) = work else {
+        let Some((step, spec, conn_restart, finalize_probe, fence)) = work else {
             return Ok(());
         };
         if spec["expect"].is_null() {
@@ -218,16 +244,25 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                 return Ok(());
             }
         } else {
-            if !read(id, &step, &spec, conn_restart).await? {
+            if !read(id, &step, &spec, conn_restart, finalize_probe).await? {
                 return Ok(());
             }
         }
     }
 }
 
-async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool) -> laravel::Result<bool> {
-    let schedule = if conn_restart && step.name == "label" {
-        "label-watchdog"
+async fn read(
+    id: i64,
+    step: &StepRow,
+    spec: &Value,
+    conn_restart: bool,
+    finalize_probe: Option<i64>,
+) -> laravel::Result<bool> {
+    let repeated = conn_restart && step.name == "label" || finalize_probe.is_some();
+    let watchdog;
+    let schedule = if repeated {
+        watchdog = format!("{}-watchdog", step.name);
+        &watchdog
     } else {
         &step.name
     };
@@ -240,6 +275,8 @@ async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool) -> lara
     .await?;
     let result = if conn_restart {
         restart::read(id, step, spec).await
+    } else if let Some(deadline) = finalize_probe {
+        finalize::read(id, step, spec, deadline).await
     } else {
         let result = engine::request_read(
             id,
@@ -263,7 +300,7 @@ async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool) -> lara
         }
     };
     let result_recorded = result.is_some();
-    let poll = conn_restart && step.name == "label" && result.is_none();
+    let poll = repeated && result.is_none();
     let poll_at = engine::now_ms() + 1_000;
     {
         let _writer = WRITER.lock().await;
