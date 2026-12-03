@@ -176,13 +176,22 @@ async fn materialize(
     };
     let projected = match site {
         Site::Workload { target, public } if target.node == node => {
-            let mut site = checkout::placed(tx, route.id, target.instance)
-                .await?
-                .ok_or_else(unsupported)?;
+            let mut site = checkout::placed(
+                tx,
+                route.id,
+                target.instance,
+                checkout::WorkloadSite::Instance,
+            )
+            .await?
+            .ok_or_else(unsupported)?;
             if public {
                 site.scope = ingress_scope();
                 site.public_listener = true;
                 site.preserve_forwarded_identity = true;
+                // Public app Routes target production workloads.
+                if site.local_http_upstream.is_some() {
+                    return Err(unsupported());
+                }
                 site.vite_port = None;
             }
             site
@@ -209,9 +218,14 @@ async fn materialize(
             remote,
         } if host == node => {
             let first = local.first().ok_or_else(unsupported)?;
-            let mut site = checkout::placed(tx, route.id, first.instance)
-                .await?
-                .ok_or_else(unsupported)?;
+            let mut site = checkout::placed(
+                tx,
+                route.id,
+                first.instance,
+                checkout::WorkloadSite::RouterPool,
+            )
+            .await?
+            .ok_or_else(unsupported)?;
             if site.certificate_scope.is_some() {
                 return Err(unsupported());
             }
