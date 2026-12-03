@@ -572,7 +572,7 @@
       },
       "family": "tasks",
       "implementation": {
-        "commit": "63140dbfd74d420caa079149c7f8c14ef07b84ac",
+        "commit": "8bdee04fc12fdf76f21b43ab64f9602c84177370",
         "missing_primitives": [],
         "rust_modules": [
           "apps/agent/crates/git/src/bundle.rs",
@@ -605,6 +605,26 @@
           "run_id": "0f0a7b47-5467-4fa0-a962-d5a41bf917e8",
           "verdict": "passed",
           "verified_at": "2026-12-03T02:16:03Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/publish/live/proof.yaml"
+        },
+        {
+          "case_id": "tasks-publish-reviewed-live",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/publish/evidence/review-fixed-pair.json",
+          "notes": "PHP and Rust matched public results, the exact remote push and grant retirement. Stock sent a same-value draft PATCH. Both fixture legs cleaned up.",
+          "php_vs_rust_parity": true,
+          "run_id": "f3bf2dee-96ad-4cbc-bb7e-6e46284b9c95",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T02:32:56Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/publish/live/proof.yaml"
+        },
+        {
+          "case_id": "tasks-publish-live-workflow-refusal",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/tasks/publish/evidence/workflow-refusal-pair.json",
+          "notes": "Both native base checks refused the same workflow path before any push, with no signed candidate steps. Both legs retired grants and cleanup found zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "0b9e49d8-b0f6-4b2a-94bf-b8102334bbbf",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T02:36:40Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/tasks/publish/live/proof.yaml"
         }
       ]

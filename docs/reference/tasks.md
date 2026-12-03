@@ -3,7 +3,7 @@ title: "Tasks"
 description: "How the optional Gateway Tasks extension runs planned coding work in container task copies: the model, deliverables, checks, agent turns, handoffs, review, pull requests, insights, and the outer loop."
 covers:
   - "{spikes/laravel-rust-queue/src/families/conn_tasks/tasks*.rs,apps/gateway/{app/{Data/Tasks/**,Domain/{Tasks,Problems}/**,Infrastructure/Tasks/**,Support/Percentile.php},config/{swamp,task_pull_requests}.php}}"
-  - "{apps/gateway/app/Actions/Tasks/**,.claude/skills,.agents/swamp-upstream/**}"
+  - "{apps/gateway/app/Actions/Tasks/**,.claude/skills,.agents/swamp-upstream/**,spikes/laravel-rust-queue/swamp/tasks/publish/live/observe.py}"
   - "apps/gateway/app/Http/{Requests/Tasks/**,Controllers/Api/{TasksController,TaskGroupsController,TaskPullRequestController,TaskInsightsController,TaskSwampRunsController,AgentThreadsController,TaskQuestionsController}.php}"
   - "apps/gateway/app/Console/Commands/{TaskPullRequestGateCommand,TaskPublishWhenDoneCommand,FileProblemsCommand,TaskInsightsBackfillCommand,TaskInsightsRefreshCommand}.php"
   - "apps/gateway/app/Models/{Task,TaskComment,TaskCheck,TaskQuestion,TaskReviewedCommit,AgentThread,JevDecision,ProblemFingerprint,ProblemCollectorState}.php"
@@ -413,7 +413,7 @@ Top-level tasks track `pr_url`, `pr_number`, `published_commit`, and `published_
 
 Publication targets the Project's default branch and verifies the candidate descends from the synced base.
 
-The optional [signed publication path](/reference/gateway-engine#task-publication-receipt-plan) takes a running copy with a passed check, a stable default head and an existing open draft whose title and normalized body already match. It verifies that the copy added no docs waiver lines to the caller’s body before reusing the draft. The push checks the admitted default head. Settlement verifies the same draft and its pushed head, so a later default-head or body edit does not invalidate the publication.
+The optional [signed publication path](/reference/gateway-engine#task-publication-receipt-plan) takes a running copy with a passed check, a stable default head and an existing open draft whose title and normalized body already match. Draft reuse requires the checked copy to add no docs waiver lines to the body. Orbit refuses changes under `.github/workflows/` with `tasks.publish_workflow_change` and the changed paths. The push checks the admitted default head. Settlement checks the same draft and its pushed head.
 
 ### Published work of a copy
 
