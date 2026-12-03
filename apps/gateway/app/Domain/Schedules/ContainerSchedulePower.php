@@ -5,8 +5,12 @@ declare(strict_types=1);
 namespace App\Domain\Schedules;
 
 use App\Actions\Operations\StartOperationAction;
+use App\Domain\Engine\EngineRun;
 use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\Power\ExecutorPowerIntent;
+use App\Domain\Instances\Power\InstanceSleep;
+use App\Domain\Operations\DirectOperation;
+use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\RustReceiptPlan;
@@ -14,10 +18,80 @@ use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Operation;
 use App\Models\Schedule;
+use App\Support\ValidatedData;
+use Illuminate\Support\Facades\DB;
 
 final readonly class ContainerSchedulePower
 {
     public function __construct(private RustReceiptPlan $receipts, private StartOperationAction $operations) {}
+
+    /** @param array<string, mixed> $result */
+    public function continueBoot(Operation $operation, array $result): bool
+    {
+        if ($operation->status !== OperationStatus::Running || RustReceiptPlan::owns($operation)
+            || $operation->lock_key !== OperationStore::lockKey('instance', $operation->target_id)) {
+            return false;
+        }
+        $runtime = InstanceRuntime::query()->where('instance_id', $operation->target_id)
+            ->where('node_id', $operation->node_id)->first();
+        if ($runtime === null) {
+            return false;
+        }
+        $sleep = Operation::query()->where('target_type', 'instance')->where('target_id', $operation->target_id)
+            ->where('kind', InstanceSleep::Kind)->where('id', '<', $operation->id)
+            ->where(fn ($query) => $query->where('status', OperationStatus::Succeeded)->orWhere('error_code', InstanceSleep::IncompleteFreeze))
+            ->latest('id')->first();
+        if ($sleep === null || ($sleep->input['container_schedule_power'] ?? false) !== true) {
+            return false;
+        }
+        if (Operation::query()->where('target_type', 'instance')->where('target_id', $operation->target_id)
+            ->whereIn('kind', ['instance.wake', 'instance.start'])->where('id', '>', $sleep->id)
+            ->where('status', OperationStatus::Succeeded)->exists()) {
+            return false;
+        }
+        $enabled = Schedule::query()->whereIn('target_type', Instance::morphTypes())->where('target_id', $operation->target_id)
+            ->where('host_node_id', $operation->node_id)->where('trigger', ScheduleTrigger::Container)
+            ->where('desired_timer_state', DesiredTimerState::Enabled)->orderBy('id')->get();
+        if ($enabled->isEmpty()) {
+            return false;
+        }
+        $steps = ['check-running' => [
+            'action' => 'incus.instance.read',
+            'input' => ['project' => $runtime->incus_project, 'name' => $runtime->container_name, 'timeout_seconds' => 5],
+            'expect' => ['state' => 'present', 'status' => 'Running'],
+        ]];
+        foreach ($enabled as $index => $schedule) {
+            $steps['timer-'.$index] = RustContainerSchedule::timerStep(
+                $runtime->incus_project, $runtime->container_name, 'orbit-schedule-'.$schedule->id.'.timer', true, true);
+        }
+        $runtime->update(['power_state' => InstanceRuntimePowerState::Running]);
+        $this->receipts->bindContainerRearm($operation, $steps, $result);
+
+        return true;
+    }
+
+    public function settleBoot(Operation $operation): ?Operation
+    {
+        return DB::transaction(function () use ($operation): ?Operation {
+            $current = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            if ($current->status->terminal()) {
+                return null;
+            }
+            $state = $current->state ?? [];
+            $result = ValidatedData::object($state['container_schedule_rearm']);
+            $engine = ValidatedData::object($state['engine']);
+            $outcome = ValidatedData::object($engine['receipt_outcome']);
+            $run = new EngineRun($current->id, [], ValidatedData::integer($engine['started_ms']), ValidatedData::integer($engine['finished_ms']));
+            $status = ValidatedData::string($outcome['status']);
+
+            return app(DirectOperation::class)->project($current, [...$run->times(), 'status' => $status,
+                'error_code' => match (true) {
+                    $status === 'succeeded' => null,
+                    ($outcome['timed_out'] ?? false) === true => 'operation.timed_out',
+                    default => 'schedule.activation_failed',
+                }], $result);
+        });
+    }
 
     /** @param array<string,mixed> $input */
     public function admit(string $action, Instance $instance, InstanceRuntime $runtime, array $input, ?string $caller, ?string $requestId): ?Operation

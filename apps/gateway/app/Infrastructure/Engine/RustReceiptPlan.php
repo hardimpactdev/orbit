@@ -69,6 +69,18 @@ final readonly class RustReceiptPlan
         $this->bindSteps($operation, $steps, null);
     }
 
+    /**
+     * Continue a verified native boot under its existing Operation fence.
+     *
+     * @param  array<string, array<string, mixed>>  $steps
+     * @param  array<string, mixed>  $result
+     */
+    public function bindContainerRearm(Operation $operation, array $steps, array $result): void
+    {
+        $operation->state = [...($operation->state ?? []), 'container_schedule_rearm' => $result];
+        $this->bindSteps($operation, $steps, null);
+    }
+
     /** A native parent remains bound to its Swamp run when its member takes signed steps.
      * @param  array<string, array<string, mixed>>  $steps
      */
@@ -111,7 +123,7 @@ final readonly class RustReceiptPlan
         $state['engine'] = [
             'owner' => 'rust', 'start_pending' => true, 'admitted_ms' => $now, 'budget_seconds' => $seconds,
             'deadline_ms' => $deadline,
-            ...($nativeRun === null ? [] : ['started_ms' => $now]),
+            ...($operation->status === OperationStatus::Running ? ['started_ms' => $now] : []),
             'receipt_plan' => ['kind' => $operation->kind, 'fence' => $operation->lock_key, 'steps' => $steps,
                 ...($nativeRun === null ? [] : ['native_run' => $nativeRun])],
         ];

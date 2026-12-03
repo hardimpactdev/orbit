@@ -153,7 +153,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                     vec![json!(engine::now()), json!(engine::now()), state.clone()],
                 )
                 .await?;
-            } else if plan["native_run"].is_string() && state["engine"]["start_pending"] == true {
+            } else if state["engine"]["start_pending"] == true {
                 state["engine"]["start_pending"] = json!(false);
                 engine::change(&mut tx, id, false, "state=?", vec![state.clone()]).await?;
             }

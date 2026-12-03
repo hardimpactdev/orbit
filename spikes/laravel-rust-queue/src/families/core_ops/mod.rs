@@ -97,6 +97,12 @@ pub(crate) fn container_schedule_plan(kind: &str, input: &str, state: &serde_jso
             .is_ok_and(|input| input["container_schedule"] == true)
 }
 
+pub(crate) fn container_schedule_rearm_plan(kind: &str, state: &serde_json::Value) -> bool {
+    matches!(kind, "instance.wake" | "instance.start")
+        && state["container_schedule_rearm"].is_object()
+        && state["engine"]["receipt_plan"]["kind"] == kind
+}
+
 pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
     process_lifecycle::HANDLER,
     schedule_install::ENGINE,
@@ -129,7 +135,20 @@ pub(crate) fn host_control(kind: &str) -> bool {
 mod container_schedule_dispatch_tests {
     use serde_json::json;
 
-    use super::container_schedule_plan;
+    use super::{container_schedule_plan, container_schedule_rearm_plan};
+
+    #[test]
+    fn a_completed_native_boot_routes_only_its_bound_rearm_to_the_container_handler() {
+        for kind in ["instance.wake", "instance.start"] {
+            let mut state = json!({"engine": {"receipt_plan": {"kind": kind}}});
+            assert!(!container_schedule_rearm_plan(kind, &state));
+            state["container_schedule_rearm"] = json!({"power_state":"running"});
+            assert!(container_schedule_rearm_plan(kind, &state));
+            state["engine"]["receipt_plan"]["kind"] = json!("instance.sleep");
+            assert!(!container_schedule_rearm_plan(kind, &state));
+            assert!(!container_schedule_rearm_plan("instance.sleep", &state));
+        }
+    }
 
     #[test]
     fn only_a_bound_container_schedule_uses_the_container_handler() {
