@@ -491,13 +491,13 @@ describe('publication', function (): void {
             ->and(profile_event_key($this->desktop))->not->toBe($desktop);
     });
 
-    it('sends the launch attachment write and the drop of a destroyed Instance\'s threads once each', function (): void {
-        $server = ConnEnvironment::query()->create([
+    it('sends an attachment write and the drop of a destroyed Instance\'s threads once each', function (): void {
+        ConnEnvironment::query()->create([
             'environment_id' => 'env-gone', 'label' => 'env-gone', 'url' => 'http://10.44.0.30:3773', 'node_id' => $this->beast->id,
             'admin_session' => 'admin-token', 'admin_session_expires_at' => Carbon::now()->addDays(30), 'registered_at' => Carbon::now(),
         ]);
-        app(ApplyConnProfileSectionsAction::class)->execute($this->profile, null,
-            ['attachedThreads' => ['schema' => 1, 'threads' => [['environmentId' => 'env-gone', 'threadId' => 't-1']]]], launchEnvironment: $server);
+        app(ApplyConnProfileSectionsAction::class)->execute($this->profile, $this->phone,
+            ['attachedThreads' => ['schema' => 1, 'threads' => [['environmentId' => 'env-gone', 'threadId' => 't-1']]]]);
         expect(collect(profile_events_sent())->pluck('payload.version')->all())->toBe([2, 2]);
 
         DB::transaction(fn () => app(ConnAttachedThreads::class)->drop(['env-gone']));

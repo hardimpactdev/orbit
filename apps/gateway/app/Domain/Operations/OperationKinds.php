@@ -22,7 +22,6 @@ final readonly class OperationKinds
         'websocket.app_destroy' => ['executor' => 'gateway'],
         'websocket.app_rotate' => ['executor' => 'gateway'],
         'proof.run' => ['executor' => 'gateway'],
-        self::ConnLaunch => ['executor' => 'gateway'],
         'executor.proof' => ['executor' => 'gateway'],
         'executor.power_proof' => ['executor' => 'gateway'],
         'instance.fleet' => ['executor' => 'gateway'],
@@ -59,20 +58,10 @@ final readonly class OperationKinds
 
     public const string ProofRun = 'proof.run';
 
-    public const string ConnLaunch = 'conn.launch';
-
-    public const string ConnLaunchInspect = 'conn.launch_inspect';
-
-    public const string ConnLaunchDispatch = 'conn.launch_dispatch';
-
     /** The exact native Operations each v1 Gateway coordinator can admit later, including cancellation and recovery. */
     public const array CoordinatorChildren = [
         self::ProofRun => ['proof.command' => 1],
-        self::ConnLaunch => [self::ConnLaunchInspect => 1, self::ConnLaunchDispatch => 1, 'instance.create' => 1,
-            'instance.wake' => 1, 'instance.start' => 1, 'instance.complete' => 1, 'instance.sleep' => 1, 'instance.destroy' => 1],
     ];
-
-    public const array PrivateConnKinds = [self::ConnLaunch, self::ConnLaunchInspect, self::ConnLaunchDispatch];
 
     public const string ProofVerify = 'proof.verify';
 

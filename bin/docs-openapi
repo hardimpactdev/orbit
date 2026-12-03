@@ -843,15 +843,10 @@ SUMMARIES = {
     'conn:environment:renew': "Renew the Gateway's session on an Instance's T3 server",
     'conn:environment:unregister': 'Unregister a host T3 server',
     'conn:environment:session': "Read the calling Node's held session on a container T3 server",
-    'conn:environment:restart': "Restart an idle container T3 server so that it shows its machine name",
-    'conn:node:environments:restart': "Restart each idle container T3 server on a Node that does not show its machine name",
     'conn:environment:list': 'List T3 servers', 'conn:environment:register': 'Register a T3 server',
     'conn:project:branches': 'List a Conn Project’s remote branches',
     'conn:instance:name:check': 'Check a proposed clone name',
     'conn:project:list': 'List reachable Projects and clone readiness', 'conn:instance:create': "Create a thread's clone",
-    'conn:launch:create': 'Admit a durable Conn launch', 'conn:launch:list': 'List visible Conn launches',
-    'conn:launch:show': 'Read a Conn launch', 'conn:launch:cancel': 'Cancel a Conn launch before handoff',
-    'conn:launch:retry': 'Retry launch recovery or application completion',
     'conn:operation:show': 'Show a Conn operation', 'conn:operation:cancel': 'Cancel a Conn operation', 'conn:pairing:show': 'Read a one-time pairing URL',
     'conn:pairing:list': 'List pairings on a T3 server', 'conn:pairing:create': 'Mint a pairing link', 'conn:pairing:revoke': "Revoke a Node's sessions on a T3 server",
     'conn:thread:list': 'List the thread index of registered Conn servers', 'conn:thread:record': 'Record a thread Conn started',
@@ -1020,8 +1015,6 @@ DESCRIPTIONS = {
     'conn:instance:name:check': 'Requires node access to the ready container default, as conn:instance:create does. Checks a proposed clone name without reserving it or writing any row. Returns name, available, reason (null, taken, invalid, default or domain_invalid), and the domain preview (null for invalid names, non-web Projects or no usable TLD). A generated domain over the live CSR common-name limit of 64 characters, over 253 characters in total, or with a label over 63 answers domain_invalid; create refuses it with route.domain_invalid before starting an Operation. Every Instance row in the Project holds its name, including the caller\'s own, pending creates and removals. Unavailable names answer 200; malformed query fields answer validation.failed (422). A Project without a ready default answers instance.default_missing (409).',
     'conn:instance:create': 'Requires node access to the Node of the Project\'s default Instance. Admits instance.create of a clone named `name` on that Node, as instance:create does, and returns the Operation (202) whose target_id is the new Instance. Follow it with conn:operation:show. The same name again resumes the caller\'s own clone; a name another device\'s create holds returns `instance.name_taken` (409). A name that resolves to `default` returns `validation.failed` (422); a Project without a ready container default returns `instance.default_missing` (409). Optional branch is a closed object: mode new requires from; mode existing requires name. One credentialed remote-head read shares ten seconds with credentials, before reservation. Refusals: branch.in_use (409; details.instance or {} when hidden); branch.not_found (422; details.field branch.name or branch.from); branch.exists (422; details.field name and details.branch); source.head_unavailable (502). Explicit results add branch and base_branch (null for existing). Dependencies and build come from the default seed; no setup reruns. Omit branch to preserve installed-client behavior with no remote admission read.',
     'conn:pairing:list': 'Requires node access to the Node that registered the server. Lists the pairing links the Gateway minted on one T3 server for devices, newest first, with the Node and revocation time of each. Optional include_held accepts 1, true, 0 or false: true adds the pairings the Gateway holds sessions for, and each row then has held.',
-    'conn:environment:restart': 'Requires enabled Conn and node access to the Node that serves the Instance. Reads the T3 label at once and, when it is not `<instance>.<project slug>`, the threads with the Gateway admin session; admits one conn.environment_restart only when no run works and no runtime request is pending. Always 200 with one answer in `restarts`: restarting (with operation_id; follow operation:show), current, busy, skipped or failed. See /cli/conn/environment-restart.',
-    'conn:node:environments:restart': 'Requires enabled Conn and node access to the Node. The same answer as conn:environment:restart for each container Instance on the Node, by Instance ID. Labels are read at once; each Instance is read right before its own admission. At most four restarts a call (later ones answer skipped next_run), and Instances left after 120 seconds answer skipped deadline. Always 200. See /cli/conn/node-environments-restart.',
     'conn:environment:session': 'Requires enabled Conn and node access to the Node that serves the T3 server, else `node_access.required` (403). Only for the T3 server of a container Instance. Returns the calling Node\'s held session with 200 at once, with no Operation: environment_id, url, pairing_id, token_type Bearer, access_token and expires_at, with Cache-Control no-store. The client presents access_token as its bearer to url directly. Without a held session it admits one conn.session_hold, in which the Gateway mints a pairing link with its admin session and redeems it on T3\'s pairing endpoint, and returns that Operation with 202; concurrent first reads return the same Operation. Follow conn:operation:show, then read again. It ignores Idempotency-Key, so a repeated read answers the current state. Refusals: conn.environment_not_instance, conn.environment_asleep (no held session while the Instance sleeps), conn.session_expired, instance.removal_conflict (409). On a 401 from the server, read again.',
     'conn:thread:list': 'Requires node access to at least one Node. Lists threads on registered host and container servers whose Node the caller can access, as conn:environment:list filters them. Optional `project` and `instance` (positive IDs) narrow the results. A host row has no `instance_id`; its `project_id` is its Conn filing, or null for General. `classification` holds the librarian’s result, or null if no decision was made. The API exposes no message text. `meta.environments` lists every covered server with `power_state`, `read_at` and `read_error`. Only an `instance` list reads one server through first, for at most 0.5 seconds, while ORBIT_CONN_THREAD_INDEX_POLL is on, the server runs, and its last read is more than 10 seconds old. See /reference/conn#thread-index.',
     'conn:thread:record': 'Requires node access to the Node that serves the Conn server, else `node_access.required` (403). Records a thread on a registered host or container server, so the index lists it before the next read. `thread_id` is the server’s thread ID, up to 255 characters. `title` is cut to 255 characters. Answers 201 for a new row and 200 on a repeat, which updates the title. The row’s state stays null until the Gateway reads the server.',
@@ -1974,59 +1967,6 @@ def closed_object(properties):
     return {'type': 'object', 'additionalProperties': False, 'required': list(properties), 'properties': properties}
 
 
-def conn_model_selection_schema():
-    return {
-        'type': 'object',
-        'additionalProperties': False,
-        'required': ['model'],
-        'properties': {
-            'model': {'type': 'string', 'minLength': 1, 'pattern': r'\S'},
-            'instanceId': {'type': 'string', 'pattern': r'^[a-zA-Z][a-zA-Z0-9_-]{0,63}$(?![\s\S])'},
-            'provider': {'type': 'string', 'pattern': r'^[a-zA-Z][a-zA-Z0-9_-]{0,63}$(?![\s\S])'},
-            'options': {'oneOf': [
-                {'type': 'null'},
-                {'type': 'object', 'additionalProperties': True},
-                {'type': 'array', 'items': closed_object({
-                    'id': {'type': 'string', 'minLength': 1, 'pattern': r'\S'},
-                    'value': {'oneOf': [{'type': 'boolean'}, {'type': 'string', 'minLength': 1, 'pattern': r'\S'}]},
-                })},
-            ]},
-        },
-    }
-
-
-def conn_launch_snapshot():
-    number = {'type': 'integer', 'minimum': 1}
-    nullable_number = {'type': ['integer', 'null'], 'minimum': 1}
-    text = {'type': 'string'}
-    nullable_text = {'type': ['string', 'null']}
-    uuid = {'type': 'string', 'format': 'uuid'}
-    timestamp = {'type': ['string', 'null'], 'format': 'date-time'}
-    stage = closed_object({
-        'status': {'type': 'string', 'enum': ['pending', 'running', 'succeeded', 'failed', 'cancelled', 'skipped']},
-        'started_at': timestamp, 'finished_at': timestamp,
-        'error': {'oneOf': [{'type': 'null'}, closed_object({'code': text, 'detail': text})]},
-    })
-    action = closed_object({'available': {'type': 'boolean'}, 'reason': nullable_text, 'requires': nullable_text})
-    thread = closed_object({'environment_id': text, 'project_id': text, 'thread_id': uuid, 'message_id': uuid,
-                            'model_selection': {**conn_model_selection_schema(), 'additionalProperties': True}, 'accepted_at': {'type': 'string', 'format': 'date-time'}})
-    return closed_object({
-        'id': number, 'kind': {'type': 'string', 'const': 'conn.launch'},
-        'status': {'type': 'string', 'enum': ['queued', 'running', 'waiting', 'succeeded', 'failed', 'cancelled', 'interrupted']},
-        'created_at': timestamp, 'started_at': timestamp, 'finished_at': timestamp, 'cancel_requested': {'type': 'boolean'},
-        'poll_after_seconds': {**nullable_number, 'description': 'Continue polling while set, even if the thread is ready.'},
-        'error_code': nullable_text, 'launch_id': uuid, 'profile_id': number, 'project_id': number,
-        'instance_id': nullable_number, 'workspace_id': nullable_text, 'target_node_id': number, 'initiator_node_id': number,
-        'source': {'type': 'string', 'enum': ['web', 'mobile']},
-        'phase': {'type': 'string', 'enum': ['preparing', 'dispatching', 'publishing', 'ready', 'needs_retry', 'cancelling', 'cancelled']},
-        'stages': closed_object({key: stage for key in ('workspace_server', 'first_message', 'publication', 'application_preview', 'cleanup')}),
-        'readiness': closed_object({key: {'type': ['boolean', 'null']} for key in ('workspace_server', 'first_message', 'application_preview')}),
-        'actions': closed_object({key: action for key in ('cancel', 'retry_launch', 'retry_application')}),
-        'children': closed_object({f'{role}_operation_id': nullable_number for role in ('create', 'wake', 'completion', 'destroy')}),
-        'thread': {'oneOf': [{'type': 'null'}, thread]},
-    })
-
-
 def register_conn_schemas():
     text = {'type': 'string'}
     nullable_text = {'type': ['string', 'null']}
@@ -2219,7 +2159,6 @@ def register_conn_schemas():
     }
 
 
-components['ConnLaunchSnapshot'] = conn_launch_snapshot()
 register_conn_schemas()
 
 
@@ -2530,8 +2469,6 @@ for route in sorted(routes, key=lambda r: (r['uri'], r['method'])):
             sch, desc = {'type': 'integer', 'minimum': 1}, 'Numeric Project Document entry ID.'
         if p == 'operation' and route['name'] == 'websocket:operation:show':
             sch, desc = {'type': 'string', 'format': 'uuid'}, 'WebSocket registry operation UUID.'
-        if p == 'operation_id' and route['name'].startswith('conn:launch:'):
-            sch, desc = {'type': 'integer', 'minimum': 1}, 'Numeric Conn launch Operation ID.'
         if p == 'instance' and env_route:
             sch, desc = ENV_INSTANCE
         op['parameters'].append({'name': p, 'in': 'path', 'required': True, 'schema': sch, 'description': desc})
@@ -2696,27 +2633,9 @@ for route in sorted(routes, key=lambda r: (r['uri'], r['method'])):
             'description': 'Required claim idempotency key (`drive:<TASK_ID>` or `drive:<key>`).',
             'example': 'drive:42',
         })
-    if route['name'] == 'conn:launch:create' and body_schema:
-        props = body_schema['properties']
-        op['parameters'].append({'name': 'Idempotency-Key', 'in': 'header', 'required': True, 'schema': props.pop('Idempotency-Key'),
-                                 'description': 'Stable launch UUID scoped to the initiating Node.'})
-        body_schema['required'].remove('Idempotency-Key')
-        props['prompt'].update({'minLength': 1, 'writeOnly': True})
-        props['model_selection'] = conn_model_selection_schema()
-        selectors = props['target']['properties']
-        branch = {'type': 'string', 'minLength': 1, 'maxLength': 255}
-        new_target = closed_object({'kind': {'type': 'string', 'const': 'new'}, 'name': selectors['name'], 'branch': {'oneOf': [
-            {'type': 'null'},
-            closed_object({'mode': {'type': 'string', 'const': 'new'}, 'from': branch}),
-            closed_object({'mode': {'type': 'string', 'const': 'existing'}, 'name': branch}),
-        ]}})
-        new_target['required'].remove('branch')
-        props['target'] = {'oneOf': [new_target, closed_object({'kind': {'type': 'string', 'const': 'existing'}, 'instance_id': {'type': 'integer', 'minimum': 1}})]}
-    if route['name'] == 'conn:launch:retry':
-        body_schema = closed_object({'target': {'type': 'string', 'enum': ['launch', 'application']}})
     BODYLESS_OUTCOME_3 = {
         'conn:environment:renew', 'conn:environment:cleanup', 'conn:instance:complete',
-        'conn:operation:cancel', 'conn:reservation:create', 'conn:launch:cancel', 'instance:wake',
+        'conn:operation:cancel', 'conn:reservation:create', 'instance:wake',
     }
     if route['name'] in BODYLESS_OUTCOME_3:
         body_schema = None
@@ -2917,14 +2836,6 @@ for route in sorted(routes, key=lambda r: (r['uri'], r['method'])):
                 components['AdoptedTool'] = {'allOf': [ref('ToolData'), {'type': 'object', 'required': ['agent'], 'properties': {
                     'agent': {'oneOf': [ref('NodeAgentData'), {'type': 'null'}], 'description': 'The agent liveness; while it is offline the answer is possibly outdated. Null on a Node without an observing agent.'}}}]}
             responses['201'] = envelope({'$ref': '#/components/schemas/AdoptedTool'}, "Recorded at once from the Node agent's latest `packages` fact; no task runs.")
-        elif route['name'] in ('conn:environment:restart', 'conn:node:environments:restart'):
-            restart = {'type': 'object', 'required': ['instance_id', 'instance', 'answer', 'reason', 'operation_id'], 'additionalProperties': False, 'properties': {
-                'instance_id': {'type': 'integer'}, 'instance': {'type': 'string'},
-                'answer': {'type': 'string', 'enum': ['restarting', 'current', 'busy', 'skipped', 'failed']},
-                'reason': {'type': ['string', 'null'], 'description': 'busy: t3_working, conn_operation or a refusal code; skipped: frozen, stopped, no_t3, t3_unreadable, deadline or next_run; failed: an error code.'},
-                'operation_id': {'type': ['integer', 'null'], 'description': 'The conn.environment_restart Operation of a restarting answer, or the failed one of a failed dispatch.'}}}
-            responses['200'] = envelope({'type': 'object', 'required': ['restarts'], 'additionalProperties': False, 'properties': {'restarts': {'type': 'array', 'items': restart}}},
-                'One answer per Instance; a restarting answer names its Operation, whose result says restarted, skipped or failed.')
         elif route['name'] == 'conn:environment:session':
             responses['200'] = envelope(ref('ConnHeldSessionData'), "The calling Node's held session; no Operation runs. Cache-Control: no-store.")
             responses['202'] = envelope(ref('OperationData'), 'Accepted conn.session_hold, or the open one of this Node. Follow conn:operation:show, then read again.')
@@ -3000,23 +2911,6 @@ for route in sorted(routes, key=lambda r: (r['uri'], r['method'])):
         responses['200'] = envelope(receipt, 'The Gateway already recorded this `event_id`; nothing changed.')
         responses['202'] = envelope(receipt, 'Recorded the event and queued its push.')
         responses['429'] = error_response('More than 120 events in a minute for this server (`conn.attention_rate_limited`); `details.retry_after` names the seconds to wait.')
-    if route['name'].startswith('conn:launch:'):
-        data = ref('ConnLaunchSnapshot')
-        if route['name'] == 'conn:launch:list':
-            data = {'type': 'array', 'items': data}
-        if method == 'post':
-            responses.pop('200', None)
-            responses['202'] = envelope(data, 'Accepted. Follow the launch snapshot.')
-        else:
-            responses['200'] = envelope(data, 'Launch progress visible through the current profile and target Node access.')
-        if route['name'] != 'conn:launch:list':
-            responses['404'] = error_response('No visible launch or target matches the request.')
-        if route['name'] == 'conn:launch:create':
-            responses['409'] = error_response('The expected device or profile changed (`conn.launch_scope_changed`), or the key has a different request (`operation.idempotency_conflict`). The Instance name or target may also be unavailable.')
-        elif route['name'] == 'conn:launch:cancel':
-            responses['409'] = error_response('The T3 handoff is committed (`conn.launch_handoff_committed`), or cancellation is unavailable.')
-        elif route['name'] == 'conn:launch:retry':
-            responses['409'] = error_response('The action cannot retry this work (`conn.launch_retry_unavailable`). `error.details.requires` names a known unmet prerequisite.')
     if route['name'] == 'conn:project:branches':
         meta = responses['200']['content']['application/json']['schema']['properties']
         meta['meta'] = {'allOf': [{'$ref': '#/components/schemas/Meta'}, {'type': 'object', 'properties': {'pull_requests_unavailable': {'type': 'boolean', 'description': 'True when the bounded GitHub PR read failed or exceeded 500 open requests; all pull_request fields are null.'}}, 'required': ['pull_requests_unavailable']}]}

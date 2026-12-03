@@ -17,7 +17,6 @@ use App\Domain\Nodes\NodeAccessRemovalTransactionHook;
 use App\Domain\Nodes\NodeRemovalHook;
 use App\Domain\Operations\DirectOperationContribution;
 use App\Domain\Operations\OperationRecordCoordinator;
-use App\Domain\Operations\OperationSecretSource;
 use App\Domain\RoutedClients\RoutedClientApply;
 use App\Infrastructure\Gateway\GatewayQueueRedis;
 use App\Providers\ExtensionServiceProvider;
@@ -34,8 +33,6 @@ use Orbit\Extensions\Conn\Console\ShowConnPushCredentialsCommand;
 use Orbit\Extensions\Conn\Domain\ConnAgentActivity;
 use Orbit\Extensions\Conn\Domain\ConnDirectOperations;
 use Orbit\Extensions\Conn\Domain\ConnInstanceLifecycle;
-use Orbit\Extensions\Conn\Domain\ConnLaunchDispatchSource;
-use Orbit\Extensions\Conn\Domain\ConnLaunchSettlement;
 use Orbit\Extensions\Conn\Domain\ConnNodeAccessRemoval;
 use Orbit\Extensions\Conn\Domain\ConnNodeRemoval;
 use Orbit\Extensions\Conn\Domain\ConnProviderStarts;
@@ -86,10 +83,7 @@ final class ConnServiceProvider extends ExtensionServiceProvider
 
     public function register(): void
     {
-        $this->mergeConfigFrom(__DIR__.'/../config/launch.php', 'conn_launch');
         $this->contribute(DirectOperationContribution::class, ConnDirectOperations::class);
-        $this->contribute(OperationSecretSource::class, ConnLaunchDispatchSource::class);
-        $this->contribute(OperationRecordCoordinator::class, ConnLaunchSettlement::class);
         // Reserved clones that nobody finalized expire and are destroyed (/reference/conn#reserve-a-clone).
         $this->contribute(OperationRecordCoordinator::class, ConnReservations::class);
         $this->contribute(ActivityInputRedaction::class, ConnActivityInputRedaction::class);
