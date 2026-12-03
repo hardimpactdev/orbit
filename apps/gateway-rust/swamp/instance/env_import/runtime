@@ -269,6 +269,7 @@ services)
 act)
     echo admission >stage
     suffix=environment/import data='{"replace":false}'
+    if [[ -f $base/native-plan ]]; then data='{"replace":true}'; fi
     if [[ $case_name == run_steps ]]; then
         suffix=setup data='{}'
     elif [[ $case_name == sync_environment ]]; then
@@ -309,7 +310,7 @@ act)
     attempts=75
     if [[ $case_name == php_index ]]; then attempts=375; fi
     for ((i=0;i<attempts;i++)); do
-        if [[ $owner == php ]]; then php "$base/fixture.php" "$base" settle; fi
+        if [[ $owner == php || -f $base/native-plan ]]; then php "$base/fixture.php" "$base" settle; fi
         api --fail "http://127.0.0.1:18431/api/v1/operations/$id" >terminal.json
         status=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["status"])' <terminal.json)
         if [[ $status == succeeded ]]; then
@@ -336,6 +337,7 @@ act)
                         probe 422 invalid --data '{"replace":"1"}' "$url"
                         tool=env-import
                         arguments='{"instance":"1","replace":false}'
+                        if [[ -f $base/native-plan ]]; then arguments='{"instance":"1","replace":true}'; fi
                         ;;
                     run_steps)
                         probe 404 invalid --data '{}' http://127.0.0.1:18431/api/v1/instances/999/setup

@@ -76,6 +76,10 @@ if [[ ${MIG_INSTANCE_REVERB:-0} == 1 ]]; then
 fi
 orbit tee "$base/proof.yaml" <"$proof" >/dev/null
 printf '%s\n' "$case_name" "$owner" "$workflow" | orbit tee "$base/case" >/dev/null
+if [[ ${MIG_INSTANCE_NATIVE:-0} == 1 ]]; then
+    [[ $case_name == env_import || $case_name == run_steps ]]
+    orbit touch "$base/native-plan"
+fi
 if [[ $case_name == run_steps ]]; then
     orbit tee "$base/setup-fixture.php" <"$here/../run_steps/fixture.php" >/dev/null
 elif [[ $case_name == sync_environment ]]; then

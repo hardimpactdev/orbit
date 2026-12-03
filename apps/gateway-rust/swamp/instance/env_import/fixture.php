@@ -26,6 +26,7 @@ function requireFact(bool $condition, string $check): void
 
 requireFact(config('database.default') === 'sqlite' && config('database.connections.sqlite.database') === $base.'/gateway.sqlite', 'private_database');
 [, $owner] = file($base.'/case', FILE_IGNORE_NEW_LINES);
+$sealed = $owner === 'rust' && ! is_file($base.'/native-plan');
 if ($phase === 'bus-keys') {
     requireFact($owner === 'rust', 'rust_bus');
     $account = NatsCredentials::newSeed();
@@ -85,6 +86,9 @@ if ($phase === 'seed') {
     DB::table('instances')->insert(['id' => 1, 'project_id' => 1, 'node_id' => 2, 'name' => 'proof-instance',
         'checkout_path' => $base.'/checkout', 'branch' => 'main', 'source_is_laravel' => false, 'status' => 'active', 'provisioning_step' => 'active']);
     InstanceEnvironmentValue::query()->create(['instance_id' => 1, 'env_key' => 'PROOF_EXISTING', 'env_value' => $old]);
+    if (is_file($base.'/native-plan')) {
+        InstanceEnvironmentValue::query()->create(['instance_id' => 1, 'env_key' => 'PROOF_IMPORTED', 'env_value' => $old]);
+    }
     touch($base.'/seeded');
     return;
 }
@@ -124,7 +128,7 @@ $terminal = file_get_contents($base.'/terminal.json');
 $data = json_decode($terminal, true, flags: JSON_THROW_ON_ERROR)['data'];
 $operation = Operation::query()->sole();
 $run = $operation->state['swamp_run_id'] ?? '';
-requireFact($owner === 'rust' ? $run === 'engine-'.$operation->id
+requireFact($sealed ? $run === 'engine-'.$operation->id
     : preg_match('/\A[a-f0-9-]{36}\z/', $run) === 1, 'product_run');
 requireFact($data['id'] === $operation->id && $data['kind'] === 'instance.env_import' && $data['status'] === 'succeeded' && $data['target_id'] === 1, 'terminal_identity');
 $checkout = $base.'/checkout/.env';
@@ -133,7 +137,7 @@ $rows = InstanceEnvironmentValue::query()->where('instance_id', 1)->get()->keyBy
 $privateVault = $base.'/source/swamp/.swamp/secrets/local_encryption/orbit-control-inputs';
 $checks = [
     'public_result_matches' => $data['result'] === ['instance_id' => 1, 'operation' => 'import', 'changed' => true, 'key_count' => 2],
-    'vault_copy_absent' => ($owner === 'rust' || is_file($privateVault.'/.key'))
+    'vault_copy_absent' => ($sealed || is_file($privateVault.'/.key'))
         && glob($privateVault.'/*.enc') === [],
 
     'owned_regular_file' => is_file($checkout) && ! is_link($checkout) && fileowner($checkout) === posix_geteuid(),
@@ -147,8 +151,13 @@ require $base.'/public-checks.php';
 if ($owner === 'rust') {
     $replay = json_decode(file_get_contents($base.'/replay.json'), true, flags: JSON_THROW_ON_ERROR)['data'];
     $checks += publicInstanceChecks($base, $operation, 'instance.env_import', 'environment/import', 'validation.failed');
-    $outcome = $operation->state['engine']['instance_outcome'] ?? [];
     $checks['idempotent_replay'] = $replay['id'] === $operation->id;
+    if (! $sealed) {
+        $checks['native_operation_froze_replace'] = $operation->input['replace'] === true && ! isset($operation->state['engine']);
+    }
+}
+if ($sealed) {
+    $outcome = $operation->state['engine']['instance_outcome'] ?? [];
     $checks['owner_bound_at_public_admission'] = ($operation->state['engine']['owner'] ?? null) === 'rust'
         && ($operation->state['engine']['instance_plan'] ?? null) === 'instance.env_import.host';
     $checks['guarded_read_confirmed'] = ($outcome['read_orders'] ?? null) === 2
@@ -163,7 +172,7 @@ echo json_encode([
     'product_run_id' => $run,
     'http_status' => 202,
     'public_result' => $data['result'],
-    ...($owner === 'rust' ? ['point_reads' => $outcome['read_orders']] : []),
+    ...($sealed ? ['point_reads' => $outcome['read_orders']] : []),
     'accepted_to_terminal_ms' => (int) file_get_contents($base.'/terminal.ms') - (int) file_get_contents($base.'/accepted.ms'),
     'checks' => $checks,
     ...(is_file($base.'/reverb-runtime') ? ['reverb' => instanceReverbProof($base, $operation)] : []),
