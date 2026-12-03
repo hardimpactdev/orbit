@@ -82,7 +82,7 @@ final readonly class RustAiRouterTaskGuardAdmission
 
         $rules = $this->guard->rules($node);
         $steps = [];
-        $reload = ['action' => 'systemd.manager.ensure', 'input' => ['reloaded' => true, 'budget_ms' => 30_000]];
+        $reload = ['action' => 'systemd.manager.ensure', 'input' => ['reloaded' => true, 'force' => true, 'budget_ms' => 30_000]];
         if ($remove) {
             $steps += [
                 'withdraw-allow' => $this->rule($rules['allow']->shape, remove: true),
