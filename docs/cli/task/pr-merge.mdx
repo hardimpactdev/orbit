@@ -1,10 +1,10 @@
 ---
 title: "task:pr-merge"
 sidebarTitle: "task:pr-merge"
-description: "Squash-merge the pull request of an external task group once the gate holds. API and MCP only."
+description: "Enqueue or squash-merge the pull request of an external task group once the gate holds. API and MCP only."
 ---
 
-Merge the published pull request of an external task group straight into its base branch with a squash merge. The Gateway first reads the PR, its checks and its reviews with read-only tokens and checks the gate: in manual mode, the configured reviewer's latest review must approve the exact head. It then mints a fresh write token. Swamp merges with the expected head SHA, so a moved head refuses. This is the merge step of [stage 4 of the command development pipeline](/reference/command-development-pipeline#4-pr-and-ci). There is no merge queue and no GitHub auto-merge. See [Ready and merge a task pull request](/reference/tasks#ready-and-merge-a-task-pull-request).
+Merge the published pull request of an external task group into its base branch. The Gateway reads the pull request, its checks, its reviews, and the effective GitHub rulesets for the pull request's actual base branch with read-only tokens. In manual mode, the configured reviewer's latest review must approve the exact head (or a carried approval in its validated chain). When the base branch requires a `SQUASH` merge queue, Orbit enqueues the approved head with GitHub's GraphQL `enqueuePullRequest` mutation using `expectedHeadOid` and tracks the pending queue entry until GitHub confirms the merge. Only when a full paginated ruleset read confirms no merge queue is required does Orbit send a direct SHA-bound squash merge (`PUT .../merge` with `merge_method=squash` and `sha`). This is the merge step of [stage 4 of the command development pipeline](/reference/command-development-pipeline#4-pr-and-ci). See [Ready and merge a task pull request](/reference/tasks#ready-and-merge-a-task-pull-request).
 
 Orbit never merges the pull request of a group whose workspace is a [task copy](/reference/tasks#task-copy): the command refuses it with `tasks.copy_pr_no_merge` before any GitHub read, and a person merges it on GitHub. See [No merge](/reference/tasks#no-merge).
 
@@ -16,14 +16,34 @@ curl -X POST "$GATEWAY/api/v1/tasks/42/pr-merge" \
   -d '{"head_sha": "9f3c0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b"}'
 ```
 
-The route needs a Node with an access grant to the Gateway and a required `Idempotency-Key`. The reply is `202` with the task; follow it with `operation:show` until it ends. A refusal at admission starts no task, so a caller can call the command again every few seconds until the approval arrives. That is the short poll: the Gateway has no webhooks.
+The route needs a Node with an access grant to the Gateway and a required `Idempotency-Key`. The reply is `202` with the Operation; follow it with `operation:show`, which reports the stored Operation status until it ends. A refusal at admission starts no Operation, so a caller can call the command again every few seconds until the approval arrives. That is the short poll: the Gateway has no webhooks.
 
 | Input | Meaning |
 | --- | --- |
 | `group` | The numeric ID of an open external task group with a published, open pull request that is out of draft. |
 | `head_sha` | The full SHA of the pull request head that was approved. A different head refuses the step. |
 
-A merge conflict with the base branch refuses the merge. The author rebases, which reruns CI and the proof, and the gate starts again.
+## Base-branch merge-queue detection
+
+At admission, the Gateway reads every page of the effective GitHub rulesets for the pull request's actual base branch, including non-default base branches.
+
+- **Required `SQUASH` merge queue:** Orbit reads the pull request's current merge-queue entry. If the admitted head is already queued, Orbit adopts that entry into a `waiting` Operation and durable pending record without issuing a duplicate enqueue. Otherwise Orbit admits `merge_mode=enqueue`, records a durable pending queue row (`repository`, PR number, and admitted `head_sha`), and dispatches the GraphQL `enqueuePullRequest` mutation with the PR node ID and `expectedHeadOid` equal to the admitted head.
+- **No merge queue required:** Only a complete ruleset read showing no `merge_queue` rule admits `merge_mode=squash` for the SHA-bound direct squash (`PUT .../merge`).
+- **Unreadable, malformed, or non-`SQUASH` rulesets:** Unreadable or malformed rulesets or queue state fail closed with `tasks_pr.github_unreadable` (502) and never default to direct squash. A merge queue configured for a method other than `SQUASH` refuses with `tasks_pr.merge_queue_unsupported` (409).
+
+## Pending queue receipt and reconciliation
+
+When `enqueuePullRequest` succeeds, the step returns a pending queue receipt (`queued: true`, `merged: false`) and the Operation moves to `waiting` instead of `succeeded`. The durable pending record survives lost enqueue responses, Gateway restarts, and workflow timeouts or replays.
+
+The Gateway reconciles pending queue records against GitHub through three paths: its scheduled poll (`task:pr-merge-queue-poll`), HTTP same-key idempotency replay reconciliation, and the watched-copy settle poll (`task:copy-settle`). Reconciliation checks the repository, pull request, and admitted head to distinguish five outcomes:
+
+- **Still queued:** Keeps the Operation `waiting` by comparing the pull request's own head SHA against the admitted head, rather than GitHub's synthetic merge-group `headCommit.oid`.
+- **Confirmed merge:** Completes the Operation once with `merge_sha` only after GitHub confirms the pull request merged on the admitted head.
+- **Removed while unmerged:** Re-reads the pull request fresh to rule out a concurrent merge, then fails the Operation with `tasks_pr.merge_queue_removed` without authorizing a direct merge or completion.
+- **Moved head:** Fails with `tasks_pr.head_moved` and never returns another head's merge result.
+- **Pre-dispatch cancellation:** Preserves a cancelled Operation without overwriting its terminal state.
+
+A merge conflict with the base branch refuses the merge or removes the entry from the queue. The author rebases, which reruns CI and the proof, and the gate starts again.
 
 ## How it works
 
@@ -39,9 +59,11 @@ A merge conflict with the base branch refuses the merge. The author rebases, whi
 | `operation.target_busy` | 409 | Another task holds the group. |
 | `tasks_pr.no_pull_request` | 409 | The group has no published PR, or its PR is not open. |
 | `tasks_pr.draft` | 409 | The PR is still a draft. Run `task-pr-ready` first. |
-| `tasks_pr.head_moved` | 409 | The PR head is not `head_sha` at admission. A head that moves after admission ends the run with `tasks_pr.merge_refused`. |
+| `tasks_pr.head_moved` | 409 / run | The PR head is not `head_sha` at admission, or moved from the admitted head while queued or before merge. |
 | `tasks_pr.checks_not_passed` | 409 | The Project's merge check is not configured, or it did not pass on the head. |
 | `tasks_pr.approval_missing` | 409 | The reviewer has not approved this head. `error.details.state` is `waiting`, `changes_requested` or `head_moved`. |
-| `tasks_pr.github_unreadable` | 502 | The Gateway could not read the PR, its checks or its reviews. |
+| `tasks_pr.merge_queue_unsupported` | 409 | The base branch merge queue requires a merge method other than `SQUASH`. |
+| `tasks_pr.merge_queue_removed` | 409 / run | GitHub removed the pull request from the merge queue without merging it. |
+| `tasks_pr.github_unreadable` | 502 | The Gateway could not read the PR, its checks, its reviews, its base-branch rulesets, or its merge queue state. |
 | `github.not_configured` | 409 | The GitHub App is not configured. |
-| `tasks_pr.merge_refused` | run | GitHub refused the merge, for example a conflict with the base branch. |
+| `tasks_pr.merge_refused` | run | GitHub refused the enqueue or direct squash, for example a conflict with the base branch. |
