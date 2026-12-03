@@ -3,9 +3,9 @@ use std::net::SocketAddr;
 use laravel::{
     axum::{
         body::Bytes,
-        extract::{ConnectInfo, Path},
-        http::{HeaderMap, StatusCode, Uri},
-        response::Response,
+        extract::{ConnectInfo, FromRequest, Path, Request as HttpRequest},
+        http::{HeaderMap, StatusCode},
+        response::{IntoResponse, Response},
     },
     db::AnyTransaction,
     routing::Routing,
@@ -23,8 +23,11 @@ use crate::{
     activity_http::{self, Answer, gateway_db},
     credential_admission::{self, Operation, Replay, Request},
     engine, firewall,
-    public_http::{CommandAudit, PublicInput, unique_json},
+    public_http::{CommandAudit, PublicInput, report_failure, unique_json},
 };
+
+const QUERY_ROUTE: &str = "/api/v1/database-connections/{database_connection}/query";
+const IMPORT_ROUTE: &str = "/api/v1/database-connections/{database_connection}/import";
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -68,59 +71,85 @@ pub(super) fn register(routing: &mut Routing) {
 async fn query(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(slug): Path<String>,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
+    request: HttpRequest,
 ) -> Response {
-    dispatch(peer, slug, uri, headers, body, false).await
+    dispatch(peer, slug, request, false).await
 }
 
 async fn import(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(slug): Path<String>,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
+    request: HttpRequest,
 ) -> Response {
-    dispatch(peer, slug, uri, headers, body, true).await
+    dispatch(peer, slug, request, true).await
 }
 
-async fn dispatch(
-    peer: SocketAddr,
-    slug: String,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
-    import: bool,
-) -> Response {
-    let request = activity_http::request_id(&headers);
-    let command = if import {
-        "database:import"
+async fn dispatch(peer: SocketAddr, slug: String, request: HttpRequest, import: bool) -> Response {
+    let id = activity_http::request_id(request.headers());
+    let (command, route) = if import {
+        ("database:import", IMPORT_ROUTE)
     } else {
-        "database:query"
+        ("database:query", QUERY_ROUTE)
     };
-    let id = request.clone();
+    let request_id = id.clone();
     laravel::task::spawn(async move {
-        let input = PublicInput::from_http(&headers, &uri, body);
         // PHP drops the whole query input because even apparently harmless fields may carry SQL.
-        let fields = if import { input.fields } else { json!([]) };
-        let audit = match CommandAudit::start(command, &id, peer, &uri, &fields).await {
+        let fields = if import { json!({}) } else { json!([]) };
+        let mut audit = match CommandAudit::start(command, &id, peer, request.uri(), &fields).await
+        {
             Ok(audit) => audit,
-            Err(error) => return activity_http::gateway_response(command, &id, Err(error)),
+            Err(error) => {
+                let (status, body, _) = logged_internal(&id, route, &error);
+                return activity_http::respond(status, &id, body);
+            }
         };
-        let (status, body, _) = prepare(peer, slug, &headers, &input.bytes, &id, import)
-            .await
-            .unwrap_or_else(|_| internal());
+        let headers = request.headers().clone();
+        let uri = request.uri().clone();
+        let bytes = match Bytes::from_request(request, &()).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let response = error.into_response();
+                if audit
+                    .finish(None, response.status().as_u16(), &Value::Null)
+                    .await
+                    .is_err()
+                {
+                    tracing::error!("Database SQL Activity completion failed");
+                }
+                return response;
+            }
+        };
+        if import {
+            let input = PublicInput::from_http(&headers, &uri, bytes.clone());
+            audit.record_input(&input.fields);
+        }
+        let (status, body, _) = match prepare(peer, slug, &headers, &bytes, &id, import).await {
+            Ok(answer) => {
+                if answer.0.is_server_error() {
+                    // The worker's response body can contain SQL or credentials. Log only the
+                    // local static error code, or the status for a worker response.
+                    report_failure(&id, route, answer.0, answer.2, None);
+                }
+                answer
+            }
+            Err(error) => logged_internal(&id, route, &error),
+        };
         if audit.finish(None, status.as_u16(), &body).await.is_err() {
             tracing::error!("Database SQL Activity completion failed");
         }
         activity_http::respond(status, &id, body)
     })
     .await
-    .unwrap_or_else(|_| {
-        let (status, body, _) = internal();
-        activity_http::respond(status, &request, body)
+    .unwrap_or_else(|error| {
+        let (status, body, _) = logged_internal(&request_id, route, &error.into());
+        activity_http::respond(status, &request_id, body)
     })
+}
+
+fn logged_internal(id: &str, route: &str, error: &laravel::Error) -> Answer {
+    let answer = internal();
+    report_failure(id, route, answer.0, answer.2, Some(error));
+    answer
 }
 
 fn internal() -> Answer {

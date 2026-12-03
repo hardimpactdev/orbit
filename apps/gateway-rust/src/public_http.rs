@@ -1,12 +1,72 @@
 //! Public request input and command audit shared by HTTP operation handlers.
+use std::error::Error as StdError;
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::time::Instant;
 
 use laravel::axum::body::Bytes;
-use laravel::axum::http::{HeaderMap, Uri};
+use laravel::axum::http::{HeaderMap, StatusCode, Uri};
+use laravel::db::sqlx;
 use serde_json::{Value, json};
 
 use crate::activity_http::gateway_db;
+
+/// The managed Unix listener uses stderr for its journal. The syslog priority prefix makes this an
+/// error in systemd. The chain uses typed diagnostics because free-form error messages can include
+/// SQL, bound values, or upstream response bodies.
+pub(crate) fn report_failure(
+    request_id: &str,
+    route: &str,
+    status: StatusCode,
+    code: Option<&str>,
+    error: Option<&laravel::Error>,
+) {
+    let record = json!({
+        "message": "Gateway front door request failed",
+        "level": "error",
+        "runtime": "rust",
+        "request_id": request_id,
+        "route": route,
+        "status": status.as_u16(),
+        "code": code,
+        "error_type": error.map(laravel::Error::type_name),
+        "origin": error.and_then(laravel::Error::location).map(ToString::to_string),
+        "error_chain": error.map(|error| error.chain().map(diagnostic_cause).collect::<Vec<_>>()),
+    });
+    let _ = writeln!(std::io::stderr().lock(), "<3>{record}");
+}
+
+fn diagnostic_cause(cause: &(dyn StdError + 'static)) -> Value {
+    if let Some(error) = cause.downcast_ref::<sqlx::Error>() {
+        if let Some(database) = error.as_database_error() {
+            let reason = ["no such table", "no such column", "database is locked"]
+                .into_iter()
+                .find(|prefix| database.message().starts_with(prefix));
+            return json!({
+                "type": "database",
+                "code": database.code().and_then(|code| code.parse::<u32>().ok()),
+                "kind": format!("{:?}", database.kind()),
+                "reason": reason,
+            });
+        }
+        let reason = match error {
+            sqlx::Error::PoolTimedOut => "connection pool timed out",
+            sqlx::Error::PoolClosed => "connection pool closed",
+            sqlx::Error::ColumnDecode { .. } => "column decode failed",
+            sqlx::Error::ColumnNotFound(_) => "column not found",
+            sqlx::Error::RowNotFound => "row not found",
+            _ => "SQLx error",
+        };
+        return json!({"type": "database", "reason": reason});
+    }
+    if let Some(error) = cause.downcast_ref::<std::io::Error>() {
+        return json!({"type": "io", "kind": format!("{:?}", error.kind()), "os_code": error.raw_os_error()});
+    }
+    if let Some(error) = cause.downcast_ref::<tokio::task::JoinError>() {
+        return json!({"type": "task", "panicked": error.is_panic(), "cancelled": error.is_cancelled()});
+    }
+    json!({"type": "redacted"})
+}
 
 pub struct PublicInput {
     pub bytes: Bytes,
@@ -99,6 +159,15 @@ pub fn unique_json(content: &[u8]) -> Option<Value> {
 pub struct CommandAudit {
     id: i64,
     started: Instant,
+    properties: Value,
+}
+
+fn audit_input(fields: &Value) -> Value {
+    // Some PHP command policies redact the entire input to an empty list.
+    match fields {
+        Value::Array(values) if values.is_empty() => fields.clone(),
+        _ => crate::sanitizer::sanitize_properties(fields.as_object().cloned().unwrap_or_default()),
+    }
 }
 
 impl CommandAudit {
@@ -111,17 +180,10 @@ impl CommandAudit {
     ) -> laravel::Result<Self> {
         let started = Instant::now();
         let caller = crate::activity_http::active_peer(peer).await?.ok();
-        let input = match fields {
-            // Some PHP command policies redact the entire input to an empty list.
-            Value::Array(values) if values.is_empty() => fields.clone(),
-            _ => crate::sanitizer::sanitize_properties(
-                fields.as_object().cloned().unwrap_or_default(),
-            ),
-        };
         let properties = json!({
             "method": "POST",
             "path": uri.path().trim_matches('/'),
-            "input": input
+            "input": audit_input(fields)
         });
         let id = gateway_db()?
             .query("insert into activity_log (log_name, description, event, properties, request_id, command,
@@ -136,7 +198,15 @@ impl CommandAudit {
             .insert_returning_id()
             .await?
             .ok_or_else(|| std::io::Error::other("Activity insert returned no ID"))?;
-        Ok(Self { id, started })
+        Ok(Self {
+            id,
+            started,
+            properties,
+        })
+    }
+
+    pub fn record_input(&mut self, fields: &Value) {
+        self.properties["input"] = audit_input(fields);
     }
 
     pub async fn finish(self, node: Option<i64>, status: u16, body: &Value) -> laravel::Result<()> {
@@ -151,13 +221,14 @@ impl CommandAudit {
         };
         gateway_db()?
             .query(
-                "update activity_log set status = ?, duration_ms = ?, error_code = ?,
+                "update activity_log set status = ?, duration_ms = ?, error_code = ?, properties = ?,
                 subject_type = case when ? is null then null else 'App\\Models\\Node' end,
-                subject_id = ?, target_node_id = ?, updated_at = datetime('now') where id = ?",
+                subject_id = ?, target_node_id = ?, updated_at = datetime('now') where id = ? and status = 'running'",
             )
             .bind(if status >= 400 { "failed" } else { "succeeded" })
             .bind(i64::try_from(self.started.elapsed().as_millis()).unwrap_or(i64::MAX))
             .bind(code)
+            .bind(crate::php_json::encode(&self.properties))
             .bind(node)
             .bind(node)
             .bind(node)
