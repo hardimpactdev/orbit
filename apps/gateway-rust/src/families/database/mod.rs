@@ -7,6 +7,7 @@ mod destroy_statements;
 mod engine;
 mod import;
 mod notices;
+pub(crate) mod public_create;
 pub(crate) mod public_destroy;
 pub(crate) mod public_server_create;
 pub(crate) mod public_sql;

@@ -314,7 +314,7 @@ fn database_names(target: &Connection, driver: &str) -> Result<Vec<String>, Answ
     Ok(names)
 }
 
-fn reserved(driver: &str, user: &str) -> bool {
+pub(super) fn reserved(driver: &str, user: &str) -> bool {
     match driver {
         "pgsql" => reserved_role(user),
         "mysql" => matches!(

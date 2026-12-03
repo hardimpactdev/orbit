@@ -6,7 +6,6 @@ use App\Http\Controllers\Api\DatabaseConnectionsController;
 use App\Http\Controllers\Api\DatabaseServersController;
 use App\Http\Middleware\RequireActiveWireGuardPeer;
 use App\Http\Middleware\RequireNodeAccess;
-use App\Http\Middleware\RouteRustFamily;
 use Illuminate\Support\Facades\Route;
 
 Route::middleware([
@@ -16,7 +15,7 @@ Route::middleware([
     Route::get('database-connections', [DatabaseConnectionsController::class, 'index'])
         ->name('database:list');
     Route::post('database-connections', [DatabaseConnectionsController::class, 'store'])
-        ->middleware(RouteRustFamily::class.':database_create')->name('database:create');
+        ->name('database:create');
     Route::get('database-connections/{database_connection}', [DatabaseConnectionsController::class, 'show'])
         ->where('database_connection', '[a-z0-9]+(?:-[a-z0-9]+)*')
         ->name('database:show');

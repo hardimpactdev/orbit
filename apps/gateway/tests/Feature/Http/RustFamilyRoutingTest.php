@@ -368,31 +368,20 @@ it('keeps the receipt fence for Rust-owned database mutations', function (string
     expect(Engine::requiresReceipt($removal))->toBeFalse();
 })->with(['database.create', 'database.destroy', 'database.import', 'database_server.destroy', 'database_server.create', 'database_user.create']);
 
-it('routes standalone creation only on the selected PostgreSQL server', function (): void {
-    config([
-        'orbit.rust_families' => 'database_create', 'orbit.rust_socket' => '/test/database.sock',
-        'orbit.rust_database_create_server' => 'isolated',
-    ]);
-    $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
-    DatabaseServer::query()->create([
-        'slug' => 'isolated', 'driver' => 'pgsql', 'node_id' => $this->target->id,
-        'tag' => '17', 'status' => 'active', 'port' => 5432, 'root_password' => 'test-credential',
-    ]);
+it('forwards managed creates and direct registrations through the same public route', function (array $body): void {
+    config(['orbit.rust_families' => 'database', 'orbit.rust_socket' => '/test/database.sock']);
     Http::fake(fn () => Http::response(['data' => ['kind' => 'database.create']], 202));
     $url = '/api/v1/database-connections';
-    $body = ['slug' => 'sample', 'server' => 'isolated'];
-    $this->postJson($url, $body, ['Idempotency-Key' => 'create-pg'])
+    $this->postJson($url, $body, ['Idempotency-Key' => 'create-connection'])
         ->assertAccepted()->assertJsonPath('data.kind', 'database.create');
     Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1'.$url
-        && $request->data() === $body && $request->hasHeader('Idempotency-Key', 'create-pg'));
-
-    $this->postJson($url, [...$body, 'server' => 'other'])->assertNotFound();
-    $this->postJson($url, [...$body, 'locale' => []])->assertUnprocessable();
-    config(['orbit.rust_families' => '']);
-    $this->postJson($url, $body)->assertServiceUnavailable();
-    Http::assertSentCount(1);
-    Http::assertSentCount(1);
-});
+        && $request->data() === $body && $request->hasHeader('Idempotency-Key', 'create-connection')
+        && $request->hasHeader('X-Orbit-Ingress-Peer', $this->caller->wireguard_ip));
+})->with([
+    [['slug' => 'sample', 'server' => 'postgres', 'locale' => 'C']],
+    [['slug' => 'cache', 'server' => 'valkey', 'patterns' => ['sample:*'], 'allow' => ['get']]],
+    [['slug' => 'local', 'driver' => 'sqlite', 'path' => '/tmp/local.sqlite']],
+]);
 
 it('preserves a database creation hold after an ambiguous terminal result', function (): void {
     $operation = Operation::query()->create([

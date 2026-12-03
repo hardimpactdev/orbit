@@ -8,7 +8,7 @@ inputs:
     stage: {type: string, pattern: '^/home/orbit/mdbd-[a-f0-9]{16}$'}
     stock: {type: string}
     candidate: {type: string}
-    scenario: {type: string, enum: [close-pass-through, connection-destroy-pass-through, create-pass-through, destroy-pass-through, update-pass-through]}
+    scenario: {type: string, enum: [close-pass-through, connection-create-pass-through, connection-destroy-pass-through, create-pass-through, destroy-pass-through, update-pass-through]}
   required: [stage, stock, candidate, scenario]
 jobs:
 - name: stock

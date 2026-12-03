@@ -50,7 +50,7 @@ For the [scoped Node receipt plans](/reference/node-agent#agent-secret), set `OR
 
 ### Project worker
 
-Include `database_create` in `ORBIT_RUST_FAMILIES` and set `ORBIT_RUST_DATABASE_CREATE_SERVER` to the approved PostgreSQL server slug. The listener and worker need the selected Node’s enrolled recipient key in `SPIKE_DATABASE_RECIPIENT_<node-id>`. [Managed PostgreSQL creation](/reference/gateway-engine#managed-postgresql-creation-in-the-development-spike)
+Include `database` in `ORBIT_RUST_FAMILIES` to route Database connection creation, registration, updates and removal to Rust. The private worker looks up the named Database Server, keeps credentials in the protected Gateway store and admits managed changes to their native Swamp workflows.
 
 Include `database` in `ORBIT_RUST_FAMILIES` to route SQL query Operations through Rust. Include `database_import` to route MySQL and PostgreSQL imports, including gzip dumps. The private Rust worker prepares the protected execution intent. The Operations run through the existing Swamp workflows.
 

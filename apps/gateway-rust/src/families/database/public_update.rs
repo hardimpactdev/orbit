@@ -150,7 +150,7 @@ async fn prepare(
     .unwrap_or_else(unavailable))
 }
 
-fn validate(fields: &Map<String, Value>) -> Result<(), Answer> {
+pub(super) fn validate(fields: &Map<String, Value>) -> Result<(), Answer> {
     if fields.is_empty() {
         return Err(invalid(
             "body",
@@ -232,7 +232,7 @@ struct Stored {
     process_name: Option<String>,
 }
 
-fn normalized(
+pub(super) fn normalized(
     old: &Map<String, Value>,
     fields: &Map<String, Value>,
 ) -> Result<Map<String, Value>, Answer> {

@@ -8,13 +8,11 @@ use App\Data\Schedules\ScheduleData;
 use App\Domain\Broadcasting\RecordEventBroadcaster;
 use App\Domain\Broadcasting\RecordEventType;
 use App\Domain\Broadcasting\RustRecordOutbox;
-use App\Domain\DatabaseConnections\DatabaseDriver;
 use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Operations\OperationVersions;
 use App\Domain\Operations\RustGatewayRouting;
 use App\Domain\Schedules\RustScheduleCron;
 use App\Http\Requests\Activities\ListActivitiesRequest;
-use App\Http\Requests\DatabaseConnections\StoreDatabaseConnectionRequest;
 use App\Http\Requests\Operations\StartsOperation;
 use App\Http\Requests\Routes\RemoveRouteRequest;
 use App\Http\Requests\Routes\SetRouteTargetRequest;
@@ -28,7 +26,6 @@ use App\Infrastructure\Routes\RustRouteCreatePlan;
 use App\Infrastructure\Routes\RustRouteTargetPlan;
 use App\Infrastructure\Routes\RustRouteUpdatePlan;
 use App\Infrastructure\Routes\RustRouteWithdrawalPlan;
-use App\Models\DatabaseServer;
 use App\Models\Node;
 use App\Models\Schedule;
 use Closure;
@@ -53,6 +50,7 @@ final readonly class RouteRustFamily
             'firewall:allow' => ['firewall', 'firewall.allow'],
             'firewall:deny' => ['firewall', 'firewall.deny'],
             'firewall:remove' => ['firewall', 'firewall.remove'],
+            'database:create' => ['database', 'database.create'],
             'database:query' => ['database', 'database.read'],
             'database:server:create' => ['database_server', 'database_server.create'],
             'database:user:create' => ['database_user', 'database_user.create'],
@@ -180,25 +178,6 @@ final readonly class RouteRustFamily
             RustInstanceAdmission::select($request, $route);
 
             return $next($request);
-        }
-
-        if ($family === 'database_create') {
-            $server = config()->string('orbit.rust_database_create_server');
-            if ($server === '' || $request->input('server') !== $server) {
-                return $next($request);
-            }
-
-            return app(HandleOperationIdempotency::class)->handle(
-                $request, function (Request $request) use ($server, $socket, $next): Response {
-                    $input = app(StoreDatabaseConnectionRequest::class);
-                    if (array_diff(array_keys($input->validationData()), ['slug', 'server']) !== []
-                        || ! DatabaseServer::query()->where('slug', $server)->where('driver', DatabaseDriver::Pgsql->value)->exists()) {
-                        return $next($request);
-                    }
-
-                    return $this->forward($request, 'database', $socket);
-                },
-            );
         }
 
         if ($family === 'route' && ! $route->named('route:create', 'route:update', 'route:destroy', 'route:target:set')) {

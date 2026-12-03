@@ -13,7 +13,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 stage_arg, stock, candidate, scenario, phase = sys.argv[1:]
 pass_through = scenario.endswith("-pass-through")
-scenario = {"close-pass-through": "close", "create-pass-through": "create", "destroy-pass-through": "container", "update-pass-through": "update", "connection-destroy-pass-through": "connection-destroy"}.get(scenario, scenario)
+scenario = {"close-pass-through": "close", "create-pass-through": "create", "destroy-pass-through": "container", "update-pass-through": "update", "connection-destroy-pass-through": "connection-destroy", "connection-create-pass-through": "connection-create"}.get(scenario, scenario)
 stage = Path(stage_arg)
 assert stage.parent == Path.home() and re.fullmatch(r"mdbd-[a-f0-9]{16}", stage.name)
 opener = build_opener(ProxyHandler({}))
@@ -89,7 +89,7 @@ def emit(data, filename):
     print(encoded)
 
 
-def provision(slug):
+def provision(slug, driver="redis"):
     node = db.execute("select id from nodes where name='app-dev'").fetchone()[0]
     port = 35000 + secrets.randbelow(23000)
     if scenario == "record":
@@ -98,7 +98,7 @@ def provision(slug):
                        " values (?,?,'8.1',?,'proof-unused','active','redis')", (slug, node, port))
     else:
         status, data = api(stock, "POST", "database-servers",
-                           {"slug": slug, "node_id": node, "driver": "redis", "port": port})
+                           {"slug": slug, "node_id": node, "driver": driver, "port": port})
         assert status == 202, ("provision admission", status, data if isinstance(data, str) else None)
         assert operation(data["id"])["status"] == "succeeded", "provision terminal"
     return db.execute("select id, process_id from database_servers where slug=?", (slug,)).fetchone()
@@ -427,6 +427,36 @@ def destroy_connection(base, slug):
     }
 
 
+def create_connection(base, slug):
+    server, process = provision(slug, driver="pgsql")
+    connection_slug = f"{slug}-dependent"
+    body = {"slug": connection_slug, "server": slug, "locale": "C"}
+    status, admitted = api(base, "POST", "database-connections", body, key=slug)
+    assert status == 202, ("managed create admission", status, admitted if isinstance(admitted, str) else None)
+    dispatch_fixture(base, admitted, slug)
+    receipt = operation(admitted["id"])
+    assert receipt["status"] == "succeeded", ("managed create receipt", receipt["error_code"], receipt.get("failed_step"))
+    assert receipt["kind"] == "database.create" and receipt["target_id"] == server
+    status, record = api(stock, "GET", f"database-connections/{connection_slug}")
+    assert status == 200 and record["server"] == slug and record["locale"] == "C" and record["has_password"]
+    identifier = record["database"]
+    assert re.fullmatch(r"[a-z0-9_]+", identifier)
+    catalog = docker("exec", "--user", "postgres", f"orbit-process-{process}-{slug}",
+                     "psql", "-At", "-d", "postgres", "-c",
+                     f"select datname from pg_database where datname='{identifier}'")
+    assert catalog.returncode == 0 and catalog.stdout.strip() == identifier
+    replay, same = mcp_start(base, "database-create", None, slug, **body)
+    assert replay == 202 and same["id"] == admitted["id"]
+    registration, local = api(base, "POST", "database-connections",
+                              {"slug": f"{slug}-direct", "driver": "sqlite", "path": f"/tmp/{slug}.sqlite"})
+    assert registration == 201 and local["slug"] == f"{slug}-direct" and local["server"] is None
+    return {
+        "server": {"status": "succeeded", "database_present": True, "keyed_mcp_replay": True, "direct_registration": True},
+        "operation_id": admitted["id"], "admission": "rust" if base == candidate else "php",
+        "connection_id": record["id"],
+    }
+
+
 def compare_events(leg, slug, capture):
     operations = dict(db.execute(
         "select id,request_id from operations where idempotency_key in (?,?)",
@@ -436,10 +466,10 @@ def compare_events(leg, slug, capture):
     request_ids = {request: number for number, request in enumerate(operations.values(), 1)}
     ids = {identifier: number for number, identifier in enumerate(operations, 1)}
     record = (db.execute("select id from database_connections where slug=?", (f"{slug}-dependent",)).fetchone()[0]
-              if scenario == "update" else
+              if scenario in ("update", "connection-create") else
               json.loads((stage / f"{leg}.json").read_text())["deleted_connection_id"]
               if scenario == "connection-destroy" else None)
-    record_event = "database.updated" if scenario == "update" else "database.deleted"
+    record_event = {"update": "database.updated", "connection-create": "database.created"}.get(scenario, "database.deleted")
     for _ in range(50):
         records = []
         if (capture / "frames.jsonl").exists():
@@ -462,10 +492,15 @@ def compare_events(leg, slug, capture):
                 elif event == record_event and notice["id"] == record:
                     notice["id"] = data["id"] = "connection"
                     data["slug"] = "connection"
-                    if scenario == "update":
+                    if scenario in ("update", "connection-create"):
                         data["server"] = "server"
                         data["port"] = "published-port"
+                    if scenario == "update":
                         assert data["database"] == "2" and not data["has_password"]
+                    if scenario == "connection-create":
+                        assert data["locale"] == "C" and data["has_password"]
+                        data["database"] = "database"
+                        data["username"] = "owner"
                 else:
                     continue
                 notice["at"] = "timestamp"
@@ -528,6 +563,9 @@ def with_subscriber(runtime, listener):
 
 
 def exercise(runtime, listener):
+    if scenario == "connection-create":
+        emit(create_connection(listener, f"{stage.name}-{runtime}"), f"{runtime}.json")
+        return
     if scenario == "connection-destroy":
         emit(destroy_connection(listener, f"{stage.name}-{runtime}"), f"{runtime}.json")
         return
@@ -565,7 +603,7 @@ def compare():
     php, rust = (json.loads((stage / f"{runtime}.json").read_text()) for runtime in ("php", "rust"))
     assert php["server"] == rust["server"]
     data = {"scenario": scenario, "stock": php["server"], "candidate": rust["server"], "matched": True}
-    if scenario in ("close", "create", "update", "connection-destroy"):
+    if scenario in ("close", "create", "update", "connection-destroy", "connection-create"):
         data["operation_ids"] = {"php": php["operation_id"], "rust": rust["operation_id"]}
         if pass_through:
             data["admission"] = {"stock": php["admission"], "candidate": rust["admission"]}
@@ -585,7 +623,7 @@ def compare():
                                               "matched": stock_connection == rust_connection}
     if pass_through:
         php_events, rust_events = (json.loads((stage / f"{leg}-broadcast.json").read_text()) for leg in ("php", "rust"))
-        if scenario in ("update", "connection-destroy"):
+        if scenario in ("update", "connection-destroy", "connection-create"):
             # Swamp progress reaches the two Gateway writers on independent schedules.
             for index, events in enumerate((php_events, rust_events)):
                 stable = [item for item in events if item["type"] != "operation.updated"
@@ -601,9 +639,14 @@ def compare():
 def cleanup():
     for runtime in ("php", "rust"):
         slug = f"{stage.name}-{runtime}"
+        if scenario == "connection-create" and db.execute(
+            "select id from database_connections where slug=?", (f"{slug}-dependent",),
+        ).fetchone() is not None:
+            code, admitted = api(stock, "DELETE", f"database-connections/{slug}-dependent")
+            assert code == 202 and operation(admitted["id"])["status"] == "succeeded"
         with db:
-            db.execute("delete from database_connections where slug in (?,?)",
-                       (f"{stage.name}-conn-{runtime}", f"{slug}-dependent"))
+            db.execute("delete from database_connections where slug in (?,?,?)",
+                       (f"{stage.name}-conn-{runtime}", f"{slug}-dependent", f"{slug}-direct"))
         row = db.execute("select id, process_id from database_servers where slug=?", (slug,)).fetchone()
         if row is not None:
             status, admitted = api(stock, "DELETE", f"database-servers/{slug}")
