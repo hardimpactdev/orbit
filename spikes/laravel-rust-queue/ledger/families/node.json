@@ -439,10 +439,7 @@
       "family": "node",
       "implementation": {
         "commit": "90e841dd84f0e8de8e51ac658d3e0b52a49f5165",
-        "missing_primitives": [
-          "http.probe needs stock status handling: any HTTP answer for backend and Router HEAD, and a final non-5xx answer for public TLS. The landed contract accepts 2xx or one exact status.",
-          "ufw.ensure_rule exact tuples require a destination port and TCP or UDP. The target preparation includes orbit:wireguard-members, an interface-scoped IPv4 rule with any port and protocol."
-        ],
+        "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/node_tool/mod.rs",
           "spikes/laravel-rust-queue/src/families/node_tool/scope.rs",

@@ -34,7 +34,7 @@ pub(crate) async fn publish_step_before(
     fence: &str,
     first_dispatch_deadline: i64,
 ) -> laravel::Result<bool> {
-    let (wire, nonce, expiry) = match sign(id, step, input) {
+    let (wire, nonce, expiry) = match sign(id, step, input).await {
         Ok(signed) => signed,
         Err(_) => return fail_unpublished(step).await,
     };

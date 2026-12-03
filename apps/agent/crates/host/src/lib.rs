@@ -794,6 +794,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `http.probe` takes `answer: "body"`: the answer that met the expectation returns `{"body"}`, fitted to one reply.
         (5, "http.probe", &["http.probe.body"]),
         (5, "http.probe", &["http.probe.expect"]),
+        (5, "http.probe", &["http.probe.status_mode"]),
         // `file.read` takes `at`: the path inside one Incus instance on the Node, read through `incus file` alone.
         (5, "file.read", &["file.read_at"]),
         (5, "file.ensure", &["file.ensure_metadata"]),

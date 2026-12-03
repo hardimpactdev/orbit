@@ -731,6 +731,7 @@ mod tests {
             "ufw.ensure_rule_fenced",
             "ufw.ensure_rule_placed",
             "ufw.ensure_rule_untagged_input",
+            "ufw.ensure_rule_interface_ipv4_any",
         ]),
         ("host", &[
             "account.ensure_assigned",
@@ -747,6 +748,7 @@ mod tests {
             "systemd.unit.read_replay",
             "systemd.unit.read_runtime",
             "systemd.unit.read_guest_processes",
+            "file.download.ensure_expected_digest",
             "file.read_content",
             "file.read_root",
             "http.probe.at",
@@ -754,6 +756,7 @@ mod tests {
             "http.probe.prefix",
             "http.probe.body",
             "http.probe.expect",
+            "http.probe.status_mode",
             "file.read_at",
             "file.ensure_metadata",
             "file.ensure.path_guard",

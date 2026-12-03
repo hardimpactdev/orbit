@@ -433,10 +433,12 @@ The exact form writes and deletes one shape, the one Orbit's rules take. Each ne
 | `interface_in` | `in on <interface>`, an exact name |
 | `interface_out` | `out on <interface>`, on a route rule that has `interface_in` |
 | `source`, `destination` | `any`, one canonical IPv4 or IPv6 address, or one canonical CIDR; `destination` is `any` when left out |
-| `port`, `protocol` | One port; `tcp` or `udp` |
+| `port`, `protocol` | One port with `tcp` or `udp`. Both can be `any` for the IPv4 interface rule described below. |
 | `position` | The 1-based place in `ufw status numbered`. An expanded application profile is one number. Left out, the rule is appended and not moved |
 
 Any other field or value refuses `firewall.input_invalid` before any read or write. That covers a port range or list, an action other than `allow` or `deny`, another protocol, a log, a direction, an application and `retain`. A CIDR that is not the canonical network, a position of `0`, a position on a `route` rule, and a position on a rule from and to anywhere are refused the same way.
+
+The `ufw.ensure_rule_interface_ipv4_any` capability admits `port: "any"` and `protocol: "any"` together on an exact inbound rule with a named interface and a specific IPv4 destination address. The source can be `any`, a canonical IPv4 address or a canonical IPv4 CIDR. The primitive omits the `port` and `proto` clauses and checks ownership against the stored IPv4 record. `ufw.rule.list` returns the record as an exact tuple. Require this capability on the serving Node before signing an order with these values.
 
 #### Placing one rule
 
@@ -505,6 +507,7 @@ An executor with the `firewall` family reports these features (`orbit_executor_f
 | `ufw.ensure_rule_tuple` | `ufw.ensure_rule` | A rule's tuple, owned by its exact comment |
 | `ufw.ensure_rule_fenced` | `ufw.ensure_rule` | A receipt-fenced rule |
 | `ufw.ensure_rule_placed` | `ufw.ensure_rule` | A deny, a canonical CIDR and a position |
+| `ufw.ensure_rule_interface_ipv4_any` | `ufw.ensure_rule` | A named inbound interface and IPv4 destination with any port and protocol |
 
 ### The host family
 
@@ -1692,7 +1695,9 @@ The probe reads that state again after each read that would answer. When the ins
 
 `answer: "body"` (feature `http.probe.body`) returns `{"body"}` as `output`: the body of the first successful answer that meets the expectation. The encoded body must fit 61,440 bytes (`MAX_OUTPUT_BYTES`, what dispatch admits): the output `{"body": "…"}`, encoded once more as the JSON string the relay's reply carries.
 
-`method: "HEAD"`, `status`, `ca` and `resolve` (feature `http.probe.expect`) add a HEAD request, an expected final status, a trusted CA file and one address. `status` is an integer from 100 to 599, including 403. With `status`, the final status must equal it and curl gets no `--fail`. Without it, `--fail` still requires a final 2xx. An explicit `null` for `status`, `ca` or `resolve` fails `host.input_invalid` before curl runs. An older executor refuses the new fields.
+`method: "HEAD"`, `status`, `ca` and `resolve` (feature `http.probe.expect`) add a HEAD request, an expected final status, a trusted CA file and one address. `status` is an integer from 100 to 599, including 403. With a numeric `status`, the final status must equal it and curl gets no `--fail`. Without it, `--fail` still requires a final 2xx. An explicit `null` for `status`, `ca` or `resolve` fails `host.input_invalid` before curl runs. An older executor refuses the new fields.
+
+The `http.probe.status_mode` capability extends `status` with `"any"` for final codes 100 through 599 and `"non5xx"` for final codes 100 through 499. Both modes omit curl's `--fail` and require curl to complete successfully. A request that only checks the status discards the body. Requests with body checks or `answer: "body"` keep the body limit. Require this capability on the serving Node before signing either mode. A signed HEAD request with an address pin and a CA file also requires `http.probe.expect`.
 
 `ca` is an absolute PEM path, sent as `--cacert`. `ca` with `insecure: true` fails `host.input_invalid` before curl runs, because curl would skip certificate and hostname verification. Neither `ca` nor `resolve` adds `--insecure`, so TLS hostname checking stays on.
 
@@ -1734,6 +1739,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `http.probe.prefix` | `http.probe` | `prefix` |
 | `http.probe.body` | `http.probe` | `answer: "body"` |
 | `http.probe.expect` | `http.probe` | `method: "HEAD"`, `status`, `ca` and `resolve` |
+| `http.probe.status_mode` | `http.probe` | Final HTTP status policy `"any"` or `"non5xx"` |
 | `file.read_at` | `file.read` | `at`: the path inside one Incus instance, read through `incus file` alone |
 | `systemd.unit.read_at` | `systemd.unit.read` | `at`: the unit inside one running Incus instance, read as root through `incus exec` |
 | `systemd.unit.restart_at` | `systemd.unit.restart` | `at`: the unit inside one running Incus instance, restarted as root through `incus exec` |

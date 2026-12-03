@@ -1185,3 +1185,47 @@ fn a_v4_rule_past_its_family_is_appended_and_a_v6_rule_appends_after_it() {
     assert_eq!(ensure_rule(&v6, &input), Ok(1));
     assert_eq!(*v6.applied.borrow(), ["allow in on wg0 from 2001:db8::/64 to any port 8080 proto tcp comment acme:net6"]);
 }
+
+#[test]
+fn an_interface_ipv4_any_rule_converges_replays_and_deletes_only_its_record() {
+    let line = "### tuple ### allow any any 10.253.0.12 any 0.0.0.0/0 in_wg0";
+    let owned = with(line, "acme:members");
+    let v6 = with("### tuple ### allow any any 2001:db8::1 any ::/0 in_wg0", "acme:members-v6");
+    let ufw = Records::new(&[], &[&v6]).then(&[&owned], &[&v6]).then(&[], &[&v6]);
+    let mut input = json!({
+        "action": "allow", "interface_in": "wg0", "source": "any", "destination": "10.253.0.12",
+        "port": "any", "protocol": "any", "comment": "acme:members", "ensure": "present"
+    });
+
+    assert_eq!(ensure_rule(&ufw, &input), Ok(1));
+    assert_eq!(ensure_rule(&ufw, &input), Ok(0));
+    let listed = rule_list(&ufw, &json!({"comment_prefix": "acme:members"})).expect("list");
+    let mut expected = input.clone();
+    expected.as_object_mut().expect("tuple").remove("ensure");
+    expected["route"] = json!(false);
+    assert_eq!(serde_json::to_value(listed).expect("json"), json!({"rules": [
+        expected, {"unaddressable": true, "comment": "acme:members-v6"}
+    ]}));
+    input["ensure"] = json!("absent");
+    assert_eq!(ensure_rule(&ufw, &input), Ok(1));
+    assert_eq!(ensure_rule(&ufw, &input), Ok(0));
+    assert_eq!(*ufw.applied.borrow(), [
+        "allow in on wg0 from any to 10.253.0.12 comment acme:members",
+        "--force delete allow in on wg0 from any to 10.253.0.12",
+    ]);
+    assert_eq!(ufw.records(IpFamily::Six).expect("IPv6 unchanged"), file(&[&v6]));
+
+    let foreign = with(line, "operator");
+    let conflict = Records::new(&[&foreign], &[]);
+    input["ensure"] = json!("present");
+    assert!(ensure_rule(&conflict, &input).is_err());
+    assert!(conflict.applied.borrow().is_empty());
+    let drift = Records::new(&[], &[]).then(&[&foreign], &[]);
+    assert_eq!(ensure_rule(&drift, &input), Err(Failure::from("firewall.verify_failed")));
+
+    for (field, value) in [("destination", "any"), ("destination", "2001:db8::1"), ("protocol", "tcp"), ("port", "443")] {
+        let mut bad = input.clone();
+        bad[field] = json!(value);
+        assert_eq!(ensure_rule(&ufw, &bad), Err(Failure::from("firewall.input_invalid")));
+    }
+}
