@@ -77,7 +77,9 @@ def index_failure_terms():
     if qualification:
         return [f"qualification:{phase}" for phase in qualification
                 if phase in ("scope", "worker_or_capabilities", "root_certificate", "private_connection",
-                             "private_response", "input", "target", "manifest", "effects", "snapshots", "budget",
+                             "private_response", "input", "target", "manifest", "effects", "node_store", "node_root_ca",
+                             "seed_files", "instruction_folder", "instruction_links", "guest_trust", "guest_nss",
+                             "seed_units", "snapshots", "budget",
                              "admission_changed")]
     try:
         detail = json.loads(read("terminal.json")).get("data", {}).get("error") or {}

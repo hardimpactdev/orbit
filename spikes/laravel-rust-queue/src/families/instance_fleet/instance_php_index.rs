@@ -975,6 +975,7 @@ async fn qualified(request: &Qualification, phase: &mut &'static str) -> Result<
         &manifest,
         &request.ca,
         &request.ca_subject_hash,
+        phase,
     )
     .await?
     {

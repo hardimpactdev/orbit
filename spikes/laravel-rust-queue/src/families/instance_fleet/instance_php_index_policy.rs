@@ -556,6 +556,7 @@ pub(super) async fn qualified_seed(
     manifest: &Value,
     ca: &str,
     ca_subject_hash: &str,
+    phase: &mut &'static str,
 ) -> Result<bool> {
     let Some(items) = container["seed_files"].as_array() else {
         return Ok(false);
@@ -569,6 +570,7 @@ pub(super) async fn qualified_seed(
     {
         return Ok(false);
     }
+    *phase = "node_store";
     let marker = observer
         .read(
             "file.read",
@@ -579,6 +581,7 @@ pub(super) async fn qualified_seed(
     if marker["state"] != "absent" {
         return Ok(false);
     }
+    *phase = "node_root_ca";
     let host_ca = super::instance_php_index::read(
         observer.id,
         observer.node,
@@ -601,6 +604,7 @@ pub(super) async fn qualified_seed(
         let (kind, item) = fields.iter().next().ok_or_else(observation_failed)?;
         let held = match kind.as_str() {
             "file" => {
+                *phase = "seed_files";
                 let content = item["content"].as_str().ok_or_else(observation_failed)?;
                 observer
                     .managed_file(
@@ -610,8 +614,12 @@ pub(super) async fn qualified_seed(
                     )
                     .await?
             }
-            "folder" => observer.instruction_folder(item, manifest).await?,
+            "folder" => {
+                *phase = "instruction_folder";
+                observer.instruction_folder(item, manifest).await?
+            }
             "link" => {
+                *phase = "instruction_links";
                 let path = item["path"].as_str().ok_or_else(observation_failed)?;
                 let target = item["target"].as_str().ok_or_else(observation_failed)?;
                 let resolved = observer.resolve(target).await?;
@@ -621,6 +629,7 @@ pub(super) async fn qualified_seed(
                         || manifest["links"][path] == json!(resolved))
             }
             "trust" => {
+                *phase = "guest_trust";
                 let path = item["path"].as_str().ok_or_else(observation_failed)?;
                 let folder = item["hash_directory"]
                     .as_str()
@@ -649,13 +658,17 @@ pub(super) async fn qualified_seed(
                             && manifest["bundles"][&bundle] == json!(bundles)
                     })
             }
-            "nss" => nss_held(observer, item, manifest).await?,
+            "nss" => {
+                *phase = "guest_nss";
+                nss_held(observer, item, manifest).await?
+            }
             _ => false,
         };
         if !held {
             return Ok(false);
         }
     }
+    *phase = "seed_units";
     Ok(manifest["units"] == json!(purge_units(observer).await?))
 }
 

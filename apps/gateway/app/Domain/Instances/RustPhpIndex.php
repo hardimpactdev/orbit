@@ -84,7 +84,7 @@ final readonly class RustPhpIndex
         $prepared = $reply->ok() ? $reply->json() : null;
         if (! is_array($prepared) || ! is_array($prepared['manifest'] ?? null) || ! is_string($prepared['manifest_sha256'] ?? null)) {
             $phase = $reply->json('phase');
-            $known = ['input', 'target', 'manifest', 'effects', 'snapshots', 'budget'];
+            $known = ['input', 'target', 'manifest', 'effects', 'node_store', 'node_root_ca', 'seed_files', 'instruction_folder', 'instruction_links', 'guest_trust', 'guest_nss', 'seed_units', 'snapshots', 'budget'];
             Log::debug('php_index.rust_qualification', ['phase' => in_array($phase, $known, true) ? $phase : 'private_response', 'status' => $reply->status()]);
 
             return null;
