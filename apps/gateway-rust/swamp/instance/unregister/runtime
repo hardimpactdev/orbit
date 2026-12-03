@@ -8,10 +8,10 @@ case_name=$1
 progress() { printf '%s\n' "$*" >>"$base/progress"; }
 failure() {
     progress "runtime failed at line $1 (caller $2)"
-    for log in stock-init.stderr ssh-pull.stderr cfgmgmt-pull.stderr vault.stderr access.stderr access-secret.stderr serve.log token.stderr worker.log ssh-preflight.log peer-dbus.log peer-resolved.log public-dns.log private-dns.log sshd.log migrate.log seed.log queue.log poll.log nats.log consumer.log rust-worker.log executor.log http.log; do
+    for log in stock-init.stderr ssh-pull.stderr cfgmgmt-pull.stderr vault.stderr access.stderr access-secret.stderr serve.log token.stderr worker.log ssh-preflight.log peer-dbus.log peer-resolved.log public-dns.log private-dns.log sshd.log migrate.log seed.log queue.log poll.log nats.log consumer.log rust-worker.log executor.log http.log observe.log subscriber.log reverb.log caddy.log; do
         if [[ -s $state/$log ]]; then
             local codes
-            codes=$(grep -Eo 'Fixture check failed: [a-zA-Z _]+|auth_gate_blocked|no_credential|invalid_version|extension_not_found|not found|Failed to download|no matching worker|no ready worker|tls handshake failed|registered worker|could not enroll|Host key verification failed|Permission denied \(publickey\)|SSH command failed|execution error|[a-z_]+_failed|unreachable|Connection refused|Permission denied|NotFound|Unauthorized|UnauthorizedAccess|Unexpected server response|AccessDenied|Unknown option|Invalid argument|Address already in use|operation not supported|Operation not permitted|kex_exchange_identification|Connection reset by peer|No route to host|Bad owner or permissions|not in the sudoers|a password is required|Account is locked|Could not chdir|client loop|mux_client|Connection closed|Failed to bind|ServiceUnknown|AccessDenied|No such file or directory|InvalidCertificate\([A-Za-z]+\)|UnknownIssuer|NotValidForName|EndEntityUsedAsCa|unable to get local issuer certificate|certificate|SQLSTATE\[[A-Z0-9]+\]|[A-Za-z]+Exception|swamp\.[a-z_]+|operation\.[a-z_]+|engine\.[a-z_]+|peer\.identity_unknown' "$state/$log" | sort -u || true)
+            codes=$(grep -Eo 'Fixture check failed: [a-zA-Z _]+|Unexpected Gateway status for [a-z/]+|WebSocket connection failed|Could not (open|claim|resolve|configure|encode) Rust [a-zA-Z ]+|Rust (Reverb send|NATS mirror) failed|auth_gate_blocked|no_credential|invalid_version|extension_not_found|not found|Failed to download|no matching worker|no ready worker|tls handshake failed|registered worker|could not enroll|Host key verification failed|Permission denied \(publickey\)|SSH command failed|execution error|[a-z_]+_failed|unreachable|Connection refused|Permission denied|NotFound|Unauthorized|UnauthorizedAccess|Unexpected server response|AccessDenied|Unknown option|Invalid argument|Address already in use|operation not supported|Operation not permitted|kex_exchange_identification|Connection reset by peer|No route to host|Bad owner or permissions|not in the sudoers|a password is required|Account is locked|Could not chdir|client loop|mux_client|Connection closed|Failed to bind|ServiceUnknown|AccessDenied|No such file or directory|InvalidCertificate\([A-Za-z]+\)|UnknownIssuer|NotValidForName|EndEntityUsedAsCa|unable to get local issuer certificate|certificate|SQLSTATE\[[A-Z0-9]+\]|[A-Za-z]+Exception|swamp\.[a-z_]+|operation\.[a-z_]+|engine\.[a-z_]+|peer\.identity_unknown' "$state/$log" | sort -u || true)
             if [[ -n $codes ]]; then progress "$log: $codes"; fi
         fi
     done
@@ -35,6 +35,57 @@ registration_replay() {
         -H 'Accept: application/json' -d "$mcp_body" http://127.0.0.1:8080/mcp)
     progress "mcp_status=$mcp_status"
     [[ $mcp_status == 200 ]]
+}
+registration_reverb() {
+    progress register-reverb
+    export NO_PROXY="$NO_PROXY,127.0.0.4,reverb.orbit" no_proxy="$no_proxy,127.0.0.4,reverb.orbit"
+    as_orbit mkdir -m 700 "$state/data/ca" "$state/data/capture"
+    local tls="$state/data/ca"
+    as_orbit openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+        -subj /CN=register-fixture-ca -addext 'basicConstraints=critical,CA:TRUE' \
+        -keyout "$tls/root.key" -out "$tls/root.pem" >/dev/null 2>&1
+    as_orbit openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+        -subj /CN=reverb.orbit -addext 'subjectAltName=DNS:reverb.orbit' \
+        -keyout "$tls/reverb.key" -out "$tls/reverb.csr" >/dev/null 2>&1
+    as_orbit openssl x509 -req -days 1 -copy_extensions copy -CAcreateserial \
+        -in "$tls/reverb.csr" -CA "$tls/root.pem" -CAkey "$tls/root.key" \
+        -out "$tls/reverb.pem" >/dev/null 2>&1
+    as_orbit php "$base/stock.php" websocket
+    cp -a --reflink=auto /opt/orbit/websocket "$state/reverb-app"
+    chown -R orbit:orbit "$state/reverb-app"
+    launch reverb as_orbit bash -ec 'cd "$1"; exec php "$2" "$3"' _ \
+        "$state/reverb-app" "$base/reverb.php" "$state/data/websocket.json"
+    cat >"$state/Caddyfile" <<CADDY
+{
+    admin off
+    auto_https disable_redirects
+}
+https://reverb.orbit {
+    bind 127.0.0.4
+    tls $tls/reverb.pem $tls/reverb.key
+    reverse_proxy 127.0.0.1:18080
+}
+CADDY
+    launch caddy caddy run --config "$state/Caddyfile" --adapter caddyfile
+    for _ in {1..100}; do
+        if curl --silent --max-time 1 --cacert "$state/data/ca/root.pem" \
+            --resolve reverb.orbit:443:127.0.0.4 https://reverb.orbit/ -o /dev/null; then
+            return
+        fi
+        sleep .1
+    done
+    return 1
+}
+registration_subscribe() {
+    launch subscriber as_orbit php "$base/subscriber.php" "$state/data/capture" \
+        http://127.0.0.1:8080 127.0.0.2 127.0.0.4 "$state/data/ca/root.pem" 127.0.0.9
+    for _ in {1..100}; do
+        if [[ -f "$state/data/capture/subscribed-private-orbit" ]]; then
+            return
+        fi
+        sleep .1
+    done
+    return 1
 }
 progress namespace
 mount --make-rprivate /
@@ -220,6 +271,7 @@ if ! as_orbit php "$base/stock.php" seed >"$state/seed.log" 2>&1; then
     failure "$LINENO" 0
     exit 1
 fi
+if [[ $case_name == register ]]; then registration_reverb; fi
 progress gateway-http
 launch http as_orbit php -S 127.0.0.1:8080 -t public public/index.php
 start_queue() { launch queue as_orbit php artisan queue:work gateway --queue=operation-starts --sleep=1 --tries=1 --timeout=150; }
@@ -229,6 +281,7 @@ for _ in {1..50}; do
     if curl -sS --max-time 1 -o /dev/null http://127.0.0.1:8080/ 2>/dev/null; then break; fi
     sleep .2
 done
+if [[ $case_name == register ]]; then registration_subscribe; fi
 progress request
 caller=127.0.0.2
 case $case_name in
@@ -258,7 +311,7 @@ if [[ $case_name == register-sync ]]; then
     [[ "$guest$checkout/.env" -ef "$guest$checkout/.env-link" ]]
     [[ $(stat -c '%a' "$guest$checkout/.env") == 600 ]]
     sha256sum --quiet -c "$state/data/checkout.sha256"
-    as_orbit php "$base/stock.php" observe >"$base/observed.json"
+    as_orbit php "$base/stock.php" observe >"$base/observed.json" 2>"$state/observe.log"
     chmod 0644 "$base/observed.json"
     exit
 fi
@@ -335,5 +388,5 @@ else
 fi
 sha256sum --quiet -c "$state/data/checkout.sha256"
 [[ $(guest_orbit git -C "$checkout" rev-parse HEAD) == "$(cat "$state/data/head")" ]]
-as_orbit php "$base/stock.php" observe >"$base/observed.json"
+as_orbit php "$base/stock.php" observe >"$base/observed.json" 2>"$state/observe.log"
 chmod 0644 "$base/observed.json"
