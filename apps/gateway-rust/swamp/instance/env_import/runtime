@@ -180,7 +180,7 @@ services)
             export ORBIT_RUST_RECEIPT_PLANS=instance.php_index
         fi
         export SPIKE_INSTANCE_SOCKET="$base/engine.sock"
-        if [[ $case_name == env_import ]]; then
+        if [[ $case_name == env_import || $case_name == run_steps ]]; then
             export ORBIT_RUST_SOCKET="$base/instance.sock"
         fi
         export SPIKE_NATS_SEED_FILE="$base/keys/nats-worker" SPIKE_NATS_URL=nats://127.0.0.1:4222
@@ -198,7 +198,7 @@ services)
             sleep .1
         done
         test -S "$ORBIT_RUST_ENGINE_SOCKET"
-        if [[ $case_name == env_import ]]; then
+        if [[ $case_name == env_import || $case_name == run_steps ]]; then
             SPIKE_TRACE_FAMILY_INGRESS=1 SPIKE_INSTANCE_SOCKET="$ORBIT_RUST_SOCKET" "$base/rust-gateway" serve >"$base/instance.log" 2>&1 &
             for ((i=0;i<50;i++)); do
                 [[ ! -S $ORBIT_RUST_SOCKET ]] || break
@@ -231,7 +231,7 @@ services)
             fi
         fi
     fi
-    if [[ $owner == php || $case_name == php_index || $case_name == env_import ]]; then
+    if [[ $owner == php || $case_name == php_index || $case_name == env_import || $case_name == run_steps ]]; then
         php artisan queue:work gateway --queue=operation-starts --sleep=1 --tries=1 --timeout=150 >"$base/queue.log" 2>&1 &
     fi
     php -S 127.0.0.1:18431 -t public public/index.php >"$base/php.log" 2>&1 &

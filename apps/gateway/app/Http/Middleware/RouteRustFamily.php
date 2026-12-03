@@ -62,6 +62,7 @@ final readonly class RouteRustFamily
             'database:query' => ['database', 'database.read'],
             'database:import' => ['database_import', 'database.import'],
             'env:import' => ['instance', 'instance.env_import'],
+            'instance:setup' => ['instance', 'instance.run_steps'],
         ],
     ];
 

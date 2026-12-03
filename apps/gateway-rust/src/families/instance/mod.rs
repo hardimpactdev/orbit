@@ -6,9 +6,11 @@ mod default_readiness;
 pub(crate) mod environment;
 mod environment_import;
 pub(crate) mod migrate;
+mod public;
 pub(crate) mod registration_route;
 pub(crate) mod restore;
 pub(crate) mod seed_copy;
+mod setup_admission;
 pub(crate) mod sleep_admission;
 pub(crate) mod transfer;
 
@@ -72,10 +74,8 @@ pub(super) const ENGINE_HANDLERS: &[EngineHandler] = &[
 
 pub(crate) fn register(routing: &mut laravel::routing::Routing) {
     routing.api(|route| {
-        route.post(
-            "/v1/instances/{instance}/environment/import",
-            environment_import::serve,
-        );
+        route.post("/v1/instances/{instance}/environment/import", public::serve);
+        route.post("/v1/instances/{instance}/setup", public::serve);
     });
 }
 
@@ -88,5 +88,5 @@ pub(crate) fn public_ingress(
             .path()
             .strip_prefix("/api/v1/instances/")
             .and_then(|path| path.split_once('/'))
-            .is_some_and(|(_, action)| action == "environment/import")
+            .is_some_and(|(_, action)| matches!(action, "environment/import" | "setup"))
 }

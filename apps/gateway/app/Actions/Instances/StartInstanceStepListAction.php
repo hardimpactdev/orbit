@@ -7,7 +7,6 @@ namespace App\Actions\Instances;
 use App\Actions\Operations\StartOperationAction;
 use App\Domain\Instances\InstanceContainer;
 use App\Domain\Instances\InstanceState;
-use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Projects\LifecyclePhase;
 use App\Domain\Projects\LifecycleStep;
 use App\Domain\Projects\ProjectLifecycleStepStore;
@@ -15,7 +14,6 @@ use App\Domain\Shared\ResourceOperationException;
 use App\Models\Instance;
 use App\Models\Operation;
 use App\Models\Project;
-use Illuminate\Support\Facades\DB;
 
 /** Admits one immutable Project setup or teardown list. Parents own rollback policy. */
 final readonly class StartInstanceStepListAction
@@ -61,16 +59,6 @@ final readonly class StartInstanceStepListAction
             'configuration_digest' => $this->configurationDigest($instance->project, $phase),
             ...$this->appStepAdmission($instance, $phase),
         ];
-        if (! RustInstanceAdmission::selected('instance:setup') || $phase !== LifecyclePhase::Setup || $input['steps'] !== [] || $instance->runtime()->exists()) {
-            return $this->operations->execute('instance.run_steps', 'instance', $instance->id, $instance->node_id, $input, $triggeredBy, $requestId);
-        }
-
-        return DB::transaction(function () use ($instance, $input, $triggeredBy, $requestId): Operation {
-            $operation = $this->operations->execute('instance.run_steps', 'instance', $instance->id, $instance->node_id, $input,
-                $triggeredBy, $requestId, start: false);
-            app(RustInstanceAdmission::class)->bind($operation, ['local_plan' => 'instance.run_steps.empty_setup']);
-
-            return $operation;
-        });
+        return $this->operations->execute('instance.run_steps', 'instance', $instance->id, $instance->node_id, $input, $triggeredBy, $requestId);
     }
 }

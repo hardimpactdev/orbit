@@ -33,9 +33,7 @@ struct Checkout {
     seed_commit: Option<String>,
 }
 
-fn matches_setup(instance: i64, input: &Value, checkout: &Checkout) -> bool {
-    let path = &checkout.checkout_path;
-    let user = &checkout.user;
+pub(crate) fn valid_setup_checkout(path: &str, user: &str) -> bool {
     let name_byte = |c: u8| c.is_ascii_lowercase() || c == b'_';
     let valid_user = user != "root"
         && user.len() <= 64
@@ -51,9 +49,14 @@ fn matches_setup(instance: i64, input: &Value, checkout: &Checkout) -> bool {
                     .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
         })
     });
+    valid_user && valid_path
+}
+
+fn matches_setup(instance: i64, input: &Value, checkout: &Checkout) -> bool {
+    let path = &checkout.checkout_path;
+    let user = &checkout.user;
     let distinct_seed = checkout.seed_path.as_deref() != Some(path.as_str());
-    valid_user
-        && valid_path
+    valid_setup_checkout(path, user)
         && input
             == &json!({
                 "instance_id": instance,
