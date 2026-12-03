@@ -305,7 +305,7 @@ act)
         [[ $status == 202 ]]
         id=$(python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; assert d["kind"]=="instance."+sys.argv[1] and d["target_id"]==1 and type(d["id"]) is int and d["id"]>0; print(d["id"])' "$case_name" <accepted.json)
     fi
-    date +%s%3N >accepted.ms
+    python3 -c 'import time; print(time.monotonic_ns() // 1_000_000)' >accepted.ms
     echo settlement >stage
     attempts=75
     if [[ $case_name == php_index ]]; then attempts=375; fi
@@ -314,7 +314,7 @@ act)
         api --fail "http://127.0.0.1:18431/api/v1/operations/$id" >terminal.json
         status=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["status"])' <terminal.json)
         if [[ $status == succeeded ]]; then
-            date +%s%3N >terminal.ms
+            python3 -c 'import time; print(time.monotonic_ns() // 1_000_000)' >terminal.ms
             if [[ ( $case_name == env_import || $case_name == run_steps ) && $owner == rust ]]; then
                 echo http-replay >stage
                 api --fail -X POST -H 'Content-Type: application/json' -H "Idempotency-Key: ${base##*/}"                     --data "$data" "http://127.0.0.1:18431/api/v1/instances/1/$suffix" >replay.json

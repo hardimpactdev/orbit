@@ -23,8 +23,11 @@ https://reverb.orbit {
     reverse_proxy 127.0.0.1:18080
 }
 CADDY
+    mkdir -m 700 "$base/reverb-app"
+    cp -R --reflink=auto /opt/orbit/websocket/. "$base/reverb-app"
+    chmod u+w "$base/reverb-app/bootstrap/cache"
     (
-        cd /opt/orbit/websocket
+        cd "$base/reverb-app"
         php "$base/reverb.php" "$base/keys/reverb-tenant"
     ) >"$base/reverb.log" 2>&1 &
     caddy run --config "$base/Caddyfile" --adapter caddyfile >"$base/caddy.log" 2>&1 &
