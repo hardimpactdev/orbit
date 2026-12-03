@@ -1,4 +1,5 @@
 pub(crate) mod admission;
+pub(crate) mod alias_intents;
 pub(crate) mod clone;
 mod completion;
 pub(crate) mod create;
