@@ -67,12 +67,6 @@ enum Change {
 }
 
 #[derive(laravel::db::FromRow)]
-struct StoredKey {
-    id: i64,
-    fingerprint: Option<String>,
-}
-
-#[derive(laravel::db::FromRow)]
 struct Assignment {
     id: i64,
     status: String,
@@ -147,21 +141,11 @@ async fn settle(
     request_id: &str,
     body: &[u8],
 ) -> laravel::Result<Answer> {
-    if let Some(key) = key {
-        let stored = tx.query("select id, idempotency_fingerprint as fingerprint from operations where kind = ? and idempotency_key = ?
-            union all select operation_id, fingerprint from operation_idempotency_aliases where kind = ? and key = ? limit 1")
-            .bind(kind.name()).bind(key).bind(kind.name()).bind(key)
-            .select_one_as::<StoredKey>().await?;
-        if let Some(stored) = stored {
-            if stored.fingerprint != fingerprint {
-                return Ok(error(
-                    StatusCode::CONFLICT,
-                    "operation.idempotency_conflict",
-                    "This operation kind already has the Idempotency-Key with another target or input.",
-                    json!({}),
-                ));
-            }
-            return accepted(tx, stored.id).await;
+    if let Some((key, fingerprint)) = key.zip(fingerprint.as_deref()) {
+        match crate::public_http::operation_replay(tx, kind.name(), key, fingerprint).await? {
+            Ok(Some(id)) => return accepted(tx, id).await,
+            Ok(None) => {}
+            Err(answer) => return Ok(answer),
         }
     }
     let change = match validate(kind, body) {
