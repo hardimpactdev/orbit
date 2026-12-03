@@ -1,12 +1,12 @@
 {
-  "source_commit": "b447b760536b16c2e1c500e27f4524476ba45dbb",
+  "source_commit": "a6557dd5c2932102c6f5caea79afa291f892a441",
   "instance_record_snapshot_sha256": "037c9214eef74cc3887f3a4f085b4e17d76280dafd273b0ee160c09c4ba1cfd4",
   "php": {
     "case_id": "instance-unregister-stock",
-    "source_commit": "b447b760536b16c2e1c500e27f4524476ba45dbb",
-    "run_id": "64c85477-563e-4dd2-9e97-350d47bcb839",
+    "source_commit": "a6557dd5c2932102c6f5caea79afa291f892a441",
+    "run_id": "6a81f670-f1b2-4f64-886d-d20edbebd9fd",
     "status": "succeeded",
-    "duration_ms": 29712,
+    "duration_ms": 34056,
     "jobs": [
       {
         "name": "stock",
@@ -15,12 +15,12 @@
           {
             "name": "observe",
             "status": "succeeded",
-            "duration": 27564
+            "duration": 31688
           },
           {
             "name": "check",
             "status": "succeeded",
-            "duration": 5
+            "duration": 3
           }
         ]
       },
@@ -31,7 +31,7 @@
           {
             "name": "remove-fixture",
             "status": "succeeded",
-            "duration": 2105
+            "duration": 2329
           },
           {
             "name": "check-cleanup",
@@ -45,11 +45,11 @@
       "http_status": 202,
       "succeeded": true,
       "operation_id": 2,
-      "stock_run_id": "04b04d4e-f88e-4356-ae84-e54c140cf80b",
+      "stock_run_id": "fa1f6179-d15f-4fae-9c5c-87b0eb1cb710",
       "native_workflow": {
         "name": "operation-instance-unregister",
         "status": "succeeded",
-        "duration_ms": 5890,
+        "duration_ms": 5397,
         "jobs": [
           {
             "name": "unregister",
@@ -73,28 +73,29 @@
               {
                 "name": "Remove hibernation files-0",
                 "status": "succeeded",
-                "duration_ms": 4375
+                "duration_ms": 2978
               },
               {
                 "name": "Remove hibernation files-1",
                 "status": "succeeded",
-                "duration_ms": 2275
+                "duration_ms": 3681
               },
               {
                 "name": "Remove hibernation files-2",
                 "status": "succeeded",
-                "duration_ms": 3765
+                "duration_ms": 1868
               },
               {
                 "name": "Check units gone",
                 "status": "succeeded",
-                "duration_ms": 1453
+                "duration_ms": 1658
               }
             ]
           }
         ]
       },
       "instance_record_reverb_parity": true,
+      "instance_record_order_matches": true,
       "rust_published_instance_record": false,
       "instance_record_snapshot_sha256": "037c9214eef74cc3887f3a4f085b4e17d76280dafd273b0ee160c09c4ba1cfd4",
       "public_operation_correct": true,
@@ -111,10 +112,10 @@
   },
   "rust_worker": {
     "case_id": "instance-unregister-rust",
-    "source_commit": "b447b760536b16c2e1c500e27f4524476ba45dbb",
-    "run_id": "0c9276f7-0a7f-4d00-9c50-25d48d42a5cc",
+    "source_commit": "a6557dd5c2932102c6f5caea79afa291f892a441",
+    "run_id": "83cea520-698a-4c3b-b828-0c398bae8971",
     "status": "succeeded",
-    "duration_ms": 18188,
+    "duration_ms": 18709,
     "jobs": [
       {
         "name": "stock",
@@ -123,12 +124,12 @@
           {
             "name": "observe",
             "status": "succeeded",
-            "duration": 16095
+            "duration": 16298
           },
           {
             "name": "check",
             "status": "succeeded",
-            "duration": 3
+            "duration": 15
           }
         ]
       },
@@ -139,12 +140,12 @@
           {
             "name": "remove-fixture",
             "status": "succeeded",
-            "duration": 2056
+            "duration": 2343
           },
           {
             "name": "check-cleanup",
             "status": "succeeded",
-            "duration": 1
+            "duration": 8
           }
         ]
       }
@@ -158,6 +159,7 @@
       "three_machine_steps_once": true,
       "native_run_count": 0,
       "instance_record_reverb_parity": true,
+      "instance_record_order_matches": true,
       "rust_published_instance_record": true,
       "instance_record_snapshot_sha256": "037c9214eef74cc3887f3a4f085b4e17d76280dafd273b0ee160c09c4ba1cfd4",
       "public_operation_correct": true,

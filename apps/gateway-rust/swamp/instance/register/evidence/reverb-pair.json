@@ -1,12 +1,12 @@
 {
-  "source_commit": "b447b760536b16c2e1c500e27f4524476ba45dbb",
+  "source_commit": "a6557dd5c2932102c6f5caea79afa291f892a441",
   "instance_record_snapshot_sha256": "15bef44212e6cec2744b4d73c0067eb9f88dc6b5e80e972f2fec4b2c695c5d9d",
   "php": {
     "case_id": "instance-register-stock",
-    "source_commit": "b447b760536b16c2e1c500e27f4524476ba45dbb",
-    "run_id": "78f6884f-6d4d-43d4-ada7-ff08f17c9c4a",
+    "source_commit": "a6557dd5c2932102c6f5caea79afa291f892a441",
+    "run_id": "f003c30a-656e-4cde-8a66-858ca38d92bb",
     "status": "succeeded",
-    "duration_ms": 32167,
+    "duration_ms": 33697,
     "jobs": [
       {
         "name": "stock",
@@ -15,12 +15,12 @@
           {
             "name": "observe",
             "status": "succeeded",
-            "duration": 30126
+            "duration": 32063
           },
           {
             "name": "check",
             "status": "succeeded",
-            "duration": 5
+            "duration": 7
           }
         ]
       },
@@ -31,12 +31,12 @@
           {
             "name": "remove-fixture",
             "status": "succeeded",
-            "duration": 1939
+            "duration": 1580
           },
           {
             "name": "check-cleanup",
             "status": "succeeded",
-            "duration": 4
+            "duration": 2
           }
         ]
       }
@@ -45,11 +45,11 @@
       "http_status": 202,
       "succeeded": true,
       "operation_id": 2,
-      "stock_run_id": "5e8e4856-1343-4066-93aa-45b34e9b9e1a",
+      "stock_run_id": "071ec2b0-1c5d-4fa1-bc27-f939e2c0473a",
       "native_workflow": {
         "name": "operation-instance-register",
         "status": "succeeded",
-        "duration_ms": 1490,
+        "duration_ms": 2147,
         "jobs": [
           {
             "name": "register",
@@ -58,7 +58,7 @@
               {
                 "name": "Protect the .env",
                 "status": "succeeded",
-                "duration_ms": 1379
+                "duration_ms": 1953
               },
               {
                 "name": "Run Project setup steps",
@@ -92,6 +92,7 @@
       "mcp_replayed_http_operation": true,
       "one_activity_per_request": true,
       "instance_record_reverb_parity": true,
+      "instance_record_order_matches": true,
       "rust_published_instance_record": false,
       "instance_record_snapshot_sha256": "15bef44212e6cec2744b4d73c0067eb9f88dc6b5e80e972f2fec4b2c695c5d9d",
       "same_reserved_instance": true,
@@ -110,10 +111,10 @@
   },
   "rust_worker": {
     "case_id": "instance-register-rust",
-    "source_commit": "b447b760536b16c2e1c500e27f4524476ba45dbb",
-    "run_id": "f36d5723-b841-4fa6-be73-ca5b95ed9256",
+    "source_commit": "a6557dd5c2932102c6f5caea79afa291f892a441",
+    "run_id": "de0cd8f3-a721-4340-8fe4-c7179d2b372b",
     "status": "succeeded",
-    "duration_ms": 15902,
+    "duration_ms": 13571,
     "jobs": [
       {
         "name": "rust",
@@ -122,12 +123,12 @@
           {
             "name": "observe",
             "status": "succeeded",
-            "duration": 13946
+            "duration": 11918
           },
           {
             "name": "check",
             "status": "succeeded",
-            "duration": 4
+            "duration": 3
           }
         ]
       },
@@ -138,12 +139,12 @@
           {
             "name": "remove-fixture",
             "status": "succeeded",
-            "duration": 1919
+            "duration": 1622
           },
           {
             "name": "check-cleanup",
             "status": "succeeded",
-            "duration": 4
+            "duration": 3
           }
         ]
       }
@@ -156,10 +157,11 @@
       "rust_worker": true,
       "protect_step_applied": true,
       "protect_step_sends": 1,
-      "worker_elapsed_ms": 3107,
+      "worker_elapsed_ms": 3275,
       "mcp_replayed_http_operation": true,
       "one_activity_per_request": true,
       "instance_record_reverb_parity": true,
+      "instance_record_order_matches": true,
       "rust_published_instance_record": true,
       "instance_record_snapshot_sha256": "15bef44212e6cec2744b4d73c0067eb9f88dc6b5e80e972f2fec4b2c695c5d9d",
       "same_reserved_instance": true,
