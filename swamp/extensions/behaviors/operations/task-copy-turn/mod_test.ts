@@ -483,7 +483,6 @@ Deno.test("a thread's token use is the sum of its provider turns in Orbit's colu
     const first = { usageStatus: "complete", inputTokens: 1000, cachedInputTokens: 800, outputTokens: 50 };
     const second = { usageStatus: "complete", inputTokens: 300, outputTokens: 20 };
     assertEquals(usage(read([first, second])), {
-        revision: 2,
         tokens: 1370,
         input_tokens: 1300,
         cached_input_tokens: 800,
@@ -494,9 +493,26 @@ Deno.test("a thread's token use is the sum of its provider turns in Orbit's colu
         cost_usd: null,
         by_model: null,
     });
+    // Mixed-model turns preserve per-model splits, partial provider cost, and unknown splits as null.
+    assertEquals(usage(read([
+        { usageStatus: "complete", model: "claude-opus-5-5", inputTokens: 1000, cachedInputTokens: 600, cacheCreationTokens: 100, outputTokens: 100, reasoningTokens: 20, costUsd: 0.25 },
+        { usageStatus: "complete", model: "gpt-6.1-sol", inputTokens: 500, cachedInputTokens: 100, cacheCreationTokens: 0, outputTokens: 50, reasoningTokens: 10, costUsd: null },
+    ])), {
+        tokens: 1650,
+        input_tokens: 1500,
+        cached_input_tokens: 700,
+        cache_creation_tokens: 100,
+        output_tokens: 150,
+        reasoning_tokens: 30,
+        model_calls: 2,
+        cost_usd: null,
+        by_model: {
+            "claude-opus-5-5": { tokens: 1100, input_tokens: 1000, cached_input_tokens: 600, cache_creation_tokens: 100, output_tokens: 100, reasoning_tokens: 20, model_calls: 1, cost_usd: 0.25 },
+            "gpt-6.1-sol": { tokens: 550, input_tokens: 500, cached_input_tokens: 100, cache_creation_tokens: 0, output_tokens: 50, reasoning_tokens: 10, model_calls: 1, cost_usd: null },
+        },
+    });
     // The turn carries it, so a continued thread's total replaces the stored one.
     assertEquals(turn(0, started("completed"), { usage: read([first]) }).usage, {
-        revision: 1,
         tokens: 1050,
         input_tokens: 1000,
         cached_input_tokens: 800,
@@ -528,7 +544,6 @@ Deno.test("the method reads the usage evidence", async () => {
             usage: JSON.stringify({ turns: [{ usageStatus: "complete", inputTokens: 10, cachedInputTokens: 4, outputTokens: 3 }] }) }));
         const result = await behavior.methods.result.execute({ folder }, { writeResource: () => Promise.resolve() });
         assertEquals(result.turn.usage, {
-            revision: 1,
             tokens: 13,
             input_tokens: 10,
             cached_input_tokens: 4,

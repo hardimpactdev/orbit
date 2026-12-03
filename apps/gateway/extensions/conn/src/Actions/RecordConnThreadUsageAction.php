@@ -72,7 +72,7 @@ final readonly class RecordConnThreadUsageAction
                 if ($stored instanceof ConnThreadUsage && $body['revision'] <= $stored->revision) {
                     return ['usage' => $stored, 'created' => false, 'family' => $this->family($environment, $stored->root_thread_id)];
                 }
-                $pricedAt = now()->utc();
+                $pricedAt = now()->utc()->startOfSecond();
                 $estimated = ThreadUsage::estimate($snapshot, $body['model'], $this->estimators, $pricedAt);
                 $storedUsage = ThreadUsage::forJson($body['usage']);
                 if ($snapshot['cost_usd'] === null && $estimated['cost_usd'] !== null) {

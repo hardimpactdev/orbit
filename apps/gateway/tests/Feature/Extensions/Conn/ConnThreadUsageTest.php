@@ -257,9 +257,10 @@ it('keeps unrevisioned copy-turn results from displacing versioned families, gua
     usageCall($this->phone, 'POST', 'root', usageBody('root', 'root', 1))->assertCreated();
     usageCall($this->phone, 'POST', 'child', usageBody('child', 'root', 1))->assertCreated();
 
-    // Unrevisioned 5-field payload cannot displace a versioned family; rich payload missing revision returns empty.
+    // Unrevisioned 5-field or rich copy-turn payload cannot displace a versioned family; unrevisioned rich payload applies on an unversioned thread.
     expect(ThreadUsage::turn(['tokens' => 1100, 'input_tokens' => 400, 'cached_input_tokens' => 600, 'output_tokens' => 100, 'model_calls' => 3], 2))->toBe([])
-        ->and(ThreadUsage::turn(['tokens' => 1100, 'input_tokens' => 1000, 'cached_input_tokens' => 600, 'output_tokens' => 100, 'model_calls' => 3, 'status' => 'completed'], null))->toBe([])
+        ->and(ThreadUsage::turn(['tokens' => 1100, 'input_tokens' => 1000, 'cached_input_tokens' => 600, 'output_tokens' => 100, 'model_calls' => 3, 'status' => 'completed'], 2))->toBe([])
+        ->and(ThreadUsage::turn(['tokens' => 1100, 'input_tokens' => 1000, 'cached_input_tokens' => 600, 'output_tokens' => 100, 'model_calls' => 3, 'status' => 'completed'], null))->toMatchArray(['tokens' => 1100, 'input_tokens' => 400])
         // Copy-turn family snapshot cannot overwrite a matched child's own row.
         ->and(ThreadUsage::turn(['revision' => 5, 'tokens' => 2200, 'input_tokens' => 2000, 'cached_input_tokens' => 1200, 'output_tokens' => 200, 'model_calls' => 6], 1, 'root'))->toBe([]);
 
@@ -439,12 +440,14 @@ it('estimates and freezes cost on Conn usage without provider cost, keeps replay
     usageCall($this->phone, 'POST', 'unknown-thread', $unknownBody)->assertOk()
         ->assertJsonPath('data.usage.cost_usd', null);
 
-    // Mixed family: root (estimated 0.003820) + child with provider cost (0.25) + zero-usage child (even with 0.25 provider cost) => 0.253820
-    usageCall($this->phone, 'POST', 'est-child-paid', usageBody('est-child-paid', 'est-root', 1, ['cost_usd' => 0.25]))->assertCreated();
+    // Mixed family: root (estimated 0.003820) + child with provider cost (0.25) + zero-usage child (even with 0.25 provider cost on both top-level and by_model) => 0.253820
+    usageCall($this->phone, 'POST', 'est-child-paid', usageBody('est-child-paid', 'est-root', 1, ['cost_usd' => 0.25, 'by_model' => ['claude-opus-5-5' => ['tokens' => 1100, 'input_tokens' => 1000, 'cached_input_tokens' => 600, 'output_tokens' => 100, 'model_calls' => 3, 'cost_usd' => 0.25]]]))->assertCreated();
     $zeroChild = usageCall($this->phone, 'POST', 'est-child-zero', usageBody('est-child-zero', 'est-root', 1, [
-        'tokens' => 0, 'input_tokens' => 0, 'cached_input_tokens' => 0, 'cache_creation_tokens' => 0, 'output_tokens' => 0, 'reasoning_tokens' => 0, 'model_calls' => 0, 'tool_uses' => 0, 'turn_count' => 0, 'cost_usd' => 0.25, 'by_model' => null,
+        'tokens' => 0, 'input_tokens' => 0, 'cached_input_tokens' => 0, 'cache_creation_tokens' => 0, 'output_tokens' => 0, 'reasoning_tokens' => 0, 'model_calls' => 0, 'tool_uses' => 0, 'turn_count' => 0, 'cost_usd' => 0.25,
+        'by_model' => ['claude-opus-5-5' => ['tokens' => 0, 'input_tokens' => 0, 'cached_input_tokens' => 0, 'cache_creation_tokens' => 0, 'output_tokens' => 0, 'model_calls' => 0, 'cost_usd' => 0.25]],
     ]))->assertCreated();
     expect($zeroChild->json('data.usage.cost_usd'))->toEqual(0.25)
+        ->and($zeroChild->json('data.family.usage.by_model.claude-opus-5-5.cost_usd'))->toEqualWithDelta(0.253820, 1e-9)
         ->and($rootAgent->fresh()?->cost_usd)->toEqualWithDelta(0.253820, 1e-9);
 
     // Adding a child with zero top-level counts but unpriced by_model usage turns family cost null.

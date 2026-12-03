@@ -84,21 +84,40 @@ final readonly class ConnModelCostEstimator implements ModelCostEstimator
             $byModel = $snapshot['by_model'];
             $total = 0.0;
             $anyKnown = false;
+            $anyEstimated = false;
             $missingCost = false;
+            $sumTokens = 0;
             $sumInput = 0;
+            $sumCached = 0;
+            $sumCacheCreation = 0;
             $sumOutput = 0;
+            $sumCalls = 0;
             foreach ($byModel as $modelName => $entry) {
+                $entryTokens = is_int($entry['tokens']) ? $entry['tokens'] : 0;
                 $entryInput = is_int($entry['input_tokens']) ? $entry['input_tokens'] : null;
+                $entryCached = is_int($entry['cached_input_tokens']) ? $entry['cached_input_tokens'] : null;
+                $entryCacheCreation = is_int($entry['cache_creation_tokens']) ? $entry['cache_creation_tokens'] : null;
                 $entryOutput = is_int($entry['output_tokens']) ? $entry['output_tokens'] : null;
+                $entryCalls = is_int($entry['model_calls']) ? $entry['model_calls'] : 0;
+                $sumTokens += $entryTokens;
+                $sumCalls += $entryCalls;
                 if ($entryInput !== null) {
                     $sumInput += $entryInput;
+                }
+                if ($entryCached !== null) {
+                    $sumCached += $entryCached;
+                }
+                if ($entryCacheCreation !== null) {
+                    $sumCacheCreation += $entryCacheCreation;
                 }
                 if ($entryOutput !== null) {
                     $sumOutput += $entryOutput;
                 }
                 if ($entry['cost_usd'] !== null) {
-                    $total += (float) $entry['cost_usd'];
-                    $anyKnown = true;
+                    if (ThreadUsage::hasModelActivity($entry)) {
+                        $total += (float) $entry['cost_usd'];
+                        $anyKnown = true;
+                    }
 
                     continue;
                 }
@@ -106,7 +125,6 @@ final readonly class ConnModelCostEstimator implements ModelCostEstimator
                     continue;
                 }
                 // Positive token total with all billable splits zero cannot be priced as $0.
-                $entryTokens = is_int($entry['tokens']) ? $entry['tokens'] : 0;
                 if ($entryTokens > 0 && ($entryInput ?? 0) === 0 && ($entryOutput ?? 0) === 0) {
                     $missingCost = true;
 
@@ -115,8 +133,8 @@ final readonly class ConnModelCostEstimator implements ModelCostEstimator
                 $estimated = $this->estimate(
                     (string) $modelName,
                     $entryInput,
-                    is_int($entry['cached_input_tokens']) ? $entry['cached_input_tokens'] : null,
-                    is_int($entry['cache_creation_tokens']) ? $entry['cache_creation_tokens'] : null,
+                    $entryCached,
+                    $entryCacheCreation,
                     $entryOutput,
                     $at,
                 );
@@ -126,15 +144,28 @@ final readonly class ConnModelCostEstimator implements ModelCostEstimator
                     $byModel[$modelName]['cost_usd'] = $estimated;
                     $total += $estimated;
                     $anyKnown = true;
+                    $anyEstimated = true;
                 }
             }
 
-            // Breakdown must cover the top-level billable input and output counts.
-            if ($sumInput < $snapshot['input_tokens'] || $sumOutput < $snapshot['output_tokens']) {
-                $missingCost = true;
-            }
-            if ($snapshot['tokens'] > 0 && $snapshot['input_tokens'] === 0 && $snapshot['output_tokens'] === 0 && ! $anyKnown) {
-                $missingCost = true;
+            if ($anyEstimated) {
+                // Estimated breakdowns must reconcile billable splits exactly with the thread totals.
+                if ($sumInput !== $snapshot['input_tokens']
+                    || $sumOutput !== $snapshot['output_tokens']
+                    || $sumCached !== $snapshot['cached_input_tokens']
+                    || ($snapshot['cache_creation_tokens'] !== null && $sumCacheCreation !== $snapshot['cache_creation_tokens'])) {
+                    $missingCost = true;
+                }
+                if ($snapshot['tokens'] > 0 && $snapshot['input_tokens'] === 0 && $snapshot['output_tokens'] === 0) {
+                    $missingCost = true;
+                }
+            } elseif ($anyKnown && ! $missingCost) {
+                // Provider-priced subtotals are retained only when they account for all thread usage.
+                $coversBillable = $sumInput >= $snapshot['input_tokens'] && $sumOutput >= $snapshot['output_tokens'];
+                $coversTotals = $sumTokens >= $snapshot['tokens'] && $sumCalls >= $snapshot['model_calls'];
+                if (! $coversBillable && ! $coversTotals) {
+                    $missingCost = true;
+                }
             }
 
             return [

@@ -23,9 +23,22 @@ it('computes cache-aware USD cost with verified seeded fleet list prices', funct
     // uncached=300, cached=600, cache_creation=100, output=100 => (1200 + 120 + 500 + 2000) / 1_000_000 = 0.003820
     expect($estimator->estimate('claude-opus-5-5', 1000, 600, 100, 100, $at))->toEqualWithDelta(0.003820, 1e-9)
         ->and($estimator->estimate('claude-fable-5-2', 1_000_000, 0, 0, 0, $at))->toEqualWithDelta(8.0, 1e-9)
+        ->and($estimator->estimate('claude-fable-5-1', 1_000_000, 0, 0, 0, $at))->toEqualWithDelta(10.0, 1e-9)
+        ->and($estimator->estimate('claude-fable-5', 1_000_000, 0, 0, 0, $at))->toEqualWithDelta(10.0, 1e-9)
+        ->and($estimator->estimate('claude-opus-5', 1_000_000, 0, 0, 0, $at))->toEqualWithDelta(5.0, 1e-9)
+        ->and($estimator->estimate('claude-opus-4-8', 1_000_000, 0, 0, 0, $at))->toEqualWithDelta(5.0, 1e-9)
+        ->and($estimator->estimate('claude-opus-4-7', 1_000_000, 0, 0, 0, $at))->toEqualWithDelta(5.0, 1e-9)
+        ->and($estimator->estimate('claude-opus-4-5', 1_000_000, 0, 0, 0, $at))->toEqualWithDelta(5.0, 1e-9)
+        ->and($estimator->estimate('claude-sonnet-5', 1_000_000, 0, 0, 0, $at))->toEqualWithDelta(2.0, 1e-9)
         ->and($estimator->estimate('gpt-6-astra', 1_000_000, 0, 0, 0, $at))->toEqualWithDelta(10.0, 1e-9)
         ->and($estimator->estimate('gpt-6.1-sol', 1_000_000, 0, 0, 0, $at))->toEqualWithDelta(2.0, 1e-9)
-        ->and($estimator->estimate('gpt-5.6-luna', 1_000_000, 0, 0, 0, $at))->toEqualWithDelta(0.2, 1e-9);
+        ->and($estimator->estimate('gpt-6.1-terra', 1_000_000, 0, 0, 0, $at))->toEqualWithDelta(1.0, 1e-9)
+        ->and($estimator->estimate('gpt-6-luna', 1_000_000, 0, 0, 0, $at))->toEqualWithDelta(0.1, 1e-9)
+        ->and($estimator->estimate('gpt-6-sol', 1_000_000, 0, 0, 0, $at))->toEqualWithDelta(2.0, 1e-9)
+        ->and($estimator->estimate('gpt-5.6-sol', 1_000_000, 0, 0, 0, $at))->toEqualWithDelta(5.0, 1e-9)
+        ->and($estimator->estimate('gpt-5.6-terra', 1_000_000, 0, 0, 0, $at))->toEqualWithDelta(2.0, 1e-9)
+        ->and($estimator->estimate('gpt-5.6-luna', 1_000_000, 0, 0, 0, $at))->toEqualWithDelta(0.2, 1e-9)
+        ->and($estimator->estimate('gpt-5.5', 1_000_000, 0, 0, 0, $at))->toEqualWithDelta(5.0, 1e-9);
 });
 
 it('selects the newest price at or before T, handles exact boundary, subsecond precision, future prices, offsets, and backdated entries', function (): void {
@@ -130,6 +143,29 @@ it('returns null for unknown models, missing splits (including null cache_creati
     ]);
     expect($zeroBillable)->not->toBeNull();
     expect(ThreadUsage::estimate($zeroBillable, 'claude-opus-5-5', $estimator, $at)['cost_usd'])->toBeNull();
+
+    // Inconsistent by_model cache reads/writes or input exceeding thread total -> null
+    $mismatchCache = ThreadUsage::snapshot([
+        'tokens' => 100, 'input_tokens' => 100, 'cached_input_tokens' => 100, 'cache_creation_tokens' => 0, 'output_tokens' => 0, 'model_calls' => 1, 'cost_usd' => null,
+        'by_model' => ['claude-opus-5-5' => ['tokens' => 100, 'input_tokens' => 100, 'cached_input_tokens' => 0, 'cache_creation_tokens' => 0, 'output_tokens' => 0, 'model_calls' => 1, 'cost_usd' => null]],
+    ]);
+    expect($mismatchCache)->not->toBeNull();
+    expect(ThreadUsage::estimate($mismatchCache, null, $estimator, $at)['cost_usd'])->toBeNull();
+
+    $overInput = ThreadUsage::snapshot([
+        'tokens' => 100, 'input_tokens' => 100, 'cached_input_tokens' => 0, 'cache_creation_tokens' => 0, 'output_tokens' => 0, 'model_calls' => 1, 'cost_usd' => null,
+        'by_model' => ['claude-opus-5-5' => ['tokens' => 200, 'input_tokens' => 200, 'cached_input_tokens' => 0, 'cache_creation_tokens' => 0, 'output_tokens' => 0, 'model_calls' => 1, 'cost_usd' => null]],
+    ]);
+    expect($overInput)->not->toBeNull();
+    expect(ThreadUsage::estimate($overInput, null, $estimator, $at)['cost_usd'])->toBeNull();
+
+    // Provider-priced subtotal accounting for all tokens and calls is retained even without per-model billable splits
+    $providerOnly = ThreadUsage::snapshot([
+        'tokens' => 100, 'input_tokens' => 80, 'cached_input_tokens' => 0, 'cache_creation_tokens' => 0, 'output_tokens' => 20, 'model_calls' => 1, 'cost_usd' => null,
+        'by_model' => ['claude-opus-5-5' => ['tokens' => 100, 'model_calls' => 1, 'cost_usd' => 0.25]],
+    ]);
+    expect($providerOnly)->not->toBeNull();
+    expect(ThreadUsage::estimate($providerOnly, null, $estimator, $at)['cost_usd'])->toEqualWithDelta(0.25, 1e-9);
 
     // Disabled extension returns null and does not synthesize top-level cost from by_model provider cost
     app(ExtensionStore::class)->set('conn', false);

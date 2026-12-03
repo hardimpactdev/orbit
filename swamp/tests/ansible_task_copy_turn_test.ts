@@ -382,7 +382,6 @@ Deno.test({ name: "the read-back reads the thread's token use through the helper
     const done = await phase("completed");
     assertEquals(done.calls[8].args.slice(15), ["/usr/bin/timeout", "60", turn.node, "-", turn.t3, "usage", "mcp:66105c2c"]);
     assertEquals([done.usage!.usage_exit, done.result.usage], [0, {
-        revision: 1,
         tokens: 1050,
         input_tokens: 1000,
         cached_input_tokens: 800,

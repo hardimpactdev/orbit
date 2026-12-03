@@ -196,19 +196,32 @@ final readonly class ThreadUsage
 
             return [...self::columns($snapshot), 'usage_revision' => $revision];
         }
-        if ($storedRevision !== null || ! is_array($usage) || array_diff_key($usage, array_flip(self::Required)) !== []) {
+        if ($storedRevision !== null || ! is_array($usage)) {
             return [];
         }
-        $metrics = [];
-        foreach (self::Required as $column) {
-            $count = $usage[$column] ?? null;
-            if (! self::isCount($count)) {
-                return [];
+        // Five legacy cache-exclusive counts from an older worker (exact five keys).
+        if (array_diff_key($usage, array_flip(self::Required)) === []) {
+            $metrics = [];
+            foreach (self::Required as $column) {
+                $count = $usage[$column] ?? null;
+                if (! self::isCount($count)) {
+                    return [];
+                }
+                $metrics[$column] = $count;
             }
-            $metrics[$column] = $count;
+
+            return $metrics;
+        }
+        // An unrevisioned rich copy-turn snapshot applies only on an unversioned thread (never displacing a versioned Conn family).
+        $snapshot = self::snapshot($usage);
+        if ($snapshot === null) {
+            return [];
+        }
+        if ($estimators !== null && $at !== null) {
+            $snapshot = self::estimate($snapshot, $model, $estimators, $at);
         }
 
-        return $metrics;
+        return self::columns($snapshot);
     }
 
     /** A usage of a revision applies over a stored revision that is not higher; a thread without one takes any. */
@@ -389,15 +402,19 @@ final readonly class ThreadUsage
      */
     private static function addModel(?array $sum, array $entry): array
     {
+        $entryActive = self::hasModelActivity($entry);
+        $entryCost = $entryActive ? $entry['cost_usd'] : null;
         if ($sum === null) {
-            return $entry;
+            return [...$entry, 'cost_usd' => $entryCost];
         }
-        $sumCostUnknown = $sum['cost_usd'] === null && self::hasModelUsage($sum);
-        $entryCostUnknown = $entry['cost_usd'] === null && self::hasModelUsage($entry);
-        if ($sumCostUnknown || $entryCostUnknown || ($sum['cost_usd'] === null && $entry['cost_usd'] === null)) {
+        $sumActive = self::hasModelActivity($sum);
+        $sumCost = $sumActive ? $sum['cost_usd'] : null;
+        $sumCostUnknown = $sumActive && $sumCost === null;
+        $entryCostUnknown = $entryActive && $entryCost === null;
+        if ($sumCostUnknown || $entryCostUnknown || ($sumCost === null && $entryCost === null)) {
             $cost = null;
         } else {
-            $cost = ($sum['cost_usd'] ?? 0.0) + ($entry['cost_usd'] ?? 0.0);
+            $cost = ($sumCost ?? 0.0) + ($entryCost ?? 0.0);
         }
         foreach (self::ModelCounts as $key) {
             if ($key === 'peak_context_tokens') {
@@ -446,11 +463,5 @@ final readonly class ThreadUsage
         }
 
         return false;
-    }
-
-    /** @param  ModelUsage  $entry */
-    private static function hasModelUsage(array $entry): bool
-    {
-        return self::hasModelActivity($entry);
     }
 }

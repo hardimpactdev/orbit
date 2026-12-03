@@ -295,8 +295,8 @@ final readonly class TaskTurnProjection implements DirectOperationProjection, Di
             $actual = ['provider_instance' => $observed['provider_instance'], 'model' => $observed['model'],
                 ...($observed['effort'] !== null ? ['effort' => $observed['effort']] : [])];
         }
-        $observedAt = now()->utc();
-        $pricingModel = $reportedModel ?? $actual['model'] ?? $record->model;
+        $observedAt = now()->utc()->startOfSecond();
+        $pricingModel = $observed['model'] ?? $reportedModel ?? $record->model;
         $record->update(['state' => $result['state'] ?? 'failed', 'error' => $result['error'] ?? null, 'observed_at' => $observedAt, 'observation_error' => null,
             ...$actual,
             ...ThreadUsage::turn(
