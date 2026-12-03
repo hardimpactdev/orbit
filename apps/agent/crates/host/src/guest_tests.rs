@@ -661,6 +661,38 @@ fn guest_directory_publish_exchanges_only_the_observed_sibling_symlink() {
 }
 
 #[test]
+fn guest_directory_copy_uses_an_absent_staging_name_and_the_admitted_account() {
+    fn command(guest: &Box, argv: &[String]) -> Result<Exit, String> {
+        assert_eq!(argv.get(5).map(String::as_str), Some("local:copy-1"));
+        assert!(argv.ends_with(&strings(&[
+            "/usr/bin/setpriv", "--reuid", "1000", "--regid", "1001", "--init-groups", "--",
+            "/usr/bin/cp", "--archive", "--no-preserve=ownership", "--update=none-fail",
+            "--no-target-directory", "--", "/shared/version", "/srv/stage",
+        ])));
+        guest.write("/proc/4242/root/srv/stage/bin/node", b"fixture");
+        Ok(Exit { code: Some(0), stdout: Vec::new(), stderr: Vec::new() })
+    }
+
+    let mut guest = Box::new();
+    guest.command = Some(command);
+    guest.write("/proc/4242/root/shared/version/bin/node", b"fixture");
+    let folder = guest.guest("/srv").metadata().unwrap();
+    guest.write("/proc/4242/uid_map", format!("1000 {} 1\n", folder.uid()).as_bytes());
+    guest.write("/proc/4242/gid_map", format!("1001 {} 1\n", folder.gid()).as_bytes());
+    let mut order = json!({"at": at(), "state":"copy_directory", "copy":{
+        "source":"/shared/version","path":"/srv/stage","uid":1000,"gid":1001
+    }});
+    assert_eq!(crate::file_ensure(&guest, &order).unwrap(), 1);
+    assert_eq!(std::fs::read(guest.guest("/srv/stage/bin/node")).unwrap(), b"fixture");
+    assert_eq!(crate::file_ensure(&guest, &order).unwrap_err().code, "owned_revision_conflict");
+    std::os::unix::fs::symlink("version", guest.guest("/shared/link")).unwrap();
+    order["copy"]["source"] = json!("/shared/link");
+    order["copy"]["path"] = json!("/srv/new");
+    assert_eq!(crate::file_ensure(&guest, &order).unwrap_err().code, "owned_revision_conflict");
+    assert_eq!(guest.calls.borrow().iter().filter(|argv| argv.iter().any(|arg| arg == "/usr/bin/cp")).count(), 1);
+}
+
+#[test]
 fn guest_file_move_uses_the_admitted_account_and_verifies_publication() {
     fn move_file(guest: &Box, argv: &[String]) -> Result<Exit, String> {
         assert_eq!(

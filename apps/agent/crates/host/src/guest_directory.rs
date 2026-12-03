@@ -3,7 +3,7 @@ use std::time::Duration;
 use rustix::fs::{FileType, Mode, OFlags, RenameFlags, fstat, openat, renameat_with};
 use serde::Deserialize;
 
-use crate::{Failure, GuestRevision, System, at::At, bounded, guest::split, invalid};
+use crate::{Failure, GuestRevision, System, at::At, bounded, guest::split, invalid, strings};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -13,6 +13,105 @@ pub(crate) struct Publish {
     pub(crate) from_revision: GuestRevision,
     pub(crate) replacing: Option<GuestRevision>,
     pub(crate) uid: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Copy {
+    pub(crate) source: String,
+    pub(crate) path: String,
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+}
+
+pub(crate) fn copy(system: &impl System, at: &At, input: Copy) -> Result<u32, Failure> {
+    let Copy {
+        source,
+        path,
+        uid,
+        gid,
+    } = input;
+    let Some((parent, _)) = split(&path) else {
+        return Err(invalid("guest directory copy path"));
+    };
+    if !bounded(&path)
+        || !bounded(&source)
+        || !at.valid()
+        || [0, u32::MAX].contains(&uid)
+        || [0, u32::MAX].contains(&gid)
+        || std::path::Path::new(&path).starts_with(&source)
+        || std::path::Path::new(&source).starts_with(&path)
+    {
+        return Err(invalid("guest directory copy"));
+    }
+
+    let failed = || {
+        Failure::new(
+            "file.ensure_failed",
+            "cannot copy the named guest directory",
+        )
+    };
+    let conflict = || {
+        Failure::new(
+            "owned_revision_conflict",
+            "a named guest directory entry changed",
+        )
+    };
+    let query = |argv: &[String]| At::query_local(system, Duration::from_secs(5), argv);
+    let guest = at.guest_with(system, query).map_err(|_| failed())?;
+    let observe = |path| {
+        guest
+            .entry_across_mounts(path)
+            .map_err(|_| failed())?
+            .map(|entry| fstat(entry).map_err(|_| failed()))
+            .transpose()
+    };
+    let is_dir =
+        |stat: &rustix::fs::Stat| FileType::from_raw_mode(stat.st_mode) == FileType::Directory;
+    let owns_dir = |stat: &rustix::fs::Stat| {
+        is_dir(stat)
+            && guest
+                .guest_ids(stat.st_uid, stat.st_gid)
+                .is_ok_and(|(owner, _)| owner == uid)
+    };
+    if !observe(&source)?.as_ref().is_some_and(is_dir)
+        || !observe(parent)?.as_ref().is_some_and(owns_dir)
+        || observe(&path)?.is_some()
+    {
+        return Err(conflict());
+    }
+    let args = strings(&[
+        "/usr/bin/setpriv",
+        "--reuid",
+        &uid.to_string(),
+        "--regid",
+        &gid.to_string(),
+        "--init-groups",
+        "--",
+        "/usr/bin/cp",
+        "--archive",
+        "--no-preserve=ownership",
+        "--update=none-fail",
+        "--no-target-directory",
+        "--",
+        &source,
+        &path,
+    ]);
+    let limit = Duration::from_secs(45);
+    let argv = at.exec_local(limit, &args);
+    let still = || at.still_with(&guest, query).map_err(|_| failed());
+    still()?;
+    let output = system
+        .exec_bounded(47, &argv, 4 * 1024)
+        .map_err(|_| failed())?;
+    if output.code != Some(0) {
+        return Err(failed());
+    }
+    still()?;
+    if !observe(&path)?.as_ref().is_some_and(owns_dir) {
+        return Err(conflict());
+    }
+    Ok(1)
 }
 
 pub(crate) fn publish(system: &impl System, at: &At, input: Publish) -> Result<u32, Failure> {

@@ -778,6 +778,7 @@ mod tests {
             "file.ensure.guest_move",
             "file.ensure.guest_metadata",
             "file.ensure.guest_directory_publish",
+            "file.ensure.guest_directory_copy",
             "file.ensure.account",
             "systemd.unit.read_at",
             "systemd.unit.restart_at",

@@ -885,6 +885,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "file.ensure", &["file.ensure.guest_move"]),
         (5, "file.ensure", &["file.ensure.guest_metadata"]),
         (5, "file.ensure", &["file.ensure.guest_directory_publish"]),
+        (5, "file.ensure", &["file.ensure.guest_directory_copy"]),
         (5, "file.ensure", &["file.ensure.account"]),
         // `systemd.unit.read` takes `at`: the unit inside one running Incus instance, read as root through `incus exec`.
         (5, "systemd.unit.read", &["systemd.unit.read_at"]),
