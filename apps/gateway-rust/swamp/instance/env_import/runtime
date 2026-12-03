@@ -307,7 +307,7 @@ act)
                     shift 2
                     printf "public-probe-%s\n" "$name" >stage
                     local actual
-                    actual=$(api -o "$name.json" -w '%{http_code}' -H 'Content-Type: application/json' "$@")
+                    actual=$(api -o "$name.json" -D "$name.headers" -w '%{http_code}' -H 'Content-Type: application/json' "$@")
                     printf "public-probe-%s-http-%s\n" "$name" "$actual" >stage
                     [[ $actual == "$expected" ]]
                 }

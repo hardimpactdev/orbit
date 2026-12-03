@@ -129,7 +129,9 @@ if ($owner === 'rust') {
     $requests = [$accepted['meta']['request_id'], $mcp['meta']['request_id']];
     foreach (['unknown', 'inactive', 'no-access', 'invalid', 'outage', 'rollback'] as $name) {
         $response = json_decode(file_get_contents($base.'/'.$name.'.json'), true, flags: JSON_THROW_ON_ERROR);
-        $requests[] = $response['meta']['request_id'];
+        $headers = file_get_contents($base.'/'.$name.'.headers');
+        requireFact(preg_match('/^X-Orbit-Request-Id: ([-a-z0-9]+)\r?$/im', $headers, $matches) === 1, 'request_id_'.$name);
+        $requests[] = $matches[1];
         if ($name === 'rollback') {
             $checks['php_switchback_replays_same_operation'] = $response['data']['id'] === $operation->id;
         } else {
