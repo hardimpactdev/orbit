@@ -79,5 +79,23 @@
       "PHP Operation poll timed out",
       "Rust observation missed expected Activity frames"
     ]
+  },
+  "shared_rpc_recheck": {
+    "gateway_revision": "55638af5f7e493e008fca4e157d21cf2dede0f3c",
+    "rust_binary_sha256": "86777cd8ed8d141dff90809b4ec4383183d4f195d9bc2ca34e082f54aef32393",
+    "paired_proofs": {
+      "app_create": {
+        "run_id": "d53cc2c1-8026-45bc-8de6-f43f12759c6d",
+        "status": "succeeded"
+      },
+      "app_destroy": {
+        "run_id": "e22d6d86-e4e8-4405-bba4-1e04fb6229fd",
+        "status": "succeeded"
+      },
+      "sync": {
+        "run_id": "7e2f8b89-ab0f-499c-bec2-67b546ee5c1b",
+        "status": "succeeded"
+      }
+    }
   }
 }
