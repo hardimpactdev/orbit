@@ -176,7 +176,6 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 )
                 .await,
             ),
-    },
             Operation::TaskSync { group } => {
                 crate::families::conn_tasks::task_sync_admission::commit(
                     &request.request_id,

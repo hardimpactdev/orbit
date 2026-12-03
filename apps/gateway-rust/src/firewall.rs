@@ -182,7 +182,7 @@ async fn http_command(
     request: Request,
     request_id: String,
 ) -> Response {
-    use crate::public_http::{ActivitySubject, CommandAudit, PublicInput};
+    use crate::public_http::{CommandAudit, PublicInput};
 
     let command = match kind {
         Kind::Allow => "firewall:allow",
@@ -239,11 +239,7 @@ async fn http_command(
             }
         }
     };
-    let subject = target.map(|id| ActivitySubject {
-        model: "App\\Models\\Node",
-        id,
-    });
-    if let Err(error) = audit.finish(subject, target, status.as_u16(), &body).await {
+    if let Err(error) = audit.finish(target, status.as_u16(), &body).await {
         tracing::error!(%error, "Activity completion failed");
     }
     respond(status, &request_id, body)

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use laravel::db::AnyTransaction;
 use orbit_nats::machine::NodeCapabilities;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 #[allow(
     unused_imports,
@@ -20,7 +20,6 @@ pub(crate) use super::completion::{
 )]
 pub(crate) use super::default_readiness::{ReadyDefault, default_for_conn, ready_default};
 use crate::engine::{ensure_node, node_report};
-use crate::public_http::strict_object;
 
 /// The capability report can arrive before the Node starts consuming orders.
 pub(crate) async fn signed_power_available(node: i64, action: &str) -> laravel::Result<bool> {
@@ -119,48 +118,6 @@ pub(crate) async fn registration_reservation_matches(
         .scalar::<i64>()
         .await?;
     Ok(matches == Some(1))
-}
-
-/// The command-specific Activity input projection in the PHP Gateway.
-pub(crate) fn activity_input(command: &str, body: &[u8]) -> Option<Value> {
-    let fields = match command {
-        "instance:register" => strict_object(
-            body,
-            &[
-                "source_path",
-                "project_id",
-                "project_name",
-                "project_slug",
-                "default_branch",
-                "instance_name",
-                "root",
-                "domain",
-            ],
-        )
-        .map(|mut fields| {
-            fields.remove("source_path");
-            fields
-        })
-        .unwrap_or_default(),
-        "env:import" | "instance:destroy" => {
-            let key = if command == "env:import" {
-                "replace"
-            } else {
-                "force"
-            };
-            strict_object(body, &[key])
-                .ok()
-                .filter(|fields| fields.get(key).is_none_or(Value::is_boolean))
-                .unwrap_or_default()
-        }
-        "instance:setup" | "instance:deploy" => Map::new(),
-        _ => return None,
-    };
-    Some(if fields.is_empty() {
-        json!([])
-    } else {
-        crate::sanitizer::sanitize_properties(fields)
-    })
 }
 
 /// Plans supported by the Instance workers. The caller captures the operation input and any
@@ -431,31 +388,5 @@ mod tests {
             assert_eq!(db.query("select count(*) from operation_engine_steps").scalar::<i64>().await?, Some(0));
             Ok(())
         }).await
-    }
-
-    #[test]
-    fn instance_activity_omits_paths_and_rejects_unexpected_or_non_boolean_input() {
-        for (command, raw, expected) in [
-            (
-                "instance:register",
-                r#"{"project_id":2,"source_path":"/private/from-body"}"#,
-                json!({"project_id":2}),
-            ),
-            ("instance:register", r#"{"setup":false}"#, json!([])),
-            ("env:import", r#"{"replace":"1"}"#, json!([])),
-            (
-                "env:import",
-                r#"{"replace":false}"#,
-                json!({"replace":false}),
-            ),
-            (
-                "instance:destroy",
-                r#"{"force":true,"token":"value"}"#,
-                json!([]),
-            ),
-        ] {
-            assert_eq!(activity_input(command, raw.as_bytes()), Some(expected));
-        }
-        assert_eq!(activity_input("firewall:allow", b"{}"), None);
     }
 }

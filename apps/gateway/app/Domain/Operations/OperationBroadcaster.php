@@ -13,7 +13,6 @@ use App\Domain\Instances\Power\ExecutorWake;
 use App\Domain\Instances\Power\ExecutorWakeNotices;
 use App\Domain\Instances\Power\InstanceWake;
 use App\Models\Operation;
-use Illuminate\Support\Facades\DB;
 
 /**
  * Sends an operation's notices (docs/reference/events.mdx#operation): every change on the operation's own channel,

@@ -9,9 +9,9 @@ use std::{
 use laravel::{
     axum::{
         body::Bytes,
-        extract::{ConnectInfo, Path},
-        http::{HeaderMap, StatusCode, Uri},
-        response::Response,
+        extract::{ConnectInfo, FromRequest, Path, Request as HttpRequest},
+        http::{HeaderMap, HeaderValue, StatusCode},
+        response::{IntoResponse, Response},
     },
     db::AnyTransaction,
     routing::Routing,
@@ -40,18 +40,36 @@ pub(super) fn register(routing: &mut Routing) {
 async fn sync(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(task): Path<String>,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
+    request: HttpRequest,
 ) -> Response {
-    let request_id = activity_http::request_id(&headers);
+    let request_id = activity_http::request_id(request.headers());
     let id = request_id.clone();
     laravel::task::spawn(async move {
-        let input = PublicInput::from_http(&headers, &uri, body);
-        let audit = match CommandAudit::start(COMMAND, &id, peer, &uri, &input.fields).await {
+        let uri = request.uri().clone();
+        let mut audit = match CommandAudit::start(COMMAND, &id, peer, &uri, &json!({})).await {
             Ok(audit) => audit,
             Err(error) => return activity_http::gateway_response(COMMAND, &id, Err(error)),
         };
+        let headers = request.headers().clone();
+        let body = match Bytes::from_request(request, &()).await {
+            Ok(body) => body,
+            Err(error) => {
+                let mut response = error.into_response();
+                if audit
+                    .finish(None, response.status().as_u16(), &Value::Null)
+                    .await
+                    .is_err()
+                {
+                    tracing::error!("Tasks sync Activity completion failed");
+                }
+                if let Ok(value) = HeaderValue::from_str(&id) {
+                    response.headers_mut().insert("x-orbit-request-id", value);
+                }
+                return response;
+            }
+        };
+        let input = PublicInput::from_http(&headers, &uri, body);
+        audit.record_input(&input.fields);
         let (status, body, _) = prepare(peer, &task, &headers, &input.bytes, &id)
             .await
             .unwrap_or_else(|_| internal());

@@ -387,33 +387,3 @@ pub(crate) fn summary(row: &OperationRow) -> Value {
         "ready_at": result.get("ready_at").filter(|v| v.is_string()).cloned().unwrap_or(Value::Null),
     })
 }
-
-/// OperationData::fromModel()->toArray() for the 202: the full input, no `steps`; a replay names the caller Node.
-pub(crate) async fn admission_data(
-    tx: &mut laravel::db::AnyTransaction<'_>,
-    id: i64,
-    named: bool,
-) -> laravel::Result<Value> {
-    let row = tx
-        .query(
-            "select o.id, o.kind, o.target_type, o.target_id, o.node_id, o.input, o.state, o.result, o.status, o.sequence,
-                    o.current_step, o.failed_step, o.error_code, o.attempts, o.triggered_by, o.cancel_requested_at,
-                    o.started_at, o.finished_at, o.created_at,
-                    case when ? then (select n.name from nodes n where n.id = json_extract(o.input, '$.caller_node_id')) end as caller_node_name
-             from operations o where o.id = ?",
-        )
-        .bind(named)
-        .bind(id)
-        .select_one_as::<OperationRow>()
-        .await?
-        .ok_or_else(|| laravel::abort_with(500, "operation vanished"))?;
-    let mut data = summary(&row);
-    if let Value::Object(map) = &mut data {
-        map.insert(
-            "input".into(),
-            serde_json::from_str(&row.input).unwrap_or(Value::Null),
-        );
-        map.remove("steps");
-    }
-    Ok(data)
-}
