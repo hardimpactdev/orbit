@@ -160,9 +160,16 @@ jobs:
           ref: ${{ needs.resolve.outputs.commit }}
           persist-credentials: false
 
+      # The agent is built with the Rust version that the recipe pins for the development containers and CI
+      # (tools/check_rust_pins.py holds this workflow to it).
+      - name: Read the pinned Rust version
+        id: pin
+        run: echo "rust=$(bin/rust-pin rust)" >> "$GITHUB_OUTPUT"
+
       - name: Install the Rust toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
+          toolchain: ${{ steps.pin.outputs.rust }}
           targets: x86_64-unknown-linux-musl
 
       - name: Install the musl compiler
@@ -214,9 +221,16 @@ jobs:
           ref: ${{ needs.resolve.outputs.commit }}
           persist-credentials: false
 
+      # The agent is built with the Rust version that the recipe pins for the development containers and CI
+      # (tools/check_rust_pins.py holds this workflow to it).
+      - name: Read the pinned Rust version
+        id: pin
+        run: echo "rust=$(bin/rust-pin rust)" >> "$GITHUB_OUTPUT"
+
       - name: Install the Rust toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
+          toolchain: ${{ steps.pin.outputs.rust }}
           targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Read the Rust compiler identity

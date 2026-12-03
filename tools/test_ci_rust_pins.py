@@ -14,6 +14,9 @@ CACHE = '.github/actions/agent-cargo-cache/action.yml'
 CARGO = '.github/actions/rust-gateway-cargo/action.yml'
 WORKFLOW = '.github/workflows/rust-gateway.yml'
 NEXTEST = '.github/actions/nextest/action.yml'
+RELEASE = '.github/workflows/orbit-cli-release.yml'
+PIN_STEP = '      - name: Read the pinned Rust version\n        id: pin\n        run: echo "rust=$(bin/rust-pin rust)" >> "$GITHUB_OUTPUT"\n'
+ACTION_STEP = '      - name: Install the Rust toolchain\n        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec\n        with:\n{inputs}'
 
 
 class RustPinsTest(unittest.TestCase):
@@ -89,6 +92,51 @@ class RustPinsTest(unittest.TestCase):
     def test_one_stale_pin_fails_beside_a_shared_one(self):
         self.write(CACHE, 'run: |\n  toolchain=$(bin/rust-pin rust)\n  rustup default "$toolchain"\n')
         self.write(WORKFLOW, 'env:\n  RUSTUP_TOOLCHAIN: 1.99.0\n')
+        self.assertEqual(1, len(self.problems()))
+
+    def release(self, *steps):
+        self.write(CACHE, 'run: |\n  toolchain=$(bin/rust-pin rust)\n  rustup default "$toolchain"\n')
+        self.write(RELEASE, 'jobs:\n  agent-linux:\n    steps:\n' + ''.join(steps))
+
+    def action(self, **inputs):
+        return ACTION_STEP.format(inputs=''.join(f'          {name}: {value}\n' for name, value in inputs.items()))
+
+    def test_the_real_release_workflow_installs_the_recipes_rust_in_both_jobs(self):
+        release = [found for found in pins.selections(ROOT) if found[0] == RELEASE]
+        self.assertEqual([(RELEASE, 'rust', 'shared', None)] * 2, release)
+
+    def test_the_release_workflow_may_take_the_shared_pin_or_the_exact_version(self):
+        shared = '${{ steps.pin.outputs.rust }}'
+        self.release(PIN_STEP, self.action(toolchain=shared, targets='x86_64-unknown-linux-musl'))
+        self.assertEqual([(RELEASE, 'rust', 'shared', None)], [found for found in pins.selections(self.root) if found[0] == RELEASE])
+        self.assertEqual([], self.problems())
+        self.release(self.action(toolchain=self.rust))
+        self.assertEqual([], self.problems())
+
+    def test_the_release_workflow_fails_without_a_toolchain_input_which_floats_to_stable(self):
+        self.release(PIN_STEP, self.action(targets='x86_64-unknown-linux-musl'))
+        problems = self.problems()
+        self.assertEqual(1, len(problems), problems)
+        self.assertIn('no `toolchain` input, which floats to stable', problems[0])
+
+    def test_the_release_workflow_fails_with_a_channel_or_another_version(self):
+        for toolchain in ('stable', 'nightly', '1.99.0', '1.100'):
+            with self.subTest(toolchain=toolchain):
+                self.release(self.action(toolchain=toolchain))
+                self.assertEqual(1, len(self.problems()), self.problems())
+
+    def test_the_release_workflow_fails_when_the_step_output_is_not_the_recipes_pin(self):
+        stale = '      - name: Read a Rust version\n        id: pin\n        run: echo "rust=1.99.0" >> "$GITHUB_OUTPUT"\n'
+        for steps in ((self.action(toolchain='${{ steps.pin.outputs.rust }}'),),  # no step with that id
+                      (stale, self.action(toolchain='${{ steps.pin.outputs.rust }}')),  # an id that reads no pin
+                      (PIN_STEP, self.action(toolchain='${{ steps.pin.outputs.other }}')),  # another output
+                      (self.action(toolchain='${{ steps.pin.outputs.rust }}'), PIN_STEP)):  # a step after the install
+            with self.subTest(steps=steps):
+                self.release(*steps)
+                self.assertEqual(1, len(self.problems()), self.problems())
+
+    def test_each_toolchain_step_of_the_release_workflow_is_checked(self):
+        self.release(PIN_STEP, self.action(toolchain='${{ steps.pin.outputs.rust }}'), self.action(targets='aarch64-apple-darwin'))
         self.assertEqual(1, len(self.problems()))
 
     def test_without_a_ci_that_runs_nextest_it_has_nothing_to_tie_and_says_so(self):

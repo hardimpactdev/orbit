@@ -7,7 +7,8 @@ compiler than CI proves nothing, so both name one version, and the check is not 
 
 - Rust. At least one CI file selects a toolchain, and every selection is an exact version equal to the recipe's, or is read from the
   recipe itself with `bin/rust-pin rust`, the one shared pin. A channel such as `stable`, a loose version and a value the check
-  cannot trace fail it.
+  cannot trace fail it. So does a `dtolnay/rust-toolchain` step of the release workflow without a `toolchain` input, which floats to
+  `stable`; its input must be the output of an earlier step of its job that runs `bin/rust-pin rust`, or an exact version.
 - cargo-nextest. Where CI runs `cargo nextest`, the same holds for the release it installs (`bin/rust-pin cargo-nextest`, or an exact
   `get.nexte.st/<version>/linux`). A CI that runs no nextest has nothing to tie, and the check says so.
 
@@ -23,6 +24,11 @@ RECIPE = 'apps/gateway/resources/machine-software/core.yaml'
 # The CI files that choose a Rust toolchain.
 TOOLCHAIN_FILES = ('.github/actions/agent-cargo-cache/action.yml', '.github/actions/rust-gateway-cargo/action.yml',
                    '.github/workflows/rust-gateway.yml')
+# The workflow that builds the released agent installs its toolchain with an action, whose `toolchain` input defaults to `stable`.
+RELEASE_FILES = ('.github/workflows/orbit-cli-release.yml',)
+ACTION = 'dtolnay/rust-toolchain@'
+STEP = re.compile(r'(?m)^\s*- (?=\w+:)')
+STEP_OUTPUT = re.compile(r'\$\{\{\s*steps\.(\w+)\.outputs\.(\w+)\s*\}\}')
 # `rustup toolchain install X ...`, `rustup default X`, `RUSTUP_TOOLCHAIN: X`; X may be quoted or a shell variable.
 TOOLCHAIN = re.compile(r'(?:rustup (?:toolchain install|default)\s+|RUSTUP_TOOLCHAIN:\s*)(\S+)')
 # `https://get.nexte.st/0.9.105/linux`.
@@ -57,6 +63,29 @@ def resolve(value, text, tool):
     return ('exact', value) if EXACT.fullmatch(value) else ('other', value)
 
 
+def action_selections(text):
+    """The toolchain of each `dtolnay/rust-toolchain` step: ('omitted', None), ('shared', None), ('exact', version) or ('other', value)."""
+    steps = [step for step in STEP.split(text)]
+    found = []
+    for index, step in enumerate(steps):
+        if ACTION not in step:
+            continue
+        given = re.search(r'^\s*toolchain:\s*(.+?)\s*$', step, re.M)
+        if not given:
+            found.append(('omitted', None))
+            continue
+        value = given.group(1).strip('"\'')
+        output = STEP_OUTPUT.fullmatch(value)
+        if output:
+            # The nearest earlier step with that id must write the output from the recipe's pin.
+            earlier = [candidate for candidate in steps[:index] if re.search(rf'^\s*id:\s*{output.group(1)}\s*$', candidate, re.M)]
+            written = earlier and re.search(rf'{output.group(2)}=\$\(\s*bin/rust-pin rust\s*\)', earlier[-1])
+            found.append(('shared', None) if written else ('other', value))
+        else:
+            found.append(('exact', value) if EXACT.fullmatch(value) else ('other', value))
+    return found
+
+
 def selections(root):
     """Each Rust or nextest selection in CI: [(file, tool, kind, value)]."""
     found = []
@@ -65,6 +94,10 @@ def selections(root):
         if path.is_file():
             text = path.read_text()
             found += [(name, 'rust', *resolve(value, text, 'rust')) for value in TOOLCHAIN.findall(text)]
+    for name in RELEASE_FILES:
+        path = root / name
+        if path.is_file():
+            found += [(name, 'rust', *selection) for selection in action_selections(path.read_text())]
     for path in sorted((root / '.github').rglob('*.y*ml')) if (root / '.github').is_dir() else []:
         text = path.read_text()
         name = str(path.relative_to(root))
@@ -85,7 +118,9 @@ def check(root):
     found = selections(root)
     problems, notes = [], []
     for name, tool, kind, value in found:
-        if kind == 'other':
+        if kind == 'omitted':
+            problems.append(f'{name} installs Rust with dtolnay/rust-toolchain and no `toolchain` input, which floats to stable; the recipe pins {recipe[tool]}')
+        elif kind == 'other':
             problems.append(f'{name} selects {tool} {value!r}, which is not an exact version or `bin/rust-pin {tool}`; the recipe pins {recipe[tool]}')
         elif kind == 'exact' and value != recipe[tool]:
             problems.append(f'{name} pins {tool} {value}, the recipe pins {recipe[tool]} ({RECIPE})')
