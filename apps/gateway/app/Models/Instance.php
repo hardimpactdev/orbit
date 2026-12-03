@@ -34,7 +34,7 @@ use Illuminate\Support\Carbon;
  * @property string|null $source_prepare_id
  * @property string|null $production_user
  * @property Carbon|null $production_release_started_at
- * @property array{live:string,old:?string,artifact:string}|null $production_release
+ * @property array{live:string,old:?string,artifact:string,members?:array<string,list<string>>}|null $production_release
  * @property string|null $production_home
  * @property string|null $production_php_service
  * @property string|null $production_php_pool
