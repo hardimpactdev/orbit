@@ -44,7 +44,7 @@ pub mod process_admission;
 mod public_http;
 mod read_audit;
 mod record_broadcast;
-mod route_admission;
+pub mod route_admission;
 mod route_create;
 mod route_destroy;
 mod route_engine;
