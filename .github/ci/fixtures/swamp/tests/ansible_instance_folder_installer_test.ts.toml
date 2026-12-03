@@ -1,11 +1,11 @@
 order = 85
 cases = [
   "a part that ships an installer runs it in a scratch folder, keeps only what it wrote into the part, and a failing installer leaves current alone",
-  "two builds of one installer pin give identical trees, and an installer record that stays or is missing is refused",
+  "two builds of one installer pin give identical trees, and an installer record or link that holds the staging path, or is missing, is refused",
 ]
 file = "swamp/tests/ansible_instance_folder_installer_test.ts"
-# Local runs of the two cases: 20 s and 39 s. Estimate ceil(body seconds * 2.1) + 1; startup is added separately.
-cost = 126
+# Local runs of the two cases: 24 s and 56 s. Estimate ceil(body seconds * 2.1) + 1; startup is added separately.
+cost = 162
 inputs = [
   "bin/swamp-shape-gate",
   "swamp/ansible/ansible.cfg",
@@ -39,4 +39,4 @@ inputs = [
 
 [case_costs]
 "a part that ships an installer runs it in a scratch folder, keeps only what it wrote into the part, and a failing installer leaves current alone" = 43
-"two builds of one installer pin give identical trees, and an installer record that stays or is missing is refused" = 83
+"two builds of one installer pin give identical trees, and an installer record or link that holds the staging path, or is missing, is refused" = 119
