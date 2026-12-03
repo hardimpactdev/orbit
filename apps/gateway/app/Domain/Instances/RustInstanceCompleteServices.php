@@ -122,7 +122,7 @@ final readonly class RustInstanceCompleteServices
         }
         $workspaceChanges = $this->workspace($read, $at, ValidatedData::string($workspace));
         if ($workspaceChanges === null) {
-            return $this->refused('workspace-inventory');
+            return $this->refused(hrtime(true) / 1e9 >= $deadline ? 'workspace-deadline' : 'workspace-inventory');
         }
         $helper = ValidatedData::string(data_get(app(CloneStage::class)->payload($container, 'orbit'), 'bundle.node'));
         $owner = ['uid' => 0, 'gid' => 0, 'mode' => '0644'];
@@ -374,33 +374,53 @@ final readonly class RustInstanceCompleteServices
         while ($frontier !== []) {
             $visited += count($frontier);
             if ($visited > self::InventoryLimit) {
-                return null;
+                return $this->refused('workspace-entry-budget');
             }
             $requests = [];
-            foreach ($frontier as $path => $_) {
-                $requests[$path] = $this->stat($at, $path);
+            foreach (array_keys($frontier) as $path) {
+                if (! self::path($path)) {
+                    return $this->refused('workspace-path');
+                }
+                $requests['stat:'.$path] = $this->stat($at, $path);
+                $requests['list:'.$path] = $this->entries($at, $path);
             }
-            $stats = $read($requests);
-            if ($stats === null || ($visited === 1 && ($stats[$workspace]['kind'] ?? null) !== 'directory')) {
-                return null;
+            $inventory = $read($requests);
+            if ($inventory === null) {
+                return $this->refused('workspace-read-batch');
             }
-            $dirs = [];
-            foreach ($stats as $path => $stat) {
+            $next = [];
+            $artisans = [];
+            $directories = [];
+            foreach ($frontier as $path => [$runtime, $candidates]) {
+                $stat = $inventory['stat:'.$path];
+                $listing = $inventory['list:'.$path];
                 if (($stat['status'] ?? null) === 'absent') {
+                    if ($path === $workspace || ($listing['state'] ?? null) !== 'absent') {
+                        return $this->refused('workspace-entry-changed');
+                    }
+
                     continue;
                 }
-                [$runtime, $candidates] = $frontier[$path];
                 $kind = $stat['kind'] ?? null;
+                if (($listing['type'] ?? null) !== $kind || ($path === $workspace && $kind !== 'directory')) {
+                    return $this->refused('workspace-kind');
+                }
                 if ($kind === 'directory') {
-                    $dirs[$path] = $this->entries($at, $path);
                     $runtime = $runtime || in_array([], $candidates, true);
-                    $frontier[$path] = [$runtime, $candidates];
+                    $names = $this->names($listing);
+                    if ($names === null) {
+                        return $this->refused('workspace-directory-list');
+                    }
+                    $directories[$path] = [$runtime, $candidates, $names];
+                    if (! $runtime && in_array('artisan', $names, true)) {
+                        $artisans[$path] = $this->stat($at, $path.'/artisan');
+                    }
                 }
                 $bits = data_get($stat, 'metadata.mode');
                 $uid = data_get($stat, 'metadata.uid');
                 $links = data_get($stat, 'metadata.links');
                 if (! is_string($bits) || preg_match('/\A[0-7]{4}\z/', $bits) !== 1 || ! is_int($uid) || ! is_int($links)) {
-                    return null;
+                    return $this->refused('workspace-permissions');
                 }
                 $mode = octdec($bits);
                 $give = ($runtime ? $uid !== InstanceHostIntent::AppUid : $uid === InstanceHostIntent::AppUid)
@@ -418,7 +438,7 @@ final readonly class RustInstanceCompleteServices
                 if ($give || $desired !== $mode) {
                     $revision = data_get($stat, 'metadata.revision');
                     if (! is_array($revision) || ! is_int($revision['device'] ?? null) || ! is_int($revision['inode'] ?? null)) {
-                        return null;
+                        return $this->refused('workspace-revision');
                     }
                     $inode = $revision['device'].':'.$revision['inode'];
                     if (isset($changedInodes[$inode])) {
@@ -433,26 +453,13 @@ final readonly class RustInstanceCompleteServices
                     ]];
                 }
             }
-            $listings = $dirs === [] ? [] : $read($dirs);
-            if ($listings === null) {
-                return null;
+            $artisanStats = $artisans === [] ? [] : $read($artisans);
+            if ($artisanStats === null) {
+                return $this->refused('workspace-artisan-reads');
             }
-            $next = [];
-            foreach ($listings as $path => $listing) {
-                $names = $this->names($listing);
-                if ($names === null) {
-                    return null;
-                }
-                [$runtime, $candidates] = $frontier[$path];
-                // An artisan file starts the local Laravel rules. A link at that name never does.
-                if (in_array('artisan', $names, true)) {
-                    $artisan = $read(['artisan' => $this->stat($at, $path.'/artisan')]);
-                    if ($artisan === null) {
-                        return null;
-                    }
-                    if (($artisan['artisan']['kind'] ?? null) === 'file') {
-                        $candidates = [...$candidates, ['storage'], ['bootstrap', 'cache']];
-                    }
+            foreach ($directories as $path => [$runtime, $candidates, $names]) {
+                if (($artisanStats[$path]['kind'] ?? null) === 'file') {
+                    $candidates = [...$candidates, ['storage'], ['bootstrap', 'cache']];
                 }
                 foreach ($names as $name) {
                     $rest = [];
@@ -524,7 +531,7 @@ final readonly class RustInstanceCompleteServices
 
     private static function path(mixed $path): bool
     {
-        return is_string($path) && preg_match('~\A/(?:[^/\x00\r\n]+/)*[^/\x00\r\n]+\z~', $path) === 1
+        return is_string($path) && strlen($path) <= 2048 && preg_match('~\A/(?:[^/\x00\r\n]+/)*[^/\x00\r\n]+\z~', $path) === 1
             && ! in_array('.', explode('/', $path), true) && ! in_array('..', explode('/', $path), true);
     }
 }
