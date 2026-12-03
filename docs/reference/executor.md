@@ -203,6 +203,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `nft.table.ensure` | One inet nftables table: present with its typed sets, chains and rules, or absent | Built; [its contract](#one-nftables-table) | The nftables tables of the model forwarder and the instance egress proxy |
 | `package.ensure` | One Debian package at one exact version, or absent | Built; [its contract](#one-debian-package) | The pinned apt install and removal of `tool.install`, `tool.update`, `tool.remove` and `tool.converge` |
 | `package.read` | Read one Debian package coordinate and hold state. | Built ([contract](#conditional-files-and-apt-observations)) | |
+| `php.version.read` | Run the nominated PHP CLI with `-v` as a non-root account in one verified guest. | Built; [its contract](#bounded-host-reads) | Check the PHP runtime for composed Instance completion |
 | `phpactor.index.ensure` | Build one Phpactor index in a verified local guest, with checked `user`, `uid`, `gid` and `home`, and the account's supplementary groups. | Built | The Phpactor build of `instance.php_index` |
 | `platform.read` | Host OS release and machine architecture | Built ([contract](#host-identity-and-network-checks)) | Platform check of `node.converge` |
 | `posix.acl.ensure` | One entry of the access or default list of one path, or of one folder tree with `scope: tree` (feature `posix.acl.tree`), its hard-linked files with `hard_links: change` (feature `posix.acl.tree_hard_links`) | Built | The `setfacl` calls of `route.publish_site` |
@@ -752,6 +753,8 @@ So `account.ensure` meets the [five conditions](#what-a-primitive-may-be). It is
 | `systemd.unit.failed_list` | `timeout_seconds`, an integer from 1 to 10 | `{"units":[]}` with the failed unit names in manager order. The read fails with `systemd.unit_failed_list_failed` on timeout, command failure, malformed output, or a listing above 64 KiB or 128 units. |
 
 With `file.stat.guest_permissions`, send `at`, `revision: true`, and `permissions: true` to read one guest file or directory. The result adds `permissions` with the guest UID, GID, mode and booleans for access and default ACL presence. Final symlinks and special files are refused.
+
+`php.version.read` takes `at`, an absolute `php` path with that basename, an absolute `home`, and non-root numeric `uid` and `gid`. It initializes supplementary groups and returns only `{"version": "8.5.0"}` from the PHP CLI banner. A failed command, stale guest, or malformed banner returns `php.version_unavailable`.
 
 #### The machine boot id
 
