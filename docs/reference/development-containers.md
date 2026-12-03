@@ -271,7 +271,7 @@ The answer holds `token` and `expires_at`. The token is an App installation toke
 
 #### The refresher
 
-`agent` runs `/usr/local/libexec/orbit-github-token` from `orbit-github-token.timer`, 5 seconds after boot and then every 40 minutes. It asks the token route and sets `github-oauth.github.com` in `agent`'s global Composer `auth.json`, in the home that `composer config --global home` names. The token is never a command argument. Other entries in the file stay.
+`agent` runs `/usr/local/libexec/orbit-github-token` from `orbit-github-token.timer`, 5 seconds after boot and then every 40 minutes. It asks the token route and sets `github-oauth.github.com` in `agent`'s global Composer `auth.json`, which Composer uses to authenticate GitHub API downloads. The token is never a command argument. Other entries in the file stay.
 
 The refresher writes only inside `agent`'s home, after it resolves every link. It skips a Composer home under the workspace, inside any Git checkout (including when `agent`'s home is itself a checkout or lies inside one), or outside the home, such as one that `COMPOSER_HOME` names, and logs why.
 
@@ -281,7 +281,7 @@ If it finds one, Orbit stands down: it removes only its own entry from `auth.jso
 
 The refresher's unit sets no `COMPOSER_AUTH` or other Composer setting of its own. A `COMPOSER_AUTH` that `agent` sets only in a shell does not reach the timer's run, and it needs no stand-down: Composer ranks it above `auth.json`, so `agent`'s own Composer runs use it. Otherwise it asks Composer which `github-oauth.github.com` credential Composer would use, from `auth.json` or `config.json`. It writes only when Composer has none, or the credential is one of Orbit's. Just before it writes, it asks Composer again, so a credential that `agent` sets during the fetch wins.
 
-`~/.local/state/orbit/github-token.json` records the SHA-256 hash and expiry of each token the refresher wrote, never the token itself. The record is written first, then the credential; if the record cannot be written, nothing is. A credential whose hash is in the record is Orbit's, so the refresher can still rotate or remove it after an interrupted run or a reboot. Each run first removes Orbit's token once it has expired, even when the fetch then fails, and Composer reads anonymously again.
+`~/.local/state/orbit/github-token.json` records the SHA-256 hash and expiry of each token the refresher wrote, never the token itself. The record is written first, then the credential; if the record cannot be written, nothing is. A credential whose hash is in the record is Orbit's, so the refresher can still rotate or remove it after an interrupted run or a reboot. The refresher locates the global home directly from `COMPOSER_HOME` or Composer’s Linux home-directory rules. Before running Composer or contacting the token route, it removes its own expired or malformed entry. If the route is unavailable, Composer can still run and download anonymously.
 
 #### Limits
 
