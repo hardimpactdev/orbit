@@ -16,7 +16,7 @@
       },
       "family": "vault",
       "implementation": {
-        "commit": "d15849d62f0fcd2e9b376dca1794c2d1cbe830eb",
+        "commit": "35b3b6870fe5794f1bc9044062f8c2222b6df6d3",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/core_ops/vault_session.rs",
@@ -49,6 +49,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T22:06:10Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/vault/fixture/paired.yaml"
+        },
+        {
+          "case_id": "vault-setup-paired-negative-readback",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/vault/fixture/evidence/sabre-remediation-paired.json",
+          "notes": "Both ordinary Gateways verified the private collection and removed setup probes. The Rust pre-write CLI refusal settled with a confirmed negative readback, preserved empty inventory and released the fence before clean setup succeeded.",
+          "php_vs_rust_parity": true,
+          "run_id": "de1439d8-1764-4880-824e-08dbadc4e405",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T03:06:39.116Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/vault/fixture/paired.yaml"
         }
       ]
     },
@@ -66,7 +76,7 @@
       },
       "family": "vault",
       "implementation": {
-        "commit": "3d603887257318dd457df0f7597921ba14954459",
+        "commit": "35b3b6870fe5794f1bc9044062f8c2222b6df6d3",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/core_ops/vault_session.rs",
@@ -98,6 +108,16 @@
           "run_id": "dbf1c633-f410-4cc7-b378-d8d1fb2add62",
           "verdict": "passed",
           "verified_at": "2026-12-02T22:06:10Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/vault/fixture/paired.yaml"
+        },
+        {
+          "case_id": "vault-sync-paired-replacement-adoption",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/vault/fixture/evidence/sabre-remediation-paired.json",
+          "notes": "Both ordinary Gateways passed create, in-place edit, trashed cipher replacement, kept-marker adoption, and delete. The Rust pre-write CLI refusal settled with a confirmed negative readback, preserved empty inventory and released the fence before clean sync succeeded.",
+          "php_vs_rust_parity": true,
+          "run_id": "de1439d8-1764-4880-824e-08dbadc4e405",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T03:06:39.116Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/vault/fixture/paired.yaml"
         }
       ]
@@ -145,11 +165,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-03T02:34:39.852Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/vault/teardown/proof.yaml"
+        },
+        {
+          "case_id": "vault-teardown-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/vault/teardown/evidence/sabre-remediation-paired.json",
+          "notes": "Both Gateways passed explicit keep-items admission, replay, key conflict, terminal receipt and notice parity on the exact candidate worker used for setup and sync. Both fixtures cleaned up.",
+          "php_vs_rust_parity": true,
+          "run_id": "64d86795-8074-4077-871b-88e8e766fa62",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T03:07:08.146Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/vault/teardown/proof.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-03T02:34:39.852Z"
+  "updated_at": "2026-12-03T03:07:08.146Z"
 }
