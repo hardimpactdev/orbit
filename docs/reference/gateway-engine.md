@@ -794,6 +794,8 @@ With `instance.php_index` selected in `ORBIT_RUST_RECEIPT_PLANS`, the worker che
 
 To retry completion for a prepared clone without a Route, the worker must advertise the R5 plan and open the Gateway's SQLite file. PHP commits the pending start and Instance lock together. Rust commits the checked zero-step outcome, then PHP projects it under the Operation lock and acknowledges delivery after settlement or a scheduled projection retry.
 
+With `instance.complete` in `ORBIT_RUST_RECEIPT_PLANS`, the worker can take an eligible Create handover with one captured Process, a prepared private runtime store and the current guest account. PHP qualifies the checkout and store before binding the signed steps. The worker applies guarded workspace metadata, publishes the unit and reloads the guest manager. PHP settles the verified unit result under the Instance hold.
+
 The Instance socket also enables plan selection for container Destroy and the background Fleet child of a clone. Destroy covers the admitted container removal graph without an inner volume, protected CI placement, or PHP-FPM pool changes. PHP retains the existing Route withdrawal and removal projections. Fleet matches each polling receipt to the nonce of the reserved attempt using `Nats-Msg-Id`, so a receipt from an earlier poll cannot settle a later poll.
 
 With `instance.sync_environment` in `ORBIT_RUST_RECEIPT_PLANS`, PHP can bind the Rust worker for a development host checkout with a pre-existing environment group and a single `.env` write. The operation must have no testing database or runtime refresh work. The executor fetches the admitted content in memory for the account-scoped write. PHP projects the checked write receipt using the existing environment result contract.
