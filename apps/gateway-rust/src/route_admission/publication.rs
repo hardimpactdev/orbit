@@ -9,6 +9,7 @@ use crate::{
         caddy::RouteSite,
         catalog::Config,
         change::{self, NodePublication},
+        checkout,
         contributions::Contributions,
     },
 };
@@ -31,6 +32,22 @@ impl Publication {
             node: serving.id,
             contributions,
         })
+    }
+
+    /// Render first publication for a standalone private checkout before its row
+    /// exists. The placement is resolved again under the writer.
+    pub async fn checkout_create(
+        self,
+        tx: &mut AnyTransaction<'_>,
+        config: Config<'_>,
+        instance: i64,
+        domain: &str,
+    ) -> laravel::Result<NodePublication> {
+        let site = checkout::prospective(tx, instance, domain)
+            .await?
+            .filter(|site| site.node_id == self.node)
+            .ok_or_else(|| laravel::abort_with(409, "route.publication_stale"))?;
+        self.capture(tx, config, None, vec![site]).await
     }
 
     /// Build before/after snapshots within the transaction that admits the change.
