@@ -1855,22 +1855,21 @@ def conn_panel_item():
         'enabled': {'type': 'boolean'}, 'needsProject': {'type': 'boolean'},
         'order': {'type': 'integer'}, 'settings': {'type': 'object'},
     }
-    url = {'type': 'string', 'format': 'uri', 'pattern': '^[Hh][Tt][Tt][Pp][Ss]://',
-           'description': 'HTTPS URL without credentials on a route domain of an Instance of orbitProject.'}
-    def loopback_url(require_port):
-        authority = r'^[Hh][Tt][Tt][Pp]://(?:127\.0\.0\.1|[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]|\[::1\])'
-        port = r':[0-9]{1,5}' if require_port else r'(?::[0-9]{1,5})?'
-        return {'type': 'string', 'format': 'uri', 'pattern': authority + port + r'(?:[/?#][^\s\\]*)?$(?![\s\S])',
-                'description': 'HTTP loopback URL without credentials. Port (1–65535) ' + ('required.' if require_port else 'optional.')}
+    url = {'type': 'string', 'format': 'uri',
+           'pattern': r'^[Hh][Tt][Tt][Pp][Ss]?://[^/?#@\x00-\x20\x7f\\]+(?:[/?#][^\x00-\x20\x7f\\]*)?$(?![\s\S])',
+           'description': 'Absolute HTTP or HTTPS URL without credentials.'}
+    dev_url = {'type': 'string', 'format': 'uri',
+               'pattern': r'^[Hh][Tt][Tt][Pp]://(?:127\.0\.0\.1|[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]|\[::1\]):[0-9]{1,5}(?:[/?#][^\s\\]*)?$(?![\s\S])',
+               'description': 'HTTP loopback URL without credentials. Port (1–65535) required.'}
 
     orbit = {
         'driver': {'const': 'orbit'}, **common, 'name': {'type': 'string', 'minLength': 1},
         'orbitProject': {'type': 'string', 'description': 'Existing Project slug.'},
-        'url': url, 'previewUrl': {'oneOf': [url, loopback_url(require_port=False)]},
+        'url': url, 'previewUrl': url,
         'dev': {'type': 'object', 'required': ['node', 'path', 'url'], 'properties': {
             'node': {'type': 'string', 'minLength': 1, 'description': 'Name of an existing Node.'},
             'path': {'type': 'string', 'pattern': r'^/[^\u0000]*$(?![\s\S])', 'description': 'Absolute path on the development Node.'},
-            'url': loopback_url(require_port=True),
+            'url': dev_url,
         }},
         'tools': {'type': 'array', 'maxItems': 32, 'items': {'type': 'object', 'additionalProperties': False, 'required': ['name'], 'properties': {
             'name': {'type': 'string', 'minLength': 1, 'maxLength': 100, 'pattern': '^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}$(?![\\s\\S])'},
@@ -1884,7 +1883,8 @@ def conn_panel_item():
             'properties': {'id': {'type': 'string', 'pattern': r'^[a-z0-9-]{1,64}$(?![\s\S])'}, 'driver': conn_panel_driver()},
             'oneOf': [
                 {'properties': builtin},
-                {'properties': orbit, 'required': ['name', 'orbitProject', 'url']},
+                {'properties': orbit, 'required': ['name', 'orbitProject'],
+                 'anyOf': [{'required': [field]} for field in ('url', 'previewUrl', 'dev')]},
             ]}
 
 
