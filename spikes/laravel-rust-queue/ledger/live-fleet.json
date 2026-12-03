@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T06:05:04Z",
+  "updated_at": "2026-12-03T06:11:12Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
     "approved_operations": 129,
-    "implemented_operations": 127,
-    "proven_operations": 124,
+    "implemented_operations": 129,
+    "proven_operations": 125,
     "passed_swamp_baselines": 127,
     "active_instances": 1,
-    "running_subagents": 0,
+    "running_subagents": 1,
     "in_progress_families_count": 1,
     "in_progress_operations_count": 2,
     "reviewed_families_approved": 25
@@ -93,12 +93,12 @@
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "a0ce71adb3",
+      "head_sha": "e2a1b49653",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "status": "running",
-      "coordinator_run_status": "running",
+      "coordinator_run_status": "completed",
       "root_disk_pct": "34%",
       "inner_pool_pct": "60%",
       "owned_families": [
@@ -107,10 +107,26 @@
       "active_families": [
         "instance"
       ],
-      "active_operations": [],
-      "running_subagents": [],
+      "active_operations": [
+        "instance.fleet",
+        "instance.start"
+      ],
+      "running_subagents": [
+        {
+          "id": "node:delegated-task:command:mcp:a6dc7eae-dcfc-429f-8f08-9256a2a30c28:delegate-task:a214b920-c930-4c9e-b26f-125aafff2950",
+          "title": "Review Shark Instance Slice 1",
+          "status": "running",
+          "families": [
+            "instance"
+          ],
+          "operations": [
+            "instance.fleet",
+            "instance.start"
+          ]
+        }
+      ],
       "completed_subagents_count": 2,
-      "summary": "I\u2019ll check Complete\u2019s admission against the five paired proofs and add Fleet\u2019s explicit opt-in. Once the gates and focused tests pass, I\u2019ll send the committed revision for the read-only Opus review."
+      "summary": "is underway. The verdict commit is pending its result. [Review Shark Instance Slice 1](conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/thread:delegated-task:command:mcp:a6dc7eae-dcfc-429f-8f08-9256a2a30c28:delegate-task:a214b920-c930-4c9e-b26f-125aafff2950)"
     },
     {
       "name": "mig-instance-deploy",
@@ -228,25 +244,29 @@
       "instance": "mig-instance-shark",
       "branch": "migration/instance",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
-      "activity": "Coordinator active on migration/instance",
+      "activity": "Review Shark Instance Slice 1",
       "status": "running",
-      "updated_at": "2026-12-03T06:05:04Z"
+      "updated_at": "2026-12-03T06:11:12Z"
     }
   },
   "in_progress_operations": {
-    "instance.complete": {
-      "instance": "mig-instance-shark",
-      "family": "instance",
-      "branch": "migration/instance",
-      "activity": "Active in ledger",
-      "status": "in_progress"
-    },
     "instance.fleet": {
       "instance": "mig-instance-shark",
       "family": "instance",
       "branch": "migration/instance",
-      "activity": "Active in ledger",
-      "status": "in_progress"
+      "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
+      "activity": "Review Shark Instance Slice 1",
+      "status": "running",
+      "updated_at": "2026-12-03T06:11:12Z"
+    },
+    "instance.start": {
+      "instance": "mig-instance-shark",
+      "family": "instance",
+      "branch": "migration/instance",
+      "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
+      "activity": "Review Shark Instance Slice 1",
+      "status": "running",
+      "updated_at": "2026-12-03T06:11:12Z"
     }
   },
   "family_reviews": {
