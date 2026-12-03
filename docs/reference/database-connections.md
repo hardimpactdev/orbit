@@ -18,7 +18,7 @@ A Database connection is a Gateway record that describes one database: its drive
 
 The [development Gateway engine](/reference/gateway-engine#receipt-bound-database-operations-in-the-development-spike) supports a managed PostgreSQL table list, a bounded single-row integer update and a managed Valkey index change. The Operation result records the table names, affected row count or index validation outcome.
 
-PHP keeps list, detail, schema and describe requests. It also handles queries and connection changes outside the selected Rust scope. A selected request keeps its worker after admission, including during receipt recovery.
+PHP keeps list, detail, schema and describe requests. With the database family enabled, Rust admits both read and write SQL queries through one route. The Operation uses the existing Swamp workflow with the database placement and the protected intent recorded at admission.
 
 ## Drivers and fields
 

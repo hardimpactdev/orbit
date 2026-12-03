@@ -1,0 +1,31 @@
+{
+  "case_id": "gateway-database-query-import",
+  "run_id": "316cb782-20b7-42d9-9514-0a8446b254cc",
+  "gzip_driver": "pgsql",
+  "verified_at": "2026-12-03T14:04:08.356Z",
+  "php_operations": [
+    543,
+    544,
+    545,
+    546,
+    547,
+    548
+  ],
+  "rust_operations": [
+    549,
+    550,
+    551,
+    552,
+    553,
+    554
+  ],
+  "verified": [
+    "PostgreSQL gzip and MySQL plain dump over 2 MiB",
+    "SQL read and write through HTTP and MCP",
+    "Rejected unknown, inactive and no-access peers",
+    "Validation, keyed replay and collision refusal",
+    "One Activity per admission and matching terminal results",
+    "Paired Reverb payloads, ordering and published Rust sequence",
+    "Listener outage returns 503 and switchback admits through PHP"
+  ]
+}

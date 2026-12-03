@@ -329,6 +329,7 @@ ceiling = 240
 [check.rust-gateway]
 inputs = [
   "apps/gateway-rust/**",
+  "apps/gateway/app/Domain/DatabaseServers/database-import.sh",
   "apps/agent/Cargo.toml",
   "apps/agent/crates/executor-core/**",
   "apps/agent/crates/orbit-nats/**",

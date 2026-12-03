@@ -205,20 +205,26 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
     request
         .extensions_mut()
         .insert(ConnectInfo(SocketAddr::new(ip, 0)));
-    let public_firewall = request.method() == laravel::axum::http::Method::POST
-        && request
-            .uri()
-            .path()
-            .strip_prefix("/api/v1/nodes/")
-            .is_some_and(|path| {
-                path.split_once('/').is_some_and(|(_, action)| {
-                    matches!(
-                        action,
-                        "firewall-rules/allow" | "firewall-rules/deny" | "firewall-rules/remove"
-                    )
-                })
-            });
-    if !public_firewall {
+    let path = request.uri().path();
+    let public_write = request.method() == laravel::axum::http::Method::POST
+        && [
+            (
+                "/api/v1/nodes/",
+                &[
+                    "firewall-rules/allow",
+                    "firewall-rules/deny",
+                    "firewall-rules/remove",
+                ][..],
+            ),
+            ("/api/v1/database-connections/", &["query", "import"][..]),
+        ]
+        .iter()
+        .any(|(prefix, actions)| {
+            path.strip_prefix(prefix)
+                .and_then(|path| path.split_once('/'))
+                .is_some_and(|(_, action)| actions.contains(&action))
+        });
+    if !public_write {
         let ingress = PhpIngress::from_headers(request.headers())?;
         request.extensions_mut().insert(ingress);
     }

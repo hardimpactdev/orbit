@@ -327,10 +327,6 @@ pub(super) struct Connection {
 }
 
 impl Connection {
-    pub fn sql_driver(&self) -> bool {
-        matches!(self.driver.as_str(), "mysql" | "pgsql")
-    }
-
     pub fn standalone_postgres(&self) -> bool {
         self.driver == "pgsql"
             && self.server_driver.as_deref() == Some("pgsql")
@@ -436,10 +432,6 @@ const ACTIONS: [Action; 4] = [
     Action::PostgresDatabaseDrop,
     Action::PostgresRoleDrop,
 ];
-
-pub(super) async fn executor_ready(node: i64, actions: &[Action]) -> bool {
-    executor_ready_with(node, actions, None).await
-}
 
 async fn executor_ready_with(node: i64, actions: &[Action], feature: Option<&str>) -> bool {
     tokio::time::timeout(std::time::Duration::from_secs(2), engine::node_report(node))

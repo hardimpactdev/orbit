@@ -16,7 +16,6 @@ use App\Models\DatabaseServer;
 use App\Models\FirewallRule;
 use App\Models\Node;
 use App\Models\Operation;
-use App\Models\Process;
 use GuzzleHttp\Promise\PromiseInterface;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Http\Client\ConnectionException;
@@ -367,30 +366,35 @@ it('refuses PHP deletion of a Rust create reservation with a foreign name', func
     $safety->assertOwnsConnection($sibling);
 });
 
-it('sends an enabled database import through the authenticated family ingress', function (): void {
-    config(['orbit.rust_families' => 'database_import', 'orbit.rust_socket' => '/test/database.sock']);
-    $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
-    $process = Process::query()->create([
-        'owner_type' => Node::class, 'owner_id' => $this->target->id, 'name' => 'isolated',
-        'runtime' => 'docker', 'runtime_config' => ['image' => 'postgres:17'],
-        'desired_state' => 'running', 'status' => 'active',
-    ]);
-    $server = DatabaseServer::query()->create([
-        'slug' => 'isolated', 'driver' => 'pgsql', 'node_id' => $this->target->id, 'process_id' => $process->id,
-        'tag' => '17', 'status' => 'active', 'port' => 5432, 'root_password' => 'test-credential',
-    ]);
-    DatabaseConnection::query()->create([
-        'slug' => 'sample', 'driver' => 'pgsql', 'database_server_id' => $server->id,
-        'database' => 'sample', 'username' => 'sample_owner', 'password' => 'test-credential',
-    ]);
-    Http::fake(fn () => Http::response(['data' => ['kind' => 'database.import']], 202));
+it('passes database query and import bodies through without narrowing the accepted inputs', function (string $family, string $action, string $body): void {
+    config(['orbit.rust_families' => $family, 'orbit.rust_socket' => '/test/database.sock']);
+    $url = '/api/v1/database-connections/sample/'.$action;
+    Http::fake(fn () => Http::response(['data' => ['id' => 138]], 202));
 
-    $this->postJson('/api/v1/database-connections/sample/import', ['file' => []])->assertUnprocessable();
+    $this->call('POST', $url, server: ['CONTENT_TYPE' => 'application/json'], content: $body)->assertAccepted();
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1'.$url
+        && $request->body() === $body);
+    Http::assertSentCount(1);
+})->with([
+    ['database', 'query', '{ "sql":"SELECT 1", "write":false }'],
+    ['database', 'query', '{"sql":"INSERT INTO sample VALUES (1)","write":true}'],
+    ['database_import', 'import', '{"file":"/home/orbit/sample.sql.gz"}'],
+]);
+
+it('keeps excluded database writes in PHP while forwarding reads to Rust', function (): void {
+    config([
+        'orbit.rust_families' => 'database',
+        'orbit.rust_socket' => '/test/database.sock',
+        'orbit.rust_excluded_operations' => 'database.write',
+    ]);
+    $url = '/api/v1/database-connections/sample/query';
+    Http::fake(fn () => Http::response(['data' => ['kind' => 'database.read']], 202));
+
+    $this->postJson($url, ['sql' => 'INSERT INTO sample VALUES (1)', 'write' => true])->assertNotFound();
     Http::assertNothingSent();
 
-    $this->postJson('/api/v1/database-connections/sample/import', ['file' => '/home/orbit/sample.sql'])
-        ->assertAccepted()->assertJsonPath('data.kind', 'database.import');
-    Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1/api/v1/database-connections/sample/import');
+    $this->postJson($url, ['sql' => 'SELECT 1'])->assertAccepted()->assertJsonPath('data.kind', 'database.read');
+    Http::assertSentCount(1);
 });
 
 it('routes only fresh Valkey on the approved Node to the server creation worker', function (): void {

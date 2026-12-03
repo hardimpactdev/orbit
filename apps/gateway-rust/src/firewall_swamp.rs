@@ -81,7 +81,7 @@ pub async fn plan(
     Ok(Ok(Some("operation-firewall-direct")))
 }
 
-fn valid_identity(key: &str) -> bool {
+pub(crate) fn valid_identity(key: &str) -> bool {
     use base64::Engine as _;
     key.strip_prefix("ssh-ed25519 ")
         .and_then(|rest| rest.split(' ').next())

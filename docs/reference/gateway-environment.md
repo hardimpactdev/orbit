@@ -52,7 +52,7 @@ For the [scoped Node receipt plans](/reference/node-agent#agent-secret), set `OR
 
 Include `database_create` in `ORBIT_RUST_FAMILIES` and set `ORBIT_RUST_DATABASE_CREATE_SERVER` to the approved PostgreSQL server slug. The listener and worker need the selected Node’s enrolled recipient key in `SPIKE_DATABASE_RECIPIENT_<node-id>`. [Managed PostgreSQL creation](/reference/gateway-engine#managed-postgresql-creation-in-the-development-spike)
 
-Include `database_import` in `ORBIT_RUST_FAMILIES` to select guarded PostgreSQL import behind the PHP API. This selection is independent of `database`. Set `ORBIT_DATABASE_RECIPIENTS` in the Rust processes to a JSON object mapping Node IDs to their enrolled base64 X25519 public keys. [Managed PostgreSQL import](/reference/gateway-engine#managed-postgresql-import-in-the-development-spike)
+Include `database` in `ORBIT_RUST_FAMILIES` to route SQL query Operations through Rust. Include `database_import` to route MySQL and PostgreSQL imports, including gzip dumps. The private Rust worker prepares the protected execution intent. The Operations run through the existing Swamp workflows.
 
 Include `database_server_create` in `ORBIT_RUST_FAMILIES` and set `ORBIT_RUST_DATABASE_SERVER_CREATE_NODE` to the approved numeric Node ID. Set `SPIKE_VALKEY_81_DIGEST_<node-id>` in Rust to the approved Valkey 8.1 repository digest. [Fresh Valkey provisioning](/reference/gateway-engine#fresh-valkey-provisioning-in-the-development-spike)
 

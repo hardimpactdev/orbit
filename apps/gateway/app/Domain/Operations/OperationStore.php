@@ -245,7 +245,7 @@ final readonly class OperationStore
             if (ProofSeeds::claimFreed($current, $operation)) {
                 DB::afterCommit(static fn (): ?Operation => app(ProofSeeds::class)->admit('seed'));
             }
-            if (OperationBroadcaster::usesWakeOutbox($operation)) {
+            if (OperationBroadcaster::stagesProgressInTransaction($operation)) {
                 $this->broadcaster->changed($operation, $before !== $operation->status || $cancelRequested);
             }
 
@@ -254,7 +254,7 @@ final readonly class OperationStore
         if (! $written) {
             return;
         }
-        if (! OperationBroadcaster::usesWakeOutbox($operation)) {
+        if (! OperationBroadcaster::stagesProgressInTransaction($operation)) {
             $this->broadcaster->changed($operation, $before !== $operation->status || $cancelRequested);
         }
         // The terminal state frees the Nodes of a Route write; a timed-out one keeps them until Swamp confirms that its run stopped.

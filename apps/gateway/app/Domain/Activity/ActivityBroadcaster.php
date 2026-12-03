@@ -68,31 +68,6 @@ final readonly class ActivityBroadcaster
             && RustGatewayRouting::socket('firewall') !== '';
     }
 
-    public static function deferRoutedFirewallBroadcasts(string $command): void
-    {
-        if (! self::usesRustOutbox($command)) {
-            return;
-        }
-
-        // Match PHP's post-response delivery. The drain takes an exclusive lock only while
-        // claiming rows, so this never makes an HTTP response wait for Reverb.
-        $lock = @fopen(config()->string('orbit.home').'/rust-broadcast-response.lock', 'c');
-        if ($lock === false) {
-            Log::warning('Could not defer firewall broadcasts.', ['broadcast_failures' => 1]);
-
-            return;
-        }
-
-        if (! flock($lock, LOCK_SH)) {
-            fclose($lock);
-            Log::warning('Could not defer firewall broadcasts.', ['broadcast_failures' => 1]);
-
-            return;
-        }
-
-        app()->terminating(static fn () => fclose($lock));
-    }
-
     private function send(RecordEventType $type, Activity $activity): void
     {
         if (str_starts_with($activity->command, 'activity:')) {

@@ -7,6 +7,7 @@ namespace App\Http\Middleware;
 use App\Data\Schedules\ScheduleData;
 use App\Domain\Broadcasting\RecordEventBroadcaster;
 use App\Domain\Broadcasting\RecordEventType;
+use App\Domain\Broadcasting\RustRecordOutbox;
 use App\Domain\DatabaseConnections\DatabaseDriver;
 use App\Domain\DatabaseConnections\RustDatabaseScope;
 use App\Domain\DatabaseServers\DatabaseServerProcess;
@@ -58,6 +59,8 @@ final readonly class RouteRustFamily
             'firewall:allow' => ['firewall', 'firewall.allow'],
             'firewall:deny' => ['firewall', 'firewall.deny'],
             'firewall:remove' => ['firewall', 'firewall.remove'],
+            'database:query' => ['database', 'database.read'],
+            'database:import' => ['database_import', 'database.import'],
         ],
     ];
 
@@ -65,9 +68,18 @@ final readonly class RouteRustFamily
     public static function publicBackend(Request $request): ?array
     {
         $route = $request->route();
-        $name = $route instanceof Route ? $route->getName() : null;
+        if (! $route instanceof Route) {
+            return null;
+        }
+
+        $name = $route->getName();
         $capability = $name === null ? null : (self::PUBLIC_OPERATIONS[$request->method()][$name] ?? null);
-        if ($capability === null || RustGatewayRouting::excludes($capability[1])) {
+        if ($capability === null) {
+            return null;
+        }
+
+        $kind = StartsOperation::forRoute($route)?->requestKind($request) ?? $capability[1];
+        if (RustGatewayRouting::excludes($kind)) {
             return null;
         }
 
@@ -79,6 +91,7 @@ final readonly class RouteRustFamily
 
     public function passThrough(Request $request, string $family, string $socket): Response
     {
+        RustRecordOutbox::deferUntilResponse();
         $request->attributes->set('orbit.public_passthrough', true);
         $headers = ['X-Orbit-Ingress-Peer' => $request->server->getString('REMOTE_ADDR')];
         foreach (['Accept', 'Content-Type', 'Idempotency-Key', 'X-Orbit-Request-Id', 'X-Orbit-Client', 'X-Orbit-Client-Version'] as $name) {
@@ -163,7 +176,7 @@ final readonly class RouteRustFamily
             return $reply;
         }
 
-        if (in_array($family, ['database', 'database_import'], true)) {
+        if ($family === 'database') {
             return app(HandleOperationIdempotency::class)->handle(
                 $request, function (Request $request) use ($route, $socket, $next): Response {
                     $input = RustDatabaseScope::input($route);
