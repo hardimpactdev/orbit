@@ -275,7 +275,8 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
             .strip_prefix("/api/v1/conn/environments/")
             .and_then(|path| path.split_once('/'))
             .is_some_and(|(environment, action)| {
-                !environment.is_empty() && matches!(action, "sessions/cleanup" | "pairings")
+                !environment.is_empty()
+                    && matches!(action, "sessions/cleanup" | "pairings" | "pairings/revoke")
             });
     if !public_write
         && !public_websocket

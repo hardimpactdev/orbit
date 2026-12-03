@@ -31,6 +31,10 @@ pub(in crate::families::conn_tasks) fn register(routing: &mut laravel::routing::
             "/v1/conn/environments/{environment}/pairings",
             pairing::create,
         );
+        route.post(
+            "/v1/conn/environments/{environment}/pairings/revoke",
+            pairing::revoke,
+        );
         route.get(
             "/v1/conn/environments/{environment}/session",
             held_session::show,

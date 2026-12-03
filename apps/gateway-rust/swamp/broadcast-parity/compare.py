@@ -193,11 +193,14 @@ if len(sys.argv) == 2:
 merge_only = len(sys.argv) > 2 and sys.argv[2] == "broadcast-project-merge"
 cleanup_only = len(sys.argv) > 2 and sys.argv[2] == "broadcast-conn-cleanup"
 pairing_only = len(sys.argv) > 2 and sys.argv[2] == "broadcast-conn-pairing-create"
+revocation_only = len(sys.argv) > 2 and sys.argv[2] == "broadcast-conn-pairing-revoke"
 project_actions = ("inspect", "routine")
 if cleanup_only:
     project_actions = ("cleanup",)
 elif pairing_only:
     project_actions = ("pairing-create",)
+elif revocation_only:
+    project_actions = ("pairing-revoke",)
 elif merge_only:
     project_actions = ("merge",)
 project_samples = sorted((base / "project").glob("[0-9]*"))
@@ -210,6 +213,8 @@ if cleanup_only:
     print("conn-cleanup-broadcast-parity=matched")
 elif pairing_only:
     print("conn-pairing-create-broadcast-parity=matched")
+elif revocation_only:
+    print("conn-pairing-revoke-broadcast-parity=matched")
 else:
     print("project-merge-broadcast-parity=matched" if merge_only else "project-admission-broadcast-parity=matched")
 if len(sys.argv) == 2:

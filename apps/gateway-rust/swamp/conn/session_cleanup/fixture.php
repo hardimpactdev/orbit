@@ -19,7 +19,7 @@ if ($argv[1] === 'cleanup') {
     $fixture = json_decode(file_get_contents($file), true, flags: JSON_THROW_ON_ERROR);
     DB::transaction(static function () use ($fixture, $switch): void {
         Operation::query()->where('kind', 'conn.gateway_sessions_revoke')->where('target_id', $fixture['id'])->delete();
-        Operation::query()->where('kind', 'conn.pairing_create')->where('input->conn_environment_id', $fixture['id'])->delete();
+        Operation::query()->whereIn('kind', ['conn.pairing_create', 'conn.pairing_revoke'])->where('input->conn_environment_id', $fixture['id'])->delete();
         ConnPairing::query()->where('conn_environment_id', $fixture['id'])->delete();
         ConnEnvironment::query()->whereKey($fixture['id'])->delete();
         $switch()->delete();

@@ -16,8 +16,29 @@ use crate::public_http::{
     operation_replay,
 };
 
-const KIND: &str = "conn.pairing_create";
-const COMMAND: &str = "conn:pairing:create";
+mod revoke;
+
+#[derive(Clone, Copy)]
+enum Command {
+    Create,
+    Revoke,
+}
+
+impl Command {
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Create => "conn.pairing_create",
+            Self::Revoke => "conn.pairing_revoke",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Create => "conn:pairing:create",
+            Self::Revoke => "conn:pairing:revoke",
+        }
+    }
+}
 
 #[derive(laravel::db::FromRow)]
 struct Environment {
@@ -37,14 +58,36 @@ pub(super) async fn create(
     headers: HeaderMap,
     bytes: Bytes,
 ) -> Response {
+    handle(Command::Create, peer, selector, uri, headers, bytes).await
+}
+
+pub(super) async fn revoke(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(selector): Path<String>,
+    uri: Uri,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    handle(Command::Revoke, peer, selector, uri, headers, bytes).await
+}
+
+async fn handle(
+    command: Command,
+    peer: SocketAddr,
+    selector: String,
+    uri: Uri,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
     let request_id = request_id(&headers);
     let response_id = request_id.clone();
     laravel::task::spawn(async move {
         let input = PublicInput::from_http(&headers, &uri, bytes);
-        let audit = CommandAudit::start(COMMAND, &request_id, peer, &uri, &input.fields).await;
+        let audit =
+            CommandAudit::start(command.name(), &request_id, peer, &uri, &input.fields).await;
         let answer = match audit {
             Ok(audit) => {
-                let answer = admit(peer, &selector, &headers, &input, &request_id)
+                let answer = admit(command, peer, &selector, &headers, &input, &request_id)
                     .await
                     .unwrap_or_else(|_| unhandled());
                 if audit
@@ -68,6 +111,7 @@ pub(super) async fn create(
 }
 
 async fn admit(
+    command: Command,
     peer: SocketAddr,
     selector: &str,
     headers: &HeaderMap,
@@ -110,19 +154,28 @@ async fn admit(
     let fingerprint = key.map(|_| {
         operation_fingerprint(
             &format!(r#"{{"environment":{}}}"#, environment.id),
-            Some((caller.id, COMMAND)),
+            Some((caller.id, command.name())),
             &body.bytes,
         )
     });
     if let Some((key, digest)) = key.zip(fingerprint.as_deref())
-        && let Some(answer) = operation_replay(&mut tx, KIND, key, digest, request_id).await?
+        && let Some(answer) =
+            operation_replay(&mut tx, command.kind(), key, digest, request_id).await?
     {
         return Ok(answer);
     }
-    let renew = match body.fields.get("renew") {
-        None => false,
-        Some(Value::Bool(value)) => *value,
-        Some(_) => {
+    let revoke = if matches!(command, Command::Revoke) {
+        match revoke::Selection::validate(&mut tx, &body.fields, caller.id).await? {
+            Ok(selection) => Some(selection),
+            Err(answer) => return Ok(answer),
+        }
+    } else {
+        None
+    };
+    let renew = match (command, body.fields.get("renew")) {
+        (_, None) | (Command::Revoke, _) => false,
+        (_, Some(Value::Bool(value))) => *value,
+        (_, Some(_)) => {
             return Ok(error(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "validation.failed",
@@ -154,6 +207,27 @@ async fn admit(
             "Pairing needs one active Gateway Node.",
         ));
     };
+    if let Some(selection) = revoke {
+        let operation = match selection
+            .stage(
+                &mut tx,
+                revoke::Admission {
+                    environment: &environment,
+                    caller: caller.id,
+                    gateway,
+                    key,
+                    fingerprint: fingerprint.as_deref(),
+                },
+            )
+            .await?
+        {
+            Ok(id) => id,
+            Err(answer) => return Ok(answer),
+        };
+        let answer = accepted_operation(&mut tx, operation, false, request_id).await?;
+        tx.commit().await?;
+        return Ok(answer);
+    }
     if environment.instance_status.as_deref() == Some("removing") {
         return Ok(conflict(
             "instance.removal_conflict",
@@ -220,7 +294,7 @@ async fn admit(
         "execution_secrets": {"admin_session": {"vault": "orbit-control-inputs", "key": format!("conn-pairing-create-{}", uuid::Uuid::new_v4())}},
     });
     let operation = super::provider::Operation {
-        kind: KIND,
+        kind: command.kind(),
         target_type: "conn_pairing",
         target_id: pairing,
         gateway,
