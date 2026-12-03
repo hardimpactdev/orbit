@@ -26,6 +26,7 @@ use App\Infrastructure\Routes\RustRouteCreatePlan;
 use App\Infrastructure\Routes\RustRouteTargetPlan;
 use App\Infrastructure\Routes\RustRouteUpdatePlan;
 use App\Infrastructure\Routes\RustRouteWithdrawalPlan;
+use App\Models\Instance;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Schedule;
@@ -153,8 +154,18 @@ final readonly class RouteRustFamily
     {
         $id = $route->originalParameter('operation');
 
-        return is_string($id) && ctype_digit($id)
-            && in_array(Operation::query()->whereKey($id)->value('kind'), self::RUST_CANCEL_KINDS, true);
+        if (! is_string($id) || ! ctype_digit($id)) {
+            return false;
+        }
+
+        $operation = Operation::query()->find($id, ['kind', 'target_id']);
+        if ($operation === null || ! in_array($operation->kind, self::RUST_CANCEL_KINDS, true)) {
+            return false;
+        }
+
+        // TaskLifecycle fails the owning group and queues destruction when its create is cancelled.
+        return $operation->kind !== 'instance.create'
+            || ! Instance::query()->whereKey($operation->target_id)->whereNotNull('task_workspace_owner_id')->exists();
     }
 
     public function passThrough(Request $request, string $family, string $socket): Response

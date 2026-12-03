@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Http\Middleware;
 
+use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Nodes\NodeAccessAuthorizer;
 use App\Domain\Operations\OperationRequester;
 use App\Http\Authorization\ActiveGatewayMissing;
@@ -25,6 +26,7 @@ final readonly class RequireNodeAccess
     public function __construct(
         private NodeAccessAuthorizer $authorizer,
         private ServingNodeResolver $resolver,
+        private ExtensionStore $extensions,
     ) {}
 
     /**
@@ -104,6 +106,12 @@ final readonly class RequireNodeAccess
         }
 
         if ($this->requestsOperation($request, $scope, $consumer) && $this->authorizer->hasAnyAccess($consumer)) {
+            if (! $this->extensions->enabled('conn')) {
+                $request->attributes->set('orbit.error_code', 'extension.disabled');
+
+                return RequireEnabledExtension::disabled('conn');
+            }
+
             return $next($request);
         }
 

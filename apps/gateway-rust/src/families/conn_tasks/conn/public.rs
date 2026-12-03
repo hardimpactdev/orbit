@@ -42,7 +42,7 @@ pub(in crate::families::conn_tasks) fn register(routing: &mut laravel::routing::
     });
 }
 
-pub(super) async fn enabled() -> laravel::Result<bool> {
+pub(crate) async fn enabled() -> laravel::Result<bool> {
     Ok(gateway_db()?
         .query("select value from settings where scope_type = 'gateway' and scope_id = 0 and key = 'extension.conn.enabled' and is_secret = 0")
         .scalar::<String>().await?.as_deref() == Some("1"))

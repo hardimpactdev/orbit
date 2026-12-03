@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Operations\OperationStatus;
 use App\Models\Node;
 use App\Models\Operation;
@@ -31,6 +32,7 @@ function requesterOperation(string $kind, string $targetType, Node $serving, arr
 }
 
 beforeEach(function (): void {
+    app(ExtensionStore::class)->set('conn', true);
     $this->serving = requesterNode('serving', '10.44.0.7');
     $this->elsewhere = requesterNode('elsewhere', '10.44.0.9');
     $this->requester = requesterNode('requester', '10.44.0.21');
@@ -151,4 +153,16 @@ describe('the cancel of an Operation', function (): void {
         requesterCancel($this->sibling, $operation)->assertNotFound();
         requesterCancel($this->requester, $operation)->assertNotFound();
     });
+});
+
+it('requires enabled Conn only for requester access to show and cancel', function (): void {
+    app(ExtensionStore::class)->set('conn', false);
+    $operation = requesterOperation('instance.create', 'instance', $this->serving, ['triggered_by' => 'node:'.$this->requester->id]);
+
+    requesterRead($this->requester, $operation)->assertConflict()->assertJsonPath('error.code', 'extension.disabled');
+    requesterCancel($this->requester, $operation)->assertConflict()->assertJsonPath('error.code', 'extension.disabled');
+    expect($operation->refresh()->cancel_requested_at)->toBeNull();
+    requesterRead($this->isolated, $operation)->assertForbidden();
+    requesterRead($this->sibling, $operation)->assertOk();
+    requesterCancel($this->sibling, $operation)->assertOk()->assertJsonPath('data.cancel_requested', true);
 });

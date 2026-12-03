@@ -7,9 +7,12 @@ namespace App\Domain\Operations;
 use App\Http\Requests\Operations\StartsOperation;
 use App\Http\Requests\TopLevelJsonObjectInspector;
 use App\Models\Node;
+use App\Models\Operation;
 use App\Models\Task;
 use App\Support\StrictJson;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Http\Request;
+use Illuminate\Routing\Route;
 use InvalidArgumentException;
 use JsonException;
 use stdClass;
@@ -50,6 +53,22 @@ final readonly class OperationRequestFingerprint
             'target' => array_map(static fn (mixed $value): mixed => $value instanceof Model ? $value->getKey() : $value, $parameters),
             'input' => $this->input($content, $start->maxJsonBytes, $start->secretInputs),
         ], JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION));
+    }
+
+    /** Core bound an Instance model but omitted the caller. Conn bound the caller and hashed the raw URL selector. */
+    public function matchesLegacyCompletion(Request $request, Route $route, StartsOperation $start, Operation $operation, string $stored): bool
+    {
+        $caller = $request->user();
+        if (! $caller instanceof Node) {
+            return false;
+        }
+        $content = $request->getContent();
+        if ($operation->triggered_by === 'node:'.$caller->id
+            && $stored === $this->make($caller, null, $route->parameters(), $content, new StartsOperation('instance.complete'))) {
+            return true;
+        }
+
+        return $stored === $this->make($caller, 'conn:instance:complete', ['instance_id' => $route->originalParameter('instance')], $content, $start);
     }
 
     /** @param list<string> $secrets */

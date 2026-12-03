@@ -826,6 +826,30 @@ describe('Conn\'s Retry', function (): void {
         $call('retry-4')->assertConflict()->assertJsonPath('error.code', 'instance.complete_unavailable');
     });
 
+    it('replays a pre-upgrade completion receipt at its core address', function (bool $conn): void {
+        [$instance] = clonePendingCompletion();
+        $caller = $instance->node;
+        $caller->accessibleNodes()->attach($caller->id);
+        $operation = app(StartInstanceCompleteAction::class)->execute($instance, 'node:'.$caller->id);
+        $legacy = $conn
+            ? ['caller_node_id' => $caller->id, 'command' => 'conn:instance:complete', 'target' => ['instance_id' => (string) $instance->id]]
+            : ['target' => ['instance' => $instance->id]];
+        $operation->forceFill(['idempotency_key' => 'pre-upgrade', 'idempotency_fingerprint' => hash('sha256', json_encode(
+            [...$legacy, 'input' => '{}'], JSON_THROW_ON_ERROR))])->save();
+
+        $path = '/api/v1/instances/'.$instance->id.'/complete';
+        $request = fn (string $body) => $this->withServerVariables(['REMOTE_ADDR' => $caller->wireguard_ip])->call('POST', $path,
+            server: ['HTTP_IDEMPOTENCY_KEY' => 'pre-upgrade', 'CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => 'application/json'], content: $body);
+        $request('{"force":true}')->assertConflict()->assertJsonPath('error.code', 'operation.idempotency_conflict');
+        $other = containerDefaultNode('other-device', '10.44.0.43', false);
+        $other->accessibleNodes()->attach($instance->node_id);
+        $this->withServerVariables(['REMOTE_ADDR' => $other->wireguard_ip])->call('POST', $path,
+            server: ['HTTP_IDEMPOTENCY_KEY' => 'pre-upgrade', 'CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => 'application/json'], content: '{}')
+            ->assertConflict()->assertJsonPath('error.code', 'operation.idempotency_conflict');
+        $request('{}')->assertAccepted()->assertJsonPath('data.id', $operation->id);
+        expect(Operation::query()->where('kind', 'instance.complete')->count())->toBe(1);
+    })->with(['old core' => false, 'old Conn' => true]);
+
     it('binds a key to its caller and refuses a Node with no access to the clone\'s Node', function (): void {
         [$instance] = clonePendingCompletion();
         $node = fn (string $name, string $ip): Node => Node::withoutEvents(fn (): Node => Node::query()->create(['name' => $name, 'status' => 'active',

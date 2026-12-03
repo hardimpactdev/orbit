@@ -110,9 +110,11 @@ final class OperationIdempotency
     /**
      * Returns the recorded intent without resubmitting its native workflow.
      *
+     * @param  (Closure(Operation, string): bool)|null  $matchesLegacy
+     *
      * @phpstan-impure
      */
-    public function replay(string $kind, ?Operation $parent = null): ?Operation
+    public function replay(string $kind, ?Operation $parent = null, ?Closure $matchesLegacy = null): ?Operation
     {
         if ($this->kind !== $kind || $this->key === null) {
             return null;
@@ -128,9 +130,14 @@ final class OperationIdempotency
             }
         }
 
+        if ($operation === null) {
+            return null;
+        }
         $parent ??= $this->parent($kind);
         $owner = $operation->parent_operation_id ?? $operation->state['conn_launch_owner'] ?? $operation->input['launch_operation_id'] ?? $operation->input['proof_operation_id'] ?? null;
-        if ($operation !== null && ($fingerprint !== $this->fingerprint || ($parent !== null && $owner !== $parent->id))) {
+        $matches = $fingerprint === $this->fingerprint
+            || ($matchesLegacy !== null && is_string($fingerprint) && $matchesLegacy($operation, $fingerprint));
+        if (! $matches || ($parent !== null && $owner !== $parent->id)) {
             throw new ResourceOperationException(
                 'operation.idempotency_conflict',
                 'This operation kind already has the Idempotency-Key with another target or input.',

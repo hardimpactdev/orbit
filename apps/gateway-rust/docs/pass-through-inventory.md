@@ -95,7 +95,7 @@ Rust's `gateway_config::enabled_families` parses the switch. The managed router 
 | Public endpoint | Family | Current mechanism | PHP work for Rust to take over | Existing Rust and remaining work | Size |
 | --- | --- | --- | --- | --- | --- |
 | `GET /api/v1/conn/me` | conn | Forward configured | Peer identity and extension policy | Managed router has no matching public handler | M |
-| `POST /api/v1/operations/{operation}/cancel` | conn | Forward configured for the kinds the handler owns (`conn.*` Operations, `instance.create`, `instance.complete`); PHP cancels the rest | Access (serving Node or requester), cancellability, lock and cancellation | Managed router has no matching public handler | L |
+| `POST /api/v1/operations/{operation}/cancel` | conn | Forward configured for the kinds the handler owns (`conn.*` Operations in the allowlist, non-task-copy `instance.create`, and `instance.complete`); PHP cancels the rest | Select the Operation kind and task-copy owner | The managed handler checks serving Node access or Conn requester access and cancels under the Operation lock | L |
 | `POST /api/v1/conn/launches` | conn | PHP admission + private provider/job | Profile, project, caller-scoped key, prompt and durable launch intent | Rust dispatch/inspect worker and private settlement. Public creation missing | L |
 | `GET /api/v1/conn/launches/{operation_id}` | conn | PHP read and settlement | Caller launch visibility and projection of private provider state | Rust launch inspection/settlement worker, no public GET | M |
 | `POST /api/v1/conn/launches/{operation_id}/cancel` | conn | PHP control and settlement | Caller, launch attempt and fence, private terminal observation; attempt cleanup | Rust private attempt provider, no public cancel | L |
