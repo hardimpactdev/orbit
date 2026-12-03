@@ -1,9 +1,9 @@
 {
   "scenario_id": "recall-outage-stop-and-checkout",
-  "run_id": "a78a57bb-0587-4542-b925-fdaea12e6a21",
-  "stock_source": "fce781fe508062fb97a931003e0ddd91fc937784",
-  "binary_source": "fce781fe508062fb97a931003e0ddd91fc937784",
-  "executor_sha256": "bcf29ade29d9259bcfcfa866c76fb42d82cc82e1a347309866a37d4a1367c222",
+  "run_id": "dfce30b3-bab2-4ae1-9b0b-dd69c776a74b",
+  "stock_source": "73a0966aa4fb006957cdf7b8800879a48f5893bf",
+  "binary_source": "73a0966aa4fb006957cdf7b8800879a48f5893bf",
+  "executor_sha256": "27fc3ac1d8b7d0cf09794e0015b09ab88dfe5de49865e5d79152e214ebf541d3",
   "assert_step": "assert-ordinary-boot",
   "cleanup_assert_step": "assert-cleanup",
   "leftovers": 0,
