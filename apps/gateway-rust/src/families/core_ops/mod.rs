@@ -11,6 +11,7 @@ pub(crate) mod metrics_packages;
 pub(crate) mod process_control;
 mod process_create_public;
 mod process_lifecycle;
+mod process_stop_public;
 mod process_update_public;
 pub(crate) mod route_caddy;
 pub(crate) mod route_target_set;
@@ -46,6 +47,10 @@ pub(crate) fn register(routing: &mut Routing) {
         route.patch(
             "/v1/processes/{process}",
             process_update_public::public_update,
+        );
+        route.post(
+            "/v1/processes/{process}/stop",
+            process_stop_public::public_stop,
         );
         route
             .post("/v1/schedules", schedule_create::public_create)
