@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Create the deploy proof's source commit and artifact directory outside the checkout.
+set -Eeuo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+repo=$(git -C "$here" rev-parse --show-toplevel)
+fixture=$(realpath -- "${1:?Supply an existing private fixture directory}")
+archive=$(realpath -- "${2:?Supply the branch web and Rust Gateway ZIP}")
+linux=$(realpath -- "${3:?Supply the fixture Linux agent}")
+mac_arm=$(realpath -- "${4:?Supply the fixture macOS arm64 asset}")
+mac_x86=$(realpath -- "${5:?Supply the fixture macOS x86_64 asset}")
+executor=$(realpath -- "${6:?Supply the fixture executor}")
+[[ -d $fixture && $fixture != "$repo" && $fixture != "$repo/"* ]]
+[[ $(stat -c %a "$fixture") == 700 ]]
+revision=$(git -C "$repo" rev-parse HEAD)
+root=apps/gateway/resources/sigstore/trusted_root.json
+pin=apps/gateway/resources/agent/frozen-manifest.json
+repository=hardimpactdev/orbit
+identity="https://github.com/$repository/.github/workflows/orbit-cli-release.yml@refs/heads/main"
+
+mkdir "$fixture/agent-assets"
+install -m 0700 "$linux" "$fixture/agent-assets/orbit-agent-linux-x86_64"
+install -m 0700 "$mac_arm" "$fixture/agent-assets/orbit-agent-macos-aarch64"
+install -m 0700 "$mac_x86" "$fixture/agent-assets/orbit-agent-macos-x86_64"
+install -m 0700 "$executor" "$fixture/agent-assets/orbit-executor-linux-x86_64"
+version=$(git -C "$repo" show "$revision:$pin" | jq -er '.version')
+tag="cli-v$version"
+(
+    cd "$fixture/agent-assets"
+    sha256sum -- orbit-agent-* orbit-executor-* > SHA256SUMS
+    jq -Rn --arg revision "$revision" --arg version "$version" --arg base "https://github.com/$repository/releases/download/$tag" '
+        {commit:$revision, version:$version, artifacts:([inputs | split("  ") |
+          {key:(.[1] | sub("^orbit-(agent-|(?=executor-))"; "")),
+           value:{path:.[1], url:($base + "/" + .[1]), sha256:.[0]}}] | from_entries)}
+    ' < SHA256SUMS > manifest.json
+)
+python3 "$here/sign-fixture-bundle.py" "$fixture" "$identity"
+php -r '
+    require $argv[1]."/apps/gateway/vendor/autoload.php";
+    [, $repo, $fixture, $identity, $root] = $argv;
+    $bundle = file_get_contents("$fixture/agent-assets/provenance.sigstore.json");
+    $subjects = [];
+    foreach (["manifest.json", "SHA256SUMS"] as $name) {
+        $subjects[$name] = hash_file("sha256", "$fixture/agent-assets/$name");
+    }
+    $issuer = App\Infrastructure\Releases\ReleaseProvenance::Issuer;
+    $fixtureRoot = file_get_contents("$fixture/test-trusted-root.json");
+    $shippedRoot = file_get_contents("$repo/$root");
+    (new App\Infrastructure\Releases\SigstoreBundleVerifier($fixtureRoot))->verify($bundle, $identity, $issuer, $subjects);
+    try {
+        (new App\Infrastructure\Releases\SigstoreBundleVerifier($shippedRoot))->verify($bundle, $identity, $issuer, $subjects);
+        exit(1);
+    } catch (App\Infrastructure\Releases\ReleaseProvenanceRefused) {
+        echo "Fixture provenance verifies only under the test trust root.\n";
+    }
+' "$repo" "$fixture" "$identity" "$root"
+
+export GIT_INDEX_FILE="$fixture/index"
+git -C "$repo" read-tree "$revision"
+blob=$(git -C "$repo" hash-object -w -- "$fixture/agent-assets/manifest.json")
+git -C "$repo" update-index --cacheinfo "100644,$blob,$pin"
+tree=$(git -C "$repo" write-tree)
+commit=$(git -C "$repo" -c user.name='Orbit release proof' -c user.email=proof@invalid -c commit.gpgsign=false \
+    commit-tree "$tree" -p "$revision" -m 'Pin agent delivery for the disposable deploy proof')
+unset GIT_INDEX_FILE
+rm "$fixture/index"
+[[ $(git -C "$repo" diff-tree --no-commit-id --name-only -r "$commit") == "$pin" ]]
+git -C "$repo" show "$commit:$root" | cmp - "$repo/$root"
+printf '%s\n' "$commit" > "$fixture/commit"
+printf '%s\n' "$tag" > "$fixture/tag"
+printf '%s\n' "$repository" > "$fixture/repository"
+
+python3 - "$archive" "$fixture/web-dist-$commit.zip" "$revision" "$commit" <<'PY'
+import json
+import shutil
+import sys
+import zipfile
+
+archive, output, revision, commit = sys.argv[1:]
+with zipfile.ZipFile(archive) as source, zipfile.ZipFile(output, "x") as target:
+    names = set(source.namelist())
+    assert {"index.html", "version.json", ".orbit-gateway-rust"} <= names
+    assert json.loads(source.read("version.json"))["build"] == revision
+    assert all("trusted-root" not in name and not name.endswith(".key") for name in names)
+    for item in source.infolist():
+        if item.filename == "version.json":
+            target.writestr(item, json.dumps({"build": commit}) + "\n")
+        else:
+            with source.open(item) as content, target.open(item, "w") as destination:
+                shutil.copyfileobj(content, destination)
+PY
+test "$(stat -c %s "$fixture/web-dist-$commit.zip")" -le 134217728
+unzip -tq "$fixture/web-dist-$commit.zip"
+printf 'Fixture release %s\n' "$commit"

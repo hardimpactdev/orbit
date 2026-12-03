@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Qualify the fixture's real HTTPS lookup paths before running deploy.
+set -Eeuo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+repo=$(git -C "$here" rev-parse --show-toplevel)
+fixture=$(realpath -- "${1:?Supply the packaged deploy fixture directory}")
+scratch=$(mktemp -d "$fixture/lookup.XXXXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+[[ $(stat -c %a "$fixture") == 700 ]]
+printf '127.0.0.1 localhost github.com api.github.com raw.githubusercontent.com\n' >"$scratch/hosts"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+    -subj '/CN=Orbit release proof artifact origin' \
+    -addext 'subjectAltName=DNS:github.com,DNS:api.github.com,DNS:raw.githubusercontent.com' \
+    -keyout "$scratch/https.key" -out "$scratch/https.pem" >"$scratch/tls.log" 2>&1
+mkdir -p "$scratch/layout/.orbit" "$scratch/layout/source/apps/gateway"
+touch "$scratch/layout/.orbit/gateway-containers.json"
+printf 'https://github.com/%s\n' "$(<"$fixture/repository")" >"$scratch/layout/source/GATEWAY_ORIGIN"
+
+sudo -n unshare --net --mount --pid --fork --mount-proc --kill-child bash -s -- \
+    "$fixture" "$scratch" "$repo" "$here" "$(id -un)" "$(command -v php)" "$PATH" <<'ROOT'
+set -Eeuo pipefail
+fixture=$1 scratch=$2 repo=$3 here=$4 account=$5 php=$6 path=$7
+mount --make-rprivate /
+mount --bind "$scratch/hosts" /etc/hosts
+ip link set lo up
+sysctl -qw net.ipv4.ip_unprivileged_port_start=0
+exec runuser -u "$account" -- env -i PATH="$path" bash -s -- "$fixture" "$scratch" "$repo" "$here" "$php" <<'FIXTURE'
+set -Eeuo pipefail
+fixture=$1 scratch=$2 repo=$3 here=$4 php=$5
+revision=$(<"$fixture/commit")
+repository=$(<"$fixture/repository")
+tag=$(<"$fixture/tag")
+python3 "$here/fixture-artifacts.py" "$fixture" 127.0.0.1 443 "$repository" "$revision" "$tag" \
+    "$scratch/https.pem" "$scratch/https.key" >"$scratch/origin.log" 2>&1 &
+origin=$!
+trap 'kill "$origin" 2>/dev/null || true' EXIT
+curl -fsS --noproxy '*' --cacert "$scratch/https.pem" --retry 5 --retry-connrefused --retry-delay 1 \
+    "https://api.github.com/repos/$repository/installation" >"$scratch/install.json"
+export APP_ENV=testing APP_DEBUG=false DB_CONNECTION=sqlite DB_DATABASE="$scratch/db.sqlite"
+export ORBIT_HOME="$scratch/orbit" ORBIT_GATEWAY_CHECKOUT="$scratch/layout/source/apps/gateway"
+export ORBIT_CLI_RELEASE_TRUSTED_ROOT="$fixture/test-trusted-root.json"
+export ORBIT_RUST_FAMILIES= LOG_CHANNEL=stderr CACHE_STORE=array BROADCAST_CONNECTION=null QUEUE_CONNECTION=sync
+export APP_KEY="base64:$("$php" -r 'echo base64_encode(random_bytes(32));')"
+mkdir "$ORBIT_HOME"
+touch "$DB_DATABASE"
+cd "$repo/apps/gateway"
+"$php" artisan migrate --force --no-interaction >"$scratch/migrate.log" 2>&1
+"$php" -d "curl.cainfo=$scratch/https.pem" -d "openssl.cafile=$scratch/https.pem" \
+    "$here/check-fixture-lookup.php" "$fixture" "$revision" "$repository"
+FIXTURE
+ROOT
