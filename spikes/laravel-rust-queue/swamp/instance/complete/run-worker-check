@@ -27,7 +27,7 @@ gateway_unit="mig-complete-gateway-$fixture.service"
 ssh_relay_unit="mig-complete-relay-$fixture.service"
 bus_unit="mig-complete-bus-$fixture.service"
 retry_unit="mig-complete-retry-$fixture.service"
-node_owned= gateway_owned= egress= placement_owned= router_owned= router_nic=
+node_owned= gateway_owned= egress= placement_owned= router_owned= router_nic= proof_pid=
 retire() {
     local runner=$1 stop_unit=$2
     "$runner" bash -ec '
@@ -44,6 +44,10 @@ retire() {
 cleanup() {
     local status=$?
     trap - EXIT
+    if [[ -n $proof_pid ]]; then
+        kill "$proof_pid" 2>/dev/null || true
+        wait "$proof_pid" 2>/dev/null || true
+    fi
     if [[ -n $router_nic ]]; then
         local holder
         holder=$(gateway systemctl show "$gateway_unit" -p MainPID --value)
@@ -348,6 +352,12 @@ native_case() {
         python3 -c '"'"'import json,sys; d=json.load(sys.stdin); assert d["id"]==sys.argv[1] and d["status"]=="succeeded"; job,=d["jobs"]; check,=(s for s in job["steps"] if s["name"]=="check"); assert check["status"]=="succeeded"; print(d["id"])'"'"' "$id" <"$base/native-history.json"
     ' _ "$gateway_base" "$fixture" "$owner" "$workflow" "$asset"
 }
+if [[ $mode == finalize-* ]]; then
+    printf '%s\n' 'Starting isolated CLIProxyAPI.' >&2
+    run_phase router-config | "$here/../finalize/router-host" upstream "$fixture"
+    printf '%s\n' 'Applying the stock task guard.' >&2
+    guard=$(run_phase guard-apply)
+fi
 create=$(run_phase create)
 if [[ $mode == composed-runtime-* ]]; then
     node incus exec --project orbit-instances "instance-$high_id" -- runuser -u www-data -- /usr/bin/python3 -c '
@@ -389,10 +399,6 @@ if [[ $mode == clone || $mode == r5-* || $mode == composed-* || $mode == finaliz
             python3 -c 'from urllib.request import urlopen; import json,hashlib; response=json.load(urlopen("http://127.0.0.1:3773/.well-known/t3/environment",timeout=5)); identity=response["environmentId"]; assert identity; print(hashlib.sha256(identity.encode()).hexdigest())'
     }
     if [[ $mode == finalize-* ]]; then
-        printf '%s\n' 'Starting isolated CLIProxyAPI.' >&2
-        run_phase router-config | "$here/../finalize/router-host" upstream "$fixture"
-        printf '%s\n' 'Applying the stock task guard.' >&2
-        guard=$(run_phase guard-apply)
         printf '%s\n' 'Reserving the Conn clone.' >&2
         df -P / /srv/inner-pool | awk 'NR > 1 {sub(/%/,"",$5); if ($5 >= 75) exit 1}'
         reservation=$(run_phase reserve)
@@ -451,6 +457,7 @@ assert line.split()[1:] == [label, "finalize-proof", guest]
         printf '%s\n' "$finalized" | orbit tee "$gateway_base/finalize-observed.pending" >/dev/null
         orbit mv "$gateway_base/finalize-observed.pending" "$gateway_base/finalize-observed.json"
         wait "$proof_pid"
+        proof_pid=
         run_id=$(< "$proof_output")
         [[ $run_id =~ ^[a-f0-9-]{36}$ ]]
         finalized=$(jq -ce --arg run_id "$run_id" '. + {wrapper_run:$run_id}' <<<"$finalized")
