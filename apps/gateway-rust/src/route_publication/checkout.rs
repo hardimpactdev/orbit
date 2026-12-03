@@ -129,7 +129,6 @@ fn application_directory(root: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::route_publication::{
         CaddyNode,
         caddy::{Catalog, render_catalog},
@@ -151,31 +150,34 @@ mod tests {
         app.scope(async || {
             let db = crate::activity_http::gateway_db()?;
             for sql in [
-                "create table routes (id integer primary key,node_id integer,domain text,kind text,publication text,cluster_id integer,web_root text)",
-                "create table route_targets (route_id integer,instance_id integer)",
+                "create table routes (id integer primary key,node_id integer,domain text,kind text,publication text,cluster_id integer,web_root text, status text, sites_published integer, transition_node_id integer, transition_cluster_id integer, replaces_route_id integer, replaced_by_route_id integer, replacement_step text)",
+                "create table route_targets (route_id integer,instance_id integer,position integer,id integer)",
                 "create table projects (id integer,root text)",
-                "create table instances (id integer,node_id integer,project_id integer,checkout_path text,root text,selected_php_version text,development_release_layout integer,vite_port integer)",
+                "create table instances (id integer,node_id integer,project_id integer,checkout_path text,root text,selected_php_version text,development_release_layout integer,vite_port integer,status text)",
                 "create table nodes (id integer,cluster_id integer)",
-                "create table node_roles (node_id integer,role text)",
+                "create table node_roles (node_id integer,role text,id integer,status text,cluster_id integer,failed_step text,error_code text)",
                 "create table instance_runtimes (instance_id integer)",
                 "create table websocket_app_targets (id integer,route_id integer,websocket_app_id integer)",
                 "create table websocket_apps (id integer,key text,app_id text)",
                 "create table settings (key text,scope_type text,scope_id integer,value text)",
-                "insert into routes values (6,2,'secondary.test','app','private',null,'docs/public')",
-                "insert into route_targets values (6,4)",
+                "create table instance_removal_members (route_id integer,node_id integer,row_deleted_at text,abandoned_at text)",
+                "create table instance_transfers (source_route_id integer,destination_route_id integer,cutover_at text)",
+                "insert into routes values (6,2,'secondary.test','app','private',null,'docs/public','active',1,null,null,null,null,null)",
+                "insert into route_targets values (6,4,0,1)",
                 "insert into projects values (1,'public')",
-                "insert into instances values (4,2,1,'/srv/checkout',null,'8.5',1,null)",
+                "insert into instances values (4,2,1,'/srv/checkout',null,'8.5',1,null,'active')",
                 "insert into nodes values (2,null)",
-                "insert into node_roles values (2,'app-dev')",
+                "insert into node_roles values (2,'app-dev',1,'active',null,null,null)",
             ] {
                 db.query(sql).statement().await?;
             }
             let mut tx = db.begin().await?;
-            let site = project(&mut tx, 6, 4).await?.expect("checkout site");
+            let sites = crate::route_publication::catalog_routes::capture(&mut tx, 2).await?;
+            let [site] = sites.as_slice() else { panic!("expected one checkout site") };
             let socket = site.php_socket.as_ref().unwrap().clone();
             assert!(socket.starts_with("/run/php/orbit-app-instance-4-"));
             let catalog = Catalog {
-                routes: &[site],
+                routes: &sites,
                 gateway: None,
                 metrics: &[],
                 service_metrics: None,
@@ -199,6 +201,8 @@ mod tests {
             assert!(bytes.contains("root * /srv/checkout/current/docs/public"));
             assert!(bytes.contains(&format!("php_fastcgi unix/{socket}")));
             assert!(bytes.contains("resolve_root_symlink"));
+            tx.query("update routes set transition_node_id=9 where id=6").statement().await?;
+            assert!(crate::route_publication::catalog_routes::capture(&mut tx, 2).await.is_err());
             Ok(())
         })
         .await
