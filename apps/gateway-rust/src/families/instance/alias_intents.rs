@@ -1,10 +1,13 @@
 //! Shared intent capture for public Instance aliases.
 
 use std::collections::BTreeSet;
+mod attachments;
 pub(crate) mod branch;
+pub(crate) mod clone_environment;
 pub(crate) mod create_request;
 pub(crate) mod destruction;
 pub(crate) mod placement;
+pub(crate) mod route;
 
 use laravel::db::AnyTransaction;
 use serde_json::{Map, Value, json};

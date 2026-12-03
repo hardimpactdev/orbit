@@ -32,7 +32,7 @@ pub async fn project(
     checkout(tx, route, instance, true).await
 }
 
-pub(super) async fn placed(
+pub(crate) async fn placed(
     tx: &mut AnyTransaction<'_>,
     route: i64,
     instance: i64,

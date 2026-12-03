@@ -1,6 +1,7 @@
 mod cancel;
 mod cancel_create;
 mod cleanup;
+mod complete_alias;
 mod held_session;
 mod launch;
 mod pairing;
