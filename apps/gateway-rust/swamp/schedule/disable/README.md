@@ -18,3 +18,7 @@ swamp workflow run schedule-disable-paired --input "fixture=$fixture" --no-telem
 ```
 
 The workflow compares both HTTP admissions, the keyed replay and compact Operation read, the stored Operation and Schedule state, and the override's absence in each independent serve. It checks the Rust Unix ingress was hit exactly once and the workflow remains present. The final job checks the leg directories and processes are gone. After capturing sanitized results, remove the outer fixture and confirm its directory is absent.
+
+## Protected native command records
+
+Stage the paired Reverb fixture with `apps/gateway-rust/swamp/websocket/stage-parity`, then run `schedule-disable-record-paired` with its `bundle` and a fresh `fixture` name. The stock leg uses the normal PHP API and the Rust leg uses the existing trusted adapter. Both seed a Rust-owned Schedule with an empty command column and PHP-sealed material, disable its trigger, and compare the complete `schedule.updated` payload to PHP's Schedule DTO through an authorized Reverb subscription. The persisted Rust snapshot keeps the protected command encrypted. [Sanitized evidence](evidence/sealed-reverb.json)
