@@ -31,13 +31,13 @@ pub(crate) struct Sealed {
     digest: String,
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
-struct Identity {
-    uuid: String,
-    node: i64,
-    owner: String,
-    owner_id: i64,
-    revision: String,
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+pub struct Identity {
+    pub uuid: String,
+    pub node: i64,
+    pub owner: String,
+    pub owner_id: i64,
+    pub revision: String,
 }
 
 #[derive(Deserialize)]
@@ -52,11 +52,9 @@ impl Serialize for Command {
         match self {
             Self::Plain(command) => serializer.serialize_str(command),
             Self::Sealed(sealed) => {
-                let key = std::env::var_os("ORBIT_SCHEDULE_MATERIAL_KEY_FILE")
-                    .and_then(|path| read_key(Path::new(&path)))
-                    .ok_or_else(|| {
-                        serde::ser::Error::custom("Schedule material key unavailable")
-                    })?;
+                let key = configured_key().ok_or_else(|| {
+                    serde::ser::Error::custom("Schedule material key unavailable")
+                })?;
                 let command = sealed
                     .open(&key)
                     .ok_or_else(|| serde::ser::Error::custom("Schedule command unavailable"))?;
@@ -64,6 +62,60 @@ impl Serialize for Command {
             }
         }
     }
+}
+
+fn configured_key() -> Option<Zeroizing<Vec<u8>>> {
+    std::env::var_os("ORBIT_SCHEDULE_MATERIAL_KEY_FILE").and_then(|path| read_key(Path::new(&path)))
+}
+
+/// Write a PHP-readable Schedule command revision under the caller's transaction.
+pub async fn put(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    identity: &Identity,
+    command: &str,
+) -> laravel::Result<()> {
+    let unavailable = || laravel::abort_with(503, "schedule.target_unavailable");
+    let master = configured_key().ok_or_else(unavailable)?;
+    let (wrapped_key, content) =
+        seal_material(identity, command, &master).ok_or_else(unavailable)?;
+    tx.query(
+        "insert into schedule_native_material (schedule_id,revision,wrapped_key,content)
+         values (?,?,?,?)",
+    )
+    .bind(&identity.uuid)
+    .bind(&identity.revision)
+    .bind(wrapped_key)
+    .bind(content)
+    .statement()
+    .await?;
+    Ok(())
+}
+
+fn seal_material(identity: &Identity, command: &str, master: &[u8]) -> Option<(String, String)> {
+    #[derive(Serialize)]
+    struct Document<'a> {
+        #[serde(flatten)]
+        identity: &'a Identity,
+        command: &'a str,
+    }
+
+    let mut record = Zeroizing::new([0_u8; 32]);
+    getrandom::fill(record.as_mut()).ok()?;
+    let plaintext = Zeroizing::new(serde_json::to_vec(&Document { identity, command }).ok()?);
+    Some((
+        seal(record.as_ref(), master)?,
+        seal(&plaintext, record.as_ref())?,
+    ))
+}
+
+fn seal(plaintext: &[u8], key: &[u8]) -> Option<String> {
+    let mut nonce = [0_u8; 24];
+    getrandom::fill(&mut nonce).ok()?;
+    let ciphertext = XSalsa20Poly1305::new_from_slice(key)
+        .ok()?
+        .encrypt((&nonce).into(), plaintext)
+        .ok()?;
+    Some(STANDARD.encode([nonce.as_slice(), &ciphertext].concat()))
 }
 
 fn read_key(path: &Path) -> Option<Zeroizing<Vec<u8>>> {
@@ -114,6 +166,28 @@ fn open(ciphertext: &str, key: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn seal_material_round_trips_the_bound_record() {
+        let master = [1_u8; 32];
+        let identity = Identity {
+            uuid: "test-schedule".into(),
+            node: 5,
+            owner: r"App\Models\Node".into(),
+            owner_id: 5,
+            revision: "test-revision".into(),
+        };
+        let command = "echo '$ORBIT_TEST'";
+        let (wrapped_key, content) = seal_material(&identity, command, &master).unwrap();
+        let sealed = Sealed {
+            identity,
+            wrapped_key,
+            content,
+            digest: hex::encode(Sha256::digest(command.as_bytes())),
+        };
+        assert_eq!(sealed.open(&master).unwrap().as_str(), command);
+        assert!(sealed.open(&[2_u8; 32]).is_none());
+    }
 
     #[test]
     fn checks_the_sealed_command_digest_and_schedule_identity() {

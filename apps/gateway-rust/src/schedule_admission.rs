@@ -2,6 +2,7 @@
 
 pub mod broadcast;
 pub mod request;
+pub use crate::schedule_material::{Identity as MaterialIdentity, put as put_material};
 
 use laravel::{axum::http::StatusCode, db::AnyTransaction};
 use serde_json::{Value, json};
