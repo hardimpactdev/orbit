@@ -59,7 +59,9 @@ CADDY
     sudo -n install -m 0644 "$base/agent-ca.pem" /etc/orbit/agent/ca.pem
 fi
 XDG_DATA_HOME="$base/caddy-data" XDG_CONFIG_HOME="$base/caddy-config" caddy run --config "$base/Caddyfile" >"$base/caddy.log" 2>&1 &
-php "$base/tls-front.php" 127.0.0.2:18443 127.0.0.2:18431 "$base/cert.pem" "$base/tls.key" >"$base/tls-front.log" 2>&1 &
+source_address=()
+if [[ $(<"$base/proof") == remove ]]; then source_address=(127.0.0.1); fi
+php "$base/tls-front.php" 127.0.0.2:18443 127.0.0.2:18431 "$base/cert.pem" "$base/tls.key" "${source_address[@]}" >"$base/tls-front.log" 2>&1 &
 cd "$base/source/apps/gateway"
 mkdir "$base/orbit" "$base/orbit/ssh"
 printf 'independent store\n' >"$base/orbit/ssh/known_hosts"
