@@ -627,6 +627,335 @@ pub(crate) async fn capture_unpublished(
     )?)?))
 }
 
+/// Capture the exact `NativeRouteMutationInput::capture` withdrawal payload for the Routes
+/// attached to an Instance being destroyed (standalone, clustered, or clustered-with-VPN).
+pub(crate) async fn capture_withdrawal(
+    tx: &mut AnyTransaction<'_>,
+    attached_route_ids: &[i64],
+    prepared: &PreparedRouteContributions,
+) -> laravel::Result<route_plan::WithdrawalResult> {
+    #[derive(laravel::db::FromRow)]
+    struct RouteRow {
+        id: i64,
+        domain: String,
+        node_id: Option<i64>,
+        cluster_id: Option<i64>,
+        web_root: Option<String>,
+        replaces_route_id: Option<i64>,
+        transition_node_id: Option<i64>,
+        transition_cluster_id: Option<i64>,
+        generation_basis_node_id: Option<i64>,
+        sites_published: bool,
+    }
+
+    let invalid = || crate::route_engine::invalid("caddy.route_catalog_unavailable");
+    let config = Config {
+        gateway_checkout: &prepared.gateway_checkout,
+        gateway_web: &prepared.gateway_web,
+        gateway_home: &prepared.gateway_home,
+        gateway_release_node: None,
+        websocket_port: prepared.websocket_port,
+        activation: Some(ActivationOrigin {
+            origin: "https://gateway.orbit",
+            host: "gateway.orbit",
+        }),
+    };
+    let mut before_sites = capture_fleet_sites(tx).await?;
+    let mut attached_domains: BTreeSet<String> = BTreeSet::new();
+    let mut extra_node_ids: BTreeSet<i64> = BTreeSet::new();
+    let mut withdrawal_routes: Vec<route_plan::WithdrawalRoute> = Vec::new();
+    let mut meta_cache: BTreeMap<i64, NodeMeta> = BTreeMap::new();
+
+    for &route_id in attached_route_ids {
+        let Some(route) = tx
+            .query(
+                "select id,domain,node_id,cluster_id,web_root,replaces_route_id,
+                        transition_node_id,transition_cluster_id,generation_basis_node_id,sites_published
+                 from routes where id=?",
+            )
+            .bind(route_id)
+            .select_one_as::<RouteRow>()
+            .await?
+        else {
+            return Err(invalid());
+        };
+        attached_domains.insert(route.domain.clone());
+
+        let mut route_node_ids: Vec<i64> = Vec::new();
+        let mut leaves: Vec<route_plan::WithdrawalLeaf> = Vec::new();
+        let mut add_leaf = |meta: &NodeMeta, scope: String| -> laravel::Result<()> {
+            let pin = prepared
+                .agent_pins
+                .get(&meta.agent_key())
+                .ok_or_else(|| crate::route_engine::invalid("certificate.scope_invalid"))?;
+            let leaf = route_plan::WithdrawalLeaf {
+                node_id: meta.id,
+                user: meta.user.clone(),
+                scope,
+                agent_sha256: pin.clone(),
+            };
+            if !leaves.contains(&leaf) {
+                leaves.push(leaf);
+            }
+            Ok(())
+        };
+
+        let targets = tx
+            .query(
+                "select t.instance_id,i.node_id from route_targets t join instances i on i.id=t.instance_id
+                 where t.route_id=? order by t.id",
+            )
+            .bind(route_id)
+            .select_as::<(i64, i64)>()
+            .await?;
+
+        let mut candidate_site_nodes: Vec<i64> = Vec::new();
+        let is_unactivated_replacement =
+            route.replaces_route_id.is_some() && !route.sites_published;
+        let has_transition =
+            route.transition_node_id.is_some() || route.transition_cluster_id.is_some();
+
+        for (target_instance, target_node) in &targets {
+            if !route_node_ids.contains(target_node) {
+                route_node_ids.push(*target_node);
+            }
+            if !candidate_site_nodes.contains(target_node) {
+                candidate_site_nodes.push(*target_node);
+            }
+            if !meta_cache.contains_key(target_node) {
+                meta_cache.insert(*target_node, load_node_meta(tx, *target_node).await?);
+            }
+            if route.web_root.is_some() {
+                add_leaf(&meta_cache[target_node], format!("route-{route_id}"))?;
+            }
+            if is_unactivated_replacement || has_transition {
+                add_leaf(
+                    &meta_cache[target_node],
+                    format!("app-instance-{target_instance}-hostname-change"),
+                )?;
+            }
+        }
+        for maybe_node in [
+            route.node_id,
+            route.transition_node_id,
+            route.generation_basis_node_id,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !route_node_ids.contains(&maybe_node) {
+                route_node_ids.push(maybe_node);
+            }
+            if !candidate_site_nodes.contains(&maybe_node) {
+                candidate_site_nodes.push(maybe_node);
+            }
+        }
+        for maybe_cluster in [route.cluster_id, route.transition_cluster_id]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(router_id) = tx
+                .query(
+                    "select node_id from node_roles where cluster_id=? and role='router' and status='active' order by id limit 1",
+                )
+                .bind(maybe_cluster)
+                .scalar::<i64>()
+                .await?
+            {
+                if !route_node_ids.contains(&router_id) {
+                    route_node_ids.push(router_id);
+                }
+                if !candidate_site_nodes.contains(&router_id) {
+                    candidate_site_nodes.push(router_id);
+                }
+                if let std::collections::btree_map::Entry::Vacant(e) = meta_cache.entry(router_id) {
+                    e.insert(load_node_meta(tx, router_id).await?);
+                }
+                add_leaf(&meta_cache[&router_id], format!("route-{route_id}-router"))?;
+                add_leaf(
+                    &meta_cache[&router_id],
+                    format!("route-{route_id}-router-hostname-change"),
+                )?;
+            }
+        }
+
+        // Capture prospective sites for this route (matching `DevelopmentSiteRepository::routeSites`).
+        let mut route_sites: Vec<RouteSite> = Vec::new();
+        for site_node in candidate_site_nodes {
+            if let Ok(prospective) = catalog_app::capture_prospective(tx, route_id, site_node).await
+            {
+                route_sites.extend(prospective);
+            }
+        }
+        for site in &route_sites {
+            if !before_sites
+                .iter()
+                .any(|existing| existing.node_id == site.node_id && existing.domain == site.domain)
+            {
+                before_sites.push(site.clone());
+            }
+            if !site.public_listener {
+                if !route_node_ids.contains(&site.node_id) {
+                    route_node_ids.push(site.node_id);
+                }
+                if let std::collections::btree_map::Entry::Vacant(e) =
+                    meta_cache.entry(site.node_id)
+                {
+                    e.insert(load_node_meta(tx, site.node_id).await?);
+                }
+                if let Some(scope) = site.leaf_scope() {
+                    add_leaf(&meta_cache[&site.node_id], scope.to_owned())?;
+                }
+            }
+        }
+
+        route_node_ids.sort_unstable();
+        route_node_ids.dedup();
+        for &nid in &route_node_ids {
+            extra_node_ids.insert(nid);
+        }
+        withdrawal_routes.push(route_plan::WithdrawalRoute {
+            route_id: route.id,
+            domain: route.domain,
+            node_ids: route_node_ids,
+            leaves,
+        });
+    }
+
+    let after_sites: Vec<RouteSite> = before_sites
+        .iter()
+        .filter(|site| !attached_domains.contains(&site.domain))
+        .cloned()
+        .collect();
+
+    let vpn_ids: Vec<i64> = tx
+        .query(
+            "select n.id from nodes n where n.status='active' and exists (
+                select 1 from node_roles r where r.node_id=n.id and r.role='vpn' and r.status='active'
+             ) order by n.id",
+        )
+        .select_as::<Vpn>()
+        .await?
+        .into_iter()
+        .map(|v| v.id)
+        .collect();
+
+    let mut participating: BTreeSet<i64> = extra_node_ids;
+    for site in &before_sites {
+        if attached_domains.contains(&site.domain) {
+            participating.insert(site.node_id);
+        }
+    }
+    for &vpn_id in &vpn_ids {
+        participating.insert(vpn_id);
+    }
+
+    let before_dns: Vec<dns::Site<'_>> = before_sites
+        .iter()
+        .map(|site| dns::Site {
+            domain: &site.domain,
+            node: site.node_id,
+            proxy: site.local_http_upstream.is_some() || !site.upstreams.is_empty(),
+            secondary: false,
+        })
+        .collect();
+    let after_dns: Vec<dns::Site<'_>> = after_sites
+        .iter()
+        .map(|site| dns::Site {
+            domain: &site.domain,
+            node: site.node_id,
+            proxy: site.local_http_upstream.is_some() || !site.upstreams.is_empty(),
+            secondary: false,
+        })
+        .collect();
+
+    let mut nodes: Vec<route_plan::WithdrawalNode> = Vec::with_capacity(participating.len());
+    for &node_id in &participating {
+        if let std::collections::btree_map::Entry::Vacant(e) = meta_cache.entry(node_id) {
+            e.insert(load_node_meta(tx, node_id).await?);
+        }
+        let meta = &meta_cache[&node_id];
+        let contributions = prepared
+            .caddy
+            .get(&node_id)
+            .cloned()
+            .ok_or_else(|| laravel::abort_with(503, "caddy.contributions_unavailable"))?;
+        let catalog =
+            StoredCatalog::capture_with_contributions(tx, node_id, config, contributions).await?;
+        let node_before_sites: Vec<RouteSite> = before_sites
+            .iter()
+            .filter(|site| site.node_id == node_id)
+            .cloned()
+            .collect();
+        let node_after_sites: Vec<RouteSite> = after_sites
+            .iter()
+            .filter(|site| site.node_id == node_id)
+            .cloned()
+            .collect();
+        let mut before_scopes: Vec<String> = node_before_sites
+            .iter()
+            .filter(|site| !site.public_listener)
+            .filter_map(|site| site.leaf_scope().map(str::to_owned))
+            .collect();
+        before_scopes.sort();
+        before_scopes.dedup();
+        let mut after_scopes: Vec<String> = node_after_sites
+            .iter()
+            .filter(|site| !site.public_listener)
+            .filter_map(|site| site.leaf_scope().map(str::to_owned))
+            .collect();
+        after_scopes.sort();
+        after_scopes.dedup();
+        let mut before = Snapshot {
+            caddy: serde_json::from_value(
+                catalog.render(&node_before_sites, &catalog.certificates)?,
+            )?,
+            pools: Vec::new(),
+            dns: None,
+            certificate_scopes: before_scopes,
+        };
+        let mut after = Snapshot {
+            caddy: serde_json::from_value(
+                catalog.render(&node_after_sites, &catalog.certificates)?,
+            )?,
+            pools: Vec::new(),
+            dns: None,
+            certificate_scopes: after_scopes,
+        };
+        if vpn_ids.contains(&node_id) {
+            before
+                .capture_private_dns(tx, node_id, &before_dns, &prepared.dns)
+                .await?;
+            after
+                .capture_private_dns(tx, node_id, &after_dns, &prepared.dns)
+                .await?;
+        }
+        let serves_routes = node_before_sites
+            .iter()
+            .any(|site| attached_domains.contains(&site.domain));
+        let before_lan = lan_rules_for_node(tx, meta, &before_sites).await?;
+        let after_lan = lan_rules_for_node(tx, meta, &after_sites).await?;
+        nodes.push(route_plan::WithdrawalNode {
+            ssh: node_ssh(tx, node_id).await?,
+            serves_routes,
+            before,
+            after,
+            before_lan,
+            after_lan,
+        });
+    }
+
+    let swamp_node_id = tx
+        .query(
+            "select r.node_id from node_roles r join nodes n on n.id=r.node_id
+             where r.role='swamp' and r.status='active' and n.status='active' order by r.id limit 1",
+        )
+        .scalar::<i64>()
+        .await?;
+
+    route_plan::build_withdrawal(&withdrawal_routes, nodes, swamp_node_id)
+}
+
 async fn load_node_meta(tx: &mut AnyTransaction<'_>, node_id: i64) -> laravel::Result<NodeMeta> {
     tx.query("select id,platform,architecture,user,lan_ip from nodes where id=?")
         .bind(node_id)
@@ -655,6 +984,8 @@ async fn capture_fleet_sites(tx: &mut AnyTransaction<'_>) -> laravel::Result<Vec
     for node in nodes {
         sites.extend(catalog_routes::capture(tx, node.id).await?);
     }
+    // Mirror `DevelopmentSiteRepository::projectRouteSites`: workload sites precede router proxy sites.
+    sites.sort_by_key(|site| !site.upstreams.is_empty());
     Ok(sites)
 }
 

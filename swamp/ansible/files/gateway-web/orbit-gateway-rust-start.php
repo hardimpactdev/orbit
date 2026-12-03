@@ -2,30 +2,91 @@
 
 declare(strict_types=1);
 
+use App\Actions\Operations\CancelOperationAction;
 use App\Domain\Broadcasting\RealtimeConnection;
 use App\Domain\Broadcasting\RealtimeConnectionData;
 use App\Domain\GatewayReleases\GatewayReleaseLayout;
+use App\Domain\Instances\InstanceDestroyReplicationSlots;
 use App\Domain\Instances\InstanceFolderPlan;
 use App\Domain\Operations\NodeWorkAdmission;
 use App\Domain\Operations\RustGatewayRouting;
 use App\Domain\Routes\ContributedPrivateHostnames;
+use App\Domain\Schedules\NativeSchedules;
+use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Caddy\Build\CaddyContributions;
 use App\Infrastructure\Engine\GatewayBus;
 use App\Infrastructure\MachineSoftware\CurrentRecipe;
 use App\Jobs\Instances\RefreshDefaultAgentInstructions;
+use App\Models\Instance;
 use App\Models\Node;
+use App\Models\Operation;
 use App\Models\Project;
 use Illuminate\Contracts\Console\Kernel;
+use Orbit\Extensions\Conn\Domain\ConnInstanceWorkState;
 
 try {
     $command = $argv[1] ?? '';
-    if (! in_array($command, ['serve', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions', 'dns-contributions', 'node-work-waits', 'agent-instructions-digest', 'refresh-agent-instructions'], true)) {
+    if (! in_array($command, ['serve', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions', 'dns-contributions', 'node-work-waits', 'agent-instructions-digest', 'refresh-agent-instructions', 'conn-work-state', 'check-replication-slots', 'remove-instance-schedules', 'cancel-operation'], true)) {
         throw new RuntimeException('Invalid Rust Gateway service command.');
     }
 
     require 'vendor/autoload.php';
     $app = require 'bootstrap/app.php';
     $app->make(Kernel::class)->bootstrap();
+
+    if ($command === 'conn-work-state') {
+        $id = filter_var($argv[2] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if (count($argv) !== 3 || $id === false) {
+            throw new RuntimeException('An admitted Instance ID is required.');
+        }
+
+        $instance = Instance::query()->findOrFail($id);
+        echo json_encode($app->make(ConnInstanceWorkState::class)->read($instance), JSON_THROW_ON_ERROR);
+        exit(0);
+    }
+
+    if ($command === 'check-replication-slots') {
+        $payload = json_decode($argv[2] ?? '', true, flags: JSON_THROW_ON_ERROR);
+        if (count($argv) !== 3 || ! is_array($payload)) {
+            throw new RuntimeException('A prepared removal database payload is required.');
+        }
+        try {
+            $app->make(InstanceDestroyReplicationSlots::class)->assertNone($payload);
+            echo json_encode(['ok' => true], JSON_THROW_ON_ERROR);
+        } catch (ResourceOperationException $exception) {
+            echo json_encode([
+                'ok' => false,
+                'status' => $exception->status,
+                'error_code' => $exception->errorCode,
+                'message' => $exception->getMessage(),
+                'details' => $exception->details,
+            ], JSON_THROW_ON_ERROR);
+        }
+        exit(0);
+    }
+
+    if ($command === 'remove-instance-schedules') {
+        $id = filter_var($argv[2] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if (count($argv) !== 3 || $id === false) {
+            throw new RuntimeException('An admitted Instance ID is required.');
+        }
+        $app->make(NativeSchedules::class)->removeForInstances([$id]);
+        echo json_encode(['removed' => true], JSON_THROW_ON_ERROR);
+        exit(0);
+    }
+
+    if ($command === 'cancel-operation') {
+        $id = filter_var($argv[2] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if (count($argv) !== 3 || $id === false) {
+            throw new RuntimeException('An admitted Operation ID is required.');
+        }
+        $operation = Operation::query()->find($id);
+        if ($operation !== null && ! $operation->status->terminal()) {
+            $app->make(CancelOperationAction::class)->execute($operation);
+        }
+        echo json_encode(['cancelled' => true], JSON_THROW_ON_ERROR);
+        exit(0);
+    }
 
     if ($command === 'agent-instructions-digest' || $command === 'refresh-agent-instructions') {
         $id = filter_var($argv[2] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);

@@ -3,6 +3,7 @@ mod cancel_create;
 mod cleanup;
 pub(crate) mod complete_alias;
 pub(crate) mod create_alias;
+pub(crate) mod destroy_alias;
 mod held_session;
 pub(crate) mod launch;
 mod pairing;
@@ -23,6 +24,10 @@ pub(in crate::families::conn_tasks) fn register(routing: &mut laravel::routing::
         route.post(
             "/v1/conn/instances/{instance_id}/complete",
             complete_alias::complete,
+        );
+        route.post(
+            "/v1/conn/instances/{instance_id}/destroy",
+            destroy_alias::destroy,
         );
         route.post("/v1/conn/launches", launch::create);
         route.post(

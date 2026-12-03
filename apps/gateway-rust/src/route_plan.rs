@@ -21,7 +21,10 @@ macro_rules! object {
 }
 
 mod clustered;
-pub(crate) use clustered::{Clustered, Lan as ClusterLan, Node as ClusterNode};
+pub(crate) use clustered::{
+    Clustered, Lan as ClusterLan, Node as ClusterNode, WithdrawalLeaf, WithdrawalNode,
+    WithdrawalResult, WithdrawalRoute, build_withdrawal,
+};
 
 fn ordered<'a>(fields: impl IntoIterator<Item = (&'a str, Raw)>) -> serde_json::Result<Raw> {
     use serde::ser::{SerializeMap, Serializer};

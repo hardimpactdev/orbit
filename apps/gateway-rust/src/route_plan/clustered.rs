@@ -316,6 +316,151 @@ pub(super) fn build(input: &Input, cluster: &Clustered) -> laravel::Result<Paylo
     })
 }
 
+pub(crate) struct WithdrawalRoute {
+    pub(crate) route_id: i64,
+    pub(crate) domain: String,
+    pub(crate) node_ids: Vec<i64>,
+    pub(crate) leaves: Vec<WithdrawalLeaf>,
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize)]
+pub(crate) struct WithdrawalLeaf {
+    pub(crate) node_id: i64,
+    pub(crate) user: String,
+    pub(crate) scope: String,
+    pub(crate) agent_sha256: String,
+}
+
+pub(crate) struct WithdrawalNode {
+    pub(crate) ssh: Ssh,
+    pub(crate) serves_routes: bool,
+    pub(crate) before: Snapshot,
+    pub(crate) after: Snapshot,
+    pub(crate) before_lan: Vec<Lan>,
+    pub(crate) after_lan: Vec<Lan>,
+}
+
+pub(crate) struct WithdrawalResult {
+    pub(crate) route_mutations: serde_json::Value,
+    pub(crate) publication_nodes: Vec<i64>,
+}
+
+/// Assemble the exact `NativeRouteMutationInput::capture` withdrawal payload
+/// (`desired = []`, `previous = routes`, `restorable = true`) used by `instance.destroy`.
+pub(crate) fn build_withdrawal(
+    routes: &[WithdrawalRoute],
+    mut nodes: Vec<WithdrawalNode>,
+    swamp_node_id: Option<i64>,
+) -> laravel::Result<WithdrawalResult> {
+    nodes.sort_by_key(|node| node.ssh.target.node_id);
+    let mut artifacts = Artifacts::default();
+    let mut forward_pubs = Vec::new();
+    let mut restore_pubs = Vec::new();
+    let mut participants = BTreeSet::new();
+    let mut forward_lan = Vec::new();
+    let mut restore_lan = Vec::new();
+    let mut retire_forward_lan = Vec::new();
+    let mut retire_restore_lan = Vec::new();
+
+    for (index, node) in nodes.iter().enumerate() {
+        let ssh = &node.ssh;
+        let id = ssh.target.node_id;
+        participants.insert(id);
+        participants.insert(ssh.control_node_id);
+        let [before, after] = artifacts.index(ssh, &node.before, &node.after)?;
+        let conn = connection(ssh)?;
+        let publication = |direction: &str| -> laravel::Result<Raw> {
+            Ok(object! {
+                "index": index, "node_id": id, "user": ssh.target.user,
+                "serves_routes": node.serves_routes, "control_node_id": ssh.control_node_id,
+                "host_keys": ssh.target.host_keys, "connection": conn,
+                "prepared": after, "withdrawn": after, "after": after, "before": before,
+                "direction": direction
+            })
+        };
+        forward_pubs.push(publication("forward")?);
+        restore_pubs.push(publication("restore")?);
+
+        let mut union = node.before_lan.clone();
+        for entry in &node.after_lan {
+            if !union.contains(entry) {
+                union.push(entry.clone());
+            }
+        }
+        if !union.is_empty() {
+            let open = lan_rules(id, &[], &union)?;
+            forward_lan.push(open.clone());
+            restore_lan.push(open);
+            retire_forward_lan.push(lan_rules(id, &union, &node.after_lan)?);
+            retire_restore_lan.push(lan_rules(id, &union, &node.before_lan)?);
+        }
+    }
+
+    let mut all_leaves: Vec<WithdrawalLeaf> = Vec::new();
+    let mut restore_routes = Vec::new();
+    for route in routes {
+        let mut scopes = Vec::new();
+        for leaf in &route.leaves {
+            if !all_leaves.contains(leaf) {
+                all_leaves.push(leaf.clone());
+            }
+            scopes.push(object! { "node_id": leaf.node_id, "scope": leaf.scope });
+        }
+        restore_routes.push(object! {
+            "route_id": route.route_id, "domain": route.domain,
+            "node_ids": route.node_ids, "certificate_scopes": scopes
+        });
+    }
+    if !all_leaves.is_empty()
+        && let Some(swamp) = swamp_node_id
+    {
+        participants.insert(swamp);
+    }
+
+    let cleanup_for = |use_after: bool| -> laravel::Result<Vec<Raw>> {
+        let mut cleanup = Vec::new();
+        for leaf in &all_leaves {
+            let Some(node) = nodes.iter().find(|n| n.ssh.target.node_id == leaf.node_id) else {
+                return Err(invalid());
+            };
+            let scopes = if use_after {
+                &node.after.certificate_scopes
+            } else {
+                &node.before.certificate_scopes
+            };
+            if !scopes.iter().any(|scope| scope == &leaf.scope) {
+                cleanup.push(object! {
+                    "node_id": leaf.node_id, "user": leaf.user, "scope": leaf.scope,
+                    "agent_sha256": leaf.agent_sha256, "in_use": false
+                });
+            }
+        }
+        Ok(cleanup)
+    };
+    let forward_cleanup = cleanup_for(true)?;
+    let restore_cleanup = cleanup_for(false)?;
+
+    let forward = object! {
+        "routes": EMPTY, "certificates": EMPTY, "url_writes": EMPTY,
+        "publications": forward_pubs, "prepare_certificates": EMPTY, "cleanup": forward_cleanup,
+        "lan": forward_lan, "retire_lan": retire_forward_lan,
+        "ingress": EMPTY, "retire_ingress": EMPTY
+    };
+    let restore = object! {
+        "routes": restore_routes, "certificates": all_leaves, "url_writes": EMPTY,
+        "publications": restore_pubs, "cleanup": restore_cleanup,
+        "lan": restore_lan, "retire_lan": retire_restore_lan,
+        "ingress": EMPTY, "retire_ingress": EMPTY
+    };
+    let mutations = object! {
+        "schema_version": 2, "artifacts": artifacts, "forward": forward, "restore": restore
+    };
+    Ok(WithdrawalResult {
+        route_mutations: serde_json::from_str(mutations.get())?,
+        publication_nodes: participants.into_iter().collect(),
+    })
+}
+
 fn digest(text: &str) -> String {
     hex::encode(Sha256::digest(text))
 }

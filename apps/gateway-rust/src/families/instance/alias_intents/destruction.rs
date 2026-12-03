@@ -68,6 +68,31 @@ pub(crate) async fn record(
     .await
 }
 
+/// Record a retained-retry or already-assembled native destroy input with Conn's replay key.
+pub(crate) async fn record_prepared(
+    tx: &mut AnyTransaction<'_>,
+    input: &Value,
+    caller_node: i64,
+    request_id: &str,
+    key: &str,
+    fingerprint: &str,
+) -> laravel::Result<i64> {
+    use crate::families::instance::admission;
+
+    admission::record_destroy(
+        tx,
+        input,
+        &format!("node:{caller_node}"),
+        Some(request_id),
+        Some(admission::ConnDestroyKey {
+            caller_node,
+            key,
+            fingerprint,
+        }),
+    )
+    .await
+}
+
 #[derive(laravel::db::FromRow)]
 struct Runtime {
     incus_project: String,
