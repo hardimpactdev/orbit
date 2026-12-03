@@ -698,6 +698,23 @@ describe('Conn OpenAPI contract', function (): void {
         ]), 'POST', '/api/v1/conn/environments/{environment}/threads/{threadId}/usage', 201, $covered);
         assert_response_matches_openapi(openapi_http($caller, 'GET', "/api/v1/conn/environments/{$containerEnv->environment_id}/threads/thread-1/usage"),
             'GET', '/api/v1/conn/environments/{environment}/threads/{threadId}/usage', 200, $covered);
+        assert_response_matches_openapi(openapi_http($caller, 'GET', '/api/v1/conn/model-prices'), 'GET', '/api/v1/conn/model-prices', 200, $covered);
+        assert_response_matches_openapi(openapi_http($caller, 'POST', '/api/v1/conn/model-prices', [
+            'model' => 'openapi-test-model',
+            'effective_from' => '2026-06-01T00:00:00Z',
+            'input' => 3.0,
+            'cached_input' => 0.3,
+            'cache_creation' => 3.75,
+            'output' => 15.0,
+            'source_url' => 'https://example.test/pricing',
+        ]), 'POST', '/api/v1/conn/model-prices', 201, $covered);
+        $spec = openapi_document();
+        $listOp = $spec['paths']['/api/v1/conn/model-prices']['get'];
+        $createOp = $spec['paths']['/api/v1/conn/model-prices']['post'];
+        expect(array_column($listOp['parameters'] ?? [], 'name'))->toContain('model')
+            ->and(array_key_exists('200', $createOp['responses'] ?? []))->toBeFalse()
+            ->and(array_key_exists('409', $createOp['responses'] ?? []))->toBeTrue()
+            ->and($createOp['requestBody']['content']['application/json']['schema']['properties']['effective_from']['example'] ?? null)->toBe('2026-06-01T00:00:00Z');
 
         // 22-25. Projects, branches, name check, create instance
         assert_response_matches_openapi(openapi_http($caller, 'GET', '/api/v1/conn/projects?include_unavailable=true'), 'GET', '/api/v1/conn/projects', 200, $covered);

@@ -20,6 +20,7 @@ use App\Domain\Operations\DirectOperationContribution;
 use App\Domain\Operations\OperationRecordCoordinator;
 use App\Domain\Operations\OperationSecretSource;
 use App\Domain\RoutedClients\RoutedClientApply;
+use App\Domain\Tasks\ModelCostEstimator;
 use App\Infrastructure\Gateway\GatewayQueueRedis;
 use App\Models\AgentThread;
 use App\Providers\ExtensionServiceProvider;
@@ -37,6 +38,7 @@ use Orbit\Extensions\Conn\Domain\ConnDirectOperations;
 use Orbit\Extensions\Conn\Domain\ConnInstanceLifecycle;
 use Orbit\Extensions\Conn\Domain\ConnLaunchDispatchSource;
 use Orbit\Extensions\Conn\Domain\ConnLaunchSettlement;
+use Orbit\Extensions\Conn\Domain\ConnModelCostEstimator;
 use Orbit\Extensions\Conn\Domain\ConnNodeAccessRemoval;
 use Orbit\Extensions\Conn\Domain\ConnNodeRemoval;
 use Orbit\Extensions\Conn\Domain\ConnProfileEvents;
@@ -100,10 +102,12 @@ final class ConnServiceProvider extends ExtensionServiceProvider
         $this->contribute(NodeAccessRemovalTransactionHook::class, ConnManagedRevocation::class);
         $this->contribute(NodeRemovalHook::class, ConnNodeRemoval::class);
         $this->contribute(InstanceThreadContribution::class, ConnThreadIndex::class);
+        $this->contribute(ModelCostEstimator::class, ConnModelCostEstimator::class);
     }
 
     public function boot(): void
     {
+        $this->loadMigrationsFrom(__DIR__.'/../database/migrations');
         $this->loadRoutesFrom(__DIR__.'/../routes/api.php');
         // Late-linking an agent thread to a Conn thread applies any already-stored Conn usage without waiting for another push.
         AgentThread::saved(static function (AgentThread $thread): void {

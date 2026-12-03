@@ -252,16 +252,16 @@ The body is the snapshot of one thread: `{thread_id, parent_thread_id, root_thre
 
 A root names itself as `root_thread_id` and has no parent. A child names both. A body whose `thread_id` differs from the path's fails with `conn.thread_usage_thread_mismatch` (422).
 
-The Gateway stores the snapshot as sent in `conn_thread_usages`, one row per environment and thread:
+The Gateway hashes the submitted body for replay and conflict detection, estimates any missing `cost_usd` at the accepted revision's single Gateway timestamp, and stores the resulting snapshot in `conn_thread_usages`, one row per environment and thread:
 
-- A higher `revision` replaces the row.
+- A higher `revision` replaces the row and freezes its stored cost (or `null`) at that revision's Gateway timestamp.
 - A lower revision changes nothing and answers `200` with the stored row.
-- The same body again changes nothing and answers `200`.
-- The same revision with another body fails with `conn.thread_usage_conflict` (409).
+- An identical submitted body again changes nothing and answers `200`, keeping the frozen stored cost (including `null`).
+- The same revision with another submitted body fails with `conn.thread_usage_conflict` (409).
 - A thread's first snapshot answers `201`.
 - `GET` answers `conn.thread_usage_missing` (404) for a thread with no snapshot.
 
-The answer holds the stored row and its `family`. The family has its root, its `revision`, its number of `threads`, and its `usage` total over every stored row with that root. The family revision is the sum of its members' revisions. The total's peak context is the largest member's. Its cost is null when a member with tokens sent no cost.
+The answer holds the stored row and its `family`. The family has its root, its `revision`, its number of `threads`, and its `usage` total over every stored row with that root. The family revision is the sum of its members' revisions. The total's peak context is the largest member's. Its cost sums each member's stored cost once, ignores zero-usage members, and is `null` when any member with usage has no stored cost.
 
 Every accepted push (higher revision) recomputes the family total from the stored rows, one recompute per root at a time; lower revisions and identical replays return early without recomputing. When a push changes a thread's `root_thread_id`, both affected families are locked and recomputed, clearing an emptied root's Conn-projected usage. Recompute updates the task agent threads on the environment's Node:
 
@@ -272,6 +272,16 @@ Every accepted push (higher revision) recomputes the family total from the store
 So children that arrive before their root get counted, and an agent thread that links to its Conn thread after the pushes gets its stored usage immediately without waiting for another push.
 
 An agent thread's `input_tokens` excludes the cache, as [task insights](/reference/tasks#task-insights) read it. A group's insights skip a child's tokens when the root of its family is in the same group, so each token counts once.
+
+### Model prices
+
+When a Conn usage push or a copy turn reports tokens without a provider `cost_usd`, the `conn` extension estimates an API-equivalent USD cost through the `App\Domain\Tasks\ModelCostEstimator` plug-in point. Provider-supplied costs (including `0`) are always kept as sent.
+
+List prices (USD per 1M tokens) live in the append-only, effective-dated `conn_model_prices` table (`model`, `effective_from` stored in UTC, `input`, `cached_input`, `cache_creation`, `output`, `source_url`), unique on `(model, effective_from)` and seeded with the fleet models' list prices. Operators with Gateway access list prices with `GET /api/v1/conn/model-prices` (`conn:model-price:list`, optional `?model=`) and append new effective-dated rows with `POST /api/v1/conn/model-prices` (`conn:model-price:create`; `effective_from` requires an explicit UTC offset, duplicates return `conn.model_price_exists` 409). Existing rows never change.
+
+Each accepted revision takes one Gateway timestamp and prices its token counts against the newest row at or before that timestamp: uncached input is `input_tokens - cached_input_tokens - cache_creation_tokens`, cache reads and writes use their own rates, and reasoning tokens are included in `output_tokens`.
+
+The estimate is then frozen on the stored row: identical replays keep the frozen value (including `null`), and a copy turn at an equal revision never reprices. If any used model has no price in effect, required splits are missing, cache exceeds input, or `conn` is disabled, the estimate is `null` (never `0`). A family sums each member's stored cost once, is `null` if any member with usage has no cost, and ignores zero-usage members.
 
 ## Tasks panel
 

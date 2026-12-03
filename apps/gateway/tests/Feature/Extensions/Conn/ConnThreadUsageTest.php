@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use App\Domain\Extensions\ExtensionStore;
+use App\Domain\Tasks\ModelCostEstimators;
 use App\Domain\Tasks\TaskGroupMetricsRefresher;
 use App\Domain\Tasks\ThreadUsage;
 use App\Http\Mcp\JsonObjects;
@@ -11,6 +12,7 @@ use App\Models\AgentThread;
 use App\Models\Node;
 use App\Models\Project;
 use App\Models\Task;
+use Carbon\CarbonImmutable;
 use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Arr;
@@ -18,6 +20,7 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Testing\TestResponse;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
+use Orbit\Extensions\Conn\Models\ConnModelPrice;
 use Orbit\Extensions\Conn\Models\ConnThreadUsage;
 
 uses(LazilyRefreshDatabase::class);
@@ -115,10 +118,11 @@ it('keeps a thread row to its highest revision: a replay and a lower revision ch
         ->assertStatus(409)->assertJsonPath('error.code', 'conn.thread_usage_conflict');
     expect(usageMetrics($agent)['tokens'])->toBe(1100);
 
-    // No cost sent: the cost stays null.
+    // No cost sent for a priced model: estimated and stored (claude-opus-5-5: (1300*4 + 600*0.2 + 100*5 + 200*20)/1e6 = 0.00982).
     usageCall($this->phone, 'POST', 'root', usageBody('root', 'root', 3, ['tokens' => 2200, 'input_tokens' => 2000, 'output_tokens' => 200, 'cost_usd' => null, 'by_model' => null]))
         ->assertOk()->assertJsonPath('data.revision', 3)->assertJsonPath('data.usage.tokens', 2200);
-    expect(usageMetrics($agent))->toMatchArray(['tokens' => 2200, 'input_tokens' => 1400, 'cost_usd' => null, 'usage_revision' => 3])
+    expect(usageMetrics($agent))->toMatchArray(['tokens' => 2200, 'input_tokens' => 1400, 'usage_revision' => 3])
+        ->and($agent->fresh()?->cost_usd)->toEqualWithDelta(0.00982, 1e-9)
         ->and($agent->fresh()?->by_model)->toBeNull();
 });
 
@@ -200,7 +204,7 @@ it('preserves per-model peak_context_tokens, tool_uses, turn_count, duration_ms 
     usageCall($this->phone, 'POST', 'root', usageBody('root', 'root', 1, ['by_model' => ['claude-opus-5-5' => [...$modelA, 'duration_ms' => 6000]]]))
         ->assertStatus(409)->assertJsonPath('error.code', 'conn.thread_usage_conflict');
 
-    // Child with same model omitting cost_usd on positive tokens makes model cost_usd null; peak_context_tokens takes max.
+    // Child with same priced model omitting cost_usd and cache_creation_tokens stays null; peak_context_tokens takes max.
     $modelB = [
         'tokens' => 500, 'input_tokens' => 400, 'cached_input_tokens' => 100, 'output_tokens' => 100,
         'peak_context_tokens' => 1500, 'model_calls' => 1, 'tool_uses' => 2, 'turn_count' => 1, 'duration_ms' => 2000, 'cost_usd' => null,
@@ -253,9 +257,10 @@ it('keeps unrevisioned copy-turn results from displacing versioned families, gua
     usageCall($this->phone, 'POST', 'root', usageBody('root', 'root', 1))->assertCreated();
     usageCall($this->phone, 'POST', 'child', usageBody('child', 'root', 1))->assertCreated();
 
-    // Unrevisioned 5-field payload cannot displace a versioned family; rich payload missing revision returns empty.
+    // Unrevisioned 5-field or rich copy-turn payload cannot displace a versioned family; unrevisioned rich payload applies on an unversioned thread.
     expect(ThreadUsage::turn(['tokens' => 1100, 'input_tokens' => 400, 'cached_input_tokens' => 600, 'output_tokens' => 100, 'model_calls' => 3], 2))->toBe([])
-        ->and(ThreadUsage::turn(['tokens' => 1100, 'input_tokens' => 1000, 'cached_input_tokens' => 600, 'output_tokens' => 100, 'model_calls' => 3, 'status' => 'completed'], null))->toBe([])
+        ->and(ThreadUsage::turn(['tokens' => 1100, 'input_tokens' => 1000, 'cached_input_tokens' => 600, 'output_tokens' => 100, 'model_calls' => 3, 'status' => 'completed'], 2))->toBe([])
+        ->and(ThreadUsage::turn(['tokens' => 1100, 'input_tokens' => 1000, 'cached_input_tokens' => 600, 'output_tokens' => 100, 'model_calls' => 3, 'status' => 'completed'], null))->toMatchArray(['tokens' => 1100, 'input_tokens' => 400])
         // Copy-turn family snapshot cannot overwrite a matched child's own row.
         ->and(ThreadUsage::turn(['revision' => 5, 'tokens' => 2200, 'input_tokens' => 2000, 'cached_input_tokens' => 1200, 'output_tokens' => 200, 'model_calls' => 6], 1, 'root'))->toBe([]);
 
@@ -363,4 +368,95 @@ it('preserves child usage when a sole root moves under another root and keeps me
     $keep->update(['tokens' => 1300, 'input_tokens' => 1000, 'cached_input_tokens' => 0, 'output_tokens' => 300, 'model_calls' => 2]);
     expect(fn () => $keep->update(['external_id' => $occupied->external_id]))->toThrow(QueryException::class);
     expect(usageMetrics($keep)['tokens'])->toBe(1300);
+});
+
+it('estimates and freezes cost on Conn usage without provider cost, keeps replays frozen, and handles mixed/null/zero family members', function (): void {
+    $this->travelTo(CarbonImmutable::parse('2026-05-01T12:00:00Z'));
+
+    $rootAgent = usageAgent($this->group, $this->beast, 'est-root');
+    // Seeded claude-opus-5-5: input=4, cached_input=0.2, cache_creation=5, output=20 per 1M
+    // uncached = 1000 - 600 - 100 = 300 => (300*4 + 600*0.2 + 100*5 + 100*20) / 1_000_000 = 0.003820
+    $noCostBody = usageBody('est-root', 'est-root', 1, [
+        'cost_usd' => null,
+        'by_model' => [
+            'claude-opus-5-5' => [
+                'tokens' => 1100,
+                'input_tokens' => 1000,
+                'cached_input_tokens' => 600,
+                'cache_creation_tokens' => 100,
+                'output_tokens' => 100,
+                'model_calls' => 3,
+                'cost_usd' => null,
+            ],
+        ],
+    ]);
+    $first = usageCall($this->phone, 'POST', 'est-root', $noCostBody)->assertCreated();
+    expect($first->json('data.usage.cost_usd'))->toEqualWithDelta(0.003820, 1e-9)
+        ->and($rootAgent->fresh()?->cost_usd)->toEqualWithDelta(0.003820, 1e-9);
+
+    // Append a higher price later; identical replay at revision 1 keeps the frozen 0.003820 cost.
+    $this->travelTo(CarbonImmutable::parse('2026-05-02T12:00:00Z'));
+    ConnModelPrice::query()->create([
+        'model' => 'claude-opus-5-5',
+        'effective_from' => ConnModelPrice::storageKey(CarbonImmutable::parse('2026-05-02T00:00:00Z')),
+        'input' => 30.0,
+        'cached_input' => 3.0,
+        'cache_creation' => 37.5,
+        'output' => 150.0,
+    ]);
+    $replay = usageCall($this->phone, 'POST', 'est-root', $noCostBody)->assertOk();
+    expect($replay->json('data.usage.cost_usd'))->toEqualWithDelta(0.003820, 1e-9)
+        ->and($rootAgent->fresh()?->cost_usd)->toEqualWithDelta(0.003820, 1e-9);
+
+    // Equal-revision copy turn never reprices the frozen cost on the agent thread.
+    expect(ThreadUsage::turn(
+        ['revision' => 1, 'tokens' => 1100, 'input_tokens' => 1000, 'cached_input_tokens' => 600, 'cache_creation_tokens' => 100, 'output_tokens' => 100, 'model_calls' => 3, 'cost_usd' => null],
+        $rootAgent->fresh()?->usage_revision,
+        null,
+        'claude-opus-5-5',
+        app(ModelCostEstimators::class),
+        now()->utc(),
+    ))->toBe([]);
+
+    // Provider cost of 0.0 is preserved, never overwritten by an estimate.
+    $zeroCost = usageCall($this->phone, 'POST', 'zero-provider', usageBody('zero-provider', 'zero-provider', 1, ['cost_usd' => 0.0]))->assertCreated();
+    expect($zeroCost->json('data.usage.cost_usd'))->toEqual(0.0);
+
+    // Unknown model freezes null; appending a price later does not change an identical replay.
+    $unknownBody = [
+        ...usageBody('unknown-thread', 'unknown-thread', 1, ['cost_usd' => null, 'by_model' => null]),
+        'model' => 'unpriced-model',
+    ];
+    usageCall($this->phone, 'POST', 'unknown-thread', $unknownBody)->assertCreated()
+        ->assertJsonPath('data.usage.cost_usd', null);
+    ConnModelPrice::query()->create([
+        'model' => 'unpriced-model',
+        'effective_from' => ConnModelPrice::storageKey(CarbonImmutable::parse('2025-01-01T00:00:00Z')),
+        'input' => 5.0,
+        'cached_input' => 0.5,
+        'cache_creation' => 5.0,
+        'output' => 25.0,
+    ]);
+    usageCall($this->phone, 'POST', 'unknown-thread', $unknownBody)->assertOk()
+        ->assertJsonPath('data.usage.cost_usd', null);
+
+    // Mixed family: root (estimated 0.003820) + child with provider cost (0.25) + zero-usage child (even with 0.25 provider cost on both top-level and by_model) => 0.253820
+    usageCall($this->phone, 'POST', 'est-child-paid', usageBody('est-child-paid', 'est-root', 1, ['cost_usd' => 0.25, 'by_model' => ['claude-opus-5-5' => ['tokens' => 1100, 'input_tokens' => 1000, 'cached_input_tokens' => 600, 'output_tokens' => 100, 'model_calls' => 3, 'cost_usd' => 0.25]]]))->assertCreated();
+    $zeroChild = usageCall($this->phone, 'POST', 'est-child-zero', usageBody('est-child-zero', 'est-root', 1, [
+        'tokens' => 0, 'input_tokens' => 0, 'cached_input_tokens' => 0, 'cache_creation_tokens' => 0, 'output_tokens' => 0, 'reasoning_tokens' => 0, 'model_calls' => 0, 'tool_uses' => 0, 'turn_count' => 0, 'cost_usd' => 0.25,
+        'by_model' => ['claude-opus-5-5' => ['tokens' => 0, 'input_tokens' => 0, 'cached_input_tokens' => 0, 'cache_creation_tokens' => 0, 'output_tokens' => 0, 'model_calls' => 0, 'cost_usd' => 0.25]],
+    ]))->assertCreated();
+    expect($zeroChild->json('data.usage.cost_usd'))->toEqual(0.25)
+        ->and($zeroChild->json('data.family.usage.by_model.claude-opus-5-5.cost_usd'))->toEqualWithDelta(0.253820, 1e-9)
+        ->and($rootAgent->fresh()?->cost_usd)->toEqualWithDelta(0.253820, 1e-9);
+
+    // Adding a child with zero top-level counts but unpriced by_model usage turns family cost null.
+    usageCall($this->phone, 'POST', 'est-child-null', [
+        ...usageBody('est-child-null', 'est-root', 1, [
+            'tokens' => 0, 'input_tokens' => 0, 'cached_input_tokens' => 0, 'cache_creation_tokens' => 0, 'output_tokens' => 0, 'reasoning_tokens' => 0, 'model_calls' => 0, 'tool_uses' => 0, 'turn_count' => 0, 'cost_usd' => null,
+            'by_model' => ['still-unpriced-model' => ['tokens' => 1_000_000, 'input_tokens' => 1_000_000, 'cached_input_tokens' => 0, 'cache_creation_tokens' => 0, 'output_tokens' => 0, 'cost_usd' => null]],
+        ]),
+        'model' => 'still-unpriced-model',
+    ])->assertCreated();
+    expect($rootAgent->fresh()?->cost_usd)->toBeNull();
 });

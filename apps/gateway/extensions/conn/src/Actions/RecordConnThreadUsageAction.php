@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Orbit\Extensions\Conn\Actions;
 
 use App\Domain\Shared\ResourceOperationException;
+use App\Domain\Tasks\ModelCostEstimators;
 use App\Domain\Tasks\ThreadUsage;
 use App\Models\AgentThread;
 use Illuminate\Support\Facades\Cache;
@@ -30,6 +31,8 @@ final readonly class RecordConnThreadUsageAction
 {
     /** How long a push waits for another push of the same family to finish its recompute. */
     private const int LockWaitSeconds = 10;
+
+    public function __construct(private ModelCostEstimators $estimators) {}
 
     /**
      * @param  Body  $body
@@ -59,7 +62,7 @@ final readonly class RecordConnThreadUsageAction
                 $locks[] = $lock;
             }
 
-            return DB::transaction(function () use ($environment, $threadId, $body, $hash, $root): array {
+            return DB::transaction(function () use ($environment, $threadId, $body, $hash, $root, $snapshot): array {
                 $stored = ConnThreadUsage::query()->where('conn_environment_id', $environment->id)->where('thread_id', $threadId)->lockForUpdate()->first();
                 if ($stored instanceof ConnThreadUsage && $body['revision'] === $stored->revision && $hash !== $stored->body_hash) {
                     throw new ResourceOperationException('conn.thread_usage_conflict', 'This revision of the thread\'s usage was recorded with another body.', 409, details: [
@@ -69,11 +72,33 @@ final readonly class RecordConnThreadUsageAction
                 if ($stored instanceof ConnThreadUsage && $body['revision'] <= $stored->revision) {
                     return ['usage' => $stored, 'created' => false, 'family' => $this->family($environment, $stored->root_thread_id)];
                 }
+                $pricedAt = now()->utc()->startOfSecond();
+                $estimated = ThreadUsage::estimate($snapshot, $body['model'], $this->estimators, $pricedAt);
+                $storedUsage = ThreadUsage::forJson($body['usage']);
+                if ($snapshot['cost_usd'] === null && $estimated['cost_usd'] !== null) {
+                    $storedUsage['cost_usd'] = $estimated['cost_usd'];
+                }
+                if ($estimated['by_model'] !== null && array_key_exists('by_model', $storedUsage) && $storedUsage['by_model'] instanceof \stdClass) {
+                    foreach ($estimated['by_model'] as $modelName => $entry) {
+                        $prop = (string) $modelName;
+                        if (property_exists($storedUsage['by_model'], $prop)
+                            && $storedUsage['by_model']->{$prop} instanceof \stdClass
+                            && $entry['cost_usd'] !== null) {
+                            $storedUsage['by_model']->{$prop}->cost_usd = $entry['cost_usd'];
+                        }
+                    }
+                }
                 $previousRoot = $stored instanceof ConnThreadUsage && $stored->root_thread_id !== $root ? $stored->root_thread_id : null;
-                $usage = ConnThreadUsage::query()->updateOrCreate(
-                    ['conn_environment_id' => $environment->id, 'thread_id' => $threadId],
-                    [...array_diff_key($body, ['thread_id' => true]), 'usage' => ThreadUsage::forJson($body['usage']), 'body_hash' => $hash],
-                );
+                $usage = $stored instanceof ConnThreadUsage
+                    ? $stored
+                    : new ConnThreadUsage(['conn_environment_id' => $environment->id, 'thread_id' => $threadId]);
+                $usage->fill([...array_diff_key($body, ['thread_id' => true]), 'usage' => $storedUsage, 'body_hash' => $hash]);
+                $usage->timestamps = false;
+                if (! $usage->exists) {
+                    $usage->created_at = $pricedAt;
+                }
+                $usage->updated_at = $pricedAt;
+                $usage->save();
                 $membershipChanged = $previousRoot !== null;
                 $this->rollUp($environment, $root, $membershipChanged);
                 if ($previousRoot !== null) {

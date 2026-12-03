@@ -513,7 +513,7 @@ Verified Gateway releases stamp `deployed_at` on merged tasks carried by that re
 
 ### Thread token metrics
 
-Each `AgentThread` records input, output, cache read/write tokens, and cost per turn. A thread with a usage snapshot also records reasoning tokens, tool uses, duration, its usage revision, and a split by model ([Thread usage](/reference/conn#thread-usage)). Its `input_tokens` excludes the cache.
+Each `AgentThread` records input, output, cache read/write tokens, and cost per turn. A thread with a usage snapshot also records reasoning tokens, tool uses, duration, its usage revision, and a split by model ([Thread usage](/reference/conn#thread-usage)). Its `input_tokens` excludes the cache. When a snapshot omits `cost_usd`, `TaskTurnProjection` estimates an API-equivalent USD cost through `ModelCostEstimator` ([Model prices](/reference/conn#model-prices)); equal-revision copy turns never reprice.
 
 A Conn root thread's total includes its child threads. A group's insights skip a child thread's tokens when its root is in the same group, so each token counts once.
 
