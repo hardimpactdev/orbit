@@ -4,8 +4,8 @@ mod rotation;
 use std::net::SocketAddr;
 
 use laravel::axum::body::Bytes;
-use laravel::axum::extract::{ConnectInfo, Path};
-use laravel::axum::http::{HeaderMap, Method, StatusCode, Uri};
+use laravel::axum::extract::{ConnectInfo, FromRequest, Path, Request as HttpRequest};
+use laravel::axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use laravel::axum::response::{IntoResponse, Response};
 use laravel::db::AnyTransaction;
 use serde_json::{Value, json};
@@ -228,74 +228,105 @@ impl PublicChange {
 
 pub(crate) async fn public_create(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
+    request: HttpRequest,
 ) -> Response {
-    public_http(PublicChange::Create, None, peer, uri, headers, body).await
+    public_http(PublicChange::Create, None, peer, request).await
 }
 
 pub(crate) async fn public_sync(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
+    request: HttpRequest,
 ) -> Response {
-    public_http(PublicChange::Sync, None, peer, uri, headers, body).await
+    public_http(PublicChange::Sync, None, peer, request).await
 }
 
 pub(crate) async fn public_destroy(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(name): Path<String>,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
+    request: HttpRequest,
 ) -> Response {
-    public_http(PublicChange::Destroy, Some(name), peer, uri, headers, body).await
+    public_http(PublicChange::Destroy, Some(name), peer, request).await
 }
 
 pub(crate) async fn public_rotate(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(name): Path<String>,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
+    request: HttpRequest,
 ) -> Response {
-    public_http(PublicChange::Rotate, Some(name), peer, uri, headers, body).await
+    public_http(PublicChange::Rotate, Some(name), peer, request).await
 }
 
 async fn public_http(
     action: PublicChange,
     name: Option<String>,
     peer: SocketAddr,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
+    request: HttpRequest,
 ) -> Response {
     laravel::task::spawn(async move {
-        let request_id = request_id(&headers);
-        let input = PublicInput::from_http(&headers, &uri, body);
+        let request_id = request_id(request.headers());
+        let uri = request.uri().clone();
+        let headers = request.headers().clone();
         let (command, method) = action.command();
-        let audit =
-            CommandAudit::start_for(command, &request_id, peer, &method, &uri, &input.fields).await;
-        let (status, body, _) = match audit.as_ref() {
-            Ok(_) => public_admit(
-                action,
-                name.as_deref(),
-                peer,
-                &headers,
-                &input.bytes,
-                &request_id,
-            )
-            .await
-            .unwrap_or_else(|_| {
-                public_error(StatusCode::INTERNAL_SERVER_ERROR, "gateway.unhandled")
-            }),
-            Err(_) => public_error(StatusCode::INTERNAL_SERVER_ERROR, "gateway.unhandled"),
+        let mut audit =
+            match CommandAudit::start_for(command, &request_id, peer, &method, &uri, &json!({}))
+                .await
+            {
+                Ok(audit) => audit,
+                Err(error) => {
+                    let (status, body, _) =
+                        public_error(StatusCode::INTERNAL_SERVER_ERROR, "gateway.unhandled");
+                    crate::public_http::report_failure(
+                        &request_id,
+                        command,
+                        status,
+                        Some("gateway.unhandled"),
+                        Some(&error),
+                    );
+                    return respond(status, &request_id, body);
+                }
+            };
+        let body = match Bytes::from_request(request, &()).await {
+            Ok(body) => body,
+            Err(rejection) => {
+                let mut response = rejection.into_response();
+                if let Err(error) = audit
+                    .finish(None, response.status().as_u16(), &Value::Null)
+                    .await
+                {
+                    tracing::error!(%error, "Activity completion failed");
+                }
+                if let Ok(value) = HeaderValue::from_str(&request_id) {
+                    response.headers_mut().insert("x-orbit-request-id", value);
+                }
+                return response;
+            }
         };
-        if let Ok(audit) = audit
-            && let Err(error) = audit.finish(None, status.as_u16(), &body).await
+        let input = PublicInput::from_http(&headers, &uri, body);
+        audit.record_input(&input.fields);
+        let (status, body, _) = match public_admit(
+            action,
+            name.as_deref(),
+            peer,
+            &headers,
+            &input.bytes,
+            &request_id,
+        )
+        .await
         {
+            Ok(answer) => answer,
+            Err(error) => {
+                let status = StatusCode::INTERNAL_SERVER_ERROR;
+                crate::public_http::report_failure(
+                    &request_id,
+                    command,
+                    status,
+                    Some("gateway.unhandled"),
+                    Some(&error),
+                );
+                public_error(status, "gateway.unhandled")
+            }
+        };
+        if let Err(error) = audit.finish(None, status.as_u16(), &body).await {
             tracing::error!(%error, "Activity completion failed");
         }
         let mut body = body;
