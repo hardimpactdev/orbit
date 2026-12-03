@@ -39,6 +39,10 @@ pub(super) struct Container<'a> {
     firewall_prefix: &'a str,
 }
 
+pub(crate) fn matches_admitted_clone(input: &Value, instance: i64, node: i64) -> bool {
+    Container::from(input, instance, node).is_ok()
+}
+
 impl<'a> Container<'a> {
     pub(super) fn from(input: &'a Value, instance_id: i64, node_id: i64) -> Result<Self, Refusal> {
         let c = &input["container_destroy"];
