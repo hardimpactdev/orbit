@@ -121,6 +121,20 @@ pub(crate) async fn registration_reservation_matches(
     Ok(matches == Some(1))
 }
 
+/// Validate an import request using the raw body, as ImportInstanceEnvironmentRequest does.
+fn environment_import_fields(
+    body: &[u8],
+) -> Result<Map<String, Value>, (&'static str, &'static str)> {
+    let fields = strict_object(body, &["replace"]).map_err(|message| ("body", message))?;
+    if fields
+        .get("replace")
+        .is_some_and(|value| !value.is_boolean())
+    {
+        return Err(("replace", "The replace field must be true or false."));
+    }
+    Ok(fields)
+}
+
 /// The command-specific Activity input projection in the PHP Gateway.
 pub(crate) fn activity_input(command: &str, body: &[u8]) -> Option<Value> {
     let fields = match command {
@@ -143,17 +157,11 @@ pub(crate) fn activity_input(command: &str, body: &[u8]) -> Option<Value> {
             fields
         })
         .unwrap_or_default(),
-        "env:import" | "instance:destroy" => {
-            let key = if command == "env:import" {
-                "replace"
-            } else {
-                "force"
-            };
-            strict_body(body, &[key], false)
-                .ok()
-                .filter(|fields| fields.get(key).is_none_or(Value::is_boolean))
-                .unwrap_or_default()
-        }
+        "env:import" => environment_import_fields(body).unwrap_or_default(),
+        "instance:destroy" => strict_body(body, &["force"], false)
+            .ok()
+            .filter(|fields| fields.get("force").is_none_or(Value::is_boolean))
+            .unwrap_or_default(),
         "instance:setup" | "instance:deploy" => Map::new(),
         _ => return None,
     };
@@ -423,6 +431,32 @@ mod tests {
             assert_eq!(db.query("select count(*) from operation_engine_steps").scalar::<i64>().await?, Some(0));
             Ok(())
         }).await
+    }
+
+    #[test]
+    fn import_distinguishes_body_errors_from_strict_boolean_errors() {
+        for body in [
+            br#"{"replace":null}"#.as_slice(),
+            br#"{"replace":0}"#,
+            br#"{"replace":"1"}"#,
+        ] {
+            assert_eq!(
+                super::environment_import_fields(body),
+                Err(("replace", "The replace field must be true or false."))
+            );
+        }
+        let duplicate = br#"{"replace":false,"replace":true}"#;
+        assert_eq!(
+            super::environment_import_fields(duplicate),
+            Err((
+                "body",
+                "The request body contains duplicate top-level keys."
+            ))
+        );
+        assert_eq!(
+            super::environment_import_fields(br#"{"replace":true}"#).unwrap()["replace"],
+            true
+        );
     }
 
     #[test]
