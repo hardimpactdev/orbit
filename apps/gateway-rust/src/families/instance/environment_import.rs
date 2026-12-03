@@ -195,11 +195,7 @@ impl Placement {
 }
 
 /// Read the frozen import intent under the caller’s write reservation.
-#[allow(
-    dead_code,
-    reason = "The public import route will supply this capture to admission"
-)]
-pub(crate) async fn capture(
+async fn capture(
     tx: &mut AnyTransaction<'_>,
     instance: i64,
     node: i64,
@@ -577,4 +573,89 @@ async fn bind_signed(tx: &mut AnyTransaction<'_>, operation: i64) -> laravel::Re
         .statement()
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn development() -> Placement {
+        Placement {
+            instance_id: 7,
+            node_id: 4,
+            instance_status: "active".into(),
+            provisioning_step: Some("active".into()),
+            node_status: "active".into(),
+            checkout_path: Some("/home/orbit/site".into()),
+            user: Some("orbit".into()),
+            production_user: None,
+            production_home: None,
+            release_started: None,
+            release: None,
+            root: Some("app/public".into()),
+            laravel: Some(true),
+            runtime: false,
+            development: true,
+            production: false,
+        }
+    }
+
+    #[test]
+    fn import_freezes_the_application_path_and_preserves_replace() {
+        let mut placement = development();
+        let intent = placement.intent(true, false).unwrap();
+        assert_eq!(intent["replace"], true);
+        assert_eq!(
+            intent["direct_import"],
+            json!({
+                "node_id": 4, "base": "/home/orbit/site/app", "user": "orbit"
+            })
+        );
+        placement.laravel = Some(false);
+        assert_eq!(
+            placement.intent(false, false).unwrap()["direct_import"]["base"],
+            "/home/orbit/site"
+        );
+        placement.runtime = true;
+        assert_eq!(
+            placement.intent(false, false).unwrap_err().1["error"]["code"],
+            "operation.kind_unavailable"
+        );
+    }
+
+    #[test]
+    fn production_uses_the_confirmed_release_or_the_admitted_home() {
+        let mut placement = development();
+        placement.production = true;
+        placement.development = false;
+        placement.production_home = Some("/srv/site".into());
+        placement.production_user = Some("deployer".into());
+        placement.checkout_path = Some("/srv/site/releases/initial".into());
+        let ordinary = placement.intent(false, false).unwrap();
+        assert_eq!(
+            ordinary["direct_import"],
+            json!({
+                "node_id": 4, "base": "/srv/site", "user": "deployer"
+            })
+        );
+        placement.release_started = Some("2026-12-03 15:00:00".into());
+        let unavailable = placement.intent(false, false).unwrap_err();
+        assert_eq!(
+            unavailable.1["error"]["code"],
+            "deployment.selection_unconfirmed"
+        );
+        placement.release = Some(r#"{"live":"aaaabbbbccccddddeeeeffff0000111122223333"}"#.into());
+        let serving = placement.intent(true, false).unwrap();
+        assert_eq!(
+            serving["production_control"]["name"],
+            "instance-7-aaaabbbbcccc"
+        );
+        assert_eq!(
+            serving["direct_import"],
+            json!({
+                "node_id": 4, "base": "/srv/workspace/current/app", "user": "orbit"
+            })
+        );
+        assert!(placement.intent(false, true).is_err());
+    }
 }
