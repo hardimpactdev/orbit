@@ -37,23 +37,25 @@ def container(project, name):
     return project, name
 
 
-def run(command, timeout=None):
+def run(command, timeout=None, revision_input=None):
     remaining = DEADLINE - time.monotonic() if timeout is None else timeout
     if remaining <= 0:
         raise Unknown("timeout")
     try:
-        return subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              timeout=remaining, check=False)
+        input_options = {"stdin": subprocess.DEVNULL} if revision_input is None else {"input": revision_input}
+        return subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              timeout=remaining, check=False, **input_options)
     except subprocess.TimeoutExpired:
         raise Unknown("timeout")
 
 
-def git(target, *arguments):
+def git(target, *arguments, revision_input=None):
     project, name = target
     seconds = max(1, int(DEADLINE - time.monotonic() + 0.999))
     result = run(["incus", "exec", "--project", project, "--mode=non-interactive", name, "--", "/usr/bin/timeout",
                   str(seconds), "/usr/sbin/runuser", "-u", "agent", "--", "/usr/bin/env", "-i", "HOME=/home/agent",
-                  "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", *GIT, *arguments])
+                  "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", *GIT, *arguments],
+                 revision_input=revision_input)
     if result.returncode == 124:
         raise Unknown("timeout")
     return result
@@ -122,7 +124,12 @@ def head(target):
 def unreachable(target, positive, negative):
     """Commits reachable from `positive` and not from any remote ref or `negative`; all are hex object ids."""
     # A baseline head the workspace no longer holds (pruned, or a default's later commit) is skipped, not an error.
-    read = git(target, "rev-list", "--ignore-missing", *positive, "--not", "--remotes", *negative)
+    if len(positive) + len(negative) > HELD:
+        revision_input = ("\n".join([*positive, *("^" + oid for oid in negative)]) + "\n").encode("ascii")
+        read = git(target, "rev-list", "--ignore-missing", "--not", "--remotes", "--stdin",
+                   revision_input=revision_input)
+    else:
+        read = git(target, "rev-list", "--ignore-missing", *positive, "--not", "--remotes", *negative)
     if read.returncode != 0:
         raise Unknown("not_a_repository")
     return set(read.stdout.split())
@@ -191,9 +198,11 @@ def read(target, marker, default):
     seen = set(oids(baseline.get("stashes") or []))
     stashes = [label for oid, label in stashes if oid not in seen]
     # A commit that a publish pushed is on origin, and so is its history: a copy never fetches, so no remote ref names it.
-    negative = sorted(set(oids(baseline.get("heads") or [])) | set(oids(PUBLISHED or [])))
-    tips = sorted({oid for _, oid in heads})
-    lost = unreachable(target, tips, negative) if tips else set()
+    excluded = set(oids(baseline.get("heads") or [])) | set(oids(PUBLISHED or []))
+    negative = sorted(excluded)
+    tips = {oid for _, oid in heads}
+    # If every tip is excluded, its entire history is excluded as well.
+    lost = set() if tips <= excluded else unreachable(target, sorted(tips), negative)
     inherited = held(default, sorted(oid.decode() for oid in lost), default_heads) if kind == "default_now" and lost else set()
     lost -= inherited
     branches = sorted((name, oid) for name, oid in heads if oid.encode() in lost)
