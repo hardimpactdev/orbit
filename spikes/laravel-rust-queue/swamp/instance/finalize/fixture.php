@@ -90,6 +90,43 @@ if ($action === 'guard-apply') {
     exit;
 }
 
+if ($action === 'guard-debug') {
+    $operation = Operation::query()->findOrFail((int) ($argv[3] ?? 0));
+    $router = Node::query()->where('name', 'finalize-proof-router')->sole();
+    if ($operation->kind !== 'ai_router.task_guard' || $operation->node_id !== $router->id
+        || $operation->status->value !== 'failed') {
+        exit(2);
+    }
+    $run = $base.'/guard-debug';
+    umask(0077);
+    mkdir($run, 0700);
+    file_put_contents($run.'/intent.json', json_encode($operation->input['intent'], JSON_THROW_ON_ERROR));
+    $source = $base.'/source/swamp/ansible';
+    $origin = (string) app(AiRouterState::class)->routerUrl();
+    $secrets = app(AiRouterSecrets::class);
+    $process = proc_open(['/usr/bin/timeout', '-k', '2', '45', '/opt/orbit/ansible/venv/bin/ansible-playbook',
+        '-i', 'localhost,', '--tags', 'apply', $source.'/ai-router-task-guard.yml'],
+        [['file', '/dev/null', 'r'], ['file', $run.'/ansible.log', 'w'], ['redirect', 1]], $run, [
+            'HOME' => '/home/orbit', 'PATH' => '/usr/bin:/bin', 'ORBIT_RUN' => $run,
+            'ORBIT_TASK_KEY' => $secrets->task(), 'ORBIT_ANCHOR_KEY' => $secrets->anchor($origin),
+            'ANSIBLE_CONFIG' => $source.'/ansible.cfg', 'ANSIBLE_FORCE_COLOR' => '0',
+            'ANSIBLE_LOCAL_TEMP' => $run.'/temp',
+            'ANSIBLE_SSH_ARGS' => '-o ControlMaster=no -o IdentitiesOnly=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile='.$run.'/known_hosts',
+        ]);
+    if (! is_resource($process)) {
+        exit(2);
+    }
+    $status = proc_close($process);
+    $log = file_get_contents($run.'/ansible.log') ?: '';
+    preg_match_all('/^TASK \[([A-Za-z0-9 _-]{1,80})\]/m', $log, $tasks);
+    echo json_encode(['guard_playbook_diagnostic_exit' => $status, 'last_task' => end($tasks[1]) ?: null,
+        'diagnostics' => array_values(array_filter(['UNREACHABLE', 'Permission denied', 'Host key verification failed',
+            'Connection refused', 'Operation not permitted', 'No such file or directory', 'Invalid value',
+            'unrecognized directive', 'failed to validate', 'Timeout when waiting', 'ERROR', 'no action detected',
+            'unhandled exception', 'validate command failed', 'argparse', 'configuration file'], static fn (string $term): bool => stripos($log, $term) !== false))], JSON_THROW_ON_ERROR)."\n";
+    exit;
+}
+
 if ($action === 'guard-ready') {
     $router = Node::query()->where('name', 'finalize-proof-router')->sole();
     $operation = Operation::query()->findOrFail((int) ($argv[3] ?? 0));

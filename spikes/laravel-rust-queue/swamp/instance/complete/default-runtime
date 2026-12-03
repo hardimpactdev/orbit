@@ -394,6 +394,7 @@ for _ in {1..240}; do
         *)
             cat "$base/$phase-state.json" >&2
             if [[ $phase == guard-apply ]]; then
+                php "$base/finalize-fixture.php" "$base" guard-debug "$ao" >&2 || :
                 guard_run=$(field run_id <"$base/$phase-state.json")
                 if [[ $guard_run =~ ^[a-f0-9-]{36}$ ]]; then
                     timeout 12 swamp workflow history get "$guard_run" --repo-dir "$product" --json \
