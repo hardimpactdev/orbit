@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use laravel::axum::{
     body::Bytes,
     extract::ConnectInfo,
-    http::{HeaderMap, StatusCode, Uri},
+    http::{HeaderMap, HeaderValue, StatusCode, Uri, header::CACHE_CONTROL},
     response::Response,
 };
 use serde_json::{Value, json};
@@ -53,7 +53,17 @@ async fn run(peer: SocketAddr, uri: Uri, headers: HeaderMap, bytes: Bytes, id: S
     if audit.finish(None, status.as_u16(), &body).await.is_err() {
         tracing::error!("Metrics credential Activity completion failed");
     }
-    activity_http::respond(status, &id, body)
+    response(status, &id, body)
+}
+
+fn response(status: StatusCode, id: &str, body: Value) -> Response {
+    let mut response = activity_http::respond(status, id, body);
+    if status == StatusCode::ACCEPTED {
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store, private"));
+    }
+    response
 }
 
 fn invalid(field: &str, message: &str) -> Answer {
@@ -184,6 +194,12 @@ async fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepted_reset_disables_caching() {
+        let reply = response(StatusCode::ACCEPTED, "request", json!({}));
+        assert_eq!(reply.headers()[CACHE_CONTROL], "no-store, private");
+    }
 
     #[test]
     fn reset_rejects_fields_and_duplicate_keys_before_worker_admission() {
