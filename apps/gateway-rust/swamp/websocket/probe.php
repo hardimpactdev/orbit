@@ -174,6 +174,33 @@ $client = new Client(['base_uri' => 'https://gateway.orbit/api/v1/', 'verify' =>
     'proxy' => '', 'http_errors' => false, 'timeout' => 5, 'headers' => ['Accept' => 'application/json']]);
 $name = basename($dir);
 $before = WebSocketApp::query()->where('name', $name)->firstOrFail();
+$attached = [];
+$unchanged = [];
+if ($operation === 'app_rotate') {
+    $node = App\Models\Node::query()->where('wireguard_ip', '10.232.0.2')->sole();
+    $node->roles()->create(['role' => 'app-dev', 'status' => 'active']);
+    $project = App\Models\Project::query()->create([
+        'name' => 'Rotation proof', 'slug' => 'rotation-proof', 'type' => 'generic',
+        'repository_url' => 'https://example.invalid/rotation-proof.git', 'default_branch' => 'main',
+    ]);
+    foreach (['rotation-first', 'rotation-second'] as $label) {
+        $instance = App\Models\Instance::query()->create([
+            'node_id' => $node->id, 'project_id' => $project->id, 'name' => $label,
+            'checkout_path' => '/srv/'.$label, 'status' => 'active', 'provisioning_step' => 'active',
+            'source_is_laravel' => false, 'branch' => 'main', 'starting_commit' => str_repeat('a', 40),
+        ]);
+        $before->targets()->create(['instance_id' => $instance->id]);
+        $attached[] = $instance->id;
+        foreach (app(App\Domain\WebSocket\WebSocketAppEnvProjection::class)->project($before) as $key => $value) {
+            $row = App\Models\InstanceEnvironmentValue::query()->create([
+                'instance_id' => $instance->id, 'env_key' => $key, 'env_value' => $value,
+            ]);
+            if ($key !== 'REVERB_APP_SECRET') {
+                $unchanged[$row->id] = $row->getRawOriginal('env_value');
+            }
+        }
+    }
+}
 $runtime = Illuminate\Support\Facades\DB::table('websocket_runtimes');
 $boot = $runtime->value('boot_id');
 $revision = (int) $runtime->value('applied_revision');
@@ -260,6 +287,35 @@ check(match ($operation) {
 }, 'Previously accepted credential has unexpected behavior.');
 $records = recordFrames("$dir/capture/frames.jsonl", $command, $id);
 $switchback = false;
+if ($operation === 'app_rotate') {
+    $receipt = App\Models\WebSocketRegistryOperation::query()->where('idempotency_key', $name)->sole();
+    check(($receipt->result['instance_rollout']['instance_ids'] ?? null) === $attached, 'Rotation omitted attached Instances.');
+    $rows = App\Models\InstanceEnvironmentValue::query()->whereIn('instance_id', $attached);
+    $last = (clone $rows)->where('instance_id', $attached[1])->where('env_key', 'REVERB_APP_SECRET')->sole();
+    $db = Illuminate\Support\Facades\DB::table('instance_environment_values');
+    $lastCiphertext = $last->getRawOriginal('env_value');
+    $first = (clone $rows)->where('instance_id', $attached[0])->where('env_key', 'REVERB_APP_SECRET')->sole();
+    $db->where('id', $last->id)->update(['env_value' => 'invalid-fixture-ciphertext']);
+    $failed = $client->post($path, ['headers' => ['Idempotency-Key' => $name.'.rollback']]);
+    check($failed->getStatusCode() >= 400 && WebSocketApp::query()->findOrFail($before->id)->credential_generation === $before->credential_generation + 1
+        && $first->fresh()->getRawOriginal('env_value') === $first->getRawOriginal('env_value')
+        && ! App\Models\WebSocketRegistryOperation::query()->where('idempotency_key', $name.'.rollback')->exists(),
+        'Failed environment merge did not roll back the rotation.');
+    Illuminate\Support\Facades\DB::table('instance_environment_values')->where('id', $last->id)->update(['env_value' => $lastCiphertext]);
+    switchBack($client, $dir);
+    $show = $client->get('websocket-apps/'.$name);
+    check($show->getStatusCode() === 200, 'PHP could not read the app after switchback.');
+    $fresh = WebSocketApp::query()->findOrFail($before->id);
+    foreach ($rows->get() as $row) {
+        if ($row->env_key === 'REVERB_APP_SECRET') {
+            check(hash_equals($fresh->secret, $row->env_value), 'PHP could not read the rotated Instance credential.');
+        } else {
+            check($unchanged[$row->id] === $row->getRawOriginal('env_value'), 'An unchanged environment value was resealed.');
+        }
+    }
+    check(signedEvent($client, $fresh, 'after-rollback') === 200, 'Reverb refused the committed credential after rollback and switchback.');
+    $switchback = true;
+}
 if ($operation === 'app_create') {
     switchBack($client, $dir);
     $trace = "$dir/rust.log";

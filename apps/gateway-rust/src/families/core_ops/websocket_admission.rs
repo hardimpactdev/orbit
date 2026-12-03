@@ -1,4 +1,6 @@
 //! WebSocket registry admission through public HTTP and the credential worker.
+
+mod rotation;
 use std::net::SocketAddr;
 
 use laravel::axum::body::Bytes;
@@ -198,7 +200,6 @@ type Refusal = (StatusCode, &'static str);
 const NOT_FOUND: Refusal = (StatusCode::NOT_FOUND, "http.404");
 const RESERVED: Refusal = (StatusCode::CONFLICT, "websocket.app_reserved");
 const IN_USE: Refusal = (StatusCode::CONFLICT, "websocket.app_in_use");
-const ATTACHMENTS_CHANGED: Refusal = (StatusCode::CONFLICT, "websocket.attachments_changed");
 const KEY_CONFLICT: Refusal = (StatusCode::CONFLICT, "operation.idempotency_conflict");
 const REGISTRY_KEY_CONFLICT: Refusal = (StatusCode::CONFLICT, "websocket.idempotency_conflict");
 const NAME_INVALID: Refusal = (StatusCode::UNPROCESSABLE_ENTITY, "validation.failed");
@@ -209,6 +210,7 @@ enum PublicChange {
     Sync,
     Destroy,
     Create,
+    Rotate,
 }
 
 impl PublicChange {
@@ -217,6 +219,7 @@ impl PublicChange {
             Self::Sync => ("websocket:sync", Method::POST),
             Self::Destroy => ("websocket:app:destroy", Method::DELETE),
             Self::Create => ("websocket:app:create", Method::POST),
+            Self::Rotate => ("websocket:app:rotate", Method::POST),
         }
     }
 
@@ -225,6 +228,7 @@ impl PublicChange {
             Self::Sync => Change::Sync.kind(),
             Self::Destroy => Change::Destroy("").kind(),
             Self::Create => Change::Create("").kind(),
+            Self::Rotate => Change::Rotate("").kind(),
         }
     }
 }
@@ -255,6 +259,16 @@ pub(crate) async fn public_destroy(
     body: Bytes,
 ) -> Response {
     public_http(PublicChange::Destroy, Some(name), peer, uri, headers, body).await
+}
+
+pub(crate) async fn public_rotate(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(name): Path<String>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    public_http(PublicChange::Rotate, Some(name), peer, uri, headers, body).await
 }
 
 async fn public_http(
@@ -365,11 +379,20 @@ async fn public_admit(
             });
         }
     }
-    if matches!(action, PublicChange::Create) {
-        let name = match validated_create(content) {
-            Ok(name) => name,
+    let credentials = match action {
+        PublicChange::Create => match validated_create(content) {
+            Ok(name) => Some(Operation::WebsocketAppCreate { name }),
             Err(answer) => return Ok(answer),
-        };
+        },
+        PublicChange::Rotate => {
+            let Some(name) = name.filter(|name| valid_slug(name)) else {
+                return Ok(public_error(NOT_FOUND.0, NOT_FOUND.1));
+            };
+            Some(Operation::WebsocketAppRotate { name: name.into() })
+        }
+        PublicChange::Sync | PublicChange::Destroy => None,
+    };
+    if let Some(operation) = credentials {
         let request = credential_admission::Request {
             request_id: request_id.to_owned(),
             caller: actor.id,
@@ -377,7 +400,7 @@ async fn public_admit(
                 key: registry_key,
                 fingerprint,
             }),
-            operation: Operation::WebsocketAppCreate { name },
+            operation,
         };
         return Ok(credential_admission::send(&request)
             .await
@@ -448,10 +471,10 @@ fn valid_slug(name: &str) -> bool {
     })
 }
 
-fn admission_answer(result: laravel::Result<Result<Value, Refusal>>) -> Answer {
+fn admission_answer(result: laravel::Result<Result<Value, Answer>>) -> Answer {
     match result {
         Ok(Ok(data)) => (StatusCode::ACCEPTED, json!({"data": data}), None),
-        Ok(Err((status, code))) => public_error(status, code),
+        Ok(Err(answer)) => answer,
         Err(error) if error.to_string().contains("operation.version_deprecated") => {
             public_error(StatusCode::CONFLICT, "operation.version_deprecated")
         }
@@ -551,7 +574,7 @@ async fn admit(
     change: Change<'_>,
     request: &Request,
     fingerprint: Option<&str>,
-) -> laravel::Result<Result<Value, Refusal>> {
+) -> laravel::Result<Result<Value, Answer>> {
     let mut tx = gateway_db()?.begin().await?;
     // Take the stock writer before any authoritative receipt, app, or attachment read.
     tx.query("update websocket_registry set revision = revision where id = 1")
@@ -561,7 +584,7 @@ async fn admit(
         && tx.query("pragma foreign_keys").scalar::<i64>().await? != Some(1)
     {
         tx.rollback().await?;
-        return Ok(Err((
+        return Ok(Err(public_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "websocket.gateway_unavailable",
         )));
@@ -612,7 +635,7 @@ async fn intent(
     tx: &mut AnyTransaction<'_>,
     change: Change<'_>,
     request: &Request,
-) -> laravel::Result<Result<RegistryIntent, Refusal>> {
+) -> laravel::Result<Result<RegistryIntent, Answer>> {
     let previous = tx
         .query(
             "select id, kind, app_name, epoch, revision, credential_generation, result from websocket_registry_operations
@@ -626,7 +649,10 @@ async fn intent(
         return Ok(if change.matches(&previous) {
             Ok(RegistryIntent::Recorded(previous))
         } else {
-            Err(REGISTRY_KEY_CONFLICT)
+            Err(public_error(
+                REGISTRY_KEY_CONFLICT.0,
+                REGISTRY_KEY_CONFLICT.1,
+            ))
         });
     }
 
@@ -636,7 +662,9 @@ async fn intent(
                 .query("select epoch, revision from websocket_registry where id = 1")
                 .select_one_as::<RegistryVersion>()
                 .await?;
-            Ok(version.map(RegistryIntent::Observe).ok_or(NOT_FOUND))
+            Ok(version
+                .map(RegistryIntent::Observe)
+                .ok_or_else(|| public_error(NOT_FOUND.0, NOT_FOUND.1)))
         }
         Change::Destroy(name) | Change::Rotate(name) => {
             let app = tx
@@ -645,40 +673,42 @@ async fn intent(
                 .select_one_as::<App>()
                 .await?;
             let Some(app) = app else {
-                return Ok(Err(NOT_FOUND));
+                return Ok(Err(public_error(NOT_FOUND.0, NOT_FOUND.1)));
             };
             if app.name == "gateway" {
-                return Ok(Err(RESERVED));
-            }
-            // This one observation both guards the delete and supplies the empty instance_ids.
-            let attached = tx
-                .query("select 1 from websocket_app_targets where websocket_app_id = ? limit 1")
-                .bind(app.id)
-                .scalar::<i64>()
-                .await?;
-            if attached.is_some() {
-                return Ok(Err(if matches!(change, Change::Destroy(_)) {
-                    IN_USE
-                } else {
-                    ATTACHMENTS_CHANGED
-                }));
+                return Ok(Err(public_error(RESERVED.0, RESERVED.1)));
             }
             if matches!(change, Change::Rotate(_)) {
-                let ciphertext = seal_credential()?;
+                let secret = random_alphanumeric(40)?;
+                let instance_ids = match rotation::update_targets(tx, &app, &secret).await? {
+                    Ok(ids) => ids,
+                    Err(answer) => return Ok(Err(answer)),
+                };
+                let ciphertext = laravel::crypt::encrypt_string(&secret)?;
                 let generation = tx.query("update websocket_apps set secret = ?, credential_generation = credential_generation + 1,
                                             updated_at = datetime('now') where id = ? returning credential_generation")
                     .bind(ciphertext).bind(app.id).scalar::<i64>().await?.ok_or_else(inconsistent)?;
                 let version = advance_registry(tx).await?;
                 let result = json!({
-                    "id": app.id, "name": app.name, "app_id": app.app_id, "key": app.key, "instance_ids": [],
+                    "id": app.id, "name": app.name, "app_id": app.app_id, "key": app.key,
+                    "instance_ids": instance_ids,
                     "instance_rollout": {
-                        "state": "configuration_stored", "instance_ids": [],
+                        "state": "configuration_stored", "instance_ids": instance_ids,
                         "requires_env_sync": true, "requires_reload": true,
                     },
                 });
                 let receipt =
                     store_registry(tx, change, request, version, result, Some(generation)).await?;
                 return Ok(Ok(RegistryIntent::Issued(receipt)));
+            }
+            if tx
+                .query("select 1 from websocket_app_targets where websocket_app_id = ? limit 1")
+                .bind(app.id)
+                .scalar::<i64>()
+                .await?
+                .is_some()
+            {
+                return Ok(Err(public_error(IN_USE.0, IN_USE.1)));
             }
             Ok(Ok(RegistryIntent::Remove(app)))
         }
@@ -692,7 +722,7 @@ async fn intent(
                             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
                 })
             {
-                return Ok(Err(NAME_INVALID));
+                return Ok(Err(public_error(NAME_INVALID.0, NAME_INVALID.1)));
             }
             if tx
                 .query("select 1 from websocket_apps where name = ? limit 1")
@@ -701,7 +731,7 @@ async fn intent(
                 .await?
                 .is_some()
             {
-                return Ok(Err(NAME_INVALID));
+                return Ok(Err(public_error(NAME_INVALID.0, NAME_INVALID.1)));
             }
             if tx
                 .query("select count(*) from websocket_apps")
@@ -709,7 +739,7 @@ async fn intent(
                 .await?
                 .is_some_and(|count| count >= 10_000)
             {
-                return Ok(Err(APP_LIMIT));
+                return Ok(Err(public_error(APP_LIMIT.0, APP_LIMIT.1)));
             }
             let app_id = random_alphanumeric(20)?;
             let key = random_alphanumeric(20)?;
@@ -741,13 +771,13 @@ async fn record(
     change: Change<'_>,
     request: &Request,
     fingerprint: Option<&str>,
-) -> laravel::Result<Result<(Value, bool), Refusal>> {
+) -> laravel::Result<Result<(Value, bool), Answer>> {
     let kind = change.kind();
     let key = request.registry_key.as_str();
     if let Some(previous) = replay(tx, kind, key, fingerprint).await? {
         return match previous {
             Ok(id) => Ok(Ok((firewall::operation_data(tx, id, true).await?, true))),
-            Err(refusal) => Ok(Err(refusal)),
+            Err((status, code)) => Ok(Err(public_error(status, code))),
         };
     }
 
@@ -760,7 +790,10 @@ async fn record(
                             order by n.id limit 1")
         .scalar::<i64>().await?;
     let Some(gateway) = gateway else {
-        return Ok(Err((StatusCode::CONFLICT, "websocket.gateway_missing")));
+        return Ok(Err(public_error(
+            StatusCode::CONFLICT,
+            "websocket.gateway_missing",
+        )));
     };
 
     let receipt = write_registry(tx, change, request, pending).await?;

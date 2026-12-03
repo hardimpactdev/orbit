@@ -68,6 +68,7 @@ final readonly class RouteRustFamily
         'POST' => [
             'websocket:sync' => ['websocket', 'websocket.sync'],
             'websocket:app:create' => ['websocket', 'websocket.app_create'],
+            'websocket:app:rotate' => ['websocket', 'websocket.app_rotate'],
         ],
         'DELETE' => [
             'websocket:app:destroy' => ['websocket', 'websocket.app_destroy'],
