@@ -141,20 +141,28 @@ if ($phase === 'diagnostics') {
 fact($phase === 'observe' && RustReceiptPlan::owns($operation) && $operation->status->terminal(), 'bound_terminal');
 $milestones = [
     'outer', 'pool', 'root-volume', 'discard', 'check-egress', 'set-hostname', 'server-drop-in', 'boot',
-    'app-guard-0', 'app-group-member', 'workspace-group-member', 'club-key', 'converge-php-link',
+    'app-group-member', 'workspace-group-member', 'club-key', 'converge-php-link',
     'php-runtime', 'php-cli', 'php-active-services', 'php-unit-0', 'converge-private-names',
-    'manager-proxy', 'manager-no-proxy-upper', 'boot-unit-0-0', 'proxy-boot-time', 'restart-proxy-t3', 'remove-asleep-marker',
+    'manager-proxy', 'login-proxy', 'manager-no-proxy-upper', 'manager-no-proxy-lower',
+    'proxy-boot-time', 'restart-proxy-t3', 'remove-asleep-marker',
 ];
 foreach ($milestones as $name) {
     fact($steps->get($name)?->status === 'done', str_replace('-', '_', $name));
 }
+$guard = $steps->first(fn ($step) => str_starts_with($step->name, 'app-guard-') && $step->status === 'done'
+    && json_decode($step->output, true) === ['matched' => true]);
+$web = $steps->first(fn ($step) => str_starts_with($step->name, 'boot-unit-0-') && $step->status === 'done'
+    && data_get(json_decode($step->output, true), 'active_state') === 'active');
+fact($guard !== null && $web !== null, 'guard_and_boot_readback');
+$milestones[] = $guard->name;
+$milestones[] = $web->name;
 fact((int) $steps->get('php-unit-0')->output === 1 && (int) $steps->get('restart-proxy-t3')->output === 1, 'restart_changes');
 fact($steps->get('inner-state-gateway')?->status === 'failed' && $steps->last()->name === 'inner-state-gateway', 'kept_fleet_boundary');
 fact($operation->lock_key === null && $operation->status->value === 'failed', 'settled_boundary_failure');
 echo json_encode([
     'scope' => 'Rust-worker NATS execution through the kept-fleet boundary',
     'operation_kind' => $operation->kind, 'operation_id' => $operation->id,
-    'terminal_status' => $operation->status->value, 'terminal_error' => $operation->error_code,
+    'terminal_status' => $operation->status->value, 'boundary_code' => $operation->error_code,
     'durable_orders' => $steps->whereNotNull('first_order_expires_ms')->count(),
     'successful_reads' => $steps->whereNull('first_order_expires_ms')->where('status', 'done')->count(),
     'last_successful_step' => 'remove-asleep-marker',
