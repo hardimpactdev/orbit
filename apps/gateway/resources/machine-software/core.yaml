@@ -1347,6 +1347,45 @@
                     "phpactor": "phpactor.phar"
                 }
             },
+            "rust": {
+                "dev_only": true,
+                "version": "1.100.1",
+                "artifacts": {
+                    "amd64": {
+                        "url": "https://static.rust-lang.org/dist/2026-11-27/rust-1.100.1-x86_64-unknown-linux-gnu.tar.xz",
+                        "sha256": "cf0d1dc00dbccc0bc63ec0bdb3da8bafe3e969cb3fbfa36dc5e6205467a50fea"
+                    }
+                },
+                "install": [
+                    "sh",
+                    "rust-1.100.1-x86_64-unknown-linux-gnu/install.sh",
+                    "--prefix={part}/rust",
+                    "--disable-ldconfig",
+                    "--components=rustc,cargo,rust-std-x86_64-unknown-linux-gnu,clippy-preview,rustfmt-preview"
+                ],
+                "bin": {
+                    "cargo": "rust/bin/cargo",
+                    "rustc": "rust/bin/rustc",
+                    "rustdoc": "rust/bin/rustdoc",
+                    "rustfmt": "rust/bin/rustfmt",
+                    "cargo-fmt": "rust/bin/cargo-fmt",
+                    "cargo-clippy": "rust/bin/cargo-clippy",
+                    "clippy-driver": "rust/bin/clippy-driver"
+                }
+            },
+            "cargo-nextest": {
+                "dev_only": true,
+                "version": "0.9.105",
+                "artifacts": {
+                    "amd64": {
+                        "url": "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.105/cargo-nextest-0.9.105-x86_64-unknown-linux-gnu.tar.gz",
+                        "sha256": "5c578aaf83b676e84af24f8f544ac2ad2408f789f6722a34ed4160c1bc5664ab"
+                    }
+                },
+                "bin": {
+                    "cargo-nextest": "cargo-nextest"
+                }
+            },
             "php-data-bridge": {
                 "version": "0.3.1",
                 "artifacts": {

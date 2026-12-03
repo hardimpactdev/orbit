@@ -23,7 +23,7 @@ it('reads the two shared folders, a tool part with the tool\'s own pin', functio
     $parts = array_keys($recipe->instances->runtime);
 
     expect(array_values(array_filter($parts, static fn (string $name): bool => ! str_starts_with($name, 'browser-'))))
-        ->toBe(['node', 'bun', 'deno', 'composer', 'ripgrep', 'laravel-lsp', 'phpactor', 'php-data-bridge', 'vite-plus', 'chrome-headless-shell'])
+        ->toBe(['node', 'bun', 'deno', 'composer', 'ripgrep', 'laravel-lsp', 'phpactor', 'rust', 'cargo-nextest', 'php-data-bridge', 'vite-plus', 'chrome-headless-shell'])
         ->and($recipe->instances->runtime['chrome-headless-shell'])->toEqual($recipe->instances->agent['chrome-headless-shell'])
         ->and($recipe->instances->runtime['vite-plus']->artifact)->toBe($recipe->tools['vp-cli']->artifacts['amd64'])
         ->and($recipe->instances->runtime['vite-plus']->version)->toBe($recipe->tools['vp']->version)
@@ -155,6 +155,91 @@ it('pins the Phpactor PHAR as the runtime folder\'s `phpactor`, which a Laravel 
         ->and(new RecipeLoader()->decode(recipeWithInstances(static fn () => null))->instances->runtime['laravel-lsp']->devOnly)->toBeTrue()
         ->and(new RecipeLoader()->decode(recipeWithInstances(static fn () => null))->instances->runtime['composer']->devOnly)->toBeFalse();
 });
+
+it('ships the standalone Rust toolchain as an installer part of the runtime folder, with the compiler, Cargo, Clippy and rustfmt linked into bin', function (): void {
+    $recipe = new RecipeLoader()->decode(recipeWithInstances(static fn () => null));
+    $rust = $recipe->instances->runtime['rust'];
+    $part = array_column(InstanceFolderPlan::for($recipe->instances)['runtime']['parts'], null, 'name')['rust'];
+
+    expect($rust->version)->toBe('1.100.1')
+        ->and($rust->devOnly)->toBeTrue()
+        ->and($rust->artifact->location)->toBe('https://static.rust-lang.org/dist/2026-11-27/rust-1.100.1-x86_64-unknown-linux-gnu.tar.xz')
+        ->and($rust->artifact->digest)->toBe('cf0d1dc00dbccc0bc63ec0bdb3da8bafe3e969cb3fbfa36dc5e6205467a50fea')
+        ->and($rust->install)->toBe(['sh', 'rust-1.100.1-x86_64-unknown-linux-gnu/install.sh', '--prefix={part}/rust', '--disable-ldconfig',
+            '--components=rustc,cargo,rust-std-x86_64-unknown-linux-gnu,clippy-preview,rustfmt-preview'])
+        ->and(array_keys($rust->bin))->toBe(['cargo', 'rustc', 'rustdoc', 'rustfmt', 'cargo-fmt', 'cargo-clippy', 'clippy-driver'])
+        ->and(array_values(array_unique(array_map(static fn (string $path): string => dirname($path), $rust->bin))))->toBe(['rust/bin'])
+        // The plan carries the installer next to the pin; a part without one has no `install` key.
+        ->and($part['archive'])->toBe('tar')
+        ->and($part['install'])->toBe($rust->install)
+        ->and(InstanceFolderPlan::for($recipe->instances)['runtime']['parts'][0])->not->toHaveKey('install');
+});
+
+it('pins cargo-nextest 0.9.105 as a development part whose tarball holds the one program', function (): void {
+    $recipe = new RecipeLoader()->decode(recipeWithInstances(static fn () => null));
+    $nextest = $recipe->instances->runtime['cargo-nextest'];
+
+    expect($nextest->version)->toBe('0.9.105')
+        ->and($nextest->devOnly)->toBeTrue()
+        ->and($nextest->bin)->toBe(['cargo-nextest' => 'cargo-nextest'])
+        ->and($nextest->install)->toBeNull()
+        ->and($nextest->artifact->location)->toBe('https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.105/cargo-nextest-0.9.105-x86_64-unknown-linux-gnu.tar.gz')
+        ->and($nextest->artifact->digest)->toBe('5c578aaf83b676e84af24f8f544ac2ad2408f789f6722a34ed4160c1bc5664ab');
+});
+
+it('leaves the Rust toolchain and nextest out of the production runtime folder', function (): void {
+    $instances = new RecipeLoader()->decode(recipeWithInstances(static fn () => null))->instances;
+    $development = array_column(InstanceFolderPlan::for($instances)['runtime']['parts'], 'name');
+    $production = array_column(InstanceFolderPlan::for($instances, production: true)['runtime']['parts'], 'name');
+
+    expect($development)->toContain('rust', 'cargo-nextest')
+        ->and($production)->not->toContain('rust')->not->toContain('cargo-nextest');
+});
+
+it('changes the runtime folder version with the installer command', function (): void {
+    $before = InstanceFolderPlan::for(new RecipeLoader()->decode(recipeWithInstances(static fn () => null))->instances)['runtime']['version'];
+    $after = InstanceFolderPlan::for(new RecipeLoader()->decode(recipeWithInstances(static function (array &$recipe): void {
+        $recipe['instances']['runtime']['rust']['install'][4] = '--components=rustc,cargo,rust-std-x86_64-unknown-linux-gnu';
+    }))->instances)['runtime']['version'];
+
+    expect($after)->not->toBe($before);
+});
+
+it('refuses a malformed installer', function (Closure $change, string $message): void {
+    expect(fn () => new RecipeLoader()->decode(recipeWithInstances($change)))
+        ->toThrow(InvalidArgumentException::class, $message);
+})->with([
+    'an installer that is not a list' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['rust']['install'] = 'sh install.sh';
+    }, 'instances.runtime.rust.install: expected a list.'],
+    'an empty installer' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['rust']['install'] = [];
+    }, 'instances.runtime.rust.install: expected a program name first'],
+    'a program that is a path' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['rust']['install'][0] = '/bin/sh';
+    }, 'instances.runtime.rust.install: expected a program name first'],
+    'no folder to fill' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['rust']['install'][2] = '--prefix=rust';
+    }, 'instances.runtime.rust.install: expected {part}, the folder that the installer fills.'],
+    'another placeholder' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['rust']['install'][2] = '--prefix={part}/{home}';
+    }, 'is not a plain argument; the only placeholder is {part}'],
+    'an argument out of the part' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['rust']['install'][2] = '--prefix={part}/../escape';
+    }, 'is not a plain argument'],
+    'an argument at the root' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['rust']['install'][1] = '/etc/install.sh';
+    }, 'is not a plain argument'],
+    'an argument with a space' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['rust']['install'][3] = '--disable ldconfig';
+    }, 'is not a plain argument'],
+    'an installer for a single file' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['laravel-lsp']['install'] = ['sh', 'install.sh', '--prefix={part}'];
+    }, 'instances.runtime.laravel-lsp.install: expected a tarball or ZIP part.'],
+    'an installer on a tool part' => [static function (array &$recipe): void {
+        $recipe['instances']['runtime']['node']['install'] = ['sh', 'install.sh', '--prefix={part}'];
+    }, 'instances.runtime.node: expected exactly fields tool, bin'],
+]);
 
 it('reads a part without `bin` as files that give the folder no program', function (): void {
     $bridge = new RecipeLoader()->decode(recipeWithInstances(static fn () => null))->instances->runtime['php-data-bridge'];
