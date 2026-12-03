@@ -64,10 +64,10 @@ pub(super) async fn disable(
         .get("idempotency-key")
         .and_then(|key| key.to_str().ok())
         .zip(ingress.fingerprint.as_deref());
-    let mut changed = false;
+    let mut relay_record = false;
     let (status, body, _) = match admit(id, capture, key, &request).await {
-        Ok(Ok((data, committed))) => {
-            changed = committed;
+        Ok(Ok((data, relay))) => {
+            relay_record = relay;
             (
                 StatusCode::ACCEPTED,
                 json!({"data":data,"meta":{"request_id":request}}),
@@ -86,7 +86,7 @@ pub(super) async fn disable(
         }
     };
     let mut response = respond(status, &request, body);
-    if changed {
+    if relay_record {
         response
             .headers_mut()
             .insert("x-orbit-schedule-changed", HeaderValue::from_static("1"));
@@ -238,10 +238,32 @@ async fn admit(
         .bind(op).statement().await?;
     committed_operation(&mut tx, op, false, true).await?;
     tx.query("update schedules set desired_timer_state='disabled', updated_at=datetime('now') where id=?")
-        .bind(id).statement().await?;
+        .bind(&id).statement().await?;
+    let direct_broadcast = crate::broadcast_stage::enabled();
+    if direct_broadcast {
+        stage_schedule_update(&mut tx, &id).await?;
+    }
     let data = operation_data(&mut tx, op, false).await?;
     tx.commit().await?;
-    Ok(Ok((data, true)))
+    Ok(Ok((data, !direct_broadcast)))
+}
+
+/// Capture the Node Schedule DTO while the updated row is still locked.
+async fn stage_schedule_update(tx: &mut AnyTransaction<'_>, id: &str) -> laravel::Result<()> {
+    tx.query(
+        "insert into rust_broadcast_outbox(event, channel, snapshot)
+         select 'schedule.updated', 'orbit', json_object(
+            'id', id, 'target_type', 'node', 'target_id', target_id, 'name', name,
+            'calendar', calendar, 'command', command, 'timeout_seconds', timeout_seconds,
+            'desired_timer_state', desired_timer_state, 'status', status, 'failed_step', failed_step,
+            'error_code', error_code, 'last_run_at', strftime('%Y-%m-%dT%H:%M:%S',last_run_at)||'+00:00',
+            'last_run_status', last_run_status
+         ) from schedules where id=?",
+    )
+    .bind(id)
+    .statement()
+    .await?;
+    Ok(())
 }
 
 /// Disarm a Gateway-owned cron definition without cancelling its admitted fires.
