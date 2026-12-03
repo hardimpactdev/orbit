@@ -370,10 +370,7 @@
       ]
     },
     "instance.finalize": {
-      "blockers": [
-        "Provide an applied model router task guard in the isolated Gateway. Ordinary Conn reserve returned ai_router.disabled before it admitted the guest Create.",
-        "Run paired ordinary Conn Finalize proofs after reservation admits, including the original live device session and the completion handover."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:27:43Z",
         "approved_by": "delegated-parent",
@@ -386,27 +383,27 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": "a4aba889d9",
+        "commit": "488ed149b3",
         "missing_primitives": [],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/instance_fleet/instance_finalize.rs"
         ],
-        "status": "in_progress",
+        "status": "implemented",
         "uses_laravel_rust_012": true,
         "uses_orbit_nats": true
       },
       "kind": "instance.finalize",
-      "stage": "in_progress",
+      "stage": "proven",
       "swamp_proofs": [
         {
-          "case_id": "instance-finalize-stock",
-          "evidence_path": null,
-          "notes": "Native workflow schema validation passed. The stock ingress preflight created and deployed a disposable default, then reserve refused before Create because the fixture has no applied model router guard. The live signed carrier component passed rename, replay, stale commit refusal and teardown.",
-          "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
-          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/finalize/proof.yaml"
+          "case_id": "instance-finalize-reservation",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/instance/finalize/evidence/paired.json",
+          "notes": "Both ordinary Conn Finalize runs preserved guest, checkout commit, Conn environment and the same authenticated session, live-reloaded the label without restarting, admitted completion and left zero fixtures. PHP run 67d20872-3c2b-48d0-991e-2ca370e45322.",
+          "php_vs_rust_parity": true,
+          "run_id": "54f9afd5-5e21-4084-9cc5-dc5efd403842",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T05:51:15Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/instance/finalize/proof-paired.yaml"
         }
       ]
     },
