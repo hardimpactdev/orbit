@@ -99,15 +99,12 @@ fn configured(project: &Snapshot) -> Option<()> {
     .then_some(())
 }
 
-fn routine_capture(intent: RoutineIntent) -> Option<Value> {
-    let project = intent.project;
-    configured(&project)?;
-
-    // PHP captures admitted_at with toIso8601ZuluString. Compute the Monday in UTC.
-    if !intent.admitted_at.ends_with('Z') {
-        return None;
-    }
-    let admitted: Timestamp = intent.admitted_at.parse().ok()?;
+fn routine_slot(
+    project: &Snapshot,
+    groups: &[Group],
+    admitted: Timestamp,
+) -> Option<(String, bool, bool)> {
+    configured(project)?;
     let date = TimeZone::UTC.to_datetime(admitted).date();
     let monday = date
         .checked_sub(i64::from(date.weekday().to_monday_zero_offset()).days())
@@ -116,12 +113,7 @@ fn routine_capture(intent: RoutineIntent) -> Option<Value> {
     let marker = format!("Swamp schedule: {key}");
     let mut completed = false;
     let mut blocked = false;
-    for group in intent
-        .groups
-        .iter()
-        .filter(|group| group.project_id == project.id)
-    {
-        // Both the current canonical brief and the legacy brief contain this exact line.
+    for group in groups.iter().filter(|group| group.project_id == project.id) {
         if group
             .brief
             .as_deref()
@@ -133,9 +125,18 @@ fn routine_capture(intent: RoutineIntent) -> Option<Value> {
                 || group.taskable_id.is_some();
         }
     }
+    Some((key, completed, blocked))
+}
+
+fn routine_capture(intent: RoutineIntent) -> Option<Value> {
+    if !intent.admitted_at.ends_with('Z') {
+        return None;
+    }
+    let admitted: Timestamp = intent.admitted_at.parse().ok()?;
+    let (key, completed, blocked) = routine_slot(&intent.project, &intent.groups, admitted)?;
     (completed || blocked).then(|| {
         json!({"maintenance": {
-            "project_id": project.id,
+            "project_id": intent.project.id,
             "key": key,
             "requests": [],
             "blocked": if blocked { vec!["project_has_unfinished_work"] } else { vec![] }

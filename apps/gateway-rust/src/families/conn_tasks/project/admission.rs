@@ -187,6 +187,12 @@ async fn admit(
     };
     let fingerprint =
         key.map(|_| operation_fingerprint(&format!(r#"{{"project":{id}}}"#), None, &input.bytes));
+    let worker_configured = std::env::var("ORBIT_ENGINE_KINDS")
+        .unwrap_or_default()
+        .split(',')
+        .any(|kind| kind.trim() == mode.kind());
+    let worker_available =
+        worker_configured && crate::engine_worker::supports_local_plan(mode.kind()).await;
     let mut tx = db.begin().await?;
     crate::engine::claim(&mut tx, 0).await?;
     if let Some((key, fingerprint)) = key.zip(fingerprint.as_deref())
@@ -254,6 +260,24 @@ async fn admit(
             .unwrap_or_else(|| "[]".into());
         intent["groups"] = serde_json::from_str(&groups)?;
     }
+    let local_routine = mode == Maintenance::Routine
+        && worker_configured
+        && serde_json::from_value::<super::Snapshot>(intent["project"].clone())
+            .ok()
+            .zip(serde_json::from_value::<Vec<super::Group>>(intent["groups"].clone()).ok())
+            .is_some_and(|(project, groups)| {
+                super::routine_slot(&project, &groups, now)
+                    .is_some_and(|(_, completed, _)| completed)
+            });
+    let detect_provider = mode == Maintenance::Inspect && !open && worker_configured;
+    if (local_routine || detect_provider) && !worker_available {
+        return Ok(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "project.gateway_unavailable",
+            "The Gateway could not reach the handler for this family.",
+            json!({}),
+        ));
+    }
     let inserted = tx.query("insert into operations (operation_version, kind, target_type, target_id, node_id,
         input, state, status, sequence, attempts, triggered_by, request_id, idempotency_key,
         idempotency_fingerprint, created_at, updated_at)
@@ -276,11 +300,43 @@ async fn admit(
             return Err(std::io::Error::other("Project maintenance insert returned no ID").into());
         }
     };
-    let state = json!({"swamp_start": {"key": format!("operation:{operation}"), "workflow": mode.workflow()}});
-    crate::public_http::stage_native_start(&mut tx, operation, &state).await?;
+    if local_routine {
+        let budget = routine_budget(&mut tx).await?;
+        let state = json!({"swamp_run_id": format!("engine-{operation}"),
+            "engine": {"owner": "rust", "local_plan": mode.kind(), "start_pending": true,
+                "budget_seconds": budget, "deadline_ms": now.as_millisecond() + budget * 1000}});
+        tx.query("update operations set state = ? where id = ?")
+            .bind(state.to_string())
+            .bind(operation)
+            .statement()
+            .await?;
+    } else {
+        let mut state = json!({"swamp_start": {"key": format!("operation:{operation}"), "workflow": mode.workflow()}});
+        if detect_provider {
+            state["project_rust_provider"] = json!(true);
+        }
+        crate::public_http::stage_native_start(&mut tx, operation, &state).await?;
+    }
     let answer = accepted_operation(&mut tx, operation, false, request_id).await?;
     tx.commit().await?;
+    if local_routine && crate::engine::publish_start(operation).await.is_err() {
+        tracing::error!(
+            operation,
+            "Project routine start publish failed; Gateway recovery can retry"
+        );
+    }
     Ok(answer)
+}
+
+async fn routine_budget(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<i64> {
+    let longest = tx.query("select max(unixepoch(finished_at, 'subsec') - unixepoch(started_at, 'subsec')) from operations
+        where kind = 'project.routine' and status = 'succeeded' and json_extract(state,'$.swamp_run_id') is not null
+        and finished_at >= datetime('now','-14 days') and finished_at <= datetime('now')
+        and unixepoch(finished_at, 'subsec') >= unixepoch(started_at, 'subsec')")
+        .scalar::<Option<f64>>().await?.flatten();
+    Ok(longest.map_or(1800, |seconds| {
+        ((seconds / 40.0).ceil() as i64 * 60).max(900)
+    }))
 }
 
 fn inspect_open(mode: Maintenance, content: &[u8], fields: &Value) -> Result<bool, Value> {
@@ -400,5 +456,34 @@ mod tests {
             failure,
             Err(json!({"body": ["The request body contains unsupported top-level keys."]}))
         );
+    }
+
+    #[tokio::test]
+    async fn routine_budget_uses_recent_successful_runs() -> laravel::Result<()> {
+        use laravel::{
+            config::database::{ConnectionConfig, Database},
+            db::DatabaseManager,
+        };
+        let db = DatabaseManager::new(&Database::default(), ".")
+            .connect(ConnectionConfig::new("sqlite::memory:"))?;
+        let mut tx = db.begin().await?;
+        tx.query("create table operations (kind text, status text, state text, started_at text, finished_at text)")
+            .statement()
+            .await?;
+        assert_eq!(routine_budget(&mut tx).await?, 1800);
+        tx.query(r#"insert into operations values
+            ('project.routine', 'succeeded', '{"swamp_run_id":"run"}', datetime('now','-100 seconds'), datetime('now')),
+            ('project.routine', 'failed', '{"swamp_run_id":"run"}', datetime('now','-2000 seconds'), datetime('now')),
+            ('project.routine', 'succeeded', '{}', datetime('now','-2000 seconds'), datetime('now'))"#)
+            .statement().await?;
+        assert_eq!(routine_budget(&mut tx).await?, 900);
+        tx.query(
+            "update operations set started_at = datetime('now','-641 seconds')
+            where status = 'succeeded' and json_extract(state,'$.swamp_run_id') is not null",
+        )
+        .statement()
+        .await?;
+        assert_eq!(routine_budget(&mut tx).await?, 1020);
+        Ok(())
     }
 }
