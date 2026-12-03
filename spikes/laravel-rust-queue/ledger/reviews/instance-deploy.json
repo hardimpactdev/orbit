@@ -1,0 +1,76 @@
+{
+  "schema_version": 1,
+  "slice": "instance-deploy",
+  "provider_instance_id": "claudeAgent",
+  "model": "claude-opus-5-5",
+  "reviewed_revision": "40e91ae841",
+  "review_link": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/thread:delegated-task:command:mcp:b64af9ae-7401-46a3-88dc-5935f0e50372:delegate-task:bfe6ac76-de8d-44e9-bfef-0ded3ef784cf",
+  "review_verdict": "approve_with_conditions",
+  "blockers": [],
+  "conditions": [
+    {
+      "condition": "Refresh the paired Deploy proof for receipt input validation.",
+      "status": "satisfied",
+      "evidence_commit": "d18ec79ca4"
+    },
+    {
+      "condition": "Keep Start admission disabled and record that the ordinary component pair leaves the Conn-owned kept-fleet case unproven.",
+      "status": "satisfied",
+      "evidence_commit": "8293432993"
+    }
+  ],
+  "operations": {
+    "instance.deploy": {
+      "disposition": "proven",
+      "scope": "Manual fast-forward of one development host checkout and one private Project script. The review verified the per-mutation worktree flock, receipt ownership without a database hold, and operation-scoped private material."
+    },
+    "instance.rollback": {
+      "disposition": "proven",
+      "scope": "Retained release on an already converted AppProd Node. The review verified the instance fence, admitted material recheck, and recovery during cancellation."
+    },
+    "instance.start": {
+      "disposition": "in_progress",
+      "scope": "Ordinary stopped-boot components, 14 correlated executor receipts and zero leftovers. Conn-owned kept-fleet admission remains disabled. The host maps 1,000,000 UIDs and GIDs and the converted guest needs 1,165,536."
+    },
+    "instance.server_switch": {
+      "disposition": "proven",
+      "scope": "Running guest pair with the same build and image fingerprint, matching results and an instance lock."
+    },
+    "instance.connection_environment": {
+      "disposition": "proven",
+      "scope": "Stored key pair with endpoint ownership, content references, instance lock and zero leftovers."
+    },
+    "instance.mail_update": {
+      "disposition": "proven",
+      "scope": "Mailpit pair with matching results, instance lock and zero leftovers."
+    },
+    "instance.node_service_detach": {
+      "disposition": "proven",
+      "scope": "Local proxy pair with matching normalized results, instance lock and ACL ownership checks."
+    }
+  },
+  "advisory_findings": [
+    {
+      "operation": "instance.deploy",
+      "finding": "The private script workflow is an operator-staged prerequisite. The Rust admission capability check does not verify its presence before the checkout steps.",
+      "status": "open"
+    },
+    {
+      "operation": "instance.deploy",
+      "finding": "The planner accepts SHA-256 commit IDs before a script and projection that require 40 hexadecimal characters.",
+      "status": "open"
+    },
+    {
+      "operation": "instance.rollback",
+      "finding": "Narrow persisted receipt state before accessing nested offsets.",
+      "status": "addressed",
+      "commit": "489d42955a"
+    },
+    {
+      "operation": "shared",
+      "finding": "The review verified that later shared engine changes preserve the applicable fences and receipt behavior for the four Wave 1 proofs. Those proofs did not require a rerun.",
+      "status": "verified"
+    }
+  ],
+  "secret_handling": "The read-only review found no token, private key or plaintext secret pattern in the seven proof folders."
+}
