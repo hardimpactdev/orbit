@@ -469,6 +469,8 @@ Each clone attached to a Valkey Database server receives its own scoped ACL user
 
 `instance.complete` finishes database fills and Route publication (if deferred), then transitions the clone from `source_resolved` to `active`.
 
+For eligible receipt-bound handovers, Create keeps the Instance hold while the Gateway observes the checkout and store. The handover transaction rechecks the captured runtime and Process definition before binding Complete. See [the Rust development worker](/reference/gateway-engine#rust-development-worker).
+
 ### A clone starts its fleet
 
 Nested-fleet clones start their inner fleet and operator tunnel at boot in parallel with `instance.complete` via the lockless [`instance.fleet`](/reference/gateway-engine#instancefleet) Operation, recording `fleet_ready_at`, `fleet_failed_at`, and `fleet_error_code` on the Instance. Destroying or sleeping the clone cancels an open `instance.fleet` wait.
