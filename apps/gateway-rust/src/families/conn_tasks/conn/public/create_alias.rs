@@ -2,14 +2,14 @@
 use std::{collections::BTreeMap, process::Stdio, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use laravel::{axum::http::StatusCode, crypt::Encrypter, db::AnyTransaction};
+use laravel::{axum::http::StatusCode, db::AnyTransaction};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt as _;
 
 use crate::{
     activity_http::{Answer, active_peer, error, gateway_db},
-    credential_admission::{self, Operation, Replay, Request, project_merge},
+    credential_admission::{self, Operation, Replay, Request},
     families::instance::{
         admission::{default_for_conn, ready_default},
         alias_intents::{
@@ -66,13 +66,6 @@ struct ExistingInstance {
 struct NodeInfo {
     user: String,
     instance_bridge: Option<String>,
-}
-
-#[derive(laravel::db::FromRow)]
-struct SettingRow {
-    key: String,
-    value: String,
-    is_secret: bool,
 }
 
 pub(super) async fn admit_http(
@@ -231,7 +224,7 @@ pub(crate) async fn commit(
         if exists {
             Some(BTreeMap::new())
         } else {
-            match fetch_remote_heads(&db, &project).await? {
+            match fetch_remote_heads(&project).await? {
                 Ok(heads) => Some(heads),
                 Err(answer) => return Ok(answer),
             }
@@ -536,7 +529,7 @@ async fn admit_in_tx(
         server_database = db_plan.server_database;
         server_valkey = db_plan.server_valkey;
 
-        processes = development_unit::capture_for_development(tx, instance_id, true).await?;
+        processes = development_unit::capture_for_development(tx, instance_id).await?;
 
         let seeded = match clone_environment::seed_detailed(
             tx,
@@ -972,7 +965,6 @@ async fn dispatch_refresh_agent_instructions(project_id: i64) {
 }
 
 async fn fetch_remote_heads(
-    db: &laravel::db::AnyConnection,
     project: &ProjectRow,
 ) -> laravel::Result<Result<BTreeMap<String, String>, Answer>> {
     let head_unavailable = || {
@@ -989,31 +981,13 @@ async fn fetch_remote_heads(
     let Some(origin) = project.repository_url.as_deref() else {
         return Ok(Err(head_unavailable()));
     };
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.arg("-c")
-        .arg("core.hooksPath=/dev/null")
-        .arg("-c")
-        .arg("core.fsmonitor=false")
-        .arg("-C")
-        .arg("/");
-    if project.source_access == "github_app" {
-        let Some(token) = mint_github_read_token(db, origin).await? else {
-            return Ok(Err(head_unavailable()));
-        };
-        let encoded = STANDARD.encode(format!("x-access-token:{token}"));
-        cmd.arg("-c").arg(format!(
-            "http.https://github.com/.extraheader=Authorization: Basic {encoded}"
-        ));
-    }
-    cmd.arg("ls-remote")
-        .arg("--heads")
-        .arg("--")
-        .arg(origin)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true);
+    let read = match super::worker_php_json("repository-read", &[project.id.to_string()]).await {
+        Ok(read) if read["origin"] == origin && read["source_access"] == project.source_access => {
+            read
+        }
+        _ => return Ok(Err(head_unavailable())),
+    };
+    let mut cmd = remote_heads_command(origin, read["token"].as_str());
     let Ok(mut child) = cmd.spawn() else {
         return Ok(Err(head_unavailable()));
     };
@@ -1058,96 +1032,37 @@ async fn fetch_remote_heads(
     Ok(Ok(heads))
 }
 
-async fn mint_github_read_token(
-    db: &laravel::db::AnyConnection,
-    origin: &str,
-) -> laravel::Result<Option<String>> {
-    let Some(repo) = project_merge::repository(origin)? else {
-        return Ok(None);
-    };
-    let Some((_, name)) = repo.split_once('/') else {
-        return Ok(None);
-    };
-    let settings = db
-        .query(
-            "select key, value, is_secret from settings
-             where scope_type = 'gateway' and scope_id = 0
-               and key in ('github.app', 'github.app.private_key')",
-        )
-        .select_as::<SettingRow>()
-        .await?;
-    let encrypter = Encrypter::from_config(&laravel::config::config().app)?;
-    let value = |key| -> Option<String> {
-        let setting = settings.iter().find(|s| s.key == key)?;
-        if setting.is_secret {
-            encrypter.decrypt_string(&setting.value).ok()
-        } else if key == "github.app" {
-            Some(setting.value.clone())
-        } else {
-            None
-        }
-    };
-    let app = value("github.app").and_then(|v| serde_json::from_str::<Value>(&v).ok());
-    let Some(app_id) = app
-        .as_ref()
-        .and_then(|app| app["app_id"].as_i64())
-        .filter(|id| *id > 0)
-    else {
-        return Ok(None);
-    };
-    let Some(jwt) =
-        value("github.app.private_key").and_then(|pem| project_merge::app_jwt(app_id, &pem))
-    else {
-        return Ok(None);
-    };
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent("orbit-gateway")
-        .build()?;
-    let install_resp = client
-        .get(format!("https://api.github.com/repos/{repo}/installation"))
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .bearer_auth(&jwt)
-        .send()
-        .await;
-    let Ok(install_resp) = install_resp else {
-        return Ok(None);
-    };
-    if !install_resp.status().is_success() {
-        return Ok(None);
+fn remote_heads_command(origin: &str, token: Option<&str>) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("-c")
+        .arg("core.hooksPath=/dev/null")
+        .arg("-c")
+        .arg("core.fsmonitor=false")
+        .arg("-C")
+        .arg("/");
+    if let Some(token) = token {
+        let encoded = STANDARD.encode(format!("x-access-token:{token}"));
+        cmd.env("GIT_CONFIG_COUNT", "3")
+            .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader")
+            .env(
+                "GIT_CONFIG_VALUE_0",
+                format!("Authorization: Basic {encoded}"),
+            )
+            .env("GIT_CONFIG_KEY_1", "url.https://github.com/.insteadOf")
+            .env("GIT_CONFIG_VALUE_1", "git@github.com:")
+            .env("GIT_CONFIG_KEY_2", "url.https://github.com/.insteadOf")
+            .env("GIT_CONFIG_VALUE_2", "ssh://git@github.com/");
     }
-    let Ok(install_json) = install_resp.json::<Value>().await else {
-        return Ok(None);
-    };
-    let Some(installation) = install_json["id"].as_i64().filter(|id| *id > 0) else {
-        return Ok(None);
-    };
-    let token_resp = client
-        .post(format!(
-            "https://api.github.com/app/installations/{installation}/access_tokens"
-        ))
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .bearer_auth(&jwt)
-        .json(&json!({"repositories": [name], "permissions": {"contents": "read"}}))
-        .send()
-        .await;
-    let Ok(token_resp) = token_resp else {
-        return Ok(None);
-    };
-    if !token_resp.status().is_success() {
-        return Ok(None);
-    }
-    let Ok(token_json) = token_resp.json::<Value>().await else {
-        return Ok(None);
-    };
-    Ok(token_json["token"]
-        .as_str()
-        .filter(|t| !t.is_empty())
-        .map(str::to_owned))
+    cmd.arg("ls-remote")
+        .arg("--heads")
+        .arg("--")
+        .arg(origin)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true);
+    cmd
 }
 
 pub(super) fn unhandled() -> Answer {
@@ -1157,4 +1072,66 @@ pub(super) fn unhandled() -> Answer {
         "The gateway could not complete the request.",
         json!({}),
     )
+}
+
+#[cfg(test)]
+mod git_read_tests {
+    use super::*;
+
+    #[test]
+    fn public_repository_without_installation_gets_an_anonymous_read() {
+        let cmd = remote_heads_command("https://github.com/example/public.git", None);
+        assert_eq!(
+            cmd.as_std().get_args().last().unwrap(),
+            "https://github.com/example/public.git"
+        );
+        assert!(
+            !cmd.as_std()
+                .get_envs()
+                .any(|(key, _)| key == "GIT_CONFIG_VALUE_0")
+        );
+    }
+
+    #[test]
+    fn scoped_read_header_is_only_in_the_child_environment() {
+        let cmd = remote_heads_command("https://github.com/example/private.git", Some("fixture"));
+        let credential = STANDARD.encode("x-access-token:fixture");
+        assert!(
+            !cmd.as_std()
+                .get_args()
+                .any(|arg| arg.to_string_lossy().contains(&credential))
+        );
+        let env: BTreeMap<_, _> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?, v?.to_str()?)))
+            .collect();
+        assert_eq!(
+            env["GIT_CONFIG_KEY_0"],
+            "http.https://github.com/.extraheader"
+        );
+        assert!(env["GIT_CONFIG_VALUE_0"] == format!("Authorization: Basic {credential}"));
+    }
+
+    #[test]
+    fn git_resolves_both_authenticated_ssh_origins_over_https() {
+        for origin in [
+            "git@github.com:example/private.git",
+            "ssh://git@github.com/example/private.git",
+        ] {
+            let cmd = remote_heads_command(origin, Some("fixture"));
+            let output = std::process::Command::new("git")
+                .env_clear()
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .envs(cmd.as_std().get_envs().filter_map(|(k, v)| Some((k, v?))))
+                .args(["ls-remote", "--get-url", "--", origin])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(
+                std::str::from_utf8(&output.stdout).unwrap().trim(),
+                "https://github.com/example/private.git"
+            );
+        }
+    }
 }

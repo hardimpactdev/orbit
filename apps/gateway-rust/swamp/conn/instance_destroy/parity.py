@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
+import time
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -247,7 +248,33 @@ def frames(path):
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 
-if mode == "capture":
+if mode == "busy":
+    target = fixture["standalone"][owner]["instance_id"]
+    key = str(uuid.uuid4())
+    st, reply, _ = http_req("POST", f"/api/v1/conn/instances/{target}/destroy",
+                            {"acknowledge_unsaved": True}, {"Idempotency-Key": key})
+    assert st == 409 and reply["error"]["code"] == "operation.target_busy", (owner, "busy-sync", st)
+    assert db.execute("select status, failed_step, error_code from schedules where target_type='instance' and target_id=?",
+                      (target,)).fetchall() == [("active", None, None)], (owner, "busy-sync schedule was touched")
+    assert not db.execute("select 1 from operations where idempotency_key=?", (key,)).fetchone()
+    print("conn-destroy-busy-sync=matched")
+
+elif mode == "deleted":
+    case = json.loads((capture / "cases.json").read_text())["sa_destroy"]
+    target = case["instance_id"]
+    assert not db.execute("select 1 from instances where id=?", (target,)).fetchone()
+    path = f"/api/v1/conn/instances/{target}/destroy"
+    for peer, expected in [(None, 202), ("10.45.0.241", 403)]:
+        st, reply, _ = http_req("POST", path, {"acknowledge_unsaved": True},
+                                {"Idempotency-Key": case["key"]}, source_ip=peer)
+        assert st == expected, (owner, "replay-after-delete", st)
+        if expected == 202:
+            assert reply["data"]["id"] == case["op"] and reply["data"]["status"] == "succeeded"
+        else:
+            assert reply["error"]["code"] == "node_access.required"
+    print("conn-destroy-replay-after-delete=matched")
+
+elif mode == "capture":
     sa = fixture["standalone"]
     cl = fixture["clustered"]
     cases = {}
@@ -318,6 +345,12 @@ if mode == "capture":
         {"instance_id": cl_target, "Idempotency-Key": cl_key, "acknowledge_unsaved": True},
     )
     cl_op = (mcp_cl.get("operation") or mcp_cl["data"])["id"]
+    pred = cl[owner]["pred_id"]
+    start = db.execute("select status, lock_key, finished_at, cancel_requested_at from operations where id=?", (pred,)).fetchone()
+    assert start[:3] == ("running", f"instance:{cl_target}", None) and start[3], (owner, "starting-predecessor", start)
+    assert db.execute("select 1 from route_publication_holds where operation_id=?", (pred,)).fetchone()
+    assert db.execute("select status,json_extract(input,'$.after_operation_id') from operations where id=?", (cl_op,)).fetchone() == ("waiting", pred)
+    print("conn-destroy-starting-predecessor=matched")
     cases["cl_destroy"] = {
         "op": cl_op,
         "req_id": cl_req,
@@ -346,6 +379,17 @@ if mode == "capture":
         assert st_c == 409 and cerr["error"]["code"] == "operation.idempotency_conflict", ("php->rust conflict", st_c, cerr)
         print("conn-destroy-two-owners-php-to-rust=matched")
 
+    # The Rust outbox drains in batches. Keep the subscriber connected until
+    # both cancellation updates actually arrive, including the last admission.
+    pending = {pred_info["pred_id"], cl[owner]["pred_id"]}
+    until = time.monotonic() + 30
+    while pending and time.monotonic() < until:
+        for frame in frames(capture / "frames.jsonl"):
+            if frame["event"] == "operation.updated" and frame["channel"] == "private-orbit":
+                pending.discard(json.loads(frame["data"])["id"])
+        if pending:
+            time.sleep(0.1)
+    assert not pending, (owner, "missing predecessor updates", pending)
     (capture / "cases.json").write_text(json.dumps(cases))
 
 elif mode == "outage":
@@ -450,6 +494,12 @@ elif mode == "compare":
 
     batches = {}
     for leg, leg_cases in (("php", php_cases), ("rust", rust_cases)):
+        for predecessor, status in [(leg_cases["sa_pred_destroy"]["pred_id"], "cancelled"),
+                                    (fixture["clustered"][leg]["pred_id"], "running")]:
+            updates = [json.loads(frame["data"])["data"] for frame in frames(root / leg / "frames.jsonl")
+                       if frame["event"] == "operation.updated" and frame["channel"] == "private-orbit"
+                       and json.loads(frame["data"])["id"] == predecessor]
+            assert [(u["status"], u["sequence"]) for u in updates] == [(status, 2)], (leg, predecessor, updates)
         watched_ops = {leg_cases["sa_destroy"]["op"]: "sa_destroy"}
         watched_reqs = {leg_cases["sa_destroy"]["req_id"]: "sa_destroy"}
         batch = []

@@ -51,20 +51,18 @@ pub(super) async fn admit_http(
         return Ok(super::missing());
     };
     let db = gateway_db()?;
-    // ServingNode::InstanceOwning runs before StartsOperation and FormRequest:
-    // if the Instance exists, refuse unauthorized peers first; if missing, continue to key & validation.
-    if let Some(serving) = db
-        .query(
-            "select n.id, n.name from instances i join nodes n on n.id = i.node_id where i.id = ?",
-        )
-        .bind(instance_id)
-        .select_one_as::<NodeRow>()
-        .await?
-    {
-        *subject = Some(("instance", instance_id, Some(serving.id)));
-        if !allows_serving(caller.id, serving.id).await? {
-            return Ok(super::denied(&caller, Some(&serving)));
-        }
+    let Some(serving) = serving_node(
+        &db,
+        instance_id,
+        headers.get("idempotency-key").and_then(|v| v.to_str().ok()),
+    )
+    .await?
+    else {
+        return Ok(super::missing());
+    };
+    *subject = Some(("instance", instance_id, Some(serving.id)));
+    if !allows_serving(caller.id, serving.id).await? {
+        return Ok(super::denied(&caller, Some(&serving)));
     }
     let body = match request.body() {
         Ok(body) => body,
@@ -204,13 +202,8 @@ pub(crate) async fn commit(
         ));
     }
 
-    // Load instance before replay (matching Controller::destroy findOrFail -> Action::execute -> replay).
-    let Some(pre_row) = load_destroy_row_conn(&db, instance_id).await? else {
+    let Some(serving) = serving_node(&db, instance_id, Some(&replay.key)).await? else {
         return Ok(super::missing());
-    };
-    let serving = NodeRow {
-        id: pre_row.node_id,
-        name: pre_row.node_name.clone(),
     };
     if !allows_serving(actor.id, serving.id).await? {
         return Ok(super::denied(&actor, Some(&serving)));
@@ -228,6 +221,10 @@ pub(crate) async fn commit(
         }
         rtx.rollback().await?;
     }
+
+    let Some(pre_row) = load_destroy_row_conn(&db, instance_id).await? else {
+        return Ok(super::missing());
+    };
 
     if pre_row.name == "default" {
         return Ok(error(
@@ -248,7 +245,7 @@ pub(crate) async fn commit(
 
     // Live workspace read when caller did not acknowledge unsaved work.
     if !acknowledge_unsaved {
-        let work = worker_php_json("conn-work-state", &[instance_id.to_string()]).await?;
+        let work = super::worker_php_json("conn-work-state", &[instance_id.to_string()]).await?;
         if work["state"].as_str() != Some("clean") {
             return Ok(error(
                 StatusCode::CONFLICT,
@@ -293,7 +290,7 @@ pub(crate) async fn commit(
             })
         });
         if has_pgsql_dbs {
-            let check = worker_php_json(
+            let check = super::worker_php_json(
                 "check-replication-slots",
                 &[json!({"direct_destroy": {"database": snap}}).to_string()],
             )
@@ -319,145 +316,138 @@ pub(crate) async fn commit(
         }
     }
 
-    let has_swamp_schedules = db
-        .query(
-            "select 1 from schedules
-             where target_type in ('instance','App\\Models\\Instance')
-               and target_id=? and trigger='swamp' limit 1",
-        )
-        .bind(instance_id)
-        .scalar::<i64>()
-        .await?
-        .is_some();
-    if has_swamp_schedules {
-        deadline.check()?;
-        let _ = worker_php_json("remove-instance-schedules", &[instance_id.to_string()]).await?;
-    }
-
     let prepared = route::prepare_contributions(&db, pre_row.node_id).await?;
 
     // Transactional admission
     let _writer = crate::engine::WRITER.lock().await;
-    let mut tx = db.begin().await?;
-    tx.query("update instances set id = id where 0")
-        .statement()
-        .await?;
+    // NativeSchedules updates the Schedule using a separate SQLite connection. Dry-run
+    // the admission under the writer reservation, release it for PHP, then recheck.
+    let mut schedules_removed = false;
+    loop {
+        let mut tx = db.begin().await?;
+        tx.query("update instances set id = id where 0")
+            .statement()
+            .await?;
 
-    if let Some(answer) =
-        replay_operation_answer(&mut tx, KIND, &replay.key, &replay.fingerprint, request_id).await?
-    {
-        tx.rollback().await?;
-        return Ok(answer);
-    }
+        if let Some(answer) =
+            replay_operation_answer(&mut tx, KIND, &replay.key, &replay.fingerprint, request_id)
+                .await?
+        {
+            tx.rollback().await?;
+            return Ok(answer);
+        }
 
-    let Some(row) = load_destroy_row_tx(&mut tx, instance_id).await? else {
-        tx.rollback().await?;
-        return Ok(super::missing());
-    };
-    let serving = NodeRow {
-        id: row.node_id,
-        name: row.node_name.clone(),
-    };
-    if !allows_serving(actor.id, serving.id).await? {
-        tx.rollback().await?;
-        return Ok(super::denied(&actor, Some(&serving)));
-    }
-    if row.name == "default" {
-        tx.rollback().await?;
-        return Ok(error(
-            StatusCode::CONFLICT,
-            "instance.default_protected",
-            "The default Instance cannot be removed from Conn.",
-            json!([]),
-        ));
-    }
-    if !row.has_runtime {
-        tx.rollback().await?;
-        return Ok(error(
-            StatusCode::CONFLICT,
-            "instance.not_container",
-            "Conn removes only container Instances.",
-            json!([]),
-        ));
-    }
-    if let Some(answer) = check_fences_and_availability(&mut tx, &row).await? {
-        tx.rollback().await?;
-        return Ok(answer);
-    }
+        let Some(row) = load_destroy_row_tx(&mut tx, instance_id).await? else {
+            tx.rollback().await?;
+            return Ok(super::missing());
+        };
+        let serving = NodeRow {
+            id: row.node_id,
+            name: row.node_name.clone(),
+        };
+        if !allows_serving(actor.id, serving.id).await? {
+            tx.rollback().await?;
+            return Ok(super::denied(&actor, Some(&serving)));
+        }
+        if row.name == "default" {
+            tx.rollback().await?;
+            return Ok(error(
+                StatusCode::CONFLICT,
+                "instance.default_protected",
+                "The default Instance cannot be removed from Conn.",
+                json!([]),
+            ));
+        }
+        if !row.has_runtime {
+            tx.rollback().await?;
+            return Ok(error(
+                StatusCode::CONFLICT,
+                "instance.not_container",
+                "Conn removes only container Instances.",
+                json!([]),
+            ));
+        }
+        if let Some(answer) = check_fences_and_availability(&mut tx, &row).await? {
+            tx.rollback().await?;
+            return Ok(answer);
+        }
 
-    let after_op = destruction::predecessor(&mut tx, row.id).await?;
+        let remove_schedules = !schedules_removed
+            && tx
+                .query(
+                    "select 1 from schedules
+             where target_type in ('instance','App\\Models\\Instance')
+               and target_id=? and trigger='swamp' limit 1",
+                )
+                .bind(instance_id)
+                .scalar::<i64>()
+                .await?
+                .is_some();
+        let after_op = destruction::predecessor(&mut tx, row.id).await?;
 
-    let mut post_commit_cancel: Option<i64> = None;
-    let op_id = if row.status == "removing" {
-        let saved = match load_retained_intent(&mut tx, &row, after_op).await? {
-            Ok(intent) => intent,
-            Err(answer) => {
-                tx.rollback().await?;
-                return Ok(answer);
+        let intent = if row.status == "removing" {
+            match load_retained_intent(&mut tx, &row, after_op).await? {
+                Ok(intent) => intent,
+                Err(answer) => return Ok(answer),
+            }
+        } else {
+            match build_fresh_destroy(&mut tx, &row, after_op, &prepared).await? {
+                Ok((envelope, capture)) => native_destroy::intent(envelope, capture)?,
+                Err(answer) => return Ok(answer),
             }
         };
         if let Some(answer) =
             crate::families::instance::alias_intents::refuse_beside_engine_route_write(
-                &mut tx, &saved,
+                &mut tx, &intent,
             )
             .await?
         {
-            tx.rollback().await?;
             return Ok(answer);
         }
-        if let Some(pred) = after_op {
-            post_commit_cancel = cancel_predecessor_in_tx(&mut tx, pred).await?;
-        }
-        destruction::record_prepared(
+        let wake = if let Some(pred) = after_op {
+            match super::cancel::predecessor(&mut tx, pred, request_id).await? {
+                Ok(wake) => wake.map(|wake| (pred, wake)),
+                Err(answer) => return Ok(answer),
+            }
+        } else {
+            None
+        };
+        let op_id = destruction::record_prepared(
             &mut tx,
-            &saved,
+            &intent,
             actor.id,
             request_id,
             &replay.key,
             &replay.fingerprint,
         )
-        .await?
-    } else {
-        let (envelope, capture) =
-            match build_fresh_destroy(&mut tx, &row, after_op, &prepared).await? {
-                Ok(built) => built,
-                Err(answer) => {
-                    tx.rollback().await?;
-                    return Ok(answer);
-                }
-            };
-        let assembled = native_destroy::intent(envelope, capture)?;
-        if let Some(answer) =
-            crate::families::instance::alias_intents::refuse_beside_engine_route_write(
-                &mut tx, &assembled,
-            )
-            .await?
-        {
+        .await?;
+        if remove_schedules {
             tx.rollback().await?;
-            return Ok(answer);
+            deadline.check()?;
+            super::worker_php_json("remove-instance-schedules", &[instance_id.to_string()]).await?;
+            schedules_removed = true;
+            continue;
         }
-        if let Some(pred) = after_op {
-            post_commit_cancel = cancel_predecessor_in_tx(&mut tx, pred).await?;
+        let answer = accepted_operation(&mut tx, op_id, false, request_id).await?;
+        deadline.commit(tx).await?;
+
+        if let Some((id, wake)) = wake {
+            super::cancel::publish_wake(id, wake).await;
         }
-        destruction::record_prepared(
-            &mut tx,
-            &assembled,
-            actor.id,
-            request_id,
-            &replay.key,
-            &replay.fingerprint,
-        )
-        .await?
-    };
-
-    let answer = accepted_operation(&mut tx, op_id, false, request_id).await?;
-    deadline.commit(tx).await?;
-
-    if let Some(cancel_id) = post_commit_cancel {
-        let _ = worker_php_json("cancel-operation", &[cancel_id.to_string()]).await;
+        return Ok(answer);
     }
+}
 
-    Ok(answer)
+async fn serving_node(
+    db: &laravel::db::AnyConnection,
+    instance: i64,
+    key: Option<&str>,
+) -> laravel::Result<Option<NodeRow>> {
+    db.query("select id, name from nodes where id = coalesce(
+        (select node_id from instances where id = ?),
+        (select node_id from operations where kind = 'instance.destroy' and idempotency_key = ?
+         and target_type = 'instance' and target_id = ? and json_extract(input,'$.instance_id') = ?))")
+        .bind(instance).bind(key).bind(instance).bind(instance).select_one_as().await
 }
 
 async fn check_fences_and_availability(
@@ -468,7 +458,7 @@ async fn check_fences_and_availability(
     // Sync hold
     if tx
         .query(
-            "select id from operations where kind='task.sync'
+            "select id from operations where kind='tasks.sync'
              and status not in ('succeeded','failed','cancelled','interrupted')
              and lock_key=? limit 1",
         )
@@ -1080,76 +1070,6 @@ async fn collect_routes(
     Ok(Ok((primary, additional_ids, additional_routes, all_ids)))
 }
 
-async fn cancel_predecessor_in_tx(
-    tx: &mut AnyTransaction<'_>,
-    op_id: i64,
-) -> laravel::Result<Option<i64>> {
-    #[derive(laravel::db::FromRow)]
-    struct Pred {
-        status: String,
-        state: Option<String>,
-    }
-    let Some(pred) = tx
-        .query("select status,state from operations where id=?")
-        .bind(op_id)
-        .select_one_as::<Pred>()
-        .await?
-    else {
-        return Ok(None);
-    };
-    if matches!(
-        pred.status.as_str(),
-        "succeeded" | "failed" | "cancelled" | "interrupted"
-    ) {
-        return Ok(None);
-    }
-    let state: Value = pred
-        .state
-        .as_deref()
-        .and_then(|raw| serde_json::from_str(raw).ok())
-        .unwrap_or(Value::Null);
-    let now = crate::engine::now();
-    if state["swamp_run_id"].as_str().is_none() {
-        // Queued / waiting predecessor with no Swamp run: cancel synchronously right here.
-        tx.query(
-            "update operations set status='cancelled',lock_key=null,
-                cancel_requested_at=coalesce(cancel_requested_at,?),
-                finished_at=coalesce(finished_at,?),
-                sequence=sequence+1,updated_at=? where id=?",
-        )
-        .bind(&now)
-        .bind(&now)
-        .bind(&now)
-        .bind(op_id)
-        .statement()
-        .await?;
-        tx.query("delete from route_publication_holds where operation_id=?")
-            .bind(op_id)
-            .statement()
-            .await?;
-        tx.query("delete from route_withdrawal_holds where operation_id=?")
-            .bind(op_id)
-            .statement()
-            .await?;
-        tx.query("delete from rust_firewall_starts where operation_id=?")
-            .bind(op_id)
-            .statement()
-            .await?;
-        return Ok(None);
-    }
-    // Bound to a Swamp run: mark cancel_requested_at in transaction, cancel after commit.
-    tx.query(
-        "update operations set cancel_requested_at=coalesce(cancel_requested_at,?),
-            sequence=sequence+1,updated_at=? where id=?",
-    )
-    .bind(&now)
-    .bind(&now)
-    .bind(op_id)
-    .statement()
-    .await?;
-    Ok(Some(op_id))
-}
-
 async fn teardown_digest_for(
     tx: &mut AnyTransaction<'_>,
     project_id: i64,
@@ -1265,31 +1185,6 @@ const DESTROY_ROW_SQL: &str = "select
      join projects p on p.id=i.project_id
      join nodes n on n.id=i.node_id
      where i.id=?";
-
-async fn worker_php_json(command: &str, args: &[String]) -> laravel::Result<Value> {
-    let provider = std::env::var("ORBIT_RUST_CADDY_PROVIDER")
-        .ok()
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| laravel::abort_with(503, "conn.gateway_unavailable"))?;
-    let php = std::env::var("ORBIT_RUST_CADDY_PHP")
-        .ok()
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "php".to_owned());
-    let mut cmd = tokio::process::Command::new(php);
-    cmd.kill_on_drop(true).arg(&provider).arg(command);
-    for arg in args {
-        cmd.arg(arg);
-    }
-    let output = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
-        .await
-        .map_err(|_| laravel::abort_with(503, "conn.gateway_unavailable"))?
-        .map_err(|_| laravel::abort_with(503, "conn.gateway_unavailable"))?;
-    if !output.status.success() {
-        return Err(laravel::abort_with(503, "conn.gateway_unavailable"));
-    }
-    serde_json::from_slice(&output.stdout)
-        .map_err(|_| laravel::abort_with(503, "conn.gateway_unavailable"))
-}
 
 fn gateway_unavailable() -> Answer {
     error(

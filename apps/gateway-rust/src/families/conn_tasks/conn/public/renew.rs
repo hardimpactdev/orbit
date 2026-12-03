@@ -153,6 +153,17 @@ pub(super) async fn admit_http(
             return Ok(answer);
         }
     }
+    if headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|media| media.contains("/json") || media.contains("+json"))
+        && !valid_json_body(body)
+    {
+        return Ok(crate::public_http::validation_error(
+            "body",
+            "The request body must be a valid JSON object.",
+        ));
+    }
     Ok(credential_admission::send(&Request {
         request_id: request_id.to_owned(),
         caller: caller.id,
@@ -502,6 +513,45 @@ async fn load_instance_and_runtime(
     Ok(Ok((instance, runtime)))
 }
 
+/// PHP accepts empty input and validates JSON syntax with a maximum nesting
+/// depth of 511. Numbers need no machine representation for this command.
+fn valid_json_body(body: &[u8]) -> bool {
+    if body
+        .iter()
+        .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0 | 0x0b))
+    {
+        return true;
+    }
+    let Ok(raw) = serde_json::from_slice::<&serde_json::value::RawValue>(body) else {
+        return false;
+    };
+    let mut bytes = raw.get().as_bytes();
+    let mut depth = 0;
+    while let Some((&byte, rest)) = bytes.split_first() {
+        match byte {
+            b'"' => {
+                // RawValue checks string syntax. Decoding also checks UTF-16 surrogate pairs.
+                let mut string = serde_json::Deserializer::from_slice(bytes).into_iter::<String>();
+                if !matches!(string.next(), Some(Ok(_))) {
+                    return false;
+                }
+                bytes = &bytes[string.byte_offset()..];
+                continue;
+            }
+            b'[' | b'{' => {
+                depth += 1;
+                if depth == 512 {
+                    return false;
+                }
+            }
+            b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+        bytes = rest;
+    }
+    true
+}
+
 fn receipt_plan_enabled() -> bool {
     crate::var("ORBIT_RUST_RECEIPT_PLANS", "")
         .split(',')
@@ -702,4 +752,18 @@ pub(super) fn unhandled() -> Answer {
         "An unexpected error occurred.",
         json!({}),
     )
+}
+
+#[cfg(test)]
+mod json_tests {
+    use super::valid_json_body;
+
+    #[test]
+    fn validates_syntax_without_narrowing_phps_number_and_depth_limits() {
+        let nested = |n| format!("{}1e9999{}", "[".repeat(n), "]".repeat(n));
+        assert!(valid_json_body(nested(511).as_bytes()));
+        assert!(!valid_json_body(nested(512).as_bytes()));
+        assert!(valid_json_body(br#"{"escaped":"[\"\ud83d\ude00"}"#));
+        assert!(!valid_json_body(br#"{"unpaired":"\ud800"}"#));
+    }
 }

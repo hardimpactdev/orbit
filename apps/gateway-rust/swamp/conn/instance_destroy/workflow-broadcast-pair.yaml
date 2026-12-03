@@ -21,6 +21,9 @@ jobs:
           expr: >-
             steps.capture.outputs.stdout.contains("conn-destroy-two-owners-php-to-rust=matched") &&
             steps.capture.outputs.stdout.contains("conn-destroy-backend-outage=matched") &&
+            steps.capture.outputs.stdout.contains("conn-destroy-busy-sync=matched") &&
+            steps.capture.outputs.stdout.contains("conn-destroy-starting-predecessor=matched") &&
+            steps.capture.outputs.stdout.contains("conn-destroy-replay-after-delete=matched") &&
             steps.capture.outputs.stdout.contains("conn-destroy-switchback=matched") &&
             steps.capture.outputs.stdout.contains("conn-destroy-peer-and-validation=matched") &&
             steps.capture.outputs.stdout.contains("conn-destroy-topologies-parity=matched") &&

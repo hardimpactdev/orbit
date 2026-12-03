@@ -1,0 +1,46 @@
+{
+  "candidate_binary_sha256": "dbb27414bffcded71f812d277fec32277c668f9859a247960cd562a9a222cfa2",
+  "runner": "nested-gateway",
+  "runs": [
+    {
+      "kind": "instance.create",
+      "workflow": "gateway-conn-instance-aliases-broadcast-parity",
+      "run_id": "31bdfcd7-c1ef-4821-bcea-cade7c9ea79e",
+      "started_at": "2026-12-03T23:26:52.612Z",
+      "finished_at": "2026-12-03T23:27:22.712Z",
+      "job": "compare",
+      "assertion": "verdict",
+      "expected": "succeeded",
+      "observed": "succeeded",
+      "scope": "Conn clone admission over HTTP and MCP, keyed retry, malformed input, Route capture and Reverb."
+    },
+    {
+      "kind": "instance.destroy",
+      "workflow": "gateway-conn-instance-destroy-broadcast-parity",
+      "run_id": "35e28ced-0708-4d62-9615-20343729347d",
+      "started_at": "2026-12-03T23:31:05.587Z",
+      "finished_at": "2026-12-03T23:31:41.917Z",
+      "job": "compare",
+      "assertion": "verdict",
+      "expected": "succeeded",
+      "observed": "succeeded",
+      "scope": "Conn destroy admission with a sync-fenced Schedule, queued and starting predecessors, Reverb updates and authorized replay after terminal projection deleted the Instance."
+    },
+    {
+      "kind": "conn.environment_renew",
+      "workflow": "gateway-conn-environment-renew-broadcast-parity",
+      "run_id": "fa134e3e-b82b-4b19-87f7-74225ae2b1e3",
+      "started_at": "2026-12-03T23:27:57.635Z",
+      "finished_at": "2026-12-03T23:28:17.045Z",
+      "job": "compare",
+      "assertion": "verdict",
+      "expected": "succeeded",
+      "observed": "succeeded",
+      "scope": "Conn renewal admission for both container servers, malformed JSON rejection with no Operation, keyed retry, outage and switchback."
+    }
+  ],
+  "cleanup": {
+    "fixture_projects_remaining": 0
+  },
+  "projection": "The replay fixture applies ProjectDirectInstanceDestroyAction and marks the admitted Operation succeeded before retrying HTTP with its original key."
+}

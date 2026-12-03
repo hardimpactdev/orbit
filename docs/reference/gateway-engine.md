@@ -169,6 +169,8 @@ The `conn` family switch sends held-session requests to Rust. The private creden
 
 Enabling the `conn` family sends `conn:instance:create`, `conn:instance:destroy` and `conn:environment:renew` to Rust through the ordinary Gateway and MCP routes. Send the clone name and branch or the destroy consent in the JSON body. Multipart requests are refused. The public listener records Activity and passes the Gateway's remaining admission time to the private worker, which checks the cutoff before committing. A keyed retry keeps its Operation identity when the route switches between PHP and Rust.
 
+Branch lookup uses the Project’s repository read access. Destroy checks the Instance fences and prepares the removal before it stops native Schedules. A predecessor whose Swamp start is in flight keeps its lock until settlement. After the Instance row is deleted, the destroy receipt identifies the serving Node for access checks and keyed replay. Renewal rejects malformed JSON before it admits an Operation.
+
 ## Conn environment restart
 
 The development receipt plan for `conn.environment_restart` binds to the admitted Instance lock. It reads the container state, machine-info digest and invocation-bound service membership before publishing the guarded restart. A missing receipt keeps the order identity and lock for recovery. After a confirmed replacement invocation, the engine schedules up to 21 signed label reads and PHP projects the terminal result through the existing Conn contract. [Conn restart](/reference/conn#restart-for-the-machine-name)

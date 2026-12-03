@@ -40,6 +40,9 @@ capture_destroy_leg() {
     done
     test -e "$capture/subscribed-private-orbit"
     test -e "$capture/unauthorized-denied"
+    as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" "$destroy_proof/fixture.php" fence "$fixture" "$leg"
+    python3 "$destroy_proof/parity.py" busy "$proof" "$address" "$leg"
+    as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" "$destroy_proof/fixture.php" unfence "$fixture" "$leg"
     python3 "$destroy_proof/parity.py" capture "$proof" "$address" "$leg"
     as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" "$destroy_proof/fixture.php" clear-holds "$fixture"
     sleep 2
@@ -71,3 +74,9 @@ for line in sys.stdin:
 ' >"$proof/publishers"
 
 python3 "$destroy_proof/parity.py" compare "$proof" "$address" php
+
+for leg in php rust; do
+    select_owner "$leg"
+    as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" "$destroy_proof/fixture.php" project "$fixture" "$leg"
+    python3 "$destroy_proof/parity.py" deleted "$proof" "$address" "$leg"
+done

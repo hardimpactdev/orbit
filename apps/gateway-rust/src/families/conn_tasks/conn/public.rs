@@ -1,7 +1,6 @@
 mod cancel;
 mod cancel_create;
 mod cleanup;
-mod complete_alias;
 pub(crate) mod create_alias;
 pub(crate) mod destroy_alias;
 pub(crate) mod development_unit;
@@ -14,7 +13,7 @@ pub(crate) mod relay;
 pub(crate) mod renew;
 
 use laravel::axum::http::StatusCode;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::activity_http::{Answer, NodeRow, allows_serving, error, gateway_db};
 
@@ -113,4 +112,29 @@ fn missing() -> Answer {
         "Resource not found.",
         json!({}),
     )
+}
+
+async fn worker_php_json(command: &str, args: &[String]) -> laravel::Result<Value> {
+    let provider = std::env::var("ORBIT_RUST_CADDY_PROVIDER")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| laravel::abort_with(503, "conn.gateway_unavailable"))?;
+    let php = std::env::var("ORBIT_RUST_CADDY_PHP")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "php".to_owned());
+    let mut cmd = tokio::process::Command::new(php);
+    cmd.kill_on_drop(true).arg(&provider).arg(command);
+    for arg in args {
+        cmd.arg(arg);
+    }
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
+        .await
+        .map_err(|_| laravel::abort_with(503, "conn.gateway_unavailable"))?
+        .map_err(|_| laravel::abort_with(503, "conn.gateway_unavailable"))?;
+    if !output.status.success() {
+        return Err(laravel::abort_with(503, "conn.gateway_unavailable"));
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|_| laravel::abort_with(503, "conn.gateway_unavailable"))
 }

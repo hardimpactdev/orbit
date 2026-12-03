@@ -2,10 +2,10 @@
 
 declare(strict_types=1);
 
-use App\Actions\Operations\CancelOperationAction;
 use App\Domain\Broadcasting\RealtimeConnection;
 use App\Domain\Broadcasting\RealtimeConnectionData;
 use App\Domain\GatewayReleases\GatewayReleaseLayout;
+use App\Domain\GitHub\RepositoryReadAccess;
 use App\Domain\Instances\InstanceDestroyReplicationSlots;
 use App\Domain\Instances\InstanceFolderPlan;
 use App\Domain\Operations\NodeWorkAdmission;
@@ -19,14 +19,13 @@ use App\Infrastructure\MachineSoftware\CurrentRecipe;
 use App\Jobs\Instances\RefreshDefaultAgentInstructions;
 use App\Models\Instance;
 use App\Models\Node;
-use App\Models\Operation;
 use App\Models\Project;
 use Illuminate\Contracts\Console\Kernel;
 use Orbit\Extensions\Conn\Domain\ConnInstanceWorkState;
 
 try {
     $command = $argv[1] ?? '';
-    if (! in_array($command, ['serve', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions', 'dns-contributions', 'node-work-waits', 'agent-instructions-digest', 'refresh-agent-instructions', 'conn-work-state', 'check-replication-slots', 'remove-instance-schedules', 'cancel-operation', 'conn-renewal-binary'], true)) {
+    if (! in_array($command, ['serve', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions', 'dns-contributions', 'node-work-waits', 'agent-instructions-digest', 'refresh-agent-instructions', 'conn-work-state', 'check-replication-slots', 'remove-instance-schedules', 'repository-read', 'conn-renewal-binary'], true)) {
         throw new RuntimeException('Invalid Rust Gateway service command.');
     }
 
@@ -101,16 +100,12 @@ try {
         exit(0);
     }
 
-    if ($command === 'cancel-operation') {
-        $id = filter_var($argv[2] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
-        if (count($argv) !== 3 || $id === false) {
-            throw new RuntimeException('An admitted Operation ID is required.');
-        }
-        $operation = Operation::query()->find($id);
-        if ($operation !== null && ! $operation->status->terminal()) {
-            $app->make(CancelOperationAction::class)->execute($operation);
-        }
-        echo json_encode(['cancelled' => true], JSON_THROW_ON_ERROR);
+    if ($command === 'repository-read') {
+        $project = Project::query()->findOrFail((int) ($argv[2] ?? 0));
+        $origin = $project->repositoryUrl();
+        $read = $app->make(RepositoryReadAccess::class)->for($origin, $project->source_access);
+        echo json_encode(['origin' => $origin, 'source_access' => $project->source_access->value,
+            'token' => $read->githubToken()], JSON_THROW_ON_ERROR);
         exit(0);
     }
 

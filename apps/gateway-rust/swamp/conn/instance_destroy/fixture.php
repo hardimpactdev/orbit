@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use App\Actions\Instances\ProjectDirectInstanceDestroyAction;
 use App\Models\Cluster;
 use App\Models\DatabaseConnection;
 use App\Models\DatabaseConnectionTarget;
@@ -11,6 +12,7 @@ use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Project;
 use App\Models\Route;
+use App\Models\Schedule;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
@@ -24,6 +26,38 @@ $mode = $argv[1];
 $file = $argv[2];
 
 $switch = static fn () => DB::table('settings')->where('scope_type', 'gateway')->where('scope_id', 0)->where('key', 'extension.conn.enabled');
+
+if (in_array($mode, ['fence', 'unfence', 'project'], true)) {
+    $fixture = json_decode((string) file_get_contents($file), true, flags: JSON_THROW_ON_ERROR);
+    $leg = $argv[3];
+    $instance = Instance::query()->findOrFail($fixture['standalone'][$leg]['instance_id']);
+    if ($mode === 'fence') {
+        Operation::withoutEvents(static fn () => Operation::query()->create([
+            'kind' => 'tasks.sync', 'operation_version' => 1, 'child_versions' => [],
+            'target_type' => 'instance', 'target_id' => $instance->id, 'node_id' => $instance->node_id,
+            'lock_key' => 'instance:'.$instance->id, 'status' => 'running', 'sequence' => 1, 'attempts' => 1,
+            'input' => ['instance_id' => $instance->id], 'state' => [],
+        ]));
+        Schedule::withoutEvents(static fn () => Schedule::query()->create([
+            'id' => (string) Str::uuid(), 'target_type' => 'instance', 'target_id' => $instance->id, 'host_node_id' => $instance->node_id,
+            'name' => 'nightly', 'calendar' => '*-*-* 03:00:00', 'command' => 'true', 'timeout_seconds' => 60,
+            'desired_timer_state' => 'enabled', 'status' => 'active', 'trigger' => 'swamp', 'swamp_workflow_id' => (string) Str::uuid(),
+        ]));
+        $pred = $fixture['clustered'][$leg]['pred_id'];
+        DB::table('route_publication_holds')->insert(['node_id' => $fixture['clustered']['dev_node_id'],
+            'operation_id' => $pred, 'created_at' => now(), 'lease_until' => null]);
+    } elseif ($mode === 'unfence') {
+        Operation::query()->where('kind', 'tasks.sync')->where('lock_key', 'instance:'.$instance->id)->delete();
+        Schedule::query()->where('target_type', 'instance')->where('target_id', $instance->id)->delete();
+    } else {
+        $op = Operation::query()->where('kind', 'instance.destroy')->where('target_type', 'instance')
+            ->where('target_id', $instance->id)->sole();
+        app(ProjectDirectInstanceDestroyAction::class)->execute($op->input, []);
+        $op->update(['status' => 'succeeded', 'finished_at' => now(), 'lock_key' => null]);
+    }
+
+    return;
+}
 
 if ($mode === 'clear-holds') {
     $fixture = json_decode((string) file_get_contents($file), true, flags: JSON_THROW_ON_ERROR);
@@ -52,7 +86,9 @@ if ($mode === 'cleanup') {
     DB::transaction(static function () use ($fixture, $switch): void {
         $projectIds = [$fixture['standalone']['project_id'], $fixture['clustered']['project_id']];
         $instanceIds = Instance::query()->whereIn('project_id', $projectIds)->pluck('id')->all();
+        $instanceIds = array_unique([...$instanceIds, $fixture['standalone']['php']['instance_id'], $fixture['standalone']['rust']['instance_id']]);
         $opIds = Operation::query()->where('target_type', 'instance')->whereIn('target_id', $instanceIds)->pluck('id')->all();
+        Schedule::query()->where('target_type', 'instance')->whereIn('target_id', $instanceIds)->delete();
         if ($opIds !== []) {
             DB::table('route_publication_holds')->whereIn('operation_id', $opIds)->delete();
             DB::table('route_withdrawal_holds')->whereIn('operation_id', $opIds)->delete();
@@ -61,7 +97,7 @@ if ($mode === 'cleanup') {
             Operation::query()->whereIn('id', $opIds)->delete();
         }
         if ($instanceIds !== []) {
-            $removalIds = DB::table('instance_removals')->whereIn('requested_instance_id', $instanceIds)->pluck('id')->all();
+            $removalIds = DB::table('instance_removals')->whereIn('requested_instance_id', $instanceIds)->whereIn('status', ['removing', 'failed'])->pluck('id')->all();
             if ($removalIds !== []) {
                 DB::table('instance_removals')->whereIn('id', $removalIds)->where('status', 'removing')->update([
                     'status' => 'failed',
@@ -328,8 +364,13 @@ $fixture = DB::transaction(static function () use ($argv, $switch): array {
         'created_at' => now(), 'updated_at' => now(),
     ]);
 
-    $clPhp = $makeClone($clProject, $clDevNode, $clDefault, 'cl-dest-php', '10.253.93.21', 3931, $cluster->id, null, false, true);
-    $clRust = $makeClone($clProject, $clDevNode, $clDefault, 'cl-dest-rust', '10.253.93.22', 3932, $cluster->id, null, false, false);
+    $clPhp = $makeClone($clProject, $clDevNode, $clDefault, 'cl-dest-php', '10.253.93.21', 3931, $cluster->id, null, true, true);
+    $clRust = $makeClone($clProject, $clDevNode, $clDefault, 'cl-dest-rust', '10.253.93.22', 3932, $cluster->id, null, true, false);
+    // The start marker must protect the handoff even before the first attempt is counted.
+    Operation::query()->whereKey([$clPhp['pred_id'], $clRust['pred_id']])->update([
+        'status' => 'running', 'started_at' => now(),
+        'state' => json_encode(['swamp_start' => ['workflow' => 'operation-instance-complete']], JSON_THROW_ON_ERROR),
+    ]);
 
     return [
         'nonce' => $nonce,

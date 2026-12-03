@@ -1,4 +1,4 @@
-//! Render a live development systemd definition for Conn's failed-completion replay.
+//! Capture development systemd units for Conn clone creation and launch.
 use laravel::db::AnyTransaction;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -93,23 +93,10 @@ struct RetryPlacement {
     runs_t3: bool,
 }
 
-/// Refresh the Process records for a container clone retry under the admission writer reservation.
-#[allow(
-    dead_code,
-    reason = "Retained for the pre-existing unwired completion alias helper"
-)]
-pub(in crate::families::conn_tasks::conn::public) async fn refresh_retry(
-    tx: &mut AnyTransaction<'_>,
-    instance: i64,
-) -> laravel::Result<Vec<Value>> {
-    capture_for_development(tx, instance, false).await
-}
-
-/// Capture or refresh the development Process records for a container clone (during create or completion retry).
+/// Capture the development Process records while admitting a container clone.
 pub(crate) async fn capture_for_development(
     tx: &mut AnyTransaction<'_>,
     instance: i64,
-    allow_reserved: bool,
 ) -> laravel::Result<Vec<Value>> {
     let mismatch = || crate::engine::fail("engine.instance_plan_mismatch");
     let placement = tx
@@ -119,11 +106,10 @@ pub(crate) async fn capture_for_development(
             r.t3_port is not null as runs_t3 from instances i
             join instance_runtimes r on r.instance_id=i.id
             join projects p on p.id=i.project_id
-            where i.id=? and (i.status='source_resolved' or (? and i.status='reserved'))
+            where i.id=? and i.status in ('source_resolved','reserved')
               and r.clone_source_instance_id is not null",
         )
         .bind(instance)
-        .bind(allow_reserved)
         .select_one_as::<RetryPlacement>()
         .await?
         .ok_or_else(mismatch)?;
@@ -221,7 +207,7 @@ pub(crate) async fn capture_for_development(
             .as_deref()
             .ok_or_else(mismatch)?;
         units.push(
-            render_with_status(tx, instance, record.id, definition, allow_reserved)
+            render_with_status(tx, instance, record.id, definition, true)
                 .await?
                 .ok_or_else(mismatch)?,
         );
@@ -743,7 +729,7 @@ mod tests {
             assert!(content.contains("UnsetEnvironment=VITE_DEV_SERVER_CERT VITE_DEV_SERVER_KEY\n"));
             assert!(!content.contains("Environment=ORBIT_DEV_SERVER_PORT"));
             assert!(content.contains("\"/srv/workspace/node_modules/.bin/vite\""));
-            let refreshed = refresh_retry(&mut tx, 3).await?;
+            let refreshed = capture_for_development(&mut tx, 3).await?;
             assert_eq!(refreshed.len(), 2);
             assert_eq!(refreshed[0], unit);
             assert_eq!(refreshed[1]["desired"], "running");
