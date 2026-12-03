@@ -31,15 +31,15 @@ class CheckTableTest(unittest.TestCase):
                 self.assertGreater(check['cost'], 0)
                 self.assertLessEqual(check['cost'], check['ceiling'])
                 self.assertLessEqual(check['ceiling'], 240)
-                self.assertEqual(180 if name == 'gateway-tests' else 240 if name in ('gateway-real-clients', 'cli-tests', 'agent', 'web') else 120, check['ceiling'])
+                self.assertEqual(180 if name in ('gateway-tests', 'docs') else 240 if name in ('gateway-real-clients', 'cli-tests', 'agent', 'web') else 120, check['ceiling'])
         for root in self.table['roots'].values():
             self.assertLessEqual(set(root['default']), set(checks))
             self.assertLess(len(root['default']), len(plan.JOBS))
 
-    def test_docs_contract_selection_accounts_for_tests_without_raising_the_ceiling(self):
+    def test_docs_contract_selection_has_a_budget_for_the_full_suite(self):
         docs = self.table['check']['docs']
         self.assertTrue({'apps/docs/**', 'docs/**', 'bin/check-*'} <= set(docs['inputs']))
-        self.assertEqual((85, 120), (docs['cost'], docs['ceiling']))
+        self.assertEqual((150, 180), (docs['cost'], docs['ceiling']))
 
     def test_every_input_that_names_one_file_names_a_tracked_file(self):
         inputs = [self.table['all-checks'], self.table['ignored'],
@@ -194,7 +194,7 @@ class CiBudgetTest(unittest.TestCase):
     def test_budget_rejects_missing_excessive_and_different_timeouts_in_both_workflow_levels(self):
         for file, job, label in (('ci.yml', 'docs', 'docs'), ('ci.yml', 'fixtures', 'fixtures'), ('orbit-cli-binary.yml', 'build', 'cli/build'),
                                  ('swamp-shape.yml', 'tests', 'swamp/tests')):
-            for limit, rule in ((None, 'missing timeout'), (5, 'exceeds 4'), (3, 'must equal ceiling')):
+            for limit, rule in ((None, 'missing timeout'), (5, 'exceeds 4'), (2 if label == 'docs' else 3, 'must equal ceiling')):
                 with self.subTest(job=label, timeout=limit):
                     changed = copy.deepcopy(self.workflows)
                     block = changed[file]['jobs'][job]

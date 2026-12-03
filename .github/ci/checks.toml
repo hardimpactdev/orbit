@@ -266,8 +266,9 @@ inputs = [
   ".github/workflows/docs-site.yml",
   "!bin/docs-openapi",
 ]
-cost = 85 # ESTIMATE: previous 70s plus 15s for the PR impact gate (local max 6.17s × 2.1 + 1).
-ceiling = 120
+# Estimate: run 47058911647 spent 79s before Docs Pest and was cancelled 46s into that suite.
+cost = 150
+ceiling = 180
 
 [check.api-reference]
 inputs = [
