@@ -177,9 +177,9 @@
           "evidence_path": "spikes/laravel-rust-queue/swamp/fleet/reboot/evidence/held-boot-assessment-recheck.json",
           "notes": "Both live owners preserved ordered held/not-due results, UTC due time, and boot and service identities. Observed zero mutation orders and zero fixture leftovers.",
           "php_vs_rust_parity": true,
-          "run_id": "e0795a8b-14f3-4bd3-b52e-b4e2a510d5b2",
+          "run_id": "bf5d218f-75aa-400a-810e-9eba0c2cbf65",
           "verdict": "passed",
-          "verified_at": "2026-12-03T02:38:11Z",
+          "verified_at": "2026-12-03T02:46:14Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/fleet/reboot/proof.yaml"
         }
       ]
