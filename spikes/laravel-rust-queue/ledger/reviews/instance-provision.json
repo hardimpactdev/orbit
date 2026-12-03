@@ -1,9 +1,21 @@
 {
+  "schema_version": 1,
+  "family": "instance-provision",
+  "status": "approved",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-03T04:09:20.903Z",
+  "commit": "f6545d59216b2ef9189126357bd67c9039dc89c8",
+  "blocking_findings": [],
+  "notes": "Read-only Opus review passed across all six Instance Provision operations (create, clone, restore, seed_copy, migrate, transfer) with zero blocking findings. Transfer admits host systemd Processes, while the paired live proof covers a checkout without Processes. The reviewer rated this nonblocking because Rust selection defaults off.",
   "slice": "instance-provision",
   "branch": "migration/instance-provision",
   "reviewed_commit": "f6545d59216b2ef9189126357bd67c9039dc89c8",
   "base_commit": "845c1e18a23c99ab0b1381820b940e912d9e36b1",
-  "reviewer": {
+  "provider_instance_id": "claudeAgent",
+  "model": "claude-opus-5-5",
+  "review_link": "[Complete Instance Provision cross-provider review](conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/thread:delegated-task:command:mcp:7e6ceb2c-83ed-4c55-b3e9-3c193e9672f3:delegate-task:7856edd6-977a-4355-896d-84d7a56444f8)",
+  "verdict": "pass",
+  "reviewer_details": {
     "provider_instance_id": "claudeAgent",
     "model": "claude-opus-5-5",
     "role": "review",
@@ -11,8 +23,6 @@
     "completed_at": "2026-12-03T04:09:20.903Z",
     "thread_link": "[Complete Instance Provision cross-provider review](conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/thread:delegated-task:command:mcp:7e6ceb2c-83ed-4c55-b3e9-3c193e9672f3:delegate-task:7856edd6-977a-4355-896d-84d7a56444f8)"
   },
-  "verdict": "pass",
-  "blocking_findings": [],
   "operations": {
     "instance.clone": "pass",
     "instance.create": "pass",
