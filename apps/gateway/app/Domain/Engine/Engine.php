@@ -69,7 +69,7 @@ final readonly class Engine
             $definition->publishRustCredential($operation, $this->bus);
         }
         $rustPlan = $rustSync ? TaskSyncEngineFlow::RustPlan
-            : ($bind === null ? null : RustHostControl::selects($operation, $this->rustWorker));
+            : RustHostControl::admittedPlan($operation);
         DB::transaction(function () use ($operation, $specs, $bind, $rustPlan): void {
             $bind?->__invoke();
             foreach ($specs as $spec) {
@@ -84,14 +84,22 @@ final readonly class Engine
                 ...($rustPlan !== null ? ['owner' => 'rust', 'plan' => $rustPlan] : [])];
             $this->operations->change($operation, ['state' => $state]);
         });
-        try {
-            $this->bus->publishStart($operation->id);
-        } catch (Throwable $exception) {
-            if (! self::requiresReceipt($operation)) {
-                throw $exception;
+        $publish = function () use ($operation): void {
+            try {
+                $this->bus->publishStart($operation->id);
+            } catch (Throwable $exception) {
+                if (! self::requiresReceipt($operation)) {
+                    throw $exception;
+                }
+                report($exception);
             }
-            report($exception);
+        };
+        if (RustHostControl::owns($operation)) {
+            DB::afterCommit($publish);
+
+            return;
         }
+        $publish();
     }
 
     /**
@@ -263,6 +271,10 @@ final readonly class Engine
      */
     public function nudgeIfStalled(Operation $operation): void
     {
+        if (RustEngineWorker::recovers($operation)) {
+            return;
+        }
+
         $engine = ValidatedData::object($operation->state['engine'] ?? null);
         if (RustNodeSshPlan::owns($operation) && isset($engine['finished_ms']) && ! $operation->status->terminal()) {
             $this->finishRustProjection($operation->id);

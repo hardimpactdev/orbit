@@ -343,6 +343,33 @@ it('nudges an Operation whose start was lost, and leaves one that waits on its o
     expect($this->bus->nudges)->toHaveCount(2);
 });
 
+it('leaves stalled Rust firewall graphs to their recorded worker after rollback', function (): void {
+    $operation = ($this->allow)();
+    $status = $operation->status;
+    $state = $operation->state;
+    $state['engine'] = ['owner' => 'rust'];
+    $operation->forceFill(['state' => $state])->save();
+    config(['orbit.rust_family_sockets.firewall' => '']);
+
+    app(Engine::class)->nudgeIfStalled($operation);
+
+    expect($this->bus->nudges)->toBe([])
+        ->and($operation->refresh()->status)->toBe($status);
+});
+
+it('settles an old engine wake after the Rust firewall graph drained and the worker stopped', function (): void {
+    $operation = ($this->allow)();
+    $state = $operation->state;
+    $state['engine'] = ['owner' => 'rust'];
+    $operation->forceFill(['state' => $state, 'status' => OperationStatus::Succeeded, 'lock_key' => null])->save();
+    config(['orbit.rust_family_sockets.firewall' => '', 'orbit.rust_engine_socket' => '']);
+
+    app(Engine::class)->onEvent('orbit.engine.deadline', ['operation' => $operation->id]);
+
+    expect($this->bus->orders)->toBe([])
+        ->and($operation->refresh()->status)->toBe(OperationStatus::Succeeded);
+});
+
 it('cancels through a nudge of its own, never the start event\'s message id', function (): void {
     $operation = ($this->allow)();
     app(Engine::class)->cancel($operation);

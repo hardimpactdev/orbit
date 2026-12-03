@@ -6,6 +6,7 @@ namespace App\Domain\Engine;
 
 use App\Domain\Instances\InstanceState;
 use App\Domain\Operations\OperationStatus;
+use App\Domain\Operations\OperationStore;
 use App\Domain\Processes\ProcessControlEngineFlow;
 use App\Domain\Schedules\DesiredTimerState;
 use App\Domain\Schedules\ScheduleEnableEngineFlow;
@@ -30,20 +31,40 @@ final readonly class RustHostControl
 
     public static function owns(Operation $operation): bool
     {
-        $plan = self::plan($operation->kind);
-
-        return $plan !== null && RustEngineWorker::owns($operation) && (ValidatedData::object($operation->state['engine'] ?? null)['plan'] ?? null) === $plan;
+        return self::admittedPlan($operation) !== null;
     }
 
-    public static function selects(Operation $operation, RustEngineWorker $worker): ?string
+    public static function admittedPlan(Operation $operation): ?string
+    {
+        $plan = self::plan($operation->kind);
+
+        return RustEngineWorker::owns($operation) && (ValidatedData::object($operation->state['engine'] ?? null)['plan'] ?? null) === $plan ? $plan : null;
+    }
+
+    /** Binds the Rust plan and its steps inside the Operation admission transaction. */
+    public static function bindAtAdmission(Operation $operation): bool
     {
         if (! config()->boolean('orbit.rust_host_control') || ($plan = self::plan($operation->kind)) === null
             || isset($operation->input['production_control']) || isset($operation->input['container'])) {
-            return null;
+            return false;
         }
         $eligible = $plan === self::ProcessPlan ? self::process($operation) : self::schedule($operation);
 
-        return $eligible && $worker->supportsLocalPlan($plan) ? $plan : null;
+        if (! $eligible || ! app(RustEngineWorker::class)->supportsLocalPlan($plan)
+            || ! app(EngineKinds::class)->routes($operation)) {
+            return false;
+        }
+
+        $operation->state = [...($operation->state ?? []), 'engine' => ['owner' => 'rust', 'plan' => $plan]];
+        app(Engine::class)->start($operation, static function () use ($operation): void {
+            EngineTargetFence::alone($operation);
+            app(OperationStore::class)->change($operation, [
+                'lock_key' => Engine::fenceKey($operation),
+                'state' => [...($operation->state ?? []), 'swamp_run_id' => EngineRun::runIdOf($operation->id)],
+            ]);
+        });
+
+        return true;
     }
 
     private static function plan(string $kind): ?string

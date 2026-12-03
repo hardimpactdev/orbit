@@ -12,6 +12,7 @@ use App\Domain\Operations\OperationStore;
 use App\Infrastructure\Engine\RustEngineWorker;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Support\ValidatedData;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use RuntimeException;
@@ -68,16 +69,17 @@ final readonly class RustFleetReboot
             if ($operation->status->terminal()) {
                 return;
             }
-            $engine = $operation->state['engine'] ?? [];
+            $engine = ValidatedData::object($operation->state['engine'] ?? []);
             $finished = $engine['finished_ms'] ?? null;
             if ($finished === null) {
                 return;
             }
             $started = $engine['started_ms'] ?? null;
-            $outcome = $engine['instance_outcome'] ?? [];
+            $outcome = ValidatedData::object($engine['instance_outcome'] ?? []);
+            $result = ValidatedData::object($outcome['result'] ?? []);
             if (! self::owns($operation) || ! is_int($started) || ! is_int($finished) || $finished < $started
                 || ! in_array($outcome['status'] ?? null, ['succeeded', 'failed', 'cancelled'], true)
-                || ! is_array($outcome['result']['nodes'] ?? null)) {
+                || ! is_array($result['nodes'] ?? null)) {
                 throw new RuntimeException('engine.reboot_outcome_invalid');
             }
             app(FleetRebootProjection::class)->apply($operation, [
@@ -86,7 +88,7 @@ final readonly class RustFleetReboot
                 'started_at' => Carbon::createFromTimestampMs($started)->toIso8601ZuluString(),
                 'finished_at' => Carbon::createFromTimestampMs($finished)->toIso8601ZuluString(),
                 'error_code' => $outcome['error_code'] ?? null,
-                'result' => $outcome['result'],
+                'result' => $result,
             ]);
         });
     }

@@ -34,6 +34,16 @@ final readonly class RustEngineWorker
         return is_array($engine) && ($engine['owner'] ?? null) === self::Owner;
     }
 
+    /** These engine graphs have a recovery loop in the private worker. Native Swamp runs keep PHP recovery. */
+    public static function recovers(Operation $operation): bool
+    {
+        return Engine::owns($operation) && (RustHostControl::owns($operation)
+            || (self::owns($operation) && in_array($operation->kind, [
+                'firewall.allow', 'firewall.deny', 'firewall.remove',
+                'route.create', 'route.update', 'route.destroy', 'route.caddy_converge', 'route.target_set',
+            ], true)));
+    }
+
     public function supportsLocalPlan(string $plan): bool
     {
         $socket = config()->string('orbit.rust_engine_socket');
@@ -65,6 +75,9 @@ final readonly class RustEngineWorker
             ->when($kind !== null, static fn ($query) => $query->where('kind', $kind))->first();
         if ($operation === null) {
             return false;
+        }
+        if ($endpoint === 'event' && $operation->status->terminal() && $operation->lock_key === null && self::recovers($operation)) {
+            return true;
         }
         if (($endpoint === 'receipt' && RustLocalOperation::owns($operation))
             || (RustInstanceAdmission::ownsComplete($operation) && ($endpoint === 'receipt' || $operation->status->terminal()))) {

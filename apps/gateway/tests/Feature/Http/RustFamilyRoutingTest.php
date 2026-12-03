@@ -70,6 +70,16 @@ it('keeps Tool and Cluster requests on the public Gateway admission path', funct
     Http::assertNothingSent();
 });
 
+it('keeps node add on PHP when the Node family is enabled', function (): void {
+    $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
+    config(['orbit.rust_family_sockets.node' => '/test/node.sock']);
+    Http::fake();
+
+    $this->postJson('/api/v1/nodes', [])->assertUnprocessable();
+
+    Http::assertNothingSent();
+});
+
 it('forwards the matched route, normalized input and socket peer, preserving the public response and one Activity', function (): void {
     config(['orbit.rust_family_sockets.firewall' => '/test/backend.sock']);
     $id = '11111111-2222-4333-8444-555555555555';
