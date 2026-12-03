@@ -1,0 +1,23 @@
+id: 482f09bc-0f47-4531-8c11-05a70f90e4dc
+name: gateway-broadcast-parity
+version: 1
+description: Compare firewall events from PHP and the Rust Gateway on the nested Gateway's Reverb.
+jobs:
+  - name: compare
+    steps:
+      - name: capture
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: gateway-broadcast-parity
+          methodName: execute
+          inputs:
+            timeout: 175000
+            run: sudo -n /bin/bash /home/orbit/orbit/apps/gateway-rust/swamp/service-packaging/probe broadcast-parity
+      - name: verdict
+        dependsOn: [{ step: capture, condition: { type: succeeded } }]
+        task:
+          type: assert
+          expr: steps.capture.outputs.stdout.contains("broadcast-parity=matched replay=matched unauthorized=denied")
+          message: PHP and Rust broadcast captures differ
+          severity: high

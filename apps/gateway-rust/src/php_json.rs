@@ -9,6 +9,25 @@ pub fn encode(value: &Value) -> String {
     out
 }
 
+/// Preserve struct field order while matching PHP's default wire escapes.
+pub fn encode_ordered(value: &impl serde::Serialize) -> Result<String, serde_json::Error> {
+    use std::fmt::Write as _;
+    let json = serde_json::to_string(value)?;
+    let mut result = String::new();
+    for character in json.chars() {
+        match character {
+            '/' => result.push_str("\\/"),
+            c if u32::from(c) > 0x7f => {
+                for unit in c.encode_utf16(&mut [0u16; 2]) {
+                    let _ = write!(result, "\\u{unit:04x}");
+                }
+            }
+            c => result.push(c),
+        }
+    }
+    Ok(result)
+}
+
 fn write_json(value: &Value, out: &mut String) {
     match value {
         Value::Null => out.push_str("null"),

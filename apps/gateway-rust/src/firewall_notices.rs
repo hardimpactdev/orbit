@@ -28,6 +28,9 @@ pub(crate) async fn committed_operation(
     created: bool,
     fleet: bool,
 ) -> laravel::Result<()> {
+    if crate::broadcast_stage::enabled() {
+        return Ok(());
+    }
     tx.query(OPERATION_SNAPSHOT)
         .bind(if created {
             "operation.created"
@@ -59,6 +62,12 @@ pub(crate) async fn database_deleted(
 }
 
 pub async fn deleted(tx: &mut AnyTransaction<'_>, rule: i64) -> laravel::Result<()> {
+    if crate::broadcast_stage::enabled() {
+        tx.query("INSERT INTO rust_broadcast_outbox(event, channel, snapshot) SELECT 'firewall.deleted', 'orbit', json_array(id,port,protocol,source) FROM firewall_rules WHERE id = ?")
+            .bind(rule).statement().await?;
+        return Ok(());
+    }
+
     if shared_worker() {
         tx.query("insert into rust_firewall_notices (type, fleet, notice)
             select 'firewall.deleted', 1, json_object('id',id,'port',port,'protocol',protocol,'source',source)
@@ -68,6 +77,13 @@ pub async fn deleted(tx: &mut AnyTransaction<'_>, rule: i64) -> laravel::Result<
 }
 
 pub async fn created(tx: &mut AnyTransaction<'_>, rule: i64) -> laravel::Result<()> {
+    if crate::broadcast_stage::enabled() {
+        tx.query("INSERT INTO rust_broadcast_outbox(event, channel, snapshot) SELECT 'firewall.created', 'orbit', json_array(r.id,r.node_id,n.name,r.label,r.action,r.source,r.protocol,r.port,
+                r.status,'active',r.failed_step,r.error_code) FROM firewall_rules r JOIN nodes n ON n.id=r.node_id WHERE r.id = ?")
+            .bind(rule).statement().await?;
+        return Ok(());
+    }
+
     if shared_worker() {
         tx.query("insert into rust_firewall_notices (type, fleet, notice)
             select 'firewall.created', 1, json_object('id',r.id,'node_id',r.node_id,'node',n.name,'label',r.label,

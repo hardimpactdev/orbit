@@ -1,0 +1,66 @@
+# Sourced by the managed-service proof after the disposable services are ready.
+firewall="/api/v1/nodes/$target/firewall-rules"
+rule='{"port":"49286","protocol":"tcp","source":"10.45.0.1/32"}'
+subscriber="$root/apps/gateway-rust/swamp/broadcast-parity/subscriber.php"
+
+wait_file() {
+    for ((attempt=0; attempt<100; attempt++)); do
+        if [[ -e $1 ]]; then return; fi
+        kill -0 "$subscriber_pid" 2>/dev/null || { echo 'Subscriber stopped' >&2; return 1; }
+        sleep 0.1
+    done
+    echo "Missing subscriber marker ${1##*/}" >&2
+    return 1
+}
+
+for leg in php rust; do
+    operation=
+    rollback=
+    capture="$proof/$leg"
+    install -d -o orbit -g orbit -m 0700 "$capture"
+    if [[ $leg == rust ]]; then cache_config firewall; else cache_config ''; fi
+    systemctl restart "$web"
+    wait_web
+    as_gateway "$php" "$subscriber" "$capture" "http://$address:18080" "$address" "$address" /home/orbit/.orbit/ca/root.pem         >"$capture/subscriber.log" 2>&1 &
+    subscriber_pid=$!
+    wait_file "$capture/subscribed-private-orbit"
+    test -e "$capture/unauthorized-denied"
+
+    for verb in allow remove; do
+        systemctl kill --kill-whom=all --signal=STOP orbit-gateway-horizon.service
+        horizon_paused=1
+        key=$(cat /proc/sys/kernel/random/uuid)
+        request_id=$(cat /proc/sys/kernel/random/uuid)
+        printf '%s\n' "$request_id" >>"$capture/requests"
+        expect_status 202 "$firewall/$verb" -H "Idempotency-Key: $key" -H "X-Orbit-Request-Id: $request_id" -H 'Content-Type: application/json' --data "$rule"
+        id=$(field data id)
+        if [[ $verb == allow ]]; then operation=$id; else rollback=$id; fi
+        printf '%s\n' "$id" >>"$capture/ids"
+        touch "$capture/watch-$id"
+        wait_file "$capture/subscribed-private-operation.$id"
+        systemctl kill --kill-whom=all --signal=CONT orbit-gateway-horizon.service
+        horizon_paused=0
+        wait_operation "$id"
+        if [[ $verb == allow ]]; then
+            python3 - "$id" >"$capture/rule" <<'PYTHON'
+import sqlite3
+import sys
+
+with sqlite3.connect("file:/home/orbit/.orbit/gateway.sqlite?mode=ro", uri=True) as db:
+    row = db.execute("SELECT json_extract(input,'$.rule_id') FROM operations WHERE id = ?", (int(sys.argv[1]),)).fetchone()
+    print(row[0])
+PYTHON
+        fi
+        # Replay the same idempotency key after settlement.
+        request_id=$(cat /proc/sys/kernel/random/uuid)
+        printf '%s\n' "$request_id" >>"$capture/requests"
+        expect_status 202 "$firewall/$verb" -H "Idempotency-Key: $key" -H "X-Orbit-Request-Id: $request_id" -H 'Content-Type: application/json' --data "$rule"
+        test "$(field data id)" = "$id"
+    done
+    sleep 2
+    kill "$subscriber_pid"
+    wait "$subscriber_pid" || true
+    subscriber_pid=
+done
+
+python3 "$root/apps/gateway-rust/swamp/broadcast-parity/compare.py" "$proof"

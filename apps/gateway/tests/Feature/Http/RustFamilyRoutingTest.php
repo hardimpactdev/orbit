@@ -19,6 +19,7 @@ use App\Models\FirewallRule;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Process;
+use GuzzleHttp\Promise\PromiseInterface;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Bus;
@@ -37,6 +38,19 @@ beforeEach(function (): void {
     $this->caller->accessibleNodes()->attach($this->target);
     $this->withServerVariables(['REMOTE_ADDR' => $this->caller->wireguard_ip]);
     $this->allow = '/api/v1/nodes/'.$this->target->id.'/firewall-rules/allow';
+});
+
+it('stages the PHP firewall Activity around the forwarded admission', function (): void {
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock', 'orbit.rust_direct_broadcast' => true]);
+    Http::fake(function (): PromiseInterface {
+        expect(DB::table('rust_broadcast_outbox')->pluck('event')->all())->toBe(['activity.created']);
+
+        return Http::response(['data' => ['id' => 77]], 202);
+    });
+
+    $this->postJson($this->allow, ['port' => '9001'])->assertAccepted();
+    expect(DB::table('rust_broadcast_outbox')->orderBy('id')->pluck('event')->all())
+        ->toBe(['activity.created', 'activity.updated']);
 });
 
 it('serves firewall in PHP by default and resumes it when the family setting is cleared', function (): void {

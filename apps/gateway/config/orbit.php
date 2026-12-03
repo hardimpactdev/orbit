@@ -27,6 +27,7 @@ return [
     'rust_database_create_server' => env('ORBIT_RUST_DATABASE_CREATE_SERVER', ''),
     'rust_database_server_create_node' => env('ORBIT_RUST_DATABASE_SERVER_CREATE_NODE', ''),
     'rust_socket' => env('ORBIT_RUST_SOCKET', '/run/orbit-gateway-rust/http.sock'),
+    'rust_direct_broadcast' => (bool) env('ORBIT_RUST_DIRECT_BROADCAST', false),
     'rust_families' => env('ORBIT_RUST_FAMILIES', ''),
     'rust_excluded_operations' => env('ORBIT_RUST_EXCLUDED_OPERATIONS', 'ai_router.task_guard,instance.start,node.add,instance.fleet'),
     'rust_held_fleet_reboot' => env('ORBIT_RUST_HELD_FLEET_REBOOT', false),
