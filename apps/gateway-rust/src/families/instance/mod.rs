@@ -1,3 +1,4 @@
+pub(crate) mod admission;
 pub(crate) mod clone;
 pub(crate) mod create;
 pub(crate) mod environment;
