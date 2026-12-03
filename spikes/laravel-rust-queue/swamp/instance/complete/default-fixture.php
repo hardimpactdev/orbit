@@ -135,7 +135,20 @@ if (in_array($action, ['queued-completion', 'cancelled-completion', 'composed-re
         || $child->node_id !== $create->node_id || ($child->input['create_operation_id'] ?? null) !== $create->id
         || ! $statusAllowed || $child->lock_key !== $expectLock || $composedRust !== $rustPlan
         || (! $composedRust && ((! $settled && ($child->state['swamp_run_id'] ?? null) !== null) || $steps->isNotEmpty()))) {
-        fwrite(STDERR, 'Completion fixture did not bind the selected owner or expected runtime state.'."\n");
+        $safe = static fn (mixed $value): ?string => is_string($value) && preg_match('/\A[a-z0-9._-]{1,120}\z/', $value) === 1 ? $value : null;
+        $failure = $steps->first(static fn (object $step): bool => $step->status === 'failed');
+        fwrite(STDERR, json_encode([
+            'completion_status' => $safe($status),
+            'owner' => $safe(data_get($child->state, 'engine.owner')),
+            'plan' => $safe(data_get($child->state, 'engine.receipt_plan.kind')),
+            'started' => $child->started_at !== null,
+            'start_pending' => data_get($child->state, 'engine.start_pending') === true,
+            'steps' => $steps->count(),
+            'current_step' => $safe($child->current_step),
+            'failed_step' => $safe($failure?->name),
+            'executor_error' => $safe($failure?->error_code),
+            'completion_error' => $safe($child->error_code),
+        ], JSON_THROW_ON_ERROR)."\n");
         exit(3);
     }
     if ($composed) {
