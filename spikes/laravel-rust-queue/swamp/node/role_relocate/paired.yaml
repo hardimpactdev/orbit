@@ -63,9 +63,10 @@ jobs:
                 done
                 rm -rf -- "$observations" || left=1
                 test "$left" = 0 || exit 1
-                printf 'both fixtures left=0\n'
                 check_disks "$@" || exit 1
-                exit "$result"
+                test "$result" = 0 || exit "$result"
+                printf 'paired observations verified and fixtures left=0\n'
+                exit 0
               }
               trap 'cleanup "$@"' EXIT
               trap 'exit 1' HUP INT TERM
@@ -111,12 +112,11 @@ jobs:
               assert isinstance(php["normalized_result"], dict) and php["normalized_result"]
               assert php["normalized_result"] == rust["normalized_result"]
               PYTHON
-              printf 'paired observations verified\n'
               PAIR
       - name: parity-and-cleanup
         dependsOn: [{step: run-pair, condition: {type: succeeded}}]
         task:
           type: assert
-          expr: 'steps["run-pair"].outputs.stdout.trim() == "paired observations verified\nboth fixtures left=0"'
+          expr: 'steps["run-pair"].outputs.stdout.trim() == "paired observations verified and fixtures left=0"'
           message: Both relocation legs and their teardown must pass under the host lock.
           severity: high

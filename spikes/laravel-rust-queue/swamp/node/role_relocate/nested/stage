@@ -117,7 +117,12 @@ if pair.exists() and pair.stat().st_size:
     fields = ("runId", "id", "workflowName", "status", "jobs", "steps", "name")
     def summary(value):
         if isinstance(value, dict):
-            return {key: summary(value[key]) for key in fields if key in value}
+            info = {key: summary(value[key]) for key in fields if key in value}
+            if value.get("name") == "run-pair":
+                outputs = value.get("outputs") or {}
+                stdout = outputs.get("stdout", "")
+                info["cleanup_attested"] = stdout.strip() == "paired observations verified and fixtures left=0"
+            return info
         if isinstance(value, list):
             return [summary(item) for item in value]
         return value
