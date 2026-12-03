@@ -182,7 +182,16 @@ async fn http_command(
         Kind::Deny => "firewall:deny",
         Kind::Remove => "firewall:remove",
     };
-    let audit = match CommandAudit::start(command, &request_id, peer, &uri, &input.fields).await {
+    let audit = match CommandAudit::start(
+        command,
+        &request_id,
+        peer,
+        &laravel::axum::http::Method::POST,
+        &uri,
+        &input.fields,
+    )
+    .await
+    {
         Ok(audit) => audit,
         Err(error) => {
             let (status, body) = started(Err(error), kind.name()).await;
@@ -383,28 +392,7 @@ pub fn fingerprint(node: i64, content: &[u8]) -> String {
 /// `invalid-json:<sha256>`.
 pub fn fingerprint_for(kind: Kind, node: i64, content: &[u8]) -> String {
     use sha2::Digest as _;
-    fn canonical(value: &Value) -> Value {
-        match value {
-            Value::Object(map) => {
-                let mut keys: Vec<&String> = map.keys().collect();
-                keys.sort();
-                Value::Object(
-                    keys.into_iter()
-                        .map(|k| (k.clone(), canonical(&map[k])))
-                        .collect(),
-                )
-            }
-            Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
-            other => other.clone(),
-        }
-    }
-    let input = match crate::public_http::unique_json(content) {
-        Some(value) => crate::php_json::encode(&canonical(&value)),
-        None => format!(
-            "invalid-json:{}",
-            hex::encode(sha2::Sha256::digest(content))
-        ),
-    };
+    let input = crate::public_http::fingerprint_input(content);
     // The outer array as json_encode writes it, keys in PHP's order.
     let target = match kind.route_action() {
         Some(action) => format!("{{\"node\":{node},\"firewall_action\":\"{action}\"}}"),

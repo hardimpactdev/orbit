@@ -218,7 +218,16 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
                     )
                 })
             });
-    if !public_firewall {
+    let public_websocket = match *request.method() {
+        laravel::axum::http::Method::POST => request.uri().path() == "/api/v1/websocket-sync",
+        laravel::axum::http::Method::DELETE => request
+            .uri()
+            .path()
+            .strip_prefix("/api/v1/websocket-apps/")
+            .is_some_and(|app| !app.is_empty() && !app.contains('/')),
+        _ => false,
+    };
+    if !public_firewall && !public_websocket {
         let ingress = PhpIngress::from_headers(request.headers())?;
         request.extensions_mut().insert(ingress);
     }

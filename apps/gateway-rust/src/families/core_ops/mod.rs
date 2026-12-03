@@ -26,7 +26,7 @@ use laravel::routing::Routing;
 
 use crate::{firewall, firewall_deny, firewall_list, firewall_remove, route_create, route_ingress};
 
-pub(super) fn register(routing: &mut Routing) {
+pub(crate) fn register(routing: &mut Routing) {
     routing.api(|route| {
         route.post("/v1/nodes/{node}/firewall-rules/allow", firewall::allow);
         route.post("/v1/nodes/{node}/firewall-rules/deny", firewall_deny::deny);
@@ -35,6 +35,11 @@ pub(super) fn register(routing: &mut Routing) {
             firewall_remove::remove,
         );
         route.get("/v1/firewall-rules", firewall_list::list);
+        route.delete(
+            "/v1/websocket-apps/{app}",
+            websocket_admission::public_destroy,
+        );
+        route.post("/v1/websocket-sync", websocket_admission::public_sync);
     });
 }
 
@@ -54,15 +59,13 @@ pub(crate) fn register_private_routes(routing: &mut Routing) {
     });
 }
 
-pub(crate) fn register_websocket_routes(routing: &mut Routing) {
+pub(crate) fn register_websocket_credential_routes(routing: &mut Routing) {
     routing.api(|route| {
         route.post("/v1/websocket-apps", websocket_admission::create);
         route.post(
             "/v1/websocket-apps/{app}/rotate",
             websocket_admission::rotate,
         );
-        route.delete("/v1/websocket-apps/{app}", websocket_admission::destroy);
-        route.post("/v1/websocket-sync", websocket_admission::sync);
     });
 }
 
