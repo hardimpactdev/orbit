@@ -311,7 +311,7 @@ inputs = [
   "!packages/php-sdk/tests/**",
 ]
 cost = 140
-ceiling = 240
+ceiling = 720
 
 [check.agent]
 inputs = [

@@ -2,5 +2,7 @@
 # Build the API reference and the manifest served by the Gateway MCP endpoint.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
-"$root/bin/docs-openapi"
+if [[ "${ORBIT_REUSE_OPENAPI:-0}" != "1" || ! -f "$root/docs/openapi.json" ]]; then
+    "$root/bin/docs-openapi"
+fi
 "$root/bin/mcp-tools"

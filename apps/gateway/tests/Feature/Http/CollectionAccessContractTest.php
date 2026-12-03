@@ -47,6 +47,8 @@ function collection_access_policies(): array
             'conn:pairing:show' => ServingNode::Collection,
             // extensions/conn/src/Http/Controllers/ConnSessionsController.php:35 checks server access; Domain/ConnHeldSessions.php:41 reads only the caller's own held session.
             'conn:environment:session' => ServingNode::Collection,
+            // extensions/conn/src/Http/Controllers/ConnThreadUsageController.php asserts ConnServerAccess on the environment before it reads its usage.
+            'conn:thread:usage:show' => ServingNode::Collection,
             // app/Actions/Firewall/ListFirewallRulesAction.php:39 uses accessibleNodeIds supplied by FirewallRulesController.php:44.
             'firewall:list' => ServingNode::Collection,
             // app/Actions/Instances/ResolveDirectoryInstanceAction.php:26 checks access and limits Instances to the caller's Node at :29.
@@ -109,6 +111,7 @@ function collection_access_policies(): array
             'conn:profile:list' => ServingNode::Collection,
             // extensions/conn/src/Http/Controllers/ConnProfilesController.php:50; shared profile settings follow docs/reference/conn.md:33,52.
             'conn:profile:settings:show' => ServingNode::Collection,
+            'conn:profile:panel:list' => ServingNode::Collection,
             // extensions/conn/src/Http/Controllers/ConnRealtimeController.php:28 returns the public Reverb URL and key only (docs/reference/conn.md#profile-events).
             'conn:realtime:show' => ServingNode::Collection,
             // app/Actions/DatabaseConnections/ListDatabaseConnectionsAction.php:15; database configuration requires Gateway authority.

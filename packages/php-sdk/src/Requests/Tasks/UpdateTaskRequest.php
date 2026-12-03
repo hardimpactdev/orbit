@@ -36,6 +36,7 @@ final class UpdateTaskRequest extends GatewayRequest implements HasBody
         private readonly ?string $prMode = null,
         private readonly ?string $reason = null,
         private readonly ?string $workStatus = null,
+        private readonly ?string $mode = null,
     ) {}
 
     public function resolveEndpoint(): string
@@ -65,6 +66,7 @@ final class UpdateTaskRequest extends GatewayRequest implements HasBody
                 'title' => $this->title,
                 'brief' => $this->brief,
                 'status' => $this->status,
+                'mode' => $this->mode,
                 'preview' => $this->preview,
                 'pr_mode' => $this->prMode,
                 'position' => $this->position,

@@ -146,6 +146,8 @@ pub struct NodeSystem {
     stderr_limit: Option<usize>,
     /// The admitted directory. Git and a file read open beneath it, never by a path that can be swapped for another.
     root: Option<PathBuf>,
+    /// That directory, opened once. Repository, source, discovery and body reads use this handle.
+    opened: Option<Arc<OwnedFd>>,
     #[cfg(test)]
     pub(crate) script: Option<tests::Script>,
     /// A test's clock: once the read reaches the named phase, every later reading of the clock is an hour ahead.
@@ -154,6 +156,9 @@ pub struct NodeSystem {
     /// A test's log of `(relative_path, identity)` passed to [`Self::read_beneath`].
     #[cfg(test)]
     pub(crate) read_identities: Option<Arc<std::sync::Mutex<Vec<ReadRecord>>>>,
+    /// When set, [`Self::reading`] fails at this phase and leaves the clock alone, so a missing check there can still answer.
+    #[cfg(test)]
+    pub(crate) fail_at: Option<&'static str>,
 }
 
 /// One [`NodeSystem::read_beneath`] call recorded in a test: the relative path and the account it ran as.
@@ -393,12 +398,15 @@ impl NodeSystem {
             stdout_limit: None,
             stderr_limit: None,
             root: None,
+            opened: None,
             #[cfg(test)]
             script: None,
             #[cfg(test)]
             expire_at: None,
             #[cfg(test)]
             read_identities: None,
+            #[cfg(test)]
+            fail_at: None,
         }
     }
 
@@ -423,6 +431,28 @@ impl NodeSystem {
         let mut system = self.clone();
         system.root = Some(root.into());
         system
+    }
+
+    /// The same system, keeping `directory` open for every later read beneath [`Self::root`].
+    #[must_use]
+    pub(crate) fn hold(&self, directory: OwnedFd) -> Self {
+        let mut system = self.clone();
+        system.opened = Some(Arc::new(directory));
+        system
+    }
+
+    /// The admitted directory opened once. A system that already holds it keeps that handle.
+    ///
+    /// # Errors
+    ///
+    /// `git.run_failed` when the directory cannot be opened, or `git.input_invalid` when the path is not a normal directory.
+    pub(crate) fn pin_directory(&self, root: &Path) -> Result<Self, Failure> {
+        if self.opened.is_some() {
+            return Ok(self.clone());
+        }
+        let mut system = self.clone();
+        system.opened = Some(Arc::new(open_directory(root)?));
+        Ok(system)
     }
 
     /// The admitted directory, when the scan was bound to one.
@@ -471,18 +501,27 @@ impl NodeSystem {
         if parts.is_empty() {
             return Ok(Beneath::NotPlain);
         }
-        let directory = open_directory(root)?;
+        let directory = match &self.opened {
+            Some(opened) => opened
+                .try_clone()
+                .map_err(|_| Failure::new("git.read_failed", "the file could not be read"))?,
+            None => open_directory(root)?,
+        };
         inheritable(&directory)?;
         let root_fd = directory.as_raw_fd();
         let target = if root_fd == 42 { 43 } else { 42 };
         let uid_gid = self.identity;
         let count = limit.to_string();
         let handle = format!("/proc/self/fd/{target}");
-        let mut command = Command::new(HEAD_PROGRAM);
+        let bound = self.bound(LOCAL_SECONDS)?;
+        let mut command = Command::new(TIMEOUT);
         command
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("LC_ALL", "C")
+            .arg(KILL)
+            .arg(&bound)
+            .arg(HEAD_PROGRAM)
             .args(["-c", &count, "--", &handle])
             .process_group(0)
             .stdin(Stdio::null())
@@ -505,6 +544,8 @@ impl NodeSystem {
         if exceeded.load(Ordering::Relaxed) {
             return Err(Failure::new("git.read_failed", OUTPUT_LIMIT));
         }
+        // The read itself can outlast the order. A spent budget answers here, before the bytes are a verdict.
+        self.within_budget()?;
         if !status.success() {
             return Err(Failure::new(
                 "git.read_failed",
@@ -677,16 +718,41 @@ impl NodeSystem {
         let _ = phase;
     }
 
+    /// `mark` then the budget. A test's [`Self::fail_at`] fails this phase without moving the clock.
+    ///
+    /// # Errors
+    ///
+    /// `git.read_timeout` when the order's budget is spent, or when a test named this phase.
+    pub(crate) fn reading(&self, phase: &'static str) -> Result<(), Failure> {
+        self.mark(phase);
+        #[cfg(test)]
+        if self.fail_at == Some(phase) {
+            return Err(Failure::new(
+                "git.read_timeout",
+                "the order's budget is spent",
+            ));
+        }
+        self.within_budget()
+    }
+
     fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
         std::fs::read(self.blobs.join(sha256)).map_err(|error| error.to_string())
     }
 
-    /// The admitted directory and the canonical repository, opened so Git can use the handle. `None` when this system
-    /// has no admitted directory.
+    /// The admitted directory and the repository, opened from the handle kept at bind. `None` when this system has no
+    /// admitted directory. The paths are the handle's live names, so a renamed ancestor stays the directory that was opened.
     fn admit(&self, at: &Path) -> Result<Option<(PathBuf, PathBuf, OwnedFd)>, Failure> {
         let Some(root) = &self.root else {
             return Ok(None);
         };
+        if let Some(opened) = &self.opened {
+            let relative = at
+                .strip_prefix(root)
+                .map_err(|_| invalid("repository is outside the admitted directory"))?;
+            let repo = open_directory_at(opened, relative)?;
+            inheritable(&repo)?;
+            return Ok(Some((live_path(opened)?, live_path(&repo)?, repo)));
+        }
         let root = std::fs::canonicalize(root)
             .map_err(|_| Failure::new("git.run_failed", "the admitted directory is not there"))?;
         let at = std::fs::canonicalize(at)
@@ -1008,10 +1074,80 @@ impl NodeSystem {
         Ok(PlainRead::Bytes(ran.stdout))
     }
 
+    /// Whether `path` is present beneath the opened admitted directory.
+    ///
+    /// `Ok(None)` when this system holds no handle. `Ok(Some(false))` is a confirmed absence. `Ok(Some(true))` means an
+    /// entry is there.
+    ///
+    /// # Errors
+    ///
+    /// `git.read_failed` when the path cannot be stated. An access or I/O error is that failure, not absence.
+    fn exists_opened(&self, path: &Path) -> Result<Option<bool>, Failure> {
+        let (Some(root), Some(opened)) = (self.root.as_ref(), self.opened.as_ref()) else {
+            return Ok(None);
+        };
+        let Ok(relative) = path.strip_prefix(root) else {
+            return Ok(None);
+        };
+        file_state(opened, relative).map(|state| Some(state.is_some()))
+    }
+
+    /// The live path of `at` opened from the admitted directory. `Ok(None)` when this system holds no handle.
+    ///
+    /// # Errors
+    ///
+    /// `git.input_invalid` when `at` is outside the directory, or `git.run_failed` when it cannot be opened.
+    fn admitted_path(&self, at: &Path) -> Result<Option<PathBuf>, Failure> {
+        let (Some(root), Some(opened)) = (self.root.as_ref(), self.opened.as_ref()) else {
+            return Ok(None);
+        };
+        let relative = at
+            .strip_prefix(root)
+            .map_err(|_| invalid("repository is outside the admitted directory"))?;
+        let fd = open_directory_at(opened, relative)?;
+        Ok(Some(live_path(&fd)?))
+    }
+
+    /// Whether `relative` is a plain file beneath the opened directory. `None` is a confirmed absence. `Some(false)` is a
+    /// link, a directory, or anything else that is there.
+    ///
+    /// # Errors
+    ///
+    /// `git.read_failed` when the entry cannot be stated, or `git.input_invalid` when `relative` is not a normal path.
+    pub(crate) fn plain_file(&self, relative: &Path) -> Result<Option<bool>, Failure> {
+        let Some(opened) = &self.opened else {
+            return Err(Failure::new(
+                "git.read_failed",
+                "the file could not be read",
+            ));
+        };
+        file_state(opened, relative)
+    }
+
+    /// `relative` opened as a directory from the admitted handle.
+    ///
+    /// # Errors
+    ///
+    /// `git.read_failed` on `EACCES` or `EIO`. `git.run_failed` when the handle is missing, the directory is not there
+    /// ([`DIRECTORY_MISSING`]), or the open fails for another reason. `git.input_invalid` for a path that is not normal.
+    pub(crate) fn open_held(&self, relative: &Path) -> Result<OwnedFd, Failure> {
+        let Some(opened) = &self.opened else {
+            return Err(Failure::new(
+                "git.run_failed",
+                "the directory could not be opened",
+            ));
+        };
+        open_directory_at(opened, relative)
+    }
+
     /// Whether a path resolves, following links, to anything, as `Path::exists` answers it on the Node: a path below a regular
-    /// file, a dangling link or a link loop does not.
+    /// file, a dangling link or a link loop does not. Beneath an opened admitted directory the handle answers, not the path.
+    /// An access or I/O error from that handle fails the call. It is not reported as absence.
     pub(crate) fn exists(&self, code: &'static str, path: &Path) -> Result<bool, Failure> {
         if self.guest.is_none() {
+            if let Some(found) = self.exists_opened(path)? {
+                return Ok(found);
+            }
             return Ok(path.exists());
         }
         match self.probe(code, path) {
@@ -1401,6 +1537,102 @@ fn drain(
         }
         bytes
     })
+}
+
+/// The path the kernel now gives `fd`. A renamed ancestor shows the directory's new name, not the path that was opened.
+fn live_path(fd: &OwnedFd) -> Result<PathBuf, Failure> {
+    std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+        .map_err(|_| Failure::new("git.run_failed", "the directory could not be opened"))
+}
+
+/// Detail of an `openat` that found no directory. A scan may treat this as absence. Access and I/O errors use another code.
+pub(crate) const DIRECTORY_MISSING: &str = "the directory is not there";
+
+/// The `openat` that just failed. `EACCES` and `EIO` are `git.read_failed`, so a scan does not treat them as absence.
+/// `ENOENT` uses [`DIRECTORY_MISSING`].
+fn directory_open_failure() -> Failure {
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::EACCES | libc::EIO) => {
+            Failure::new("git.read_failed", "the directory could not be read")
+        }
+        Some(libc::ENOENT) => Failure::new("git.run_failed", DIRECTORY_MISSING),
+        _ => Failure::new("git.run_failed", "the directory could not be opened"),
+    }
+}
+
+/// Opens `relative` from `root`, refusing a symbolic link on any component. An empty `relative` is `root` itself.
+fn open_directory_at(root: &OwnedFd, relative: &Path) -> Result<OwnedFd, Failure> {
+    let failed = || Failure::new("git.run_failed", "the directory could not be opened");
+    let mut current = root.try_clone().map_err(|_| failed())?;
+    for part in path_cstrings(relative)? {
+        // SAFETY: `openat` takes an open directory and one path component.
+        let next = unsafe {
+            libc::openat(
+                current.as_raw_fd(),
+                part.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next < 0 {
+            return Err(directory_open_failure());
+        }
+        // SAFETY: `next` is a new descriptor. Replacing `current` closes the previous one.
+        current = unsafe { OwnedFd::from_raw_fd(next) };
+    }
+    Ok(current)
+}
+
+/// `Ok(Some(true))` is a plain file. `Ok(Some(false))` is another entry that is there. `Ok(None)` is absent.
+fn file_state(root: &OwnedFd, relative: &Path) -> Result<Option<bool>, Failure> {
+    let failed = || Failure::new("git.read_failed", "the file could not be read");
+    let parts = path_cstrings(relative)?;
+    let Some((last, parents)) = parts.split_last() else {
+        return Ok(Some(false));
+    };
+    let mut current = root.try_clone().map_err(|_| failed())?;
+    for part in parents {
+        // SAFETY: `openat` takes an open directory and one path component.
+        let next = unsafe {
+            libc::openat(
+                current.as_raw_fd(),
+                part.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next < 0 {
+            return stated();
+        }
+        // SAFETY: `next` is a new descriptor. Replacing `current` closes the previous one.
+        current = unsafe { OwnedFd::from_raw_fd(next) };
+    }
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fstatat` with `AT_SYMLINK_NOFOLLOW` stats the last component itself.
+    let rc = unsafe {
+        libc::fstatat(
+            current.as_raw_fd(),
+            last.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc < 0 {
+        return stated();
+    }
+    // SAFETY: `fstatat` succeeded, so `stat` is initialized.
+    let stat = unsafe { stat.assume_init() };
+    Ok(Some(stat.st_mode & libc::S_IFMT == libc::S_IFREG))
+}
+
+/// The errno of the `openat` or `fstatat` that just failed.
+fn stated() -> Result<Option<bool>, Failure> {
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::ENOENT) => Ok(None),
+        Some(libc::ELOOP | libc::ENOTDIR) => Ok(Some(false)),
+        _ => Err(Failure::new(
+            "git.read_failed",
+            "the file could not be read",
+        )),
+    }
 }
 
 /// Opens `path` as a directory, refusing a symbolic link on any component.
@@ -1880,7 +2112,11 @@ pub(crate) fn identified(
         "--absolute-git-dir"
     };
     let top = PathBuf::from(system.text(code, at, &["rev-parse", flag])?.trim());
-    let named = std::fs::canonicalize(at).map_err(|error| Failure::new(code, error.to_string()))?;
+    let named = if let Some(path) = system.admitted_path(at)? {
+        path
+    } else {
+        std::fs::canonicalize(at).map_err(|error| Failure::new(code, error.to_string()))?
+    };
     let bare = !work_tree
         && system
             .text(code, at, &["rev-parse", "--is-bare-repository"])?

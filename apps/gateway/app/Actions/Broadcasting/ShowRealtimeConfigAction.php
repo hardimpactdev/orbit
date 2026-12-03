@@ -18,12 +18,14 @@ final readonly class ShowRealtimeConfigAction
     public function execute(): RealtimeConfigData
     {
         $connection = $this->realtime->resolve();
+        $natsUrl = GatewayBus::natsUrl() ?? Optional::create();
 
         return new RealtimeConfigData(
             url: $connection?->url(),
             key: $connection?->key,
             channel: 'orbit',
-            relayUrl: GatewayBus::relayUrl() ?? Optional::create(),
+            natsUrl: $natsUrl,
+            relayUrl: $natsUrl,
         );
     }
 }

@@ -1,9 +1,10 @@
 //! A fake Incus for this crate's tests: one unix socket, one JSON document per request target.
 //!
-//! `GET` answers the document. `POST` to a collection stores the body at `<collection>/<name><query>`. `PUT` and `PATCH`
-//! replace the keys they carry, under the `ETag` of the last read, and `PATCH` merges a `config` object (an empty value
-//! removes that key). `DELETE` removes the document. A write whose `If-Match` is not the current `ETag` answers 412 and
-//! changes nothing.
+//! `GET` answers the document. `POST` to a collection stores the body at `<collection>/<name><query>`, and a profile
+//! create records `project` from the query, as Incus does. `PUT` and `PATCH` replace the keys they carry, under the
+//! `ETag` of the last read, and `PATCH` merges a `config` object (an empty value removes that key). A network `PATCH`
+//! that omits `description` clears it, as Incus does when `networkPatch` delegates to `networkPut`. `DELETE` removes
+//! the document. A write whose `If-Match` is not the current `ETag` answers 412 and changes nothing.
 
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
@@ -25,6 +26,8 @@ pub(crate) struct Call {
     pub if_match: Option<String>,
     /// The JSON body, or null when the request had none.
     pub body: Value,
+    /// The metadata answered for this request.
+    pub response: Value,
 }
 
 struct Doc {
@@ -32,11 +35,15 @@ struct Doc {
     version: u32,
     /// When false, a `GET` answers no `ETag`, as a malformed Incus.
     etag: bool,
+    /// When set, the next `GET` answers this once, then the stored body.
+    next_get: Option<Value>,
 }
 
 struct State {
     docs: BTreeMap<String, Doc>,
     calls: Vec<Call>,
+    /// A body the `GET` after the next successful write of that target answers once.
+    staged_read: BTreeMap<String, Value>,
 }
 
 /// The socket and the documents behind it. Dropping it closes the directory; the listener thread ends on the next accept.
@@ -55,6 +62,7 @@ impl Fake {
         let state = Arc::new(Mutex::new(State {
             docs: BTreeMap::new(),
             calls: Vec::new(),
+            staged_read: BTreeMap::new(),
         }));
         let shared = Arc::clone(&state);
         std::thread::spawn(move || {
@@ -77,38 +85,64 @@ impl Fake {
     }
 
     /// Stores `body` at `target`, as a document Incus already holds. Its `ETag` is `"t1"`.
-    pub(crate) fn insert(&self, target: &str, body: Value) {
-        self.state.lock().expect("state").docs.insert(target.to_owned(), Doc { body, version: 1, etag: true });
-    }
-
-    /// Replaces the document and bumps its `ETag`, as a writer other than this order.
-    pub(crate) fn revise(&self, target: &str, body: Value) {
-        let mut state = self.state.lock().expect("state");
-        let version = state.docs.get(target).map_or(1, |doc| doc.version + 1);
-        state.docs.insert(
-            target.to_owned(),
+    ///
+    /// A network that omits `project` takes the project in the query, as Incus fills that field from the project that
+    /// holds the network. A body that already names one, such as `default` for a shared bridge, keeps it.
+    pub(crate) fn insert(&self, target: &str, mut body: Value) {
+        stamp_network_project(target, &mut body);
+        let target = canonical_target(target);
+        self.state.lock().expect("state").docs.insert(
+            target,
             Doc {
                 body,
-                version,
+                version: 1,
                 etag: true,
+                next_get: None,
             },
         );
     }
 
+    /// Replaces the document and bumps its `ETag`, as a writer other than this order.
+    pub(crate) fn revise(&self, target: &str, body: Value) {
+        let target = canonical_target(target);
+        let mut state = self.state.lock().expect("state");
+        let version = state.docs.get(&target).map_or(1, |doc| doc.version + 1);
+        state.docs.insert(
+            target,
+            Doc {
+                body,
+                version,
+                etag: true,
+                next_get: None,
+            },
+        );
+    }
+
+    /// After the next successful `PUT` or `PATCH` of `target`, one `GET` answers `body` and stores nothing of it.
+    pub(crate) fn answer_after_write(&self, target: &str, body: Value) {
+        self.state
+            .lock()
+            .expect("state")
+            .staged_read
+            .insert(canonical_target(target), body);
+    }
+
     /// The next `GET` of `target` answers no `ETag`.
     pub(crate) fn hide_etag(&self, target: &str) {
-        if let Some(doc) = self.state.lock().expect("state").docs.get_mut(target) {
+        let target = canonical_target(target);
+        if let Some(doc) = self.state.lock().expect("state").docs.get_mut(&target) {
             doc.etag = false;
         }
     }
 
     /// The document at `target`, after the primitive ran.
     pub(crate) fn doc(&self, target: &str) -> Option<Value> {
+        let target = canonical_target(target);
         self.state
             .lock()
             .expect("state")
             .docs
-            .get(target)
+            .get(&target)
             .map(|doc| doc.body.clone())
     }
 
@@ -160,13 +194,14 @@ fn serve(mut stream: UnixStream, state: &Mutex<State>) {
         .find_map(|line| line.strip_prefix("If-Match: "))
         .map(str::to_owned);
     let mut state = state.lock().expect("state");
-    state.calls.push(Call {
-        method: method.clone(),
-        target: target.clone(),
-        if_match: if_match.clone(),
-        body: body.clone(),
-    });
     let (status, metadata, etag) = answer(&mut state, &method, &target, &body, if_match.as_deref());
+    state.calls.push(Call {
+        method,
+        target,
+        if_match,
+        body,
+        response: metadata.clone(),
+    });
     drop(state);
     let envelope = if (200..300).contains(&status) {
         json!({"type": "sync", "status": "Success", "status_code": status, "metadata": metadata})
@@ -190,13 +225,18 @@ fn answer(
     if_match: Option<&str>,
 ) -> (u16, Value, Option<String>) {
     match method {
-        "GET" => state.docs.get(target).map_or_else(not_found, |doc| {
+        "GET" => {
+            let key = resolve_get_key(&state.docs, target);
+            let Some(doc) = state.docs.get_mut(&key) else {
+                return not_found();
+            };
             let etag = doc.etag.then(|| tag(doc.version));
-            (200, doc.body.clone(), etag)
-        }),
+            let body = doc.next_get.take().unwrap_or_else(|| doc.body.clone());
+            (200, body, etag)
+        }
         "DELETE" => state
             .docs
-            .remove(target)
+            .remove(&canonical_target(target))
             .map_or_else(not_found, |_| (200, Value::Null, None)),
         "POST" => create(state, target, body),
         "PUT" | "PATCH" => write(state, method, target, body, if_match),
@@ -208,29 +248,53 @@ fn create(state: &mut State, target: &str, body: &Value) -> (u16, Value, Option<
     let Some(name) = body["name"].as_str() else {
         return (400, json!({"error": "no name"}), None);
     };
-    let (collection, query) = target
+    let (collection, raw_query) = target
         .split_once('?')
         .map_or((target, ""), |(path, query)| (path, query));
-    let query = if query.is_empty() {
+    let query = if raw_query.is_empty() {
         String::new()
     } else {
-        format!("?{query}")
+        format!("?{raw_query}")
     };
-    let key = format!("{collection}/{}{query}", encode(name));
+    // An instance snapshot is stored under the JSON name. The path key is that name encoded twice:
+    // Incus unescapes the snapshot segment twice, and the encoded URL is not the snapshot's name.
+    let encoded = if instance_snapshot_collection(collection) {
+        encode(&encode(name))
+    } else {
+        encode(name)
+    };
+    let key = format!("{collection}/{encoded}{query}");
     if state.docs.contains_key(&key) {
         return (409, json!({"error": "already exists"}), None);
     }
     let mut stored = body.clone();
-    let object = stored.as_object_mut().expect("an object body");
-    object.entry("description").or_insert_with(|| json!(""));
-    object.entry("config").or_insert_with(|| json!({}));
-    object.entry("used_by").or_insert_with(|| json!([]));
+    {
+        let object = stored.as_object_mut().expect("an object body");
+        object.entry("description").or_insert_with(|| json!(""));
+        object.entry("config").or_insert_with(|| json!({}));
+        object.entry("used_by").or_insert_with(|| json!([]));
+        // A network created through the API is managed. Incus sets that; the request does not carry it.
+        if collection == "/1.0/networks" {
+            object.entry("managed").or_insert(json!(true));
+        }
+        if collection.ends_with("/profiles") {
+            if let Some(project) = raw_query
+                .split('&')
+                .find_map(|part| part.strip_prefix("project="))
+            {
+                object.entry("project").or_insert_with(|| json!(project));
+            }
+        }
+    }
+    // Incus also sets `project` to the project that holds the network. The query names that project.
+    stamp_network_project(&key, &mut stored);
     state.docs.insert(
         key,
         Doc {
             body: stored.clone(),
             version: 1,
             etag: true,
+            next_get: None,
         },
     );
     (200, stored, None)
@@ -243,7 +307,8 @@ fn write(
     body: &Value,
     if_match: Option<&str>,
 ) -> (u16, Value, Option<String>) {
-    let Some(doc) = state.docs.get(target) else {
+    let target = canonical_target(target);
+    let Some(doc) = state.docs.get(&target) else {
         return not_found();
     };
     if if_match != Some(tag(doc.version).as_str()) {
@@ -271,19 +336,152 @@ fn write(
         }
         object.insert(key.clone(), value.clone());
     }
+    // `networkPut` merges config the request omits, then stores the request's description, which is empty when omitted.
+    if method == "PATCH" && body.get("description").is_none() && network_document(&target) {
+        object.insert("description".to_owned(), json!(""));
+    }
+    let next_get = state.staged_read.remove(&target);
     state.docs.insert(
-        target.to_owned(),
+        target,
         Doc {
             body: stored.clone(),
             version,
             etag: true,
+            next_get,
         },
     );
     (200, stored, Some(tag(version)))
 }
 
+/// Incus records the holding project on a network. A document that omits `project` takes it from the query.
+fn stamp_network_project(target: &str, body: &mut Value) {
+    let Some(project) = network_project(target) else {
+        return;
+    };
+    let Some(object) = body.as_object_mut() else {
+        return;
+    };
+    object
+        .entry("project")
+        .or_insert_with(|| Value::String(project.to_owned()));
+}
+
+/// The `project` query of one network document, when it names a project.
+fn network_project(target: &str) -> Option<&str> {
+    if !network_document(target) {
+        return None;
+    }
+    let query = target.split_once('?').map_or("", |(_, query)| query);
+    query.split('&').find_map(|part| {
+        let (key, value) = part.split_once('=')?;
+        (key == "project" && !value.is_empty()).then_some(value)
+    })
+}
+
+/// One network document, not the collection and not a sub-resource such as leases.
+fn network_document(target: &str) -> bool {
+    let path = target.split_once('?').map_or(target, |(path, _)| path);
+    matches!(
+        path.strip_prefix("/1.0/networks/"),
+        Some(name) if !name.is_empty() && !name.contains('/')
+    )
+}
+
 fn tag(version: u32) -> String {
     format!("\"t{version}\"")
+}
+
+/// The document key for `target`. An instance snapshot path is the name Incus keeps, encoded twice: the handler
+/// unescapes the segment twice, so a stored key is never the encoded URL treated as the name.
+fn canonical_target(target: &str) -> String {
+    let (path, query) = split_query(target);
+    let Some(segment) = snapshot_segment(path) else {
+        return target.to_owned();
+    };
+    let Some(name) = unescape_snapshot(segment) else {
+        return target.to_owned();
+    };
+    let mut key = path[..path.len() - segment.len()].to_owned();
+    key.push_str(&encode(&encode(&name)));
+    if let Some(query) = query {
+        key.push('?');
+        key.push_str(query);
+    }
+    key
+}
+
+/// A `GET` of an operation wait names the seconds left in the query. The operation itself is the path without it.
+fn resolve_get_key(docs: &BTreeMap<String, Doc>, target: &str) -> String {
+    let canonical = canonical_target(target);
+    if docs.contains_key(&canonical) {
+        return canonical;
+    }
+    let path = split_query(&canonical).0;
+    if path.starts_with("/1.0/operations/") && path.ends_with("/wait") && docs.contains_key(path) {
+        return path.to_owned();
+    }
+    canonical
+}
+
+fn split_query(target: &str) -> (&str, Option<&str>) {
+    target
+        .split_once('?')
+        .map_or((target, None), |(path, query)| (path, Some(query)))
+}
+
+/// `/1.0/instances/<instance>/snapshots/<segment>`, the segment of one snapshot and not the collection.
+fn snapshot_segment(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/1.0/instances/")?;
+    let (instance, after) = rest.split_once('/')?;
+    let segment = after.strip_prefix("snapshots/")?;
+    (!instance.is_empty()
+        && !instance.contains('/')
+        && !segment.is_empty()
+        && !segment.contains('/'))
+    .then_some(segment)
+}
+
+/// `/1.0/instances/<instance>/snapshots`, the collection a snapshot create posts to.
+fn instance_snapshot_collection(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/1.0/instances/") else {
+        return false;
+    };
+    let Some((instance, after)) = rest.split_once('/') else {
+        return false;
+    };
+    !instance.is_empty() && !instance.contains('/') && after == "snapshots"
+}
+
+/// Incus 7.0.2's snapshot handler: `PathUnescape`, then `QueryUnescape` (`+` becomes a space only on the second).
+fn unescape_snapshot(segment: &str) -> Option<String> {
+    let once = percent_decode(segment)?;
+    query_unescape(&once)
+}
+
+/// Percent-decodes one path segment, as `PathUnescape` does. A literal `+` stays.
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while let Some(&byte) = bytes.get(index) {
+        if byte == b'%' {
+            let hex = bytes
+                .get(index + 1..index + 3)
+                .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))?;
+            let hex = std::str::from_utf8(hex).ok()?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            decoded.push(byte);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// `QueryUnescape`: a literal `+` is a space, then the percent escapes are decoded.
+fn query_unescape(input: &str) -> Option<String> {
+    percent_decode(&input.replace('+', " "))
 }
 
 fn not_found() -> (u16, Value, Option<String>) {

@@ -20,19 +20,19 @@ use Symfony\Component\Process\Process as Worker;
  */
 final class EngineConsumeCommand extends Command
 {
-    protected $signature = 'orbit:engine-consume {--relay : Serve relay consumer requests}';
+    protected $signature = 'orbit:engine-consume {--nats-clients : Serve NATS client consumer requests}';
 
     protected $description = 'Apply executor receipts and state machine events from NATS JetStream';
 
     public function handle(EngineBus $bus, Engine $engine): never
     {
-        if ($this->option('relay')) {
-            $bus->serveRelay();
+        if ($this->option('nats-clients')) {
+            $bus->serveClientConsumers();
         }
         $bus->setup();
-        $worker = GatewayBus::wsPort() === null ? null : new Worker([PHP_BINARY, base_path('artisan'), 'orbit:engine-consume', '--relay'], base_path(), timeout: null);
+        $worker = GatewayBus::wsPort() === null ? null : new Worker([PHP_BINARY, base_path('artisan'), 'orbit:engine-consume', '--nats-clients'], base_path(), timeout: null);
         $nextStart = 0.0;
-        $maintainRelay = static function () use ($worker, &$nextStart): void {
+        $maintainClientConsumers = static function () use ($worker, &$nextStart): void {
             if ($worker === null || $worker->isRunning() || hrtime(true) / 1e9 < $nextStart) {
                 return;
             }
@@ -43,7 +43,7 @@ final class EngineConsumeCommand extends Command
                 report($exception);
             }
         };
-        $maintainRelay();
+        $maintainClientConsumers();
         $this->line('orbit:engine-consume: consuming receipts and engine events');
         $bus->consume(
             static fn (array $receipt) => $engine->onReceipt($receipt),
@@ -55,7 +55,7 @@ final class EngineConsumeCommand extends Command
                     Process::run(['systemd-notify', '--ready', '--pid='.getmypid()]);
                 }
             },
-            $maintainRelay,
+            $maintainClientConsumers,
         );
     }
 }

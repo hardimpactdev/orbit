@@ -14,7 +14,7 @@ name = "orbit-executor"
 path = "src/main.rs"
 
 [dependencies]
-orbit-relay = { path = "../orbit-relay", default-features = false }
+orbit-nats = { path = "../orbit-nats", default-features = false }
 libc = "0.2"
 orbit-agent-contract = { path = "../contract" }
 orbit-executor-core = { path = "../executor-core" }

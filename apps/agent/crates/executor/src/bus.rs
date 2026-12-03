@@ -5,7 +5,7 @@
 //! acknowledgements, so a short wait never redelivers a step that still runs. The order signature stays the boundary: a
 //! NATS server cannot forge an order.
 
-use orbit_relay::{ids::NodeId, machine::{NodeCapabilities, Receipt}, subjects};
+use orbit_nats::{ids::NodeId, machine::{NodeCapabilities, Receipt}, subjects};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -742,6 +742,7 @@ mod tests {
             "file.read_sealed",
             "file.read_entries",
             "hostname.ensure_at",
+            "dotenv.ensure_at",
             "systemd.unit.restart_at_nested",
             "systemd.manager.ensure_files",
         ]),
@@ -757,6 +758,8 @@ mod tests {
             "docker.container.parity",
             "docker.container.restart_parity",
             "docker.container.read_replay",
+            "docker.container.create",
+            "docker.container.read_membership",
         ]),
         ("git", &[
             "git.history.ref",
