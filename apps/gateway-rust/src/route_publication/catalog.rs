@@ -355,14 +355,25 @@ mod tests {
                 }
             }
             for sql in [
+                "alter table nodes add column tld text",
+                "alter table nodes add column cluster_id integer",
+                "update nodes set tld='fleet.test' where id=10",
+                "insert into node_roles (id,node_id,role,status) values (9,10,'app-dev','active')",
+                "create table projects(id integer,root text)",
+                "insert into projects values (1,'public')",
+                "create table instances(id integer,project_id integer,node_id integer,status text,
+                    checkout_path text,root text,selected_php_version text,development_release_layout integer,vite_port integer)",
+                "insert into instances values (4,1,10,'reserved','/home/orbit/site',null,null,0,null)",
+                "create table instance_runtimes(instance_id integer)",
+                "create table route_targets (route_id integer,instance_id integer,position integer,created_at text,updated_at text)",
                 "alter table nodes add column ssh_host_fingerprint text",
                 "alter table node_roles add column cluster_id integer",
-                "create table routes (id integer primary key,domain text,status text,publication text,cluster_id integer,node_id integer,sites_published integer,replacement_step text,transition_node_id integer,transition_cluster_id integer)",
+                "create table routes (id integer primary key,domain text,status text,publication text,cluster_id integer,node_id integer,sites_published integer,replacement_step text,transition_node_id integer,transition_cluster_id integer,project_id integer,provenance text,kind text,web_root text,created_at text,updated_at text)",
                 "create table clusters (id integer,state text)",
                 "create table websocket_app_targets (id integer,route_id integer,websocket_app_id integer)",
                 "create table websocket_apps (id integer,key text,app_id text)",
                 "insert into node_roles (id,node_id,role,status) values (8,11,'analytics','active')",
-                "insert into routes values (22,'stats.fleet.test','active','private',null,10,1,null,null,null)",
+                "insert into routes (id,domain,status,publication,node_id,sites_published) values (22,'stats.fleet.test','active','private',10,1)",
             ] {
                 db.query(sql).statement().await?;
             }
@@ -385,19 +396,46 @@ mod tests {
             }"#)?;
             let mut tx = db.begin().await?;
             let catalog = StoredCatalog::from_sources(&mut tx, 10, config, contributions).await?;
-            let before = catalog.render(&[], &catalog.certificates)?;
             let tracking = super::super::catalog_tracking::capture(&mut tx, 22, 10).await?;
-            let after = catalog.render(&tracking, &catalog.certificates)?;
-            let before = before["content"].as_str().unwrap();
-            let after = after["content"].as_str().unwrap();
+            let mut catalog = catalog;
+            catalog.routes = tracking;
+            std::fs::create_dir(home.path().join("ca"))?;
+            std::fs::write(
+                home.path().join("ca/root.pem"),
+                include_bytes!("../../tests/fixtures/publication-root.pem"),
+            )?;
+            let root = super::super::certificates::PublicRoot::load(home.path()).await?;
+            let certificate_node = super::super::certificates::CertificateNode {
+                id: 10,
+                platform: "linux",
+                user: "orbit",
+                agent_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            };
+            let publication = crate::families::instance::registration_route::capture_publication(
+                &mut tx, 4, &certificate_node, &root, &catalog, "instance.fleet.test",
+            ).await?.unwrap();
+            assert_eq!(publication.route, 23);
+            assert_eq!(publication.leaf.placement.scope, "app-instance-4");
+            assert_eq!(publication.leaf.root_hash, root.sha256());
+            let before = publication.before["content"].as_str().unwrap();
+            let after = publication.after["content"].as_str().unwrap();
             assert!(before.contains("gateway.fleet.test"));
             assert!(before.contains("import /etc/caddy/orbit-gateway-handlers.caddy"));
             assert!(before.contains("metrics.orbit"));
             assert!(before.contains("reverb.orbit"));
             assert!(before.contains("analytics.orbit"));
+            assert!(before.contains("stats.fleet.test"));
             assert!(after.contains("stats.fleet.test"));
+            assert!(!before.contains("instance.fleet.test"));
+            assert!(after.contains("instance.fleet.test"));
             let extension = "# orbit: ai-router ";
             assert_eq!(before.split_once(extension).unwrap().1, after.split_once(extension).unwrap().1);
+            tx.rollback().await?;
+            assert_eq!(
+                db.query("select count(*) from routes where domain='instance.fleet.test'")
+                    .scalar::<i64>().await?,
+                Some(0),
+            );
             Ok(())
         })
         .await

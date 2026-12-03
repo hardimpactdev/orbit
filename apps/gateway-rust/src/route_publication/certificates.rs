@@ -203,7 +203,7 @@ pub struct CertificateMarkers {
 }
 
 impl CertificateMarkers {
-    pub(super) fn node_id(&self) -> i64 {
+    pub(crate) fn node_id(&self) -> i64 {
         self.node_id
     }
 
