@@ -259,7 +259,7 @@ pub(crate) async fn local_step(
             {
                 return Err(invalid("certificate.root_changed"));
             }
-            sign_leaf(
+            crate::route_publication::sign_leaf(
                 domain,
                 result(outputs, "csr-0")?,
                 text(plan, "root_certificate")?,
@@ -298,7 +298,7 @@ pub(crate) fn valid_domain(domain: &str) -> bool {
         })
 }
 
-async fn openssl(
+pub(crate) async fn openssl(
     args: &[&str],
     input: Option<&[u8]>,
     limit: Duration,
@@ -340,99 +340,6 @@ async fn openssl(
         return Err(invalid("route.openssl_output_invalid"));
     }
     Ok(output)
-}
-
-pub(crate) async fn sign_leaf(domain: &str, request: &str, root: &str) -> laravel::Result<String> {
-    if !valid_domain(domain) || request.len() > 4096 {
-        return Err(invalid("certificate.request_invalid"));
-    }
-    let verified = openssl(
-        &["req", "-noout", "-verify"],
-        Some(request.as_bytes()),
-        Duration::from_secs(10),
-    )
-    .await?;
-    let verified_text = b"Certificate request self-signature verify OK";
-    if !verified.status.success()
-        || ![&verified.stdout, &verified.stderr]
-            .into_iter()
-            .any(|stream| stream.trim_ascii() == verified_text)
-    {
-        return Err(invalid("certificate.request_invalid"));
-    }
-    let inspected = openssl(
-        &["req", "-noout", "-text", "-nameopt", "RFC2253"],
-        Some(request.as_bytes()),
-        Duration::from_secs(10),
-    )
-    .await?;
-    let stdout = std::str::from_utf8(&inspected.stdout)
-        .map_err(|_| invalid("certificate.request_invalid"))?;
-    let field = |key| {
-        stdout
-            .lines()
-            .map(str::trim)
-            .filter_map(move |line| line.strip_prefix(key))
-            .collect::<Vec<_>>()
-    };
-    let sans = stdout
-        .lines()
-        .map(str::trim)
-        .collect::<Vec<_>>()
-        .windows(2)
-        .filter(|pair| pair[0] == "X509v3 Subject Alternative Name:")
-        .map(|pair| pair[1])
-        .collect::<Vec<_>>();
-    if !inspected.status.success()
-        || field("Subject: ") != ["CN=Orbit"]
-        || field("Public Key Algorithm: ") != ["rsaEncryption"]
-        || field("Public-Key: ") != ["(2048 bit)"]
-        || sans != [format!("DNS:{domain}")]
-    {
-        return Err(invalid("certificate.request_invalid"));
-    }
-    let home = std::env::var_os("ORBIT_HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| invalid("certificate.signer_unavailable"))?;
-    let ca = home.join("ca/root.pem");
-    let key = home.join("ca/root.key");
-    if std::fs::read(&ca).map_err(|_| invalid("certificate.signer_unavailable"))? != root.as_bytes()
-    {
-        return Err(invalid("certificate.root_changed"));
-    }
-    let mut ext =
-        tempfile::NamedTempFile::new().map_err(|_| invalid("certificate.signer_unavailable"))?;
-    writeln!(ext, "[leaf]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:{domain}")
-        .map_err(|_| invalid("certificate.signer_unavailable"))?;
-    let mut serial = [0_u8; 16];
-    getrandom::fill(&mut serial).map_err(|_| invalid("certificate.signer_unavailable"))?;
-    let serial = format!("0x{}", hex::encode(serial));
-    let out = openssl(
-        &[
-            "x509",
-            "-req",
-            "-CA",
-            &ca.to_string_lossy(),
-            "-CAkey",
-            &key.to_string_lossy(),
-            "-set_serial",
-            &serial,
-            "-days",
-            "397",
-            "-sha256",
-            "-extensions",
-            "leaf",
-            "-extfile",
-            &ext.path().to_string_lossy(),
-        ],
-        Some(request.as_bytes()),
-        Duration::from_secs(10),
-    )
-    .await?;
-    if !out.status.success() || !out.stdout.starts_with(b"-----BEGIN CERTIFICATE-----") {
-        return Err(invalid("certificate.sign_failed"));
-    }
-    String::from_utf8(out.stdout).map_err(|_| invalid("certificate.sign_failed"))
 }
 
 pub(crate) async fn probe_tls(address: &str, domain: &str, root: &str) -> laravel::Result<()> {
@@ -618,7 +525,7 @@ async fn local_update(
         if leaf["root_hash"] != hex::encode(sha2::Sha256::digest(root.as_bytes())) {
             return Err(invalid("certificate.root_changed"));
         }
-        return sign_leaf(
+        return crate::route_publication::sign_leaf(
             text(leaf, "domain")?,
             result(outputs, &format!("csr-{i}"))?,
             root,

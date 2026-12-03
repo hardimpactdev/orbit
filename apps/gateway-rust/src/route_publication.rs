@@ -1,9 +1,11 @@
 //! Shared Route publication checks for Gateway admissions.
+use std::{collections::BTreeSet, io::Write as _, net::Ipv4Addr, path::PathBuf, time::Duration};
+
 use laravel::db::AnyTransaction;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::route_engine::{invalid, text};
+use crate::route_engine::{invalid, openssl, text};
 
 /// Check both kinds of publication hold in the caller's admission transaction.
 pub(crate) async fn held(tx: &mut AnyTransaction<'_>, node: i64) -> laravel::Result<bool> {
@@ -117,10 +119,328 @@ pub(crate) async fn stage_deletion(tx: &mut AnyTransaction<'_>, route: i64) -> l
     Ok(())
 }
 
+/// Sign a checked Route CSR using the captured Gateway root.
+pub(crate) async fn sign_leaf(domain: &str, request: &str, root: &str) -> laravel::Result<String> {
+    if !crate::route_engine::valid_domain(domain) || request.len() > 4096 {
+        return Err(invalid("certificate.request_invalid"));
+    }
+    let verified = openssl(
+        &["req", "-noout", "-verify"],
+        Some(request.as_bytes()),
+        Duration::from_secs(10),
+    )
+    .await?;
+    let verified_text = b"Certificate request self-signature verify OK";
+    if !verified.status.success()
+        || ![&verified.stdout, &verified.stderr]
+            .into_iter()
+            .any(|stream| stream.trim_ascii() == verified_text)
+    {
+        return Err(invalid("certificate.request_invalid"));
+    }
+    let inspected = openssl(
+        &["req", "-noout", "-text", "-nameopt", "RFC2253"],
+        Some(request.as_bytes()),
+        Duration::from_secs(10),
+    )
+    .await?;
+    let stdout = std::str::from_utf8(&inspected.stdout)
+        .map_err(|_| invalid("certificate.request_invalid"))?;
+    let field = |key| {
+        stdout
+            .lines()
+            .map(str::trim)
+            .filter_map(move |line| line.strip_prefix(key))
+            .collect::<Vec<_>>()
+    };
+    let sans = stdout
+        .lines()
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .windows(2)
+        .filter(|pair| pair[0] == "X509v3 Subject Alternative Name:")
+        .map(|pair| pair[1])
+        .collect::<Vec<_>>();
+    if !inspected.status.success()
+        || field("Subject: ") != ["CN=Orbit"]
+        || field("Public Key Algorithm: ") != ["rsaEncryption"]
+        || field("Public-Key: ") != ["(2048 bit)"]
+        || sans != [format!("DNS:{domain}")]
+    {
+        return Err(invalid("certificate.request_invalid"));
+    }
+    let home = gateway_home()?;
+    let ca = home.join("ca/root.pem");
+    let key = home.join("ca/root.key");
+    if read_root_certificate(&ca).await? != root {
+        return Err(invalid("certificate.root_changed"));
+    }
+    let mut ext =
+        tempfile::NamedTempFile::new().map_err(|_| invalid("certificate.signer_unavailable"))?;
+    writeln!(ext, "[leaf]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:{domain}")
+        .map_err(|_| invalid("certificate.signer_unavailable"))?;
+    let mut serial = [0_u8; 16];
+    getrandom::fill(&mut serial).map_err(|_| invalid("certificate.signer_unavailable"))?;
+    let serial = format!("0x{}", hex::encode(serial));
+    let out = openssl(
+        &[
+            "x509",
+            "-req",
+            "-CA",
+            &ca.to_string_lossy(),
+            "-CAkey",
+            &key.to_string_lossy(),
+            "-set_serial",
+            &serial,
+            "-days",
+            "397",
+            "-sha256",
+            "-extensions",
+            "leaf",
+            "-extfile",
+            &ext.path().to_string_lossy(),
+        ],
+        Some(request.as_bytes()),
+        Duration::from_secs(10),
+    )
+    .await?;
+    if !out.status.success() || !out.stdout.starts_with(b"-----BEGIN CERTIFICATE-----") {
+        return Err(invalid("certificate.sign_failed"));
+    }
+    String::from_utf8(out.stdout).map_err(|_| invalid("certificate.sign_failed"))
+}
+
+/// Listener policy for a qualified Caddy site.
+#[derive(Clone, Copy)]
+pub enum CaddyListener {
+    Public,
+    Private,
+    WireGuard,
+    Bridge { client: Ipv4Addr },
+}
+
+pub struct CaddyNode<'a> {
+    pub wireguard: Option<Ipv4Addr>,
+    pub lan: Option<Ipv4Addr>,
+    pub bridge: Option<Ipv4Addr>,
+    pub vpn_subnet: &'a str,
+    pub ingress: bool,
+    pub expects_caddy: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct CaddySite<'a> {
+    pub source: &'a str,
+    pub name: &'a str,
+    pub hosts: &'a [&'a str],
+    pub port: u16,
+    pub body: &'a str,
+    pub bind_placeholder: Option<&'a str>,
+    pub unix_sockets: &'a [&'a str],
+    pub listener: CaddyListener,
+}
+
+pub struct PublicationCapture {
+    pub caddy: Value,
+    pub root_certificate: String,
+    pub root_sha256: String,
+}
+
+/// Capture the rendered catalog and public trust root under an admission writer.
+/// Hold acquisition follows once the caller has reserved its Operation.
+pub async fn capture_publication(
+    tx: &mut AnyTransaction<'_>,
+    node_id: i64,
+    node: &CaddyNode<'_>,
+    sites: &[CaddySite<'_>],
+) -> laravel::Result<PublicationCapture> {
+    if held(tx, node_id).await? {
+        return Err(laravel::abort_with(409, "route.publication_held"));
+    }
+    let caddy = render_caddy(node, sites)?;
+    let root = gateway_home()?.join("ca/root.pem");
+    let root_certificate = read_root_certificate(&root).await?;
+    let root_sha256 = hex::encode(Sha256::digest(root_certificate.as_bytes()));
+    Ok(PublicationCapture {
+        caddy,
+        root_certificate,
+        root_sha256,
+    })
+}
+
+fn gateway_home() -> laravel::Result<PathBuf> {
+    std::env::var_os("ORBIT_HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| invalid("certificate.signer_unavailable"))
+}
+
+async fn read_root_certificate(path: &std::path::Path) -> laravel::Result<String> {
+    tokio::fs::read_to_string(path)
+        .await
+        .map_err(|_| invalid("certificate.signer_unavailable"))
+}
+
+/// Assemble discovered sites in source order using the Node Caddy listener policy.
+/// The caller provides all core and extension sites for the Node.
+pub fn render_caddy(node: &CaddyNode<'_>, sites: &[CaddySite<'_>]) -> laravel::Result<Value> {
+    let explicit = [
+        node.wireguard,
+        node.lan.filter(|lan| Some(*lan) != node.wireguard),
+    ];
+    let mut listeners = Vec::new();
+    let mut addresses = BTreeSet::new();
+    let mut content = String::from(
+        "# Managed by Orbit: Node Caddy build\n{\n    auto_https disable_certs\n    order abort first\n    metrics {\n        per_host\n    }\n}\n",
+    );
+
+    for site in sites {
+        let bindings: Vec<Ipv4Addr> = match site.listener {
+            CaddyListener::Public => std::iter::once(Ipv4Addr::UNSPECIFIED)
+                .chain(explicit.into_iter().flatten())
+                .collect(),
+            CaddyListener::Private if node.wireguard.is_some() => {
+                explicit.into_iter().flatten().collect()
+            }
+            CaddyListener::Private => Vec::new(),
+            CaddyListener::WireGuard => node.wireguard.into_iter().collect(),
+            CaddyListener::Bridge { .. } => node.bridge.into_iter().collect(),
+        };
+        if bindings.is_empty() {
+            return Err(invalid("caddy.listen_unavailable"));
+        }
+
+        for ip in &bindings {
+            if !matches!(site.listener, CaddyListener::Bridge { .. })
+                && !ip.is_unspecified()
+                && !listeners.contains(ip)
+            {
+                listeners.push(*ip);
+            }
+            for host in site.hosts {
+                if !addresses.insert(format!(
+                    "{}:{} on {ip}",
+                    host.to_ascii_lowercase(),
+                    site.port
+                )) {
+                    return Err(invalid("caddy.address_conflict"));
+                }
+            }
+        }
+        for socket in site.unix_sockets {
+            if !addresses.insert((*socket).to_owned()) {
+                return Err(invalid("caddy.address_conflict"));
+            }
+        }
+
+        let clients = match site.listener {
+            CaddyListener::Private if node.ingress => {
+                Some(format!("private_ranges 100.64.0.0/10 {}", node.vpn_subnet))
+            }
+            CaddyListener::WireGuard => Some(node.vpn_subnet.to_owned()),
+            CaddyListener::Bridge { client } => Some(format!("{client}/32")),
+            _ => None,
+        };
+        let body = site.bind_placeholder.map_or_else(
+            || site.body.to_owned(),
+            |placeholder| {
+                let bind = bindings
+                    .iter()
+                    .map(Ipv4Addr::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                site.body.replace(placeholder, &bind)
+            },
+        );
+        let body = match clients {
+            Some(clients) => guard_caddy_listeners(&body, &clients),
+            None => body,
+        };
+        content.push_str(&format!(
+            "\n# orbit: {} {}\n{}\n",
+            site.source,
+            site.name,
+            body.trim_end_matches([' ', '\t', '\n', '\r', '\0', '\u{b}'])
+        ));
+    }
+    let version = hex::encode(Sha256::digest(content.as_bytes()));
+    Ok(serde_json::json!({
+        "content": content,
+        "version": &version[..32],
+        "listen_addresses": listeners,
+        "unserved": sites.is_empty() || !node.expects_caddy,
+    }))
+}
+
+fn guard_caddy_listeners(body: &str, clients: &str) -> String {
+    body.split('\n').map(|line| {
+        let directive = line.trim_start_matches([' ', '\t']);
+        if directive.strip_prefix("bind ").is_some_and(|bind| !bind.starts_with("unix/")) {
+            let indent = &line[..line.len() - directive.len()];
+            format!("{line}\n{indent}@orbit_outside not remote_ip {clients}\n{indent}abort @orbit_outside")
+        } else {
+            line.to_owned()
+        }
+    }).collect::<Vec<_>>().join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn renders_listener_policy_and_refuses_duplicate_addresses() -> laravel::Result<()> {
+        let node = CaddyNode {
+            wireguard: Some(Ipv4Addr::new(10, 44, 0, 2)),
+            lan: Some(Ipv4Addr::new(192, 168, 1, 2)),
+            bridge: Some(Ipv4Addr::new(10, 50, 0, 1)),
+            vpn_subnet: "10.44.0.0/24",
+            ingress: true,
+            expects_caddy: true,
+        };
+        let site = CaddySite {
+            source: "app-dev",
+            name: "app-instance-1",
+            hosts: &["app.orbit"],
+            port: 443,
+            body: "app.orbit {\n    bind @bind\n    bind unix//run/orbit/app.sock\n}\n",
+            bind_placeholder: Some("@bind"),
+            unix_sockets: &["unix//run/orbit/app.sock"],
+            listener: CaddyListener::Private,
+        };
+        let rendered = render_caddy(&node, std::slice::from_ref(&site))?;
+        let (content, _) = validate_caddy_snapshot(&rendered)?;
+        assert_eq!(
+            content,
+            concat!(
+                "# Managed by Orbit: Node Caddy build\n",
+                "{\n    auto_https disable_certs\n    order abort first\n    metrics {\n        per_host\n    }\n}\n",
+                "\n# orbit: app-dev app-instance-1\n",
+                "app.orbit {\n    bind 10.44.0.2 192.168.1.2\n",
+                "    @orbit_outside not remote_ip private_ranges 100.64.0.0/10 10.44.0.0/24\n",
+                "    abort @orbit_outside\n    bind unix//run/orbit/app.sock\n}\n",
+            ),
+        );
+        assert_eq!(
+            rendered["listen_addresses"],
+            json!(["10.44.0.2", "192.168.1.2"])
+        );
+        assert_eq!(rendered["unserved"], false);
+        assert!(
+            render_caddy(
+                &node,
+                &[
+                    CaddySite {
+                        hosts: &["APP.ORBIT"],
+                        ..site
+                    },
+                    site
+                ]
+            )
+            .is_err()
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn route_record_preserves_target_order_and_transaction_boundary() -> laravel::Result<()> {
