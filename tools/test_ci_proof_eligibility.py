@@ -45,6 +45,12 @@ class EligibilityTest(unittest.TestCase):
         self.assertEqual(api.call_count, 1)
         self.assertIn(f'commits/{SHA}/branches-where-head', api.call_args.args[0][-1])
 
+    def test_merge_queue_head_is_eligible_as_the_head_of_its_queue_branch(self):
+        # A merge_group run proves its queue commit; GitHub reports it as the head of the readonly queue branch.
+        allowed, api = self.check(branches=[{'name': 'gh-readonly-queue/main/pr-7-' + 'b' * 40, 'commit': {'sha': SHA}}])
+        self.assertTrue(allowed)
+        self.assertEqual(api.call_count, 1)
+
     def test_deleted_branch_closed_merged_stale_head_and_missing_label_skip(self):
         for prs in ([], [pr(state='closed')], [dict(pr(state='closed'), merged_at='2026-11-11')],
                     [pr(sha='b' * 40)], [pr(labels=())]):

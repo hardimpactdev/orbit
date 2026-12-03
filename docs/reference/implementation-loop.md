@@ -60,7 +60,7 @@ Local `bin/ci-units run` timing files (`ci-unit-times.json`) are ignored by Git 
 
 ### Full suites gate merges
 
-Pull requests run fast unit/static/control checks and selected proofs. The `merge_group` run adds the selected Swamp fixture shards. Every changed PHP project runs its full Pest suite in CI; Test Impact Analysis (`--tia`, `--locally`, `PEST_TIA`) is disabled.
+Pull requests run fast unit/static/control checks and selected proofs. The `merge_group` run proves its selection again on the queue head and adds the selected Swamp fixture shards. Every changed PHP project runs its full Pest suite in CI; Test Impact Analysis (`--tia`, `--locally`, `PEST_TIA`) is disabled.
 
 ### Merge queue
 
@@ -88,7 +88,7 @@ When a task for container hosts changes persistent fixture state, regenerate sav
 
 ### The proof run job
 
-When `ORBIT_PROOF_ENABLED=true`, `proof-eligibility` and `proof-run` (plus `proof-outside.yml` for forks and `ci-proof-manual.yml` for manual runs) execute `bin/ci-proof-run` against the PR head (`timeout-minutes: 275`, `WAIT=270m`). See [The proof CI](/reference/feature-flow#the-proof-ci).
+When `ORBIT_PROOF_ENABLED=true`, `proof-eligibility` and `proof-run` (plus `proof-outside.yml` for forks and `ci-proof-manual.yml` for manual runs) execute `bin/ci-proof-run` against the PR head, or the queue head in a `merge_group` run (`timeout-minutes: 275`, `WAIT=270m`). See [The proof CI](/reference/feature-flow#the-proof-ci).
 
 ## Local checks and gates
 

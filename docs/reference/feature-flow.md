@@ -22,14 +22,15 @@ These two terms separate Orbit-owned files from user workloads on a Node:
 
 ### How `proof-run` executes
 
-The job selects and runs cases against the PR head without checking out the PR code onto the runner:
+The job selects and runs cases against the tested head without checking out that code onto the runner. A pull request run tests the PR head. A `merge_group` run tests the queue head (`merge_group.head_sha`), the tree that main receives:
 
 - `bin/ci-build-plan` reads `swamp/proof/selection.txt` and starts `proof-run` for any changed path that selects a command or matches no rule (docs-only changes skip it).
-- `proof-run` passes the PR head SHA and a run/attempt idempotency key to `orbit proof:run --json`; Orbit fetches the commit and runs cases inside container proof copies.
-- The workflow timeout is `275` minutes (`WAIT=270m` in `bin/ci-proof-run`: admission wait plus execution budget). A new push or cancelled job cancels the active proof run.
+- `proof-run` passes the head SHA and a run/attempt idempotency key to `orbit proof:run --json`; Orbit fetches the commit, finds its merge base with main and runs cases inside container proof copies. For a queue head, that merge base also covers any group ahead in the queue.
+- In a `merge_group` run, the selection compares the queue head with the newest verified commit below it (from `merge_group.base_sha`). A selected proof gates `Required checks` of the queue run, so a queue commit cannot reach main without it. A queue run that selects no proof starts no proof job, and `Required checks` keeps its two-minute budget.
+- The workflow timeout is `275` minutes (`WAIT=270m` in `bin/ci-proof-run`: admission wait plus execution budget). A new push or cancelled job cancels the active proof run. Each merge group has its own queue branch, so queue proofs do not cancel each other.
 - The job summary lists cases, uncovered paths, and a private receipt link without command output or hostnames.
 - A run with uncovered paths and no cases passes and states that clearly; a capacity failure or any failed/unrun selected case fails the job.
-- Proof tests the PR head, not `main` after merge.
+- Proof tests the PR head and the queue head, not `main` after merge.
 
 ### Fork pull requests and guards
 
@@ -37,7 +38,7 @@ Fork PRs never run `proof-run` automatically:
 
 - A maintainer must approve the exact head commit and add the `run-proofs` label, which triggers `proof-outside.yml` and reports the `Orbit outside proof` status.
 - Pushing a new commit removes the label, cancels the prior proof, and requires fresh approval and re-labeling.
-- `proof-run` only runs for same-repository PRs (`head.repo.full_name == github.repository`) on the Sabre/Shark shard runner pool (`self-hosted, hardimpact, orbit-shard`), pinned by `tools/test_ci_runner_policy.py`.
+- On a pull request, `proof-run` only runs for same-repository PRs (`head.repo.full_name == github.repository`). After a maintainer queues a fork PR, its queue commit is a branch of this repository and the `merge_group` run proves it. The job runs on the Sabre/Shark shard runner pool (`self-hosted, hardimpact, orbit-shard`), pinned by `tools/test_ci_runner_policy.py`.
 - The job passes no secrets, proof copies hold no real model keys, and Orbit refuses commits not on a repository branch.
 
 ## Choose the cases

@@ -272,38 +272,99 @@ class RequiredGateTest(unittest.TestCase):
         # No switch makes the proof report-only (ADR 0262).
         self.assertNotIn('BLOCKING', block)
 
-    def proof_selected(self, context, key='PROOF_REQUIRED: '):
-        """Evaluate the Required step's proof selection, a conjunction of `name == 'value'` terms, for one context."""
+    @staticmethod
+    def evaluate(expression, context):
+        """Evaluate a workflow condition built from `==`, `!=`, `&&`, `!( )` and `contains(fromJSON('[...]'), name)`."""
         import re
+        parts = re.split(r"('[^']*')", expression)
+        code = ''
+        for index, part in enumerate(parts):
+            if index % 2:
+                code += repr(part[1:-1])
+                continue
+            part = part.replace('&&', ' and ').replace('!(', ' not (').replace('!=', ' != ')
+            part = re.sub(r'(?<![\w.])([a-z_][A-Za-z_-]*(?:\.[A-Za-z_-]+)+)', lambda m: f'ctx[{m[1]!r}]', part)
+            code += part
+        code = re.sub(r"contains\(fromJSON\(('\[[^']*\]')\), (ctx\['[^']+'\])\)",
+                      lambda m: f'({m[2]} in __import__("json").loads({m[1]}))', code)
+        return eval(code, {'__builtins__': {'__import__': __import__}}, {'ctx': context})
+
+    def proof_selected(self, context, key='PROOF_REQUIRED: '):
+        """Evaluate the Required step's proof selection for one context."""
         caller = (ROOT / '.github/workflows/ci.yml').read_text()
         expression = caller.split('  required:\n', 1)[1].split(key + '${{ ', 1)[1].split(' }}', 1)[0]
-        terms = [re.fullmatch(r"([a-z_.-]+(?:\.[A-Za-z_]+)*) == '([^']*)'", term.strip()) for term in expression.split('&&')]
         if key != 'PROOF_REQUIRED: ':
-            terms = terms[:-1]  # the timeout's `275 || 2` tail
-        self.assertTrue(all(terms), expression)
-        return all(context[term[1]] == term[2] for term in terms)
+            self.assertTrue(expression.endswith(' && 275 || 2'), expression)
+            expression = expression.removesuffix(' && 275 || 2')
+        return self.evaluate(expression, context)
+
+    def job_condition(self, job, context):
+        import yaml
+        workflow = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
+        return self.evaluate(workflow['jobs'][job]['if'], context)
+
+    @staticmethod
+    def contexts():
+        """Events with an enabled switch and a selected proof: (name, context, proof must run in ci.yml)."""
+        base = {'vars.ORBIT_PROOF_ENABLED': 'true', 'needs.changes.outputs.proof_run': 'true',
+                'needs.proof-eligibility.outputs.eligible': 'true', 'github.repository': 'hardimpactdev/orbit'}
+        return [('same-repository PR', {**base, 'github.event_name': 'pull_request',
+                                         'github.event.pull_request.head.repo.full_name': 'hardimpactdev/orbit'}, True),
+                ('fork PR', {**base, 'github.event_name': 'pull_request',
+                             'github.event.pull_request.head.repo.full_name': 'someone/orbit'}, False),
+                ('merge queue', {**base, 'github.event_name': 'merge_group',
+                                 'github.event.pull_request.head.repo.full_name': ''}, True),
+                ('push', {**base, 'github.event_name': 'push', 'github.event.pull_request.head.repo.full_name': ''}, False)]
 
     def test_the_execution_switch_selects_the_proof_for_required_checks(self):
         # The proof jobs start only with the switch on; Required must expect them under the same condition.
-        selected_pr = {'github.event_name': 'pull_request', 'needs.changes.outputs.proof_run': 'true'}
-        switched_off = self.proof_selected({**selected_pr, 'vars.ORBIT_PROOF_ENABLED': 'false'})
-        self.assertFalse(switched_off)
-        switched_on = self.proof_selected({**selected_pr, 'vars.ORBIT_PROOF_ENABLED': 'true'})
-        self.assertTrue(switched_on)
-        # Required keeps the proof's wait budget only while a proof can run.
-        for switch in ('true', 'false'):
-            self.assertEqual(self.proof_selected({**selected_pr, 'vars.ORBIT_PROOF_ENABLED': switch}, key='timeout-minutes: '),
-                             switch == 'true')
+        for event in ('pull_request', 'merge_group'):
+            selected = {'github.event_name': event, 'needs.changes.outputs.proof_run': 'true'}
+            for switch in ('true', 'false'):
+                context = {**selected, 'vars.ORBIT_PROOF_ENABLED': switch}
+                with self.subTest(event=event, switch=switch):
+                    self.assertEqual(self.proof_selected(context), switch == 'true')
+                    # Required keeps the proof's wait budget only while a proof can run.
+                    self.assertEqual(self.proof_selected(context, key='timeout-minutes: '), switch == 'true')
         caller = (ROOT / '.github/workflows/ci.yml').read_text()
         for job in ('proof-eligibility', 'proof-run'):
             self.assertIn("vars.ORBIT_PROOF_ENABLED == 'true'", caller.split(f'\n  {job}:\n', 1)[1].split('\n    runs-on:', 1)[0])
+
+    def test_a_merge_queue_run_proves_its_selection_and_required_waits_for_it(self):
+        # The queue run tests the tree main receives, so a proof it selects must run on that tree and gate Required.
+        for name, context, runs in self.contexts():
+            for job in ('proof-eligibility', 'proof-run'):
+                with self.subTest(event=name, job=job):
+                    self.assertEqual(self.job_condition(job, context), runs)
+            with self.subTest(event=name, gate='required'):
+                # A fork PR's proof gates through the outside-proof status; push events have no Required gate.
+                self.assertEqual(self.proof_selected(context), name != 'push')
+            # Nothing selected: no proof job starts, Required neither waits nor extends its two-minute budget.
+            idle = {**context, 'needs.changes.outputs.proof_run': 'false'}
+            with self.subTest(event=name, selected=False):
+                self.assertFalse(self.job_condition('proof-eligibility', idle))
+                self.assertFalse(self.job_condition('proof-run', idle))
+                self.assertFalse(self.proof_selected(idle))
+                self.assertFalse(self.proof_selected(idle, key='timeout-minutes: '))
+        caller = (ROOT / '.github/workflows/ci.yml').read_text()
+        preflight = caller.split('  proof-eligibility:\n', 1)[1].split('  proof-run:\n', 1)[0]
+        proof = caller.split('  proof-run:\n', 1)[1].split('  swamp:\n', 1)[0]
+        required = caller.split('  required:\n', 1)[1].split('  delivery:\n', 1)[0]
+        head = 'PROOF_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}'
+        self.assertIn(head, preflight)
+        self.assertIn(head, proof)
+        # Orbit chooses the merge base, as for a pull request; a range base would fail a queue head with nothing to prove.
+        self.assertNotIn('PROOF_BASE', proof)
+        self.assertIn('group: proof-run-${{ github.event.pull_request.number || github.event.merge_group.head_ref }}', proof)
+        self.assertIn("FORK_PROOF: ${{ github.event_name == 'pull_request' && ", required)
 
     def test_proof_preflight_is_selected_hosted_bounded_and_outside_required_dependencies(self):
         caller = (ROOT / '.github/workflows/ci.yml').read_text()
         preflight = caller.split('  proof-eligibility:\n', 1)[1].split('  proof-run:\n', 1)[0]
         proof = caller.split('  proof-run:\n', 1)[1].split('  swamp:\n', 1)[0]
         required = caller.split('  required:\n', 1)[1].split('  delivery:\n', 1)[0]
-        for condition in ("github.event_name == 'pull_request'", 'github.event.pull_request.head.repo.full_name == github.repository',
+        for condition in ('''contains(fromJSON('["pull_request", "merge_group"]'), github.event_name)''',
+                          "!(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)",
                           "needs.changes.outputs.proof_run == 'true'"):
             self.assertIn(condition, preflight)
             self.assertIn(condition, proof)
@@ -371,8 +432,7 @@ class RequiredGateTest(unittest.TestCase):
             self.assertNotIn(command, tests)
         caller = (ROOT / '.github/workflows/ci.yml').read_text()
         proof = caller.split('  proof-run:\n', 1)[1].split('  swamp:\n', 1)[0]
-        self.assertIn("github.event_name == 'pull_request'", proof)
-        self.assertIn('github.event.pull_request.head.repo.full_name == github.repository', proof)
+        self.assertIn("!(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)", proof)
         self.assertIn('cancel-in-progress: true', proof)
         self.assertIn('PROOF_RECEIPT:', proof)
         self.assertIn('if: always()', proof)
