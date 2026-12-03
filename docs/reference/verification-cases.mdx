@@ -75,6 +75,7 @@ The runner supports a closed set of steps (`swamp/proof/runner/spec.py`):
 | `use` | Any | Expand a named `fixture` with parameters. |
 | `listener` | `setup` | Start TCP/UDP listeners on free ports (or consecutive `block` ranges). |
 | `ufw_rule`, `ufw_delete` | `setup`, `negative` | Insert or delete test-owned UFW rules directly on a Node. |
+| `ufw_concurrency` | `expect` | Race eight Instance route adds against a sibling delete and check each saved and kernel rule before and after reload. Runs exclusively on a disposable Node. |
 | `fault`, `busy_node` | `setup`, `act` | Inject `ufw` command failures or hold a firewall write lock (cleaned up on case exit). |
 | `agent_report`, `node_down` | `setup` | Wait for fresh agent facts, or stop agent + SSH until offline. |
 | `node_access_remove`, `ipv6_addresses` | Batch setup | Remove a Node access grant, or assign IPv6 addresses on the proof bridge. |

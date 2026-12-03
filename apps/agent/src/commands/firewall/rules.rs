@@ -95,17 +95,13 @@ fn delete_comments(host: &mut impl Host, comments: &BTreeSet<String>) -> Result<
         return Ok(());
     }
     let rows = active(host)?;
-    let numbers: BTreeSet<_> = rows
+    let numbers: BTreeMap<_, _> = rows
         .iter()
         .filter(|r| comments.contains(&r.comment))
-        .map(|r| r.number.ok_or(Error::Convergence {}))
-        .collect::<Result<_, _>>()?;
-    for number in numbers.into_iter().rev() {
-        change(
-            host,
-            vec!["--force".into(), "delete".into(), number.to_string()],
-            Error::Convergence {},
-        )?;
+        .map(|r| Ok((r.number.ok_or(Error::Convergence {})?, &r.comment)))
+        .collect::<Result<_, Error>>()?;
+    for (number, comment) in numbers.into_iter().rev() {
+        change(host, guarded_delete(number, comment), Error::Convergence {})?;
     }
     Ok(())
 }

@@ -67,11 +67,11 @@
   when: rule[1] == '--force' and rule[2] == 'delete' and rule[3] == 'allow'
 - name: Remove only changed or misplaced owned rules
   ansible.builtin.command:
-    argv: [ufw, --force, delete, "{{ item | string }}"]
+    argv: [ufw, --if-comment, "{{ item.1 }}", --force, delete, "{{ item.0 }}"]
   loop: >-
     {{ firewall_numbered.stdout | regex_findall('(?m)^\[\s*(\d+)\].*# (' ~
        (firewall_retire | default([]) | unique | map('regex_escape') | join('|')) ~ ')\s*$')
-       | map('first') | map('int') | sort(reverse=true) }}
+       | reverse | list }}
   when: firewall_retire | default([]) | length > 0
   changed_when: true
 - name: Apply canonical firewall commands

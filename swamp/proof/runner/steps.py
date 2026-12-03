@@ -992,6 +992,13 @@ def take_baseline(run, steps):
                     run.baseline[provider] = snapshot(run, provider)
 
 
+def ufw_concurrency(run, args):
+    guest = Path(__file__).resolve().parents[3] / 'tools/swamp-proof-guest/ufw_concurrency.py'
+    done = run.fleet.sh(args['on'], 'python3 -', timeout=150, stdin_text=guest.read_text())
+    run.evidence_text('ufw-concurrency.txt', done.stdout + done.stderr)
+    return ['Concurrent routes failed the saved and live rule proof'] if done.returncode else []
+
+
 def ufw_delete(run, args):
     """Delete the rows of the target that match `to` and `from`, to break an effect on purpose."""
     node = args['on']
@@ -1155,7 +1162,7 @@ def unbuilt(name):
 
 
 FUNCTIONS = {name: unbuilt(name) for name in spec.STEPS}
-FUNCTIONS.update({'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6_addresses, 'listener': listener, 'ufw_rule': ufw_rule, 'probe': probe, 'cli': cli, 'ufw': ufw, 'record': record, 'doctor': doctor,
+FUNCTIONS.update({'ufw_concurrency': ufw_concurrency, 'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6_addresses, 'listener': listener, 'ufw_rule': ufw_rule, 'probe': probe, 'cli': cli, 'ufw': ufw, 'record': record, 'doctor': doctor,
                   'service': service, 'package': package, 'ansible_changes': ansible_changes, 'unchanged': unchanged, 'ufw_delete': ufw_delete, 'agent_report': agent_report, 'node_down': node_down,
                   'node_access_remove': node_access_remove, 'node_fixture': node_fixture, 'recorded_request': recorded_request,
                   'executor_key': executor_key, 'executor_order': executor_order,

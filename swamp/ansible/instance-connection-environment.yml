@@ -126,10 +126,8 @@
         # By the rule itself, as the destroy deletes it.
         - name: Delete the websocket firewall rules the plan no longer names
           ansible.builtin.command:
-            argv: "{{ ['ufw', '--force'] + ((['route', 'delete'] + rule[2:]) if rule[1] == 'route' else (['delete'] + rule[1:])) }}"
+            cmd: "{{ item | regex_replace('^ufw (route )?', 'ufw --force \\1delete ') }}"
             stdin: ""
-          vars:
-            rule: "{{ (item | regex_replace(\" comment '.*$\", '')).split() }}"
           loop: "{{ connection_stale_firewall }}"
           changed_when: true
 

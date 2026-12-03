@@ -70,6 +70,17 @@ fn status(host: &mut impl Host) -> Result<(Backend, Vec<Row>), Error> {
     }
     inventory::live(&output).ok_or(Error::StatusUnrecognized {})
 }
+// A concurrent add, insert or removal can give an observed rule number to someone else.
+fn guarded_delete(number: u32, owner: &str) -> Vec<String> {
+    vec![
+        "--if-comment".into(),
+        owner.into(),
+        "--force".into(),
+        "delete".into(),
+        number.to_string(),
+    ]
+}
+
 fn change(host: &mut impl Host, args: Vec<String>, error: Error) -> Result<(), Error> {
     match host.ufw(&args) {
         Ok((0, _)) => Ok(()),

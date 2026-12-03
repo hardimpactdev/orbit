@@ -193,7 +193,8 @@ class RemoteAccessTest(unittest.TestCase):
                               node_service_withdraw_endpoint={'host': '10.44.0.11', 'port': 8094, 'docker': False},
                               node_service_removed_rules=[{
                                   'rule': 'allow', 'interface_in': 'orbitinst0', 'interface_out': 'orbit',
-                                  'from_ip': '10.253.0.2', 'to_ip': '10.44.0.11', 'to_port': '8094', 'proto': 'tcp'}],
+                                  'from_ip': '10.253.0.2', 'to_ip': '10.44.0.11', 'to_port': '8094', 'proto': 'tcp',
+                                  'comment': 'orbit:instance-11-node-service-10.44.0.11-8094'}],
                               environment=['NO_PROXY=' + self.base, 'no_proxy=' + self.base])
         self.assertEqual(self.apply(), {'status': 'applied', 'ports': []})
         self.assertEqual(self.acl['egress'], [{'action': 'reject'}])
@@ -201,7 +202,8 @@ class RemoteAccessTest(unittest.TestCase):
         self.assertEqual(bridge[0][0][-3:], ['--intent', '--reconcile', '--withdraw'])
         self.assertEqual(bridge[0][1]['endpoints'], [])
         self.assertIn((['ufw', '--force', 'route', 'delete', 'allow', 'in', 'on', 'orbitinst0',
-                        'out', 'on', 'orbit', 'from', '10.253.0.2', 'to', '10.44.0.11', 'port', '8094', 'proto', 'tcp'], None), self.calls)
+                        'out', 'on', 'orbit', 'from', '10.253.0.2', 'to', '10.44.0.11', 'port', '8094', 'proto', 'tcp',
+                        'comment', 'orbit:instance-11-node-service-10.44.0.11-8094'], None), self.calls)
         self.assertEqual(self.config['environment.NO_PROXY'], self.base)
         self.assertEqual(self.manager, {'NO_PROXY': self.base, 'no_proxy': self.base})
         for path in ('etc/systemd/system.conf.d/99-orbit-node-services.conf', 'etc/profile.d/99-orbit-node-services.sh'):
@@ -222,7 +224,8 @@ class RemoteAccessTest(unittest.TestCase):
                               node_service_withdraw_endpoint={key: endpoint[key] for key in ('host', 'port', 'docker')},
                               node_service_removed_rules=[{'rule': 'allow', 'interface_in': 'orbitinst0', 'interface_out': 'orbit',
                                                            'from_ip': '10.253.0.2', 'to_ip': endpoint['host'],
-                                                           'to_port': str(endpoint['port']), 'proto': 'tcp'}])
+                                                           'to_port': str(endpoint['port']), 'proto': 'tcp',
+                                                           'comment': f"orbit:instance-11-node-service-{endpoint['host']}-{endpoint['port']}"}])
         value = self.base + (',' + ','.join(dict.fromkeys(t['host'] for t in targets)) if targets else '')
         self.container['environment'] = [key + '=' + value for key in ('NO_PROXY', 'no_proxy')]
         return self.apply()

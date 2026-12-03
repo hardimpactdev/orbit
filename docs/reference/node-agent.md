@@ -199,6 +199,8 @@ Standard input carries one JSON envelope line (`agent_sha256`, `deadline_ms`, op
 
 Before parsing input or reading binary bytes, the agent verifies its own executable's SHA-256 against `agent_sha256` and returns `agent.version_mismatch` if it differs. On Linux, mutating commands run inside isolated transient systemd services (`orbit-command-<name>-<random>`, `KillMode=control-group`) with `flock` locks in `/run/orbit-agent/locks/<uid>` and 30-day idempotent effect receipts (`effect_key`, readable via `agent.effect-receipt`).
 
+Firewall commands that retire a numbered UFW rule recheck its exact ownership comment under the Node’s firewall lock. If the number has changed owner, the command fails before deleting it.
+
 ### The contract
 
 Command names follow `<namespace>.<action>` and error codes follow `<namespace>.<reason>`. Rust definitions generate `apps/agent/contract/commands.json` and `apps/agent/contract/schemas.json`; at runtime the Gateway reads the pinned binary's contract from `apps/gateway/resources/agent/frozen-commands.json` (verified in CI by `bin/check-frozen-agent-commands`).

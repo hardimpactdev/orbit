@@ -1,4 +1,6 @@
 ---
+- name: Reconcile the locked UFW frontend
+  ansible.builtin.import_tasks: node-ufw.yml
 - name: Reconcile the kernel policy
   when: &manual_only not (intent.release_roles_only | default(false))
   ansible.builtin.import_tasks: node-kernel-policy.yml

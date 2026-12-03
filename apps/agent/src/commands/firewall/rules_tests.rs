@@ -117,8 +117,8 @@ impl Host for Fake {
             self.active = true;
             return Ok((0, String::new()));
         }
-        if args[0] == "--force" {
-            assert_eq!(args[1], "delete");
+        if args[0] == "--if-comment" {
+            assert_eq!(&args[2..4], ["--force", "delete"]);
             if let Some(remaining) = &mut self.fail_delete {
                 *remaining -= 1;
                 if *remaining == 0 {
@@ -126,7 +126,9 @@ impl Host for Fake {
                     return Ok((1, "private deletion failure".into()));
                 }
             }
-            self.rows.remove(args[2].parse::<usize>().unwrap() - 1);
+            let index = args[4].parse::<usize>().unwrap() - 1;
+            assert_eq!(self.rows[index].comment, args[1]);
+            self.rows.remove(index);
             return Ok((0, String::new()));
         }
         let comment = arg(args, "comment").unwrap();

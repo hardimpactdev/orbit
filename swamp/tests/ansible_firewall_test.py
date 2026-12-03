@@ -43,8 +43,8 @@ class AnsibleFirewallTest(unittest.TestCase):
                          'firewall_added': {'stdout_lines': added}, 'firewall_numbered': {'stdout': numbered},
                          'expected_indices': expected},
                 'tasks': [*comparison,
-                          {'ansible.builtin.set_fact': {'repair_indices': removal['loop']}},
-                          {'ansible.builtin.assert': {'that': 'repair_indices == expected_indices'}}],
+                          {'ansible.builtin.set_fact': {'repair_rows': removal['loop']}},
+                          {'ansible.builtin.assert': {"that": "repair_rows | map('first') | map('int') | list == expected_indices"}}],
             })
         with tempfile.TemporaryDirectory() as directory:
             playbook = Path(directory) / 'comparison.yml'
@@ -91,8 +91,8 @@ class AnsibleFirewallTest(unittest.TestCase):
                          'firewall_added': {'stdout_lines': added}, 'firewall_numbered': {'stdout': numbered},
                          'expected_indices': expected},
                 'tasks': [*comparison,
-                          {'ansible.builtin.set_fact': {'repair_indices': removal['loop']}},
-                          {'ansible.builtin.assert': {'that': 'repair_indices == expected_indices'}}],
+                          {'ansible.builtin.set_fact': {'repair_rows': removal['loop']}},
+                          {'ansible.builtin.assert': {"that": "repair_rows | map('first') | map('int') | list == expected_indices"}}],
             })
         with tempfile.TemporaryDirectory() as directory:
             playbook = Path(directory) / 'comparison.yml'
@@ -127,8 +127,8 @@ class AnsibleFirewallTest(unittest.TestCase):
                          "ufw deny in on orbit to 10.44.0.3 port 8318 proto tcp comment 'orbit:ai-router-task-guard-deny'"]},
                      'firewall_numbered': {'stdout': numbered}, 'expected_indices': [2, 1]},
             'tasks': [*comparison,
-                      {'ansible.builtin.set_fact': {'repair_indices': removal['loop']}},
-                      {'ansible.builtin.assert': {'that': 'repair_indices == expected_indices', 'fail_msg': '{{ repair_indices | to_json }}'}}],
+                      {'ansible.builtin.set_fact': {'repair_rows': removal['loop']}},
+                      {'ansible.builtin.assert': {"that": "repair_rows | map('first') | map('int') | list == expected_indices", 'fail_msg': '{{ repair_rows | to_json }}'}}],
         }]
         with tempfile.TemporaryDirectory() as directory:
             playbook = Path(directory) / 'comparison.yml'
@@ -141,6 +141,73 @@ class AnsibleFirewallTest(unittest.TestCase):
                 env={**os.environ, 'ANSIBLE_CONFIG': str(config), 'ANSIBLE_NOCOLOR': '1'},
             )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+ROOT = Path(__file__).resolve().parents[2]
+WRAPPER = ROOT / 'swamp/ansible/files/node-ufw.py'
+
+
+class NodeUfwTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        package = self.root / 'package'
+        package.write_text("""#!/usr/bin/python3
+import fcntl, sys
+from pathlib import Path
+root = Path(__file__).parent
+with (root / 'lock').open() as other:
+    try:
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        pass
+    else:
+        sys.exit('UFW was started without the Node lock')
+if sys.argv[1:] == ['status', 'numbered']:
+    print('[ 1] 3773/tcp ALLOW IN Anywhere # sibling')
+if '--dry-run' in sys.argv:
+    print('Rules updated' if (root / 'missing').exists() else 'Skipping adding existing rule')
+with (root / 'calls').open('a') as calls:
+    print(' '.join(sys.argv[1:]), file=calls)
+""")
+        package.chmod(0o755)
+        self.driver = self.root / 'driver.py'
+        self.driver.write_text("import runpy, sys\nfrom unittest.mock import patch\n"
+                               f"main = runpy.run_path({str(WRAPPER)!r})['main']\n"
+                               f"main.__globals__.update(UFW={str(package)!r}, LOCK={str(self.root / 'lock')!r})\n"
+                               "with patch('os.getuid', return_value=0): sys.exit(main(sys.argv[1:]))")
+
+    def invoke(self, *args):
+        return subprocess.run([sys.executable, self.driver, *args], capture_output=True, text=True, timeout=5, check=False)
+
+    def test_every_privileged_ufw_call_and_its_readback_hold_the_same_lock(self):
+        for args in [['status'], ['route', 'allow', '22'], ['insert', '1', 'deny', '22'], ['prepend', 'reject', '23'],
+                     ['--force', 'route', 'delete', 'allow', '22'], ['--if-comment', 'sibling', '--force', 'delete', '1'],
+                     ['reload'], ['--force', 'enable'], ['--dry-run', 'allow', '22']]:
+            with self.subTest(args=args):
+                result = self.invoke(*args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+        calls = (self.root / 'calls').read_text().splitlines()
+        for call in ['--dry-run route allow 22', '--dry-run deny 22', '--dry-run reject 23']:
+            self.assertIn(call, calls)
+
+    def test_only_the_lock_wrapper_invokes_the_diverted_package(self):
+        found = subprocess.check_output(['git', 'grep', '-lF', 'ufw.distrib', '--', 'apps/', 'swamp/', 'tools/', 'bin/'],
+                                        cwd=ROOT, text=True).splitlines()
+        self.assertEqual(set(found), {str(WRAPPER.relative_to(ROOT)), 'swamp/ansible/tasks/node-ufw.yml',
+                                     str(Path(__file__).resolve().relative_to(ROOT))})
+
+    def test_missing_saved_rule_fails_even_if_the_add_succeeded(self):
+        (self.root / 'missing').touch()
+        result = self.invoke('route', 'allow', '22')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('added rule missing from saved rules', result.stderr)
+
+    def test_a_shifted_rule_number_keeps_its_new_owner(self):
+        result = self.invoke('--if-comment', 'removed', '--force', 'delete', '1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.root / 'calls').read_text(), 'status numbered\n')
 
 
 if __name__ == '__main__':
