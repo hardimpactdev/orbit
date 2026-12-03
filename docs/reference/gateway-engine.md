@@ -229,6 +229,10 @@ Each flow declares what the engine needs of its kind beside its steps (`EngineDe
 
 Keyed Route create, update, destroy and target-set requests replay through the PHP Gateway before Rust admission captures a fresh plan. Both open and terminal Operations replay as HTTP 202.
 
+Rust admission can use `route_publication::certificates` and `route_publication::caddy` to capture a Node's current and prospective publication in its writer transaction. The caller supplies the qualified topology, effective PHP sockets, and extension sites. The renderer checks the Node's publication holds, applies planned role leaf additions and withdrawals to the stored certificate markers in memory, and produces the whole Caddyfile with its version and listener addresses.
+
+Certificate capture reads and hashes the public Orbit root and records the admitted leaf domain, version, and placement. The Gateway signer retains custody of the CA key. The PHP parity fixtures cover role publication, a Cluster Router transition, and a reserved registration Route.
+
 ### route.create
 
 The engine runs the admitted `route_create` plan as host catalogue primitives that the Gateway composes ([route create](/cli/route/create#proposed-executor-path)). The steps keep the Route holds and the waiting-create Caddyfile refresh. They run in this order:
