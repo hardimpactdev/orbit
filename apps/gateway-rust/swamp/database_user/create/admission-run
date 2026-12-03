@@ -39,6 +39,10 @@ terminal)
             workflow=database-user-terminal-pass-through
             export ORBIT_RUST_FAMILIES=database_user
             ;;
+        update-pass-through)
+            workflow=database-server-terminal-pass-through
+            export ORBIT_RUST_FAMILIES=database
+            ;;
         close-pass-through|create-pass-through|destroy-pass-through)
             workflow=database-server-terminal-pass-through
             export ORBIT_RUST_FAMILIES=database_server

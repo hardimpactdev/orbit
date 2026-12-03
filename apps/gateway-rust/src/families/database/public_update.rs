@@ -506,12 +506,14 @@ pub(crate) async fn commit(
         if let Err(answer) = firewall_swamp::plan(&mut tx, false, node, &mut ssh).await? {
             return Ok(answer);
         }
-        let payload = json!({"commands":{},"projection":{"connection_update":patch}});
+        public = json!({"server_id":target.server,"container":format!("orbit-process-{process}-{name}"),"index":index});
+        let payload = json!({"commands":[],"projection":{"connection_update":patch},
+            "admission":{"kind":KIND,"input":public}});
         let sealed = laravel::crypt::encrypt_string(&payload.to_string())?;
         let intent = tx.query("insert into database_execution_intents(target_type,target_id,node_id,payload,created_at,updated_at)
             values ('database_connection',?,?,?,?,?) returning id").bind(connection).bind(node).bind(sealed)
             .bind(&now).bind(&now).insert_returning_id().await?.ok_or_else(|| std::io::Error::other("no update intent id"))?;
-        public = json!({"intent_id":intent,"server_id":target.server,"container":format!("orbit-process-{process}-{name}"),"index":index});
+        public["intent_id"] = json!(intent);
     } else {
         if let Some(password) = patch.get("password").and_then(Value::as_str) {
             patch.insert(
@@ -533,7 +535,13 @@ pub(crate) async fn commit(
         .ok_or_else(|| std::io::Error::other("no database update Operation"))?;
     firewall_notices::operation(&mut tx, operation, true, true).await?;
     if index.is_some() {
-        firewall_swamp::start(&mut tx, operation, node, Some("operation-database-update")).await?;
+        firewall_swamp::start(
+            &mut tx,
+            operation,
+            node,
+            Some("operation-database-connection-update"),
+        )
+        .await?;
     } else {
         tx.query(
             "update operations set status='succeeded',sequence=2,result='{\"backend\":\"active\"}',

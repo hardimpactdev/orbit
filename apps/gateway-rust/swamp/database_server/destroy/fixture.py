@@ -13,7 +13,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 stage_arg, stock, candidate, scenario, phase = sys.argv[1:]
 pass_through = scenario.endswith("-pass-through")
-scenario = {"close-pass-through": "close", "create-pass-through": "create", "destroy-pass-through": "container"}.get(scenario, scenario)
+scenario = {"close-pass-through": "close", "create-pass-through": "create", "destroy-pass-through": "container", "update-pass-through": "update"}.get(scenario, scenario)
 stage = Path(stage_arg)
 assert stage.parent == Path.home() and re.fullmatch(r"mdbd-[a-f0-9]{16}", stage.name)
 opener = build_opener(ProxyHandler({}))
@@ -36,12 +36,12 @@ def api(base, method, route, payload=None, key=None):
             return error.code, json.load(error).get("error", {}).get("code")
 
 
-def mcp_start(base, tool, selector, key, **fields):
+def mcp_start(base, tool, selector, key, selector_name="database_server", **fields):
     req = Request(f"{base}/mcp", method="POST",
                   headers={"Accept": "application/json", "Content-Type": "application/json"},
                   data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                                    "params": {"name": tool, "arguments": {
-                                       **({"database_server": selector} if selector is not None else {}), "Idempotency-Key": key, **fields}}}).encode())
+                                       **({selector_name: selector} if selector is not None else {}), "Idempotency-Key": key, **fields}}}).encode())
     with opener.open(req, timeout=15) as result:
         response = json.load(result)["result"]
     assert not response.get("isError"), "MCP server admission failed"
@@ -350,6 +350,39 @@ def create(base, slug):
     return evidence
 
 
+def update(base, slug):
+    server, _ = provision(slug)
+    connection_slug = f"{slug}-dependent"
+    node, address, port = db.execute(
+        "select n.id,n.wireguard_ip,s.port from database_servers s join nodes n on n.id=s.node_id where s.id=?",
+        (server,),
+    ).fetchone()
+    with db:
+        cursor = db.execute(
+            """insert into database_connections (slug,driver,database_server_id,node_id,host,port,"database")
+               values (?,'redis',?,?,?,?,'0')""",
+            (connection_slug, server, node, address, port),
+        )
+        connection_id = cursor.lastrowid
+    route = f"database-connections/{connection_slug}"
+    status, admitted = api(base, "PATCH", route, {"database": "2"}, key=slug)
+    assert status == 202, ("managed update admission", status, admitted if isinstance(admitted, str) else None)
+    dispatch_fixture(base, admitted, slug)
+    receipt = operation(admitted["id"])
+    assert receipt["status"] == "succeeded", ("managed update receipt", receipt["error_code"], receipt.get("failed_step"))
+    assert receipt["kind"] == "database.update" and receipt["target_id"] == connection_id
+    assert receipt["result"] == {"backend": "active"}
+    assert api(stock, "GET", route)[1]["database"] == "2"
+    replay, same = mcp_start(
+        base, "database-update", connection_slug, slug, selector_name="database_connection", database="2",
+    )
+    assert replay == 202 and same["id"] == admitted["id"]
+    return {
+        "server": {"status": "succeeded", "database": "2", "keyed_mcp_replay": True},
+        "operation_id": admitted["id"], "admission": "rust" if base == candidate else "php",
+    }
+
+
 def compare_events(leg, slug, capture):
     operations = dict(db.execute(
         "select id,request_id from operations where idempotency_key in (?,?)",
@@ -358,6 +391,8 @@ def compare_events(leg, slug, capture):
     assert len(operations) == (2 if scenario == "close" else 1)
     request_ids = {request: number for number, request in enumerate(operations.values(), 1)}
     ids = {identifier: number for number, identifier in enumerate(operations, 1)}
+    record = (db.execute("select id from database_connections where slug=?", (f"{slug}-dependent",)).fetchone()[0]
+              if scenario == "update" else None)
     for _ in range(50):
         records = []
         if (capture / "frames.jsonl").exists():
@@ -377,18 +412,28 @@ def compare_events(leg, slug, capture):
                     data["occurred_at"] = "timestamp"
                     if data["duration_ms"] is not None:
                         data["duration_ms"] = 0
+                elif event == "database.updated" and notice["id"] == record:
+                    notice["id"] = data["id"] = "connection"
+                    data["slug"] = "connection"
+                    data["server"] = "server"
+                    data["port"] = "published-port"
+                    assert data["database"] == "2" and not data["has_password"]
                 else:
                     continue
                 notice["at"] = "timestamp"
                 records.append(notice)
         if sum(item["type"] == "operation.updated" and item["data"]["status"] == "succeeded"
-               for item in records) == len(operations):
+               for item in records) == len(operations) and (
+            record is None or any(item["type"] == "database.updated" for item in records)
+        ):
             break
         time.sleep(0.1)
     for event in ("operation.created", "activity.created", "activity.updated"):
         assert sum(item["type"] == event for item in records) == len(operations), f"{leg} {event} count"
     assert sum(item["type"] == "operation.updated" and item["data"]["status"] == "succeeded"
                for item in records) == len(operations), "terminal Reverb event"
+    if record is not None:
+        assert sum(item["type"] == "database.updated" for item in records) == 1, "record Reverb event"
     records.sort(key=lambda item: (item["type"], item["id"], item["data"].get("sequence", 0)))
     for identifier, normalized in ids.items():
         changes = [item["data"] for item in records
@@ -435,6 +480,9 @@ def with_subscriber(runtime, listener):
 
 
 def exercise(runtime, listener):
+    if scenario == "update":
+        emit(update(listener, f"{stage.name}-{runtime}"), f"{runtime}.json")
+        return
     if scenario == "create":
         emit(create(listener, f"{stage.name}-{runtime}"), f"{runtime}.json")
         return
@@ -466,7 +514,7 @@ def compare():
     php, rust = (json.loads((stage / f"{runtime}.json").read_text()) for runtime in ("php", "rust"))
     assert php["server"] == rust["server"]
     data = {"scenario": scenario, "stock": php["server"], "candidate": rust["server"], "matched": True}
-    if scenario in ("close", "create"):
+    if scenario in ("close", "create", "update"):
         data["operation_ids"] = {"php": php["operation_id"], "rust": rust["operation_id"]}
         if pass_through:
             data["admission"] = {"stock": php["admission"], "candidate": rust["admission"]}
