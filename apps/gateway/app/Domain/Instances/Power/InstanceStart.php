@@ -89,6 +89,12 @@ final readonly class InstanceStart implements DirectOperationProjection, DirectO
 
     public function applyReceipt(Operation $operation): void
     {
+        if (isset($operation->state['container_schedule_rearm'])) {
+            $this->applyScheduleRearmReceipt($operation);
+
+            return;
+        }
+
         DB::transaction(function () use ($operation): void {
             $current = Operation::query()->lockForUpdate()->findOrFail($operation->id);
             if ($current->status->terminal() || $current->kind !== self::Kind || ! RustReceiptPlan::owns($current)) {
@@ -191,7 +197,7 @@ final readonly class InstanceStart implements DirectOperationProjection, DirectO
         });
     }
 
-    public function applyReceipt(Operation $operation): void
+    private function applyScheduleRearmReceipt(Operation $operation): void
     {
         DB::transaction(static function () use ($operation): void {
             $ended = app(ContainerSchedulePower::class)->settleBoot($operation);

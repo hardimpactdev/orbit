@@ -88,6 +88,12 @@ final readonly class InstanceDeployProjection implements DirectOperationProjecti
 
     public function applyReceipt(Operation $operation): void
     {
+        if (isset($operation->state['container_schedule_rearm'])) {
+            $this->applyScheduleRearmReceipt($operation);
+
+            return;
+        }
+
         $deployment = ValidatedData::object($operation->input['deployment'] ?? []);
         if ($operation->kind !== 'instance.deploy' || ! RustReceiptPlan::owns($operation)
             || ($deployment['variant'] ?? null) !== 'development') {
@@ -298,7 +304,7 @@ final readonly class InstanceDeployProjection implements DirectOperationProjecti
         });
     }
 
-    public function applyReceipt(Operation $operation): void
+    private function applyScheduleRearmReceipt(Operation $operation): void
     {
         DB::transaction(function () use ($operation): void {
             $ended = app(ContainerSchedulePower::class)->settleBoot($operation);
