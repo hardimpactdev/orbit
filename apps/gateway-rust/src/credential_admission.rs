@@ -66,6 +66,9 @@ pub(crate) enum Operation {
     MetricsExporterEnable {
         payload: crate::families::core_ops::metrics_admission::admit_exporter::Request,
     },
+    MetricsExporterDisable {
+        payload: crate::families::core_ops::metrics_admission::admit_exporter::Request,
+    },
     CaddyContributions {
         node: i64,
     },
@@ -359,6 +362,31 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 crate::public_http::report_failure(
                     &request.request_id,
                     "metrics:exporter:enable",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("metrics.gateway_unavailable"),
+                    Some(&cause),
+                );
+                Ok(activity_http::error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "metrics.gateway_unavailable",
+                    "The Gateway could not reach the handler for this family.",
+                    json!({}),
+                ))
+            }),
+            Operation::MetricsExporterDisable { payload } => Box::pin(
+                crate::families::core_ops::metrics_admission::admit_exporter::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    payload,
+                    false,
+                ),
+            )
+            .await
+            .or_else(|cause| {
+                crate::public_http::report_failure(
+                    &request.request_id,
+                    "metrics:exporter:disable",
                     StatusCode::SERVICE_UNAVAILABLE,
                     Some("metrics.gateway_unavailable"),
                     Some(&cause),

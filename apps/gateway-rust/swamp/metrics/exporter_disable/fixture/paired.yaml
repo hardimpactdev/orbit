@@ -1,0 +1,116 @@
+id: 7d3e9a54-8b12-4c6f-a921-4e7b0c8d3f62
+name: metrics-exporter-disable-gateway-paired
+description: Disable a Metrics exporter preference through both ordinary Gateway owners over HTTP and MCP and compare result, preference, Activity, and Reverb parity.
+version: 1
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^exporter-disable-[a-z0-9]{8}$'}
+    adapter: {type: string, pattern: '^/[^\s]+$'}
+    mode: {type: string, enum: [paired, stock, rust], default: paired}
+  required: [fixture, adapter]
+  additionalProperties: false
+jobs:
+- name: compare
+  steps:
+  - name: observe-exporter-disable
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "metrics-exporter-disable-gateway-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        timeout: 600000
+        env: &env
+          ADAPTER: '${{ inputs.adapter }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          MODE: '${{ inputs.mode }}'
+        run: |-
+          set -eu
+          umask 077
+          observations=$(mktemp -d)
+          trap 'rm -rf -- "$observations"' EXIT
+          owners=stock-php
+          case "$MODE" in
+              paired) owners="stock-php rust" ;;
+              rust) owners=rust ;;
+          esac
+          for owner in $owners; do
+            test "$(timeout 120 "$ADAPTER" prepare "$FIXTURE" "$owner")" = "ready $FIXTURE $owner"
+            timeout 240 "$ADAPTER" observe "$FIXTURE" "$owner" >"$observations/$owner.json"
+            test "$(timeout 30 "$ADAPTER" down "$FIXTURE" "$owner")" = "down $FIXTURE $owner left=0"
+          done
+          python3 - "$observations" $owners <<'PYTHON'
+          import json
+          import sys
+          from pathlib import Path
+          from uuid import UUID
+
+          base = Path(sys.argv[1])
+          owners = sys.argv[2:]
+          comparable = []
+          for owner in owners:
+              leg = json.loads((base / f"{owner}.json").read_text())
+              assert leg["owner"] == owner
+              assert leg["http_status"] == 202 and leg["status"] == "succeeded"
+              assert leg["result"] == {"node_id": 2, "status": "disabled", "preference_only": True}
+              assert leg["preference"] == "disabled"
+              assert leg["host_engine_steps"] == 0
+              for check in ("same_receipt", "public_outputs_redacted"):
+                  assert leg[check] is True
+              assert leg["terminal_ms"] > 0
+              if owner == "stock-php":
+                  UUID(leg["run_id"])
+                  assert leg["reverb"]["operation"] == ["queued", "running", "succeeded"]
+              else:
+                  assert leg["run_id"].startswith("engine-")
+                  assert leg["reverb"]["operation"] == ["queued", "succeeded"]
+              common = [
+                  "peer-10.44.0.3", "peer-10.44.0.5", "peer-10.44.0.6", "mcp-peer-access",
+                  "http-missing-node", "http-inactive-node", "http-unsupported-platform",
+                  "http-ineligible-node", "http-invalid-key", "http-start", "http-replay",
+                  "mcp-replay", "mcp-search-replay", "http-conflict", "http-metrics-owner",
+              ]
+              comparable.append((
+                  leg["result"],
+                  leg["preference"],
+                  [leg["reverb"]["activity"][label] for label in common],
+              ))
+          assert all(result == comparable[0] for result in comparable)
+          print("verified " + ("paired" if len(owners) == 2 else "stock" if owners == ["stock-php"] else "rust") + " Metrics exporter disable")
+          PYTHON
+  - name: verify-comparison
+    dependsOn: [{step: observe-exporter-disable, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["observe-exporter-disable"].outputs.stdout.trim() == ("verified " + inputs.mode + " Metrics exporter disable")'
+      message: Each owner must disable the Metrics exporter preference with matching result, Activity, and Reverb parity.
+      severity: high
+- name: cleanup
+  dependsOn: [{job: compare, condition: {type: always}}]
+  steps:
+  - name: verify-empty
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "metrics-exporter-disable-cleanup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        timeout: 90000
+        env: *env
+        run: |-
+          set -eu
+          failed=0
+          for owner in rust stock-php; do
+            status=$(timeout 30 "$ADAPTER" down "$FIXTURE" "$owner") || failed=1
+            test "$status" = "down $FIXTURE $owner left=0" || failed=1
+          done
+          test "$failed" = 0
+          printf 'both fixtures left=0'
+  - name: zero-leftovers
+    dependsOn: [{step: verify-empty, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["verify-empty"].outputs.stdout.trim() == "both fixtures left=0"'
+      message: Each owner must leave an empty, stopped fixture.
+      severity: high

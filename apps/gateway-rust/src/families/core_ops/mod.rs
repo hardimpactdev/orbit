@@ -57,6 +57,10 @@ pub(crate) fn register(routing: &mut Routing) {
             "/v1/metrics/exporters/{node}",
             metrics_http::enable_exporter,
         );
+        route.delete(
+            "/v1/metrics/exporters/{node}",
+            metrics_http::disable_exporter,
+        );
         route.post(
             "/v1/metrics/credentials/reset",
             metrics_credentials_http::reset,

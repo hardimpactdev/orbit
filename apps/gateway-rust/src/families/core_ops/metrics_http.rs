@@ -19,6 +19,7 @@ use crate::{
 
 const DISABLE: &str = "metrics:disable";
 const ENABLE: &str = "metrics:enable";
+const EXPORTER_DISABLE: &str = "metrics:exporter:disable";
 const EXPORTER_ENABLE: &str = "metrics:exporter:enable";
 
 pub(super) async fn enable(
@@ -400,6 +401,36 @@ pub(super) async fn enable_exporter(
     })
 }
 
+pub(super) async fn disable_exporter(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(node): Path<String>,
+    uri: Uri,
+    mut headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    headers.remove("x-orbit-ingress-peer");
+    let id = activity_http::request_id(&headers);
+    laravel::task::spawn(run_exporter(
+        EXPORTER_DISABLE,
+        Method::DELETE,
+        false,
+        peer,
+        node,
+        uri,
+        headers,
+        bytes,
+        id.clone(),
+    ))
+    .await
+    .unwrap_or_else(|_| {
+        activity_http::gateway_response(
+            EXPORTER_DISABLE,
+            &id,
+            Err(std::io::Error::other("Metrics exporter admission task failed").into()),
+        )
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_exporter(
     command: &'static str,
@@ -542,7 +573,11 @@ async fn prepare_exporter(
         node_id: node.id,
         caddy,
     };
-    let operation = Operation::MetricsExporterEnable { payload };
+    let operation = if enabled {
+        Operation::MetricsExporterEnable { payload }
+    } else {
+        Operation::MetricsExporterDisable { payload }
+    };
     Ok(credential_admission::send(&Request {
         request_id: request_id.to_owned(),
         caller: consumer.id,

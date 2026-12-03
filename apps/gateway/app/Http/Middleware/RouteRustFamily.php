@@ -106,6 +106,7 @@ final readonly class RouteRustFamily
         ],
         'DELETE' => [
             'metrics:disable' => ['metrics', 'metrics.disable'],
+            'metrics:exporter:disable' => ['metrics', 'metrics.exporter_disable'],
         ],
     ];
 
