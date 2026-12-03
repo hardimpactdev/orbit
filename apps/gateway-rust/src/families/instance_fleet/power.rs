@@ -3,10 +3,7 @@ use laravel::{
     axum::{Extension, Json, http::StatusCode},
     db::{AnyTransaction, FromRow},
 };
-use orbit_nats::{
-    ids::Nonce,
-    machine::{NodeCapabilities, PowerCheck},
-};
+use orbit_nats::{ids::Nonce, machine::PowerCheck};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -147,22 +144,15 @@ pub(super) async fn preflight(
     if !binding.valid() {
         return StatusCode::UNPROCESSABLE_ENTITY;
     }
-    match tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        let report = engine::node_report(binding.node_id).await?;
-        if !serde_json::from_value::<NodeCapabilities>(report)
-            .is_ok_and(|report| report.actions.iter().any(|action| action == power.step()))
-        {
-            return Ok(false);
-        }
-        // The Node advertises its capabilities before it has an ORDERS consumer.
-        engine::ensure_node(binding.node_id).await?;
-        Ok::<bool, laravel::Error>(true)
-    })
+    match crate::families::instance::admission::signed_power_available(
+        binding.node_id,
+        power.step(),
+    )
     .await
     {
-        Ok(Ok(true)) => StatusCode::NO_CONTENT,
-        Ok(Ok(false)) => StatusCode::PRECONDITION_FAILED,
-        _ => StatusCode::SERVICE_UNAVAILABLE,
+        Ok(true) => StatusCode::NO_CONTENT,
+        Ok(false) => StatusCode::PRECONDITION_FAILED,
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
 
