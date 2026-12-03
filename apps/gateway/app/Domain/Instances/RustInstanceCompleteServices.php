@@ -4,12 +4,19 @@ declare(strict_types=1);
 
 namespace App\Domain\Instances;
 
+use App\Actions\Instances\StartInstanceCompleteAction;
+use App\Domain\Operations\OperationStatus;
+use App\Domain\Operations\OperationStore;
+use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Operation;
 use App\Support\ValidatedData;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use InvalidArgumentException;
+use RuntimeException;
 
 /**
  * Captures the bounded Complete lane for a current app account, a prepared Node store and one non-Node Process.
@@ -36,31 +43,85 @@ final readonly class RustInstanceCompleteServices
 
     public function __construct(private RustReceiptPlan $receipts) {}
 
-    /** @param array<string, mixed> $input
-     * @return array<string,array<string,mixed>>|null
-     */
-    public function qualify(Instance $instance, InstanceRuntime $runtime, Operation $create, array $input, ?string $caller): ?array
+    /** @param array<string, mixed> $result */
+    public function observeCreate(Operation $create, string $run, array $result): ?PreparedCompleteServices
     {
-        if (! in_array('instance.complete', config()->array('orbit.rust_receipt_plans'), true)) {
+        if (! in_array('instance.complete', config()->array('orbit.rust_receipt_plans'), true) || DB::transactionLevel() !== 0) {
             return null;
         }
-        $node = $runtime->node_id;
-        $deadline = hrtime(true) / 1e9 + 5;
-        $read = fn (array $requests): ?array => $this->receipts->read($node, $requests, $deadline);
-        $plan = ValidatedData::object($input['direct_provisioning']);
-        $container = ValidatedData::object($plan['container']);
-        $processes = $container['processes'] ?? [];
-        if (! self::admittedCaller($create, $caller) || $instance->name === 'default' || $instance->task_workspace_owner_id !== null
-            || $create->node_id !== $node || $instance->node_id !== $node || $create->target_id !== $instance->id || ! $instance->placedOnAppDev()
-            || $runtime->power_state !== InstanceRuntimePowerState::Running || $runtime->incus_project !== 'orbit-instances'
-            || $runtime->container_name !== 'instance-'.$instance->id || $runtime->fleet_start_pending || NestedFleetIntent::cloneKeepsFleet($instance, $runtime)
-            || $input['route_id'] !== null || isset($input['route_create']) || isset($create->state['conn_launch_owner'])
-            || $instance->routes()->exists() || ($plan['database'] ?? null) !== null || ($plan['server_database'] ?? null) !== null
-            || ($plan['server_valkey'] ?? null) !== null
-            || $create->status->value !== 'succeeded' || ($create->state['swamp_run_id'] ?? null) !== 'engine-'.$create->id) {
+        $caller = $create->triggered_by;
+        if ($caller === null || ! self::admittedCaller($create, $caller)
+            || $create->kind !== 'instance.create' || $create->target_type !== 'instance' || $create->operation_version !== 1
+            || $create->status !== OperationStatus::Running || $create->cancel_requested_at !== null
+            || $create->lock_key !== OperationStore::lockKey('instance', $create->target_id)
+            || $run !== 'engine-'.$create->id || ($create->state['swamp_run_id'] ?? null) !== $run
+            || ($result['instance_id'] ?? null) !== $create->target_id || ($result['ready'] ?? false) !== true
+            || ($result['services'] ?? null) === 'seed' || ($result['fleet_start'] ?? null) === 'background'
+            || isset($create->input['route_id']) || isset($create->input['conn_launch_operation_id']) || isset($create->state['conn_launch_owner'])
+            || ($create->input['completion_deferred'] ?? false) === true) {
             return $this->refused('handover');
         }
-        if (($create->result['services'] ?? null) === 'seed' || ($container['units'] ?? null) !== []
+        $instance = Instance::query()->with(['node', 'project', 'runtime'])->find($create->target_id);
+        $runtime = $instance?->runtime;
+        if ($instance === null || $runtime === null || ! $this->placement($instance, $runtime, $create)) {
+            return $this->refused('placement');
+        }
+        try {
+            $plan = StartInstanceCompleteAction::provisioning($instance, ValidatedData::object($create->input['direct_provisioning'] ?? []));
+        } catch (ResourceOperationException) {
+            return $this->refused('captured-services');
+        }
+        $deadline = hrtime(true) / 1e9 + 5;
+        try {
+            $steps = $this->observe($runtime, $plan, $deadline);
+        } catch (InvalidArgumentException|RuntimeException) {
+            return $this->refused('observation-unavailable');
+        }
+
+        return $steps === null ? null : new PreparedCompleteServices(
+            $create->id, $runtime->id, $runtime->node_id, $instance->id, $caller, $deadline, $plan, $steps,
+        );
+    }
+
+    /** @param array<string, mixed> $input */
+    public function stillAdmitted(Instance $instance, InstanceRuntime $runtime, Operation $create, array $input,
+        ?string $caller, PreparedCompleteServices $services): bool
+    {
+        $fresh = hrtime(true) / 1e9 < $services->expires && self::admittedCaller($create, $caller) && $caller === $services->caller
+            && $create->id === $services->create && $instance->id === $services->instance && $runtime->id === $services->runtime
+            && $runtime->node_id === $services->node && $runtime->power_state === InstanceRuntimePowerState::Running
+            && $create->status === OperationStatus::Succeeded && $create->cancel_requested_at === null
+            && ($create->result['services'] ?? null) !== 'seed' && ($create->result['fleet_start'] ?? null) !== 'background'
+            && ($create->state['swamp_run_id'] ?? null) === 'engine-'.$create->id
+            && ! isset($input['route_id']) && ! isset($input['route_create'])
+            && ($input['direct_provisioning'] ?? null) === $services->provisioning
+            && $this->placement($instance, $runtime, $create);
+        if (! $fresh) {
+            $this->refused('handover-revalidation');
+        }
+
+        return $fresh;
+    }
+
+    private function placement(Instance $instance, InstanceRuntime $runtime, Operation $create): bool
+    {
+        return $instance->status !== InstanceState::Removing && $instance->name !== 'default' && $instance->task_workspace_owner_id === null
+            && $create->node_id === $runtime->node_id && $instance->node_id === $runtime->node_id && $create->target_id === $instance->id
+            && $instance->placedOnAppDev() && $runtime->incus_project === 'orbit-instances' && $runtime->container_name === 'instance-'.$instance->id
+            && ! $runtime->fleet_start_pending && ! NestedFleetIntent::cloneKeepsFleet($instance, $runtime) && ! $instance->routes()->exists();
+    }
+
+    /** @param array<string, mixed> $plan
+     * @return array<string,array<string,mixed>>|null
+     */
+    private function observe(InstanceRuntime $runtime, array $plan, float $deadline): ?array
+    {
+        $node = $runtime->node_id;
+        $read = fn (array $requests): ?array => $this->receipts->read($node, $requests, $deadline);
+        $container = ValidatedData::object($plan['container']);
+        $processes = $container['processes'] ?? [];
+        if (($plan['database'] ?? null) !== null || ($plan['server_database'] ?? null) !== null || ($plan['server_valkey'] ?? null) !== null
+            || ($container['units'] ?? null) !== []
             || ($container['web_config'] ?? null) !== null
             || ($container['php'] ?? null) !== null || ($container['php_cli_ini'] ?? null) !== null
             || data_get($container, 'workspace_ids.group') !== InstanceHostIntent::AppGid
@@ -110,7 +171,7 @@ final readonly class RustInstanceCompleteServices
             || ($observed['php-cli']['state'] ?? null) !== 'absent'
             || ($observed['unit']['state'] ?? null) !== 'absent'
             || ! is_string($mark = $this->content($observed['mark']))
-            || data_get(json_decode($mark, true), 'instance_id') !== $input['instance_id']
+            || data_get(json_decode($mark, true), 'instance_id') !== $plan['instance_id']
             || ! is_string($markDigest = $observed['mark']['sha256'] ?? null)) {
             return $this->refused('checkout-or-files');
         }
@@ -118,7 +179,7 @@ final readonly class RustInstanceCompleteServices
             return $this->refused('node-store');
         }
         if (! $this->currentUnits($read, $at, $observed)) {
-            return $this->refused('existing-units');
+            return $this->refused(hrtime(true) / 1e9 >= $deadline ? 'existing-units-deadline' : 'existing-units');
         }
         $workspaceChanges = $this->workspace($read, $at, ValidatedData::string($workspace));
         if ($workspaceChanges === null) {
@@ -204,14 +265,20 @@ final readonly class RustInstanceCompleteServices
         $units = $this->names($observed['units']);
         $processes = $this->names($observed['processes'], allowAbsent: true);
         if ($units === null || $processes !== []) {
+            $this->refused('existing-unit-inventory');
+
             return false;
         }
         if (! $this->accountUnitFiles($read, $at, self::UnitRoot, $units)) {
+            $this->refused('existing-unit-account-files');
+
             return false;
         }
         $requests = [];
         foreach ($units as $unit) {
             if (str_starts_with($unit, 'orbit-process-')) {
+                $this->refused('existing-process-unit');
+
                 return false;
             }
             if (preg_match('/\Aorbit-[a-zA-Z0-9@_.:-]{1,140}[.](service|timer|socket)\z/', $unit) === 1) {
@@ -223,10 +290,14 @@ final readonly class RustInstanceCompleteServices
         }
         $answers = $read($requests);
         if ($answers === null) {
+            $this->refused('existing-unit-state-read');
+
             return false;
         }
         foreach ($answers as $answer) {
             if (($answer['unit_file_state'] ?? null) === 'enabled' && ($answer['active_state'] ?? null) !== 'active') {
+                $this->refused('existing-unit-inactive');
+
                 return false;
             }
         }

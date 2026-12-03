@@ -77,9 +77,12 @@ final readonly class DevelopmentInstanceCreateProjection implements DirectOperat
 
         $rustFleet = $handover && ! $operation->status->terminal() && data_get($data, 'result.fleet_start') === 'background'
             && app(RustInstanceFleet::class)->available();
+        $completeServices = $handover && $server !== null && ! $operation->status->terminal()
+            ? app(RustInstanceCompleteServices::class)->observeCreate($operation, ValidatedData::string($data['run_id']), ValidatedData::object($data['result']))
+            : null;
 
-        return DB::transaction(function () use ($operation, $data, $container, $server, $baseline, $handover, $runtimePower, $rustFleet): Operation {
-            $operation = $this->recordEnd($operation, $data, $container, $server, $baseline, $handover, $rustFleet);
+        return DB::transaction(function () use ($operation, $data, $container, $server, $baseline, $handover, $runtimePower, $rustFleet, $completeServices): Operation {
+            $operation = $this->recordEnd($operation, $data, $container, $server, $baseline, $handover, $rustFleet, $completeServices);
             // A failed create's copy power, in the transaction of its end: neither commits without the other, so a failed write
             // leaves the end to the engine's retry.
             if ($runtimePower !== null) {
@@ -96,7 +99,8 @@ final readonly class DevelopmentInstanceCreateProjection implements DirectOperat
      * @param  array<string, mixed>  $data
      * @param  array<string, mixed>|null  $server
      */
-    private function recordEnd(Operation $operation, array $data, mixed $container, ?array $server, mixed $baseline, bool $handover, bool $rustFleet): Operation
+    private function recordEnd(Operation $operation, array $data, mixed $container, ?array $server, mixed $baseline, bool $handover, bool $rustFleet,
+        ?PreparedCompleteServices $completeServices): Operation
     {
         $operation->refresh();
         $this->direct->assertRun($operation, ValidatedData::string($data['run_id']));
@@ -246,7 +250,7 @@ final readonly class DevelopmentInstanceCreateProjection implements DirectOperat
             $complete = app(StartInstanceCompleteAction::class);
             try {
                 $completion = DB::transaction(fn (): Operation => app(OperationIdempotency::class)->suspended(
-                    fn (): Operation => $complete->admit($instance, $operation->triggered_by, $operation->request_id)));
+                    fn (): Operation => $complete->admit($instance, $operation->triggered_by, $operation->request_id, services: $completeServices)));
             } catch (ResourceOperationException $refusal) {
                 $completion = $complete->refused($instance, $operation, $refusal->errorCode, $refusal->getMessage());
             } catch (Throwable $error) {

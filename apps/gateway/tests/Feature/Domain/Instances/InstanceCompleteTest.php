@@ -18,6 +18,7 @@ use App\Domain\Instances\InstanceCompleteProjection;
 use App\Domain\Instances\InstanceLifecycleContributions;
 use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\InstanceState;
+use App\Domain\Instances\PreparedCompleteServices;
 use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Instances\RustInstanceCompleteServices;
 use App\Domain\Nodes\RoleName;
@@ -222,6 +223,29 @@ it('qualifies the prepared store through both confined runtime recipe aliases', 
     expect($scope->invoke($services, $read, [], $prepared))->toBeTrue()
         ->and($scope->invoke($services, $read, [], [...$prepared, 'store' => $link('/not-private')]))->toBeFalse()
         ->and($scope->invoke($services, $read, [], [...$prepared, 'runtime' => $link('/unrelated')]))->toBeFalse();
+});
+
+it('revalidates the pre-observed Complete against the live handover binding', function (): void {
+    $node = containerDefaultNode();
+    $project = containerDefaultProject();
+    $instance = Instance::query()->create(['name' => 'feature', 'project_id' => $project->id, 'node_id' => $node->id,
+        'checkout_path' => '/srv/workspace', 'status' => InstanceState::SourceResolved]);
+    $runtime = (new InstanceRuntime)->forceFill(['id' => 3, 'instance_id' => $instance->id, 'node_id' => $node->id,
+        'incus_project' => 'orbit-instances', 'container_name' => 'instance-'.$instance->id, 'power_state' => InstanceRuntimePowerState::Running]);
+    $create = (new Operation)->forceFill(['id' => 4, 'node_id' => $node->id, 'target_id' => $instance->id,
+        'triggered_by' => 'node:1', 'status' => OperationStatus::Succeeded, 'state' => ['swamp_run_id' => 'engine-4']]);
+    $provisioning = ['instance_id' => $instance->id, 'container' => ['processes' => []]];
+    $input = ['direct_provisioning' => $provisioning];
+    $services = app(RustInstanceCompleteServices::class);
+    $observation = new PreparedCompleteServices(4, 3, $node->id, $instance->id, 'node:1', hrtime(true) / 1e9 + 5, $provisioning, []);
+    $expired = new PreparedCompleteServices(4, 3, $node->id, $instance->id, 'node:1', hrtime(true) / 1e9 - 1, $provisioning, []);
+
+    expect($services->stillAdmitted($instance, $runtime, $create, $input, 'node:1', $observation))->toBeTrue()
+        ->and($services->stillAdmitted($instance, $runtime, $create, $input, 'node:2', $observation))->toBeFalse()
+        ->and($services->stillAdmitted($instance, $runtime, $create, ['direct_provisioning' => []], 'node:1', $observation))->toBeFalse()
+        ->and($services->stillAdmitted($instance, $runtime, $create, $input, 'node:1', $expired))->toBeFalse();
+    $runtime->id = 5;
+    expect($services->stillAdmitted($instance, $runtime, $create, $input, 'node:1', $observation))->toBeFalse();
 });
 
 /** @param array<string, mixed> $result */
