@@ -309,6 +309,8 @@ The `swamp` role installs the pinned `/usr/local/bin/swamp` symlink under `/usr/
 
 On `app-dev` Nodes, role convergence also prepares the [Instance container host](/reference/development-containers#prepare-a-node) (Incus `orbit-instances` ZFS pool, `orbitinst0`, egress proxy, images, `/usr/local/libexec/orbit-instance-power` helper, and optional `orbit-instances-nested` project when nested-fleet hosting is enabled).
 
+The Instance image definition includes the guest network wait mask in its digest. Node convergence builds fresh normal and nested image aliases, and boot preparation also covers guests from cached images. [Instance guest networking](/reference/development-containers#network)
+
 ### Swamp token renewal
 
 Revoking, rotating or expiring a Swamp access token ends every WebSocket session that uses it, so a live consumer's token is never rotated. On the Swamp Node, `orbit-swamp-token-renewal.timer` runs `orbit-swamp-token-renewal.service` ten minutes after boot and daily after that. The swamp role renders both units in `SwampRoleUnits` and installs the playbook `/usr/local/lib/orbit-swamp/token-renewal.yml` with its module `orbit_swamp_token_renewal`, beside the worker renewal. A Gateway release starts the service too, before it loads Swamp. The renewal renews only a token that expires within ten days:

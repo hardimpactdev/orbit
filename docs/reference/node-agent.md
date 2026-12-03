@@ -26,6 +26,8 @@ Managed PostgreSQL removal requires `postgres.database.guard`, `postgres.databas
 
 A host executor reporting `config.caddy_staged_publication` can validate a staged Caddyfile, promote it under a revision guard, and reload the named service. [Staged Caddy publication](/reference/executor#staged-caddy-publication)
 
+The stopped-copy executor reapplies the guest network wait mask during seed preparation. Existing cached seeds therefore get the mask before the copy boots. [Instance guest networking](/reference/development-containers#network)
+
 The machine executor supports guarded sealed file ranges on the Node. The order names the expected numeric UID and whole-file size limit, and the executor checks both before it reads the file. See [guarded sealed reads](/reference/executor#row-2-options).
 
 `orbit-agent` is a Rust binary installed on managed Linux Nodes. It operates in four modes:
