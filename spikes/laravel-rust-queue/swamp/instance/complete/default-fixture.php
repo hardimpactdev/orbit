@@ -6,6 +6,10 @@ use App\Jobs\Operations\ReconcileSwampOperations;
 use App\Infrastructure\Engine\EngineBus;
 use App\Infrastructure\Engine\GatewayBus;
 use App\Infrastructure\Engine\NatsCredentials;
+use App\Infrastructure\AgentView\WebSocketClient;
+use App\Infrastructure\AgentView\WebSocketEndpoint;
+use App\Infrastructure\Swamp\SwampCaller;
+use App\Infrastructure\Swamp\SwampConnection;
 use App\Models\Instance;
 use App\Models\Node;
 use App\Models\Operation;
@@ -140,9 +144,35 @@ if ($action === 'retry-outcome') {
         || DB::table('operation_engine_steps')->where('operation_id', $retry->id)->exists()) {
         exit(3);
     }
+
+    $connection = app(SwampConnection::class);
+    $endpoint = new WebSocketEndpoint('127.0.0.1', 443, 'swamp.orbit', '/', $base.'/ca.pem', trim(file_get_contents($base.'/api-token')));
+    $socket = $connection->socket($endpoint, 10, app(WebSocketClient::class), SwampCaller::Reconcile);
+    $id = bin2hex(random_bytes(16));
+    $type = 'workflow.run.search';
+    $socket->send(['type' => $type, 'id' => $id,
+        'payload' => ['inputs' => ['operation_id' => (string) $retry->id], 'limit' => 1]]);
+    $deadline = microtime(true) + 10;
+    $sawEmpty = false;
+    while ($socket->isConnected() && microtime(true) < $deadline) {
+        foreach ($socket->receive(1) as $message) {
+            if (($message['id'] ?? null) !== $id) {
+                continue;
+            }
+            $payload = $message['payload'] ?? [];
+            $sawEmpty = ($message['type'] ?? null) === $type && ($payload['data']['results'] ?? null) === []
+                && ($payload['total'] ?? $payload['data']['total'] ?? null) === 0;
+            break 2;
+        }
+    }
+    $connection->release();
+    if (! $sawEmpty) {
+        exit(3);
+    }
     echo json_encode(['status' => 'succeeded', 'engine_bound' => true, 'zero_engine_steps' => true,
         'same_create' => true, 'instance_active' => true, 'first_setup_cleared' => true,
-        'ready' => true, 'owner' => $retry->state['engine']['owner'] ?? 'php'], JSON_THROW_ON_ERROR);
+        'ready' => true, 'zero_product_swamp_calls' => true,
+        'owner' => $retry->state['engine']['owner'] ?? 'php'], JSON_THROW_ON_ERROR);
     exit;
 }
 
