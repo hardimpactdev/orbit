@@ -34,6 +34,7 @@ chmod 0700 "$proof"
 
 cleanup() {
     if declare -F cleanup_project >/dev/null; then cleanup_project; fi
+    if declare -F cleanup_project_merge_forge >/dev/null; then cleanup_project_merge_forge; fi
     if declare -F cleanup_held_session >/dev/null; then cleanup_held_session; fi
     if [[ ${horizon_paused:-0} == 1 ]]; then systemctl kill --kill-whom=all --signal=CONT orbit-gateway-horizon.service || true; fi
     if [[ ${engine_paused:-0} == 1 ]]; then systemctl kill --kill-whom=all --signal=CONT "$engine" || true; fi
@@ -93,6 +94,9 @@ bash "$assets/orbit-gateway-rust-install" "$assets" orbit
 direct_broadcast=false
 if [[ ${1:-} == broadcast-* || ${1:-} == database-query-import ]]; then direct_broadcast=true; fi
 cache_config ''
+if [[ $mode == broadcast-project-merge ]]; then
+    source "$root/apps/gateway-rust/swamp/broadcast-parity/project-merge-forge"
+fi
 as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" artisan migrate --force --no-interaction --quiet
 
 getent passwd nats >/dev/null || useradd --system --no-create-home --shell /usr/sbin/nologin nats
@@ -128,8 +132,12 @@ for unit in "$web" "$api" "$worker" "$engine"; do
     dir=/run/systemd/system/$unit.d
     install -d "$dir"
     printf '[Service]\nEnvironment=APP_CONFIG_CACHE=%s/config.php APP_PACKAGES_CACHE=%s/packages.php APP_SERVICES_CACHE=%s/services.php\n' "$proof" "$proof" "$proof" >"$dir/90-orbit-proof.conf"
-    if [[ $mode == broadcast-parity || $mode == broadcast-project || $mode == broadcast-conn-held || $mode == database-query-import ]]; then
+    if [[ $mode == broadcast-parity || $mode == broadcast-project || $mode == broadcast-conn-held || $mode == broadcast-project-merge || $mode == database-query-import ]]; then
         printf 'Environment=ORBIT_TRACE_RECORD_BROADCAST=1\n' >>"$dir/90-orbit-proof.conf"
+    fi
+    if [[ $mode == broadcast-project-merge && ( $unit == "$web" || $unit == "$worker" ) ]]; then
+        printf 'Environment=HTTPS_PROXY=http://127.0.0.1:%s NO_PROXY=.orbit,127.0.0.1,localhost,10.45.0.1 SSL_CERT_FILE=%s/forge-ca.pem PHP_INI_SCAN_DIR=:%s/forge-ini\n' \
+            "$forge_port" "$proof" "$proof" >>"$dir/90-orbit-proof.conf"
     fi
 done
 printf 'Environment=SPIKE_TRACE_FAMILY_INGRESS=1\nRestartSec=8s\n' >>"/run/systemd/system/$api.d/90-orbit-proof.conf"
@@ -178,7 +186,7 @@ wait_web() {
 wait_web
 systemctl is-active --quiet "$api"
 systemctl is-active --quiet "$worker"
-if [[ ${1:-} == broadcast-parity || ${1:-} == broadcast-project ]]; then
+if [[ $mode == broadcast-parity || $mode == broadcast-project || $mode == broadcast-project-merge ]]; then
     source "$root/apps/gateway-rust/swamp/broadcast-parity/pair"
     exit
 elif [[ ${1:-} == broadcast-conn-held ]]; then

@@ -147,7 +147,7 @@ def project_capture(path):
         payload["at"] = "timestamp"
         frames.append((action, attempt, event, payload))
 
-    for action in ("inspect", "routine"):
+    for action in project_actions:
         for attempt in ("no", "yes"):
             names = [event for name, replay, event, _ in frames if (name, replay) == (action, attempt)]
             expected = ["activity.created", "activity.updated"]
@@ -185,12 +185,14 @@ if len(sys.argv) == 2:
             assert sequences == sorted(set(sequences)), ("Rust repeated or reordered a progress frame", actual)
             for row in actual:
                 assert canonical(row) in permitted, ("Unexpected Rust progress frame", row)
+merge_only = len(sys.argv) > 2 and sys.argv[2] == "broadcast-project-merge"
+project_actions = ("merge",) if merge_only else ("inspect", "routine")
 project_samples = sorted((base / "project").glob("[0-9]*"))
 assert len(project_samples) >= 3, "The comparison requires at least three Project captures"
 for path in project_samples:
     php_project = project_capture(path / "php")
     rust_project = project_capture(path / "rust")
     assert canonical(php_project) == canonical(rust_project), ("Project frames differ", php_project, rust_project)
-print("project-admission-broadcast-parity=matched")
+print("project-merge-broadcast-parity=matched" if merge_only else "project-admission-broadcast-parity=matched")
 if len(sys.argv) == 2:
     print("broadcast-parity=matched replay=matched unauthorized=denied")

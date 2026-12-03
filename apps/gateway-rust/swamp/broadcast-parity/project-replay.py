@@ -6,16 +6,18 @@ import sys
 
 
 host, project, action, key, expected = sys.argv[1:]
-command = f"project:maintenance:{action}"
+command = "project:pr-merge" if action == "merge" else f"project:maintenance:{action}"
 with sqlite3.connect("file:/home/orbit/.orbit/gateway.sqlite?mode=ro", uri=True) as db:
     before = db.execute("SELECT COALESCE(MAX(id), 0) FROM activity_log").fetchone()[0]
     client = HTTPConnection(host, 18080, timeout=4)
     arguments = {"project": int(project), "Idempotency-Key": key}
     if action == "inspect":
         arguments["open"] = False
+    if action == "merge":
+        arguments.update(pull_request=42, head_sha="b" * 40)
     client.request("POST", "/mcp", json.dumps({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": {"name": f"project-maintenance-{action}", "arguments": arguments},
+        "params": {"name": command.replace(":", "-"), "arguments": arguments},
     }), {"Accept": "application/json", "Content-Type": "application/json"})
     response = client.getresponse()
     assert response.status == 200, (action, response.status)

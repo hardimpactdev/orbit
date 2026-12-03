@@ -59,16 +59,20 @@ PHP
 
 fi
 
-project=$(as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" <<'PHP'
+merge=0
+if [[ $mode == broadcast-project-merge ]]; then merge=1; fi
+project=$(as_gateway env APP_CONFIG_CACHE="$proof/config.php" PROJECT_MERGE_PARITY="$merge" "$php" <<'PHP'
 <?php
 require 'vendor/autoload.php';
 $app = require 'bootstrap/app.php';
 $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
 App\Domain\Nodes\SwampNode::id();
+$merge = getenv('PROJECT_MERGE_PARITY') === '1';
 $project = App\Models\Project::query()->create([
     'name' => 'Broadcast parity', 'slug' => 'broadcast-parity',
-    'repository_url' => 'https://github.com/example/orbit-broadcast-parity',
+    'repository_url' => $merge ? 'https://github.com/nckrtl/launch.git' : 'https://github.com/example/orbit-broadcast-parity',
     'default_branch' => 'main', 'task_check' => 'check', 'root' => '.', 'maintenance' => true,
+    ...($merge ? ['source_access' => 'github_app', 'review_and_merge' => true, 'merge_check' => 'Required checks'] : []),
 ]);
 echo $project->id;
 PHP
@@ -90,13 +94,20 @@ PHP
 }
 
 capture_project() {
-    local action request key operation body prior_key prior_id
-    for action in inspect routine; do
+    local action request key operation body prior_key prior_id suffix
+    local actions=(inspect routine)
+    if [[ $merge == 1 ]]; then actions=(merge); fi
+    for action in "${actions[@]}"; do
         body='{}'
+        suffix="maintenance/$action"
         if [[ $action == inspect ]]; then body='{"open":false}'; fi
+        if [[ $action == merge ]]; then
+            body='{"pull_request":42,"head_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}'
+            suffix=pr-merge
+        fi
         key=$(cat /proc/sys/kernel/random/uuid)
         request=$(cat /proc/sys/kernel/random/uuid)
-        expect_status 202 "/api/v1/projects/$project/maintenance/$action" \
+        expect_status 202 "/api/v1/projects/$project/$suffix" \
             -H 'Content-Type: application/json' -H "Idempotency-Key: $key" \
             -H "X-Orbit-Request-Id: $request" --data "$body"
         operation=$(field data id)
@@ -110,6 +121,16 @@ capture_project() {
             printf '%s %s\n' "$request" "$prior_id" >>"$capture/project-cross-owner"
         fi
         printf '%s %s\n' "$key" "$operation" >"$replay_file"
+        if [[ $action == merge ]]; then
+            # Keep admitted rows for cross-owner replay while allowing the next isolated admission.
+            as_gateway python3 - "$operation" <<'PYTHON'
+import sqlite3
+import sys
+with sqlite3.connect("/home/orbit/.orbit/gateway.sqlite") as db:
+    changed = db.execute("UPDATE operations SET lock_key = NULL WHERE id = ? AND kind = 'project.pr_merge' AND status = 'queued'", (int(sys.argv[1]),))
+    assert changed.rowcount == 1
+PYTHON
+        fi
     done
 }
 
@@ -257,5 +278,5 @@ if [[ $mode == broadcast-parity ]]; then
     done
     python3 "$root/apps/gateway-rust/swamp/broadcast-parity/compare.py" "$proof"
 else
-    python3 "$root/apps/gateway-rust/swamp/broadcast-parity/compare.py" "$proof" project
+    python3 "$root/apps/gateway-rust/swamp/broadcast-parity/compare.py" "$proof" "$mode"
 fi
