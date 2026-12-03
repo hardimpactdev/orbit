@@ -15,7 +15,7 @@ api() {
 observe() {
     for octet in 2 3; do
         ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$base/known_hosts" \
-            -o ConnectTimeout=3 -i "$base/id" "orbit@192.0.2.$octet" sudo -n bash -s -- "$phase" <<'OBSERVE'
+            -o ConnectTimeout=3 -i "$base/id" "orbit@192.0.2.$octet" sudo -n bash -s <<'OBSERVE'
 set -eu
 binary=/usr/local/bin/orbit-agent
 unit=orbit-agent.service
@@ -24,10 +24,6 @@ pid=$(systemctl show -p MainPID --value "$unit")
 sha256sum "$binary" "/proc/$pid/exe" | cut -d' ' -f1 | paste -sd' ' -
 stat -c '%u:%g:%a' "$binary"
 systemctl show -p InvocationID --value "$unit"
-if [[ $1 == before ]]; then
-    # The stock Gateway can report the plan before the stage starts the executor unit.
-    timeout 60 bash -c 'until systemctl is-active --quiet orbit-executor.service; do sleep .2; done'
-fi
 systemctl show -p InvocationID --value orbit-executor.service
 wc -l </run/fleet-observer-starts
 for path in /usr/local/bin/orbit /usr/bin/orbit /etc/orbit/cli /home/orbit/.orbit /root/.orbit; do

@@ -435,6 +435,7 @@ JSON
         incus file push "$private/gateway-signing.pub" "$name/etc/orbit/executor/gateway.pub" --mode 0644
         incus exec "$name" -- systemd-run --quiet --unit=orbit-executor /usr/bin/orbit-executor execute serve
     done
+    orbit touch "$base/executors-started"
     attempts=550
     if [[ $scenario == conn_server_rollout ]]; then attempts=650; fi
     for ((attempt=0; attempt<attempts; attempt++)); do
