@@ -110,7 +110,10 @@ try {
     if ($command === 'serve') {
         $environment['ORBIT_RUST_LISTEN_SOCKET'] = config()->string('orbit.rust_socket');
     } else {
-        $environment['ORBIT_RUST_SWAMP_ENVIRONMENT'] = $app->make(GatewayReleaseLayout::class)->environmentPath();
+        $layout = $app->make(GatewayReleaseLayout::class);
+        $environment['ORBIT_RUST_SWAMP_ENVIRONMENT'] = $layout->isPlainCheckout()
+            ? $layout->applicationPath.'/.env'
+            : $layout->environmentPath();
         $environment['ORBIT_SWAMP_ADDRESS'] = config()->string('swamp.address');
         $environment['ORBIT_SWAMP_CA_PATH'] = config()->string('swamp.ca_path');
         $environment['APP_KEY'] = config()->string('app.key');
