@@ -23,4 +23,4 @@ Use [operation migration](../migrate-gateway-operation/SKILL.md) when a required
 
 ## Rust builds and disk use
 
-Build the Gateway for routing proofs with `CARGO_BUILD_JOBS=2` and only the features the proof uses. Use `--release` locally only if the proof needs a release binary. Follow the [repo build and cleanup instructions](../../../AGENTS.md#rust-builds-and-disk-use) when preparing the checkout and retiring the proof instance or branch. Update this skill with new lessons about proof builds or disk use.
+Build the Gateway for routing proofs with `CARGO_BUILD_JOBS=2` and only the features the proof uses. Use `--release` locally only if the proof needs a release binary. At teardown or after `rustup update`, [check who owns Cargo's target and build directories](../../../AGENTS.md#rust-builds-and-disk-use) before cleaning. If either is shared, remove only checkout-owned output. Update this skill with new lessons about proof builds or disk use.

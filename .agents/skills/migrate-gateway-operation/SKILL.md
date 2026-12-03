@@ -9,7 +9,7 @@ The family stays on PHP while its handlers are ported. Share the handler between
 
 ## Rust builds and disk use
 
-Build and test handlers with `CARGO_BUILD_JOBS=2`. Reuse one `target/` per checkout until the repo configures the shared `build-dir`. Follow the [repo build and cleanup instructions](../../../AGENTS.md#rust-builds-and-disk-use) through branch or instance teardown. Update this skill with new lessons about handler builds or disk use.
+Build and test handlers with `CARGO_BUILD_JOBS=2`. Reuse one `target/` per checkout until the repo configures the shared `build-dir`. At teardown or after `rustup update`, [check who owns Cargo's target and build directories](../../../AGENTS.md#rust-builds-and-disk-use) before cleaning. If either is shared, remove only checkout-owned output. Update this skill with new lessons about handler builds or disk use.
 
 ## 1. Self-review & Approve the Chart (Delegated)
 

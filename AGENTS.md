@@ -28,8 +28,9 @@ Follow these practices wherever you build the Rust Gateway, including Nick's Mac
 
 - Set `CARGO_BUILD_JOBS=2` for builds and tests. Until the repo configures a shared Cargo `build-dir`, reuse one `target/` per checkout. Once configured, use the shared directory for intermediate artifacts so each checkout's `target/` holds only final binaries.
 - Once configured in the repo, use `debug = "line-tables-only"` in `[profile.dev]` and `debug = false` in `[profile.dev.package."*"]`. Enable only the features you use. Build locally with `--release` only when the task needs a release binary.
-- When the instance or branch is done, run `cargo clean --workspace` from the Gateway crate. Run `cargo clean --release` if you built with `--release`, then remove any worktree `target/` directories you created.
-- After `rustup update`, clear stale build artifacts and uninstall unused toolchains with `rustup toolchain uninstall <toolchain>`. See [Managing Cargo build artifacts and disk space](https://laravel.com/rust/docs/development#managing-cargo-build-artifacts-and-disk-space).
+- At teardown or before clearing stale artifacts after `rustup update`, check Cargo's effective target and build directories. Check `CARGO_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR` as well as `build.target-dir` and `build.build-dir` in the applicable `.cargo/config.toml` files.
+- Run `cargo clean --workspace` or `cargo clean --release` only if both directories belong exclusively to the checkout or instance being cleaned up. If either is shared, remove only checkout-owned output, such as the checkout's own `target/` with its final binaries. Leave shared caches to their owner.
+- After `rustup update`, uninstall unused toolchains with `rustup toolchain uninstall <toolchain>`. See [Managing Cargo build artifacts and disk space](https://laravel.com/rust/docs/development#managing-cargo-build-artifacts-and-disk-space).
 
 ## Quality bar
 
