@@ -36,8 +36,8 @@ registration_replay() {
     progress "mcp_status=$mcp_status"
     [[ $mcp_status == 200 ]]
 }
-registration_reverb() {
-    progress register-reverb
+start_reverb() {
+    progress reverb
     export NO_PROXY="$NO_PROXY,127.0.0.4,reverb.orbit" no_proxy="$no_proxy,127.0.0.4,reverb.orbit"
     as_orbit mkdir -m 700 "$state/data/ca" "$state/data/capture"
     local tls="$state/data/ca"
@@ -76,7 +76,7 @@ CADDY
     done
     return 1
 }
-registration_subscribe() {
+subscribe_to_reverb() {
     launch subscriber as_orbit php "$base/subscriber.php" "$state/data/capture" \
         http://127.0.0.1:8080 127.0.0.2 127.0.0.4 "$state/data/ca/root.pem" 127.0.0.9
     for _ in {1..100}; do
@@ -86,6 +86,17 @@ registration_subscribe() {
         sleep .1
     done
     return 1
+}
+enable_rust_reverb() {
+    start_reverb
+    export APP_CONFIG_CACHE="$state/data/rust-config.php" ORBIT_RUST_DIRECT_BROADCAST=1
+    export ORBIT_TRACE_RECORD_BROADCAST=1
+    as_orbit php artisan config:cache >"$state/config-cache.log" 2>&1
+    rust_broadcast_environment=(
+        ORBIT_RUST_BROADCAST_PROJECTOR="$base/broadcast-config.php"
+        ORBIT_RUST_BROADCAST_PHP="$(command -v php)"
+    )
+    install -o orbit -g orbit -m 0600 /dev/null "$state/rust-worker.log"
 }
 progress namespace
 mount --make-rprivate /
@@ -271,7 +282,7 @@ if ! as_orbit php "$base/stock.php" seed >"$state/seed.log" 2>&1; then
     failure "$LINENO" 0
     exit 1
 fi
-if [[ $case_name == register ]]; then registration_reverb; fi
+if [[ $case_name == register || $case_name == unregister ]]; then start_reverb; fi
 progress gateway-http
 launch http as_orbit php -S 127.0.0.1:8080 -t public public/index.php
 start_queue() { launch queue as_orbit php artisan queue:work gateway --queue=operation-starts --sleep=1 --tries=1 --timeout=150; }
@@ -281,7 +292,7 @@ for _ in {1..50}; do
     if curl -sS --max-time 1 -o /dev/null http://127.0.0.1:8080/ 2>/dev/null; then break; fi
     sleep .2
 done
-if [[ $case_name == register ]]; then registration_subscribe; fi
+if [[ $case_name == register || $case_name == unregister ]]; then subscribe_to_reverb; fi
 progress request
 caller=127.0.0.2
 case $case_name in

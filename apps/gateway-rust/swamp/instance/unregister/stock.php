@@ -45,6 +45,54 @@ function requireFact(bool $condition, string $label): void
     }
 }
 
+/** @param array<string, mixed> $expected
+ * @return array<string, bool|string>
+ */
+function instanceRecord(string $data, Operation $operation, string $event, array $expected): array
+{
+    $records = [];
+    $frames = [];
+    $rustOwned = data_get($operation->state, 'engine.owner') === 'rust';
+    $capture = $data.'/capture/frames.jsonl';
+    $publisherLog = dirname($data).'/rust-worker.log';
+    $trace = 'record-broadcast rust '.json_encode(['orbit', $event, $operation->target_id, null], JSON_THROW_ON_ERROR);
+    $sends = 0;
+    for ($attempt = 0; $attempt < 50; $attempt++) {
+        $frames = is_file($capture) ? array_map(
+            static fn (string $line): array => json_decode($line, true, flags: JSON_THROW_ON_ERROR),
+            file($capture, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES),
+        ) : [];
+        $records = array_values(array_filter($frames, static fn (array $frame): bool =>
+            $frame['event'] === $event && $frame['channel'] === 'private-orbit'));
+        if ($rustOwned) {
+            $sends = substr_count(file_get_contents($publisherLog), $trace);
+        }
+        if ($records !== [] && (! $rustOwned || $sends > 0)) {
+            break;
+        }
+        usleep(100_000);
+    }
+    requireFact(count($records) === 1, 'Instance record count differs');
+    $record = json_decode($records[0]['data'], true, flags: JSON_THROW_ON_ERROR);
+    requireFact(array_keys($record) === ['type', 'id', 'at', 'data'] && $record['type'] === $event
+        && $record['id'] === $operation->target_id && $record['data'] === $expected, 'Instance record payload differs');
+    if ($rustOwned) {
+        $started = array_filter($frames, static function (array $frame) use ($operation): bool {
+            if ($frame['event'] !== 'operation.updated' || $frame['channel'] !== 'private-orbit') {
+                return false;
+            }
+            $data = json_decode($frame['data'], true, flags: JSON_THROW_ON_ERROR)['data'];
+
+            return $data['id'] === $operation->id && $data['kind'] === $operation->kind && $data['status'] === 'running';
+        });
+        requireFact(count($started) === 1, 'Rust running event count differs');
+        requireFact($sends === 1, 'Rust Instance record publisher differs');
+    }
+
+    return ['instance_record_reverb_parity' => true, 'rust_published_instance_record' => $rustOwned,
+        'instance_record_snapshot_sha256' => hash('sha256', json_encode($record['data'], JSON_THROW_ON_ERROR))];
+}
+
 if ($argv[1] === 'websocket') {
     $node = Node::query()->where('name', 'gateway')->sole();
     $node->update(['wireguard_ip' => '127.0.0.4']);
@@ -281,44 +329,7 @@ if ($scenario === 'peer_dns') {
         $observed['mcp_replayed_http_operation'] = true;
         $observed['one_activity_per_request'] = true;
     }
-    $frames = [];
-    $records = [];
-    $capture = $data.'/capture/frames.jsonl';
-    for ($attempt = 0; $attempt < 50; $attempt++) {
-        $frames = is_file($capture) ? array_map(
-            static fn (string $line): array => json_decode($line, true, flags: JSON_THROW_ON_ERROR),
-            file($capture, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES),
-        ) : [];
-        $records = array_values(array_filter($frames, static fn (array $frame): bool =>
-            $frame['event'] === 'instance.updated' && $frame['channel'] === 'private-orbit'));
-        if ($records !== []) {
-            break;
-        }
-        usleep(100_000);
-    }
-    requireFact(count($records) === 1, 'registration Instance update count differs');
-    $record = json_decode($records[0]['data'], true, flags: JSON_THROW_ON_ERROR);
-    requireFact(array_keys($record) === ['type', 'id', 'at', 'data'] && $record['type'] === 'instance.updated'
-        && $record['id'] === $instance->id && $record['data'] === InstanceData::fromModel($instance)->toArray(),
-        'registration Instance update payload differs');
-    if (getenv('PROOF_REGISTER_RUST') === '1') {
-        $started = array_filter($frames, static function (array $frame) use ($operation): bool {
-            if ($frame['event'] !== 'operation.updated' || $frame['channel'] !== 'private-orbit') {
-                return false;
-            }
-            $data = json_decode($frame['data'], true, flags: JSON_THROW_ON_ERROR)['data'];
-
-            return $data['id'] === $operation->id && $data['kind'] === 'instance.register' && $data['status'] === 'running';
-        });
-        requireFact(count($started) === 1, 'Rust registration running event count differs');
-        $published = 'record-broadcast rust '.json_encode(['orbit', 'instance.updated', $instance->id, null], JSON_THROW_ON_ERROR);
-        requireFact(substr_count(file_get_contents($base.'/runtime-state/rust-worker.log'), $published) === 1,
-            'Rust registration update publisher differs');
-        $observed['rust_published_instance_update'] = true;
-
-    }
-    $observed['instance_update_reverb_parity'] = true;
-    $observed['instance_update_snapshot_sha256'] = hash('sha256', json_encode($record['data'], JSON_THROW_ON_ERROR));
+    $observed += instanceRecord($data, $operation, 'instance.updated', InstanceData::fromModel($instance)->toArray());
     $observed += [
         'same_reserved_instance' => true,
         'registered' => ($operation->result['registered'] ?? false) === true,
@@ -338,6 +349,7 @@ if ($scenario === 'peer_dns') {
         && $public['data']['status'] === 'succeeded' && $public['data']['result']['removed'] === true, 'public operation result disagreed');
     requireFact(($operation->result['removed'] ?? false) === true, 'missing removal result');
     requireFact(! Instance::query()->whereKey(1)->exists(), 'instance still present');
+    $observed += instanceRecord($data, $operation, 'instance.deleted', ['id' => 1]);
     $observed += [
         'public_operation_correct' => true,
         'public_instance_missing' => true,

@@ -177,13 +177,13 @@ impl Row {
         match self.event.as_str() {
             "operation.created" | "operation.updated" => payload!(Operation),
             "activity.created" | "activity.updated" => payload!(Activity),
-            "instance.updated" => {
+            "instance.updated" | "instance.deleted" => {
                 #[derive(Deserialize)]
                 struct Identity {
                     id: i64,
                 }
 
-                // InstanceData is captured as PHP JSON by the registration settlement transaction.
+                // PHP captures the snapshot in the same transaction as the Instance change.
                 // Keep its nested field order and escaping while adding the commit-time envelope.
                 let data: &serde_json::value::RawValue = serde_json::from_str(&self.snapshot)?;
                 let identity: Identity = serde_json::from_str(data.get())?;
