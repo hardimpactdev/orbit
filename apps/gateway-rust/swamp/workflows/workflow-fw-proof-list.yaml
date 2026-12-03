@@ -40,7 +40,7 @@ inputs:
     fx: {type: string, default: /home/orbit/fw-proof/bundles/94fee4e681/fixture/fx}
     artifacts: {type: string, default: /home/orbit/fw-proof/bundles/94fee4e681/artifacts}
     fx_root: {type: string, enum: [/tmp/fw-proof-list], default: /tmp/fw-proof-list}
-    gateway_bin: {type: string, default: /home/orbit/fw-proof/owners/list/orbit-gateway-laravel-rust-queue}
+    gateway_bin: {type: string, default: /home/orbit/fw-proof/owners/list/orbit-gateway}
   required: [fixture, scenario]
   additionalProperties: false
 jobs:

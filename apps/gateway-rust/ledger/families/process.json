@@ -8,8 +8,8 @@
         "approved_at": "2026-12-02T13:52:38Z",
         "approved_by": "delegated-parent",
         "blob_sha": "a02e3a1a9352a64edc9539ec07e1f64191cf2941",
-        "brief_path": "spikes/laravel-rust-queue/process-lifecycle/create-r3-review.md",
-        "path": "spikes/laravel-rust-queue/process-lifecycle/create-r3.mmd",
+        "brief_path": "apps/gateway-rust/process-lifecycle/create-r3-review.md",
+        "path": "apps/gateway-rust/process-lifecycle/create-r3.mmd",
         "scope_notes": "Stopped Node-owned systemd Process with absent unit and no private environment. Approval covers the chart and its capability gate. Source reviewed at f9f06d2cb1917ed750371897a5805e0af5b797fe.",
         "status": "approved"
       },
@@ -17,8 +17,8 @@
       "implementation": {
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/core_ops/process_lifecycle.rs",
-          "spikes/laravel-rust-queue/src/families/receipt_plan.rs"
+          "apps/gateway-rust/src/families/core_ops/process_lifecycle.rs",
+          "apps/gateway-rust/src/families/receipt_plan.rs"
         ],
         "status": "implemented",
         "uses_laravel_rust_012": true,
@@ -29,13 +29,13 @@
       "swamp_proofs": [
         {
           "case_id": "nested-gateway-process-lifecycle",
-          "evidence_path": "spikes/laravel-rust-queue/swamp/process/lifecycle/evidence/nested-gateway-live-pair.json",
+          "evidence_path": "apps/gateway-rust/swamp/process/lifecycle/evidence/nested-gateway-live-pair.json",
           "notes": "Ordinary stopped Node-owned systemd creation. Both Gateway owners replayed the same keyed admission, settled ready/inactive, and left matching root-owned 0644 unit bytes and disabled boot state.",
           "php_vs_rust_parity": true,
           "run_id": "7f407b8b-c1da-4dbb-8650-17fae93b6413",
           "verdict": "passed",
           "verified_at": "2026-12-02T20:55:56.679Z",
-          "workflow_path": "spikes/laravel-rust-queue/swamp/process/lifecycle/proof.yaml"
+          "workflow_path": "apps/gateway-rust/swamp/process/lifecycle/proof.yaml"
         }
       ]
     },
@@ -45,8 +45,8 @@
         "approved_at": "2026-12-02T13:52:38Z",
         "approved_by": "delegated-parent",
         "blob_sha": "5004d3456e3baf201b6aae493ac1bafed6d33c06",
-        "brief_path": "spikes/laravel-rust-queue/process-lifecycle/destroy-review.md",
-        "path": "spikes/laravel-rust-queue/process-lifecycle/destroy.mmd",
+        "brief_path": "apps/gateway-rust/process-lifecycle/destroy-review.md",
+        "path": "apps/gateway-rust/process-lifecycle/destroy.mmd",
         "scope_notes": "Remove an active enabled unreferenced Node-owned systemd Process, preserving the failed-cache guard. Approval covers the chart and its capability gate. Source reviewed at f9f06d2cb1917ed750371897a5805e0af5b797fe.",
         "status": "approved"
       },
@@ -54,8 +54,8 @@
       "implementation": {
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/core_ops/process_lifecycle.rs",
-          "spikes/laravel-rust-queue/src/families/receipt_plan.rs"
+          "apps/gateway-rust/src/families/core_ops/process_lifecycle.rs",
+          "apps/gateway-rust/src/families/receipt_plan.rs"
         ],
         "status": "implemented",
         "uses_laravel_rust_012": true,
@@ -66,13 +66,13 @@
       "swamp_proofs": [
         {
           "case_id": "nested-gateway-process-lifecycle",
-          "evidence_path": "spikes/laravel-rust-queue/swamp/process/lifecycle/evidence/nested-gateway-live-pair.json",
+          "evidence_path": "apps/gateway-rust/swamp/process/lifecycle/evidence/nested-gateway-live-pair.json",
           "notes": "Ordinary running Node-owned unit removal. Both owners removed the row and host unit and boot link while preserving the control unit. Two independent signed Rust observations returned the unloaded state.",
           "php_vs_rust_parity": true,
           "run_id": "7f407b8b-c1da-4dbb-8650-17fae93b6413",
           "verdict": "passed",
           "verified_at": "2026-12-02T20:55:56.679Z",
-          "workflow_path": "spikes/laravel-rust-queue/swamp/process/lifecycle/proof.yaml"
+          "workflow_path": "apps/gateway-rust/swamp/process/lifecycle/proof.yaml"
         }
       ]
     },
@@ -82,8 +82,8 @@
         "approved_at": "2026-12-02T13:52:38Z",
         "approved_by": "delegated-parent",
         "blob_sha": "bab6aa8eb8a03719df50f231d0f32e65ee132fea",
-        "brief_path": "spikes/laravel-rust-queue/process-lifecycle/install-instance-definitions-review.md",
-        "path": "spikes/laravel-rust-queue/process-lifecycle/install-instance-definitions.mmd",
+        "brief_path": "apps/gateway-rust/process-lifecycle/install-instance-definitions-review.md",
+        "path": "apps/gateway-rust/process-lifecycle/install-instance-definitions.mmd",
         "scope_notes": "Install one captured development systemd member under a PHP-owned host checkout registration. Standalone installer and other parents are outside this chart. Approval covers the chart and its capability gate. Source reviewed at f9f06d2cb1917ed750371897a5805e0af5b797fe.",
         "status": "approved"
       },
@@ -91,8 +91,8 @@
       "implementation": {
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/core_ops/process_lifecycle.rs",
-          "spikes/laravel-rust-queue/src/families/receipt_plan.rs"
+          "apps/gateway-rust/src/families/core_ops/process_lifecycle.rs",
+          "apps/gateway-rust/src/families/receipt_plan.rs"
         ],
         "status": "implemented",
         "uses_laravel_rust_012": true,
@@ -103,13 +103,13 @@
       "swamp_proofs": [
         {
           "case_id": "nested-gateway-process-registration-member",
-          "evidence_path": "spikes/laravel-rust-queue/swamp/process/install_instance_definitions/evidence/nested-gateway-live-pair.json",
+          "evidence_path": "apps/gateway-rust/swamp/process/install_instance_definitions/evidence/nested-gateway-live-pair.json",
           "notes": "The ordinary host registration owned one native run on each leg. Both passed keyed replay, indexed member completion and systemd state and byte comparison. The Rust member used seven signed steps and both fixtures were removed.",
           "php_vs_rust_parity": true,
           "run_id": "600f2c50-503a-486c-8948-ef14dfd70ff0",
           "verdict": "passed",
           "verified_at": "2026-12-02T20:56:58.364Z",
-          "workflow_path": "spikes/laravel-rust-queue/swamp/process/install_instance_definitions/proof.yaml"
+          "workflow_path": "apps/gateway-rust/swamp/process/install_instance_definitions/proof.yaml"
         }
       ]
     },
@@ -119,7 +119,7 @@
         "approved_at": "2026-12-02T13:51:38Z",
         "approved_by": "delegated-parent",
         "blob_sha": "a6a2909a9c991d63873a562374977bc03a18181b",
-        "path": "spikes/laravel-rust-queue/process-control/restart.mmd",
+        "path": "apps/gateway-rust/process-control/restart.mmd",
         "scope_notes": "Ordinary Node-owned on-host app-dev systemd Process with a fixed boot policy. Restart scope excludes attached Node service targets and custom proxies.",
         "status": "approved"
       },
@@ -127,7 +127,7 @@
       "implementation": {
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/core_ops/process_control.rs"
+          "apps/gateway-rust/src/families/core_ops/process_control.rs"
         ],
         "status": "implemented",
         "uses_laravel_rust_012": true,
@@ -138,13 +138,13 @@
       "swamp_proofs": [
         {
           "case_id": "wave4-host-control",
-          "evidence_path": "spikes/laravel-rust-queue/swamp/host-control-wave4/evidence/wave4-pair.json",
+          "evidence_path": "apps/gateway-rust/swamp/host-control-wave4/evidence/wave4-pair.json",
           "notes": "Ordinary Node-owned on-host app-dev systemd Process with a fixed boot policy. Restart scope excludes attached Node service targets and custom proxies. Both owners passed public replay, signed receipt, independent systemd and teardown assertions.",
           "php_vs_rust_parity": true,
           "run_id": "19391bf4-6a20-477c-8185-887eee4a42d9",
           "verdict": "passed",
           "verified_at": "2026-12-02T17:36:40.047Z",
-          "workflow_path": "spikes/laravel-rust-queue/swamp/host-control-wave4/proof.yaml"
+          "workflow_path": "apps/gateway-rust/swamp/host-control-wave4/proof.yaml"
         }
       ]
     },
@@ -154,7 +154,7 @@
         "approved_at": "2026-12-02T13:51:38Z",
         "approved_by": "delegated-parent",
         "blob_sha": "1bedbaab12442277ca664e27ab420a83e8d5973c",
-        "path": "spikes/laravel-rust-queue/process-control/start.mmd",
+        "path": "apps/gateway-rust/process-control/start.mmd",
         "scope_notes": "Ordinary Node-owned on-host app-dev systemd Process with a fixed boot policy. Restart scope excludes attached Node service targets and custom proxies.",
         "status": "approved"
       },
@@ -162,7 +162,7 @@
       "implementation": {
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/core_ops/process_control.rs"
+          "apps/gateway-rust/src/families/core_ops/process_control.rs"
         ],
         "status": "implemented",
         "uses_laravel_rust_012": true,
@@ -173,13 +173,13 @@
       "swamp_proofs": [
         {
           "case_id": "wave4-host-control",
-          "evidence_path": "spikes/laravel-rust-queue/swamp/host-control-wave4/evidence/wave4-pair.json",
+          "evidence_path": "apps/gateway-rust/swamp/host-control-wave4/evidence/wave4-pair.json",
           "notes": "Ordinary Node-owned on-host app-dev systemd Process with a fixed boot policy. Restart scope excludes attached Node service targets and custom proxies. Both owners passed public replay, signed receipt, independent systemd and teardown assertions.",
           "php_vs_rust_parity": true,
           "run_id": "19391bf4-6a20-477c-8185-887eee4a42d9",
           "verdict": "passed",
           "verified_at": "2026-12-02T17:36:40.047Z",
-          "workflow_path": "spikes/laravel-rust-queue/swamp/host-control-wave4/proof.yaml"
+          "workflow_path": "apps/gateway-rust/swamp/host-control-wave4/proof.yaml"
         }
       ]
     },
@@ -189,7 +189,7 @@
         "approved_at": "2026-12-02T13:51:38Z",
         "approved_by": "delegated-parent",
         "blob_sha": "fed46097a114af122104ae94377b56fc1fdb6ad0",
-        "path": "spikes/laravel-rust-queue/process-control/stop.mmd",
+        "path": "apps/gateway-rust/process-control/stop.mmd",
         "scope_notes": "Ordinary Node-owned on-host app-dev systemd Process with a fixed boot policy. Restart scope excludes attached Node service targets and custom proxies.",
         "status": "approved"
       },
@@ -197,7 +197,7 @@
       "implementation": {
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/core_ops/process_control.rs"
+          "apps/gateway-rust/src/families/core_ops/process_control.rs"
         ],
         "status": "implemented",
         "uses_laravel_rust_012": true,
@@ -208,13 +208,13 @@
       "swamp_proofs": [
         {
           "case_id": "wave4-host-control",
-          "evidence_path": "spikes/laravel-rust-queue/swamp/host-control-wave4/evidence/wave4-pair.json",
+          "evidence_path": "apps/gateway-rust/swamp/host-control-wave4/evidence/wave4-pair.json",
           "notes": "Ordinary Node-owned on-host app-dev systemd Process with a fixed boot policy. Restart scope excludes attached Node service targets and custom proxies. Both owners passed public replay, signed receipt, independent systemd and teardown assertions.",
           "php_vs_rust_parity": true,
           "run_id": "19391bf4-6a20-477c-8185-887eee4a42d9",
           "verdict": "passed",
           "verified_at": "2026-12-02T17:36:40.047Z",
-          "workflow_path": "spikes/laravel-rust-queue/swamp/host-control-wave4/proof.yaml"
+          "workflow_path": "apps/gateway-rust/swamp/host-control-wave4/proof.yaml"
         }
       ]
     },
@@ -224,8 +224,8 @@
         "approved_at": "2026-12-02T13:52:38Z",
         "approved_by": "delegated-parent",
         "blob_sha": "a2e294e756f4fb21e827abb8f3e0a7c0a38b3b26",
-        "brief_path": "spikes/laravel-rust-queue/process-lifecycle/update-review.md",
-        "path": "spikes/laravel-rust-queue/process-lifecycle/update.mmd",
+        "brief_path": "apps/gateway-rust/process-lifecycle/update-review.md",
+        "path": "apps/gateway-rust/process-lifecycle/update.mmd",
         "scope_notes": "Sparse argv update of a running enabled Node-owned systemd Process. Approval covers the chart and its capability gate. Source reviewed at f9f06d2cb1917ed750371897a5805e0af5b797fe.",
         "status": "approved"
       },
@@ -233,8 +233,8 @@
       "implementation": {
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/core_ops/process_lifecycle.rs",
-          "spikes/laravel-rust-queue/src/families/receipt_plan.rs"
+          "apps/gateway-rust/src/families/core_ops/process_lifecycle.rs",
+          "apps/gateway-rust/src/families/receipt_plan.rs"
         ],
         "status": "implemented",
         "uses_laravel_rust_012": true,
@@ -245,13 +245,13 @@
       "swamp_proofs": [
         {
           "case_id": "nested-gateway-process-lifecycle",
-          "evidence_path": "spikes/laravel-rust-queue/swamp/process/lifecycle/evidence/nested-gateway-live-pair.json",
+          "evidence_path": "apps/gateway-rust/swamp/process/lifecycle/evidence/nested-gateway-live-pair.json",
           "notes": "Ordinary argv-only update after a live start. Both Gateway owners replayed the same admission and settled with a new invocation, matching live argv and unit bytes, and enabled boot state.",
           "php_vs_rust_parity": true,
           "run_id": "7f407b8b-c1da-4dbb-8650-17fae93b6413",
           "verdict": "passed",
           "verified_at": "2026-12-02T20:55:56.679Z",
-          "workflow_path": "spikes/laravel-rust-queue/swamp/process/lifecycle/proof.yaml"
+          "workflow_path": "apps/gateway-rust/swamp/process/lifecycle/proof.yaml"
         }
       ]
     },
@@ -261,8 +261,8 @@
         "approved_at": "2026-12-02T13:52:38Z",
         "approved_by": "delegated-parent",
         "blob_sha": "646105ed09dddac249bc95d73bce2b8f6c674414",
-        "brief_path": "spikes/laravel-rust-queue/process-lifecycle/upgrade-review.md",
-        "path": "spikes/laravel-rust-queue/process-lifecycle/upgrade.mmd",
+        "brief_path": "apps/gateway-rust/process-lifecycle/upgrade-review.md",
+        "path": "apps/gateway-rust/process-lifecycle/upgrade.mmd",
         "scope_notes": "Install a different release for a running host systemd Process, with the recorded-version shortcut and rollback semantics retained. Approval covers the chart and its capability gate. Source reviewed at f9f06d2cb1917ed750371897a5805e0af5b797fe.",
         "status": "approved"
       },
@@ -270,8 +270,8 @@
       "implementation": {
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/core_ops/process_lifecycle.rs",
-          "spikes/laravel-rust-queue/src/families/receipt_plan.rs"
+          "apps/gateway-rust/src/families/core_ops/process_lifecycle.rs",
+          "apps/gateway-rust/src/families/receipt_plan.rs"
         ],
         "status": "implemented",
         "uses_laravel_rust_012": true,
@@ -282,13 +282,13 @@
       "swamp_proofs": [
         {
           "case_id": "nested-gateway-process-upgrade",
-          "evidence_path": "spikes/laravel-rust-queue/swamp/process/upgrade/evidence/nested-gateway-live-pair.json",
+          "evidence_path": "apps/gateway-rust/swamp/process/upgrade/evidence/nested-gateway-live-pair.json",
           "notes": "The ordinary Gateway route produced matching upgrade and prune results, a recorded-version shortcut with no fetch, and verified rollback to the prior release. Each owner used a separate disposable Gateway and systemd fixture.",
           "php_vs_rust_parity": true,
           "run_id": "93101586-2cd0-4c4f-ae84-ef6f7d5f44c6",
           "verdict": "passed",
           "verified_at": "2026-12-02T22:31:36.930Z",
-          "workflow_path": "spikes/laravel-rust-queue/swamp/process/upgrade/proof.yaml"
+          "workflow_path": "apps/gateway-rust/swamp/process/upgrade/proof.yaml"
         }
       ]
     }

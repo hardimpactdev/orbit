@@ -17,7 +17,7 @@ export APP_KEY="base64:$(head -c 32 /dev/urandom | base64 -w0)"
 # processes), in a private per-run storage path; laravel-rust uses its database store on its own fixture copy.
 export CACHE_STORE=file LARAVEL_STORAGE_PATH=$ROOT/php-storage
 mkdir -p "$LARAVEL_STORAGE_PATH"/{framework/cache/data,framework/views,framework/sessions,logs,app}
-B=$HERE/target/release/orbit-gateway-laravel-rust-queue
+B=$HERE/target/release/orbit-gateway
 FRANKEN=$(dirname "$(readlink -f "$(command -v php)")")/frankenphp
 A="python3 $HERE/http/audit.py"
 FAILS=0; PP=""; RP=""

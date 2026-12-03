@@ -9,8 +9,8 @@ target=${2:?Activity-only Cargo target directory}
 [[ $target == /* && $target != *fw-routing* && $target != *firewall* ]]
 [[ $(git rev-parse HEAD) == "$candidate" ]]
 git merge-base --is-ancestor "$base" "$candidate"
-git diff --exit-code "$candidate" -- spikes/laravel-rust-queue/src spikes/laravel-rust-queue/Cargo.{lock,toml} apps/agent/crates/executor-core
-(cd spikes/laravel-rust-queue && CARGO_TARGET_DIR="$target" cargo build --release --locked --offline)
+git diff --exit-code "$candidate" -- apps/gateway-rust/src apps/gateway-rust/Cargo.{lock,toml} apps/agent/crates/executor-core
+(cd apps/gateway-rust && CARGO_TARGET_DIR="$target" cargo build --release --locked --offline)
 bundle=/home/orbit/activity-proof-4225
 remote() { sudo -n incus exec nested-gateway -- runuser -u orbit -- "$@"; }
 remote mkdir -m 700 "$bundle"
@@ -18,10 +18,10 @@ remote mkdir "$bundle/stock" "$bundle/candidate"
 # Start each PHP tree at its actual revision, including the SDK path dependency.
 git archive "$base" apps/gateway apps/cli packages/php-sdk | remote tar -xf - -C "$bundle/stock"
 git archive "$candidate" apps/gateway packages/php-sdk | remote tar -xf - -C "$bundle/candidate"
-src=spikes/laravel-rust-queue
+src=apps/gateway-rust
 git archive "$candidate:$src/swamp/activity-routing" | remote tar -xf - -C "$bundle"
 git archive "$candidate:$src/http" fixtures.sql list-fixtures.sql | remote tar -xf - -C "$bundle"
-remote sh -c 'cat > "$1/rust-gateway" && chmod 700 "$1/rust-gateway"' sh "$bundle" < "$target/release/orbit-gateway-laravel-rust-queue"
+remote sh -c 'cat > "$1/rust-gateway" && chmod 700 "$1/rust-gateway"' sh "$bundle" < "$target/release/orbit-gateway"
 remote bash -eu -c '
 cd "$1"
 gw=/home/orbit/fw-proof/routing-normal/php/apps/gateway

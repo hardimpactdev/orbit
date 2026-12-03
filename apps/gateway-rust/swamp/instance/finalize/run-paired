@@ -18,7 +18,7 @@ retire() {
 trap retire EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-prefix=spikes/laravel-rust-queue/swamp/instance
+prefix=apps/gateway-rust/swamp/instance
 git -C "$repo" archive "$revision" "$prefix" | tar -xf - -C "$scratch"
 export GIT_DIR GIT_WORK_TREE="$repo" MIG_GATEWAY_REVISION="$revision" MIG_FINALIZE_AGENT="$agent" MIG_COMPLETE_RUST="$worker"
 GIT_DIR=$(git -C "$repo" rev-parse --absolute-git-dir)

@@ -89,23 +89,23 @@ Both pins select `orbit-reverb` `713bceace83d314cbafc707c341e4f8d5e19c3aa` with 
 | Sync implementation | `apps/gateway/database/migrations/2027_04_02_000000_create_rust_firewall_notices.php` | `cb4eed1c14db1096ff9fd7f01203159af0fcb6c4` |
 | Sync implementation | `apps/gateway/config/orbit.php` | `c113c95b94ad5ede8b4ef4daaf9cc54fcc529c8b` |
 | Sync implementation | `apps/gateway/composer.lock` | `96b371bdba731d8f4192dd43984a08cbdebadd17` |
-| Sync implementation | `spikes/laravel-rust-queue/src/main.rs` | `1335f72b87ba82f37cda6ef71f4c178472d121a3` |
-| Sync implementation | `spikes/laravel-rust-queue/src/websocket_sync.rs` | `bcad3c82b2f19b51441cebf9d27a0dee9a6e9f32` |
-| Sync implementation | `spikes/laravel-rust-queue/src/firewall_ingress.rs` | `daaf42ac97d971d172cbfdba54fe2ca162e5d985` |
-| Sync implementation | `spikes/laravel-rust-queue/src/firewall_notices.rs` | `d9e1e79c3a25d6f2a0188849cff688fa14ab0ba8` |
-| Sync implementation | `spikes/laravel-rust-queue/src/firewall.rs` | `ece8101289703f0141b1374d2b9b6b3210673c33` |
-| Sync implementation | `spikes/laravel-rust-queue/src/operation_show.rs` | `50bd96524d3ccb2093b42fa216ab74a25be4c62d` |
-| Sync implementation | `spikes/laravel-rust-queue/Cargo.toml` | `f2b9608dd0a7a6ecc51c768ec5a66e94b335941b` |
-| Sync implementation | `spikes/laravel-rust-queue/Cargo.lock` | `f4c7a18e7345c97d640a8208fc10d4ffc72c4db6` |
-| Sync setup | `spikes/laravel-rust-queue/swamp/websocket-sync-r2/stage` | `1ed6b521b5dd9c60acfa2e5fec229370d5ebf6c5` |
-| Sync setup | `spikes/laravel-rust-queue/swamp/websocket-sync-r2/fx` | `82d2e0c39ece2f0840ad65bc261b28650ba7d7fb` |
-| Sync setup | `spikes/laravel-rust-queue/swamp/websocket-sync-r2/network` | `a7c263e625a5b9c99eadc361dc1c43d6bb9da8ce` |
-| Sync setup | `spikes/laravel-rust-queue/swamp/websocket-sync-r2/services` | `7f0ea3ea86c711850940c8cc02ec531aa13f5fa6` |
-| Sync setup | `spikes/laravel-rust-queue/swamp/websocket-sync-r2/seed.php` | `9ac86da5ca8e9d9c58add8a20556c4540afedae4` |
-| Sync setup | `spikes/laravel-rust-queue/swamp/websocket-sync-r2/probe.php` | `2b4667708417288e4e5d3b0bd923b8a71f83dab6` |
-| Sync setup | `spikes/laravel-rust-queue/swamp/websocket-sync-r2/workflow-sync-confirm-current.yaml` | `265053a95edf791a413bf96cbdeeb6dfdfd59353` |
-| Sync evidence | `spikes/laravel-rust-queue/swamp/websocket-sync-r2/README.md` | `f2f48f302a852b5a14a05b9f01a10ef52e327b45` |
-| Sync evidence | `spikes/laravel-rust-queue/swamp/websocket-sync-r2/evidence.json` | `b2278ff79907381b7fad62c02d7789798d9ea884` |
+| Sync implementation | `apps/gateway-rust/src/main.rs` | `1335f72b87ba82f37cda6ef71f4c178472d121a3` |
+| Sync implementation | `apps/gateway-rust/src/websocket_sync.rs` | `bcad3c82b2f19b51441cebf9d27a0dee9a6e9f32` |
+| Sync implementation | `apps/gateway-rust/src/firewall_ingress.rs` | `daaf42ac97d971d172cbfdba54fe2ca162e5d985` |
+| Sync implementation | `apps/gateway-rust/src/firewall_notices.rs` | `d9e1e79c3a25d6f2a0188849cff688fa14ab0ba8` |
+| Sync implementation | `apps/gateway-rust/src/firewall.rs` | `ece8101289703f0141b1374d2b9b6b3210673c33` |
+| Sync implementation | `apps/gateway-rust/src/operation_show.rs` | `50bd96524d3ccb2093b42fa216ab74a25be4c62d` |
+| Sync implementation | `apps/gateway-rust/Cargo.toml` | `f2b9608dd0a7a6ecc51c768ec5a66e94b335941b` |
+| Sync implementation | `apps/gateway-rust/Cargo.lock` | `f4c7a18e7345c97d640a8208fc10d4ffc72c4db6` |
+| Sync setup | `apps/gateway-rust/swamp/websocket-sync-r2/stage` | `1ed6b521b5dd9c60acfa2e5fec229370d5ebf6c5` |
+| Sync setup | `apps/gateway-rust/swamp/websocket-sync-r2/fx` | `82d2e0c39ece2f0840ad65bc261b28650ba7d7fb` |
+| Sync setup | `apps/gateway-rust/swamp/websocket-sync-r2/network` | `a7c263e625a5b9c99eadc361dc1c43d6bb9da8ce` |
+| Sync setup | `apps/gateway-rust/swamp/websocket-sync-r2/services` | `7f0ea3ea86c711850940c8cc02ec531aa13f5fa6` |
+| Sync setup | `apps/gateway-rust/swamp/websocket-sync-r2/seed.php` | `9ac86da5ca8e9d9c58add8a20556c4540afedae4` |
+| Sync setup | `apps/gateway-rust/swamp/websocket-sync-r2/probe.php` | `2b4667708417288e4e5d3b0bd923b8a71f83dab6` |
+| Sync setup | `apps/gateway-rust/swamp/websocket-sync-r2/workflow-sync-confirm-current.yaml` | `265053a95edf791a413bf96cbdeeb6dfdfd59353` |
+| Sync evidence | `apps/gateway-rust/swamp/websocket-sync-r2/README.md` | `f2f48f302a852b5a14a05b9f01a10ef52e327b45` |
+| Sync evidence | `apps/gateway-rust/swamp/websocket-sync-r2/evidence.json` | `b2278ff79907381b7fad62c02d7789798d9ea884` |
 | Renderer | `docs/flow.js` | `aba4257e38b09c1762fc8e9864c60f5c0c38d635` |
 | Renderer | `docs/flow.css` | `1fb50120aae346f7a75ab594bd475f086f2c035f` |
 | Renderer | `bin/check-flows` | `b46cd8493bfa5919033d54d122f593f0e773e65f` |

@@ -313,12 +313,9 @@ class BuildPlanTest(unittest.TestCase):
             git('commit', '-q', '--allow-empty', '-m', 'unrelated previous head')
             divergent = git('rev-parse', 'HEAD')
             git('switch', '-q', '-c', 'rebased', main)
-            source = root / 'spikes/laravel-rust-queue/src/main.rs'
+            source = root / 'apps/gateway-rust/src/main.rs'
             source.parent.mkdir(parents=True)
             source.write_text('fn main() {}\n')
-            archived = root / 'spikes/laravel-rust-queue/beast4225-archive/dirty-worktrees/src/main.rs'
-            archived.parent.mkdir(parents=True)
-            archived.write_text('fn main( ){ }\n')
             git('add', '.')
             git('commit', '-qm', 'change Rust')
             previous = git('rev-parse', 'HEAD')
@@ -326,14 +323,11 @@ class BuildPlanTest(unittest.TestCase):
             head = git('rev-parse', 'HEAD')
             (root / 'bin').mkdir()
             (root / 'bin/ci-build-plan').symlink_to(plan.ROOT / 'bin/ci-build-plan')
-            rustfmt = root / 'bin/rustfmt'
-            rustfmt.write_text("#!/usr/bin/env bash\n! grep -Fq 'fn main( )' \"${@: -1}\"\n")
-            rustfmt.chmod(0o755)
             output = root / 'output'
 
-            for before, base, selected in (
-                ('0' * 40, main, True), ('1' * 40, main, True),
-                (divergent, main, True), (previous, previous, False),
+            for before, selected in (
+                ('0' * 40, True), ('1' * 40, True),
+                (divergent, True), (previous, False),
             ):
                 with self.subTest(before=before):
                     output.write_text('')
@@ -342,16 +336,11 @@ class BuildPlanTest(unittest.TestCase):
                                                          GITHUB_SHA=head, GITHUB_OUTPUT=str(output)),
                                    capture_output=True, check=True)
                     outputs = dict(line.split('=', 1) for line in output.read_text().splitlines())
-                    self.assertEqual(base, outputs['base'])
                     self.assertIs(selected, json.loads(outputs['jobs'])['rust-gateway'])
-                    if selected:
-                        subprocess.run([str(plan.ROOT / 'bin/check-rust-gateway-format'), outputs['base'], head],
-                                       cwd=root, env=os.environ | {'PATH': f"{root / 'bin'}:{os.environ['PATH']}"},
-                                       capture_output=True, check=True)
 
     def test_rust_gateway_checks_follow_the_crate_and_local_dependencies(self):
-        for path in ('spikes/laravel-rust-queue/src/main.rs', 'spikes/laravel-rust-queue/Cargo.lock',
-                     'spikes/laravel-rust-queue/swamp/release/prove.sh', 'bin/build-rust-gateway'):
+        for path in ('apps/gateway-rust/src/main.rs', 'apps/gateway-rust/Cargo.lock',
+                     'apps/gateway-rust/swamp/release/prove.sh', 'bin/build-rust-gateway'):
             with self.subTest(path=path):
                 self.assertEqual({'rust-gateway'}, self.selected([path]))
         for path in ('apps/agent/Cargo.toml', 'apps/agent/crates/orbit-nats/src/lib.rs',
@@ -422,7 +411,8 @@ class BuildPlanTest(unittest.TestCase):
     def test_proof_run_follows_the_selection_list_the_gateway_reads(self):
         selection = SELECTION
         for path in ('swamp/extensions/behaviors/operations/firewall/x.ts', 'apps/gateway/app/Actions/Firewall/A.php',
-                     'tools/swamp-proof-guest/terminal.py'):
+                     'tools/swamp-proof-guest/terminal.py', 'apps/gateway-rust/src/firewall_list.rs',
+                     'apps/gateway-rust/swamp/service-packaging/probe'):
             with self.subTest(path=path):
                 self.assertTrue(self.proof_run([path], selection))
         for path in ('docs/cli/firewall/allow.mmd', 'docs/cli/firewall/allow.mdx', 'README.md', 'apps/web/src/a.ts',

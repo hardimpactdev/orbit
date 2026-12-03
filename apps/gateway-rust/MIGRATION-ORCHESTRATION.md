@@ -13,15 +13,15 @@
 2. **Hardened `laravel-rust` (`0.1.2`):** Align with `nckrtl/conn`'s `conn-server` (`laravel-rust = "0.1.2"`, `database-sqlite`, `sha2 0.11`, `hmac 0.13`, `base64 0.23`, `getrandom 0.4`, `laravel_app.rs` patterns).
 3. **Every operation MUST have >= 1 persistent Swamp proof workflow:**
    - Old Swamp workflows under `swamp/` stay intact as reference/fallback.
-   - Every migrated operation gets persistent Swamp proof workflow(s) under `spikes/laravel-rust-queue/swamp/<family>/<operation>/` acting as the real end-to-end test runner (comparing stock PHP vs Rust candidate, asserting effects, receipts, notices, and clean teardown).
+   - Every migrated operation gets persistent Swamp proof workflow(s) under `apps/gateway-rust/swamp/<family>/<operation>/` acting as the real end-to-end test runner (comparing stock PHP vs Rust candidate, asserting effects, receipts, notices, and clean teardown).
    - Future production bugs follow test-first Swamp proofs: write a failing Swamp proof first, then fix until the Swamp proof passes.
 4. **Self-review & delegated chart approvals:**
    - Charts already exist for all 129 durable operations. Each family instance self-reviews its family's charts against current `origin/main` PHP source + landed executor primitives, repairs any chart defects directly, records approval in its family ledger JSON, and proceeds straight to implementation + Swamp proofs. Only genuine product/UX trade-offs escalate to Nick.
 5. **Strict file ownership (zero merge conflicts across the 5 instances):**
-   - Rust code: `spikes/laravel-rust-queue/src/families/<family>/...`
-   - Charts & briefs: existing family dir under `spikes/laravel-rust-queue/`
-   - Swamp proofs: `spikes/laravel-rust-queue/swamp/<family>/<op>/...`
-   - Ledger: `spikes/laravel-rust-queue/ledger/families/<family>.json`
+   - Rust code: `apps/gateway-rust/src/families/<family>/...`
+   - Charts & briefs: existing family dir under `apps/gateway-rust/`
+   - Swamp proofs: `apps/gateway-rust/swamp/<family>/<op>/...`
+   - Ledger: `apps/gateway-rust/ledger/families/<family>.json`
    - Only `mig-core-ops` edits shared runtime wiring (`Cargo.toml`, `src/main.rs`, `src/engine.rs`, `src/families/mod.rs`) during bootstrap; afterwards each family adds its own module cleanly on its family branch before merging to `feat/gateway-rust-migration`.
 
 ## Complete 129-Operation Partition Across the 5 Parallel Beast Instances

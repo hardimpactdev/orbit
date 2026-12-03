@@ -91,8 +91,8 @@ The matched commit pins the whole PHP tree. These blobs locate the admission, tr
 
 Shared bridge and relay blobs at `f82dd475ff41554a4fa3d88045277670bdb59ea5`. The implemented read-only identity precedent is Extension List `69617b90b7971a96de9d53e621a4868809f31460`. Its PHP adapter is `f4200ba503652598e39789ab7f8ba95807380ea2` and Rust reader is `e61411855bf572246e00d34d349c9dbb58e6201d`. The [writable identity review](../../extension-enable-r2-parent-review.md#bind-the-writable-connection-before-sql) records the writable checks the List implementation does not supply.
 
-- `daaf42ac97d971d172cbfdba54fe2ca162e5d985` `spikes/laravel-rust-queue/src/firewall_ingress.rs`
-- `bcad3c82b2f19b51441cebf9d27a0dee9a6e9f32` `spikes/laravel-rust-queue/src/websocket_sync.rs`
-- `d9e1e79c3a25d6f2a0188849cff688fa14ab0ba8` `spikes/laravel-rust-queue/src/firewall_notices.rs`
+- `daaf42ac97d971d172cbfdba54fe2ca162e5d985` `apps/gateway-rust/src/firewall_ingress.rs`
+- `bcad3c82b2f19b51441cebf9d27a0dee9a6e9f32` `apps/gateway-rust/src/websocket_sync.rs`
+- `d9e1e79c3a25d6f2a0188849cff688fa14ab0ba8` `apps/gateway-rust/src/firewall_notices.rs`
 - `573b5cb803a1b24ae32c9928ff9e87717fc40e88` `apps/gateway/app/Infrastructure/Engine/RustFirewallNotices.php`
 - `eea467c67c1d9a54962e93658bb8aeac24f94fc9` `apps/gateway/app/Console/Commands/EngineConsumeCommand.php`

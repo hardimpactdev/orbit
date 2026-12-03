@@ -2,39 +2,54 @@
 //! PHP owns caller authorization and canonical request fingerprints.
 
 use laravel::{db::sqlx, routing::Routing};
+use orbit_executor_core::action::Action;
 use orbit_nats::{
     machine::{OrderPayload, Outcome, Receipt},
     subjects,
 };
-use orbit_executor_core::action::Action;
 use sha2::{Digest, Sha256};
 
 use crate::route_engine::Step;
 
 pub(crate) mod add;
-#[allow(dead_code, reason = "private candidate transport pending Operation qualification")]
+pub(crate) mod agent_rekey;
+#[allow(
+    dead_code,
+    reason = "private candidate transport pending Operation qualification"
+)]
 mod base_inventory;
-mod inventory_receipt;
-pub(crate) mod ssh_operations;
 #[allow(dead_code, reason = "first-Router bind and projection pending")]
 mod cluster_router_set;
-#[allow(dead_code, reason = "private candidate transport pending Operation qualification")]
+#[allow(
+    dead_code,
+    reason = "private candidate transport pending Operation qualification"
+)]
 mod control_ssh;
-#[cfg(test)]
-mod ssh_fixture_tests;
-pub(crate) mod agent_rekey;
 pub(crate) mod converge;
+mod inventory_receipt;
+pub(crate) mod remove;
 pub(crate) mod role_relocate;
 mod role_relocate_dns;
 mod roles;
-pub(crate) mod remove;
 mod scope;
+#[cfg(test)]
+mod ssh_fixture_tests;
+pub(crate) mod ssh_operations;
 pub(crate) mod update;
 pub(crate) mod worker_known_hosts;
 mod worker_known_hosts_runtime;
 
 use scope::Scope;
-pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[add::HANDLER, worker_known_hosts_runtime::HANDLER, update::HANDLER, ssh_operations::HANDLER, agent_rekey::HANDLER, converge::HANDLER, remove::HANDLER, role_relocate::worker::HANDLER];
+pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
+    add::HANDLER,
+    worker_known_hosts_runtime::HANDLER,
+    update::HANDLER,
+    ssh_operations::HANDLER,
+    agent_rekey::HANDLER,
+    converge::HANDLER,
+    remove::HANDLER,
+    role_relocate::worker::HANDLER,
+];
 
 pub(crate) fn register(routing: &mut Routing) {
     routing.api(|route| {
@@ -213,7 +228,14 @@ fn mutation_outcome(
 fn steps(node: i64, write: &str, read: &str) -> [Step; 2] {
     [
         Step::host(write, node, Action::FileEnsure, vec![], 60_000, 10_000),
-        Step::host(read, node, Action::FileRead, vec![write.into()], 60_000, 10_000),
+        Step::host(
+            read,
+            node,
+            Action::FileRead,
+            vec![write.into()],
+            60_000,
+            10_000,
+        ),
     ]
 }
 

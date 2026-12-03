@@ -57,4 +57,4 @@ Public Cancel writer reference at `95cb4c59cf11650b564a2f5da32775e2d35ea2a9`.
 
 - `111ed1db5d4a99bd8adb87b758ae2a4de537289b` `apps/gateway/app/Infrastructure/Tasks/RustTaskCancel.php`
 - `a61e404565dee449c7ce5fe9a164d2afe718f35d` `apps/gateway/app/Infrastructure/Processes/PrivateUnixDescriptorExchange.php`
-- `fc526bd4956237358e558d78f550f96fde8facef` `spikes/laravel-rust-queue/src/task_cancel.rs`
+- `fc526bd4956237358e558d78f550f96fde8facef` `apps/gateway-rust/src/task_cancel.rs`

@@ -4,6 +4,6 @@ here=$(cd -- "$(dirname -- "$0")" && pwd)
 nats=${1:?NATS 2.15.2 Linux amd64 archive}
 conn=${2:?Conn Server 0.6.3 Linux x64 archive}
 agent=${3:-/home/agent/cargo-target/debug/orbit-agent}
-worker=${4:-/home/agent/cargo-target/debug/orbit-gateway-laravel-rust-queue}
+worker=${4:-/home/agent/cargo-target/debug/orbit-gateway}
 export FLEET_PROOF_SCENARIO=conn_server_rollout
 exec "$here/../../rollout/nested/stage" "$nats" "$agent" "$worker" "$conn"

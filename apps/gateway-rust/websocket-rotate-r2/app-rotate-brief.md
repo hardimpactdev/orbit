@@ -121,20 +121,20 @@ Laravel framework `v13.44.1` is locked at `8a8c4a84852869e13190d89f9da873cd9a70f
 | Shared | `apps/gateway/database/migrations/2027_04_02_000000_create_rust_firewall_notices.php` | `cb4eed1c14db1096ff9fd7f01203159af0fcb6c4` |
 | Shared | `apps/gateway/config/orbit.php` | `a98980ca6a6ea57974ffa20da549d095b1fcac34` |
 | Shared | `apps/gateway/composer.lock` | `96b371bdba731d8f4192dd43984a08cbdebadd17` |
-| Shared | `spikes/laravel-rust-queue/src/main.rs` | `211438fb3e7321f501ac17acfa2a3332e53dba24` |
-| Shared | `spikes/laravel-rust-queue/src/websocket_admission.rs` | `cc436f907acc35eef7002df30bcd26788dbbe4fd` |
-| Shared | `spikes/laravel-rust-queue/src/firewall_ingress.rs` | `daaf42ac97d971d172cbfdba54fe2ca162e5d985` |
-| Shared | `spikes/laravel-rust-queue/src/firewall_notices.rs` | `d9e1e79c3a25d6f2a0188849cff688fa14ab0ba8` |
-| Shared | `spikes/laravel-rust-queue/src/firewall.rs` | `ece8101289703f0141b1374d2b9b6b3210673c33` |
-| Shared | `spikes/laravel-rust-queue/src/operation_show.rs` | `50bd96524d3ccb2093b42fa216ab74a25be4c62d` |
-| Shared | `spikes/laravel-rust-queue/Cargo.lock` | `f4c7a18e7345c97d640a8208fc10d4ffc72c4db6` |
-| Create setup | `spikes/laravel-rust-queue/swamp/websocket-create-r2/services` | `1e49f1700864ca26c97d8ce8912f87f84bf87847` |
-| Create setup | `spikes/laravel-rust-queue/swamp/websocket-create-r2/network` | `a7c263e625a5b9c99eadc361dc1c43d6bb9da8ce` |
-| Create setup | `spikes/laravel-rust-queue/swamp/websocket-create-r2/probe.php` | `8ccb79ab35f0ec15c334446b7347866641924779` |
-| Create setup | `spikes/laravel-rust-queue/swamp/websocket-create-r2/query-audit.php` | `913348a36762074b011601bdc7bf5f7020fc7427` |
-| Create setup | `spikes/laravel-rust-queue/swamp/websocket-create-r2/TargetSocket.php` | `2e10c9f8f0cfd816c1a1ac446779823e8cb761f5` |
-| Create setup | `spikes/laravel-rust-queue/swamp/websocket-create-r2/workflow-app-create-serves-key.yaml` | `d858e75caf4c68da1661d946619e3bbc0ad5a199` |
-| Create evidence | `spikes/laravel-rust-queue/swamp/websocket-create-r2/evidence.json` | `5392380e88886f42445d52ec9a14c6407ecfb3cb` |
+| Shared | `apps/gateway-rust/src/main.rs` | `211438fb3e7321f501ac17acfa2a3332e53dba24` |
+| Shared | `apps/gateway-rust/src/websocket_admission.rs` | `cc436f907acc35eef7002df30bcd26788dbbe4fd` |
+| Shared | `apps/gateway-rust/src/firewall_ingress.rs` | `daaf42ac97d971d172cbfdba54fe2ca162e5d985` |
+| Shared | `apps/gateway-rust/src/firewall_notices.rs` | `d9e1e79c3a25d6f2a0188849cff688fa14ab0ba8` |
+| Shared | `apps/gateway-rust/src/firewall.rs` | `ece8101289703f0141b1374d2b9b6b3210673c33` |
+| Shared | `apps/gateway-rust/src/operation_show.rs` | `50bd96524d3ccb2093b42fa216ab74a25be4c62d` |
+| Shared | `apps/gateway-rust/Cargo.lock` | `f4c7a18e7345c97d640a8208fc10d4ffc72c4db6` |
+| Create setup | `apps/gateway-rust/swamp/websocket-create-r2/services` | `1e49f1700864ca26c97d8ce8912f87f84bf87847` |
+| Create setup | `apps/gateway-rust/swamp/websocket-create-r2/network` | `a7c263e625a5b9c99eadc361dc1c43d6bb9da8ce` |
+| Create setup | `apps/gateway-rust/swamp/websocket-create-r2/probe.php` | `8ccb79ab35f0ec15c334446b7347866641924779` |
+| Create setup | `apps/gateway-rust/swamp/websocket-create-r2/query-audit.php` | `913348a36762074b011601bdc7bf5f7020fc7427` |
+| Create setup | `apps/gateway-rust/swamp/websocket-create-r2/TargetSocket.php` | `2e10c9f8f0cfd816c1a1ac446779823e8cb761f5` |
+| Create setup | `apps/gateway-rust/swamp/websocket-create-r2/workflow-app-create-serves-key.yaml` | `d858e75caf4c68da1661d946619e3bbc0ad5a199` |
+| Create evidence | `apps/gateway-rust/swamp/websocket-create-r2/evidence.json` | `5392380e88886f42445d52ec9a14c6407ecfb3cb` |
 | Historical attached/offline | `swamp/proof/websocket.app_rotate.json` | `83018faf7863742d737478d9225871fae3f05f09` |
 | Historical attached/offline | `swamp/proof/websocket/check.php` | `e7e2cfb8a088c981bcc92ca25569f6b71451da21` |
 | Historical attached/offline | `swamp/proof/websocket/parity.py` | `3a748d23194bd65692dd75c6bce8bb429d82ddbe` |

@@ -1,17 +1,17 @@
 use laravel::routing::Routing;
 mod conn;
-pub(crate) mod executor;
-pub(crate) mod proof;
 mod conn_launch_receipts;
 mod environment_renew;
 pub(crate) mod environment_restart;
+pub(crate) mod executor;
 pub(crate) mod project;
-mod tasks_sync;
-mod tasks_maintenance_finish;
-pub(crate) mod tasks_pull_request;
+pub(crate) mod proof;
 pub(crate) mod tasks_check;
 pub(crate) mod tasks_copy_turn;
+mod tasks_maintenance_finish;
 pub(crate) mod tasks_publish;
+pub(crate) mod tasks_pull_request;
+mod tasks_sync;
 mod tasks_sync_plan;
 
 pub(super) fn register(_routing: &mut Routing) {}

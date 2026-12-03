@@ -25,7 +25,7 @@ The shared checkout advanced separately to worker rehearsal commit `55730198ad` 
 The PHP reference was `cc4e222e485002990a6bb49fafc85e25985f69f6`. The candidate source was `6776d0f5030752aa1254083b1664d410ee704d79`. In a clean checkout of that candidate on instance 4225, run the staging script with a dedicated absolute Cargo target. It builds the release offline, archives each PHP source revision, copies matching locked dependencies from the existing spike archive, and initializes a fresh Activity-only native repository on `nested-gateway`.
 
 ```sh
-spikes/laravel-rust-queue/swamp/activity-routing/stage HEAD /tmp/activity-routing-build
+apps/gateway-rust/swamp/activity-routing/stage HEAD /tmp/activity-routing-build
 ```
 
 As the nested repository owner `orbit`, use the configured local Swamp identity in `/home/orbit/activity-proof-4225/repo`.

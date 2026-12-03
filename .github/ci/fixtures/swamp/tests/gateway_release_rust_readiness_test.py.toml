@@ -1,0 +1,7 @@
+file = "swamp/tests/gateway_release_rust_readiness_test.py"
+cost = 3
+inputs = [
+  "apps/gateway-rust/Cargo.toml",
+  "apps/gateway-rust/swamp/service-packaging/**",
+  "swamp/scripts/gateway-release-container.sh",
+]

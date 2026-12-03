@@ -4,7 +4,7 @@ source /etc/orbit/instance
 [[ $ORBIT_INSTANCE_ID == 4225 && $ORBIT_NODE == beast ]]
 B=/home/orbit/rt-set-r2
 R=0517c52bf0120bfbaa7bc8259ae76aa00abf86a4
-S=spikes/laravel-rust-queue
+S=apps/gateway-rust
 here=$(cd "$(dirname "$0")" && pwd)
 remote() { incus exec nested-gateway -- runuser -u orbit -- "$@"; }
 remote mkdir -m700 -p "$B" "$B/php" "$B/proof" "$B/evidence"

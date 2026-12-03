@@ -19,7 +19,10 @@ use serde_json::{Value, json};
 use std::net::SocketAddr;
 
 pub fn request_id(headers: &HeaderMap) -> String {
-    let sent = headers.get("x-orbit-request-id").and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let sent = headers
+        .get("x-orbit-request-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
     let valid = uuid::Uuid::parse_str(sent).ok().filter(|u| {
         let b = u.as_bytes();
         sent.len() == 36 && (1..=8).contains(&(b[6] >> 4)) && (0x8..=0xb).contains(&(b[8] >> 4))
@@ -39,7 +42,11 @@ pub fn respond(status: StatusCode, request_id: &str, body: Value) -> Response {
 pub type Answer = (StatusCode, Value, Option<&'static str>);
 
 pub fn error(status: StatusCode, code: &'static str, message: &str, details: Value) -> Answer {
-    (status, json!({"error": {"code": code, "message": message, "details": details}}), Some(code))
+    (
+        status,
+        json!({"error": {"code": code, "message": message, "details": details}}),
+        Some(code),
+    )
 }
 
 #[derive(laravel::db::FromRow)]
@@ -90,20 +97,40 @@ pub async fn show(
 /// The operation wrapped in the read audit (crate::read_audit), as PHP's RecordCommandActivity wraps the route. Both
 /// the HTTP route and the MCP tool (crate::mcp) run it. Database errors become a 500 with PHP's envelope and the
 /// audit code `gateway.unhandled`, PHP's API catch-all.
-pub async fn audited(peer: SocketAddr, activity: String, request_id: &str, query: Option<&str>) -> (StatusCode, Value) {
-    let audit = crate::read_audit::Read::start("activity:show", request_id, peer, format!("api/v1/activities/{activity}"), query);
+pub async fn audited(
+    peer: SocketAddr,
+    activity: String,
+    request_id: &str,
+    query: Option<&str>,
+) -> (StatusCode, Value) {
+    let audit = crate::read_audit::Read::start(
+        "activity:show",
+        request_id,
+        peer,
+        format!("api/v1/activities/{activity}"),
+        query,
+    );
     let (status, body, code) = match show_inner(peer, activity, request_id).await {
         Ok(answer) => answer,
         Err(e) => {
             tracing::error!(error = %e, "activity:show failed");
-            error(StatusCode::INTERNAL_SERVER_ERROR, "gateway.unhandled", "The gateway could not complete the request.", json!({}))
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "gateway.unhandled",
+                "The gateway could not complete the request.",
+                json!({}),
+            )
         }
     };
     audit.finish(status.as_u16(), code).await;
     (status, body)
 }
 
-async fn show_inner(peer: SocketAddr, activity: String, request_id: &str) -> laravel::Result<Answer> {
+async fn show_inner(
+    peer: SocketAddr,
+    activity: String,
+    request_id: &str,
+) -> laravel::Result<Answer> {
     let consumer = match active_peer(peer).await? {
         Ok(consumer) => consumer,
         Err(denied) => return Ok(denied),
@@ -119,11 +146,20 @@ async fn show_inner(peer: SocketAddr, activity: String, request_id: &str) -> lar
 }
 
 fn missing_activity() -> Answer {
-    error(StatusCode::NOT_FOUND, "http.404", "Resource not found.", json!({}))
+    error(
+        StatusCode::NOT_FOUND,
+        "http.404",
+        "Resource not found.",
+        json!({}),
+    )
 }
 
 fn show_activity(row: &ActivityRow, request_id: &str) -> Answer {
-    (StatusCode::OK, json!({"data": activity_data(row), "meta": {"request_id": request_id}}), None)
+    (
+        StatusCode::OK,
+        json!({"data": activity_data(row), "meta": {"request_id": request_id}}),
+        None,
+    )
 }
 
 /// The private Activity listener accepts only requests already authorized and audited by PHP.
@@ -136,10 +172,19 @@ pub async fn from_gateway(Path(activity): Path<String>, headers: HeaderMap) -> R
     gateway_response("activity:show", &request_id, result)
 }
 
-pub fn gateway_response(command: &str, request_id: &str, result: laravel::Result<Answer>) -> Response {
+pub fn gateway_response(
+    command: &str,
+    request_id: &str,
+    result: laravel::Result<Answer>,
+) -> Response {
     let (status, body, _) = result.unwrap_or_else(|e| {
         tracing::error!(error = %e, command, "Activity read failed");
-        error(StatusCode::INTERNAL_SERVER_ERROR, "gateway.unhandled", "The gateway could not complete the request.", json!({}))
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "gateway.unhandled",
+            "The gateway could not complete the request.",
+            json!({}),
+        )
     });
     respond(status, request_id, body)
 }
@@ -163,7 +208,14 @@ pub async fn active_peer(peer: SocketAddr) -> laravel::Result<Result<NodeRow, An
         .bind(peer.ip().to_canonical().to_string())
         .select_one_as::<NodeRow>()
         .await?;
-    Ok(consumer.ok_or_else(|| error(StatusCode::FORBIDDEN, "peer.identity_unknown", "Active WireGuard peer identity required.", json!({}))))
+    Ok(consumer.ok_or_else(|| {
+        error(
+            StatusCode::FORBIDDEN,
+            "peer.identity_unknown",
+            "Active WireGuard peer identity required.",
+            json!({}),
+        )
+    }))
 }
 
 /// RequireNodeAccess with ServingNode::Gateway: None when allowed, else the 403 answer.
@@ -183,13 +235,21 @@ pub async fn gateway_nodes_access(consumer: &NodeRow) -> laravel::Result<Option<
         .await?;
     let consumer_ref = json!({"id": consumer.id, "name": consumer.name});
     if gateways.len() != 1 {
-        return Ok(Some(error(StatusCode::FORBIDDEN, "node_access.required", "Node access is required.",
-            json!({"consumer_node": consumer_ref, "serving_node": null}))));
+        return Ok(Some(error(
+            StatusCode::FORBIDDEN,
+            "node_access.required",
+            "Node access is required.",
+            json!({"consumer_node": consumer_ref, "serving_node": null}),
+        )));
     }
     let gateway = &gateways[0];
     if !allows_serving(consumer.id, gateway.id).await? {
-        return Ok(Some(error(StatusCode::FORBIDDEN, "node_access.required", "Node access is required.",
-            json!({"consumer_node": consumer_ref, "serving_node": {"id": gateway.id, "name": gateway.name}}))));
+        return Ok(Some(error(
+            StatusCode::FORBIDDEN,
+            "node_access.required",
+            "Node access is required.",
+            json!({"consumer_node": consumer_ref, "serving_node": {"id": gateway.id, "name": gateway.name}}),
+        )));
     }
     Ok(None)
 }
@@ -257,9 +317,12 @@ pub fn activity_data(row: &ActivityRow) -> Value {
         Some("App\\Models\\Tool") => json!("tool"),
         _ => Value::Null,
     };
-    let properties = crate::sanitizer::activity_properties(row.properties.as_deref().unwrap_or("[]"));
+    let properties =
+        crate::sanitizer::activity_properties(row.properties.as_deref().unwrap_or("[]"));
     // created_at is stored as "Y-m-d H:i:s" in UTC; PHP formats it with DateTimeInterface::ATOM.
-    let occurred_at = row.created_at.as_deref().map_or_else(String::new, |c| format!("{}+00:00", c.replacen(' ', "T", 1)));
+    let occurred_at = row.created_at.as_deref().map_or_else(String::new, |c| {
+        format!("{}+00:00", c.replacen(' ', "T", 1))
+    });
     json!({
         "id": row.id, "request_id": row.request_id, "command": row.command,
         "caller_node_id": row.caller_node_id, "target_node_id": row.target_node_id, "caller_ip": row.caller_ip,

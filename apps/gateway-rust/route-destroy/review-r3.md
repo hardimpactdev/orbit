@@ -34,7 +34,7 @@ A failed validation leaves the old live entry intact. A failed reload reports `c
 
 ## Revised native proof plan
 
-The pinned release exercised the shared feature in manual Converge R1 (Rust `a2c9f5d6-47b1-48a0-bb4c-4d8b12887d7f`) and Target Set R2 (Rust `e9400410-ac7a-4d3a-8819-fc446111bbf3`). The paired results are recorded in the shared Route handoff at `0f49193e40a0b5a9290f3d2db4952a8aaca0b34b`, `spikes/laravel-rust-queue/route-create-review.md`. These exercises cover staged publication for their own inputs. The public R3 Destroy comparison awaits review and implementation.
+The pinned release exercised the shared feature in manual Converge R1 (Rust `a2c9f5d6-47b1-48a0-bb4c-4d8b12887d7f`) and Target Set R2 (Rust `e9400410-ac7a-4d3a-8819-fc446111bbf3`). The paired results are recorded in the shared Route handoff at `0f49193e40a0b5a9290f3d2db4952a8aaca0b34b`, `apps/gateway-rust/route-create-review.md`. These exercises cover staged publication for their own inputs. The public R3 Destroy comparison awaits review and implementation.
 
 Reuse the single [withdraw-existing-secondary case](native/workflow-withdraw-existing-secondary.yaml) with equivalent disposable static fixtures for pinned stock PHP and the eventual R3 worker and matched executor. Establish both trusted HTTPS bodies, DNS, a regular live Caddyfile, the selected block and both leaves before DELETE. Use the same public acceptance, bounded poll and terminal assertions. Capture first successful DNS apply completion per VPN Node, require the post-grace entry read and Caddy write to follow the latest completion by at least 31,000 ms, and record the early independent read dispatches without imposing a fixed arrival order.
 

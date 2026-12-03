@@ -12,7 +12,7 @@ jobs:
           behaviorName: gateway-rust-service-packaging
           methodName: execute
           inputs:
-            run: sudo -n /bin/bash /home/orbit/orbit/spikes/laravel-rust-queue/swamp/service-packaging/probe
+            run: sudo -n /bin/bash /home/orbit/orbit/apps/gateway-rust/swamp/service-packaging/probe
       - name: verdict
         dependsOn: [{ step: prove-service, condition: { type: succeeded } }]
         task:

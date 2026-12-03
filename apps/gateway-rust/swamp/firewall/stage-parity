@@ -10,7 +10,7 @@ test -x "$binary"
 test -x "$executor"
 [[ $name =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]]
 checkout=$(git rev-parse --show-toplevel)
-swamp_dir="$checkout/spikes/laravel-rust-queue/swamp"
+swamp_dir="$checkout/apps/gateway-rust/swamp"
 bundle="/home/orbit/$name"
 tmp=$(mktemp -d)
 created=false
@@ -50,7 +50,7 @@ tar -C "$(dirname "$vendor")" -cf - "$(basename "$vendor")" | run tar -xf - -C "
 tar -C pkg-root -cf - . | run tar -xf - -C "$bundle/artifacts/pkg-root"
 tar -C "$swamp_dir" -cf - fixture firewall/parity-gateway | run tar -xf - -C "$bundle"
 put "$bundle/artifacts/nats-server" 755 "$archive/nats-server"
-put "$bundle/artifacts/orbit-gateway-laravel-rust-queue" 755 "$binary"
+put "$bundle/artifacts/orbit-gateway" 755 "$binary"
 put "$bundle/artifacts/orbit-agent" 755 "$executor"
 put "$bundle/artifacts/bin/jq" 755 /usr/bin/jq
 while read -r library; do

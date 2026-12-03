@@ -8,7 +8,10 @@ use sha2::{Digest as _, Sha256};
 
 use crate::engine::StepRow;
 
-use super::{Next, connection_environment::{bridge_endpoint, refresh_units}};
+use super::{
+    Next,
+    connection_environment::{bridge_endpoint, refresh_units},
+};
 
 const FAILED: &str = "instance.mail_update_failed";
 const MARKER: &str = "# Managed by Orbit: development mail.\n";
@@ -46,19 +49,29 @@ struct Resource<'a> {
 }
 
 fn step(name: &str, action: &str, input: Value, observe: bool) -> Next {
-    Next::Step { name: name.to_owned(), spec: json!({"action": action, "input": input, "observe": observe}) }
+    Next::Step {
+        name: name.to_owned(),
+        spec: json!({"action": action, "input": input, "observe": observe}),
+    }
 }
 
 fn output_step(name: &str, action: &str, input: Value) -> Next {
-    Next::Step { name: name.to_owned(), spec: json!({"action": action, "input": input, "receipt_expect": {}}) }
+    Next::Step {
+        name: name.to_owned(),
+        spec: json!({"action": action, "input": input, "receipt_expect": {}}),
+    }
 }
 
 fn done(steps: &[StepRow], name: &str) -> bool {
-    steps.iter().any(|row| row.name == name && row.status == "done")
+    steps
+        .iter()
+        .any(|row| row.name == name && row.status == "done")
 }
 
 fn observe(steps: &[StepRow], name: &str) -> Result<Option<Value>, &'static str> {
-    steps.iter().find(|row| row.name == name && row.status == "done")
+    steps
+        .iter()
+        .find(|row| row.name == name && row.status == "done")
         .map(|row| serde_json::from_str(row.output.as_deref().ok_or(FAILED)?).map_err(|_| FAILED))
         .transpose()
 }
@@ -84,8 +97,13 @@ fn skipped(reason: &str) -> Next {
 }
 
 fn safe_name(name: &str) -> bool {
-    name.bytes().next().is_some_and(|byte| byte.is_ascii_alphanumeric()) && name.len() <= 63
-        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
+    name.bytes()
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && name.len() <= 63
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
 }
 
 pub(super) fn next(input: &Value, steps: &[StepRow]) -> laravel::Result<Next> {
@@ -93,21 +111,37 @@ pub(super) fn next(input: &Value, steps: &[StepRow]) -> laravel::Result<Next> {
 }
 
 fn plan(input: &Value, steps: &[StepRow]) -> Result<Next, &'static str> {
-    let container: Container = serde_json::from_value(input["container"].clone()).map_err(|_| FAILED)?;
-    let names: BTreeSet<_> = PORTS.into_iter().flat_map(|port|
-        ["socket", "service"].map(|suffix| format!("orbit-mail-{port}.{suffix}"))).collect();
-    if !safe_name(&container.name) || !safe_name(&container.project) || container.mail_units.len() != names.len()
-        || container.mail_units.iter().map(|unit| unit.name.clone()).collect::<BTreeSet<_>>() != names
-        || container.mail_units.iter().any(|unit| !unit.content.starts_with(MARKER))
+    let container: Container =
+        serde_json::from_value(input["container"].clone()).map_err(|_| FAILED)?;
+    let names: BTreeSet<_> = PORTS
+        .into_iter()
+        .flat_map(|port| ["socket", "service"].map(|suffix| format!("orbit-mail-{port}.{suffix}")))
+        .collect();
+    if !safe_name(&container.name)
+        || !safe_name(&container.project)
+        || container.mail_units.len() != names.len()
+        || container
+            .mail_units
+            .iter()
+            .map(|unit| unit.name.clone())
+            .collect::<BTreeSet<_>>()
+            != names
+        || container
+            .mail_units
+            .iter()
+            .any(|unit| !unit.content.starts_with(MARKER))
     {
         return Err(FAILED);
     }
     let at = json!({"instance": {"name": container.name, "project": container.project}});
     if !done(steps, "check-proxy-binary") {
-        return Ok(Next::Step { name: "check-proxy-binary".to_owned(), spec: json!({
-            "action": "file.read", "input": {"at": at, "path": "/usr/lib/systemd/systemd-socket-proxyd"},
-            "expect": {"state": "present", "type": "file", "execute": true},
-        }) });
+        return Ok(Next::Step {
+            name: "check-proxy-binary".to_owned(),
+            spec: json!({
+                "action": "file.read", "input": {"at": at, "path": "/usr/lib/systemd/systemd-socket-proxyd"},
+                "expect": {"state": "present", "type": "file", "execute": true},
+            }),
+        });
     }
 
     let mut resources = Vec::new();
@@ -115,14 +149,25 @@ fn plan(input: &Value, steps: &[StepRow]) -> Result<Next, &'static str> {
         let path = format!("/etc/systemd/system/{}", unit.name);
         let key = format!("file-{}", unit.name);
         let Some(file) = observe(steps, &key)? else {
-            return Ok(step(&key, "file.read", json!({"at": at, "path": path, "prefix": MARKER}), true));
+            return Ok(step(
+                &key,
+                "file.read",
+                json!({"at": at, "path": path, "prefix": MARKER}),
+                true,
+            ));
         };
         if file["state"] != "absent" && (file["type"] != "file" || file["prefix_matches"] != true) {
             return Ok(skipped("mail_unit_conflict"));
         }
         let changed = file["sha256"] != digest(unit.content.as_bytes())
-            || file["uid"] != 0 || file["gid"] != 0 || file["mode"] != "0644";
-        resources.push(Resource { unit, file, changed });
+            || file["uid"] != 0
+            || file["gid"] != 0
+            || file["mode"] != "0644";
+        resources.push(Resource {
+            unit,
+            file,
+            changed,
+        });
     }
 
     let mut sockets = Vec::new();
@@ -133,14 +178,21 @@ fn plan(input: &Value, steps: &[StepRow]) -> Result<Next, &'static str> {
             return Ok(step(&key, "systemd.unit.read", effective(&at, &unit), true));
         };
         let path = format!("/etc/systemd/system/{unit}");
-        if row["fragment_path"].as_str().is_none_or(|fragment| !fragment.is_empty() && fragment != path)
+        if row["fragment_path"]
+            .as_str()
+            .is_none_or(|fragment| !fragment.is_empty() && fragment != path)
             || row["drop_in_paths"] != ""
         {
             return Ok(skipped("mail_unit_conflict"));
         }
         let key = format!("listener-{port}");
         let Some(listeners) = observe(steps, &key)? else {
-            return Ok(step(&key, "tcp.listen.read", json!({"at": at, "port": port}), true));
+            return Ok(step(
+                &key,
+                "tcp.listen.read",
+                json!({"at": at, "port": port}),
+                true,
+            ));
         };
         if listeners["state"] != "idle" && !owns(&row, port) {
             return Ok(skipped("mail_port_in_use"));
@@ -148,22 +200,41 @@ fn plan(input: &Value, steps: &[StepRow]) -> Result<Next, &'static str> {
 
         let key = format!("link-{port}");
         let Some(link) = observe(steps, &key)? else {
-            return Ok(step(&key, "file.read", json!({"at": at, "path": format!("/etc/systemd/system/sockets.target.wants/{unit}"), "prefix": MARKER}), true));
+            return Ok(step(
+                &key,
+                "file.read",
+                json!({"at": at, "path": format!("/etc/systemd/system/sockets.target.wants/{unit}"), "prefix": MARKER}),
+                true,
+            ));
         };
         let linked = link["type"] == "symlink"
-            && [path, format!("../{unit}")].iter().any(|target| link["link_sha256"] == digest(target.as_bytes()));
+            && [path, format!("../{unit}")]
+                .iter()
+                .any(|target| link["link_sha256"] == digest(target.as_bytes()));
         sockets.push((port, unit, linked, row));
     }
 
     let Some(bridge) = observe(steps, "bridge-endpoint")? else {
         let endpoint = json!({"host": container.mail.host, "port": container.mail.port, "docker": container.mail.docker});
-        return Ok(output_step("bridge-endpoint", "incus.bridge_endpoint.ensure",
-            bridge_endpoint(&container.network, &container.bridge_cidr, container.bridge_admitted_at, &endpoint)));
+        return Ok(output_step(
+            "bridge-endpoint",
+            "incus.bridge_endpoint.ensure",
+            bridge_endpoint(
+                &container.network,
+                &container.bridge_cidr,
+                container.bridge_admitted_at,
+                &endpoint,
+            ),
+        ));
     };
     let allowed = bridge["egress_added"].as_bool().ok_or(FAILED)?;
     let Some(acl) = observe(steps, "container-acl")? else {
-        return Ok(step("container-acl", "incus.acl.read",
-            json!({"project": "default", "name": container.acl, "timeout_ms": 3000}), true));
+        return Ok(step(
+            "container-acl",
+            "incus.acl.read",
+            json!({"project": "default", "name": container.acl, "timeout_ms": 3000}),
+            true,
+        ));
     };
     if acl["state"] != "present" || acl["project"] != "default" || !acl["etag"].is_string() {
         return Err(FAILED);
@@ -174,43 +245,70 @@ fn plan(input: &Value, steps: &[StepRow]) -> Result<Next, &'static str> {
     let owned = |rule: &Value| rule["description"] == wanted["description"];
     let mut previous: Vec<_> = rules.iter().filter(|rule| owned(rule)).cloned().collect();
     for rule in &mut previous {
-        rule.as_object_mut().ok_or(FAILED)?.retain(|_, value| value != "");
+        rule.as_object_mut()
+            .ok_or(FAILED)?
+            .retain(|_, value| value != "");
     }
     let acl_changed = previous.as_slice() != [wanted.clone()];
     if acl_changed && !done(steps, "update-container-acl") {
         let mut rules: Vec<_> = rules.iter().filter(|rule| !owned(rule)).cloned().collect();
         rules.push(wanted);
-        return Ok(step("update-container-acl", "incus.acl.ensure", json!({
-            "project": "default", "name": container.acl, "state": "present", "timeout_ms": 3000, "etag": acl["etag"],
-            "description": acl["description"], "config": acl["config"], "ingress": acl["ingress"], "egress": rules,
-        }), false));
+        return Ok(step(
+            "update-container-acl",
+            "incus.acl.ensure",
+            json!({
+                "project": "default", "name": container.acl, "state": "present", "timeout_ms": 3000, "etag": acl["etag"],
+                "description": acl["description"], "config": acl["config"], "ingress": acl["ingress"], "egress": rules,
+            }),
+            false,
+        ));
     }
 
     let directory = format!("/var/lib/orbit/instance-mail/{}", container.name);
     let path = format!("{directory}/activation.json");
     let Some(marker) = observe(steps, "read-pending")? else {
-        return Ok(step("read-pending", "file.read", json!({"path": path, "content": {"offset": 0, "length": 4096}}), true));
+        return Ok(step(
+            "read-pending",
+            "file.read",
+            json!({"path": path, "content": {"offset": 0, "length": 4096}}),
+            true,
+        ));
     };
     let mut pending = BTreeSet::<String>::new();
     if marker["state"] != "absent" {
-        if marker["type"] != "file" || marker["uid"] != 0 || marker["gid"] != 0 || marker["mode"] != "0600"
+        if marker["type"] != "file"
+            || marker["uid"] != 0
+            || marker["gid"] != 0
+            || marker["mode"] != "0600"
             || marker["size"].as_u64().is_none_or(|size| size > 4096)
         {
             return Err(FAILED);
         }
-        let bytes = STANDARD.decode(marker["content"]["base64"].as_str().ok_or(FAILED)?).map_err(|_| FAILED)?;
+        let bytes = STANDARD
+            .decode(marker["content"]["base64"].as_str().ok_or(FAILED)?)
+            .map_err(|_| FAILED)?;
         pending = serde_json::from_slice(&bytes).map_err(|_| FAILED)?;
         pending.retain(|name| names.contains(name));
     }
-    pending.extend(resources.iter().filter(|resource| resource.changed).map(|resource| resource.unit.name.clone()));
+    pending.extend(
+        resources
+            .iter()
+            .filter(|resource| resource.changed)
+            .map(|resource| resource.unit.name.clone()),
+    );
     let mut marker_revision = marker["sha256"].clone();
     if !pending.is_empty() {
         let bytes = serde_json::to_vec(&pending).map_err(|_| FAILED)?;
         marker_revision = json!(digest(&bytes));
         if marker["sha256"] != marker_revision && !done(steps, "save-pending") {
             if marker["state"] == "absent" && !done(steps, "pending-directory") {
-                return Ok(step("pending-directory", "file.ensure", json!({"state": "directory", "path": directory,
-                    "owner": {"user": "root", "group": "root", "mode": "0700"}}), false));
+                return Ok(step(
+                    "pending-directory",
+                    "file.ensure",
+                    json!({"state": "directory", "path": directory,
+                    "owner": {"user": "root", "group": "root", "mode": "0700"}}),
+                    false,
+                ));
             }
             let mut input = json!({"state": "file", "path": path, "content": {"blob": {"base64": STANDARD.encode(&bytes)}},
                 "owner": {"user": "root", "group": "root", "mode": "0600"}});
@@ -239,10 +337,17 @@ fn plan(input: &Value, steps: &[StepRow]) -> Result<Next, &'static str> {
         }
     }
     if !pending.is_empty() && !done(steps, "reload-manager") {
-        return Ok(step("reload-manager", "systemd.manager.ensure",
-            json!({"at": at, "reloaded": true, "force": true, "budget_ms": 4000}), false));
+        return Ok(step(
+            "reload-manager",
+            "systemd.manager.ensure",
+            json!({"at": at, "reloaded": true, "force": true, "budget_ms": 4000}),
+            false,
+        ));
     }
-    let restarts: Vec<_> = pending.iter().filter(|name| name.ends_with(".service")).collect();
+    let restarts: Vec<_> = pending
+        .iter()
+        .filter(|name| name.ends_with(".service"))
+        .collect();
     if let Some(step) = refresh_units("proxy", &at, &json!({"units": restarts}), steps)? {
         return Ok(step);
     }
@@ -253,8 +358,13 @@ fn plan(input: &Value, steps: &[StepRow]) -> Result<Next, &'static str> {
         if !linked || !ready(before, *port) {
             let key = format!("start-{port}");
             if !done(steps, &key) {
-                return Ok(step(&key, "systemd.unit.ensure", json!({"at": at, "unit": name, "strict": true, "budget_ms": 4000,
-                    "enabled": !linked, "preserve_enabled": linked, "state": "running"}), false));
+                return Ok(step(
+                    &key,
+                    "systemd.unit.ensure",
+                    json!({"at": at, "unit": name, "strict": true, "budget_ms": 4000,
+                    "enabled": !linked, "preserve_enabled": linked, "state": "running"}),
+                    false,
+                ));
             }
         }
         let key = format!("verify-{port}");
@@ -266,21 +376,34 @@ fn plan(input: &Value, steps: &[StepRow]) -> Result<Next, &'static str> {
         }
     }
     if marker_revision.is_string() && !done(steps, "clear-pending") {
-        return Ok(step("clear-pending", "file.ensure", json!({"state": "absent", "path": path,
-            "from_revision": {"sha256": marker_revision, "uid": 0, "gid": 0, "mode": "0600"}}), false));
+        return Ok(step(
+            "clear-pending",
+            "file.ensure",
+            json!({"state": "absent", "path": path,
+            "from_revision": {"sha256": marker_revision, "uid": 0, "gid": 0, "mode": "0600"}}),
+            false,
+        ));
     }
 
     if !done(steps, "clear-old-mail-stage") {
-        return Ok(step("clear-old-mail-stage", "file.ensure",
-            json!({"state": "absent", "at": at, "path": "/srv/workspace/.env.orbit-mail"}), false));
+        return Ok(step(
+            "clear-old-mail-stage",
+            "file.ensure",
+            json!({"state": "absent", "at": at, "path": "/srv/workspace/.env.orbit-mail"}),
+            false,
+        ));
     }
     let Some(mut mailer) = observe(steps, "edit-mailer")? else {
-        return Ok(output_step("edit-mailer", "dotenv.ensure", json!({
-            "at": at, "path": "/srv/workspace/.env", "literal_exchange": {"key": "MAIL_MAILER", "replacements": {
-                "MAIL_MAILER=log": "MAIL_MAILER=smtp", "MAIL_MAILER=\"log\"": "MAIL_MAILER=\"smtp\"",
-                "MAIL_MAILER='log'": "MAIL_MAILER='smtp'",
-            }},
-        })));
+        return Ok(output_step(
+            "edit-mailer",
+            "dotenv.ensure",
+            json!({
+                "at": at, "path": "/srv/workspace/.env", "literal_exchange": {"key": "MAIL_MAILER", "replacements": {
+                    "MAIL_MAILER=log": "MAIL_MAILER=smtp", "MAIL_MAILER=\"log\"": "MAIL_MAILER=\"smtp\"",
+                    "MAIL_MAILER='log'": "MAIL_MAILER='smtp'",
+                }},
+            }),
+        ));
     };
     if mailer["status"] == "already_desired" {
         mailer["status"] = "already_smtp".into();
@@ -291,6 +414,8 @@ fn plan(input: &Value, steps: &[StepRow]) -> Result<Next, &'static str> {
         return Ok(step);
     }
     let applied = allowed || acl_changed || !pending.is_empty() || enabled;
-    Ok(Next::Finish(json!({"mail": {"status": if applied { "applied" } else { "unchanged" }, "ports": PORTS},
-        "mailer": mailer})))
+    Ok(Next::Finish(
+        json!({"mail": {"status": if applied { "applied" } else { "unchanged" }, "ports": PORTS},
+        "mailer": mailer}),
+    ))
 }

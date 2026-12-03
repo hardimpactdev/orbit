@@ -1,12 +1,12 @@
-# Migration Ledger Schema (`spikes/laravel-rust-queue/ledger/families/<family>.json`)
+# Migration Ledger Schema (`apps/gateway-rust/ledger/families/<family>.json`)
 
-Each durable operation prefix (23 prefixes across 129 durable operations) has its own JSON file under `spikes/laravel-rust-queue/ledger/families/<family>.json`.
+Each durable operation prefix (23 prefixes across 129 durable operations) has its own JSON file under `apps/gateway-rust/ledger/families/<family>.json`.
 
 Because each of the 5 parallel Beast instances owns a disjoint set of prefixes, updating a family ledger NEVER causes cross-instance merge conflicts. The Gateway Migration panel on Nick's Mac (`orbit-gateway-migration-panel`) syncs directly from these JSON files on `origin/feat/gateway-rust-migration` (and optionally `origin/migration/*`).
 
 ## File Path
 
-`spikes/laravel-rust-queue/ledger/families/<family>.json`
+`apps/gateway-rust/ledger/families/<family>.json`
 
 Valid `<family>` filenames (23 total):
 - **Instance 1 (`mig-core-ops`, `migration/core-ops`):** `firewall`, `route`, `websocket`, `process`, `schedule`, `analytics`, `metrics`, `vault`, `ai_router`
@@ -34,8 +34,8 @@ Valid `<family>` filenames (23 total):
       "chart": {
         "status": "approved",
         "revision": "R2",
-        "path": "spikes/laravel-rust-queue/database-design-105c6b09/create.mmd",
-        "brief_path": "spikes/laravel-rust-queue/database-design-105c6b09/create-brief.md",
+        "path": "apps/gateway-rust/database-design-105c6b09/create.mmd",
+        "brief_path": "apps/gateway-rust/database-design-105c6b09/create-brief.md",
         "blob_sha": "git-blob-sha-or-null",
         "approved_by": "delegated-parent",
         "approved_at": "2026-12-02T14:00:00Z",
@@ -44,7 +44,7 @@ Valid `<family>` filenames (23 total):
       "implementation": {
         "status": "implemented",
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/families/database/create.rs"
+          "apps/gateway-rust/src/families/database/create.rs"
         ],
         "uses_orbit_nats": true,
         "uses_laravel_rust_012": true,
@@ -54,11 +54,11 @@ Valid `<family>` filenames (23 total):
       "swamp_proofs": [
         {
           "case_id": "database-create-paired",
-          "workflow_path": "spikes/laravel-rust-queue/swamp/database/create/proof.yaml",
+          "workflow_path": "apps/gateway-rust/swamp/database/create/proof.yaml",
           "verdict": "passed",
           "run_id": "swamp-run-id",
           "php_vs_rust_parity": true,
-          "evidence_path": "spikes/laravel-rust-queue/swamp/database/create/evidence/validation.json",
+          "evidence_path": "apps/gateway-rust/swamp/database/create/evidence/validation.json",
           "verified_at": "2026-12-02T15:00:00Z",
           "notes": "Paired PHP vs Rust proof passed with clean teardown"
         }
@@ -78,6 +78,6 @@ Valid `<family>` filenames (23 total):
 
 ## Rules
 
-1. Every migrated operation MUST have at least one entry in `swamp_proofs` pointing to a real, committed Swamp workflow file under `spikes/laravel-rust-queue/swamp/...` before `stage` may become `"proven"`.
+1. Every migrated operation MUST have at least one entry in `swamp_proofs` pointing to a real, committed Swamp workflow file under `apps/gateway-rust/swamp/...` before `stage` may become `"proven"`.
 2. Never put secrets, bearer tokens, or private keys in ledger JSONs or evidence JSONs.
 3. Update `updated_at` (ISO-8601 UTC) on every edit and keep JSON keys sorted / formatted with 2-space indentation.

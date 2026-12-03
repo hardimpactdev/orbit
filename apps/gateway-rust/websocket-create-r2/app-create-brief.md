@@ -99,23 +99,23 @@ Stock and shared config pin [orbit-reverb](https://github.com/hardimpactdev/orbi
 | Shared | `apps/gateway/database/migrations/2027_04_02_000000_create_rust_firewall_notices.php` | `cb4eed1c14db1096ff9fd7f01203159af0fcb6c4` |
 | Shared | `apps/gateway/config/orbit.php` | `fbfced31d1735bda96b3d52502cb30dc8deff341` |
 | Shared | `apps/gateway/composer.lock` | `96b371bdba731d8f4192dd43984a08cbdebadd17` |
-| Shared | `spikes/laravel-rust-queue/src/main.rs` | `ab9bbc4beb6c19a420301ffe07f7cb58ec2736dd` |
-| Shared | `spikes/laravel-rust-queue/src/websocket_admission.rs` | `17b0f6195b40b45b8c31a82ebf05dc717a521e9e` |
-| Shared | `spikes/laravel-rust-queue/src/firewall_ingress.rs` | `daaf42ac97d971d172cbfdba54fe2ca162e5d985` |
-| Shared | `spikes/laravel-rust-queue/src/firewall_notices.rs` | `d9e1e79c3a25d6f2a0188849cff688fa14ab0ba8` |
-| Shared | `spikes/laravel-rust-queue/src/firewall.rs` | `ece8101289703f0141b1374d2b9b6b3210673c33` |
-| Shared | `spikes/laravel-rust-queue/src/operation_show.rs` | `50bd96524d3ccb2093b42fa216ab74a25be4c62d` |
-| Shared | `spikes/laravel-rust-queue/Cargo.lock` | `f4c7a18e7345c97d640a8208fc10d4ffc72c4db6` |
-| Sync setup | `spikes/laravel-rust-queue/swamp/websocket-sync-r2/services` | `7f0ea3ea86c711850940c8cc02ec531aa13f5fa6` |
-| Sync setup | `spikes/laravel-rust-queue/swamp/websocket-sync-r2/probe.php` | `2b4667708417288e4e5d3b0bd923b8a71f83dab6` |
-| Sync setup | `spikes/laravel-rust-queue/swamp/websocket-sync-r2/workflow-sync-confirm-current.yaml` | `265053a95edf791a413bf96cbdeeb6dfdfd59353` |
-| Destroy setup | `spikes/laravel-rust-queue/swamp/websocket-destroy-r2/services` | `85be047acf8ecedf7df3a414ec57fe9e34b2ba18` |
-| Destroy setup | `spikes/laravel-rust-queue/swamp/websocket-destroy-r2/network` | `a7c263e625a5b9c99eadc361dc1c43d6bb9da8ce` |
-| Destroy setup | `spikes/laravel-rust-queue/swamp/websocket-destroy-r2/probe.php` | `73b653da101f67d25b5ecd833a75e972df8fd50a` |
-| Destroy setup | `spikes/laravel-rust-queue/swamp/websocket-destroy-r2/query-audit.php` | `dd05bc34889a200102fd52c3eebf0fb4e3420ae9` |
-| Destroy setup | `spikes/laravel-rust-queue/swamp/websocket-destroy-r2/workflow-app-destroy-revokes-key.yaml` | `c068a95da24d56ad29b68c6749572dd8301111ac` |
-| Sync evidence | `spikes/laravel-rust-queue/swamp/websocket-sync-r2/evidence.json` | `b2278ff79907381b7fad62c02d7789798d9ea884` |
-| Destroy evidence | `spikes/laravel-rust-queue/swamp/websocket-destroy-r2/evidence.json` | `9c4ecea292ca6b202bc819072f46e2f4bb33f66e` |
+| Shared | `apps/gateway-rust/src/main.rs` | `ab9bbc4beb6c19a420301ffe07f7cb58ec2736dd` |
+| Shared | `apps/gateway-rust/src/websocket_admission.rs` | `17b0f6195b40b45b8c31a82ebf05dc717a521e9e` |
+| Shared | `apps/gateway-rust/src/firewall_ingress.rs` | `daaf42ac97d971d172cbfdba54fe2ca162e5d985` |
+| Shared | `apps/gateway-rust/src/firewall_notices.rs` | `d9e1e79c3a25d6f2a0188849cff688fa14ab0ba8` |
+| Shared | `apps/gateway-rust/src/firewall.rs` | `ece8101289703f0141b1374d2b9b6b3210673c33` |
+| Shared | `apps/gateway-rust/src/operation_show.rs` | `50bd96524d3ccb2093b42fa216ab74a25be4c62d` |
+| Shared | `apps/gateway-rust/Cargo.lock` | `f4c7a18e7345c97d640a8208fc10d4ffc72c4db6` |
+| Sync setup | `apps/gateway-rust/swamp/websocket-sync-r2/services` | `7f0ea3ea86c711850940c8cc02ec531aa13f5fa6` |
+| Sync setup | `apps/gateway-rust/swamp/websocket-sync-r2/probe.php` | `2b4667708417288e4e5d3b0bd923b8a71f83dab6` |
+| Sync setup | `apps/gateway-rust/swamp/websocket-sync-r2/workflow-sync-confirm-current.yaml` | `265053a95edf791a413bf96cbdeeb6dfdfd59353` |
+| Destroy setup | `apps/gateway-rust/swamp/websocket-destroy-r2/services` | `85be047acf8ecedf7df3a414ec57fe9e34b2ba18` |
+| Destroy setup | `apps/gateway-rust/swamp/websocket-destroy-r2/network` | `a7c263e625a5b9c99eadc361dc1c43d6bb9da8ce` |
+| Destroy setup | `apps/gateway-rust/swamp/websocket-destroy-r2/probe.php` | `73b653da101f67d25b5ecd833a75e972df8fd50a` |
+| Destroy setup | `apps/gateway-rust/swamp/websocket-destroy-r2/query-audit.php` | `dd05bc34889a200102fd52c3eebf0fb4e3420ae9` |
+| Destroy setup | `apps/gateway-rust/swamp/websocket-destroy-r2/workflow-app-destroy-revokes-key.yaml` | `c068a95da24d56ad29b68c6749572dd8301111ac` |
+| Sync evidence | `apps/gateway-rust/swamp/websocket-sync-r2/evidence.json` | `b2278ff79907381b7fad62c02d7789798d9ea884` |
+| Destroy evidence | `apps/gateway-rust/swamp/websocket-destroy-r2/evidence.json` | `9c4ecea292ca6b202bc819072f46e2f4bb33f66e` |
 | Renderer | `docs/flow.js` | `aba4257e38b09c1762fc8e9864c60f5c0c38d635` |
 | Renderer | `docs/flow.css` | `1fb50120aae346f7a75ab594bd475f086f2c035f` |
 | Renderer | `bin/check-flows` | `b46cd8493bfa5919033d54d122f593f0e773e65f` |

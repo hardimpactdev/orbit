@@ -2,7 +2,7 @@
 title: "Operations"
 description: "How the Gateway admits, tracks, cancels, and recovers long-running Operations across Swamp, the Gateway engine, the signed executor, and Gateway-local handlers."
 covers:
-  - spikes/laravel-rust-queue/src/families/core_ops/metrics_exporter.rs
+  - apps/gateway-rust/src/families/core_ops/metrics_exporter.rs
   - apps/gateway/config/operation_versions.php
   - apps/gateway/app/{Domain/Operations/**,Actions/Operations/**,Data/Operations/**,Http/Requests/Operations/**,Console/Commands/CheckOperationCleanupCommand.php,Console/Commands/RepairOperationFenceCommand.php}
   - apps/gateway/app/{Http/Controllers/Api/OperationsController.php,Models/Operation*.php,Jobs/Operations/**}

@@ -16,7 +16,7 @@
       "implementation": {
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/firewall.rs"
+          "apps/gateway-rust/src/firewall.rs"
         ],
         "status": "implemented",
         "uses_laravel_rust_012": true,
@@ -27,13 +27,13 @@
       "swamp_proofs": [
         {
           "case_id": "allow-http-paired",
-          "evidence_path": "spikes/laravel-rust-queue/swamp/firewall/allow/evidence/paired.json",
+          "evidence_path": "apps/gateway-rust/swamp/firewall/allow/evidence/paired.json",
           "notes": "Public HTTP, signed order and receipt, terminal result, UFW and live traffic matched. Both fixtures were removed.",
           "php_vs_rust_parity": true,
           "run_id": "4d4a9e4a-071d-4510-807e-ff641e30fdbb",
           "verdict": "passed",
           "verified_at": "2026-12-03T02:12:36.177Z",
-          "workflow_path": "spikes/laravel-rust-queue/swamp/firewall/allow/proof.yaml"
+          "workflow_path": "apps/gateway-rust/swamp/firewall/allow/proof.yaml"
         }
       ]
     },
@@ -51,7 +51,7 @@
       "implementation": {
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/firewall_deny.rs"
+          "apps/gateway-rust/src/firewall_deny.rs"
         ],
         "status": "implemented",
         "uses_laravel_rust_012": true,
@@ -62,13 +62,13 @@
       "swamp_proofs": [
         {
           "case_id": "deny-http-paired",
-          "evidence_path": "spikes/laravel-rust-queue/swamp/firewall/deny/evidence/paired.json",
+          "evidence_path": "apps/gateway-rust/swamp/firewall/deny/evidence/paired.json",
           "notes": "Public HTTP, signed order and receipt, terminal result, UFW and live traffic matched. Both fixtures were removed.",
           "php_vs_rust_parity": true,
           "run_id": "d22ef428-8393-4820-81bb-9a2b480c46ca",
           "verdict": "passed",
           "verified_at": "2026-12-03T02:12:52.427Z",
-          "workflow_path": "spikes/laravel-rust-queue/swamp/firewall/deny/proof.yaml"
+          "workflow_path": "apps/gateway-rust/swamp/firewall/deny/proof.yaml"
         }
       ]
     },
@@ -86,7 +86,7 @@
       "implementation": {
         "missing_primitives": [],
         "rust_modules": [
-          "spikes/laravel-rust-queue/src/firewall_remove.rs"
+          "apps/gateway-rust/src/firewall_remove.rs"
         ],
         "status": "implemented",
         "uses_laravel_rust_012": true,
@@ -97,13 +97,13 @@
       "swamp_proofs": [
         {
           "case_id": "remove-http-paired",
-          "evidence_path": "spikes/laravel-rust-queue/swamp/firewall/remove/evidence/paired.json",
+          "evidence_path": "apps/gateway-rust/swamp/firewall/remove/evidence/paired.json",
           "notes": "Public HTTP, signed order and receipt, terminal result, UFW and live traffic matched. Both fixtures were removed.",
           "php_vs_rust_parity": true,
           "run_id": "5a373cc0-9178-4681-b535-f0e215bfadef",
           "verdict": "passed",
           "verified_at": "2026-12-03T02:13:13.546Z",
-          "workflow_path": "spikes/laravel-rust-queue/swamp/firewall/remove/proof.yaml"
+          "workflow_path": "apps/gateway-rust/swamp/firewall/remove/proof.yaml"
         }
       ]
     }

@@ -5,7 +5,7 @@ source /etc/orbit/instance
 source_sha=$(git rev-parse "${1:?source revision}^{commit}")
 binary=${2:?matching release binary}
 B=/home/orbit/sup-proof
-S=spikes/laravel-rust-queue/swamp
+S=apps/gateway-rust/swamp
 remote() { incus exec nested-gateway -- runuser -u orbit -- "$@"; }
 remote mkdir -m700 "$B"
 remote mkdir "$B/php" "$B/rehearsal"

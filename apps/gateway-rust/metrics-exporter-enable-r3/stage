@@ -13,7 +13,7 @@ chart=382e6aa8afc1627a2f7eac84e8f4f266c284a45e
 brief=01aeb0ba25d3d9809bbc5af11a9f137974479701
 workflow=swamp/workflows/workflow-operation-metrics-exporter-enable.yaml
 remote() { sudo -n incus exec nested-gateway -- runuser -u orbit -- "$@"; }
-stem=spikes/laravel-rust-queue/analytics-metrics/metrics-exporter-enable-r3
+stem=apps/gateway-rust/analytics-metrics/metrics-exporter-enable-r3
 [[ $(git rev-parse "$proposal:$stem.mmd") == "$chart" && $(git rev-parse "$proposal:$stem-review.md") == "$brief" ]]
 git merge-base --is-ancestor "$approval" HEAD
 case ${1:-} in

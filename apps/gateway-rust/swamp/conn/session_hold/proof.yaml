@@ -24,7 +24,7 @@ jobs:
           REPO: '${{ inputs.repo }}'
           VENDOR: '${{ inputs.vendor }}'
         run: >-
-          bash "$REPO/spikes/laravel-rust-queue/swamp/conn/php-baseline.sh"
+          bash "$REPO/apps/gateway-rust/swamp/conn/php-baseline.sh"
           session_hold "$REPO" "$VENDOR"
   - name: confirm-stock-and-cleanup
     dependsOn: [{step: run-stock-tests, condition: {type: succeeded}}]

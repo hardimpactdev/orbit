@@ -89,7 +89,7 @@ for target in "${targets[@]}"; do
 done
 
 rust_dir="${artifact_dir}/rust-gateway-linux-x86_64"
-rust_binary="orbit-gateway-rust-${version}-linux-x86_64"
+rust_binary="orbit-gateway-${version}-linux-x86_64"
 rust_metadata=rust-gateway-version.json
 check_platform "$rust_dir/$rust_binary" linux-x86_64
 jq -e --arg version "$version" --arg binary "$rust_binary" \

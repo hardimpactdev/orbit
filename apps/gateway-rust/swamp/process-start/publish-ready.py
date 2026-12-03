@@ -40,7 +40,7 @@ manifest = {
     'route_bridge_reference': '50e40d378b93f172dcbde2e973e5898fa862db93',
     'gateway_tree': gateway_tree, 'sdk_tree': sdk_tree,
     'binary_path': str(binary), 'binary_sha256': release_hash,
-    'release': {'binary': str(binary), 'sha256': release_hash, 'build_command': 'cargo build --offline --locked --release --bin orbit-gateway-laravel-rust-queue',
+    'release': {'binary': str(binary), 'sha256': release_hash, 'build_command': 'cargo build --offline --locked --release --bin orbit-gateway',
                 'log': str(build_log), 'toolchain_log': str(root / 'toolchain.log')},
     'source_archive': {'path': str(archive), 'sha256': sha256(archive)},
     'charts': {

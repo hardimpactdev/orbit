@@ -27,9 +27,11 @@ use laravel::axum::http::{HeaderMap, StatusCode};
 use laravel::axum::response::Response;
 use serde_json::{Map, Value, json};
 
-use crate::firewall_ingress::PhpIngress;
-use crate::activity_http::{Answer, NodeRow, active_peer, allows_serving, error, gateway_db, request_id, respond};
+use crate::activity_http::{
+    Answer, NodeRow, active_peer, allows_serving, error, gateway_db, request_id, respond,
+};
 use crate::firewall_desired::{DesiredError, DesiredRule, desired_rules};
+use crate::firewall_ingress::PhpIngress;
 
 pub async fn list(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -50,9 +52,19 @@ pub async fn list(
 
 /// The read as the route runs it, for the HTTP route and the MCP tool (crate::mcp). A query already known to exceed an
 /// input bound arrives as Err and is refused after the peer and access checks, with its audit row.
-pub async fn audited(peer: SocketAddr, query: Result<Option<&str>, String>, request_id: &str) -> (StatusCode, Value) {
+pub async fn audited(
+    peer: SocketAddr,
+    query: Result<Option<&str>, String>,
+    request_id: &str,
+) -> (StatusCode, Value) {
     let audited_query = query.as_ref().ok().copied().flatten();
-    let audit = crate::read_audit::Read::start("firewall:list", request_id, peer, "api/v1/firewall-rules".to_owned(), audited_query);
+    let audit = crate::read_audit::Read::start(
+        "firewall:list",
+        request_id,
+        peer,
+        "api/v1/firewall-rules".to_owned(),
+        audited_query,
+    );
     let (status, body, code) = answer(peer, query, request_id).await;
     audit.finish(status.as_u16(), code).await;
     (status, body)
@@ -63,37 +75,66 @@ async fn answer(peer: SocketAddr, query: Result<Option<&str>, String>, request_i
         Ok(answer) => answer,
         Err(e) => {
             tracing::error!(error = %e, "firewall:list failed");
-            error(StatusCode::INTERNAL_SERVER_ERROR, "gateway.unhandled", "The gateway could not complete the request.", json!({}))
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "gateway.unhandled",
+                "The gateway could not complete the request.",
+                json!({}),
+            )
         }
     }
 }
 
-async fn list_inner(peer: SocketAddr, query: Result<Option<&str>, String>, request_id: &str) -> laravel::Result<Answer> {
+async fn list_inner(
+    peer: SocketAddr,
+    query: Result<Option<&str>, String>,
+    request_id: &str,
+) -> laravel::Result<Answer> {
     let consumer = match active_peer(peer).await? {
         Ok(consumer) => consumer,
         Err(denied) => return Ok(denied),
     };
     let scope = Scope::of(consumer.id).await?;
     if !scope.any() {
-        return Ok(error(StatusCode::FORBIDDEN, "node_access.required", "Node access is required.",
-            json!({"consumer_node": {"id": consumer.id, "name": consumer.name}, "serving_node": null})));
+        return Ok(error(
+            StatusCode::FORBIDDEN,
+            "node_access.required",
+            "Node access is required.",
+            json!({"consumer_node": {"id": consumer.id, "name": consumer.name}, "serving_node": null}),
+        ));
     }
 
     let params = match query.and_then(crate::read_audit::query_values) {
         Ok(Value::Object(params)) => params,
         Ok(_) => Map::new(),
         Err(bound) => {
-            return Ok(error(StatusCode::UNPROCESSABLE_ENTITY, "validation.failed", "The request data is invalid.", json!({"query": [bound]})));
+            return Ok(error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation.failed",
+                "The request data is invalid.",
+                json!({"query": [bound]}),
+            ));
         }
     };
     let mut invalid = Map::new();
     for flag in ["managed", "live"] {
-        if params.get(flag).is_some_and(|v| !matches!(v.as_str(), Some("0" | "1"))) {
-            invalid.insert(flag.to_owned(), json!([format!("The {flag} field must be true or false.")]));
+        if params
+            .get(flag)
+            .is_some_and(|v| !matches!(v.as_str(), Some("0" | "1")))
+        {
+            invalid.insert(
+                flag.to_owned(),
+                json!([format!("The {flag} field must be true or false.")]),
+            );
         }
     }
     if !invalid.is_empty() {
-        return Ok(error(StatusCode::UNPROCESSABLE_ENTITY, "validation.failed", "The request data is invalid.", Value::Object(invalid)));
+        return Ok(error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+            "The request data is invalid.",
+            Value::Object(invalid),
+        ));
     }
     let managed = params.get("managed").and_then(Value::as_str) == Some("1");
     let live = params.get("live").and_then(Value::as_str) == Some("1");
@@ -103,14 +144,33 @@ async fn list_inner(peer: SocketAddr, query: Result<Option<&str>, String>, reque
         None => Some(scope.granted),
         Some(value) => {
             let Some(node_id) = value.as_str().and_then(positive_int) else {
-                return Ok(error(StatusCode::UNPROCESSABLE_ENTITY, "firewall.node_id_invalid", "Node ID must be a positive integer.", json!({})));
+                return Ok(error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "firewall.node_id_invalid",
+                    "Node ID must be a positive integer.",
+                    json!({}),
+                ));
             };
-            let Some(node) = gateway_db()?.query("select id, name from nodes where id = ? limit 1").bind(node_id).select_one_as::<NodeRow>().await? else {
-                return Ok(error(StatusCode::NOT_FOUND, "http.404", "Resource not found.", json!({})));
+            let Some(node) = gateway_db()?
+                .query("select id, name from nodes where id = ? limit 1")
+                .bind(node_id)
+                .select_one_as::<NodeRow>()
+                .await?
+            else {
+                return Ok(error(
+                    StatusCode::NOT_FOUND,
+                    "http.404",
+                    "Resource not found.",
+                    json!({}),
+                ));
             };
             if !allows_serving(consumer.id, node.id).await? {
-                return Ok(error(StatusCode::FORBIDDEN, "node_access.required", "Node access is required.",
-                    json!({"serving_node": {"id": node.id, "name": node.name}})));
+                return Ok(error(
+                    StatusCode::FORBIDDEN,
+                    "node_access.required",
+                    "Node access is required.",
+                    json!({"serving_node": {"id": node.id, "name": node.name}}),
+                ));
             }
             Some(vec![node.id])
         }
@@ -124,17 +184,29 @@ async fn list_inner(peer: SocketAddr, query: Result<Option<&str>, String>, reque
             Err(e) => return Ok(e.answer()),
         }
     }
-    Ok((StatusCode::OK, json!({"data": data, "meta": {"request_id": request_id}}), None))
+    Ok((
+        StatusCode::OK,
+        json!({"data": data, "meta": {"request_id": request_id}}),
+        None,
+    ))
 }
 
 /// FILTER_VALIDATE_INT with `min_range` 1: an optional sign, no leading zero, within i64.
 fn positive_int(text: &str) -> Option<i64> {
     let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
-    let canonical = digits == "0" || (digits.bytes().next().is_some_and(|b| (b'1'..=b'9').contains(&b)) && digits.bytes().all(|b| b.is_ascii_digit()));
+    let canonical = digits == "0"
+        || (digits
+            .bytes()
+            .next()
+            .is_some_and(|b| (b'1'..=b'9').contains(&b))
+            && digits.bytes().all(|b| b.is_ascii_digit()));
     if !canonical {
         return None;
     }
-    text.trim_start_matches('+').parse::<i64>().ok().filter(|n| *n >= 1)
+    text.trim_start_matches('+')
+        .parse::<i64>()
+        .ok()
+        .filter(|n| *n >= 1)
 }
 
 /// NodeAccessAuthorizer's view of one consumer: whether it addresses every Node (control-plane or Gateway authority),
@@ -172,7 +244,10 @@ impl Scope {
             .into_iter()
             .map(|row| row.id)
             .collect();
-        Ok(Self { everything, granted })
+        Ok(Self {
+            everything,
+            granted,
+        })
     }
 
     /// hasAnyAccess().
@@ -257,7 +332,13 @@ async fn for_node(node: &ListedNode, managed: bool, live: bool) -> Result<Value,
         Vec::new()
     };
     if !live {
-        return Ok(entry(node.id, &node.name, &ordered, managed.then_some(&desired), None));
+        return Ok(entry(
+            node.id,
+            &node.name,
+            &ordered,
+            managed.then_some(&desired),
+            None,
+        ));
     }
     let agent = liveness(node);
     let fact = if node.platform.as_deref() == Some("linux") {
@@ -278,15 +359,37 @@ async fn for_node(node: &ListedNode, managed: bool, live: bool) -> Result<Value,
         .bind(node.id)
         .select_as::<RuleRow>()
         .await?;
-    let fact = fact.map(|f| (serde_json::from_str::<Value>(&f.data).unwrap_or(Value::Null), zulu(&f.observed_at)));
-    let read = LiveInput { linux: node.platform.as_deref() == Some("linux"), fact: fact.as_ref().map(|(d, o)| (d, o.clone())), desired: &desired, by_tuple: &by_tuple };
-    Ok(entry(node.id, &node.name, &ordered, managed.then_some(&desired), Some((agent, read))))
+    let fact = fact.map(|f| {
+        (
+            serde_json::from_str::<Value>(&f.data).unwrap_or(Value::Null),
+            zulu(&f.observed_at),
+        )
+    });
+    let read = LiveInput {
+        linux: node.platform.as_deref() == Some("linux"),
+        fact: fact.as_ref().map(|(d, o)| (d, o.clone())),
+        desired: &desired,
+        by_tuple: &by_tuple,
+    };
+    Ok(entry(
+        node.id,
+        &node.name,
+        &ordered,
+        managed.then_some(&desired),
+        Some((agent, read)),
+    ))
 }
 
 /// `observed_at->toIso8601ZuluString()` of a stored UTC datetime.
 fn zulu(stored: &str) -> String {
-    let parsed = laravel::time::Timestamp::strptime("%Y-%m-%d %H:%M:%S %z", format!("{} +0000", stored.get(..19).unwrap_or(stored)));
-    parsed.map_or_else(|_| stored.to_owned(), |t| t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
+    let parsed = laravel::time::Timestamp::strptime(
+        "%Y-%m-%d %H:%M:%S %z",
+        format!("{} +0000", stored.get(..19).unwrap_or(stored)),
+    );
+    parsed.map_or_else(
+        |_| stored.to_owned(),
+        |t| t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
+    )
 }
 
 /// FirewallRuleData::fromModel()->toArray() without `backend_status`.
@@ -310,10 +413,19 @@ pub(crate) struct LiveInput<'a> {
 
 /// ListFirewallRulesAction::forNode() over rows already read: `managed` holds the desired rules when asked, `live` the
 /// agent's state and the live input when asked.
-pub(crate) fn entry(node_id: i64, name: &str, ordered: &[RuleRow], managed: Option<&Vec<DesiredRule>>, live: Option<(Option<Value>, LiveInput<'_>)>) -> Value {
+pub(crate) fn entry(
+    node_id: i64,
+    name: &str,
+    ordered: &[RuleRow],
+    managed: Option<&Vec<DesiredRule>>,
+    live: Option<(Option<Value>, LiveInput<'_>)>,
+) -> Value {
     let rules: Vec<Map<String, Value>> = ordered.iter().map(|r| rule_data(r, name)).collect();
-    let managed_rows: Option<Vec<Map<String, Value>>> =
-        managed.map(|d| d.iter().map(|r| r.list_row().as_object().cloned().unwrap_or_default()).collect());
+    let managed_rows: Option<Vec<Map<String, Value>>> = managed.map(|d| {
+        d.iter()
+            .map(|r| r.list_row().as_object().cloned().unwrap_or_default())
+            .collect()
+    });
     let mut out = Map::new();
     out.insert("node_id".into(), json!(node_id));
     out.insert("node".into(), json!(name));
@@ -327,37 +439,72 @@ pub(crate) fn entry(node_id: i64, name: &str, ordered: &[RuleRow], managed: Opti
 
     let read = live_read(&input);
     let matches = name_matches(&read);
-    let absent = if matches!(read.backend.as_str(), "inactive" | "absent") { "missing" } else { "unverifiable" };
+    let absent = if matches!(read.backend.as_str(), "inactive" | "absent") {
+        "missing"
+    } else {
+        "unverifiable"
+    };
     let rule_matches: Vec<(i64, String)> = if read.backend == "active" {
         let data = input.fact.as_ref().map(|(d, _)| *d);
-        ordered.iter().map(|r| (r.id, data.map_or_else(|| "unverifiable".to_owned(), |d| rule_comparison(d, r)))).collect()
+        ordered
+            .iter()
+            .map(|r| {
+                (
+                    r.id,
+                    data.map_or_else(|| "unverifiable".to_owned(), |d| rule_comparison(d, r)),
+                )
+            })
+            .collect()
     } else {
         Vec::new()
     };
     let unmatched: Vec<Value> = read
         .live
         .iter()
-        .filter(|row| matches!(row["match"].as_str(), Some("unmanaged" | "drift")) && (managed.is_some() || !row["comment"].as_str().unwrap_or_default().starts_with("orbit:")))
+        .filter(|row| {
+            matches!(row["match"].as_str(), Some("unmanaged" | "drift"))
+                && (managed.is_some()
+                    || !row["comment"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .starts_with("orbit:"))
+        })
         .cloned()
         .collect();
     let offline = agent.as_ref().is_some_and(|a| a["state"] == "offline");
     out.insert("agent".into(), agent.unwrap_or(Value::Null));
     out.insert(
         "rules".into(),
-        json!(rules.into_iter().zip(ordered).map(|(mut row, r)| {
-            let found = rule_matches.iter().find(|(id, _)| *id == r.id).map_or(absent, |(_, m)| m.as_str());
-            row.insert("match".into(), json!(found));
-            row
-        }).collect::<Vec<_>>()),
+        json!(
+            rules
+                .into_iter()
+                .zip(ordered)
+                .map(|(mut row, r)| {
+                    let found = rule_matches
+                        .iter()
+                        .find(|(id, _)| *id == r.id)
+                        .map_or(absent, |(_, m)| m.as_str());
+                    row.insert("match".into(), json!(found));
+                    row
+                })
+                .collect::<Vec<_>>()
+        ),
     );
     if let Some(rows) = managed_rows {
         out.insert(
             "managed".into(),
-            json!(rows.into_iter().map(|mut row| {
-                let found = row["name"].as_str().and_then(|n| matches.iter().find(|(k, _)| k == n)).map_or(absent, |(_, m)| m.as_str());
-                row.insert("match".into(), json!(found));
-                row
-            }).collect::<Vec<_>>()),
+            json!(
+                rows.into_iter()
+                    .map(|mut row| {
+                        let found = row["name"]
+                            .as_str()
+                            .and_then(|n| matches.iter().find(|(k, _)| k == n))
+                            .map_or(absent, |(_, m)| m.as_str());
+                        row.insert("match".into(), json!(found));
+                        row
+                    })
+                    .collect::<Vec<_>>()
+            ),
         );
     }
     out.insert("live".into(), json!({"backend_status": read.backend, "observed_at": read.observed_at, "possibly_outdated": offline, "unmatched": unmatched}));
@@ -379,7 +526,9 @@ fn severity(m: &str) -> Option<u8> {
 fn name_matches(read: &LiveRead) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for row in read.live.iter().chain(&read.missing) {
-        let (Some(name), Some(m)) = (row["name"].as_str(), row["match"].as_str()) else { continue };
+        let (Some(name), Some(m)) = (row["name"].as_str(), row["match"].as_str()) else {
+            continue;
+        };
         let Some(level) = severity(m) else { continue };
         match out.iter_mut().find(|(n, _)| n == name) {
             Some(slot) => {
@@ -405,7 +554,10 @@ pub(crate) fn order(mut rules: Vec<RuleRow>) -> Vec<RuleRow> {
     rules.sort_by_key(|r| r.id);
     let mut placed: Vec<RuleRow> = Vec::with_capacity(rules.len());
     for rule in rules {
-        let at = placed.iter().position(|other| above(&rule, other)).unwrap_or(placed.len());
+        let at = placed
+            .iter()
+            .position(|other| above(&rule, other))
+            .unwrap_or(placed.len());
         placed.insert(at, rule);
     }
     placed
@@ -433,7 +585,9 @@ fn php_intval(text: &str) -> i64 {
         _ => (false, t),
     };
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    let value = digits.parse::<i64>().unwrap_or(if digits.is_empty() { 0 } else { i64::MAX });
+    let value = digits
+        .parse::<i64>()
+        .unwrap_or(if digits.is_empty() { 0 } else { i64::MAX });
     if negative { -value } else { value }
 }
 
@@ -473,12 +627,18 @@ fn contains(wide: &str, narrow: &str) -> bool {
     if narrow == "any" {
         return false;
     }
-    let (Some(wide_address), wide_bits) = network(wide) else { return false };
-    let (Some(narrow_address), narrow_bits) = network(narrow) else { return false };
+    let (Some(wide_address), wide_bits) = network(wide) else {
+        return false;
+    };
+    let (Some(narrow_address), narrow_bits) = network(narrow) else {
+        return false;
+    };
     if wide_address.len() != narrow_address.len() || narrow_bits < wide_bits {
         return false;
     }
-    let Ok(wide_bits) = usize::try_from(wide_bits) else { return false };
+    let Ok(wide_bits) = usize::try_from(wide_bits) else {
+        return false;
+    };
     let (whole, rest) = (wide_bits / 8, wide_bits % 8);
     // PHP's substr() past the end gives what there is; ord() of a missing byte is 0.
     let prefix = |a: &[u8]| a[..whole.min(a.len())].to_vec();
@@ -489,7 +649,8 @@ fn contains(wide: &str, narrow: &str) -> bool {
         return true;
     }
     let mask = (0xFFu16 << (8 - rest)) as u8;
-    wide_address.get(whole).copied().unwrap_or(0) & mask == narrow_address.get(whole).copied().unwrap_or(0) & mask
+    wide_address.get(whole).copied().unwrap_or(0) & mask
+        == narrow_address.get(whole).copied().unwrap_or(0) & mask
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -540,7 +701,11 @@ impl From<&DesiredRule> for Intended {
 
 /// FirewallRule::comment(): the label kept to printable ASCII without quotes, whitespace runs collapsed, 64 bytes, trimmed.
 pub(crate) fn rule_comment(label: Option<&str>) -> String {
-    let kept: String = label.unwrap_or_default().chars().filter(|c| (' '..='~').contains(c) && *c != '\'' && *c != '"').collect();
+    let kept: String = label
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| (' '..='~').contains(c) && *c != '\'' && *c != '"')
+        .collect();
     let mut collapsed = String::new();
     for c in kept.chars() {
         // `\s` in a non-UTF-8 pattern: space, \t, \n, \v, \f, \r. Only the space is left after the filter above.
@@ -551,7 +716,11 @@ pub(crate) fn rule_comment(label: Option<&str>) -> String {
     }
     let cut: String = collapsed.chars().take(64).collect();
     let label = cut.trim_matches([' ', '\t', '\n', '\r', '\0', '\x0b']);
-    if label.is_empty() { "orbit".to_owned() } else { format!("orbit {label}") }
+    if label.is_empty() {
+        "orbit".to_owned()
+    } else {
+        format!("orbit {label}")
+    }
 }
 
 /// FirewallSource::family().
@@ -559,12 +728,28 @@ fn source_family(source: &str) -> &'static str {
     if source == "any" {
         return "both";
     }
-    if source.split('/').next().unwrap_or_default().parse::<Ipv4Addr>().is_ok() { "v4" } else { "v6" }
+    if source
+        .split('/')
+        .next()
+        .unwrap_or_default()
+        .parse::<Ipv4Addr>()
+        .is_ok()
+    {
+        "v4"
+    } else {
+        "v6"
+    }
 }
 
 /// FirewallInspectionInput::forRule(): one line per protocol, named by the rule's identity.
 pub(crate) fn rule_lines(rule: &RuleRow) -> Vec<Intended> {
-    let protocols: &[&str] = if rule.protocol == "any" { &["tcp", "udp"] } else if rule.protocol == "udp" { &["udp"] } else { &["tcp"] };
+    let protocols: &[&str] = if rule.protocol == "any" {
+        &["tcp", "udp"]
+    } else if rule.protocol == "udp" {
+        &["udp"]
+    } else {
+        &["tcp"]
+    };
     let family = match source_family(&rule.source) {
         "both" => None,
         f => Some(f.to_owned()),
@@ -600,7 +785,12 @@ pub(crate) struct LiveRead {
 /// ListLiveFirewallRulesAction::execute().
 pub(crate) fn live_read(input: &LiveInput<'_>) -> LiveRead {
     if !input.linux {
-        return LiveRead { backend: "unverifiable".into(), observed_at: None, live: vec![], missing: vec![] };
+        return LiveRead {
+            backend: "unverifiable".into(),
+            observed_at: None,
+            live: vec![],
+            missing: vec![],
+        };
     }
     let mut expected: Vec<Intended> = input.desired.iter().map(Intended::from).collect();
     for rule in input.by_tuple {
@@ -610,9 +800,17 @@ pub(crate) fn live_read(input: &LiveInput<'_>) -> LiveRead {
     if let Some((data, _)) = &input.fact
         && data.get("installed") == Some(&Value::Bool(false))
     {
-        return LiveRead { backend: "absent".into(), observed_at, live: vec![], missing: vec![] };
+        return LiveRead {
+            backend: "absent".into(),
+            observed_at,
+            live: vec![],
+            missing: vec![],
+        };
     }
-    let snapshot = input.fact.as_ref().and_then(|(data, _)| inspect(data, &expected).ok());
+    let snapshot = input
+        .fact
+        .as_ref()
+        .and_then(|(data, _)| inspect(data, &expected).ok());
     match snapshot {
         Some(s) => LiveRead { backend: s.backend, observed_at, live: s.live, missing: s.missing },
         None => LiveRead {
@@ -669,7 +867,11 @@ pub(crate) fn inspect(data: &Value, intended: &[Intended]) -> Result<Snapshot, U
     if data.get("installed") != Some(&Value::Bool(true)) {
         return Err(Unreadable);
     }
-    let backend = if data.get("enabled") == Some(&Value::Bool(true)) { "active" } else { "inactive" };
+    let backend = if data.get("enabled") == Some(&Value::Bool(true)) {
+        "active"
+    } else {
+        "inactive"
+    };
     let mut live = Vec::new();
     if backend == "active" {
         let rules: Vec<&Value> = match data.get("rules") {
@@ -686,13 +888,22 @@ pub(crate) fn inspect(data: &Value, intended: &[Intended]) -> Result<Snapshot, U
     if live.len() > MAX_RULES {
         return Err(Unreadable);
     }
-    let expected: Vec<&Intended> = intended.iter().filter(|e| e.shape.family.as_deref() != Some("v6")).collect();
+    let expected: Vec<&Intended> = intended
+        .iter()
+        .filter(|e| e.shape.family.as_deref() != Some("v6"))
+        .collect();
 
     let classified: Vec<Value> = live
         .iter()
         .map(|rule| {
-            let owners: Vec<&&Intended> = expected.iter().filter(|e| same_label(rule, &e.shape)).collect();
-            let tuples: Vec<&&Intended> = expected.iter().filter(|e| named(&e.shape) && exact(rule, &e.shape)).collect();
+            let owners: Vec<&&Intended> = expected
+                .iter()
+                .filter(|e| same_label(rule, &e.shape))
+                .collect();
+            let tuples: Vec<&&Intended> = expected
+                .iter()
+                .filter(|e| named(&e.shape) && exact(rule, &e.shape))
+                .collect();
             let candidates = if named(rule) {
                 if tuples.is_empty() { owners } else { tuples }
             } else if owners.is_empty() {
@@ -717,15 +928,32 @@ pub(crate) fn inspect(data: &Value, intended: &[Intended]) -> Result<Snapshot, U
                 if !named(&e.shape) {
                     return !live.iter().any(|rule| rule.comment == e.shape.comment);
                 }
-                !classified.iter().any(|r| r["match"] == "drift" && r["comment"] == e.shape.comment.as_str()) && !covered(&e.shape, &live)
+                !classified
+                    .iter()
+                    .any(|r| r["match"] == "drift" && r["comment"] == e.shape.comment.as_str())
+                    && !covered(&e.shape, &live)
             })
-            .map(|e| row(&Shape { family: Some("v4".into()), ..e.shape.clone() }, &expected, "missing"))
+            .map(|e| {
+                row(
+                    &Shape {
+                        family: Some("v4".into()),
+                        ..e.shape.clone()
+                    },
+                    &expected,
+                    "missing",
+                )
+            })
             .collect()
     } else {
         Vec::new()
     };
     let complete = expected.iter().all(|e| covered(&e.shape, &live));
-    Ok(Snapshot { backend: backend.to_owned(), live: classified, missing, complete })
+    Ok(Snapshot {
+        backend: backend.to_owned(),
+        live: classified,
+        missing,
+        complete,
+    })
 }
 
 fn covered(intended: &Shape, live: &[Shape]) -> bool {
@@ -737,10 +965,15 @@ fn covered(intended: &Shape, live: &[Shape]) -> bool {
     }
     let (start, end) = bounds(&intended.port);
     // PHP's range() counts down when start > end.
-    let ports: Box<dyn Iterator<Item = i64>> = if start <= end { Box::new(start..=end) } else { Box::new((end..=start).rev()) };
+    let ports: Box<dyn Iterator<Item = i64>> = if start <= end {
+        Box::new(start..=end)
+    } else {
+        Box::new((end..=start).rev())
+    };
     ports.into_iter().all(|port| {
         let port = port.to_string();
-        live.iter().any(|rule| matches_shape(rule, intended, Some(&port)))
+        live.iter()
+            .any(|rule| matches_shape(rule, intended, Some(&port)))
     })
 }
 
@@ -748,16 +981,29 @@ const TRIM: [char; 6] = [' ', '\t', '\n', '\r', '\0', '\x0b'];
 
 /// One fact rule as a shape; None for an IPv6 rule.
 fn fact_shape(rule: &Value) -> Result<Option<Shape>, Unreadable> {
-    let Value::Object(rule) = rule else { return Err(Unreadable) };
-    if rule.get("unreadable") == Some(&Value::Bool(true)) || rule.get("app") == Some(&Value::Bool(true)) {
+    let Value::Object(rule) = rule else {
+        return Err(Unreadable);
+    };
+    if rule.get("unreadable") == Some(&Value::Bool(true))
+        || rule.get("app") == Some(&Value::Bool(true))
+    {
         return Err(Unreadable);
     }
     if rule.get("family").and_then(Value::as_str) == Some("v6") {
         return Ok(None);
     }
     let text = |key: &str| rule.get(key).and_then(Value::as_str);
-    let (Some(action @ ("allow" | "deny")), Some(direction @ ("in" | "out" | "fwd")), Some(protocol @ ("any" | "tcp" | "udp")), Some(port)) =
-        (text("action"), text("direction"), text("protocol"), text("port"))
+    let (
+        Some(action @ ("allow" | "deny")),
+        Some(direction @ ("in" | "out" | "fwd")),
+        Some(protocol @ ("any" | "tcp" | "udp")),
+        Some(port),
+    ) = (
+        text("action"),
+        text("direction"),
+        text("protocol"),
+        text("port"),
+    )
     else {
         return Err(Unreadable);
     };
@@ -794,7 +1040,9 @@ fn fact_shape(rule: &Value) -> Result<Option<Shape>, Unreadable> {
 }
 
 fn endpoint(value: Option<&Value>) -> Result<String, Unreadable> {
-    let Some(text) = value.and_then(Value::as_str) else { return Err(Unreadable) };
+    let Some(text) = value.and_then(Value::as_str) else {
+        return Err(Unreadable);
+    };
     if text == "any" || text == "0.0.0.0/0" {
         return Ok("any".into());
     }
@@ -803,7 +1051,9 @@ fn endpoint(value: Option<&Value>) -> Result<String, Unreadable> {
         return Err(Unreadable);
     }
     let address: Ipv4Addr = parts[0].parse().map_err(|_| Unreadable)?;
-    let Some(prefix) = parts.get(1).filter(|p| **p != "32") else { return Ok(parts[0].to_owned()) };
+    let Some(prefix) = parts.get(1).filter(|p| **p != "32") else {
+        return Ok(parts[0].to_owned());
+    };
     if !(1..=2).contains(&prefix.len()) || !prefix.bytes().all(|b| b.is_ascii_digit()) {
         return Err(Unreadable);
     }
@@ -845,7 +1095,11 @@ fn exact(actual: &Shape, intended: &Shape) -> bool {
     if matches_shape(actual, intended, None) {
         return true;
     }
-    if !named(intended) || intended.port == "any" || actual.port == "any" || actual.port.contains(':') {
+    if !named(intended)
+        || intended.port == "any"
+        || actual.port == "any"
+        || actual.port.contains(':')
+    {
         return false;
     }
     let (start, end) = bounds(&intended.port);
@@ -857,9 +1111,19 @@ fn row(shape: &Shape, expected: &[&Intended], m: &str) -> Value {
     let name = expected
         .iter()
         .find(|e| e.shape.comment == shape.comment)
-        .or_else(|| expected.iter().find(|e| named(&e.shape) && exact(shape, &e.shape)))
+        .or_else(|| {
+            expected
+                .iter()
+                .find(|e| named(&e.shape) && exact(shape, &e.shape))
+        })
         .map(|e| e.name.clone())
-        .unwrap_or_else(|| if shape.comment.is_empty() { "unmanaged".into() } else { shape.comment.clone() });
+        .unwrap_or_else(|| {
+            if shape.comment.is_empty() {
+                "unmanaged".into()
+            } else {
+                shape.comment.clone()
+            }
+        });
     json!({"name": name, "comment": shape.comment, "action": shape.action, "source": shape.source,
         "destination": shape.destination, "port": shape.port, "protocol": shape.protocol,
         "interface": shape.in_interface, "family": "v4", "match": m})
@@ -876,26 +1140,52 @@ fn liveness(node: &ListedNode) -> Option<Value> {
     let eligible = node.status == "active"
         && node.platform.as_deref() == Some("linux")
         && node.wireguard_ip.as_deref().is_some_and(|v| !v.is_empty())
-        && node.ssh_host_fingerprint.as_deref().is_some_and(|v| !v.is_empty());
+        && node
+            .ssh_host_fingerprint
+            .as_deref()
+            .is_some_and(|v| !v.is_empty());
     if !eligible {
         return None;
     }
-    let view = std::env::var("ORBIT_HOME").ok().filter(|h| !h.is_empty()).map(|h| format!("{}/cache/agent-view", h.trim_end_matches('/')));
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    let view = std::env::var("ORBIT_HOME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .map(|h| format!("{}/cache/agent-view", h.trim_end_matches('/')));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64());
     let get = |key: &str| view.as_deref().and_then(|dir| cache_get(dir, key, now));
-    Some(agent_state(get("agent-view.subscriber"), get(&format!("agent-view.node.{}", node.id)), get(&format!("agent-view.last-seen.{}", node.id)), now))
+    Some(agent_state(
+        get("agent-view.subscriber"),
+        get(&format!("agent-view.node.{}", node.id)),
+        get(&format!("agent-view.last-seen.{}", node.id)),
+        now,
+    ))
 }
 
 /// The state from the three cache entries (subscriber, node, last seen) at `now`.
-pub(crate) fn agent_state(subscriber: Option<Value>, node: Option<Value>, last_seen: Option<Value>, now: f64) -> Value {
-    let updated = subscriber.as_ref().filter(|s| s.is_object()).and_then(|s| numeric(s.get("updated_at")));
+pub(crate) fn agent_state(
+    subscriber: Option<Value>,
+    node: Option<Value>,
+    last_seen: Option<Value>,
+    now: f64,
+) -> Value {
+    let updated = subscriber
+        .as_ref()
+        .filter(|s| s.is_object())
+        .and_then(|s| numeric(s.get("updated_at")));
     match updated {
         Some(at) if now - at <= SUBSCRIBER_SECONDS => {}
         _ => return json!({"state": "unknown", "since": null}),
     }
     let received = node
         .as_ref()
-        .filter(|n| n.is_object() && (n.get("units").is_some_and(|u| u.is_object() || u.is_array())))
+        .filter(|n| {
+            n.is_object()
+                && (n
+                    .get("units")
+                    .is_some_and(|u| u.is_object() || u.is_array()))
+        })
         .and_then(|n| numeric(n.get("received_at")));
     if received.is_some_and(|at| now - at <= FRESH_SECONDS) {
         return json!({"state": "online", "since": null});
@@ -905,7 +1195,10 @@ pub(crate) fn agent_state(subscriber: Option<Value>, node: Option<Value>, last_s
         Some(seen) => {
             #[expect(clippy::cast_possible_truncation, reason = "a UNIX time in seconds")]
             let seconds = seen.floor() as i64;
-            let since = laravel::time::Timestamp::from_second(seconds).map_or_else(|_| String::new(), |t| t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string());
+            let since = laravel::time::Timestamp::from_second(seconds).map_or_else(
+                |_| String::new(),
+                |t| t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            );
             json!({"state": "offline", "since": since})
         }
     }
@@ -924,18 +1217,30 @@ fn numeric(value: Option<&Value>) -> Option<f64> {
 fn cache_get(dir: &str, key: &str, now: f64) -> Option<Value> {
     let hash = hex::encode(sha1(key.as_bytes()));
     let contents = std::fs::read(format!("{dir}/{}/{}/{hash}", &hash[..2], &hash[2..4])).ok()?;
-    let expire: f64 = std::str::from_utf8(contents.get(..10)?).ok()?.parse().ok()?;
+    let expire: f64 = std::str::from_utf8(contents.get(..10)?)
+        .ok()?
+        .parse()
+        .ok()?;
     if now.floor() >= expire {
         return None;
     }
-    let mut parser = Unserialize { bytes: &contents[10..], at: 0 };
+    let mut parser = Unserialize {
+        bytes: &contents[10..],
+        at: 0,
+    };
     let value = parser.value()?;
     (parser.at == parser.bytes.len()).then_some(value)
 }
 
 /// SHA-1 (FIPS 180-4), for the FileStore's path only.
 fn sha1(message: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
     let mut data = message.to_vec();
     let bits = (message.len() as u64).wrapping_mul(8);
     data.push(0x80);
@@ -959,7 +1264,12 @@ fn sha1(message: &[u8]) -> [u8; 20] {
                 40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
                 _ => (b ^ c ^ d, 0xCA62_C1D6),
             };
-            let t = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(*word);
+            let t = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*word);
             (e, d, c, b, a) = (d, c, b.rotate_left(30), a, t);
         }
         for (slot, v) in h.iter_mut().zip([a, b, c, d, e]) {
@@ -1012,7 +1322,8 @@ impl Unserialize<'_> {
             b's' => {
                 let len: usize = self.until(b':')?.parse().ok()?;
                 self.expect(b"\"")?;
-                let text = String::from_utf8_lossy(self.bytes.get(self.at..self.at + len)?).into_owned();
+                let text =
+                    String::from_utf8_lossy(self.bytes.get(self.at..self.at + len)?).into_owned();
                 self.at += len;
                 self.expect(b"\";")?;
                 Some(Value::String(text))
@@ -1058,20 +1369,40 @@ mod tests {
     }
 
     fn order_of(rules: Vec<RuleRow>) -> Vec<String> {
-        order(rules).iter().map(|r| format!("{} {} {}", r.port, r.source, r.protocol)).collect()
+        order(rules)
+            .iter()
+            .map(|r| format!("{} {} {}", r.port, r.source, r.protocol))
+            .collect()
     }
 
     // FirewallRuleOrderTest
     #[test]
     fn keeps_unrelated_rules_in_creation_order() {
-        assert_eq!(order_of(vec![rule(2, "80", "any", "tcp"), rule(1, "443", "any", "tcp"), rule(3, "22", "any", "tcp")]), ["443 any tcp", "80 any tcp", "22 any tcp"]);
+        assert_eq!(
+            order_of(vec![
+                rule(2, "80", "any", "tcp"),
+                rule(1, "443", "any", "tcp"),
+                rule(3, "22", "any", "tcp")
+            ]),
+            ["443 any tcp", "80 any tcp", "22 any tcp"]
+        );
     }
 
     #[test]
     fn puts_one_address_above_a_cidr_above_anywhere() {
         assert_eq!(
-            order_of(vec![rule(1, "5432", "any", "tcp"), rule(2, "5432", "10.99.0.0/16", "tcp"), rule(3, "7000", "any", "tcp"), rule(4, "5432", "10.99.1.7", "tcp")]),
-            ["5432 10.99.1.7 tcp", "5432 10.99.0.0/16 tcp", "5432 any tcp", "7000 any tcp"]
+            order_of(vec![
+                rule(1, "5432", "any", "tcp"),
+                rule(2, "5432", "10.99.0.0/16", "tcp"),
+                rule(3, "7000", "any", "tcp"),
+                rule(4, "5432", "10.99.1.7", "tcp")
+            ]),
+            [
+                "5432 10.99.1.7 tcp",
+                "5432 10.99.0.0/16 tcp",
+                "5432 any tcp",
+                "7000 any tcp"
+            ]
         );
     }
 
@@ -1085,15 +1416,29 @@ mod tests {
                 rule(4, "8050", "10.0.0.2", "udp"),
                 rule(5, "8050", "10.0.0.3", "any"),
             ]),
-            ["8050 10.0.0.1 tcp", "8050 10.0.0.3 any", "8000:8100 any tcp", "9000 10.0.0.1 tcp", "8050 10.0.0.2 udp"]
+            [
+                "8050 10.0.0.1 tcp",
+                "8050 10.0.0.3 any",
+                "8000:8100 any tcp",
+                "9000 10.0.0.1 tcp",
+                "8050 10.0.0.2 udp"
+            ]
         );
     }
 
     #[test]
     fn does_not_mix_families_or_same_size_sources() {
         assert_eq!(
-            order_of(vec![rule(1, "25", "10.0.0.0/8", "tcp"), rule(2, "25", "2001:db8::1", "tcp"), rule(3, "25", "192.168.0.0/16", "tcp")]),
-            ["25 10.0.0.0/8 tcp", "25 2001:db8::1 tcp", "25 192.168.0.0/16 tcp"]
+            order_of(vec![
+                rule(1, "25", "10.0.0.0/8", "tcp"),
+                rule(2, "25", "2001:db8::1", "tcp"),
+                rule(3, "25", "192.168.0.0/16", "tcp")
+            ]),
+            [
+                "25 10.0.0.0/8 tcp",
+                "25 2001:db8::1 tcp",
+                "25 192.168.0.0/16 tcp"
+            ]
         );
     }
 
@@ -1124,24 +1469,46 @@ mod tests {
     }
 
     fn intended(name: &str, shape: Shape) -> Intended {
-        Intended { name: name.into(), shape }
+        Intended {
+            name: name.into(),
+            shape,
+        }
     }
 
     fn col(rows: &[Value], key: &str) -> Vec<String> {
-        rows.iter().map(|r| r[key].as_str().unwrap_or_default().to_owned()).collect()
+        rows.iter()
+            .map(|r| r[key].as_str().unwrap_or_default().to_owned())
+            .collect()
     }
 
     #[test]
     fn same_label_other_source_is_drift_not_missing() {
-        let s = inspect(&fact(&[shape("10.98.0.9", "orbit office")]), &[intended("office database", shape("10.99.1.7", "orbit office"))]).unwrap();
+        let s = inspect(
+            &fact(&[shape("10.98.0.9", "orbit office")]),
+            &[intended(
+                "office database",
+                shape("10.99.1.7", "orbit office"),
+            )],
+        )
+        .unwrap();
         assert_eq!(s.live.len(), 1);
-        assert_eq!((s.live[0]["name"].as_str(), s.live[0]["source"].as_str(), s.live[0]["match"].as_str()), (Some("office database"), Some("10.98.0.9"), Some("drift")));
+        assert_eq!(
+            (
+                s.live[0]["name"].as_str(),
+                s.live[0]["source"].as_str(),
+                s.live[0]["match"].as_str()
+            ),
+            (Some("office database"), Some("10.98.0.9"), Some("drift"))
+        );
         assert!(s.missing.is_empty());
     }
 
     #[test]
     fn exact_tuple_before_label() {
-        let i = [intended("office database", shape("10.99.1.7", "orbit office")), intended("other database", shape("10.98.0.9", "orbit other"))];
+        let i = [
+            intended("office database", shape("10.99.1.7", "orbit office")),
+            intended("other database", shape("10.98.0.9", "orbit other")),
+        ];
         let s = inspect(&fact(&[shape("10.98.0.9", "orbit office")]), &i).unwrap();
         assert_eq!(col(&s.live, "match"), ["exact"]);
         assert_eq!(col(&s.missing, "name"), ["office database"]);
@@ -1149,8 +1516,14 @@ mod tests {
 
     #[test]
     fn intended_tuple_exact_without_hiding_same_label_line() {
-        let expected = Shape { port: "47870".into(), ..shape("10.232.2.11", "orbit office web") };
-        let other = Shape { port: "47869".into(), ..expected.clone() };
+        let expected = Shape {
+            port: "47870".into(),
+            ..shape("10.232.2.11", "orbit office web")
+        };
+        let other = Shape {
+            port: "47869".into(),
+            ..expected.clone()
+        };
         let f = fact(&[other, expected.clone()]);
         let i = [intended("office web", expected)];
         let s = inspect(&f, &i).unwrap();
@@ -1162,8 +1535,18 @@ mod tests {
     #[test]
     fn exact_tcp_does_not_hide_udp_drift() {
         let tcp = shape("10.99.1.7", "orbit office");
-        let udp = Shape { protocol: "udp".into(), ..tcp.clone() };
-        let f = fact(&[tcp.clone(), tcp.clone(), Shape { source: "10.98.0.9".into(), ..udp.clone() }]);
+        let udp = Shape {
+            protocol: "udp".into(),
+            ..tcp.clone()
+        };
+        let f = fact(&[
+            tcp.clone(),
+            tcp.clone(),
+            Shape {
+                source: "10.98.0.9".into(),
+                ..udp.clone()
+            },
+        ]);
         let i = [intended("office", tcp), intended("office", udp)];
         let s = inspect(&f, &i).unwrap();
         assert_eq!(col(&s.live, "match"), ["exact", "exact", "drift"]);
@@ -1174,41 +1557,107 @@ mod tests {
     #[test]
     fn every_port_of_a_range_before_exact() {
         let start = shape("10.99.1.7", "orbit office");
-        let end = Shape { port: "5433".into(), ..start.clone() };
-        let other = Shape { source: "10.98.0.9".into(), ..start.clone() };
-        let i = [intended("office range", Shape { port: "5432:5433".into(), ..start.clone() })];
+        let end = Shape {
+            port: "5433".into(),
+            ..start.clone()
+        };
+        let other = Shape {
+            source: "10.98.0.9".into(),
+            ..start.clone()
+        };
+        let i = [intended(
+            "office range",
+            Shape {
+                port: "5432:5433".into(),
+                ..start.clone()
+            },
+        )];
         let partial = fact(&[start.clone(), other.clone()]);
         let complete = fact(&[start, end, other]);
         assert_eq!(comparison(&partial, &i).unwrap(), "drift");
         assert_eq!(comparison(&complete, &i).unwrap(), "exact");
-        assert_eq!(col(&inspect(&complete, &i).unwrap().live, "match"), ["exact", "exact", "drift"]);
+        assert_eq!(
+            col(&inspect(&complete, &i).unwrap().live, "match"),
+            ["exact", "exact", "drift"]
+        );
     }
 
     #[test]
     fn exact_recorded_rule_is_not_missing() {
-        let s = inspect(&fact(&[shape("10.99.1.7", "orbit office")]), &[intended("office database", shape("10.99.1.7", "orbit office"))]).unwrap();
-        assert_eq!((s.live[0]["name"].as_str(), s.live[0]["match"].as_str()), (Some("office database"), Some("exact")));
+        let s = inspect(
+            &fact(&[shape("10.99.1.7", "orbit office")]),
+            &[intended(
+                "office database",
+                shape("10.99.1.7", "orbit office"),
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            (s.live[0]["name"].as_str(), s.live[0]["match"].as_str()),
+            (Some("office database"), Some("exact"))
+        );
         assert!(s.missing.is_empty());
     }
 
     #[test]
     fn unmatched_live_rule_is_unmanaged_and_recorded_missing() {
-        let s = inspect(&fact(&[shape("10.98.0.9", "orbit other")]), &[intended("office database", shape("10.99.1.7", "orbit office"))]).unwrap();
-        assert_eq!((s.live[0]["name"].as_str(), s.live[0]["match"].as_str()), (Some("orbit other"), Some("unmanaged")));
+        let s = inspect(
+            &fact(&[shape("10.98.0.9", "orbit other")]),
+            &[intended(
+                "office database",
+                shape("10.99.1.7", "orbit office"),
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            (s.live[0]["name"].as_str(), s.live[0]["match"].as_str()),
+            (Some("orbit other"), Some("unmanaged"))
+        );
         assert_eq!(s.missing.len(), 1);
-        assert_eq!((s.missing[0]["name"].as_str(), s.missing[0]["match"].as_str()), (Some("office database"), Some("missing")));
+        assert_eq!(
+            (
+                s.missing[0]["name"].as_str(),
+                s.missing[0]["match"].as_str()
+            ),
+            (Some("office database"), Some("missing"))
+        );
     }
 
     #[test]
     fn labelled_range_missing_with_one_port_live() {
-        let s = inspect(&fact(&[shape("10.99.1.7", "orbit office")]), &[intended("office database range", Shape { port: "5432:5433".into(), ..shape("10.99.1.7", "orbit office") })]).unwrap();
+        let s = inspect(
+            &fact(&[shape("10.99.1.7", "orbit office")]),
+            &[intended(
+                "office database range",
+                Shape {
+                    port: "5432:5433".into(),
+                    ..shape("10.99.1.7", "orbit office")
+                },
+            )],
+        )
+        .unwrap();
         assert_eq!(s.live[0]["match"], "exact");
-        assert_eq!((s.missing[0]["name"].as_str(), s.missing[0]["port"].as_str(), s.missing[0]["match"].as_str()), (Some("office database range"), Some("5432:5433"), Some("missing")));
+        assert_eq!(
+            (
+                s.missing[0]["name"].as_str(),
+                s.missing[0]["port"].as_str(),
+                s.missing[0]["match"].as_str()
+            ),
+            (
+                Some("office database range"),
+                Some("5432:5433"),
+                Some("missing")
+            )
+        );
     }
 
     #[test]
     fn bare_orbit_comment_is_no_shared_label() {
-        let s = inspect(&fact(&[shape("10.98.0.9", "orbit")]), &[intended("unlabelled database", shape("10.99.1.7", "orbit"))]).unwrap();
+        let s = inspect(
+            &fact(&[shape("10.98.0.9", "orbit")]),
+            &[intended("unlabelled database", shape("10.99.1.7", "orbit"))],
+        )
+        .unwrap();
         assert_eq!(s.live[0]["match"], "unmanaged");
         assert_eq!(s.missing[0]["match"], "missing");
     }
@@ -1217,11 +1666,20 @@ mod tests {
     fn unreadable_reports() {
         let i = [intended("x", shape("10.99.1.7", "orbit"))];
         assert!(inspect(&json!({"installed": false}), &i).is_err());
-        assert!(inspect(&json!({"installed": true, "enabled": true, "rules": [{"app": true}]}), &i).is_err());
+        assert!(
+            inspect(
+                &json!({"installed": true, "enabled": true, "rules": [{"app": true}]}),
+                &i
+            )
+            .is_err()
+        );
         let v6 = json!({"installed": true, "enabled": true, "rules": [{"family": "v6"}]});
         assert!(inspect(&v6, &i).unwrap().live.is_empty());
         assert!(inspect(&json!({"installed": true, "enabled": true, "rules": [{"action": "allow", "direction": "in", "protocol": "tcp", "port": "0", "source": "any", "destination": "any"}]}), &i).is_err());
-        assert_eq!(endpoint(Some(&json!("10.1.2.3/24"))).unwrap(), "10.1.2.0/24");
+        assert_eq!(
+            endpoint(Some(&json!("10.1.2.3/24"))).unwrap(),
+            "10.1.2.0/24"
+        );
         assert_eq!(endpoint(Some(&json!("10.1.2.3/32"))).unwrap(), "10.1.2.3");
         assert_eq!(endpoint(Some(&json!("10.1.2.3/0"))).unwrap(), "any");
         assert!(endpoint(Some(&json!("10.1.2.3/33"))).is_err());
@@ -1230,7 +1688,11 @@ mod tests {
 
     // ListFirewallRulesActionTest, over rows already read.
     fn listed(port: &str, action: &str, source: &str, label: Option<&str>, id: i64) -> RuleRow {
-        RuleRow { label: label.map(str::to_owned), action: action.into(), ..rule(id, port, source, "tcp") }
+        RuleRow {
+            label: label.map(str::to_owned),
+            action: action.into(),
+            ..rule(id, port, source, "tcp")
+        }
     }
 
     fn desired() -> Vec<DesiredRule> {
@@ -1251,25 +1713,66 @@ mod tests {
         }]
     }
 
-    fn live_entry(rules: &[RuleRow], fact: Option<&Value>, managed: bool, agent: Option<Value>) -> Value {
+    fn live_entry(
+        rules: &[RuleRow],
+        fact: Option<&Value>,
+        managed: bool,
+        agent: Option<Value>,
+    ) -> Value {
         let d = desired();
         let mut by_tuple = rules.to_vec();
-        by_tuple.sort_by(|a, b| (a.port.as_str(), a.protocol.as_str(), a.source.as_str()).cmp(&(b.port.as_str(), b.protocol.as_str(), b.source.as_str())));
-        let input = LiveInput { linux: true, fact: fact.map(|f| (f, "2026-12-01T00:00:00Z".to_owned())), desired: &d, by_tuple: &by_tuple };
-        entry(7, "app-dev", &order(rules.to_vec()), managed.then_some(&d), Some((agent, input)))
+        by_tuple.sort_by(|a, b| {
+            (a.port.as_str(), a.protocol.as_str(), a.source.as_str()).cmp(&(
+                b.port.as_str(),
+                b.protocol.as_str(),
+                b.source.as_str(),
+            ))
+        });
+        let input = LiveInput {
+            linux: true,
+            fact: fact.map(|f| (f, "2026-12-01T00:00:00Z".to_owned())),
+            desired: &d,
+            by_tuple: &by_tuple,
+        };
+        entry(
+            7,
+            "app-dev",
+            &order(rules.to_vec()),
+            managed.then_some(&d),
+            Some((agent, input)),
+        )
     }
 
     fn by_port(e: &Value) -> Vec<(String, String)> {
-        e["rules"].as_array().unwrap().iter().map(|r| (r["port"].as_str().unwrap().to_owned(), r["match"].as_str().unwrap().to_owned())).collect()
+        e["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["port"].as_str().unwrap().to_owned(),
+                    r["match"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
     }
 
     #[test]
     fn lists_in_ufw_order_without_backend_status() {
-        let rules = vec![listed("5432", "allow", "any", Some("office"), 1), listed("5432", "deny", "10.99.0.0/16", None, 2), listed("5432", "allow", "10.99.1.7", None, 3)];
+        let rules = vec![
+            listed("5432", "allow", "any", Some("office"), 1),
+            listed("5432", "deny", "10.99.0.0/16", None, 2),
+            listed("5432", "allow", "10.99.1.7", None, 3),
+        ];
         let e = entry(7, "app-dev", &order(rules), None, None);
-        assert_eq!(col(e["rules"].as_array().unwrap(), "source"), ["10.99.1.7", "10.99.0.0/16", "any"]);
+        assert_eq!(
+            col(e["rules"].as_array().unwrap(), "source"),
+            ["10.99.1.7", "10.99.0.0/16", "any"]
+        );
         assert_eq!(e["rules"][2]["label"], "office");
-        assert!(e["rules"][0].get("backend_status").is_none() && e["rules"][0].get("match").is_none());
+        assert!(
+            e["rules"][0].get("backend_status").is_none() && e["rules"][0].get("match").is_none()
+        );
         assert!(e.get("managed").is_none() && e.get("live").is_none() && e.get("agent").is_none());
     }
 
@@ -1283,7 +1786,12 @@ mod tests {
 
     #[test]
     fn unverifiable_until_reported() {
-        let e = live_entry(&[listed("5432", "allow", "any", None, 1)], None, false, None);
+        let e = live_entry(
+            &[listed("5432", "allow", "any", None, 1)],
+            None,
+            false,
+            None,
+        );
         assert_eq!(e["rules"][0]["match"], "unverifiable");
         assert_eq!(e["live"]["backend_status"], "unverifiable");
         assert_eq!(e["live"]["observed_at"], Value::Null);
@@ -1298,37 +1806,90 @@ mod tests {
     #[test]
     fn exact_missing_and_added_by_hand() {
         let f = json!({"installed": true, "enabled": true, "rules": [fact_line("allow", "5432", "10.99.1.7", "orbit"), fact_line("allow", "9999", "any", "")]});
-        let e = live_entry(&[listed("5432", "allow", "10.99.1.7", None, 1), listed("25", "deny", "any", None, 2)], Some(&f), false, None);
-        assert_eq!(by_port(&e), [("5432".to_owned(), "exact".to_owned()), ("25".to_owned(), "missing".to_owned())]);
+        let e = live_entry(
+            &[
+                listed("5432", "allow", "10.99.1.7", None, 1),
+                listed("25", "deny", "any", None, 2),
+            ],
+            Some(&f),
+            false,
+            None,
+        );
+        assert_eq!(
+            by_port(&e),
+            [
+                ("5432".to_owned(), "exact".to_owned()),
+                ("25".to_owned(), "missing".to_owned())
+            ]
+        );
         assert_eq!(e["live"]["backend_status"], "active");
         assert_eq!(e["live"]["observed_at"], "2026-12-01T00:00:00Z");
         let unmatched = e["live"]["unmatched"].as_array().unwrap();
         assert_eq!(unmatched.len(), 1);
-        assert_eq!((unmatched[0]["port"].as_str(), unmatched[0]["match"].as_str()), (Some("9999"), Some("unmanaged")));
+        assert_eq!(
+            (
+                unmatched[0]["port"].as_str(),
+                unmatched[0]["match"].as_str()
+            ),
+            (Some("9999"), Some("unmanaged"))
+        );
     }
 
     #[test]
     fn label_reused_on_another_port_keeps_both_exact() {
-        let line = |port: &str| json!({"action": "allow", "direction": "in", "protocol": "tcp", "port": port, "source": "10.232.2.11",
-            "destination": "0.0.0.0/0", "comment": "orbit office web", "family": "v4", "in_interface": null, "out_interface": null});
-        let f = json!({"installed": true, "enabled": true, "rules": [line("47869"), line("47870")]});
-        let e = live_entry(&[listed("47869", "allow", "10.232.2.11", Some("office web"), 1), listed("47870", "allow", "10.232.2.11", Some("office web"), 2)], Some(&f), false, None);
-        assert_eq!(by_port(&e), [("47869".to_owned(), "exact".to_owned()), ("47870".to_owned(), "exact".to_owned())]);
+        let line = |port: &str| {
+            json!({"action": "allow", "direction": "in", "protocol": "tcp", "port": port, "source": "10.232.2.11",
+            "destination": "0.0.0.0/0", "comment": "orbit office web", "family": "v4", "in_interface": null, "out_interface": null})
+        };
+        let f =
+            json!({"installed": true, "enabled": true, "rules": [line("47869"), line("47870")]});
+        let e = live_entry(
+            &[
+                listed("47869", "allow", "10.232.2.11", Some("office web"), 1),
+                listed("47870", "allow", "10.232.2.11", Some("office web"), 2),
+            ],
+            Some(&f),
+            false,
+            None,
+        );
+        assert_eq!(
+            by_port(&e),
+            [
+                ("47869".to_owned(), "exact".to_owned()),
+                ("47870".to_owned(), "exact".to_owned())
+            ]
+        );
         assert_eq!(e["live"]["unmatched"], json!([]));
     }
 
     #[test]
     fn same_label_drift_projects_onto_the_rule() {
         let f = json!({"installed": true, "enabled": true, "rules": [fact_line("allow", "5432", "10.98.0.9", "orbit office")]});
-        let e = live_entry(&[listed("5432", "allow", "10.99.1.7", Some("office"), 1)], Some(&f), false, None);
+        let e = live_entry(
+            &[listed("5432", "allow", "10.99.1.7", Some("office"), 1)],
+            Some(&f),
+            false,
+            None,
+        );
         assert_eq!(e["rules"][0]["match"], "drift");
-        assert_eq!((e["live"]["unmatched"][0]["source"].as_str(), e["live"]["unmatched"][0]["match"].as_str()), (Some("10.98.0.9"), Some("drift")));
+        assert_eq!(
+            (
+                e["live"]["unmatched"][0]["source"].as_str(),
+                e["live"]["unmatched"][0]["match"].as_str()
+            ),
+            (Some("10.98.0.9"), Some("drift"))
+        );
     }
 
     #[test]
     fn inactive_or_absent_counts_every_rule_missing() {
         let rules = [listed("5432", "allow", "any", None, 1)];
-        let e = live_entry(&rules, Some(&json!({"installed": true, "enabled": false, "rules": []})), true, None);
+        let e = live_entry(
+            &rules,
+            Some(&json!({"installed": true, "enabled": false, "rules": []})),
+            true,
+            None,
+        );
         assert_eq!(e["live"]["backend_status"], "inactive");
         assert_eq!(e["rules"][0]["match"], "missing");
         assert_eq!(e["managed"][0]["match"], "missing");
@@ -1344,29 +1905,74 @@ mod tests {
         let f = json!({"installed": true, "enabled": true, "rules": [members, fact_line("allow", "7777", "any", "orbit:stray"), fact_line("allow", "9999", "any", "")]});
         let e = live_entry(&[], Some(&f), true, None);
         assert_eq!(e["managed"][0]["match"], "exact");
-        assert_eq!(col(e["live"]["unmatched"].as_array().unwrap(), "comment"), ["orbit:stray", ""]);
+        assert_eq!(
+            col(e["live"]["unmatched"].as_array().unwrap(), "comment"),
+            ["orbit:stray", ""]
+        );
         let e = live_entry(&[], Some(&f), false, None);
-        assert_eq!(col(e["live"]["unmatched"].as_array().unwrap(), "comment"), [""]);
+        assert_eq!(
+            col(e["live"]["unmatched"].as_array().unwrap(), "comment"),
+            [""]
+        );
     }
 
     #[test]
     fn possibly_outdated_only_when_offline() {
-        let offline = agent_state(Some(json!({"updated_at": 1000.0})), None, Some(json!(900.5)), 1001.0);
-        assert_eq!(offline, json!({"state": "offline", "since": "1970-01-01T00:15:00Z"}));
-        assert_eq!(live_entry(&[], None, false, Some(offline))["live"]["possibly_outdated"], true);
-        let online = agent_state(Some(json!({"updated_at": 1000.0})), Some(json!({"received_at": 995, "units": {}})), None, 1001.0);
+        let offline = agent_state(
+            Some(json!({"updated_at": 1000.0})),
+            None,
+            Some(json!(900.5)),
+            1001.0,
+        );
+        assert_eq!(
+            offline,
+            json!({"state": "offline", "since": "1970-01-01T00:15:00Z"})
+        );
+        assert_eq!(
+            live_entry(&[], None, false, Some(offline))["live"]["possibly_outdated"],
+            true
+        );
+        let online = agent_state(
+            Some(json!({"updated_at": 1000.0})),
+            Some(json!({"received_at": 995, "units": {}})),
+            None,
+            1001.0,
+        );
         assert_eq!(online["state"], "online");
-        assert_eq!(live_entry(&[], None, false, Some(online))["live"]["possibly_outdated"], false);
+        assert_eq!(
+            live_entry(&[], None, false, Some(online))["live"]["possibly_outdated"],
+            false
+        );
         assert_eq!(agent_state(None, None, None, 1.0)["state"], "unknown");
-        assert_eq!(agent_state(Some(json!({"updated_at": 1000})), Some(json!({"received_at": 900, "units": {}})), None, 1001.0)["state"], "not_seen");
-        assert_eq!(agent_state(Some(json!({"updated_at": 900})), None, None, 1001.0)["state"], "unknown");
+        assert_eq!(
+            agent_state(
+                Some(json!({"updated_at": 1000})),
+                Some(json!({"received_at": 900, "units": {}})),
+                None,
+                1001.0
+            )["state"],
+            "not_seen"
+        );
+        assert_eq!(
+            agent_state(Some(json!({"updated_at": 900})), None, None, 1001.0)["state"],
+            "unknown"
+        );
     }
 
     #[test]
     fn sha1_matches_php() {
-        assert_eq!(hex::encode(sha1(b"")), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
-        assert_eq!(hex::encode(sha1(b"agent-view.subscriber")), "e8c684111d0beeefd8754bfc72c2d4b5dfd0d627");
-        assert_eq!(hex::encode(sha1(&[b'a'; 200])), "e61cfffe0d9195a525fc6cf06ca2d77119c24a40");
+        assert_eq!(
+            hex::encode(sha1(b"")),
+            "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+        );
+        assert_eq!(
+            hex::encode(sha1(b"agent-view.subscriber")),
+            "e8c684111d0beeefd8754bfc72c2d4b5dfd0d627"
+        );
+        assert_eq!(
+            hex::encode(sha1(&[b'a'; 200])),
+            "e61cfffe0d9195a525fc6cf06ca2d77119c24a40"
+        );
     }
 
     #[test]
@@ -1378,7 +1984,10 @@ mod tests {
         std::fs::create_dir_all(&path).unwrap();
         std::fs::write(path.join(&hash), "9999999999a:3:{s:11:\"received_at\";d:1733000000.25;s:5:\"units\";a:0:{}s:4:\"logs\";b:0;}").unwrap();
         let value = cache_get(dir.to_str().unwrap(), key, 1.0).unwrap();
-        assert_eq!(value, json!({"received_at": 1_733_000_000.25, "units": {}, "logs": false}));
+        assert_eq!(
+            value,
+            json!({"received_at": 1_733_000_000.25, "units": {}, "logs": false})
+        );
         std::fs::write(path.join(&hash), "0000000001i:5;").unwrap();
         assert_eq!(cache_get(dir.to_str().unwrap(), key, 2.0), None);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1394,10 +2003,22 @@ mod tests {
         assert_eq!(positive_int("-3"), None);
         assert_eq!(positive_int("99999999999999999999"), None);
         assert_eq!(rule_comment(None), "orbit");
-        assert_eq!(rule_comment(Some("  office \"web\"  db ")), "orbit office web db");
+        assert_eq!(
+            rule_comment(Some("  office \"web\"  db ")),
+            "orbit office web db"
+        );
         assert_eq!(rule_lines(&rule(1, "53", "any", "any")).len(), 2);
-        assert_eq!(rule_lines(&rule(1, "53", "any", "any"))[0].name, "53/any from any");
-        assert_eq!(rule_lines(&rule(1, "53", "2001:db8::/32", "tcp"))[0].shape.family.as_deref(), Some("v6"));
+        assert_eq!(
+            rule_lines(&rule(1, "53", "any", "any"))[0].name,
+            "53/any from any"
+        );
+        assert_eq!(
+            rule_lines(&rule(1, "53", "2001:db8::/32", "tcp"))[0]
+                .shape
+                .family
+                .as_deref(),
+            Some("v6")
+        );
         assert!(contains("10.0.0.0/8", "10.1.0.0/16"));
         assert!(!contains("10.0.0.0/9", "10.200.0.0/16"));
     }

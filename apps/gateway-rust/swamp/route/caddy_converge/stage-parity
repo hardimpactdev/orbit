@@ -8,7 +8,7 @@ operation=${4:-caddy_converge}
 agent=$(realpath "${5:?current disposable orbit-agent executable}")
 [[ $operation =~ ^(caddy_converge|target_set)$ ]]
 checkout=$(git rev-parse --show-toplevel)
-spike="$checkout/spikes/laravel-rust-queue"
+spike="$checkout/apps/gateway-rust"
 bundle="/home/orbit/$name"
 run() {
     incus exec nested-gateway -- runuser -u orbit -- env HOME=/home/orbit \
@@ -48,7 +48,7 @@ for name in ('gateway', 'serve'):
     script = path.read_text().replace('/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts', str(bundle))
     if name == 'gateway':
         script = script.replace('$B/candidate/apps/gateway', '$B/stock/apps/gateway')
-        script = script.replace('$B/candidate/spikes/laravel-rust-queue/bin/route-caddy-capture.php', '$B/route-caddy-capture.php')
+        script = script.replace('$B/candidate/apps/gateway-rust/bin/route-caddy-capture.php', '$B/route-caddy-capture.php')
         first = script.index('    jq --arg file')
         last = script.index('\n', first)
         script = script[:first] + '''    jq -n --arg file "$SPIKE_AGENT_BIN" --arg digest "$(sha256sum "$SPIKE_AGENT_BIN" | cut -d' ' -f1)" \\

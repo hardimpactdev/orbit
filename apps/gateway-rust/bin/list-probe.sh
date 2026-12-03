@@ -12,7 +12,7 @@ export SPIKE_PHP_PORT=18410 SPIKE_HTTP_PORT=18411 SPIKE_HTTP_HOST=127.0.0.1 SPIK
 . "$BASE/bin/env.sh"
 export APP_KEY="base64:$(head -c 32 /dev/urandom | base64 -w0)" CACHE_STORE=file LARAVEL_STORAGE_PATH=$ROOT/php-storage
 mkdir -p "$LARAVEL_STORAGE_PATH"/{framework/cache/data,framework/views,framework/sessions,logs,app}
-B=$HERE/target/release/orbit-gateway-laravel-rust-queue
+B=$HERE/target/release/orbit-gateway
 FRANKEN=$(dirname "$(readlink -f "$(command -v php)")")/frankenphp
 PP=""; RP=""
 trap 'for p in $PP $RP; do kill $p 2>/dev/null; done; wait 2>/dev/null' EXIT

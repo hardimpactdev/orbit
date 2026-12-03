@@ -3,10 +3,10 @@
 set -euo pipefail
 
 artifact=$(realpath -- "${1:?pass the Rust Gateway artifact directory}")
-mapfile -t binaries < <(compgen -G "$artifact/orbit-gateway-rust-*-linux-x86_64")
+mapfile -t binaries < <(compgen -G "$artifact/orbit-gateway-*-linux-x86_64")
 [[ ${#binaries[@]} == 1 ]]
 binary=${binaries[0]##*/}
-version=${binary#orbit-gateway-rust-}
+version=${binary#orbit-gateway-}
 version=${version%-linux-x86_64}
 [[ "$version" =~ ^0\.[1-9][0-9]*\.0$ ]]
 (
@@ -25,7 +25,7 @@ cleanup() {
 trap cleanup EXIT
 cd "$scratch"
 install -m 0755 "$artifact/$binary" ./gateway
-test "$(env -i ./gateway --version)" = "orbit-gateway-laravel-rust-queue $version"
+test "$(env -i ./gateway --version)" = "orbit-gateway $version"
 touch gateway.sqlite
 
 env -i APP_ENV=testing SPIKE_HTTP_PORT=18400 ./gateway serve > serve.log 2>&1 &

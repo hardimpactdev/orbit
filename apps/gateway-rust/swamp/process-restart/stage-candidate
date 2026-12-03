@@ -6,12 +6,12 @@ base=/home/orbit/pr-r2-1b44
 build=$1
 commit=$(git rev-parse "${2:?candidate}^{commit}")
 parent=552e0deed9ab11a2e8cfc378f72ad5bc0e6dab01
-binary="$build/target/release/orbit-gateway-laravel-rust-queue"
+binary="$build/target/release/orbit-gateway"
 remote() { sudo -n incus exec nested-gateway -- runuser -u orbit -- "$@"; }
 
 [[ $(cat "$build/release.exit") == 0 ]]
 git merge-base --is-ancestor "$parent" "$commit"
-git archive "$commit" apps/agent apps/gateway packages/php-sdk spikes/laravel-rust-queue | cmp - "$build/source.tar"
+git archive "$commit" apps/agent apps/gateway packages/php-sdk apps/gateway-rust | cmp - "$build/source.tar"
 gateway=$(git rev-parse "$commit:apps/gateway")
 sdk=$(git rev-parse "$commit:packages/php-sdk")
 binary_sha=$(sha256sum "$binary" | cut -d' ' -f1)

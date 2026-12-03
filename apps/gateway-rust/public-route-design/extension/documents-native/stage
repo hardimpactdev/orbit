@@ -25,13 +25,13 @@ fixture=$(git rev-parse "${4:-HEAD}^{commit}")
 approval=35adda7d930a41965bc3d1434cf5f7da525f4ff2
 php=12e31ef8ce39ace868fe9f44cd52f7fceba54c3a
 rust=14c3cb29ca0b9101d8733bc1a7384fc4470b145e
-path=spikes/laravel-rust-queue/public-route-design/extension
+path=apps/gateway-rust/public-route-design/extension
 [[ $(git rev-parse "$chart:$path/$action-r3.mmd") == "$chart_blob" ]]
 [[ $(git rev-parse "$chart:$path/$action-r3.md") == "$brief_blob" ]]
 git cat-file -e "$approval^{commit}"
 git merge-base --is-ancestor "$chart" "$implementation"
 git merge-base --is-ancestor "$implementation" "$fixture"
-git diff --exit-code "$rust" "$php" -- apps/agent spikes/laravel-rust-queue
+git diff --exit-code "$rust" "$php" -- apps/agent apps/gateway-rust
 matched=$(git merge-tree --write-tree "$php" "$implementation")
 grep -Fxq "matched_tree=$matched" "$(dirname "$binary")/build-source"
 sha256sum --quiet -c "$(dirname "$binary")/executable.sha256"

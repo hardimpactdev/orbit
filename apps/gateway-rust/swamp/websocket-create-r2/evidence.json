@@ -18,7 +18,7 @@
   "rust_binary_sha256": "55a0f1498d725d2cb9e4b6f121783b48b865a8146a2657cd79df1599db56fc3d",
   "rust_build": {
     "toolchain": "rustc 1.100.1 (20ddd0171 2026-11-25)",
-    "command": "cargo build --offline --locked --jobs 1 --manifest-path spikes/laravel-rust-queue/Cargo.toml",
+    "command": "cargo build --offline --locked --jobs 1 --manifest-path apps/gateway-rust/Cargo.toml",
     "profile": "dev",
     "debug_info": 0,
     "incremental": false,

@@ -20,7 +20,10 @@ use laravel::axum::http::{HeaderMap, StatusCode};
 use laravel::axum::response::Response;
 use serde_json::{Map, Value, json};
 
-use crate::activity_http::{Answer, NodeRow, active_peer, allows_serving, error, gateway_db, gateway_nodes_access, request_id, respond};
+use crate::activity_http::{
+    Answer, NodeRow, active_peer, allows_serving, error, gateway_db, gateway_nodes_access,
+    request_id, respond,
+};
 use crate::sanitizer::{php_filter, php_value};
 
 const SUBJECT: &str = "App\\Models\\Operation";
@@ -52,11 +55,14 @@ pub(crate) struct OperationRow {
 }
 
 fn atom(stored: Option<&str>) -> Value {
-    stored.map_or(Value::Null, |s| json!(format!("{}+00:00", s.replacen(' ', "T", 1))))
+    stored.map_or(Value::Null, |s| {
+        json!(format!("{}+00:00", s.replacen(' ', "T", 1)))
+    })
 }
 
 fn decoded(text: Option<&str>) -> Value {
-    text.and_then(|t| serde_json::from_str(t).ok()).unwrap_or(Value::Null)
+    text.and_then(|t| serde_json::from_str(t).ok())
+        .unwrap_or(Value::Null)
 }
 
 pub async fn show(
@@ -72,29 +78,60 @@ pub async fn show(
 
 /// The read as the route runs it, for the HTTP route and the MCP tool (crate::mcp). A query already known to exceed an
 /// input bound arrives as Err and is refused through the same checks and audit.
-pub async fn audited(peer: SocketAddr, operation: &str, request_id: &str, query: Result<Option<&str>, String>) -> (StatusCode, Value) {
+pub async fn audited(
+    peer: SocketAddr,
+    operation: &str,
+    request_id: &str,
+    query: Result<Option<&str>, String>,
+) -> (StatusCode, Value) {
     if operation.is_empty() || !operation.bytes().all(|b| b.is_ascii_digit()) {
         // No route matched: only global middleware ran, so no audit row and the error details stay a list.
-        let (status, body, _) = error(StatusCode::NOT_FOUND, "http.404", "Resource not found.", json!([]));
+        let (status, body, _) = error(
+            StatusCode::NOT_FOUND,
+            "http.404",
+            "Resource not found.",
+            json!([]),
+        );
         return (status, body);
     }
     let audited_query = query.as_ref().ok().copied().flatten();
-    let audit = crate::read_audit::Read::start("operation:show", request_id, peer, format!("api/v1/operations/{operation}"), audited_query);
+    let audit = crate::read_audit::Read::start(
+        "operation:show",
+        request_id,
+        peer,
+        format!("api/v1/operations/{operation}"),
+        audited_query,
+    );
     let (answer, target) = match show_inner(peer, operation, query, request_id).await {
         Ok(done) => done,
         Err(e) => {
             tracing::error!(error = %e, "operation:show failed");
-            (error(StatusCode::INTERNAL_SERVER_ERROR, "gateway.unhandled", "The gateway could not complete the request.", json!({})), None)
+            (
+                error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "gateway.unhandled",
+                    "The gateway could not complete the request.",
+                    json!({}),
+                ),
+                None,
+            )
         }
     };
     let (status, body, code) = answer;
-    audit.finish_with_target(status.as_u16(), code, target).await;
+    audit
+        .finish_with_target(status.as_u16(), code, target)
+        .await;
     (status, body)
 }
 
 type Target = Option<(&'static str, i64, Option<i64>)>;
 
-async fn show_inner(peer: SocketAddr, operation: &str, query: Result<Option<&str>, String>, request_id: &str) -> laravel::Result<(Answer, Target)> {
+async fn show_inner(
+    peer: SocketAddr,
+    operation: &str,
+    query: Result<Option<&str>, String>,
+    request_id: &str,
+) -> laravel::Result<(Answer, Target)> {
     let consumer = match active_peer(peer).await? {
         Ok(consumer) => consumer,
         Err(denied) => return Ok((denied, None)),
@@ -115,20 +152,41 @@ async fn show_inner(peer: SocketAddr, operation: &str, query: Result<Option<&str
         .select_one_as::<OperationRow>()
         .await?;
     let Some(row) = row else {
-        return Ok((error(StatusCode::NOT_FOUND, "http.404", "Resource not found.", json!({})), None));
+        return Ok((
+            error(
+                StatusCode::NOT_FOUND,
+                "http.404",
+                "Resource not found.",
+                json!({}),
+            ),
+            None,
+        ));
     };
     let target: Target = Some((SUBJECT, row.id, row.node_id));
 
     // ServingNode::OperationOwning: the Operation's Node, found whatever its status, else the Gateway.
     let owner = match row.node_id {
-        Some(node) => gateway_db()?.query("select id, name from nodes where id = ? limit 1").bind(node).select_one_as::<NodeRow>().await?,
+        Some(node) => {
+            gateway_db()?
+                .query("select id, name from nodes where id = ? limit 1")
+                .bind(node)
+                .select_one_as::<NodeRow>()
+                .await?
+        }
         None => None,
     };
     match owner {
         Some(serving) => {
             if !allows_serving(consumer.id, serving.id).await? {
-                return Ok((error(StatusCode::FORBIDDEN, "node_access.required", "Node access is required.",
-                    json!({"consumer_node": {"id": consumer.id, "name": consumer.name}, "serving_node": {"id": serving.id, "name": serving.name}})), target));
+                return Ok((
+                    error(
+                        StatusCode::FORBIDDEN,
+                        "node_access.required",
+                        "Node access is required.",
+                        json!({"consumer_node": {"id": consumer.id, "name": consumer.name}, "serving_node": {"id": serving.id, "name": serving.name}}),
+                    ),
+                    target,
+                ));
             }
         }
         None => {
@@ -141,14 +199,36 @@ async fn show_inner(peer: SocketAddr, operation: &str, query: Result<Option<&str
     let query = match query {
         Ok(query) => query,
         Err(bound) => {
-            return Ok((error(StatusCode::UNPROCESSABLE_ENTITY, "validation.failed", "The request data is invalid.", json!({"query": [bound]})), target));
+            return Ok((
+                error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "validation.failed",
+                    "The request data is invalid.",
+                    json!({"query": [bound]}),
+                ),
+                target,
+            ));
         }
     };
     if let Some(message) = after_sequence_error(query) {
-        return Ok((error(StatusCode::UNPROCESSABLE_ENTITY, "validation.failed", "The request data is invalid.",
-            json!({"after_sequence": message})), target));
+        return Ok((
+            error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation.failed",
+                "The request data is invalid.",
+                json!({"after_sequence": message}),
+            ),
+            target,
+        ));
     }
-    Ok(((StatusCode::OK, json!({"data": summary(&row), "meta": {"request_id": request_id}}), None), target))
+    Ok((
+        (
+            StatusCode::OK,
+            json!({"data": summary(&row), "meta": {"request_id": request_id}}),
+            None,
+        ),
+        target,
+    ))
 }
 
 /// ShowOperationRequest: `['sometimes', 'integer', 'min:0']` with Laravel's messages (numeric form).
@@ -162,15 +242,32 @@ fn after_sequence_error(query: Option<&str>) -> Option<Vec<String>> {
     let text = value.as_str();
     let int = text.and_then(|t| {
         let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
-        let canonical = digits == "0" || (digits.bytes().next().is_some_and(|b| (b'1'..=b'9').contains(&b)) && digits.bytes().all(|b| b.is_ascii_digit()));
-        if canonical { t.trim_start_matches('+').parse::<i64>().ok() } else { None }
+        let canonical = digits == "0"
+            || (digits
+                .bytes()
+                .next()
+                .is_some_and(|b| (b'1'..=b'9').contains(&b))
+                && digits.bytes().all(|b| b.is_ascii_digit()));
+        if canonical {
+            t.trim_start_matches('+').parse::<i64>().ok()
+        } else {
+            None
+        }
     });
     if int.is_none() {
         messages.push("The after sequence field must be an integer.".to_owned());
     }
-    #[expect(clippy::cast_precision_loss, reason = "a string length or array count, compared with zero")]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a string length or array count, compared with zero"
+    )]
     let size = match value {
-        Value::String(t) => t.trim().parse::<f64>().ok().filter(|f| f.is_finite()).unwrap_or(t.chars().count() as f64),
+        Value::String(t) => t
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .unwrap_or(t.chars().count() as f64),
         Value::Array(a) => a.len() as f64,
         Value::Object(o) => o.len() as f64,
         _ => 0.0,
@@ -190,12 +287,17 @@ pub(crate) fn summary(row: &OperationRow) -> Value {
     let terminal = TERMINAL.contains(&row.status.as_str());
     let progress = state.get("native_progress");
     // end($active): the last entry, in insertion order, of a list or an object.
-    let current = progress.and_then(|p| p.get("active")).and_then(|a| match a {
-        Value::Array(items) => items.last().cloned(),
-        Value::Object(map) => map.values().next_back().cloned(),
-        _ => None,
-    });
-    let progress_time = |field: &str| match (&row.current_step, current.as_ref().and_then(|c| c.get(field))) {
+    let current = progress
+        .and_then(|p| p.get("active"))
+        .and_then(|a| match a {
+            Value::Array(items) => items.last().cloned(),
+            Value::Object(map) => map.values().next_back().cloned(),
+            _ => None,
+        });
+    let progress_time = |field: &str| match (
+        &row.current_step,
+        current.as_ref().and_then(|c| c.get(field)),
+    ) {
         (Some(_), Some(Value::String(s))) => json!(s),
         _ => Value::Null,
     };
@@ -217,13 +319,24 @@ pub(crate) fn summary(row: &OperationRow) -> Value {
         })
         .unwrap_or_default();
     let failure = state.get("native_failure");
-    let error = match failure.and_then(|f| f.get("detail")).and_then(Value::as_str) {
+    let error = match failure
+        .and_then(|f| f.get("detail"))
+        .and_then(Value::as_str)
+    {
         Some(detail) => {
             let mut e = Map::new();
-            e.insert("code".into(), row.error_code.as_ref().map_or(Value::Null, |c| json!(c)));
+            e.insert(
+                "code".into(),
+                row.error_code.as_ref().map_or(Value::Null, |c| json!(c)),
+            );
             e.insert("detail".into(), json!(detail));
             if row.error_code.as_deref() != Some("operation.timed_out") {
-                e.insert("stderr_recorded".into(), json!(failure.and_then(|f| f.get("stderr_recorded")) == Some(&Value::Bool(true))));
+                e.insert(
+                    "stderr_recorded".into(),
+                    json!(
+                        failure.and_then(|f| f.get("stderr_recorded")) == Some(&Value::Bool(true))
+                    ),
+                );
             }
             Value::Object(e)
         }
@@ -233,7 +346,9 @@ pub(crate) fn summary(row: &OperationRow) -> Value {
         Value::Null
     } else {
         // Not started: 2. A started_at that does not parse is also treated as not started (PHP would fail the cast).
-        match row.started_at.as_deref().and_then(|s| laravel::time::Timestamp::strptime("%Y-%m-%d %H:%M:%S %z", format!("{s} +0000")).ok()) {
+        match row.started_at.as_deref().and_then(|s| {
+            laravel::time::Timestamp::strptime("%Y-%m-%d %H:%M:%S %z", format!("{s} +0000")).ok()
+        }) {
             None => json!(2),
             Some(started) => {
                 let elapsed = laravel::time::Timestamp::now().as_second() - started.as_second();
@@ -241,7 +356,11 @@ pub(crate) fn summary(row: &OperationRow) -> Value {
             }
         }
     };
-    let hold_wait_reason = match (row.status.as_str(), state.get("hold_nodes"), state.get("hold_wait_reason")) {
+    let hold_wait_reason = match (
+        row.status.as_str(),
+        state.get("hold_nodes"),
+        state.get("hold_wait_reason"),
+    ) {
         ("waiting", Some(nodes), Some(Value::String(reason))) if !nodes.is_null() => json!(reason),
         _ => Value::Null,
     };

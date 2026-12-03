@@ -1,8 +1,8 @@
 # `laravel-rust 0.1.2` + `orbit-nats` Integration Guide
 
-This guide captures the exact recent patterns from `hardimpactdev/orbit` `main` (`#4470`, `#4472`, `#4477`, `#4489`, `#4490`, ADR 0275) and `nckrtl/conn` `main` (`#595`–`#599`, `#603`) that MUST be incorporated into `spikes/laravel-rust-queue`.
+This guide captures the exact recent patterns from `hardimpactdev/orbit` `main` (`#4470`, `#4472`, `#4477`, `#4489`, `#4490`, ADR 0275) and `nckrtl/conn` `main` (`#595`–`#599`, `#603`) that MUST be incorporated into `apps/gateway-rust`.
 
-## 1. Cargo Dependency Alignment (`spikes/laravel-rust-queue/Cargo.toml`)
+## 1. Cargo Dependency Alignment (`apps/gateway-rust/Cargo.toml`)
 
 Replace the stale Nov-30 dependencies (`laravel-rust = "=0.1.1"`, `async-nats = "=0.51.0"`, `sha2 0.10`, `hmac 0.12`, `base64 0.22`, `getrandom 0.3`, hand-built subjects) with:
 

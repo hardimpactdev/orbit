@@ -328,7 +328,7 @@ ceiling = 240
 
 [check.rust-gateway]
 inputs = [
-  "spikes/laravel-rust-queue/**",
+  "apps/gateway-rust/**",
   "apps/agent/Cargo.toml",
   "apps/agent/crates/executor-core/**",
   "apps/agent/crates/orbit-nats/**",
@@ -336,7 +336,6 @@ inputs = [
   ".github/actions/rust-gateway-cargo/**",
   ".github/actions/nextest/**",
   "bin/build-rust-gateway",
-  "bin/check-rust-gateway-format",
 ]
 # Initial planning estimate. Hosted build and shard timings are recorded in CI.
 cost = 600
@@ -475,6 +474,10 @@ default = ["docs"]
 [roots."apps/e2e"]
 inputs = ["apps/e2e/**"]
 default = []
+
+[roots."apps/gateway-rust"]
+inputs = ["apps/gateway-rust/**"]
+default = ["rust-gateway"]
 
 [roots."apps/gateway"]
 inputs = ["apps/gateway/**"]

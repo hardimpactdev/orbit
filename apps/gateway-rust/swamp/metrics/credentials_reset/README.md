@@ -22,7 +22,7 @@ Run from the same Orbit instance as `nested-gateway`. Fetch the pinned Linux AMD
 assets=/home/agent/cargo-target/wave1-assets
 swamp/metrics/credentials_reset/nested/fetch-assets "$assets"
 swamp/metrics/credentials_reset/nested/stage <stock-commit> <candidate-commit> \
-  /home/agent/cargo-target/debug/orbit-gateway-laravel-rust-queue "$assets"
+  /home/agent/cargo-target/debug/orbit-gateway "$assets"
 ```
 
 The runner invokes `paired.yaml` on `nested-gateway`. Each leg starts real Grafana 12.1.1 in a private Docker namespace and uses a separate Gateway checkout and SQLite database. The stock leg submits the original workflow to a private Swamp serve and worker. The candidate uses the private engine worker socket and a fixture-local NATS server. The candidate worker must advertise `metrics.credentials_reset` for the same database. Pass `stock-only` as the final argument to qualify just the PHP leg. The workflow verifies old and new logins independently and checks cleanup.

@@ -7,7 +7,7 @@ release=${1:?stock, php or rust}
 revision=$(git rev-parse "${2:?source commit}^{commit}")
 binary=${3:?path to release binary}
 [[ $release == stock || $release == php || $release == rust ]]
-S=spikes/laravel-rust-queue/swamp
+S=apps/gateway-rust/swamp
 root=/home/orbit/fw-proof/dashboard-4225
 B=$root/$release
 remote() { incus exec nested-gateway -- runuser -u orbit -- "$@"; }

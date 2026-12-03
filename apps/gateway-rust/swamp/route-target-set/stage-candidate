@@ -5,7 +5,7 @@ source /etc/orbit/instance
 handoff=/tmp/route-caddy-4225.I7mw73gg
 ready="$handoff/ready.json"
 B=/home/orbit/rt-set-r2
-module=spikes/laravel-rust-queue/src/route_target_set.rs
+module=apps/gateway-rust/src/route_target_set.rs
 read_json() { jq -er "$1 | strings | select(length > 0)" "$2"; }
 gateway_commit=$(read_json .gateway_source "$ready")
 gateway_bin=$(read_json .gateway_executable.path "$ready")

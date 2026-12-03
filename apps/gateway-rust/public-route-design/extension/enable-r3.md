@@ -1,6 +1,6 @@
 # Documents Extension Enable R3
 
-Draft for Beast 4225. The synchronous public `POST /api/v1/extensions/documents/enable` stays outside the 132 durable calls. R3 follows decision `ac97924992e5440d9782a0a9632001f065b02626` and review blob `502d897feccdb3711d1d4104b1be585edd2fc176` at `spikes/laravel-rust-queue/extension-enable-r2-parent-review.md`. R2 is preserved at `3248e85dc546b300d8029fb3700cc40bd8f27769` with chart blob `432329bfa47249b3dbc3ed7d6ddb8e552f24438a` and brief blob `0ef90d5297d9abda8e9167dd37272c9ab98ca1d6`. [R3 chart](enable-r3.mmd) · [R2 chart](enable.mmd) · [R2 brief](enable.md) · [CLI contract](../../../../docs/cli/extension/enable.mdx)
+Draft for Beast 4225. The synchronous public `POST /api/v1/extensions/documents/enable` stays outside the 132 durable calls. R3 follows decision `ac97924992e5440d9782a0a9632001f065b02626` and review blob `502d897feccdb3711d1d4104b1be585edd2fc176` at `apps/gateway-rust/extension-enable-r2-parent-review.md`. R2 is preserved at `3248e85dc546b300d8029fb3700cc40bd8f27769` with chart blob `432329bfa47249b3dbc3ed7d6ddb8e552f24438a` and brief blob `0ef90d5297d9abda8e9167dd37272c9ab98ca1d6`. [R3 chart](enable-r3.mmd) · [R2 chart](enable.mmd) · [R2 brief](enable.md) · [CLI contract](../../../../docs/cli/extension/enable.mdx)
 
 ## Public admission and the Documents slice
 
@@ -107,9 +107,9 @@ The stock paths below match both `1cb521c36259c51b1402d4e42b0bc3e070b19b23` and 
 | `bbf667de3785d11ca56ec14cc2fc8d9d908c22b6` | `packages/php-sdk/src/Requests/Extensions/ListExtensionsRequest.php` |
 | `59448bb47b649409c5ef1aac68f11820c6652338` | `packages/php-sdk/src/Responses/Extensions/ExtensionResponse.php` |
 | `f4200ba503652598e39789ab7f8ba95807380ea2` | `apps/gateway/app/Infrastructure/Extensions/RustExtensionList.php` |
-| `e61411855bf572246e00d34d349c9dbb58e6201d` | `spikes/laravel-rust-queue/src/extension_read.rs` |
-| `24edac83e0e555383cd3c5072b6a901afebfe78b` | `spikes/laravel-rust-queue/src/main.rs` |
-| `daaf42ac97d971d172cbfdba54fe2ca162e5d985` | `spikes/laravel-rust-queue/src/firewall_ingress.rs` |
+| `e61411855bf572246e00d34d349c9dbb58e6201d` | `apps/gateway-rust/src/extension_read.rs` |
+| `24edac83e0e555383cd3c5072b6a901afebfe78b` | `apps/gateway-rust/src/main.rs` |
+| `daaf42ac97d971d172cbfdba54fe2ca162e5d985` | `apps/gateway-rust/src/firewall_ingress.rs` |
 
 ### Installed Laravel framework
 

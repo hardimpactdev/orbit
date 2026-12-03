@@ -13,7 +13,7 @@ inputs:
     fixture: {type: string, pattern: '^deny-[a-z0-9-]{1,32}$', description: 'The fixture prefix; case N uses <fixture>-cN.'}
     fx: {type: string, default: /home/orbit/fw-proof/bundles/b4263220df/fixture/fx, pattern: '^/.+/fixture/fx$'}
     # The Gateway build under proof; fx starts it in each fixture.
-    gateway: {type: string, default: /home/orbit/fw-proof/owners/deny/orbit-gateway-laravel-rust-queue}
+    gateway: {type: string, default: /home/orbit/fw-proof/owners/deny/orbit-gateway}
   required: [fixture]
   additionalProperties: false
 jobs:

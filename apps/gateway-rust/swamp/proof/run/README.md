@@ -3,11 +3,11 @@
 Run each workflow from the migration worktree on Beast's `mig-conn-tasks` instance. The launcher stages the chosen Git revision in a fresh private directory under the nested Gateway's `orbit` account. It checks Composer lockfile equality before reusing the nested install. Swamp uses the account's existing local key file. The tests use stock in-memory SQLite and isolated temporary directories. The workflow asserts the stock test verdict and checks runtime cleanup after the case finishes, including on failure. The launcher removes the staged source, vendor tree and private Swamp repository after every run.
 
 ```bash
-spikes/laravel-rust-queue/swamp/proof/run/run-stock proof.verify origin/main
-spikes/laravel-rust-queue/swamp/proof/run/run-stock proof.command origin/main
-spikes/laravel-rust-queue/swamp/proof/run/run-stock proof.run origin/main
-spikes/laravel-rust-queue/swamp/proof/run/run-stock executor.proof origin/main
-spikes/laravel-rust-queue/swamp/proof/run/run-stock executor.power_proof origin/main
+apps/gateway-rust/swamp/proof/run/run-stock proof.verify origin/main
+apps/gateway-rust/swamp/proof/run/run-stock proof.command origin/main
+apps/gateway-rust/swamp/proof/run/run-stock proof.run origin/main
+apps/gateway-rust/swamp/proof/run/run-stock executor.proof origin/main
+apps/gateway-rust/swamp/proof/run/run-stock executor.power_proof origin/main
 ```
 
 These workflows exercise the stock Gateway's admission, reducer and lifecycle assertions through Pest. The native fleet cases require extra fixtures.

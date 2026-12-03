@@ -9,8 +9,8 @@ The candidate selects Rust with `ORBIT_RUST_WEBSOCKET_SYNC_SOCKET` in PHP and `S
 Build the candidate from its pinned source with a locked Cargo build. Put `CARGO_TARGET_DIR`, `TMPDIR` and `XDG_CACHE_HOME` on disk under `/home/agent` and use one Cargo job. From the Beast worktree, stage the stock source and the candidate executable in the existing nested Gateway. Staging uses the locally installed Reverb source and vendor dependencies at the pinned release.
 
 ```bash
-spikes/laravel-rust-queue/swamp/websocket-sync-r2/stage stock
-spikes/laravel-rust-queue/swamp/websocket-sync-r2/stage rust "$candidate_commit" "$candidate_executable"
+apps/gateway-rust/swamp/websocket-sync-r2/stage stock
+apps/gateway-rust/swamp/websocket-sync-r2/stage rust "$candidate_commit" "$candidate_executable"
 ```
 
 In `/home/orbit/wsr2/repo` on `nested-gateway`, use the existing Swamp service identity and set `TMPDIR` and the XDG directories under `/home/orbit/wsr2`. Validate the workflow, then use a unique fixture name for each leg.

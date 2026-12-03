@@ -9,7 +9,7 @@ case "$owner" in
     rust) revision=$(git rev-parse "${2:?candidate revision}^{commit}"); binary=${3:?candidate executable} ;;
     *) exit 2 ;;
 esac
-fixture=spikes/laravel-rust-queue/swamp/websocket-rotate-r2
+fixture=apps/gateway-rust/swamp/websocket-rotate-r2
 B=/home/orbit/wrr2
 remote() { sudo -n incus exec nested-gateway -- runuser -u orbit -- "$@"; }
 remote bash -euc '

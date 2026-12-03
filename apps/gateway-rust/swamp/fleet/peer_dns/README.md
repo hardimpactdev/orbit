@@ -3,16 +3,16 @@
 Run the stock PHP split-policy baseline from the outer development Instance.
 
 ```bash
-spikes/laravel-rust-queue/swamp/instance/unregister/run-stock peer_dns
+apps/gateway-rust/swamp/instance/unregister/run-stock peer_dns
 ```
 
 Run the same private peer through the Rust receipt worker with the Gateway, executor, and pinned NATS binaries built or staged for this revision.
 
 ```bash
-MIG_UNREGISTER_RUST=/path/to/orbit-gateway-laravel-rust-queue \
+MIG_UNREGISTER_RUST=/path/to/orbit-gateway \
 MIG_UNREGISTER_EXECUTOR=/path/to/orbit-executor \
 MIG_UNREGISTER_NATS=/path/to/nats-server \
-spikes/laravel-rust-queue/swamp/instance/unregister/run-stock peer_dns-rust
+apps/gateway-rust/swamp/instance/unregister/run-stock peer_dns-rust
 ```
 
 The Rust leg requires the signed hook, marker, and link writes and both signed resolver reads to settle on their first send. It checks the public Operation response, terminal fence release, and the same independent effects and replay as stock.

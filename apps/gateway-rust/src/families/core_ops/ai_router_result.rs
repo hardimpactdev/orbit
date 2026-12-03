@@ -10,7 +10,10 @@ pub(super) enum TerminalOutcome<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct MissingOrigin;
 
-pub(super) fn project(intent: &Value, outcome: TerminalOutcome<'_>) -> Result<Value, MissingOrigin> {
+pub(super) fn project(
+    intent: &Value,
+    outcome: TerminalOutcome<'_>,
+) -> Result<Value, MissingOrigin> {
     match outcome {
         TerminalOutcome::Succeeded => {
             let resource = match intent.get("forwarder") {
@@ -34,14 +37,20 @@ mod tests {
     #[test]
     fn success_projects_the_admitted_resource_origin() {
         let mut intent = json!({"origin": "http://192.0.2.1:8080"});
-        assert_eq!(project(&intent, TerminalOutcome::Succeeded).unwrap(), intent);
+        assert_eq!(
+            project(&intent, TerminalOutcome::Succeeded).unwrap(),
+            intent
+        );
         intent["forwarder"] = json!({"origin": "http://192.0.2.2:8080"});
         assert_eq!(
             project(&intent, TerminalOutcome::Succeeded).unwrap(),
             intent["forwarder"]
         );
         intent["forwarder"] = json!({});
-        assert_eq!(project(&intent, TerminalOutcome::Succeeded), Err(MissingOrigin));
+        assert_eq!(
+            project(&intent, TerminalOutcome::Succeeded),
+            Err(MissingOrigin)
+        );
     }
 
     #[test]
@@ -49,8 +58,14 @@ mod tests {
         let intent = json!({});
         let code = "failed";
         for (outcome, result) in [
-            (TerminalOutcome::Failed(Some(code)), json!({"error_code": code})),
-            (TerminalOutcome::Interrupted(None), json!({"error_code": null})),
+            (
+                TerminalOutcome::Failed(Some(code)),
+                json!({"error_code": code}),
+            ),
+            (
+                TerminalOutcome::Interrupted(None),
+                json!({"error_code": null}),
+            ),
             (TerminalOutcome::Cancelled, json!({})),
         ] {
             assert_eq!(project(&intent, outcome).unwrap(), result);

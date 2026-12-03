@@ -48,11 +48,20 @@ const INSTRUCTIONS: &str = "Read Orbit Gateway command activity and the Operatio
 
 /// The two tools' PHP manifest entries, in manifest order: (name, `query_inputs`, the `tools/list` rendering).
 static TOOLS: LazyLock<Vec<(String, Vec<String>, Value)>> = LazyLock::new(|| {
-    let path = std::env::var("SPIKE_MCP_MANIFEST").unwrap_or_else(|_| "/srv/workspace/apps/gateway/resources/mcp/tools.json".into());
-    let Some(manifest) = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else {
+    let path = std::env::var("SPIKE_MCP_MANIFEST")
+        .unwrap_or_else(|_| "/srv/workspace/apps/gateway/resources/mcp/tools.json".into());
+    let Some(manifest) = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    else {
         return Vec::new();
     };
-    let tools = manifest.get("tools").and_then(Value::as_array).or_else(|| manifest.as_array()).cloned().unwrap_or_default();
+    let tools = manifest
+        .get("tools")
+        .and_then(Value::as_array)
+        .or_else(|| manifest.as_array())
+        .cloned()
+        .unwrap_or_default();
     tools
         .iter()
         .filter(|t| [SHOW, LIST, OPERATION, FIREWALL_ALLOW, FIREWALL_DENY, FIREWALL_REMOVE, FIREWALL_LIST].contains(&t["name"].as_str().unwrap_or_default()))
@@ -80,7 +89,17 @@ static TOOLS: LazyLock<Vec<(String, Vec<String>, Value)>> = LazyLock::new(|| {
 /// PHP's string form of a scalar in a URL: integers as written, floats in their shortest form ("5" for 5.0).
 fn php_scalar(n: &serde_json::Number) -> String {
     n.as_i64().map_or_else(
-        || n.as_f64().map(|f| if f.fract() == 0.0 && f.abs() < 1e15 { format!("{f:.0}") } else { f.to_string() }).unwrap_or_default(),
+        || {
+            n.as_f64()
+                .map(|f| {
+                    if f.fract() == 0.0 && f.abs() < 1e15 {
+                        format!("{f:.0}")
+                    } else {
+                        f.to_string()
+                    }
+                })
+                .unwrap_or_default()
+        },
         |i| i.to_string(),
     )
 }
@@ -101,13 +120,24 @@ fn urlencode(text: &str) -> String {
 /// http_build_query() for one key: null is skipped, booleans are 1/0, arrays and objects nest as `key[k]`. Bounded as
 /// it builds, with the limits the list operation parses under (crate::read_audit): more than MAX_INPUT_VARS pairs or a
 /// key nested deeper than MAX_INPUT_NESTING stops with that bound's message.
-fn build_query(key: &str, value: &Value, depth: usize, out: &mut Vec<String>) -> Result<(), String> {
+fn build_query(
+    key: &str,
+    value: &Value,
+    depth: usize,
+    out: &mut Vec<String>,
+) -> Result<(), String> {
     use crate::read_audit::{MAX_INPUT_NESTING, MAX_INPUT_VARS};
     if depth > MAX_INPUT_NESTING {
-        return Err(format!("A query parameter is nested deeper than {MAX_INPUT_NESTING} levels (max_input_nesting_level)."));
+        return Err(format!(
+            "A query parameter is nested deeper than {MAX_INPUT_NESTING} levels (max_input_nesting_level)."
+        ));
     }
-    if out.len() == MAX_INPUT_VARS && !matches!(value, Value::Null | Value::Array(_) | Value::Object(_)) {
-        return Err(format!("The query has more than {MAX_INPUT_VARS} parameters (max_input_vars)."));
+    if out.len() == MAX_INPUT_VARS
+        && !matches!(value, Value::Null | Value::Array(_) | Value::Object(_))
+    {
+        return Err(format!(
+            "The query has more than {MAX_INPUT_VARS} parameters (max_input_vars)."
+        ));
     }
     match value {
         Value::Null => {}
@@ -132,7 +162,13 @@ fn json_response(status: StatusCode, request_id: &str, body: &Value) -> Response
     respond(status, request_id, body.clone())
 }
 
-fn rpc_error(status: StatusCode, request_id: &str, id: Option<&Value>, code: i64, message: &str) -> Response {
+fn rpc_error(
+    status: StatusCode,
+    request_id: &str,
+    id: Option<&Value>,
+    code: i64,
+    message: &str,
+) -> Response {
     let mut body = json!({"jsonrpc": "2.0", "error": {"code": code, "message": message}});
     if let Some(id) = id {
         body["id"] = id.clone();
@@ -170,26 +206,44 @@ fn path_argument(value: Option<&Value>) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-pub async fn handle(ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, body: Bytes) -> Response {
+pub async fn handle(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let outer = request_id(&headers);
     let ip = peer.ip().to_canonical().to_string();
-    let known = laravel::db::connection("gateway")
-        .map(|db| db.query("select id from nodes where wireguard_ip = ? and status = 'active' limit 1").bind(ip));
+    let known = laravel::db::connection("gateway").map(|db| {
+        db.query("select id from nodes where wireguard_ip = ? and status = 'active' limit 1")
+            .bind(ip)
+    });
     let known = match known {
         Ok(query) => query.scalar::<i64>().await.ok().flatten().is_some(),
         Err(_) => false,
     };
     if !known {
-        return json_response(StatusCode::FORBIDDEN, &outer, &json!({"error": {"code": "peer.identity_unknown",
-            "message": "Active WireGuard peer identity required.", "details": []}}));
+        return json_response(
+            StatusCode::FORBIDDEN,
+            &outer,
+            &json!({"error": {"code": "peer.identity_unknown",
+            "message": "Active WireGuard peer identity required.", "details": []}}),
+        );
     }
 
     let Ok(request) = serde_json::from_slice::<Value>(&body) else {
-        return rpc_error(StatusCode::BAD_REQUEST, &outer, None, -32700, "Parse error: Invalid JSON was received by the server.");
+        return rpc_error(
+            StatusCode::BAD_REQUEST,
+            &outer,
+            None,
+            -32700,
+            "Parse error: Invalid JSON was received by the server.",
+        );
     };
     let Some(id) = request.get("id").filter(|id| !id.is_null()) else {
         let mut accepted = StatusCode::ACCEPTED.into_response();
-        accepted.headers_mut().insert("content-type", HeaderValue::from_static("application/json"));
+        accepted
+            .headers_mut()
+            .insert("content-type", HeaderValue::from_static("application/json"));
         if let Ok(value) = HeaderValue::from_str(&outer) {
             accepted.headers_mut().insert("x-orbit-request-id", value);
         }
@@ -200,18 +254,30 @@ pub async fn handle(ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderM
     let result = match method {
         "initialize" => {
             let requested = params["protocolVersion"].as_str().unwrap_or_default();
-            let version = SUPPORTED_VERSIONS.iter().find(|v| **v == requested).unwrap_or(&SUPPORTED_VERSIONS[0]);
+            let version = SUPPORTED_VERSIONS
+                .iter()
+                .find(|v| **v == requested)
+                .unwrap_or(&SUPPORTED_VERSIONS[0]);
             json!({"protocolVersion": version,
                 // Only what this endpoint implements (PHP also advertises resources and prompts).
                 "capabilities": {"tools": {"listChanged": false}},
                 "serverInfo": {"name": "Orbit Gateway", "version": "1.0.0"}, "instructions": INSTRUCTIONS})
         }
-        "tools/list" => json!({"tools": TOOLS.iter().map(|(_, _, entry)| entry.clone()).collect::<Vec<_>>()}),
+        "tools/list" => {
+            json!({"tools": TOOLS.iter().map(|(_, _, entry)| entry.clone()).collect::<Vec<_>>()})
+        }
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or_default();
             let Some((_, inputs, _)) = TOOLS.iter().find(|(n, _, _)| n == name) else {
-                return rpc_error(StatusCode::BAD_REQUEST, &outer, Some(id), -32602, &format!(
-                    "Tool [{name}] not found. The Gateway's tool list may have changed since this client listed it: list the tools again, or reconnect the MCP server."));
+                return rpc_error(
+                    StatusCode::BAD_REQUEST,
+                    &outer,
+                    Some(id),
+                    -32602,
+                    &format!(
+                        "Tool [{name}] not found. The Gateway's tool list may have changed since this client listed it: list the tools again, or reconnect the MCP server."
+                    ),
+                );
             };
             let arguments = &params["arguments"];
             // Each call is an inner request: a fresh request id and the caller's address.
@@ -219,10 +285,12 @@ pub async fn handle(ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderM
             if name == FIREWALL_LIST {
                 // A read with query inputs, as activity-list: a bound error takes the read's own path.
                 let mut pairs = Vec::new();
-                let built = inputs.iter().try_for_each(|input| match arguments.get(input) {
-                    Some(value) => build_query(input, value, 0, &mut pairs),
-                    None => Ok(()),
-                });
+                let built = inputs
+                    .iter()
+                    .try_for_each(|input| match arguments.get(input) {
+                        Some(value) => build_query(input, value, 0, &mut pairs),
+                        None => Ok(()),
+                    });
                 let query = pairs.join("&");
                 let query = built.map(|()| (!query.is_empty()).then_some(query.as_str()));
                 let (status, body) = crate::firewall_list::audited(peer, query, &inner).await;
@@ -231,23 +299,56 @@ pub async fn handle(ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderM
                 // ApiDispatcher: `node` fills the path, `Idempotency-Key` is the header (a non-scalar sends an empty one), and the
                 // other arguments are the JSON body.
                 match path_argument(arguments.get("node")) {
-                    None => tool_result(json!({"status": 422, "error": {"code": "validation.failed",
+                    None => tool_result(
+                        json!({"status": 422, "error": {"code": "validation.failed",
                         "message": "The node field is required and must be a scalar.",
-                        "details": {"node": ["The node field is required and must be a scalar."]}}}).to_string(), true),
+                        "details": {"node": ["The node field is required and must be a scalar."]}}})
+                        .to_string(),
+                        true,
+                    ),
                     Some(node) => {
                         let mut body = arguments.as_object().cloned().unwrap_or_default();
                         body.remove("node");
-                        let key = body.remove("Idempotency-Key").map(|value| crate::firewall::IdempotencyKey::from_mcp(match value {
-                            Value::String(s) => s,
-                            Value::Number(n) => php_scalar(&n),
-                            Value::Bool(true) => "1".to_owned(),
-                            _ => String::new(),
-                        }));
+                        let key = body.remove("Idempotency-Key").map(|value| {
+                            crate::firewall::IdempotencyKey::from_mcp(match value {
+                                Value::String(s) => s,
+                                Value::Number(n) => php_scalar(&n),
+                                Value::Bool(true) => "1".to_owned(),
+                                _ => String::new(),
+                            })
+                        });
                         let content = crate::php_json::encode(&Value::Object(body));
                         let (status, body) = match name {
-                            FIREWALL_DENY => crate::firewall_deny::admitted(peer, &node, content.as_bytes(), key.into(), &inner).await,
-                            FIREWALL_REMOVE => crate::firewall_remove::admitted(peer, &node, content.as_bytes(), key.into(), &inner).await,
-                            _ => crate::firewall::admitted(peer, &node, content.as_bytes(), key.into(), &inner).await,
+                            FIREWALL_DENY => {
+                                crate::firewall_deny::admitted(
+                                    peer,
+                                    &node,
+                                    content.as_bytes(),
+                                    key.into(),
+                                    &inner,
+                                )
+                                .await
+                            }
+                            FIREWALL_REMOVE => {
+                                crate::firewall_remove::admitted(
+                                    peer,
+                                    &node,
+                                    content.as_bytes(),
+                                    key.into(),
+                                    &inner,
+                                )
+                                .await
+                            }
+                            _ => {
+                                crate::firewall::admitted(
+                                    peer,
+                                    &node,
+                                    content.as_bytes(),
+                                    key.into(),
+                                    &inner,
+                                )
+                                .await
+                            }
                         };
                         api_result(status, body)
                     }
@@ -273,10 +374,12 @@ pub async fn handle(ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderM
                 }
             } else if name == LIST {
                 let mut pairs = Vec::new();
-                let built = inputs.iter().try_for_each(|input| match arguments.get(input) {
-                    Some(value) => build_query(input, value, 0, &mut pairs),
-                    None => Ok(()),
-                });
+                let built = inputs
+                    .iter()
+                    .try_for_each(|input| match arguments.get(input) {
+                        Some(value) => build_query(input, value, 0, &mut pairs),
+                        None => Ok(()),
+                    });
                 let query = pairs.join("&");
                 // A bound error takes the list's own path: peer and access first, then a 422 with its audit row.
                 let query = built.map(|()| (!query.is_empty()).then_some(query.as_str()));
@@ -295,7 +398,19 @@ pub async fn handle(ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderM
                 }
             }
         }
-        _ => return rpc_error(StatusCode::NOT_FOUND, &outer, Some(id), -32601, &format!("The method [{method}] was not found.")),
+        _ => {
+            return rpc_error(
+                StatusCode::NOT_FOUND,
+                &outer,
+                Some(id),
+                -32601,
+                &format!("The method [{method}] was not found."),
+            );
+        }
     };
-    json_response(StatusCode::OK, &outer, &json!({"jsonrpc": "2.0", "id": id, "result": result}))
+    json_response(
+        StatusCode::OK,
+        &outer,
+        &json!({"jsonrpc": "2.0", "id": id, "result": result}),
+    )
 }

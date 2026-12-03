@@ -21,16 +21,27 @@ pub(in crate::families) fn is_restoration(step: &StepRow) -> bool {
 
 pub(in crate::families) fn route_restored(steps: &[StepRow]) -> bool {
     steps.iter().all(|step| {
-        let Some(node) = step.name.strip_prefix("publish-caddy-") else { return true };
-        step.first_order_expires_ms.is_none() || steps.iter().any(|other| {
-            other.name == format!("verify-restored-caddy-{node}") && other.status == "done"
-        })
+        let Some(node) = step.name.strip_prefix("publish-caddy-") else {
+            return true;
+        };
+        step.first_order_expires_ms.is_none()
+            || steps.iter().any(|other| {
+                other.name == format!("verify-restored-caddy-{node}") && other.status == "done"
+            })
     })
 }
 
 pub(in crate::families) fn recovery_ready(steps: &[StepRow]) -> bool {
-    let done = |name| steps.iter().any(|step| step.name == name && step.status == "done");
-    let never_sent = |name| steps.iter().any(|step| step.name == name && step.first_order_expires_ms.is_none());
+    let done = |name| {
+        steps
+            .iter()
+            .any(|step| step.name == name && step.status == "done")
+    };
+    let never_sent = |name| {
+        steps
+            .iter()
+            .any(|step| step.name == name && step.first_order_expires_ms.is_none())
+    };
     route_restored(steps)
         && (never_sent("stop-migration-host-process") || done("verify-restored-host-process"))
         && done("verify-migration-guest-removed")
@@ -77,7 +88,9 @@ fn digest(value: &Value) -> bool {
 fn commit(value: &Value) -> Option<&str> {
     value.as_str().filter(|head| {
         matches!(head.len(), 40 | 64)
-            && head.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+            && head
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
     })
 }
 
@@ -104,7 +117,12 @@ pub(in crate::families) fn resolve(
                 "source_identity"
             } else {
                 output(steps, "recheck-host-checkout", "archive.pack", node)?;
-                let retained = output(steps, "prepare-retained-checkout", "directory.create.private", node)?;
+                let retained = output(
+                    steps,
+                    "prepare-retained-checkout",
+                    "directory.create.private",
+                    node,
+                )?;
                 if !identity(&retained) {
                     return Err(invalid());
                 }
@@ -121,10 +139,20 @@ pub(in crate::families) fn resolve(
             spec["input"]["parent_identity"] = parent["identity"].clone();
         }
         ("file.create_if_absent", Some("retention-receipt")) => {
-            let path = spec["input"]["path"].as_str().and_then(|path| path.strip_suffix("/retained.json")).ok_or_else(invalid)?;
-            let prepared = steps.iter().find(|step| step.name == "prepare-retained-checkout" && step.node_id == node
-                && step.action == "directory.create.private" && step.status == "done")
-                .and_then(|step| step.done_ms).ok_or_else(invalid)?;
+            let path = spec["input"]["path"]
+                .as_str()
+                .and_then(|path| path.strip_suffix("/retained.json"))
+                .ok_or_else(invalid)?;
+            let prepared = steps
+                .iter()
+                .find(|step| {
+                    step.name == "prepare-retained-checkout"
+                        && step.node_id == node
+                        && step.action == "directory.create.private"
+                        && step.status == "done"
+                })
+                .and_then(|step| step.done_ms)
+                .ok_or_else(invalid)?;
             let timestamp = engine::zulu(prepared);
             if timestamp.is_empty() {
                 return Err(invalid());
@@ -140,7 +168,12 @@ pub(in crate::families) fn resolve(
             spec["input"]["sha256"] = archive["sha256"].clone();
         }
         ("archive.pack", Some("runtime-pack")) => {
-            let source = output(steps, "read-migration-runtime-source", "directory.read", node)?;
+            let source = output(
+                steps,
+                "read-migration-runtime-source",
+                "directory.read",
+                node,
+            )?;
             if source["state"] != "present" || !identity(&source["identity"]) {
                 return Err(invalid());
             }
@@ -178,12 +211,7 @@ pub(in crate::families) fn resolve(
                 Some("discard-retention") => "prepare-retained-checkout",
                 _ => "stage-checkout-archive",
             };
-            let stage = output(
-                steps,
-                name,
-                "directory.create.private",
-                node,
-            )?;
+            let stage = output(steps, name, "directory.create.private", node)?;
             if !identity(&stage) {
                 return Err(invalid());
             }
@@ -222,20 +250,32 @@ pub(in crate::families) fn seed_inventory(stdout: &str) -> Option<String> {
     if value["state"] == "absent" {
         return Some("[]".to_owned());
     }
-    if value["state"] != "present" || value["type"] != "directory"
-        || value["listing"]["state"] != "names" || value["listing"]["truncated"] != false
+    if value["state"] != "present"
+        || value["type"] != "directory"
+        || value["listing"]["state"] != "names"
+        || value["listing"]["truncated"] != false
     {
         return None;
     }
     let names = value["listing"]["names"].as_array()?;
-    names.iter().all(|name| name.as_str().is_some()).then(|| json!(names).to_string())
+    names
+        .iter()
+        .all(|name| name.as_str().is_some())
+        .then(|| json!(names).to_string())
 }
 
 fn object(value: &Value) -> laravel::Result<&Map<String, Value>> {
-    value.as_object().or_else(|| {
-        static EMPTY: std::sync::LazyLock<Map<String, Value>> = std::sync::LazyLock::new(Map::new);
-        value.as_array().is_some_and(Vec::is_empty).then_some(&*EMPTY)
-    }).ok_or_else(invalid)
+    value
+        .as_object()
+        .or_else(|| {
+            static EMPTY: std::sync::LazyLock<Map<String, Value>> =
+                std::sync::LazyLock::new(Map::new);
+            value
+                .as_array()
+                .is_some_and(Vec::is_empty)
+                .then_some(&*EMPTY)
+        })
+        .ok_or_else(invalid)
 }
 
 fn seed_material(names: &Value, steps: &[StepRow], node: i64) -> laravel::Result<String> {
@@ -251,7 +291,9 @@ fn seed_material(names: &Value, steps: &[StepRow], node: i64) -> laravel::Result
             return Err(invalid());
         }
         let content = value["content"]["base64"].as_str().ok_or_else(invalid)?;
-        let part = base64::engine::general_purpose::STANDARD.decode(content).map_err(|_| invalid())?;
+        let part = base64::engine::general_purpose::STANDARD
+            .decode(content)
+            .map_err(|_| invalid())?;
         if value["content"]["length"] != json!(part.len()) || part.len() > 32768 {
             return Err(invalid());
         }
@@ -268,9 +310,15 @@ fn seed_manifest(plan: &Value, steps: &[StepRow], node: i64) -> laravel::Result<
     let mut bundles = Map::new();
     for (path, reads) in object(&plan["bundles"])? {
         let content = seed_material(reads, steps, node)?;
-        let fingerprints: BTreeSet<_> = content.split("-----BEGIN CERTIFICATE-----").skip(1)
+        let fingerprints: BTreeSet<_> = content
+            .split("-----BEGIN CERTIFICATE-----")
+            .skip(1)
             .filter_map(|cert| cert.split_once("-----END CERTIFICATE-----"))
-            .map(|(body, _)| hex::encode(Sha256::digest(body.split_whitespace().collect::<String>().as_bytes())))
+            .map(|(body, _)| {
+                hex::encode(Sha256::digest(
+                    body.split_whitespace().collect::<String>().as_bytes(),
+                ))
+            })
             .collect();
         if fingerprints.is_empty() {
             return Err(invalid());
@@ -280,7 +328,10 @@ fn seed_manifest(plan: &Value, steps: &[StepRow], node: i64) -> laravel::Result<
     let mut nss = Map::new();
     for (path, plan) in object(&plan["nss"])? {
         let content = seed_material(&plan["reads"], steps, node)?;
-        nss.insert(path.clone(), json!({"version": plan["version"], "lines": content.lines().collect::<Vec<_>>()}));
+        nss.insert(
+            path.clone(),
+            json!({"version": plan["version"], "lines": content.lines().collect::<Vec<_>>()}),
+        );
     }
     let mut units = Vec::new();
     for (path, step) in object(&plan["inventories"])? {
@@ -296,14 +347,22 @@ fn seed_manifest(plan: &Value, steps: &[StepRow], node: i64) -> laravel::Result<
     let folders = object(&plan["folders"])?;
     let agent_digest = folders.iter().next().map(|(folder, files)| {
         let prefix = format!("{folder}/");
-        let links: Map<String, Value> = links.iter().filter(|(_, target)| {
-            target.as_str().is_some_and(|target| target.starts_with(&prefix))
-        }).map(|(path, target)| (path.clone(), target.clone())).collect();
+        let links: Map<String, Value> = links
+            .iter()
+            .filter(|(_, target)| {
+                target
+                    .as_str()
+                    .is_some_and(|target| target.starts_with(&prefix))
+            })
+            .map(|(path, target)| (path.clone(), target.clone()))
+            .collect();
         let evidence = json!({"folder":folder,"files":files["files"],"links":links});
         hex::encode(Sha256::digest(evidence.to_string().as_bytes()))
     });
-    Ok(json!({"version":1,"files":object(&plan["files"])?,"links":links,"folders":folders,"bundles":bundles,
-        "nss":nss,"units":units,"workspace_clean":false,"agent_digest":agent_digest,"services_digest":Value::Null}))
+    Ok(
+        json!({"version":1,"files":object(&plan["files"])?,"links":links,"folders":folders,"bundles":bundles,
+        "nss":nss,"units":units,"workspace_clean":false,"agent_digest":agent_digest,"services_digest":Value::Null}),
+    )
 }
 
 fn seed_unit(path: &str, name: &str) -> bool {
@@ -311,9 +370,16 @@ fn seed_unit(path: &str, name: &str) -> bool {
     let schedule = name.starts_with("orbit-schedule-");
     let service = name.starts_with("orbit-node-service-");
     match path {
-        "/etc/systemd/system/multi-user.target.wants" => name.starts_with("orbit-") && name.ends_with(".service")
-            && name != "orbit-inner-fleet-tunnel.service",
-        "/etc/systemd/system" => process || schedule && (name.ends_with(".service") || name.ends_with(".timer")) || service,
+        "/etc/systemd/system/multi-user.target.wants" => {
+            name.starts_with("orbit-")
+                && name.ends_with(".service")
+                && name != "orbit-inner-fleet-tunnel.service"
+        }
+        "/etc/systemd/system" => {
+            process
+                || schedule && (name.ends_with(".service") || name.ends_with(".timer"))
+                || service
+        }
         "/etc/orbit/processes" => true,
         "/etc/systemd/system/sockets.target.wants" => service,
         "/etc/systemd/system/timers.target.wants" => schedule && name.ends_with(".timer"),
@@ -364,11 +430,18 @@ pub(in crate::families) fn git_evidence(
 pub(in crate::families) fn seed_evidence(spec: &Value, stdout: &str) -> Option<String> {
     let value: Value = serde_json::from_str(stdout).ok()?;
     let snapshots = value["snapshots"].as_array()?;
-    let [seed] = snapshots.as_slice() else { return None };
-    if value["state"] != "present" || value["status"] != "Running" || seed["name"] != spec["seed_name"] {
+    let [seed] = snapshots.as_slice() else {
+        return None;
+    };
+    if value["state"] != "present"
+        || value["status"] != "Running"
+        || seed["name"] != spec["seed_name"]
+    {
         return None;
     }
-    let created = seed["created_at"].as_str().filter(|stamp| !stamp.is_empty() && stamp.len() <= 64)?;
+    let created = seed["created_at"]
+        .as_str()
+        .filter(|stamp| !stamp.is_empty() && stamp.len() <= 64)?;
     Some(json!({"name": seed["name"], "created_at": created}).to_string())
 }
 
@@ -380,11 +453,22 @@ pub(in crate::families) fn guest_owned(spec: &Value, stdout: &str) -> bool {
     })
 }
 
-pub(in crate::families) fn report(input: &Value, steps: &[StepRow], succeeded: bool, node: i64) -> laravel::Result<Value> {
-    let done = |name| steps.iter().any(|step| step.name == name && step.status == "done");
+pub(in crate::families) fn report(
+    input: &Value,
+    steps: &[StepRow],
+    succeeded: bool,
+    node: i64,
+) -> laravel::Result<Value> {
+    let done = |name| {
+        steps
+            .iter()
+            .any(|step| step.name == name && step.status == "done")
+    };
     let path = &input["rust_migrate_retained_checkout"];
     let moved = done("retire-host-checkout");
-    let ready = done("read-first-seed") && done("probe-migrated-route") && done("verify-migrated-guest-process");
+    let ready = done("read-first-seed")
+        && done("probe-migrated-route")
+        && done("verify-migrated-guest-process");
     let restored = done("verify-migration-restored");
     if succeeded && (!moved || !ready || restored) {
         return Err(invalid());
@@ -422,10 +506,14 @@ pub(in crate::families) fn evidence(phase: &str, input: &Value, stdout: &str) ->
         "image" => value["alias"] == input["alias"] && digest(&value["fingerprint"]),
         "checkout" => input["source"].as_str().is_some_and(|source| {
             let git = format!("{source}/.git");
-            value["source"] == source && value["git_dir"] == git && value["common_dir"] == git
+            value["source"] == source
+                && value["git_dir"] == git
+                && value["common_dir"] == git
                 && identity(&value["identity"])
         }),
-        "runtime-source" | "retention-parent" => value["state"] == "present" && identity(&value["identity"]),
+        "runtime-source" | "retention-parent" => {
+            value["state"] == "present" && identity(&value["identity"])
+        }
         "stage" | "retention-root" => identity(&value),
         "pack" | "runtime-pack" => {
             value["archive"] == input["archive"]
@@ -434,7 +522,9 @@ pub(in crate::families) fn evidence(phase: &str, input: &Value, stdout: &str) ->
                     .as_u64()
                     .is_some_and(|bytes| (1..=16 << 30).contains(&bytes))
         }
-        "unpack" | "runtime-unpack" => value["path"] == input["destination"] && identity(&value["identity"]),
+        "unpack" | "runtime-unpack" => {
+            value["path"] == input["destination"] && identity(&value["identity"])
+        }
         _ => false,
     })
 }
@@ -446,9 +536,14 @@ mod tests {
     #[test]
     fn first_seed_is_named_from_the_verified_guest_commit_and_read_back() {
         let head = "b".repeat(40);
-        let verified = step("read-guest-git", "git.worktree.read", Some(json!({"head": head}).to_string()));
+        let verified = step(
+            "read-guest-git",
+            "git.worktree.read",
+            Some(json!({"head": head}).to_string()),
+        );
         let order = step("create-first-seed", "incus.snapshot.ensure", None);
-        let mut spec = json!({"migrate":"seed-create","input":{"project":"copies","instance":"copy-1"}});
+        let mut spec =
+            json!({"migrate":"seed-create","input":{"project":"copies","instance":"copy-1"}});
         resolve(&order, &mut spec, &[verified]).unwrap();
         let name = format!("seed-{head}");
         assert_eq!(spec["input"]["name"], name);

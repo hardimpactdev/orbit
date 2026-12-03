@@ -16,7 +16,7 @@ The paired workflow seeds the Gateway with Plausible v3.2.0 metadata and starts 
 
 ```bash
 ./stage <stock-commit> <candidate-commit> \
-  /home/agent/cargo-target/debug/orbit-gateway-laravel-rust-queue \
+  /home/agent/cargo-target/debug/orbit-gateway \
   /home/agent/cargo-target/debug/orbit-agent "$assets"
 ```
 

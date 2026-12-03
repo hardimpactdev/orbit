@@ -42,7 +42,7 @@ else
     export ORBIT_EXECUTOR_SIGNING_KEY="$( { tail -c 32 "$D/keys/gateway.der"; base64 -d "$D/keys/gateway.pub"; } | base64 -w0)"
     export ORBIT_RUST_CADDY_CONVERGE=true
     export ORBIT_RUST_FAMILIES=route ORBIT_RUST_SOCKET="$D/private/route.sock" ORBIT_RUST_ENGINE_SOCKET="$D/private/engine.sock"
-    export SPIKE_ROUTE_PHP_ROOT="$php_root" SPIKE_ROUTE_CADDY_CAPTURE="$B/candidate/spikes/laravel-rust-queue/bin/route-caddy-capture.php"
+    export SPIKE_ROUTE_PHP_ROOT="$php_root" SPIKE_ROUTE_CADDY_CAPTURE="$B/candidate/apps/gateway-rust/bin/route-caddy-capture.php"
     export SPIKE_NATIVE_DB="$D/native.sqlite" ORBIT_GATEWAY_CHECKOUT="$php_root"
 fi
 case "${1:-}" in

@@ -162,13 +162,22 @@ pub(crate) fn config_apply(
 }
 
 pub(crate) fn for_kind(kind: &str) -> bool {
-    matches!(kind, "route.create" | "route.destroy" | "route.update" | route_caddy::KIND | route_target_set::KIND)
+    matches!(
+        kind,
+        "route.create"
+            | "route.destroy"
+            | "route.update"
+            | route_caddy::KIND
+            | route_target_set::KIND
+    )
 }
 
 pub(crate) fn plan<'a>(kind: &str, input: &'a Value) -> Option<&'a Value> {
     match kind {
         "route.create" => input.get("route_create"),
-        "route.destroy" | "route.update" | route_caddy::KIND | route_target_set::KIND => Some(input),
+        "route.destroy" | "route.update" | route_caddy::KIND | route_target_set::KIND => {
+            Some(input)
+        }
         _ => None,
     }
 }

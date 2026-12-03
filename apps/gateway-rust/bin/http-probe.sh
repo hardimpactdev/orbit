@@ -12,7 +12,7 @@ export SPIKE_PHP_PORT=18410 SPIKE_HTTP_PORT=18411 SPIKE_HTTP_HOST=127.0.0.1
 . "$BASE/bin/env.sh"
 # A fresh 32-byte test key per run: the FrankenPHP worker builds Laravel's encrypter at boot (aes-256-cbc).
 export APP_KEY="base64:$(head -c 32 /dev/urandom | base64 -w0)"
-B=$HERE/target/release/orbit-gateway-laravel-rust-queue
+B=$HERE/target/release/orbit-gateway
 FRANKEN=$(dirname "$(readlink -f "$(command -v php)")")/frankenphp
 CHILDREN=()
 cleanup() { for p in "${CHILDREN[@]}"; do kill "$p" 2>/dev/null; done; wait 2>/dev/null; }

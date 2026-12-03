@@ -62,9 +62,7 @@ impl Scope {
         let gateway = PathBuf::from(std::env::var_os("SPIKE_ANALYTICS_DISABLE_GATEWAY")?)
             .canonicalize()
             .ok()?;
-        if self.database != database
-            || self.gateway.canonicalize().ok()? != gateway
-        {
+        if self.database != database || self.gateway.canonicalize().ok()? != gateway {
             return None;
         }
         let planner = gateway.join("bin/analytics-disable-r2-plan.php");

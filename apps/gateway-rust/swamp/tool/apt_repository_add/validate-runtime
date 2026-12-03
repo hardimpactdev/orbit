@@ -44,7 +44,7 @@ if [[ $owner == rust ]]; then
         sleep .1
     done
     step=worker-start
-    "$base/bin/orbit-gateway-laravel-rust-queue" engine:worker >"$ORBIT_HOME/rust.log" 2>&1 &
+    "$base/bin/orbit-gateway" engine:worker >"$ORBIT_HOME/rust.log" 2>&1 &
     worker=$!
     for attempt in {1..80}; do
         [[ ! -S $ORBIT_RUST_ENGINE_SOCKET ]] || break

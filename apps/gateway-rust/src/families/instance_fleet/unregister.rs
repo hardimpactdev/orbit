@@ -2,7 +2,11 @@
 use orbit_nats::machine::{NodeCapabilities, Outcome, Receipt};
 use serde_json::{Value, json};
 
-use super::{claim, end, gateway_db, incompatible, load, timestamp, node_steps::{send, Step, RESEND}};
+use super::{
+    claim, end, gateway_db, incompatible, load,
+    node_steps::{RESEND, Step, send},
+    timestamp,
+};
 use crate::engine::{node_id, node_report, now_ms, request_file};
 
 pub(super) const KIND: &str = "instance.unregister";
@@ -241,7 +245,13 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
     }
     tx.commit().await?;
     for (step, path) in ready {
-        send(id, &step, json!({"state": "absent", "path": path}), at + RESEND).await?;
+        send(
+            id,
+            &step,
+            json!({"state": "absent", "path": path}),
+            at + RESEND,
+        )
+        .await?;
     }
     Ok(())
 }

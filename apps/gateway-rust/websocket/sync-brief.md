@@ -66,12 +66,12 @@ Stock and spike Gateway config pin [orbit-reverb](https://github.com/hardimpactd
 | PHP scheduled closer | `apps/gateway/app/Jobs/WebSocket/CloseWebSocketOperations.php` | `cf237625915fd7fd5e432a50b5f1ef4188d7cd22` |
 | Stock Gateway lock | `apps/gateway/composer.lock` | `96b371bdba731d8f4192dd43984a08cbdebadd17` |
 | Spike Gateway lock | `apps/gateway/composer.lock` | `96b371bdba731d8f4192dd43984a08cbdebadd17` |
-| Spike Rust manifest | `spikes/laravel-rust-queue/Cargo.toml` | `f2b9608dd0a7a6ecc51c768ec5a66e94b335941b` |
-| Spike Rust lock | `spikes/laravel-rust-queue/Cargo.lock` | `f4c7a18e7345c97d640a8208fc10d4ffc72c4db6` |
-| Spike Rust ingress | `spikes/laravel-rust-queue/src/main.rs` | `98b254a01abeac430882e480aa04337960b99ee8` |
+| Spike Rust manifest | `apps/gateway-rust/Cargo.toml` | `f2b9608dd0a7a6ecc51c768ec5a66e94b335941b` |
+| Spike Rust lock | `apps/gateway-rust/Cargo.lock` | `f4c7a18e7345c97d640a8208fc10d4ffc72c4db6` |
+| Spike Rust ingress | `apps/gateway-rust/src/main.rs` | `98b254a01abeac430882e480aa04337960b99ee8` |
 | Spike PHP routing seam | `apps/gateway/app/Http/Middleware/RouteRustFamily.php` | `d7616db04bcca1d6ede71334bbb29b60c87fd88f` |
 | Spike notice precedent | `apps/gateway/app/Infrastructure/Engine/RustFirewallNotices.php` | `573b5cb803a1b24ae32c9928ff9e87717fc40e88` |
-| Spike Operation read | `spikes/laravel-rust-queue/src/operation_show.rs` | `50bd96524d3ccb2093b42fa216ab74a25be4c62d` |
+| Spike Operation read | `apps/gateway-rust/src/operation_show.rs` | `50bd96524d3ccb2093b42fa216ab74a25be4c62d` |
 | Spike Swamp artifact recipe | `apps/gateway/resources/machine-software/core.yaml` | `a480c233009aac357659f98062678969703760e7` |
 | Canonical renderer | `docs/flow.js` | `aba4257e38b09c1762fc8e9864c60f5c0c38d635` |
 | Renderer stylesheet | `docs/flow.css` | `1fb50120aae346f7a75ab594bd475f086f2c035f` |

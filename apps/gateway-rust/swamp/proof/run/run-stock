@@ -11,7 +11,7 @@ esac
 source /etc/orbit/instance
 [[ $ORBIT_INSTANCE == mig-conn-tasks && $ORBIT_NODE == beast ]]
 ref=$(git rev-parse "${2:-origin/main}^{commit}")
-proofs=spikes/laravel-rust-queue/swamp
+proofs=apps/gateway-rust/swamp
 workflow=${kind/./-}
 workflow=${workflow/_/-}-stock-php
 remote() { sudo -n incus exec nested-gateway -- runuser -u orbit -- "$@"; }

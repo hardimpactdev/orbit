@@ -6,9 +6,9 @@ Build the executor and the Rust Gateway worker serially from the candidate revis
 export CARGO_TARGET_DIR=/home/agent/cargo-target CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
 export PATH=/home/agent/.cargo/bin:$PATH
 cargo build --locked --manifest-path apps/agent/Cargo.toml -p orbit-agent
-cargo build --locked --manifest-path spikes/laravel-rust-queue/Cargo.toml
+cargo build --locked --manifest-path apps/gateway-rust/Cargo.toml
 
-stage=spikes/laravel-rust-queue/swamp/tool/apt_repository_add/nested/stage
+stage=apps/gateway-rust/swamp/tool/apt_repository_add/nested/stage
 for operation in cluster.router_set tool.apt_repository_add tool.apt_repository_remove tool.release; do
     "$stage" "$operation"
 done

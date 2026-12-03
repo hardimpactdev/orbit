@@ -9,8 +9,8 @@ PHP selects Rotate through `ORBIT_RUST_WEBSOCKET_ROTATE_SOCKET` after public acc
 Build the candidate with the locked manifest, one offline job, incremental builds disabled, and disk-backed Cargo target, scratch and XDG directories. The recorded build reused the warm btrfs release target. Stage the stock source first and use the pinned candidate executable for Rust.
 
 ```bash
-spikes/laravel-rust-queue/swamp/websocket-rotate-r2/stage stock
-spikes/laravel-rust-queue/swamp/websocket-rotate-r2/stage rust "$candidate_commit" "$candidate_executable"
+apps/gateway-rust/swamp/websocket-rotate-r2/stage stock
+apps/gateway-rust/swamp/websocket-rotate-r2/stage rust "$candidate_commit" "$candidate_executable"
 ```
 
 Staging uses the existing `orbit` Swamp identity on `nested-gateway` and creates a separate repository in `/home/orbit/wrr2`. From that directory's `repo`, validate and run the native workflow with one unique fixture name per leg.

@@ -5,7 +5,7 @@ here=$(cd -- "$(dirname -- "$0")" && pwd)
 repo=$(git -C "$here" rev-parse --show-toplevel)
 archive=$(realpath -- "${1:?Supply the NATS 2.15.2 Linux amd64 release archive}")
 executor=$(realpath -- "${2:-/home/agent/cargo-target/debug/orbit-executor}")
-worker=$(realpath -- "${3:-/home/agent/cargo-target/debug/orbit-gateway-laravel-rust-queue}")
+worker=$(realpath -- "${3:-/home/agent/cargo-target/debug/orbit-gateway}")
 [[ $(sha256sum <"$archive" | cut -d' ' -f1) == 67cb8e10bc6f0c4b47f75a728529a20953dbae2a4f9a4a52ae8517d65ae303ff ]]
 [[ -x $executor && -x $worker ]]
 incus() { sudo -n /usr/bin/incus --force-local "$@"; }

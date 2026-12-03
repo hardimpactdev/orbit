@@ -5,7 +5,7 @@ source_name=${2:?staged Route bundle name}
 binary=$(realpath "${3:?current Rust Gateway executable}")
 [[ $name =~ ^[a-z0-9][a-z0-9-]{0,26}$ && $source_name =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]]
 checkout=$(git rev-parse --show-toplevel)
-swamp="$checkout/spikes/laravel-rust-queue/swamp"
+swamp="$checkout/apps/gateway-rust/swamp"
 bundle="/home/orbit/$name"
 run() {
     incus exec nested-gateway -- runuser -u orbit -- env HOME=/home/orbit \

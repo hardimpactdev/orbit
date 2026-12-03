@@ -10,7 +10,7 @@ openssl req -x509 -newkey rsa:4096 -nodes -days 1 -subj /CN=ConvergeProofCA \
     -addext 'basicConstraints=critical,CA:TRUE' -out "$ORBIT_HOME/ca/root.pem" -keyout "$base/converge-ca.key" >"$base/converge-ca.log" 2>&1
 digest_dir="/tmp/orbit-ansible-$(cat /proc/sys/kernel/random/uuid)"
 mkdir -m 0700 "$digest_dir"
-script="$base/source/spikes/laravel-rust-queue/swamp/node/converge/phase-digests.ts"
+script="$base/source/apps/gateway-rust/swamp/node/converge/phase-digests.ts"
 php "$base/digests.php" intent "$base" | deno run --cached-only --quiet \
     --allow-read="$ORBIT_NODE_CONVERGE_BUNDLE,$digest_dir" --allow-write="$digest_dir" \
     "$script" "$ORBIT_NODE_CONVERGE_BUNDLE" "$digest_dir" >"$base/digests.log" 2>&1

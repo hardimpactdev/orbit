@@ -743,21 +743,34 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_create_payload_does_not_echo_credential_material() {
-        use laravel::axum::{body::{Body, to_bytes}, extract::FromRequest, http::Request};
+        use laravel::axum::{
+            body::{Body, to_bytes},
+            extract::FromRequest,
+            http::Request,
+        };
 
         let request = Request::builder()
             .header("content-type", "application/json")
-            .body(Body::from(r#"{"prepared_app":{"secret_ciphertext":"private-material"}}"#))
+            .body(Body::from(
+                r#"{"prepared_app":{"secret_ciphertext":"private-material"}}"#,
+            ))
             .unwrap();
         let rejection = laravel::axum::Json::<CreateRequest>::from_request(request, &()).await;
         assert!(rejection.is_err());
         let reply = create(
-            Extension(PhpIngress { fingerprint: None, swamp: None }),
+            Extension(PhpIngress {
+                fingerprint: None,
+                swamp: None,
+            }),
             HeaderMap::new(),
             rejection,
-        ).await;
+        )
+        .await;
         assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
         let body = to_bytes(reply.into_body(), 4096).await.unwrap();
-        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"error":{"code":"gateway.unhandled"}}));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"error":{"code":"gateway.unhandled"}})
+        );
     }
 }

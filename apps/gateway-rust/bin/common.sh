@@ -8,7 +8,7 @@ export DB_DATABASE=$ROOT/gateway.sqlite
 . "$BASE/bin/env.sh"
 export REDIS_URL=redis://127.0.0.1:$PORT REDIS_DB=2
 export ORBIT_RELEASE_ALERT_WEBHOOK_URL=http://127.0.0.1:$HOOK_PORT/hook ORBIT_RELEASE_ALERT_WEBHOOK_SECRET=spike-secret
-export SPIKE_NATIVE_BIN=${SPIKE_NATIVE_BIN:-$HERE/target/release/orbit-gateway-laravel-rust-queue}
+export SPIKE_NATIVE_BIN=${SPIKE_NATIVE_BIN:-$HERE/target/release/orbit-gateway}
 export SPIKE_PRODUCER_LOG=$ROOT/producer.log
 B=$SPIKE_NATIVE_BIN
 Q='queues:{orbit-alerts}'

@@ -9,8 +9,8 @@ PHP selects Create with `ORBIT_RUST_WEBSOCKET_CREATE_SOCKET` after public access
 Build the candidate with the locked manifest, one job, incremental builds disabled, and Cargo target, scratch and XDG directories on disk under `/home/agent`. Stage stock first and use the exact candidate executable for Rust.
 
 ```bash
-spikes/laravel-rust-queue/swamp/websocket-create-r2/stage stock
-spikes/laravel-rust-queue/swamp/websocket-create-r2/stage rust "$candidate_commit" "$candidate_executable"
+apps/gateway-rust/swamp/websocket-create-r2/stage stock
+apps/gateway-rust/swamp/websocket-create-r2/stage rust "$candidate_commit" "$candidate_executable"
 ```
 
 Staging uses the existing `orbit` Swamp identity on `nested-gateway` and creates a separate repository in `/home/orbit/wcr2`. From that directory's `repo`, validate and then run the native workflow with one unique fixture name per leg.

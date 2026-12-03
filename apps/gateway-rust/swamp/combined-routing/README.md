@@ -43,7 +43,7 @@ The subsequent [dashboard proof](../dashboard-routing/dashboard-evidence.json) c
 Check out the pinned candidate on 4225. Run the two stage scripts from the checkout root. The first builds the release and creates a new native repository. The second stages the same binary and PHP tree for both firewall runs. It rewrites only the workflow bundle paths.
 
 ```bash
-s=spikes/laravel-rust-queue/swamp
+s=apps/gateway-rust/swamp
 "$s/activity-routing/stage" HEAD /tmp/paired-gateway-build
 "$s/combined-routing/stage-firewall"
 ```

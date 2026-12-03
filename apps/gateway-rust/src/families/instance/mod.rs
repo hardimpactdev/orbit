@@ -55,5 +55,10 @@ pub(super) const ENGINE_HANDLERS: &[EngineHandler] = &[
     handler!("instance.rollback", rollback),
     handler!("instance.server_switch", server_switch),
     handler!("instance.start", start),
-    seed_copy::HANDLER, clone::HANDLER, create::HANDLER, migrate::HANDLER, restore::HANDLER, transfer::HANDLER,
+    seed_copy::HANDLER,
+    clone::HANDLER,
+    create::HANDLER,
+    migrate::HANDLER,
+    restore::HANDLER,
+    transfer::HANDLER,
 ];

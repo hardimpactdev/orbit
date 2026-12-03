@@ -319,9 +319,9 @@ it('names in the registry only shipped workflows and checked-in opt-in providers
     $root = dirname(base_path(), 2);
     $shipped = glob($root.'/swamp/workflows/*.yaml') ?: [];
     $providers = [
-        $root.'/spikes/laravel-rust-queue/swamp/process/install_instance_definitions/operation-instance-register-rust-member.yaml',
-        $root.'/spikes/laravel-rust-queue/swamp/tasks/publish/provider.yaml',
-        $root.'/spikes/laravel-rust-queue/swamp/tasks/dependency_merge/provider.yaml',
+        $root.'/apps/gateway-rust/swamp/process/install_instance_definitions/operation-instance-register-rust-member.yaml',
+        $root.'/apps/gateway-rust/swamp/tasks/publish/provider.yaml',
+        $root.'/apps/gateway-rust/swamp/tasks/dependency_merge/provider.yaml',
     ];
     $names = collect([...$shipped, ...$providers])
         ->map(static fn (string $file): ?string => preg_match('/^name: "?([a-z0-9_.-]+)"?$/m', (string) file_get_contents($file), $match) === 1 ? $match[1] : null)->all();

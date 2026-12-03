@@ -4,7 +4,7 @@ B=/home/orbit/ru-ad0d0fd9
 rev=bf119550fa7be8ff9ec9b6fc23ed2b74248d39eb
 bin=/tmp/route-r2-combined-bridge/gateway
 sum=2f5209aee69884046cbc2d73675711fc7ac7929ea3576f8e88d658723a9722b9
-guard=spikes/laravel-rust-queue/bin/route-update-current.php
+guard=apps/gateway-rust/bin/route-update-current.php
 run() { incus exec nested-gateway -- runuser -u orbit -- "$@"; }
 test "$(git rev-parse "$rev:$guard")" = 8cd7bc284ac10512fdfb1e0d59bb399d35d6e25f
 echo "$sum  $bin" | sha256sum --check
@@ -14,6 +14,6 @@ run bash -ec 'test -d "$1/candidate/apps/gateway/vendor" || cp -a --reflink=auto
 run bash -ec 'cat >"$1"; chmod 700 "$1"' _ "$B/rust-gateway" <"$bin"
 echo "$sum  $B/rust-gateway" | run sha256sum --check
 echo "$rev" | run tee "$B/candidate/source.rev"
-S=spikes/laravel-rust-queue/swamp/route-update
+S=apps/gateway-rust/swamp/route-update
 tar -C "$S" -cf - gateway observe workflow-route-update-private-hostname-serves-app.yaml | run tar -C "$B" -xf -
 run cp "$B/workflow-route-update-private-hostname-serves-app.yaml" "$B/repo/workflows/"

@@ -5,8 +5,8 @@ covers:
   - apps/agent/{crates/orbit-nats/**,crates/executor-core/**,crates/executor/**,crates/instance/**,crates/host/**,crates/power/**,crates/firewall/**,crates/route/**,clippy.toml,contract/fixtures/{executor-order,executor-instance-work-read}.json}
   - apps/gateway/app/{Domain/Nodes/NodeExecutorInput.php,Domain/Executor/**,Infrastructure/Executor/**,Console/Commands/ExecutorParityCommand.php}
   - tools/swamp-proof-guest/executor-order.php
-  - spikes/laravel-rust-queue/swamp/tool/apt_repository_add/{baseline.py,nested/bus.php}
-  - spikes/laravel-rust-queue/{src/families/instance_fleet/wake.rs,swamp/executor/gateway-parity/evidence/**}
+  - apps/gateway-rust/swamp/tool/apt_repository_add/{baseline.py,nested/bus.php}
+  - apps/gateway-rust/{src/families/instance_fleet/wake.rs,swamp/executor/gateway-parity/evidence/**}
   - bin/check-executor-actions
   - swamp/ansible/tasks/node-executor.yml
 ---

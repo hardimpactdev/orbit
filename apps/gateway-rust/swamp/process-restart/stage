@@ -7,7 +7,7 @@ A=/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts
 stock=0517c52bf0120bfbaa7bc8259ae76aa00abf86a4
 base=93d2fd3d9c4c73e0dfea48a8f6c538faf63f726f
 chart=8fe333d415345ce061f24a4b76dbd7d0d1609a81
-chart_path=spikes/laravel-rust-queue/process-control/restart-r2.mmd
+chart_path=apps/gateway-rust/process-control/restart-r2.mmd
 chart_blob=1115cb420c0e14d10c3f6dfc72cc2c384286f992
 here=$(cd "$(dirname "$0")" && pwd)
 remote() { sudo -n incus exec nested-gateway -- runuser -u orbit -- "$@"; }

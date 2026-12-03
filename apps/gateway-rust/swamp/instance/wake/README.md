@@ -3,7 +3,7 @@
 Run the proof from the outer development Instance.
 
 ```bash
-spikes/laravel-rust-queue/swamp/instance/sleep/run-stock wake
+apps/gateway-rust/swamp/instance/sleep/run-stock wake
 ```
 
 The shared fixture submits and polls a real signed Sleep during setup. It requires the same guest to be frozen with the marker present before submitting the keyed Wake. The observer checks the original Wake Operation and its signed receipt, fence release, and delivery of the queued follow-up. It uses the trusted HTTPS Route after the marker is gone to read a response from the resumed guest. [Workflow](proof.yaml) · [Fixture and teardown](../sleep/README.md)
@@ -21,7 +21,7 @@ For stopped recovery, run the two owners serially with the same committed Gatewa
 ```bash
 export MIG_POWER_GATEWAY_REVISION="$(git rev-parse HEAD)"
 export MIG_POWER_EXECUTOR=/path/to/orbit-executor
-export MIG_POWER_RUST=/path/to/orbit-gateway-laravel-rust-queue
+export MIG_POWER_RUST=/path/to/orbit-gateway
 export MIG_POWER_NATS=/path/to/nats-server
 ../sleep/run-stock wake-stopped php
 ../sleep/run-stock wake-stopped rust

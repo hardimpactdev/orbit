@@ -1,6 +1,6 @@
-use orbit_nats::{ids::NodeId, subjects};
 #[cfg(test)]
 use orbit_nats::machine::Outcome;
+use orbit_nats::{ids::NodeId, subjects};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -111,17 +111,22 @@ impl Input {
     // Outcomes are correlated to these steps by the bound engine before projection.
     #[cfg(test)]
     pub(crate) fn result(&self, write: &Outcome, read: &Outcome) -> Option<Value> {
-        let Outcome::Output { stdout } = read else { return None };
+        let Outcome::Output { stdout } = read else {
+            return None;
+        };
         (matches!(write, Outcome::Applied { .. }) && self.verified_metadata(stdout))
             .then(|| self.ready_result())
     }
 
     pub(crate) fn verified_metadata(&self, stdout: &str) -> bool {
         let scope = &self.worker_known_hosts;
-        serde_json::from_str::<Value>(stdout).is_ok_and(|value| value == json!({
-            "state": "present", "type": "file", "sha256": self.intent.digest,
-            "uid": scope.uid, "gid": scope.gid, "mode": "0600",
-        }))
+        serde_json::from_str::<Value>(stdout).is_ok_and(|value| {
+            value
+                == json!({
+                    "state": "present", "type": "file", "sha256": self.intent.digest,
+                    "uid": scope.uid, "gid": scope.gid, "mode": "0600",
+                })
+        })
     }
 
     pub(crate) fn ready_result(&self) -> Value {
@@ -162,12 +167,15 @@ mod tests {
         assert_eq!(input.deadline(), 10000);
         assert!(input.blob(&read).is_err());
         assert_eq!(input.order_input(&read).unwrap(), json!({"path": PATH}));
-        assert_eq!(input.order_input(&write).unwrap(), json!({
-            "state": "file", "path": PATH,
-            "owner": {"user":"orbit", "group":"orbit", "mode":"0600"},
-            "from_sha256": sha256(b"old\n"),
-            "content": {"blob": {"sha256": digest}},
-        }));
+        assert_eq!(
+            input.order_input(&write).unwrap(),
+            json!({
+                "state": "file", "path": PATH,
+                "owner": {"user":"orbit", "group":"orbit", "mode":"0600"},
+                "from_sha256": sha256(b"old\n"),
+                "content": {"blob": {"sha256": digest}},
+            })
+        );
         write.target = "9".into();
         assert!(input.order_input(&write).is_err());
         write.target = "8".into();
@@ -181,12 +189,18 @@ mod tests {
         let applied = Outcome::Applied { changes: 0 };
         let exact = json!({"state":"present", "type":"file", "sha256":sha256(b""),
             "uid":1001, "gid":1002, "mode":"0600"});
-        let read = |metadata: &Value| Outcome::Output { stdout: metadata.to_string() };
+        let read = |metadata: &Value| Outcome::Output {
+            stdout: metadata.to_string(),
+        };
         assert_eq!(
             input.result(&applied, &read(&exact)),
             Some(json!({"known_hosts_ready":true, "digest":sha256(b"")}))
         );
-        assert!(input.result(&Outcome::failed("write_failed"), &read(&exact)).is_none());
+        assert!(
+            input
+                .result(&Outcome::failed("write_failed"), &read(&exact))
+                .is_none()
+        );
         for (field, wrong) in [
             ("state", json!("absent")),
             ("type", json!("symlink")),

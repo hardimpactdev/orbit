@@ -14,7 +14,7 @@ The baselines test stock Gateway contracts. The sync suite exercises the signed 
 
 ## Paired cancel proof
 
-From the repository root, run `spikes/laravel-rust-queue/swamp/tasks/cancel/run-native-pair STOCK_COMMIT CANDIDATE_COMMIT CANDIDATE_BINARY`. Use matching PHP lockfiles, a candidate binary built from the given commit, and a nested Gateway whose disposable Node can reach its WireGuard address on port 18468. The runner stages both trees as `orbit`, validates the workflow, and emits the source pins, run ID and sanitized comparison metrics. It disposes of the staged repository and both runtime fixtures. Each leg runs through PHP's authenticated HTTP entry point, and the assertions require Rust writer provenance on the candidate leg.
+From the repository root, run `apps/gateway-rust/swamp/tasks/cancel/run-native-pair STOCK_COMMIT CANDIDATE_COMMIT CANDIDATE_BINARY`. Use matching PHP lockfiles, a candidate binary built from the given commit, and a nested Gateway whose disposable Node can reach its WireGuard address on port 18468. The runner stages both trees as `orbit`, validates the workflow, and emits the source pins, run ID and sanitized comparison metrics. It disposes of the staged repository and both runtime fixtures. Each leg runs through PHP's authenticated HTTP entry point, and the assertions require Rust writer provenance on the candidate leg.
 
 The Rust leg configures `ORBIT_RUST_TASK_CANCEL_SOCKET` on both processes and pins the PHP store with `ORBIT_RUST_TASK_CANCEL_STORE` in `device:inode` form. Both processes run under the same account with the same canonical SQLite and `ORBIT_HOME` paths. The Gateway machine-bus subscriber claims abandoned batches under the Task's execution lock.
 
@@ -26,6 +26,6 @@ The workflow runs the stock PHP fixture suite and the Rust transition fixtures, 
 
 ## Provision and Cancel routing controls
 
-Run `spikes/laravel-rust-queue/swamp/tasks/provision/run-native-routing-control GATEWAY_COMMIT` from the repository root. This stages the pinned PHP Gateway and its matching dependencies on nested-gateway as `orbit`. Swamp runs the same authenticated start request with the Tasks socket unset and configured to an absent endpoint. Each leg starts Caddy and PHP-FPM on the nested WireGuard address on port 18469 with a fresh SQLite database.
+Run `apps/gateway-rust/swamp/tasks/provision/run-native-routing-control GATEWAY_COMMIT` from the repository root. This stages the pinned PHP Gateway and its matching dependencies on nested-gateway as `orbit`. Swamp runs the same authenticated start request with the Tasks socket unset and configured to an absent endpoint. Each leg starts Caddy and PHP-FPM on the nested WireGuard address on port 18469 with a fresh SQLite database.
 
 The configured leg also submits Cancel through `RouteRustFamily` and expects HTTP 503. Both legs check that no Operation or queued job exists and the group stays in Todo with no workspace. Provision admission stays in PHP and returns the same 422 placement error on both legs. [Run evidence](provision/evidence/routing-control.json)

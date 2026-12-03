@@ -6,13 +6,13 @@ source_rev=$(git rev-parse --verify "$1^{commit}")
 gateway_bin=$2 gateway_sha=$3 agent_bin=$4 agent_sha=$5
 [[ $gateway_sha =~ ^[0-9a-f]{64}$ && $agent_sha =~ ^[0-9a-f]{64}$ ]]
 printf '%s  %s\n' "$gateway_sha" "$gateway_bin" "$agent_sha" "$agent_bin" | sha256sum --check
-git diff --quiet "$source_rev" -- apps/gateway packages/php-sdk spikes/laravel-rust-queue
+git diff --quiet "$source_rev" -- apps/gateway packages/php-sdk apps/gateway-rust
 B=/home/orbit/ru-ad0d0fd9-r3
 run() { incus exec nested-gateway -- runuser -u orbit -- "$@"; }
 run test ! -e "$B"
-ROUTE_UPDATE_FIXTURE_ROOT="$B" bash spikes/laravel-rust-queue/swamp/route-update/stage
+ROUTE_UPDATE_FIXTURE_ROOT="$B" bash apps/gateway-rust/swamp/route-update/stage
 run mkdir -p "$B/candidate"
-guard=spikes/laravel-rust-queue/bin/route-update-current.php
+guard=apps/gateway-rust/bin/route-update-current.php
 git archive "$source_rev" apps/gateway packages/php-sdk "$guard" | run tar -C "$B/candidate" -xf -
 run cp -a --reflink=auto "$B/php/apps/gateway/vendor" "$B/candidate/apps/gateway/"
 run bash -ec 'cat >"$1"; chmod 700 "$1"' _ "$B/rust-gateway" <"$gateway_bin"

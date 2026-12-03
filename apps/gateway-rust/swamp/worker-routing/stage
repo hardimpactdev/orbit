@@ -3,7 +3,7 @@
 set -euo pipefail
 B=/home/orbit/fw-proof/worker-routing
 OLD=/home/orbit/fw-proof/bundles/int-78bce7ff1212
-S=spikes/laravel-rust-queue/swamp
+S=apps/gateway-rust/swamp
 run() { incus exec nested-gateway -- runuser -u orbit -- "$@"; }
 run mkdir -p "$B"
 run bash -ec 'export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
@@ -18,5 +18,5 @@ tar -C apps/gateway -cf - app/Actions/Operations/StartOperationAction.php app/Do
 tar -C "$S" -cf - routing/start fixture/{fx,fixtures.sql,holder.sh,lib.sh,target.sh} | run tar -C "$B" -xf -
 run chmod +x "$B"/{control,fx,manager,routing/start,fixture/fx}
 run python3 "$B/prepare.py" "$B"
-incus file push "${1:-/tmp/fw-worker-cargo/release/orbit-gateway-laravel-rust-queue}" "nested-gateway$B/rust-gateway.next" --mode 0755
+incus file push "${1:-/tmp/fw-worker-cargo/release/orbit-gateway}" "nested-gateway$B/rust-gateway.next" --mode 0755
 incus exec nested-gateway -- mv -f "$B/rust-gateway.next" "$B/rust-gateway"

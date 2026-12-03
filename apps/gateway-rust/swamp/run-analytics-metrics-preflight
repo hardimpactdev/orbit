@@ -12,7 +12,7 @@ cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 family=$1
 op=$2
 name="$family-${op//_/-}"
-root=spikes/laravel-rust-queue
+root=apps/gateway-rust
 remote() {
     incus exec nested-gateway -- runuser -u orbit -- env HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 "$@"
 }

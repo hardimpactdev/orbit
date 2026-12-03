@@ -5,7 +5,7 @@ The PHP and Rust legs use the same Gateway revision and separate databases, NATS
 Stage a fresh bundle from a successful Route stage and provide the current Rust Gateway executable.
 
 ```sh
-bash spikes/laravel-rust-queue/swamp/websocket/stage-parity core-ws-example core-rt-example /home/agent/cargo-target/debug/orbit-gateway-laravel-rust-queue
+bash apps/gateway-rust/swamp/websocket/stage-parity core-ws-example core-rt-example /home/agent/cargo-target/debug/orbit-gateway
 incus exec nested-gateway -- runuser -u orbit -- env HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key \
   bash -c 'cd "$1/repo"; exec swamp workflow run core-websocket-sync-paired --timeout 100 --input bundle="$1" --input fixture=ws-sync-example --json' _ /home/orbit/core-ws-example
 ```

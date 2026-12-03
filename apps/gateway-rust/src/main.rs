@@ -24,26 +24,26 @@ mod engine_worker;
 mod extension_read;
 mod extension_write;
 mod families;
-pub mod gateway_config;
-mod gateway_sqlite_file;
-mod gateway_sqlite_write;
 mod firewall;
 mod firewall_deny;
 mod firewall_desired;
-mod firewall_list;
 mod firewall_ingress;
-mod firewall_remove;
+mod firewall_list;
 mod firewall_notices;
+mod firewall_remove;
 mod firewall_swamp;
+pub mod gateway_config;
+mod gateway_sqlite_file;
+mod gateway_sqlite_write;
 mod mcp;
 mod operation_show;
 mod php_json;
 mod read_audit;
 mod route_create;
 mod route_destroy;
+mod route_engine;
 mod route_ingress;
 mod route_update;
-mod route_engine;
 mod sanitizer;
 mod task_cancel;
 mod unix_descriptor;
@@ -85,7 +85,8 @@ pub struct SendOperationOverdueAlert {
 /// SPIKE_GUARD_CRASH=after-claim:<origin> or after-send:<origin> aborts the worker process at that point, for probes.
 #[middleware]
 pub async fn once_per_origin(next: Next, request_id: String) -> laravel::Result<()> {
-    let guarded = std::env::var("SPIKE_ALERT_IDEMPOTENCY").as_deref() == Ok("1") && !request_id.is_empty();
+    let guarded =
+        std::env::var("SPIKE_ALERT_IDEMPOTENCY").as_deref() == Ok("1") && !request_id.is_empty();
     tracing::info!(request_id, guarded, "overdue alert attempt");
     // Probe instrumentation: a durable record of every attempt, written first, so a worker that dies still leaves one
     // (log lines can be lost with the process). Only when the probe created the table.
@@ -128,7 +129,10 @@ pub async fn once_per_origin(next: Next, request_id: String) -> laravel::Result<
             .bind(request_id.clone())
             .statement()
             .await?;
-        tracing::warn!(request_id, "overdue alert already claimed: this dispatch is skipped");
+        tracing::warn!(
+            request_id,
+            "overdue alert already claimed: this dispatch is skipped"
+        );
         return Ok(());
     }
     crash_point("after-claim", &request_id);
@@ -153,7 +157,13 @@ fn crash_point(point: &str, request_id: &str) {
 #[job(name = "orbit.operation_overdue_alert", queue = "orbit-alerts", tries = 1, timeout = 30.seconds())]
 impl SendOperationOverdueAlert {
     fn middleware(&self) -> once_per_origin {
-        once_per_origin(self.payload.get("request_id").and_then(Value::as_str).unwrap_or_default().to_owned())
+        once_per_origin(
+            self.payload
+                .get("request_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        )
     }
 
     /// OperationOverdueAlerts::send(): a running Activity row, the webhook, then the outcome on the row. As in PHP, a
@@ -178,11 +188,17 @@ impl SendOperationOverdueAlert {
 }
 
 fn now() -> String {
-    laravel::time::Timestamp::now().strftime("%Y-%m-%d %H:%M:%S").to_string()
+    laravel::time::Timestamp::now()
+        .strftime("%Y-%m-%d %H:%M:%S")
+        .to_string()
 }
 
 async fn record_running(payload: &Map<String, Value>) -> laravel::Result<Option<i64>> {
-    let request_id = payload.get("request_id").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let request_id = payload
+        .get("request_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
     let at = now();
     laravel::db::connection("gateway")?
         .query(
@@ -197,7 +213,11 @@ async fn record_running(payload: &Map<String, Value>) -> laravel::Result<Option<
         .await
 }
 
-async fn record_outcome(id: i64, mut payload: Map<String, Value>, receipt: Value) -> laravel::Result<()> {
+async fn record_outcome(
+    id: i64,
+    mut payload: Map<String, Value>,
+    receipt: Value,
+) -> laravel::Result<()> {
     let failed = receipt["outcome"] == "failed";
     payload.insert("webhook".into(), receipt);
     laravel::db::connection("gateway")?
@@ -214,12 +234,19 @@ async fn record_outcome(id: i64, mut payload: Map<String, Value>, receipt: Value
 
 /// HttpReleaseAlertWebhook::send() → ReleaseAlertStep::toArray(): HMAC-SHA256 over "<timestamp>.<body>", 10 s.
 async fn send(payload: &Map<String, Value>) -> Value {
-    let (Ok(url), Ok(secret)) = (std::env::var("ORBIT_RELEASE_ALERT_WEBHOOK_URL"), std::env::var("ORBIT_RELEASE_ALERT_WEBHOOK_SECRET")) else {
+    let (Ok(url), Ok(secret)) = (
+        std::env::var("ORBIT_RELEASE_ALERT_WEBHOOK_URL"),
+        std::env::var("ORBIT_RELEASE_ALERT_WEBHOOK_SECRET"),
+    ) else {
         return json!({"outcome": "skipped", "reason": "not_configured"});
     };
-    let Ok(body) = serde_json::to_string(payload) else { return json!({"outcome": "failed", "reason": "error"}) };
+    let Ok(body) = serde_json::to_string(payload) else {
+        return json!({"outcome": "failed", "reason": "error"});
+    };
     let timestamp = laravel::time::Timestamp::now().as_second().to_string();
-    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret.as_bytes()) else { return json!({"outcome": "failed", "reason": "error"}) };
+    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret.as_bytes()) else {
+        return json!({"outcome": "failed", "reason": "error"});
+    };
     mac.update(format!("{timestamp}.{body}").as_bytes());
     let signature = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
     let sent = laravel::http::client::post(url)
@@ -231,7 +258,9 @@ async fn send(payload: &Map<String, Value>) -> Value {
         .await;
     match sent {
         Ok(response) if response.successful() => json!({"outcome": "done"}),
-        Ok(response) => json!({"outcome": "failed", "reason": "rejected", "http_status": response.status().as_u16()}),
+        Ok(response) => {
+            json!({"outcome": "failed", "reason": "rejected", "http_status": response.status().as_u16()})
+        }
         Err(_) => json!({"outcome": "failed", "reason": "unreachable"}),
     }
 }
@@ -245,7 +274,9 @@ struct DispatchAlert;
 impl DispatchAlert {
     async fn handle(self, console: &mut Console) -> laravel::Result<()> {
         let mut input = String::new();
-        std::io::stdin().read_to_string(&mut input).map_err(|e| laravel::abort_with(400, e.to_string()))?;
+        std::io::stdin()
+            .read_to_string(&mut input)
+            .map_err(|e| laravel::abort_with(400, e.to_string()))?;
         let Ok(Value::Object(payload)) = serde_json::from_str::<Value>(&input) else {
             return Err(laravel::abort_with(400, "stdin must hold one JSON object"));
         };
@@ -294,11 +325,20 @@ async fn next_line(
         return NextLine::Closed;
     }
     let mut line = Vec::new();
-    match tokio::time::timeout(LINE_TIMEOUT, reader.take(MAX_LINE + 1).read_until(b'\n', &mut line)).await {
+    match tokio::time::timeout(
+        LINE_TIMEOUT,
+        reader.take(MAX_LINE + 1).read_until(b'\n', &mut line),
+    )
+    .await
+    {
         Err(_) => NextLine::Refused("err request line not complete within 5 s\n"),
         Ok(Err(_)) => NextLine::Closed,
         Ok(Ok(_)) if line.last() != Some(&b'\n') => {
-            if line.len() as u64 > MAX_LINE { NextLine::Refused("err request line longer than 64 KiB\n") } else { NextLine::Closed }
+            if line.len() as u64 > MAX_LINE {
+                NextLine::Refused("err request line longer than 64 KiB\n")
+            } else {
+                NextLine::Closed
+            }
         }
         Ok(Ok(_)) => NextLine::Line(line),
     }
@@ -310,14 +350,23 @@ impl ServeAlerts {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
         let fail = |e: std::io::Error| laravel::abort_with(500, e.to_string());
-        let dir = self.socket.parent().ok_or_else(|| laravel::abort_with(400, "socket has no directory"))?;
+        let dir = self
+            .socket
+            .parent()
+            .ok_or_else(|| laravel::abort_with(400, "socket has no directory"))?;
         if std::fs::metadata(dir).map_err(fail)?.permissions().mode() & 0o077 != 0 {
-            return Err(laravel::abort_with(400, "the socket directory must not be group or world accessible"));
+            return Err(laravel::abort_with(
+                400,
+                "the socket directory must not be group or world accessible",
+            ));
         }
         // bind() refuses an existing path (EADDRINUSE): nothing already there is removed or replaced.
-        let listener = tokio::net::UnixListener::bind(&self.socket)
-            .map_err(|e| laravel::abort_with(409, format!("cannot bind {}: {e}", self.socket.display())))?;
-        let ours = std::fs::symlink_metadata(&self.socket).map(|m| (m.dev(), m.ino())).map_err(fail)?;
+        let listener = tokio::net::UnixListener::bind(&self.socket).map_err(|e| {
+            laravel::abort_with(409, format!("cannot bind {}: {e}", self.socket.display()))
+        })?;
+        let ours = std::fs::symlink_metadata(&self.socket)
+            .map(|m| (m.dev(), m.ino()))
+            .map_err(fail)?;
         let result = self.serve(&listener, console).await;
         // Remove the path only while it is still the socket this process bound.
         if std::fs::symlink_metadata(&self.socket).is_ok_and(|m| (m.dev(), m.ino()) == ours) {
@@ -328,14 +377,20 @@ impl ServeAlerts {
 }
 
 impl ServeAlerts {
-    async fn serve(&self, listener: &tokio::net::UnixListener, console: &mut Console) -> laravel::Result<()> {
+    async fn serve(
+        &self,
+        listener: &tokio::net::UnixListener,
+        console: &mut Console,
+    ) -> laravel::Result<()> {
         use std::os::unix::fs::PermissionsExt as _;
         use tokio::io::AsyncWriteExt as _;
 
         let fail = |e: std::io::Error| laravel::abort_with(500, e.to_string());
-        std::fs::set_permissions(&self.socket, std::fs::Permissions::from_mode(0o600)).map_err(fail)?;
+        std::fs::set_permissions(&self.socket, std::fs::Permissions::from_mode(0o600))
+            .map_err(fail)?;
         console.info(format!("serving {}", self.socket.display()));
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(fail)?;
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .map_err(fail)?;
         loop {
             let stream = tokio::select! {
                 accepted = listener.accept() => accepted.map_err(fail)?.0,
@@ -353,10 +408,14 @@ impl ServeAlerts {
                         break;
                     }
                     NextLine::Line(line) => match serde_json::from_slice::<Value>(&line) {
-                        Ok(Value::Object(payload)) => match laravel::queue::dispatch(SendOperationOverdueAlert { payload }).await {
-                            Ok(_) => "ok\n".to_owned(),
-                            Err(e) => format!("err {}\n", e.to_string().replace('\n', " ")),
-                        },
+                        Ok(Value::Object(payload)) => {
+                            match laravel::queue::dispatch(SendOperationOverdueAlert { payload })
+                                .await
+                            {
+                                Ok(_) => "ok\n".to_owned(),
+                                Err(e) => format!("err {}\n", e.to_string().replace('\n', " ")),
+                            }
+                        }
                         _ => "err not a JSON object\n".to_owned(),
                     },
                 };
@@ -416,18 +475,24 @@ struct BusPublish {
 impl BusPublish {
     async fn handle(self, _console: &mut Console) -> laravel::Result<()> {
         let mut body = Vec::new();
-        std::io::stdin().read_to_end(&mut body).map_err(|e| laravel::abort_with(400, e.to_string()))?;
+        std::io::stdin()
+            .read_to_end(&mut body)
+            .map_err(|e| laravel::abort_with(400, e.to_string()))?;
         engine::publish_raw(self.subject, self.msg_id, body).await
     }
 }
 
 fn var(name: &str, default: &str) -> String {
-    std::env::var(name).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| default.to_owned())
+    std::env::var(name)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| default.to_owned())
 }
 
 fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("--version") {
-        let version = option_env!("ORBIT_RUST_GATEWAY_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+        let version =
+            option_env!("ORBIT_RUST_GATEWAY_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
         println!("{} {version}", env!("CARGO_PKG_NAME"));
         return ExitCode::SUCCESS;
     }
@@ -435,15 +500,23 @@ fn main() -> ExitCode {
     let database: u32 = var("REDIS_DB", "2").parse().unwrap_or(2);
     let gateway_db = var("DB_DATABASE", "gateway.sqlite");
     let native_db = var("SPIKE_NATIVE_DB", "native.sqlite");
-    let block_for: Option<i64> = std::env::var("SPIKE_BLOCK_FOR").ok().and_then(|v| v.parse().ok()).filter(|s| *s > 0);
+    let block_for: Option<i64> = std::env::var("SPIKE_BLOCK_FOR")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|s| *s > 0);
     let http_host = var("SPIKE_HTTP_HOST", "127.0.0.1");
     let http_port: u16 = var("SPIKE_HTTP_PORT", "18400").parse().unwrap_or(18400);
     let command = std::env::args().nth(1);
-    if let Some(exit) = command.as_deref().and_then(families::conn_tasks::proof::dispatch) {
+    if let Some(exit) = command
+        .as_deref()
+        .and_then(families::conn_tasks::proof::dispatch)
+    {
         return exit;
     }
-    let executor_proof_socket = std::env::var_os("SPIKE_EXECUTOR_PROOF_SOCKET").filter(|p| !p.is_empty());
-    let private_executor_proof = command.as_deref() == Some("serve") && executor_proof_socket.is_some();
+    let executor_proof_socket =
+        std::env::var_os("SPIKE_EXECUTOR_PROOF_SOCKET").filter(|p| !p.is_empty());
+    let private_executor_proof =
+        command.as_deref() == Some("serve") && executor_proof_socket.is_some();
     let worker = command.as_deref() == Some("engine:worker");
     let serving = command.as_deref() == Some("serve");
     let gateway_socket = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").filter(|p| !p.is_empty());
@@ -453,8 +526,10 @@ fn main() -> ExitCode {
     let firewall_socket = std::env::var_os("SPIKE_FIREWALL_SOCKET");
     let analytics_disable_socket = std::env::var_os("SPIKE_ANALYTICS_DISABLE_SOCKET");
     let vault_socket = std::env::var_os("SPIKE_VAULT_SOCKET");
-    let conn_socket = std::env::var_os("ORBIT_RUST_CONN_OPERATIONS_SOCKET").filter(|path| !path.is_empty());
-    let task_cancel_socket = std::env::var_os("ORBIT_RUST_TASK_CANCEL_SOCKET").filter(|p| !p.is_empty());
+    let conn_socket =
+        std::env::var_os("ORBIT_RUST_CONN_OPERATIONS_SOCKET").filter(|path| !path.is_empty());
+    let task_cancel_socket =
+        std::env::var_os("ORBIT_RUST_TASK_CANCEL_SOCKET").filter(|p| !p.is_empty());
     let private_task_cancel = serving && task_cancel_socket.is_some();
     let task_cancel_store = std::path::PathBuf::from(&gateway_db);
     let private_conn = serving && conn_socket.is_some();
@@ -463,9 +538,34 @@ fn main() -> ExitCode {
     let node_roles_socket = std::env::var_os("SPIKE_NODE_ROLES_SOCKET");
     let doctor_socket = std::env::var_os("SPIKE_DOCTOR_ROLE_SOCKET");
     let ci_socket = std::env::var_os("SPIKE_CI_RUNNERS_SOCKET");
-    let extension_socket = std::env::var_os("SPIKE_EXTENSION_READ_SOCKET").map(std::path::PathBuf::from);
-    let write_socket = std::env::var_os("SPIKE_EXTENSION_WRITE_SOCKET").map(std::path::PathBuf::from);
-    if serving && [managed_gateway, private_task_cancel, private_executor_proof, analytics_disable_socket.is_some(), vault_socket.is_some(), activity_socket.is_some(), firewall_socket.is_some(), instance_socket.is_some(), route_socket.is_some(), conn_socket.is_some(), websocket_socket.is_some(), node_roles_socket.is_some(), extension_socket.is_some(), doctor_socket.is_some(), ci_socket.is_some(), write_socket.is_some()].into_iter().filter(|enabled| *enabled).count() > 1 {
+    let extension_socket =
+        std::env::var_os("SPIKE_EXTENSION_READ_SOCKET").map(std::path::PathBuf::from);
+    let write_socket =
+        std::env::var_os("SPIKE_EXTENSION_WRITE_SOCKET").map(std::path::PathBuf::from);
+    if serving
+        && [
+            managed_gateway,
+            private_task_cancel,
+            private_executor_proof,
+            analytics_disable_socket.is_some(),
+            vault_socket.is_some(),
+            activity_socket.is_some(),
+            firewall_socket.is_some(),
+            instance_socket.is_some(),
+            route_socket.is_some(),
+            conn_socket.is_some(),
+            websocket_socket.is_some(),
+            node_roles_socket.is_some(),
+            extension_socket.is_some(),
+            doctor_socket.is_some(),
+            ci_socket.is_some(),
+            write_socket.is_some(),
+        ]
+        .into_iter()
+        .filter(|enabled| *enabled)
+        .count()
+            > 1
+    {
         eprintln!("configure one family socket per serve process");
         return ExitCode::FAILURE;
     }
@@ -475,8 +575,14 @@ fn main() -> ExitCode {
     let private_vault = serving && vault_socket.is_some();
     let private_route = serving && route_socket.is_some();
     let private_websocket = serving && websocket_socket.is_some();
-    if (private_websocket || managed_gateway) && ["APP_KEY", "APP_PREVIOUS_KEYS"].iter().any(|key| std::env::var_os(key).is_some()) {
-        eprintln!("WebSocket admission requires a process environment without Gateway encryption keys");
+    if (private_websocket || managed_gateway)
+        && ["APP_KEY", "APP_PREVIOUS_KEYS"]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some())
+    {
+        eprintln!(
+            "WebSocket admission requires a process environment without Gateway encryption keys"
+        );
         return ExitCode::FAILURE;
     }
     let private_node_roles = serving && node_roles_socket.is_some();
@@ -498,20 +604,43 @@ fn main() -> ExitCode {
         // allowed values. Pass only the Gateway's encryption settings and configure other services explicitly.
         .replace_env(encryption_env)
         .with_config(move |config, _| {
-            config.redis.add_connection("default", ConnectionConfig::new(redis).database(database));
+            config
+                .redis
+                .add_connection("default", ConnectionConfig::new(redis).database(database));
             let gateway = if private_extension {
                 use laravel::db::sqlx::sqlite::SqliteConnectOptions;
-                DatabaseConnection::sqlite(SqliteConnectOptions::new().filename(&gateway_db).read_only(true))
-            } else if private_write || private_conn || private_task_cancel || private_executor_proof || worker || managed_gateway {
-                use laravel::db::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
-                DatabaseConnection::sqlite(SqliteConnectOptions::new().filename(&gateway_db)
-                    .read_only(false).create_if_missing(false).journal_mode(SqliteJournalMode::Wal)
-                    .synchronous(SqliteSynchronous::Normal).busy_timeout(std::time::Duration::from_secs(5)))
+                DatabaseConnection::sqlite(
+                    SqliteConnectOptions::new()
+                        .filename(&gateway_db)
+                        .read_only(true),
+                )
+            } else if private_write
+                || private_conn
+                || private_task_cancel
+                || private_executor_proof
+                || worker
+                || managed_gateway
+            {
+                use laravel::db::sqlx::sqlite::{
+                    SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous,
+                };
+                DatabaseConnection::sqlite(
+                    SqliteConnectOptions::new()
+                        .filename(&gateway_db)
+                        .read_only(false)
+                        .create_if_missing(false)
+                        .journal_mode(SqliteJournalMode::Wal)
+                        .synchronous(SqliteSynchronous::Normal)
+                        .busy_timeout(std::time::Duration::from_secs(5)),
+                )
             } else {
                 DatabaseConnection::new(format!("sqlite://{gateway_db}"))
             };
             config.database.add_connection("gateway", gateway);
-            config.database.add_connection("native", DatabaseConnection::new(format!("sqlite://{native_db}?mode=rwc")));
+            config.database.add_connection(
+                "native",
+                DatabaseConnection::new(format!("sqlite://{native_db}?mode=rwc")),
+            );
             config.database.default = "native".into();
             config.queue.default = "redis".into();
             // SPIKE_BLOCK_FOR (seconds) makes idle workers BLPOP like the Gateway's queue (block_for 5); unset, they
@@ -521,9 +650,17 @@ fn main() -> ExitCode {
                 connection = connection.block_for(seconds.seconds());
             }
             config.queue.add_connection("redis", connection);
-            config.queue.failed = DatabaseFailedJobs::new().connection("native").table("rust_failed_jobs").into();
+            config.queue.failed = DatabaseFailedJobs::new()
+                .connection("native")
+                .table("rust_failed_jobs")
+                .into();
             // The read-audit sample window (src/read_audit.rs): the framework's database cache store, on the Gateway file.
-            config.cache.add_store("database", laravel::config::cache::DatabaseStore::new().connection("gateway").table("cache"));
+            config.cache.add_store(
+                "database",
+                laravel::config::cache::DatabaseStore::new()
+                    .connection("gateway")
+                    .table("cache"),
+            );
             config.cache.default = "database".into();
             // laravel-rust's TrustHosts answers 400 to any Host other than APP_URL's outside local/testing; trust
             // exactly the loopback address this server binds.
@@ -553,7 +690,10 @@ fn main() -> ExitCode {
                 families::core_ops::schedule_cron::start();
             }
             if managed_gateway {
-                activity_http::gateway_db()?.query("select id from operations where 0").select().await?;
+                activity_http::gateway_db()?
+                    .query("select id from operations where 0")
+                    .select()
+                    .await?;
             }
             if private_extension {
                 app.resolve::<extension_read::Reader>().await?;
@@ -572,12 +712,30 @@ fn main() -> ExitCode {
                     route.post("/engine/event", engine_worker::event);
                     route.post("/engine/receipt", engine_worker::receipt);
                     route.get("/engine/local-plans", engine_worker::local_plans);
-                    route.post("/engine/role-relocate/manifest", families::node_tool::role_relocate::worker::describe);
-                    route.post("/engine/instance-php-index/qualify", families::instance_fleet::instance_php_index::qualify);
-                    route.post("/engine/instance-restore-plan", families::instance::restore::plan);
-                    route.post("/engine/instance-clone-plan", families::instance::clone::plan);
-                    route.post("/engine/instance-create-plan", families::instance::create::plan);
-                    route.post("/engine/instance-transfer-preparation", families::instance::transfer::preparation_plan);
+                    route.post(
+                        "/engine/role-relocate/manifest",
+                        families::node_tool::role_relocate::worker::describe,
+                    );
+                    route.post(
+                        "/engine/instance-php-index/qualify",
+                        families::instance_fleet::instance_php_index::qualify,
+                    );
+                    route.post(
+                        "/engine/instance-restore-plan",
+                        families::instance::restore::plan,
+                    );
+                    route.post(
+                        "/engine/instance-clone-plan",
+                        families::instance::clone::plan,
+                    );
+                    route.post(
+                        "/engine/instance-create-plan",
+                        families::instance::create::plan,
+                    );
+                    route.post(
+                        "/engine/instance-transfer-preparation",
+                        families::instance::transfer::preparation_plan,
+                    );
                 });
                 families::core_ops::schedule_cron::register(routing);
                 families::conn_tasks::executor::register_private_routes(routing);
@@ -624,8 +782,14 @@ fn main() -> ExitCode {
             }
             if private_write {
                 routing.api(|route| {
-                    route.post("/v1/private/extensions/documents/enable", extension_write::enable_from_gateway);
-                    route.post("/v1/private/extensions/documents/disable", extension_write::disable_from_gateway);
+                    route.post(
+                        "/v1/private/extensions/documents/enable",
+                        extension_write::enable_from_gateway,
+                    );
+                    route.post(
+                        "/v1/private/extensions/documents/disable",
+                        extension_write::disable_from_gateway,
+                    );
                 });
                 return;
             }
@@ -689,7 +853,8 @@ fn main() -> ExitCode {
         );
     }
     if worker {
-        let Some(path) = std::env::var_os("ORBIT_RUST_ENGINE_SOCKET").filter(|p| !p.is_empty()) else {
+        let Some(path) = std::env::var_os("ORBIT_RUST_ENGINE_SOCKET").filter(|p| !p.is_empty())
+        else {
             eprintln!("engine:worker requires ORBIT_RUST_ENGINE_SOCKET");
             return ExitCode::FAILURE;
         };
@@ -697,10 +862,34 @@ fn main() -> ExitCode {
             eprintln!("engine:worker requires the authenticated bus user seed file");
             return ExitCode::FAILURE;
         }
-        return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path), false);
+        return firewall_ingress::serve(
+            app.try_create().map_err(std::io::Error::other),
+            std::path::Path::new(&path),
+            false,
+        );
     }
-    if serving && let Some(path) = gateway_socket.or(executor_proof_socket).or(analytics_disable_socket).or(vault_socket).or(activity_socket).or(firewall_socket).or(instance_socket).or(route_socket).or(conn_socket).or(websocket_socket).or(node_roles_socket).or(doctor_socket).or(ci_socket).or(extension_socket.map(std::path::PathBuf::into_os_string)).or(write_socket.map(std::path::PathBuf::into_os_string)) {
-        return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path), true);
+    if serving
+        && let Some(path) = gateway_socket
+            .or(executor_proof_socket)
+            .or(analytics_disable_socket)
+            .or(vault_socket)
+            .or(activity_socket)
+            .or(firewall_socket)
+            .or(instance_socket)
+            .or(route_socket)
+            .or(conn_socket)
+            .or(websocket_socket)
+            .or(node_roles_socket)
+            .or(doctor_socket)
+            .or(ci_socket)
+            .or(extension_socket.map(std::path::PathBuf::into_os_string))
+            .or(write_socket.map(std::path::PathBuf::into_os_string))
+    {
+        return firewall_ingress::serve(
+            app.try_create().map_err(std::io::Error::other),
+            std::path::Path::new(&path),
+            true,
+        );
     }
     app.run()
 }

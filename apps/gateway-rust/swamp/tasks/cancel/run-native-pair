@@ -5,7 +5,7 @@ stock=$(git rev-parse "${1:?stock commit required}^{commit}")
 candidate=$(git rev-parse "${2:?candidate commit required}^{commit}")
 binary=$(realpath "${3:?candidate executable required}")
 test -x "$binary"
-spike=spikes/laravel-rust-queue
+spike=apps/gateway-rust
 gateway=apps/gateway
 for path in app/Infrastructure/Tasks/RustTaskCancel.php resources/tasks/cancel-qualification.sql; do
     if ! git cat-file -e "$candidate:$gateway/$path"; then

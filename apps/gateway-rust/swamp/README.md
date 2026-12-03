@@ -1,6 +1,26 @@
-# Firewall family proofs
+# Rust Gateway Swamp proofs
 
-## Overview
+## CI coverage
+
+The hosted Rust Gateway release rehearsal runs the [artifact proof](release/README.md)
+in a clean Linux container. The hosted Swamp fixture lane tests required and optional
+service readiness. The [fleet selection file](../../../swamp/proof/selection.txt)
+routes changes in covered operation families to the repository's existing command
+cases. The fleet cases exercise the operation on the enrolled fixture; the standalone
+proofs below establish Rust ownership and PHP fallback on their staged setups.
+
+| Standalone proofs | Required setup |
+| --- | --- |
+| `workflows/`, `scenarios-*.yaml`, `firewall/` | The staged firewall fixture described below, with private JetStream, executor binaries, and privileged network, mount and PID namespaces. |
+| `activity-routing/`, `capability-routing/`, `combined-routing/`, `dashboard-routing/`, `legacy-routing/`, `routing/`, `supervisor-routing/`, `worker-routing/` | A staged PHP Gateway and Rust candidate, SQLite schema, authenticated bus and fixture-specific sockets and caller credentials. |
+| `service-packaging/`, `executor/`, `executor-power-proof/`, `executor-proof/`, `fleet/`, `host-control-wave4/`, `node/`, `worker-known-hosts-first-pin/` | A disposable nested fleet with installed services, enrolled nodes and privileged host operations. Individual recipes specify the node roles and staged artifacts. |
+| `ai_router/`, `analytics/`, `cluster/`, `conn/`, `database/`, `database_server/`, `database_user/`, `gateway/`, `instance/`, `instance-sleep/`, `metrics/`, `process/`, `process-restart/`, `process-start/`, `process-stop/`, `project/`, `proof/`, `route/`, `route-caddy-converge/`, `route-target-set/`, `route-update/`, `schedule/`, `schedule-enable/`, `tasks/`, `tool/`, `vault/`, `websocket/`, `websocket-*-r2/` | Run with the staging instructions beside each proof. These operation comparisons or provider workflows depend on seeded state, staged candidates or reference binaries, and in some cases credentials or nested services. |
+
+The reusable CI lanes do not provision those standalone environments. Historical
+design and evidence packets beside this directory retain their pinned source and
+artifact coordinates.
+
+## Firewall family overview
 
 The [public routing proof](routing/README.md) exercises the family through the ordinary PHP front controller. It covers backend selection, caller identity, MCP dispatch, the CLI, failures and switching back to PHP with work in flight. Its native run and binary are pinned separately from the family behavior suite below.
 
@@ -32,13 +52,13 @@ The integrated release passed 56 Rust tests and release Clippy with warnings den
 ## Work that can proceed in parallel
 
 - **Firewall.** The [public route proof](routing/README.md) covered the four actions through the ordinary Gateway. In the [worker rehearsal](worker-routing/README.md), PHP owned both durable subscribers on an authenticated bus. Rust recovered a queued firewall Operation and its redelivered receipt, PHP started a service during the outage, and PHP removed the firewall rule after rollback with Rust offline. Release preparation still includes the actual service packaging, supervisor and service identities. Inventory Nodes that rely on the PHP Swamp branch. For dashboards using push updates, PHP broadcasts Operation changes and firewall record changes when a websocket role is active. The Rust spike writes the database directly and has no corresponding broadcast. The proofs read terminal state through HTTP. [PHP firewall projection](../../../apps/gateway/app/Domain/Firewall/FirewallIntentProjection.php) · [Operation store](../../../apps/gateway/app/Domain/Operations/OperationStore.php) · [Rust worker](../src/engine.rs)
-- **Activity.** On the separate local branch `spike/activity-family-routing`, source `6776d0f503` passed native run `a530f5bd-f3d6-4c4e-9f1b-82c99330626d` against stock PHP. It checked the list and detail routes through public HTTP, both MCP paths and the unchanged CLI, including redaction, audit sampling, refusal and rollback. The 67 observations added zero Operations. The report and case manifest are under `spikes/laravel-rust-queue/swamp/activity-routing/` at evidence commit `22a10c1589`. The [combined release rehearsal](combined-routing/README.md) runs these checks alongside Firewall and exercises all four combinations of family settings in a mixed MCP batch.
+- **Activity.** On the separate local branch `spike/activity-family-routing`, source `6776d0f503` passed native run `a530f5bd-f3d6-4c4e-9f1b-82c99330626d` against stock PHP. It checked the list and detail routes through public HTTP, both MCP paths and the unchanged CLI, including redaction, audit sampling, refusal and rollback. The 67 observations added zero Operations. The report and case manifest are under `apps/gateway-rust/swamp/activity-routing/` at evidence commit `22a10c1589`. The [combined release rehearsal](combined-routing/README.md) runs these checks alongside Firewall and exercises all four combinations of family settings in a mixed MCP batch.
 - **Process and Schedule preparation.** Inventory the other routes in each family before choosing either for a switch. For Process, the start/stop/restart paths include strict systemd and Docker actions, receipt-bound locks and placements that select Swamp. For Schedule, enabling a native cron trigger, a development host timer and a timer inside a production release take different paths. Prepare fixtures for those branches and for executors missing a required capability. The PHP control in the firewall experiment exercises one Process path. Both families remain PHP-owned. [Process engine flow](../../../docs/cli/process/engine/start.mmd) · [Schedule engine flow](../../../docs/cli/schedule/engine/enable.mmd)
 
 ## A fresh fixture
 `fixture/stage-artifacts.sh` copies everything a fixture needs into `artifacts/` (git-ignored) and records its digests in
 `artifacts/manifest.json`. Nothing comes from the retired scripts.
-- **Binaries:** run `cargo build --release --locked` in each of `spikes/laravel-rust-queue`, `apps/agent` and `spikes/laravel-rust-queue/fixture-tools` before staging. The last build supplies the UFW fact reader. The manifest records the last commit of their sources as `binary_source_commit`.
+- **Binaries:** run `cargo build --release --locked` in each of `apps/gateway-rust`, `apps/agent` and `apps/gateway-rust/fixture-tools` before staging. The last build supplies the UFW fact reader. The manifest records the last commit of their sources as `binary_source_commit`.
 - **nats-server:** the Gateway's pinned release (`GatewayBus::Version`, v2.15.2), downloaded from
   `github.com/nats-io/nats-server/releases` and checked against `GatewayBus::Sha256`. It is passed in as
   `SPIKE_NATS_BIN`; the script refuses any other version.

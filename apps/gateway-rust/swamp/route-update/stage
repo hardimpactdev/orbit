@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 B=${ROUTE_UPDATE_FIXTURE_ROOT:-/home/orbit/ru-ad0d0fd9}
-S=spikes/laravel-rust-queue/swamp
+S=apps/gateway-rust/swamp
 run() { incus exec nested-gateway -- runuser -u orbit -- "$@"; }
 run mkdir -p "$B/fixture" "$B/php" "$B/runs" "$B/history" "$B/repo/workflows"
 run bash -ec 'test -d "$1/php/apps/gateway/vendor" || { mkdir -p "$1/php/apps/gateway"; cp -a --reflink=auto /home/orbit/fw-proof/routing-normal/php/apps/gateway/vendor "$1/php/apps/gateway/"; }' _ "$B"

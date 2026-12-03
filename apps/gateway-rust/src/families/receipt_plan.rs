@@ -2,13 +2,13 @@
 use serde_json::{Value, json};
 
 use super::conn_tasks::environment_restart as restart;
+use super::core_ops::analytics_enable;
 use super::core_ops::schedule_run;
 use super::fleet::{cli_converge, conn_server_rollout, rollout};
 use super::gateway::release;
-use super::core_ops::analytics_enable;
-use super::instance::{clone, create, migrate, restore};
 use super::instance::seed_copy;
 use super::instance::transfer;
+use super::instance::{clone, create, migrate, restore};
 
 use crate::{
     activity_http::gateway_db,
@@ -86,22 +86,24 @@ fn evidence(spec: &Value, stdout: &str) -> bool {
         return false;
     };
     let alternatives = spec["expect_one_of"].as_object();
-    let exact = (spec["expect"] == true && value.is_object()) || spec["expect"].as_object().is_some_and(|fields| {
-        fields.iter().all(|(key, expected)| {
-            if matches!(key.as_str(), "execute" | "execute_owner") {
-                let mask = if key == "execute_owner" { 0o100 } else { 0o111 };
-                return expected == true
-                    && value["mode"]
-                        .as_str()
-                        .and_then(|mode| u32::from_str_radix(mode, 8).ok())
-                        .is_some_and(|mode| mode & mask != 0);
-            }
-            value.get(key) == Some(expected)
+    let exact = (spec["expect"] == true && value.is_object())
+        || spec["expect"].as_object().is_some_and(|fields| {
+            fields.iter().all(|(key, expected)| {
+                if matches!(key.as_str(), "execute" | "execute_owner") {
+                    let mask = if key == "execute_owner" { 0o100 } else { 0o111 };
+                    return expected == true
+                        && value["mode"]
+                            .as_str()
+                            .and_then(|mode| u32::from_str_radix(mode, 8).ok())
+                            .is_some_and(|mode| mode & mask != 0);
+                }
+                value.get(key) == Some(expected)
+            })
         })
-    }) || (spec["expect"].as_array().is_some_and(Vec::is_empty)
-        && (alternatives.is_some_and(|fields| !fields.is_empty())
-            || spec["counter_required"].is_object()
-            || spec["counter_floor"].is_object()));
+        || (spec["expect"].as_array().is_some_and(Vec::is_empty)
+            && (alternatives.is_some_and(|fields| !fields.is_empty())
+                || spec["counter_required"].is_object()
+                || spec["counter_floor"].is_object()));
     exact
         && spec["counter_required"]
             .as_object()
@@ -323,7 +325,11 @@ fn bind_network_resources(
 
 fn prepare(spec: &Value, step: &StepRow, steps: &[StepRow]) -> laravel::Result<Option<Value>> {
     if spec["require_done"].as_array().is_some_and(|names| {
-        names.iter().any(|name| !steps.iter().any(|prior| prior.id < step.id && name == &prior.name && prior.status == "done"))
+        names.iter().any(|name| {
+            !steps
+                .iter()
+                .any(|prior| prior.id < step.id && name == &prior.name && prior.status == "done")
+        })
     }) {
         return Ok(None);
     }
@@ -363,9 +369,16 @@ fn prepare(spec: &Value, step: &StepRow, steps: &[StepRow]) -> laravel::Result<O
     let source = &spec["expect_from"];
     if !source.is_null() {
         let output = previous(steps, step, &source["step"])?;
-        let data = serde_json::from_str::<Value>(output).map_err(|_| engine::fail("engine.evidence_invalid"))?;
-        let key = source["field"].as_str().ok_or_else(|| engine::fail("engine.order_invalid"))?.to_owned();
-        let expected = data.get(&key).filter(|value| !value.is_null()).ok_or_else(|| engine::fail("engine.evidence_invalid"))?;
+        let data = serde_json::from_str::<Value>(output)
+            .map_err(|_| engine::fail("engine.evidence_invalid"))?;
+        let key = source["field"]
+            .as_str()
+            .ok_or_else(|| engine::fail("engine.order_invalid"))?
+            .to_owned();
+        let expected = data
+            .get(&key)
+            .filter(|value| !value.is_null())
+            .ok_or_else(|| engine::fail("engine.evidence_invalid"))?;
         spec["expect"][key] = expected.clone();
     }
     bind_network_resources(&mut spec, step, steps)?;
@@ -373,10 +386,17 @@ fn prepare(spec: &Value, step: &StepRow, steps: &[StepRow]) -> laravel::Result<O
 }
 
 fn delay_due(spec: &Value, step: &StepRow, steps: &[StepRow]) -> laravel::Result<Option<i64>> {
-    let Some(prior) = spec["delay_after"].as_str() else { return Ok(None) };
-    let done = steps.iter().find(|other| other.id < step.id && other.name == prior && other.status == "done")
-        .and_then(|other| other.done_ms).ok_or_else(|| engine::fail("engine.evidence_missing"))?;
-    let delay = spec["delay_ms"].as_i64().filter(|ms| (1..=300_000).contains(ms))
+    let Some(prior) = spec["delay_after"].as_str() else {
+        return Ok(None);
+    };
+    let done = steps
+        .iter()
+        .find(|other| other.id < step.id && other.name == prior && other.status == "done")
+        .and_then(|other| other.done_ms)
+        .ok_or_else(|| engine::fail("engine.evidence_missing"))?;
+    let delay = spec["delay_ms"]
+        .as_i64()
+        .filter(|ms| (1..=300_000).contains(ms))
         .ok_or_else(|| engine::fail("engine.order_invalid"))?;
     Ok(Some(done.saturating_add(delay)))
 }
@@ -386,8 +406,11 @@ fn cleanup_only(spec: &Value) -> bool {
 }
 
 fn skip_failed_conn_server_node(step: &StepRow, steps: &[StepRow], cleanup: bool) -> bool {
-    step.status == "pending" && !cleanup
-        && steps.iter().any(|other| other.node_id == step.node_id && other.status == "failed")
+    step.status == "pending"
+        && !cleanup
+        && steps
+            .iter()
+            .any(|other| other.node_id == step.node_id && other.status == "failed")
 }
 
 pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
@@ -448,24 +471,37 @@ pub(super) async fn advance_plan(
             let conn_rollout = row.kind == conn_server_rollout::KIND;
             let stop = timed_out
                 || row.cancel_requested_at.is_some()
-                || (!conn_rollout && steps.iter().any(|step| step.status == "failed" && step.optional == 0));
+                || (!conn_rollout
+                    && steps
+                        .iter()
+                        .any(|step| step.status == "failed" && step.optional == 0));
             let conn_restart = row.kind == restart::KIND;
             let seed = row.kind == seed_copy::KIND;
             let transferring = row.kind == transfer::KIND;
             let migrating = row.kind == migrate::KIND;
             let cloning = row.kind == clone::KIND;
             let creating = row.kind == create::KIND;
-            if seed && !stop && seed_copy::expand_release(&mut tx, &row, &steps, &mut state).await? {
+            if seed && !stop && seed_copy::expand_release(&mut tx, &row, &steps, &mut state).await?
+            {
                 engine::change(&mut tx, id, false, "state=?", vec![state]).await?;
                 tx.commit().await?;
                 continue;
             }
             let instance_finalize = row.kind == finalize::KIND;
             if instance_finalize
-                && let Some(index) = steps.iter().position(|step| finalize::skip_probe(&steps, step)) {
-                    engine::step_update(&mut tx, steps[index].id, "status='skipped', done_ms=?", vec![json!(now)]).await?;
-                    steps[index].status = "skipped".into();
-                }
+                && let Some(index) = steps
+                    .iter()
+                    .position(|step| finalize::skip_probe(&steps, step))
+            {
+                engine::step_update(
+                    &mut tx,
+                    steps[index].id,
+                    "status='skipped', done_ms=?",
+                    vec![json!(now)],
+                )
+                .await?;
+                steps[index].status = "skipped".into();
+            }
             let settled = if instance_finalize {
                 finalize::result(&steps)
             } else {
@@ -480,44 +516,63 @@ pub(super) async fn advance_plan(
                     return true;
                 }
                 if let Some(switch) = spec(step)["rollback_from"].as_str() {
-                    return steps.iter().any(|other| other.name == switch && other.first_order_expires_ms.is_some())
-                        && spec(step)["rollback_until"].as_str().is_some_and(|verified| {
-                            steps.iter().any(|other| other.name == verified && other.status != "done")
+                    return steps.iter().any(|other| {
+                        other.name == switch && other.first_order_expires_ms.is_some()
+                    }) && spec(step)["rollback_until"]
+                        .as_str()
+                        .is_some_and(|verified| {
+                            steps
+                                .iter()
+                                .any(|other| other.name == verified && other.status != "done")
                         });
                 }
                 (published_resource(&plan, spec(step), step, &steps)
                     || spec(step)["cleanup_after"].as_str().is_some_and(|parent| {
-                    steps.iter().any(|other| {
-                        other.name == parent
-                            && (other.status == "done"
-                                || (spec(step)["cleanup_published"] == true && other.first_order_expires_ms.is_some())
-                                || (spec(step)["cleanup_after_failed_write"] == true
-                                    && other.status == "failed"
-                                    && other.first_order_expires_ms.is_some()))
+                        steps.iter().any(|other| {
+                            other.name == parent
+                                && (other.status == "done"
+                                    || (spec(step)["cleanup_published"] == true
+                                        && other.first_order_expires_ms.is_some())
+                                    || (spec(step)["cleanup_after_failed_write"] == true
+                                        && other.status == "failed"
+                                        && other.first_order_expires_ms.is_some()))
+                        })
+                    }))
+                    && spec(step)["only_before"].as_str().is_none_or(|guard| {
+                        steps.iter().any(|other| {
+                            other.name == guard && other.first_order_expires_ms.is_none()
+                        })
                     })
-                })) && spec(step)["only_before"].as_str().is_none_or(|guard| {
-                    steps
-                        .iter()
-                        .any(|other| other.name == guard && other.first_order_expires_ms.is_none())
-                }) && spec(step)["before_cutover"].as_str().is_none_or(|guard| {
-                    steps.iter().any(|other| other.name == guard
-                        && (transferring && other.status != "done"
-                            || migrating && other.first_order_expires_ms.is_none()))
-                })
+                    && spec(step)["before_cutover"].as_str().is_none_or(|guard| {
+                        steps.iter().any(|other| {
+                            other.name == guard
+                                && (transferring && other.status != "done"
+                                    || migrating && other.first_order_expires_ms.is_none())
+                        })
+                    })
                     && (spec(step)["requires_route_restore"] != true
                         || transferring && transfer::route_restored(&steps)
                         || migrating && migrate::route_restored(&steps))
             };
             let waiting = steps.iter().find(|step| {
                 step.status == "sent"
-                    && (!stop || step.first_order_expires_ms.is_some() || cleanup(step) || transferring && transfer::is_local(step) || project_script(&row.kind, step))
+                    && (!stop
+                        || step.first_order_expires_ms.is_some()
+                        || cleanup(step)
+                        || transferring && transfer::is_local(step)
+                        || project_script(&row.kind, step))
             });
             if let Some(step) = waiting.filter(|step| transferring && transfer::is_local(step)) {
                 if stop {
                     if !transfer::relay_active(id) {
-                        receipt_bound::record(&mut tx, step, receipt_bound::Receipt::Failed {
-                            code: "instance.transfer_archive_stopped".into(),
-                        }).await?;
+                        receipt_bound::record(
+                            &mut tx,
+                            step,
+                            receipt_bound::Receipt::Failed {
+                                code: "instance.transfer_archive_stopped".into(),
+                            },
+                        )
+                        .await?;
                         tx.commit().await?;
                         continue;
                     }
@@ -532,13 +587,22 @@ pub(super) async fn advance_plan(
             }
             if let Some(step) = waiting.filter(|step| {
                 seed && step.first_order_expires_ms.is_some()
-                    && (stop || step.first_sent_ms.is_some_and(|first| now >= first + step.budget_ms))
+                    && (stop
+                        || step
+                            .first_sent_ms
+                            .is_some_and(|first| now >= first + step.budget_ms))
             }) {
                 // A delivered push may still be open. Keep the seed hold and ask PHP to
                 // consult the actual Node's journal again without issuing another order.
                 tx.commit().await?;
                 drop(_writer);
-                engine::schedule_deadline(id, &format!("reconcile-{}", step.name), step.sends, now + 10_000).await?;
+                engine::schedule_deadline(
+                    id,
+                    &format!("reconcile-{}", step.name),
+                    step.sends,
+                    now + 10_000,
+                )
+                .await?;
                 return Ok(());
             }
             let next = match waiting {
@@ -556,7 +620,9 @@ pub(super) async fn advance_plan(
                         && if stop {
                             cleanup(step)
                         } else {
-                            !cleanup_only(spec(step)) && spec(step)["rollback_from"].is_null() && spec(step)["before_cutover"].is_null()
+                            !cleanup_only(spec(step))
+                                && spec(step)["rollback_from"].is_null()
+                                && spec(step)["before_cutover"].is_null()
                                 && (!creating || spec(step)["cleanup_after"].is_null())
                         }
                 }),
@@ -578,7 +644,13 @@ pub(super) async fn advance_plan(
             }
             let work = if let Some(step) = next {
                 if conn_rollout && skip_failed_conn_server_node(step, &steps, cleanup(step)) {
-                    engine::step_update(&mut tx, step.id, "status='skipped', done_ms=?", vec![json!(now)]).await?;
+                    engine::step_update(
+                        &mut tx,
+                        step.id,
+                        "status='skipped', done_ms=?",
+                        vec![json!(now)],
+                    )
+                    .await?;
                     tx.commit().await?;
                     continue;
                 }
@@ -587,18 +659,22 @@ pub(super) async fn advance_plan(
                     continue;
                 }
                 let spec = spec(step);
-                let power = super::core_ops::container_schedule_power_plan(&row.kind, &row.input, &state)
-                    && step.name == "power-transition"
-                    && row.kind.strip_prefix("instance.") == Some(step.action.as_str())
-                    && row.lock_key.as_deref() == Some(format!("instance:{}", step.target).as_str())
-                    && spec["target"] == step.target;
+                let power =
+                    super::core_ops::container_schedule_power_plan(&row.kind, &row.input, &state)
+                        && step.name == "power-transition"
+                        && row.kind.strip_prefix("instance.") == Some(step.action.as_str())
+                        && row.lock_key.as_deref()
+                            == Some(format!("instance:{}", step.target).as_str())
+                        && spec["target"] == step.target;
                 if fleet_cli && !cli_converge::admit_node(&mut tx, &row, step, spec).await? {
                     tx.commit().await?;
                     continue;
                 }
                 let restore = row.kind == restore::KIND;
                 let local = analytics && step.node_id == 0;
-                let gateway = (analytics || restore || transferring || migrating || cloning || creating) && step.node_id == 0;
+                let gateway =
+                    (analytics || restore || transferring || migrating || cloning || creating)
+                        && step.node_id == 0;
                 if step.status == "pending"
                     && let Some(at) = spec["not_before_ms"].as_i64().filter(|at| *at > now)
                 {
@@ -608,8 +684,15 @@ pub(super) async fn advance_plan(
                     return engine::schedule_deadline(id, &step.name, 0, at).await;
                 }
                 if !(bound_step(&plan, step, gateway)
-                    || (planner.is_some() && spec["action"] == step.action && spec["node"] == step.node_id && step.target == target(spec, step.node_id) && spec["input"].is_object())
-                    || (power && spec["action"] == step.action && spec["node"] == step.node_id && spec["input"].is_object()))
+                    || (planner.is_some()
+                        && spec["action"] == step.action
+                        && spec["node"] == step.node_id
+                        && step.target == target(spec, step.node_id)
+                        && spec["input"].is_object())
+                    || (power
+                        && spec["action"] == step.action
+                        && spec["node"] == step.node_id
+                        && spec["input"].is_object()))
                 {
                     return Err(engine::fail("engine.order_invalid"));
                 }
@@ -657,9 +740,14 @@ pub(super) async fn advance_plan(
                 let Some(mut spec) = prepared else {
                     if step.status != "pending" {
                         return Err(engine::fail("engine.order_invalid"));
-
                     }
-                    engine::step_update(&mut tx, step.id, "status='skipped', done_ms=?", vec![json!(now)]).await?;
+                    engine::step_update(
+                        &mut tx,
+                        step.id,
+                        "status='skipped', done_ms=?",
+                        vec![json!(now)],
+                    )
+                    .await?;
                     tx.commit().await?;
                     continue;
                 };
@@ -671,8 +759,16 @@ pub(super) async fn advance_plan(
                         if step.first_order_expires_ms.is_some() {
                             return Err(error);
                         }
-                        engine::step_update(&mut tx, step.id, "status='failed', done_ms=?, error_code=?, resend_at_ms=null",
-                            vec![json!(now), json!("instance.migrate_checkout_binding_invalid")]).await?;
+                        engine::step_update(
+                            &mut tx,
+                            step.id,
+                            "status='failed', done_ms=?, error_code=?, resend_at_ms=null",
+                            vec![
+                                json!(now),
+                                json!("instance.migrate_checkout_binding_invalid"),
+                            ],
+                        )
+                        .await?;
                         tx.commit().await?;
                         continue;
                     }
@@ -703,10 +799,17 @@ pub(super) async fn advance_plan(
                     // A normal read can still answer after cancellation. Once restoration starts, that
                     // old attempt cannot prove the switched link or the new run.
                     for abandoned in steps.iter().filter(|candidate| {
-                        candidate.status == "sent" && candidate.first_order_expires_ms.is_none()
+                        candidate.status == "sent"
+                            && candidate.first_order_expires_ms.is_none()
                             && plan["steps"][&candidate.name]["rollback_from"].is_null()
                     }) {
-                        engine::step_update(&mut tx, abandoned.id, "status='skipped', done_ms=?", vec![json!(now)]).await?;
+                        engine::step_update(
+                            &mut tx,
+                            abandoned.id,
+                            "status='skipped', done_ms=?",
+                            vec![json!(now)],
+                        )
+                        .await?;
                     }
                 }
                 if row.kind == "node.remove" {
@@ -790,18 +893,28 @@ pub(super) async fn advance_plan(
                         vec![json!(step.name)],
                     )
                     .await?;
-                    let schedule_probe = (row.kind == schedule_run::KIND && step.action == "systemd.transient.exec.read").then_some((
-                        stop,
-                        state["engine"]["receipt_publication"]["expires_ms"].as_i64().is_some_and(|expiry| now >= expiry),
-                    ));
+                    let schedule_probe = (row.kind == schedule_run::KIND
+                        && step.action == "systemd.transient.exec.read")
+                        .then_some((
+                            stop,
+                            state["engine"]["receipt_publication"]["expires_ms"]
+                                .as_i64()
+                                .is_some_and(|expiry| now >= expiry),
+                        ));
                     let finalize_probe = instance_finalize
                         .then(|| finalize::probe_deadline(&steps, &step))
                         .flatten();
                     let external = project_script(&row.kind, &step);
-                    let context = (restore || cloning || creating || spec["transfer_preparation"].is_object()).then(|| {
-                        let input: Value = serde_json::from_str(&row.input).map_err(engine::fail)?;
+                    let context = (restore
+                        || cloning
+                        || creating
+                        || spec["transfer_preparation"].is_object())
+                    .then(|| {
+                        let input: Value =
+                            serde_json::from_str(&row.input).map_err(engine::fail)?;
                         Ok::<_, laravel::Error>((input, restore::outputs(&steps)))
-                    }).transpose()?;
+                    })
+                    .transpose()?;
                     Some((
                         step,
                         spec,
@@ -827,7 +940,10 @@ pub(super) async fn advance_plan(
                 });
                 if waiting.is_none() && (stop || completed || settled.is_some()) {
                     let failed = steps.iter().find(|step| {
-                        step.status == "failed" && spec(step)["ignore_failure"] != true && (!(fleet_rollout || instance_finalize || planner.is_some()) || step.optional == 0)
+                        step.status == "failed"
+                            && spec(step)["ignore_failure"] != true
+                            && (!(fleet_rollout || instance_finalize || planner.is_some())
+                                || step.optional == 0)
                     });
                     let mut planner_error = None;
                     if let Some(planner) = planner.filter(|_| !stop || rollback) {
@@ -857,7 +973,6 @@ pub(super) async fn advance_plan(
                                 state["engine"]["receipt_result"] = result;
                                 planner_error = Some(code);
                             }
-
                         }
                     }
                     state["engine"]["receipt_plan"]["steps"] = Value::Null;
@@ -884,7 +999,9 @@ pub(super) async fn advance_plan(
                         }
                     }
                     let retained_refusal = row.kind == release::KIND
-                        && !stop && completed && release::refusal(&row, &steps);
+                        && !stop
+                        && completed
+                        && release::refusal(&row, &steps);
                     state["engine"]["receipt_outcome"] = json!({
                         "status": if timed_out { "failed" }
                             else if row.cancel_requested_at.is_some() { "cancelled" }
@@ -899,18 +1016,26 @@ pub(super) async fn advance_plan(
                         state["engine"]["receipt_outcome"]["error_code"] = json!(code);
                     }
                     if cloning && state["engine"]["receipt_outcome"]["status"] == "succeeded" {
-                        let input: Value = serde_json::from_str(&row.input).map_err(engine::fail)?;
-                        state["engine"]["receipt_outcome"]["result"] = clone::report(&input, &restore::outputs(&steps))?;
+                        let input: Value =
+                            serde_json::from_str(&row.input).map_err(engine::fail)?;
+                        state["engine"]["receipt_outcome"]["result"] =
+                            clone::report(&input, &restore::outputs(&steps))?;
                     }
                     if creating && state["engine"]["receipt_outcome"]["status"] == "succeeded" {
-                        let input: Value = serde_json::from_str(&row.input).map_err(engine::fail)?;
-                        state["engine"]["receipt_outcome"]["result"] = create::report(&input, &restore::outputs(&steps))?;
+                        let input: Value =
+                            serde_json::from_str(&row.input).map_err(engine::fail)?;
+                        state["engine"]["receipt_outcome"]["result"] =
+                            create::report(&input, &restore::outputs(&steps))?;
                     }
                     if migrating {
-                        let input: Value = serde_json::from_str(&row.input).map_err(engine::fail)?;
+                        let input: Value =
+                            serde_json::from_str(&row.input).map_err(engine::fail)?;
                         let success = state["engine"]["receipt_outcome"]["status"] == "succeeded";
-                        let node = input["node_id"].as_i64().ok_or_else(|| engine::fail("instance.migrate_checkout_binding_invalid"))?;
-                        state["engine"]["receipt_outcome"]["result"] = migrate::report(&input, &steps, success, node)?;
+                        let node = input["node_id"].as_i64().ok_or_else(|| {
+                            engine::fail("instance.migrate_checkout_binding_invalid")
+                        })?;
+                        state["engine"]["receipt_outcome"]["result"] =
+                            migrate::report(&input, &steps, success, node)?;
                     }
                     if seed {
                         state["engine"]["receipt_outcome"]["targets"] =
@@ -930,14 +1055,30 @@ pub(super) async fn advance_plan(
             tx.commit().await?;
             work
         };
-        let Some((step, spec, conn_restart, schedule_probe, retained_release, finalize_probe, project_script, fence, local, cloning, creating, context)) = work else {
+        let Some((
+            step,
+            spec,
+            conn_restart,
+            schedule_probe,
+            retained_release,
+            finalize_probe,
+            project_script,
+            fence,
+            local,
+            cloning,
+            creating,
+            context,
+        )) = work
+        else {
             return Ok(());
         };
         if let Some((row, steps)) = local {
             let result = analytics_enable::execute_local(id, &row, &step, &steps).await?;
             record_read(id, &step, Some(result), None, false).await?;
         } else if let Some((input, outputs)) = context {
-            let fence = fence.as_deref().ok_or_else(|| engine::fail("engine.fence_missing"))?;
+            let fence = fence
+                .as_deref()
+                .ok_or_else(|| engine::fail("engine.fence_missing"))?;
             let executed = if creating {
                 create::execute(id, &step, &spec, fence, &input, &outputs).await?
             } else if spec["transfer_preparation"].is_object() {
@@ -954,20 +1095,45 @@ pub(super) async fn advance_plan(
             let receipt = if spec["restored"] == true {
                 receipt_bound::Receipt::Done(String::new())
             } else {
-                receipt_bound::Receipt::Failed { code: "instance.migrate_restoration_unverified".into() }
+                receipt_bound::Receipt::Failed {
+                    code: "instance.migrate_restoration_unverified".into(),
+                }
             };
             if !restore::record(id, &step, receipt).await? {
                 return Ok(());
             }
-        } else if transfer::confirms_publication(&step) && spec["transfer"] == "confirm-publication" {
+        } else if transfer::confirms_publication(&step) && spec["transfer"] == "confirm-publication"
+        {
             if !restore::record(id, &step, receipt_bound::Receipt::Done(String::new())).await? {
                 return Ok(());
             }
         } else if transfer::is_local(&step) && spec["transfer"] == "relay" {
-            transfer::queue_relay(id, &step, fence.as_deref().ok_or_else(|| engine::fail("engine.fence_missing"))?, spec["input"].clone()).await?;
+            transfer::queue_relay(
+                id,
+                &step,
+                fence
+                    .as_deref()
+                    .ok_or_else(|| engine::fail("engine.fence_missing"))?,
+                spec["input"].clone(),
+            )
+            .await?;
             return Ok(());
-        } else if !is_read(&spec) && spec["transfer"] != "layout"
-            && !matches!(spec["migrate"].as_str(), Some("image" | "checkout" | "runtime-source" | "retention-parent" | "source-git" | "guest-git" | "seed-read" | "seed-inventory")) {
+        } else if !is_read(&spec)
+            && spec["transfer"] != "layout"
+            && !matches!(
+                spec["migrate"].as_str(),
+                Some(
+                    "image"
+                        | "checkout"
+                        | "runtime-source"
+                        | "retention-parent"
+                        | "source-git"
+                        | "guest-git"
+                        | "seed-read"
+                        | "seed-inventory"
+                )
+            )
+        {
             let mut input = spec["input"].clone();
             if spec["action"] == "file.sealed.ensure" && step.name == agent_rekey::WRITE_STEP {
                 input["sealed"] = json!(agent_rekey::sealed_transfer(id).await?);
@@ -980,7 +1146,18 @@ pub(super) async fn advance_plan(
                 return Ok(());
             }
         } else {
-            if !read(id, &step, &spec, conn_restart, schedule_probe, retained_release, finalize_probe, project_script).await? {
+            if !read(
+                id,
+                &step,
+                &spec,
+                conn_restart,
+                schedule_probe,
+                retained_release,
+                finalize_probe,
+                project_script,
+            )
+            .await?
+            {
                 return Ok(());
             }
         }
@@ -988,7 +1165,8 @@ pub(super) async fn advance_plan(
 }
 
 fn is_read(spec: &Value) -> bool {
-    spec["observe"] == true || !spec["expect"].is_null()
+    spec["observe"] == true
+        || !spec["expect"].is_null()
         || (spec["action"] == "http.probe" && spec["check_only"] == true)
 }
 
@@ -1010,7 +1188,9 @@ async fn append_step(
     if plan_steps.as_array().is_some_and(Vec::is_empty) {
         *plan_steps = json!({});
     }
-    let plan_steps = plan_steps.as_object_mut().ok_or_else(|| engine::fail("engine.plan_invalid"))?;
+    let plan_steps = plan_steps
+        .as_object_mut()
+        .ok_or_else(|| engine::fail("engine.plan_invalid"))?;
     let identity = json!({"operation": format!("{}:{name}", row.id)});
     if engine::receipt_step(&identity)?.is_none()
         || plan_steps.contains_key(name)
@@ -1050,10 +1230,15 @@ async fn append_step(
 }
 
 fn project_script(kind: &str, step: &StepRow) -> bool {
-    kind == "instance.deploy" && step.name == "project-script" && step.action == "instance.deploy.project_script"
+    kind == "instance.deploy"
+        && step.name == "project-script"
+        && step.action == "instance.deploy.project_script"
 }
 
-#[expect(clippy::too_many_arguments, reason = "Keep the signed order and target bindings explicit")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the signed order and target bindings explicit"
+)]
 async fn read(
     id: i64,
     step: &StepRow,
@@ -1080,8 +1265,9 @@ async fn read(
     )
     .await?;
     let result = if !seed_copy::qualify(spec).await? {
-        Some(receipt_bound::Receipt::Failed { code: "instance.seed_cohort_unsupported".into() })
-
+        Some(receipt_bound::Receipt::Failed {
+            code: "instance.seed_cohort_unsupported".into(),
+        })
     } else if project_script {
         None
     } else if conn_restart {
@@ -1104,19 +1290,31 @@ async fn read(
                 schedule_run::observation(line, spec, closing, expired)
             }
             Ok(Some(line)) if spec["conn_server_health"] == true && line["status"] == "output" => {
-                let version = line["stdout"].as_str().and_then(conn_server_rollout::observed_version);
+                let version = line["stdout"]
+                    .as_str()
+                    .and_then(conn_server_rollout::observed_version);
                 Some(match version {
                     Some(version) => receipt_bound::Receipt::Done(version),
-                    None => receipt_bound::Receipt::Failed { code: "conn_server.health_unreachable".into() },
+                    None => receipt_bound::Receipt::Failed {
+                        code: "conn_server.health_unreachable".into(),
+                    },
                 })
             }
             outcome if spec["migrate"] == "boot-systemd" => {
                 if outcome.ok().flatten().is_some_and(|line| {
-                    line["status"] == "output" && line["stdout"].as_str().is_some_and(|stdout| evidence(spec, stdout))
+                    line["status"] == "output"
+                        && line["stdout"]
+                            .as_str()
+                            .is_some_and(|stdout| evidence(spec, stdout))
                 }) {
                     Some(receipt_bound::Receipt::Done(String::new()))
-                } else if step.first_sent_ms.is_some_and(|first| first + step.budget_ms <= engine::now_ms()) {
-                    Some(receipt_bound::Receipt::Failed { code: "instance.migrate_guest_boot_timeout".into() })
+                } else if step
+                    .first_sent_ms
+                    .is_some_and(|first| first + step.budget_ms <= engine::now_ms())
+                {
+                    Some(receipt_bound::Receipt::Failed {
+                        code: "instance.migrate_guest_boot_timeout".into(),
+                    })
                 } else {
                     None
                 }
@@ -1128,52 +1326,94 @@ async fn read(
             }
             Ok(Some(line)) if spec["transfer"] == "layout" && line["status"] == "output" => {
                 Some(match line["stdout"].as_str() {
-                    Some(stdout) if transfer::output_evidence(stdout, "layout", &spec["input"]) =>
-                        receipt_bound::Receipt::Done(stdout.to_owned()),
-                    _ => receipt_bound::Receipt::Failed { code: "engine.evidence_mismatch".into() },
+                    Some(stdout) if transfer::output_evidence(stdout, "layout", &spec["input"]) => {
+                        receipt_bound::Receipt::Done(stdout.to_owned())
+                    }
+                    _ => receipt_bound::Receipt::Failed {
+                        code: "engine.evidence_mismatch".into(),
+                    },
                 })
             }
-            Ok(Some(line)) if matches!(spec["migrate"].as_str(), Some("image" | "checkout" | "runtime-source" | "retention-parent")) => {
+            Ok(Some(line))
+                if matches!(
+                    spec["migrate"].as_str(),
+                    Some("image" | "checkout" | "runtime-source" | "retention-parent")
+                ) =>
+            {
                 let phase = spec["migrate"].as_str().unwrap_or_default();
                 Some(match line["stdout"].as_str() {
-                    Some(stdout) if line["status"] == "output"
-                        && migrate::evidence(phase, &spec["input"], stdout) =>
-                        receipt_bound::Receipt::Done(stdout.to_owned()),
-                    _ => receipt_bound::Receipt::Failed { code: "engine.evidence_mismatch".into() },
+                    Some(stdout)
+                        if line["status"] == "output"
+                            && migrate::evidence(phase, &spec["input"], stdout) =>
+                    {
+                        receipt_bound::Receipt::Done(stdout.to_owned())
+                    }
+                    _ => receipt_bound::Receipt::Failed {
+                        code: "engine.evidence_mismatch".into(),
+                    },
                 })
             }
-            Ok(Some(line)) if matches!(spec["migrate"].as_str(), Some("source-git" | "guest-git")) => {
-                let evidence = line["stdout"].as_str().filter(|_| line["status"] == "output")
+            Ok(Some(line))
+                if matches!(spec["migrate"].as_str(), Some("source-git" | "guest-git")) =>
+            {
+                let evidence = line["stdout"]
+                    .as_str()
+                    .filter(|_| line["status"] == "output")
                     .and_then(|stdout| migrate::git_evidence(step, spec, stdout).ok());
                 Some(evidence.map_or_else(
-                    || receipt_bound::Receipt::Failed { code: "engine.evidence_mismatch".into() },
+                    || receipt_bound::Receipt::Failed {
+                        code: "engine.evidence_mismatch".into(),
+                    },
                     receipt_bound::Receipt::Done,
                 ))
             }
-            Ok(Some(line)) if spec["migrate"] == "seed-read" && line["status"] == "output" => {
-                Some(line["stdout"].as_str().and_then(|stdout| migrate::seed_evidence(spec, stdout)).map_or_else(
-                    || receipt_bound::Receipt::Failed { code: "engine.evidence_mismatch".into() },
-                    receipt_bound::Receipt::Done,
-                ))
-            }
+            Ok(Some(line)) if spec["migrate"] == "seed-read" && line["status"] == "output" => Some(
+                line["stdout"]
+                    .as_str()
+                    .and_then(|stdout| migrate::seed_evidence(spec, stdout))
+                    .map_or_else(
+                        || receipt_bound::Receipt::Failed {
+                            code: "engine.evidence_mismatch".into(),
+                        },
+                        receipt_bound::Receipt::Done,
+                    ),
+            ),
             Ok(Some(line)) if spec["migrate"] == "seed-inventory" && line["status"] == "output" => {
-                Some(line["stdout"].as_str().and_then(migrate::seed_inventory).map_or_else(
-                    || receipt_bound::Receipt::Failed { code: "engine.evidence_mismatch".into() },
-                    receipt_bound::Receipt::Done,
-                ))
+                Some(
+                    line["stdout"]
+                        .as_str()
+                        .and_then(migrate::seed_inventory)
+                        .map_or_else(
+                            || receipt_bound::Receipt::Failed {
+                                code: "engine.evidence_mismatch".into(),
+                            },
+                            receipt_bound::Receipt::Done,
+                        ),
+                )
             }
             Ok(Some(line)) if spec["migrate"] == "seed-material" && line["status"] == "output" => {
                 Some(match line["stdout"].as_str() {
-                    Some(stdout) if evidence(spec, stdout) => receipt_bound::Receipt::Done(stdout.into()),
-                    _ => receipt_bound::Receipt::Failed { code: "engine.evidence_mismatch".into() },
+                    Some(stdout) if evidence(spec, stdout) => {
+                        receipt_bound::Receipt::Done(stdout.into())
+                    }
+                    _ => receipt_bound::Receipt::Failed {
+                        code: "engine.evidence_mismatch".into(),
+                    },
                 })
             }
             Ok(Some(line)) if spec["migrate"] == "guest-owned" && line["status"] == "output" => {
-                Some(if line["stdout"].as_str().is_some_and(|stdout| migrate::guest_owned(spec, stdout)) {
-                    receipt_bound::Receipt::Done(String::new())
-                } else {
-                    receipt_bound::Receipt::Failed { code: "engine.evidence_mismatch".into() }
-                })
+                Some(
+                    if line["stdout"]
+                        .as_str()
+                        .is_some_and(|stdout| migrate::guest_owned(spec, stdout))
+                    {
+                        receipt_bound::Receipt::Done(String::new())
+                    } else {
+                        receipt_bound::Receipt::Failed {
+                            code: "engine.evidence_mismatch".into(),
+                        }
+                    },
+                )
             }
             Ok(Some(line))
                 if spec["transfer"] == "destination-probe"
@@ -1196,7 +1436,8 @@ async fn read(
             Ok(Some(line))
                 if line["status"] == "output"
                     && line["stdout"].as_str().is_some_and(|s| {
-                        if retained_release && spec["expect"].as_array().is_some_and(Vec::is_empty) {
+                        if retained_release && spec["expect"].as_array().is_some_and(Vec::is_empty)
+                        {
                             release::evidence(spec, s)
                         } else {
                             evidence(spec, s)
@@ -1210,20 +1451,28 @@ async fn read(
                 };
                 Some(receipt_bound::Receipt::Done(output))
             }
-            Ok(Some(line)) if project_script || spec["observe"] == true || spec["check_only"] == true => Some(read_result(spec, &line)),
+            Ok(Some(line))
+                if project_script || spec["observe"] == true || spec["check_only"] == true =>
+            {
+                Some(read_result(spec, &line))
+            }
             Ok(Some(line)) => Some(receipt_bound::Receipt::Failed {
-                code: if step.action == "archive.member.read" && line["code"] == "archive.hash_mismatch" {
+                code: if step.action == "archive.member.read"
+                    && line["code"] == "archive.hash_mismatch"
+                {
                     "conn_server.hash_mismatch"
                 } else {
                     "engine.evidence_mismatch"
-                }.into(),
+                }
+                .into(),
             }),
             _ => None,
         }
     };
     let poll = repeated && result.is_none();
     let poll_at = engine::now_ms() + 1_000;
-    let result_recorded = record_read(id, step, result, poll.then_some(poll_at), project_script).await?;
+    let result_recorded =
+        record_read(id, step, result, poll.then_some(poll_at), project_script).await?;
     if poll {
         // Keep the 10-second watchdog separate from the next normal poll.
         engine::schedule_deadline(id, &step.name, step.sends, poll_at).await?;
@@ -1251,14 +1500,19 @@ async fn record_read(
             });
         if let Some(current) = current {
             let result = if project_script {
-                let row = engine::operation(&mut tx, id).await?.ok_or_else(|| engine::fail("engine.plan_input_invalid"))?;
+                let row = engine::operation(&mut tx, id)
+                    .await?
+                    .ok_or_else(|| engine::fail("engine.plan_input_invalid"))?;
                 let state = engine::state_of(&row);
                 let bound = &state["engine"]["project_script"];
-                (bound["key"] == format!("operation:{id}:project-script") && bound["step_id"] == step.id)
+                (bound["key"] == format!("operation:{id}:project-script")
+                    && bound["step_id"] == step.id)
                     .then(|| bound["exit_code"].as_u64())
                     .flatten()
                     .filter(|code| *code <= 255)
-                    .map(|code| receipt_bound::Receipt::Done(json!({"exit_code": code}).to_string()))
+                    .map(|code| {
+                        receipt_bound::Receipt::Done(json!({"exit_code": code}).to_string())
+                    })
             } else {
                 result
             };
@@ -1345,10 +1599,14 @@ pub(super) async fn on_receipt_plan(
             && step.name == "power-transition"
             && row.kind.strip_prefix("instance.") == Some(step.action.as_str())
             && row.lock_key.as_deref() == Some(format!("instance:{}", step.target).as_str())
-            && spec["target"] == step.target && spec["action"] == step.action
-            && spec["node"] == step.node_id && spec["input"].is_object();
-        let dynamic = planner.is_some() && spec["action"] == step.action
-            && spec["node"] == step.node_id && step.target == target(spec, step.node_id)
+            && spec["target"] == step.target
+            && spec["action"] == step.action
+            && spec["node"] == step.node_id
+            && spec["input"].is_object();
+        let dynamic = planner.is_some()
+            && spec["action"] == step.action
+            && spec["node"] == step.node_id
+            && step.target == target(spec, step.node_id)
             && spec["input"].is_object();
         if (plan["dynamic"] == true) != planner.is_some()
             || !(bound_step(&plan, step, false) || power || dynamic)
@@ -1378,7 +1636,11 @@ fn mutation_result(
             migrate::recheck(step, &spec["input"], stdout, steps)
         });
     }
-    if let Some(phase @ ("pack" | "stage" | "retention-root" | "unpack" | "runtime-pack" | "runtime-unpack")) = spec["migrate"].as_str() {
+    if let Some(
+        phase
+        @ ("pack" | "stage" | "retention-root" | "unpack" | "runtime-pack" | "runtime-unpack"),
+    ) = spec["migrate"].as_str()
+    {
         return receipt_bound::result(step, line, identity, "output", |stdout| {
             migrate::evidence(phase, &spec["input"], stdout)
         });
@@ -1388,10 +1650,12 @@ fn mutation_result(
             transfer::output_evidence(stdout, phase, &spec["input"])
         });
     }
-    if let Some(mode @ ("output" | "applied")) = spec["restore"].as_str()
+    if let Some(mode @ ("output" | "applied")) = spec["restore"]
+        .as_str()
         .or_else(|| spec["clone"].as_str())
         .or_else(|| spec["create"].as_str())
-        .or_else(|| spec["transfer_preparation"]["mode"].as_str()) {
+        .or_else(|| spec["transfer_preparation"]["mode"].as_str())
+    {
         return receipt_bound::result(step, line, identity, mode, |stdout| {
             restore::output_evidence(&step.action, stdout)
         });
@@ -1399,40 +1663,49 @@ fn mutation_result(
     if step.name == "power-transition" && matches!(step.action.as_str(), "sleep" | "wake") {
         return receipt_bound::result(step, line, identity, "schedule-power", |_| false);
     }
-    let result = receipt_bound::result(
-        step,
-        line,
-        identity,
-        mutation_success(spec),
-        |stdout| {
-            if spec["receipt_expect"]["certificate_request"] == true {
-                analytics_enable::csr_receipt(&step.action, stdout)
-            } else if spec["fleet_rollout"] == true {
-                (step.action == "systemd.unit.restart"
-                    || evidence(&json!({"expect": spec["receipt_expect"]}), stdout))
-                    && rollout::mutation_evidence(step, steps, stdout)
-            } else if spec["receipt_expect"]["restart_receipt"] == true {
-                restart::guard(steps).is_ok_and(|guard| {
-                    restart::restart_evidence(stdout, &guard["expect_invocation"])
-                })
-            } else if step.action == "systemd.transient.exec.start" {
-                schedule_run::start_evidence(stdout, &spec["input"])
-            } else if step.action == "systemd.transient.exec.stop" {
-                let invocation = previous(steps, step, &spec["input_from"]["step"])
-                    .ok().and_then(|output| serde_json::from_str::<Value>(output).ok());
-                schedule_run::stop_evidence(stdout, &spec["input"], invocation.as_ref().and_then(|value| value["invocation_id"].as_str()))
-            } else {
-                evidence(&json!({"expect": spec["receipt_expect"]}), stdout)
-                    && (spec["download_changes"] != true || serde_json::from_str::<Value>(stdout)
+    let result = receipt_bound::result(step, line, identity, mutation_success(spec), |stdout| {
+        if spec["receipt_expect"]["certificate_request"] == true {
+            analytics_enable::csr_receipt(&step.action, stdout)
+        } else if spec["fleet_rollout"] == true {
+            (step.action == "systemd.unit.restart"
+                || evidence(&json!({"expect": spec["receipt_expect"]}), stdout))
+                && rollout::mutation_evidence(step, steps, stdout)
+        } else if spec["receipt_expect"]["restart_receipt"] == true {
+            restart::guard(steps)
+                .is_ok_and(|guard| restart::restart_evidence(stdout, &guard["expect_invocation"]))
+        } else if step.action == "systemd.transient.exec.start" {
+            schedule_run::start_evidence(stdout, &spec["input"])
+        } else if step.action == "systemd.transient.exec.stop" {
+            let invocation = previous(steps, step, &spec["input_from"]["step"])
+                .ok()
+                .and_then(|output| serde_json::from_str::<Value>(output).ok());
+            schedule_run::stop_evidence(
+                stdout,
+                &spec["input"],
+                invocation
+                    .as_ref()
+                    .and_then(|value| value["invocation_id"].as_str()),
+            )
+        } else {
+            evidence(&json!({"expect": spec["receipt_expect"]}), stdout)
+                && (spec["download_changes"] != true
+                    || serde_json::from_str::<Value>(stdout)
                         .is_ok_and(|data| matches!(data["changes"].as_u64(), Some(0 | 1))))
-            }
-        },
-    );
-    match (step.action.as_str(), result) {
-        ("systemd.transient.exec.start", Some(receipt_bound::Receipt::Failed { code })) if code == "transient.launch_unconfirmed" => {
-            Some(receipt_bound::Receipt::Done(r#"{"state":"submission_unconfirmed"}"#.to_owned()))
         }
-        ("systemd.transient.exec.stop", Some(receipt_bound::Receipt::Failed { code })) if code == "transient.stop_unconfirmed" => None,
+    });
+    match (step.action.as_str(), result) {
+        ("systemd.transient.exec.start", Some(receipt_bound::Receipt::Failed { code }))
+            if code == "transient.launch_unconfirmed" =>
+        {
+            Some(receipt_bound::Receipt::Done(
+                r#"{"state":"submission_unconfirmed"}"#.to_owned(),
+            ))
+        }
+        ("systemd.transient.exec.stop", Some(receipt_bound::Receipt::Failed { code }))
+            if code == "transient.stop_unconfirmed" =>
+        {
+            None
+        }
         (_, result) => result,
     }
 }
@@ -1541,18 +1814,24 @@ mod tests {
         power.first_order_expires_ms = Some(1500);
         let mut line = json!({"status":"done", "operation":"1:power-transition", "action":"sleep",
             "target":"42", "receipt":{"sleep":"frozen"}});
-        assert!(matches!(mutation_result(&power, &line, "1:power-transition", &json!({}), &[]),
-            Some(receipt_bound::Receipt::Done(value)) if value == r#"{"sleep":"frozen"}"#));
+        assert!(
+            matches!(mutation_result(&power, &line, "1:power-transition", &json!({}), &[]),
+            Some(receipt_bound::Receipt::Done(value)) if value == r#"{"sleep":"frozen"}"#)
+        );
         line["target"] = json!("43");
         assert!(mutation_result(&power, &line, "1:power-transition", &json!({}), &[]).is_none());
         line["target"] = json!("42");
         line["receipt"] = Value::Null;
-        assert!(matches!(mutation_result(&power, &line, "1:power-transition", &json!({}), &[]),
-            Some(receipt_bound::Receipt::Failed { code }) if code == "executor.sleep_receipt_missing"));
+        assert!(
+            matches!(mutation_result(&power, &line, "1:power-transition", &json!({}), &[]),
+            Some(receipt_bound::Receipt::Failed { code }) if code == "executor.sleep_receipt_missing")
+        );
         power.action = "wake".into();
         line["action"] = json!("wake");
-        assert!(matches!(mutation_result(&power, &line, "1:power-transition", &json!({}), &[]),
-            Some(receipt_bound::Receipt::Done(_))));
+        assert!(matches!(
+            mutation_result(&power, &line, "1:power-transition", &json!({}), &[]),
+            Some(receipt_bound::Receipt::Done(_))
+        ));
     }
 
     #[test]
@@ -1565,11 +1844,20 @@ mod tests {
             "expect": {"active_state": "active"},
             "expect_from": {"step": "verify-active", "field": "n_restarts"}
         });
-        assert_eq!(delay_due(&spec, &next, &[first.clone()]).unwrap(), Some(11500));
+        assert_eq!(
+            delay_due(&spec, &next, &[first.clone()]).unwrap(),
+            Some(11500)
+        );
         assert!(delay_due(&spec, &next, &[]).is_err());
         let prepared = prepare(&spec, &next, &[first]).unwrap().unwrap();
-        assert!(evidence(&prepared, r#"{"active_state":"active","n_restarts":2}"#));
-        assert!(!evidence(&prepared, r#"{"active_state":"active","n_restarts":3}"#));
+        assert!(evidence(
+            &prepared,
+            r#"{"active_state":"active","n_restarts":2}"#
+        ));
+        assert!(!evidence(
+            &prepared,
+            r#"{"active_state":"active","n_restarts":3}"#
+        ));
     }
 
     #[test]
@@ -1579,8 +1867,16 @@ mod tests {
         let same = step(2, "1-unit", None);
         let mut later = step(3, "2-current", None);
         later.node_id = 2;
-        assert!(skip_failed_conn_server_node(&same, &[failed.clone()], false));
-        assert!(!skip_failed_conn_server_node(&same, &[failed.clone()], true));
+        assert!(skip_failed_conn_server_node(
+            &same,
+            &[failed.clone()],
+            false
+        ));
+        assert!(!skip_failed_conn_server_node(
+            &same,
+            &[failed.clone()],
+            true
+        ));
         assert!(!skip_failed_conn_server_node(&later, &[failed], false));
     }
 

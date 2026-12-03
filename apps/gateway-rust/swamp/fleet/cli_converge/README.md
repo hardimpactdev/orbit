@@ -15,8 +15,8 @@ export CARGO_TARGET_DIR=/home/agent/cargo-target CARGO_BUILD_JOBS=2 RUST_TEST_TH
 df -P . "$CARGO_TARGET_DIR" /srv/inner-pool
 (cd apps/gateway && vendor/bin/pest --compact tests/Feature/Domain/Fleet/FleetRolloutPlanTest.php)
 (cd apps/agent && cargo build --locked -p orbit-agent)
-(cd spikes/laravel-rust-queue && cargo build --locked)
-spikes/laravel-rust-queue/swamp/fleet/cli_converge/nested/stage "$nats_archive"
+(cd apps/gateway-rust && cargo build --locked)
+apps/gateway-rust/swamp/fleet/cli_converge/nested/stage "$nats_archive"
 bin/task-check
 ```
 

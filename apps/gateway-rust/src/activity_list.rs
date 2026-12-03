@@ -22,7 +22,10 @@ use laravel::axum::http::{HeaderMap, StatusCode};
 use laravel::axum::response::Response;
 use serde_json::{Map, Value, json};
 
-use crate::activity_http::{ActivityRow, Answer, active_peer, activity_data, error, gateway_access, gateway_db, request_id, respond};
+use crate::activity_http::{
+    ActivityRow, Answer, active_peer, activity_data, error, gateway_access, gateway_db, request_id,
+    respond,
+};
 
 /// One query parameter as Laravel's request input sees it after TrimStrings and ConvertEmptyStringsToNull. A bracketed
 /// name (`limit[]=`) makes the value an array.
@@ -54,8 +57,17 @@ fn input(map: &Map<String, Value>, key: &str) -> Option<Input> {
 /// FILTER_VALIDATE_INT: an optional sign, no leading zeros, within i64.
 fn php_int(text: &str) -> Option<i64> {
     let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
-    let canonical = digits == "0" || (digits.bytes().next().is_some_and(|b| (b'1'..=b'9').contains(&b)) && digits.bytes().all(|b| b.is_ascii_digit()));
-    if canonical { text.trim_start_matches('+').parse().ok() } else { None }
+    let canonical = digits == "0"
+        || (digits
+            .bytes()
+            .next()
+            .is_some_and(|b| (b'1'..=b'9').contains(&b))
+            && digits.bytes().all(|b| b.is_ascii_digit()));
+    if canonical {
+        text.trim_start_matches('+').parse().ok()
+    } else {
+        None
+    }
 }
 
 /// is_numeric() for a decimal or exponent string.
@@ -70,7 +82,14 @@ fn php_numeric(text: &str) -> Option<f64> {
 /// `['sometimes', 'integer', 'min:<min>', ('max:<max>')]` with Laravel's messages. With the integer rule present, the
 /// size rules compare the number when the value is numeric, else the string length (null: 0; array: its count), and
 /// always use the numeric message form.
-fn integer_rule(field: &str, label: &str, value: &Input, min: i64, max: Option<i64>, errors: &mut Map<String, Value>) {
+fn integer_rule(
+    field: &str,
+    label: &str,
+    value: &Input,
+    min: i64,
+    max: Option<i64>,
+    errors: &mut Map<String, Value>,
+) {
     let mut messages = Vec::new();
     let text = match value {
         Input::Text(t) => Some(t.as_str()),
@@ -79,7 +98,10 @@ fn integer_rule(field: &str, label: &str, value: &Input, min: i64, max: Option<i
     if text.and_then(php_int).is_none() {
         messages.push(format!("The {label} field must be an integer."));
     }
-    #[expect(clippy::cast_precision_loss, reason = "a string length or array count, compared with a small bound")]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a string length or array count, compared with a small bound"
+    )]
     let size = match value {
         Input::Text(t) => php_numeric(t).unwrap_or_else(|| t.chars().count() as f64),
         Input::Null => 0.0,
@@ -100,7 +122,14 @@ fn integer_rule(field: &str, label: &str, value: &Input, min: i64, max: Option<i
 
 /// `['sometimes', 'string', 'min:<min>', 'max:<max>']`: string-form size messages ("characters"); the size of a
 /// non-string is its count (array) or 0 (null).
-fn string_rule(field: &str, label: &str, value: &Input, min: usize, max: usize, errors: &mut Map<String, Value>) {
+fn string_rule(
+    field: &str,
+    label: &str,
+    value: &Input,
+    min: usize,
+    max: usize,
+    errors: &mut Map<String, Value>,
+) {
     let mut messages = Vec::new();
     if !matches!(value, Input::Text(_)) {
         messages.push(format!("The {label} field must be a string."));
@@ -111,10 +140,14 @@ fn string_rule(field: &str, label: &str, value: &Input, min: usize, max: usize, 
         Input::Array(n) => *n,
     };
     if size < min {
-        messages.push(format!("The {label} field must be at least {min} characters."));
+        messages.push(format!(
+            "The {label} field must be at least {min} characters."
+        ));
     }
     if size > max {
-        messages.push(format!("The {label} field must not be greater than {max} characters."));
+        messages.push(format!(
+            "The {label} field must not be greater than {max} characters."
+        ));
     }
     if !messages.is_empty() {
         errors.insert(field.to_owned(), json!(messages));
@@ -127,7 +160,8 @@ fn status_rule(value: &Input, errors: &mut Map<String, Value>) {
     if !matches!(value, Input::Text(_)) {
         messages.push("The status field must be a string.".to_owned());
     }
-    if !matches!(value, Input::Text(t) if ["running", "succeeded", "failed"].contains(&t.as_str())) {
+    if !matches!(value, Input::Text(t) if ["running", "succeeded", "failed"].contains(&t.as_str()))
+    {
         messages.push("The selected status is invalid.".to_owned());
     }
     if !messages.is_empty() {
@@ -138,37 +172,70 @@ fn status_rule(value: &Input, errors: &mut Map<String, Value>) {
 fn is_uuid(text: &str) -> bool {
     let b = text.as_bytes();
     b.len() == 36
-        && b.iter().enumerate().all(|(i, c)| if [8, 13, 18, 23].contains(&i) { *c == b'-' } else { c.is_ascii_hexdigit() })
+        && b.iter().enumerate().all(|(i, c)| {
+            if [8, 13, 18, 23].contains(&i) {
+                *c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
 }
 
-pub async fn list(ConnectInfo(peer): ConnectInfo<SocketAddr>, RawQuery(query): RawQuery, headers: HeaderMap) -> Response {
+pub async fn list(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
     let request_id = request_id(&headers);
     let (status, body) = audited(peer, &request_id, query.as_deref()).await;
     respond(status, &request_id, body)
 }
 
 /// The list operation wrapped in the read audit, for the HTTP route.
-pub async fn audited(peer: SocketAddr, request_id: &str, query: Option<&str>) -> (StatusCode, Value) {
+pub async fn audited(
+    peer: SocketAddr,
+    request_id: &str,
+    query: Option<&str>,
+) -> (StatusCode, Value) {
     audited_query(peer, request_id, Ok(query)).await
 }
 
 /// The list operation wrapped in the read audit, for a query that is either given or already known to exceed an input
 /// bound (the MCP tool builds its query under the same bounds). Both answer through the same checks and audit.
-pub async fn audited_query(peer: SocketAddr, request_id: &str, query: Result<Option<&str>, String>) -> (StatusCode, Value) {
+pub async fn audited_query(
+    peer: SocketAddr,
+    request_id: &str,
+    query: Result<Option<&str>, String>,
+) -> (StatusCode, Value) {
     let audited_query = query.as_ref().ok().copied().flatten();
-    let audit = crate::read_audit::Read::start("activity:list", request_id, peer, "api/v1/activities".to_owned(), audited_query);
+    let audit = crate::read_audit::Read::start(
+        "activity:list",
+        request_id,
+        peer,
+        "api/v1/activities".to_owned(),
+        audited_query,
+    );
     let (status, body, code) = match list_inner(peer, query, request_id).await {
         Ok(answer) => answer,
         Err(e) => {
             tracing::error!(error = %e, "activity:list failed");
-            error(StatusCode::INTERNAL_SERVER_ERROR, "gateway.unhandled", "The gateway could not complete the request.", json!({}))
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "gateway.unhandled",
+                "The gateway could not complete the request.",
+                json!({}),
+            )
         }
     };
     audit.finish(status.as_u16(), code).await;
     (status, body)
 }
 
-async fn list_inner(peer: SocketAddr, query: Result<Option<&str>, String>, request_id: &str) -> laravel::Result<Answer> {
+async fn list_inner(
+    peer: SocketAddr,
+    query: Result<Option<&str>, String>,
+    request_id: &str,
+) -> laravel::Result<Answer> {
     let consumer = match active_peer(peer).await? {
         Ok(consumer) => consumer,
         Err(denied) => return Ok(denied),
@@ -181,7 +248,12 @@ async fn list_inner(peer: SocketAddr, query: Result<Option<&str>, String>, reque
         Ok(params) => params,
         Err(bound) => {
             // Explicit refusal at PHP's input bounds, where PHP silently drops the excess.
-            return Ok(error(StatusCode::UNPROCESSABLE_ENTITY, "validation.failed", "The request data is invalid.", json!({"query": [bound]})));
+            return Ok(error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation.failed",
+                "The request data is invalid.",
+                json!({"query": [bound]}),
+            ));
         }
     };
     let mut errors = Map::new();
@@ -191,7 +263,10 @@ async fn list_inner(peer: SocketAddr, query: Result<Option<&str>, String>, reque
     if let Some(v) = input(&params, "request_id")
         && !matches!(&v, Input::Text(t) if is_uuid(t))
     {
-        errors.insert("request_id".into(), json!(["The request id field must be a valid UUID."]));
+        errors.insert(
+            "request_id".into(),
+            json!(["The request id field must be a valid UUID."]),
+        );
     }
     if let Some(v) = input(&params, "before_id") {
         integer_rule("before_id", "before id", &v, 1, None, &mut errors);
@@ -209,7 +284,12 @@ async fn list_inner(peer: SocketAddr, query: Result<Option<&str>, String>, reque
         integer_rule("target_node_id", "target node id", &v, 1, None, &mut errors);
     }
     if !errors.is_empty() {
-        return Ok(error(StatusCode::UNPROCESSABLE_ENTITY, "validation.failed", "The request data is invalid.", Value::Object(errors)));
+        return Ok(error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+            "The request data is invalid.",
+            Value::Object(errors),
+        ));
     }
 
     select_activities(&params, request_id).await
@@ -225,7 +305,10 @@ pub async fn from_gateway(
     crate::activity_http::gateway_response("activity:list", &request_id, result)
 }
 
-async fn select_activities(params: &Map<String, Value>, request_id: &str) -> laravel::Result<Answer> {
+async fn select_activities(
+    params: &Map<String, Value>,
+    request_id: &str,
+) -> laravel::Result<Answer> {
     let text = |key: &str| match input(params, key) {
         Some(Input::Text(t)) => Some(t),
         _ => None,
@@ -264,7 +347,9 @@ async fn select_activities(params: &Map<String, Value>, request_id: &str) -> lar
         sql.push_str(clause);
     }
     sql.push_str(" order by id desc limit ?");
-    let mut q = gateway_db()?.query(laravel::db::sqlx::AssertSqlSafe(sql)).bind(request_id.to_owned());
+    let mut q = gateway_db()?
+        .query(laravel::db::sqlx::AssertSqlSafe(sql))
+        .bind(request_id.to_owned());
     for (_, bind) in filters {
         q = match bind {
             Bind::Text(t) => q.bind(t),
@@ -273,5 +358,9 @@ async fn select_activities(params: &Map<String, Value>, request_id: &str) -> lar
     }
     let rows = q.bind(limit).select_as::<ActivityRow>().await?;
     let data: Vec<Value> = rows.iter().map(activity_data).collect();
-    Ok((StatusCode::OK, json!({"data": data, "meta": {"limit": limit, "count": data.len(), "request_id": request_id}}), None))
+    Ok((
+        StatusCode::OK,
+        json!({"data": data, "meta": {"limit": limit, "count": data.len(), "request_id": request_id}}),
+        None,
+    ))
 }

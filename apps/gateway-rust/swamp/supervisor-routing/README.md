@@ -20,7 +20,7 @@ This was a private systemd manager and adapted units on one nested Gateway. Valk
 Use the release executable built from the given source. The stage script creates a fresh `/home/orbit/sup-proof` and refuses a pre-existing directory. The native workflow accepts an unused fixture name with the `wr-sup` prefix.
 
 ```bash
-proof=spikes/laravel-rust-queue/swamp/supervisor-routing
+proof=apps/gateway-rust/swamp/supervisor-routing
 "$proof/stage" 46688d5f36a575a6aef37711a60bdb46fd0b048a /path/to/that/release/executable
 "$proof/swamp" workflow validate gateway-supervisor-routing --json
 "$proof/swamp" workflow run gateway-supervisor-routing --input fixture=wr-sup-review --json

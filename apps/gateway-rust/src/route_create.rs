@@ -546,7 +546,10 @@ fn site_input(
             let account = account(0)?;
             let reload = part == "reload";
             let pool_group = if numeric_gid {
-                account["gid"].as_u64().ok_or_else(|| invalid("route.account_invalid"))?.to_string()
+                account["gid"]
+                    .as_u64()
+                    .ok_or_else(|| invalid("route.account_invalid"))?
+                    .to_string()
             } else {
                 text(&account, "group")?.to_owned()
             };

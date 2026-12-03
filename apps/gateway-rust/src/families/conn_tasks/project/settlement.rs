@@ -156,8 +156,21 @@ async fn observe(
                     .bind(entry.number).bind(state).bind(now).bind(entry.group_id)
                     .statement().await?;
             }
-            if let Some(plan) = evidence.maintenance_finishes.iter().find(|plan| plan.group_id == entry.group_id) {
-                plan.apply(tx, row.target_id, id, entry.url, state, maintenance.as_ref().ok_or_else(mismatch)?, now).await?;
+            if let Some(plan) = evidence
+                .maintenance_finishes
+                .iter()
+                .find(|plan| plan.group_id == entry.group_id)
+            {
+                plan.apply(
+                    tx,
+                    row.target_id,
+                    id,
+                    entry.url,
+                    state,
+                    maintenance.as_ref().ok_or_else(mismatch)?,
+                    now,
+                )
+                .await?;
             }
         }
     }
@@ -260,7 +273,9 @@ async fn settle(tx: &mut AnyTransaction<'_>, id: i64, deadline_event: bool) -> l
     let provider_finish = provider.and_then(|terminal| terminal["finished_ms"].as_i64());
     if provider.is_some()
         && (row.kind == "project.routine"
-            || !state["project_native_run_id"].as_str().is_some_and(|run| !run.is_empty())
+            || !state["project_native_run_id"]
+                .as_str()
+                .is_some_and(|run| !run.is_empty())
             || !matches!((provider_start, provider_finish), (Some(start), Some(finish))
                 if start > 0 && start <= finish && finish <= deadline_ms))
     {
@@ -273,9 +288,8 @@ async fn settle(tx: &mut AnyTransaction<'_>, id: i64, deadline_event: bool) -> l
             .map_err(|_| mismatch())
     };
     let finished_at = provider_time(finished_ms)?;
-    let (status, error, result, start, cancel) = if provider.is_none() && row
-        .cancel_ms
-        .is_some_and(|cancel| cancel < deadline_ms)
+    let (status, error, result, start, cancel) = if provider.is_none()
+        && row.cancel_ms.is_some_and(|cancel| cancel < deadline_ms)
     {
         ("cancelled", None, None, row.started_at, None)
     } else if provider.is_none() && now_ms >= deadline_ms {
@@ -438,8 +452,7 @@ mod tests {
             });
             if id == 5 {
                 state["project_native_run_id"] = json!("fixture-original-merge");
-                state["engine"]["provider_terminal"] =
-                    json!({"started_ms": 1_767_225_600_000_i64, "finished_ms": 1_767_225_600_500_i64});
+                state["engine"]["provider_terminal"] = json!({"started_ms": 1_767_225_600_000_i64, "finished_ms": 1_767_225_600_500_i64});
                 state["engine"]["deadline_ms"] = json!(1_767_225_660_000_i64);
             }
             tx.query("insert into operations (id, kind, operation_version, target_type, target_id, input,

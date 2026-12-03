@@ -58,24 +58,36 @@ pub(super) async fn disable(
     Json(capture): Json<Capture>,
 ) -> Response {
     let request = request_id(&headers);
-    let key = headers.get("idempotency-key").and_then(|key| key.to_str().ok())
+    let key = headers
+        .get("idempotency-key")
+        .and_then(|key| key.to_str().ok())
         .zip(ingress.fingerprint.as_deref());
     let mut changed = false;
     let (status, body, _) = match admit(id, capture, key, &request).await {
         Ok(Ok((data, committed))) => {
             changed = committed;
-            (StatusCode::ACCEPTED, json!({"data":data,"meta":{"request_id":request}}), None)
+            (
+                StatusCode::ACCEPTED,
+                json!({"data":data,"meta":{"request_id":request}}),
+                None,
+            )
         }
         Ok(Err(answer)) => answer,
         Err(_) => {
             tracing::error!("Schedule disable admission failed");
-            error(StatusCode::INTERNAL_SERVER_ERROR, "gateway.unhandled",
-                "The gateway could not complete the request.", json!({}))
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "gateway.unhandled",
+                "The gateway could not complete the request.",
+                json!({}),
+            )
         }
     };
     let mut response = respond(status, &request, body);
     if changed {
-        response.headers_mut().insert("x-orbit-schedule-changed", HeaderValue::from_static("1"));
+        response
+            .headers_mut()
+            .insert("x-orbit-schedule-changed", HeaderValue::from_static("1"));
     }
     response
 }
@@ -88,18 +100,31 @@ async fn admit(
 ) -> laravel::Result<Result<(Value, bool), Answer>> {
     let mut tx = gateway_db()?.begin().await?;
     // Serialize the private handler's replay and trigger change with SQLite mutation.
-    tx.query("update schedules set id=id where 0").statement().await?;
+    tx.query("update schedules set id=id where 0")
+        .statement()
+        .await?;
     if let Some((key, fingerprint)) = key
-        && let Some(replay) = tx.query("select id, idempotency_fingerprint as fingerprint from operations
+        && let Some(replay) = tx
+            .query(
+                "select id, idempotency_fingerprint as fingerprint from operations
             where kind=? and idempotency_key=?
             union all select operation_id as id, fingerprint from operation_idempotency_aliases
-            where kind=? and key=? limit 1")
-            .bind(KIND).bind(key).bind(KIND).bind(key)
-            .select_one_as::<Replay>().await?
+            where kind=? and key=? limit 1",
+            )
+            .bind(KIND)
+            .bind(key)
+            .bind(KIND)
+            .bind(key)
+            .select_one_as::<Replay>()
+            .await?
     {
         if replay.fingerprint.as_deref() != Some(fingerprint) {
-            return Ok(Err(error(StatusCode::CONFLICT, "operation.idempotency_conflict",
-                "This operation kind already has the Idempotency-Key with another target or input.", json!({}))));
+            return Ok(Err(error(
+                StatusCode::CONFLICT,
+                "operation.idempotency_conflict",
+                "This operation kind already has the Idempotency-Key with another target or input.",
+                json!({}),
+            )));
         }
         let data = operation_data(&mut tx, replay.id, true).await?;
         tx.commit().await?;
@@ -107,41 +132,75 @@ async fn admit(
     }
 
     let id = id.to_string();
-    let row = tx.query("select s.target_type, s.target_id, s.host_node_id, s.trigger, s.status,
+    let row = tx
+        .query(
+            "select s.target_type, s.target_id, s.host_node_id, s.trigger, s.status,
         s.desired_timer_state, s.calendar, s.command, s.timeout_seconds,
         n.platform, n.status as node_status, n.wireguard_ip
-        from schedules s left join nodes n on n.id=s.target_id where s.id=?")
-        .bind(&id).select_one_as::<Schedule>().await?;
+        from schedules s left join nodes n on n.id=s.target_id where s.id=?",
+        )
+        .bind(&id)
+        .select_one_as::<Schedule>()
+        .await?;
     let Some(row) = row else {
-        return Ok(Err(error(StatusCode::NOT_FOUND, "resource.not_found",
-            "The requested resource was not found.", json!({}))));
+        return Ok(Err(error(
+            StatusCode::NOT_FOUND,
+            "resource.not_found",
+            "The requested resource was not found.",
+            json!({}),
+        )));
     };
     if row.trigger != "swamp" || row.status != "active" {
-        return Ok(Err(error(StatusCode::CONFLICT, "schedule.state_invalid",
-            "Only an active native Schedule can be disabled.", json!({}))));
+        return Ok(Err(error(
+            StatusCode::CONFLICT,
+            "schedule.state_invalid",
+            "Only an active native Schedule can be disabled.",
+            json!({}),
+        )));
     }
     if row.target_type != r"App\Models\Node" || row.node_status.is_none() {
-        return Ok(Err(error(StatusCode::UNPROCESSABLE_ENTITY, "schedule.target_invalid",
-            "The Schedule target is invalid.", json!({}))));
+        return Ok(Err(error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "schedule.target_invalid",
+            "The Schedule target is invalid.",
+            json!({}),
+        )));
     }
     if row.platform.as_deref() != Some("linux") {
-        return Ok(Err(error(StatusCode::UNPROCESSABLE_ENTITY, "schedule.platform_unsupported",
-            "Schedules require a Linux node.", json!({}))));
+        return Ok(Err(error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "schedule.platform_unsupported",
+            "Schedules require a Linux node.",
+            json!({}),
+        )));
     }
-    if row.target_id != row.host_node_id || row.node_status.as_deref() != Some("active")
+    if row.target_id != row.host_node_id
+        || row.node_status.as_deref() != Some("active")
         || row.wireguard_ip.as_deref().is_none_or(str::is_empty)
     {
-        return Ok(Err(error(StatusCode::CONFLICT, "schedule.target_unavailable",
-            "The Schedule target is unavailable.", json!({}))));
+        return Ok(Err(error(
+            StatusCode::CONFLICT,
+            "schedule.target_unavailable",
+            "The Schedule target is unavailable.",
+            json!({}),
+        )));
     }
     if capture.operation_version != 1 {
-        return Ok(Err(error(StatusCode::SERVICE_UNAVAILABLE, "operation.version_unavailable",
-            "This Gateway does not have the pinned Operation handler.", json!({}))));
+        return Ok(Err(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "operation.version_unavailable",
+            "This Gateway does not have the pinned Operation handler.",
+            json!({}),
+        )));
     }
 
     if !remove_trigger(&id).await {
-        return Ok(Err(error(StatusCode::SERVICE_UNAVAILABLE, "swamp.schedule_publish_unavailable",
-            "Swamp did not confirm the Schedule workflow change.", json!({}))));
+        return Ok(Err(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "swamp.schedule_publish_unavailable",
+            "Swamp did not confirm the Schedule workflow change.",
+            json!({}),
+        )));
     }
 
     let input = json!({
@@ -180,9 +239,23 @@ async fn remove_trigger(id: &str) -> bool {
         return false;
     };
     let mut command = tokio::process::Command::new("swamp");
-    command.args(["workflow", "trigger", "remove", &format!("schedule-{id}"), "--quiet", "--no-telemetry", "--server"])
-        .arg(server).arg("--token-file").arg(token)
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+    command
+        .args([
+            "workflow",
+            "trigger",
+            "remove",
+            &format!("schedule-{id}"),
+            "--quiet",
+            "--no-telemetry",
+            "--server",
+        ])
+        .arg(server)
+        .arg("--token-file")
+        .arg(token)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     matches!(tokio::time::timeout(Duration::from_secs(10), command.status()).await,
         Ok(Ok(status)) if status.success())
 }

@@ -6,9 +6,7 @@ use laravel::db::AnyTransaction;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::activity_http::{
-    Answer, error, gateway_db, gateway_response, request_id,
-};
+use crate::activity_http::{Answer, error, gateway_db, gateway_response, request_id};
 use crate::firewall::{now, operation_data};
 use crate::firewall_ingress::PhpIngress;
 

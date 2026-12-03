@@ -7,7 +7,7 @@ release=${1:?stock or candidate}
 [[ $release == stock || $release == candidate ]]
 source_rev=$(git rev-parse "${2:?source}^{commit}")
 binary=${3:?binary}
-S=spikes/laravel-rust-queue/swamp
+S=apps/gateway-rust/swamp
 B=/home/orbit/legacy-proof/$release
 remote() { incus exec nested-gateway -- runuser -u orbit -- "$@"; }
 test -r "$binary"

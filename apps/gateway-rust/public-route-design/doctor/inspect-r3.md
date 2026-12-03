@@ -1,6 +1,6 @@
 # Doctor Inspect R3
 
-Draft for Beast 4225. `POST /api/v1/doctor` is a synchronous public report, outside the 132 durable calls. The reviewed CLI chart owns the operator behavior. R3 follows parent decision `a4936d83c35a1b8e30f0e25df9e026144c63704d`, review blob `ca2cb72c075a59098e73b4536bb7c8ace41a946d` at `spikes/laravel-rust-queue/doctor-inspect-r2-parent-review.md`. R2 is preserved at commit `4d7b33be210c05ec9f98be109af7dac9bdf408e5`, chart blob `f49f194115e33e499e33a3f2d5c533019f857a10`, and brief blob `13e1bd299ed413336d65276b4cf29b4a81663474`. [R3 chart](inspect-r3.mmd) · [R2 chart](inspect.mmd) · [R2 brief](inspect.md) · [Reviewed CLI flow](../../../../docs/cli/doctor/doctor.mmd)
+Draft for Beast 4225. `POST /api/v1/doctor` is a synchronous public report, outside the 132 durable calls. The reviewed CLI chart owns the operator behavior. R3 follows parent decision `a4936d83c35a1b8e30f0e25df9e026144c63704d`, review blob `ca2cb72c075a59098e73b4536bb7c8ace41a946d` at `apps/gateway-rust/doctor-inspect-r2-parent-review.md`. R2 is preserved at commit `4d7b33be210c05ec9f98be109af7dac9bdf408e5`, chart blob `f49f194115e33e499e33a3f2d5c533019f857a10`, and brief blob `13e1bd299ed413336d65276b4cf29b4a81663474`. [R3 chart](inspect-r3.mmd) · [R2 chart](inspect.mmd) · [R2 brief](inspect.md) · [Reviewed CLI flow](../../../../docs/cli/doctor/doctor.mmd)
 
 ## Public admission and candidate
 
@@ -98,4 +98,4 @@ The PHP, CLI, SDK and documentation pins below resolve at stock `1cb521c36259c51
 | `0818c7495fbde4cc79046b4f08dcff9721c604af` | `packages/php-sdk/src/Requests/Doctor/RunDoctorRequest.php` |
 | `e87c002c0ce6380d4b28c4e4a42d026c527fc3af` | `packages/php-sdk/src/Responses/Doctor/DoctorReportResponse.php` |
 | `9429f34d0c931f64429a3cb199e34c2640e7aab9` | `packages/php-sdk/src/Responses/Doctor/DoctorNodeResponse.php` |
-| `daaf42ac97d971d172cbfdba54fe2ca162e5d985` | `spikes/laravel-rust-queue/src/firewall_ingress.rs` |
+| `daaf42ac97d971d172cbfdba54fe2ca162e5d985` | `apps/gateway-rust/src/firewall_ingress.rs` |

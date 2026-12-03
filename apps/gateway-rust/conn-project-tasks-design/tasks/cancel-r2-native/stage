@@ -9,7 +9,7 @@ remote() { sudo -n incus exec nested-gateway --cwd /home/orbit -- runuser -u orb
 
 if [[ $mode == elf ]]; then
     binary=$(realpath "$source")
-    [[ -x $binary && $binary == /srv/inner-pool/orbit-4225-complete-build.qkrHKx/task-cancel-*/release/orbit-gateway-laravel-rust-queue ]]
+    [[ -x $binary && $binary == /srv/inner-pool/orbit-4225-complete-build.qkrHKx/task-cancel-*/release/orbit-gateway ]]
     sha=$(sha256sum "$binary" | cut -d' ' -f1)
     remote bash -euc '
         umask 077
@@ -26,7 +26,7 @@ fi
 stock=12e31ef8ce39ace868fe9f44cd52f7fceba54c3a
 approval=12b842c4dd7fb9daea7289267f66c4cd5412b331
 chart=05d1c07ceaf4cb1df303c1cec3ef6a1e8d121ca4
-path=spikes/laravel-rust-queue/conn-project-tasks-design/tasks
+path=apps/gateway-rust/conn-project-tasks-design/tasks
 implementation=$(git rev-parse "$source^{commit}")
 fixture=$(git rev-parse HEAD)
 [[ $(git rev-parse "$chart:$path/cancel-r2.mmd") == f8af84785fa106b82273d881b551485c1efedcf6 ]]

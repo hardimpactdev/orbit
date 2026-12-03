@@ -1,6 +1,6 @@
 # CI Runners R3
 
-Draft for Beast 4225. `GET /api/v1/ci/runners` is the synchronous Web/API runner view, outside the 132 durable calls. The stock contract has no CLI or PHP SDK counterpart. R3 follows parent decision `965b2f5772c71bf065ddb3db30e1c564bce2ad8b` and review blob `947fe8ce496591d443b050d0ef4f5c3203b7fdd6` at `spikes/laravel-rust-queue/ci-runners-r2-parent-review.md`. R2 is preserved at commit `b67ebf7edbfbc0c04aa0f16502a93d4babdc5042`, chart blob `da238b5becf227fa280ef6d491369d9477ddb299` and brief blob `922036e83edc9e5f8d7e85bb9fff79072c34c6d9`. [R3 chart](runners-r3.mmd) · [R2 chart](runners.mmd) · [R2 brief](runners.md) · [Public contract](../../../../docs/reference/ci-runner-view.md)
+Draft for Beast 4225. `GET /api/v1/ci/runners` is the synchronous Web/API runner view, outside the 132 durable calls. The stock contract has no CLI or PHP SDK counterpart. R3 follows parent decision `965b2f5772c71bf065ddb3db30e1c564bce2ad8b` and review blob `947fe8ce496591d443b050d0ef4f5c3203b7fdd6` at `apps/gateway-rust/ci-runners-r2-parent-review.md`. R2 is preserved at commit `b67ebf7edbfbc0c04aa0f16502a93d4babdc5042`, chart blob `da238b5becf227fa280ef6d491369d9477ddb299` and brief blob `922036e83edc9e5f8d7e85bb9fff79072c34c6d9`. [R3 chart](runners-r3.mmd) · [R2 chart](runners.mmd) · [R2 brief](runners.md) · [Public contract](../../../../docs/reference/ci-runner-view.md)
 
 ## Admission and capture order
 
@@ -118,5 +118,5 @@ The stock paths below match both `1cb521c36259c51b1402d4e42b0bc3e070b19b23` and 
 | `ca769badab251211136992c455f697d08745d062` | `apps/gateway/app/Domain/Settings/SettingRepository.php` |
 | `a4153fe4efa9e277559807b49610793395509b09` | `apps/gateway/app/Infrastructure/Processes/CommandDeadline.php` |
 | `910400019cd13fe6fc4e5b8498eb677a5cd5b7ee` | `apps/gateway/tests/Feature/Http/CiRunnersTest.php` |
-| `daaf42ac97d971d172cbfdba54fe2ca162e5d985` | `spikes/laravel-rust-queue/src/firewall_ingress.rs` |
-| `0f9abbb2a9cd77ca250d4619fe0fa44108117e13` | `spikes/laravel-rust-queue/src/doctor_role.rs` |
+| `daaf42ac97d971d172cbfdba54fe2ca162e5d985` | `apps/gateway-rust/src/firewall_ingress.rs` |
+| `0f9abbb2a9cd77ca250d4619fe0fa44108117e13` | `apps/gateway-rust/src/doctor_role.rs` |

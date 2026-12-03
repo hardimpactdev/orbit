@@ -42,10 +42,14 @@ pub(crate) fn observation(
             } else if state == "running" {
                 closing
             } else {
-                value["exit_monotonic_us"].as_u64().is_some_and(|time| time > 0)
+                value["exit_monotonic_us"]
+                    .as_u64()
+                    .is_some_and(|time| time > 0)
                     && match state {
                         "exited" => value["exit_code"].as_u64().is_some_and(|code| code <= 255),
-                        "signalled" => value["signal"].as_u64().is_some_and(|signal| (1..=64).contains(&signal)),
+                        "signalled" => value["signal"]
+                            .as_u64()
+                            .is_some_and(|signal| (1..=64).contains(&signal)),
                         "timed_out" => true,
                         _ => false,
                     }
@@ -60,10 +64,20 @@ pub(crate) fn start_evidence(raw: &str, input: &Value) -> bool {
         if value["state"] == "boot_changed" {
             return known_id(&value["boot_id"]) && value["boot_id"] != input["boot_id"];
         }
-        value["boot_id"] == input["boot_id"] && value["launch_id"] == input["launch_id"]
-            && value["state"].as_str().is_some_and(|state| matches!(
-                state, "submitted" | "running" | "pending" | "exited" | "signalled" | "timed_out" | "quiescent"
-            ))
+        value["boot_id"] == input["boot_id"]
+            && value["launch_id"] == input["launch_id"]
+            && value["state"].as_str().is_some_and(|state| {
+                matches!(
+                    state,
+                    "submitted"
+                        | "running"
+                        | "pending"
+                        | "exited"
+                        | "signalled"
+                        | "timed_out"
+                        | "quiescent"
+                )
+            })
     })
 }
 
@@ -71,16 +85,23 @@ pub(crate) fn stop_evidence(raw: &str, input: &Value, invocation: Option<&str>) 
     serde_json::from_str::<Value>(raw).is_ok_and(|value| match value["state"].as_str() {
         Some("boot_changed") => known_id(&value["boot_id"]) && value["boot_id"] != input["boot_id"],
         Some("absent") => value["boot_id"] == input["boot_id"],
-        Some("stopped") => value["boot_id"] == input["boot_id"] && value["launch_id"] == input["launch_id"]
-            && known_id(&value["invocation_id"]) && value["invocation_id"].as_str() == invocation,
+        Some("stopped") => {
+            value["boot_id"] == input["boot_id"]
+                && value["launch_id"] == input["launch_id"]
+                && known_id(&value["invocation_id"])
+                && value["invocation_id"].as_str() == invocation
+        }
         _ => false,
     })
 }
 
 fn known_id(value: &Value) -> bool {
     value.as_str().is_some_and(|id| {
-        id.len() == 32 && !id.bytes().all(|b| b == b'0')
-            && id.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        id.len() == 32
+            && !id.bytes().all(|b| b == b'0')
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
     })
 }
 
@@ -97,15 +118,21 @@ mod tests {
         let invocation = "33333333333333333333333333333333";
         let spec = json!({"input": {"boot_id":boot, "launch_id":launch}});
         let line = |result: Value| json!({"status":"output", "stdout": result.to_string()});
-        let running = line(json!({"state":"running", "boot_id":boot, "launch_id":launch, "invocation_id":invocation}));
+        let running = line(
+            json!({"state":"running", "boot_id":boot, "launch_id":launch, "invocation_id":invocation}),
+        );
         assert!(observation(running.clone(), &spec, false, false).is_none());
         assert!(observation(running, &spec, true, false).is_some());
         let absent = line(json!({"state":"absent", "boot_id":boot}));
         assert!(observation(absent.clone(), &spec, true, false).is_none());
         assert!(observation(absent, &spec, true, true).is_some());
-        let wrong = line(json!({"state":"running", "boot_id":boot, "launch_id":invocation, "invocation_id":invocation}));
+        let wrong = line(
+            json!({"state":"running", "boot_id":boot, "launch_id":invocation, "invocation_id":invocation}),
+        );
         assert!(observation(wrong, &spec, true, true).is_none());
-        let done = line(json!({"state":"exited", "boot_id":boot, "launch_id":launch, "invocation_id":invocation, "exit_monotonic_us":10, "exit_code":2}));
+        let done = line(
+            json!({"state":"exited", "boot_id":boot, "launch_id":launch, "invocation_id":invocation, "exit_monotonic_us":10, "exit_code":2}),
+        );
         assert!(observation(done, &spec, false, false).is_some());
     }
 }

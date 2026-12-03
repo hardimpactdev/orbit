@@ -24,12 +24,12 @@ use laravel::axum::http::{HeaderMap, StatusCode};
 use laravel::axum::response::Response;
 use serde_json::{Map, Value, json};
 
-use crate::firewall_ingress::PhpIngress;
 use crate::activity_http::{Answer, error, request_id, respond};
 use crate::engine::{self, WRITER};
 #[cfg(test)]
 use crate::firewall::fingerprint_for;
 use crate::firewall::{self, Admission, Created, Kind};
+use crate::firewall_ingress::PhpIngress;
 
 /// The validated selection: RemoveFirewallRuleRequest::filters().
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,22 +63,50 @@ pub async fn remove(
 }
 
 /// HTTP and MCP share this admission path. A new run publishes its start after the database commit.
-pub async fn admitted(peer: SocketAddr, node: &str, content: &[u8], key: Admission, request_id: &str) -> (StatusCode, Value) {
-    firewall::started(admit(peer, node, content, key, request_id).await, Kind::Remove.name()).await
+pub async fn admitted(
+    peer: SocketAddr,
+    node: &str,
+    content: &[u8],
+    key: Admission,
+    request_id: &str,
+) -> (StatusCode, Value) {
+    firewall::started(
+        admit(peer, node, content, key, request_id).await,
+        Kind::Remove.name(),
+    )
+    .await
 }
 
-async fn admit(peer: SocketAddr, node: &str, content: &[u8], key: Admission, request_id: &str) -> laravel::Result<(Answer, Option<i64>)> {
-    let prelude = match firewall::prelude(peer, node, content, key, Kind::Remove, request_id).await? {
-        Ok(prelude) => prelude,
-        Err(answer) => return Ok((answer, None)),
-    };
+async fn admit(
+    peer: SocketAddr,
+    node: &str,
+    content: &[u8],
+    key: Admission,
+    request_id: &str,
+) -> laravel::Result<(Answer, Option<i64>)> {
+    let prelude =
+        match firewall::prelude(peer, node, content, key, Kind::Remove, request_id).await? {
+            Ok(prelude) => prelude,
+            Err(answer) => return Ok((answer, None)),
+        };
     let filters = match validated(&prelude.input) {
         Ok(filters) => filters,
-        Err(details) => return Ok((error(StatusCode::UNPROCESSABLE_ENTITY, "validation.failed", "The request data is invalid.", details), None)),
+        Err(details) => {
+            return Ok((
+                error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "validation.failed",
+                    "The request data is invalid.",
+                    details,
+                ),
+                None,
+            ));
+        }
     };
     let target = &prelude.target;
     // The route is a Node read outside the transaction (EngineKinds::routes); the run is recorded only on the engine path.
-    let routed = target.platform == "linux" && engine::routed(target.id, Kind::Remove.name()).await?;
+    let routed =
+        target.platform == "linux" && engine::routed(target.id, Kind::Remove.name()).await?;
     let _writer = WRITER.lock().await;
     let db = crate::activity_http::gateway_db()?;
     let mut tx = db.begin().await?;
@@ -105,7 +133,15 @@ async fn admit(peer: SocketAddr, node: &str, content: &[u8], key: Admission, req
     };
     if target.platform != "linux" {
         tx.rollback().await?;
-        return Ok((error(StatusCode::UNPROCESSABLE_ENTITY, "firewall.platform_unsupported", "Firewall rules require a Linux node.", json!({"step": "platform"})), None));
+        return Ok((
+            error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "firewall.platform_unsupported",
+                "Firewall rules require a Linux node.",
+                json!({"step": "platform"}),
+            ),
+            None,
+        ));
     }
     let retain = match retained(&mut tx, target.id, &rule).await {
         Ok(retain) => retain,
@@ -115,19 +151,38 @@ async fn admit(peer: SocketAddr, node: &str, content: &[u8], key: Admission, req
         }
     };
     let mut input = intent(&rule, target.id, prelude.consumer, retain);
-    let workflow = match crate::firewall_swamp::plan(routed, prelude.swamp.as_ref(), target.id, &mut input) {
-        Ok(workflow) => workflow,
-        Err(answer) => {
-            tx.rollback().await?;
-            return Ok((answer, None));
-        }
-    };
+    let workflow =
+        match crate::firewall_swamp::plan(routed, prelude.swamp.as_ref(), target.id, &mut input) {
+            Ok(workflow) => workflow,
+            Err(answer) => {
+                tx.rollback().await?;
+                return Ok((answer, None));
+            }
+        };
     let lock_key = format!("node_firewall:{}", target.id);
-    let id = match firewall::create_operation(&mut tx, Kind::Remove, target.id, &lock_key, &input, prelude.keyed.as_ref(), request_id).await? {
+    let id = match firewall::create_operation(
+        &mut tx,
+        Kind::Remove,
+        target.id,
+        &lock_key,
+        &input,
+        prelude.keyed.as_ref(),
+        request_id,
+    )
+    .await?
+    {
         Created::New(id) => id,
         Created::Busy => {
             tx.rollback().await?;
-            return Ok((error(StatusCode::CONFLICT, "operation.target_busy", "Another Operation owns this target.", json!({})), None));
+            return Ok((
+                error(
+                    StatusCode::CONFLICT,
+                    "operation.target_busy",
+                    "Another Operation owns this target.",
+                    json!({}),
+                ),
+                None,
+            ));
         }
         Created::Replayed(answer) => {
             tx.rollback().await?;
@@ -142,14 +197,28 @@ async fn admit(peer: SocketAddr, node: &str, content: &[u8], key: Admission, req
     crate::firewall_swamp::start(&mut tx, id, target.id, workflow.as_deref()).await?;
     let body = firewall::operation_data(&mut tx, id, false).await?;
     tx.commit().await?;
-    Ok(((StatusCode::ACCEPTED, json!({"data": body, "meta": {"request_id": request_id}}), None), routed.then_some(id)))
+    Ok((
+        (
+            StatusCode::ACCEPTED,
+            json!({"data": body, "meta": {"request_id": request_id}}),
+            None,
+        ),
+        routed.then_some(id),
+    ))
 }
 
 /// FirewallMutationInput::capture's `retain`: a desired (role-managed) rule with the same tuple owns the ufw line too. The
 /// rule is matched and locked by this transaction's writer; the desired rules are a read of Node and role state. Where PHP's
 /// read throws, the request answers as PHP's handler would.
-async fn retained(tx: &mut laravel::db::AnyTransaction<'_>, node: i64, rule: &RuleRow) -> Result<bool, Answer> {
-    crate::firewall_desired::desired_rules(tx, node).await.map(|desired| retains(rule, &desired)).map_err(|e| e.answer())
+async fn retained(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    node: i64,
+    rule: &RuleRow,
+) -> Result<bool, Answer> {
+    crate::firewall_desired::desired_rules(tx, node)
+        .await
+        .map(|desired| retains(rule, &desired))
+        .map_err(|e| e.answer())
 }
 
 /// The predicate itself: same action, source and port, a protocol among the rule's (FirewallRule::protocols(): `any` is tcp
@@ -160,9 +229,16 @@ fn retains(rule: &RuleRow, desired: &[crate::firewall_desired::DesiredRule]) -> 
         "udp" => &["udp"],
         _ => &["tcp"],
     };
-    desired.iter().any(|other| other.action == rule.action && other.source == rule.source && other.port == rule.port
-        && protocols.contains(&other.protocol.as_str()) && other.direction == "in" && other.destination == "any"
-        && other.interface.is_none() && other.out_interface.is_none())
+    desired.iter().any(|other| {
+        other.action == rule.action
+            && other.source == rule.source
+            && other.port == rule.port
+            && protocols.contains(&other.protocol.as_str())
+            && other.direction == "in"
+            && other.destination == "any"
+            && other.interface.is_none()
+            && other.out_interface.is_none()
+    })
 }
 
 /// The Operation's input as RemoveFirewallRuleAction records it (without PHP's Swamp `firewall.ssh`, which the engine
@@ -177,13 +253,22 @@ pub fn intent(rule: &RuleRow, node: i64, caller: i64, retain: bool) -> Value {
 /// FirewallRulesController::destroy's match over the rows already ordered by protocol then source.
 pub fn matched(mut rows: Vec<RuleRow>, node_name: &str, port: &str) -> Result<RuleRow, Answer> {
     match rows.len() {
-        0 => Err(error(StatusCode::NOT_FOUND, "firewall.rule_not_found",
-            &format!("Node [{node_name}] has no firewall rule on port {port} that matches."), json!({}))),
+        0 => Err(error(
+            StatusCode::NOT_FOUND,
+            "firewall.rule_not_found",
+            &format!("Node [{node_name}] has no firewall rule on port {port} that matches."),
+            json!({}),
+        )),
         1 => Ok(rows.remove(0)),
-        _ => Err(error(StatusCode::CONFLICT, "firewall.rule_ambiguous",
-            &format!("Several firewall rules on port {port} match; narrow with --from or --protocol."),
+        _ => Err(error(
+            StatusCode::CONFLICT,
+            "firewall.rule_ambiguous",
+            &format!(
+                "Several firewall rules on port {port} match; narrow with --from or --protocol."
+            ),
             json!({"matches": rows.iter().map(|r| json!({"port": r.port, "protocol": r.protocol, "source": r.source,
-                "action": r.action, "label": r.label})).collect::<Vec<_>>()}))),
+                "action": r.action, "label": r.label})).collect::<Vec<_>>()}),
+        )),
     }
 }
 
@@ -200,7 +285,11 @@ fn prepared(input: &Value, key: &str) -> Option<Value> {
 pub fn validated(input: &Value) -> Result<Filters, Value> {
     let mut errors: Map<String, Value> = Map::new();
     let mut add = |field: &str, message: &str| {
-        if let Some(list) = errors.entry(field.to_owned()).or_insert_with(|| json!([])).as_array_mut() {
+        if let Some(list) = errors
+            .entry(field.to_owned())
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+        {
             list.push(json!(message));
         }
     };
@@ -208,14 +297,20 @@ pub fn validated(input: &Value) -> Result<Filters, Value> {
     let port = prepared(input, "port");
     match &port {
         None | Some(Value::Null) => add("port", "The port field is required."),
-        Some(Value::String(p)) if chars(p) > 11 => add("port", "The port field must not be greater than 11 characters."),
+        Some(Value::String(p)) if chars(p) > 11 => add(
+            "port",
+            "The port field must not be greater than 11 characters.",
+        ),
         Some(Value::String(_)) => {}
         Some(_) => add("port", "The port field must be a string."),
     }
     let source = prepared(input, "source");
     match &source {
         None => {}
-        Some(Value::String(s)) if chars(s) > 255 => add("source", "The source field must not be greater than 255 characters."),
+        Some(Value::String(s)) if chars(s) > 255 => add(
+            "source",
+            "The source field must not be greater than 255 characters.",
+        ),
         Some(Value::String(_)) => {}
         Some(_) => add("source", "The source field must be a string."),
     }
@@ -232,21 +327,30 @@ pub fn validated(input: &Value) -> Result<Filters, Value> {
         _ => None,
     };
     if let Some(Err(())) = normal_source {
-        add("source", "The source must be any or a valid IPv4 or IPv6 CIDR.");
+        add(
+            "source",
+            "The source must be any or a valid IPv4 or IPv6 CIDR.",
+        );
     }
     let normal_port = match &port {
         Some(Value::String(p)) => Some(firewall::normalize_port(p)),
         _ => None,
     };
     if let Some(Err(())) = normal_port {
-        add("port", "The port must be from 1 to 65535 or an ordered bounded range.");
+        add(
+            "port",
+            "The port must be from 1 to 65535 or an ordered bounded range.",
+        );
     }
     if !errors.is_empty() {
         return Err(Value::Object(errors));
     }
     Ok(Filters {
         port: normal_port.and_then(Result::ok).unwrap_or_default(),
-        source: source.is_some().then(|| normal_source.and_then(Result::ok)).flatten(),
+        source: source
+            .is_some()
+            .then(|| normal_source.and_then(Result::ok))
+            .flatten(),
         protocol: protocol.and_then(|p| p.as_str().map(str::to_owned)),
     })
 }
@@ -259,70 +363,153 @@ mod tests {
     /// checkout): errors per field, and filters() on success.
     #[test]
     fn validation_matches_php() {
-        assert_eq!(validated(&json!({})), Err(json!({"port": ["The port field is required."]})));
-        assert_eq!(validated(&json!({"port": "70000", "protocol": "icmp"})), Err(json!({
-            "protocol": ["The selected protocol is invalid."], "port": ["The port must be from 1 to 65535 or an ordered bounded range."]})));
-        assert_eq!(validated(&json!({"port": "70000", "protocol": "any", "source": ""})), Err(json!({
-            "source": ["The source field must be a string."], "port": ["The port must be from 1 to 65535 or an ordered bounded range."]})));
-        assert_eq!(validated(&json!({"port": "8443", "protocol": "any", "source": "10.0.0.300"})),
-            Err(json!({"source": ["The source must be any or a valid IPv4 or IPv6 CIDR."]})));
-        assert_eq!(validated(&json!({"port": " 08443 ", "source": "10.231.0.9/24"})),
-            Ok(Filters { port: "8443".into(), source: Some("10.231.0.0/24".into()), protocol: None }));
-        assert_eq!(validated(&json!({"port": "8443", "protocol": "tcp", "source": "any", "label": 99})),
-            Ok(Filters { port: "8443".into(), source: Some("any".into()), protocol: Some("tcp".into()) }));
+        assert_eq!(
+            validated(&json!({})),
+            Err(json!({"port": ["The port field is required."]}))
+        );
+        assert_eq!(
+            validated(&json!({"port": "70000", "protocol": "icmp"})),
+            Err(json!({
+            "protocol": ["The selected protocol is invalid."], "port": ["The port must be from 1 to 65535 or an ordered bounded range."]}))
+        );
+        assert_eq!(
+            validated(&json!({"port": "70000", "protocol": "any", "source": ""})),
+            Err(json!({
+            "source": ["The source field must be a string."], "port": ["The port must be from 1 to 65535 or an ordered bounded range."]}))
+        );
+        assert_eq!(
+            validated(&json!({"port": "8443", "protocol": "any", "source": "10.0.0.300"})),
+            Err(json!({"source": ["The source must be any or a valid IPv4 or IPv6 CIDR."]}))
+        );
+        assert_eq!(
+            validated(&json!({"port": " 08443 ", "source": "10.231.0.9/24"})),
+            Ok(Filters {
+                port: "8443".into(),
+                source: Some("10.231.0.0/24".into()),
+                protocol: None
+            })
+        );
+        assert_eq!(
+            validated(&json!({"port": "8443", "protocol": "tcp", "source": "any", "label": 99})),
+            Ok(Filters {
+                port: "8443".into(),
+                source: Some("any".into()),
+                protocol: Some("tcp".into())
+            })
+        );
     }
 
     /// PHP's OperationRequestFingerprint::make for `firewall:remove` on Node 2 (artisan tinker, this checkout): the route has no
     /// `firewall_action` default, so the target is the Node alone.
     #[test]
     fn the_fingerprint_matches_php() {
-        assert_eq!(fingerprint_for(Kind::Remove, 2, br#"{"port":"8443","protocol":"tcp","source":"10.231.0.1"}"#),
-            "e21a70d6635345a023c034260e5f61264fad994b85e5a1c8f4376127a8244d38");
+        assert_eq!(
+            fingerprint_for(
+                Kind::Remove,
+                2,
+                br#"{"port":"8443","protocol":"tcp","source":"10.231.0.1"}"#
+            ),
+            "e21a70d6635345a023c034260e5f61264fad994b85e5a1c8f4376127a8244d38"
+        );
     }
 
     fn row(id: i64, protocol: &str, source: &str) -> RuleRow {
-        RuleRow { id, action: "allow".into(), source: source.into(), protocol: protocol.into(), port: "8447".into(), label: Some("proof".into()) }
+        RuleRow {
+            id,
+            action: "allow".into(),
+            source: source.into(),
+            protocol: protocol.into(),
+            port: "8447".into(),
+            label: Some("proof".into()),
+        }
     }
 
     #[test]
     fn one_match_is_the_rule_none_and_several_refuse() {
-        assert_eq!(matched(vec![row(4, "tcp", "10.231.0.1")], "n", "8447").map(|r| r.id), Ok(4));
+        assert_eq!(
+            matched(vec![row(4, "tcp", "10.231.0.1")], "n", "8447").map(|r| r.id),
+            Ok(4)
+        );
         let (status, body, _) = matched(vec![], "spike-fw-target", "8999").unwrap_err();
-        assert_eq!((status, body), (StatusCode::NOT_FOUND, json!({"error": {"code": "firewall.rule_not_found",
-            "message": "Node [spike-fw-target] has no firewall rule on port 8999 that matches.", "details": {}}})));
-        let (status, body, _) = matched(vec![row(4, "tcp", "10.231.0.1"), row(5, "tcp", "10.231.1.1")], "n", "8447").unwrap_err();
+        assert_eq!(
+            (status, body),
+            (
+                StatusCode::NOT_FOUND,
+                json!({"error": {"code": "firewall.rule_not_found",
+            "message": "Node [spike-fw-target] has no firewall rule on port 8999 that matches.", "details": {}}})
+            )
+        );
+        let (status, body, _) = matched(
+            vec![row(4, "tcp", "10.231.0.1"), row(5, "tcp", "10.231.1.1")],
+            "n",
+            "8447",
+        )
+        .unwrap_err();
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body["error"]["code"], "firewall.rule_ambiguous");
-        assert_eq!(body["error"]["details"]["matches"], json!([
+        assert_eq!(
+            body["error"]["details"]["matches"],
+            json!([
             {"port": "8447", "protocol": "tcp", "source": "10.231.0.1", "action": "allow", "label": "proof"},
-            {"port": "8447", "protocol": "tcp", "source": "10.231.1.1", "action": "allow", "label": "proof"}]));
+            {"port": "8447", "protocol": "tcp", "source": "10.231.1.1", "action": "allow", "label": "proof"}])
+        );
     }
 
-    fn desired(protocol: &str, interface: Option<&str>, destination: &str) -> crate::firewall_desired::DesiredRule {
-        crate::firewall_desired::DesiredRule { name: "orbit:role".into(), role: Some("app-prod".into()), comment: "orbit:role".into(),
-            action: "allow".into(), direction: "in".into(), source: "10.231.0.1".into(), source_port: "any".into(),
-            destination: destination.into(), port: "8447".into(), protocol: protocol.into(), interface: interface.map(str::to_owned),
-            out_interface: None, family: None }
+    fn desired(
+        protocol: &str,
+        interface: Option<&str>,
+        destination: &str,
+    ) -> crate::firewall_desired::DesiredRule {
+        crate::firewall_desired::DesiredRule {
+            name: "orbit:role".into(),
+            role: Some("app-prod".into()),
+            comment: "orbit:role".into(),
+            action: "allow".into(),
+            direction: "in".into(),
+            source: "10.231.0.1".into(),
+            source_port: "any".into(),
+            destination: destination.into(),
+            port: "8447".into(),
+            protocol: protocol.into(),
+            interface: interface.map(str::to_owned),
+            out_interface: None,
+            family: None,
+        }
     }
 
     #[test]
     fn a_role_rule_with_the_same_tuple_retains_the_line() {
         let tcp = row(4, "tcp", "10.231.0.1");
         assert!(retains(&tcp, &[desired("tcp", None, "any")]));
-        assert!(retains(&row(4, "any", "10.231.0.1"), &[desired("udp", None, "any")]), "any covers tcp and udp");
+        assert!(
+            retains(&row(4, "any", "10.231.0.1"), &[desired("udp", None, "any")]),
+            "any covers tcp and udp"
+        );
         assert!(!retains(&tcp, &[desired("udp", None, "any")]));
-        assert!(!retains(&tcp, &[desired("any", None, "any")]), "a desired `any` is not among a rule's protocols");
+        assert!(
+            !retains(&tcp, &[desired("any", None, "any")]),
+            "a desired `any` is not among a rule's protocols"
+        );
         assert!(!retains(&tcp, &[desired("tcp", Some("orbit"), "any")]));
         assert!(!retains(&tcp, &[desired("tcp", None, "10.0.0.1")]));
-        assert!(!retains(&row(4, "tcp", "any"), &[desired("tcp", None, "any")]));
+        assert!(!retains(
+            &row(4, "tcp", "any"),
+            &[desired("tcp", None, "any")]
+        ));
         assert!(!retains(&tcp, &[]));
     }
 
     #[test]
     fn the_intent_removes_the_rules_own_lines() {
         let input = intent(&row(4, "any", "10.231.0.1"), 2, 1, false);
-        assert_eq!(input["firewall"], json!({"rule": {"node_id": 2, "action": "allow", "port": "8447", "protocol": "any",
-            "source": "10.231.0.1", "comment": "orbit proof", "retain": false}, "ensure": "absent"}));
-        assert_eq!((input["rule_id"].clone(), input["caller_node_id"].clone()), (json!(4), json!(1)));
+        assert_eq!(
+            input["firewall"],
+            json!({"rule": {"node_id": 2, "action": "allow", "port": "8447", "protocol": "any",
+            "source": "10.231.0.1", "comment": "orbit proof", "retain": false}, "ensure": "absent"})
+        );
+        assert_eq!(
+            (input["rule_id"].clone(), input["caller_node_id"].clone()),
+            (json!(4), json!(1))
+        );
     }
 }

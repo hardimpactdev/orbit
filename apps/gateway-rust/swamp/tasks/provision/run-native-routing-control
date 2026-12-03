@@ -18,7 +18,7 @@ trap 'exit 130' INT
 source=$(git rev-parse "${1:?Gateway source commit required}^{commit}")
 printf 'source=%s\n' "$source" >&2
 git archive "$source" apps/gateway packages/php-sdk | remote tar -xf - -C "$fixture"
-base=spikes/laravel-rust-queue
+base=apps/gateway-rust
 tar -C "$base/swamp/tasks/provision" -cf - run-routing-control routing-control.yaml | remote tar -xf - -C "$fixture"
 remote tee "$fixture/observe.php" <"$base/conn-project-tasks-design/tasks/cancel-r2-native/observe.php" >/dev/null
 remote bash -euc '

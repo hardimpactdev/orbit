@@ -4,9 +4,7 @@ use std::{
     ffi::CStr,
     fs, io,
     net::SocketAddr,
-    os::unix::{
-        fs::PermissionsExt,
-    },
+    os::unix::fs::PermissionsExt,
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -76,7 +74,9 @@ impl Reader {
         let mut connection = laravel::db::connection_for::<Sqlite>("gateway")?
             .acquire()
             .await?;
-        if !matches_open_main(&mut connection, path, true).await? || !has_open_descriptor(path, store)? {
+        if !matches_open_main(&mut connection, path, true).await?
+            || !has_open_descriptor(path, store)?
+        {
             return Err(unqualified().into());
         }
         if StoreIdentity::from_metadata(&fs::metadata(path)?) != store {

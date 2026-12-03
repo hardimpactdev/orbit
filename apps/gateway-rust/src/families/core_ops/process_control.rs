@@ -12,7 +12,9 @@ pub fn for_kind(kind: &str) -> bool {
 }
 
 pub fn order_input(kind: &str, input: &Value) -> laravel::Result<Value> {
-    let unit = input["name"].as_str().filter(|name| !name.is_empty())
+    let unit = input["name"]
+        .as_str()
+        .filter(|name| !name.is_empty())
         .ok_or_else(|| laravel::abort_with(422, "process.unit_missing"))?;
     let running = kind == START;
     let mut order = json!({"unit":unit,"enabled":running,"state":if running {"running"} else {"stopped"},
@@ -24,15 +26,20 @@ pub fn order_input(kind: &str, input: &Value) -> laravel::Result<Value> {
 }
 
 pub fn restart_input(step: &str, input: &Value, read: Option<&str>) -> laravel::Result<Value> {
-    let unit = input["name"].as_str().filter(|name| !name.is_empty())
+    let unit = input["name"]
+        .as_str()
+        .filter(|name| !name.is_empty())
         .ok_or_else(|| laravel::abort_with(422, "process.unit_missing"))?;
     match step {
         READ_STEP => Ok(json!({"unit":unit,"budget_ms":20_000,"replay":"first"})),
         RESTART_STEP => {
-            let invocation = read.and_then(read_invocation)
+            let invocation = read
+                .and_then(read_invocation)
                 .ok_or_else(|| laravel::abort_with(422, "engine.order_invalid"))?;
-            Ok(json!({"unit":unit,"budget_ms":20_000,"parity":true,"enabled":true,
-                "expect_invocation":invocation,"call_ms":60_000,"polls":30,"poll_ms":1_000}))
+            Ok(
+                json!({"unit":unit,"budget_ms":20_000,"parity":true,"enabled":true,
+                "expect_invocation":invocation,"call_ms":60_000,"polls":30,"poll_ms":1_000}),
+            )
         }
         _ => Err(laravel::abort_with(422, "engine.order_invalid")),
     }
@@ -40,19 +47,35 @@ pub fn restart_input(step: &str, input: &Value, read: Option<&str>) -> laravel::
 
 fn read_invocation(stdout: &str) -> Option<String> {
     let data: Value = serde_json::from_str(stdout).ok()?;
-    let fields = ["active_state", "invocation_id", "load_state", "unit_file_state"];
-    if data.as_object()?.len() != fields.len() || !fields.iter().all(|field| data[*field].is_string()) {
+    let fields = [
+        "active_state",
+        "invocation_id",
+        "load_state",
+        "unit_file_state",
+    ];
+    if data.as_object()?.len() != fields.len()
+        || !fields.iter().all(|field| data[*field].is_string())
+    {
         return None;
     }
     data["invocation_id"].as_str().map(str::to_owned)
 }
 
 fn replacement_verified(stdout: &str, read: Option<&str>) -> bool {
-    let Some(pinned) = read.and_then(read_invocation) else { return false };
-    let Ok(data) = serde_json::from_str::<Value>(stdout) else { return false };
+    let Some(pinned) = read.and_then(read_invocation) else {
+        return false;
+    };
+    let Ok(data) = serde_json::from_str::<Value>(stdout) else {
+        return false;
+    };
     data.as_object().is_some_and(|fields| fields.len() == 2)
-        && data["invocation_id"].as_str().is_some_and(|id| !id.is_empty() && id != pinned)
-        && matches!(data["restarted"].as_str(), Some("now" | "already" | "recovered"))
+        && data["invocation_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty() && id != pinned)
+        && matches!(
+            data["restarted"].as_str(),
+            Some("now" | "already" | "recovered")
+        )
 }
 
 pub fn evidence(action: &str, stdout: &str, read: Option<&str>) -> bool {
@@ -71,9 +94,15 @@ mod tests {
     fn strict_converge_orders_keep_the_plain_final_stop() -> laravel::Result<()> {
         let intent = json!({"name":"orbit-process-1-chart-worker.service"});
         let start = order_input(START, &intent)?;
-        assert_eq!(start, json!({"unit":intent["name"],"enabled":true,"state":"running","budget_ms":20000,"strict":true}));
+        assert_eq!(
+            start,
+            json!({"unit":intent["name"],"enabled":true,"state":"running","budget_ms":20000,"strict":true})
+        );
         let stop = order_input(STOP, &intent)?;
-        assert_eq!(stop, json!({"unit":intent["name"],"enabled":false,"state":"stopped","budget_ms":20000,"strict":true,"final_stop":true}));
+        assert_eq!(
+            stop,
+            json!({"unit":intent["name"],"enabled":false,"state":"stopped","budget_ms":20000,"strict":true,"final_stop":true})
+        );
         Ok(())
     }
 
@@ -81,19 +110,32 @@ mod tests {
     fn restart_pins_only_the_persisted_read_and_requires_a_replacement() -> laravel::Result<()> {
         let intent = json!({"name":"orbit-process-1-chart-worker.service"});
         let pin = r#"{"load_state":"loaded","active_state":"active","unit_file_state":"enabled","invocation_id":"old"}"#;
-        assert_eq!(restart_input("read", &intent, None)?, json!({"unit":intent["name"],"budget_ms":20000,"replay":"first"}));
+        assert_eq!(
+            restart_input("read", &intent, None)?,
+            json!({"unit":intent["name"],"budget_ms":20000,"replay":"first"})
+        );
         assert!(restart_input("restart", &intent, None).is_err());
-        assert_eq!(restart_input("restart", &intent, Some(pin))?, json!({"unit":intent["name"],"budget_ms":20000,
-            "parity":true,"enabled":true,"expect_invocation":"old","call_ms":60000,"polls":30,"poll_ms":1000}));
+        assert_eq!(
+            restart_input("restart", &intent, Some(pin))?,
+            json!({"unit":intent["name"],"budget_ms":20000,
+            "parity":true,"enabled":true,"expect_invocation":"old","call_ms":60000,"polls":30,"poll_ms":1000})
+        );
         assert!(evidence("systemd.unit.read", pin, None));
-        assert!(!evidence("systemd.unit.read", r#"{"invocation_id":"old"}"#, None));
+        assert!(!evidence(
+            "systemd.unit.read",
+            r#"{"invocation_id":"old"}"#,
+            None
+        ));
         for mode in ["now", "already", "recovered"] {
             let replacement = json!({"invocation_id":"new","restarted":mode}).to_string();
             assert!(evidence("systemd.unit.restart", &replacement, Some(pin)));
             assert!(!evidence("systemd.unit.restart", &replacement, None));
         }
-        for invalid in [r#"{"invocation_id":"old","restarted":"now"}"#, r#"{"invocation_id":"","restarted":"now"}"#,
-            r#"{"invocation_id":"new","restarted":"skipped"}"#] {
+        for invalid in [
+            r#"{"invocation_id":"old","restarted":"now"}"#,
+            r#"{"invocation_id":"","restarted":"now"}"#,
+            r#"{"invocation_id":"new","restarted":"skipped"}"#,
+        ] {
             assert!(!evidence("systemd.unit.restart", invalid, Some(pin)));
         }
         Ok(())

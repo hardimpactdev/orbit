@@ -18,7 +18,7 @@ The harness connected the stock `SwampRunSubscriber` to each bound Operation ID.
 Use the harness at `af5dbc5168` or the tested combined commit. Stage stock and candidate separately with their source commits and binaries. Stock uses the previously pinned combined binary only as a fixture bus observer and idle listener. Its routing trace stays empty. The candidate binary SHA-256 is `01676ba5af0e25c0040711b827dfc0707ad00b2499658b4c007a3fcafcfdbbda`.
 
 ```bash
-w=spikes/laravel-rust-queue/swamp/legacy-routing
+w=apps/gateway-rust/swamp/legacy-routing
 "$w/stage" stock 589776b56b /path/to/combined-d6ddee897d-binary
 "$w/stage" candidate be997979c9 /path/to/candidate-release-binary
 incus exec nested-gateway -- runuser -u orbit -- bash -ec '

@@ -405,9 +405,15 @@ pub(super) async fn advance(def: &Definition, id: i64, deadline: bool) -> larave
         _ if def.kind == super::user_create::KIND => {
             super::user_create::order_secret(run.spec.action, &run.intent).await?
         }
-        Action::ValkeyAclFileCreate | Action::ValkeyEndpointAuthenticate => super::server_create::order_secret(&run.intent).await?,
-        Action::ValkeyAclUserEnsure => super::server_close::order_secret(run.spec.action, &run.intent).await?,
-        _ if credential.is_none() => super::read::order_secret(run.spec.action, &run.intent).await?,
+        Action::ValkeyAclFileCreate | Action::ValkeyEndpointAuthenticate => {
+            super::server_create::order_secret(&run.intent).await?
+        }
+        Action::ValkeyAclUserEnsure => {
+            super::server_close::order_secret(run.spec.action, &run.intent).await?
+        }
+        _ if credential.is_none() => {
+            super::read::order_secret(run.spec.action, &run.intent).await?
+        }
         _ => None,
     };
     let (wire, nonce, expires) = bus::sign_order_with(
@@ -649,7 +655,11 @@ pub(super) async fn on_receipt(def: &Definition, node: i64, line: Value) -> lara
         if proof["name_taken"] == true
             && (def.kind == super::user_create::KIND && name == super::user_create::ROLE_ABSENCE
                 || def.kind == super::create::worker::KIND
-                    && matches!(name.as_str(), super::create::worker::ROLE_ABSENCE | super::create::worker::DATABASE_ABSENCE))
+                    && matches!(
+                        name.as_str(),
+                        super::create::worker::ROLE_ABSENCE
+                            | super::create::worker::DATABASE_ABSENCE
+                    ))
         {
             fail_run(
                 &mut tx,

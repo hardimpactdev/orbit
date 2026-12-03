@@ -3,7 +3,7 @@
 Run from the outer development Instance with a built Rust Gateway, executor, pinned NATS server, and GitHub CLI on PATH.
 
 ```sh
-spikes/laravel-rust-queue/swamp/tasks/publish/run-live-pair \
+apps/gateway-rust/swamp/tasks/publish/run-live-pair \
   /absolute/path/to/worker /absolute/path/to/executor /absolute/path/to/nats-server
 ```
 

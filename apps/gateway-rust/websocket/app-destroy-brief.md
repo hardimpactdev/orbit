@@ -71,12 +71,12 @@ Stock and spike Gateway config pin [orbit-reverb](https://github.com/hardimpactd
 | PHP scheduled closer | `apps/gateway/app/Jobs/WebSocket/CloseWebSocketOperations.php` | `cf237625915fd7fd5e432a50b5f1ef4188d7cd22` |
 | Stock Gateway lock | `apps/gateway/composer.lock` | `96b371bdba731d8f4192dd43984a08cbdebadd17` |
 | Spike Gateway lock | `apps/gateway/composer.lock` | `96b371bdba731d8f4192dd43984a08cbdebadd17` |
-| Spike Rust manifest | `spikes/laravel-rust-queue/Cargo.toml` | `f2b9608dd0a7a6ecc51c768ec5a66e94b335941b` |
-| Spike Rust lock | `spikes/laravel-rust-queue/Cargo.lock` | `f4c7a18e7345c97d640a8208fc10d4ffc72c4db6` |
-| Spike Rust ingress | `spikes/laravel-rust-queue/src/main.rs` | `98b254a01abeac430882e480aa04337960b99ee8` |
+| Spike Rust manifest | `apps/gateway-rust/Cargo.toml` | `f2b9608dd0a7a6ecc51c768ec5a66e94b335941b` |
+| Spike Rust lock | `apps/gateway-rust/Cargo.lock` | `f4c7a18e7345c97d640a8208fc10d4ffc72c4db6` |
+| Spike Rust ingress | `apps/gateway-rust/src/main.rs` | `98b254a01abeac430882e480aa04337960b99ee8` |
 | Spike PHP routing seam | `apps/gateway/app/Http/Middleware/RouteRustFamily.php` | `d7616db04bcca1d6ede71334bbb29b60c87fd88f` |
 | Spike notice precedent | `apps/gateway/app/Infrastructure/Engine/RustFirewallNotices.php` | `573b5cb803a1b24ae32c9928ff9e87717fc40e88` |
-| Spike Operation read | `spikes/laravel-rust-queue/src/operation_show.rs` | `50bd96524d3ccb2093b42fa216ab74a25be4c62d` |
+| Spike Operation read | `apps/gateway-rust/src/operation_show.rs` | `50bd96524d3ccb2093b42fa216ab74a25be4c62d` |
 | Spike Swamp artifact recipe | `apps/gateway/resources/machine-software/core.yaml` | `a480c233009aac357659f98062678969703760e7` |
 | Canonical renderer | `docs/flow.js` | `aba4257e38b09c1762fc8e9864c60f5c0c38d635` |
 | Renderer stylesheet | `docs/flow.css` | `1fb50120aae346f7a75ab594bd475f086f2c035f` |
@@ -85,8 +85,8 @@ Stock and spike Gateway config pin [orbit-reverb](https://github.com/hardimpactd
 | Attachment | `apps/gateway/app/Actions/WebSocket/AttachWebSocketAppAction.php` | `19c480ee93bd82362e83131fc024d4455144e2a0` |
 | Detachment | `apps/gateway/app/Actions/WebSocket/DetachWebSocketAppAction.php` | `8ef66b2e1848f85193df3ceea7b315287f785ca9` |
 | Route guard | `apps/gateway/app/Domain/WebSocket/WebSocketRouteSelection.php` | `8e78432e0d4fedc8f35212d195c8ab09f684e8f1` |
-| Spike Route update | `spikes/laravel-rust-queue/src/route_update.rs` | `86069169ec744906347f50ce7970f46b7b4ae252` |
-| Spike Route destroy | `spikes/laravel-rust-queue/src/route_destroy.rs` | `3a3ac1944bb5e0c8b76ca3c5db2d9c9589564d5b` |
+| Spike Route update | `apps/gateway-rust/src/route_update.rs` | `86069169ec744906347f50ce7970f46b7b4ae252` |
+| Spike Route destroy | `apps/gateway-rust/src/route_destroy.rs` | `3a3ac1944bb5e0c8b76ca3c5db2d9c9589564d5b` |
 | Runtime controller | `apps/gateway/app/Http/Controllers/Api/WebSocketRegistryController.php` | `000f1daa49911c5c1f5f7676e7d4a3df79ed1913` |
 | Runtime credential boundary | `apps/gateway/app/Http/Middleware/RequireWebSocketRuntimeSecret.php` | `be0cddb4e687da698c5569bdbf516fa91276e43f` |
 | Registry transaction | `apps/gateway/app/Domain/WebSocket/WebSocketRegistry.php` | `9f780ba2875dbb0672d26a16a72582cce9a8d2ee` |

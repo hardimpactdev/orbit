@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 base=/home/orbit/rd-ef6e
-spike=spikes/laravel-rust-queue
+spike=apps/gateway-rust
 owner() { incus exec nested-gateway -- runuser -u orbit -- "$@"; }
 owner mkdir -p "$base"/{php,fixture,routing}
 # Use only the runtime dependencies from the earlier fixture, with matching dependency locks.

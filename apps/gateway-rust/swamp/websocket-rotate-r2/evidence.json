@@ -23,7 +23,7 @@
     "lock_blob": "f4c7a18e7345c97d640a8208fc10d4ffc72c4db6",
     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
     "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
-    "command": "cargo build --release --locked --offline --jobs 1 --manifest-path spikes/laravel-rust-queue/Cargo.toml",
+    "command": "cargo build --release --locked --offline --jobs 1 --manifest-path apps/gateway-rust/Cargo.toml",
     "target": "/srv/inner-pool/orbit-4225-complete-build.qkrHKx/target",
     "tmpdir": "/srv/inner-pool/orbit-4225-complete-build.qkrHKx/rotate-tmp",
     "incremental": false,
@@ -31,7 +31,7 @@
     "duration_seconds": 59.44,
     "recompiled": [
       "orbit-executor-core",
-      "orbit-gateway-laravel-rust-queue"
+      "orbit-gateway"
     ],
     "free_before_bytes": 5141565440,
     "free_after_bytes": 5135904768,
@@ -63,7 +63,7 @@
     "pint_rust_format_php_shell_syntax_git_diff": "passed",
     "task_check": {
       "result": "blocked at ci-plan",
-      "diagnostic": "Unknown CI source root: spikes/laravel-rust-queue/src/main.rs."
+      "diagnostic": "Unknown CI source root: apps/gateway-rust/src/main.rs."
     },
     "private_admission_check": {
       "binary_sha256": "2853b3ff7f211b84bf7495752a1e4ac0dedb946da227d1ace3780abc44e0bf54",

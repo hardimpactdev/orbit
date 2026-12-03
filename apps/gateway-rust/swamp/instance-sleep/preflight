@@ -8,7 +8,7 @@ stock=0517c52bf0120bfbaa7bc8259ae76aa00abf86a4
 executor=78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9
 capability=2a8fecfcc3090e996cd60df88af48b29e6522399
 chart=35b5391dc7f6eafa62fa89d1a341b903d8817993
-chart_dir=spikes/laravel-rust-queue/instance-release-power
+chart_dir=apps/gateway-rust/instance-release-power
 artifacts=/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts
 executor_sha=6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca
 

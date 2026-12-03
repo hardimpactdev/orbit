@@ -5,7 +5,7 @@ source /etc/orbit/instance
 B=/home/orbit/rc-r2
 R=$(git rev-parse "${1:?source revision}^{commit}")
 A=/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts
-S=spikes/laravel-rust-queue
+S=apps/gateway-rust
 here=$(cd "$(dirname "$0")" && pwd)
 remote() { incus exec nested-gateway -- runuser -u orbit -- "$@"; }
 remote mkdir -m700 "$B"

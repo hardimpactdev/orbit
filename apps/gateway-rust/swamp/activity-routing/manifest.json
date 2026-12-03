@@ -13,13 +13,13 @@
       "apps/gateway": "34656ebdbe66e18752f102c5cb925f9eac4630d6",
       "apps/cli": "7759dc1fd9d262e98cae7d24bfc8b7068e254878",
       "packages/php-sdk": "91eb4cf5199ceab2c16861020f374b44fdc13827",
-      "spikes/laravel-rust-queue/src": "1c2d9f7069cdf56a36204952432cd4fe913ede38"
+      "apps/gateway-rust/src": "1c2d9f7069cdf56a36204952432cd4fe913ede38"
     },
     "6776d0f5030752aa1254083b1664d410ee704d79": {
       "apps/gateway": "b2cd44506e7694ccaf3c250b01d6e058d0f39fbf",
       "apps/cli": "7759dc1fd9d262e98cae7d24bfc8b7068e254878",
       "packages/php-sdk": "91eb4cf5199ceab2c16861020f374b44fdc13827",
-      "spikes/laravel-rust-queue/src": "5a4e4547ba97b36c61c3541f95a70a37134c4cbb"
+      "apps/gateway-rust/src": "5a4e4547ba97b36c61c3541f95a70a37134c4cbb"
     }
   },
   "inputs_sha256": {

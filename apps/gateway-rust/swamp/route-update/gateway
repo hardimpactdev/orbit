@@ -41,7 +41,7 @@ launch() { local name=$1; shift; setsid "$@" </dev/null >"$D/$name.log" 2>&1 & }
 if [[ $owner == rust ]]; then
     mkdir -m700 "$D/sockets"
     export ORBIT_RUST_FAMILIES=route ORBIT_RUST_SOCKET="$D/sockets/route.sock" ORBIT_RUST_ENGINE_SOCKET="$D/sockets/engine.sock"
-    export SPIKE_ROUTE_PLAN_CHECK="$B/candidate/spikes/laravel-rust-queue/bin/route-update-current.php"
+    export SPIKE_ROUTE_PLAN_CHECK="$B/candidate/apps/gateway-rust/bin/route-update-current.php"
     export SPIKE_ROUTE_PHP_ROOT="$php_root" SPIKE_TRACE_FAMILY_INGRESS=1
     test -r "$SPIKE_ROUTE_PLAN_CHECK" && test -r "$ORBIT_HOME/ca/root.pem" && test -r "$ORBIT_HOME/ca/root.key"
     : "${SPIKE_NATS_SEED_FILE:?}" "${ORBIT_EXECUTOR_SIGNING_KEY:?}"

@@ -4,9 +4,9 @@ Run after building the pinned candidate worker and executor with two Cargo jobs.
 
 ```bash
 export CARGO_TARGET_DIR=/home/agent/cargo-target CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
-spikes/laravel-rust-queue/swamp/ai_router/model_forwarder/fixture/stage \
+apps/gateway-rust/swamp/ai_router/model_forwarder/fixture/stage \
   STOCK_COMMIT CANDIDATE_COMMIT "$CARGO_TARGET_DIR/debug/orbit-agent" \
-  "$CARGO_TARGET_DIR/debug/orbit-gateway-laravel-rust-queue" "$CARGO_TARGET_DIR/wave1-assets"
+  "$CARGO_TARGET_DIR/debug/orbit-gateway" "$CARGO_TARGET_DIR/wave1-assets"
 ```
 
 Append `stock` or `rust` to diagnose one owner. The default runs both owners through the persistent Swamp workflow.

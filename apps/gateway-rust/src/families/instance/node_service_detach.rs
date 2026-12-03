@@ -71,7 +71,9 @@ impl Unit {
     fn changes(&self) -> bool {
         self.content.as_ref().is_some_and(|content| {
             self.file["sha256"] != digest(content.as_bytes())
-                || self.file["uid"] != 0 || self.file["gid"] != 0 || self.file["mode"] != "0644"
+                || self.file["uid"] != 0
+                || self.file["gid"] != 0
+                || self.file["mode"] != "0644"
         })
     }
 }
@@ -83,8 +85,11 @@ fn digest(bytes: &[u8]) -> String {
 fn units(container: &Container) -> Result<Vec<Unit>, &'static str> {
     let mut listeners = BTreeMap::new();
     for target in &container.node_services {
-        if !target.docker || target.port == 0
-            || listeners.insert(target.port, Some(target.host)).is_some_and(|host| host != Some(target.host))
+        if !target.docker
+            || target.port == 0
+            || listeners
+                .insert(target.port, Some(target.host))
+                .is_some_and(|host| host != Some(target.host))
         {
             return Err(FAILED);
         }
@@ -105,22 +110,38 @@ fn units(container: &Container) -> Result<Vec<Unit>, &'static str> {
             "{MARKER}[Unit]\nDescription=Orbit attached Node service proxy {port}\nRequires={base}.socket\nAfter=network.target\n[Service]\nExecStart=/usr/lib/systemd/systemd-socket-proxyd --connections-max=256 {host}:{port}\nPrivateTmp=true\nNoNewPrivileges=true\nDynamicUser=yes\n"
         ));
         for (suffix, content) in [("socket", socket), ("service", service)] {
-            units.push(Unit { name: format!("{base}.{suffix}"), port, content, file: Value::Null, effective: Value::Null });
+            units.push(Unit {
+                name: format!("{base}.{suffix}"),
+                port,
+                content,
+                file: Value::Null,
+                effective: Value::Null,
+            });
         }
     }
     Ok(units)
 }
 
 fn step(name: &str, action: &str, input: Value, observe: bool) -> Next {
-    Next::Step { name: name.to_owned(), spec: json!({"action": action, "input": input, "observe": observe}) }
+    Next::Step {
+        name: name.to_owned(),
+        spec: json!({"action": action, "input": input, "observe": observe}),
+    }
 }
 
 fn result<'a>(steps: &'a [StepRow], name: &str) -> Option<&'a str> {
-    steps.iter().find(|row| row.name == name && row.status == "done")?.output.as_deref()
+    steps
+        .iter()
+        .find(|row| row.name == name && row.status == "done")?
+        .output
+        .as_deref()
 }
 
 fn observed(steps: &[StepRow], name: &str) -> Result<Option<Value>, &'static str> {
-    result(steps, name).map(serde_json::from_str).transpose().map_err(|_| FAILED)
+    result(steps, name)
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|_| FAILED)
 }
 
 fn effective(at: &Value, unit: &Unit) -> Value {
@@ -144,7 +165,11 @@ fn acl_change(container: &Container, acl: &Value) -> Result<Option<Value>, &'sta
         return Err(FAILED);
     }
     let old = acl["egress"].as_array().ok_or(FAILED)?;
-    let owned = |rule: &Value| rule["description"].as_str().is_some_and(|name| name.starts_with("Orbit Node service:"));
+    let owned = |rule: &Value| {
+        rule["description"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("Orbit Node service:"))
+    };
     let desired: Vec<Value> = container.node_services.iter().map(|target| (target.host, target.port))
         .collect::<BTreeSet<_>>().into_iter()
         .map(|(host, port)| json!({"action": "allow", "destination": format!("{host}/32"), "protocol": "tcp",
@@ -157,27 +182,43 @@ fn acl_change(container: &Container, acl: &Value) -> Result<Option<Value>, &'sta
         }
         rule.to_string()
     };
-    if old.iter().filter(|rule| owned(rule)).map(canonical).collect::<BTreeSet<_>>()
+    if old
+        .iter()
+        .filter(|rule| owned(rule))
+        .map(canonical)
+        .collect::<BTreeSet<_>>()
         == desired.iter().map(canonical).collect::<BTreeSet<_>>()
         && old.iter().filter(|rule| owned(rule)).count() == desired.len()
     {
         return Ok(None);
     }
-    let egress: Vec<_> = old.iter().filter(|rule| !owned(rule)).cloned().chain(desired).collect();
-    Ok(Some(json!({"project": "default", "name": container.acl, "state": "present", "timeout_ms": 3000,
-        "etag": acl["etag"], "description": acl["description"], "config": acl["config"], "ingress": acl["ingress"], "egress": egress})))
+    let egress: Vec<_> = old
+        .iter()
+        .filter(|rule| !owned(rule))
+        .cloned()
+        .chain(desired)
+        .collect();
+    Ok(Some(
+        json!({"project": "default", "name": container.acl, "state": "present", "timeout_ms": 3000,
+        "etag": acl["etag"], "description": acl["description"], "config": acl["config"], "ingress": acl["ingress"], "egress": egress}),
+    ))
 }
 
 fn pending_work(file: &Value) -> Result<Pending, &'static str> {
     if file["state"] == "absent" {
         return Ok(Pending::default());
     }
-    if file["type"] != "file" || file["uid"] != 0 || file["gid"] != 0 || file["mode"] != "0600"
+    if file["type"] != "file"
+        || file["uid"] != 0
+        || file["gid"] != 0
+        || file["mode"] != "0600"
         || file["size"].as_u64().is_none_or(|size| size > 4096)
     {
         return Err(FAILED);
     }
-    let bytes = STANDARD.decode(file["content"]["base64"].as_str().ok_or(FAILED)?).map_err(|_| FAILED)?;
+    let bytes = STANDARD
+        .decode(file["content"]["base64"].as_str().ok_or(FAILED)?)
+        .map_err(|_| FAILED)?;
     serde_json::from_slice(&bytes).map_err(|_| FAILED)
 }
 
@@ -186,26 +227,41 @@ pub(super) fn next(input: &Value, steps: &[StepRow]) -> laravel::Result<Next> {
 }
 
 fn plan(input: &Value, steps: &[StepRow]) -> Result<Next, &'static str> {
-    let container: Container = serde_json::from_value(input["container"].clone()).map_err(|_| FAILED)?;
-    if !container.node_service_withdraw || container.node_service_removed_ports.len() != 1
-        || !valid_name(&container.name) || !valid_name(&container.project) || !valid_name(&container.acl)
-        || container.node_services.len() > 16 || input["container"]["node_service_removed_hosts"].is_array()
+    let container: Container =
+        serde_json::from_value(input["container"].clone()).map_err(|_| FAILED)?;
+    if !container.node_service_withdraw
+        || container.node_service_removed_ports.len() != 1
+        || !valid_name(&container.name)
+        || !valid_name(&container.project)
+        || !valid_name(&container.acl)
+        || container.node_services.len() > 16
+        || input["container"]["node_service_removed_hosts"].is_array()
     {
         return Err(FAILED);
     }
     let at = json!({"instance": {"name": container.name, "project": container.project}});
     let mut units = units(&container)?;
-    if units.iter().any(|unit| unit.content.is_some()) && result(steps, "check-proxy-binary").is_none() {
-        return Ok(Next::Step { name: "check-proxy-binary".to_owned(), spec: json!({
-            "action": "file.read", "input": {"at": at, "path": "/usr/lib/systemd/systemd-socket-proxyd"},
-            "expect": {"state": "present", "type": "file", "execute": true},
-        }) });
+    if units.iter().any(|unit| unit.content.is_some())
+        && result(steps, "check-proxy-binary").is_none()
+    {
+        return Ok(Next::Step {
+            name: "check-proxy-binary".to_owned(),
+            spec: json!({
+                "action": "file.read", "input": {"at": at, "path": "/usr/lib/systemd/systemd-socket-proxyd"},
+                "expect": {"state": "present", "type": "file", "execute": true},
+            }),
+        });
     }
 
     for unit in &mut units {
         let key = format!("file-{}", unit.name);
         let Some(file) = observed(steps, &key)? else {
-            return Ok(step(&key, "file.read", json!({"at": at, "path": unit.path(), "prefix": MARKER}), true));
+            return Ok(step(
+                &key,
+                "file.read",
+                json!({"at": at, "path": unit.path(), "prefix": MARKER}),
+                true,
+            ));
         };
         if file["state"] != "absent" && (file["type"] != "file" || file["prefix_matches"] != true) {
             return Err(UNIT_CONFLICT);
@@ -218,58 +274,107 @@ fn plan(input: &Value, steps: &[StepRow]) -> Result<Next, &'static str> {
         let fragment = observation["fragment_path"].as_str().ok_or(FAILED)?;
         let drop_ins = observation["drop_in_paths"].as_str().ok_or(FAILED)?;
         if (!fragment.is_empty() && fragment != unit.path())
-            || drop_ins.split_ascii_whitespace().any(|path| path != LXC_DROPIN)
+            || drop_ins
+                .split_ascii_whitespace()
+                .any(|path| path != LXC_DROPIN)
         {
             return Err(UNIT_CONFLICT);
         }
         if !drop_ins.is_empty() {
             let Some(drop_in) = observed(steps, "check-container-dropin")? else {
-                return Ok(step("check-container-dropin", "file.read",
-                    json!({"at": at, "path": LXC_DROPIN, "prefix": LXC_CONTENT}), true));
+                return Ok(step(
+                    "check-container-dropin",
+                    "file.read",
+                    json!({"at": at, "path": LXC_DROPIN, "prefix": LXC_CONTENT}),
+                    true,
+                ));
             };
-            if drop_in["type"] != "file" || drop_in["uid"] != 0 || drop_in["sha256"] != digest(LXC_CONTENT.as_bytes()) {
+            if drop_in["type"] != "file"
+                || drop_in["uid"] != 0
+                || drop_in["sha256"] != digest(LXC_CONTENT.as_bytes())
+            {
                 return Err(UNIT_CONFLICT);
             }
         }
         unit.effective = observation;
     }
 
-    for unit in units.iter().filter(|unit| unit.socket() && unit.content.is_some()) {
+    for unit in units
+        .iter()
+        .filter(|unit| unit.socket() && unit.content.is_some())
+    {
         let key = format!("listeners-{}", unit.port);
         let Some(listeners) = observed(steps, &key)? else {
-            return Ok(step(&key, "tcp.listen.read", json!({"at": at, "port": unit.port}), true));
+            return Ok(step(
+                &key,
+                "tcp.listen.read",
+                json!({"at": at, "port": unit.port}),
+                true,
+            ));
         };
         if listeners["state"] != "idle" && !socket_owns(&unit.effective, unit.port) {
             return Err(PORT_IN_USE);
         }
     }
     let Some(acl) = observed(steps, "read-acl")? else {
-        return Ok(step("read-acl", "incus.acl.read",
-            json!({"project": "default", "name": container.acl, "timeout_ms": 3000}), true));
+        return Ok(step(
+            "read-acl",
+            "incus.acl.read",
+            json!({"project": "default", "name": container.acl, "timeout_ms": 3000}),
+            true,
+        ));
     };
     let acl_change = acl_change(&container, &acl)?;
-    if let Some(input) = acl_change.as_ref().filter(|_| result(steps, "update-acl").is_none()) {
+    if let Some(input) = acl_change
+        .as_ref()
+        .filter(|_| result(steps, "update-acl").is_none())
+    {
         return Ok(step("update-acl", "incus.acl.ensure", input.clone(), false));
     }
 
     let directory = format!("/var/lib/orbit/instance-node-services/{}", container.name);
     let path = format!("{directory}/activation.json");
     let Some(marker) = observed(steps, "read-pending")? else {
-        return Ok(step("read-pending", "file.read", json!({"path": path, "content": {"offset": 0, "length": 4096}}), true));
+        return Ok(step(
+            "read-pending",
+            "file.read",
+            json!({"path": path, "content": {"offset": 0, "length": 4096}}),
+            true,
+        ));
     };
     let mut pending = pending_work(&marker)?;
-    pending.units.retain(|name| units.iter().any(|unit| unit.content.is_some() && &unit.name == name));
-    pending.units.extend(units.iter().filter(|unit| unit.changes()).map(|unit| unit.name.clone()));
-    pending.removed.extend(units.iter().filter(|unit| unit.content.is_none() && unit.present()).map(|unit| unit.port));
+    pending.units.retain(|name| {
+        units
+            .iter()
+            .any(|unit| unit.content.is_some() && &unit.name == name)
+    });
+    pending.units.extend(
+        units
+            .iter()
+            .filter(|unit| unit.changes())
+            .map(|unit| unit.name.clone()),
+    );
+    pending.removed.extend(
+        units
+            .iter()
+            .filter(|unit| unit.content.is_none() && unit.present())
+            .map(|unit| unit.port),
+    );
     let pending_needed = !pending.units.is_empty() || !pending.removed.is_empty();
-    let bytes = serde_json::to_vec(&json!({"units": pending.units, "removed": pending.removed})).map_err(|_| FAILED)?;
+    let bytes = serde_json::to_vec(&json!({"units": pending.units, "removed": pending.removed}))
+        .map_err(|_| FAILED)?;
     let mut marker_revision = marker["sha256"].clone();
     if pending_needed {
         marker_revision = json!(digest(&bytes));
         if marker["sha256"] != marker_revision && result(steps, "save-pending").is_none() {
             if marker["state"] == "absent" && result(steps, "pending-directory").is_none() {
-                return Ok(step("pending-directory", "file.ensure", json!({"state": "directory", "path": directory,
-                    "owner": {"user": "root", "group": "root", "mode": "0700"}}), false));
+                return Ok(step(
+                    "pending-directory",
+                    "file.ensure",
+                    json!({"state": "directory", "path": directory,
+                    "owner": {"user": "root", "group": "root", "mode": "0700"}}),
+                    false,
+                ));
             }
             let mut input = json!({"state": "file", "path": path, "content": {"blob": {"base64": STANDARD.encode(&bytes)}},
                 "owner": {"user": "root", "group": "root", "mode": "0600"}});
@@ -282,11 +387,21 @@ fn plan(input: &Value, steps: &[StepRow]) -> Result<Next, &'static str> {
         }
     }
 
-    for unit in units.iter().filter(|unit| unit.content.is_none() && units.iter().any(|other| other.port == unit.port && other.present())) {
+    for unit in units.iter().filter(|unit| {
+        unit.content.is_none()
+            && units
+                .iter()
+                .any(|other| other.port == unit.port && other.present())
+    }) {
         let key = format!("stop-{}", unit.name);
         if result(steps, &key).is_none() {
-            return Ok(step(&key, "systemd.unit.ensure", json!({"at": at, "unit": unit.name, "strict": true, "budget_ms": 4000,
-                "enabled": false, "preserve_enabled": !unit.socket(), "state": "stopped", "reset_failed": true}), false));
+            return Ok(step(
+                &key,
+                "systemd.unit.ensure",
+                json!({"at": at, "unit": unit.name, "strict": true, "budget_ms": 4000,
+                "enabled": false, "preserve_enabled": !unit.socket(), "state": "stopped", "reset_failed": true}),
+                false,
+            ));
         }
     }
     for unit in &units {
@@ -307,37 +422,67 @@ fn plan(input: &Value, steps: &[StepRow]) -> Result<Next, &'static str> {
         }
     }
     let failed = |unit: &&Unit| unit.effective["active_state"] == "failed";
-    if (pending_needed || units.iter().any(|unit| failed(&unit))) && result(steps, "reload-manager").is_none() {
-        return Ok(step("reload-manager", "systemd.manager.ensure",
-            json!({"at": at, "reloaded": true, "force": true, "budget_ms": 4000}), false));
+    if (pending_needed || units.iter().any(|unit| failed(&unit)))
+        && result(steps, "reload-manager").is_none()
+    {
+        return Ok(step(
+            "reload-manager",
+            "systemd.manager.ensure",
+            json!({"at": at, "reloaded": true, "force": true, "budget_ms": 4000}),
+            false,
+        ));
     }
     for unit in units.iter().filter(failed) {
         let key = format!("reset-{}", unit.name);
         if result(steps, &key).is_none() {
-            return Ok(step(&key, "systemd.unit.ensure", json!({"at": at, "unit": unit.name, "strict": true, "budget_ms": 4000,
-                "enabled": false, "preserve_enabled": true, "reset_failed": true}), false));
+            return Ok(step(
+                &key,
+                "systemd.unit.ensure",
+                json!({"at": at, "unit": unit.name, "strict": true, "budget_ms": 4000,
+                "enabled": false, "preserve_enabled": true, "reset_failed": true}),
+                false,
+            ));
         }
     }
-    for unit in units.iter().filter(|unit| !unit.socket() && pending.units.contains(&unit.name)) {
+    for unit in units
+        .iter()
+        .filter(|unit| !unit.socket() && pending.units.contains(&unit.name))
+    {
         let read = format!("read-running-{}", unit.name);
         let Some(observation) = observed(steps, &read)? else {
             return Ok(step(&read, "systemd.unit.read", effective(&at, unit), true));
         };
         let key = format!("try-restart-{}", unit.name);
         if observation["active_state"] == "active" && result(steps, &key).is_none() {
-            let invocation = observation["invocation_id"].as_str().filter(|id| !id.is_empty()).ok_or(FAILED)?;
-            return Ok(step(&key, "systemd.unit.ensure", json!({"at": at, "unit": unit.name, "budget_ms": 4000, "enabled": false,
-                "try_restart": true, "from_invocation": invocation}), false));
+            let invocation = observation["invocation_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or(FAILED)?;
+            return Ok(step(
+                &key,
+                "systemd.unit.ensure",
+                json!({"at": at, "unit": unit.name, "budget_ms": 4000, "enabled": false,
+                "try_restart": true, "from_invocation": invocation}),
+                false,
+            ));
         }
     }
     let mut socket_drift = false;
-    for unit in units.iter().filter(|unit| unit.socket() && unit.content.is_some()) {
+    for unit in units
+        .iter()
+        .filter(|unit| unit.socket() && unit.content.is_some())
+    {
         if !socket_ready(&unit.effective, unit.port) {
             socket_drift = true;
             let key = format!("enable-{}", unit.name);
             if result(steps, &key).is_none() {
-                return Ok(step(&key, "systemd.unit.ensure", json!({"at": at, "unit": unit.name, "budget_ms": 4000,
-                    "strict": true, "enabled": true, "state": "running"}), false));
+                return Ok(step(
+                    &key,
+                    "systemd.unit.ensure",
+                    json!({"at": at, "unit": unit.name, "budget_ms": 4000,
+                    "strict": true, "enabled": true, "state": "running"}),
+                    false,
+                ));
             }
         }
         let key = format!("verify-{}", unit.name);
@@ -348,28 +493,50 @@ fn plan(input: &Value, steps: &[StepRow]) -> Result<Next, &'static str> {
             return Err(INACTIVE);
         }
     }
-    for unit in units.iter().filter(|unit| unit.socket() && unit.content.is_none()) {
+    for unit in units
+        .iter()
+        .filter(|unit| unit.socket() && unit.content.is_none())
+    {
         let key = format!("verify-listeners-{}", unit.port);
         let Some(listeners) = observed(steps, &key)? else {
-            return Ok(step(&key, "tcp.listen.read", json!({"at": at, "port": unit.port}), true));
+            return Ok(step(
+                &key,
+                "tcp.listen.read",
+                json!({"at": at, "port": unit.port}),
+                true,
+            ));
         };
         if listeners["state"] != "idle" {
             return Err(PORT_IN_USE);
         }
     }
     if marker_revision.is_string() && result(steps, "clear-pending").is_none() {
-        return Ok(step("clear-pending", "file.ensure", json!({"state": "absent", "path": path,
-            "from_revision": {"sha256": marker_revision, "uid": 0, "gid": 0, "mode": "0600"}}), false));
+        return Ok(step(
+            "clear-pending",
+            "file.ensure",
+            json!({"state": "absent", "path": path,
+            "from_revision": {"sha256": marker_revision, "uid": 0, "gid": 0, "mode": "0600"}}),
+            false,
+        ));
     }
-    let ports: BTreeSet<_> = container.node_services.iter().map(|endpoint| endpoint.port).collect();
+    let ports: BTreeSet<_> = container
+        .node_services
+        .iter()
+        .map(|endpoint| endpoint.port)
+        .collect();
     Ok(Next::Finish(json!({"node_services": {
         "status": if acl_change.is_some() || pending_needed || socket_drift { "applied" } else { "unchanged" }, "ports": ports,
     }})))
 }
 
 fn valid_name(name: &str) -> bool {
-    name.bytes().next().is_some_and(|byte| byte.is_ascii_alphanumeric()) && name.len() <= 63
-        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
+    name.bytes()
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && name.len() <= 63
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
 }
 
 #[cfg(test)]
@@ -389,7 +556,12 @@ mod tests {
         let mut input = container();
         let observed = units(&input).unwrap();
         assert_eq!(observed.len(), 4);
-        assert!(observed.iter().filter(|unit| unit.port == 8001).all(|unit| unit.content.is_none()));
+        assert!(
+            observed
+                .iter()
+                .filter(|unit| unit.port == 8001)
+                .all(|unit| unit.content.is_none())
+        );
         input.node_service_removed_ports = vec![8002];
         let observed = units(&input).unwrap();
         assert_eq!(observed.len(), 2);
@@ -399,7 +571,8 @@ mod tests {
     #[test]
     fn scoped_acl_update_preserves_unrelated_rules_and_reuses_the_read_revision() {
         let input = container();
-        let unrelated = json!({"action": "drop", "state": "enabled", "description": "Foreign rule"});
+        let unrelated =
+            json!({"action": "drop", "state": "enabled", "description": "Foreign rule"});
         let held = json!({
             "state": "present", "project": "default", "etag": "revision-1", "description": "description",
             "config": {}, "ingress": [], "egress": [unrelated, {
@@ -410,7 +583,10 @@ mod tests {
         let proposed = acl_change(&input, &held).unwrap().unwrap();
         assert_eq!(proposed["etag"], "revision-1");
         assert_eq!(proposed["egress"][0], unrelated);
-        assert_eq!(proposed["egress"][1]["description"], "Orbit Node service:8002");
+        assert_eq!(
+            proposed["egress"][1]["description"],
+            "Orbit Node service:8002"
+        );
         let mut observed = held;
         observed["egress"] = proposed["egress"].clone();
         assert!(acl_change(&input, &observed).unwrap().is_none());

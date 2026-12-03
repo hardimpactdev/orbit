@@ -15,8 +15,8 @@ export CARGO_TARGET_DIR=/home/agent/cargo-target CARGO_BUILD_JOBS=2 RUST_TEST_TH
 df -P . "$CARGO_TARGET_DIR" /srv/inner-pool
 (cd apps/gateway && vendor/bin/pest --compact tests/Feature/Domain/Fleet/FleetRolloutPlanTest.php)
 (cd apps/agent && cargo build --locked -p orbit-agent)
-(cd spikes/laravel-rust-queue && cargo build --locked)
-spikes/laravel-rust-queue/swamp/fleet/rollout/nested/stage "$nats_archive"
+(cd apps/gateway-rust && cargo build --locked)
+apps/gateway-rust/swamp/fleet/rollout/nested/stage "$nats_archive"
 ```
 
 Set `nats_archive` to the absolute path of the original release archive before running the last command. The runner holds `/run/lock/mig-instance-fleet-proof.lock` across both runs and verifies the absence of the transient unit, private files, namespace, Nodes, volumes and bridge before releasing it. Both work disks and the nested Gateway filesystem must stay below 75%. The runner prints sanitized observations and run IDs after proof and teardown.

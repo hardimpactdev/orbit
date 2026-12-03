@@ -38,7 +38,7 @@ stage() {
 }
 for item in adapter launch.sh runtime.sh; do stage "$here/$item" "$item"; done
 stage "$here/../metrics-fixture.php" metrics-fixture.php
-spike="$root/spikes/laravel-rust-queue"
+spike="$root/apps/gateway-rust"
 stage "$spike/swamp/fixture/tls-front.php" tls-front.php
 stage "$worker" worker
 stage "$here/registry.py" registry.py

@@ -240,9 +240,17 @@ async fn record(db: &mut SqliteConnection, request: &Request) -> sqlx::Result<An
     Ok(Answer::Created { id })
 }
 
-async fn operation_snapshot(db: &mut SqliteConnection, id: i64, created: bool) -> sqlx::Result<i64> {
+async fn operation_snapshot(
+    db: &mut SqliteConnection,
+    id: i64,
+    created: bool,
+) -> sqlx::Result<i64> {
     let result = sqlx::query(firewall_notices::OPERATION_SNAPSHOT)
-        .bind(if created { "operation.created" } else { "operation.updated" })
+        .bind(if created {
+            "operation.created"
+        } else {
+            "operation.updated"
+        })
         .bind(true)
         .bind(id)
         .execute(db)

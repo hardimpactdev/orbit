@@ -28,9 +28,11 @@ use laravel::axum::http::{HeaderMap, StatusCode};
 use laravel::axum::response::Response;
 use serde_json::{Map, Value, json};
 
-use crate::firewall_ingress::PhpIngress;
-use crate::activity_http::{Answer, active_peer, allows_serving, error, gateway_db, request_id, respond};
+use crate::activity_http::{
+    Answer, active_peer, allows_serving, error, gateway_db, request_id, respond,
+};
 use crate::engine::{self, WRITER};
+use crate::firewall_ingress::PhpIngress;
 
 pub const KIND: &str = "firewall.allow";
 
@@ -121,14 +123,28 @@ pub struct IdempotencyKey {
 
 impl IdempotencyKey {
     pub fn from_mcp(value: String) -> Self {
-        Self { values: vec![value], fingerprint: None }
+        Self {
+            values: vec![value],
+            fingerprint: None,
+        }
     }
 
     pub fn from_http(headers: &HeaderMap, ingress: Option<Extension<PhpIngress>>) -> Admission {
-        let values: Vec<_> = headers.get_all("idempotency-key").iter()
-            .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned()).collect();
-        let (fingerprint, swamp) = ingress.map(|Extension(ingress)| (ingress.fingerprint, ingress.swamp)).unwrap_or_default();
-        Admission { key: (!values.is_empty()).then_some(Self { values, fingerprint }), swamp }
+        let values: Vec<_> = headers
+            .get_all("idempotency-key")
+            .iter()
+            .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+            .collect();
+        let (fingerprint, swamp) = ingress
+            .map(|Extension(ingress)| (ingress.fingerprint, ingress.swamp))
+            .unwrap_or_default();
+        Admission {
+            key: (!values.is_empty()).then_some(Self {
+                values,
+                fingerprint,
+            }),
+            swamp,
+        }
     }
 }
 
@@ -146,13 +162,22 @@ pub async fn allow(
 }
 
 /// HTTP and MCP share this admission path. A new run publishes its start after the database commit.
-pub async fn admitted(peer: SocketAddr, node: &str, content: &[u8], key: Admission, request_id: &str) -> (StatusCode, Value) {
+pub async fn admitted(
+    peer: SocketAddr,
+    node: &str,
+    content: &[u8],
+    key: Admission,
+    request_id: &str,
+) -> (StatusCode, Value) {
     started(admit(peer, node, content, key, request_id).await, KIND).await
 }
 
 /// The end of every firewall mutation: for a newly admitted run, its start event before the 202 (the durable start); an
 /// unhandled error is the API's 500.
-pub async fn started(admission: laravel::Result<(Answer, Option<i64>)>, kind: &str) -> (StatusCode, Value) {
+pub async fn started(
+    admission: laravel::Result<(Answer, Option<i64>)>,
+    kind: &str,
+) -> (StatusCode, Value) {
     match admission {
         Ok(((status, body, _), started)) => {
             if let Some(operation) = started {
@@ -169,20 +194,41 @@ pub async fn started(admission: laravel::Result<(Answer, Option<i64>)>, kind: &s
         }
         Err(e) => {
             tracing::error!(error = %e, kind, "firewall mutation failed");
-            let (status, body, _) = error(StatusCode::INTERNAL_SERVER_ERROR, "gateway.unhandled", "The gateway could not complete the request.", json!({}));
+            let (status, body, _) = error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "gateway.unhandled",
+                "The gateway could not complete the request.",
+                json!({}),
+            );
             (status, body)
         }
     }
 }
 
-async fn admit(peer: SocketAddr, node: &str, content: &[u8], key: Admission, request_id: &str) -> laravel::Result<(Answer, Option<i64>)> {
+async fn admit(
+    peer: SocketAddr,
+    node: &str,
+    content: &[u8],
+    key: Admission,
+    request_id: &str,
+) -> laravel::Result<(Answer, Option<i64>)> {
     let prelude = match prelude(peer, node, content, key, Kind::Allow, request_id).await? {
         Ok(prelude) => prelude,
         Err(answer) => return Ok((answer, None)),
     };
     let data = match validated(&prelude.input) {
         Ok(data) => data,
-        Err(details) => return Ok((error(StatusCode::UNPROCESSABLE_ENTITY, "validation.failed", "The request data is invalid.", details), None)),
+        Err(details) => {
+            return Ok((
+                error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "validation.failed",
+                    "The request data is invalid.",
+                    details,
+                ),
+                None,
+            ));
+        }
     };
     store_rule(&prelude, &data, Kind::Allow, request_id).await
 }
@@ -191,7 +237,14 @@ async fn admit(peer: SocketAddr, node: &str, content: &[u8], key: Admission, req
 /// `{node}` binding (404 `http.404`), RequireNodeAccess with ServingNode::Target (403 `node_access.required`), then
 /// HandleOperationIdempotency for `kind`: a malformed key is a 422, a key the kind already has replays its Operation (202) or
 /// conflicts (409). The Form Request comes after, in the kind's own handler.
-pub async fn prelude(peer: SocketAddr, node: &str, content: &[u8], key: Admission, kind: Kind, request_id: &str) -> laravel::Result<Result<Prelude, Answer>> {
+pub async fn prelude(
+    peer: SocketAddr,
+    node: &str,
+    content: &[u8],
+    key: Admission,
+    kind: Kind,
+    request_id: &str,
+) -> laravel::Result<Result<Prelude, Answer>> {
     let consumer = match active_peer(peer).await? {
         Ok(consumer) => consumer,
         Err(denied) => return Ok(Err(denied)),
@@ -207,31 +260,60 @@ pub async fn prelude(peer: SocketAddr, node: &str, content: &[u8], key: Admissio
         None
     };
     let Some(target) = target else {
-        return Ok(Err(error(StatusCode::NOT_FOUND, "http.404", "Resource not found.", json!({}))));
+        return Ok(Err(error(
+            StatusCode::NOT_FOUND,
+            "http.404",
+            "Resource not found.",
+            json!({}),
+        )));
     };
     if !allows_serving(consumer.id, target.id).await? {
-        return Ok(Err(error(StatusCode::FORBIDDEN, "node_access.required", "Node access is required.",
-            json!({"consumer_node": {"id": consumer.id, "name": consumer.name}, "serving_node": {"id": target.id, "name": target.name}}))));
+        return Ok(Err(error(
+            StatusCode::FORBIDDEN,
+            "node_access.required",
+            "Node access is required.",
+            json!({"consumer_node": {"id": consumer.id, "name": consumer.name}, "serving_node": {"id": target.id, "name": target.name}}),
+        )));
     }
     // HandleOperationIdempotency: after access, before the Form Request.
     let keyed = match key.key {
         None => None,
-        Some(IdempotencyKey { values, fingerprint }) => {
-            let valid = values.len() == 1 && (1..=128).contains(&values[0].len())
-                && values[0].bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'));
+        Some(IdempotencyKey {
+            values,
+            fingerprint,
+        }) => {
+            let valid = values.len() == 1
+                && (1..=128).contains(&values[0].len())
+                && values[0]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'));
             if !valid {
-                return Ok(Err(error(StatusCode::UNPROCESSABLE_ENTITY, "validation.failed", "The request data is invalid.",
-                    json!({"Idempotency-Key": ["The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -."]}))));
+                return Ok(Err(error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "validation.failed",
+                    "The request data is invalid.",
+                    json!({"Idempotency-Key": ["The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -."]}),
+                )));
             }
-            let fingerprint = fingerprint.unwrap_or_else(|| fingerprint_for(kind, target.id, content));
+            let fingerprint =
+                fingerprint.unwrap_or_else(|| fingerprint_for(kind, target.id, content));
             if let Some(replayed) = replay(kind, &values[0], &fingerprint, request_id).await? {
                 return Ok(Err(replayed));
             }
             Some((values[0].clone(), fingerprint))
         }
     };
-    let input = serde_json::from_slice::<Value>(content).ok().filter(Value::is_object).unwrap_or_else(|| json!({}));
-    Ok(Ok(Prelude { consumer: consumer.id, target, keyed, input, swamp: key.swamp }))
+    let input = serde_json::from_slice::<Value>(content)
+        .ok()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    Ok(Ok(Prelude {
+        consumer: consumer.id,
+        target,
+        keyed,
+        input,
+        swamp: key.swamp,
+    }))
 }
 
 /// OperationRequestFingerprint::make for firewall:allow (kept for its PHP-value test).
@@ -250,7 +332,11 @@ pub fn fingerprint_for(kind: Kind, node: i64, content: &[u8]) -> String {
             Value::Object(map) => {
                 let mut keys: Vec<&String> = map.keys().collect();
                 keys.sort();
-                Value::Object(keys.into_iter().map(|k| (k.clone(), canonical(&map[k]))).collect())
+                Value::Object(
+                    keys.into_iter()
+                        .map(|k| (k.clone(), canonical(&map[k])))
+                        .collect(),
+                )
             }
             Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
             other => other.clone(),
@@ -258,19 +344,30 @@ pub fn fingerprint_for(kind: Kind, node: i64, content: &[u8]) -> String {
     }
     let input = match serde_json::from_slice::<Value>(content) {
         Ok(value) => crate::php_json::encode(&canonical(&value)),
-        Err(_) => format!("invalid-json:{}", hex::encode(sha2::Sha256::digest(content))),
+        Err(_) => format!(
+            "invalid-json:{}",
+            hex::encode(sha2::Sha256::digest(content))
+        ),
     };
     // The outer array as json_encode writes it, keys in PHP's order.
     let target = match kind.route_action() {
         Some(action) => format!("{{\"node\":{node},\"firewall_action\":\"{action}\"}}"),
         None => format!("{{\"node\":{node}}}"),
     };
-    let outer = format!("{{\"target\":{target},\"input\":{}}}", crate::php_json::encode(&json!(input)));
+    let outer = format!(
+        "{{\"target\":{target},\"input\":{}}}",
+        crate::php_json::encode(&json!(input))
+    );
     hex::encode(sha2::Sha256::digest(outer.as_bytes()))
 }
 
 /// OperationIdempotency::replay for this kind: the Operation this key admitted, as a 202, or the conflict.
-async fn replay(kind: Kind, key: &str, fingerprint: &str, request_id: &str) -> laravel::Result<Option<Answer>> {
+async fn replay(
+    kind: Kind,
+    key: &str,
+    fingerprint: &str,
+    request_id: &str,
+) -> laravel::Result<Option<Answer>> {
     #[derive(laravel::db::FromRow)]
     struct Keyed {
         id: i64,
@@ -287,13 +384,21 @@ async fn replay(kind: Kind, key: &str, fingerprint: &str, request_id: &str) -> l
         return Ok(None);
     };
     if found.idempotency_fingerprint.as_deref() != Some(fingerprint) {
-        return Ok(Some(error(StatusCode::CONFLICT, "operation.idempotency_conflict",
-            "This operation kind already has the Idempotency-Key with another target or input.", json!({}))));
+        return Ok(Some(error(
+            StatusCode::CONFLICT,
+            "operation.idempotency_conflict",
+            "This operation kind already has the Idempotency-Key with another target or input.",
+            json!({}),
+        )));
     }
     let mut tx = db.begin().await?;
     let data = operation_data(&mut tx, found.id, true).await?;
     tx.commit().await?;
-    Ok(Some((StatusCode::ACCEPTED, json!({"data": data, "meta": {"request_id": request_id}}), None)))
+    Ok(Some((
+        StatusCode::ACCEPTED,
+        json!({"data": data, "meta": {"request_id": request_id}}),
+        None,
+    )))
 }
 
 /// TrimStrings and ConvertEmptyStringsToNull on one input value.
@@ -309,7 +414,11 @@ fn prepared(input: &Value, key: &str) -> Option<Value> {
 pub fn validated(input: &Value) -> Result<Allow, Value> {
     let mut errors: Map<String, Value> = Map::new();
     let mut add = |field: &str, message: String| {
-        if let Some(list) = errors.entry(field.to_owned()).or_insert_with(|| json!([])).as_array_mut() {
+        if let Some(list) = errors
+            .entry(field.to_owned())
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+        {
             list.push(json!(message));
         }
     };
@@ -317,14 +426,20 @@ pub fn validated(input: &Value) -> Result<Allow, Value> {
     let source = prepared(input, "source");
     match &source {
         None => {}
-        Some(Value::String(s)) if chars(s) > 255 => add("source", "The source field must not be greater than 255 characters.".into()),
+        Some(Value::String(s)) if chars(s) > 255 => add(
+            "source",
+            "The source field must not be greater than 255 characters.".into(),
+        ),
         Some(Value::String(_)) => {}
         Some(_) => add("source", "The source field must be a string.".into()),
     }
     let label = prepared(input, "label");
     match &label {
         None | Some(Value::Null) => {}
-        Some(Value::String(s)) if chars(s) > 255 => add("label", "The label field must not be greater than 255 characters.".into()),
+        Some(Value::String(s)) if chars(s) > 255 => add(
+            "label",
+            "The label field must not be greater than 255 characters.".into(),
+        ),
         Some(Value::String(_)) => {}
         Some(_) => add("label", "The label field must be a string.".into()),
     }
@@ -337,7 +452,10 @@ pub fn validated(input: &Value) -> Result<Allow, Value> {
     let port = prepared(input, "port");
     match &port {
         None | Some(Value::Null) => add("port", "The port field is required.".into()),
-        Some(Value::String(p)) if chars(p) > 11 => add("port", "The port field must not be greater than 11 characters.".into()),
+        Some(Value::String(p)) if chars(p) > 11 => add(
+            "port",
+            "The port field must not be greater than 11 characters.".into(),
+        ),
         Some(Value::String(_)) => {}
         Some(_) => add("port", "The port field must be a string.".into()),
     }
@@ -349,21 +467,31 @@ pub fn validated(input: &Value) -> Result<Allow, Value> {
     };
     let normal_source = source_text.as_deref().map(normalize_source);
     if let Some(Err(())) = normal_source {
-        add("source", "The source must be any or a valid IPv4 or IPv6 CIDR.".into());
+        add(
+            "source",
+            "The source must be any or a valid IPv4 or IPv6 CIDR.".into(),
+        );
     }
     let normal_port = match &port {
         Some(Value::String(p)) => Some(normalize_port(p)),
         _ => None,
     };
     if let Some(Err(())) = normal_port {
-        add("port", "The port must be from 1 to 65535 or an ordered bounded range.".into());
+        add(
+            "port",
+            "The port must be from 1 to 65535 or an ordered bounded range.".into(),
+        );
     }
     if !errors.is_empty() {
         return Err(Value::Object(errors));
     }
     Ok(Allow {
-        source: normal_source.and_then(Result::ok).unwrap_or_else(|| "any".into()),
-        protocol: protocol.and_then(|p| p.as_str().map(str::to_owned)).unwrap_or_else(|| "any".into()),
+        source: normal_source
+            .and_then(Result::ok)
+            .unwrap_or_else(|| "any".into()),
+        protocol: protocol
+            .and_then(|p| p.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "any".into()),
         port: normal_port.and_then(Result::ok).unwrap_or_default(),
         label: label.and_then(|l| l.as_str().map(str::to_owned)),
     })
@@ -371,7 +499,11 @@ pub fn validated(input: &Value) -> Result<Allow, Value> {
 
 /// FirewallPort::normalize.
 pub fn normalize_port(port: &str) -> Result<String, ()> {
-    let number = |d: &str| (!d.is_empty() && d.len() <= 5 && d.bytes().all(|b| b.is_ascii_digit())).then(|| d.parse::<u32>().ok()).flatten();
+    let number = |d: &str| {
+        (!d.is_empty() && d.len() <= 5 && d.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| d.parse::<u32>().ok())
+            .flatten()
+    };
     let (start, end) = match port.split_once(':') {
         None => (number(port).ok_or(())?, None),
         Some((a, b)) => (number(a).ok_or(())?, Some(number(b).ok_or(())?)),
@@ -390,27 +522,50 @@ pub fn normalize_source(source: &str) -> Result<String, ()> {
     if source == "any" {
         return Ok(source.to_owned());
     }
-    let (address, prefix) = source.split_once('/').map_or((source, None), |(a, p)| (a, Some(p)));
+    let (address, prefix) = source
+        .split_once('/')
+        .map_or((source, None), |(a, p)| (a, Some(p)));
     let address: std::net::IpAddr = address.parse().map_err(|_| ())?;
     let width: u32 = if address.is_ipv4() { 32 } else { 128 };
-    let Some(prefix) = prefix else { return Ok(address.to_string()) };
-    let canonical = prefix == "0" || (prefix.len() <= 3 && prefix.as_bytes()[0] != b'0' && prefix.bytes().all(|b| b.is_ascii_digit()));
-    let bits: u32 = if canonical && !prefix.is_empty() { prefix.parse().map_err(|_| ())? } else { return Err(()) };
+    let Some(prefix) = prefix else {
+        return Ok(address.to_string());
+    };
+    let canonical = prefix == "0"
+        || (prefix.len() <= 3
+            && prefix.as_bytes()[0] != b'0'
+            && prefix.bytes().all(|b| b.is_ascii_digit()));
+    let bits: u32 = if canonical && !prefix.is_empty() {
+        prefix.parse().map_err(|_| ())?
+    } else {
+        return Err(());
+    };
     if bits > width {
         return Err(());
     }
     let network = masked(address, bits);
-    Ok(if bits == width { network.to_string() } else { format!("{network}/{bits}") })
+    Ok(if bits == width {
+        network.to_string()
+    } else {
+        format!("{network}/{bits}")
+    })
 }
 
 fn masked(address: std::net::IpAddr, bits: u32) -> std::net::IpAddr {
     match address {
         std::net::IpAddr::V4(a) => {
-            let mask = if bits == 0 { 0 } else { u32::MAX << (32 - bits) };
+            let mask = if bits == 0 {
+                0
+            } else {
+                u32::MAX << (32 - bits)
+            };
             std::net::IpAddr::V4((u32::from(a) & mask).into())
         }
         std::net::IpAddr::V6(a) => {
-            let mask = if bits == 0 { 0 } else { u128::MAX << (128 - bits) };
+            let mask = if bits == 0 {
+                0
+            } else {
+                u128::MAX << (128 - bits)
+            };
             std::net::IpAddr::V6((u128::from(a) & mask).into())
         }
     }
@@ -430,8 +585,13 @@ pub fn source_contains(outer: &str, inner: &str) -> bool {
         let width = if a.is_ipv4() { 32 } else { 128 };
         Some((a, p.map_or(Some(width), |p| p.parse().ok())?))
     };
-    let (Some((wide, wide_bits)), Some((narrow, narrow_bits))) = (parse(outer), parse(inner)) else { return false };
-    wide.is_ipv4() == narrow.is_ipv4() && narrow_bits >= wide_bits && masked(narrow, wide_bits) == masked(wide, wide_bits)
+    let (Some((wide, wide_bits)), Some((narrow, narrow_bits))) = (parse(outer), parse(inner))
+    else {
+        return false;
+    };
+    wide.is_ipv4() == narrow.is_ipv4()
+        && narrow_bits >= wide_bits
+        && masked(narrow, wide_bits) == masked(wide, wide_bits)
 }
 
 /// FirewallProtectedPorts::within.
@@ -447,21 +607,40 @@ pub fn within(inner: &str, outer: &str) -> bool {
 
 /// FirewallRule::comment().
 pub fn comment(label: Option<&str>) -> String {
-    let cleaned: String = label.unwrap_or_default().chars().filter(|c| (' '..='~').contains(c) && *c != '\'' && *c != '"').collect();
+    let cleaned: String = label
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| (' '..='~').contains(c) && *c != '\'' && *c != '"')
+        .collect();
     let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    let collapsed = if cleaned.starts_with(' ') { format!(" {collapsed}") } else { collapsed };
+    let collapsed = if cleaned.starts_with(' ') {
+        format!(" {collapsed}")
+    } else {
+        collapsed
+    };
     let cut: String = collapsed.chars().take(64).collect();
     let label = cut.trim();
-    if label.is_empty() { "orbit".to_owned() } else { format!("orbit {label}") }
+    if label.is_empty() {
+        "orbit".to_owned()
+    } else {
+        format!("orbit {label}")
+    }
 }
 
 pub fn now() -> String {
-    laravel::time::Timestamp::now().strftime("%Y-%m-%d %H:%M:%S").to_string()
+    laravel::time::Timestamp::now()
+        .strftime("%Y-%m-%d %H:%M:%S")
+        .to_string()
 }
 
 /// StoreFirewallRuleAction::execute for allow and deny, in one transaction under the process's writer: the Linux check, deny's protected-port refusal,
 /// allow's protected-access skip, the rule identity, the rule saved as `provisioning`, the Operation with its bound run and step.
-pub async fn store_rule(prelude: &Prelude, data: &Allow, kind: Kind, request_id: &str) -> laravel::Result<(Answer, Option<i64>)> {
+pub async fn store_rule(
+    prelude: &Prelude,
+    data: &Allow,
+    kind: Kind,
+    request_id: &str,
+) -> laravel::Result<(Answer, Option<i64>)> {
     let node = &prelude.target;
     let caller = prelude.consumer;
     let keyed = prelude.keyed.as_ref();
@@ -473,16 +652,34 @@ pub async fn store_rule(prelude: &Prelude, data: &Allow, kind: Kind, request_id:
     let mut tx = db.begin().await?;
     if node.platform != "linux" {
         tx.rollback().await?;
-        return Ok((error(StatusCode::UNPROCESSABLE_ENTITY, "firewall.platform_unsupported", "Firewall rules require a Linux node.", json!({"step": "platform"})), None));
+        return Ok((
+            error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "firewall.platform_unsupported",
+                "Firewall rules require a Linux node.",
+                json!({"step": "platform"}),
+            ),
+            None,
+        ));
     }
     let lock_key = format!("node_firewall:{}", node.id);
-    let busy = || error(StatusCode::CONFLICT, "operation.target_busy", "Another Operation owns this target.", json!({}));
+    let busy = || {
+        error(
+            StatusCode::CONFLICT,
+            "operation.target_busy",
+            "Another Operation owns this target.",
+            json!({}),
+        )
+    };
     let vpn_port = tx
         .query("select value from settings where scope_type = 'gateway' and scope_id = 0 and key = 'vpn.port' and is_secret = 0 limit 1")
         .scalar::<String>().await?.unwrap_or_else(|| "51820".to_owned());
     let mut entries = vec![];
     for port in ["22".to_owned(), node.public_ssh_port.to_string(), vpn_port] {
-        entries.push(crate::firewall_desired::ProtectedEntry { port, source: "any".to_owned() });
+        entries.push(crate::firewall_desired::ProtectedEntry {
+            port,
+            source: "any".to_owned(),
+        });
     }
     match crate::firewall_desired::protected_entries(&mut tx, node.id).await {
         Ok(managed) => entries.extend(managed),
@@ -495,25 +692,42 @@ pub async fn store_rule(prelude: &Prelude, data: &Allow, kind: Kind, request_id:
         let ports = entries.iter().map(|entry| entry.port.as_str());
         if let Some(port) = crate::firewall_deny::guard(ports, &data.port) {
             tx.rollback().await?;
-            return Ok((error(StatusCode::UNPROCESSABLE_ENTITY, "firewall.protected_port",
-                &format!("A deny on port {} would block Orbit's port {port} on this Node.", data.port), json!({})), None));
+            return Ok((
+                error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "firewall.protected_port",
+                    &format!(
+                        "A deny on port {} would block Orbit's port {port} on this Node.",
+                        data.port
+                    ),
+                    json!({}),
+                ),
+                None,
+            ));
         }
     }
-    if kind == Kind::Allow && entries.iter().any(|entry| source_contains(&entry.source, &data.source) && within(&data.port, &entry.port)) {
+    if kind == Kind::Allow
+        && entries.iter().any(|entry| {
+            source_contains(&entry.source, &data.source) && within(&data.port, &entry.port)
+        })
+    {
         // R1: Orbit's own access already admits it: a succeeded Operation, no rule, no order.
         let input = json!({"action": "allow", "source": data.source, "protocol": data.protocol, "port": data.port, "node_id": node.id,
             "caller_node_id": caller});
-        let id = match create_operation(&mut tx, kind, node.id, &lock_key, &input, keyed, request_id).await? {
-            Created::New(id) => id,
-            Created::Busy => {
-                tx.rollback().await?;
-                return Ok((busy(), None));
-            }
-            Created::Replayed(answer) => {
-                tx.rollback().await?;
-                return Ok((answer, None));
-            }
-        };
+        let id =
+            match create_operation(&mut tx, kind, node.id, &lock_key, &input, keyed, request_id)
+                .await?
+            {
+                Created::New(id) => id,
+                Created::Busy => {
+                    tx.rollback().await?;
+                    return Ok((busy(), None));
+                }
+                Created::Replayed(answer) => {
+                    tx.rollback().await?;
+                    return Ok((answer, None));
+                }
+            };
         let at = now();
         tx.query("update operations set status = 'succeeded', result = ?, started_at = ?, finished_at = ?, lock_key = null,
                   sequence = sequence + 1, updated_at = ? where id = ?")
@@ -527,7 +741,14 @@ pub async fn store_rule(prelude: &Prelude, data: &Allow, kind: Kind, request_id:
         crate::firewall_notices::operation(&mut tx, id, false, true).await?;
         let body = operation_data(&mut tx, id, false).await?;
         tx.commit().await?;
-        return Ok(((StatusCode::ACCEPTED, json!({"data": body, "meta": {"request_id": request_id}}), None), None));
+        return Ok((
+            (
+                StatusCode::ACCEPTED,
+                json!({"data": body, "meta": {"request_id": request_id}}),
+                None,
+            ),
+            None,
+        ));
     }
     // identity(): one rule per (port, protocol, source); the opposite action conflicts, `any` overlaps a protocol.
     let same = tx
@@ -542,19 +763,47 @@ pub async fn store_rule(prelude: &Prelude, data: &Allow, kind: Kind, request_id:
         if rule.protocol == data.protocol {
             if rule.action != action {
                 tx.rollback().await?;
-                return Ok((error(StatusCode::CONFLICT, "firewall.rule_conflict", &format!("Node [{}] already has a {} rule for {}/{} from {}.",
-                    node.name, rule.action, data.port, rule.protocol, data.source), json!({})), None));
+                return Ok((
+                    error(
+                        StatusCode::CONFLICT,
+                        "firewall.rule_conflict",
+                        &format!(
+                            "Node [{}] already has a {} rule for {}/{} from {}.",
+                            node.name, rule.action, data.port, rule.protocol, data.source
+                        ),
+                        json!({}),
+                    ),
+                    None,
+                ));
             }
             existing = Some(rule);
             break;
         }
         if rule.protocol == "any" || data.protocol == "any" {
             tx.rollback().await?;
-            return Ok((error(StatusCode::CONFLICT, "firewall.rule_overlap", &format!("Firewall rule {}/{} from {} overlaps {}/{} from {}.",
-                data.port, rule.protocol, data.source, data.port, data.protocol, data.source), json!({})), None));
+            return Ok((
+                error(
+                    StatusCode::CONFLICT,
+                    "firewall.rule_overlap",
+                    &format!(
+                        "Firewall rule {}/{} from {} overlaps {}/{} from {}.",
+                        data.port,
+                        rule.protocol,
+                        data.source,
+                        data.port,
+                        data.protocol,
+                        data.source
+                    ),
+                    json!({}),
+                ),
+                None,
+            ));
         }
     }
-    let label = data.label.clone().or_else(|| existing.and_then(|r| r.label.clone()));
+    let label = data
+        .label
+        .clone()
+        .or_else(|| existing.and_then(|r| r.label.clone()));
     let at = now();
     let rule_id = match existing {
         Some(rule) => {
@@ -578,14 +827,17 @@ pub async fn store_rule(prelude: &Prelude, data: &Allow, kind: Kind, request_id:
         "port": data.port, "node_id": node.id, "caller_node_id": caller,
         "firewall": {"rule": {"node_id": node.id, "action": action, "port": data.port, "protocol": data.protocol, "source": data.source,
             "comment": comment(label.as_deref()), "retain": false}, "ensure": "present"}});
-    let workflow = match crate::firewall_swamp::plan(routed, prelude.swamp.as_ref(), node.id, &mut input) {
-        Ok(workflow) => workflow,
-        Err(answer) => {
-            tx.rollback().await?;
-            return Ok((answer, None));
-        }
-    };
-    let id = match create_operation(&mut tx, kind, node.id, &lock_key, &input, keyed, request_id).await? {
+    let workflow =
+        match crate::firewall_swamp::plan(routed, prelude.swamp.as_ref(), node.id, &mut input) {
+            Ok(workflow) => workflow,
+            Err(answer) => {
+                tx.rollback().await?;
+                return Ok((answer, None));
+            }
+        };
+    let id = match create_operation(&mut tx, kind, node.id, &lock_key, &input, keyed, request_id)
+        .await?
+    {
         Created::New(id) => id,
         Created::Busy => {
             tx.rollback().await?;
@@ -599,7 +851,14 @@ pub async fn store_rule(prelude: &Prelude, data: &Allow, kind: Kind, request_id:
     crate::firewall_swamp::start(&mut tx, id, node.id, workflow.as_deref()).await?;
     let body = operation_data(&mut tx, id, false).await?;
     tx.commit().await?;
-    Ok(((StatusCode::ACCEPTED, json!({"data": body, "meta": {"request_id": request_id}}), None), routed.then_some(id)))
+    Ok((
+        (
+            StatusCode::ACCEPTED,
+            json!({"data": body, "meta": {"request_id": request_id}}),
+            None,
+        ),
+        routed.then_some(id),
+    ))
 }
 
 pub enum Created {
@@ -610,16 +869,32 @@ pub enum Created {
 
 /// OperationStore::create: the key's Operation when another request admitted it meanwhile (its replay), else a queued
 /// Operation under the lock key, carrying the key and fingerprint; busy when the lock's unique index refuses it.
-pub async fn create_operation(tx: &mut laravel::db::AnyTransaction<'_>, kind: Kind, node: i64, lock_key: &str, input: &Value,
-    keyed: Option<&(String, String)>, request_id: &str) -> laravel::Result<Created> {
+pub async fn create_operation(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    kind: Kind,
+    node: i64,
+    lock_key: &str,
+    input: &Value,
+    keyed: Option<&(String, String)>,
+    request_id: &str,
+) -> laravel::Result<Created> {
     if let Some((key, fingerprint)) = keyed {
-        let found = tx.query("select id from operations where kind = ? and idempotency_key = ? limit 1").bind(kind.name()).bind(key.clone()).scalar::<i64>().await?;
+        let found = tx
+            .query("select id from operations where kind = ? and idempotency_key = ? limit 1")
+            .bind(kind.name())
+            .bind(key.clone())
+            .scalar::<i64>()
+            .await?;
         if found.is_some() {
             return Ok(Created::Replayed(replay(kind, key, fingerprint, request_id).await?.unwrap_or_else(|| error(StatusCode::CONFLICT,
                 "operation.idempotency_conflict", "This operation kind already has the Idempotency-Key with another target or input.", json!({})))));
         }
     }
-    let held = tx.query("select id from operations where lock_key = ? limit 1").bind(lock_key.to_owned()).scalar::<i64>().await?;
+    let held = tx
+        .query("select id from operations where lock_key = ? limit 1")
+        .bind(lock_key.to_owned())
+        .scalar::<i64>()
+        .await?;
     if held.is_some() {
         return Ok(Created::Busy);
     }
@@ -647,7 +922,11 @@ pub async fn create_operation(tx: &mut laravel::db::AnyTransaction<'_>, kind: Ki
 }
 
 /// OperationData::fromModel()->toArray() for the 202: the full input, no `steps`; a replay names the caller Node.
-pub async fn operation_data(tx: &mut laravel::db::AnyTransaction<'_>, id: i64, named: bool) -> laravel::Result<Value> {
+pub async fn operation_data(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    id: i64,
+    named: bool,
+) -> laravel::Result<Value> {
     let row = tx
         .query(
             "select o.id, o.kind, o.target_type, o.target_id, o.node_id, o.input, o.state, o.result, o.status, o.sequence,
@@ -663,7 +942,10 @@ pub async fn operation_data(tx: &mut laravel::db::AnyTransaction<'_>, id: i64, n
         .ok_or_else(|| laravel::abort_with(500, "operation vanished"))?;
     let mut data = crate::operation_show::summary(&row);
     if let Value::Object(map) = &mut data {
-        map.insert("input".into(), serde_json::from_str(&row.input).unwrap_or(Value::Null));
+        map.insert(
+            "input".into(),
+            serde_json::from_str(&row.input).unwrap_or(Value::Null),
+        );
         map.remove("steps");
     }
     Ok(data)
@@ -677,12 +959,28 @@ mod tests {
     fn ports_and_sources_normalize_as_php() {
         assert_eq!(normalize_port("08000:08100"), Ok("8000:8100".into()));
         assert_eq!(normalize_port("22:22"), Ok("22:22".into()));
-        assert!(normalize_port("0").is_err() && normalize_port("65536").is_err() && normalize_port("10:9").is_err() && normalize_port("1:").is_err());
+        assert!(
+            normalize_port("0").is_err()
+                && normalize_port("65536").is_err()
+                && normalize_port("10:9").is_err()
+                && normalize_port("1:").is_err()
+        );
         assert_eq!(normalize_source("192.0.2.99/24"), Ok("192.0.2.0/24".into()));
-        assert_eq!(normalize_source("2001:0db8::1/128"), Ok("2001:db8::1".into()));
+        assert_eq!(
+            normalize_source("2001:0db8::1/128"),
+            Ok("2001:db8::1".into())
+        );
         assert_eq!(normalize_source("10.0.0.1"), Ok("10.0.0.1".into()));
-        assert!(normalize_source("10.0.0.1/33").is_err() && normalize_source("10.0.0.1/08").is_err() && normalize_source(" any").is_err());
-        assert!(source_contains("any", "10.0.0.1") && !source_contains("10.0.0.0/8", "any") && source_contains("10.0.0.0/8", "10.1.2.3"));
+        assert!(
+            normalize_source("10.0.0.1/33").is_err()
+                && normalize_source("10.0.0.1/08").is_err()
+                && normalize_source(" any").is_err()
+        );
+        assert!(
+            source_contains("any", "10.0.0.1")
+                && !source_contains("10.0.0.0/8", "any")
+                && source_contains("10.0.0.0/8", "10.1.2.3")
+        );
         assert!(within("22", "22") && within("100:200", "1:65535") && !within("21:22", "22"));
         assert_eq!(comment(Some("  web \"x\"  ")), "orbit web x");
         assert_eq!(comment(None), "orbit");
@@ -690,12 +988,25 @@ mod tests {
 
     #[test]
     fn validation_reports_rules_then_normalizers() {
-        assert_eq!(validated(&json!({})), Err(json!({"port": ["The port field is required."]})));
-        assert_eq!(validated(&json!({"port": "70000", "protocol": "any", "source": ""})), Err(json!({
+        assert_eq!(
+            validated(&json!({})),
+            Err(json!({"port": ["The port field is required."]}))
+        );
+        assert_eq!(
+            validated(&json!({"port": "70000", "protocol": "any", "source": ""})),
+            Err(json!({
             "source": ["The source field must be a string."], "protocol": ["The selected protocol is invalid."],
-            "port": ["The port must be from 1 to 65535 or an ordered bounded range."]})));
-        assert_eq!(validated(&json!({"port": " 443 ", "protocol": "tcp", "source": "192.0.2.1"})),
-            Ok(Allow { source: "192.0.2.1".into(), protocol: "tcp".into(), port: "443".into(), label: None }));
+            "port": ["The port must be from 1 to 65535 or an ordered bounded range."]}))
+        );
+        assert_eq!(
+            validated(&json!({"port": " 443 ", "protocol": "tcp", "source": "192.0.2.1"})),
+            Ok(Allow {
+                source: "192.0.2.1".into(),
+                protocol: "tcp".into(),
+                port: "443".into(),
+                label: None
+            })
+        );
     }
 }
 
@@ -705,8 +1016,13 @@ mod fingerprint_tests {
     fn public_tcp_headers_cannot_set_an_admissions_fingerprint() {
         let mut headers = super::HeaderMap::new();
         headers.insert("idempotency-key", "public".parse().unwrap());
-        headers.insert("x-orbit-ingress-fingerprint", "ab".repeat(32).parse().unwrap());
-        let key = super::IdempotencyKey::from_http(&headers, None).key.unwrap();
+        headers.insert(
+            "x-orbit-ingress-fingerprint",
+            "ab".repeat(32).parse().unwrap(),
+        );
+        let key = super::IdempotencyKey::from_http(&headers, None)
+            .key
+            .unwrap();
         assert!(key.fingerprint.is_none());
     }
 
@@ -714,7 +1030,13 @@ mod fingerprint_tests {
     #[test]
     fn the_fingerprint_matches_php() {
         let body = r#"{"protocol":"tcp","port":"8443","source":"10.231.0.1","label":"web/€"}"#;
-        assert_eq!(super::fingerprint(2, body.as_bytes()), "2f1fd6c87b758b1410f4f23ba71145ec329776994c7a60bd6535d497259cefde");
-        assert_eq!(super::fingerprint(2, b"not json"), "84cc7e1f084ceecfb6592109566282edc14fc45ecd762b2099364aa9aba0a348");
+        assert_eq!(
+            super::fingerprint(2, body.as_bytes()),
+            "2f1fd6c87b758b1410f4f23ba71145ec329776994c7a60bd6535d497259cefde"
+        );
+        assert_eq!(
+            super::fingerprint(2, b"not json"),
+            "84cc7e1f084ceecfb6592109566282edc14fc45ecd762b2099364aa9aba0a348"
+        );
     }
 }

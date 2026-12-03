@@ -15,7 +15,7 @@ The proof records the first terminal public poll, the signed order and correlate
 Use `preflight` before starting a build or a proof. It checks the exact executor artifact and the existing Restart and Target Set run directories. Keep a single Cargo job and use a disk-backed target in `/home/agent`.
 
 ```bash
-w=spikes/laravel-rust-queue/swamp/instance-sleep
+w=apps/gateway-rust/swamp/instance-sleep
 "$w/preflight"
 "$w/stage" init
 "$w/stage" candidate <candidate-commit> <gateway-binary>

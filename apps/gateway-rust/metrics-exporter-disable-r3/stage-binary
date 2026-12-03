@@ -10,7 +10,7 @@ rust_commit=${3:?approved Rust build commit}
 binary=${4:?approved executable path}
 sha=${5:?approved executable SHA-256}
 [[ $php_commit =~ ^[0-9a-f]{40}$ && $rust_commit =~ ^[0-9a-f]{40}$ && $sha =~ ^[0-9a-f]{64}$ ]]
-[[ $binary == /home/agent/metrics-exporter-r3-handoff/orbit-gateway-laravel-rust-queue-"$sha" ]]
+[[ $binary == /home/agent/metrics-exporter-r3-handoff/orbit-gateway-"$sha" ]]
 printf '%s  %s\n' "$sha" "$binary" | sha256sum -c
 remote() { sudo -n incus exec nested-gateway -- runuser -u orbit -- "$@"; }
 [[ $(remote sed -n '1s/^commit=//p' "$base/rust/source") == "$php_commit" ]]

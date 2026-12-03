@@ -12,7 +12,7 @@ Each case uses a fresh random slug and high port. The cleanup job removes the ca
 Run from the outer development Instance with a built Rust Gateway, a built executor and the pinned NATS server. Use the approved Valkey 8.1 repository digest and three unused ports on the disposable nested Gateway.
 
 ~~~sh
-MDBD_NATS_BIN=/absolute/path/to/nats-server MDBD_EXECUTOR_BIN=/absolute/path/to/orbit-executor MDBD_VALKEY_DIGEST='sha256:<approved-digest>' MDBD_NATS_PORT=48753 spikes/laravel-rust-queue/swamp/database_server/destroy/run-proof   create /absolute/path/to/orbit-gateway-laravel-rust-queue 48751 48752
+MDBD_NATS_BIN=/absolute/path/to/nats-server MDBD_EXECUTOR_BIN=/absolute/path/to/orbit-executor MDBD_VALKEY_DIGEST='sha256:<approved-digest>' MDBD_NATS_PORT=48753 apps/gateway-rust/swamp/database_server/destroy/run-proof   create /absolute/path/to/orbit-gateway 48751 48752
 ~~~
 
 Both listeners use the ordinary PHP front controller. The selected listener forwards fresh Valkey 8.1 requests for the approved app-dev Node to the Rust Unix socket. The worker uses a private JetStream server and a transient app-dev executor with a fresh X25519 recipient. The proof compares public receipts, keyed replay, container configuration, ACL permissions and the two published endpoint outcomes. It requires seven completed signed steps on the Rust side. Its final job removes both fixtures and checks that the Server and Process records, containers and volumes are gone.

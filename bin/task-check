@@ -968,10 +968,10 @@ def main(argv=None):
     if want('rust-gateway'):
         if jobs['rust-gateway']:
             record(timed('rust-gateway', [
-                [str(ROOT / 'bin/check-rust-gateway-format'), base, head],
+                ['cargo', 'fmt', '--check'],
                 ['cargo', 'clippy', '--locked', '--all-targets', '--', '-D', 'warnings'],
                 ['cargo', 'test', '--locked'],
-            ], deadline, cwd=ROOT / 'spikes/laravel-rust-queue',
+            ], deadline, cwd=ROOT / 'apps/gateway-rust',
                 env={'CARGO_BUILD_JOBS': '2', 'RUST_TEST_THREADS': '2'}))
         else:
             record(Part('rust-gateway', 'not selected', 0, 'CI does not select Rust Gateway checks'))

@@ -85,7 +85,7 @@ fi
 if [[ $scenario == register-rust ]]; then
     stage rust-runtime "$case_dir/rust-runtime"
     stage rust.php "$case_dir/rust.php"
-    stage rust-gateway "${REGISTER_RUST_GATEWAY:-$CARGO_TARGET_DIR/debug/orbit-gateway-laravel-rust-queue}"
+    stage rust-gateway "${REGISTER_RUST_GATEWAY:-$CARGO_TARGET_DIR/debug/orbit-gateway}"
     stage rust-executor "${REGISTER_RUST_EXECUTOR:-$CARGO_TARGET_DIR/debug/orbit-executor}"
     stage nats-server "${REGISTER_NATS_SERVER:?set REGISTER_NATS_SERVER to the pinned nats-server}"
     orbit chmod 700 "$base/"{rust-gateway,rust-executor,nats-server}

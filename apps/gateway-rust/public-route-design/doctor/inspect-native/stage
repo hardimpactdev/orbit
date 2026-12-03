@@ -12,13 +12,13 @@ approval=688b6541e5c919219941c386d8e820c70f1258d1
 chart=727ee2b0f77bbb71f1c0c9c1f048cf0c9138220b
 php=12e31ef8ce39ace868fe9f44cd52f7fceba54c3a
 rust=14c3cb29ca0b9101d8733bc1a7384fc4470b145e
-path=spikes/laravel-rust-queue/public-route-design/doctor
+path=apps/gateway-rust/public-route-design/doctor
 [[ $(git rev-parse "$chart:$path/inspect-r3.mmd") == 19da5c2185c5d6dcb5e3f387501696209503d853 ]]
 [[ $(git rev-parse "$chart:$path/inspect-r3.md") == 364409dd286fddbf7dc5992cffa6bfa9a21def5b ]]
 git cat-file -e "$approval^{commit}"
 git merge-base --is-ancestor "$chart" "$implementation"
 git merge-base --is-ancestor "$implementation" "$fixture"
-git diff --exit-code "$rust" "$php" -- apps/agent spikes/laravel-rust-queue
+git diff --exit-code "$rust" "$php" -- apps/agent apps/gateway-rust
 matched=$(git merge-tree --write-tree "$php" "$implementation")
 grep -Fxq "matched_tree=$matched" "$(dirname "$binary")/build-source"
 sha256sum --quiet -c "$(dirname "$binary")/executable.sha256"

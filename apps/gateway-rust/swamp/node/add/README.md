@@ -6,7 +6,7 @@ Run the paired proof against a disposable nested Gateway. Use the same source co
 
 ```sh
 NODE_NESTED_PROOF=add flock -w 60 /srv/workspace/.git/wave12-nested-gateway.lock \
-  spikes/laravel-rust-queue/swamp/node/worker_known_hosts/nested/stage \
+  apps/gateway-rust/swamp/node/worker_known_hosts/nested/stage \
   <source-commit> <orbit-agent> <rust-gateway-worker> <nats-2.15.2-linux-amd64.tar.gz>
 ```
 

@@ -3,8 +3,8 @@
 From the Orbit development Instance, run both private Gateway legs with the selected source and built Rust Gateway worker.
 
 ~~~sh
-spikes/laravel-rust-queue/swamp/tasks/dependency_merge/live/run \
-  GATEWAY_COMMIT /path/to/orbit-gateway-laravel-rust-queue /path/to/nats-server /path/to/gh
+apps/gateway-rust/swamp/tasks/dependency_merge/live/run \
+  GATEWAY_COMMIT /path/to/orbit-gateway /path/to/nats-server /path/to/gh
 ~~~
 
 Each leg admits a non-copy batch task with a passed handoff and published PR. The fixture supplies a production placement and the required CI and smoke evidence. Its Composer lock changes one package from 1.0.0 to 1.0.1. The private HTTPS forge and registry serve the exact commit contents and package metadata.

@@ -74,23 +74,27 @@ pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[super::EngineHandl
 
 async fn bound_definition(id: i64) -> laravel::Result<Option<&'static engine::Definition>> {
     let binding = crate::activity_http::gateway_db()?
-        .query("select kind, case when kind=? then case
+        .query(
+            "select kind, case when kind=? then case
             when json_type(input,'$.recovery_binding')='object' then 'drop'
             when json_type(input,'$.create_binding.database_oid')='null' then 'create'
-            end end from operations where id=?")
+            end end from operations where id=?",
+        )
         .bind(destroy::KIND)
         .bind(id)
         .select_one_as::<(String, Option<String>)>()
         .await?;
-    binding.map(|(kind, recovery)| {
-        match recovery.as_deref() {
-            Some("drop") => return Ok(&destroy::RECOVERY),
-            Some("create") => return Ok(&destroy::CREATE_RECOVERY),
-            _ => {}
-        }
-        engine_definition(&kind).ok_or_else(|| laravel::abort_with(503, "engine.kind_unregistered"))
-    })
-    .transpose()
+    binding
+        .map(|(kind, recovery)| {
+            match recovery.as_deref() {
+                Some("drop") => return Ok(&destroy::RECOVERY),
+                Some("create") => return Ok(&destroy::CREATE_RECOVERY),
+                _ => {}
+            }
+            engine_definition(&kind)
+                .ok_or_else(|| laravel::abort_with(503, "engine.kind_unregistered"))
+        })
+        .transpose()
 }
 
 #[cfg(test)]
@@ -101,7 +105,14 @@ mod tests {
         assert!((handler.supports)("database_server.destroy"));
         assert!((handler.supports)("database_server.close"));
         assert!((handler.supports)("database_server.create"));
-        for kind in ["database.read", "database.update", "database.write", "database.destroy", "database.import", "database_user.create"] {
+        for kind in [
+            "database.read",
+            "database.update",
+            "database.write",
+            "database.destroy",
+            "database.import",
+            "database_user.create",
+        ] {
             assert!((handler.supports)(kind), "{kind}");
         }
         assert!((handler.supports)("database.create"));

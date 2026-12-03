@@ -70,7 +70,7 @@ All 18 source blobs below match both the original `1cb521c36259c51b1402d4e42b0bc
 
 ### Matched transport and identity dependencies
 
-The PHP table uses `12e31ef8ce39ace868fe9f44cd52f7fceba54c3a`. The Rust table uses `14c3cb29ca0b9101d8733bc1a7384fc4470b145e`. Git tree IDs for the spike and agent source match across those revisions. The Metrics qualification source manifest is `4549de40f0647c89a285c4f113c0195bf2c2d67a:spikes/laravel-rust-queue/metrics-exporter-enable-r3/evidence/candidate-pinned-php-stage.txt`, blob `f7f1f92dbb55c73e253dc901c491affe89eb02a2`. The pins establish the precedents. An Extension candidate release remains to be qualified.
+The PHP table uses `12e31ef8ce39ace868fe9f44cd52f7fceba54c3a`. The Rust table uses `14c3cb29ca0b9101d8733bc1a7384fc4470b145e`. Git tree IDs for the spike and agent source match across those revisions. The Metrics qualification source manifest is `4549de40f0647c89a285c4f113c0195bf2c2d67a:apps/gateway-rust/metrics-exporter-enable-r3/evidence/candidate-pinned-php-stage.txt`, blob `f7f1f92dbb55c73e253dc901c491affe89eb02a2`. The pins establish the precedents. An Extension candidate release remains to be qualified.
 
 | Source | Blob | Path |
 | --- | --- | --- |
@@ -87,10 +87,10 @@ The PHP table uses `12e31ef8ce39ace868fe9f44cd52f7fceba54c3a`. The Rust table us
 | PHP | `a62ea5ce1f08493062127134ac98b05975004170` | `apps/gateway/app/Http/Authorization/ServingNodeResolver.php` |
 | PHP | `080f33a1c44ac6a786a41fece5987b3f4ca163b2` | `apps/gateway/app/Domain/Nodes/NodeAccessAuthorizer.php` |
 | PHP | `527b0760f2b015638e1dfd66e73e5c3e95ca4214` | `apps/gateway/app/Infrastructure/Engine/RustEngineWorker.php` |
-| Rust | `901c118a42c1c4f528f91dd2cca99fed08a44e21` | `spikes/laravel-rust-queue/src/main.rs` |
-| Rust | `daaf42ac97d971d172cbfdba54fe2ca162e5d985` | `spikes/laravel-rust-queue/src/firewall_ingress.rs` |
-| Rust | `30509651c9caf55cad21cc4502039c192d69cba5` | `spikes/laravel-rust-queue/src/activity_http.rs` |
-| Rust | `4dd92ce7ede89646c9910500d8e04840fd8089fc` | `spikes/laravel-rust-queue/src/activity_list.rs` |
-| Rust | `04c5293205cec9ab439c3d640a6b882f1ee7a671` | `spikes/laravel-rust-queue/src/engine_worker.rs` |
-| Rust | `f2b9608dd0a7a6ecc51c768ec5a66e94b335941b` | `spikes/laravel-rust-queue/Cargo.toml` |
-| Rust | `f4c7a18e7345c97d640a8208fc10d4ffc72c4db6` | `spikes/laravel-rust-queue/Cargo.lock` |
+| Rust | `901c118a42c1c4f528f91dd2cca99fed08a44e21` | `apps/gateway-rust/src/main.rs` |
+| Rust | `daaf42ac97d971d172cbfdba54fe2ca162e5d985` | `apps/gateway-rust/src/firewall_ingress.rs` |
+| Rust | `30509651c9caf55cad21cc4502039c192d69cba5` | `apps/gateway-rust/src/activity_http.rs` |
+| Rust | `4dd92ce7ede89646c9910500d8e04840fd8089fc` | `apps/gateway-rust/src/activity_list.rs` |
+| Rust | `04c5293205cec9ab439c3d640a6b882f1ee7a671` | `apps/gateway-rust/src/engine_worker.rs` |
+| Rust | `f2b9608dd0a7a6ecc51c768ec5a66e94b335941b` | `apps/gateway-rust/Cargo.toml` |
+| Rust | `f4c7a18e7345c97d640a8208fc10d4ffc72c4db6` | `apps/gateway-rust/Cargo.lock` |

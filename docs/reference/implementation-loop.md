@@ -64,9 +64,9 @@ Pull requests run fast unit/static/control checks and selected proofs. The `merg
 
 ### Rust Gateway CI
 
-Changes under `spikes/laravel-rust-queue` or to its local crates select the Rust Gateway checks. Pull requests and branch pushes run the Linux release rehearsal alongside formatting, Clippy and test compilation. The merge queue runs formatting, Clippy and the tests. Main delivery builds the versioned artifact before the Gateway release commit becomes eligible.
+Changes under `apps/gateway-rust` or to its local crates select the Rust Gateway checks. Pull requests and branch pushes run the Linux release rehearsal alongside formatting, Clippy and test compilation. The merge queue runs formatting, Clippy and the tests. Main delivery builds the versioned artifact before the Gateway release commit becomes eligible.
 
-The test job uploads one nextest archive, and each shard downloads it and runs its partition. Rust jobs have a 30-minute cap. Until the full reformat lands, the format job checks new Rust files and changed files that passed rustfmt at the merge base. Then restore `cargo fmt --check` in CI and the task check.
+The test job uploads one nextest archive, and each shard downloads it and runs its partition. Rust jobs have a 30-minute cap. CI and the task check run `cargo fmt --check` on the whole crate.
 
 ### Merge queue
 

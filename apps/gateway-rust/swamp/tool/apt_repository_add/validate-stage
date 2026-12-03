@@ -7,7 +7,7 @@ repo=$(git -C "$here" rev-parse --show-toplevel)
 export CARGO_TARGET_DIR=/home/agent/cargo-target CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 PATH=/home/agent/.cargo/bin:$PATH
 source_ref=$(git -C "$repo" rev-parse HEAD)
 git -C "$repo" diff --quiet "$source_ref" -- apps/agent apps/gateway packages/php-sdk \
-    spikes/laravel-rust-queue/src spikes/laravel-rust-queue/Cargo.toml spikes/laravel-rust-queue/Cargo.lock
+    apps/gateway-rust/src apps/gateway-rust/Cargo.toml apps/gateway-rust/Cargo.lock
 stock_ref=$(git -C "$repo" rev-parse origin/main)
 remote() { sudo -n incus exec nested-gateway -- "$@"; }
 private() {
@@ -41,11 +41,11 @@ trap 'exit 143' TERM
 trap 'exit 130' INT
 base=$(private mktemp -d /home/orbit/slice-a-stage.XXXXXXXX)
 private install -d -m 700 "$base/bin"
-for file in orbit-agent orbit-gateway-laravel-rust-queue; do
+for file in orbit-agent orbit-gateway; do
     if [[ $file == orbit-agent ]]; then
         cargo build --locked --manifest-path "$repo/apps/agent/Cargo.toml" -p orbit-agent >"$local_stage/build.log" 2>&1
     else
-        cargo build --locked --manifest-path "$repo/spikes/laravel-rust-queue/Cargo.toml" >"$local_stage/build.log" 2>&1
+        cargo build --locked --manifest-path "$repo/apps/gateway-rust/Cargo.toml" >"$local_stage/build.log" 2>&1
     fi
     objcopy --strip-debug "$CARGO_TARGET_DIR/debug/$file" "$local_stage/$file"
     private bash -ec 'cat >"$1"; chmod 500 "$1"' _ "$base/bin/$file" <"$local_stage/$file"
@@ -90,7 +90,7 @@ for owner in php rust; do
 done
 private bash -ec '
     cd "$1"
-    test -x bin/orbit-agent && test -x bin/orbit-gateway-laravel-rust-queue
+    test -x bin/orbit-agent && test -x bin/orbit-gateway
     bin/orbit-agent contract >/dev/null
     swamp repo init repo --tool none --no-vault --json >init.log 2>&1
 ' _ "$base"

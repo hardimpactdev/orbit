@@ -1,19 +1,19 @@
+mod metrics_credentials_reset;
+mod metrics_credentials_worker;
+mod metrics_disable;
+mod metrics_enable;
+pub(crate) mod metrics_exporter;
 pub(crate) mod process_control;
 mod process_lifecycle;
+pub(crate) mod route_caddy;
+pub(crate) mod route_target_set;
+pub(crate) mod schedule_cron;
 mod schedule_cron_calendar;
 pub(crate) mod schedule_enable;
 pub(crate) mod schedule_install;
 pub(crate) mod schedule_run;
-pub(crate) mod schedule_cron;
-pub(crate) mod metrics_exporter;
-mod metrics_credentials_reset;
-mod metrics_credentials_worker;
 mod vault_retention;
-pub(crate) mod route_caddy;
-pub(crate) mod route_target_set;
 mod websocket_admission;
-mod metrics_disable;
-mod metrics_enable;
 
 #[cfg(test)]
 mod ai_router_result;
@@ -30,7 +30,10 @@ pub(super) fn register(routing: &mut Routing) {
     routing.api(|route| {
         route.post("/v1/nodes/{node}/firewall-rules/allow", firewall::allow);
         route.post("/v1/nodes/{node}/firewall-rules/deny", firewall_deny::deny);
-        route.post("/v1/nodes/{node}/firewall-rules/remove", firewall_remove::remove);
+        route.post(
+            "/v1/nodes/{node}/firewall-rules/remove",
+            firewall_remove::remove,
+        );
         route.get("/v1/firewall-rules", firewall_list::list);
     });
 }
@@ -44,14 +47,20 @@ pub(crate) fn register_private_routes(routing: &mut Routing) {
         route.delete("/v1/routes/{route}", route_ingress::destroy);
         route.patch("/v1/routes/{route}", route_ingress::update);
         route.put("/v1/routes/{route}/target", route_target_set::admit);
-        route.post("/v1/schedules/{schedule}/disable", schedule_disable::disable);
+        route.post(
+            "/v1/schedules/{schedule}/disable",
+            schedule_disable::disable,
+        );
     });
 }
 
 pub(crate) fn register_websocket_routes(routing: &mut Routing) {
     routing.api(|route| {
         route.post("/v1/websocket-apps", websocket_admission::create);
-        route.post("/v1/websocket-apps/{app}/rotate", websocket_admission::rotate);
+        route.post(
+            "/v1/websocket-apps/{app}/rotate",
+            websocket_admission::rotate,
+        );
         route.delete("/v1/websocket-apps/{app}", websocket_admission::destroy);
         route.post("/v1/websocket-sync", websocket_admission::sync);
     });
@@ -66,10 +75,12 @@ pub(crate) fn trace_websocket_queries() {
     }
 }
 
-
 pub(crate) fn register_analytics_disable(routing: &mut Routing) {
     routing.api(|route| {
-        route.post("/v1/analytics-disable-r2", crate::analytics_disable_r2::admit);
+        route.post(
+            "/v1/analytics-disable-r2",
+            crate::analytics_disable_r2::admit,
+        );
     });
 }
 
@@ -88,7 +99,11 @@ async fn advance_metrics(id: i64, deadline: bool) -> laravel::Result<()> {
     Ok(())
 }
 
-pub(crate) fn container_schedule_power_plan(kind: &str, input: &str, state: &serde_json::Value) -> bool {
+pub(crate) fn container_schedule_power_plan(
+    kind: &str,
+    input: &str,
+    state: &serde_json::Value,
+) -> bool {
     matches!(kind, "instance.sleep" | "instance.wake")
         && state["engine"]["receipt_plan"]["kind"] == kind
         && serde_json::from_str::<serde_json::Value>(input)
@@ -96,8 +111,14 @@ pub(crate) fn container_schedule_power_plan(kind: &str, input: &str, state: &ser
 }
 
 pub(crate) fn container_schedule_plan(kind: &str, input: &str, state: &serde_json::Value) -> bool {
-    matches!(kind, "schedule.create" | "schedule.destroy" | "schedule.enable" | "schedule.disable" | "schedule.run")
-        && state["engine"]["receipt_plan"]["kind"] == kind
+    matches!(
+        kind,
+        "schedule.create"
+            | "schedule.destroy"
+            | "schedule.enable"
+            | "schedule.disable"
+            | "schedule.run"
+    ) && state["engine"]["receipt_plan"]["kind"] == kind
         && serde_json::from_str::<serde_json::Value>(input)
             .is_ok_and(|input| input["container_schedule"] == true)
 }
@@ -128,7 +149,12 @@ pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
         on_receipt: |_, _| Box::pin(async { Ok(()) }),
     },
     super::EngineHandler {
-        supports: |kind| matches!(kind, "analytics.update" | "ai_router.task_guard" | "ai_router.model_forwarder"),
+        supports: |kind| {
+            matches!(
+                kind,
+                "analytics.update" | "ai_router.task_guard" | "ai_router.model_forwarder"
+            )
+        },
         advance: |id, deadline| Box::pin(super::receipt_plan::advance(id, deadline)),
         on_receipt: |node, line| Box::pin(super::receipt_plan::on_receipt(node, line)),
     },
@@ -143,8 +169,11 @@ pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
         on_receipt: |_, _| Box::pin(async { Ok(()) }),
     },
     super::EngineHandler {
-        supports: |kind| matches!(kind, "firewall.allow" | "firewall.deny" | "firewall.remove")
-            || crate::route_engine::for_kind(kind) || host_control(kind),
+        supports: |kind| {
+            matches!(kind, "firewall.allow" | "firewall.deny" | "firewall.remove")
+                || crate::route_engine::for_kind(kind)
+                || host_control(kind)
+        },
         advance: |id, deadline| Box::pin(crate::engine::advance_core(id, deadline)),
         on_receipt: |node, line| Box::pin(crate::engine::on_receipt_core(node, line)),
     },
@@ -179,14 +208,32 @@ mod container_schedule_dispatch_tests {
 
     #[test]
     fn only_a_bound_container_schedule_uses_the_container_handler() {
-        for kind in ["schedule.create", "schedule.destroy", "schedule.enable", "schedule.disable", "schedule.run"] {
+        for kind in [
+            "schedule.create",
+            "schedule.destroy",
+            "schedule.enable",
+            "schedule.disable",
+            "schedule.run",
+        ] {
             let state = json!({"engine": {"receipt_plan": {"kind": kind}}});
-            assert!(container_schedule_plan(kind, r#"{"container_schedule":true}"#, &state));
+            assert!(container_schedule_plan(
+                kind,
+                r#"{"container_schedule":true}"#,
+                &state
+            ));
             assert!(!container_schedule_plan(kind, "{}", &state));
-            assert!(!container_schedule_plan(kind, r#"{"container_schedule":true}"#, &json!({})));
+            assert!(!container_schedule_plan(
+                kind,
+                r#"{"container_schedule":true}"#,
+                &json!({})
+            ));
         }
         let state = json!({"engine": {"receipt_plan": {"kind": "process.start"}}});
-        assert!(!container_schedule_plan("process.start", r#"{"container_schedule":true}"#, &state));
+        assert!(!container_schedule_plan(
+            "process.start",
+            r#"{"container_schedule":true}"#,
+            &state
+        ));
     }
 }
 pub(crate) mod analytics_enable;

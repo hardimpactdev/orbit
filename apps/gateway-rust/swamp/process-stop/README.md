@@ -1,6 +1,6 @@
 # Process Stop on Beast 4225
 
-The single approved case is `control-stop-unit`. The base is `93d2fd3d9c4c73e0dfea48a8f6c538faf63f726f`. Nick approved `spikes/laravel-rust-queue/process-control/stop.mmd` in commit `d644118599e7b8cf8caee96a3c4e60af07ae3d92`, blob `fed46097a114af122104ae94377b56fc1fdb6ad0`.
+The single approved case is `control-stop-unit`. The base is `93d2fd3d9c4c73e0dfea48a8f6c538faf63f726f`. Nick approved `apps/gateway-rust/process-control/stop.mmd` in commit `d644118599e7b8cf8caee96a3c4e60af07ae3d92`, blob `fed46097a114af122104ae94377b56fc1fdb6ad0`.
 
 Native workflow `process-stop` (`b714df3c-a59f-4323-bffd-acb95ab9a027`) owns setup, public Stop, independent assertions, and cleanup. It runs in a private Swamp repository on `nested-gateway` at `/home/orbit/ps-stop-0454/repo`. Each leg uses its own SQLite, PHP/FPM HTTPS address, authenticated machine bus, gateway and target namespaces, SSH keys, systemd manager, and installed unit. The Node role is `app-dev`. The case makes one Stop POST and polls at 2 s intervals with a 180 s limit, measured on the same monotonic clock.
 

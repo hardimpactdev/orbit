@@ -11,7 +11,7 @@ export PATH=/home/agent/.cargo/bin:$PATH
 export CARGO_TARGET_DIR=/home/agent/cargo-target CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
 df -P . "$CARGO_TARGET_DIR" /srv/inner-pool
 (cd apps/agent && cargo build --locked -p orbit-agent)
-(cd spikes/laravel-rust-queue && cargo build --locked --bin orbit-gateway-laravel-rust-queue)
+(cd apps/gateway-rust && cargo build --locked --bin orbit-gateway)
 ```
 
 The pair uses Conn Server `0.6.3`, the approved stock Gateway's default and an explicit historical release in the candidate catalogue. Use the original release bytes for both legs.
@@ -28,7 +28,7 @@ git fetch --no-tags --no-write-fetch-head https://github.com/nckrtl/orbit.git 05
 ```
 
 ```bash
-spikes/laravel-rust-queue/swamp/fleet/conn_server_rollout/nested/stage \
+apps/gateway-rust/swamp/fleet/conn_server_rollout/nested/stage \
   /tmp/mig-nats-2.15.2.tar.gz /tmp/mig-conn-server-0.6.3-linux-x64.tar.gz
 ```
 

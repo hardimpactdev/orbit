@@ -367,7 +367,10 @@ async fn ready_create(name: &str) {
         "update operation_engine_steps set status='done',output=?,done_ms=? where id <
               (select id from operation_engine_steps where name=?)",
     )
-    .bind(json!({"role_oid":16400,"database_oid":16401,"cluster":{"system_id":"7","epoch":23}}).to_string())
+    .bind(
+        json!({"role_oid":16400,"database_oid":16401,"cluster":{"system_id":"7","epoch":23}})
+            .to_string(),
+    )
     .bind(bus::now_ms())
     .bind(name)
     .statement()

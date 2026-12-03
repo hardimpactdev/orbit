@@ -1,6 +1,6 @@
 # Documents Extension Disable R3
 
-Draft for Beast 4225. The synchronous public `POST /api/v1/extensions/documents/disable` stays outside the 132 durable calls. R3 follows decision `39646185be1f6f6f1a8f940e18b93b58f75564dd` and review blob `cf84d1a5cfd4080c1ac3dca7279b8d205377c32e` at `spikes/laravel-rust-queue/extension-disable-r2-parent-review.md`. R2 is preserved at `e7bb166730fee1ae6106e097ffd3e627597ec8af`, chart blob `4acd4c136f1ea3c5868ef1a3bdc31e7df88fba54` and brief blob `2a66a8dc4abc75f733e61553fc55e629694121ec`. [R3 chart](disable-r3.mmd) · [R2 chart](disable.mmd) · [R2 brief](disable.md) · [CLI contract](../../../../docs/cli/extension/disable.mdx)
+Draft for Beast 4225. The synchronous public `POST /api/v1/extensions/documents/disable` stays outside the 132 durable calls. R3 follows decision `39646185be1f6f6f1a8f940e18b93b58f75564dd` and review blob `cf84d1a5cfd4080c1ac3dca7279b8d205377c32e` at `apps/gateway-rust/extension-disable-r2-parent-review.md`. R2 is preserved at `e7bb166730fee1ae6106e097ffd3e627597ec8af`, chart blob `4acd4c136f1ea3c5868ef1a3bdc31e7df88fba54` and brief blob `2a66a8dc4abc75f733e61553fc55e629694121ec`. [R3 chart](disable-r3.mmd) · [R2 chart](disable.mmd) · [R2 brief](disable.md) · [CLI contract](../../../../docs/cli/extension/disable.mdx)
 
 ## Public admission and stock deletion
 
@@ -107,10 +107,10 @@ The stock paths below match both `1cb521c36259c51b1402d4e42b0bc3e070b19b23` and 
 | `94d5ff105a6f6d35848bc28a572a33332741026f` | `apps/cli/app/Commands/Extension/DisableExtensionCommand.php` |
 | `04d078e25f119e73fd25fed57b500915cb19a7b1` | `packages/php-sdk/src/Requests/Extensions/DisableExtensionRequest.php` |
 | `f4200ba503652598e39789ab7f8ba95807380ea2` | `apps/gateway/app/Infrastructure/Extensions/RustExtensionList.php` |
-| `e61411855bf572246e00d34d349c9dbb58e6201d` | `spikes/laravel-rust-queue/src/extension_read.rs` |
-| `24edac83e0e555383cd3c5072b6a901afebfe78b` | `spikes/laravel-rust-queue/src/main.rs` |
-| `daaf42ac97d971d172cbfdba54fe2ca162e5d985` | `spikes/laravel-rust-queue/src/firewall_ingress.rs` |
-| `3bc11f047e7d1036b65aeb624550c2f529b256eb` | `spikes/laravel-rust-queue/Cargo.lock` |
+| `e61411855bf572246e00d34d349c9dbb58e6201d` | `apps/gateway-rust/src/extension_read.rs` |
+| `24edac83e0e555383cd3c5072b6a901afebfe78b` | `apps/gateway-rust/src/main.rs` |
+| `daaf42ac97d971d172cbfdba54fe2ca162e5d985` | `apps/gateway-rust/src/firewall_ingress.rs` |
+| `3bc11f047e7d1036b65aeb624550c2f529b256eb` | `apps/gateway-rust/Cargo.lock` |
 
 ### Installed runtime sources
 

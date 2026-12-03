@@ -204,7 +204,7 @@ class RequiredGateTest(unittest.TestCase):
             release = Path(directory) / 'gateway-release'
             rust.mkdir()
             release.mkdir()
-            binary = rust / 'orbit-gateway-rust-0.123.0-linux-x86_64'
+            binary = rust / 'orbit-gateway-0.123.0-linux-x86_64'
             metadata = rust / 'rust-gateway-version.json'
             commit = 'a' * 40
             binary.write_bytes(b'gateway binary')

@@ -65,13 +65,15 @@ fn write_str(s: &str, out: &mut String) {
     out.push('"');
 }
 
-
 #[cfg(test)]
 mod tests {
     #[test]
     fn encodes_like_php_defaults() {
         // Expected bytes from PHP 8.5: php -r 'echo json_encode(["u"=>"a/b é 😀\x7f"]);'
         let v = serde_json::json!({"u": "a/b é 😀\u{7f}"});
-        assert_eq!(super::encode(&v), "{\"u\":\"a\\/b \\u00e9 \\ud83d\\ude00\u{7f}\"}");
+        assert_eq!(
+            super::encode(&v),
+            "{\"u\":\"a\\/b \\u00e9 \\ud83d\\ude00\u{7f}\"}"
+        );
     }
 }

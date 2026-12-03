@@ -50,7 +50,7 @@ Independently count ordered App settings SELECTs and successful decryptions, aut
 
 ## Exact source pins
 
-Parent decision `14b7b08e50c71d5ecd59d8cf7c32380bb2807853` pins review blob `7e182ab86ec9edbe36c9cc46188f0efb5dabd13c` at `spikes/laravel-rust-queue/github-app-show-r2-parent-review.md`. R2 commit `8526f17b1faf5a8c8742f423dda7b8b96c8f475a` pins chart `8e3a389907f236d90887e13414124ec41558310e` and brief `51741ba9f3c4545b8c9561fa2a48865966895d50`. R3 is a design for individual review. [R2 chart](app-show.mmd) · [R2 brief](app-show.md)
+Parent decision `14b7b08e50c71d5ecd59d8cf7c32380bb2807853` pins review blob `7e182ab86ec9edbe36c9cc46188f0efb5dabd13c` at `apps/gateway-rust/github-app-show-r2-parent-review.md`. R2 commit `8526f17b1faf5a8c8742f423dda7b8b96c8f475a` pins chart `8e3a389907f236d90887e13414124ec41558310e` and brief `51741ba9f3c4545b8c9561fa2a48865966895d50`. R3 is a design for individual review. [R2 chart](app-show.mmd) · [R2 brief](app-show.md)
 
 The following blobs match stock `1cb521c36259c51b1402d4e42b0bc3e070b19b23` and the matched PHP source `12e31ef8ce39ace868fe9f44cd52f7fceba54c3a`.
 
@@ -101,5 +101,5 @@ Both lockfiles and the installed package metadata identify Carbon 3.15.1 at `ce0
 
 | Precedent commit | Blob | Path |
 | --- | --- | --- |
-| `14c3cb29ca0b9101d8733bc1a7384fc4470b145e` | `daaf42ac97d971d172cbfdba54fe2ca162e5d985` | `spikes/laravel-rust-queue/src/firewall_ingress.rs` |
-| `d533945141943ed7b6b4305f56361bd957ecebec` | `0f9abbb2a9cd77ca250d4619fe0fa44108117e13` | `spikes/laravel-rust-queue/src/doctor_role.rs` |
+| `14c3cb29ca0b9101d8733bc1a7384fc4470b145e` | `daaf42ac97d971d172cbfdba54fe2ca162e5d985` | `apps/gateway-rust/src/firewall_ingress.rs` |
+| `d533945141943ed7b6b4305f56361bd957ecebec` | `0f9abbb2a9cd77ca250d4619fe0fa44108117e13` | `apps/gateway-rust/src/doctor_role.rs` |

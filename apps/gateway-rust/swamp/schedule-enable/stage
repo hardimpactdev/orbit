@@ -8,7 +8,7 @@ fixture_ref=93d2fd3d9c4c73e0dfea48a8f6c538faf63f726f
 stock=0517c52bf0120bfbaa7bc8259ae76aa00abf86a4
 matched=12e31ef8ce39ace868fe9f44cd52f7fceba54c3a
 chart=3db457ec571d64a62bfef1633ad29c6ab39c7905
-chart_path=spikes/laravel-rust-queue/schedule-enable/enable.mmd
+chart_path=apps/gateway-rust/schedule-enable/enable.mmd
 A=/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts
 remote() { sudo -n incus exec nested-gateway -- runuser -u orbit -- "$@"; }
 
@@ -41,10 +41,10 @@ with tarfile.open(fileobj=sys.stdin.buffer,mode="r|*") as archive:
 if [[ $1 == init ]]; then
     remote mkdir -m700 "$B"
     remote mkdir -m700 "$B/proof" "$B/reference"
-    git archive "$fixture_ref:spikes/laravel-rust-queue/swamp" fixture worker-routing/manager | remote tar -xf - -C "$B"
+    git archive "$fixture_ref:apps/gateway-rust/swamp" fixture worker-routing/manager | remote tar -xf - -C "$B"
     remote mv "$B/worker-routing/manager" "$B/manager"
     remote rmdir "$B/worker-routing"
-    git archive "$ref:spikes/laravel-rust-queue/swamp/process-restart" prepare.py control delivery.php | remote tar -xf - -C "$B/reference"
+    git archive "$ref:apps/gateway-rust/swamp/process-restart" prepare.py control delivery.php | remote tar -xf - -C "$B/reference"
     remote cp "$B/reference/delivery.php" "$B/proof/delivery.php"
     remote sh -c 'printf "%s\n" "$2" >"$1/artifacts"' _ "$B" "$A"
     git show "$chart:$chart_path" | remote sh -c 'cat >"$1/proof/enable.mmd"' _ "$B"
@@ -65,7 +65,7 @@ elif [[ $1 == candidate ]]; then
     [[ $(cat "$job/release.exit") == 0 ]]
     git merge-base --is-ancestor "$matched" "$commit"
     grep -qx "candidate=$commit" "$job/build-source"
-    binary="$job/release/orbit-gateway-laravel-rust-queue"
+    binary="$job/release/orbit-gateway"
     sha256sum -c "$job/release/executable.sha256" >&2
     binary_sha=$(sha256sum "$binary" | cut -d' ' -f1)
     tree=$(git rev-parse "$commit^{tree}")

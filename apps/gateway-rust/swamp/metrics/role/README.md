@@ -7,7 +7,7 @@ The comparison checks authenticated Grafana login, Prometheus readiness and both
 Run from the workspace with the rebuilt agent and worker and the offline assets staged for the Metrics credential proof. The asset directory also needs the pinned Prometheus manifest and layers under `images/prom`. The stage script checks both disk mounts, verifies archive and package pins, and creates a disposable runner in `nested-gateway`.
 
 ```sh
-spikes/laravel-rust-queue/swamp/metrics/role/nested/stage \
+apps/gateway-rust/swamp/metrics/role/nested/stage \
   <stock-commit> <candidate-commit> <orbit-agent> <rust-worker> <asset-directory> paired
 ```
 
@@ -19,4 +19,4 @@ For a stock disable startup exception, set `METRICS_DEBUG_STOCK_DISABLE=1` in `s
 
 Pass `paired zfs` as the final two stage arguments. Use the same candidate commit for both Gateway source arguments so both owners render and install the new configuration. The proof checks the installed timer and collector, runs the installed collector with synthetic ZFS output, and queries the live Prometheus instance for the warning and critical alerts. It also checks that a missing ZFS device removes stale pool samples.
 
-Run `promtool test rules spikes/laravel-rust-queue/swamp/metrics/role/zfs-alerts.test.yml` to check the threshold boundaries separately.
+Run `promtool test rules apps/gateway-rust/swamp/metrics/role/zfs-alerts.test.yml` to check the threshold boundaries separately.

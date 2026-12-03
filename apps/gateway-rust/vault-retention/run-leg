@@ -50,7 +50,7 @@ result, output, root, revision, here = sys.argv[1:]
 data = json.loads(pathlib.Path(result).read_text())
 data['source_commit'] = revision
 data['source_trees'] = {path: subprocess.check_output(['git', '-C', root, 'rev-parse', f'{revision}:{path}'], text=True).strip()
-                        for path in ('apps/gateway', 'packages/php-sdk', 'spikes/laravel-rust-queue')}
+                        for path in ('apps/gateway', 'packages/php-sdk', 'apps/gateway-rust')}
 data['fixture_sha256'] = {name: hashlib.sha256((pathlib.Path(here) / name).read_bytes()).hexdigest()
                           for name in ('run-leg', 'probe.py', 'seed.php', 'notice-observer.php')}
 pathlib.Path(output).write_text(json.dumps(data, indent=2, sort_keys=True) + '\n')

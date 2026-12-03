@@ -13,7 +13,7 @@ esac
 repo=$(git -C "$here" rev-parse --show-toplevel)
 archive=$(realpath -- "${1:?NATS 2.15.2 release archive}")
 agent_binary=$(realpath -- "${2:-/home/agent/cargo-target/debug/orbit-agent}")
-worker_binary=$(realpath -- "${3:-/home/agent/cargo-target/debug/orbit-gateway-laravel-rust-queue}")
+worker_binary=$(realpath -- "${3:-/home/agent/cargo-target/debug/orbit-gateway}")
 cd "$repo"
 [[ $(sha256sum <"$archive" | cut -d' ' -f1) == 67cb8e10bc6f0c4b47f75a728529a20953dbae2a4f9a4a52ae8517d65ae303ff ]]
 [[ -x $agent_binary && -x $worker_binary ]]
@@ -366,7 +366,7 @@ JSON
     orbit tee "$base/scenario" >/dev/null <<<"$scenario"
     orbit tee "$base/workflow" >/dev/null <<<"$workflow"
     orbit tee "$base/proof.yaml" >/dev/null <"$proof_dir/proof.yaml"
-    orbit tee "$base/bus.php" >/dev/null <spikes/laravel-rust-queue/swamp/node/worker_known_hosts/nested/bus.php
+    orbit tee "$base/bus.php" >/dev/null <apps/gateway-rust/swamp/node/worker_known_hosts/nested/bus.php
     git archive "$revision" apps/gateway packages/php-sdk swamp | orbit tar -xf - -C "$base/source"
     if [[ $owner == rust ]]; then
         objcopy --strip-debug "$worker_binary" "$private/worker"

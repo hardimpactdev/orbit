@@ -5,7 +5,7 @@
 Run each interruption pair serially with the same current-source binaries and stock ref.
 
 ```bash
-stage=spikes/laravel-rust-queue/swamp/tool/apt_repository_add/nested/stage
+stage=apps/gateway-rust/swamp/tool/apt_repository_add/nested/stage
 "$stage" tool.release before-publication
 "$stage" tool.release after-publication
 ```

@@ -47,8 +47,22 @@ pub(crate) fn build(input: &Value) -> laravel::Result<Vec<Step>> {
     site["probes"] = json!([]);
     let mut publication = crate::route_create::build_site(&site, true)?;
     let mut steps = vec![
-        Step::host(CANDIDATE_ACCOUNT, candidate, Action::AccountRead, vec![], 30_000, 10_000),
-        Step::host(CANDIDATE, candidate, Action::GitWorktreeRead, vec![CANDIDATE_ACCOUNT.into()], 30_000, 10_000),
+        Step::host(
+            CANDIDATE_ACCOUNT,
+            candidate,
+            Action::AccountRead,
+            vec![],
+            30_000,
+            10_000,
+        ),
+        Step::host(
+            CANDIDATE,
+            candidate,
+            Action::GitWorktreeRead,
+            vec![CANDIDATE_ACCOUNT.into()],
+            30_000,
+            10_000,
+        ),
     ];
     for (index, _) in PROFILE_PATHS.iter().enumerate() {
         steps.push(Step::host(

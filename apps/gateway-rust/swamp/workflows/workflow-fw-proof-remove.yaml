@@ -15,7 +15,7 @@ inputs:
     fixture: {type: string, pattern: '^rm-[a-z0-9-]{1,37}$'}
     fx: {type: string, pattern: '^/.+/fixture/fx$', default: /home/orbit/fw-proof/bundles/b4263220df/fixture/fx}
     # This owner's Gateway build; the shared bundle's other artifacts (executor, nats-server, ufw packages, schema) are used as is.
-    gateway_bin: {type: string, default: /home/orbit/fw-proof/owners/remove/orbit-gateway-laravel-rust-queue}
+    gateway_bin: {type: string, default: /home/orbit/fw-proof/owners/remove/orbit-gateway}
     fx_root: {type: string, default: /tmp/fw-proof-remove}
   required: [fixture]
   additionalProperties: false

@@ -31,8 +31,8 @@ The public Operation polling result and target effect were verified. PHP's Opera
 The runner uses the existing read-only `int-78bce7ff1212` artifact bundle and the staged ordinary Gateway PHP archive under `/home/orbit/fw-proof/routing-normal/php` on `nested-gateway`. The stage script overlays the source files from the current checkout into a private copy. Supply the release binary built from the same source. Choose a fresh fixture name matching the workflow input pattern.
 
 ```bash
-w=spikes/laravel-rust-queue/swamp/worker-routing
-"$w/stage" /tmp/fw-worker-cargo/release/orbit-gateway-laravel-rust-queue
+w=apps/gateway-rust/swamp/worker-routing
+"$w/stage" /tmp/fw-worker-cargo/release/orbit-gateway
 "$w/swamp" workflow validate fw-worker-routing --json
 "$w/swamp" workflow run fw-worker-routing --input fixture=wr-rehearsal --json
 "$w/swamp" workflow history get 8563d202-31e7-4178-a134-6ae6a5a0d232 --json

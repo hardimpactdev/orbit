@@ -7,7 +7,7 @@ The later [firewall family proof](swamp/README.md#overview) covers allow, deny, 
 ## Shape
 
 - `src/main.rs`: a `#[derive(Queueable)]` struct with `#[job(name = "orbit.operation_overdue_alert", queue = "orbit-alerts", tries = 1, timeout = 30.seconds())]`. Its `handle` writes the Activity row (`running` → `succeeded`/`failed`, with PHP-compatible JSON from `src/php_json.rs`) to the Gateway SQLite through `laravel::db`, and sends the HMAC-signed webhook through `laravel::http::client`. Failed jobs go to the framework's `DatabaseFailedJobs` store, in the table `rust_failed_jobs` of a spike-owned SQLite file.
-- **Handoff**: PHP knows no Redis key or payload of the framework. Inside the Gateway transaction, `DB::afterCommit` runs `orbit-gateway-laravel-rust-queue alert:dispatch` with the alert JSON on stdin (`../gateway-rust-queue/php/harness.php native-dispatch`). That console command calls `laravel::queue::dispatch(...)`.
+- **Handoff**: PHP knows no Redis key or payload of the framework. Inside the Gateway transaction, `DB::afterCommit` runs `orbit-gateway alert:dispatch` with the alert JSON on stdin (`../gateway-rust-queue/php/harness.php native-dispatch`). That console command calls `laravel::queue::dispatch(...)`.
 - **Not interoperable with PHP Laravel's Redis queue.** The framework keys jobs as `queues:{name}` plus `:payloads`, `:attempts`, `:reserved`, `:delayed` and `:notify` (hash-tagged), with uuid7 ids, millisecond scores and a 60 s lease renewed every 15 s. Its payload is its own JSON (`version: 1`, `job`, `data`, `dispatched_at`). PHP's `RedisQueue` and Horizon can neither read nor produce it, and its `queue:retry` and `queue:failed` are separate from PHP's.
 - **Environment collision.** laravel-rust reads Laravel's variable names (`LOG_CHANNEL`, `DB_*`, `REDIS_*`, `QUEUE_CONNECTION`) with its own allowed values. Inheriting the Gateway environment (`LOG_CHANNEL=single`) stopped it booting: `the environment is invalid`. The binary therefore starts from `replace_env(Env::default())` and reads only the variables named in `src/main.rs`.
 
@@ -98,7 +98,7 @@ One small, real, read-only Gateway operation, ported into the same laravel-rust 
 
 **Probe** (`bin/http-probe.sh`; `http/fixtures.sql`, `http/Caddyfile`, `http/probe.py`):
 - The PHP side is the production worker shape: FrankenPHP running Octane's `frankenphp-worker.php` with the `gateway_worker` settings of `swamp/ansible/files/gateway-web/Caddyfile`, 4 workers.
-- The Rust side is `orbit-gateway-laravel-rust-queue serve`.
+- The Rust side is `orbit-gateway serve`.
 - Both servers bind 127.0.0.1 only, and each has its own SQLite copy of the same synthetic fixtures. The fixtures register loopback aliases `127.0.10.x` as Node `wireguard_ip`s, and the client binds those as its source address, so both servers see the same genuine peer. A fresh 32-byte `APP_KEY` is generated per run.
 
 **Tested parity: 14/14 cases, in 3 runs.** Status, request-id handling and parsed JSON body are identical for:
@@ -202,7 +202,7 @@ PHP's MCP call costs about 6–8× its own direct API read (2.5 ms). Source insp
 One fresh private setup: one Valkey (PID-checked; PHP's queue on db 1, the native queue on db 2), one fixture SQLite shared by both workers and both web servers, and one webhook receiver. Running:
 - the persistent `alert:serve` producer and the laravel-rust `queue:work`;
 - PHP's `horizon:work` on the `gateway` connection;
-- FrankenPHP + Octane, and `orbit-gateway-laravel-rust-queue serve`.
+- FrankenPHP + Octane, and `orbit-gateway serve`.
 
 **Idle behaviour matched:** both workers block on Redis for 5 s (PHP: the connection's `block_for 5`; Rust: `SPIKE_BLOCK_FOR=5`, opt-in, so the earlier queue benchmarks keep the framework's polling default). Latencies are raw, with nothing subtracted.
 

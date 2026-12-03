@@ -12,8 +12,8 @@ Build the executor and worker. Use a NATS 2.15.2 Linux x86-64 release archive an
 export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 CARGO_TARGET_DIR=/home/agent/cargo-target
 export PATH=/home/agent/.cargo/bin:$PATH
 (cd apps/agent && cargo build --locked -p orbit-agent)
-cargo build --locked --manifest-path spikes/laravel-rust-queue/Cargo.toml
-spikes/laravel-rust-queue/swamp/fleet/reboot/nested/stage "$nats_archive" "$kernel_image"
+cargo build --locked --manifest-path apps/gateway-rust/Cargo.toml
+apps/gateway-rust/swamp/fleet/reboot/nested/stage "$nats_archive" "$kernel_image"
 ```
 
 The runner holds `/run/lock/mig-instance-fleet-proof.lock` across both runs and teardown. It checks disk usage against 75%, creates independent SQLite databases, Swamp repositories, keys and worker identities, and connects the Gateway and Nodes through a private bridge without a default route. It stages the Node filesystem from the nested Linux fixture's distribution binaries and libraries and creates the fixture accounts and configuration separately.

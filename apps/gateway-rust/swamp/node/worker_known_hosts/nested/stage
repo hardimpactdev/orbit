@@ -78,7 +78,7 @@ if [[ $proof == add ]]; then
     cp "$proof_dir/nested/"{observe.py,setup.sh} "$stage/"
     git archive "$base_commit" swamp/extensions swamp/ansible swamp/scripts swamp/proof swamp/manifest.yaml swamp/workflows | tar -xf - -C "$stage"
 fi
-spike="$root/spikes/laravel-rust-queue"
+spike="$root/apps/gateway-rust"
 cp "$spike/swamp/fixture/tls-front.php" "$stage/"
 sed -e 's/10\.231\.0\.1/127.0.0.1/' -e 's/orbit\.node\.2\.orders/orbit.node.1.orders/' \
     "$spike/swamp/process-restart/delivery.php" >"$stage/delivery.php"
@@ -154,7 +154,7 @@ remote mkdir "$base/bundle" "$base/bundle/source"
 tar -C "$stage" -cf - . | remote tar -xf - -C "$base/bundle"
 git archive "$base_commit" apps/gateway packages/php-sdk | remote tar -xf - -C "$base/bundle/source"
 if [[ $proof == converge ]]; then
-    git archive "$base_commit" spikes/laravel-rust-queue/swamp/node/converge/phase-digests.ts | remote tar -xf - -C "$base/bundle/source"
+    git archive "$base_commit" apps/gateway-rust/swamp/node/converge/phase-digests.ts | remote tar -xf - -C "$base/bundle/source"
 fi
 remote bash -ec '
     cd "$1/bundle/source/apps/gateway"

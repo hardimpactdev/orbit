@@ -1,15 +1,13 @@
 //! Shared receipt-bound publication and acknowledgement rules used by the signed worker.
 use orbit_executor_core::{
-    executor::ORDER_EXPIRED,
-    journal::DONE_RETENTION_MS,
-    order::MAX_EXPIRY_AHEAD_MS,
+    executor::ORDER_EXPIRED, journal::DONE_RETENTION_MS, order::MAX_EXPIRY_AHEAD_MS,
 };
 use orbit_nats::machine::Outcome;
 use serde_json::{Value, json};
 
 use super::{
-    StepRow, WRITER, claim, ensure_node, gateway_db, headers, now, now_ms, publish, sign,
-    schedule_deadline,
+    StepRow, WRITER, claim, ensure_node, gateway_db, headers, now, now_ms, publish,
+    schedule_deadline, sign,
 };
 
 pub(crate) fn within_replay_window(first: Option<i64>, next: i64) -> bool {
@@ -53,25 +51,34 @@ async fn publish_bound_step(
     fence: Option<&str>,
     first_dispatch_deadline: i64,
 ) -> laravel::Result<bool> {
-    let signed = if step.name == "power-transition" && matches!(step.action.as_str(), "sleep" | "wake") {
-        use orbit_nats::machine::PowerCheck;
-        let check = match (step.action.as_str(), input["power_check"].as_str()) {
-            ("sleep", Some("route")) => PowerCheck::Route,
-            ("wake", Some("no_web")) => PowerCheck::NoWeb,
-            _ => PowerCheck::Default,
-        };
-        let payload = if input["input"]["web"].is_object() {
-            json!({"web": input["input"]["web"]})
+    let signed =
+        if step.name == "power-transition" && matches!(step.action.as_str(), "sleep" | "wake") {
+            use orbit_nats::machine::PowerCheck;
+            let check = match (step.action.as_str(), input["power_check"].as_str()) {
+                ("sleep", Some("route")) => PowerCheck::Route,
+                ("wake", Some("no_web")) => PowerCheck::NoWeb,
+                _ => PowerCheck::Default,
+            };
+            let payload = if input["input"]["web"].is_object() {
+                json!({"web": input["input"]["web"]})
+            } else {
+                Value::Null
+            };
+            super::sign_order_with(
+                id,
+                &step.name,
+                step.node_id,
+                &step.action,
+                &step.target,
+                payload,
+                |order| {
+                    order.power_check = check;
+                    Ok(())
+                },
+            )
         } else {
-            Value::Null
+            sign(id, step, input).await
         };
-        super::sign_order_with(id, &step.name, step.node_id, &step.action, &step.target, payload, |order| {
-            order.power_check = check;
-            Ok(())
-        })
-    } else {
-        sign(id, step, input).await
-    };
     publish_signed_step_with_fence(id, step, signed, fence, first_dispatch_deadline).await
 }
 
@@ -147,10 +154,19 @@ async fn publish_signed_step_with_fence(
         if changed != 1 {
             return Ok(false);
         }
-        tx.query("update operations set state=json_set(state, '$.engine.receipt_publication',
+        tx.query(
+            "update operations set state=json_set(state, '$.engine.receipt_publication',
             json_object('step', ?, 'expires_ms', ?, 'sends', ?, 'node', ?, 'target', ?)) where id=?
-            and json_type(state, '$.engine.receipt_plan')='object'")
-            .bind(&step.name).bind(expiry).bind(step.sends).bind(step.node_id).bind(&step.target).bind(id).statement().await?;
+            and json_type(state, '$.engine.receipt_plan')='object'",
+        )
+        .bind(&step.name)
+        .bind(expiry)
+        .bind(step.sends)
+        .bind(step.node_id)
+        .bind(&step.target)
+        .bind(id)
+        .statement()
+        .await?;
         tx.commit().await?;
     }
     publish(
@@ -183,9 +199,7 @@ pub(crate) async fn fail_unpublished(step: &StepRow) -> laravel::Result<bool> {
 
 pub(crate) enum Receipt {
     Done(String),
-    Failed {
-        code: String,
-    },
+    Failed { code: String },
 }
 
 pub(crate) fn result(
@@ -202,7 +216,10 @@ pub(crate) fn result(
     while reply["status"] == "refused" && reply["reason"] == "replayed_nonce" {
         reply = reply.get("first")?.as_object().map(|_| &reply["first"])?;
     }
-    if reply["operation"] != identity || reply["action"] != step.action || reply["target"] != step.target {
+    if reply["operation"] != identity
+        || reply["action"] != step.action
+        || reply["target"] != step.target
+    {
         return None;
     }
     if success == "schedule-power" && step.action == "sleep" && reply["status"] == "done" {
@@ -219,7 +236,9 @@ pub(crate) fn result(
                 failure("executor.sleep_receipt_missing")
             }
         }
-        Outcome::Done | Outcome::Partial { .. } if success == "schedule-power" && step.action == "wake" => {
+        Outcome::Done | Outcome::Partial { .. }
+            if success == "schedule-power" && step.action == "wake" =>
+        {
             Some(Receipt::Done("{}".into()))
         }
         Outcome::Done if success == "done" => Some(Receipt::Done(String::new())),

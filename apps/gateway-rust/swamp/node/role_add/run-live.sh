@@ -72,7 +72,7 @@ if [[ "$mode" != baseline ]]; then
     (cd -- "$spike" && cargo build --locked) >&2
     # The shared Cargo target may be used by other checkouts of this package.
     # Pin this inode before checking it and streaming it to the private repo.
-    exec {candidate_fd}<"$CARGO_TARGET_DIR/debug/orbit-gateway-laravel-rust-queue"
+    exec {candidate_fd}<"$CARGO_TARGET_DIR/debug/orbit-gateway"
     if [[ "$op" != role_converge ]]; then
         rg -a -F -q 'from node_roles where node_id = nodes.id' "/proc/$$/fd/$candidate_fd" || {
             echo 'Candidate artifact lacks the NodeUpdated snapshot query' >&2

@@ -6,7 +6,7 @@ Build the Gateway worker and executor from the tested source, then run the paire
 
 ```sh
 NODE_NESTED_PROOF=remove flock -w 60 /srv/workspace/.git/wave12-nested-gateway.lock \
-  spikes/laravel-rust-queue/swamp/node/worker_known_hosts/nested/stage \
+  apps/gateway-rust/swamp/node/worker_known_hosts/nested/stage \
   <source-commit> <orbit-agent> <rust-gateway-worker> <nats-2.15.2-linux-amd64.tar.gz>
 ```
 

@@ -101,7 +101,10 @@ mod tests {
             collection_id: "collection".into(),
             collection_name: "Fixture collection".into(),
         };
-        assert_eq!(verified.project(&["Fixture", ""]), Err(InvalidResult::Metadata));
+        assert_eq!(
+            verified.project(&["Fixture", ""]),
+            Err(InvalidResult::Metadata)
+        );
         let result = verified.project(&["private", ""]).unwrap();
         assert_eq!(result["outcome"], "succeeded");
         assert_eq!(result["data"]["backend"], "configured");
@@ -126,7 +129,10 @@ mod tests {
         verified.fingerprints = vec!["fp".into(); 2];
         assert_eq!(verified.project(), Err(InvalidResult::Ledger));
         verified.sources[1] = "db2".into();
-        assert_eq!(verified.project().unwrap()["data"]["cipher_ids"], json!(["a", "b"]));
+        assert_eq!(
+            verified.project().unwrap()["data"]["cipher_ids"],
+            json!(["a", "b"])
+        );
     }
 
     #[test]

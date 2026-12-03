@@ -5,7 +5,7 @@ Each workflow creates separate PHP and Rust Gateway databases, signing keys, NAT
 Build the Gateway candidate and `orbit-agent` with `CARGO_TARGET_DIR=/home/agent/cargo-target`. Run the [Firewall staging script](../firewall/stage-parity) first to stage the pinned NATS server, migrated schema and Gateway archive. Stage the Route bundle from the checkout and run the workflow in its Swamp repository.
 
 ```sh
-bash spikes/laravel-rust-queue/swamp/route/stage-parity route-proof-59 firewall-proof-59 /home/agent/cargo-target/debug/orbit-agent
+bash apps/gateway-rust/swamp/route/stage-parity route-proof-59 firewall-proof-59 /home/agent/cargo-target/debug/orbit-agent
 incus exec nested-gateway -- runuser -u orbit -- env HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key \
   bash -c 'cd "$1/repo"; exec swamp workflow run core-route-create-paired --input bundle="$1" --input fixture=route-create-59 --json' _ /home/orbit/route-proof-59
 ```
@@ -17,7 +17,7 @@ Use a fresh bundle name for staging and a fresh fixture name on every run. The o
 These workflows use separate Gateway and target namespaces for both legs. The PHP leg runs the stock Swamp workflow with a private worker. The Rust leg starts the private Route listener and the Rust engine. A target for either Rust operation must report `config.caddy_staged_publication`.
 
 ```sh
-bash spikes/laravel-rust-queue/swamp/route/caddy_converge/stage-parity core-cc-example core-rt-example /home/agent/cargo-target/debug/orbit-gateway-laravel-rust-queue caddy_converge /home/agent/cargo-target/debug/orbit-agent
+bash apps/gateway-rust/swamp/route/caddy_converge/stage-parity core-cc-example core-rt-example /home/agent/cargo-target/debug/orbit-gateway caddy_converge /home/agent/cargo-target/debug/orbit-agent
 incus exec nested-gateway -- runuser -u orbit -- env HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key \
   bash -c 'cd "$1/repo"; exec swamp workflow run core-route-caddy-converge-paired --timeout 150 --input bundle="$1" --input fixture=ccexample --json' _ /home/orbit/core-cc-example
 ```

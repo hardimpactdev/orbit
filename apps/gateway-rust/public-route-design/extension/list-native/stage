@@ -11,12 +11,12 @@ approval=57e8fdd5ffe8927e71e5ff5d3cf1744402d1f1a1
 chart=1f7203ebe1cb97d8283bc66718bfe2f5b5fe0eb0
 php=12e31ef8ce39ace868fe9f44cd52f7fceba54c3a
 rust=14c3cb29ca0b9101d8733bc1a7384fc4470b145e
-path=spikes/laravel-rust-queue/public-route-design/extension
+path=apps/gateway-rust/public-route-design/extension
 [[ $(git rev-parse "$chart:$path/list-r3.mmd") == 264c13c5df0fe0f0052c2d6ba935c477e09e3f9f ]]
 [[ $(git rev-parse "$chart:$path/list-r3.md") == 592ec1332ad7ce9fbc9e4d36e48f1a048a0ea245 ]]
 git cat-file -e "$approval^{commit}"
 git merge-base --is-ancestor "$chart" "$implementation"
-git diff --exit-code "$rust" "$php" -- apps/agent spikes/laravel-rust-queue
+git diff --exit-code "$rust" "$php" -- apps/agent apps/gateway-rust
 matched=$(git merge-tree --write-tree "$php" "$implementation")
 
 base=/home/orbit/extension-list-r3-1f7203

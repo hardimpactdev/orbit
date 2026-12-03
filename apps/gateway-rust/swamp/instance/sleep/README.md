@@ -3,7 +3,7 @@
 Run the proof from the outer development Instance.
 
 ```bash
-spikes/laravel-rust-queue/swamp/instance/sleep/run-stock sleep
+apps/gateway-rust/swamp/instance/sleep/run-stock sleep
 ```
 
 The runner validates and executes the committed workflow in a fresh authenticated Swamp repo on nested-gateway. It holds the fleet lock through teardown and checks disk usage on the outer Instance, nested-gateway, and nested-app-dev before staging. The output is sanitized JSON with the Swamp run ID, assertion statuses, Operation ID, elapsed time, and teardown checks.

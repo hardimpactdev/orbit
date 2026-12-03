@@ -21,9 +21,9 @@ use laravel::axum::http::{HeaderMap, StatusCode};
 use laravel::axum::response::Response;
 use serde_json::Value;
 
-use crate::firewall_ingress::PhpIngress;
 use crate::activity_http::{Answer, error, request_id, respond};
 use crate::firewall::{self, Admission, Kind};
+use crate::firewall_ingress::PhpIngress;
 
 pub async fn deny(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -39,18 +39,44 @@ pub async fn deny(
 }
 
 /// HTTP and MCP share this admission path. A new run publishes its start after the database commit.
-pub async fn admitted(peer: SocketAddr, node: &str, content: &[u8], key: Admission, request_id: &str) -> (StatusCode, Value) {
-    firewall::started(admit(peer, node, content, key, request_id).await, Kind::Deny.name()).await
+pub async fn admitted(
+    peer: SocketAddr,
+    node: &str,
+    content: &[u8],
+    key: Admission,
+    request_id: &str,
+) -> (StatusCode, Value) {
+    firewall::started(
+        admit(peer, node, content, key, request_id).await,
+        Kind::Deny.name(),
+    )
+    .await
 }
 
-async fn admit(peer: SocketAddr, node: &str, content: &[u8], key: Admission, request_id: &str) -> laravel::Result<(Answer, Option<i64>)> {
+async fn admit(
+    peer: SocketAddr,
+    node: &str,
+    content: &[u8],
+    key: Admission,
+    request_id: &str,
+) -> laravel::Result<(Answer, Option<i64>)> {
     let prelude = match firewall::prelude(peer, node, content, key, Kind::Deny, request_id).await? {
         Ok(prelude) => prelude,
         Err(answer) => return Ok((answer, None)),
     };
     let data = match firewall::validated(&prelude.input) {
         Ok(data) => data,
-        Err(details) => return Ok((error(StatusCode::UNPROCESSABLE_ENTITY, "validation.failed", "The request data is invalid.", details), None)),
+        Err(details) => {
+            return Ok((
+                error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "validation.failed",
+                    "The request data is invalid.",
+                    details,
+                ),
+                None,
+            ));
+        }
     };
     firewall::store_rule(&prelude, &data, Kind::Deny, request_id).await
 }
@@ -69,7 +95,9 @@ fn overlaps(left: &str, right: &str) -> bool {
 /// FirewallProtectedPorts::guard: the first protected port (unique, in entry order) the denied port or range overlaps,
 /// whatever the deny's source and protocol.
 pub(super) fn guard<'a>(ports: impl IntoIterator<Item = &'a str>, port: &str) -> Option<&'a str> {
-    ports.into_iter().find(|protected| overlaps(protected, port))
+    ports
+        .into_iter()
+        .find(|protected| overlaps(protected, port))
 }
 
 #[cfg(test)]
@@ -92,7 +120,12 @@ mod tests {
 
     #[test]
     fn overlaps_matches_php() {
-        assert!(overlaps("22", "22") && overlaps("20:30", "22") && overlaps("22", "20:30") && overlaps("30:40", "40:50"));
+        assert!(
+            overlaps("22", "22")
+                && overlaps("20:30", "22")
+                && overlaps("22", "20:30")
+                && overlaps("30:40", "40:50")
+        );
         assert!(!overlaps("21", "22") && !overlaps("23:30", "22") && !overlaps("10:20", "21:30"));
     }
 
@@ -102,7 +135,13 @@ mod tests {
         use sha2::Digest as _;
         let body = br#"{"protocol":"tcp","port":"8080","source":"10.231.1.1"}"#;
         let outer = r#"{"target":{"node":2,"firewall_action":"deny"},"input":"{\"port\":\"8080\",\"protocol\":\"tcp\",\"source\":\"10.231.1.1\"}"}"#;
-        assert_eq!(firewall::fingerprint_for(Kind::Deny, 2, body), hex::encode(sha2::Sha256::digest(outer.as_bytes())));
-        assert_ne!(firewall::fingerprint_for(Kind::Deny, 2, body), firewall::fingerprint_for(Kind::Allow, 2, body));
+        assert_eq!(
+            firewall::fingerprint_for(Kind::Deny, 2, body),
+            hex::encode(sha2::Sha256::digest(outer.as_bytes()))
+        );
+        assert_ne!(
+            firewall::fingerprint_for(Kind::Deny, 2, body),
+            firewall::fingerprint_for(Kind::Allow, 2, body)
+        );
     }
 }

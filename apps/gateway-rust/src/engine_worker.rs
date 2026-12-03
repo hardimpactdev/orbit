@@ -24,7 +24,12 @@ pub struct NodeReceipt {
 }
 
 pub async fn event(Json(event): Json<Event>) -> StatusCode {
-    if event.operation <= 0 || !matches!(event.subject.as_str(), subjects::ENGINE_START | subjects::ENGINE_DEADLINE) {
+    if event.operation <= 0
+        || !matches!(
+            event.subject.as_str(),
+            subjects::ENGINE_START | subjects::ENGINE_DEADLINE
+        )
+    {
         return StatusCode::BAD_REQUEST;
     }
     settled(
@@ -43,7 +48,8 @@ pub async fn receipt(Json(receipt): Json<NodeReceipt>) -> Response {
         )
             .into_response();
     };
-    settled(super::engine::on_receipt(receipt.node, receipt.line, receipt.message_id).await).into_response()
+    settled(super::engine::on_receipt(receipt.node, receipt.line, receipt.message_id).await)
+        .into_response()
 }
 
 fn settled(result: laravel::Result<()>) -> StatusCode {
@@ -119,9 +125,21 @@ pub async fn local_plans() -> Result<Json<serde_json::Value>, StatusCode> {
     .into_iter()
     .chain(crate::families::node_tool::ssh_operations::plans())
     .chain(crate::families::instance::LOCAL_PLANS.iter().copied())
-    .chain(crate::families::conn_tasks::project::LOCAL_PLANS.iter().copied())
-    .chain(crate::families::conn_tasks::tasks_pull_request::LOCAL_PLANS.iter().copied())
-    .chain(crate::families::core_ops::PROCESS_LIFECYCLE_PLANS.iter().copied())
+    .chain(
+        crate::families::conn_tasks::project::LOCAL_PLANS
+            .iter()
+            .copied(),
+    )
+    .chain(
+        crate::families::conn_tasks::tasks_pull_request::LOCAL_PLANS
+            .iter()
+            .copied(),
+    )
+    .chain(
+        crate::families::core_ops::PROCESS_LIFECYCLE_PLANS
+            .iter()
+            .copied(),
+    )
     .collect::<Vec<_>>();
     Ok(Json(serde_json::json!({
         "plans": plans,

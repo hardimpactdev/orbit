@@ -12,6 +12,6 @@
     "proof.verify: Rust evaluator rejects native_status 'running', which the direct result route accepts (HTTP 500); not hit in normal use because proof-fleet-verify steps do not call the Gateway.",
     "Ledger: implementation commits 8d059f82 and 9e475a63 do not resolve in the repository; proof.run run_id 4d35fa85 is not in paired-equal-base.json; pair stock leg 3c2770a9 predates origin/main ProofRunIntent.",
     "Component proof shark-d7c164da74 is current: Rust modules, harness and Domain/Proof are unchanged from d7c164da74 to the reviewed commit, and stock reducers at 583e9871 equal origin/main.",
-    "Old copies of the modules in spikes/laravel-rust-queue/src/proof_*.rs are uncompiled; remove them to avoid confusion."
+    "Old copies of the modules in apps/gateway-rust/src/proof_*.rs are uncompiled; remove them to avoid confusion."
   ]
 }

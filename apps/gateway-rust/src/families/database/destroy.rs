@@ -214,8 +214,12 @@ impl FailedCreate {
         if self.same_target != 1 {
             return None;
         }
-        let attempt = self.attempt.as_deref().filter(|attempt| attempt.len() == 32
-            && attempt.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))?;
+        let attempt = self.attempt.as_deref().filter(|attempt| {
+            attempt.len() == 32
+                && attempt
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })?;
         let parse = |text: Option<&str>| match text {
             Some(text) => serde_json::from_str::<Value>(text).ok(),
             None => Some(Value::Null),
@@ -232,14 +236,20 @@ impl FailedCreate {
         let database = parse(self.database.as_deref())?;
         let cluster = &role_absence["cluster"];
         if (!role.is_null() && (role["cluster"] != *cluster || role["role_oid"].as_u64()? < 16384))
-            || (!database.is_null() && (database["cluster"] != *cluster || role.is_null()
-                || database["role_oid"] != role["role_oid"] || database["database_oid"].as_u64()? < 16384))
+            || (!database.is_null()
+                && (database["cluster"] != *cluster
+                    || role.is_null()
+                    || database["role_oid"] != role["role_oid"]
+                    || database["database_oid"].as_u64()? < 16384))
             || (!cluster.is_null() && original_run.is_null())
         {
             return None;
         }
-        Some((json!({"attempt":attempt,"cluster":cluster,"role_oid":role["role_oid"],
-            "database_oid":database["database_oid"]}), original_run))
+        Some((
+            json!({"attempt":attempt,"cluster":cluster,"role_oid":role["role_oid"],
+            "database_oid":database["database_oid"]}),
+            original_run,
+        ))
     }
 }
 
@@ -349,7 +359,10 @@ pub(super) async fn connection(
 }
 
 #[cfg(test)]
-#[expect(clippy::items_after_test_module, reason = "Keep the migration module layout until the formatting follow-up")]
+#[expect(
+    clippy::items_after_test_module,
+    reason = "Keep the migration module layout until the formatting follow-up"
+)]
 mod tests {
     use super::*;
 
@@ -374,15 +387,20 @@ mod tests {
         assert!(run.is_null());
         assert!(binding["role_oid"].is_null() && binding["database_oid"].is_null());
 
-        failure.inspected = Some(json!({"id":"docker", "started_at":"2026-12-02T00:00:00Z"}).to_string());
+        failure.inspected =
+            Some(json!({"id":"docker", "started_at":"2026-12-02T00:00:00Z"}).to_string());
         failure.role_absence = Some(json!({"cluster":{"system_id":"7","epoch":23}}).to_string());
-        failure.role = Some(json!({"cluster":{"system_id":"7","epoch":23},"role_oid":16400}).to_string());
+        failure.role =
+            Some(json!({"cluster":{"system_id":"7","epoch":23},"role_oid":16400}).to_string());
         let (binding, run) = failure.binding().unwrap();
         assert_eq!(binding["role_oid"], 16400);
         assert!(binding["database_oid"].is_null());
         assert_eq!(run["id"], "docker");
-        failure.database = Some(json!({"cluster":{"system_id":"7","epoch":23},"role_oid":16401,
-            "database_oid":16402}).to_string());
+        failure.database = Some(
+            json!({"cluster":{"system_id":"7","epoch":23},"role_oid":16401,
+            "database_oid":16402})
+            .to_string(),
+        );
         assert!(failure.binding().is_none());
         failure.database = None;
         failure.same_target = 0;
@@ -627,7 +645,10 @@ pub(super) fn run_evidence(intent: &Value, _: Option<&Value>, outcome: Outcome) 
         return None;
     }
     let run = json!({"id":id,"started_at":start,"port":5432,"user":"postgres"});
-    if intent.get("create_run").is_some_and(|expected| !expected.is_null() && *expected != run) {
+    if intent
+        .get("create_run")
+        .is_some_and(|expected| !expected.is_null() && *expected != run)
+    {
         return None;
     }
     Some(json!({"run":run}))

@@ -70,7 +70,7 @@ A different current App ID fails the guard. The same ID can be registered again 
 
 ## Exact source pins
 
-Parent decision `eae9a6a1d626d85e81557ccbf053ade152969afc` pins review blob `545d875815139e86f8e0af5297b6a5e6c2ad6734` at `spikes/laravel-rust-queue/github-app-destroy-r2-parent-review.md`. Destroy R2 commit `77a3fbc7082bf3a710b9b370e40a13c010737134` pins chart `dc51fd8fc4c37562dc67a7f7c5b0ce538da83576` and brief `58948c92d49a5d2277c32596d27c8c5d703c40ab`. The proposed writer design reuses Enable R3 `762939e60c59c2f3e7b82127e2708c3a5d9734a3` and Disable R3 `207a83324cb6a7cd85195911ed0c1fb5cd9d1b14`. [R2 chart](app-destroy.mmd) · [R2 brief](app-destroy.md)
+Parent decision `eae9a6a1d626d85e81557ccbf053ade152969afc` pins review blob `545d875815139e86f8e0af5297b6a5e6c2ad6734` at `apps/gateway-rust/github-app-destroy-r2-parent-review.md`. Destroy R2 commit `77a3fbc7082bf3a710b9b370e40a13c010737134` pins chart `dc51fd8fc4c37562dc67a7f7c5b0ce538da83576` and brief `58948c92d49a5d2277c32596d27c8c5d703c40ab`. The proposed writer design reuses Enable R3 `762939e60c59c2f3e7b82127e2708c3a5d9734a3` and Disable R3 `207a83324cb6a7cd85195911ed0c1fb5cd9d1b14`. [R2 chart](app-destroy.mmd) · [R2 brief](app-destroy.md)
 
 These blobs match stock `1cb521c36259c51b1402d4e42b0bc3e070b19b23` and matched PHP source `12e31ef8ce39ace868fe9f44cd52f7fceba54c3a`.
 
@@ -117,12 +117,12 @@ These blobs match stock `1cb521c36259c51b1402d4e42b0bc3e070b19b23` and matched P
 | Precedent commit | Blob | Path |
 | --- | --- | --- |
 | `69617b90b7971a96de9d53e621a4868809f31460` | `f4200ba503652598e39789ab7f8ba95807380ea2` | `apps/gateway/app/Infrastructure/Extensions/RustExtensionList.php` |
-| `69617b90b7971a96de9d53e621a4868809f31460` | `e61411855bf572246e00d34d349c9dbb58e6201d` | `spikes/laravel-rust-queue/src/extension_read.rs` |
-| `69617b90b7971a96de9d53e621a4868809f31460` | `24edac83e0e555383cd3c5072b6a901afebfe78b` | `spikes/laravel-rust-queue/src/main.rs` |
-| `69617b90b7971a96de9d53e621a4868809f31460` | `3bc11f047e7d1036b65aeb624550c2f529b256eb` | `spikes/laravel-rust-queue/Cargo.lock` |
-| `14c3cb29ca0b9101d8733bc1a7384fc4470b145e` | `daaf42ac97d971d172cbfdba54fe2ca162e5d985` | `spikes/laravel-rust-queue/src/firewall_ingress.rs` |
-| `762939e60c59c2f3e7b82127e2708c3a5d9734a3` | `f7e79c57f375ae493435373f55bd5dfa87e72564` | `spikes/laravel-rust-queue/public-route-design/extension/enable-r3.md` |
-| `207a83324cb6a7cd85195911ed0c1fb5cd9d1b14` | `c2388ef9bb0a5ffc86a04bb11473cf984dfb6251` | `spikes/laravel-rust-queue/public-route-design/extension/disable-r3.md` |
+| `69617b90b7971a96de9d53e621a4868809f31460` | `e61411855bf572246e00d34d349c9dbb58e6201d` | `apps/gateway-rust/src/extension_read.rs` |
+| `69617b90b7971a96de9d53e621a4868809f31460` | `24edac83e0e555383cd3c5072b6a901afebfe78b` | `apps/gateway-rust/src/main.rs` |
+| `69617b90b7971a96de9d53e621a4868809f31460` | `3bc11f047e7d1036b65aeb624550c2f529b256eb` | `apps/gateway-rust/Cargo.lock` |
+| `14c3cb29ca0b9101d8733bc1a7384fc4470b145e` | `daaf42ac97d971d172cbfdba54fe2ca162e5d985` | `apps/gateway-rust/src/firewall_ingress.rs` |
+| `762939e60c59c2f3e7b82127e2708c3a5d9734a3` | `f7e79c57f375ae493435373f55bd5dfa87e72564` | `apps/gateway-rust/public-route-design/extension/enable-r3.md` |
+| `207a83324cb6a7cd85195911ed0c1fb5cd9d1b14` | `c2388ef9bb0a5ffc86a04bb11473cf984dfb6251` | `apps/gateway-rust/public-route-design/extension/disable-r3.md` |
 
 Both PHP locks and the installed package metadata identify Laravel `v13.44.1` at `8a8c4a84852869e13190d89f9da873cd9a70f14c`. These hashes pin the inspected PDO and transaction code.
 

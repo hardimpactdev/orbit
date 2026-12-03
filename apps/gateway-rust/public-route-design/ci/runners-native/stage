@@ -12,13 +12,13 @@ approval=8e280b57e04af71f0ba0bb61a29a8a82f9b05b2a
 chart=8d011a6ba07c2e9ef9a181870b00dea13703a36a
 php=12e31ef8ce39ace868fe9f44cd52f7fceba54c3a
 rust=14c3cb29ca0b9101d8733bc1a7384fc4470b145e
-path=spikes/laravel-rust-queue/public-route-design/ci
+path=apps/gateway-rust/public-route-design/ci
 [[ $(git rev-parse "$approval:spikes/laravel-rust-queue/migration-handoff.md") == 5813f101041033413a9c7e4a71f3a8e93fbfd852 ]]
 [[ $(git rev-parse "$chart:$path/runners-r3.mmd") == ce1fd4d2052537f8890c18ed33f6ecbca6508960 ]]
 [[ $(git rev-parse "$chart:$path/runners-r3.md") == 5ff1322fe8d0f2ab9805e72044ec64982e763899 ]]
 git merge-base --is-ancestor "$chart" "$implementation"
 git merge-base --is-ancestor "$implementation" "$fixture"
-git diff --exit-code "$rust" "$php" -- apps/agent spikes/laravel-rust-queue
+git diff --exit-code "$rust" "$php" -- apps/agent apps/gateway-rust
 matched=$(git merge-tree --write-tree "$php" "$implementation")
 grep -Fxq "matched_tree=$matched" "$(dirname "$binary")/build-source"
 sha256sum --quiet -c "$(dirname "$binary")/executable.sha256"

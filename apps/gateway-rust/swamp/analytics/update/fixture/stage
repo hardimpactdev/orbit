@@ -39,7 +39,7 @@ stage() {
     remote sh -ec 'umask 077; cat >"$1/$2"' _ "$base/bundle" "$2" <"$1"
 }
 for item in adapter launch.sh runtime.sh observe.php stack.sh; do stage "$here/$item" "$item"; done
-spike="$root/spikes/laravel-rust-queue"
+spike="$root/apps/gateway-rust"
 stage "$spike/swamp/fixture/tls-front.php" tls-front.php
 stage "$spike/swamp/metrics/credentials_reset/nested/registry.py" registry.py
 stage "$spike/swamp/node/worker_known_hosts/nested/bus.php" bus.php

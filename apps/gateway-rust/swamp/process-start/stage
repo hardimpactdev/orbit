@@ -8,7 +8,7 @@ revision=$(git rev-parse "${2:?source revision}^{commit}")
 binary=$(realpath "${3:?observer or candidate release binary}")
 root=/home/orbit/pcs
 bundle=$root/$leg
-spike=spikes/laravel-rust-queue
+spike=apps/gateway-rust
 artifacts=/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts
 remote() { incus exec nested-gateway -- runuser -u orbit -- "$@"; }
 remote mkdir -p -m700 "$root"

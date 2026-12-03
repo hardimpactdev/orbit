@@ -121,7 +121,7 @@ function cli_release_artifacts(): string
     cli_release_fake_binary($root.'/artifacts/orbit-linux-x64/linux-x64', 'linux-x86_64');
     cli_release_fake_binary($root.'/artifacts/orbit-macos-arm64/mac-arm', 'macos-arm64');
     $rust = $root.'/artifacts/rust-gateway-linux-x86_64';
-    $rustBinary = 'orbit-gateway-rust-0.4681.0-linux-x86_64';
+    $rustBinary = 'orbit-gateway-0.4681.0-linux-x86_64';
     $rustMetadata = 'rust-gateway-version.json';
     cli_release_fake_binary($rust.'/'.$rustBinary, 'linux-x86_64');
     File::put($rust.'/'.$rustMetadata, json_encode([
@@ -246,7 +246,7 @@ describe('CLI release assets', function (): void {
         $names = [
             'orbit-0.4681.0-linux-x86_64',
             'orbit-0.4681.0-macos-arm64',
-            'orbit-gateway-rust-0.4681.0-linux-x86_64',
+            'orbit-gateway-0.4681.0-linux-x86_64',
             'rust-gateway-version.json',
         ];
         $expectedSums = implode('', array_map(
@@ -285,7 +285,7 @@ describe('CLI release assets', function (): void {
 
         $agents = ['orbit-agent-linux-x86_64', 'orbit-agent-macos-aarch64', 'orbit-agent-macos-x86_64', 'orbit-executor-linux-x86_64'];
         $checksummed = [...$agents, 'orbit-0.4681.0-linux-x86_64', 'orbit-0.4681.0-macos-arm64',
-            'orbit-gateway-rust-0.4681.0-linux-x86_64', 'rust-gateway-version.json'];
+            'orbit-gateway-0.4681.0-linux-x86_64', 'rust-gateway-version.json'];
         sort($checksummed);
         $files = array_map(basename(...), File::files($root.'/release'));
         sort($files);
@@ -528,7 +528,7 @@ describe('CLI release workflow', function (): void {
     it('names the missing provenance bundle when the release of the commit exists without it', function (bool $withBundle, int $exitCode, string $output): void {
         $bin = (string) cli_release_temp('orbit-cli-release-bin');
         File::ensureDirectoryExists($bin);
-        $names = ['SHA256SUMS', 'orbit-0.2.0-linux-x86_64', 'orbit-0.2.0-macos-arm64', 'orbit-gateway-rust-0.2.0-linux-x86_64', 'rust-gateway-version.json', ...($withBundle ? ['provenance.sigstore.json'] : [])];
+        $names = ['SHA256SUMS', 'orbit-0.2.0-linux-x86_64', 'orbit-0.2.0-macos-arm64', 'orbit-gateway-0.2.0-linux-x86_64', 'rust-gateway-version.json', ...($withBundle ? ['provenance.sigstore.json'] : [])];
         File::put($bin.'/release.json', json_encode(['assets' => array_map(static fn (string $name): array => ['name' => $name], $names)]));
         File::put($bin.'/gh', "#!/bin/sh\ncase \"\$2\" in\n  */releases/tags/*) cat '{$bin}/release.json' ;;\n  *) echo \"\$COMMIT\" ;;\nesac\n");
         chmod($bin.'/gh', 0755);
@@ -556,7 +556,7 @@ describe('CLI release workflow', function (): void {
     it('expects the agent assets only in a release that carries the agent delivery', function (bool $agent, bool $withAgentAssets, int $exitCode): void {
         $bin = (string) cli_release_temp('orbit-cli-release-bin');
         File::ensureDirectoryExists($bin);
-        $names = ['SHA256SUMS', 'provenance.sigstore.json', 'orbit-0.2.0-linux-x86_64', 'orbit-0.2.0-macos-arm64', 'orbit-gateway-rust-0.2.0-linux-x86_64', 'rust-gateway-version.json'];
+        $names = ['SHA256SUMS', 'provenance.sigstore.json', 'orbit-0.2.0-linux-x86_64', 'orbit-0.2.0-macos-arm64', 'orbit-gateway-0.2.0-linux-x86_64', 'rust-gateway-version.json'];
         if ($withAgentAssets) {
             $names = [...$names, 'manifest.json', 'orbit-agent-linux-x86_64', 'orbit-agent-macos-aarch64', 'orbit-agent-macos-x86_64', 'orbit-executor-linux-x86_64'];
         }

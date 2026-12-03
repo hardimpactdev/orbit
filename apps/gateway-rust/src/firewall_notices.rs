@@ -10,25 +10,50 @@ fn shared_worker() -> bool {
     std::env::var_os("ORBIT_RUST_ENGINE_SOCKET").is_some_and(|path| !path.is_empty())
 }
 
-pub async fn operation(tx: &mut AnyTransaction<'_>, id: i64, created: bool, fleet: bool) -> laravel::Result<()> {
+pub async fn operation(
+    tx: &mut AnyTransaction<'_>,
+    id: i64,
+    created: bool,
+    fleet: bool,
+) -> laravel::Result<()> {
     if shared_worker() {
         committed_operation(tx, id, created, fleet).await?;
     }
     Ok(())
 }
 
-pub(crate) async fn committed_operation(tx: &mut AnyTransaction<'_>, id: i64, created: bool, fleet: bool) -> laravel::Result<()> {
+pub(crate) async fn committed_operation(
+    tx: &mut AnyTransaction<'_>,
+    id: i64,
+    created: bool,
+    fleet: bool,
+) -> laravel::Result<()> {
     tx.query(OPERATION_SNAPSHOT)
-        .bind(if created { "operation.created" } else { "operation.updated" })
-        .bind(fleet).bind(id).statement().await?;
+        .bind(if created {
+            "operation.created"
+        } else {
+            "operation.updated"
+        })
+        .bind(fleet)
+        .bind(id)
+        .statement()
+        .await?;
     Ok(())
 }
 
-pub(crate) async fn database_deleted(tx: &mut AnyTransaction<'_>, connection: i64) -> laravel::Result<()> {
+pub(crate) async fn database_deleted(
+    tx: &mut AnyTransaction<'_>,
+    connection: i64,
+) -> laravel::Result<()> {
     if shared_worker() {
-        tx.query("insert into rust_firewall_notices (type, fleet, notice)
+        tx.query(
+            "insert into rust_firewall_notices (type, fleet, notice)
             select 'database.deleted', 1, json_object('id',id,'slug',slug)
-            from database_connections where id = ?").bind(connection).statement().await?;
+            from database_connections where id = ?",
+        )
+        .bind(connection)
+        .statement()
+        .await?;
     }
     Ok(())
 }

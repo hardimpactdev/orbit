@@ -7,8 +7,8 @@
 Build the candidate with the locked manifest, one job, incremental builds disabled, and Cargo target, scratch and XDG directories on disk under `/home/agent`. Stage stock first and use the exact candidate executable for Rust.
 
 ```bash
-spikes/laravel-rust-queue/swamp/websocket-destroy-r2/stage stock
-spikes/laravel-rust-queue/swamp/websocket-destroy-r2/stage rust "$candidate_commit" "$candidate_executable"
+apps/gateway-rust/swamp/websocket-destroy-r2/stage stock
+apps/gateway-rust/swamp/websocket-destroy-r2/stage rust "$candidate_commit" "$candidate_executable"
 ```
 
 The staging adapter uses the existing `orbit` Swamp identity on `nested-gateway`. It stages immutable application sources and dependencies in `/home/orbit/wdr2`. From that directory's `repo`, validate and run the existing Swamp workflow with a unique fixture name for each leg.
