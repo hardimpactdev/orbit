@@ -21,6 +21,33 @@ struct RevisionInput {
     revision: bool,
     #[serde(default)]
     permissions: bool,
+    #[serde(default)]
+    metadata: bool,
+}
+
+/// The identity and revision of a single filesystem entry.
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuestRevision {
+    /// Host filesystem device.
+    pub device: u64,
+    /// Host inode number.
+    pub inode: u64,
+    /// Inode change time, in Unix seconds.
+    pub ctime_unix_seconds: i64,
+    /// Nanosecond remainder of the change time.
+    pub ctime_nanoseconds: u32,
+}
+
+impl GuestRevision {
+    pub(crate) fn from_stat(stat: &rustix::fs::Stat) -> Option<Self> {
+        Some(Self {
+            device: stat.st_dev,
+            inode: stat.st_ino,
+            ctime_unix_seconds: stat.st_ctime,
+            ctime_nanoseconds: u32::try_from(stat.st_ctime_nsec).ok()?,
+        })
+    }
 }
 
 /// The modification time of one regular file, in UTC Unix seconds.
@@ -47,7 +74,25 @@ pub enum FileStat {
         /// Owner, mode and ACL presence, only when requested.
         #[serde(skip_serializing_if = "Option::is_none")]
         permissions: Option<GuestPermissions>,
+        /// Identity, ownership and mode, only when requested.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        metadata: Option<GuestMetadata>,
     },
+}
+
+/// Numeric metadata for one entry, including final links and special files.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct GuestMetadata {
+    /// The revision accepted by a guarded metadata write.
+    pub revision: GuestRevision,
+    /// Numeric guest user ID.
+    pub uid: u32,
+    /// Numeric guest group ID.
+    pub gid: u32,
+    /// Mode bits, in octal.
+    pub mode: String,
+    /// Link count.
+    pub links: u64,
 }
 
 /// A guest file or folder's access metadata, without its bytes.
@@ -77,11 +122,12 @@ pub fn file_stat(system: &impl System, input: &serde_json::Value) -> Result<File
             path,
             revision,
             permissions,
+            metadata,
         } = parse(&input)?;
         if !revision || !bounded(&path) {
             return Err(invalid("guest revision path"));
         }
-        return guest_revision(system, &at, &path, permissions);
+        return guest_revision(system, &at, &path, permissions, metadata);
     }
     let Input { path } = parse(&input)?;
     if !bounded(&path) {
@@ -123,6 +169,7 @@ fn guest_revision(
     at: &crate::at::At,
     path: &str,
     permissions: bool,
+    metadata: bool,
 ) -> Result<FileStat, Failure> {
     use std::time::Duration;
 
@@ -175,12 +222,25 @@ fn guest_revision(
             } else {
                 None
             };
+            let metadata = if metadata {
+                let (uid, gid) = guest.guest_ids(stat.st_uid, stat.st_gid).map_err(|_| failed())?;
+                Some(GuestMetadata {
+                    revision: GuestRevision::from_stat(&stat).ok_or_else(failed)?,
+                    uid,
+                    gid,
+                    mode: format!("{:04o}", stat.st_mode & 0o7777),
+                    links: stat.st_nlink,
+                })
+            } else {
+                None
+            };
             FileStat::Revision {
                 kind: crate::guest::kind_name(kind),
                 ctime_unix_seconds: stat.st_ctime,
                 ctime_nanoseconds: u32::try_from(stat.st_ctime_nsec).map_err(|_| failed())?,
                 size: u64::try_from(stat.st_size).map_err(|_| failed())?,
                 permissions,
+                metadata,
             }
         }
         Err(rustix::io::Errno::NOENT) => FileStat::Absent,

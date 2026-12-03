@@ -576,6 +576,57 @@ fn guest_file_stat_reports_exact_change_time_and_lstat_size() {
 }
 
 #[test]
+fn guest_metadata_changes_only_the_observed_inode_and_preserves_its_content() {
+    let guest = Box::new();
+    guest.write("/proc/4242/root/srv/source", b"fixture");
+    let path = guest.guest("/srv/source");
+    let before = path.metadata().unwrap();
+    guest.write("/proc/4242/uid_map", format!("2750 {} 2\n", before.uid()).as_bytes());
+    guest.write("/proc/4242/gid_map", format!("33 {} 1\n", before.gid()).as_bytes());
+    let read = |path| {
+        let input = json!({"at": at(), "revision": true, "metadata": true, "path": path});
+        json!(crate::file_stat(&guest, &input).unwrap())["metadata"].clone()
+    };
+    let original = read("/srv/source");
+    assert_eq!(original["uid"], 2750);
+    assert_eq!(original["gid"], 33);
+    assert_eq!(original["revision"]["inode"], before.ino());
+    let mut order = json!({"at": at(), "state": "metadata", "path": "/srv/source", "mode": "0610",
+        "from_revision": original["revision"]});
+    assert_eq!(crate::file_ensure(&guest, &order).unwrap(), 1);
+    assert_eq!(std::fs::read(&path).unwrap(), b"fixture");
+    assert_eq!(path.metadata().unwrap().ino(), before.ino());
+    assert_eq!(crate::file_ensure(&guest, &order).unwrap_err().code, "owned_revision_conflict");
+
+    let updated = read("/srv/source");
+    assert_eq!(updated["mode"], "0610");
+    order["from_revision"] = updated["revision"].clone();
+    assert_eq!(crate::file_ensure(&guest, &order).unwrap(), 0);
+
+    std::fs::hard_link(&path, guest.guest("/srv/hard")).unwrap();
+    let linked = read("/srv/source");
+    assert_eq!(linked["links"], 2);
+    order["from_revision"] = linked["revision"].clone();
+    order["uid"] = json!(2751);
+    assert_eq!(crate::file_ensure(&guest, &order).unwrap_err().code, "owned_revision_conflict");
+
+    std::os::unix::fs::symlink("source", guest.guest("/srv/link")).unwrap();
+    let link = read("/srv/link");
+    order["from_revision"] = link["revision"].clone();
+    order["path"] = json!("/srv/link");
+    assert_eq!(crate::file_ensure(&guest, &order).unwrap_err().code, "host.input_invalid");
+    assert_eq!(read("/srv/source")["mode"], "0610");
+
+    let _socket = std::os::unix::net::UnixListener::bind(guest.guest("/srv/socket")).unwrap();
+    order["path"] = json!("/srv/socket");
+    order["from_revision"] = read("/srv/socket")["revision"].clone();
+    assert_eq!(crate::file_ensure(&guest, &order).unwrap_err().code, "host.input_invalid");
+
+    order["path"] = json!("/srv/source");
+    assert_eq!(crate::file_ensure(&guest, &order).unwrap_err().code, "owned_revision_conflict");
+}
+
+#[test]
 fn guest_file_move_uses_the_admitted_account_and_verifies_publication() {
     fn move_file(guest: &Box, argv: &[String]) -> Result<Exit, String> {
         assert_eq!(
