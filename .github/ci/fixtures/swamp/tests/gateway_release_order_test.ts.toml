@@ -33,5 +33,6 @@ inputs = [
   "swamp/workflows/workflow-operation-gateway-reconcile.yaml",
   "bin/gateway-release-phase",
   "swamp/scripts/gateway-release-container.sh",
+  "swamp/scripts/gateway-release-web.sh",
   "swamp/scripts/gateway-swamp-token-install.py",
 ]
