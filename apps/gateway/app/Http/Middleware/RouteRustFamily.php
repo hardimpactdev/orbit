@@ -64,6 +64,18 @@ final readonly class RouteRustFamily
         ],
     ];
 
+    private const array ANALYTICS_OPERATIONS = [
+        'POST' => [
+            'analytics:update' => ['analytics', 'analytics.update'],
+        ],
+    ];
+
+    private const array METRICS_OPERATIONS = [
+        'POST' => [
+            'metrics:credentials:reset' => ['metrics', 'metrics.credentials_reset'],
+        ],
+    ];
+
     private const array WEBSOCKET_OPERATIONS = [
         'POST' => [
             'websocket:sync' => ['websocket', 'websocket.sync'],
@@ -85,6 +97,8 @@ final readonly class RouteRustFamily
 
         $name = $route->getName();
         $capability = $name === null ? null : (self::PUBLIC_OPERATIONS[$request->method()][$name]
+            ?? self::ANALYTICS_OPERATIONS[$request->method()][$name]
+            ?? self::METRICS_OPERATIONS[$request->method()][$name]
             ?? self::WEBSOCKET_OPERATIONS[$request->method()][$name]
             ?? null);
         if ($capability === null) {

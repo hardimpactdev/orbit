@@ -97,6 +97,9 @@ try {
         requireObservation(is_array($environment) && isset($environment['FIXTURE_EMAIL'], $environment['FIXTURE_PASSWORD'], $environment['FIXTURE_STATS_KEY']), 'provider-settings');
         $settings = app(SettingRepository::class);
         $scope = new SettingScope(SettingScopeType::Gateway);
+        $settings->put($scope, 'ai_router.enabled', '1');
+        $settings->put($scope, 'ai_router.node_id', (string) $node->id);
+        app(CaddySiteCertificates::class)->record($node->id, 'ai-router');
         $settings->put($scope, 'analytics.management_email', $environment['FIXTURE_EMAIL']);
         $settings->put($scope, 'analytics.management_password', $environment['FIXTURE_PASSWORD'], SettingValueProtection::Secret);
         app(AnalyticsStatsKeyStore::class)->put($environment['FIXTURE_STATS_KEY']);

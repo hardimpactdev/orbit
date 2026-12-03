@@ -1,0 +1,17 @@
+{
+  "run_id": "8a0df128-60b4-4cff-9f2e-65c80a4fb454",
+  "workflow": "metrics-credentials-reset-paired",
+  "fixture_commit": "41772685b5",
+  "transport": "Rust integration probe against the fixture Swamp serve using the Gateway run principal and the Analytics execution-copy grant",
+  "probe_sha256": "950abff6fa7df5f08d0ad5bf7775f7d7ce4cd3519a46ccb59c376d1e70e6db75",
+  "checks": [
+    "authenticated vault.put with the initial token",
+    "invalid replacement generation refused",
+    "authenticated vault.put after atomically publishing a second token without restarting the client",
+    "fixture values absent from the probe, Swamp serve and TLS proxy logs"
+  ],
+  "stock_workflow_run_id": "08b5c7ce-1545-46cc-b544-609dd51e3e44",
+  "rust_operation_run_id": "engine-1",
+  "status": "succeeded",
+  "leftovers": 0
+}

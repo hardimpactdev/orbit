@@ -79,6 +79,22 @@ final readonly class RustEngineWorker
             && is_array($plans = $reply->json('plans')) && in_array($plan, $plans, true);
     }
 
+    /** @return array<string, string>|null */
+    public function metricsPackageVersions(int $node): ?array
+    {
+        $socket = config()->string('orbit.rust_engine_socket');
+        if ($socket === '') {
+            return null;
+        }
+        try {
+            $reply = $this->client($socket)->timeout(5)->post('http://127.0.0.1/engine/metrics/packages', ['node' => $node]);
+        } catch (ConnectionException) {
+            return null;
+        }
+
+        return $reply->ok() ? ValidatedData::stringMap($reply->json()) : null;
+    }
+
     /** @param array<string,mixed> $intent
      * @return list<array{name:string,node:int,target:string,action:string,after:list<string>,features:list<string>,budget_ms:int,resend_ms:int,success:string}>|null
      */

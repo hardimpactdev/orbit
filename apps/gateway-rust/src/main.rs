@@ -52,6 +52,7 @@ mod route_ingress;
 pub mod route_publication;
 mod route_update;
 mod sanitizer;
+mod swamp_execution_copies;
 mod task_cancel;
 mod unix_descriptor;
 mod writable_gateway;
@@ -684,6 +685,22 @@ fn main() -> ExitCode {
             config.server.port = http_port;
         })
         .with_services(move |services| {
+            if worker
+                && let (Some(environment), Ok(address), Some(ca)) = (
+                    std::env::var_os("ORBIT_RUST_SWAMP_ENVIRONMENT"),
+                    std::env::var("ORBIT_SWAMP_ADDRESS"),
+                    std::env::var_os("ORBIT_SWAMP_CA_PATH"),
+                )
+            {
+                services.singleton(move |_| {
+                    let transport = orbit_gateway::swamp_vault::VaultTransport::new(
+                        address.clone(),
+                        ca.clone().into(),
+                        environment.clone().into(),
+                    );
+                    async move { Ok::<_, laravel::Error>(transport) }
+                });
+            }
             if let Some(socket) = extension_boot {
                 services.singleton(move |_| {
                     let store = extension_store.clone();
@@ -726,6 +743,10 @@ fn main() -> ExitCode {
                 routing.routes(|route| {
                     route.post("/engine/event", engine_worker::event);
                     route.post(credential_admission::PATH, credential_admission::admit);
+                    route.post(
+                        "/engine/metrics/packages",
+                        families::core_ops::metrics_packages::qualify,
+                    );
                     route.post("/engine/receipt", engine_worker::receipt);
                     route.get("/engine/local-plans", engine_worker::local_plans);
                     route.post(
