@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T06:12:58Z",
+  "updated_at": "2026-12-03T06:21:22Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -8,11 +8,11 @@
     "implemented_operations": 129,
     "proven_operations": 124,
     "passed_swamp_baselines": 127,
-    "active_instances": 1,
+    "active_instances": 0,
     "running_subagents": 0,
-    "in_progress_families_count": 1,
+    "in_progress_families_count": 0,
     "in_progress_operations_count": 1,
-    "reviewed_families_approved": 25
+    "reviewed_families_approved": 26
   },
   "instances": [
     {
@@ -93,24 +93,22 @@
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "5104570ded",
+      "head_sha": "0795f0d85e",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
-      "status": "running",
-      "coordinator_run_status": "running",
+      "status": "idle",
+      "coordinator_run_status": "completed",
       "root_disk_pct": "34%",
       "inner_pool_pct": "60%",
       "owned_families": [
         "instance"
       ],
-      "active_families": [
-        "instance"
-      ],
+      "active_families": [],
       "active_operations": [],
       "running_subagents": [],
-      "completed_subagents_count": 3,
-      "summary": "Opus found one blocker in Wake\u2019s stopped-guest handoff. I\u2019ll add a Gateway regression test and check whether the existing fixture can prove the stopped recovery live."
+      "completed_subagents_count": 4,
+      "summary": ".json)  The approved scope is **10 proven, 1 in progress, and 1 blocked**. Wake still needs a paired live stopped-guest boot proof. Fleet remains fail-closed by default and blocked on Shark\u2019s nested-ZFS hardware. Release readiness was outside the review scope."
     },
     {
       "name": "mig-instance-deploy",
@@ -223,16 +221,7 @@
       "summary": ""
     }
   ],
-  "in_progress_families": {
-    "instance": {
-      "instance": "mig-instance-shark",
-      "branch": "migration/instance",
-      "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
-      "activity": "Coordinator active on migration/instance",
-      "status": "running",
-      "updated_at": "2026-12-03T06:12:58Z"
-    }
-  },
+  "in_progress_families": {},
   "in_progress_operations": {
     "instance.wake": {
       "instance": "mig-instance-shark",
@@ -577,17 +566,15 @@
     "instance-shark": {
       "schema_version": 1,
       "family": "instance-shark",
-      "status": "changes_requested",
+      "status": "approved",
       "reviewer": "claude-opus-5-5",
-      "reviewed_at": "2026-12-03T06:10:53Z",
-      "commit": "e2a1b4965354ed589eda45c528921eaeb70a063c",
-      "blocking_findings": [
-        "Wake's stopped-guest boot handoff was listed in proven scope without a Gateway regression test or paired live evidence. Add a Gateway handoff test and either prove the stopped boot live or exclude it and update the ledger stage."
-      ],
+      "reviewed_at": "2026-12-03T06:12:59Z",
+      "commit": "5104570ded73976590b9866241319d6cc9192390",
+      "blocking_findings": [],
       "notes": [
-        "The five paired Complete proofs passed review for the admitted R5 and composed R1 scope. The other reviewed operations had no blocking findings.",
-        "Fleet admission requires explicit opt-in. Component evidence passed review; the paired nested proof remains blocked on Shark's Btrfs/ZFS placement.",
-        "The review was read-only and its evidence and ledger scan found no keys, tokens or bearers."
+        "Read-only re-review resolved the sole Wake finding from e2a1b49653. The Gateway regression covers same-row lock and receipt preservation and one boot queue on replay. The reviewer did not rerun tests.",
+        "Approval covers ten proven operations, Wake in progress pending paired live stopped-guest boot evidence, and Fleet blocked on Shark nested-ZFS hardware with explicit opt-in admission and reviewed component evidence.",
+        "This verdict covers the revised Slice 1 ledger only. Release readiness and operations assigned to Slices 2 and 3 are outside its scope."
       ],
       "branch": "migration/instance"
     },
