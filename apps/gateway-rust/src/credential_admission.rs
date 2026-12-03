@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::activity_http::{self, Answer};
+use crate::families::cluster::worker as cluster_worker;
 use crate::families::core_ops::vault_public;
 use crate::families::core_ops::{analytics_http, analytics_update, metrics_credential_admission};
 use crate::families::database::{
@@ -113,6 +114,9 @@ pub(crate) enum Operation {
     NodeRole {
         input: role_worker::Request,
     },
+    ClusterRouter {
+        input: cluster_worker::Request,
+    },
 }
 
 async fn request_worker(request: &Request) -> Option<reqwest::Response> {
@@ -124,7 +128,10 @@ async fn request_worker(request: &Request) -> Option<reqwest::Response> {
         .timeout(Duration::from_secs(
             if matches!(request.operation, Operation::ProjectMergeEvidence { .. }) {
                 120
-            } else if matches!(request.operation, Operation::NodeRole { .. }) {
+            } else if matches!(
+                request.operation,
+                Operation::NodeRole { .. } | Operation::ClusterRouter { .. }
+            ) {
                 20
             } else {
                 8
@@ -352,6 +359,9 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
             Operation::NodeRole { input } => {
                 role_worker::commit(&request.request_id, request.caller, request.replay, input)
                     .await
+            }
+            Operation::ClusterRouter { input } => {
+                cluster_worker::admit(&request.request_id, request.replay.as_ref(), input).await
             }
             Operation::ServerDestroy { slug, server } => {
                 server_close::destroy(

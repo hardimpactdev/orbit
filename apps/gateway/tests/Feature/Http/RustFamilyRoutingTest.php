@@ -194,7 +194,7 @@ it('passes the original APT repository removal to Rust', function (): void {
     expect(Activity::query()->where('command', 'tool:apt-repository-remove')->count())->toBe(0);
 });
 
-it('keeps Tool and Cluster requests on the public Gateway admission path', function (): void {
+it('keeps phase two Tool and Cluster requests on the public Gateway admission path', function (): void {
     config([
         'orbit.rust_families' => 'tool,cluster',
         'orbit.rust_socket' => '/test/backend.sock',
@@ -205,10 +205,8 @@ it('keeps Tool and Cluster requests on the public Gateway admission path', funct
     $this->getJson('/api/v1/clusters')->assertOk();
     $this->postJson('/api/v1/tools', [])->assertUnprocessable();
     $cluster = Cluster::query()->create(['name' => 'dev']);
-    $router = '/api/v1/clusters/'.$cluster->id.'/router/'.$this->target->id;
-    $this->putJson($router)->assertConflict()->assertJsonPath('error.code', 'cluster.router_node_invalid');
-    $this->caller->accessibleNodes()->detach($this->target);
-    $this->putJson($router)->assertForbidden();
+    $this->target->update(['cluster_id' => $cluster->id]);
+    $this->getJson('/api/v1/clusters/'.$cluster->id)->assertOk();
     Http::assertNothingSent();
 });
 
@@ -248,6 +246,31 @@ it('passes Node role add, remove and relocate unchanged to Rust', function (): v
             && $request->body() === $body
             && $request->header('X-Orbit-Ingress-Peer') === ['192.0.2.123']
             && $request->header('Idempotency-Key') === ['role-proof']);
+        expect(Activity::query()->where('command', $command)->count())->toBe(0);
+    }
+});
+
+it('passes Cluster Router mutations through untouched when the cluster capability is enabled', function (): void {
+    $cluster = Cluster::query()->create(['name' => 'router-cutover', 'state' => 'inactive']);
+    config(['orbit.rust_families' => 'cluster', 'orbit.rust_socket' => '/test/cluster.sock']);
+    Http::fake(fn () => Http::response(['data' => ['id' => 88]], 202));
+
+    foreach ([
+        ['PUT', '/api/v1/clusters/'.$cluster->id.'/router/'.$this->target->id, '', 'cluster:router:set'],
+        ['DELETE', '/api/v1/clusters/'.$cluster->id.'/router', '{"force":true}', 'cluster:router:unset'],
+    ] as [$method, $url, $body, $command]) {
+        $this->call($method, $url, server: [
+            'REMOTE_ADDR' => '192.0.2.124',
+            'HTTP_ACCEPT' => 'application/json',
+            'CONTENT_TYPE' => 'application/json',
+            'HTTP_IDEMPOTENCY_KEY' => 'router-proof',
+        ], content: $body)->assertAccepted()->assertJsonPath('data.id', 88);
+
+        Http::assertSent(fn (Request $request): bool => $request->method() === $method
+            && $request->url() === 'http://127.0.0.1'.$url
+            && $request->body() === $body
+            && $request->header('X-Orbit-Ingress-Peer') === ['192.0.2.124']
+            && $request->header('Idempotency-Key') === ['router-proof']);
         expect(Activity::query()->where('command', $command)->count())->toBe(0);
     }
 });

@@ -311,6 +311,189 @@ def run_node_roles(bundle, fixture):
     print(json.dumps(results, sort_keys=True))
 
 
+def switchback_php(fixture):
+    php_pid = int((fixture / "php.pid").read_text().strip())
+    os.kill(php_pid, signal.SIGTERM)
+    for _ in range(50):
+        try:
+            os.kill(php_pid, 0)
+            time.sleep(0.05)
+        except ProcessLookupError:
+            break
+    env_php = dict(os.environ)
+    env_php["ORBIT_RUST_FAMILIES"] = ""
+    env_php["ORBIT_RUST_DIRECT_BROADCAST"] = "false"
+    with open(fixture / "http-switchback.log", "wb") as logf:
+        proc = subprocess.Popen(
+            ["php", "-S", "127.0.0.1:18431", "-t", "public", "public/index.php"],
+            env=env_php,
+            stdout=logf,
+            stderr=logf,
+        )
+    (fixture / "php.pid").write_text(str(proc.pid))
+    for _ in range(50):
+        try:
+            conn = HTTPConnection("127.0.0.1", 18431, timeout=1)
+            conn.request("GET", "/up")
+            if conn.getresponse().status == 200:
+                conn.close()
+                return
+            conn.close()
+        except OSError:
+            time.sleep(0.1)
+
+
+def stop_rust_listener(fixture):
+    rust_pid = int((fixture / "rust.pid").read_text().strip())
+    os.kill(rust_pid, signal.SIGTERM)
+    for _ in range(50):
+        try:
+            os.kill(rust_pid, 0)
+            time.sleep(0.05)
+        except ProcessLookupError:
+            break
+    if Path(os.environ["ORBIT_RUST_SOCKET"]).exists():
+        Path(os.environ["ORBIT_RUST_SOCKET"]).unlink(missing_ok=True)
+
+
+def run_cluster_router(bundle, fixture):
+    seed = json.loads((fixture / "seed.json").read_text())
+    cluster = seed["cluster_id"]
+    target = seed["target_id"]
+    target2 = seed["target2_id"]
+    owner = os.environ["PROOF_OWNER"]
+    results = {"owner": owner, "probes": {}, "caddies": {}}
+
+    # 1. Peer refusals & 404 on set and unset
+    for name, method, src, path, payload, cmd, status_exp, code_exp in [
+        ("set_unknown_peer", "PUT", "127.0.0.6", f"clusters/{cluster}/router/{target}", None, "cluster:router:set", 403, "peer.identity_unknown"),
+        ("set_inactive_peer", "PUT", "127.0.0.5", f"clusters/{cluster}/router/{target}", None, "cluster:router:set", 403, "peer.identity_unknown"),
+        ("set_no_access_peer", "PUT", "127.0.0.3", f"clusters/{cluster}/router/{target}", None, "cluster:router:set", 403, "node_access.required"),
+        ("set_missing_cluster", "PUT", "127.0.0.1", f"clusters/999999/router/{target}", None, "cluster:router:set", 404, "http.404"),
+        ("unset_unknown_peer", "DELETE", "127.0.0.6", f"clusters/{cluster}/router", {"force": True}, "cluster:router:unset", 403, "peer.identity_unknown"),
+        ("unset_no_access_peer", "DELETE", "127.0.0.3", f"clusters/{cluster}/router", {"force": True}, "cluster:router:unset", 403, "node_access.required"),
+    ]:
+        before = observe(bundle, "cluster_router")
+        rid = str(uuid.uuid4())
+        st, body = http_req(method, path, payload, req_id=rid, source=src)
+        require((st, body.get("error", {}).get("code")) == (status_exp, code_exp), f"{name}: got {st} {body}")
+        after = observe(bundle, "cluster_router")
+        check_one_activity(before, after, cmd, code_exp, rid)
+        results["probes"][name] = {"status": st, "code": code_exp}
+
+    # 2. Validation refusal on unset (missing force and force=false)
+    for name, payload in [("unset_missing_force", {}), ("unset_false_force", {"force": False})]:
+        before = observe(bundle, "cluster_router")
+        rid = str(uuid.uuid4())
+        st, body = http_req("DELETE", f"clusters/{cluster}/router", payload, req_id=rid)
+        require((st, body.get("error", {}).get("code")) == (422, "validation.failed"), f"{name}: got {st} {body}")
+        check_one_activity(before, observe(bundle, "cluster_router"), "cluster:router:unset", "validation.failed", rid)
+        results["probes"][name] = {"status": st, "code": "validation.failed"}
+
+    # 3. Initial cluster:router:set on target (which has ai-router extension site!)
+    before = observe(bundle, "cluster_router")
+    rid = str(uuid.uuid4())
+    st, body = http_req("PUT", f"clusters/{cluster}/router/{target}", {}, key="router-set-1", req_id=rid)
+    require(st == 202, f"router set failed: {st} {body}")
+    op_set1 = body["data"]
+    require(op_set1["kind"] == "cluster.router_set" and op_set1["status"] == "queued", f"bad op_set1: {op_set1}")
+    after = observe(bundle, "cluster_router")
+    check_one_activity(before, after, "cluster:router:set", None, rid)
+    op_row = next(o for o in after["operations"] if o["id"] == op_set1["id"])
+    caddy_after = op_row["caddies"].get(f"render:{target}:after")
+    require(caddy_after is not None and "ai-router.orbit" in caddy_after["content"], f"missing ai-router in router set caddy: {op_row['caddies'].keys()}")
+    results["caddies"]["set1"] = op_row["caddies"]
+
+    # HTTP replay, MCP replay, and idempotency conflict
+    before_rep = observe(bundle, "cluster_router")
+    st, rep = http_req("PUT", f"clusters/{cluster}/router/{target}", {}, key="router-set-1")
+    require(st == 202 and rep["data"]["id"] == op_set1["id"], f"router set HTTP replay mismatch: {st} {rep}")
+    check_one_activity(before_rep, observe(bundle, "cluster_router"), "cluster:router:set")
+
+    before_mcp = observe(bundle, "cluster_router")
+    is_err, mcp_rep = mcp_call("cluster-router-set", {"cluster": cluster, "node": target, "Idempotency-Key": "router-set-1"})
+    require(not is_err and mcp_rep["operation"]["id"] == op_set1["id"], f"router set MCP replay mismatch: {is_err} {mcp_rep}")
+    check_one_activity(before_mcp, observe(bundle, "cluster_router"), "cluster:router:set")
+
+    before_conf = observe(bundle, "cluster_router")
+    st, conf = http_req("PUT", f"clusters/{cluster}/router/{target2}", {}, key="router-set-1")
+    require((st, conf.get("error", {}).get("code")) == (409, "operation.idempotency_conflict"), f"router conflict expected: {st} {conf}")
+    check_one_activity(before_conf, observe(bundle, "cluster_router"), "cluster:router:set", "operation.idempotency_conflict")
+
+    # Settle target as active router, then replace with target2!
+    subprocess.check_call(["php", str(bundle / "public-seed.php"), "settle-router", "cluster_router", str(op_set1["id"]), str(cluster), str(target)])
+
+    before = observe(bundle, "cluster_router")
+    rid = str(uuid.uuid4())
+    st, body = http_req("PUT", f"clusters/{cluster}/router/{target2}", None, key="router-set-2", req_id=rid)
+    require(st == 202, f"router replace failed: {st} {body}")
+    op_set2 = body["data"]
+    require(op_set2["kind"] == "cluster.router_set" and op_set2["status"] == "queued", f"bad op_set2: {op_set2}")
+    after = observe(bundle, "cluster_router")
+    check_one_activity(before, after, "cluster:router:set", None, rid)
+    op_row2 = next(o for o in after["operations"] if o["id"] == op_set2["id"])
+    require(f"render:{target}:after" in op_row2["caddies"] and "ai-router.orbit" in op_row2["caddies"][f"render:{target}:after"]["content"], f"missing ai-router on old router in replace: {op_row2['caddies'].keys()}")
+    results["caddies"]["set2"] = op_row2["caddies"]
+
+    subprocess.check_call(["php", str(bundle / "public-seed.php"), "settle-router", "cluster_router", str(op_set2["id"]), str(cluster), str(target2)])
+
+    # 4. cluster:router:unset (HTTP + MCP replay)
+    before = observe(bundle, "cluster_router")
+    rid = str(uuid.uuid4())
+    st, body = http_req("DELETE", f"clusters/{cluster}/router", {"force": True}, key="router-unset-1", req_id=rid)
+    require(st == 202, f"router unset failed: {st} {body}")
+    op_unset = body["data"]
+    require(op_unset["kind"] == "cluster.router_unset", f"bad op_unset: {op_unset}")
+    after = observe(bundle, "cluster_router")
+    check_one_activity(before, after, "cluster:router:unset", None, rid)
+    op_unset_row = next(o for o in after["operations"] if o["id"] == op_unset["id"])
+    results["caddies"]["unset"] = op_unset_row["caddies"]
+
+    before_mcp = observe(bundle, "cluster_router")
+    is_err, mcp_unset = mcp_call("cluster-router-unset", {"cluster": cluster, "force": True, "Idempotency-Key": "router-unset-1"})
+    require(not is_err and mcp_unset["operation"]["id"] == op_unset["id"], f"router unset MCP replay mismatch: {is_err} {mcp_unset}")
+    check_one_activity(before_mcp, observe(bundle, "cluster_router"), "cluster:router:unset")
+
+    time.sleep(1.5)
+    pre_outage_obs = observe(bundle, "cluster_router")
+    results["pre_outage_operations"] = [
+        {"kind": o["kind"], "status": o["status"], "sequence": o["sequence"], "target_type": o["target_type"], "target_id": o["target_id"]}
+        for o in pre_outage_obs["operations"]
+    ]
+    results["pre_outage_activities"] = [
+        {"command": a["command"], "status": a["status"], "error_code": a["error_code"], "caller_node_id": a["caller_node_id"], "target_node_id": a["target_node_id"]}
+        for a in pre_outage_obs["activities"]
+    ]
+    results["reverb_frames"] = read_reverb(fixture)
+
+    # 5. Rust-down 503 + 1 Activity, and switchback to PHP
+    if owner == "rust":
+        stop_rust_listener(fixture)
+        before_down = observe(bundle, "cluster_router")
+        rid_down = str(uuid.uuid4())
+        st, down = http_req("DELETE", f"clusters/{cluster}/router", {"force": True}, req_id=rid_down)
+        require((st, down.get("error", {}).get("code")) == (503, "cluster.gateway_unavailable"), f"Expected 503 when Rust down, got {st} {down}")
+        after_down = observe(bundle, "cluster_router")
+        check_one_activity(before_down, after_down, "cluster:router:unset", "cluster.gateway_unavailable", rid_down)
+        require(len(after_down["operations"]) == len(before_down["operations"]), "503 created an Operation")
+        results["rust_down_503"] = True
+
+        switchback_php(fixture)
+        before_sb = observe(bundle, "cluster_router")
+        st, sb_rep = http_req("DELETE", f"clusters/{cluster}/router", {"force": True}, key="router-unset-1")
+        require(st == 202 and sb_rep["data"]["id"] == op_unset["id"], f"Switchback replay mismatch: {st} {sb_rep}")
+        check_one_activity(before_sb, observe(bundle, "cluster_router"), "cluster:router:unset")
+
+        before_fresh = observe(bundle, "cluster_router")
+        rid_fresh = str(uuid.uuid4())
+        st, fresh = http_req("PUT", f"clusters/{cluster}/router/{target}", None, key="router-switchback-fresh", req_id=rid_fresh)
+        require(st == 202 and fresh["data"]["kind"] == "cluster.router_set", f"Switchback fresh write failed: {st} {fresh}")
+        check_one_activity(before_fresh, observe(bundle, "cluster_router"), "cluster:router:set", None, rid_fresh)
+        results["switchback_to_php"] = True
+
+    print(json.dumps(results, sort_keys=True))
+
+
 def normalize_frames(frames):
     out = []
     for frame in frames:
@@ -389,6 +572,8 @@ def main():
         suite, bundle, fixture = sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4])
         if suite == "node_roles":
             run_node_roles(bundle, fixture)
+        elif suite == "cluster_router":
+            run_cluster_router(bundle, fixture)
         else:
             raise SystemExit(f"Unknown suite: {suite}")
     elif cmd == "compare":

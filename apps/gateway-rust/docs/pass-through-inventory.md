@@ -241,8 +241,8 @@ Rust's `gateway_config::enabled_families` parses the switch. The managed router 
 
 | Public endpoint | Family | Current mechanism | PHP work for Rust to take over | Existing Rust and remaining work | Size |
 | --- | --- | --- | --- | --- | --- |
-| `PUT /api/v1/clusters/{cluster}/router/{node}` | clusters | PHP admission → worker/provider | Cluster peers and target, router/DNS admission checks and state capture | Rust router worker or guarded Unix writer | L |
-| `DELETE /api/v1/clusters/{cluster}/router` | clusters | PHP admission → worker/provider | Cluster peers and target, router/DNS admission checks and state capture | Rust router worker or guarded Unix writer | L |
+| `PUT /api/v1/clusters/{cluster}/router/{node}` | cluster | Public pass-through when `cluster` is enabled | Cluster peers and target, router/DNS admission checks and state capture | Paired HTTP, MCP, Reverb and byte-identical Caddy proof (with extension sites kept) | L |
+| `DELETE /api/v1/clusters/{cluster}/router` | cluster | Public pass-through when `cluster` is enabled | Cluster peers and target, router/DNS admission checks and state capture | Paired HTTP, MCP, Reverb and byte-identical Caddy proof (with extension sites kept) | L |
 
 ### Family route coverage gaps
 

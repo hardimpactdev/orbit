@@ -80,7 +80,6 @@ nested "set -eu
         echo '=== php.err ===' >&2; cat php.err >&2 || true
         echo '=== rust.err ===' >&2; cat rust.err >&2 || true
         echo '=== compare.err ===' >&2; cat compare.err >&2 || true
-        python3 -c 'import json, pathlib; r = json.loads(pathlib.Path("run.json").read_text()); print(json.dumps([{"job": j["name"], "status": j["status"], "steps": [{"name": s["name"], "status": s["status"], "stdout": s.get("outputs", {}).get("stdout"), "assert": s.get("assertResult")} for s in j["steps"]]} for j in r.get("jobs", [])], indent=2))' >&2 || true
         exit 1
     fi
     python3 -c '

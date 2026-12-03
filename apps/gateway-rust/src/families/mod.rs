@@ -4,7 +4,7 @@ use std::pin::Pin;
 use laravel::routing::Routing;
 use serde_json::Value;
 
-mod cluster;
+pub(crate) mod cluster;
 pub(crate) mod conn_tasks;
 pub(crate) mod core_ops;
 pub(crate) mod database;
@@ -17,6 +17,7 @@ mod receipt_plan;
 mod tool;
 
 pub(crate) fn register(routing: &mut Routing) {
+    cluster::register(routing);
     core_ops::register(routing);
     database::register(routing);
     conn_tasks::register(routing);

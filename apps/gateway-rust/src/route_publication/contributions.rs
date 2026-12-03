@@ -7,14 +7,14 @@ use tokio::io::AsyncReadExt as _;
 use super::{CaddyListener, CaddySite};
 use crate::route_engine::invalid;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Contributions {
     node_id: i64,
     sites: Vec<Site>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Site {
     source: String,
@@ -28,7 +28,7 @@ struct Site {
     client: Option<Ipv4Addr>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Listener {
     Public,

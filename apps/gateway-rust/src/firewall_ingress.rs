@@ -325,6 +325,8 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
         && public_database_connection_write(request.method(), path);
     let public_node_roles = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
         && public_node_role_route(request.method(), path);
+    let public_cluster_router = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
+        && public_cluster_router_route(request.method(), path);
     let public_analytics_metrics = request.method() == laravel::axum::http::Method::POST
         && matches!(
             path,
@@ -378,6 +380,7 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
         && !public_vault
         && !public_database_connection
         && !public_node_roles
+        && !public_cluster_router
         && !public_tool
         && !public_release
     {
@@ -476,6 +479,25 @@ fn public_node_role_route(method: &axum::http::Method, path: &str) -> bool {
         axum::http::Method::DELETE => tail
             .strip_prefix("roles/")
             .is_some_and(|role| !role.is_empty() && !role.contains('/')),
+        _ => false,
+    }
+}
+
+fn public_cluster_router_route(method: &axum::http::Method, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/clusters/") else {
+        return false;
+    };
+    let Some((cluster, tail)) = rest.split_once('/') else {
+        return false;
+    };
+    if cluster.is_empty() || !cluster.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    match *method {
+        axum::http::Method::PUT => tail
+            .strip_prefix("router/")
+            .is_some_and(|node| !node.is_empty() && node.bytes().all(|b| b.is_ascii_digit())),
+        axum::http::Method::DELETE => tail == "router",
         _ => false,
     }
 }

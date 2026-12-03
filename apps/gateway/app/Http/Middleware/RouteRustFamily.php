@@ -87,6 +87,7 @@ final readonly class RouteRustFamily
             'database:server:update' => ['database_server', 'database_server.close'],
         ],
         'DELETE' => [
+            'cluster:router:unset' => ['cluster', 'cluster.router_unset'],
             'database:destroy' => ['database', 'database.destroy'],
             'database:server:destroy' => ['database_server', 'database_server.destroy'],
             'node:role:remove' => ['node_roles', 'node.role_remove'],
@@ -94,6 +95,7 @@ final readonly class RouteRustFamily
             'vault:destroy' => ['vault', 'vault.teardown'],
         ],
         'PUT' => [
+            'cluster:router:set' => ['cluster', 'cluster.router_set'],
             'vault:setup' => ['vault', 'vault.setup'],
         ],
     ];

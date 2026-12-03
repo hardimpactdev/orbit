@@ -60,8 +60,8 @@ if ($action === 'seed-reverb') {
     exit(0);
 }
 
-if ($action === 'seed' && $suite === 'node_roles') {
-    $cluster = Cluster::query()->create(['name' => 'demo', 'state' => 'active']);
+if ($action === 'seed' && in_array($suite, ['node_roles', 'cluster_router'], true)) {
+    $cluster = Cluster::query()->create(['name' => 'demo', 'state' => $suite === 'cluster_router' ? 'inactive' : 'active']);
     $make = static fn (string $name, string $ip, ?int $clusterId = null, string $status = 'active', ?string $lan = null): Node => Node::withoutEvents(
         static fn (): Node => Node::query()->create([
             'name' => $name,
@@ -115,6 +115,25 @@ if ($action === 'seed' && $suite === 'node_roles') {
     exit(0);
 }
 
+if ($action === 'settle-router' && $suite === 'cluster_router') {
+    $opId = (int) $argv[3];
+    $clusterId = (int) $argv[4];
+    $nodeId = (int) $argv[5];
+    DB::table('operations')->where('id', $opId)->update([
+        'status' => 'succeeded',
+        'lock_key' => null,
+        'updated_at' => now(),
+    ]);
+    DB::table('route_publication_holds')->where('operation_id', $opId)->delete();
+    DB::table('node_roles')->where('cluster_id', $clusterId)->where('role', 'router')->where('node_id', '!=', $nodeId)->delete();
+    DB::table('node_roles')->where('cluster_id', $clusterId)->where('role', 'router')->where('node_id', $nodeId)->update([
+        'status' => 'active',
+        'node_untouched' => 0,
+        'updated_at' => now(),
+    ]);
+    exit(0);
+}
+
 if ($action === 'settle-role' && $suite === 'node_roles') {
     $opId = (int) $argv[3];
     $nodeId = (int) $argv[4];
@@ -158,6 +177,37 @@ if ($action === 'observe') {
         $extract($input['intent']['publications'] ?? null, 'intent');
         $extract($input['intent']['ingress']['publications'] ?? null, 'ingress');
         $extract($input['intent']['source']['publications'] ?? null, 'source');
+        if (is_array($input['renders'] ?? null)) {
+            foreach ($input['renders'] as $nodeKey => $renderRow) {
+                if (! is_array($renderRow)) {
+                    continue;
+                }
+                foreach (['before' => 'before', 'prepared' => 'prepared', 'caddy' => 'after'] as $field => $label) {
+                    if (is_string($renderRow[$field] ?? null)) {
+                        $caddies["render:{$nodeKey}:{$label}"] = [
+                            'sha256' => hash('sha256', $renderRow[$field]),
+                            'content' => $renderRow[$field],
+                        ];
+                    }
+                }
+            }
+        }
+        if (is_array($input['cluster_router_plan'] ?? null)) {
+            foreach (['publish', 'retire', 'restore'] as $phase) {
+                $entries = $input['cluster_router_plan'][$phase]['caddy'] ?? null;
+                if (! is_array($entries)) {
+                    continue;
+                }
+                foreach ($entries as $entry) {
+                    if (is_array($entry) && is_string($entry['content'] ?? null)) {
+                        $caddies["plan:{$phase}:{$entry['node_id']}"] = [
+                            'sha256' => hash('sha256', $entry['content']),
+                            'content' => $entry['content'],
+                        ];
+                    }
+                }
+            }
+        }
 
         return [
             'id' => $op->id,
