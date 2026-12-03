@@ -743,6 +743,7 @@ mod tests {
         report_with_transient(families, false)
     }
 
+    #[expect(clippy::fn_params_excessive_bools, reason = "The fixture selects whether the transient runtime probe succeeds")]
     fn report_with_transient(families: &str, transient_ready: bool) -> serde_json::Value {
         use orbit_executor_core::action::Enabled;
         use orbit_executor_core::caller::Policy;
