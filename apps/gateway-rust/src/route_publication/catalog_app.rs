@@ -21,6 +21,7 @@ struct StoredRoute {
     transition_node_id: Option<i64>,
     transition_cluster_id: Option<i64>,
     replaces_route_id: Option<i64>,
+    replaced_by_route_id: Option<i64>,
     cluster_active: bool,
     has_live_removal: bool,
 }
@@ -58,7 +59,7 @@ pub(super) async fn capture(
     let stored = tx
         .query(
             "select r.id,r.domain,r.status,r.publication,r.replacement_step,r.node_id,r.cluster_id,
-            r.transition_node_id,r.transition_cluster_id,r.replaces_route_id,
+            r.transition_node_id,r.transition_cluster_id,r.replaces_route_id,r.replaced_by_route_id,
             coalesce(c.state='active',0) as cluster_active,
             exists(select 1 from instance_removal_members m where m.route_id=r.id
                 and m.row_deleted_at is null and m.abandoned_at is null) as has_live_removal
@@ -68,11 +69,17 @@ pub(super) async fn capture(
         .select_one_as::<StoredRoute>()
         .await?
         .ok_or_else(unsupported)?;
-    let handover = stored.transition_node_id.is_some()
+    let supported_status = match stored.status.as_str() {
+        "active" | "activating" => true,
+        "pending" => stored.replaces_route_id.is_some(),
+        "retiring" => stored.replaced_by_route_id.is_some(),
+        _ => false,
+    };
+    if !supported_status
+        || stored.has_live_removal
+        || stored.transition_node_id.is_some()
         || stored.transition_cluster_id.is_some()
-        || !(matches!(stored.status.as_str(), "active" | "activating" | "retiring")
-            || (stored.status == "pending" && stored.replaces_route_id.is_some()));
-    if handover {
+    {
         return Err(unsupported());
     }
     project(tx, stored, node).await

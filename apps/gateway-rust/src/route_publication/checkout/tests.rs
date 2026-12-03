@@ -251,6 +251,8 @@ async fn pending_replacement_serves_each_certificate_only_after_its_checkpoint()
                 assert_eq!(candidate.map(|site|site.certificate_scope.as_deref()), staged.then_some(Some(scope)), "{step}");
             }
         }
+        tx.query("insert into instance_removal_members values (7,2,null,null)").statement().await?;
+        assert!(capture(tx,2).await.is_err());
         Ok(())
     }).await
 }
