@@ -1,16 +1,18 @@
 //! Existing host checkout repair with only environment protection selected.
-use orbit_nats::machine::{NodeCapabilities, Outcome};
+use orbit_nats::machine::Outcome;
 use serde_json::{Value, json};
 
 use super::node_steps::{RESEND, Step, send};
 use super::{claim, end, gateway_db, incompatible, load, timestamp};
-use crate::engine::{node_report, now_ms};
+use crate::engine::now_ms;
 use crate::families::EngineHandler;
+use crate::families::instance::admission::{
+    registration_protection_available, registration_protection_order,
+};
 
 const KIND: &str = "instance.register";
 const PLAN: &str = "instance.register.protect_environment";
 const ACTION: &str = "file.ensure";
-const FEATURE: &str = "file.ensure_metadata";
 const STEP: &str = "protect-environment";
 const LABEL: &str = "Protect the .env";
 const ERROR: &str = "instance.environment_protection_failed";
@@ -22,38 +24,6 @@ pub(super) const HANDLER: EngineHandler = EngineHandler {
     on_receipt: |node, line| Box::pin(receipt(node, line)),
 };
 
-fn metadata_order(input: &Value) -> Option<Value> {
-    let path = input["application"].as_str()?;
-    let checkout = input["checkout"].as_str()?;
-    let user = input["user"].as_str()?;
-    if input["protect_environment"] != true
-        || input["run_setup"] != false
-        || !input.get("setup").is_some_and(Value::is_null)
-        || !input["members"].as_array().is_some_and(Vec::is_empty)
-        || !input.get("route_id").is_some_and(Value::is_null)
-        || !input["route_create"].is_null()
-        || input["facts"]["registered"] != true
-        || !(path == checkout
-            || path
-                .strip_prefix(checkout)
-                .is_some_and(|suffix| suffix.starts_with('/')))
-        || !path.strip_prefix('/').is_some_and(|path| {
-            path.split('/').all(|part| {
-                !matches!(part, "" | "." | "..")
-                    && part
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
-            })
-        })
-    {
-        return None;
-    }
-    Some(json!({
-        "state": "metadata", "path": format!("{path}/.env"),
-        "owner": {"user": user, "group": "orbit-env", "mode": "0640"}
-    }))
-}
-
 async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
     let db = gateway_db()?;
     let mut tx = db.begin().await?;
@@ -63,18 +33,13 @@ async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
     if !state["engine"]["finished_ms"].is_null() {
         return Ok(());
     }
-    let order = metadata_order(&input).ok_or_else(incompatible)?;
+    let order = registration_protection_order(&input).ok_or_else(incompatible)?;
     if row.triggered_by.as_deref() != Some("operator") {
         return Err(incompatible());
     }
     if row.status == "queued" {
         tx.rollback().await?;
-        let report: NodeCapabilities =
-            serde_json::from_value(node_report(row.node_id).await?).map_err(|_| incompatible())?;
-        if !report.actions.iter().any(|name| name == ACTION)
-            || !report.node_targets.iter().any(|name| name == ACTION)
-            || !report.features.iter().any(|name| name == FEATURE)
-        {
+        if !registration_protection_available(row.node_id).await? {
             return Err(incompatible());
         }
         let mut tx = db.begin().await?;
@@ -222,7 +187,7 @@ mod tests {
             "route_id":null,"facts":{"registered":true},"checkout":"/srv/checkout",
             "application":"/srv/checkout/public","user":"orbit"});
         assert_eq!(
-            metadata_order(&input).unwrap()["path"],
+            registration_protection_order(&input).unwrap()["path"],
             "/srv/checkout/public/.env"
         );
         for (field, invalid) in [
@@ -234,7 +199,7 @@ mod tests {
         ] {
             let mut changed = input.clone();
             changed[field] = invalid;
-            assert!(metadata_order(&changed).is_none());
+            assert!(registration_protection_order(&changed).is_none());
         }
     }
 }
