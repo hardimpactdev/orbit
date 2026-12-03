@@ -409,6 +409,7 @@ async fn public_listener_refuses_unparseable_input_before_admission() {
         ("application/json", br#"{"port":"#),
         ("application/json", b"42"),
         ("application/x-www-form-urlencoded", &[0xff]),
+        ("application/x-www-form-urlencoded", b"port=%ff"),
     ] {
         assert_refused_input(ALLOW, media, body).await;
     }
