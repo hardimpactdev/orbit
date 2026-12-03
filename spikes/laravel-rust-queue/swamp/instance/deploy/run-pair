@@ -37,26 +37,28 @@ run() (
         local status=$?
         trap - EXIT
         if [[ $status != 0 && $gateway_made == true ]]; then
-            orbit sh -c '
-                cd "$1"; cat stage 2>/dev/null || true
-                if test -s runtime-before; then cat runtime-before; fi
-                if test -s terminal.json; then
-                    python3 -c "import json; row=json.load(open(\"terminal.json\"))[\"data\"]; print({k:row.get(k) for k in (\"status\",\"error_code\",\"failed_step\")})"
-                elif test -s accepted.json; then
-                    python3 -c "import json; print(json.load(open(\"accepted.json\")).get(\"error\",{}).get(\"code\"))"
-                fi
-                python3 -c "
+            orbit python3 - "$base" <<'PY_DIAGNOSTICS' >&2 || :
+import json, re, sys
 from pathlib import Path
-import re
+
+base = Path(sys.argv[1])
+stage = base / "stage"
+if stage.exists():
+    print(stage.read_text().strip())
+result = base / "terminal.json"
+if result.exists():
+    row = json.loads(result.read_text())["data"]
+    print({key: row.get(key) for key in ("status", "error_code", "failed_step")})
+elif (base / "accepted.json").exists():
+    print(json.loads((base / "accepted.json").read_text()).get("error", {}).get("code"))
 known = re.compile(r"engine[.][a-z_]+|authorization violation|thread pool|permission denied|address already in use|connection refused|not found|database is locked|database schema|private Gateway listener|version .{0,6}GLIBC_[0-9.]+|unhandled|error while loading shared libraries", re.I)
 for name in ("runtime.log", "provision.log", "rust.log", "nats.log", "consumer.log", "swamp.log", "swamp-worker.log", "queue.log"):
-    file = Path(name)
+    file = base / name
     if file.exists():
         observed = sorted({match.group(0) for match in known.finditer(file.read_text(errors="replace"))})
         if observed:
             print(name, observed)
-"
-            ' _ "$base" >&2 || :
+PY_DIAGNOSTICS
         fi
         if [[ $node_made == true ]]; then
             if [[ $(node systemctl show -p LoadState --value "$executor") != not-found ]]; then

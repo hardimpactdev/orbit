@@ -142,7 +142,7 @@ case "$phase" in
         stage admission
         id=$(python3 -c 'import json; print(json.load(open("checkout.json"))["id"])')
         date +%s%3N >accepted.ms
-        status=$(api -X POST -H "Idempotency-Key: $fixture" -o accepted.json -w '%{http_code}' \
+        status=$(api -X POST -H "Idempotency-Key: $fixture" -H 'Content-Type: application/json' --data '{}' -o accepted.json -w '%{http_code}' \
             "http://10.45.0.1:18431/api/v1/instances/$id/deploy")
         [[ $status == 202 ]]
         op=$(python3 -c 'import json; row=json.load(open("accepted.json"))["data"]; assert row["kind"]=="instance.deploy"; print(row["id"])')
