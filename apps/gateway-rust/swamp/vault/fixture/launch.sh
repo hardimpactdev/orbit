@@ -38,11 +38,11 @@ install -d -o orbit -g orbit -m 0755 /run/orbit
 mount -t tmpfs -o mode=0755 vault-ca /usr/local/share/ca-certificates
 ip link set lo up
 sysctl -qw net.ipv4.ip_unprivileged_port_start=0
-printf '127.0.0.1 localhost swamp.orbit vault-proof.orbit\n::1 localhost\n' >"$base/hosts"
+printf '127.0.0.1 localhost swamp.orbit vault-proof.orbit reverb.orbit\n::1 localhost\n' >"$base/hosts"
 chmod 644 "$base/hosts"
 mount --bind "$base/hosts" /etc/hosts
 runuser -u orbit -- openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=vault-proof.orbit \
-    -addext 'subjectAltName=DNS:vault-proof.orbit,DNS:swamp.orbit,IP:127.0.0.2' -out "$base/root.pem" -keyout "$base/tls.key" >"$base/tls.log" 2>&1
+    -addext 'subjectAltName=DNS:vault-proof.orbit,DNS:swamp.orbit,DNS:reverb.orbit,IP:127.0.0.2' -out "$base/root.pem" -keyout "$base/tls.key" >"$base/tls.log" 2>&1
 install -m 0644 "$base/root.pem" /usr/local/share/ca-certificates/orbit-root.crt
 exec runuser -u orbit -- env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
     HOME=/home/orbit SWAMP_HOME="$base/swamp" SWAMP_CONFIG_DIR="$base/config" SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key \

@@ -114,23 +114,100 @@ function readInventory(string $base, string $collectionName, #[SensitiveParamete
 }
 
 
+/** @param list<int> $ids
+ * @param list<string> $secrets
+ * @return list<array<string,mixed>>
+ */
+function reverbObservations(string $base, array $ids, #[SensitiveParameter] array $secrets): array
+{
+    $capture = "$base/reverb-capture/frames.jsonl";
+    $operations = Operation::query()->whereKey($ids)->get()->keyBy('id');
+    $requests = [];
+    foreach ($ids as $index => $id) {
+        $requests[$operations[$id]->request_id] = $index + 1;
+    }
+    $indices = array_flip($ids);
+    for ($attempt = 0; $attempt < 50; $attempt++) {
+        $records = [];
+        foreach (is_file($capture) ? file($capture, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) : [] as $line) {
+            $frame = json_decode($line, true);
+            if (($frame['channel'] ?? null) !== 'private-orbit') {
+                continue;
+            }
+            $notice = json_decode($frame['data'], true, flags: JSON_THROW_ON_ERROR);
+            $data = $notice['data'];
+            $type = $notice['type'];
+            if (str_starts_with($type, 'operation.') && isset($indices[$notice['id']])) {
+                $index = $indices[$notice['id']] + 1;
+                if ($type === 'operation.updated') {
+                    if ($data['status'] !== 'succeeded') {
+                        continue;
+                    }
+                    $data['sequence'] = 'terminal';
+                }
+            } elseif (str_starts_with($type, 'activity.') && isset($requests[$data['request_id']])) {
+                $index = $requests[$data['request_id']];
+                $data['request_id'] = $index;
+                $data['occurred_at'] = 'timestamp';
+                if ($data['duration_ms'] !== null) {
+                    $data['duration_ms'] = 0;
+                }
+            } else {
+                continue;
+            }
+            foreach ($secrets as $secret) {
+                verify(! str_contains($frame['data'], $secret), 'reverb-credential-redaction');
+            }
+            $data['id'] = $index;
+            $records[$type.':'.$index][] = $data;
+        }
+        if (count($records) === 4 * count($ids)) {
+            break;
+        }
+        usleep(100_000);
+    }
+    verify(count($records) === 4 * count($ids), 'reverb-created-terminal-and-activity');
+    ksort($records);
+    foreach ($records as $events) {
+        verify(count($events) === 1, 'reverb-exactly-once');
+    }
+
+    return array_map(static fn (array $events): array => $events[0], $records);
+}
+
 try {
     $base = realpath($argv[1] ?? '');
     $owner = $argv[2] ?? '';
     verify(is_string($base) && str_starts_with($base, '/home/orbit/') && getenv('DB_DATABASE') === "$base/gateway.sqlite"
-        && in_array($owner, ['stock-php', 'rust', 'seed'], true), 'disposable-store');
+        && in_array($owner, ['stock-php', 'rust', 'seed', 'heartbeat'], true), 'disposable-store');
     require 'vendor/autoload.php';
     $app = require 'bootstrap/app.php';
     $app->make(Kernel::class)->bootstrap();
+    if ($owner === 'heartbeat') {
+        App\Models\WebSocketRuntime::query()->update(['reported_at' => now()]);
+        exit;
+    }
     if ($owner === 'seed') {
         $gateway = Node::withoutEvents(fn (): Node => Node::query()->create([
             'name' => 'gateway', 'wireguard_ip' => '127.0.0.1', 'status' => 'active', 'platform' => 'linux',
             'architecture' => 'x86_64', 'public_ssh_host' => '127.0.0.1', 'user' => 'orbit',
         ]));
-        foreach (['gateway', 'swamp', 'vpn'] as $role) {
+        foreach (['gateway', 'swamp', 'vpn', 'websocket'] as $role) {
             $gateway->roles()->create(['role' => $role, 'status' => 'active']);
         }
         app(ExtensionStore::class)->set('vault', true);
+        (new App\Infrastructure\WebSocket\WebSocketDnsTarget)->markServing($gateway->id);
+        $reverb = (new App\Domain\WebSocket\WebSocketAppIssuer)->issue(App\Models\WebSocketApp::GatewayName);
+        App\Models\WebSocketRuntime::query()->create([
+            'id' => (string) Illuminate\Support\Str::uuid(), 'node_id' => $gateway->id, 'slot' => 'default',
+            'registry_token' => Illuminate\Support\Str::random(64), 'required' => true,
+            'boot_id' => (string) Illuminate\Support\Str::uuid(),
+            'epoch' => (new App\Domain\WebSocket\WebSocketRegistry)->version()['epoch'],
+            'applied_revision' => 1, 'state' => 'serving', 'reported_at' => now(),
+        ]);
+        foreach (['ID' => $reverb->app_id, 'KEY' => $reverb->key, 'SECRET' => $reverb->secret] as $name => $value) {
+            echo 'REVERB_APP_'.$name.'='.escapeshellarg($value).PHP_EOL;
+        }
         exit;
     }
     $gateway = Node::query()->where('name', 'gateway')->where('wireguard_ip', '127.0.0.1')->sole();
@@ -240,13 +317,15 @@ try {
     verify(mcpOperationId($base, 'vault-destroy', 'vault-retain', ['keep_items' => true]) === $retainId,
         'retain-idempotency');
 
-    foreach ([$account['client_secret'], $account['master_password'], $password, $rotation, $adoptedPassword] as $private) {
+    $secrets = [$account['client_secret'], $account['master_password'], $password, $rotation, $adoptedPassword];
+    foreach ($secrets as $private) {
         foreach ([$setup, $settledSetup, $sync, $settledSync, $edit, $settledEdit, $replace, $settledReplace, $adopt, $settledAdopt, $delete, $settledDelete] as $response) {
             verify(! str_contains($response->body(), $private), 'no-private-result-fields');
         }
     }
     verify(! Operation::query()->where('lock_key', 'vault:'.$gateway->id)->exists()
         && ! Setting::query()->where('key', 'like', 'vault.operation.%')->exists(), 'vault-fence-released');
+    $broadcasts = reverbObservations($base, [$setupId, $syncId, $removeId, $retainId], $secrets);
     bw($base, ['logout'], $observer);
     echo json_encode(['owner' => $owner, 'setup_run' => Operation::query()->findOrFail($setupId)->state['swamp_run_id'],
         'sync_run' => Operation::query()->findOrFail($syncId)->state['swamp_run_id'], 'setup' => 'configured', 'sync' => 'synced',
@@ -255,7 +334,7 @@ try {
         'adopt_run' => Operation::query()->findOrFail($adoptId)->state['swamp_run_id'], 'adopted_kept_marker' => true,
         'delete_run' => Operation::query()->findOrFail($deleteId)->state['swamp_run_id'], 'deleted_existing_cipher' => true,
         'probe_leftovers' => 0, 'verified_database_items' => 1, 'released' => true,
-        'multi_item_reconciliation' => true, 'teardown_deleted' => true, 'teardown_retained' => true], JSON_THROW_ON_ERROR).PHP_EOL;
+        'multi_item_reconciliation' => true, 'teardown_deleted' => true, 'teardown_retained' => true, 'broadcasts' => $broadcasts], JSON_THROW_ON_ERROR).PHP_EOL;
 } catch (VaultFixtureFailure $failure) {
     fwrite(STDERR, 'vault fixture: '.$failure->getMessage().PHP_EOL);
     exit(1);

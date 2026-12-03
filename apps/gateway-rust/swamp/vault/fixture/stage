@@ -39,6 +39,19 @@ stage() {
 for item in adapter launch.sh runtime.sh observe.php seed.mjs; do stage "$here/$item" "$item"; done
 spike="$root/apps/gateway-rust"
 stage "$spike/swamp/fixture/tls-front.php" tls-front.php
+stage "$spike/swamp/broadcast-parity/subscriber.php" subscriber.php
+stage "$root/swamp/ansible/files/gateway-web/orbit-gateway-rust-start.php" broadcast-projector.php
+remote sh -ec '
+    src=$(readlink -f /opt/orbit/websocket)
+    dst="$1/bundle/reverb"
+    mkdir -p "$dst/bootstrap/cache"
+    for path in vendor artisan app config composer.lock routes; do
+        cp -a --reflink=auto "$src/$path" "$dst/"
+    done
+    cp "$src/bootstrap/app.php" "$dst/bootstrap/"
+    echo "<?php return [];" >"$dst/bootstrap/providers.php"
+    cp "$dst/vendor/laravel/reverb/config/reverb.php" "$dst/config/reverb.php"
+' _ "$base"
 stage "$(command -v node)" node
 stage "$assets/vaultwarden-bin" vaultwarden
 stage "$assets/libmariadb.so.3" libmariadb.so.3
@@ -140,7 +153,10 @@ for owner in ("stock-php", "rust"):
     for suffix in ("", "-failure"):
         path = base / "bundle" / f"{owner}{suffix}.json"
         if path.is_file():
-            print(json.dumps(json.loads(path.read_text())))
+            data = json.loads(path.read_text())
+        if "broadcasts" in data:
+            data["reverb_frames"] = len(data.pop("broadcasts"))
+        print(json.dumps(data))
 PYTHON
 cleanup
 trap - EXIT

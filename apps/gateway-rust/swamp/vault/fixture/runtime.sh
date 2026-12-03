@@ -53,6 +53,11 @@ https://swamp.orbit {
     tls $base/root.pem $base/tls.key
     reverse_proxy 127.0.0.1:9418
 }
+https://reverb.orbit {
+    bind 127.0.0.1
+    tls $base/root.pem $base/tls.key
+    reverse_proxy 127.0.0.1:18080
+}
 https://vault-proof.orbit {
     bind 127.0.0.1
     tls $base/root.pem $base/tls.key
@@ -89,7 +94,27 @@ export QUEUE_CONNECTION=gateway ORBIT_GATEWAY_QUEUE_DRIVER=database BROADCAST_CO
 export APP_KEY="base64:$(openssl rand -base64 32)"
 touch "$DB_DATABASE"
 php artisan migrate --force --no-interaction >"$base/migrate.log" 2>&1
-php "$base/observe.php" "$base" seed >"$base/seed.log" 2>&1
+php "$base/observe.php" "$base" seed >"$base/reverb.env" 2>"$base/seed.log"
+(
+    cd "$base/reverb"
+    set -a
+    source "$base/reverb.env"
+    set +a
+    export APP_CONFIG_CACHE="$base/reverb-config.php" APP_PACKAGES_CACHE="$base/reverb-packages.php"
+    export APP_SERVICES_CACHE="$base/reverb-services.php" LARAVEL_STORAGE_PATH="$base/reverb-storage" CACHE_STORE=array
+    mkdir -p "$LARAVEL_STORAGE_PATH/logs"
+    exec php artisan reverb:start --host=127.0.0.1 --port=18080
+) >"$base/reverb.log" 2>&1 &
+(
+    while sleep 15; do php "$base/observe.php" "$base" heartbeat; done
+) >"$base/reverb-heartbeat.log" 2>&1 &
+printf '%s' "$APP_KEY" >"$base/projector.key"
+cat >"$base/projector.php" <<'PHP'
+<?php
+putenv('APP_KEY='.file_get_contents(__DIR__.'/projector.key'));
+require __DIR__.'/broadcast-projector.php';
+PHP
+export ORBIT_RUST_BROADCAST_PROJECTOR="$base/projector.php" ORBIT_RUST_BROADCAST_PHP=php
 if [[ $owner == rust ]]; then
     export ORBIT_NATS_PORT=14222
     php -r '
@@ -125,4 +150,8 @@ fi
 php -S 127.0.0.2:18431 -t public public/index.php >"$base/http.log" 2>&1 &
 php artisan queue:work gateway --queue=operation-starts,operations --sleep=1 >"$base/queue.log" 2>&1 &
 timeout 15 bash -c 'until curl --noproxy "*" --cacert "$1/root.pem" -fs -o /dev/null https://127.0.0.2:18443/up; do sleep .3; done' _ "$base"
+mkdir "$base/reverb-capture"
+php "$base/subscriber.php" "$base/reverb-capture" http://127.0.0.2:18431 127.0.0.1 127.0.0.1 "$base/root.pem" 127.0.0.5 \
+    >"$base/subscriber.log" 2>&1 &
+timeout 20 bash -c 'until [[ -f "$1/subscribed-private-orbit" ]]; do sleep .2; done; test -f "$1/unauthorized-denied"' _ "$base/reverb-capture"
 php "$base/observe.php" "$base" "$owner"

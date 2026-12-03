@@ -11,7 +11,7 @@ case "$action" in
     prepare)
         mkdir -p "$bundle/runs"
         mkdir "$base"
-        for item in launch.sh runtime.sh observe.php seed.mjs tls-front.php stock-swamp grants nats worker node vaultwarden libmariadb.so.3 bitwarden; do
+        for item in launch.sh runtime.sh observe.php seed.mjs tls-front.php subscriber.php broadcast-projector.php reverb stock-swamp grants nats worker node vaultwarden libmariadb.so.3 bitwarden; do
             ln -s "$bundle/$item" "$base/$item"
         done
         ln -s "$bundle/$owner" "$base/source"
