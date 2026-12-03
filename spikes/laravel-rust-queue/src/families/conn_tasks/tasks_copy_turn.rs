@@ -119,7 +119,7 @@ async fn finish(
         "t3_thread_id":spec["thread_id"], "run_id":run,
         "provider_instance":spec["provider"], "model":spec["model"],
         "questions":[], "settled":[], "spent":[], "transcript":[], "usage":result["usage"],
-        "sealed_result":result["sealed_result"],
+        "sealed_result":result["sealed_result"], "receipts":{"delivery":null},
     });
     if let Some(thought_level) = thought_level(spec) {
         turn["thought_level"] = json!(thought_level);

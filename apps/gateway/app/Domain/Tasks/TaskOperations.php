@@ -54,7 +54,8 @@ final readonly class TaskOperations
 
             $admitted = $intent === null ? $input : $intent($group);
 
-            if ($kind === OperationKinds::TasksCopyTurn && ($target = app(RustTaskTurn::class)->select($admitted)) !== null) {
+            if ($kind === OperationKinds::TasksCopyTurn && ! $group->handoffs_gated
+                && ($target = app(RustTaskTurn::class)->select($admitted)) !== null) {
                 $operation = $this->start->execute($kind, OperationKinds::TaskGroupTarget, $group->id, ValidatedData::integer($admitted['node_id']), $admitted, $triggeredBy, $requestId,
                     lockKey: OperationStore::lockKey('instance', ValidatedData::integer($admitted['instance_id'])), start: false);
                 app(RustTaskTurn::class)->bind($operation, $target);
