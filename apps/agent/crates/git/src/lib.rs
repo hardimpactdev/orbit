@@ -90,6 +90,11 @@ impl Failure {
         }
     }
 
+    /// A temporary helper bind could not be changed under its verified guest identity.
+    pub fn from_guest_bind() -> Self {
+        Self::new("git.checkout_refused", "could not change the guarded rename helper device")
+    }
+
     fn unresolved(mut self) -> Self {
         self.unresolved = true;
         self
@@ -135,6 +140,7 @@ pub struct NodeSystem {
     blobs: PathBuf,
     /// The instance Git runs in, when the order names `at`.
     guest: Option<Guest>,
+    guest_bind: Option<GuestBind>,
     /// The order's budget: every call is stopped at it, with its whole process group (`git.read_timeout`).
     deadline: Option<Instant>,
     /// Settings an order adds to every call it makes, such as `core.excludesFile=<path>`; empty unless an option asks.
@@ -388,6 +394,9 @@ pub(crate) struct Ran {
     pub(crate) stderr: String,
 }
 
+/// Conditionally update the temporary read-only device for a verified guest.
+pub type GuestBind = fn(&serde_json::Value, &serde_json::Value) -> Result<u32, Failure>;
+
 impl NodeSystem {
     /// A system that reads blobs from this cache folder.
     #[must_use]
@@ -395,6 +404,7 @@ impl NodeSystem {
         Self {
             blobs: blobs.into(),
             guest: None,
+            guest_bind: None,
             deadline: None,
             settings: Vec::new(),
             home: None,
@@ -412,6 +422,13 @@ impl NodeSystem {
             #[cfg(test)]
             fail_at: None,
         }
+    }
+
+    /// Permit the fixed guarded-rename helper to mount its verified executable.
+    #[must_use]
+    pub fn with_guest_bind(mut self, bind: GuestBind) -> Self {
+        self.guest_bind = Some(bind);
+        self
     }
 
     /// The same system, stopped at `deadline`: every Git call, and any check that reads [`Self::within_budget`].
@@ -2442,6 +2459,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (8, "git.worktree.read", &["git.worktree.excludes_file"]),
         // `git.checkout` takes `detach`, and `add` or `remove` for one linked work tree.
         (8, "git.checkout", &["git.checkout.detach", "git.checkout.worktree"]),
+        (8, "git.checkout", &["git.checkout.guarded_rename"]),
         // `git.fetch` with `create` takes `layout: worktree` and makes a non-bare repository.
         (8, "git.fetch", &["git.fetch.init"]),
         // `git.config.ensure` takes `scope: file` and removes one key's values from that file.

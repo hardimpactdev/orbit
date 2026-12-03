@@ -70,7 +70,7 @@ pub use acl::acl_ensure;
 pub use acl_read::{acl_read, AclRead, AclRule};
 pub use api::NodeSystem;
 pub use config::config_ensure;
-pub use device::device_ensure;
+pub use device::{device_bind_guarded, device_ensure};
 pub use exec::{plain_path, Executed, Inner};
 pub use instance::instance_ensure;
 pub use list::{volume_list, Volume, VolumeList};

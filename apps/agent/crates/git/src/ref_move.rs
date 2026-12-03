@@ -1,14 +1,18 @@
+mod carrier;
 mod ref_locks;
+
+pub(super) use carrier::{invoke, GuardedRename};
 
 use ref_locks::{fd_path, folders, pin_directory, NativeLocks};
 use std::fs;
-use std::io::{self, Read as _};
+use std::io;
 use std::os::unix::fs::MetadataExt as _;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(test)]
 const MAX_FILE: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
@@ -43,15 +47,19 @@ fn read(tree: &Path, path: &str) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
-fn git(tree: &Path, args: &[&str]) -> io::Result<std::process::Output> {
-    Command::new(super::TIMEOUT)
+fn git(tree: &Path, args: &[&str], home: Option<&Path>) -> io::Result<std::process::Output> {
+    let mut command = Command::new(super::TIMEOUT);
+    if let Some(home) = home {
+        command.env_clear().env("HOME", home);
+    } else {
+        command.env_clear().env("GIT_CONFIG_GLOBAL", "/dev/null");
+    }
+    command
         .args([super::KILL, "10", super::GIT])
         .current_dir(tree)
-        .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("LC_ALL", "C")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args([
             "-c",
             "core.hooksPath=/dev/null",
@@ -162,6 +170,7 @@ fn rewrite_config(contents: &[u8], source: &str, destination: &str) -> io::Resul
                 "--get-regexp",
                 &format!("^{}\\.", source.replace('.', "\\.")),
             ],
+            None,
         )?;
         if candidates.status.code() == Some(1) {
             return Ok(contents.to_owned());
@@ -180,6 +189,7 @@ fn rewrite_config(contents: &[u8], source: &str, destination: &str) -> io::Resul
                 &source,
                 &format!("branch.{destination}"),
             ],
+            None,
         )?;
         if !candidates.status.success() {
             return Err(invalid("branch configuration could not be renamed"));
@@ -343,40 +353,35 @@ fn decode(mut data: &[u8], paths: &[String]) -> io::Result<Vec<Mutation>> {
     Ok(rows)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct RenameRequest {
-    tree: String,
-    sequence: String,
-    source: String,
-    destination: String,
-    oid: String,
+struct RenameRequest<'a> {
+    tree: &'a str,
+    sequence: &'a str,
+    source: &'a str,
+    destination: &'a str,
+    oid: &'a str,
 }
 
 /// Run a guarded branch move in the invoking non-root workspace account.
-pub fn guarded_branch_rename(input: impl io::Read) -> Result<(), &'static str> {
+pub fn guarded_branch_rename(input: &str) -> Result<bool, &'static str> {
     // SAFETY: these libc calls return the process's effective account IDs.
     if unsafe { libc::geteuid() == 0 || libc::getegid() == 0 } {
         return Err("guarded branch rename requires a non-root account");
     }
-    let mut bytes = Vec::new();
-    input
-        .take(4097)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "could not read guarded branch rename input")?;
-    if bytes.len() > 4096 {
+    if input.len() > 4096 {
         return Err("guarded branch rename input is too large");
     }
-    let request: RenameRequest =
-        serde_json::from_slice(&bytes).map_err(|_| "invalid guarded branch rename input")?;
+    let request: RenameRequest<'_> =
+        serde_json::from_str(input).map_err(|_| "invalid guarded branch rename input")?;
     let tree =
-        super::path(&request.tree, "tree").map_err(|_| "invalid guarded branch rename tree")?;
+        super::path(request.tree, "tree").map_err(|_| "invalid guarded branch rename tree")?;
     rename(
         &tree,
-        &request.sequence,
-        &request.source,
-        &request.destination,
-        &request.oid,
+        request.sequence,
+        request.source,
+        request.destination,
+        request.oid,
         None,
         |_| {},
     )
@@ -391,7 +396,7 @@ fn rename(
     oid: &str,
     ident: Option<&str>,
     after_publish: impl Fn(usize),
-) -> io::Result<()> {
+) -> io::Result<bool> {
     for name in [source, destination] {
         branch(name)?;
     }
@@ -407,7 +412,7 @@ fn rename(
             "native rename requires the ordinary standalone Git directory",
         ));
     }
-    let ref_format = git(&checkout_path, &["rev-parse", "--show-ref-format"])?;
+    let ref_format = git(&checkout_path, &["rev-parse", "--show-ref-format"], None)?;
     if !ref_format.status.success() || ref_format.stdout != b"files\n" {
         return Err(invalid("native rename requires the Git files backend"));
     }
@@ -415,7 +420,12 @@ fn rename(
     let ident = match ident {
         Some(ident) => ident,
         None => {
-            let output = git(&checkout_path, &["var", "GIT_COMMITTER_IDENT"])?;
+            let home = std::env::var_os("HOME");
+            let output = git(
+                &checkout_path,
+                &["var", "GIT_COMMITTER_IDENT"],
+                home.as_deref().map(Path::new),
+            )?;
             if !output.status.success() {
                 return Err(invalid("could not read Git committer identity"));
             }
@@ -458,7 +468,7 @@ fn rename(
             held.release(Path::new(&format!("{path}.lock")))?;
         }
         held.remove_record("resources")?;
-        return Ok(());
+        return Ok(false);
     }
 
     // Ordinary followers of Git's native locks cannot write any resource from capture through verification.
@@ -513,7 +523,7 @@ fn rename(
     if result.is_ok() {
         held.remove_record("resources")?;
     }
-    result
+    result.map(|()| true)
 }
 
 #[cfg(test)]
@@ -755,7 +765,10 @@ mod tests {
                 .success());
 
             let child = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "ref_move::tests::child_exits_during_typed_rename"])
+                .args([
+                    "--exact",
+                    "ref_move::tests::child_exits_during_typed_rename",
+                ])
                 .env("NATIVE_TYPED_CHILD", &candidate)
                 .env("NATIVE_TYPED_STEP", phase)
                 .output()

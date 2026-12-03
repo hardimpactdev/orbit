@@ -379,8 +379,9 @@ pub fn main(args: &[String]) -> i32 {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
         ["serve"] => serve(),
-        ["git-guarded-branch-rename"] =>
-            orbit_executor_git::guarded_branch_rename(io::stdin().lock()).map_err(str::to_owned),
+        ["git-guarded-branch-rename", input] => orbit_executor_git::guarded_branch_rename(input)
+            .map(|changed| println!("{}", u32::from(changed)))
+            .map_err(str::to_owned),
         ["relay"] => relay::relay(
             Path::new(SOCKET_PATH),
             io::stdin().lock(),
@@ -757,7 +758,9 @@ fn git<T: serde::Serialize>(
     order: &VerifiedOrder,
     primitive: fn(&orbit_executor_git::NodeSystem, &serde_json::Value) -> Result<T, orbit_executor_git::Failure>,
 ) -> Outcome {
-    let system = orbit_executor_git::NodeSystem::new(bus::BLOBS_PATH);
+    let system = orbit_executor_git::NodeSystem::new(bus::BLOBS_PATH).with_guest_bind(|order, guard| {
+        orbit_executor_incus::device_bind_guarded(order, guard).map_err(|_| orbit_executor_git::Failure::from_guest_bind())
+    });
     primitive(&system, order.input()).map_or_else(
         |failure| {
             log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
