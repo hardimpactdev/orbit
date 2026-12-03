@@ -60,7 +60,7 @@ final readonly class ConnServerRolloutProjection implements DirectOperationProje
                 continue;
             }
 
-            $reason = $failed?->error_code === 'conn_server.hash_mismatch' ? 'conn_server.hash_mismatch' : match ($failed?->name) {
+            $reason = in_array($failed?->error_code, ['conn_server.hash_mismatch', 'file.download_digest_mismatch'], true) ? 'conn_server.hash_mismatch' : match ($failed?->name) {
                 $id.'-current' => 'conn_server.not_installed',
                 $id.'-unit', $id.'-archive' => 'conn_server.layout_mismatch',
                 $id.'-health' => 'conn_server.health_unreachable',

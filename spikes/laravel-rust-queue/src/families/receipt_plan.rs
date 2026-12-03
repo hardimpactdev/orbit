@@ -103,6 +103,11 @@ fn prepare(spec: &Value, step: &StepRow, steps: &[StepRow]) -> laravel::Result<O
     Ok(Some(spec))
 }
 
+fn skip_failed_conn_server_node(step: &StepRow, steps: &[StepRow], cleanup: bool) -> bool {
+    step.status == "pending" && !cleanup
+        && steps.iter().any(|other| other.node_id == step.node_id && other.status == "failed")
+}
+
 pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
     loop {
         let work = {
@@ -143,11 +148,10 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             let timed_out = state["engine"]["deadline_ms"]
                 .as_i64()
                 .is_some_and(|at| now >= at);
+            let conn_rollout = row.kind == conn_server_rollout::KIND;
             let stop = timed_out
                 || row.cancel_requested_at.is_some()
-                || steps
-                    .iter()
-                    .any(|step| step.status == "failed" && step.optional == 0);
+                || (!conn_rollout && steps.iter().any(|step| step.status == "failed" && step.optional == 0));
             let conn_restart = row.kind == restart::KIND;
             let settled = conn_restart.then(|| restart::settled(&steps)).flatten();
             let fleet_rollout = row.kind == rollout::KIND;
@@ -207,6 +211,11 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                 }
             }
             let work = if let Some(step) = next {
+                if conn_rollout && skip_failed_conn_server_node(step, &steps, cleanup(step)) {
+                    engine::step_update(&mut tx, step.id, "status='skipped', done_ms=?", vec![json!(now)]).await?;
+                    tx.commit().await?;
+                    continue;
+                }
                 if fleet_rollout && !rollout::admit_node(&mut tx, &row, step).await? {
                     tx.commit().await?;
                     continue;
@@ -619,6 +628,18 @@ mod tests {
             on_failure: 0,
             success: None,
         }
+    }
+
+    #[test]
+    fn conn_server_dry_run_keeps_cleanup_and_later_nodes_after_failure() {
+        let mut failed = step(1, "1-download", None);
+        failed.status = "failed".into();
+        let same = step(2, "1-unit", None);
+        let mut later = step(3, "2-current", None);
+        later.node_id = 2;
+        assert!(skip_failed_conn_server_node(&same, &[failed.clone()], false));
+        assert!(!skip_failed_conn_server_node(&same, &[failed.clone()], true));
+        assert!(!skip_failed_conn_server_node(&later, &[failed], false));
     }
 
     #[test]
