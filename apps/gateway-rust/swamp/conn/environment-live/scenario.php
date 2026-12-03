@@ -6,6 +6,7 @@ use App\Domain\Engine\MachineBus;
 use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Instances\InstanceFolderPlan;
 use App\Domain\Instances\InstanceRuntimePowerState;
+use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\GatewayBus;
 use App\Infrastructure\Engine\NatsCredentials;
 use App\Infrastructure\MachineSoftware\CurrentRecipe;
@@ -14,9 +15,12 @@ use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use App\Models\Project;
 use Illuminate\Contracts\Console\Kernel;
+use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Str;
 use Orbit\Extensions\Conn\Actions\RegisterConnEnvironmentAction;
 use Orbit\Extensions\Conn\Domain\T3ServerClient;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
@@ -155,10 +159,10 @@ try {
                 $engine = $op->state['engine'] ?? [];
                 $runId = $op->state['swamp_run_id'] ?? null;
                 check($owner === 'rust' ? ($engine['receipt_outcome']['status'] ?? null) === 'succeeded'
-                    : Illuminate\Support\Str::isUuid($runId), 'operation-owner');
+                    : Str::isUuid($runId), 'operation-owner');
                 $verdict['operations'][$op->kind] = ['id' => $op->id, 'run_id' => $runId];
                 if ($owner === 'rust') {
-                    $receipt = App\Models\OperationEngineStep::query()->where('operation_id', $op->id)->where('name', 'issue-session')->sole();
+                    $receipt = OperationEngineStep::query()->where('operation_id', $op->id)->where('name', 'issue-session')->sole();
                     check($receipt->status === 'done' && $receipt->first_order_expires_ms !== null, 'operation-order-receipt');
                     $verdict['operations'][$op->kind]['receipt_action'] = $receipt->action;
                     $verdict['operations'][$op->kind]['receipt_status'] = $receipt->status;
@@ -170,8 +174,8 @@ try {
             throw new RuntimeException('unknown-phase');
     }
 } catch (Throwable $exception) {
-    $message = $exception instanceof App\Domain\Shared\ResourceOperationException ? $exception->errorCode : $exception->getMessage();
-    if ($exception instanceof Illuminate\Database\QueryException
+    $message = $exception instanceof ResourceOperationException ? $exception->errorCode : $exception->getMessage();
+    if ($exception instanceof QueryException
         && preg_match('/(?:NOT NULL|UNIQUE) constraint failed: ([a-z0-9_.]+)|no such (?:column|table): ([a-z0-9_.]+)/', $message, $diagnosis)) {
         $message = 'database-'.($diagnosis[1] ?: $diagnosis[2]);
     }

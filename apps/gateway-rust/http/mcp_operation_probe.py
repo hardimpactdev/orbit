@@ -92,7 +92,8 @@ for side in ports:
     entries[side] = {t["name"]: t for t in body["result"]["tools"]}
 check("operation-show entry identical", entries["php"].get("operation-show") == entries["rust"].get("operation-show") is not None)
 check("firewall-allow entry identical", entries["php"].get("firewall-allow") == entries["rust"].get("firewall-allow") is not None)
-check("rust catalogue is exactly the four ported tools", sorted(entries["rust"]) == ["activity-list", "activity-show", "firewall-allow", "operation-show"],
+check("rust catalogue matches the ported tools", sorted(entries["rust"]) == [
+    "activity-list", "activity-show", "firewall-allow", "firewall-deny", "firewall-list", "firewall-remove", "operation-show"],
       json.dumps(sorted(entries["rust"])))
 
 print("== the alert Activity names its Operation")
@@ -119,7 +120,9 @@ both("after_sequence 0", "127.0.10.2", "operation-show", {"operation": 10, "afte
 both("after_sequence null is skipped", "127.0.10.2", "operation-show", {"operation": 10, "after_sequence": None}, False)
 both("422 after_sequence -1", "127.0.10.2", "operation-show", {"operation": 10, "after_sequence": -1}, True)
 both("404 missing", "127.0.10.2", "operation-show", {"operation": 999}, True)
-both("404 private Conn kind", "127.0.10.2", "operation-show", {"operation": 15}, True)
+historical = both("historical Conn launch", "127.0.10.2", "operation-show", {"operation": 15}, False)
+check("the historical Operation keeps its id and kind", historical.get("data", {}).get("id") == 15
+      and historical.get("data", {}).get("kind") == "conn.launch")
 both("404 non-numeric (route constraint, details [])", "127.0.10.2", "operation-show", {"operation": "abc"}, True)
 for side in ports:
     _, status, body = rpc(side, "127.0.10.9", {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "operation-show", "arguments": {"operation": 10}}})
