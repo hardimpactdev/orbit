@@ -75,13 +75,13 @@ The `panels` section holds the profile's ordered panel list. It accepts up to 64
 | Driver | Fields |
 | --- | --- |
 | `builtin` | Optional strings `name` and `icon`, booleans `enabled` and `needsProject`, integer `order`, and JSON object `settings`. Orbit refuses `url`, `previewUrl`, `orbitProject`, `tools`, and `dev`, even when empty. |
-| `orbit` | Requires `name`, an existing Project slug in `orbitProject`, and `url`. Accepts `previewUrl`, `dev`, `tools`, and the display and settings fields of `builtin`. |
+| `orbit` | Requires `name`, an existing Project slug in `orbitProject`, and at least one of `url`, `previewUrl`, or `dev.url`. Accepts `tools` and the display and settings fields of `builtin`. |
 
 Both drivers preserve unknown item fields, including empty strings, objects, and lists. A panel upsert or settings patch with an unsupported driver returns `validation.failed` (422).
 
-The finished panel’s `url` must use HTTPS and a Route domain of a default or feature Instance of `orbitProject`. For `previewUrl`, use an HTTPS URL on one of those Routes or an HTTP URL on `127.0.0.1`, `localhost`, or `[::1]`. A loopback preview URL may omit the port.
+Use any absolute HTTP or HTTPS URL without credentials for `url` and `previewUrl`, including loopback addresses such as `http://127.0.0.1:5201`. You can add the panel before its Project has an Instance.
 
-To record where you develop the panel, set all three fields in `dev`. Use an existing Node name in `node`, an absolute path on that Node in `path`, and an HTTP URL on one of the three loopback hosts in `url`. The development URL requires an explicit port. Loopback ports range from 1 to 65535. All panel URLs must omit credentials.
+To record where you develop the panel, set all three fields in `dev`. Use an existing Node name in `node` and an absolute path on that Node in `path`. Set `dev.url` to an HTTP URL on `127.0.0.1`, `localhost`, or `[::1]`, with an explicit port from 1 to 65535 and no credentials.
 
 An Orbit panel can declare up to 32 tools. Each tool needs a unique `name` of 1 to 100 characters starting with a letter or digit and containing only letters, digits, underscores, dots, or hyphens. Optional `description` is a string up to 500 characters. Optional `inputSchema` is a JSON object, array, or null.
 

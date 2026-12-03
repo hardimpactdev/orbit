@@ -4,11 +4,8 @@ declare(strict_types=1);
 
 use App\Domain\Extensions\ExtensionStore;
 use App\Http\Mcp\ToolManifest;
-use App\Models\Cluster;
-use App\Models\Instance;
 use App\Models\Node;
 use App\Models\Project;
-use App\Models\Route;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Testing\TestResponse;
 use Orbit\Extensions\Conn\Domain\ConnProfileEvents;
@@ -73,21 +70,6 @@ function panels_read(Node $caller, ?ConnProfile $profile = null): array
     return panel_call($caller, 'GET', 'profiles/'.($profile ?? test()->profile)->id.'/settings')->assertOk()->json('data');
 }
 
-function panel_project_routes(Node $host): void
-{
-    $cluster = Cluster::query()->create(['name' => 'dev', 'tld' => 'test']);
-    foreach (['radar' => ['default', 'feature'], 'other' => ['default']] as $slug => $names) {
-        $project = Project::query()->create(['name' => ucfirst($slug), 'slug' => $slug, 'repository_url' => "https://github.com/example/{$slug}.git"]);
-        foreach ($names as $name) {
-            $instance = Instance::query()->create(['project_id' => $project->id, 'node_id' => $host->id, 'name' => $name, 'checkout_path' => "/srv/{$slug}/{$name}"]);
-            $route = Route::query()->create(['kind' => 'app', 'project_id' => $project->id, 'cluster_id' => $cluster->id, 'provenance' => 'explicit',
-                'publication' => 'private', 'domain' => "{$name}.{$slug}.test", 'status' => 'pending']);
-            $route->targets()->create(['instance_id' => $instance->id, 'position' => 1]);
-            $route->forceFill(['status' => 'active'])->saveQuietly();
-        }
-    }
-}
-
 describe('ConnProfile panels section', function (): void {
     beforeEach(function (): void {
         app(ExtensionStore::class)->set('conn', true);
@@ -98,6 +80,7 @@ describe('ConnProfile panels section', function (): void {
         $this->phone->accessibleNodes()->attach($this->beast->id);
         $this->desktop->accessibleNodes()->attach($this->beast->id);
 
+        Project::query()->create(['name' => 'Radar', 'slug' => 'radar']);
         $this->profile = ConnProfile::query()->create([
             'name' => 'conn-panels-test',
             'settings' => ['workspaces' => []],
@@ -116,7 +99,6 @@ describe('ConnProfile panels section', function (): void {
 
         $client = NatsTestClient::install();
 
-        panel_project_routes($this->beast);
         $panels = panels_value([
             [
                 'driver' => 'orbit',
@@ -241,27 +223,29 @@ describe('ConnProfile panels section', function (): void {
             ->and($read['sections']['panels']['version'])->toBe(1);
     });
 
-    it('upserts an Orbit panel with local development and preview URLs', function (string $devUrl, string $previewUrl): void {
-        panel_project_routes($this->beast);
-        $item = [
-            'id' => 'radar', 'driver' => 'orbit', 'name' => 'Radar', 'orbitProject' => 'radar',
-            'url' => 'https://default.radar.test', 'previewUrl' => $previewUrl,
-            'dev' => ['node' => 'desktop', 'path' => '/Users/dev/Radar Panel', 'url' => $devUrl],
-        ];
+    it('upserts an Orbit panel before the Project has an Instance', function (array $urls): void {
+        $item = ['id' => 'radar', 'driver' => 'orbit', 'name' => 'Radar', 'orbitProject' => 'radar', ...$urls];
         $panels = "profiles/{$this->profile->name}/panels";
         panel_call($this->beast, 'PUT', $panels, ['item' => $item])->assertOk();
         panel_call($this->phone, 'GET', $panels)->assertOk()->assertJsonPath('data.items.0', $item);
     })->with([
-        ['http://127.0.0.1:5173', 'http://127.0.0.1:8080/preview'],
-        ['http://localhost:80', 'http://localhost'],
-        ['http://[::1]:65535/panel', 'http://[::1]/preview?mode=dev'],
+        'loopback URL' => [['url' => 'http://127.0.0.1:5201']],
+        'development service URL' => [['url' => 'http://radar_dev:5201/panel?mode=dev']],
+        'preview only' => [['previewUrl' => 'https://preview.example.com']],
+        'dev only' => [['dev' => ['node' => 'desktop', 'path' => '/Users/dev/Radar Panel', 'url' => 'http://[::1]:65535/panel']]],
+        'dev and preview' => [[
+            'dev' => ['node' => 'desktop', 'path' => '/Users/dev/Radar Panel', 'url' => 'http://localhost:80'],
+            'previewUrl' => 'http://preview.example.com:8080/preview',
+        ]],
     ]);
 
-    it('refuses invalid panel fields without changing the section', function (array $item, string $field): void {
-        if (($item['driver'] ?? null) === 'orbit') {
-            panel_project_routes($this->beast);
-        }
+    it('rejects a non-URL in a panel upsert', function (): void {
+        $item = ['id' => 'radar', 'driver' => 'orbit', 'name' => 'Radar', 'orbitProject' => 'radar', 'url' => 'not a URL'];
+        panel_call($this->beast, 'PUT', "profiles/{$this->profile->name}/panels", ['item' => $item])
+            ->assertUnprocessable()->assertJsonStructure(['error' => ['details' => ['item.url']]]);
+    });
 
+    it('refuses invalid panel fields without changing the section', function (array $item, string $field): void {
         panels_patch($this->desktop, 0, panels_value([$item]))->assertUnprocessable()
             ->assertJsonStructure(['error' => ['details' => ["sections.panels.value.items.0.{$field}"]]]);
         expect(panels_read($this->phone)['version'])->toBe(1);
@@ -288,7 +272,7 @@ describe('ConnProfile panels section', function (): void {
             'dev path with NUL' => [[...$orbit, 'dev' => [...$dev, 'path' => "/tmp/\0"]], 'dev.path'],
             'dev URL without port' => [[...$orbit, 'dev' => [...$dev, 'url' => 'http://localhost/app']], 'dev.url'],
             'HTTPS dev URL' => [[...$orbit, 'dev' => [...$dev, 'url' => 'https://default.radar.test:5173']], 'dev.url'],
-            'local serving URL' => [[...$orbit, 'url' => $dev['url']], 'url'],
+            'blank URL alongside dev' => [[...$orbit, 'url' => '', 'dev' => $dev], 'url'],
             'name type' => [[...$builtin, 'name' => 7], 'name'],
             'icon type' => [[...$builtin, 'icon' => false], 'icon'],
             'enabled type' => [[...$builtin, 'enabled' => 1], 'enabled'],
@@ -310,13 +294,12 @@ describe('ConnProfile panels section', function (): void {
         }
         foreach (['http://default.radar.test:5173', 'http://127.0.0.2:5173', 'http://[::2]:5173', 'http://localhost.example:5173', 'http://user:pass@localhost:5173', 'http://localhost:5173@other.test', 'http://localhost:0', 'http://localhost:65536', 'http://localhost:1.5', 'http://localhost:'] as $invalidUrl) {
             $cases["dev.url {$invalidUrl}"] = [[...$orbit, 'dev' => [...$dev, 'url' => $invalidUrl]], 'dev.url'];
-            $cases["previewUrl {$invalidUrl}"] = [[...$orbit, 'previewUrl' => $invalidUrl], 'previewUrl'];
         }
         foreach (['url', 'previewUrl', 'orbitProject', 'tools', 'dev'] as $field) {
             $cases["builtin {$field}"] = [[...$builtin, $field => null], $field];
         }
         foreach (['url', 'previewUrl'] as $field) {
-            foreach (['http://default.radar.test', 'https://default.other.test', 'https://unrelated.test', 'https://user@default.radar.test', 'https://default.radar.test.invalid'] as $url) {
+            foreach (['not a URL', '/relative', '//host/path', 'ftp://host', 'https://', "http://host/path\0", 'https://user@default.radar.test', 'http://localhost:65536'] as $url) {
                 $cases["{$field} {$url}"] = [[...$orbit, $field => $url], $field];
             }
         }
@@ -364,7 +347,10 @@ describe('ConnProfile panels section', function (): void {
             expect($null)->toBe(['type' => 'null'], $source)
                 ->and($builtin['properties']['dev'])->toBeFalse()
                 ->and($orbit['properties']['dev']['required'])->toBe(['node', 'path', 'url'])
-                ->and($orbit['properties']['previewUrl']['oneOf'][0])->toBe($orbit['properties']['url'])
+                ->and($orbit['required'])->toBe(['name', 'orbitProject'])
+                ->and($orbit['anyOf'])->toBe([['required' => ['url']], ['required' => ['previewUrl']], ['required' => ['dev']]])
+                ->and($orbit['properties']['previewUrl'])->toBe($orbit['properties']['url'])
+                ->and('http://127.0.0.1:5201')->toMatch('~'.$orbit['properties']['url']['pattern'].'~')
                 ->and($value['required'])->toBe(['schema', 'items'], $source)
                 ->and($value['properties']['items']['maxItems'])->toBe(ConnProfileSections::MaxPanels, $source)
                 ->and($value['properties']['schema']['const'])->toBe(2)
