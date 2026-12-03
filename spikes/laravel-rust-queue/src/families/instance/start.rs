@@ -23,7 +23,7 @@ pub(super) fn next(input: &Value, steps: &[StepRow]) -> laravel::Result<Next> {
     let at = json!({"instance": {"project": project, "name": instance}});
     let info = json!({"project": project, "name": instance, "timeout_seconds": 5, "devices": true});
     let Some(outer) = output(steps, "outer")? else {
-        return Ok(read_outer("outer", info, container)?);
+        return read_outer("outer", info, container);
     };
     if outer["status"] != "Stopped" || outer["config"].get("volatile.apply_template").is_some() {
         return Ok(Next::Fail(START_FAILED));
@@ -107,7 +107,7 @@ pub(super) fn next(input: &Value, steps: &[StepRow]) -> laravel::Result<Next> {
         ));
     }
     let Some(checked) = output(steps, "check-egress")? else {
-        return Ok(read_outer("check-egress", info, container)?);
+        return read_outer("check-egress", info, container);
     };
     if let Err(code) = egress(container, &checked, &root, false) {
         return Ok(Next::Fail(code));
@@ -158,7 +158,7 @@ pub(super) fn next(input: &Value, steps: &[StepRow]) -> laravel::Result<Next> {
         ));
     }
     let Some(running) = output(steps, "running")? else {
-        return Ok(read_outer("running", info, container)?);
+        return read_outer("running", info, container);
     };
     if running["status"] != "Running" {
         return Ok(Next::Fail(START_FAILED));
@@ -918,6 +918,10 @@ fn boot_units(container: &Value, at: &Value, steps: &[StepRow]) -> laravel::Resu
     Ok(None)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the poll inputs and timing bounds explicit"
+)]
 fn poll(
     steps: &[StepRow],
     prefix: &str,

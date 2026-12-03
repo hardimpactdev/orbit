@@ -97,7 +97,7 @@ impl Grafana for GatewayGrafana<'_> {
         use laravel::http::client::reqwest::Method;
         // The confirmation GET settles an ambiguous response. Never replay the PUT inside HTTP.
         let _ = self.request(Method::PUT, "/api/user/password", self.active)
-            .json(&serde_json::json!({
+            .json(serde_json::json!({
                 "oldPassword": self.active,
                 "newPassword": self.pending,
                 "confirmNewPassword": self.pending,

@@ -522,10 +522,10 @@ async fn next(
             }
             let plan: Promotion =
                 serde_json::from_value(active["take"].clone()).map_err(engine::fail)?;
-            if plan.staged.name != plan.name {
-                if let Some(step) = promote("promote", target, &plan, &live)? {
-                    return send(step);
-                }
+            if plan.staged.name != plan.name
+                && let Some(step) = promote("promote", target, &plan, &live)?
+            {
+                return send(step);
             }
             active["promoted"] = true.into();
         }
@@ -633,24 +633,25 @@ async fn open(id: i64) -> Result<Option<(Operation, Value, Vec<StepRow>, Target)
     let mut rows = engine::steps(&mut tx, id).await?;
     let publication = &state["engine"]["receipt_publication"];
     let journal = &state["engine"]["receipt_journal"];
-    if publication.is_object() && journal["publication"] == *publication {
-        if let Some(sent) = rows.iter().find(|row| {
+    if publication.is_object()
+        && journal["publication"] == *publication
+        && let Some(sent) = rows.iter().find(|row| {
             row.status == "sent"
                 && row.first_order_expires_ms.is_some()
                 && publication["step"] == row.name
-        }) {
-            let identity = format!("{id}:{}", sent.name);
-            let recovered = if journal["result"] == "absent" {
-                Some(receipt_bound::Receipt::Failed {
-                    code: "engine.order_not_run".into(),
-                })
-            } else {
-                parse_receipt(sent, &journal["result"], &identity)
-            };
-            if let Some(recovered) = recovered {
-                receipt_bound::record(&mut tx, sent, recovered).await?;
-                rows = engine::steps(&mut tx, id).await?;
-            }
+        })
+    {
+        let identity = format!("{id}:{}", sent.name);
+        let recovered = if journal["result"] == "absent" {
+            Some(receipt_bound::Receipt::Failed {
+                code: "engine.order_not_run".into(),
+            })
+        } else {
+            parse_receipt(sent, &journal["result"], &identity)
+        };
+        if let Some(recovered) = recovered {
+            receipt_bound::record(&mut tx, sent, recovered).await?;
+            rows = engine::steps(&mut tx, id).await?;
         }
     }
     tx.commit().await?;

@@ -862,8 +862,8 @@ async fn admit_once(
         )));
     }
 
-    if let Some((key, fingerprint)) = keyed {
-        if let Some(existing) = tx.query("select id, idempotency_fingerprint from operations where kind = 'route.create' and idempotency_key = ?")
+    if let Some((key, fingerprint)) = keyed
+        && let Some(existing) = tx.query("select id, idempotency_fingerprint from operations where kind = 'route.create' and idempotency_key = ?")
             .bind(key).select_one_as::<ExistingStart>().await? {
             if existing.idempotency_fingerprint.as_deref() != Some(fingerprint) {
                 return Ok(Err(error(StatusCode::CONFLICT, "operation.idempotency_conflict",
@@ -873,7 +873,6 @@ async fn admit_once(
             tx.commit().await?;
             return Ok(Ok((answer,None)));
         }
-    }
 
     let domain_used = tx
         .query("select id from routes where domain = ?")

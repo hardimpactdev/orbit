@@ -338,7 +338,7 @@ async fn install_trace(connection: &mut SqliteConnection) -> sqlx::Result<()> {
     unsafe {
         libsqlite3_sys::sqlite3_trace_v2(
             handle.as_raw_handle().as_ptr(),
-            libsqlite3_sys::SQLITE_TRACE_STMT as u32,
+            libsqlite3_sys::SQLITE_TRACE_STMT,
             Some(trace_statement),
             std::ptr::null_mut(),
         );

@@ -8,7 +8,7 @@ covers:
   - "{tools/check_budget.py,tools/pest_runtime.py,bin/pest-plain,swamp/tests/_support/slice.ts}"
   - "{apps/*,packages/php-sdk}/rector.php"
   - tools/{phpstan/**,ci-runners/{setup.sh,javascript.py,user-manager.sh},agent_command.py}
-  - .github/{ci/**,workflows/*.yml,actions/{agent-cargo-cache,php}/action.yml}
+  - .github/{ci/**,workflows/*.yml,actions/{agent-cargo-cache,nextest,php,rust-gateway-cargo}/action.yml}
   - apps/gateway/{phpunit.xml,database/migrations/2026_12_04_000000_seed_schema_baseline_reference_rows.php,tests/Support/TestDatabaseEnvironment.php,tests/Support/TestDatabaseGuard.php}
 ---
 
@@ -61,6 +61,12 @@ Local `bin/ci-units run` timing files (`ci-unit-times.json`) are ignored by Git 
 ### Full suites gate merges
 
 Pull requests run fast unit/static/control checks and selected proofs. The `merge_group` run adds the selected Swamp fixture shards. Every changed PHP project runs its full Pest suite in CI; Test Impact Analysis (`--tia`, `--locally`, `PEST_TIA`) is disabled.
+
+### Rust Gateway CI
+
+Changes under `spikes/laravel-rust-queue` or to its local crates select the Rust Gateway checks. Pull requests and branch pushes run the Linux release rehearsal alongside formatting, Clippy and test compilation. The merge queue runs formatting, Clippy and the tests. Main delivery builds the versioned artifact before the Gateway release commit becomes eligible.
+
+The test job uploads one nextest archive, and each shard downloads it and runs its partition. Rust jobs have a 30-minute cap. Until the full reformat lands, the format job checks new Rust files and changed files that passed rustfmt at the merge base. Then restore `cargo fmt --check` in CI and the task check.
 
 ### Merge queue
 

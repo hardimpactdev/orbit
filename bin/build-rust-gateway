@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# != 2 || ! "$1" =~ ^0\.[1-9][0-9]*\.0$ ]]; then
+    echo "Usage: bin/build-rust-gateway <release-version> <output-directory>" >&2
+    exit 2
+fi
+
+version=$1
+output=$2
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+crate="$root/spikes/laravel-rust-queue"
+target=x86_64-unknown-linux-musl
+binary="orbit-gateway-rust-$version-linux-x86_64"
+commit=$(git -C "$root" rev-parse HEAD)
+build_dir=${CARGO_TARGET_DIR:-"$crate/target"}
+build_dir=$(realpath -m -- "$build_dir")
+
+CARGO_TARGET_DIR="$build_dir" ORBIT_RUST_GATEWAY_VERSION="$version" \
+    cargo build --manifest-path "$crate/Cargo.toml" --locked --release --target "$target" \
+    --features libsqlite3-sys/bundled
+
+source="$build_dir/$target/release/orbit-gateway-laravel-rust-queue"
+headers=$(readelf --program-headers --dynamic "$source")
+if [[ "$headers" == *INTERP* || "$headers" == *NEEDED* ]]; then
+    echo "Expected a statically linked Rust Gateway" >&2
+    exit 1
+fi
+
+mkdir -- "$output"
+install -m 0755 "$source" "$output/$binary"
+printf '{"version":"%s","commit":"%s","target":"%s","binary":"%s"}\n' \
+    "$version" "$commit" "$target" "$binary" > "$output/rust-gateway-version.json"
+(
+    cd -- "$output"
+    sha256sum -- "$binary" rust-gateway-version.json > SHA256SUMS
+)

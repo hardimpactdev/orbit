@@ -1074,7 +1074,7 @@ mod tests {
         let alias = json!({"id":"05b2ba2f-874f-419e-9ac8-a2e41e3cb4d4","fields":item["fields"]});
         assert!(
             ledger
-                .find(&scope, &[alias.clone()], &[])
+                .find(&scope, std::slice::from_ref(&alias), &[])
                 .unwrap()
                 .is_none()
         );

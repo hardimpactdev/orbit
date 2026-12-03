@@ -461,12 +461,11 @@ pub(super) async fn advance_plan(
                 continue;
             }
             let instance_finalize = row.kind == finalize::KIND;
-            if instance_finalize {
-                if let Some(index) = steps.iter().position(|step| finalize::skip_probe(&steps, step)) {
+            if instance_finalize
+                && let Some(index) = steps.iter().position(|step| finalize::skip_probe(&steps, step)) {
                     engine::step_update(&mut tx, steps[index].id, "status='skipped', done_ms=?", vec![json!(now)]).await?;
                     steps[index].status = "skipped".into();
                 }
-            }
             let settled = if instance_finalize {
                 finalize::result(&steps)
             } else {
@@ -677,7 +676,7 @@ pub(super) async fn advance_plan(
                         tx.commit().await?;
                         continue;
                     }
-                    if migrate::is_restoration(&step) {
+                    if migrate::is_restoration(step) {
                         spec["restored"] = json!(migrate::recovery_ready(&steps));
                     }
                 }
@@ -1054,6 +1053,7 @@ fn project_script(kind: &str, step: &StepRow) -> bool {
     kind == "instance.deploy" && step.name == "project-script" && step.action == "instance.deploy.project_script"
 }
 
+#[expect(clippy::too_many_arguments, reason = "Keep the signed order and target bindings explicit")]
 async fn read(
     id: i64,
     step: &StepRow,

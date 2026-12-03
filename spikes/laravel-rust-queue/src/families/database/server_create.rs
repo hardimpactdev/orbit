@@ -519,6 +519,10 @@ pub(super) async fn server(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::items_after_test_module,
+    reason = "Keep the migration module layout until the formatting follow-up"
+)]
 mod tests {
     use super::*;
 

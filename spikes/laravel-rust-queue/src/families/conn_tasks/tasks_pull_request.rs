@@ -220,11 +220,11 @@ impl<'a> GitHub<'a> {
 
     async fn write(&self, step: Step, intent: &Intent, node: Option<&str>) {
         let request = match (step, node) {
-            (Step::Ready, Some(node)) => self.request(Method::POST, "/graphql").json(&json!({
+            (Step::Ready, Some(node)) => self.request(Method::POST, "/graphql").json(json!({
                 "query": "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { isDraft } } }",
                 "variables": {"id": node},
             })),
-            (Step::Merge | Step::Dependency, _) => self.request(Method::PUT, &format!("{}/merge", self.path)).json(&json!({
+            (Step::Merge | Step::Dependency, _) => self.request(Method::PUT, &format!("{}/merge", self.path)).json(json!({
                 "merge_method": "squash", "sha": intent.head_sha,
             })),
             _ => return,

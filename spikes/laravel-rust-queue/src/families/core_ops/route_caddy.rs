@@ -130,7 +130,7 @@ pub(crate) fn captured(caddy: &Value) -> laravel::Result<(&str, String)> {
     let hash = hex::encode(Sha256::digest(content.as_bytes()));
     let addresses = caddy["listen_addresses"].as_array();
     if !content.starts_with("# Managed by Orbit: Node Caddy build\n")
-        || caddy["version"] != &hash[..32]
+        || caddy["version"] != hash[..32]
         || caddy["unserved"].as_bool().is_none()
         || addresses.is_none_or(|rows| rows.iter().any(|row| row.as_str().is_none_or(|ip| ip.parse::<std::net::Ipv4Addr>().is_err())))
     {

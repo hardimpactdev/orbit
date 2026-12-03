@@ -149,7 +149,7 @@ async fn install_trace(connection: &mut SqliteConnection) -> laravel::Result<()>
     let result = unsafe {
         libsqlite3_sys::sqlite3_trace_v2(
             sqlite.as_raw_handle().as_ptr(),
-            libsqlite3_sys::SQLITE_TRACE_STMT as u32,
+            libsqlite3_sys::SQLITE_TRACE_STMT,
             Some(count_statement),
             std::ptr::null_mut(),
         )

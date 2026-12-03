@@ -1,0 +1,36 @@
+id: 3394acc2-8514-43b7-8615-1543be59b79a
+name: rust-gateway-release
+version: 1
+description: Verify the checksums, version, and HTTP startup of a staged Rust Gateway release on a clean host.
+inputs:
+  type: object
+  properties:
+    release:
+      type: string
+      pattern: '^0\.[1-9][0-9]*\.0$'
+  required: [release]
+jobs:
+  - name: release
+    steps:
+      - name: verify
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: rust-gateway-release-proof
+          methodName: execute
+          inputs:
+            env:
+              RELEASE: '${{ inputs.release }}'
+            run: |-
+              set -eu
+              stage=/home/orbit/rust-gateway-proof
+              bash "$stage/prove.sh" "$stage/$RELEASE"
+      - name: verdict
+        dependsOn:
+          - step: verify
+            condition: {type: succeeded}
+        task:
+          type: assert
+          expr: steps["verify"].outputs.stdout.contains("verified on a clean runtime")
+          message: The staged release passed checksum, version, and serve checks.
+          severity: high

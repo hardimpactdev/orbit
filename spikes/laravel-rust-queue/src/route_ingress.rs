@@ -159,8 +159,8 @@ async fn change_once(
         .bind(route)
         .statement()
         .await?;
-    if let Some((key, fingerprint)) = keyed {
-        if let Some(existing) = tx.query("select id, idempotency_fingerprint from operations where kind = ? and idempotency_key = ?")
+    if let Some((key, fingerprint)) = keyed
+        && let Some(existing) = tx.query("select id, idempotency_fingerprint from operations where kind = ? and idempotency_key = ?")
             .bind(kind).bind(key).select_one_as::<StoredStart>().await? {
             if existing.idempotency_fingerprint.as_deref() != Some(fingerprint) {
                 return Ok(Err(error(StatusCode::CONFLICT,"operation.idempotency_conflict","This operation kind already has the Idempotency-Key with another target or input.",json!({}))));
@@ -169,7 +169,6 @@ async fn change_once(
             tx.commit().await?;
             return Ok(Ok((answer,None)));
         }
-    }
     let stamp = capture["updated_at"]
         .as_str()
         .ok_or_else(|| invalid("route.capture_stale"))?;

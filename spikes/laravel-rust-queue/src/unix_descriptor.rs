@@ -39,7 +39,8 @@ fn receive_now(socket: RawFd) -> io::Result<OwnedFd> {
     header.msg_iov = &raw mut iovec;
     header.msg_iovlen = 1;
     header.msg_control = ancillary.as_mut_ptr().cast();
-    header.msg_controllen = size_of_val(&ancillary);
+    // The control length fields are size_t on glibc and socklen_t on musl.
+    header.msg_controllen = size_of_val(&ancillary) as libc::socklen_t as _;
 
     // recvmsg populates the aligned ancillary array. All returned rights are owned even on refusal.
     let read = unsafe { libc::recvmsg(socket, &raw mut header, libc::MSG_CMSG_CLOEXEC) };
@@ -52,7 +53,7 @@ fn receive_now(socket: RawFd) -> io::Result<OwnedFd> {
         let mut cmsg = libc::CMSG_FIRSTHDR(&raw const header);
         while !cmsg.is_null() {
             if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                let size = (*cmsg).cmsg_len - libc::CMSG_LEN(0) as usize;
+                let size = ((*cmsg).cmsg_len as u64 - u64::from(libc::CMSG_LEN(0))) as usize;
                 let rights = libc::CMSG_DATA(cmsg).cast::<RawFd>();
                 for index in 0..size / size_of::<RawFd>() {
                     descriptors.push(OwnedFd::from_raw_fd(*rights.add(index)));
@@ -64,7 +65,7 @@ fn receive_now(socket: RawFd) -> io::Result<OwnedFd> {
         }
     }
     if read != 1
-        || tag != [b'L']
+        || tag != *b"L"
         || unsupported
         || header.msg_flags & libc::MSG_CTRUNC != 0
         || descriptors.len() != 1

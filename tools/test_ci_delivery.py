@@ -56,8 +56,9 @@ class DeliveryGateTest(unittest.TestCase):
         with patch.dict(os.environ, PROOF_REQUIRED='false', SELF_HOSTED_FIXTURES='none'):
             delivery.validate(needs)
 
-    def test_main_delivery_uses_only_the_promoted_merge_queue_evidence(self):
-        self.assertEqual(JOBS['delivery']['needs'], 'changes')
+    def test_main_delivery_requires_promoted_queue_evidence_and_the_rust_gateway(self):
+        self.assertEqual(JOBS['delivery']['needs'], ['changes', 'rust-gateway', 'main-rust-gateway'])
+        self.assertIn('rust-gateway', JOBS['required']['needs'])
         self.assertIn('fixtures', JOBS['required']['needs'])
         self.assertIn('self-hosted-fixtures', JOBS['required']['needs'])
         self.assertIn("github.ref == 'refs/heads/main'", JOBS['delivery']['if'])
@@ -311,16 +312,21 @@ class EvidenceTest(unittest.TestCase):
     def test_cli_publication_requires_exact_main_delivery(self):
         self.assertEqual(delivery.delivery_evidence(self.github(), SHA, '42')[0], RUN)
         source = (ROOT / '.github/workflows/orbit-cli-release.yml').read_text()
-        resolve = yaml.safe_load(source)['jobs']['resolve']
+        jobs = yaml.safe_load(source)['jobs']
+        resolve = jobs['resolve']
         condition = resolve['if']
         self.assertNotIn('.conclusion', condition)
         self.assertIn("github.ref == 'refs/heads/main'", condition)
         verify = next(step for step in resolve['steps']
-                      if step.get('run') == 'python3 bin/ci-delivery verify --sha "$COMMIT" --release')
+                      if step.get('run') == 'python3 bin/ci-delivery verify --sha "$COMMIT" --release --github-output "$GITHUB_OUTPUT"')
         self.assertEqual(verify['env']['COMMIT'], '${{ steps.release.outputs.commit }}')
         self.assertNotIn('SOURCE_RUN_ID', verify['env'])  # Resolve the latest trusted main CI for this SHA.
         self.assertNotIn('if', verify)  # Delivery evidence is required for automatic and manual dispatches.
         self.assertNotIn('check_name=Required', source)
+        self.assertEqual(resolve['outputs']['source_run'], '${{ steps.delivery.outputs.run_id }}')
+        rust_download = next(step['with'] for step in jobs['publish']['steps']
+                             if step.get('with', {}).get('name') == 'rust-gateway-linux-x86_64')
+        self.assertEqual(rust_download['run-id'], '${{ needs.resolve.outputs.source_run }}')
 
     def test_wrong_sha_branch_workflow_event_or_repository_cannot_imitate_delivery(self):
         mutations = [dict(head_sha='b' * 40), dict(head_branch='topic'), dict(event='pull_request'),

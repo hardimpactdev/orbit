@@ -1,0 +1,31 @@
+name: Prepare the Rust Gateway compiler and cache
+description: Restore Cargo downloads and build outputs for one Gateway build profile.
+inputs:
+  profile:
+    description: Cache namespace for the test, clippy, or musl release profile.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Install the pinned Rust toolchain
+      id: rust
+      shell: bash
+      run: |
+        for attempt in 1 2 3; do
+          if rustup toolchain install 1.100.1 --profile minimal --component clippy --component rustfmt; then
+            break
+          fi
+          if [[ "$attempt" == 3 ]]; then exit 1; fi
+          sleep 5
+        done
+        rustup default 1.100.1
+        echo "version=$(rustc -Vv | sha256sum | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          spikes/laravel-rust-queue/target
+        key: rust-gateway-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ inputs.profile }}-${{ hashFiles('spikes/laravel-rust-queue/Cargo.lock', 'spikes/laravel-rust-queue/Cargo.toml', 'apps/agent/crates/**/Cargo.toml') }}
+        restore-keys: |
+          rust-gateway-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ inputs.profile }}-

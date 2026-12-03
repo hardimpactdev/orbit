@@ -163,6 +163,10 @@ impl<'a> SshIdentity<'a> {
         })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the SSH identity, peer verification, and command bounds explicit at the transport boundary"
+    )]
     pub(super) async fn read(
         &self,
         endpoint: &Endpoint<'_>,

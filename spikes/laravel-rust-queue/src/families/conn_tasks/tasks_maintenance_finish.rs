@@ -14,6 +14,10 @@ pub(in crate::families::conn_tasks) struct Finish {
 }
 
 impl Finish {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the admitted identifiers and settlement dependencies explicit"
+    )]
     pub(in crate::families::conn_tasks) async fn apply(
         &self,
         tx: &mut AnyTransaction<'_>,
