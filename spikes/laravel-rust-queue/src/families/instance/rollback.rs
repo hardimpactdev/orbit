@@ -857,7 +857,7 @@ fn prepare(
             "retained-php-extensions",
             "php.extensions.read",
             json!({
-                "at":at,"path":php,"trusted_root":"/opt/orbit-runtime","uid":account["uid"],"gid":account["gid"],
+                "at":at,"path":php,"trusted_root":"/opt/orbit-runtime/current","uid":account["uid"],"gid":account["gid"],
                 "home":"/home/orbit","budget_seconds":5,
             }),
         )));
@@ -1148,10 +1148,10 @@ fn worker_unit(name: &str) -> bool {
 }
 
 fn names(value: &Value) -> laravel::Result<Vec<&str>> {
-    if value["listing"]["truncated"] == true {
+    if value["state"] != "guest_entries" {
         return Err(fail(INVALID));
     }
-    value["listing"]["names"]
+    value["names"]
         .as_array()
         .ok_or_else(|| fail(INVALID))?
         .iter()
