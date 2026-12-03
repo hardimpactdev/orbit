@@ -295,8 +295,10 @@ async fn admit(
             None,
         ));
     }
-    let signed =
-        signed_available && environment_import::eligible_for_signed(&mut tx, target.id).await?;
+    let signed = signed_available
+        && environment_import::signed_checkout(&mut tx, target.id, target.node)
+            .await?
+            .is_some();
     let local_setup =
         matches!(endpoint, Endpoint::Setup) && engine_configured && input["steps"] == json!([]);
     let workflow = match endpoint {

@@ -4,7 +4,7 @@ mod completion;
 pub(crate) mod create;
 mod default_readiness;
 pub(crate) mod environment;
-mod environment_import;
+pub(crate) mod environment_import;
 pub(crate) mod migrate;
 mod public;
 pub(crate) mod registration_route;

@@ -7,7 +7,9 @@ use serde_json::{Value, json};
 
 use super::{claim, end, gateway_db, incompatible, load};
 use crate::engine::{now_ms, request_read};
-use crate::families::instance::admission::environment_import_available;
+use crate::families::instance::{
+    admission::environment_import_available, environment_import::signed_checkout,
+};
 
 const KIND: &str = "instance.env_import";
 const PLAN: &str = "instance.env_import.host";
@@ -19,12 +21,6 @@ pub(super) const HANDLER: crate::families::EngineHandler = crate::families::Engi
     advance: |id, _| Box::pin(advance(id)),
     on_receipt: |_, _| Box::pin(async { Ok(()) }),
 };
-
-#[derive(laravel::db::FromRow)]
-struct Checkout {
-    checkout_path: String,
-    user: String,
-}
 
 #[derive(Deserialize)]
 struct File {
@@ -162,15 +158,9 @@ async fn advance(id: i64) -> laravel::Result<()> {
     let deadline = state["engine"]["deadline_ms"]
         .as_i64()
         .ok_or_else(incompatible)?;
-    let checkout = tx.query("select i.checkout_path, n.user from instances i join nodes n on i.node_id=n.id
-        where i.id=? and i.node_id=? and i.status='active' and i.provisioning_step='active'
-        and i.source_is_laravel=0 and n.status='active'
-        and exists (select 1 from node_roles where node_id=n.id and role='app-dev' and status='active')
-        and not exists (select 1 from node_roles where node_id=n.id and role='app-prod' and status='active')
-        and not exists (select 1 from instance_runtimes where instance_id=i.id)")
-        .bind(row.target_id).bind(row.node_id).select_one_as::<Checkout>().await?;
+    let checkout = signed_checkout(&mut tx, row.target_id, row.node_id).await?;
     let checkout = checkout.filter(|checkout| {
-        checkout.user != "root" && input["replace"] == false && input["production_control"].is_null()
+        input["replace"] == false && input["production_control"].is_null()
             && input["direct_import"] == json!({"node_id": row.node_id, "base": checkout.checkout_path, "user": checkout.user})
     });
     let outcome = if row.cancel_requested_at.is_some() {

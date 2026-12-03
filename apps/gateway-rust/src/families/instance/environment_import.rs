@@ -253,14 +253,25 @@ pub(super) async fn capture(
     })
 }
 
-pub(super) async fn eligible_for_signed(
+#[derive(laravel::db::FromRow)]
+pub(crate) struct SignedCheckout {
+    pub(crate) checkout_path: String,
+    pub(crate) user: String,
+}
+
+/// Qualify a host checkout for the sealed executor branch, both before admission and before reading.
+pub(crate) async fn signed_checkout(
     tx: &mut AnyTransaction<'_>,
     instance: i64,
-) -> laravel::Result<bool> {
-    Ok(tx.query("select exists(select 1 from instances i join nodes n on i.node_id=n.id
-        where i.id=? and i.source_is_laravel=0 and n.user<>'root'
-        and exists(select 1 from node_roles where node_id=n.id and role='app-dev' and status='active'))")
-        .bind(instance).scalar::<bool>().await?.unwrap_or_default())
+    node: i64,
+) -> laravel::Result<Option<SignedCheckout>> {
+    tx.query("select i.checkout_path, n.user from instances i join nodes n on i.node_id=n.id
+        where i.id=? and i.node_id=? and i.status='active' and i.provisioning_step='active'
+        and i.source_is_laravel=0 and n.status='active' and n.user<>'root'
+        and exists (select 1 from node_roles where node_id=n.id and role='app-dev' and status='active')
+        and not exists (select 1 from node_roles where node_id=n.id and role='app-prod')
+        and not exists (select 1 from instance_runtimes where instance_id=i.id)")
+        .bind(instance).bind(node).select_one_as().await
 }
 
 #[cfg(test)]
