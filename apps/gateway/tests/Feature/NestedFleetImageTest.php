@@ -41,9 +41,9 @@ it('pins the normal image definition and its complete digest', function (): void
     // orbit-instance-eb38ba07f824 and orbit-instance-nested-44da5f4b694f, and its stand-down on a linked auth.json changed them from
     // orbit-instance-e5c0db9c1824 and orbit-instance-nested-365c1d35964a. The C toolchain that the pinned Rust links with
     // (`gcc`, `libc6-dev`, `binutils`) changed them from orbit-instance-25768013a3b6 and orbit-instance-nested-b2927fc86ebb.
-    expect($normal['alias'])->toBe('orbit-instance-08022d9d8736')
+    expect($normal['alias'])->toBe('orbit-instance-fcfbc5a76cb2')
         ->and(hash('sha256', json_encode($normal, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR)))
-        ->toBe('3c864f1b214d4230ff8bd2eed6a65b9e6ac178af81035e1ce85464f68301bd65');
+        ->toBe('1759ff33fcb1509e5314c43088032605a7a6e9739cfded5dc31799d3f67fd2b2');
 });
 
 it('names the runtime folder\'s trust module in agent\'s NSS store of both images, so Chromium trusts the Orbit root CA', function (): void {
@@ -71,7 +71,7 @@ it('names the runtime folder\'s trust module in agent\'s NSS store of both image
 
 it('pins the nested image definition for a planned Node converge', function (): void {
     // The script repair is also in the nested image. This pins the definition a later approved Node converge must build.
-    expect(InstanceImage::for('10.253.0.1', nestedImageIncus())['alias'])->toBe('orbit-instance-nested-e35c5917642a');
+    expect(InstanceImage::for('10.253.0.1', nestedImageIncus())['alias'])->toBe('orbit-instance-nested-c115dd0715e6');
 });
 
 it('gives a Node without the switch the same host intent members as before, and a switched-on Node only the nested image more', function (): void {
