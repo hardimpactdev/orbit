@@ -11,6 +11,7 @@ use App\Domain\Tasks\TaskAgent;
 use App\Domain\Tasks\TaskBriefContract;
 use App\Domain\Tasks\TaskGroupActivity;
 use App\Domain\Tasks\TaskGroupStatus;
+use App\Domain\Tasks\TaskMode;
 use App\Domain\Tasks\TaskOrchestration;
 use App\Domain\Tasks\TaskPrMode;
 use App\Domain\Tasks\TaskPrModeChoice;
@@ -32,7 +33,7 @@ final class TaskGroupData extends Data
 {
     /** The columns a list row reads (docs/reference/tasks.md#list-tasks). */
     public const array ListColumns = [
-        'id', 'parent_id', 'project_id', 'taskable_type', 'taskable_id', 'title', 'brief', 'status', 'orchestration', 'review_mode', 'preview',
+        'id', 'parent_id', 'project_id', 'taskable_type', 'taskable_id', 'title', 'brief', 'status', 'mode', 'orchestration', 'review_mode', 'preview',
         'current_recipe', 'reviewer_agent_thread_id', 'pr_url', 'watched_pr_url', 'watched_pr_number', 'watched_pr_state', 'pr_branch', 'merge_status',
         'merge_reason', 'merged_sha', 'assistance_requested', 'assistance_kind', 'assistance_question', 'assistance_reason', 'capacity_wait_reason',
         'implementer_agent_provider', 'implementer_agent_model', 'implementer_agent_effort', 'reviewer_agent_provider', 'reviewer_agent_model',
@@ -82,6 +83,7 @@ final class TaskGroupData extends Data
         public TaskReviewMode $review = TaskReviewMode::Manual,
         public ?TaskReviewAndMergeData $reviewAndMerge = null,
         public TaskOrchestration $orchestration = TaskOrchestration::External,
+        public TaskMode $mode = TaskMode::Automatic,
         public ?string $lastActivityAt = null,
         public ?string $previewUrl = null,
         public ?string $implementerProvider = null,
@@ -180,6 +182,7 @@ final class TaskGroupData extends Data
             lastActivityAt: $lastActivityAt,
             previewUrl: self::previewUrl($group, $taskable),
             orchestration: $group->groupOrchestration(),
+            mode: $group->mode ?? TaskMode::Automatic,
             capacityWaitReason: $group->capacity_wait_reason,
             preview: $group->preview ?? false,
             currentRecipe: $group->current_recipe ?? false,

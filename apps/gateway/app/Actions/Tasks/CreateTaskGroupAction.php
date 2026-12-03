@@ -43,6 +43,7 @@ final readonly class CreateTaskGroupAction
 
         $group = Task::topLevel()->make([
             'orchestration' => $data->orchestration,
+            'mode' => $data->mode,
             'review_mode' => $data->review,
             'pr_mode' => $data->prMode,
             'issue_number' => $data->issue,

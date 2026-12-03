@@ -37,7 +37,7 @@ orbit project:update <project> [--name=NAME] [--type=TYPE] [--slug=SLUG] [--repo
 | `--clear-task-implementer-agent` | Clear the three implementer defaults, so the Gateway's apply. Combining it with an implementer default fails with `project.agent_conflict`; an empty value fails with `project.agent_invalid`. |
 | `--clear-task-reviewer-agent` | The same for the reviewer. |
 
-A changed default applies to the next new copy thread of every task that names no value of its own. A thread keeps the values it started with. A provider or effort the copy does not offer, or a model that is no model name, fails with `validation.failed`.
+A changed default applies from the next turn of every open task that names no value of its own: if the resolved provider, model, or effort differs from the role's current thread, the next turn starts a new role thread and leaves the old thread in the agent list as history. A provider or effort the copy does not offer, or a model that is no model name, fails with `validation.failed`.
 
 The API-only JSON boolean `nested_fleet` is stored and returned in Project replies. While it is on, the Project's Instances are containers in the nested Incus project, which only `instance:create` makes, on a Node with nested-fleet hosting on. Every other path refuses with `operation.kind_unavailable` (503). It is for the Orbit Project. Enabling it requires operator allow-list membership and no Instances; see [Nested fleet setting](/reference/projects#nested-fleet-setting).
 

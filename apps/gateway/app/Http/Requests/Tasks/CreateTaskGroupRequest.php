@@ -11,6 +11,7 @@ use App\Domain\Tasks\TaskAgent;
 use App\Domain\Tasks\TaskDeliverableType;
 use App\Domain\Tasks\TaskGroupGuard;
 use App\Domain\Tasks\TaskGroupStatus;
+use App\Domain\Tasks\TaskMode;
 use App\Domain\Tasks\TaskOrchestration;
 use App\Domain\Tasks\TaskPrMode;
 use App\Domain\Tasks\TaskReviewMode;
@@ -60,6 +61,7 @@ final class CreateTaskGroupRequest extends FormRequest
             'title' => ['required', 'string', 'max:160'],
             'brief' => ['required', 'string', 'max:8000'],
             'status' => ['sometimes', 'string', Rule::in([TaskGroupStatus::Backlog->value, TaskGroupStatus::Todo->value])],
+            'mode' => ['sometimes', 'string', Rule::enum(TaskMode::class)],
             'orchestration' => ['sometimes', 'string', Rule::enum(TaskOrchestration::class)],
             'review' => ['sometimes', 'string', Rule::enum(TaskReviewMode::class)],
             'pr_mode' => ['sometimes', 'string', Rule::enum(TaskPrMode::class)],
@@ -99,6 +101,7 @@ final class CreateTaskGroupRequest extends FormRequest
                     'title',
                     'brief',
                     'status',
+                    'mode',
                     'orchestration',
                     'review',
                     'pr_mode',
@@ -156,6 +159,7 @@ final class CreateTaskGroupRequest extends FormRequest
             preview: $this->boolean('preview'),
             currentRecipe: $this->boolean('current_recipe'),
             orchestration: TaskOrchestration::from($this->string('orchestration', TaskOrchestration::External->value)->toString()),
+            mode: TaskMode::from($this->string('mode', TaskMode::Automatic->value)->toString()),
             review: TaskReviewMode::from($this->string('review', TaskReviewMode::Manual->value)->toString()),
             agents: TaskAgent::provided($this->validated()),
             prMode: is_string($this->validated('pr_mode')) ? TaskPrMode::from($this->validated('pr_mode')) : null,

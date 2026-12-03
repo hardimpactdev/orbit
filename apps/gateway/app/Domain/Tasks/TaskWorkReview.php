@@ -91,7 +91,8 @@ final readonly class TaskWorkReview
         $newest = Operation::query()->where('kind', OperationKinds::TasksCopyTurn)->where('target_type', OperationKinds::TaskGroupTarget)
             ->where(static function ($query) use ($reviewers): void {
                 foreach ($reviewers as $group => $thread) {
-                    $query->orWhere(static fn ($turn) => $turn->where('target_id', $group)->where('input->thread_id', $thread));
+                    $query->orWhere(static fn ($turn) => $turn->where('target_id', $group)
+                        ->where(static fn ($match) => $match->where('result->agent_id', $thread)->orWhere('input->thread_id', $thread)));
                 }
             })->groupBy('target_id')->selectRaw('max(id) as id')->pluck('id')->all();
         $turns = [];

@@ -15,7 +15,7 @@ Its TypeScript API schema is generated from `docs/openapi.json` via `bun run typ
 
 ## Open the app
 
-Open `https://gateway.orbit` from any machine on the Orbit WireGuard network whose browser trusts the Orbit root CA (installed via `orbit gateway:trust`). The Gateway identifies the browser by its WireGuard IP, so there is no login. Other browser origins are refused under [Browser access to the Gateway](/reference/browser-access).
+Open `https://gateway.orbit` from any machine on the Orbit WireGuard network whose browser trusts the Orbit root CA (installed via `orbit gateway:trust`). The Gateway identifies the browser by its WireGuard IP, so there is no login. Pages served from private Instance Routes in eligible development DNS zones can also call the API with the viewing device's permissions. See [Browser access to the Gateway](/reference/browser-access).
 
 ## How the Gateway site routes requests
 
@@ -63,7 +63,9 @@ When `tasks` is enabled, the task board (`taskGroupsQuery`, paging at 100 groups
 | `agent_thread.updated` | That task's agent threads and the task |
 | `tasks.updated` | Stores the updated `enabled` flag |
 
-Task detail pages also show a Swamp run panel polling the Gateway every 5 seconds ([Swamp run output](/reference/tasks#swamp-run-output)), deliverables for tasks without subtasks, direction/attention badges (`Needs your direction` / `Needs attention`), and the collapsible [insights strip](/reference/tasks#task-insights) (refreshed every 5 minutes, expanded state stored in `orbit.tasks.insights.expanded`).
+Task detail pages also show the group's resolved `Implementer` and `Reviewer` [copy turn agents](/reference/tasks#copy-turn-agents) from `resolved_agents`, updating live on `task_group.updated`. They also include a Swamp run panel polling the Gateway every 5 seconds ([Swamp run output](/reference/tasks#swamp-run-output)), deliverables for tasks without subtasks, direction/attention badges (`Needs your direction` / `Needs attention`), and the collapsible [insights strip](/reference/tasks#task-insights) (refreshed every 5 minutes, expanded state stored in `orbit.tasks.insights.expanded`).
+
+The Tasks board displays each task's driving mode (`automatic` or `manual`) read-only. To switch a task's mode, use the API, CLI (`orbit task:update --mode`), or MCP. When a `todo` task with a healthy task copy resumes a subtask, the board keeps it visible in the active in-progress column.
 
 ## Live Activity
 
