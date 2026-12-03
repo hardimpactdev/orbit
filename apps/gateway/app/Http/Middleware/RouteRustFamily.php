@@ -146,6 +146,9 @@ final readonly class RouteRustFamily
             throw new LogicException('Family routing requires a matched API route.');
         }
         $operation = StartsOperation::forRoute($route);
+        if ($family === 'process' && $operation === null) {
+            return $next($request);
+        }
         if ($operation !== null && RustGatewayRouting::excludes($operation->requestKind($request))) {
             return $next($request);
         }
