@@ -16,13 +16,13 @@ pub(crate) const HOOKS: &[&str] = &[
         WHERE NEW.status IS NOT OLD.status OR (OLD.cancel_requested_at IS NULL AND NEW.cancel_requested_at IS NOT NULL);
     END",
     "CREATE TEMP TRIGGER orbit_activity_created AFTER INSERT ON main.activity_log
-    WHEN NEW.log_name = 'commands' AND NEW.command NOT GLOB 'activity:*' BEGIN
+    WHEN NEW.command IS NOT NULL AND NEW.command NOT GLOB 'activity:*' BEGIN
         INSERT INTO rust_broadcast_outbox(event,channel,snapshot)
         VALUES ('activity.created','orbit',json_array(NEW.id,NEW.request_id,NEW.command,NEW.status,NEW.caller_node_id,
             NEW.target_node_id,NEW.error_code,NEW.duration_ms,coalesce(strftime('%Y-%m-%dT%H:%M:%S',NEW.created_at)||'+00:00','')));
     END",
     "CREATE TEMP TRIGGER orbit_activity_updated AFTER UPDATE ON main.activity_log
-    WHEN NEW.log_name = 'commands' AND NEW.command NOT GLOB 'activity:*' AND (
+    WHEN NEW.command IS NOT NULL AND NEW.command NOT GLOB 'activity:*' AND (
         NEW.request_id IS NOT OLD.request_id OR NEW.command IS NOT OLD.command OR NEW.status IS NOT OLD.status OR
         NEW.caller_node_id IS NOT OLD.caller_node_id OR NEW.target_node_id IS NOT OLD.target_node_id OR
         NEW.error_code IS NOT OLD.error_code OR NEW.duration_ms IS NOT OLD.duration_ms) BEGIN
@@ -94,6 +94,7 @@ mod tests {
             .await
             .unwrap();
         writer.execute("INSERT INTO activity_log VALUES (1,'commands','r','activity:list','succeeded',NULL,NULL,NULL,0,'2026-01-01')").await.unwrap();
+        writer.execute("INSERT INTO activity_log VALUES (2,'tasks','r','task:assistance','completed',NULL,NULL,NULL,NULL,'2026-01-01')").await.unwrap();
 
         let rows: Vec<(String, String, String)> =
             sqlx::query_as("SELECT event,channel,snapshot FROM rust_broadcast_outbox ORDER BY id")
@@ -107,10 +108,12 @@ mod tests {
             [
                 ("operation.created", "orbit"),
                 ("operation.updated", "operation.1"),
-                ("operation.updated", "orbit")
+                ("operation.updated", "orbit"),
+                ("activity.created", "orbit"),
             ]
         );
         assert!(rows[0].2.contains("\"queued\""));
         assert!(rows[1].2.contains("\"succeeded\""));
+        assert!(rows[3].2.contains("\"task:assistance\""));
     }
 }

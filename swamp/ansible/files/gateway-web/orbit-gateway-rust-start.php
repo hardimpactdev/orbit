@@ -169,6 +169,12 @@ try {
         $environment['SWAMP_SERVER_TOKEN_FILE'] ??= '/home/orbit/.config/swamp/serve-driver-token';
         $environment['ORBIT_ANALYTICS_PLAUSIBLE_VERSION'] = config()->string('orbit.analytics.plausible_version');
         $environment['ORBIT_RUST_RECEIPT_PLANS'] = implode(',', config()->array('orbit.rust_receipt_plans'));
+        $environment['ORBIT_TASKS_PR_MODE'] = config()->string('orbit.tasks.pr_mode');
+        foreach (['implementer', 'reviewer'] as $role) {
+            foreach (['provider', 'model', 'effort'] as $field) {
+                $environment['ORBIT_TASKS_COPY_'.strtoupper($role).'_'.strtoupper($field)] = config()->string("orbit.tasks.copy_agents.{$role}.{$field}");
+            }
+        }
         $environment['APP_KEY'] = config()->string('app.key');
         $environment['APP_PREVIOUS_KEYS'] = implode(',', config()->array('app.previous_keys'));
     }

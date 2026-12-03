@@ -1,0 +1,23 @@
+id: 7d3b8e41-5a29-4c60-9f14-2b8e6a3c5d19
+name: gateway-task-complete-live
+version: 1
+description: Compare Tasks complete (settling group without copy, live copy with Route and managed database, dirty refusal, wrong-level refusal, HTTP + MCP, outage, switchback, Reverb) between PHP and Rust.
+jobs:
+- name: parity
+  steps:
+  - name: compare
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: gateway-task-complete-live
+      methodName: execute
+      inputs:
+        timeout: 300000
+        run: sudo -n /bin/bash /home/orbit/orbit/apps/gateway-rust/swamp/service-packaging/probe tasks-complete-live
+  - name: verdict
+    dependsOn: [{step: compare, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.compare.outputs.stdout.contains("complete-live=matched outage=503 switchback=php") && steps.compare.outputs.stdout.contains("complete-reverb=matched")'
+      message: Tasks complete live-copy, no-copy, refusals, HTTP/MCP, outage, switchback and Reverb must match.
+      severity: high

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::activity_http::{Answer, error, gateway_db};
 
-pub(super) const API: &str = "https://api.github.com";
+pub(crate) const API: &str = "https://api.github.com";
 
 #[derive(laravel::db::FromRow)]
 struct Project {
@@ -123,7 +123,7 @@ pub(super) async fn evidence(
     .await)
 }
 
-pub(super) async fn app_client() -> laravel::Result<Option<(reqwest::Client, String)>> {
+pub(crate) async fn app_client() -> laravel::Result<Option<(reqwest::Client, String)>> {
     let db = gateway_db()?;
     let settings = db.query("select key, value, is_secret from settings where scope_type = 'gateway' and scope_id = 0
         and key in ('github.app', 'github.app.private_key')").select_as::<Setting>().await?;
@@ -337,17 +337,17 @@ async fn observe(
     )
 }
 
-pub(super) struct ReadRepository<'a> {
+pub(crate) struct ReadRepository<'a> {
     client: &'a reqwest::Client,
     api: &'a str,
     jwt: &'a str,
     name: &'a str,
     installation: i64,
-    pub(super) base: String,
+    pub(crate) base: String,
 }
 
 impl<'a> ReadRepository<'a> {
-    pub(super) async fn open(
+    pub(crate) async fn open(
         client: &'a reqwest::Client,
         api: &'a str,
         jwt: &'a str,
@@ -368,7 +368,7 @@ impl<'a> ReadRepository<'a> {
         })
     }
 
-    pub(super) async fn grant(&self, permission: &str) -> Option<String> {
+    pub(crate) async fn grant(&self, permission: &str) -> Option<String> {
         let reply = send(
             self.client
                 .post(format!(
@@ -381,9 +381,38 @@ impl<'a> ReadRepository<'a> {
         .await?;
         read_token(&reply, permission)
     }
+
+    pub(crate) async fn grant_write(&self, permission: &str) -> Option<String> {
+        let reply = send(
+            self.client
+                .post(format!(
+                    "{}/app/installations/{}/access_tokens",
+                    self.api, self.installation
+                ))
+                .json(&json!({"repositories":[self.name], "permissions":{permission:"write"}})),
+            self.jwt,
+        )
+        .await?;
+        let expires: jiff::Timestamp = reply["expires_at"].as_str()?.parse().ok()?;
+        let lifetime = expires.as_second() - jiff::Timestamp::now().as_second();
+        let grants = reply["permissions"].as_object()?;
+        if !(1..=3600).contains(&lifetime)
+            || reply["permissions"][permission] != "write"
+            || grants.iter().any(|(name, level)| {
+                (name != permission && name != "metadata")
+                    || (name == "metadata" && level != "read")
+            })
+        {
+            return None;
+        }
+        reply["token"]
+            .as_str()
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned)
+    }
 }
 
-pub(super) async fn github_response(
+pub(crate) async fn github_response(
     request: reqwest::RequestBuilder,
     token: &str,
 ) -> Option<reqwest::Response> {
@@ -396,7 +425,7 @@ pub(super) async fn github_response(
         .ok()
 }
 
-pub(super) async fn send(request: reqwest::RequestBuilder, token: &str) -> Option<Value> {
+pub(crate) async fn send(request: reqwest::RequestBuilder, token: &str) -> Option<Value> {
     let response = github_response(request, token).await?;
     if !response.status().is_success() {
         return None;

@@ -160,6 +160,77 @@ impl LiveCancel {
         }
         Ok(Ok(result))
     }
+
+    pub async fn record_standalone_destroy(
+        &self,
+        tx: &mut AnyTransaction<'_>,
+        prepared: Prepared,
+        caller: &str,
+        request_id: Option<&str>,
+    ) -> laravel::Result<Result<i64, Answer>> {
+        let mut tx = tx.begin().await?;
+        if let Some(refusal) = occupied(&mut tx, self.container.instance_id).await? {
+            tx.rollback().await?;
+            return Ok(Err(refusal));
+        }
+        let intent = match prepared {
+            Prepared::Retained(intent) => intent,
+            Prepared::Fresh(fresh) => {
+                let Fresh {
+                    envelope,
+                    ssh,
+                    withdrawal,
+                    databases,
+                } = *fresh;
+                match task_copy_removal::record_intent(
+                    &mut tx,
+                    &self.container,
+                    envelope,
+                    ssh,
+                    withdrawal,
+                    &databases,
+                )
+                .await
+                {
+                    Ok(intent) => intent,
+                    Err(err) => {
+                        tx.rollback().await?;
+                        return Ok(Err(abort_answer(err)?));
+                    }
+                }
+            }
+        };
+        let retained = match task_copy_removal::retained_intent(
+            &mut tx,
+            self.container.instance_id,
+            self.container.node,
+            self.owner.project,
+        )
+        .await
+        {
+            Ok(retained) => retained,
+            Err(err) => {
+                tx.rollback().await?;
+                return Ok(Err(abort_answer(err)?));
+            }
+        };
+        let operation = match super::super::instance::admission::record_native_destroy(
+            &mut tx,
+            retained.as_ref().unwrap_or(&intent),
+            caller,
+            request_id,
+        )
+        .await
+        {
+            Ok(operation) => operation,
+            Err(err) => {
+                tx.rollback().await?;
+                return Ok(Err(abort_answer(err)?));
+            }
+        };
+        tx.commit().await?;
+        Ok(Ok(operation))
+    }
 }
 
 pub(super) enum Prepared {

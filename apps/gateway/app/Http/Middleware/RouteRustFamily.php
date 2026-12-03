@@ -60,6 +60,7 @@ final readonly class RouteRustFamily
             'database:import' => ['database_import', 'database.import'],
             'task:sync' => ['tasks', 'tasks.sync'],
             'task:cancel' => ['tasks', 'tasks.cancel'],
+            'task:complete' => ['tasks', 'tasks.complete'],
             'proof:pool:drain' => ['proof', 'proof.pool_drain'],
             'vault:sync' => ['vault', 'vault.sync'],
 

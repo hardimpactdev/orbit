@@ -203,11 +203,11 @@ async fn record(
 }
 
 #[derive(Default, Eq, PartialEq, laravel::db::FromRow)]
-struct Assistance {
-    requested: bool,
-    kind: Option<String>,
-    question: Option<String>,
-    reason: Option<String>,
+pub(super) struct Assistance {
+    pub(super) requested: bool,
+    pub(super) kind: Option<String>,
+    pub(super) question: Option<String>,
+    pub(super) reason: Option<String>,
 }
 
 async fn resolve_assistance(
@@ -294,7 +294,7 @@ pub(super) async fn reconcile_group_assistance(
     Ok(())
 }
 
-async fn apply_assistance(
+pub(super) async fn apply_assistance(
     tx: &mut AnyTransaction<'_>,
     task: i64,
     group: i64,
@@ -322,7 +322,14 @@ async fn apply_assistance(
     .bind(task)
     .statement()
     .await?;
-    if previous.requested {
+    if previous.requested || next.requested {
+        let description = if !previous.requested {
+            "assistance requested"
+        } else if next.requested {
+            "assistance changed"
+        } else {
+            "assistance cleared"
+        };
         let properties = json!({
             "task_group_id":group, "kind":next.kind,
             "question":next.question.as_deref().map(crate::sanitizer::redact_text),
@@ -333,7 +340,7 @@ async fn apply_assistance(
             (log_name,description,subject_type,subject_id,properties,request_id,command,status,created_at,updated_at)
             values ('tasks',?,'App\Models\Task',?,?,?,'task:assistance','completed',?,?)",
         )
-        .bind(if next.requested { "assistance changed" } else { "assistance cleared" })
+        .bind(description)
         .bind(task)
         .bind(crate::php_json::encode(&properties))
         .bind(request_id)
@@ -346,7 +353,7 @@ async fn apply_assistance(
 }
 
 #[derive(Serialize, laravel::db::FromRow)]
-struct TaskData {
+pub(super) struct TaskData {
     id: i64,
     parent_id: i64,
     position: i64,
@@ -354,7 +361,7 @@ struct TaskData {
     brief: String,
     #[serde(serialize_with = "serialize_deliverables")]
     deliverables: Option<String>,
-    status: String,
+    pub(super) status: String,
     implementer_agent_thread_id: Option<i64>,
     tokens: Option<i64>,
     line_diff: Option<i64>,
@@ -375,7 +382,7 @@ struct TaskData {
 }
 
 impl TaskData {
-    async fn read(tx: &mut AnyTransaction<'_>, task: i64) -> laravel::Result<Self> {
+    pub(super) async fn read(tx: &mut AnyTransaction<'_>, task: i64) -> laravel::Result<Self> {
         tx.query(
             "select id,parent_id,position,title,brief,deliverables,status,implementer_agent_thread_id,
              tokens,line_diff,lines_added,lines_deleted,duration_ms,coalesce(questions,0) as questions,

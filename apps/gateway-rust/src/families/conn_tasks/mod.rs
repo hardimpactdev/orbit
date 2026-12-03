@@ -15,6 +15,8 @@ pub(crate) mod proof;
 pub(crate) mod proof_pool_drain_admission;
 pub mod proof_warm_pool;
 mod task_cancel_admission;
+mod task_complete_admission;
+pub(crate) mod task_complete_worker;
 pub mod task_copy_cancel;
 pub mod task_copy_complete;
 pub mod task_copy_completion;
@@ -41,6 +43,7 @@ mod tasks_sync_plan;
 pub(super) fn register(routing: &mut Routing) {
     proof_pool_drain_admission::register(routing);
     task_cancel_admission::register(routing);
+    task_complete_admission::register(routing);
     task_sync_admission::register(routing);
     project::register(routing);
     conn::public::register(routing);

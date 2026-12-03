@@ -595,6 +595,23 @@ it('forwards proof pool drain unchanged and keeps proof pool resume in PHP', fun
     expect(Activity::query()->where('command', 'proof:pool:drain')->count())->toBe(0);
 });
 
+it('forwards task complete unchanged when tasks family is enabled', function (): void {
+    config(['orbit.rust_families' => 'tasks', 'orbit.rust_socket' => '/test/tasks.sock']);
+    Http::fake([
+        'http://127.0.0.1/api/v1/tasks/71/complete' => Http::response([
+            'data' => ['id' => 71, 'status' => 'completed'],
+        ], 200),
+    ]);
+
+    $this->postJson('/api/v1/tasks/71/complete')->assertOk()
+        ->assertJsonPath('data.id', 71)
+        ->assertJsonPath('data.status', 'completed');
+
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1/api/v1/tasks/71/complete'
+        && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
+    expect(Activity::query()->where('command', 'task:complete')->count())->toBe(0);
+});
+
 it('forwards database server creation input unchanged', function (string $driver): void {
     config(['orbit.rust_families' => 'database_server', 'orbit.rust_socket' => '/test/database.sock']);
     Http::fake(fn () => Http::response(['data' => ['id' => 138]], 202));
