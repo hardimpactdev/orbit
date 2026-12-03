@@ -170,8 +170,9 @@ services)
         echo reverb >"$base/stage"
         start_reverb
         if [[ $owner == rust ]]; then
-            export ORBIT_RUST_DIRECT_BROADCAST=1
+            export ORBIT_RUST_DIRECT_BROADCAST=1 ORBIT_TRACE_RECORD_BROADCAST=1
             php "$base/broadcast-config.php" broadcast-config >"$base/keys/broadcast-projection"
+            python3 -c 'import json,sys; p=json.load(sys.stdin); assert len(p["destinations"]) == 1 and not p["reverb_error"]' <"$base/keys/broadcast-projection"
             export ORBIT_RUST_BROADCAST_PROJECTOR="$base/broadcast-projection.php" ORBIT_RUST_BROADCAST_PHP=$(command -v php)
         fi
     fi
@@ -214,7 +215,8 @@ services)
         if [[ $case_name == env_import || $case_name == run_steps ]]; then
             (
                 while :; do
-                    SPIKE_TRACE_FAMILY_INGRESS=1 SPIKE_INSTANCE_SOCKET="$ORBIT_RUST_SOCKET"                         "$base/rust-gateway" serve >>"$base/instance.log" 2>&1 &
+                    SPIKE_TRACE_FAMILY_INGRESS=1 SPIKE_INSTANCE_SOCKET="$ORBIT_RUST_SOCKET" \
+                        "$base/rust-gateway" serve >>"$base/instance.log" 2>&1 &
                     listener=$!
                     printf '%s\n' "$listener" >"$base/instance.pid"
                     wait "$listener" || :

@@ -76,10 +76,16 @@ function instanceReverbProof(string $base, Operation $operation): array
     $counts = array_map(count(...), $events);
     sort($counts);
     if ($counts !== [1, 1, 1, 1] || ! is_file($base.'/capture/unauthorized-denied')) {
+        $shape = [];
+        foreach (['operation.created', 'operation.updated', 'activity.created', 'activity.updated'] as $name) {
+            $shape[] = count($events[$name] ?? []);
+        }
+        fwrite(STDERR, 'fixture-check: reverb_events_'.implode('_', $shape)."\n");
         throw new RuntimeException('Expected one Reverb creation and settlement for the Operation and Activity.');
     }
     $final = $events['operation.updated'][0];
     if ($final['status'] !== 'succeeded' || $final['sequence'] !== $operation->sequence) {
+        fwrite(STDERR, "fixture-check: reverb_terminal_sequence\n");
         throw new RuntimeException('The terminal Reverb Operation differs from the public Operation.');
     }
 
