@@ -1,9 +1,9 @@
 {
   "case_id": "instance-register-stock-sync",
-  "source_commit": "d53c32b2f05871dee3bb131579c61ca4fc171efb",
-  "run_id": "9667c852-816e-4fd2-8ac4-889fbfcfe9f1",
+  "source_commit": "a49f65e968e8b9059096ef9511e50312a2a12d55",
+  "run_id": "c1529d36-6de2-4bab-a493-1221a1274faf",
   "status": "succeeded",
-  "duration_ms": 29694,
+  "duration_ms": 27159,
   "jobs": [
     {
       "name": "stock",
@@ -12,12 +12,12 @@
         {
           "name": "observe",
           "status": "succeeded",
-          "duration": 26460
+          "duration": 25094
         },
         {
           "name": "check",
           "status": "succeeded",
-          "duration": 11
+          "duration": 9
         }
       ]
     },
@@ -28,12 +28,12 @@
         {
           "name": "remove-fixture",
           "status": "succeeded",
-          "duration": 3142
+          "duration": 2000
         },
         {
           "name": "check-cleanup",
           "status": "succeeded",
-          "duration": 17
+          "duration": 2
         }
       ]
     }
