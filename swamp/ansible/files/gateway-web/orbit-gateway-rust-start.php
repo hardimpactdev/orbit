@@ -97,11 +97,13 @@ try {
         throw new RuntimeException('Gateway bus credential could not be staged.');
     }
 
-    $environment = getenv();
+    $environment = array_filter(getenv(), static fn (string $name): bool =>
+        ! (str_contains($name, 'SWAMP') && str_contains($name, 'TOKEN'))
+        && ! in_array($name, ['SWAMP_SERVE_URL', 'SWAMP_SERVER_URL', 'SWAMP_CA_CERT'], true),
+        ARRAY_FILTER_USE_KEY);
     // Public WebSocket admission receives ciphertext prepared by PHP and runs without the encryption keys.
     unset($environment['APP_KEY'], $environment['APP_PREVIOUS_KEYS'],
         $environment['ORBIT_RUST_BROADCAST_PROJECTOR'], $environment['ORBIT_RUST_BROADCAST_PHP'],
-        $environment['ORBIT_SWAMP_RUN_TOKEN'], $environment['ORBIT_SWAMP_READ_TOKEN'],
         $environment['ORBIT_RUST_SWAMP_ENVIRONMENT'], $environment['ORBIT_RUST_CADDY_PROVIDER'],
         $environment['ORBIT_RUST_CADDY_PHP'], $environment['ORBIT_RUST_PROVIDER_PHP']);
     $environment = array_replace($environment, [
@@ -134,6 +136,23 @@ try {
             : $layout->environmentPath();
         $environment['ORBIT_SWAMP_ADDRESS'] = config()->string('swamp.address');
         $environment['ORBIT_SWAMP_CA_PATH'] = config()->string('swamp.ca_path');
+        $swampToken = config()->string('swamp.run_token');
+        $swampTokenFile = $runtime.'/swamp.token';
+        if ($swampToken !== '') {
+            $stagedToken = tempnam($runtime, 'swamp-');
+            if ($stagedToken === false || file_put_contents($stagedToken, $swampToken, LOCK_EX) === false
+                || ! rename($stagedToken, $swampTokenFile)) {
+                if ($stagedToken !== false) {
+                    @unlink($stagedToken);
+                }
+                throw new RuntimeException('Swamp credential could not be staged.');
+            }
+            $environment['SWAMP_SERVE_URL'] = 'wss://swamp.orbit';
+            $environment['SWAMP_SERVER_TOKEN_FILE'] = $swampTokenFile;
+            $environment['SWAMP_CA_CERT'] = config()->string('swamp.ca_path');
+        } elseif (is_file($swampTokenFile) && ! unlink($swampTokenFile)) {
+            throw new RuntimeException('Stale Swamp credential could not be removed.');
+        }
         $environment['ORBIT_ANALYTICS_PLAUSIBLE_VERSION'] = config()->string('orbit.analytics.plausible_version');
         $environment['ORBIT_RUST_RECEIPT_PLANS'] = implode(',', config()->array('orbit.rust_receipt_plans'));
         $environment['APP_KEY'] = config()->string('app.key');

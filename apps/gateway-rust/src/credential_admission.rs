@@ -59,18 +59,22 @@ pub(crate) enum Operation {
     },
 }
 
-async fn request_worker(request: &Request) -> Option<reqwest::Response> {
+pub(crate) async fn post(
+    path: &str,
+    body: &impl Serialize,
+    timeout: Duration,
+) -> Option<reqwest::Response> {
     let socket = std::env::var_os("ORBIT_RUST_ENGINE_SOCKET").filter(|p| !p.is_empty())?;
     let client = reqwest::Client::builder()
         .unix_socket(std::path::PathBuf::from(socket))
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(8))
+        .timeout(timeout)
         .build()
         .ok()?;
     client
-        .post(format!("http://127.0.0.1{PATH}"))
-        .json(request)
+        .post(format!("http://127.0.0.1{path}"))
+        .json(body)
         .send()
         .await
         .ok()
@@ -87,7 +91,7 @@ pub(crate) async fn caddy_contributions(
         replay: None,
         operation: Operation::CaddyContributions { node },
     };
-    let mut response = request_worker(&request)
+    let mut response = post(PATH, &request, Duration::from_secs(8))
         .await
         .filter(|reply| reply.status() == StatusCode::OK)
         .ok_or_else(contributions_unavailable)?;
@@ -110,7 +114,7 @@ fn contributions_unavailable() -> laravel::Error {
 }
 
 pub(crate) async fn send(request: &Request) -> Option<Answer> {
-    let Some(response) = request_worker(request).await else {
+    let Some(response) = post(PATH, request, Duration::from_secs(8)).await else {
         eprintln!("Credential admission worker did not answer");
         return None;
     };

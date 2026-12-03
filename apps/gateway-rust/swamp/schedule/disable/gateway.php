@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use App\Infrastructure\Engine\NatsCredentials;
 use App\Models\Node;
 use App\Models\NodeRole;
 use App\Models\Operation;
@@ -17,6 +18,17 @@ $app = require 'bootstrap/app.php';
 $app->make(ConsoleKernel::class)->bootstrap();
 config(['swamp.run_token' => trim(file_get_contents(getenv('SWAMP_SERVER_TOKEN_FILE')))]);
 $id = '55ef0acc-8d20-416f-9080-473422752da6';
+
+if ($mode === 'worker') {
+    $seed = NatsCredentials::userSeed(NatsCredentials::newSeed(), 'schedule-proof');
+    file_put_contents('worker.seed', $seed);
+    file_put_contents('nats.conf', json_encode([
+        'host' => '127.0.0.1',
+        'port' => (int) getenv('NATS_FIXTURE_PORT'),
+        'authorization' => ['users' => [['nkey' => NatsCredentials::publicKey($seed)]]],
+    ], JSON_THROW_ON_ERROR));
+    exit;
+}
 
 if ($mode === 'seed') {
     $node = Node::withoutEvents(fn () => Node::query()->create([
@@ -44,6 +56,7 @@ function callApi(Kernel $kernel, string $method, string $url, ?string $key = nul
     $request = Request::create($url, $method, server: $headers, content: $key === null ? null : '{}');
     $response = $kernel->handle($request);
     $kernel->terminate($request, $response);
+
     return [$response->getStatusCode(), json_decode($response->getContent(), true, flags: JSON_THROW_ON_ERROR)];
 }
 
