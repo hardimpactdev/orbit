@@ -972,22 +972,44 @@ fn fleet(input: &Value, at: &Value, steps: &[StepRow], club: &Value) -> laravel:
     let roles = ["gateway", "app-dev", "app-prod"];
     for role in roles {
         let name = format!("inner-state-{role}");
-        if let Some(state) = output(steps, &name)? {
-            if state["state"] != "present"
-                || !matches!(state["status"].as_str(), Some("Running" | "Stopped"))
-            {
-                return Ok(Next::Fail(FLEET_FAILED));
-            }
-        } else {
+        let Some(state) = last_observation(steps, &format!("{name}-"))? else {
             let mut query = socket.clone();
             query["name"] = json!(guest(role)?);
-            query["timeout_seconds"] = json!((remaining / 1000).min(90));
+            // A signed read has a four-second transport window. Give the inner socket
+            // time to appear across bounded attempts rather than overrunning that window.
+            query["timeout_seconds"] = json!((remaining / 1000).min(2));
             query["ready"] = json!(true);
-            return Ok(read(&name, "incus.instance.read", query));
+            let prefix = format!("{name}-");
+            let first = steps
+                .iter()
+                .find(|step| step.name.starts_with(&prefix))
+                .and_then(|step| step.first_sent_ms);
+            if first.is_some_and(|at| crate::engine::now_ms().saturating_sub(at) >= 90_000) {
+                return Ok(Next::Fail(FLEET_FAILED));
+            }
+            if let Some(step) = poll(
+                steps,
+                &name,
+                90,
+                1000,
+                "incus.instance.read",
+                || query,
+                |_| true,
+                FLEET_FAILED,
+            )? {
+                return Ok(step);
+            }
+            return Err(invalid());
+        };
+        if state["state"] != "present"
+            || !matches!(state["status"].as_str(), Some("Running" | "Stopped"))
+        {
+            return Ok(Next::Fail(FLEET_FAILED));
         }
     }
     for role in roles {
-        let state = output(steps, &format!("inner-state-{role}"))?.ok_or_else(invalid)?;
+        let state =
+            last_observation(steps, &format!("inner-state-{role}-"))?.ok_or_else(invalid)?;
         let name = format!("inner-start-{role}");
         if state["status"] == "Stopped" && !done(steps, &name) {
             let mut spec = socket.clone();
@@ -1352,6 +1374,25 @@ mod tests {
         };
         assert_eq!(name, "read-restart-proxy-t3");
         assert_eq!(spec["input"]["unit"], "t3.service");
+    }
+
+    #[test]
+    fn inner_incus_read_fits_the_signed_read_window_and_waits_for_readiness() {
+        let mut marker = receipt("remove-asleep-marker", "file.ensure", json!(1));
+        marker.done_ms = Some(crate::engine::now_ms());
+        let input = json!({
+            "container": {"project": "default", "name": "example"},
+            "fleet": {"guests": {"gateway": "inner-gateway", "app-dev": "inner-dev", "app-prod": "inner-prod"}},
+        });
+        let Next::Step { name, spec } =
+            fleet(&input, &Value::Null, &[marker], &Value::Null).unwrap()
+        else {
+            panic!("expected an inner readiness read");
+        };
+        assert_eq!(name, "inner-state-gateway-0");
+        assert_eq!(spec["input"]["timeout_seconds"], 2);
+        assert_eq!(spec["input"]["ready"], true);
+        assert_eq!(spec["optional"], true);
     }
 
     #[test]

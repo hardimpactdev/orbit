@@ -157,7 +157,8 @@ fact($guard !== null && $web !== null, 'guard_and_boot_readback');
 $milestones[] = $guard->name;
 $milestones[] = $web->name;
 fact((int) $steps->get('php-unit-0')->output === 1 && (int) $steps->get('restart-proxy-t3')->output === 1, 'restart_changes');
-fact($steps->get('inner-state-gateway')?->status === 'failed' && $steps->last()->name === 'inner-state-gateway', 'kept_fleet_boundary');
+$boundary = $steps->last();
+fact($boundary->status === 'failed' && str_starts_with($boundary->name, 'inner-state-gateway-'), 'kept_fleet_boundary');
 fact($operation->lock_key === null && $operation->status->value === 'failed', 'settled_boundary_failure');
 echo json_encode([
     'scope' => 'Rust-worker NATS execution through the kept-fleet boundary',
@@ -166,7 +167,7 @@ echo json_encode([
     'durable_orders' => $steps->whereNotNull('first_order_expires_ms')->count(),
     'successful_reads' => $steps->whereNull('first_order_expires_ms')->where('status', 'done')->count(),
     'last_successful_step' => 'remove-asleep-marker',
-    'unavailable_step' => 'inner-state-gateway', 'milestones' => $milestones,
+    'unavailable_step' => $boundary->name, 'milestones' => $milestones,
     'php_restart_changes' => (int) $steps->get('php-unit-0')->output,
     't3_restart_changes' => (int) $steps->get('restart-proxy-t3')->output,
     'production_start_gated' => true, 'fence_released' => true,
