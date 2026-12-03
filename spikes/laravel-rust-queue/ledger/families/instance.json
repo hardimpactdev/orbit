@@ -342,7 +342,7 @@
     },
     "instance.finalize": {
       "blockers": [
-        "Implement and deliver a fixed guest helper that uses native Git ref lockfiles as the workspace account and preserves branch config and reflog. The disposable lock test verified contention for loose and packed refs, publication with a separate staged file, and recoverable ownership via matching lock and stage inodes after process exit.",
+        "Integrate fixed workspace-account helper delivery and pin the checkout, Git directory and descendant writes with no-follow descriptors. The local Rust prototype passed native loose/packed ref contention, publication recovery, branch config and reflog byte parity, and stale or unrelated HEAD refusals.",
         "Build the disposable Conn device/profile and reservation fixture, then prove the ordinary finalize POST in PHP and Rust."
       ],
       "chart": {
