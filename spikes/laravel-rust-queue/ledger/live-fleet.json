@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T04:01:19Z",
+  "updated_at": "2026-12-03T04:11:06Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -8,10 +8,10 @@
     "implemented_operations": 124,
     "proven_operations": 122,
     "passed_swamp_baselines": 125,
-    "active_instances": 3,
-    "running_subagents": 3,
+    "active_instances": 2,
+    "running_subagents": 2,
     "in_progress_families_count": 1,
-    "in_progress_operations_count": 6,
+    "in_progress_operations_count": 5,
     "reviewed_families_approved": 23
   },
   "instances": [
@@ -19,14 +19,14 @@
       "name": "mig-core-ops-sabre",
       "instance_id": 4262,
       "branch": "migration/core-ops",
-      "head_sha": "d443a1be1e",
+      "head_sha": "2a03e41dd9",
       "env_id": "c094e895-c59e-4ec0-bf85-76e9dccc4470",
       "thread_id": "orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "status": "running",
       "coordinator_run_status": "running",
-      "root_disk_pct": "21%",
-      "inner_pool_pct": "66%",
+      "root_disk_pct": "22%",
+      "inner_pool_pct": "61%",
       "owned_families": [
         "firewall",
         "route",
@@ -55,7 +55,7 @@
         }
       ],
       "completed_subagents_count": 8,
-      "summary": "s. The AI Router guard fixture has the live slot now. A separate disposable check confirmed that the forwarder\u2019s bridge, veth, namespace, and return-route topology works in the nested kernel. Durable orchestration and the paired forwarder proof are still open."
+      "summary": "ted protected credential delivery, but systemd couldn\u2019t see the newly installed unit. I committed an explicit daemon reload for the next run. The stock leg\u2019s authenticated request is still returning 401, and the fixture is checking the systemd credential path."
     },
     {
       "name": "mig-tasks-sabre",
@@ -108,7 +108,7 @@
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "eead7b77c9",
+      "head_sha": "36e539f076",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
@@ -125,7 +125,7 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 2,
-      "summary": "ow passes the handover, account, checkout, and captured-unit checks. It fell back at store qualification because the installed runtime has two symlink aliases and the read had resolved only one. The next retry will resolve both within the trusted runtime root."
+      "summary": "ack to PHP before binding the Rust child. The signed reads failed at different qualification stages across runs. We\u2019re moving the bounded observations ahead of the SQLite write transaction, then rechecking the captured inputs during the existing lock handover."
     },
     {
       "name": "mig-instance-deploy",
@@ -152,44 +152,22 @@
       "name": "mig-instance-provision",
       "instance_id": 4277,
       "branch": "migration/instance-provision",
-      "head_sha": "f6545d5921",
+      "head_sha": "a810234e1a",
       "env_id": "470f4f89-22f1-4e7f-a596-5dc5adb1d69e",
       "thread_id": "orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
       "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
-      "status": "running",
+      "status": "idle",
       "coordinator_run_status": "completed",
       "root_disk_pct": "25%",
       "inner_pool_pct": "60%",
       "owned_families": [
         "instance"
       ],
-      "active_families": [
-        "instance"
-      ],
-      "active_operations": [
-        "instance.complete",
-        "instance.finalize",
-        "instance.fleet",
-        "instance.start"
-      ],
-      "running_subagents": [
-        {
-          "id": "node:delegated-task:command:mcp:7c7c39bf-1fb3-45d5-b5bd-af63c84aa0f1:delegate-task:623c712a-68ea-4392-b124-b0867ace75b4",
-          "title": "Read-only review of Instance Provision migration slice",
-          "status": "running",
-          "families": [
-            "instance"
-          ],
-          "operations": [
-            "instance.complete",
-            "instance.finalize",
-            "instance.fleet",
-            "instance.start"
-          ]
-        }
-      ],
-      "completed_subagents_count": 0,
-      "summary": "overs host checkouts. The unused guest mountpoint primitive is preserved in stash `afc428a880`. Earlier Composer output exposed an injected GitHub credential. The exposure was confined to tool output, and subsequent Composer checks used a scrubbed environment."
+      "active_families": [],
+      "active_operations": [],
+      "running_subagents": [],
+      "completed_subagents_count": 2,
+      "summary": "sion`. The working tree is clean.  The main rollout caveat is Transfer. Rust admission allows host systemd Processes, while the paired live proof covered a checkout without Processes. The reviewer rated that gap nonblocking because Rust selection defaults off."
     },
     {
       "name": "mig-conn-shark",
@@ -262,12 +240,12 @@
   ],
   "in_progress_families": {
     "instance": {
-      "instance": "mig-instance-provision",
-      "branch": "migration/instance-provision",
-      "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
-      "activity": "Read-only review of Instance Provision migration slice",
+      "instance": "mig-instance-shark",
+      "branch": "migration/instance",
+      "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
+      "activity": "Coordinator active on migration/instance",
       "status": "running",
-      "updated_at": "2026-12-03T04:01:19Z"
+      "updated_at": "2026-12-03T04:11:06Z"
     }
   },
   "in_progress_operations": {
@@ -286,40 +264,25 @@
       "status": "in_progress"
     },
     "instance.complete": {
-      "instance": "mig-instance-provision",
+      "instance": "mig-instance-shark",
       "family": "instance",
-      "branch": "migration/instance-provision",
-      "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
-      "activity": "Read-only review of Instance Provision migration slice",
-      "status": "running",
-      "updated_at": "2026-12-03T04:01:19Z"
+      "branch": "migration/instance",
+      "activity": "Active in ledger",
+      "status": "in_progress"
     },
     "instance.finalize": {
-      "instance": "mig-instance-provision",
+      "instance": "mig-instance-shark",
       "family": "instance",
-      "branch": "migration/instance-provision",
-      "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
-      "activity": "Read-only review of Instance Provision migration slice",
-      "status": "running",
-      "updated_at": "2026-12-03T04:01:19Z"
+      "branch": "migration/instance",
+      "activity": "Active in ledger",
+      "status": "in_progress"
     },
     "instance.fleet": {
-      "instance": "mig-instance-provision",
+      "instance": "mig-instance-shark",
       "family": "instance",
-      "branch": "migration/instance-provision",
-      "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
-      "activity": "Read-only review of Instance Provision migration slice",
-      "status": "running",
-      "updated_at": "2026-12-03T04:01:19Z"
-    },
-    "instance.start": {
-      "instance": "mig-instance-provision",
-      "family": "instance",
-      "branch": "migration/instance-provision",
-      "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
-      "activity": "Read-only review of Instance Provision migration slice",
-      "status": "running",
-      "updated_at": "2026-12-03T04:01:19Z"
+      "branch": "migration/instance",
+      "activity": "Active in ledger",
+      "status": "in_progress"
     }
   },
   "family_reviews": {
@@ -598,6 +561,32 @@
         "review_link": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/thread:delegated-task:command:mcp:c05c696e-8d5c-42c3-8e09-2e765c405b4f:delegate-task:4d8f428d-1721-41ca-b4a5-7f4420d09294"
       },
       "branch": "migration/instance-deploy"
+    },
+    "instance-provision": {
+      "slice": "instance-provision",
+      "branch": "migration/instance-provision",
+      "reviewed_commit": "f6545d59216b2ef9189126357bd67c9039dc89c8",
+      "base_commit": "845c1e18a23c99ab0b1381820b940e912d9e36b1",
+      "reviewer": {
+        "provider_instance_id": "claudeAgent",
+        "model": "claude-opus-5-5",
+        "role": "review",
+        "mode": "read-only",
+        "completed_at": "2026-12-03T04:09:20.903Z",
+        "thread_link": "[Complete Instance Provision cross-provider review](conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/thread:delegated-task:command:mcp:7e6ceb2c-83ed-4c55-b3e9-3c193e9672f3:delegate-task:7856edd6-977a-4355-896d-84d7a56444f8)"
+      },
+      "verdict": "pass",
+      "blocking_findings": [],
+      "operations": {
+        "instance.clone": "pass",
+        "instance.create": "pass",
+        "instance.migrate": "pass",
+        "instance.restore": "pass",
+        "instance.seed_copy": "pass",
+        "instance.transfer": "pass"
+      },
+      "rollout_caveat": "Transfer admits host systemd Processes, while the paired live proof covers a checkout without Processes. The reviewer rated this nonblocking because Rust selection defaults off.",
+      "review_markdown": "# Final review: migration/instance-provision at f6545d5921 vs 845c1e18a2\n\n**Verdict: PASS across all six ops. No blocking findings.**\n\nI read the code only. I did not build, run tests or run live proofs, so the proof evidence is what the branch records.\n\n**Why nothing blocks:** every Rust path is off unless `ORBIT_RUST_RECEIPT_PLANS` names the kind. It defaults to empty (`apps/gateway/config/orbit.php:57`), and routing also needs `RustInstanceAdmission::selected` and the worker reporting the plan. The reviewer rule puts anything behind a default-off flag on a \"before the flag goes on\" list.\n\nI also checked what runs without the flag, and none of it causes harm:\n- **Stock PHP code:** the Migrate change sends `rustCandidate=false` and uses the stock lock/start. Holds only promote operations that carry `rust_*` input. The `ProcessInstallationBatch::renderTransfer` refactor and the Transfer env-render extraction behave the same. The settlement change in `RustReceiptSettlement` only affects the seed-copy kind. `ExecutorJournalLookup` only adds a `nodeId` parameter.\n- **Node agent:** the changes add new actions, or new opt-in fields (`private`, `user`, `tracking_heads`, `inherit_snapshot_settings`, `stopped`). The `env.rs` merge moved to `executor-core`.\n\n**The one call you might want to overrule:** Transfer's Rust selection admits more than its proven scope (first item below). I rated it nonblocking because the flag is off. If you treat \"admission matches the ledger's proven scope\" as a deliverable, that item alone makes the verdict changes_required.\n\n## Lock, fence and recovery\n- **Engine order:** all four ops run one step at a time, in row order, under the fence and owner.\n  - A cleanup step runs only when its `cleanup_after` parent is done.\n  - `before_cutover` keeps rollback until Transfer's `confirm-forward-publication`, or until Migrate's `retire-host-checkout` is first published.\n  - `requires_route_restore` keeps destination or guest teardown waiting until Caddy is verified restored.\n- **Transfer relay:** settlement is fenced on lock key, owner, step id and send count. A worker restart retries under a new `.attempt-N` file name. The destination unpack rechecks the digest.\n- **Migrate:** it rechecks the checkout by packing it again before retiring it. Guest removal first checks that this operation owns the guest. If restoration can't be confirmed, it reports `restored=false` instead of claiming success.\n- **Clone:** it pins the fetched commit to the candidate's HEAD (`clone-verify-fetch`).\n\n## Secrets\n- Credentials, the rendered env, private JSON keys and unit files go only to the target Node's content store as SHA-256 references.\n- Private blobs are fetched per order, held in memory and zeroized. They never go into an instance.\n- T3 sessions are sealed to the Gateway and opened only in the projection.\n- No secret appears in the operation input, receipts or evidence. The private-repo Clone proof checked that the credential digest was absent from the Node's blob cache.\n\n## Live paired coverage\nEvery proof is a real PHP/Rust pair with an `engine_owner_checked` or owner check and `leftovers: 0`:\n\n| Op | Proofs |\n|---|---|\n| Clone | preview, private repository, submodule refusal |\n| Create | prepared seed |\n| Transfer | host checkout (plus a standalone archive-transport check) |\n| Migrate | host default |\n| Restore, Seed Copy | as in the prior review |\n\n## Per-op scope\n\n| Op | Admitted on Rust | Proven live | Assessment |\n|---|---|---|---|\n| Restore | as prior review | as prior review | Pass |\n| Seed Copy | as prior review | single target, inner volume, release_base=true | Pass |\n| Clone | app-prod, same branch, non-Laravel, no PHP version, no SQLite, members or schedules, https repo, profile files absent, private same-Node preview | success, private repo, refusal | Pass; admission matches proof |\n| Create | same Node, seed-composable, `orbit-instances`, no route, inner volume, CI hold, fleet, processes, Node services or databases; up to 16 firewall rows | one success, no firewall rows, no failure | Pass; failure path and firewall rows not proven live |\n| Transfer | non-Laravel checkout, no setup, no Schedules, not cut over; **host systemd Processes allowed** | no Processes, success only | Pass, but admission is wider than the ledger's \"no Processes\" |\n| Migrate | default, checkout, non-Laravel, private Route, exactly one Process, no DB, SQLite, schedules or firewall | success with first seed | Pass; rollback not proven live |\n\n## Nonblocking findings (before the flag goes on)\n1. **Transfer admits Processes that were never proven.** `apps/gateway/app/Domain/Instances/RustInstanceTransfer.php:30-39` doesn't exclude Processes, and `RustInstanceTransferProcesses::steps` builds stop/remove/restart steps for them.\n   - **Failure case:** with the flag on, transferring an Instance with a running systemd Process stops the source unit and deletes its unit file through a path that has never run live. `CASE.md` notes the stock comparison with a running Process failed. No Gateway test covers this.\n   - **Fix:** require empty `process_installations` in `selected()`, or add a live Process pair.\n2. **Rollback paths have no live proof.**\n   - Transfer: reverse Caddy, source restart, destination discard.\n   - Migrate: `restore_route` and `restore_guest`, including a forced guest removal (`RustInstanceMigrateCheckout.php:52-69`).\n   - Create: `create-stop-failed` and bundle discard (`create.rs:1055`).\n3. **No Gateway tests for most new selection code.** None cover `RustInstanceClone::capture`, `RustDevelopmentInstanceCreate::capture`/`prepare`, `RustInstanceTransfer::selected`/`bind`, or the Clone, Create and Transfer `applyReceipt` methods. The quality bar asks for a failing test for each behaviour change; only the archive and migrate-checkout units and two feature tests were added.\n4. **Content expires after 1 hour.** `KV_CONTENT` entries expire after 1 h, and they are written when the operation is admitted or bound (`RustDevelopmentInstanceCreate.php:68,73`, `RustInstanceTransfer.php:87`, `RustInstanceClone.php:125-127`).\n   - **Failure case:** a Transfer at its pack + relay + unpack budgets (600 + 900 + 600 s), plus preparation and Process install, approaches that limit. Writing the env or units then fails with a missing blob.\n5. **Transfer relay limits.** One 900 s relay of up to 16 GiB needs about 18 MB/s (`transfer.rs:23-24`). Slower links fail with `instance.transfer_archive_timed_out`, which triggers rollback.\n6. **Create skips the reserved-clone pairing link.** The stock flow passes `createPairing` when the Node reports `instance.t3_pairing`; the Rust plan never asks for it. `ConnReservations::schedulePairing` mints one later, so pairing is only delayed.\n7. **Clone read failures wait out the budget.** In Clone's read mode, a non-`output` receipt isn't failed right away; it waits until the 30 s budget expires (`clone.rs:529`). Create and the Transfer preparation reads behave the same way. This only delays the failure.\n8. **Lighter projection checks.** Transfer's `applyReceipt` (`NativeInstanceTransferProjection.php:42`) has no lock, terminal-state, owner or fence check; Migrate's has all four. Create's re-reads the operation without locking it (`DevelopmentInstanceCreateProjection.php:51`). A double apply needs a rare interleaving.\n9. **Network calls inside transactions.** Admission and promote make Node reads, engine plan HTTP calls and the GitHub token fetch inside `DB::transaction`, which holds the SQLite write lock for their duration.\n10. **Carried from the prior review (Restore):** the proof omits zero, multiple and remote DB servers. A PostgreSQL restart mid-run can require a retry after publication.\n11. **Carried from the prior review (Seed Copy):** the proof omits multiple targets, no inner volume and `release_base=false`. Copying targets one after another may time out.\n\n## Per-op verdicts\n| Op | Verdict |\n|---|---|\n| Restore | pass |\n| Seed Copy | pass |\n| Clone | pass |\n| Create | pass |\n| Transfer | pass (item 1 before the flag goes on) |\n| Migrate | pass |\n\n**Overall: pass.**"
     },
     "metrics": {
       "schema_version": 1,
