@@ -44,7 +44,7 @@ if ($action === 'bus') {
 
 if ($action === 'capability') {
     $actions = app(MachineBus::class)->nodeActions(210);
-    exit(array_diff(['t3.thread.send', 't3.thread.read', 't3.run.stop'], $actions) === [] ? 0 : 1);
+    exit(array_diff(['guest.thread.send', 'guest.thread.read', 'guest.thread.run.stop'], $actions) === [] ? 0 : 1);
 }
 
 $fixture = json_decode(file_get_contents($base.'/fixture.json'), true, flags: JSON_THROW_ON_ERROR);

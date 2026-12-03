@@ -16,7 +16,7 @@ use RuntimeException;
 /** Selects an exact idle implementer continuation and binds it to the admitted guest. */
 final readonly class RustTaskTurn
 {
-    private const array Actions = ['incus.instance.read', 'account.read', 't3.thread.read', 't3.thread.send', 't3.run.stop'];
+    private const array Actions = ['incus.instance.read', 'account.read', 'guest.thread.read', 'guest.thread.send', 'guest.thread.run.stop'];
 
     public function __construct(private RustReceiptPlan $plans) {}
 
@@ -74,7 +74,7 @@ final readonly class RustTaskTurn
                 'provider' => $turn['expected_provider'], 'model' => $turn['expected_model'], 'options' => $options,
                 'runtime_mode' => 'full-access',
             ]];
-        $threadFacts = $this->plans->read($node, ['turn' => ['t3.thread.read', $input]]);
+        $threadFacts = $this->plans->read($node, ['turn' => ['guest.thread.read', $input]]);
         if (($threadFacts['turn']['idle'] ?? null) !== true || ($threadFacts['turn']['settings_match'] ?? null) !== true
             || ($threadFacts['turn']['message_id'] ?? null) !== null || ($threadFacts['turn']['thread_id'] ?? null) !== $turn['t3_thread_id']) {
             return null;
@@ -89,7 +89,7 @@ final readonly class RustTaskTurn
         $send = [...$target['input'], 'sealed_text' => null];
         $turn = ValidatedData::object($operation->input['turn']);
         $plaintext = json_encode([
-            'context' => ['action' => 't3.thread.send', 'step' => $operation->id.':send-turn',
+            'context' => ['action' => 'guest.thread.send', 'step' => $operation->id.':send-turn',
                 'node' => (string) $operation->node_id, 'input' => $send],
             'text' => $turn['prompt'],
         ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
@@ -99,9 +99,9 @@ final readonly class RustTaskTurn
         $read = [...$target['input'], 'seal_to' => ExecutorOrderSigner::fromConfig()->sealRecipient()];
         $read['request'] = [...ValidatedData::object($read['request']), 'capture' => true];
         $this->plans->bind($operation, [
-            'send-turn' => ['action' => 't3.thread.send', 'input' => $send, 'receipt_expect' => (object) []],
-            'observe-turn' => ['action' => 't3.thread.read', 'input' => $read, 'expect' => (object) []],
-            'stop-turn' => ['action' => 't3.run.stop', 'input' => $target['input'], 'receipt_expect' => (object) [],
+            'send-turn' => ['action' => 'guest.thread.send', 'input' => $send, 'receipt_expect' => (object) []],
+            'observe-turn' => ['action' => 'guest.thread.read', 'input' => $read, 'expect' => (object) []],
+            'stop-turn' => ['action' => 'guest.thread.run.stop', 'input' => $target['input'], 'receipt_expect' => (object) [],
                 'cleanup_after' => 'send-turn'],
         ]);
     }

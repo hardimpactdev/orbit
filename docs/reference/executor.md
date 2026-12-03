@@ -142,10 +142,10 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `apt.manager_version` | Read the host APT version. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `apt.plan` | Read the APT candidate and simulated transaction for one Debian package. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `archive.checkout.read` | One checkout directory's Git layout and identity, read only | Built; [its contract](#an-archive) | Read the physical checkout before a transfer |
+| `archive.member.read` | One exact regular member of a digest-pinned gzip tar archive | Built | Conn Server rollout dry run |
 | `archive.pack` | One archive file packed from one directory | Built | The archive a transfer writes on the source Node |
 | `archive.unpack` | One directory unpacked from one local archive whose bytes hash to the order's digest | Built | The unpack of a release archive before its activation link, and of a transferred directory |
 | `archive.unpack.new` | One new directory unpacked from a digest-checked local archive with the specified owner | Built; [its contract](#an-archive) | Publish the absent destination of a transfer and bind compensation to the installed inode |
-| `archive.member.read` | One exact regular member of a digest-pinned gzip tar archive | Built | Conn Server rollout dry run |
 | `bridge.link.read` | One Linux bridge with an exact local IPv4 address | Built | Qualify a bridge for a path observation |
 | `ca.trust.ensure` | One certificate in a trust store | Built | The trust steps of `route.publish_site` and `instance.prepare` |
 | `cgroup.busy.read` | Whether one cgroup path has a live member process, read only: busy, idle or absent | Built | Partial. A restart still needs the main PID, allowed workers, terminals and a readable child-cgroup layout. |
@@ -159,9 +159,9 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `conn.session.issue` | One session of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 | `directory.create.private` | One vacant directory created with mode `0700` | Built; [its contract](#a-directory) | Stage a private archive |
 | `directory.discard` | One directory removed by device and inode | Built; [its contract](#a-directory) | Discard an introduced checkout after a failed transfer |
+| `directory.publish_if_absent` | Move one prepared directory to a vacant name on the same filesystem | Built; [its contract](#conditional-files-and-apt-observations) | Publish a checked release directory |
 | `directory.read` | One directory's device and inode, read only | Built; [its contract](#a-directory) | Bind a checkout's identity to retirement or discard |
 | `directory.retire` | One directory renamed to a vacant path by device and inode | Built; [its contract](#a-directory) | Preserve the previous host checkout during migration |
-| `directory.publish_if_absent` | Move one prepared directory to a vacant name on the same filesystem | Built; [its contract](#conditional-files-and-apt-observations) | Publish a checked release directory |
 | `discard` | The frozen state of one container; fenced (feature `discard.fenced`); with `legacy` (feature `discard.legacy`) the legacy power helper's state too | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | The power helper call and the state removal of `instance.destroy` |
 | `dns.private.query` | A or AAAA answer from an explicit private resolver | Built ([contract](#host-identity-and-network-checks)) | Private DNS checks of `node.role_relocate` and `node.remove` |
 | `docker.container.configured.create` | Create and start one container at a vacant name using a digest, dedicated volume, private TCP publications, command and health probe | Built | |
@@ -200,6 +200,9 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `git.ref.push` | Fast-forward one HTTPS remote branch under an expected-head lease | Built ([contract](#push-one-remote-git-branch)) | |
 | `git.tree.read` | One commit’s directory paths as paginated hex-encoded bytes | Built ([contract](#the-git-family)) | The target tree read of `instance.deploy` |
 | `git.worktree.read` | The state of one work tree, read only | Built | `instance.work_read`, the evidence reads of `instance.sync_base` |
+| `guest.thread.read` | Read one guest thread and the run attributed to a selected message | Built ([contract](#guest-t3-thread-actions)) | |
+| `guest.thread.run.stop` | Interrupt one run attributed to an exact thread message in an identified guest | Built ([contract](#guest-t3-thread-actions)) | |
+| `guest.thread.send` | Dispatch one identified message to an idle guest thread at the admitted settings | Built ([contract](#guest-t3-thread-actions)) | |
 | `hostname.ensure` | The host name of the machine the executor runs on: the kernel's and `/etc/hostname` | Built; [its contract](#the-host-name) | The host name steps of `instance.start` and `instance.names` |
 | `http.local_bearer.read` | One status from a local IPv4 endpoint using a protected bearer credential | Built | Local credential-backed guard checks |
 | `http.probe` | One HTTP answer, read with a bounded wait and a typed expectation, on the Node or in one Incus instance's network namespace (feature `http.probe.at`) | Built | The Caddy read-back of `route.withdraw_site`; the readiness waits of `instance.t3` and `instance.fleet_ready` |
@@ -230,6 +233,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `incus.volume.snapshot.ensure` | One snapshot of one custom storage volume, or its absence | Built; [its contract](#incusvolumesnapshotensure) | Creating and deleting one custom volume snapshot. Rename and restore are separate operations |
 | `incus.volume.snapshot.rename` | One custom volume snapshot name | Built; [its contract](#incusvolumesnapshotrename) | Renaming one custom volume snapshot while preserving its creation time |
 | `ipv4.address.ensure` | One IPv4 host address on an owned veth in a pinned namespace | Built | Give a private network witness its source address |
+| `ipv4.route.ensure` | One owned IPv4 route on an admitted bridge or namespace veth | Built ([contract](#network-observation)) | Route a private network witness |
 | `json.ensure` | Keys of one JSON file, each present with a value or absent | Built | The JSON merges of `instance.prepare` |
 | `laravel.config.cache` | One existing Laravel configuration cache in a running local guest | Built | Retained release preparation |
 | `laravel.config.clear` | One Laravel application's configuration cache in a running local guest | Built | The best-effort configuration clear before refreshing a guest web unit |
@@ -261,6 +265,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `postgres.database.drop` | One OID-bound PostgreSQL database in one exact container run | Built | |
 | `postgres.database.ensure` | One PostgreSQL database, present or absent | Built | The database of `database.create` and `database.destroy` |
 | `postgres.database.guard` | Identity and blockers of one PostgreSQL database and its login owner | Built | |
+| `postgres.database.journal.clear` | Matching drop-fence journal entries for admitted live databases | Built ([contract](#database-actions-bound-to-a-container-run)) | Clear stale fences before a Gateway database upgrade |
 | `postgres.database.read` | Read the OID or absence of one database in an identified PostgreSQL cluster | Built ([contract](#database-actions-bound-to-a-container-run)) | |
 | `postgres.dump` | One snapshot file of one PostgreSQL database | Built | The database copy of `instance.clone` |
 | `postgres.grant.ensure` | One privilege set of one PostgreSQL role on one database, present or absent | Built | The grants of `database.create` and `database_user.create` |
@@ -296,9 +301,6 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `systemd.unit.read` | The load, active and boot state of one unit and its run's `InvocationID`, read only; with `replay` (feature `systemd.unit.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#systemdunitread-and-restart-parity) | `process.read_instance` for units |
 | `systemd.unit.restart` | One run of one unit, restarted at most once per order; with `parity` (feature `systemd.unit.restart_parity`) once per order, as `process.restart` restarts a unit | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
 | `systemd.unit.signal` | One run of one unit, signalled at most once per order | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
-| `t3.run.stop` | Interrupt one run attributed to an exact thread message in an identified guest | Built ([contract](#guest-t3-thread-actions)) | |
-| `t3.thread.read` | Read one guest thread and the run attributed to a selected message | Built ([contract](#guest-t3-thread-actions)) | |
-| `t3.thread.send` | Dispatch one identified message to an idle guest thread at the admitted settings | Built ([contract](#guest-t3-thread-actions)) | |
 | `tcp.connect.read` | One TCP handshake from an explicit local address | Built | Witness-side reachability of a single endpoint |
 | `tcp.listen.read` | The listeners on one address or one port, read only, at most 32 | Built | The listening socket a caller reads before it binds |
 | `tcp.send_queue.read` | Queued send bytes on one local guest TCP port | Built ([contract](#reading-a-guest-tcp-send-queue)) | The former live response drain of `instance.rollback` |
@@ -874,9 +876,9 @@ These actions address a single thread in a running Incus instance. The input nam
 
 | Action | Additional input | Result |
 | --- | --- | --- |
-| `t3.thread.read` | The request names the thread, message, provider instance, model, options and runtime mode. Set `capture` with a Gateway X25519 `seal_to` key to include the final reply. | Thread and run identity, status, idle state and whether the admitted settings match. A captured reply is sealed and bounded. |
-| `t3.thread.send` | The same request and a `sealed_text` content blob opened with the enrolled `transient.key`. | A busy thread or changed settings decline before dispatch. The message ID is also the T3 command ID, so a replay reads the original run. |
-| `t3.run.stop` | The same request with the exact `run_id` and an interrupt `command_id`. | Interrupts only the run linked to the named message. The reply reports its observed status, including a run already over. |
+| `guest.thread.read` | The request names the thread, message, provider instance, model, options and runtime mode. Set `capture` with a Gateway X25519 `seal_to` key to include the final reply. | Thread and run identity, status, idle state and whether the admitted settings match. A captured reply is sealed and bounded. |
+| `guest.thread.send` | The same request and a `sealed_text` content blob opened with the enrolled `transient.key`. | A busy thread or changed settings decline before dispatch. The message ID is also the T3 command ID, so a replay reads the original run. |
+| `guest.thread.run.stop` | The same request with the exact `run_id` and an interrupt `command_id`. | Interrupts only the run linked to the named message. The reply reports its observed status, including a run already over. |
 
 The sealed message binds the signed action, step, Node and complete input with `sealed_text` set to null. The three actions use fixed API methods on one guest T3 resource. Inputs carry the target identifiers and desired message or run state. The send and stop receipts are journaled by order, and T3 uses the same durable command IDs if an executor restart causes a replay. The Gateway owns the Operation, its timing, its stop decisions and its projection. An invalid request answers `t3.thread_input_invalid`, a replaced guest answers `t3.thread_guest_changed`, and failed account or T3 readback answers `t3.thread_unavailable`.
 
