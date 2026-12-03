@@ -46,8 +46,9 @@ pub async fn check(
         .select_one_as::<StoredRoute>()
         .await?;
     let removed = route.is_none();
-    let ids = if let Some(route) = route {
-        match (route.kind.as_str(), route.cluster_id, route.node_id) {
+    let (ids, require_all) = if let Some(route) = route {
+        let require_all = route.kind == "custom_proxy" && route.cluster_id.is_some();
+        let ids = match (route.kind.as_str(), route.cluster_id, route.node_id) {
             ("custom_proxy", Some(cluster), _) => {
                 let Some(proxy) = route.proxy_node else {
                     return Ok(Err(not_found()));
@@ -79,7 +80,8 @@ pub async fn check(
                     .collect()
             }
             _ => return Ok(Err(not_found())),
-        }
+        };
+        (ids, require_all)
     } else {
         let Some(replay) = replay else {
             return Ok(Err(not_found()));
@@ -92,14 +94,15 @@ pub async fn check(
         };
         let input: Value = serde_json::from_str(&row.input)
             .map_err(|_| laravel::abort_with(500, "route.replay_invalid"))?;
-        match input.get("access_node_ids").and_then(Value::as_array) {
+        let ids = match input.get("access_node_ids").and_then(Value::as_array) {
             Some(nodes) => nodes
                 .iter()
                 .map(Value::as_i64)
                 .collect::<Option<Vec<_>>>()
                 .ok_or_else(|| laravel::abort_with(500, "route.replay_invalid"))?,
             None => row.node_id.into_iter().collect(),
-        }
+        };
+        (ids, input["public_process"] == true)
     };
 
     let mut serving = Vec::with_capacity(ids.len());
@@ -117,21 +120,35 @@ pub async fn check(
             None => return Ok(Err(not_found())),
         }
     }
-    if serving.is_empty() {
+    let Some(first) = serving.first() else {
         return Ok(gateway_nodes_access(caller).await?.map_or(Ok(()), Err));
-    }
-    for node in serving {
-        if !allows_serving(caller.id, node.id).await? {
-            return Ok(Err(error(
-                StatusCode::FORBIDDEN,
-                "node_access.required",
-                "Node access is required.",
-                json!({"consumer_node":{"id":caller.id,"name":caller.name},
-                    "serving_node":{"id":node.id,"name":node.name}}),
-            )));
+    };
+    for node in &serving {
+        let allows = allows_serving(caller.id, node.id).await?;
+        if require_all && !allows {
+            return Ok(Err(denial(caller, node)));
+        }
+        if !require_all && allows {
+            return Ok(Ok(()));
         }
     }
-    Ok(Ok(()))
+    Ok(if require_all {
+        Ok(())
+    } else {
+        Err(denial(caller, first))
+    })
+}
+
+fn denial(caller: &NodeRow, serving: &NodeRow) -> Answer {
+    error(
+        StatusCode::FORBIDDEN,
+        "node_access.required",
+        "Node access is required.",
+        json!({
+            "consumer_node": {"id": caller.id, "name": caller.name},
+            "serving_node": {"id": serving.id, "name": serving.name},
+        }),
+    )
 }
 
 fn not_found() -> Answer {
@@ -148,7 +165,8 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn a_cluster_route_and_its_receipt_require_each_serving_node() -> laravel::Result<()> {
+    async fn only_public_process_routes_and_their_receipts_require_each_serving_node()
+    -> laravel::Result<()> {
         let file = tempfile::NamedTempFile::new()?;
         let path = format!("sqlite://{}", file.path().display());
         let app = laravel::Application::configure()
@@ -173,15 +191,18 @@ mod tests {
                 "insert into nodes values (1,'gateway',null,'active'), (2,'east',5,'active'), (3,'west',5,'active'), (7,'caller',null,'active')",
                 "insert into node_roles (node_id,role,status) values (1,'gateway','active')",
                 "insert into clusters values (5)",
-                "insert into routes values (11,'app',5,null)",
+                "insert into routes values (11,'app',5,null), (13,'custom_proxy',5,null)",
+                "insert into node_roles (node_id,role,status,cluster_id) values (2,'ingress','active',5)",
+                "insert into route_custom_proxies values (13,3)",
                 "insert into node_access values (7,2)",
-                r#"insert into operations values ('route.destroy','route',12,'key','{"access_node_ids":[2,3]}',2)"#,
+                r#"insert into operations values ('route.destroy','route',12,'key','{"access_node_ids":[2,3],"public_process":true}',2)"#,
             ] {
                 db.query(sql).statement().await?;
             }
             let caller = NodeRow { id: 7, name: "caller".into() };
             let mut tx = db.begin().await?;
-            let denied = check(&mut tx, &caller, 11, None).await?.unwrap_err();
+            assert!(check(&mut tx, &caller, 11, None).await?.is_ok());
+            let denied = check(&mut tx, &caller, 13, None).await?.unwrap_err();
             assert_eq!(denied.0, StatusCode::FORBIDDEN);
             assert_eq!(denied.1["error"]["details"]["serving_node"]["id"], 3);
             let replay = Replay { kind: "route.destroy", key: "key" };
