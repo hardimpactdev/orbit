@@ -23,6 +23,7 @@ use App\Infrastructure\Swamp\SwampCommandStep;
 use App\Infrastructure\Swamp\SwampTerminalOutputUnavailable;
 use App\Infrastructure\Swamp\SwampTerminalReadUnavailable;
 use App\Models\Operation;
+use App\Models\TaskPullRequestMergeQueue;
 use Carbon\CarbonImmutable;
 use Closure;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
@@ -260,6 +261,15 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
             return $operation->refresh();
         }
         if (! isset($operation->state['swamp_run_id'])) {
+            // An adopted merge-queue entry has no Swamp run; GitHub owns the queue until task:pr-merge-queue-poll reconciles it.
+            if ($operation->kind === OperationKinds::TasksPrMerge
+                && $operation->status === OperationStatus::Waiting
+                && TaskPullRequestMergeQueue::query()
+                    ->where('operation_id', $operation->id)
+                    ->where('status', TaskPullRequestMergeQueue::Pending)
+                    ->exists()) {
+                return $operation;
+            }
             $operation = $expire->execute($operation)->refresh();
             if ($operation->error_code === 'swamp.start_uncertain' || ExpireOperationAction::needsTerminalReceipt($operation) || InstanceMigrateProjection::unsettled($operation)) {
                 $step->recoverUnbound($operation);

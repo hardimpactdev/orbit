@@ -266,12 +266,21 @@ final readonly class HttpGitHubApi implements GitHubApi
 
         for ($page = 1; $page <= self::CHECK_RUN_PAGES; $page++) {
             $response = $this->send(fn (): Response => $this->request()->withToken($token)->get($url));
+            if (! $response->successful()) {
+                throw GitHubApiException::unavailable();
+            }
+            // Decode non-associatively first so `{}` and `{"0": ...}` JSON objects are rejected as non-arrays.
+            try {
+                $raw = json_decode($response->body(), false, flags: JSON_THROW_ON_ERROR);
+            } catch (\JsonException) {
+                throw GitHubApiException::unavailable();
+            }
             $rules = $response->json();
-            if (! $response->successful() || ! is_array($rules) || ! array_is_list($rules)) {
+            if (! is_array($raw) || ! is_array($rules) || ! array_is_list($rules)) {
                 throw GitHubApiException::unavailable();
             }
             foreach ($rules as $rule) {
-                if (! is_array($rule) || ! is_string($rule['type'] ?? null)) {
+                if (! is_array($rule) || ! is_string($rule['type'] ?? null) || $rule['type'] === '') {
                     throw GitHubApiException::unavailable();
                 }
                 if ($rule['type'] === 'merge_queue') {
@@ -302,16 +311,20 @@ final readonly class HttpGitHubApi implements GitHubApi
 
     private function nextLink(string $header): ?string
     {
-        if ($header === '') {
+        if (trim($header) === '') {
             return null;
         }
+        $next = null;
         foreach (explode(',', $header) as $part) {
-            if (preg_match('/<([^>]+)>;\s*rel="next"/', $part, $matches) === 1) {
-                return $matches[1];
+            if (preg_match('/\A\s*<(https:\/\/[^>\s]+)>;\s*rel="([a-z]+)"\s*\z/', $part, $matches) !== 1) {
+                throw GitHubApiException::unavailable();
+            }
+            if ($matches[2] === 'next') {
+                $next = $matches[1];
             }
         }
 
-        return null;
+        return $next;
     }
 
     public function pullRequestMergeQueueEntry(#[SensitiveParameter] string $token, GitHubRepository $repository, int $number): ?GitHubMergeQueueEntry
@@ -585,12 +598,16 @@ final readonly class HttpGitHubApi implements GitHubApi
     {
         $response = $this->send(fn (): Response => $this->request()->withToken($token)
             ->get($this->repositoryPath($repository).'/pulls/'.$number));
-        if (! $response->successful()) {
+        $payload = $response->json();
+        $rawState = is_array($payload) ? ($payload['state'] ?? null) : null;
+        $merged = is_array($payload) ? ($payload['merged'] ?? null) : null;
+        $headSha = is_array($payload) ? $this->sha($response->json('head.sha')) : null;
+        if (! $response->successful() || ! is_array($payload) || ! in_array($rawState, ['open', 'closed'], true) || ! is_bool($merged) || $headSha === null) {
             throw GitHubApiException::unavailable();
         }
         $state = match (true) {
-            $response->json('merged') === true => GitHubPullRequestState::Merged,
-            $response->json('state') === 'closed' => GitHubPullRequestState::Closed,
+            $merged === true => GitHubPullRequestState::Merged,
+            $rawState === 'closed' => GitHubPullRequestState::Closed,
             default => GitHubPullRequestState::Open,
         };
         $mergeable = $response->json('mergeable');
@@ -599,7 +616,7 @@ final readonly class HttpGitHubApi implements GitHubApi
             state: $state,
             mergeable: is_bool($mergeable) ? $mergeable : null,
             mergeableState: $this->text($response->json('mergeable_state')),
-            headSha: $this->text($response->json('head.sha')),
+            headSha: $headSha,
             baseRef: $this->text($response->json('base.ref')),
             body: is_string($response->json('body')) ? $response->json('body') : null,
             mergeCommitSha: $this->text($response->json('merge_commit_sha')),

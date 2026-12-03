@@ -36,6 +36,16 @@ final readonly class TaskPullRequestMergeProjection extends TaskPullRequestProje
             }
         }
 
+        if (in_array($status, [OperationStatus::Failed, OperationStatus::Interrupted], true)
+            && ($operation->input['merge_mode'] ?? 'squash') === 'enqueue'
+            && $operation->status === OperationStatus::Waiting
+            && TaskPullRequestMergeQueue::query()
+                ->where('operation_id', $operation->id)
+                ->where('status', TaskPullRequestMergeQueue::Pending)
+                ->exists()) {
+            return $operation;
+        }
+
         return parent::apply($operation, $data);
     }
 

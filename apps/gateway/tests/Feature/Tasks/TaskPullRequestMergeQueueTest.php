@@ -2,6 +2,8 @@
 
 declare(strict_types=1);
 
+use App\Actions\Operations\CancelOperationAction;
+use App\Actions\Operations\ExpireOperationAction;
 use App\Actions\Tasks\StartTaskPullRequestStepAction;
 use App\Domain\GitHub\GitHubApi;
 use App\Domain\GitHub\GitHubApiException;
@@ -14,6 +16,7 @@ use App\Domain\GitHub\GitHubPullRequestState;
 use App\Domain\GitHub\GitHubRepository;
 use App\Domain\GitHub\GitHubReview;
 use App\Domain\GitHub\GitHubReviewState;
+use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationStatus;
@@ -23,6 +26,8 @@ use App\Domain\Tasks\TaskGroupStatus;
 use App\Domain\Tasks\TaskOrchestration;
 use App\Domain\Tasks\TaskPullRequestMergeProjection;
 use App\Infrastructure\GitHub\HttpGitHubApi;
+use App\Jobs\Operations\ReconcileSwampOperations;
+use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Project;
 use App\Models\Task;
@@ -687,4 +692,183 @@ it('(7) scopes merge result and idempotency to the admitted head so head B never
     expect(mqCode(fn () => app(StartTaskPullRequestStepAction::class)->merge($group->refresh(), MQ_MOVED_HEAD, 'test', (string) Str::uuid())))->toBe('tasks_pr.head_moved')
         ->and(mqCode(fn () => $idempotency->under(OperationKinds::TasksPrMerge, 'idem-key-57', 'fp-57', fn (): Operation => app(StartTaskPullRequestStepAction::class)->merge($group->refresh(), MQ_MOVED_HEAD, 'test', (string) Str::uuid()))))->toBe('tasks_pr.head_moved')
         ->and($first->refresh()->status)->toBe(OperationStatus::Succeeded);
+});
+
+it('(blocker 1) preserves waiting when Swamp settlement replays an old failed enqueue run after GitHub confirmed queued', function (): void {
+    $group = mqExternalGroup(defaultBranch: 'main', prNumber: 61);
+    mqBindGitHub(function (MockInterface $github): void {
+        $github->shouldReceive('pullRequest')->andReturn(mqApprovedOpenPr(baseRef: 'release/2026', head: MQ_HEAD));
+        $github->shouldReceive('checkRuns')->andReturn([
+            new GitHubCheckRun('Required checks', 'success', null, status: 'completed', headSha: MQ_HEAD, appSlug: 'github-actions'),
+        ]);
+        $github->shouldReceive('reviews')->andReturn([
+            new GitHubReview(1, 2, 'reviewer-bot', GitHubReviewState::Approved, MQ_HEAD, new DateTimeImmutable('2026-12-01T00:00:00Z'), 'https://github.com/example/trial/pull/61#review-1', ''),
+        ]);
+        $github->shouldReceive('branchMergeQueueMethod')->once()->andReturn('SQUASH');
+        $github->shouldReceive('pullRequestMergeQueueEntry')->once()->andReturn(null);
+    });
+
+    $operation = app(StartTaskPullRequestStepAction::class)->merge($group, MQ_HEAD, 'test', (string) Str::uuid());
+    $operation->update(['status' => OperationStatus::Failed, 'error_code' => 'tasks_pr.merge_refused', 'finished_at' => now(), 'state' => ['swamp_run_id' => 'run-lost-61']]);
+
+    // GitHub confirms queued -> poll moves Operation to Waiting.
+    mqBindGitHub(function (MockInterface $github): void {
+        $github->shouldReceive('pullRequest')->once()->andReturn(mqApprovedOpenPr(baseRef: 'release/2026', head: MQ_HEAD));
+        $github->shouldReceive('pullRequestMergeQueueEntry')->once()->andReturn(new GitHubMergeQueueEntry('QUEUED', str_repeat('e', 40), 1, 'MQE_61'));
+    });
+    expect(Artisan::call('task:pr-merge-queue-poll'))->toBe(0)
+        ->and($operation->refresh()->status)->toBe(OperationStatus::Waiting);
+
+    // Swamp settlement replays the old failed run -> must preserve Waiting, not flip back to Failed.
+    $projected = app(TaskPullRequestMergeProjection::class)->apply($operation->refresh(), [
+        'run_id' => 'run-lost-61',
+        'status' => OperationStatus::Failed->value,
+        'started_at' => '2026-12-02T23:00:00Z',
+        'finished_at' => '2026-12-02T23:00:05Z',
+        'error_code' => 'tasks_pr.merge_refused',
+        'result' => [],
+        'failure' => ['failed_step' => 'Enqueue on expected head'],
+    ]);
+
+    expect($projected->status)->toBe(OperationStatus::Waiting)
+        ->and($projected->error_code)->toBeNull()
+        ->and(TaskPullRequestMergeQueue::query()->where('operation_id', $operation->id)->sole()->status)->toBe(TaskPullRequestMergeQueue::Pending);
+});
+
+it('(blocker 2) rejects incomplete HTTP 200 PR payloads as unavailable so polling stays pending', function (array $payload): void {
+    $repo = GitHubRepository::fromOrigin('https://github.com/example/trial.git');
+    assert($repo instanceof GitHubRepository);
+
+    Http::fake([
+        'https://api.github.com/repos/example/trial/pulls/62' => Http::response($payload, 200),
+    ]);
+
+    expect(fn () => app(HttpGitHubApi::class)->pullRequest('tok', $repo, 62))
+        ->toThrow(GitHubApiException::class);
+})->with([
+    'missing head' => [['state' => 'open', 'merged' => false]],
+    'head alone without state or merged' => [['head' => ['sha' => MQ_HEAD]]],
+    'closed without boolean merged flag' => [['state' => 'closed', 'head' => ['sha' => MQ_HEAD]]],
+]);
+
+it('(blocker 3) reconciles pending merge queue on public HTTP POST /api/v1/tasks/{task}/pr-merge same-key replay', function (): void {
+    $group = mqExternalGroup(defaultBranch: 'main', prNumber: 63);
+    $gateway = Node::withoutEvents(fn (): Node => Node::query()->create([
+        'name' => 'gateway-http-63', 'status' => 'active', 'platform' => 'linux',
+        'public_ssh_host' => '10.44.0.63', 'wireguard_ip' => '10.44.0.63', 'user' => 'orbit',
+    ]));
+    $gateway->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
+    $this->withServerVariables(['REMOTE_ADDR' => $gateway->wireguard_ip]);
+
+    mqBindGitHub(function (MockInterface $github): void {
+        $github->shouldReceive('pullRequest')->andReturn(mqApprovedOpenPr(baseRef: 'release/2026', head: MQ_HEAD));
+        $github->shouldReceive('checkRuns')->andReturn([
+            new GitHubCheckRun('Required checks', 'success', null, status: 'completed', headSha: MQ_HEAD, appSlug: 'github-actions'),
+        ]);
+        $github->shouldReceive('reviews')->andReturn([
+            new GitHubReview(1, 2, 'reviewer-bot', GitHubReviewState::Approved, MQ_HEAD, new DateTimeImmutable('2026-12-01T00:00:00Z'), 'https://github.com/example/trial/pull/63#review-1', ''),
+        ]);
+        $github->shouldReceive('branchMergeQueueMethod')->once()->andReturn('SQUASH');
+        $github->shouldReceive('pullRequestMergeQueueEntry')->once()->andReturn(null);
+    });
+
+    $first = $this->withHeader('Idempotency-Key', 'http-idem-63')
+        ->postJson("/api/v1/tasks/{$group->id}/pr-merge", ['head_sha' => MQ_HEAD]);
+    $first->assertStatus(202);
+    $opId = $first->json('data.id');
+
+    // Simulate lost response leaving Operation failed while queue record stays pending, then GitHub confirms merge.
+    Operation::query()->whereKey($opId)->update(['status' => OperationStatus::Failed, 'error_code' => 'tasks_pr.merge_refused', 'finished_at' => now()]);
+    mqBindGitHub(function (MockInterface $github): void {
+        $github->shouldReceive('pullRequest')->once()->andReturn(new GitHubPullRequest(
+            state: GitHubPullRequestState::Merged,
+            mergeable: null,
+            mergeableState: null,
+            headSha: MQ_HEAD,
+            baseRef: 'release/2026',
+            mergeCommitSha: MQ_MERGE_SHA,
+        ));
+    });
+
+    $second = $this->withHeader('Idempotency-Key', 'http-idem-63')
+        ->postJson("/api/v1/tasks/{$group->id}/pr-merge", ['head_sha' => MQ_HEAD]);
+    $second->assertStatus(202)
+        ->assertJsonPath('data.id', $opId)
+        ->assertJsonPath('data.status', OperationStatus::Succeeded->value)
+        ->assertJsonPath('data.result.merged', true)
+        ->assertJsonPath('data.result.merge_sha', MQ_MERGE_SHA);
+});
+
+it('(blocker 4) refuses direct squash on empty object, numeric-key object, empty rule type, or malformed Link header', function (string $body, array $headers): void {
+    $repo = GitHubRepository::fromOrigin('https://github.com/example/trial.git');
+    assert($repo instanceof GitHubRepository);
+
+    Http::fake([
+        'https://api.github.com/repos/example/trial/rules/branches/bad*' => Http::response($body, 200, array_merge(['Content-Type' => 'application/json'], $headers)),
+    ]);
+
+    expect(fn () => app(HttpGitHubApi::class)->branchMergeQueueMethod('tok', $repo, 'bad'))
+        ->toThrow(GitHubApiException::class);
+})->with([
+    'empty JSON object' => ['{}', []],
+    'numeric-key JSON object' => ['{"0":{"type":"deletion"}}', []],
+    'empty rule type' => ['[{"type":""}]', []],
+    'malformed truncated Link header' => ['[{"type":"deletion"}]', ['Link' => '<https://api.github.com/repos/example/trial/rules/branches/bad?page=2']],
+]);
+
+it('(blocker 5) keeps a pre-dispatch cancelled Operation cancelled across GitHub polls', function (GitHubPullRequest $pull, ?GitHubMergeQueueEntry $entry): void {
+    $group = mqExternalGroup(defaultBranch: 'main', prNumber: 65);
+    mqBindGitHub(function (MockInterface $github): void {
+        $github->shouldReceive('pullRequest')->andReturn(mqApprovedOpenPr(baseRef: 'release/2026', head: MQ_HEAD));
+        $github->shouldReceive('checkRuns')->andReturn([
+            new GitHubCheckRun('Required checks', 'success', null, status: 'completed', headSha: MQ_HEAD, appSlug: 'github-actions'),
+        ]);
+        $github->shouldReceive('reviews')->andReturn([
+            new GitHubReview(1, 2, 'reviewer-bot', GitHubReviewState::Approved, MQ_HEAD, new DateTimeImmutable('2026-12-01T00:00:00Z'), 'https://github.com/example/trial/pull/65#review-1', ''),
+        ]);
+        $github->shouldReceive('branchMergeQueueMethod')->once()->andReturn('SQUASH');
+        $github->shouldReceive('pullRequestMergeQueueEntry')->once()->andReturn(null);
+    });
+
+    $operation = app(StartTaskPullRequestStepAction::class)->merge($group, MQ_HEAD, 'test', (string) Str::uuid());
+    expect($operation->attempts)->toBe(0);
+
+    app(CancelOperationAction::class)->execute($operation);
+    expect($operation->refresh()->status)->toBe(OperationStatus::Cancelled);
+
+    mqBindGitHub(function (MockInterface $github) use ($pull, $entry): void {
+        $github->shouldReceive('pullRequest')->andReturn($pull);
+        $github->shouldReceive('pullRequestMergeQueueEntry')->andReturn($entry);
+    });
+
+    expect(Artisan::call('task:pr-merge-queue-poll'))->toBe(0)
+        ->and($operation->refresh()->status)->toBe(OperationStatus::Cancelled);
+})->with([
+    'open unqueued PR' => [mqApprovedOpenPr(baseRef: 'release/2026', head: MQ_HEAD), null],
+    'externally queued PR' => [mqApprovedOpenPr(baseRef: 'release/2026', head: MQ_HEAD), new GitHubMergeQueueEntry('QUEUED', str_repeat('e', 40), 1, 'MQE_65')],
+    'externally merged PR' => [new GitHubPullRequest(GitHubPullRequestState::Merged, null, null, MQ_HEAD, 'release/2026', mergeCommitSha: MQ_MERGE_SHA), null],
+]);
+
+it('(blocker 6) keeps an adopted merge-queue entry waiting across the 31-minute Swamp timeout budget', function (): void {
+    $group = mqExternalGroup(defaultBranch: 'main', prNumber: 66);
+    mqBindGitHub(function (MockInterface $github): void {
+        $github->shouldReceive('pullRequest')->andReturn(mqApprovedOpenPr(baseRef: 'release/2026', head: MQ_HEAD));
+        $github->shouldReceive('checkRuns')->andReturn([
+            new GitHubCheckRun('Required checks', 'success', null, status: 'completed', headSha: MQ_HEAD, appSlug: 'github-actions'),
+        ]);
+        $github->shouldReceive('reviews')->andReturn([
+            new GitHubReview(1, 2, 'reviewer-bot', GitHubReviewState::Approved, MQ_HEAD, new DateTimeImmutable('2026-12-01T00:00:00Z'), 'https://github.com/example/trial/pull/66#review-1', ''),
+        ]);
+        $github->shouldReceive('branchMergeQueueMethod')->once()->andReturn('SQUASH');
+        $github->shouldReceive('pullRequestMergeQueueEntry')->once()->andReturn(new GitHubMergeQueueEntry('QUEUED', str_repeat('f', 40), 1, 'MQE_66'));
+    });
+
+    $operation = app(StartTaskPullRequestStepAction::class)->merge($group, MQ_HEAD, 'test', (string) Str::uuid());
+    expect($operation->status)->toBe(OperationStatus::Waiting);
+
+    $this->travel(31)->minutes();
+    app(ReconcileSwampOperations::class)->handle(app(\App\Infrastructure\Swamp\SwampCommandStep::class), app(ExpireOperationAction::class));
+
+    expect($operation->refresh()->status)->toBe(OperationStatus::Waiting)
+        ->and($operation->error_code)->toBeNull();
 });

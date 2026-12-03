@@ -138,6 +138,12 @@ final readonly class TaskPullRequestMergeQueueReconciler
      */
     public function reconcile(TaskPullRequestMergeQueue $pending): TaskPullRequestMergeQueue
     {
+        $operation = $pending->operation()->firstOrFail();
+        if ($operation->status === OperationStatus::Cancelled) {
+            $pending->update(['status' => TaskPullRequestMergeQueue::Cancelled, 'reconciled_at' => now()]);
+
+            return $pending->refresh();
+        }
         $repository = GitHubRepository::fromOrigin('https://github.com/'.$pending->repository);
         if (! $repository instanceof GitHubRepository) {
             throw GitHubApiException::unavailable();
@@ -208,7 +214,7 @@ final readonly class TaskPullRequestMergeQueueReconciler
         return DB::transaction(function () use ($pending, $mergeSha): TaskPullRequestMergeQueue {
             $locked = TaskPullRequestMergeQueue::query()->lockForUpdate()->findOrFail($pending->id);
             $operation = Operation::query()->lockForUpdate()->findOrFail($locked->operation_id);
-            if ($locked->status !== TaskPullRequestMergeQueue::Pending || $operation->status === OperationStatus::Succeeded) {
+            if ($locked->status !== TaskPullRequestMergeQueue::Pending || in_array($operation->status, [OperationStatus::Succeeded, OperationStatus::Cancelled], true)) {
                 return $locked;
             }
             $now = now();
@@ -243,7 +249,7 @@ final readonly class TaskPullRequestMergeQueueReconciler
         return DB::transaction(function () use ($pending, $entry): TaskPullRequestMergeQueue {
             $locked = TaskPullRequestMergeQueue::query()->lockForUpdate()->findOrFail($pending->id);
             $operation = Operation::query()->lockForUpdate()->findOrFail($locked->operation_id);
-            if ($locked->status !== TaskPullRequestMergeQueue::Pending || $operation->status === OperationStatus::Succeeded) {
+            if ($locked->status !== TaskPullRequestMergeQueue::Pending || in_array($operation->status, [OperationStatus::Succeeded, OperationStatus::Cancelled], true)) {
                 return $locked;
             }
             $now = now();
@@ -277,7 +283,7 @@ final readonly class TaskPullRequestMergeQueueReconciler
         return DB::transaction(function () use ($pending, $queueStatus, $errorCode): TaskPullRequestMergeQueue {
             $locked = TaskPullRequestMergeQueue::query()->lockForUpdate()->findOrFail($pending->id);
             $operation = Operation::query()->lockForUpdate()->findOrFail($locked->operation_id);
-            if ($locked->status !== TaskPullRequestMergeQueue::Pending || $operation->status === OperationStatus::Succeeded) {
+            if ($locked->status !== TaskPullRequestMergeQueue::Pending || in_array($operation->status, [OperationStatus::Succeeded, OperationStatus::Cancelled], true)) {
                 return $locked;
             }
             $now = now();

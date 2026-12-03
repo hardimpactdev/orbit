@@ -43,6 +43,8 @@ final class TaskPullRequestMergeQueue extends Model
 
     public const string Closed = 'closed';
 
+    public const string Cancelled = 'cancelled';
+
     /** @var list<string> */
     #[\Override]
     protected $fillable = [
