@@ -1,5 +1,6 @@
 //! Conn launch admission. PHP continues to coordinate the admitted launch and its children.
 mod input;
+mod readiness;
 mod settlement;
 mod snapshot;
 
@@ -72,7 +73,14 @@ impl InstanceAdmission for SharedInstanceAdmission {
             .collect::<Vec<_>>();
         let ready =
             crate::families::instance::admission::default_for_conn(tx, project, &reachable).await?;
-        Ok(ready.map(|ready| Instance {
+        let ready = match ready {
+            Ok(ready) => ready,
+            Err(answer) => return Ok(Err(answer)),
+        };
+        if let Some(refusal) = readiness::qualify(tx, project, ready.node_id).await? {
+            return Ok(Err(refusal));
+        }
+        Ok(Ok(Instance {
             id: ready.instance_id,
             node_id: ready.node_id,
         }))
