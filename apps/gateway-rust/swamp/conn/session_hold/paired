@@ -1,0 +1,66 @@
+# Sourced by the managed-service proof on the disposable nested Gateway.
+held_proof="$root/apps/gateway-rust/swamp/conn/session_hold"
+subscriber="$root/apps/gateway-rust/swamp/broadcast-parity/subscriber.php"
+fixture="$proof/held-fixture.json"
+as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" "$held_proof/fixture.php" setup "$fixture" "$address" || exit 1
+
+cleanup_held_session() {
+    [[ -s $fixture ]] || return 0
+    as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" "$held_proof/fixture.php" cleanup "$fixture"
+}
+
+systemctl kill --kill-whom=all --signal=STOP orbit-gateway-horizon.service
+horizon_paused=1
+
+select_owner() {
+    if [[ $1 == rust ]]; then cache_config conn; else cache_config ''; fi
+    systemctl restart "$web"
+    wait_web
+}
+
+capture_held_leg() {
+    local leg=$1 capture="$proof/$1"
+    select_owner "$leg"
+    install -d -o orbit -g orbit -m 0700 "$capture"
+    setpriv --reuid=orbit --regid=orbit --init-groups env HOME=/home/orbit "$php" "$subscriber" "$capture" "http://$address:18080" "$address" "$address" /home/orbit/.orbit/ca/root.pem         >"$capture/subscriber.log" 2>&1 &
+    subscriber_pid=$!
+    for ((attempt=0; attempt<100; attempt++)); do
+        if [[ -e "$capture/subscribed-private-orbit" ]]; then break; fi
+        kill -0 "$subscriber_pid"
+        sleep 0.1
+    done
+    test -e "$capture/subscribed-private-orbit"
+    test -e "$capture/unauthorized-denied"
+    python3 "$held_proof/parity.py" capture "$proof" "$address" "$leg"
+    sleep 2
+    kill "$subscriber_pid"
+    wait "$subscriber_pid" || true
+    subscriber_pid=
+}
+
+capture_held_leg php
+capture_held_leg rust
+systemctl stop "$api"
+python3 "$held_proof/parity.py" offline "$proof" "$address" rust
+systemctl start "$api"
+as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" "$held_proof/fixture.php" seed-held "$fixture" "$address"
+python3 "$held_proof/parity.py" read-held "$proof" "$address" rust
+select_owner php
+python3 "$held_proof/parity.py" read-held "$proof" "$address" php
+# The held response now has no Operation. Check the original pending Rust
+# Operation through PHP before a held credential is visible.
+as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" "$held_proof/fixture.php" remove-held "$fixture" "$address"
+python3 "$held_proof/parity.py" switchback "$proof" "$address" php
+
+journalctl --sync
+journalctl -u "$web" -u "$api" -u "$worker" --since "$proof_started" -o cat --no-pager |
+    python3 -c '
+import json
+import sys
+for line in sys.stdin:
+    if line.startswith("{"):
+        line = json.loads(line).get("msg", "")
+    if line.startswith("record-broadcast "):
+        print(line.rstrip())
+' >"$proof/publishers"
+python3 "$held_proof/parity.py" compare "$proof" "$address" php
