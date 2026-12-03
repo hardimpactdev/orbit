@@ -102,6 +102,9 @@ async fn public_admit(
         Ok(caller) => caller,
         Err(answer) => return Ok(answer),
     };
+    if let Err(answer) = super::reject_multipart(headers) {
+        return Ok(answer);
+    }
     let Ok(id) = Uuid::parse_str(route_id) else {
         return Ok(not_found());
     };
@@ -647,9 +650,7 @@ async fn admit_container(
     };
     let data = operation_data(&mut tx, op, false).await?;
     tx.commit().await?;
-    if crate::engine::publish_start(op).await.is_err() {
-        tracing::warn!(op, "Schedule start publication is pending");
-    }
+    crate::engine_worker::request_start(op).await;
     Ok(accepted(data, request))
 }
 
@@ -749,9 +750,7 @@ async fn admit_host_control(
     committed_operation(&mut tx, op, true, true).await?;
     let data = operation_data(&mut tx, op, false).await?;
     tx.commit().await?;
-    if crate::engine::publish_start(op).await.is_err() {
-        tracing::warn!(op, "Schedule start publication is pending");
-    }
+    crate::engine_worker::request_start(op).await;
     Ok(accepted(data, request))
 }
 

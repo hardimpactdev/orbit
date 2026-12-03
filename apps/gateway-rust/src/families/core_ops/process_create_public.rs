@@ -87,6 +87,9 @@ async fn public_admit(
         Ok(caller) => caller,
         Err(answer) => return Ok(answer),
     };
+    if let Err(answer) = super::reject_multipart(headers) {
+        return Ok(answer);
+    }
     let identity = match public_http::operation_identity(headers, &input.bytes, &json!({})) {
         Ok(identity) => identity,
         Err(answer) => return Ok(answer),
@@ -335,8 +338,8 @@ async fn commit_create(
 
     let data = operation_data(&mut tx, op, false).await?;
     tx.commit().await?;
-    if publish_engine && crate::engine::publish_start(op).await.is_err() {
-        tracing::warn!(op, "Process create start publication is pending");
+    if publish_engine {
+        crate::engine_worker::request_start(op).await;
     }
     Ok(accepted(data, request))
 }

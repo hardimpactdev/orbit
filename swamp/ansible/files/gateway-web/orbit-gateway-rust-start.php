@@ -121,7 +121,8 @@ try {
     unset($environment['APP_KEY'], $environment['APP_PREVIOUS_KEYS'],
         $environment['ORBIT_RUST_BROADCAST_PROJECTOR'], $environment['ORBIT_RUST_BROADCAST_PHP'],
         $environment['ORBIT_RUST_SWAMP_ENVIRONMENT'], $environment['ORBIT_RUST_CADDY_PROVIDER'],
-        $environment['ORBIT_RUST_CADDY_PHP'], $environment['ORBIT_RUST_PROVIDER_PHP']);
+        $environment['ORBIT_RUST_CADDY_PHP'], $environment['ORBIT_RUST_PROVIDER_PHP'],
+        $environment['ORBIT_SCHEDULE_MATERIAL_KEY_FILE']);
     $environment = array_replace($environment, [
         'DB_DATABASE' => config()->string('database.connections.sqlite.database'),
         'ORBIT_ENGINE_KINDS' => implode(',', config()->array('orbit.engine.kinds')),
@@ -130,7 +131,6 @@ try {
         'ORBIT_SWAMP_SSH_PUBLIC_KEY' => config()->string('swamp.ssh_public_key'),
         'ORBIT_RUST_ENGINE_SOCKET' => config()->string('orbit.rust_engine_socket'),
         'ORBIT_RUST_PHP_UID' => (string) $peer['uid'],
-        'ORBIT_SCHEDULE_MATERIAL_KEY_FILE' => config()->string('orbit.schedule_material_key_file'),
         'ORBIT_EXECUTOR_SIGNING_KEY' => $signingKey,
         'SPIKE_NATS_URL' => 'nats://'.$address.':'.GatewayBus::port(),
         'SPIKE_NATS_SEED_FILE' => $runtime.'/nats.seed',
@@ -144,6 +144,7 @@ try {
         $environment['ORBIT_RUST_LISTEN_SOCKET'] = config()->string('orbit.rust_socket');
     } else {
         $layout = $app->make(GatewayReleaseLayout::class);
+        $environment['ORBIT_SCHEDULE_MATERIAL_KEY_FILE'] = config()->string('orbit.schedule_material_key_file');
         $environment['ORBIT_RUST_CADDY_PROVIDER'] = __FILE__;
         $environment['ORBIT_RUST_CADDY_PHP'] = PHP_BINARY;
         $environment['ORBIT_RUST_PROVIDER_PHP'] = PHP_BINARY;

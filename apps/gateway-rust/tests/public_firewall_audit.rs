@@ -106,6 +106,56 @@ impl Gateway {
 }
 
 #[tokio::test]
+async fn control_rejects_multipart_even_when_php_has_consumed_the_body() {
+    let mut gateway = Gateway::start().await;
+    let schedule = "/api/v1/schedules/55555555-5555-4555-8555-555555555555";
+    for (method, path) in [
+        ("POST", "/api/v1/schedules".to_owned()),
+        ("POST", format!("{schedule}/activate")),
+        ("POST", format!("{schedule}/disable")),
+        ("POST", format!("{schedule}/run")),
+        ("DELETE", schedule.to_owned()),
+        ("POST", "/api/v1/processes".to_owned()),
+        ("PATCH", "/api/v1/processes/4".to_owned()),
+        ("POST", "/api/v1/processes/4/stop".to_owned()),
+        (
+            "POST",
+            "/api/v1/processes/4/upgrade?version=latest".to_owned(),
+        ),
+        ("DELETE", "/api/v1/processes/4?instance=1".to_owned()),
+    ] {
+        for body in [
+            "",
+            "--fields\r\nContent-Disposition: form-data; name=\"instance\"\r\n\r\n4\r\n--fields--\r\n",
+        ] {
+            let id = uuid::Uuid::new_v4();
+            let mut client = gateway.connect().await;
+            client.write_all(format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: Multipart/Form-Data; boundary=fields\r\nContent-Length: {}\r\nX-Orbit-Ingress-Peer: 127.0.0.1\r\nX-Orbit-Request-Id: {id}\r\nConnection: close\r\n\r\n{body}", body.len()
+            ).as_bytes()).await.unwrap();
+            let mut reply = String::new();
+            client.read_to_string(&mut reply).await.unwrap();
+            assert!(
+                reply.starts_with("HTTP/1.1 422"),
+                "{method} {path}: {reply}"
+            );
+            let (_, body) = reply.split_once("\r\n\r\n").unwrap();
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body["error"]["code"], "validation.failed");
+            assert!(body["error"]["details"]["body"].is_array());
+            let count: i64 = sqlx::query_scalar("select count(*) from activity_log where request_id=? and error_code='validation.failed'")
+                .bind(id.to_string()).fetch_one(&mut gateway.db).await.unwrap();
+            assert_eq!(count, 1, "{method} {path}");
+        }
+    }
+    let count: i64 = sqlx::query_scalar("select count(*) from operations")
+        .fetch_one(&mut gateway.db)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
 async fn late_project_merge_evidence_cannot_admit_an_operation() {
     let mut gateway = Gateway::start().await;
     sqlx::raw_sql(

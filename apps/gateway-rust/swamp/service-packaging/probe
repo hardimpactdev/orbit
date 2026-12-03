@@ -145,7 +145,7 @@ for unit in "$web" "$api" "$worker" "$engine"; do
             "$forge_port" "$proof" "$proof" >>"$dir/90-orbit-proof.conf"
     fi
 done
-printf 'Environment=SPIKE_TRACE_FAMILY_INGRESS=1 SWAMP_SERVER_TOKEN=fixture SWAMP_SERVER_TOKEN_FILE=/unused SWAMP_SERVE_URL=wss://unused\nRestartSec=8s\n' >>"/run/systemd/system/$api.d/90-orbit-proof.conf"
+printf 'Environment=SPIKE_TRACE_FAMILY_INGRESS=1 ORBIT_SCHEDULE_MATERIAL_KEY_FILE=/unused SWAMP_SERVER_TOKEN=fixture SWAMP_SERVER_TOKEN_FILE=/unused SWAMP_SERVE_URL=wss://unused\nRestartSec=8s\n' >>"/run/systemd/system/$api.d/90-orbit-proof.conf"
 systemctl daemon-reload
 systemctl start nats-server.service
 proof_started=$(date --iso-8601=seconds)
@@ -200,7 +200,7 @@ environment = Path(f"/proc/{int(sys.argv[1])}/environ").read_bytes()
 names = {entry.split(b"=", 1)[0] for entry in environment.split(b"\0")}
 assert b"ORBIT_RUST_LISTEN_SOCKET" in names
 assert not any(b"SWAMP" in name and b"TOKEN" in name for name in names)
-assert names.isdisjoint({b"SWAMP_SERVE_URL", b"SWAMP_SERVER_URL"})
+assert names.isdisjoint({b"SWAMP_SERVE_URL", b"SWAMP_SERVER_URL", b"ORBIT_SCHEDULE_MATERIAL_KEY_FILE", b"ORBIT_RUST_PROVIDER_PHP"})
 PYTHON
 if [[ $mode == broadcast-parity || $mode == broadcast-project || $mode == broadcast-project-merge || $mode == broadcast-conn-cleanup || $mode == broadcast-conn-pairing-create || $mode == broadcast-conn-pairing-revoke ]]; then
     source "$root/apps/gateway-rust/swamp/broadcast-parity/pair"

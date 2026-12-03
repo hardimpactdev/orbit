@@ -101,14 +101,10 @@ SH
         SPIKE_NATIVE_DB="$PWD/worker.sqlite" "$base/gateway-rust" engine:worker >worker.log 2>&1 &
       echo $! >worker.pid
       timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
-      listener_env=(-u APP_KEY -u APP_PREVIOUS_KEYS -u SWAMP_SERVE_URL -u SWAMP_SERVER_URL)
-      while IFS= read -r name; do
-        if [[ $name == *SWAMP*TOKEN* || $name == *TOKEN*SWAMP* ]]; then
-          listener_env+=(-u "$name")
-        fi
-      done < <(compgen -e)
-      DB_DATABASE="$DB_DATABASE" ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" SPIKE_NATIVE_DB="$PWD/native.sqlite" \
-        SPIKE_TRACE_FAMILY_INGRESS=1 env "${listener_env[@]}" "$base/gateway-rust" serve >rust.log 2>&1 &
+      env -i PATH=/nonexistent DB_DATABASE="$DB_DATABASE" ORBIT_HOME="$ORBIT_HOME" \
+        ORBIT_RUST_FAMILIES="$ORBIT_RUST_FAMILIES" ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" \
+        ORBIT_RUST_ENGINE_SOCKET="$ORBIT_RUST_ENGINE_SOCKET" SPIKE_NATIVE_DB="$PWD/native.sqlite" \
+        SPIKE_TRACE_FAMILY_INGRESS=1 "$base/gateway-rust" serve >rust.log 2>&1 &
       echo $! >rust.pid
       for _ in {1..50}; do
         [[ -S $ORBIT_RUST_SOCKET ]] && break

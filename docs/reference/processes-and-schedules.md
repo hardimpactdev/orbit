@@ -8,7 +8,7 @@ covers:
   - apps/gateway/{app/Infrastructure/Processes/{RemoteProcessRuntimeManager,SystemdProcessRenderer,DockerProcessRenderer,NativeProcessAdmissionLock,NativeProcessRuntimeLease,SshProcessUserResolver,ContainerProcessInspection}.php,resources/processes/container-process-read.py}
   - apps/gateway/app/Http/{Controllers/Api/ProcessesController,Requests/Processes/*}.php
   - apps/gateway/app/{Actions/Instances/InstantiateProjectRuntimeDefinitionsAction,Http/{Controllers/Api/ProjectRuntimeDefinitionsController,Requests/ProjectDefinitions/*}}.php
-  - apps/gateway/app/{Console/Commands/EngineProcessRemovalGuardCommand.php,Models/{Process,ProcessArtifact,ProcessDefinition,ScheduleDefinition}.php}
+  - apps/gateway/app/{Console/Commands/EngineProcess{RemovalGuard,*Target}Command.php,Models/{Process,ProcessArtifact,ProcessDefinition,ScheduleDefinition}.php}
   - apps/gateway-rust/swamp/process/upgrade/{observe.py,evidence/*.json}
 ---
 
@@ -28,9 +28,11 @@ Instance transfer captures the Process batch for both placements. It checks the 
 
 `process:create` and `process:list` take one owner (`--instance`, `--node`, or `--project` for a definition). Update, start, stop, restart, logs, and destroy take the Process ID.
 
+With Process HTTP pass-through enabled, Rust admits create, update, stop, upgrade and destroy. The private worker qualifies each target and evaluates its PHP admission checks. Start and restart use the PHP controller.
+
 ### Process removal guards
 
-Core features and extensions can register a removal guard for Processes they own. Destroy checks those guards before recording an Operation. For example, an enabled AI Router protects its collector Process until AI Router is disabled.
+Core features and extensions can register a removal guard for Processes they own. Destroy checks those guards before recording an Operation. A custom proxy Route targeting the Process blocks removal with HTTP 409 (`process.has_routes`). For example, an enabled AI Router protects its collector Process until AI Router is disabled.
 
 The private Gateway command `orbit:engine-process-removal-guard` evaluates the same installed guards for a Process ID. It returns an allow decision or the HTTP denial status and body. It does not record an Activity or start an Operation.
 

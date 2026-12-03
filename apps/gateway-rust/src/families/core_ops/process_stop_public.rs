@@ -95,6 +95,9 @@ async fn public_admit(
         Ok(caller) => caller,
         Err(answer) => return Ok(answer),
     };
+    if let Err(answer) = super::reject_multipart(headers) {
+        return Ok(answer);
+    }
     let Some(process_id) = parse_positive_id(raw_id) else {
         return Ok(not_found());
     };
@@ -270,8 +273,8 @@ async fn commit_stop(
 
     let data = operation_data(&mut tx, op, false).await?;
     tx.commit().await?;
-    if publish_engine && engine::publish_start(op).await.is_err() {
-        tracing::warn!(op, "Process stop start publication is pending");
+    if publish_engine {
+        crate::engine_worker::request_start(op).await;
     }
     Ok(accepted(data, request))
 }

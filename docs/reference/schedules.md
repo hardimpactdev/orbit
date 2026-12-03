@@ -7,7 +7,7 @@ covers:
   - apps/gateway/app/Data/Schedules/**
   - apps/gateway/app/Http/{Controllers/Api/Schedule*,Requests/Schedules/*}.php
   - apps/gateway/{app/Models/Schedule.php,database/migrations/2026_12_03_000000_allow_cold_recipe_image_rebuilds.php,database/migrations/2027_01_10_120000_add_native_trigger_to_schedules.php,database/migrations/2027_04_03_000003_create_native_schedule_runtime.php}
-  - apps/gateway/app/{Infrastructure/Swamp/SwampScheduleWorkflows.php,Jobs/Operations/ProjectSwampScheduleFire.php,Console/Commands/EngineScheduleDisableTargetCommand.php}
+  - apps/gateway/app/{Infrastructure/Swamp/SwampScheduleWorkflows.php,Jobs/Operations/ProjectSwampScheduleFire.php,Console/Commands/EngineSchedule*TargetCommand.php}
   - "{packages/php-sdk/src/{Requests,Responses}/Schedules/**,apps/gateway-rust/swamp/schedule/container-schedule/**}"
   - swamp/workflows/workflow-task-command-run.yaml
 ---
@@ -94,7 +94,7 @@ Install the Gateway's `resources/agent/schedule-transient-profiles.json` byte fo
 
 Enable publishes the trigger and records `enabled` (creating the workflow first for copied Project definitions that start disabled). Disable removes the trigger and records `disabled` while letting any active run finish.
 
-With Schedule HTTP pass-through enabled, the Rust Gateway admits Disable and records its Activity. The private command `orbit:engine-schedule-disable-target` qualifies placement and executor support for the Rust worker. PHP and Rust serialize synchronous trigger changes for the same Schedule under `$ORBIT_HOME/locks/schedule-changes/`. The Rust handler waits for Swamp before opening the SQLite write transaction.
+With Schedule HTTP pass-through enabled, the Rust Gateway admits create, activate, disable, run and destroy and records their Activities. The private worker qualifies placement and executor support and runs the Swamp CLI for workflow and trigger changes. PHP and Rust serialize synchronous trigger changes for the same Schedule under `$ORBIT_HOME/locks/schedule-changes/`. The Rust handler waits for Swamp before opening the SQLite write transaction.
 
 - **Node-timer enable:** Instance-targeted Node-timer Schedules enable and start their systemd timer. Node-timer Schedules targeting a Node refuse enable with `schedule.target_invalid` (409).
 - **Engine:** an eligible Node-timer enable without `container` or `production_control` can run on the Gateway engine as one signed strict `systemd.unit.ensure` order with `report`, on a Node that reports `systemd.unit.strict` and `systemd.unit.strict_parity` ([schedule.enable](/reference/gateway-engine#scheduleenable)).

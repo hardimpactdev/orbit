@@ -752,6 +752,7 @@ fn main() -> ExitCode {
             if worker {
                 routing.routes(|route| {
                     route.post("/engine/event", engine_worker::event);
+                    route.post(engine_worker::PUBLISH_START, engine_worker::publish_start);
                     route.post(credential_admission::PATH, credential_admission::admit);
                     route
                         .post(swamp_schedule::CONTROL, swamp_schedule::control)

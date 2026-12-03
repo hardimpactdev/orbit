@@ -22,7 +22,7 @@ use crate::{
     credential_admission::{self, Operation, Replay, Request},
     firewall::operation_data,
     firewall_notices::committed_operation,
-    public_http::{self, CommandAudit, PublicInput, strict_body},
+    public_http::{self, CommandAudit, strict_body},
     schedule_admission::{
         self, container, container_operation,
         create_target::{self, Target},
@@ -91,7 +91,7 @@ pub(super) async fn public_create(
             return respond(status, &request, internal().1);
         }
     };
-    let (status, body, _) = match public_admit(peer, &uri, &headers, &bytes, &request).await {
+    let (status, body, _) = match public_admit(peer, &headers, &bytes, &request).await {
         Ok(answer) => answer,
         Err(failure) => {
             public_http::report_failure(
@@ -166,7 +166,6 @@ fn activity_input(bytes: &[u8]) -> Value {
 
 async fn public_admit(
     peer: SocketAddr,
-    uri: &laravel::axum::http::Uri,
     headers: &HeaderMap,
     bytes: &Bytes,
     request: &str,
@@ -175,10 +174,14 @@ async fn public_admit(
         Ok(caller) => caller,
         Err(answer) => return Ok(answer),
     };
-    let input = PublicInput::from_http(headers, uri, bytes.clone());
+    if let Err(answer) = super::reject_multipart(headers) {
+        return Ok(answer);
+    }
+    // Schedule validation reads the raw JSON body regardless of its media type.
+    let target_fields = serde_json::from_slice(bytes).unwrap_or(Value::Null);
     let mut tx = gateway_db()?.begin().await?;
     if let Err(answer) =
-        schedule_admission::check(&mut tx, &caller, None, None, &input.fields).await?
+        schedule_admission::check(&mut tx, &caller, None, None, &target_fields).await?
     {
         return Ok(answer);
     }
@@ -580,9 +583,7 @@ async fn admit_container(
     };
     let data = operation_data(&mut tx, op, false).await?;
     tx.commit().await?;
-    if crate::engine::publish_start(op).await.is_err() {
-        tracing::warn!(op, "Schedule start publication is pending");
-    }
+    crate::engine_worker::request_start(op).await;
     Ok((
         StatusCode::ACCEPTED,
         json!({"data": data, "meta": {"request_id": request}}),

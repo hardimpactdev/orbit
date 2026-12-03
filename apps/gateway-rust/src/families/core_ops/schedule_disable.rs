@@ -150,6 +150,9 @@ async fn public_admit(
         Ok(caller) => caller,
         Err(answer) => return Ok(answer),
     };
+    if let Err(answer) = super::reject_multipart(headers) {
+        return Ok(answer);
+    }
     let Ok(id) = Uuid::parse_str(route_id) else {
         return Ok(error(
             StatusCode::NOT_FOUND,
@@ -378,9 +381,7 @@ async fn admit_locked(
         let data = operation_data(&mut tx, op, false).await?;
         tx.commit().await?;
         // The worker recovers a pending start if the immediate publish fails.
-        if crate::engine::publish_start(op).await.is_err() {
-            tracing::warn!(op, "Schedule start publication is pending");
-        }
+        crate::engine_worker::request_start(op).await;
         return Ok(Ok((data, false)));
     }
     let native = row.runtime_owner.as_deref() == Some("rust_schedule_v1");

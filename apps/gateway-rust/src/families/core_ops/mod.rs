@@ -43,6 +43,27 @@ use laravel::{http::middleware::Timeout, routing::Routing};
 
 use crate::{firewall, firewall_deny, firewall_list, firewall_remove, route_create, route_ingress};
 
+/// PHP may already have consumed a multipart body before the raw-byte relay runs.
+fn reject_multipart(
+    headers: &laravel::axum::http::HeaderMap,
+) -> Result<(), crate::activity_http::Answer> {
+    if headers.get_all("content-type").iter().any(|value| {
+        value
+            .to_str()
+            .ok()
+            .and_then(|media| media.split(';').next())
+            .is_some_and(|media| media.trim().eq_ignore_ascii_case("multipart/form-data"))
+    }) {
+        return Err(crate::activity_http::error(
+            laravel::axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+            "The request data is invalid.",
+            serde_json::json!({"body": ["Multipart form data is not supported on this route."]}),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn register(routing: &mut Routing) {
     routing.api(|route| {
         route.post("/v1/processes", process_create_public::public_create);
