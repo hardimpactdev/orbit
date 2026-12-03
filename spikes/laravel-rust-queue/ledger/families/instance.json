@@ -919,9 +919,9 @@
     },
     "instance.start": {
       "blockers": [
-        "Rust admission stays disabled until ordinary stopped-boot postboot convergence and Fleet Start parity are verified.",
+        "The ordinary Swamp pair verifies boot and postboot components through signed relay. A full NATS Start Operation proof is still missing. Stock Gateway admits instance.start only for kept-fleet clones and uses instance.wake for ordinary instances.",
         "No tunnel-ready kept-fleet seed is present. The host maps 1,000,000 UIDs and GIDs, below the stock requirement of 1,165,536 for a converted runtime or 2,000,000 for a fresh runtime. Its cgroup caps memory and swap at 5 GiB each, and the stock guest intent specifies 12 GiB each.",
-        "The ordinary component pair passed. The Conn-owned wake slot, Club key, inner fleet resume and Doctor still require the kept-fleet case."
+        "Rust Start admission stays disabled until the Conn-owned wake slot, Club key delivery, nested firewall and work-group reconciliation, fleet resume, proxy/T3 restart and Doctor are verified against the kept-fleet case."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:23:06Z",
