@@ -1,0 +1,137 @@
+{
+  "id": "cc7bab01-9427-44a4-a3d4-0f48a703e551",
+  "status": "succeeded",
+  "jobs": [
+    {
+      "name": "rust",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "succeeded",
+          "duration": 19049
+        },
+        {
+          "name": "check",
+          "status": "succeeded",
+          "duration": 13
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove-fixture",
+          "status": "succeeded",
+          "duration": 3900
+        },
+        {
+          "name": "check-cleanup",
+          "status": "succeeded",
+          "duration": 4
+        }
+      ]
+    }
+  ]
+}
+{
+  "case_id": "peer-dns-split-policy",
+  "source_commit": "705d72fedbde99569660908701e7b0d454850b59",
+  "run_id": "cc7bab01-9427-44a4-a3d4-0f48a703e551",
+  "status": "succeeded",
+  "duration_ms": 23002,
+  "jobs": [
+    {
+      "name": "rust",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "succeeded",
+          "duration": 19049
+        },
+        {
+          "name": "check",
+          "status": "succeeded",
+          "duration": 13
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove-fixture",
+          "status": "succeeded",
+          "duration": 3900
+        },
+        {
+          "name": "check-cleanup",
+          "status": "succeeded",
+          "duration": 4
+        }
+      ]
+    }
+  ],
+  "observed": {
+    "http_status": 202,
+    "succeeded": true,
+    "operation_id": 1,
+    "stock_run_id": "engine-1",
+    "rust_worker": true,
+    "steps": [
+      {
+        "name": "dns-hook",
+        "action": "wireguard.dns_hook.ensure",
+        "status": "done",
+        "sends": 1
+      },
+      {
+        "name": "dns-marker",
+        "action": "file.ensure",
+        "status": "done",
+        "sends": 1
+      },
+      {
+        "name": "dns-policy",
+        "action": "resolved.link.ensure",
+        "status": "done",
+        "sends": 1
+      },
+      {
+        "name": "private-resolution",
+        "action": "resolved.query.read",
+        "status": "done",
+        "sends": 1
+      },
+      {
+        "name": "public-resolution",
+        "action": "resolved.query.read",
+        "status": "done",
+        "sends": 1
+      }
+    ],
+    "native_run_count": 0,
+    "terminal_fence_released": true,
+    "exact_server_and_domains": true,
+    "terminal_policy": {
+      "server": "10.44.0.1",
+      "domains": [
+        "orbit",
+        "private.test"
+      ]
+    },
+    "stale_hook_and_live_policy": true,
+    "hook_exact_with_unrelated_bytes_unchanged": true,
+    "marker_exact_root_0600": true,
+    "live_per_link_policy": true,
+    "uncached_private_on_orbit": true,
+    "uncached_public_on_uplink": true,
+    "same_key_same_operation": true,
+    "no_second_run_or_writes": true
+  },
+  "leftovers": 0
+}
