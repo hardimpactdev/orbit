@@ -97,6 +97,9 @@ orbit bash -euo pipefail -c '
 ' _ "$base" "$workflow" || { echo 'Swamp initialization or validation failed' >&2; exit 1; }
 orbit mkdir "$base/source"
 git archive "$revision" apps/gateway packages/php-sdk swamp/.swamp.yaml     swamp/workflows/workflow-operation-instance-env-import.yaml     swamp/workflows/workflow-operation-instance-setup-direct.yaml     swamp/workflows/workflow-operation-instance-environment.yaml     swamp/extensions/behaviors/operations/instance-env-import | orbit tar -xf - -C "$base/source"
+if [[ $case_name == env_import || $case_name == run_steps ]]; then
+    tar -cf - apps/gateway/resources/mcp/tools.json | orbit tar -xf - -C "$base/source"
+fi
 if [[ $case_name == php_index ]]; then
     git archive "$revision" swamp |
         orbit tar -xf - -C "$base/source"
