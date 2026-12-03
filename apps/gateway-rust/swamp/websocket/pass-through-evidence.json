@@ -108,5 +108,161 @@
     "php_rotation_applied": true,
     "superseded_credential_refused": true,
     "signed_event_after_switchback": true
+  },
+  "attached_rotate": {
+    "gateway_revision": "285a6aae959f11a3c64b4b8e75a34f0f0b1e4fdb",
+    "rust_binary_sha256": "c7c89b930131aedaddcd5254a251e4d09b26b72651dde481bf27fd70063d85ff",
+    "run_id": "dd97398d-8004-4fb9-af2d-a9c10bad1995",
+    "status": "succeeded",
+    "attached_instances": 2,
+    "unchanged_ciphertext_preserved": true,
+    "environment_merge_rollback_verified": true,
+    "php_decrypted_rotated_environment_after_switchback": true,
+    "observation": {
+      "kind": "websocket.app_rotate",
+      "http": 202,
+      "replay": true,
+      "mcp_replay": true,
+      "terminal": "succeeded",
+      "backend": "applied",
+      "same_runtime": true,
+      "socket_close": 4201,
+      "signed_events_delivered": true,
+      "revision_delta": 1,
+      "old_event_status": 401,
+      "new_event_status": 200,
+      "records": {
+        "activity": [
+          {
+            "type": "activity.created",
+            "id": 1,
+            "at": "<timestamp>",
+            "data": {
+              "id": 1,
+              "request_id": "<request>",
+              "command": "websocket:app:rotate",
+              "status": "running",
+              "caller_node_id": 2,
+              "target_node_id": null,
+              "error_code": null,
+              "duration_ms": null,
+              "occurred_at": "<timestamp>"
+            }
+          },
+          {
+            "type": "activity.updated",
+            "id": 1,
+            "at": "<timestamp>",
+            "data": {
+              "id": 1,
+              "request_id": "<request>",
+              "command": "websocket:app:rotate",
+              "status": "succeeded",
+              "caller_node_id": 2,
+              "target_node_id": null,
+              "error_code": null,
+              "duration_ms": 1,
+              "occurred_at": "<timestamp>"
+            }
+          },
+          {
+            "type": "activity.created",
+            "id": 2,
+            "at": "<timestamp>",
+            "data": {
+              "id": 2,
+              "request_id": "<request>",
+              "command": "websocket:app:rotate",
+              "status": "running",
+              "caller_node_id": 2,
+              "target_node_id": null,
+              "error_code": null,
+              "duration_ms": null,
+              "occurred_at": "<timestamp>"
+            }
+          },
+          {
+            "type": "activity.updated",
+            "id": 2,
+            "at": "<timestamp>",
+            "data": {
+              "id": 2,
+              "request_id": "<request>",
+              "command": "websocket:app:rotate",
+              "status": "succeeded",
+              "caller_node_id": 2,
+              "target_node_id": null,
+              "error_code": null,
+              "duration_ms": 1,
+              "occurred_at": "<timestamp>"
+            }
+          },
+          {
+            "type": "activity.created",
+            "id": 3,
+            "at": "<timestamp>",
+            "data": {
+              "id": 3,
+              "request_id": "<request>",
+              "command": "websocket:app:rotate",
+              "status": "running",
+              "caller_node_id": 2,
+              "target_node_id": null,
+              "error_code": null,
+              "duration_ms": null,
+              "occurred_at": "<timestamp>"
+            }
+          },
+          {
+            "type": "activity.updated",
+            "id": 3,
+            "at": "<timestamp>",
+            "data": {
+              "id": 3,
+              "request_id": "<request>",
+              "command": "websocket:app:rotate",
+              "status": "succeeded",
+              "caller_node_id": 2,
+              "target_node_id": null,
+              "error_code": null,
+              "duration_ms": 1,
+              "occurred_at": "<timestamp>"
+            }
+          }
+        ],
+        "operation": [
+          {
+            "type": "operation.created",
+            "id": 1,
+            "at": "<timestamp>",
+            "data": {
+              "id": 1,
+              "kind": "websocket.app_rotate",
+              "target_type": "websocket_revision",
+              "target_id": 4,
+              "status": "queued",
+              "sequence": 1,
+              "current_step": null
+            }
+          },
+          {
+            "type": "operation.updated",
+            "id": 1,
+            "at": "<timestamp>",
+            "data": {
+              "id": 1,
+              "kind": "websocket.app_rotate",
+              "target_type": "websocket_revision",
+              "target_id": 4,
+              "status": "succeeded",
+              "sequence": 2,
+              "current_step": null
+            }
+          }
+        ]
+      },
+      "switchback": true
+    },
+    "cleanup": "zero leftovers"
   }
 }

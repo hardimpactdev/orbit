@@ -10,4 +10,4 @@ incus exec nested-gateway -- runuser -u orbit -- env HOME=/home/orbit \
   bash -c 'cd "$1/repo"; exec /usr/local/lib/orbit-swamp/swamp-env swamp workflow run core-websocket-sync-paired --timeout 100 --input bundle="$1" --input fixture=ws-sync-example --json' _ /home/orbit/core-ws-example
 ```
 
-Use `core-websocket-app-create-paired` and `core-websocket-app-destroy-paired` for the other public Rust handlers. `core-websocket-app-rotate-paired` requires public Rust rotation. Use a fresh fixture name per run. Remove the staged bundle after saving sanitized evidence. [Pass-through evidence](pass-through-evidence.json)
+Use `core-websocket-app-create-paired` and `core-websocket-app-destroy-paired` for the other public Rust handlers. `core-websocket-app-rotate-paired` attaches two Instances per leg, verifies rollback on an unreadable environment value, and reads the committed credentials through PHP after switching back. Use a fresh fixture name per run. Remove the staged bundle after saving sanitized evidence. [Pass-through evidence](pass-through-evidence.json)
