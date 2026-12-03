@@ -935,9 +935,9 @@
       },
       "family": "instance",
       "implementation": {
-        "commit": "3aa093a03f",
+        "commit": "6af48359e8db99a111c1feb8597ef0b4e11a5266",
         "missing_primitives": [
-          "Run the nested app-account reconciliation on the current nftables guard and supplemental groups, with the old-image behavior accounted for before activation.",
+          "Verify the new scoped nested firewall and supplementary work-group reconciliation on a kept-fleet guest. Old images with the legacy firewall still use stock Start for conversion.",
           "Verify production Start worker dispatch for the implemented changed-PHP service restarts. The live ordinary component proof covers the pinned restart primitive and independent invocation readback.",
           "Verify kept-fleet proxy/T3 restart and Doctor readiness against stock fixtures. Focused Gateway tests cover bound lifecycle receipt projection."
         ],
@@ -956,7 +956,8 @@
           "71 focused Gateway Pest tests with 701 assertions passed serially. Three Start planner tests cover config, egress, hostname rendering and readiness polling. The stopped write, bounded directory enumeration, guest runtime read and root growth primitive tests passed.",
           "The live ordinary Swamp component pair passed with 14 correlated candidate receipts, an independent guest readback and zero leftovers.",
           "Five focused Start planner tests passed on the resumed branch, including guarded guest settings and private host names, stopped boot preconditions, and enabled-unit ActiveState and Job readiness.",
-          "Six focused Rust Start planner tests and 93 serial Gateway tests with 794 assertions passed. The added live component pair verified revision-guarded PHP settings, PHP-link convergence, changed running worker invocation and protected private names with 23 correlated receipts and zero leftovers."
+          "Six focused Rust Start planner tests and 93 serial Gateway tests with 794 assertions passed. The added live component pair verified revision-guarded PHP settings, PHP-link convergence, changed running worker invocation and protected private names with 23 correlated receipts and zero leftovers.",
+          "Eight focused Start planner tests passed, including manager-only proxy changes and the Incus last-start gate for T3, Doctor agent readiness and operator uniqueness. The 25-receipt ordinary pair independently verified missing agent group membership was repaired, and the second signed mutation changed nothing."
         ]
       },
       "kind": "instance.start",
@@ -985,11 +986,11 @@
         {
           "case_id": "ordinary-stopped-boot-postboot-components",
           "evidence_path": "spikes/laravel-rust-queue/swamp/instance/start/evidence/ordinary-boot-postboot-components.json",
-          "notes": "Separate stock and signed ordinary guests verified PHP configuration, active-worker replacement and preservation of the unmanaged hosts line. This uses signed relay and does not settle a Gateway Operation.",
-          "php_vs_rust_parity": true,
-          "run_id": "0a41e382-645c-4ee4-bfb7-0dabe28474e4",
+          "notes": "Component parity only. Separate ordinary guests verified repaired agent group membership and an idempotent retry, PHP file convergence, active-worker replacement and preservation of the unmanaged hosts line. The signed leg does not settle a Gateway Operation.",
+          "php_vs_rust_parity": false,
+          "run_id": "5b5e4d00-d842-4224-96ae-31f1edc62de3",
           "verdict": "passed",
-          "verified_at": "2026-12-03T02:46:12Z",
+          "verified_at": "2026-12-03T02:57:08Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/instance/start/ordinary-proof.yaml"
         }
       ]
