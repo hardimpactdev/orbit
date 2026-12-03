@@ -106,6 +106,11 @@ async fn admit(
         Ok(request) => request,
         Err(answer) => return Ok(answer),
     };
+    if release.is_none()
+        && let Some(answer) = release_records::reboot(&mut gateway_db()?.begin().await?).await?
+    {
+        return Ok(answer);
+    }
     let checkout: PathBuf = std::env::var_os("ORBIT_GATEWAY_RELEASE_CHECKOUT")
         .ok_or_else(|| engine::fail("Gateway checkout is unavailable"))?
         .into();
@@ -118,6 +123,11 @@ async fn admit(
         Ok(commit) => commit,
         Err(answer) => return Ok(answer),
     };
+    if release.is_some()
+        && let Some(answer) = release_records::reboot(&mut gateway_db()?.begin().await?).await?
+    {
+        return Ok(answer);
+    }
     let previous = match request.previous(&inventory, commit) {
         Ok(previous) => previous,
         Err(answer) => return Ok(answer),

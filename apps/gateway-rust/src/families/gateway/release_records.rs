@@ -19,13 +19,17 @@ macro_rules! waiting {
     };
 }
 
-pub(super) async fn idle(tx: &mut AnyTransaction<'_>) -> laravel::Result<Result<(), Answer>> {
+pub(super) async fn reboot(tx: &mut AnyTransaction<'_>) -> laravel::Result<Option<Answer>> {
     let reboot = tx
         .query("select 1 from operations where kind = 'fleet.reboot' and status in ('queued','running','waiting') limit 1")
         .select_one_as::<(i64,)>()
         .await?;
-    if reboot.is_some() {
-        return Ok(Err(conflict("A fleet reboot pass is running.")));
+    Ok(reboot.map(|_| conflict("A fleet reboot pass is running.")))
+}
+
+pub(super) async fn idle(tx: &mut AnyTransaction<'_>) -> laravel::Result<Result<(), Answer>> {
+    if let Some(answer) = reboot(tx).await? {
+        return Ok(Err(answer));
     }
     let release = tx
         .query(concat!(

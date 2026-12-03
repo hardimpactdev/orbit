@@ -138,3 +138,24 @@ fn step_running(file: &mut File, cgroups: &Path) -> io::Result<bool> {
         _ => Err(io::Error::other("invalid release step cgroup state")),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn refuses_a_second_writer_and_an_untrusted_lock() {
+        let home = tempfile::tempdir().unwrap();
+        let held = acquire(home.path()).unwrap();
+        assert_eq!(acquire(home.path()).unwrap_err().0, StatusCode::CONFLICT);
+        drop(held);
+        let lock = home.path().join("gateway-release.lock");
+        fs::remove_file(&lock).unwrap();
+        symlink(home.path().join("gateway-release-step.lock"), &lock).unwrap();
+        assert_eq!(
+            acquire(home.path()).unwrap_err().0,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+}
