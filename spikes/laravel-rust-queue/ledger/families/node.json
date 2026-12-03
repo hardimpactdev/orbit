@@ -416,7 +416,7 @@
     },
     "node.role_relocate": {
       "blockers": [
-        "Stock NativeNodeRoleRelocateInput captures the target child with DNS excluded, independent DNS publications and the source withdrawal after grace. The private Caddy manifest freezes the publication bytes and defines the staged writes and file read-backs for both phases. Full target preparation and source cleanup manifests, including runtime, trust and firewall resources, still require qualification.",
+        "The private manifests cover Caddy publication, target drop-in and trust, source firewall and the DNS grace deadline. Target package, service and firewall preparation and DNS composition, apply and read-back still require qualification.",
         "Stock admission holds Cluster members and private DNS publishers before rendering or moving the assignment. Rust must bind and retain those holds through grace, withdrawal and late receipt settlement.",
         "The multi-Node Rust worker, direct admission binding, stock terminal projection integration and qualified live fixture adapter remain pending."
       ],
@@ -433,7 +433,10 @@
       "family": "node",
       "implementation": {
         "commit": "90e841dd84f0e8de8e51ac658d3e0b52a49f5165",
-        "missing_primitives": [],
+        "missing_primitives": [
+          "http.probe needs stock status handling: any HTTP answer for backend and Router HEAD, and a final non-5xx answer for public TLS. The landed contract accepts 2xx or one exact status.",
+          "ufw.ensure_rule exact tuples require a destination port and TCP or UDP. The target preparation includes orbit:wireguard-members, an interface-scoped IPv4 rule with any port and protocol."
+        ],
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/node_tool/mod.rs",
           "spikes/laravel-rust-queue/src/families/node_tool/scope.rs",
@@ -459,7 +462,7 @@
         {
           "case_id": "role-relocate-dedicated-ingress",
           "evidence_path": null,
-          "notes": "Paired workflow holds the shared host lock through both adapter legs and teardown. Shell-only success and failure checks are recorded in swamp/node/role_relocate/evidence/local-checks.json. Wave 12 Caddy manifest unit checks and nested workflow validation are recorded in swamp/node/role_relocate/evidence/wave12-caddy-manifest.json. The live pair is pending.",
+          "notes": "Paired workflow holds the shared host lock through both adapter legs and teardown. Shell-only success and failure checks are recorded in swamp/node/role_relocate/evidence/local-checks.json. Wave 12 Caddy manifest unit checks and nested workflow validation are recorded in swamp/node/role_relocate/evidence/wave12-caddy-manifest.json. The live pair is pending. Target drop-in and trust, source firewall and the DNS grace deadline have focused local coverage in swamp/node/role_relocate/evidence/wave12-runtime-firewall-grace.json.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",
