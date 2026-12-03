@@ -1,4 +1,5 @@
 //! Conn launch admission. PHP continues to coordinate the admitted launch and its children.
+mod development_unit;
 mod input;
 mod readiness;
 mod settlement;
@@ -88,12 +89,12 @@ impl InstanceAdmission for SharedInstanceAdmission {
 
     async fn development_retry_unit(
         &self,
-        _tx: &mut AnyTransaction<'_>,
-        _instance: i64,
-        _process: i64,
-        _definition: &str,
+        tx: &mut AnyTransaction<'_>,
+        instance: i64,
+        process: i64,
+        definition: &str,
     ) -> laravel::Result<Option<serde_json::Value>> {
-        Ok(None)
+        development_unit::render(tx, instance, process, definition).await
     }
 }
 

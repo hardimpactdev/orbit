@@ -220,6 +220,21 @@ fn php_refusal(version: Option<&str>) -> laravel::Result<Option<Answer>> {
             json!({}),
         )));
     };
+    let recipe = instance_recipe()?;
+    Ok(recipe["php"]["versions"][version]["url"]
+        .as_str()
+        .is_none()
+        .then(|| {
+            error(
+                StatusCode::CONFLICT,
+                "instance.host_unavailable",
+                MESSAGE,
+                json!({}),
+            )
+        }))
+}
+
+pub(super) fn instance_recipe() -> laravel::Result<Value> {
     let checkout = std::env::var("ORBIT_GATEWAY_CHECKOUT")
         .unwrap_or_else(|_| "/home/orbit/orbit/apps/gateway".into());
     let checkout = std::path::Path::new(&checkout);
@@ -236,17 +251,7 @@ fn php_refusal(version: Option<&str>) -> laravel::Result<Option<Answer>> {
             "../../../../../../../gateway/resources/machine-software/core.yaml"
         ))?
     };
-    Ok(recipe["instances"]["php"]["versions"][version]["url"]
-        .as_str()
-        .is_none()
-        .then(|| {
-            error(
-                StatusCode::CONFLICT,
-                "instance.host_unavailable",
-                MESSAGE,
-                json!({}),
-            )
-        }))
+    Ok(recipe["instances"].clone())
 }
 
 fn model_refusal(code: &'static str) -> Answer {
