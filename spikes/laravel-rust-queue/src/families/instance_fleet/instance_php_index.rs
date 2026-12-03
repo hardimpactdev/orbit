@@ -903,8 +903,8 @@ pub(crate) struct Qualification {
 
 pub(crate) async fn qualify(
     laravel::axum::Json(request): laravel::axum::Json<Qualification>,
-) -> impl laravel::axum::response::IntoResponse {
-    use laravel::axum::{Json, http::StatusCode};
+) -> laravel::axum::response::Response {
+    use laravel::axum::{Json, http::StatusCode, response::IntoResponse as _};
 
     let mut phase = "input";
     match tokio::time::timeout(Duration::from_secs(55), qualified(&request, &mut phase)).await {
@@ -918,6 +918,7 @@ pub(crate) async fn qualify(
             Json(json!({"phase":"budget"})),
         ),
     }
+    .into_response()
 }
 
 async fn qualified(request: &Qualification, phase: &mut &'static str) -> Result<Option<Value>> {
