@@ -27,17 +27,21 @@ final readonly class RustFleetCliConverge
         $hasHost = false;
         foreach ($nodes as $node) {
             $id = $node['node_id'];
+            if (! is_int($id)) {
+                return null;
+            }
             $skip = $node['skip_reason'];
             $error = $node['plan_error'];
             if (is_string($skip) || is_string($error)) {
                 $steps[$id.'-inspect'] = ['node' => $id, 'action' => 'executable.inspect', 'input' => [],
                     'skip' => $skip, 'plan_error' => $error];
+
                 continue;
             }
 
             $release = $node['release'];
             $user = $node['user'];
-            if (! is_int($id) || ! in_array((string) $id, $qualified, true) || ! is_array($release)
+            if (! in_array((string) $id, $qualified, true) || ! is_array($release)
                 || ! is_string($user) || $user === 'root' || preg_match('/\A[a-z_][a-z0-9_-]{0,31}\z/D', $user) !== 1
                 || ! is_string($version = $release['version'] ?? null) || preg_match('/\A0\.[1-9][0-9]{0,9}\.0\z/D', $version) !== 1
                 || ! is_string($url = $release['url'] ?? null) || preg_match('~\Ahttps://(?:[A-Za-z0-9-]+\.)+[A-Za-z]+/[^\s]+\z~D', $url) !== 1

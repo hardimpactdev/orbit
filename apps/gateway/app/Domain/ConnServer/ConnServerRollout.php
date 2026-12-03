@@ -27,6 +27,14 @@ use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
 
+/**
+ * @phpstan-type ConnServerNodeIntent array{
+ *     node_id: int,
+ *     ssh: array<string, mixed>,
+ *     tool_id?: int,
+ *     server: array{platform: string, path: string, service: string, port: int, user: string, canary: bool, notify_before_restart: bool}
+ * }
+ */
 final readonly class ConnServerRollout
 {
     public const string Kind = 'fleet.conn_server_rollout';
@@ -461,7 +469,7 @@ final readonly class ConnServerRollout
         }
     }
 
-    /** @return array<string, mixed> */
+    /** @return ConnServerNodeIntent */
     private function nodeIntent(ConnServerNode $server): array
     {
         return ['node_id' => $server->node_id, 'ssh' => $this->ssh->forNode($server->node),
@@ -553,7 +561,7 @@ final readonly class ConnServerRollout
             static fn (ConnServerNode $server): bool => ! $server->tool_withdrawn
                 && $server->node->platform === 'linux' && $server->node->architecture === 'x86_64',
         );
-        $steps = $qualified ? $worker->plan($intent) : null;
+        $steps = $qualified ? $worker->plan($pin, $intent['nodes']) : null;
         $operation = $this->start->execute(self::Kind, 'fleet', SwampNode::id(), SwampNode::id(), [...$release, 'intent' => $intent],
             $by, $requestId, lockKey: self::Lock, start: $steps === null, workerPublication: $steps !== null);
         if ($steps !== null) {
