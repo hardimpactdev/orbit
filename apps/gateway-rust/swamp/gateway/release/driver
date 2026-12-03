@@ -69,6 +69,11 @@ case "$phase" in
         printf '%s\n' retained_incompatible_and_stopped live_healthy_and_no_owned_preparation >&3
         ;;
     request)
+        mcp=$(jq -nc --arg release "${live:0:12}" '{
+            jsonrpc:"2.0",id:1,method:"tools/call",
+            params:{name:"gateway-release-rollback",arguments:{release:$release}}}')
+        api /mcp -X POST -H 'Accept: application/json, text/event-stream' -H 'Content-Type: application/json'             --data "$mcp" >"$base/mcp.json"
+        jq -e '.result.content[0].text | fromjson | .error.code == "gateway.release_already_current"' "$base/mcp.json" >/dev/null
         status=$(api "/api/v1/gateway/releases/${old:0:12}/rollback" -X POST -H 'Content-Type: application/json' \
             -H "Idempotency-Key: $fixture" --data '{}' -o "$base/accepted.json" -w '%{http_code}')
         [[ $status == 202 ]]

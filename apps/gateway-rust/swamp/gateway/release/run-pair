@@ -170,6 +170,8 @@ JQ
         cmp "$package/composer.lock" "/home/orbit/orbit/$package/composer.lock"
         cp -a --reflink=auto "/home/orbit/orbit/$package/vendor" "$package/"
     done' _ "$guest/source"
+    orbit mkdir -p "$guest/source/apps/gateway/resources/mcp"
+    orbit tee "$guest/source/apps/gateway/resources/mcp/tools.json" >/dev/null <"$repo/apps/gateway/resources/mcp/tools.json"
     if [[ $owner == rust ]]; then
         objcopy --strip-debug "$worker" "$base/worker"
         orbit tee "$guest/worker" >/dev/null <"$base/worker"
