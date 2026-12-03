@@ -51,3 +51,17 @@ it('selects only the converted Metrics reset when its family is enabled', functi
     config(['orbit.rust_families' => 'analytics']);
     expect(RouteRustFamily::publicBackend($request))->toBeNull();
 });
+
+it('forwards Analytics update only when its operation is enabled', function (): void {
+    config([
+        'orbit.rust_families' => 'analytics',
+        'orbit.rust_socket' => '/test/backend.sock',
+    ]);
+    $route = Route::getRoutes()->getByName('analytics:update');
+    $request = Request::create('/api/v1/analytics/update', 'POST');
+    $request->setRouteResolver(static fn () => $route);
+
+    expect(RouteRustFamily::publicBackend($request))->toBe(['family' => 'analytics', 'socket' => '/test/backend.sock']);
+    config(['orbit.rust_excluded_operations' => 'analytics.update']);
+    expect(RouteRustFamily::publicBackend($request))->toBeNull();
+});

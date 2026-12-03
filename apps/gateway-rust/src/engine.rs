@@ -1817,6 +1817,7 @@ async fn reconcile_graph_runs() -> laravel::Result<()> {
          and json_extract(state,'$.engine.owner')='rust' and json_extract(state,'$.swamp_run_id')='engine-'||id
          and (kind in ('route.create','route.update','route.destroy',?,?)
               or json_extract(state,'$.engine.plan') in ('process.systemd-control','schedule.first-timer-enable')
+              or (kind = 'analytics.update' and json_extract(state,'$.engine.receipt_plan.kind') = kind)
               or (kind = 'metrics.credentials_reset' and json_extract(state,'$.engine.local_plan') = kind))
          and updated_at <= datetime('now','-5 seconds')",
     ).bind(route_caddy::KIND).bind(route_target_set::KIND).select_as::<Run>().await?;

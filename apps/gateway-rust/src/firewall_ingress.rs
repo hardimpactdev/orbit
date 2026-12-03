@@ -241,9 +241,9 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
             .is_some_and(|app| !app.is_empty() && !app.contains('/')),
         _ => false,
     };
-    let public_metrics = request.method() == laravel::axum::http::Method::POST
-        && path == "/api/v1/metrics/credentials/reset";
-    if !public_write && !public_websocket && !public_metrics {
+    let public_analytics_metrics = request.method() == laravel::axum::http::Method::POST
+        && matches!(path, "/api/v1/metrics/credentials/reset" | "/api/v1/analytics/update");
+    if !public_write && !public_websocket && !public_analytics_metrics {
         let ingress = PhpIngress::from_headers(request.headers())?;
         request.extensions_mut().insert(ingress);
     }

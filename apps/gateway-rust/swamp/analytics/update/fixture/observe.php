@@ -27,7 +27,7 @@ require 'vendor/autoload.php';
 $app = require 'bootstrap/app.php';
 $app->make(Kernel::class)->bootstrap();
 set_exception_handler(static function (Throwable $failure): never {
-    fwrite(STDERR, "analytics fixture: exception at line ".$failure->getLine()."\n");
+    fwrite(STDERR, 'analytics fixture: exception at line '.$failure->getLine()."\n");
     exit(1);
 });
 $version = '3.2.1';
@@ -69,8 +69,16 @@ $admission = $request()->post('https://127.0.0.2:18443/api/v1/analytics/update',
 $id = $admission->json('data.id');
 confirm($admission->status() === 202 && is_int($id), 'admission-'.$admission->status());
 $operation = Operation::query()->findOrFail($id);
+$activity = DB::table('activity_log')->where('request_id', $admission->header('X-Orbit-Request-Id'))->sole();
+confirm($activity->status === 'succeeded' && $activity->command === 'analytics:update'
+    && ! str_contains((string) $activity->properties, 'SECRET_KEY_BASE'), 'single-redacted-activity');
+if ($mode === 'rust') {
+    confirm(str_contains((string) file_get_contents("$base/rust-http.log"), '["POST","/api/v1/analytics/update","127.0.0.1",202]'),
+        'public-rust-admission');
+}
+
 confirm(($operation->state['engine']['owner'] ?? null) === ($mode === 'rust' ? 'rust' : null), 'actual-owner');
-for ($attempt = 0; $attempt < 100 && ! $operation->status->terminal(); ++$attempt) {
+for ($attempt = 0; $attempt < 100 && ! $operation->status->terminal(); $attempt++) {
     if ($mode === 'stock-php') {
         $app->call([new ReconcileSwampOperations, 'handle']);
     }

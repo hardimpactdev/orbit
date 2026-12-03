@@ -39,7 +39,6 @@ async fn run(peer: SocketAddr, uri: Uri, headers: HeaderMap, bytes: Bytes, id: S
     let input = PublicInput::from_http(&headers, &uri, bytes);
     let audit = match CommandAudit::start(
         COMMAND,
-        &laravel::axum::http::Method::POST,
         &id,
         peer,
         &uri,
@@ -133,8 +132,8 @@ mod tests {
 
     #[test]
     fn reset_rejects_fields_and_duplicate_keys_before_worker_admission() {
-        assert!(strict_body(b"", &[]).is_ok());
-        assert!(strict_body(b" {} ", &[]).is_ok());
+        assert!(strict_body(b"", &[], false).is_ok());
+        assert!(strict_body(b" {} ", &[], false).is_ok());
         for (body, reason) in [
             (r#"[]"#, "The request body must be a valid JSON object."),
             (
@@ -146,7 +145,7 @@ mod tests {
                 "The request body contains duplicate top-level keys.",
             ),
         ] {
-            let (status, reply, _) = strict_body(body.as_bytes(), &[]).unwrap_err();
+            let (status, reply, _) = strict_body(body.as_bytes(), &[], false).unwrap_err();
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
             assert_eq!(reply["error"]["details"]["body"][0], reason);
             assert!(!reply.to_string().contains("fixture"));

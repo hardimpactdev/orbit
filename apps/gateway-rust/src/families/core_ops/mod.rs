@@ -1,3 +1,5 @@
+pub(crate) mod analytics_http;
+pub(crate) mod analytics_update;
 pub(crate) mod metrics_credential_admission;
 mod metrics_credentials_http;
 mod metrics_packages;
@@ -31,6 +33,7 @@ use crate::{firewall, firewall_deny, firewall_list, firewall_remove, route_creat
 
 pub(crate) fn register(routing: &mut Routing) {
     routing.api(|route| {
+        route.post("/v1/analytics/update", analytics_http::update);
         route.post("/v1/nodes/{node}/firewall-rules/allow", firewall::allow);
         route.post("/v1/nodes/{node}/firewall-rules/deny", firewall_deny::deny);
         route.post(
