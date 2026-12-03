@@ -82,6 +82,8 @@ export APP_ENV=local APP_DEBUG=false DB_CONNECTION=sqlite DB_URL= QUEUE_CONNECTI
 export ORBIT_GATEWAY_QUEUE_DRIVER=database BROADCAST_CONNECTION=null CACHE_STORE=file SESSION_DRIVER=array LOG_CHANNEL=stderr
 export APP_KEY="base64:$(openssl rand -base64 32)" ORBIT_HOME="$base/private" DB_DATABASE="$base/gateway.sqlite"
 export APP_CONFIG_CACHE="$base/config.php" APP_PACKAGES_CACHE="$base/packages.php" APP_SERVICES_CACHE="$base/services.php"
+export LARAVEL_STORAGE_PATH="$base/storage"
+mkdir -p "$LARAVEL_STORAGE_PATH"/{framework/cache/data,framework/sessions,framework/views,logs}
 export ORBIT_NATS_PORT="$nats_port" ORBIT_SWAMP_ADDRESS="127.0.0.1:$swamp_port"
 export ORBIT_SWAMP_CA_PATH="$bundle/ca.pem" ORBIT_SWAMP_SSH_PUBLIC_KEY="$(<"$bundle/ssh.pub")"
 export ORBIT_EXECUTOR_SIGNING_KEY="$(<"$bundle/signing.key")"
