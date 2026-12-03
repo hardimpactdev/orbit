@@ -11,6 +11,7 @@ use App\Domain\Instances\RustInstanceFleet;
 use App\Domain\Instances\RustInstanceSettlement;
 use App\Domain\Nodes\RustNodeSshPlan;
 use App\Domain\Nodes\RustWorkerKnownHosts;
+use App\Domain\Operations\NativeRunCancellation;
 use App\Domain\Operations\OperationBroadcaster;
 use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationStatus;
@@ -118,6 +119,14 @@ final readonly class Engine
     {
         $operation = $event['operation'] ?? null;
         if (is_int($operation) && $operation > 0) {
+            if ($subject === 'orbit.engine.start' && ($event['conn_native_cancel'] ?? false) === true) {
+                $current = Operation::query()->find($operation);
+                if ($current !== null && isset($current->state['native_cancel_requested_at'])) {
+                    app(NativeRunCancellation::class)->forward($current);
+                }
+
+                return;
+            }
             if ($subject === 'orbit.engine.start' && Operation::query()->whereKey($operation)
                 ->where('kind', OperationKinds::ConnLaunch)->where('status', OperationStatus::Queued)->exists()) {
                 ReconcileSwampOperations::dispatch();

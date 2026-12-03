@@ -5,6 +5,7 @@ declare(strict_types=1);
 use App\Actions\Instances\StartInstanceDestroyAction;
 use App\Actions\Operations\CancelOperationAction;
 use App\Domain\Certificates\LeafCertificateSigner;
+use App\Domain\Engine\Engine;
 use App\Domain\Engine\NodeReadBus;
 use App\Domain\Executor\SignedExecutorOrder;
 use App\Domain\Extensions\ExtensionStore;
@@ -87,6 +88,8 @@ beforeEach(function (): void {
 
         public bool $scheduleRemovalFails = false;
 
+        public bool $confirmCancellation = false;
+
         public ?Closure $onTriggerRemoval = null;
 
         private array $last = [];
@@ -112,6 +115,11 @@ beforeEach(function (): void {
         {
             if ($this->scheduleRemovalFails && $this->last['type'] === 'workflow.trigger.remove') {
                 return [['id' => $this->last['id'], 'type' => 'error', 'error' => ['code' => 'fixture_unavailable']]];
+            }
+            if ($this->confirmCancellation && $this->last['type'] === 'workflow.cancel') {
+                return [['id' => $this->last['id'], 'type' => 'workflow.cancel', 'payload' => ['data' => [
+                    'runId' => $this->last['payload']['runId'], 'status' => 'cancellation_requested',
+                ]]]];
             }
             if ($this->last['type'] !== 'vault.put') {
                 return [['id' => $this->last['id'], 'type' => 'error', 'error' => ['code' => 'not_found']]];
@@ -1348,6 +1356,22 @@ function connSwampCancels(): array
 }
 
 describe('the Conn cancel', function (): void {
+    it('forwards a native cancellation recorded by the Rust listener', function (): void {
+        $this->socket->confirmCancellation = true;
+        [, $create] = connCancelCreate();
+        $create->update([
+            'state' => [...($create->state ?? []), 'native_cancel_requested_at' => now()->toISOString()],
+            'cancel_requested_at' => now(),
+        ]);
+
+        app(Engine::class)->onEvent('orbit.engine.start', [
+            'operation' => $create->id, 'conn_native_cancel' => true,
+        ]);
+
+        expect(connSwampCancels())->toBe(['workflow.cancel'])
+            ->and($create->refresh()->state['native_cancel_confirmed_at'] ?? null)->not->toBeNull();
+    });
+
     it('ends the caller\'s own create that has not started at once, and keeps the reserved clone for a retry', function (): void {
         [$instance, $create] = connCancelCreate('queued');
 
