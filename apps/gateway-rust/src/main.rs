@@ -50,6 +50,11 @@ mod route_create;
 mod route_destroy;
 mod route_engine;
 mod route_ingress;
+#[allow(
+    dead_code,
+    reason = "Shared native Route plan for registration and standalone admission"
+)]
+mod route_plan;
 pub mod route_publication;
 mod route_update;
 mod sanitizer;
