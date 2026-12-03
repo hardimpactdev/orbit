@@ -80,6 +80,8 @@ if ((base / "setup.sh").exists() or (base / "target.sh").exists()) and (base / "
         ]
     except sqlite3.Error:
         pass
+if (base / "native-diagnostics.json").is_file():
+    diagnostics["native"] = json.loads((base / "native-diagnostics.json").read_text())
 output.write_text(json.dumps(diagnostics))
 PYTHON
             exit 1

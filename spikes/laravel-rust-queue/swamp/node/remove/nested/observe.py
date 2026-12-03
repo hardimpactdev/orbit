@@ -32,6 +32,45 @@ def request(method, path, expected=200):
         return obj["data"]
 
 
+def native_history(run_id):
+    return json.loads(command("swamp", "workflow", "history", "get", run_id,
+                              "--server", "ws://127.0.0.1:9418",
+                              "--token-file", str(base / "user-read.token"), "--json"))
+
+
+def record_native_failure(op_id):
+    import re
+    with closing(sqlite3.connect(base / "gateway.sqlite")) as db:
+        state, = db.execute("select state from operations where id=?", (op_id,)).fetchone()
+    identifiers = [json.loads(state)["swamp_run_id"]]
+    report = []
+    observed = set()
+    while identifiers and len(observed) < 6:
+        run_id = identifiers.pop(0)
+        if run_id in observed:
+            continue
+        observed.add(run_id)
+        try:
+            history = native_history(run_id)
+        except (ValueError, subprocess.SubprocessError):
+            continue
+        for job in history.get("jobs", []):
+            for step in job.get("steps", []):
+                if step["status"] != "failed":
+                    continue
+                serialized = json.dumps(step)
+                signals = re.findall(
+                    r"(?i)permission denied|no such file or directory|no matching worker|no ready worker|"
+                    r"command not found|unknown host|host key verification failed|connection refused|"
+                    r"failed to (?:compile|download)|denied|timed out|unsupported|invalid|"
+                    r"not found|not allowed|cannot open|unrecognized|exit code [0-9]+|"
+                    r"no module named [a-z_]+|[a-z_]+(?:[.][a-z_]+){1,2}_failed", serialized,
+                )
+                report.append({"step": step["name"], "fields": sorted(step), "signals": sorted(set(signals))})
+                identifiers.extend(re.findall(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", serialized))
+    (base / "native-diagnostics.json").write_text(json.dumps(report))
+
+
 def peers():
     return dict(line.split() for line in command("sudo", "-n", "wg", "show", "orbit", "allowed-ips").splitlines())
 
@@ -70,6 +109,8 @@ while time.monotonic() - started < 150:
     if operation["status"] in {"succeeded", "failed", "cancelled"}:
         break
     time.sleep(1)
+if owner == "stock-php" and operation["status"] != "succeeded":
+    record_native_failure(op_id)
 assert operation["status"] == "succeeded", (operation["status"], operation.get("error_code"))
 terminal_ms = round((time.monotonic() - started) * 1000)
 assert request("DELETE", "nodes/2", 202)["id"] == op_id
@@ -119,9 +160,7 @@ if owner == "rust":
 else:
     UUID(run_id)
     assert not steps and orders == receipts == reads == []
-    history = json.loads(command("swamp", "workflow", "history", "get", run_id,
-                                 "--server", "ws://127.0.0.1:9418",
-                                 "--token-file", str(base / "user-read.token"), "--json"))
+    history = native_history(run_id)
     job, = [job for job in history["jobs"] if job["name"] == "remove"]
     step, = [step for step in job["steps"] if step["name"] == "Confirm Node removal"]
     assert step["status"] == "succeeded"
