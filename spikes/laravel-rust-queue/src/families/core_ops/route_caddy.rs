@@ -125,7 +125,7 @@ async fn admit_transaction(node: i64, version: i64, graph: &[Step]) -> laravel::
     Ok(id)
 }
 
-fn captured(caddy: &Value) -> laravel::Result<(&str, String)> {
+pub(crate) fn captured(caddy: &Value) -> laravel::Result<(&str, String)> {
     let content = text(caddy, "content")?;
     let hash = hex::encode(Sha256::digest(content.as_bytes()));
     let addresses = caddy["listen_addresses"].as_array();
@@ -160,7 +160,10 @@ pub(crate) async fn local_step(plan: &Value, step: &Step) -> laravel::Result<Opt
 }
 
 fn caddy_gid(outputs: &Outputs) -> laravel::Result<u64> {
-    let account = observation(outputs, ACCOUNT)?;
+    account_gid(&observation(outputs, ACCOUNT)?)
+}
+
+pub(crate) fn account_gid(account: &Value) -> laravel::Result<u64> {
     account["gid"].as_u64().filter(|_| account["state"] == "present" && account["user"] == "caddy" && account["group"] == "caddy")
         .ok_or_else(|| invalid("route.account_invalid"))
 }
@@ -183,8 +186,12 @@ pub(crate) fn input(step: &Step, outputs: &Outputs) -> laravel::Result<Value> {
 pub(crate) fn verify(outputs: &Outputs, observed: &Value) -> laravel::Result<()> {
     let caddy = observation(outputs, CAPTURE)?;
     let (_, hash) = captured(&caddy)?;
+    verify_file(&hash, caddy_gid(outputs)?, observed)
+}
+
+pub(crate) fn verify_file(hash: &str, gid: u64, observed: &Value) -> laravel::Result<()> {
     if observed["state"] != "present" || observed["type"] != "file" || observed["sha256"] != hash
-        || observed["uid"] != 0 || observed["gid"] != caddy_gid(outputs)? || observed["mode"] != "0640"
+        || observed["uid"] != 0 || observed["gid"] != gid || observed["mode"] != "0640"
     {
         return Err(invalid("config.verify_failed"));
     }

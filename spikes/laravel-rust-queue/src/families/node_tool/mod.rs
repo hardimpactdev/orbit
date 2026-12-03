@@ -24,6 +24,8 @@ mod control_ssh;
 mod ssh_fixture_tests;
 pub(crate) mod agent_rekey;
 pub(crate) mod converge;
+#[allow(dead_code, reason = "relocation dispatch requires the complete signed manifest")]
+mod role_relocate;
 mod roles;
 #[allow(dead_code, reason = "removal candidate remains private until fleet qualification")]
 mod remove;
