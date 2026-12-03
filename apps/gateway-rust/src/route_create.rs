@@ -897,16 +897,7 @@ async fn admit_once(
             json!({}),
         )));
     }
-    let hold = tx
-        .query(
-            "select operation_id from route_publication_holds where node_id = ? union all
-                         select operation_id from route_withdrawal_holds where node_id = ? limit 1",
-        )
-        .bind(node)
-        .bind(node)
-        .scalar::<i64>()
-        .await?;
-    if hold.is_some() {
+    if crate::route_publication::held(&mut tx, node).await? {
         return Ok(Err(error(
             StatusCode::CONFLICT,
             "route.publication_held",
@@ -955,14 +946,7 @@ async fn admit_once(
         .bind(request).bind(keyed.map(|(key,_)| key)).bind(keyed.map(|(_,fingerprint)| fingerprint))
         .bind(json!([node]).to_string()).bind(&at).bind(&at).insert_returning_id().await?
         .ok_or_else(|| invalid("route.operation_reserve_failed"))?;
-    tx.query(
-        "insert into route_publication_holds (node_id,operation_id,created_at) values (?, ?, ?)",
-    )
-    .bind(node)
-    .bind(operation)
-    .bind(&at)
-    .statement()
-    .await?;
+    crate::route_publication::acquire(&mut tx, operation, node, &at).await?;
     crate::route_engine::bind(&mut tx, operation, &steps).await?;
     let answer = crate::firewall::operation_data(&mut tx, operation, false).await?;
     tx.commit().await?;

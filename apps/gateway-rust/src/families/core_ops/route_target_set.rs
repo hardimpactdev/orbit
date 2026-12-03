@@ -458,7 +458,7 @@ async fn admit_once(
                '$.hold_nodes',json(?),'$.hold_wait_reason',?) where id=?",
         ).bind(json!([node]).to_string()).bind(reason).bind(operation).statement().await?;
     } else {
-        take(&mut tx, operation, node, &at).await?;
+        crate::route_publication::acquire(&mut tx, operation, node, &at).await?;
     }
     let answer = crate::firewall::operation_data(&mut tx, operation, false).await?;
     tx.commit().await?;
@@ -497,33 +497,9 @@ async fn hold_conflict(
     if older.is_some() {
         return Ok(Some("older_waiter"));
     }
-    let held = tx
-        .query(
-            "select operation_id from route_publication_holds where node_id=? union all
-         select operation_id from route_withdrawal_holds where node_id=? limit 1",
-        )
-        .bind(node)
-        .bind(node)
-        .scalar::<i64>()
-        .await?;
-    Ok(held.map(|_| "node_held"))
-}
-
-async fn take(
-    tx: &mut AnyTransaction<'_>,
-    operation: i64,
-    node: i64,
-    at: &str,
-) -> laravel::Result<()> {
-    tx.query(
-        "insert into route_publication_holds (node_id,operation_id,created_at) values (?,?,?)",
-    )
-    .bind(node)
-    .bind(operation)
-    .bind(at)
-    .statement()
-    .await?;
-    Ok(())
+    Ok(crate::route_publication::held(tx, node)
+        .await?
+        .then_some("node_held"))
 }
 
 #[derive(laravel::db::FromRow)]
@@ -564,7 +540,7 @@ pub(crate) async fn promote_waiters() -> laravel::Result<()> {
                 continue;
             }
             let at = now();
-            take(&mut tx, waiter.id, node, &at).await?;
+            crate::route_publication::acquire(&mut tx, waiter.id, node, &at).await?;
             tx.query(
                 "update operations set status='queued', sequence=sequence+1, updated_at=?,
                    state=json_set(json_remove(state,'$.hold_wait_reason'),'$.swamp_run_id',?)
