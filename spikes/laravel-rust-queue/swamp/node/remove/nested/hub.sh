@@ -5,12 +5,13 @@ touch "$base/overlay/dnsmasq.conf"
 mount --bind "$base/overlay/dnsmasq.conf" /etc/dnsmasq.conf
 install -d -m 0700 /etc/wireguard/orbit-peers.d
 install -d -m 0755 /var/lib/orbit/private-dns
+ip addr add 127.0.0.55/32 dev lo
 wg genkey >/etc/wireguard/orbit.key
 wg pubkey </etc/wireguard/orbit.key >"$base/hub.pub"
 for peer in departing neighbor; do wg genkey | wg pubkey >"$base/$peer.pub"; done
 chmod 0644 "$base/"{hub,departing,neighbor}.pub
 printf '%s\n' 'no-resolv' 'no-hosts' 'listen-address=127.0.0.55' 'bind-interfaces' \
-    'local=/orbit/' 'conf-dir=/etc/dnsmasq.d' >/etc/dnsmasq.conf
+    'auth-zone=orbit,127.0.0.0/8' 'auth-server=ns.orbit,127.0.0.55' 'conf-dir=/etc/dnsmasq.d' >/etc/dnsmasq.conf
 cat >/etc/systemd/system/wg-quick@orbit.service <<'UNIT'
 [Unit]
 DefaultDependencies=no
