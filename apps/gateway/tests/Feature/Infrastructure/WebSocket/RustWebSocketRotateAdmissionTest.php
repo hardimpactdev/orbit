@@ -26,7 +26,8 @@ beforeEach(function (): void {
     config()->set('orbit.rust_engine_socket', '/fixture/engine.sock');
 });
 
-it('uses stock rotation admission while the credential worker projection is pending', function (): void {
+it('uses stock rotation admission after switching the family back to PHP', function (): void {
+    config(['orbit.rust_families' => '']);
     Http::fake();
     app(WebSocketAppIssuer::class)->issue('unkeyed');
     app(WebSocketAppIssuer::class)->issue('gateway');
@@ -41,7 +42,8 @@ it('uses stock rotation admission while the credential worker projection is pend
     Http::assertNothingSent();
 });
 
-it('preserves the registry key conflict for an attached app', function (): void {
+it('preserves the registry key conflict for an attached app after switchback', function (): void {
+    config(['orbit.rust_families' => '']);
     Http::fake();
     $app = app(WebSocketAppIssuer::class)->issue('attached');
     $projectId = DB::table('projects')->insertGetId([
