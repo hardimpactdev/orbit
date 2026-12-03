@@ -64,3 +64,5 @@ Stage the candidate with `bash apps/gateway-rust/swamp/routing/stage-pass-throug
 | `47ead7de-9b76-46b4-9130-046acb34f465` | Legacy target uses the stored SSH identity and Swamp start outbox, preserves one Activity per request and performs one native run per Operation |
 
 [Pass-through evidence](pass-through-evidence.json)
+
+After the broadcaster merge, the managed [broadcast parity proof](../broadcast-parity/README.md) passed on Swamp run `53bc696e-d372-4d97-ad2a-a4851672a1bc`. The real Reverb subscriber matched each passed-through firewall admission to one Rust-published Activity create/update pair. The frames arrived after the HTTP response, in PHP's order around `operation.created`. The paired run also matched replay and checked unauthorized channel access.
