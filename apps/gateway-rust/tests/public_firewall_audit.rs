@@ -374,6 +374,13 @@ async fn listener_finishes_the_same_activity_with_sanitized_input_and_an_ordered
 
 async fn assert_refused_input(path: &str, media: &str, input: &[u8]) {
     let mut gateway = Gateway::start().await;
+    sqlx::raw_sql(
+        "CREATE TABLE node_roles (node_id INTEGER, role TEXT, status TEXT);
+        INSERT INTO node_roles VALUES (1,'gateway','active');",
+    )
+    .execute(&mut gateway.db)
+    .await
+    .unwrap();
     let mut stream = gateway.connect().await;
     stream.write_all(format!(
         "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Orbit-Ingress-Peer: 127.0.0.1\r\nX-Orbit-Request-Id: {REQUEST_ID}\r\nContent-Type: {media}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -383,6 +390,12 @@ async fn assert_refused_input(path: &str, media: &str, input: &[u8]) {
     stream.read_to_string(&mut response).await.unwrap();
     assert!(response.starts_with("HTTP/1.1 422"), "{path}: {response}");
     assert!(response.contains("validation.failed"));
+    let (_, body) = response.split_once("\r\n\r\n").unwrap();
+    let body: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert!(
+        body["error"]["details"]["body"].is_array(),
+        "{path}: {body}"
+    );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM operations")
             .fetch_one(&mut gateway.db)
