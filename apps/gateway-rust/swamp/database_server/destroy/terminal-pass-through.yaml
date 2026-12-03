@@ -1,14 +1,14 @@
 id: 96ef3c97-d7c8-42db-9798-8917bdfedb4f
 name: database-server-terminal-pass-through
 version: 1
-description: Compare Valkey server closure and removal through PHP and Rust credential admission.
+description: Compare Valkey server creation, closure and removal through PHP and Rust credential admission.
 inputs:
   type: object
   properties:
     stage: {type: string, pattern: '^/home/orbit/mdbd-[a-f0-9]{16}$'}
     stock: {type: string}
     candidate: {type: string}
-    scenario: {type: string, enum: [close-pass-through, destroy-pass-through]}
+    scenario: {type: string, enum: [close-pass-through, create-pass-through, destroy-pass-through]}
   required: [stage, stock, candidate, scenario]
 jobs:
 - name: stock

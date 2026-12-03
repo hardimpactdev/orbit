@@ -15,7 +15,7 @@ $app->make(Kernel::class)->bootstrap();
 
 $id = (int) $argv[1];
 $operation = Operation::query()->whereKey($id)->where('idempotency_key', $argv[2])
-    ->whereIn('kind', ['database_user.create', 'database_server.close', 'database_server.destroy'])->where('state->swamp_start->owner', 'swamp')
+    ->whereIn('kind', ['database_user.create', 'database_server.create', 'database_server.close', 'database_server.destroy'])->where('state->swamp_start->owner', 'swamp')
     ->firstOrFail();
 if (! DB::table('rust_firewall_starts')->where('operation_id', $id)->exists()) {
     exit(1);

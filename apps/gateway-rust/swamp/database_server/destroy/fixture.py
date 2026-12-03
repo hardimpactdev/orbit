@@ -13,7 +13,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 stage_arg, stock, candidate, scenario, phase = sys.argv[1:]
 pass_through = scenario.endswith("-pass-through")
-scenario = {"close-pass-through": "close", "destroy-pass-through": "container"}.get(scenario, scenario)
+scenario = {"close-pass-through": "close", "create-pass-through": "create", "destroy-pass-through": "container"}.get(scenario, scenario)
 stage = Path(stage_arg)
 assert stage.parent == Path.home() and re.fullmatch(r"mdbd-[a-f0-9]{16}", stage.name)
 opener = build_opener(ProxyHandler({}))
@@ -36,12 +36,12 @@ def api(base, method, route, payload=None, key=None):
             return error.code, json.load(error).get("error", {}).get("code")
 
 
-def mcp_start(base, tool, slug, key, **fields):
+def mcp_start(base, tool, selector, key, **fields):
     req = Request(f"{base}/mcp", method="POST",
                   headers={"Accept": "application/json", "Content-Type": "application/json"},
                   data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                                    "params": {"name": tool, "arguments": {
-                                       "database_server": slug, "Idempotency-Key": key, **fields}}}).encode())
+                                       **({"database_server": selector} if selector is not None else {}), "Idempotency-Key": key, **fields}}}).encode())
     with opener.open(req, timeout=15) as result:
         response = json.load(result)["result"]
     assert not response.get("isError"), "MCP server admission failed"
@@ -268,12 +268,17 @@ def create(base, slug):
     started = time.monotonic()
     status, admitted = api(base, "POST", "database-servers", payload, key=slug)
     assert status == 202, ("create admission", status, admitted if isinstance(admitted, str) else None)
+    if pass_through:
+        dispatch_fixture(base, admitted, slug)
     receipt = operation(admitted["id"])
     elapsed = round((time.monotonic() - started) * 1000)
     assert receipt["status"] == "succeeded", ("create receipt", receipt["status"], receipt["error_code"], receipt.get("failed_step"))
     assert receipt["kind"] == "database_server.create" and receipt["result"] == {"backend": "active"}
     assert admitted["kind"] == receipt["kind"] and admitted["target_type"] == "database_server"
-    replay, same = api(base, "POST", "database-servers", payload, key=slug)
+    if pass_through:
+        replay, same = mcp_start(base, "database-server-create", None, slug, **payload)
+    else:
+        replay, same = api(base, "POST", "database-servers", payload, key=slug)
     assert replay == 202 and same["id"] == admitted["id"]
     assert api(base, "POST", "database-servers", {**payload, "port": port + 1}, key=slug) == (409, "operation.idempotency_conflict")
 
@@ -322,7 +327,10 @@ def create(base, slug):
               "php_spec_hash_matches": True, "private_acl": True, "credential_redacted": True,
               "published_noauth": True, "authenticated_ping": True, "keyed_replay": True}
     evidence = {"server": common, "operation_id": admitted["id"], "owner": owner or "php", "elapsed_ms": elapsed}
-    if base == candidate:
+    if pass_through:
+        assert owner is None
+        evidence["admission"] = "rust" if base == candidate else "php"
+    elif base == candidate:
         assert owner == "rust"
         rows = db.execute(
             "select action,status,first_order_expires_ms,output from operation_engine_steps where operation_id=? order by id",
