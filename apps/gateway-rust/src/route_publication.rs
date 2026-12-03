@@ -8,6 +8,7 @@ mod catalog_tracking;
 pub mod certificates;
 pub mod checkout;
 pub mod contributions;
+pub mod dns;
 pub mod topology;
 pub mod withdrawal;
 

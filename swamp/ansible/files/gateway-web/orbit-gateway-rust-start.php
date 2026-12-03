@@ -6,6 +6,7 @@ use App\Domain\Broadcasting\RealtimeConnection;
 use App\Domain\Broadcasting\RealtimeConnectionData;
 use App\Domain\GatewayReleases\GatewayReleaseLayout;
 use App\Domain\Operations\RustGatewayRouting;
+use App\Domain\Routes\ContributedPrivateHostnames;
 use App\Infrastructure\Caddy\Build\CaddyContributions;
 use App\Infrastructure\Engine\GatewayBus;
 use App\Models\Node;
@@ -13,7 +14,7 @@ use Illuminate\Contracts\Console\Kernel;
 
 try {
     $command = $argv[1] ?? '';
-    if (! in_array($command, ['serve', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions'], true)) {
+    if (! in_array($command, ['serve', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions', 'dns-contributions'], true)) {
         throw new RuntimeException('Invalid Rust Gateway service command.');
     }
 
@@ -29,6 +30,20 @@ try {
 
         $sites = $app->make(CaddyContributions::class)->sites(Node::query()->findOrFail($id));
         echo json_encode(['node_id' => $id, 'sites' => $sites], JSON_THROW_ON_ERROR);
+        exit(0);
+    }
+
+    if ($command === 'dns-contributions') {
+        $records = [];
+        /** @var ContributedPrivateHostnames $source */
+        foreach ($app->tagged(ContributedPrivateHostnames::class) as $source) {
+            foreach ($source->hostnames() as $name => $address) {
+                if ($address !== null) {
+                    $records[] = ['name' => (string) $name, 'address' => $address];
+                }
+            }
+        }
+        echo json_encode($records, JSON_THROW_ON_ERROR);
         exit(0);
     }
 
