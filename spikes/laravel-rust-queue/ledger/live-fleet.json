@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T00:31:05Z",
+  "updated_at": "2026-12-03T00:36:49Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -8,11 +8,11 @@
     "implemented_operations": 110,
     "proven_operations": 106,
     "passed_swamp_baselines": 111,
-    "active_instances": 7,
-    "running_subagents": 3,
-    "in_progress_families_count": 4,
+    "active_instances": 4,
+    "running_subagents": 1,
+    "in_progress_families_count": 3,
     "in_progress_operations_count": 10,
-    "reviewed_families_approved": 11
+    "reviewed_families_approved": 12
   },
   "instances": [
     {
@@ -50,8 +50,8 @@
       "env_id": "b18a7665-0877-44da-9b37-571b11ab2b8e",
       "thread_id": "orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
       "thread_url": "conn://thread/b18a7665-0877-44da-9b37-571b11ab2b8e/orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
-      "status": "running",
-      "coordinator_run_status": "running",
+      "status": "idle",
+      "coordinator_run_status": "failed",
       "root_disk_pct": "23%",
       "inner_pool_pct": "58%",
       "owned_families": [
@@ -61,28 +61,9 @@
         "database_server",
         "database_user"
       ],
-      "active_families": [
-        "database"
-      ],
+      "active_families": [],
       "active_operations": [],
-      "running_subagents": [
-        {
-          "id": "node:provider:codex:native-item:call_c7f413f205cd420fbc2327d3ec48a50e%3A01a23937-42be-7ce2-868d-b87a21626bf1",
-          "title": "/root/database_publish",
-          "status": "running",
-          "families": [
-            "database"
-          ],
-          "operations": []
-        },
-        {
-          "id": "node:provider:codex:native-item:call_160dc837f270428aa5a6a49aa9b102bd%3A01a23937-5529-71d2-9dd7-cf326dd28049",
-          "title": "/root/copy_turn",
-          "status": "running",
-          "families": [],
-          "operations": []
-        }
-      ],
+      "running_subagents": [],
       "completed_subagents_count": 9,
       "summary": "All six database pairs passed at `5ed91801ab` with zero leftovers. The evidence is committed in `29ffe2e901`, Claude\u2019s re-review is running, and `copy_turn` now has the nested fleet slot."
     },
@@ -116,16 +97,14 @@
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
-      "status": "running",
-      "coordinator_run_status": "running",
+      "status": "idle",
+      "coordinator_run_status": "failed",
       "root_disk_pct": "29%",
       "inner_pool_pct": "59%",
       "owned_families": [
         "instance"
       ],
-      "active_families": [
-        "instance"
-      ],
+      "active_families": [],
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 2,
@@ -139,16 +118,14 @@
       "env_id": "0da49e17-4911-4976-93da-f64b31de99c8",
       "thread_id": "orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
       "thread_url": "conn://thread/0da49e17-4911-4976-93da-f64b31de99c8/orch-2acb09de-10c0-461a-9f3f-30ed78b5653a",
-      "status": "running",
-      "coordinator_run_status": "running",
+      "status": "idle",
+      "coordinator_run_status": "failed",
       "root_disk_pct": "24%",
       "inner_pool_pct": "59%",
       "owned_families": [
         "instance"
       ],
-      "active_families": [
-        "instance"
-      ],
+      "active_families": [],
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 0,
@@ -267,29 +244,21 @@
     }
   ],
   "in_progress_families": {
-    "database": {
-      "instance": "mig-tasks-sabre",
-      "branch": "migration/tasks",
-      "thread_url": "conn://thread/b18a7665-0877-44da-9b37-571b11ab2b8e/orch-3ca3678f-01a9-43fe-a611-5df0653c06a7",
-      "activity": "/root/database_publish",
-      "status": "running",
-      "updated_at": "2026-12-03T00:31:05Z"
-    },
     "gateway": {
       "instance": "mig-instance-fleet",
       "branch": "migration/instance-fleet",
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Coordinator active on migration/instance-fleet",
       "status": "running",
-      "updated_at": "2026-12-03T00:31:05Z"
+      "updated_at": "2026-12-03T00:36:49Z"
     },
     "instance": {
-      "instance": "mig-instance-shark",
-      "branch": "migration/instance",
-      "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
-      "activity": "Coordinator active on migration/instance",
+      "instance": "mig-instance-provision",
+      "branch": "migration/instance-provision",
+      "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
+      "activity": "Coordinator active on migration/instance-provision",
       "status": "running",
-      "updated_at": "2026-12-03T00:31:05Z"
+      "updated_at": "2026-12-03T00:36:49Z"
     },
     "node": {
       "instance": "mig-node-tool",
@@ -297,7 +266,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 14 \u2014 Node Remove end-to-end",
       "status": "running",
-      "updated_at": "2026-12-03T00:31:05Z"
+      "updated_at": "2026-12-03T00:36:49Z"
     }
   },
   "in_progress_operations": {
@@ -322,7 +291,7 @@
       "thread_url": "conn://thread/2393c89f-51ab-4173-b8d3-e6cee1a2a047/orch-10f9ded9-01b3-4dcf-82cc-7bbb047ce5c1",
       "activity": "Coordinator active on migration/instance-fleet",
       "status": "running",
-      "updated_at": "2026-12-03T00:31:05Z"
+      "updated_at": "2026-12-03T00:36:49Z"
     },
     "instance.complete": {
       "instance": "mig-instance-shark",
@@ -373,7 +342,7 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 14 \u2014 Node Remove end-to-end",
       "status": "running",
-      "updated_at": "2026-12-03T00:31:05Z"
+      "updated_at": "2026-12-03T00:36:49Z"
     }
   },
   "family_reviews": {
@@ -402,16 +371,13 @@
     "database": {
       "schema_version": 1,
       "family": "database",
-      "status": "changes_requested",
+      "status": "approved",
       "reviewer": "claude-opus-5-5",
-      "reviewed_at": "2026-12-02T23:56:21Z",
-      "commit": "5bfd158bc8f8a34435a6b43703989f64a7ffb7d0",
-      "blocking_findings": [
-        "Normal Rust removal cannot settle definitively failed create reservations if the role or database was never committed.",
-        "The executor contract omits the journaled connection fence and new guard and role-drop inputs."
-      ],
-      "notes": "The remediation re-review closed routing and partial database drop findings. Add a live proof of normal removal after an early definitive create failure.",
-      "branch": "migration/tasks"
+      "reviewed_at": "2026-12-03T00:23:59Z",
+      "commit": "29ffe2e901cc50b174c219f435efa8105061c29f",
+      "blocking_findings": [],
+      "notes": "Read-only recovery re-review (thread 5feb2812 on mig-tasks-sabre) approved both fixes at 1bafa53a8d/5ed91801ab and evidence commit 29ffe2e901: guarded CREATE_RECOVERY and create_binding role/database removal for definitively failed creates, matching executor.md and gateway-engine.md contracts, and all six live paired proofs bound to 5ed91801ab with zero leftovers and zero regressions.",
+      "branch": "feat/gateway-rust-migration"
     },
     "database_server": {
       "schema_version": 1,
