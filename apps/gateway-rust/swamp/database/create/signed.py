@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import subprocess
 import sys
 from threading import Thread
 import time
@@ -215,7 +216,59 @@ def missing_role_receipt(f, key):
         remove_fault_fixture(f)
 
 
+@contextmanager
+def subscribed_records(runtime):
+    directory = stage / f"{runtime}-reverb"
+    directory.mkdir(mode=0o700)
+    address = "10.45.0.1"
+    with (directory / "subscriber.log").open("w") as log:
+        process = subprocess.Popen(
+            ["php", str(stage / "subscriber.php"), str(directory), stock, address, address,
+             str(Path.home() / ".orbit/ca/root.pem")],
+            cwd=stage / "gateway", stdout=subprocess.DEVNULL, stderr=log,
+        )
+        try:
+            for _ in range(100):
+                if (directory / "subscribed-private-orbit").exists():
+                    assert (directory / "unauthorized-denied").exists()
+                    break
+                assert process.poll() is None, "Reverb subscriber exited"
+                time.sleep(0.1)
+            else:
+                raise AssertionError("Reverb subscription timed out")
+            yield directory / "frames.jsonl"
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=5)
+
+
+def verify_created_frame(frames, f, endpoint):
+    status, records = f.request("GET", f.connections, endpoint=endpoint)
+    assert status == 200
+    record, = (row for row in records if row["slug"] == f.slug)
+    for _ in range(50):
+        matches = []
+        if frames.exists():
+            for line in frames.read_text().splitlines():
+                frame = json.loads(line)
+                if (frame["channel"], frame["event"]) == ("private-orbit", "database.created"):
+                    notice = json.loads(frame["data"])
+                    if notice["id"] == record["id"]:
+                        matches.append(notice)
+        if matches:
+            break
+        time.sleep(0.1)
+    assert len(matches) == 1, "expected exactly one database.created event"
+    assert matches[0]["data"] == record, "database.created must match the redacted public record"
+
+
 def exercise(runtime, endpoint):
+    with subscribed_records(runtime) as frames:
+        exercise_and_compare(runtime, endpoint, frames)
+
+
+def exercise_and_compare(runtime, endpoint, frames):
     f = fixture(runtime, "setup")
     f.setup()
     if runtime == "rust":
@@ -282,10 +335,11 @@ def exercise(runtime, endpoint):
     assert f.sql(f"""SELECT rolcanlogin AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication)
       AND rolpassword LIKE 'SCRAM-SHA-256$%' FROM pg_authid WHERE rolname = '{f.target_db}';""") == "t", "unprivileged SCRAM login"
     f.owner_login()
+    verify_created_frame(frames, f, endpoint)
     assert f.sql("SELECT id FROM public.sentinel;", f.sibling_db) == "19", "sibling database unchanged"
     emit(f"{runtime}.json", {"operation": identifier, "elapsed_ms": round((time.monotonic() - start) * 1000),
                              "observed": {"http": 202, "result": receipt["result"], "owner_login": True,
-                                          "owner_and_acls": True, "idempotent": True, "sibling_unchanged": True}})
+                                          "owner_and_acls": True, "database_created_reverb": True, "idempotent": True, "sibling_unchanged": True}})
 
 
 def compare():

@@ -565,7 +565,7 @@ pub(super) static ENGINE: worker::Definition = worker::Definition {
             let connection = intent["connection_id"]
                 .as_i64()
                 .ok_or_else(intent_invalid)?;
-            crate::firewall_notices::database_deleted(tx, connection).await?;
+            super::notices::connection(tx, "database.deleted", connection).await?;
             let deleted = tx
                 .query(
                     "delete from database_connections where id=? and database_server_id=?
