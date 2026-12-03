@@ -162,6 +162,24 @@ it('passes WebSocket admission through without furnishing private admission fiel
     ['POST', '/api/v1/websocket-apps', '{ "name": "test-app" }'],
 ]);
 
+it('records a WebSocket listener outage and admits the same request after switching back to PHP', function (): void {
+    $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
+    config(['orbit.rust_families' => 'websocket', 'orbit.rust_socket' => '/test/backend.sock']);
+    $headers = ['Idempotency-Key' => 'switchback'];
+
+    $this->postJson('/api/v1/websocket-sync', [], $headers)->assertServiceUnavailable()
+        ->assertJsonPath('error.code', 'websocket.gateway_unavailable');
+    expect(Operation::query()->where('kind', 'websocket.sync')->count())->toBe(0);
+    $activity = Activity::query()->where('command', 'websocket:sync')->sole();
+    expect($activity->error_code)->toBe('websocket.gateway_unavailable');
+
+    config(['orbit.rust_families' => '']);
+    $this->postJson('/api/v1/websocket-sync', [], $headers)->assertAccepted()
+        ->assertJsonPath('data.kind', 'websocket.sync');
+    expect(Operation::query()->where('kind', 'websocket.sync')->count())->toBe(1)
+        ->and(Activity::query()->where('command', 'websocket:sync')->count())->toBe(2);
+});
+
 it('passes form bytes and query independently', function (): void {
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
     Http::fake(fn () => Http::response(['data' => []]));
