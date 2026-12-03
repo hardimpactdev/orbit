@@ -43,8 +43,8 @@ apps/gateway-rust/src/families/instance_fleet/power.rs instance:sleep instance:w
 apps/gateway-rust/src/families/instance_fleet/register.rs instance:register
 apps/gateway-rust/src/families/instance_fleet/unregister.rs instance:unregister
 apps/gateway-rust/src/families/instance_fleet/wake.rs instance:wake
-apps/gateway-rust/src/families/database/import.rs  database:import
-apps/gateway-rust/swamp/service-packaging/**       gateway:release-deploy
+apps/gateway-rust/src/families/database/import.rs  none: database:import has no runnable fleet cases yet (swamp/proof/database/import.cases.yaml has cases: [])
+apps/gateway-rust/swamp/service-packaging/**       gateway:release:deploy
 apps/gateway-rust/swamp/release/**                 skip
 
 # Swamp code that no case covers yet is listed as uncovered and does not fail the run.
