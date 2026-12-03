@@ -103,7 +103,7 @@ jobs:
       - name: Disable the services
         labels: *ref_0
         writes: true
-        forEach: {item: action, in: '${{ (("Log in to departing Node-0" in steps && steps["Log in to departing Node-0"].status == "succeeded") && inputs.intent.platform == "linux") ? ["orbit-agent.service","prometheus-node-exporter.service","orbit-cadvisor.service","orbit-fpm-exporter.service"].map(u,{"ssh":inputs.intent.ssh,"input":{"unit":u} }) : [] }}'}
+        forEach: &departing_units {item: action, in: '${{ (("Log in to departing Node-0" in steps && steps["Log in to departing Node-0"].status == "succeeded") && inputs.intent.platform == "linux") ? ("units" in inputs.intent.footprints ? inputs.intent.footprints.units : ["orbit-agent.service","prometheus-node-exporter.service","orbit-cadvisor.service","orbit-fpm-exporter.service"]).map(u,{"ssh":inputs.intent.ssh,"input":{"unit":u} }) : [] }}'}
         task: {type: behavior, behaviorType: '@swamp/cfgmgmt/systemd', behaviorName: '${{ ("remove-systemd-disable-the-services-" + string(self.action.ssh.target.host) + "-" + string(self._index)).split(".").join("-") }}', methodName: apply, globalArgs: {nodeHost: '${{ self.action.ssh.target.host }}', nodeUser: '${{ self.action.ssh.target.user }}', nodePort: '${{ self.action.ssh.target.port }}', nodeIdentityFile: '${{ self.action.ssh.identity_file }}', become: true, service: '${{ self.action.input.unit }}', ensure: stopped, enabled: false}, inputs: {}}
   - name: phase_8
     dependsOn:
@@ -113,7 +113,7 @@ jobs:
       - name: Stop activating services
         labels: *ref_0
         writes: true
-        forEach: {item: action, in: '${{ (("Log in to departing Node-0" in steps && steps["Log in to departing Node-0"].status == "succeeded") && inputs.intent.platform == "linux") ? ["orbit-agent.service","prometheus-node-exporter.service","orbit-cadvisor.service","orbit-fpm-exporter.service"].map(u,{"ssh":inputs.intent.ssh,"input":{"unit":u} }) : [] }}'}
+        forEach: *departing_units
         task: {type: behavior, behaviorType: '@swamp/cfgmgmt/exec', behaviorName: '${{ ("remove-exec-stop-activating-services-" + string(self.action.ssh.target.host) + "-" + string(self._index)).split(".").join("-") }}', methodName: apply, globalArgs: {nodeHost: '${{ self.action.ssh.target.host }}', nodeUser: '${{ self.action.ssh.target.user }}', nodePort: '${{ self.action.ssh.target.port }}', nodeIdentityFile: '${{ self.action.ssh.identity_file }}', become: true, command: '${{ "timeout 60 systemctl stop " + self.action.input.unit }}', onlyIf: '${{ "test $(systemctl show --property=LoadState --value " + self.action.input.unit + ") = loaded" }}'}, inputs: {}}
   - name: phase_9
     dependsOn:

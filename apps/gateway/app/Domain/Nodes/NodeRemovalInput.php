@@ -137,6 +137,6 @@ final readonly class NodeRemovalInput
                 'preserved_on_node' => ['User account, installed packages, application data, role release data and volumes, and host-side WireGuard configuration'],
                 'retained_on_node' => [...$retained, 'Swamp worker unit, credentials and cache', 'Orbit management SSH keys'],
                 'metrics_files' => $metricsFiles, 'metrics_reload' => $metricsReload,
-                'footprints' => $target === null ? ['files' => [], 'directories' => []] : NodeRemovalResources::footprints($target, observer: true)]];
+                'footprints' => $target === null ? ['units' => [], 'files' => [], 'directories' => []] : NodeRemovalResources::footprints($target, observer: true)]];
     }
 }

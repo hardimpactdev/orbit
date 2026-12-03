@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use App\Domain\Instances\ProductionPhpRuntimeIdentity;
 use App\Domain\Metrics\MetricsFleetCapture;
+use App\Domain\Nodes\NodeRemovalResources;
 use App\Domain\Nodes\RoleName;
 use App\Models\Instance;
 use App\Models\Node;
@@ -35,6 +36,26 @@ it('captures canonical exporter and service firewall commands without changing c
     }
 
     $service = app(MetricsFleetCapture::class)->forExporter($metrics, $target, $enabled);
+
+    $collectorUnits = ['orbit-zfs-pools.timer', 'orbit-zfs-pools.service'];
+    $collectorPaths = [
+        '/etc/systemd/system/orbit-zfs-pools.timer',
+        '/etc/systemd/system/orbit-zfs-pools.service',
+        '/etc/orbit/service-metrics/zfs-pools.sh',
+        '/var/lib/prometheus/node-exporter/orbit_zfs_pools.prom',
+    ];
+    $removal = NodeRemovalResources::footprints($service['connection']);
+    $observerRemoval = NodeRemovalResources::footprints($service['connection'], observer: true);
+    expect($removal['units'])->toContain(...$collectorUnits)
+        ->and($observerRemoval['units'])->toContain('orbit-agent.service', ...$collectorUnits)
+        ->and(array_column($removal['files'], 'path'))->toContain(...$collectorPaths)
+        ->and(array_column($observerRemoval['files'], 'path'))->toContain(...$collectorPaths);
+    if (! $enabled) {
+        $disabledUnits = array_filter($service['units'], static fn (array $unit): bool => ! $unit['enabled']);
+        $retiredFiles = array_filter($service['files'], static fn (array $file): bool => $file['ensure'] === 'absent');
+        expect(array_column($disabledUnits, 'service'))->toContain(...$collectorUnits)
+            ->and(array_column($retiredFiles, 'path'))->toContain(...$collectorPaths);
+    }
 
     $prefix = $enabled ? ['ufw'] : ['ufw', '--force', 'delete'];
     expect($service['firewall_commands'])->toBe([

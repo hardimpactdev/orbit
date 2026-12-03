@@ -241,11 +241,11 @@ final readonly class MetricsFleetCapture
             ...($state['active'] ? [] : [['path' => '/usr/local/bin/orbit-fpm-exporter', 'ensure' => 'absent']]),
         ];
         $units = [
-            ['service' => 'prometheus-node-exporter.service', 'enabled' => $enabled],
-            ['service' => 'orbit-cadvisor.service', 'enabled' => $enabled],
-            ['service' => 'orbit-fpm-exporter.service', 'enabled' => $state['active']],
-            ['service' => 'orbit-zfs-pools.timer', 'enabled' => $enabled],
-            ...($enabled ? [] : [['service' => 'orbit-zfs-pools.service', 'enabled' => false]]),
+            ['service' => MetricsFootprint::ExporterService.'.service', 'enabled' => $enabled],
+            ['service' => MetricsFootprint::CadvisorService.'.service', 'enabled' => $enabled],
+            ['service' => MetricsFootprint::FpmUnit, 'enabled' => $state['active']],
+            ['service' => MetricsFootprint::ZfsTimer, 'enabled' => $enabled],
+            ...($enabled ? [] : [['service' => MetricsFootprint::ZfsService, 'enabled' => false]]),
         ];
         $downloads = [
             ...($enabled ? [['url' => 'https://github.com/google/cadvisor/releases/download/v0.60.5/cadvisor-v0.60.5-linux-amd64', 'path' => MetricsFootprint::CadvisorBinaryPath, 'checksum' => MetricsFootprint::CadvisorSha256]] : []),
@@ -280,12 +280,12 @@ final readonly class MetricsFleetCapture
     /** @return list<array<string,string>> */
     private function zfsCollectorFiles(bool $enabled): array
     {
-        $script = '/etc/orbit/service-metrics/zfs-pools.sh';
-        $output = MetricsFootprint::ExporterTextfileDirectory.'/orbit_zfs_pools.prom';
+        $script = MetricsFootprint::ZfsScript;
+        $output = MetricsFootprint::ZfsSamples;
         $files = [
             $script => (string) file_get_contents(resource_path('metrics/zfs-pools.sh')),
-            '/etc/systemd/system/orbit-zfs-pools.timer' => "[Unit]\nDescription=Sample ZFS pool capacity\n[Timer]\nOnActiveSec=1s\nOnUnitInactiveSec=30s\nAccuracySec=1s\n[Install]\nWantedBy=timers.target\n",
-            '/etc/systemd/system/orbit-zfs-pools.service' => "[Unit]\nDescription=Sample ZFS pool capacity\n[Service]\nType=oneshot\nTimeoutStartSec=15s\nExecStartPre=/usr/bin/install -d -m 0755 ".dirname($output)."\nExecStart=/bin/sh {$script} {$output}\nExecStopPost=/bin/sh -c 'test \"\$SERVICE_RESULT\" = success || rm -f -- {$output}'\n",
+            '/etc/systemd/system/'.MetricsFootprint::ZfsTimer => "[Unit]\nDescription=Sample ZFS pool capacity\n[Timer]\nOnActiveSec=1s\nOnUnitInactiveSec=30s\nAccuracySec=1s\n[Install]\nWantedBy=timers.target\n",
+            '/etc/systemd/system/'.MetricsFootprint::ZfsService => "[Unit]\nDescription=Sample ZFS pool capacity\n[Service]\nType=oneshot\nTimeoutStartSec=15s\nExecStartPre=/usr/bin/install -d -m 0755 ".dirname($output)."\nExecStart=/bin/sh {$script} {$output}\nExecStopPost=/bin/sh -c 'test \"\$SERVICE_RESULT\" = success || rm -f -- {$output}'\n",
         ];
         $retired = $enabled ? [] : [['path' => $output, 'ensure' => 'absent']];
         foreach ($files as $path => $content) {

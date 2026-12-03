@@ -409,6 +409,18 @@ try {
         'exporter_directories_retained' => is_dir('/etc/systemd/system/prometheus-node-exporter.service.d')
             && is_dir('/etc/orbit/service-metrics'),
     ];
+    if (is_file(__DIR__.'/zfs-proof')) {
+        $timer = 'orbit-zfs-pools.timer';
+        $disabled['host']['zfs_collector_removed'] =
+            ! Process::run(['systemctl', 'is-enabled', $timer])->successful()
+            && ! Process::run(['systemctl', 'is-active', $timer])->successful()
+            && array_all([
+                '/etc/systemd/system/orbit-zfs-pools.timer',
+                '/etc/systemd/system/orbit-zfs-pools.service',
+                '/etc/orbit/service-metrics/zfs-pools.sh',
+                '/var/lib/prometheus/node-exporter/orbit_zfs_pools.prom',
+            ], static fn (string $path): bool => ! file_exists($path) && ! is_link($path));
+    }
     echo json_encode(['owner' => $owner, 'enable' => $enabled, 'disable' => $disabled], JSON_THROW_ON_ERROR).PHP_EOL;
 } catch (Throwable) {
     fwrite(STDERR, "metrics fixture: unexpected-failure\n");
