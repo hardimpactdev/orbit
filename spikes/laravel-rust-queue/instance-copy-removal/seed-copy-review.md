@@ -8,7 +8,7 @@ Reviewed against mission main `f9f06d2cb1` (#4490). This section supersedes capa
 
 **Landed contracts.** Named base snapshot deletion is landed via incus.snapshot.ensure and incus.volume.snapshot.ensure (#4449/#4450). Confirm required features on the actual participating Nodes before selecting the Rust owner.
 
-**Remaining dependencies.** TLS-bound Incus remote management, remote volume and instance push/refresh with remapped devices, and snapshot rename preserving creation time.
+**Rust path.** The worker reads the published listener identity on each destination and verifies it from the source before mutation. The source stages a private Incus client configuration for each TLS probe and copy. A copy uses the existing local client identity without copying its private key or changing the root client's remote list. Qualifying and observing each half independently keeps partial results visible. The instance and custom volume rename actions verify creation time before and after the write.
 
 Use `orbit_nats::machine` for machine orders and receipts, `orbit_nats::subjects` for canonical bus names and `orbit_nats::events` for existing NATS notices. Preserve existing PHP event surfaces and persist the worker owner with the Operation and steps. Keep stock timeout, cancellation and reconciliation semantics.
 

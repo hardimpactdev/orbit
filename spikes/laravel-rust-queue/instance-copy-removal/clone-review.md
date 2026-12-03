@@ -14,6 +14,18 @@ Use `orbit_nats::machine` for machine orders and receipts, `orbit_nats::subjects
 
 **Stock proof.** [Swamp workflow](../swamp/instance/clone/proof.yaml) and [fixture contract](../swamp/instance/clone/CASE.md). Planned pending isolated fixture driver and native validation.
 
+## Current contract check
+
+The stock admission, clone projection, provisioning intent and root workflow match `origin/main` at the slice base. The staged Caddy publisher now validates as caddy, promotes the validated inode when the installed file differs, and verifies the installed inode after reload. The Clone plan still needs to qualify production account access, the private environment and the same-Node preview before binding Rust.
+
+The candidate child issues five Git commands for branch, commit, status, recursive submodules and origin. One qualified `git.worktree.read` receipt can carry the first three and two additional typed observations for gitlinks and redacted origin. Join those checks before the first destination change. The existing receipt exposes the branch, HEAD and dirt counts.
+
+The stock source child writes a missing `remote.origin.url` as the production account and fetches `refs/heads/*` into `refs/remotes/origin/*`. The current `git.config.file` option removes keys. The current `git.fetch` and `git.checkout` forms take a guest account or the executor's host identity. A host clone needs to run these calls as the allocated production account. Qualify how the destination's tracking refs and origin are written and read back.
+
+The terminal report refuses a changed candidate when the fetched source has the candidate's branch and a different commit. The guest Process installer checks its required mount paths before a running member's install. Keep that guard with the member branch that supplies those paths.
+
+The scoped environment path can reuse the volatile `file.ensure` account-file delivery, followed by metadata convergence to `orbit-env` and a digest/owner/group/mode read. Clone's Git credential needs an independent private delivery contract. The existing credential blob for `git.fetch` follows the regular executor cache.
+
 ## Prior review
 
 R2 draft for parent review. Historical approval status at the draft pin. [Optimized sequence](clone.mmd).
