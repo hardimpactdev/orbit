@@ -212,7 +212,16 @@ services)
         done
         test -S "$ORBIT_RUST_ENGINE_SOCKET"
         if [[ $case_name == env_import || $case_name == run_steps ]]; then
-            SPIKE_TRACE_FAMILY_INGRESS=1 SPIKE_INSTANCE_SOCKET="$ORBIT_RUST_SOCKET" "$base/rust-gateway" serve >"$base/instance.log" 2>&1 &
+            (
+                while :; do
+                    SPIKE_TRACE_FAMILY_INGRESS=1 SPIKE_INSTANCE_SOCKET="$ORBIT_RUST_SOCKET"                         "$base/rust-gateway" serve >>"$base/instance.log" 2>&1 &
+                    listener=$!
+                    printf '%s\n' "$listener" >"$base/instance.pid"
+                    wait "$listener" || :
+                    [[ -f $base/instance-outage ]] || exit 1
+                    while [[ -f $base/instance-outage ]]; do sleep .1; done
+                done
+            ) &
             for ((i=0;i<50;i++)); do
                 [[ ! -S $ORBIT_RUST_SOCKET ]] || break
                 sleep .1
@@ -358,16 +367,24 @@ act)
                 printf "mcp-http-%s-code-%s\n" "$mcp_status" "$mcp_code" >stage
                 [[ $mcp_status == 200 ]]
 
-                # Disconnect the public Unix endpoint without interrupting the private receipt worker.
-                mv instance.sock instance.offline
-                trap 'mv -f "$base/instance.offline" "$base/instance.sock"' EXIT
+                # Stop the public listener without interrupting the private receipt worker.
+                touch instance-outage
+                trap 'rm -f "$base/instance-outage"' EXIT
+                listener=$(cat instance.pid)
+                [[ $listener =~ ^[1-9][0-9]*$ ]]
+                kill "$listener"
+                for ((i=0;i<50;i++)); do
+                    if ! kill -0 "$listener" 2>/dev/null; then break; fi
+                    sleep .1
+                done
+                ! kill -0 "$listener" 2>/dev/null
                 probe 503 outage --data "$data" "$url"
                 (
                     cd "$base/source/apps/gateway"
                     ORBIT_RUST_FAMILIES= php -S 127.0.0.1:18432 -t public public/index.php
                 ) >"$base/rollback.log" 2>&1 &
                 rollback=$!
-                trap 'kill "$rollback" 2>/dev/null || :; mv -f "$base/instance.offline" "$base/instance.sock"' EXIT
+                trap 'kill "$rollback" 2>/dev/null || :; rm -f "$base/instance-outage"' EXIT
                 for ((i=0;i<50;i++)); do
                     if api --fail http://127.0.0.1:18432/up >/dev/null 2>&1; then break; fi
                     sleep .1
