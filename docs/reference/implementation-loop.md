@@ -8,7 +8,7 @@ covers:
   - "{tools/check_budget.py,tools/pest_runtime.py,bin/pest-plain,swamp/tests/_support/slice.ts}"
   - "{apps/*,packages/php-sdk}/rector.php"
   - tools/{phpstan/**,ci-runners/{setup.sh,javascript.py,user-manager.sh},agent_command.py}
-  - .github/{ci/**,workflows/*.yml,actions/{agent-cargo-cache,nextest,php,rust-gateway-cargo}/action.yml}
+  - .github/{ci/**,workflows/*.yml,actions/{agent-cargo-cache,agent-linux-delivery,nextest,php,rust-gateway-cargo}/action.yml}
   - apps/gateway/{phpunit.xml,database/migrations/2026_12_04_000000_seed_schema_baseline_reference_rows.php,tests/Support/TestDatabaseEnvironment.php,tests/Support/TestDatabaseGuard.php}
 ---
 
@@ -44,13 +44,14 @@ Address every blocking finding and repeat affected checks before merging.
 | `docs` | Generated contracts (`bin/build-api`, web API types), `composer docs-build`, `composer docs-lint`, `bin/docs-impact --gate` and the CLI dev dependencies for the contract replay (PRs and `merge_group`), Docs Pest suite, `bin/check-executor-actions`, and `bin/check-flows` (2 min timeout) |
 | `web` | `bun run check`, `bun run test:unit`, `bun run test:browser`, and `bun run build` (PRs and `merge_group`) |
 | `agent` | `cargo check --locked --all-targets` and `cargo clippy --locked --workspace --all-targets -- -D warnings` run in parallel with `scripts/check-crates test --locked` for the agent and its composed extensions. Each job has a four-minute limit, and both gate `Required checks`. |
+| `agent-release` | The agent selector also starts a 30-minute job that runs `scripts/build-delivery` for `x86_64-unknown-linux-musl`. Both the agent and executor must compile for `Required checks` to pass. |
 | `swamp` | Swamp control checks, workflow validation, and Deno operation tests |
 | `proof-run` | Selected command proofs when `ORBIT_PROOF_ENABLED=true` |
 | `ci-policy` | Runner policy, workflow hygiene, and `checks.toml` checks |
 
-Pull requests and merge queue runs read the caches that `main` saved. `main` runs no tests, so three jobs there save those caches and gate nothing: `gateway-test-caches`, `web-test-caches`, and `agent-test-caches`. Both Rust jobs only restore the Cargo cache, which holds the registry, Git dependencies, and compiled dependencies in `apps/agent/target`. The agent cache action pins the Rust compiler for both checks and cache warming.
+Pull requests and merge queue runs restore caches saved on `main`. The `gateway-test-caches`, `web-test-caches`, `agent-test-caches` and `agent-release-cache` jobs warm those caches on pushes to `main` and gate no checks.
 
-The warm job on `main` clears workspace build outputs before saving because fresh checkouts rebuild them. After a lockfile change the Rust jobs start from the newest entry built by the same compiler on the same operating system and architecture, and Cargo rebuilds what changed.
+The two Rust agent caches hold the registry, Git dependencies and compiled dependencies in `apps/agent/target`. The musl release build uses a separate key from lint and tests. Both warm jobs use the same pinned compiler as the checks and clear workspace outputs before saving. After a lockfile change, each build can restore its latest dependencies for the same compiler, OS and architecture.
 
 Local `bin/ci-units run` timing files (`ci-unit-times.json`) are ignored by Git and rejected by `Required checks` if force-added.
 
