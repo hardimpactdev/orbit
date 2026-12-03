@@ -7,6 +7,7 @@ mod catalog_routes;
 mod catalog_tracking;
 pub mod certificates;
 pub mod checkout;
+mod container_site;
 pub mod contributions;
 pub mod topology;
 
