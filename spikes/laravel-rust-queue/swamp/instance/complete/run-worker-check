@@ -22,7 +22,7 @@ high_id=$((1100000000 + 16#${fixture:0:7} * 2))
 node_base="/var/lib/mig-complete-worker-$fixture"
 gateway_base="/home/orbit/mig-complete-worker-$fixture"
 port=$((30000 + 16#${fixture:0:4} % 25000))
-unit="mig-complete-worker-$fixture.service"
+node_worker_unit="mig-complete-worker-$fixture.service"
 gateway_unit="mig-complete-gateway-$fixture.service"
 ssh_relay_unit="mig-complete-relay-$fixture.service"
 bus_unit="mig-complete-bus-$fixture.service"
@@ -45,7 +45,7 @@ cleanup() {
     local status=$?
     trap - EXIT
     if [[ -n $node_owned ]]; then
-        retire node "$unit" || exit 1
+        retire node "$node_worker_unit" || exit 1
     fi
     if [[ -n $gateway_owned && $mode != check ]]; then
         retire gateway "$retry_unit" || exit 1
@@ -110,9 +110,13 @@ cleanup() {
         sudo -n incus config device remove nested-gateway "$egress" >/dev/null
     fi
     if (( status == 0 )); then
+        if [[ $(node systemctl show "$node_worker_unit" -p LoadState --value) != not-found ]]; then
+            printf 'Fixture Node worker still loaded after cleanup: %s\n' "$node_worker_unit" >&2
+            exit 1
+        fi
         jq -n --arg revision "$revision" --argjson first_id "$high_id" \
             --argjson create "${create:-null}" --argjson deploy "${deploy:-null}" --argjson clone "${clone:-null}" --argjson retry "${retry:-null}" --argjson composed "${composed:-null}" --argjson finalized "${finalized:-null}" \
-            '{stock_revision:$revision,worker_ssh_passed:true,shared_instance_present:true,first_unused_fixture_id:$first_id,leftovers:0}
+            '{stock_revision:$revision,worker_ssh_passed:true,shared_instance_present:true,first_unused_fixture_id:$first_id,leftovers:0,node_worker_unloaded:true}
                 + (if $create == null then {} else {default_create:$create,default_deploy:$deploy} end)
                 + (if $clone == null then {} else {clone_preparation:$clone} end)
                 + (if $retry == null then {} else {r5_retry:$retry} end)
@@ -182,11 +186,11 @@ if [[ $mode == clone || $mode == r5-* || $mode == composed-* || $mode == finaliz
         orbit touch "$gateway_base/composed-rust"
     fi
 fi
-node systemd-run --quiet --unit="$unit" --property=RuntimeMaxSec=22min \
+node systemd-run --quiet --unit="$node_worker_unit" --property=RuntimeMaxSec=22min \
     /usr/bin/unshare --mount "$node_base/node-worker" "$node_base" "$port"
 for _ in {1..20}; do
     if node ss -ltn "sport = :$port" | grep -q "10.45.0.2:$port"; then break; fi
-    node systemctl is-active --quiet "$unit"
+    node systemctl is-active --quiet "$node_worker_unit"
     sleep .25
 done
 node ss -ltn "sport = :$port" | grep -q "10.45.0.2:$port"
@@ -352,11 +356,11 @@ if [[ $mode == clone || $mode == r5-* || $mode == composed-* || $mode == finaliz
         native_run=$(native_case await-composed "$expected_owner" instance-complete-prepared-services proof-composed-paired.yaml)
         composed=$(orbit cat "$gateway_base/native-composed.json")
         [[ $(node_facts) == "$before" ]]
-        unit=$(jq -er '.unit | select(test("^orbit-process-[1-9][0-9]*-[a-z0-9-]+[.]service$"))' <<<"$composed")
+        process_unit=$(jq -er '.unit | select(test("^orbit-process-[1-9][0-9]*-[a-z0-9-]+[.]service$"))' <<<"$composed")
         guest="instance-$((high_id + 1))"
-        node incus exec "$guest" --project orbit-instances -- systemctl is-active --quiet "$unit"
-        node incus exec "$guest" --project orbit-instances -- systemctl is-enabled --quiet "$unit"
-        actual=$(node incus exec "$guest" --project orbit-instances -- sha256sum "/etc/systemd/system/$unit" | cut -d " " -f1)
+        node incus exec "$guest" --project orbit-instances -- systemctl is-active --quiet "$process_unit"
+        node incus exec "$guest" --project orbit-instances -- systemctl is-enabled --quiet "$process_unit"
+        actual=$(node incus exec "$guest" --project orbit-instances -- sha256sum "/etc/systemd/system/$process_unit" | cut -d " " -f1)
         [[ $actual == "$(jq -er .unit_sha256 <<<"$composed")" ]]
         node incus exec "$guest" --project orbit-instances -- python3 -c '
 import os
