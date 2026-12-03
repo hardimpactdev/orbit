@@ -61,7 +61,7 @@ pub(super) async fn capture(
         if !matches!(target.status.as_str(), "active" | "source_resolved") {
             return Err(invalid("caddy.route_catalog_unavailable"));
         }
-        let site = checkout::project(tx, route, target.instance_id)
+        let site = checkout::placed(tx, route, target.instance_id)
             .await?
             .ok_or_else(|| invalid("caddy.route_catalog_unavailable"))?;
         sites.push(site);
