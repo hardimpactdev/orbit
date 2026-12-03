@@ -36,7 +36,7 @@ function api(string $base, string $path, string $method = 'GET', array $body = [
 }
 
 /** @param array<string,mixed> $fields */
-function mcpOperationId(string $base, string $tool, string $key, array $fields = []): int
+function mcpOperationId(string $base, string $tool, string $key, array $fields = [], ?string &$requestId = null): int
 {
     $reply = Http::acceptJson()->withoutRedirecting()->timeout(6)->withOptions(['verify' => "$base/root.pem", 'proxy' => ''])
         ->post('https://127.0.0.2:18443/mcp', ['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/call',
@@ -52,6 +52,9 @@ function mcpOperationId(string $base, string $tool, string $key, array $fields =
     $receipt = json_decode($content, true, flags: JSON_THROW_ON_ERROR);
     $id = $receipt['operation']['id'] ?? null;
     verify(is_int($id) && ($receipt['poll']['tool'] ?? null) === 'operation-show', 'mcp-poll-receipt');
+
+    $requestId = $receipt['meta']['request_id'] ?? null;
+    verify(is_string($requestId) && $requestId !== '', 'mcp-request-receipt');
 
     return $id;
 }
@@ -118,19 +121,19 @@ function readInventory(string $base, string $collectionName, #[SensitiveParamete
 }
 
 
-/** @param list<int> $ids
+/** @param array<int, string> $admissions
  * @param list<string> $secrets
  * @return list<array<string,mixed>>
  */
-function reverbObservations(string $base, array $ids, #[SensitiveParameter] array $secrets): array
+function reverbObservations(string $base, array $admissions, #[SensitiveParameter] array $secrets): array
 {
     $capture = "$base/reverb-capture/frames.jsonl";
-    $operations = Operation::query()->whereKey($ids)->get()->keyBy('id');
-    $requests = [];
-    foreach ($ids as $index => $id) {
-        $requests[$operations[$id]->request_id] = $index + 1;
-    }
+    $ids = array_keys($admissions);
     $indices = array_flip($ids);
+    $requests = [];
+    foreach ($admissions as $id => $requestId) {
+        $requests[$requestId] = $indices[$id] + 1;
+    }
     for ($attempt = 0; $attempt < 50; $attempt++) {
         $records = [];
         foreach (is_file($capture) ? file($capture, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) : [] as $line) {
@@ -170,7 +173,12 @@ function reverbObservations(string $base, array $ids, #[SensitiveParameter] arra
         }
         usleep(100_000);
     }
-    verify(count($records) === 4 * count($ids), 'reverb-created-terminal-and-activity');
+    foreach ($ids as $index => $id) {
+        foreach (['operation.created', 'operation.updated', 'activity.created', 'activity.updated'] as $type) {
+            $number = $index + 1;
+            verify(isset($records[$type.':'.$number]), "reverb-missing-{$type}-{$number}");
+        }
+    }
     ksort($records);
     foreach ($records as $events) {
         verify(count($events) === 1, 'reverb-exactly-once');
@@ -223,6 +231,8 @@ try {
     $setupBody = ['url' => 'https://vault-proof.orbit', ...array_intersect_key($account, array_flip(['client_id', 'client_secret', 'master_password', 'organization', 'collection']))];
     $setup = api($base, 'vault', 'PUT', $setupBody);
     $setupId = $setup->json('data.id');
+    $setupRequest = $setup->json('meta.request_id');
+    verify(is_string($setupRequest) && $setupRequest !== '', 'setup-request-receipt');
     verify($setup->status() === 202 && is_int($setupId), 'ordinary-setup-admission');
     $settledSetup = awaitOperation($base, $setupId);
     verify($settledSetup->json('data.status') === 'succeeded' && $settledSetup->json('data.result.data.backend') === 'configured', 'ordinary-setup-terminal');
@@ -232,7 +242,7 @@ try {
     $password = bin2hex(random_bytes(24));
     $database = DatabaseConnection::query()->create(['slug' => 'vault-proof-database', 'driver' => 'pgsql', 'host' => 'proof-database.orbit',
         'database' => 'proof', 'port' => 5432, 'username' => 'proof', 'password' => $password]);
-    $syncId = mcpOperationId($base, 'vault-sync', 'vault-initial-sync');
+    $syncId = mcpOperationId($base, 'vault-sync', 'vault-initial-sync', requestId: $syncRequest);
     $sync = api($base, 'vault/sync', 'POST', key: 'vault-initial-sync');
     verify($sync->status() === 202 && $sync->json('data.id') === $syncId, 'ordinary-sync-replay');
     $settledSync = awaitOperation($base, $syncId);
@@ -305,7 +315,7 @@ try {
     $multiId = mcpOperationId($base, 'vault-sync', 'vault-multi');
     verify(awaitOperation($base, $multiId)->json('data.status') === 'succeeded'
         && VaultItem::query()->count() === 2 && count($observe()[0]) === 2, 'multi-item-reconciliation');
-    $removeId = mcpOperationId($base, 'vault-destroy', 'vault-remove');
+    $removeId = mcpOperationId($base, 'vault-destroy', 'vault-remove', requestId: $removeRequest);
     verify(awaitOperation($base, $removeId)->json('data.status') === 'succeeded'
         && app(VaultSettings::class)->configuration() === null
         && VaultItem::query()->count() === 0 && $observe() === [[], []], 'remote-vault-teardown');
@@ -314,7 +324,7 @@ try {
     $republishId = mcpOperationId($base, 'vault-sync', 'vault-republish');
     verify(awaitOperation($base, $republishId)->json('data.status') === 'succeeded'
         && count($observe()[0]) === 2, 'vault-republish');
-    $retainId = mcpOperationId($base, 'vault-destroy', 'vault-retain', ['keep_items' => true]);
+    $retainId = mcpOperationId($base, 'vault-destroy', 'vault-retain', ['keep_items' => true], $retainRequest);
     $retained = api($base, 'operations/'.$retainId);
     verify($retained->json('data.status') === 'succeeded' && app(VaultSettings::class)->configuration() === null
         && VaultItem::query()->count() === 0 && count($observe()[0]) === 2, 'retain-vault-items');
@@ -329,7 +339,9 @@ try {
     }
     verify(! Operation::query()->where('lock_key', 'vault:'.$gateway->id)->exists()
         && ! Setting::query()->where('key', 'like', 'vault.operation.%')->exists(), 'vault-fence-released');
-    $broadcasts = reverbObservations($base, [$setupId, $syncId, $removeId, $retainId], $secrets);
+    $broadcasts = reverbObservations($base, [
+        $setupId => $setupRequest, $syncId => $syncRequest, $removeId => $removeRequest, $retainId => $retainRequest,
+    ], $secrets);
     bw($base, ['logout'], $observer);
     echo json_encode(['owner' => $owner, 'setup_run' => Operation::query()->findOrFail($setupId)->state['swamp_run_id'],
         'sync_run' => Operation::query()->findOrFail($syncId)->state['swamp_run_id'], 'setup' => 'configured', 'sync' => 'synced',
