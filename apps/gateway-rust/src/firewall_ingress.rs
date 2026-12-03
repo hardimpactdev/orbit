@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use laravel::Application;
 use laravel::axum::{
     self,
-    extract::{ConnectInfo, Request, connect_info::Connected},
+    extract::{ConnectInfo, Request, State, connect_info::Connected},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::Response,
@@ -142,9 +142,11 @@ pub fn serve(app: io::Result<Application>, path: &Path, forward_peer: bool) -> E
                     app.scope(async || laravel::task::spawn(crate::record_broadcast::drain()))
                         .await;
                 }
-                let mut router = app.into_router();
+                let mut router = app.clone().into_router();
                 if forward_peer {
-                    router = router.layer(middleware::from_fn(original_peer));
+                    router = router
+                        .layer(middleware::from_fn_with_state(app, public_body_limit))
+                        .layer(middleware::from_fn(original_peer));
                 }
                 let router = router.layer(middleware::from_fn(
                     move |ConnectInfo(peer): ConnectInfo<UnixPeer>,
@@ -178,6 +180,60 @@ pub fn serve(app: io::Result<Application>, path: &Path, forward_peer: bool) -> E
             ExitCode::FAILURE
         }
     }
+}
+
+/// The relay supplies its FPM pool's post_max_size after checking the original request.
+async fn public_body_limit(
+    State(app): State<Application>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let limit = request
+        .headers_mut()
+        .remove("x-orbit-ingress-body-limit")
+        .map(|value| value.to_str().ok()?.parse::<usize>().ok())
+        .unwrap_or(Some(64 * 1024 * 1024))
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let limit = if limit == 0 { usize::MAX } else { limit };
+    request
+        .extensions_mut()
+        .insert(laravel::http::middleware::LimitBody::bytes(limit));
+    request
+        .extensions_mut()
+        .insert(laravel::http::middleware::LimitUploads::bytes(limit));
+
+    let command = request.headers_mut().remove("x-orbit-ingress-command");
+    let id = crate::activity_http::request_id(request.headers());
+    let method = request.method().clone();
+    let uri = request.uri().clone();
+    let declared_size = request
+        .headers()
+        .get("content-length")
+        .and_then(|length| length.to_str().ok()?.parse::<usize>().ok());
+    if declared_size.is_none_or(|size| size <= limit) {
+        let response = next.run(request).await;
+        // A handler that has already finished its Activity returns its correlated response.
+        if response.status() != StatusCode::PAYLOAD_TOO_LARGE
+            || response.headers().contains_key("x-orbit-request-id")
+        {
+            return Ok(response);
+        }
+    }
+
+    let answer = crate::public_http::payload_too_large();
+    let Some(command) = command else {
+        return Ok(crate::activity_http::respond(answer.0, &id, answer.1));
+    };
+    let command = command.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
+    Ok(app
+        .scope(async || {
+            crate::public_http::CommandAudit::refuse_unparsed(
+                command, &id, peer, &method, &uri, answer,
+            )
+            .await
+        })
+        .await)
 }
 
 /// Only the Unix listener can set this extension. PHP audits the request and fingerprints
@@ -225,20 +281,6 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
     request
         .extensions_mut()
         .insert(ConnectInfo(SocketAddr::new(ip, 0)));
-    if let Some(length) = request
-        .headers_mut()
-        .remove("x-orbit-ingress-multipart-length")
-        && crate::public_http::is_multipart(request.headers())
-    {
-        let length = length
-            .to_str()
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .ok_or(StatusCode::BAD_REQUEST)?;
-        request
-            .extensions_mut()
-            .insert(crate::public_http::OriginalMultipartLength(length));
-    }
     let path = request.uri().path();
     let public_write = request.method() == laravel::axum::http::Method::POST
         && [

@@ -116,30 +116,23 @@ it('forwards Node SSH convergence before PHP peer and body validation', function
     expect(Activity::query()->where('command', 'node:ssh-access:converge')->count())->toBe(0);
 });
 
-it('preserves consumed multipart length for executor proof without applying PHP validation', function (): void {
+it('refuses consumed multipart for executor proof before the private diagnostic', function (): void {
     $this->caller->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
     config(['orbit.rust_families' => 'executor', 'orbit.rust_socket' => '/test/executor.sock']);
+    Http::fake();
     $url = '/api/v1/nodes/'.$this->target->id.'/executor/proof';
-    $server = [
+    $requestId = 'c0d89c70-3c45-4dd4-ba07-cabbb3917293';
+    $this->call('POST', $url, server: [
         'HTTP_ACCEPT' => 'application/json',
         'CONTENT_TYPE' => 'multipart/form-data; boundary=orbit',
         'CONTENT_LENGTH' => '73',
-        'HTTP_X_ORBIT_INGRESS_MULTIPART_LENGTH' => '0',
-    ];
-
-    config(['orbit.rust_families' => '']);
-    $stock = $this->call('POST', $url, server: $server, content: '')->assertUnprocessable();
-    Http::fake(fn () => Http::response($stock->getContent(), 422, ['Content-Type' => 'application/json']));
-    config(['orbit.rust_families' => 'executor']);
-
-    $this->call('POST', $url, server: $server, content: '')->assertUnprocessable()
-        ->assertContent($stock->getContent());
-
-    Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1'.$url
-        && $request->body() === ''
-        && $request->header('Content-Type') === [$server['CONTENT_TYPE']]
-        && $request->header('X-Orbit-Ingress-Multipart-Length') === ['73']);
-    expect(Activity::query()->where('command', 'node:executor:proof')->count())->toBe(1);
+        'HTTP_X_ORBIT_REQUEST_ID' => $requestId,
+    ], content: '')->assertUnprocessable()->assertHeader('X-Orbit-Request-Id', $requestId)
+        ->assertJsonPath('error.details.body.0', 'The request content type is unsupported.');
+    Http::assertNothingSent();
+    $activity = Activity::query()->sole();
+    expect($activity->request_id)->toBe($requestId)->and($activity->command)->toBe('node:executor:proof')
+        ->and($activity->status)->toBe('failed')->and(Operation::query()->exists())->toBeFalse();
 });
 
 it('forwards Gateway rollback without PHP admission', function (): void {
@@ -815,3 +808,48 @@ it('preserves Rust errors for database server writes', function (string $code, i
     ['operation.target_busy', 409],
     ['database.executor_unavailable', 503],
 ]);
+
+it('refuses multipart at the relay even after PHP consumes the bytes', function (string $body): void {
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake();
+    $this->call('POST', $this->allow, server: [
+        'CONTENT_TYPE' => 'multipart/form-data; boundary=example', 'CONTENT_LENGTH' => '74',
+    ], content: $body)->assertUnprocessable()->assertJsonPath('error.code', 'validation.failed')
+        ->assertJsonPath('error.details.body.0', 'The request content type is unsupported.');
+    Http::assertNothingSent();
+    $activity = Activity::query()->sole();
+    expect($activity->command)->toBe('firewall:allow')->and($activity->error_code)->toBe('validation.failed')
+        ->and($activity->properties['input'])->toBe([])->and(Operation::query()->exists())->toBeFalse();
+})->with(['', "--example\r\nmalformed"]);
+
+it('records a single failed Activity before rejecting a Rust request above the PHP size limit', function (bool $framed): void {
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake();
+    $limit = ini_parse_quantity((string) ini_get('post_max_size'));
+    $server = ['CONTENT_TYPE' => 'application/json'];
+    if ($framed) {
+        $server['CONTENT_LENGTH'] = (string) ($limit + 1);
+    }
+    $this->call('POST', $this->allow, server: $server, content: $framed ? '' : str_repeat(' ', $limit + 1))
+        ->assertStatus(413)->assertJsonPath('error.code', 'gateway.unhandled');
+    Http::assertNothingSent();
+    $activity = Activity::query()->sole();
+    expect($activity->command)->toBe('firewall:allow')->and($activity->status)->toBe('failed')
+        ->and($activity->error_code)->toBe('gateway.unhandled')->and($activity->properties['input'])->toBe([])
+        ->and(Operation::query()->exists())->toBeFalse();
+})->with([true, false]);
+
+it('relays a body above two MiB with the active PHP limit and matched command', function (): void {
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(fn () => Http::response([], 202));
+    $body = '{"padding":"'.str_repeat('x', 2 * 1024 * 1024).'"}';
+    $this->call('POST', $this->allow, server: [
+        'CONTENT_TYPE' => 'application/json',
+        'HTTP_X_ORBIT_INGRESS_COMMAND' => 'other',
+        'HTTP_X_ORBIT_INGRESS_BODY_LIMIT' => '0',
+    ], content: $body)->assertAccepted();
+    Http::assertSent(fn (Request $request): bool => $request->body() === $body
+        && $request->hasHeader('X-Orbit-Ingress-Command', 'firewall:allow')
+        && $request->hasHeader('X-Orbit-Ingress-Body-Limit', (string) ini_parse_quantity((string) ini_get('post_max_size'))));
+    expect(Activity::query()->count())->toBe(0);
+});

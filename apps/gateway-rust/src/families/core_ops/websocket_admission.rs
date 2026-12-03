@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 
 use laravel::axum::body::Bytes;
 use laravel::axum::extract::{ConnectInfo, FromRequest, Path, Request as HttpRequest};
-use laravel::axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use laravel::axum::http::{HeaderMap, Method, StatusCode};
 use laravel::axum::response::{IntoResponse, Response};
 use laravel::db::AnyTransaction;
 use serde_json::{Value, json};
@@ -287,19 +287,7 @@ async fn public_http(
             };
         let body = match Bytes::from_request(request, &()).await {
             Ok(body) => body,
-            Err(rejection) => {
-                let mut response = rejection.into_response();
-                if let Err(error) = audit
-                    .finish(None, response.status().as_u16(), &Value::Null)
-                    .await
-                {
-                    tracing::error!(%error, "Activity completion failed");
-                }
-                if let Ok(value) = HeaderValue::from_str(&request_id) {
-                    response.headers_mut().insert("x-orbit-request-id", value);
-                }
-                return response;
-            }
+            Err(error) => return audit.refuse_extraction(&request_id, error).await,
         };
         let input = match PublicInput::from_http(&headers, &uri, body) {
             Ok(input) => input,

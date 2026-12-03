@@ -5,11 +5,11 @@ use crate::activity_http::{
     Answer, NodeRow, active_peer, error, gateway_db, gateway_response, has_gateway_authority,
     request_id, respond, target_access,
 };
-use crate::public_http::{CommandAudit, OriginalMultipartLength, PublicInput, has_request_body};
+use crate::public_http::{CommandAudit, PublicInput};
 use laravel::axum::{
     Json,
     body::Bytes,
-    extract::{ConnectInfo, Extension, Path},
+    extract::{ConnectInfo, Path},
     http::{HeaderMap, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
@@ -69,13 +69,11 @@ pub async fn diagnose(
     Path(node): Path<String>,
     uri: Uri,
     headers: HeaderMap,
-    original: Option<Extension<OriginalMultipartLength>>,
     bytes: Bytes,
 ) -> Response {
     let request_id = request_id(&headers);
     let response_id = request_id.clone();
     let task = laravel::task::spawn(async move {
-        let has_body = has_request_body(&headers, original.map(|Extension(value)| value), &bytes);
         let input = match PublicInput::from_http(&headers, &uri, bytes) {
             Ok(input) => input,
             Err(answer) => {
@@ -103,7 +101,7 @@ pub async fn diagnose(
         let (status, body, _) = admit_public(
             peer,
             &node,
-            has_body
+            !input.bytes.is_empty()
                 || input
                     .fields
                     .as_object()

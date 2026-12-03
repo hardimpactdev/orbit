@@ -161,22 +161,39 @@ final readonly class RouteRustFamily
         return $socket === '' ? null : ['family' => $family, 'socket' => $socket];
     }
 
+    public static function payloadTooLarge(Request $request): Response
+    {
+        return app(RecordCommandActivity::class)->refuseBody($request, 'gateway.unhandled',
+            'The gateway could not complete the request.', [], 413);
+    }
+
     public function passThrough(Request $request, string $family, string $socket): Response
     {
+        foreach ($request->headers->all('Content-Type') as $type) {
+            if ($type !== null && str_starts_with(strtolower(trim(explode(';', $type, 2)[0])), 'multipart/')) {
+                return app(RecordCommandActivity::class)->refuseBody($request, 'validation.failed',
+                    'The request data is invalid.', ['body' => ['The request content type is unsupported.']], 422);
+            }
+        }
+        $body = $request->getContent();
+        if (app(ValidateRequestBodySize::class)->exceedsLimit(strlen($body))) {
+            return self::payloadTooLarge($request);
+        }
+
         RustRecordOutbox::deferUntilResponse();
         $request->attributes->set('orbit.public_passthrough', true);
-        $headers = ['X-Orbit-Ingress-Peer' => $request->server->getString('REMOTE_ADDR')];
+        $headers = [
+            'X-Orbit-Ingress-Peer' => $request->server->getString('REMOTE_ADDR'),
+            'X-Orbit-Ingress-Body-Limit' => (string) max(0, app(ValidateRequestBodySize::class)->limitBytes()),
+        ];
+        $route = $request->route();
+        if ($route instanceof Route && ! in_array(RecordCommandActivity::class, $route->excludedMiddleware(), true)) {
+            $headers['X-Orbit-Ingress-Command'] = $route->getName();
+        }
         foreach (['Accept', 'Content-Type', 'Idempotency-Key', 'X-Orbit-Request-Id', 'X-Orbit-Client', 'X-Orbit-Client-Version'] as $name) {
             if ($request->headers->has($name)) {
                 $headers[$name] = $request->headers->all($name);
             }
-        }
-
-        $mediaType = trim(explode(';', $request->headers->get('Content-Type') ?? '', 2)[0]);
-        $originalLength = $request->server->getString('CONTENT_LENGTH');
-        if (strcasecmp($mediaType, 'multipart/form-data') === 0 && ctype_digit($originalLength)) {
-            // HTTP framing uses the available bytes. The trusted listener keeps the original entity length separately.
-            $headers['X-Orbit-Ingress-Multipart-Length'] = $originalLength;
         }
 
         $connectionError = null;
@@ -196,7 +213,7 @@ final readonly class RouteRustFamily
                         $connectionError = $stats->getHandlerErrorData();
                     },
                     'curl' => [CURLOPT_UNIX_SOCKET_PATH => $socket],
-                    'body' => $request->getContent(),
+                    'body' => $body,
                 ])->withHeaders($headers)->send($request->method(), 'http://127.0.0.1'.$target);
         } catch (ConnectionException|RequestException $exception) {
             // These failures occur before the request can reach Rust.

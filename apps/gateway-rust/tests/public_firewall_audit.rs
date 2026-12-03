@@ -539,3 +539,88 @@ async fn executor_proof_is_admitted_by_the_private_worker() {
     client.read_to_string(&mut response).await.unwrap();
     assert!(response.starts_with("HTTP/1.1 503"));
 }
+
+#[tokio::test]
+async fn php_body_limit_controls_extraction_and_records_one_failure_per_refusal() {
+    const LIMIT: usize = 3 * 1024 * 1024;
+    let mut gateway = Gateway::start().await;
+    for (length, chunked, status) in [
+        (2 * 1024 * 1024 + 1, false, 422),
+        (LIMIT + 1, false, 413),
+        (LIMIT + 1, true, 413),
+    ] {
+        let mut client = gateway.connect().await;
+        let framing = if chunked {
+            "Transfer-Encoding: chunked".into()
+        } else {
+            format!("Content-Length: {length}")
+        };
+        client.write_all(format!(
+            "POST /api/v1/analytics/update HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Orbit-Ingress-Peer: 127.0.0.1\r\nX-Orbit-Ingress-Command: analytics:update\r\nX-Orbit-Ingress-Body-Limit: {LIMIT}\r\nX-Orbit-Request-Id: {REQUEST_ID}\r\nContent-Type: application/json\r\n{framing}\r\nConnection: close\r\n\r\n"
+        ).as_bytes()).await.unwrap();
+        if chunked {
+            client
+                .write_all(format!("{length:x}\r\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        // A declared oversized message can be refused from its headers alone.
+        if length <= LIMIT || chunked {
+            let _ = client.write_all(&vec![b'x'; length]).await;
+            if chunked {
+                let _ = client.write_all(b"\r\n0\r\n\r\n").await;
+            }
+        }
+        let mut reader = tokio::io::BufReader::new(client);
+        let mut line = String::new();
+        use tokio::io::AsyncBufReadExt as _;
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            line.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{framing}: {line}"
+        );
+        let mut body_length = None;
+        loop {
+            line.clear();
+            assert!(reader.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.strip_prefix("content-length: ") {
+                body_length = Some(value.trim().parse::<usize>().unwrap());
+            }
+        }
+        let mut body = vec![0; body_length.unwrap()];
+        reader.read_exact(&mut body).await.unwrap();
+        let code = if status == 413 {
+            "gateway.unhandled"
+        } else {
+            "validation.failed"
+        };
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error"]["code"],
+            code
+        );
+        let rows: Vec<(String, String, String, String)> =
+            sqlx::query_as("SELECT request_id, command, status, error_code FROM activity_log")
+                .fetch_all(&mut gateway.db)
+                .await
+                .unwrap();
+        assert_eq!(
+            rows,
+            vec![(
+                REQUEST_ID.into(),
+                "analytics:update".into(),
+                "failed".into(),
+                code.into()
+            )]
+        );
+        sqlx::query("DELETE FROM activity_log")
+            .execute(&mut gateway.db)
+            .await
+            .unwrap();
+    }
+}

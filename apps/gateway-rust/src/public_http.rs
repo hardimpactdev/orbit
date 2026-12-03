@@ -68,26 +68,6 @@ fn diagnostic_cause(cause: &(dyn StdError + 'static)) -> Value {
     json!({"type": "redacted"})
 }
 
-/// The PHP SAPI can consume multipart bytes before Laravel forwards the request.
-#[derive(Clone, Copy)]
-pub struct OriginalMultipartLength(pub u64);
-
-pub fn is_multipart(headers: &HeaderMap) -> bool {
-    headers
-        .get("content-type")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|media| media.trim().eq_ignore_ascii_case("multipart/form-data"))
-}
-
-pub fn has_request_body(
-    headers: &HeaderMap,
-    original: Option<OriginalMultipartLength>,
-    bytes: &[u8],
-) -> bool {
-    !bytes.is_empty() || (is_multipart(headers) && original.is_some_and(|length| length.0 > 0))
-}
-
 pub struct PublicInput {
     pub bytes: Bytes,
     pub fields: Value,
@@ -439,6 +419,15 @@ pub async fn stage_native_start(
     Ok(())
 }
 
+pub fn payload_too_large() -> Answer {
+    error(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "gateway.unhandled",
+        "The gateway could not complete the request.",
+        json!([]),
+    )
+}
+
 pub fn validation_error(field: &str, message: &str) -> Answer {
     error(
         StatusCode::UNPROCESSABLE_ENTITY,
@@ -560,6 +549,28 @@ impl CommandAudit {
         }
     }
 
+    pub async fn refuse_extraction(
+        self,
+        id: &str,
+        rejection: laravel::axum::extract::rejection::BytesRejection,
+    ) -> laravel::axum::response::Response {
+        use laravel::axum::response::IntoResponse;
+        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            return self.refuse_input(id, payload_too_large()).await;
+        }
+        let mut response = rejection.into_response();
+        if let Err(error) = self
+            .finish(None, response.status().as_u16(), &Value::Null)
+            .await
+        {
+            tracing::error!(%error, "Activity completion failed");
+        }
+        if let Ok(value) = id.parse() {
+            response.headers_mut().insert("x-orbit-request-id", value);
+        }
+        response
+    }
+
     pub async fn refuse_input(
         self,
         id: &str,
@@ -666,36 +677,6 @@ impl CommandAudit {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn multipart_uses_original_length_only_from_trusted_ingress() {
-        let mut headers = super::HeaderMap::new();
-        headers.insert(
-            "content-type",
-            "Multipart/Form-Data; boundary=orbit".parse().unwrap(),
-        );
-        headers.insert("x-orbit-ingress-multipart-length", "99".parse().unwrap());
-
-        assert!(!super::has_request_body(&headers, None, b""));
-        assert!(!super::has_request_body(
-            &headers,
-            Some(super::OriginalMultipartLength(0)),
-            b""
-        ));
-        assert!(super::has_request_body(
-            &headers,
-            Some(super::OriginalMultipartLength(99)),
-            b""
-        ));
-        assert!(super::has_request_body(&headers, None, b"bytes"));
-
-        headers.insert("content-type", "application/json".parse().unwrap());
-        assert!(!super::has_request_body(
-            &headers,
-            Some(super::OriginalMultipartLength(99)),
-            b""
-        ));
-    }
-
     use super::*;
 
     #[test]
