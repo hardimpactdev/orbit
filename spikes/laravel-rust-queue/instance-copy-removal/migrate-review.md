@@ -8,7 +8,9 @@ Reviewed against mission main `f9f06d2cb1` (#4490). This section supersedes capa
 
 **Landed contracts.** Named snapshot creation and independent instance readback are available (#4449). #4442/#4466/#4476/#4478 cover export evidence; #4454 covers guest dotenv and #4451 covers host manager reload. Confirm required features on the actual participating Nodes before selecting the Rust owner.
 
-**Remaining dependencies.** Fresh image launch and runtime preparation, exact checkout transfer and comparison, identity-bound retention and recovery, validated forward and reverse publication. Non-default agent/T3 registration requires independent qualification.
+**Executor contracts.** `incus.image.read` resolves the admitted local container alias to its full fingerprint and checks the referenced image. `incus.instance.launch` initializes a stopped container from that fingerprint and verifies its creation identity, storage and NIC fields. `directory.retire` moves the checked checkout inode to the prepared private retention directory. Focused executor tests cover all three.
+
+**Checkout phases.** The worker binds the image fingerprint, source inode, archive digest and installed guest inode. The executor exchanges the digest-verified archive with the image's checked empty workspace through the held guest root and verifies the installed tree. The staged archive stays on the Node and is removed by inode. The worker compares Git evidence, prepares and reads back the first seed, publishes the staged Caddy candidate, then repeats the archive digest before retirement. The private retention root records the manifest and original checkout. Recovery binds restoration of the host Process and Caddy to the same receipt plan.
 
 Use `orbit_nats::machine` for machine orders and receipts, `orbit_nats::subjects` for canonical bus names and `orbit_nats::events` for existing NATS notices. Preserve existing PHP event surfaces and persist the worker owner with the Operation and steps. Keep stock timeout, cancellation and reconciliation semantics.
 

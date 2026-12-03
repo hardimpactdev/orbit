@@ -1,25 +1,25 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T03:51:07Z",
+  "updated_at": "2026-12-03T03:53:49Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
     "approved_operations": 129,
-    "implemented_operations": 123,
-    "proven_operations": 121,
-    "passed_swamp_baselines": 124,
-    "active_instances": 4,
-    "running_subagents": 3,
-    "in_progress_families_count": 2,
-    "in_progress_operations_count": 6,
-    "reviewed_families_approved": 22
+    "implemented_operations": 124,
+    "proven_operations": 122,
+    "passed_swamp_baselines": 125,
+    "active_instances": 3,
+    "running_subagents": 2,
+    "in_progress_families_count": 1,
+    "in_progress_operations_count": 5,
+    "reviewed_families_approved": 23
   },
   "instances": [
     {
       "name": "mig-core-ops-sabre",
       "instance_id": 4262,
       "branch": "migration/core-ops",
-      "head_sha": "66407d4d04",
+      "head_sha": "f9d1d2b9b9",
       "env_id": "c094e895-c59e-4ec0-bf85-76e9dccc4470",
       "thread_id": "orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
@@ -108,14 +108,14 @@
       "name": "mig-instance-shark",
       "instance_id": 4272,
       "branch": "migration/instance",
-      "head_sha": "fe6a033203",
+      "head_sha": "a981c732f3",
       "env_id": "7eb34c66-16a6-44c9-bee0-a888987c42f9",
       "thread_id": "orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "34%",
-      "inner_pool_pct": "63%",
+      "inner_pool_pct": "62%",
       "owned_families": [
         "instance"
       ],
@@ -125,7 +125,7 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 2,
-      "summary": "e ordinary Conn pair is still blocked at the model guard. Composed Complete reached the real Create handover and fell back to PHP because its qualification compared the original caller to the app-dev Node. The fix will bind the child to Create\u2019s actual caller."
+      "summary": "ow passes the handover, account, checkout, and captured-unit checks. It fell back at store qualification because the installed runtime has two symlink aliases and the read had resolved only one. The next retry will resolve both within the trusted runtime root."
     },
     {
       "name": "mig-instance-deploy",
@@ -152,14 +152,14 @@
       "name": "mig-instance-provision",
       "instance_id": 4277,
       "branch": "migration/instance-provision",
-      "head_sha": "c1b4dc2da1",
+      "head_sha": "f6545d5921",
       "env_id": "470f4f89-22f1-4e7f-a596-5dc5adb1d69e",
       "thread_id": "orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
       "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "24%",
-      "inner_pool_pct": "63%",
+      "inner_pool_pct": "60%",
       "owned_families": [
         "instance"
       ],
@@ -169,7 +169,7 @@
       "active_operations": [],
       "running_subagents": [],
       "completed_subagents_count": 0,
-      "summary": "t verified ordinary Gateway admission, the exact guest checkout and retained tree, the first seed, guest Process readiness, host unit removal, and trusted HTTPS. Cleanup reported zero leftovers. The stock leg is now running with the same strengthened observer."
+      "summary": "ed with matching observations, including the retained tree and host unit removal. Both fixtures cleaned up with zero leftovers. The six ledger entries are now proven, and I\u2019ll start the Claude review after the Migrate and Create follow-up commits are in place."
     },
     {
       "name": "mig-conn-shark",
@@ -198,40 +198,24 @@
       "name": "mig-node-tool",
       "instance_id": 4255,
       "branch": "migration/node-tool",
-      "head_sha": "ff43327a81",
+      "head_sha": "d43719816e",
       "env_id": "01643a52-b386-49b0-a4bb-34353be4f5fc",
       "thread_id": "orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
-      "status": "running",
-      "coordinator_run_status": "completed",
-      "root_disk_pct": "47%",
-      "inner_pool_pct": "57%",
+      "status": "sleeping",
+      "coordinator_run_status": "sleeping",
+      "root_disk_pct": null,
+      "inner_pool_pct": null,
       "owned_families": [
         "cluster",
         "tool",
         "node"
       ],
-      "active_families": [
-        "node"
-      ],
-      "active_operations": [
-        "node.add"
-      ],
-      "running_subagents": [
-        {
-          "id": "node:delegated-task:command:mcp:3380adbd-dcd4-4b95-b6c4-44f13c9759d8:delegate-task:ffc60fad-8bc5-4e4f-9b2b-6c9091cb1162",
-          "title": "Read-only Node Relocate blocker re-review",
-          "status": "running",
-          "families": [
-            "node"
-          ],
-          "operations": [
-            "node.add"
-          ]
-        }
-      ],
-      "completed_subagents_count": 49,
-      "summary": " is clean. The [Read-only Node Relocate blocker re-review](conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/thread:delegated-task:command:mcp:3380adbd-dcd4-4b95-b6c4-44f13c9759d8:delegate-task:ffc60fad-8bc5-4e4f-9b2b-6c9091cb1162) is running against the fix."
+      "active_families": [],
+      "active_operations": [],
+      "running_subagents": [],
+      "completed_subagents_count": 0,
+      "summary": ""
     },
     {
       "name": "mig-instance-fleet",
@@ -263,15 +247,7 @@
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "activity": "Coordinator active on migration/instance",
       "status": "running",
-      "updated_at": "2026-12-03T03:51:07Z"
-    },
-    "node": {
-      "instance": "mig-node-tool",
-      "branch": "migration/node-tool",
-      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
-      "activity": "Read-only Node Relocate blocker re-review",
-      "status": "running",
-      "updated_at": "2026-12-03T03:51:07Z"
+      "updated_at": "2026-12-03T03:53:49Z"
     }
   },
   "in_progress_operations": {
@@ -309,15 +285,6 @@
       "branch": "migration/instance",
       "activity": "Active in ledger",
       "status": "in_progress"
-    },
-    "node.add": {
-      "instance": "mig-node-tool",
-      "family": "node",
-      "branch": "migration/node-tool",
-      "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
-      "activity": "Read-only Node Relocate blocker re-review",
-      "status": "running",
-      "updated_at": "2026-12-03T03:51:07Z"
     }
   },
   "family_reviews": {
@@ -623,14 +590,12 @@
     "node": {
       "schema_version": 1,
       "family": "node",
-      "status": "changes_requested",
+      "status": "approved",
       "reviewer": "claude-opus-5-5",
-      "reviewed_at": "2026-12-03T03:49:55Z",
-      "commit": "b100c68ec7c738852cc8dd098f155981dc336650",
-      "blocking_findings": [
-        "Relocate needs receipt projection coverage for preparation failure, source withdrawal failure, cancellation, and expiry. Live stop coverage is limited."
-      ],
-      "notes": "The review accepted ten proven scopes. Node Add remains gated on a physical macOS peer.",
+      "reviewed_at": "2026-12-03T03:51:30Z",
+      "commit": "ff43327a8147864f6df2821409370f5487f3352d",
+      "blocking_findings": [],
+      "notes": "Opus approved the 11 proven scopes and Relocate settlement fix. Relocate live parity covers success only; PHP and Rust differ on mid-run cancellation. Node Add still requires physical macOS parity.",
       "branch": "migration/node-tool"
     },
     "process": {
