@@ -309,7 +309,7 @@ native_case() {
 create=$(run_phase create)
 if [[ $mode == composed-* ]]; then
     runtime_prepare=$(git -C "$repo" show "$revision:swamp/ansible/instance_node_runtime.py")
-    node incus exec --project orbit-instances "instance-$high_id" -- +        /usr/bin/runuser -u www-data -- /usr/bin/python3 -c "$runtime_prepare" prepare '{}' |
+    node incus exec --project orbit-instances "instance-$high_id" -- runuser -u www-data -- /usr/bin/python3 -c "$runtime_prepare" prepare '{}' |
         jq -e '.status == "converted" or .status == "unchanged"' >/dev/null
 fi
 deploy=$(run_phase deploy)
