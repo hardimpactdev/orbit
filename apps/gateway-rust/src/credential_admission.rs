@@ -146,6 +146,14 @@ pub(crate) enum Operation {
         subtask: i64,
         phase: String,
     },
+    TaskTurn {
+        group: i64,
+        subtask: i64,
+        role: String,
+        prompt: String,
+        thread: Option<String>,
+        check: Option<i64>,
+    },
     TaskSync {
         group: i64,
     },
@@ -507,6 +515,28 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 .await
             }
             Operation::TaskCheck { .. } => Ok(invalid()),
+            Operation::TaskTurn {
+                group,
+                subtask,
+                role,
+                prompt,
+                thread,
+                check,
+            } if group > 0 && subtask > 0 => {
+                crate::families::conn_tasks::task_turn_admission::commit_turn(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    group,
+                    subtask,
+                    role,
+                    prompt,
+                    thread,
+                    check,
+                )
+                .await
+            }
+            Operation::TaskTurn { .. } => Ok(invalid()),
             Operation::TaskSync { group } => {
                 crate::families::conn_tasks::task_sync_admission::commit(
                     &request.request_id,

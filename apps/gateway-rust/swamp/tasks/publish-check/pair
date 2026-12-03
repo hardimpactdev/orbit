@@ -31,7 +31,7 @@ capture_publish_check_leg() {
     test -e "$capture/subscribed-private-orbit"
     test -e "$capture/unauthorized-denied"
     python3 "$task_publish_check_dir/exercise.py" "$proof" "$address" "$leg"
-    sleep 1
+    sleep 2
     kill "$subscriber_pid"
     wait "$subscriber_pid" || true
     subscriber_pid=

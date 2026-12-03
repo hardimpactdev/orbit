@@ -38,6 +38,7 @@ cleanup() {
     if declare -F task_complete_cleanup >/dev/null; then task_complete_cleanup || echo 'Tasks complete cleanup failed' >&2; fi
     if declare -F task_pr_cleanup >/dev/null; then task_pr_cleanup || echo 'Tasks PR cleanup failed' >&2; fi
     if declare -F task_publish_check_cleanup >/dev/null; then task_publish_check_cleanup || echo 'Tasks publish/check cleanup failed' >&2; fi
+    if declare -F task_turn_cleanup >/dev/null; then task_turn_cleanup || echo 'Tasks turn cleanup failed' >&2; fi
     if declare -F proof_pool_drain_cleanup >/dev/null; then proof_pool_drain_cleanup || echo 'Proof pool drain cleanup failed' >&2; fi
     if declare -F proof_verify_cleanup >/dev/null; then proof_verify_cleanup || echo 'Proof verify cleanup failed' >&2; fi
     if declare -F cleanup_conn_session >/dev/null; then cleanup_conn_session; fi
@@ -104,7 +105,7 @@ chown orbit:orbit "$proof/credentials"
 chmod 0600 "$proof/credentials"
 bash "$assets/orbit-gateway-rust-install" "$assets" orbit
 direct_broadcast=false
-if [[ $mode == broadcast-* || $mode == database-query-import || $mode == tasks-sync-admission || $mode == tasks-cancel-live || $mode == tasks-complete-live || $mode == tasks-pr-admission || $mode == tasks-publish-check || $mode == proof-pool-drain || $mode == proof-verify-admission ]]; then direct_broadcast=true; fi
+if [[ $mode == broadcast-* || $mode == database-query-import || $mode == tasks-sync-admission || $mode == tasks-cancel-live || $mode == tasks-complete-live || $mode == tasks-pr-admission || $mode == tasks-publish-check || $mode == tasks-turn-admission || $mode == proof-pool-drain || $mode == proof-verify-admission ]]; then direct_broadcast=true; fi
 cache_config ''
 if [[ $mode == broadcast-project-merge ]]; then
     source "$root/apps/gateway-rust/swamp/broadcast-parity/project-merge-forge"
@@ -148,7 +149,7 @@ for unit in "$web" "$api" "$worker" "$engine"; do
     dir=/run/systemd/system/$unit.d
     install -d "$dir"
     printf '[Service]\nEnvironment=APP_CONFIG_CACHE=%s/config.php APP_PACKAGES_CACHE=%s/packages.php APP_SERVICES_CACHE=%s/services.php\n' "$proof" "$proof" "$proof" >"$dir/90-orbit-proof.conf"
-    if [[ $mode == broadcast-parity || $mode == broadcast-project || $mode == broadcast-conn-held || $mode == broadcast-project-merge || $mode == broadcast-conn-cleanup || $mode == broadcast-conn-pairing-create || $mode == broadcast-conn-pairing-revoke || $mode == tasks-sync-admission || $mode == tasks-cancel-live || $mode == tasks-complete-live || $mode == tasks-pr-admission || $mode == tasks-publish-check || $mode == proof-pool-drain || $mode == proof-verify-admission || $mode == database-query-import ]]; then
+    if [[ $mode == broadcast-parity || $mode == broadcast-project || $mode == broadcast-conn-held || $mode == broadcast-project-merge || $mode == broadcast-conn-cleanup || $mode == broadcast-conn-pairing-create || $mode == broadcast-conn-pairing-revoke || $mode == tasks-sync-admission || $mode == tasks-cancel-live || $mode == tasks-complete-live || $mode == tasks-pr-admission || $mode == tasks-publish-check || $mode == tasks-turn-admission || $mode == proof-pool-drain || $mode == proof-verify-admission || $mode == database-query-import ]]; then
         printf 'Environment=ORBIT_TRACE_RECORD_BROADCAST=1\n' >>"$dir/90-orbit-proof.conf"
     fi
     if [[ ( $mode == broadcast-project-merge || $mode == tasks-pr-admission ) && ( $unit == "$web" || $unit == "$worker" ) ]]; then
@@ -235,6 +236,11 @@ fi
 
 if [[ $mode == tasks-publish-check ]]; then
     source "$root/apps/gateway-rust/swamp/tasks/publish-check/pair"
+    exit
+fi
+
+if [[ $mode == tasks-turn-admission ]]; then
+    source "$root/apps/gateway-rust/swamp/tasks/turn/pair"
     exit
 fi
 

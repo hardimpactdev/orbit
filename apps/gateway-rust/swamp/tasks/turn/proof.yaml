@@ -1,0 +1,23 @@
+id: 9d7f2b41-4a83-4c19-b5e2-7a1c6d3e9f88
+name: gateway-task-turn-admission
+version: 1
+description: Compare Tasks turn admission between PHP and the managed Rust worker.
+jobs:
+- name: parity
+  steps:
+  - name: compare
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: gateway-task-turn-admission
+      methodName: execute
+      inputs:
+        timeout: 175000
+        run: sudo -n /bin/bash /home/orbit/orbit/apps/gateway-rust/swamp/service-packaging/probe tasks-turn-admission
+  - name: verdict
+    dependsOn: [{step: compare, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.compare.outputs.stdout.contains("turn=matched outage=503 switchback=php") && steps.compare.outputs.stdout.contains("turn-reverb=matched")'
+      message: Tasks turn admission and committed broadcasts must match.
+      severity: high

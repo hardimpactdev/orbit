@@ -9,6 +9,7 @@ use App\Domain\Instances\InstanceContainer;
 use App\Domain\Instances\NestedFleetIntent;
 use App\Domain\Operations\NodeWorkAdmission;
 use App\Domain\Operations\RustGatewayRouting;
+use App\Domain\RoutedClients\RoutedAgentClients;
 use App\Domain\Routes\ContributedPrivateHostnames;
 use App\Infrastructure\Caddy\Build\CaddyContributions;
 use App\Infrastructure\Engine\GatewayBus;
@@ -19,7 +20,7 @@ use Illuminate\Contracts\Console\Kernel;
 
 try {
     $command = $argv[1] ?? '';
-    if (! in_array($command, ['serve', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions', 'dns-contributions', 'node-work-waits', 'instance-container-intent'], true)) {
+    if (! in_array($command, ['serve', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions', 'dns-contributions', 'node-work-waits', 'instance-container-intent', 'task-turn-catalog'], true)) {
         throw new RuntimeException('Invalid Rust Gateway service command.');
     }
 
@@ -67,6 +68,19 @@ try {
         $fleet = $app->make(NestedFleetIntent::class)->forClone($instance, $runtime);
         $container = $fleet === null ? null : $app->make(InstanceContainer::class)->intent($instance, $runtime);
         echo json_encode(['instance_id' => $id, 'fleet' => $fleet, 'container' => $container], JSON_THROW_ON_ERROR);
+        exit(0);
+    }
+
+    if ($command === 'task-turn-catalog') {
+        $id = filter_var($argv[2] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if (count($argv) !== 3 || $id === false) {
+            throw new RuntimeException('An admitted Instance ID is required.');
+        }
+
+        $routedModels = $app->make(RoutedAgentClients::class)->offeredModels();
+        $runtime = InstanceRuntime::query()->with('node')->where('instance_id', $id)->first();
+        $copyCatalog = $runtime instanceof InstanceRuntime ? InstanceContainer::copyCatalog($runtime) : null;
+        echo json_encode(['routed_models' => $routedModels, 'copy_catalog' => $copyCatalog], JSON_THROW_ON_ERROR);
         exit(0);
     }
 
@@ -192,6 +206,7 @@ try {
         $environment['ORBIT_ANALYTICS_PLAUSIBLE_VERSION'] = config()->string('orbit.analytics.plausible_version');
         $environment['ORBIT_RUST_RECEIPT_PLANS'] = implode(',', config()->array('orbit.rust_receipt_plans'));
         $environment['ORBIT_TASKS_PR_MODE'] = config()->string('orbit.tasks.pr_mode');
+        $environment['ORBIT_TASKS_NODE_MAX'] = (string) config()->integer('orbit.tasks.node_tasks_max', 1);
         $environment['ORBIT_DEPENDENCY_MERGE_PROJECTS_JSON'] = json_encode(config('dependency_merge.projects', []), JSON_THROW_ON_ERROR);
         $environment['ORBIT_TASK_PR_REVIEWER'] = (string) (config('task_pull_requests.reviewer') ?? '');
         $environment['ORBIT_RUST_TASKS_PR_READY_REPOSITORIES'] = implode(',', config()->array('task_pull_requests.controlled_ready_repositories'));

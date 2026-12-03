@@ -249,9 +249,9 @@ def run_leg(leg_name: str) -> None:
 
     (capture / leg_name / "identity.json").write_text(json.dumps({
         "cases": [
-            {"name": "publish", "req_id": pub_req, "op_id": pub_op, "body": normalize_publish(b_pub["data"])},
-            {"name": "baseline", "req_id": base_req, "op_id": base_op, "body": normalize_check(b_base["data"])},
-            {"name": "handoff", "req_id": hoff_req, "op_id": hoff_op, "body": normalize_check(b_hoff["data"])},
+            {"name": "publish", "req_id": pub_req, "op_id": pub_op, "group_id": pub["group"], "expect_group_updated": False, "body": normalize_publish(b_pub["data"])},
+            {"name": "baseline", "req_id": base_req, "op_id": base_op, "group_id": base["group"], "expect_group_updated": True, "body": normalize_check(b_base["data"])},
+            {"name": "handoff", "req_id": hoff_req, "op_id": hoff_op, "group_id": hoff["group"], "expect_group_updated": True, "body": normalize_check(b_hoff["data"])},
         ],
     }, indent=2))
     print(f"publish-check-{leg_name}=ok pub={pub_op} base={base_op} hoff={hoff_op}", flush=True)
@@ -261,6 +261,7 @@ def collect_frames(directory: Path):
     identity = json.loads((directory / "identity.json").read_text())
     req_ids = {c["req_id"]: c["name"] for c in identity["cases"]}
     op_ids = {c["op_id"]: c["name"] for c in identity["cases"]}
+    grp_ids = {c["group_id"]: c["name"] for c in identity["cases"]}
     publishers = collections.Counter()
     if directory.name == "rust":
         publishers.update(
@@ -273,12 +274,12 @@ def collect_frames(directory: Path):
         payload = json.loads(frame["data"])
         data = payload["data"]
         case = None
-        is_act = False
         if event.startswith("activity.") and data.get("request_id") in req_ids:
             case = req_ids[data["request_id"]]
-            is_act = True
         elif event == "operation.created" and payload["id"] in op_ids:
             case = op_ids[payload["id"]]
+        elif event == "task_group.updated" and payload["id"] in grp_ids:
+            case = grp_ids[payload["id"]]
         if case is None:
             continue
         assert frame["channel"] == "private-orbit", frame
@@ -288,20 +289,26 @@ def collect_frames(directory: Path):
             publishers[pub_key] -= 1
         norm = dict(payload)
         norm_data = dict(data)
-        if is_act:
+        if event.startswith("activity."):
             norm_data.update(
                 id=0, request_id="req", occurred_at="ts",
                 duration_ms=None if norm_data.get("duration_ms") is None else 0,
             )
             norm.update(id=0, at="ts", data=norm_data)
-        else:
+        elif event == "operation.created":
             norm_data.update(id=0, target_id=0)
             norm.update(id=0, at="ts", data=norm_data)
+        elif event == "task_group.updated":
+            norm_data.update(id=0)
+            norm.update(id=0, at="ts", data=norm_data)
         by_case[case].append((event, norm))
-    for name, items in by_case.items():
-        counts = collections.Counter(e for e, _ in items)
-        assert counts == {"activity.created": 1, "activity.updated": 1, "operation.created": 1}, (directory.name, name, counts)
-    return by_case
+    for c in identity["cases"]:
+        counts = collections.Counter(e for e, _ in by_case[c["name"]])
+        expected = {"activity.created": 1, "activity.updated": 1, "operation.created": 1}
+        if c["expect_group_updated"]:
+            expected["task_group.updated"] = 1
+        assert counts == expected, (directory.name, c["name"], counts, expected)
+    return {k: sorted(v, key=lambda item: item[0]) for k, v in by_case.items()}
 
 
 def do_compare() -> None:

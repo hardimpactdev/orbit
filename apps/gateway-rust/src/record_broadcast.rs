@@ -71,6 +71,14 @@ struct TaskGroupCreated {
 }
 
 #[derive(Deserialize, Serialize)]
+struct AgentThreadUpdated {
+    id: i64,
+    task_group_id: i64,
+    task_id: Option<i64>,
+    state: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
 struct DatabaseConnection {
     id: i64,
     slug: String,
@@ -274,6 +282,7 @@ impl Row {
             }
             "task_group.created" => payload!(TaskGroupCreated),
             "task_group.updated" => payload!(TaskGroupUpdated),
+            "agent_thread.updated" => payload!(AgentThreadUpdated),
             "database.created" | "database.updated" => {
                 let mut data: DatabaseConnection = serde_json::from_str(&self.snapshot)?;
                 if !data.has_lan_publication() {
@@ -629,6 +638,19 @@ mod tests {
             at: "2026-01-01T12:00:00+00:00".into(),
         };
         let expected = r#"{"type":"task_group.updated","id":7,"at":"2026-01-01T12:00:00+00:00","data":{"id":7,"status":"reserved","lines_added":null,"lines_deleted":2,"line_diff":-2}}"#;
+        assert_eq!(row.payload().unwrap().as_deref(), Some(expected));
+    }
+
+    #[test]
+    fn agent_thread_update_matches_php_payload() {
+        let row = super::Row {
+            id: 1,
+            event: "agent_thread.updated".into(),
+            channel: "orbit".into(),
+            snapshot: r#"[11,7,9,"working"]"#.into(),
+            at: "2026-01-01T12:00:00+00:00".into(),
+        };
+        let expected = r#"{"type":"agent_thread.updated","id":11,"at":"2026-01-01T12:00:00+00:00","data":{"id":11,"task_group_id":7,"task_id":9,"state":"working"}}"#;
         assert_eq!(row.payload().unwrap().as_deref(), Some(expected));
     }
 }

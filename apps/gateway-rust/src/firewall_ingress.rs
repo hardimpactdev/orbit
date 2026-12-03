@@ -248,6 +248,7 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
                     "pr-merge",
                     "publish",
                     "check",
+                    "turn",
                 ][..],
             ),
             (

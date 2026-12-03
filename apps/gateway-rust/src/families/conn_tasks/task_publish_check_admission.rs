@@ -221,7 +221,9 @@ pub(super) async fn qualify_work_task(
     )))
 }
 
-async fn require_tasks_extension(tx: &mut AnyTransaction<'_>) -> laravel::Result<Option<Answer>> {
+pub(super) async fn require_tasks_extension(
+    tx: &mut AnyTransaction<'_>,
+) -> laravel::Result<Option<Answer>> {
     let enabled = tx
         .query(
             "select 1 from settings where scope_type = 'gateway' and scope_id = 0
@@ -632,32 +634,32 @@ struct GroupPublishRow {
 }
 
 #[derive(laravel::db::FromRow)]
-struct CopyWorkspaceRow {
-    instance_id: i64,
-    node_id: i64,
-    instance_status: String,
-    power_state: String,
-    branch: Option<String>,
-    starting_commit: Option<String>,
-    instance_root: Option<String>,
-    ssr_port: Option<i64>,
-    incus_project: String,
-    container_name: String,
-    clone_source_instance_id: Option<i64>,
+pub(super) struct CopyWorkspaceRow {
+    pub(super) instance_id: i64,
+    pub(super) node_id: i64,
+    pub(super) instance_status: String,
+    pub(super) power_state: String,
+    pub(super) branch: Option<String>,
+    pub(super) starting_commit: Option<String>,
+    pub(super) instance_root: Option<String>,
+    pub(super) ssr_port: Option<i64>,
+    pub(super) incus_project: String,
+    pub(super) container_name: String,
+    pub(super) clone_source_instance_id: Option<i64>,
 }
 
 #[derive(Clone, laravel::db::FromRow)]
-struct CandidateCheckRow {
-    id: i64,
-    task_id: i64,
-    kind: String,
-    status: String,
-    commit_sha: Option<String>,
-    head_after: Option<String>,
-    tree_after: Option<String>,
+pub(super) struct CandidateCheckRow {
+    pub(super) id: i64,
+    pub(super) task_id: i64,
+    pub(super) kind: String,
+    pub(super) status: String,
+    pub(super) commit_sha: Option<String>,
+    pub(super) head_after: Option<String>,
+    pub(super) tree_after: Option<String>,
 }
 
-async fn load_copy_workspace(
+pub(super) async fn load_copy_workspace(
     tx: &mut AnyTransaction<'_>,
     group: i64,
 ) -> laravel::Result<Option<CopyWorkspaceRow>> {
@@ -676,7 +678,7 @@ async fn load_copy_workspace(
     .await
 }
 
-fn handoff_check_name(
+pub(super) fn handoff_check_name(
     review_and_merge: bool,
     source_access: &str,
     merge_check: Option<&str>,
@@ -690,52 +692,56 @@ fn handoff_check_name(
         .map(str::to_owned)
 }
 
-async fn candidate_eligible(
+pub(super) async fn eligible_check_owner(
     tx: &mut AnyTransaction<'_>,
-    group: &GroupPublishRow,
+    group_id: i64,
+    review_and_merge: bool,
+    source_access: &str,
+    merge_check: Option<&str>,
     check: &CandidateCheckRow,
-) -> laravel::Result<bool> {
+) -> laravel::Result<Option<(Value, Value)>> {
     if check.kind != "handoff" || check.status != "passed" {
-        return Ok(false);
+        return Ok(None);
     }
     let (Some(commit), Some(head_after), Some(tree_after)) = (
         check.commit_sha.as_deref(),
         check.head_after.as_deref(),
         check.tree_after.as_deref(),
     ) else {
-        return Ok(false);
+        return Ok(None);
     };
     #[derive(laravel::db::FromRow)]
     struct OwnerOp {
         status: String,
+        input: Option<String>,
         result: Option<String>,
     }
     let Some(owner) = tx
         .query(
-            "select status, result from operations
+            "select status, input, result from operations
              where kind = 'tasks.check' and target_type = 'task_group' and target_id = ?
                and json_extract(input, '$.subtask') = ?
                and json_extract(input, '$.phase') = 'handoff'
                and json_extract(input, '$.check_id') = ?
              order by id limit 1",
         )
-        .bind(group.id)
+        .bind(group_id)
         .bind(check.task_id)
         .bind(check.id)
         .select_one_as::<OwnerOp>()
         .await?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     if owner.status != "succeeded" {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(result) = owner
         .result
         .as_deref()
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
     else {
-        return Ok(false);
+        return Ok(None);
     };
     if result["outcome"].as_str() != Some("passed")
         || result["check_id"].as_i64() != Some(check.id)
@@ -743,31 +749,48 @@ async fn candidate_eligible(
         || result["head"].as_str() != Some(head_after)
         || result["tree"].as_str() != Some(tree_after)
     {
-        return Ok(false);
+        return Ok(None);
     }
     let plan = result.get("ci").filter(|v| !v.is_null());
-    let requires_ci = handoff_check_name(
-        group.review_and_merge,
-        &group.source_access,
-        group.merge_check.as_deref(),
-    )
-    .is_some()
+    let requires_ci = handoff_check_name(review_and_merge, source_access, merge_check).is_some()
         || plan.is_some();
     if requires_ci {
         let Some(ci) = plan.and_then(Value::as_object) else {
-            return Ok(false);
+            return Ok(None);
         };
         if ci.get("state").and_then(Value::as_str) != Some("passed")
             || !ci.get("fault").is_none_or(Value::is_null)
             || ci.get("commit").and_then(Value::as_str) != Some(commit)
             || ci.get("branch").and_then(Value::as_str)
-                != Some(format!("task-{}-handoff", group.id).as_str())
+                != Some(format!("task-{group_id}-handoff").as_str())
             || !ci.get("check_name").is_some_and(Value::is_string)
         {
-            return Ok(false);
+            return Ok(None);
         }
     }
-    Ok(true)
+    let input = owner
+        .input
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .unwrap_or_else(|| json!({}));
+    Ok(Some((input, result)))
+}
+
+async fn candidate_eligible(
+    tx: &mut AnyTransaction<'_>,
+    group: &GroupPublishRow,
+    check: &CandidateCheckRow,
+) -> laravel::Result<bool> {
+    Ok(eligible_check_owner(
+        tx,
+        group.id,
+        group.review_and_merge,
+        &group.source_access,
+        group.merge_check.as_deref(),
+        check,
+    )
+    .await?
+    .is_some())
 }
 
 #[derive(laravel::db::FromRow)]
@@ -1927,6 +1950,15 @@ pub(crate) async fn commit_check(
             .bind(operation)
             .statement()
             .await?;
+        tx.query(
+            "insert into rust_broadcast_outbox (event, channel, snapshot)
+             select 'task_group.updated', 'orbit',
+                    json_array(id, status, lines_added, lines_deleted, line_diff)
+             from tasks where id = ?",
+        )
+        .bind(group_id)
+        .statement()
+        .await?;
     }
     firewall_notices::operation(&mut tx, operation, true, true).await?;
     let data = firewall::operation_data(&mut tx, operation, false).await?;

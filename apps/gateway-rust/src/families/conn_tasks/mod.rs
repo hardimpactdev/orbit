@@ -35,6 +35,7 @@ pub(crate) mod task_pr_admission;
 pub(crate) mod task_publish_check_admission;
 pub(crate) mod task_subtask_cancel;
 pub(crate) mod task_sync_admission;
+pub(crate) mod task_turn_admission;
 pub(crate) mod tasks_check;
 pub(crate) mod tasks_copy_turn;
 mod tasks_maintenance_finish;
@@ -51,6 +52,7 @@ pub(super) fn register(routing: &mut Routing) {
     task_pr_admission::register(routing);
     task_publish_check_admission::register(routing);
     task_sync_admission::register(routing);
+    task_turn_admission::register(routing);
     project::register(routing);
     conn::public::register(routing);
 }
