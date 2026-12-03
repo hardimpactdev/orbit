@@ -67,6 +67,14 @@ $swamp = Node::withoutEvents(fn (): Node => Node::query()->create(['name' => 'fi
     'architecture' => 'x86_64', 'wireguard_ip' => '10.44.0.209', 'public_ssh_host' => '10.44.0.209', 'user' => 'orbit',
     'ssh_host_key_type' => 'ssh-ed25519', 'ssh_host_key' => 'fixture-swamp-key']));
 $swamp->roles()->create(['role' => RoleName::Swamp, 'status' => 'active']);
+$vpnLayout = $argv[2] ?? '';
+if ($vpnLayout === 'colocated-vpn') {
+    $node->roles()->create(['role' => RoleName::Vpn, 'status' => 'active']);
+} elseif ($vpnLayout === 'nested-tld-vpn') {
+    $swamp->forceFill(['tld' => 'sub.dev.test'])->saveQuietly();
+    $swamp->roles()->create(['role' => RoleName::AppDev, 'status' => 'active']);
+    $swamp->roles()->create(['role' => RoleName::Vpn, 'status' => 'active']);
+}
 $project = Project::query()->create(['name' => 'Route fixture', 'slug' => 'route-fixture', 'type' => $argv[1] ?? 'node-package',
     'repository_url' => 'https://github.com/example/fixture.git', 'default_branch' => 'main', 'root' => 'public']);
 $instance = Instance::query()->create(['project_id' => $project->id, 'node_id' => $node->id, 'name' => 'fixture',
@@ -113,7 +121,8 @@ if ($clustered) {
     $route = app(CreateRouteAction::class)->ensureForInstance($instance, null);
 } else {
     $route = Route::query()->create(['kind' => 'app', 'project_id' => $project->id, 'node_id' => $node->id,
-        'provenance' => 'explicit', 'publication' => 'private', 'domain' => 'fixture.dev.test', 'status' => 'pending']);
+        'provenance' => 'explicit', 'publication' => 'private',
+        'domain' => $vpnLayout === 'nested-tld-vpn' ? 'fixture.sub.dev.test' : 'fixture.dev.test', 'status' => 'pending']);
     $route->targets()->create(['instance_id' => $instance->id, 'position' => 0]);
 }
 
@@ -130,6 +139,7 @@ $snapshot = static function ($catalog, Node $node): array {
         'pools' => array_map(static fn ($version, string $config): array => [(string) $version, $config],
             array_keys(get_object_vars($render['php']['configurations'])), array_values(get_object_vars($render['php']['configurations']))),
         'dns' => $render['dns'],
+        'certificate_scopes' => $render['certificate_scopes'],
     ];
 };
 $expected = app(NativeRouteAdmission::class)->capture('route.create', $route->fresh(), ['mode' => 'converge'], $node->id,
@@ -144,6 +154,10 @@ $case = ['input' => [
     'root_certificate' => app(LeafCertificateSigner::class)->rootCertificate(),
     'ssh' => app(SwampSshExecutionInput::class)->forNode($node),
     'probe_ssh' => app(SwampSshExecutionInput::class)->forNode($swamp),
+    'readonly_vpn' => $vpnLayout === 'nested-tld-vpn' ? [
+        'ssh' => app(SwampSshExecutionInput::class)->forNode($swamp),
+        'before' => $snapshot($previous, $swamp), 'after' => $snapshot($desired, $swamp),
+    ] : null,
 ], 'expected' => $expected];
 if ($clustered) {
     $case['input']['container'] = true;

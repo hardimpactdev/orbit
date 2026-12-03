@@ -127,7 +127,7 @@ pub(super) fn build(input: &Input, cluster: &Clustered) -> laravel::Result<Paylo
         {
             return Err(invalid());
         }
-        let [before, after] = artifacts.index(node)?;
+        let [before, after] = artifacts.index(ssh, &node.before, &node.after)?;
         let connection = connection(ssh)?;
         let publication = |direction| -> laravel::Result<Raw> {
             Ok(object! {
@@ -145,7 +145,7 @@ pub(super) fn build(input: &Input, cluster: &Clustered) -> laravel::Result<Paylo
             key.clone(),
             object! {
                 "caddy": node.after.caddy.content, "php": php_snapshot(&node.after.pools,user)?,
-                "dns": node.after.dns, "prepared": node.after.caddy.content, "scopes": node.before_scopes
+                "dns": full_dns(id, &node.after)?, "prepared": node.after.caddy.content, "scopes": node.before_scopes
             },
         ));
         if serves && before.caddy != after.caddy {
@@ -157,12 +157,8 @@ pub(super) fn build(input: &Input, cluster: &Clustered) -> laravel::Result<Paylo
                 object! { "node_id": id, "address": ssh.target.host, "domain": input.domain },
             );
         }
-        if before.dns != after.dns
-            && let [Some(prior), Some(next)] = dns_pair(node)?
-        {
-            let from =
-                object! { "records": digest(&prior.records), "catalog": digest(&prior.catalog) };
-            dns.push(object! { "node_id": id, "records": next.records, "catalog": next.catalog, "from": from });
+        if let Some(write) = dns_write(id, &node.before, &node.after, &before, &after)? {
+            dns.push(write);
         }
         if serves || before.dns != after.dns {
             connections.push((
@@ -351,18 +347,23 @@ fn lan_rules(node: i64, old: &[Lan], desired: &[Lan]) -> laravel::Result<Raw> {
 }
 
 #[derive(Default, Serialize)]
-struct Artifacts {
+pub(super) struct Artifacts {
     caddy: Vec<Raw>,
     php: Vec<Raw>,
     dns: Vec<Raw>,
 }
 
 impl Artifacts {
-    fn index(&mut self, node: &Node) -> laravel::Result<[ArtifactIndexes; 2]> {
-        let caddy = compact_caddy(&node.before.caddy, &node.after.caddy)?
+    pub(super) fn index(
+        &mut self,
+        ssh: &Ssh,
+        old: &Snapshot,
+        new: &Snapshot,
+    ) -> laravel::Result<[ArtifactIndexes; 2]> {
+        let caddy = compact_caddy(&old.caddy, &new.caddy)?
             .map(|artifact| intern_artifact(&mut self.caddy, artifact));
-        let pools = compact_pools(&node.before.pools, &node.after.pools);
-        let [before, after] = dns_pair(node)?;
+        let pools = compact_pools(&old.pools, &new.pools);
+        let [before, after] = dns_pair(ssh.target.node_id, old, new)?;
         let dns = match (before, after) {
             (Some(before), Some(after)) => {
                 let scoped = compact_dns(&before, &after)?;
@@ -371,7 +372,7 @@ impl Artifacts {
             (None, None) => [None, None],
             _ => return Err(invalid()),
         };
-        let user = &node.ssh.target.user;
+        let user = &ssh.target.user;
         let php = [
             intern_artifact(&mut self.php, php_snapshot(&pools[0], user)?),
             intern_artifact(&mut self.php, php_snapshot(&pools[1], user)?),
@@ -384,7 +385,7 @@ impl Artifacts {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Dns {
     node_id: i64,
     records: String,
@@ -393,21 +394,49 @@ struct Dns {
     retired: Raw,
 }
 
-fn dns_pair(node: &Node) -> laravel::Result<[Option<Dns>; 2]> {
-    let decode = |snapshot: &Snapshot| -> laravel::Result<Option<Dns>> {
-        let value: Option<Dns> = snapshot
-            .dns
-            .as_deref()
-            .map(|raw| serde_json::from_str(raw.get()))
-            .transpose()?;
-        if value.as_ref().is_some_and(|dns| {
-            dns.node_id != node.ssh.target.node_id || dns.digest != digest(&dns.catalog)
-        }) {
-            return Err(invalid());
-        }
-        Ok(value)
+fn decode_dns(node: i64, snapshot: &Snapshot) -> laravel::Result<Option<Dns>> {
+    let value: Option<Dns> = snapshot
+        .dns
+        .as_deref()
+        .map(|raw| serde_json::from_str(raw.get()))
+        .transpose()?;
+    if value
+        .as_ref()
+        .is_some_and(|dns| dns.node_id != node || dns.digest != digest(&dns.catalog))
+    {
+        return Err(invalid());
+    }
+    Ok(value)
+}
+
+pub(super) fn full_dns(node: i64, snapshot: &Snapshot) -> laravel::Result<Option<Raw>> {
+    Ok(decode_dns(node, snapshot)?
+        .as_ref()
+        .map(to_raw_value)
+        .transpose()?)
+}
+
+fn dns_pair(node: i64, old: &Snapshot, new: &Snapshot) -> laravel::Result<[Option<Dns>; 2]> {
+    Ok([decode_dns(node, old)?, decode_dns(node, new)?])
+}
+
+pub(super) fn dns_write(
+    node: i64,
+    old: &Snapshot,
+    new: &Snapshot,
+    before: &ArtifactIndexes,
+    after: &ArtifactIndexes,
+) -> laravel::Result<Option<Raw>> {
+    if before.dns == after.dns {
+        return Ok(None);
+    }
+    let [Some(prior), Some(next)] = dns_pair(node, old, new)? else {
+        return Err(invalid());
     };
-    Ok([decode(&node.before)?, decode(&node.after)?])
+    let from = object! { "records": digest(&prior.records), "catalog": digest(&prior.catalog) };
+    Ok(Some(object! {
+        "node_id": node, "records": next.records, "catalog": next.catalog, "from": from
+    }))
 }
 
 fn compact_dns(before: &Dns, after: &Dns) -> laravel::Result<[Raw; 2]> {

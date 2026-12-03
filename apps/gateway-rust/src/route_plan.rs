@@ -21,7 +21,7 @@ macro_rules! object {
 }
 
 mod clustered;
-pub(crate) use clustered::Clustered;
+pub(crate) use clustered::{Clustered, Lan as ClusterLan, Node as ClusterNode};
 
 fn ordered<'a>(fields: impl IntoIterator<Item = (&'a str, Raw)>) -> serde_json::Result<Raw> {
     use serde::ser::{SerializeMap, Serializer};
@@ -52,6 +52,8 @@ pub(crate) struct Input {
     pub(crate) wake: bool,
     pub(crate) serving_nodes: Vec<i64>,
     pub(crate) ingress: Option<i64>,
+    /// An additional VPN participant. Caddy and PHP snapshots are read-only on this Node.
+    pub(crate) readonly_vpn: Option<VpnCapture>,
     pub(crate) before: Snapshot,
     pub(crate) after: Snapshot,
     pub(crate) previous_leaf: Option<RouteLeaf>,
@@ -67,6 +69,15 @@ pub(crate) struct Snapshot {
     /// Versions are in the renderer's order, with the whole pool file for each.
     pub(crate) pools: Vec<(String, String)>,
     pub(crate) dns: Option<Raw>,
+    #[serde(default)]
+    pub(crate) certificate_scopes: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct VpnCapture {
+    pub(crate) ssh: Ssh,
+    pub(crate) before: Snapshot,
+    pub(crate) after: Snapshot,
 }
 
 impl Snapshot {
@@ -87,7 +98,7 @@ impl Snapshot {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Caddy {
     pub(crate) content: String,
     pub(crate) version: String,
@@ -131,8 +142,7 @@ pub(crate) fn unavailable() -> laravel::Error {
     laravel::abort_with(503, "operation.kind_unavailable")
 }
 
-/// Private app Route on one standalone development checkout. Reject topologies
-/// whose native plan would require additional publications, Ingress or DNS.
+/// Private app Route on one standalone development Node, with optional private DNS publication.
 #[allow(
     dead_code,
     reason = "The public registration and standalone Route handlers compose this plan"
@@ -140,11 +150,7 @@ pub(crate) fn unavailable() -> laravel::Error {
 pub(crate) fn build(input: &Input) -> laravel::Result<Payload> {
     let node = input.ssh.target.node_id;
     let user = &input.ssh.target.user;
-    if input.serving_nodes != [node]
-        || input.ingress.is_some()
-        || input.before.dns.is_some()
-        || input.after.dns.is_some()
-    {
+    if input.serving_nodes != [node] || input.ingress.is_some() {
         return Err(unavailable());
     }
     let leaf = &input.leaf;
@@ -172,35 +178,87 @@ pub(crate) fn build(input: &Input) -> laravel::Result<Payload> {
     }
 
     let full = [&input.before, &input.after];
-    let sparse_caddy = compact_caddy(&input.before.caddy, &input.after.caddy)?;
-    let sparse_pools = compact_pools(&input.before.pools, &input.after.pools);
-    let pool_artifacts = [
-        php_snapshot(&sparse_pools[0], user)?,
-        php_snapshot(&sparse_pools[1], user)?,
-    ];
-    let (caddy_indexes, caddy_artifacts) = intern(sparse_caddy);
-    let (pool_indexes, pool_artifacts) = intern(pool_artifacts);
-    let [before, after] = [0, 1].map(|index| ArtifactIndexes {
-        caddy: caddy_indexes[index],
-        php: pool_indexes[index],
-        dns: None,
-    });
+    let vpn = input.readonly_vpn.as_ref();
+    if vpn.is_some_and(|vpn| {
+        vpn.ssh.target.node_id < 1
+            || vpn.ssh.target.node_id == node
+            || vpn.ssh.control_node_id != input.ssh.control_node_id
+            || vpn.ssh.target.host_keys.is_empty()
+            || vpn.before.caddy != vpn.after.caddy
+            || vpn.before.pools != vpn.after.pools
+            || vpn.before.certificate_scopes != vpn.after.certificate_scopes
+            || vpn.before.dns.is_none()
+            || vpn.after.dns.is_none()
+    }) {
+        return Err(unavailable());
+    }
+    let mut artifacts = clustered::Artifacts::default();
+    let mut entries = vec![(&input.ssh, &input.before, &input.after)];
+    if let Some(vpn) = vpn {
+        entries.push((&vpn.ssh, &vpn.before, &vpn.after));
+    }
+    entries.sort_by_key(|(ssh, _, _)| ssh.target.node_id);
+    let mut forward_publications = Vec::new();
+    let mut restore_publications = Vec::new();
+    let mut renders = Vec::new();
+    let mut nodes = Vec::new();
+    let mut dns = Vec::new();
+    let mut node_ids = Vec::new();
+    let mut workload_artifacts = None;
+    for (index, (ssh, original, proposed)) in entries.into_iter().enumerate() {
+        let id = ssh.target.node_id;
+        let serves = id == node;
+        let [before, after] = artifacts.index(ssh, original, proposed)?;
+        let connection = object! {
+            "nodeHost": ssh.target.host, "nodeUser": ssh.target.user,
+            "nodePort": ssh.target.port, "nodeIdentityFile": ssh.identity_file, "become": true
+        };
+        let publication = |direction: &str| -> laravel::Result<Raw> {
+            Ok(object! {
+                "index": index, "node_id": id, "user": ssh.target.user, "serves_routes": serves,
+                "control_node_id": ssh.control_node_id, "host_keys": ssh.target.host_keys,
+                "connection": connection, "prepared": after, "withdrawn": after, "after": after,
+                "before": before, "direction": direction
+            })
+        };
+        forward_publications.push(publication("forward")?);
+        restore_publications.push(publication("restore")?);
+        node_ids.push(id);
+        let mut scopes = original.certificate_scopes.clone();
+        if serves
+            && let Some(prior) = &input.previous_leaf
+            && !scopes.contains(&prior.placement.scope)
+        {
+            scopes.push(prior.placement.scope.clone());
+        }
+        scopes.sort();
+        renders.push((id.to_string(), object! {
+            "caddy": proposed.caddy.content, "php": php_snapshot(&proposed.pools,&ssh.target.user)?,
+            "dns": clustered::full_dns(id, proposed)?, "prepared": proposed.caddy.content, "scopes": scopes
+        }));
+        let write = clustered::dns_write(id, original, proposed, &before, &after)?;
+        let touches_dns = write.is_some();
+        dns.extend(write);
+        if serves || touches_dns {
+            nodes.push((id.to_string(), object! {
+                "control_node_id": ssh.control_node_id, "host": ssh.target.host,
+                "user": ssh.target.user, "port": ssh.target.port, "identity_file": ssh.identity_file,
+                "host_keys": ssh.target.host_keys, "account": ssh.target.user
+            }));
+        }
+        if serves {
+            workload_artifacts = Some([before, after]);
+        }
+    }
+    let [before, after] = workload_artifacts.ok_or_else(unavailable)?;
     let connection = object! {
         "nodeHost": input.ssh.target.host, "nodeUser": user,
         "nodePort": input.ssh.target.port, "nodeIdentityFile": input.ssh.identity_file, "become": true
     };
-    let publication = |direction: &str| -> laravel::Result<Raw> {
-        Ok(object! {
-            "index": 0, "node_id": node, "user": user, "serves_routes": true,
-            "control_node_id": input.ssh.control_node_id, "host_keys": input.ssh.target.host_keys,
-            "connection": connection, "prepared": after, "withdrawn": after, "after": after,
-            "before": before, "direction": direction
-        })
-    };
     let scope = object! { "node_id": node, "scope": leaf.placement.scope };
     let summary = |has_leaf: bool| -> laravel::Result<Raw> {
         Ok(object! {
-            "route_id": input.route, "domain": input.domain, "node_ids": [node],
+            "route_id": input.route, "domain": input.domain, "node_ids": node_ids,
             "certificate_scopes": has_leaf.then_some(&scope).into_iter().collect::<Vec<_>>()
         })
     };
@@ -218,17 +276,14 @@ pub(crate) fn build(input: &Input) -> laravel::Result<Payload> {
     };
     let forward = object! {
         "routes": [summary(true)?], "certificates": [&leaf_data], "url_writes": EMPTY,
-        "publications": [publication("forward")?], "prepare_certificates": EMPTY,
+        "publications": forward_publications, "prepare_certificates": EMPTY,
         "cleanup": EMPTY, "retire_lan": EMPTY, "lan": EMPTY, "retire_ingress": EMPTY, "ingress": EMPTY
     };
     let restore = object! {
         "routes": [summary(prior_data.is_some())?], "certificates": prior_data.iter().collect::<Vec<_>>(),
-        "url_writes": EMPTY, "publications": [publication("restore")?],
+        "url_writes": EMPTY, "publications": restore_publications,
         "cleanup": prior_data.is_none().then_some(&cleanup).into_iter().collect::<Vec<_>>(),
         "retire_lan": EMPTY, "lan": EMPTY, "retire_ingress": EMPTY, "ingress": EMPTY
-    };
-    let artifacts = object! {
-        "caddy": caddy_artifacts, "php": pool_artifacts, "dns": EMPTY
     };
     let mutations = object! { "schema_version": 2, "artifacts": artifacts, "forward": forward, "restore": restore };
 
@@ -274,16 +329,11 @@ pub(crate) fn build(input: &Input) -> laravel::Result<Payload> {
         "certificates": [&leaf_data], "lan": EMPTY, "publications": [prepare_publication],
         "probes": EMPTY, "renders": prepare_render, "upstream_firewalls": EMPTY
     };
-    let scopes: Vec<_> = input
-        .previous_leaf
-        .iter()
-        .map(|prior| &prior.placement.scope)
-        .collect();
-    let rendered = object! {
-        "caddy": input.after.caddy.content, "php": php_snapshot(&input.after.pools, user)?,
-        "dns": None::<()>, "prepared": input.after.caddy.content, "scopes": scopes
-    };
-    let renders = ordered([(key.as_str(), rendered)])?;
+    let renders = ordered(
+        renders
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.clone())),
+    )?;
     let lifecycle = object! {
         "route_id": input.route, "result_route_id": input.route, "effectful": true,
         "workloads": [workload], "awake": awake, "offline": false, "removal": false,
@@ -323,12 +373,11 @@ pub(crate) fn build(input: &Input) -> laravel::Result<Payload> {
             object! { "node_id": node, "address": input.ssh.target.host, "domain": input.domain },
         );
     }
-    let ssh_node = object! {
-        "control_node_id": input.ssh.control_node_id, "host": input.ssh.target.host,
-        "user": user, "port": input.ssh.target.port, "identity_file": input.ssh.identity_file,
-        "host_keys": input.ssh.target.host_keys, "account": user
-    };
-    let nodes = ordered([(key.as_str(), ssh_node)])?;
+    let nodes = ordered(
+        nodes
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.clone())),
+    )?;
     let probe_ssh = if probes.is_empty() {
         object! {}
     } else {
@@ -338,11 +387,14 @@ pub(crate) fn build(input: &Input) -> laravel::Result<Payload> {
         "route_id": input.route, "domain": input.domain, "lan": EMPTY, "ingress_ports": EMPTY,
         "acl": acl, "links": EMPTY, "php_files": php_files, "php_tests": php_tests, "php_reloads": php_reloads,
         "leaves": [leaf_work], "caddy": caddy, "url_lines": EMPTY, "env_files": EMPTY,
-        "probes": probes, "ingress": EMPTY, "dns": EMPTY, "awake": awake, "leaf_indexes": [0],
+        "probes": probes, "ingress": EMPTY, "dns": dns, "awake": awake, "leaf_indexes": [0],
         "trust": [node], "root_certificate": input.root_certificate, "site_nodes": [node],
         "nodes": nodes, "probe_ssh": probe_ssh
     };
-    let participant_node_ids = BTreeSet::from([node, input.ssh.control_node_id])
+    let participant_node_ids = node_ids
+        .into_iter()
+        .chain([input.ssh.control_node_id])
+        .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
     Ok(Payload {
@@ -360,12 +412,6 @@ struct ArtifactIndexes {
     caddy: usize,
     php: usize,
     dns: Option<usize>,
-}
-
-fn intern(pair: [Raw; 2]) -> ([usize; 2], Vec<Raw>) {
-    let mut artifacts = Vec::new();
-    let indexes = pair.map(|artifact| intern_artifact(&mut artifacts, artifact));
-    (indexes, artifacts)
 }
 
 /// Use one deterministic index across the Nodes of a publication.
@@ -683,7 +729,7 @@ mod tests {
     const LARAVEL: &str = include_str!("../tests/fixtures/native-route-laravel.json");
 
     #[tokio::test]
-    async fn clustered_container_plans_match_php_byte_for_byte() -> laravel::Result<()> {
+    async fn rendered_private_dns_plans_match_php_byte_for_byte() -> laravel::Result<()> {
         let file = tempfile::NamedTempFile::new()?;
         let url = format!("sqlite://{}", file.path().display());
         let application = laravel::Application::configure()
@@ -756,6 +802,51 @@ mod tests {
                         offset.map(|i| &expected[i.saturating_sub(40)..expected.len().min(i + 80)])
                     );
                 }
+                for statement in [
+                    "delete from routes",
+                    "delete from clusters",
+                    "delete from nodes where id > 2",
+                    "update nodes set cluster_id=null,lan_ip=null",
+                    "delete from node_roles where node_id > 2",
+                    "update node_roles set cluster_id=null",
+                    "insert into node_roles (id,node_id,role,status) values (3,1,'vpn','active')",
+                ] {
+                    tx.query(statement).statement().await?;
+                }
+                for (fixture, node) in [
+                    (include_str!("../tests/fixtures/native-route-colocated-vpn.json"), 1),
+                    (include_str!("../tests/fixtures/native-route-nested-tld-vpn.json"), 2),
+                ] {
+                    if node == 2 {
+                        for statement in [
+                            "update nodes set tld='sub.dev.test' where id=2",
+                            "update node_roles set node_id=2 where role='vpn'",
+                            "insert into node_roles (id,node_id,role,status) values (4,2,'app-dev','active')",
+                        ] {
+                            tx.query(statement).statement().await?;
+                        }
+                    }
+                    let mut case: Case = serde_json::from_str(fixture)?;
+                    let sites = [crate::route_publication::dns::Site {
+                        domain: &case.input.domain,
+                        node: case.input.ssh.target.node_id,
+                        secondary: false,
+                        proxy: false,
+                    }];
+                    let (before,after) = match &mut case.input.readonly_vpn {
+                        Some(vpn) => (&mut vpn.before,&mut vpn.after),
+                        None => (&mut case.input.before,&mut case.input.after),
+                    };
+                    let prior = before.dns.take().unwrap();
+                    let desired = after.dns.take().unwrap();
+                    before.capture_private_dns(&mut tx,node,&[],&[]).await?;
+                    after.capture_private_dns(&mut tx,node,&sites,&[]).await?;
+                    assert!(crate::php_json::encode_ordered(before.dns.as_ref().unwrap())? == prior.get());
+                    assert!(crate::php_json::encode_ordered(after.dns.as_ref().unwrap())? == desired.get());
+                    let actual = crate::php_json::encode_ordered(&build(&case.input)?)?;
+                    let offset = actual.bytes().zip(case.expected.get().bytes()).position(|(a,b)| a!=b);
+                    assert!(actual == case.expected.get(), "Standalone PHP byte difference at {offset:?}");
+                }
                 Ok(())
             })
             .await
@@ -763,13 +854,14 @@ mod tests {
 
     #[test]
     fn private_checkout_plans_match_php_byte_for_byte() {
-        for fixture in [STATIC, LARAVEL] {
+        for fixture in [
+            STATIC,
+            LARAVEL,
+            include_str!("../tests/fixtures/native-route-colocated-vpn.json"),
+            include_str!("../tests/fixtures/native-route-nested-tld-vpn.json"),
+        ] {
             let case: Case = serde_json::from_str(fixture).unwrap();
             let actual = crate::php_json::encode_ordered(&build(&case.input).unwrap()).unwrap();
-            assert_eq!(
-                serde_json::from_str::<Value>(&actual).unwrap(),
-                serde_json::from_str::<Value>(case.expected.get()).unwrap()
-            );
             let expected = case.expected.get();
             let first_difference = actual
                 .bytes()
