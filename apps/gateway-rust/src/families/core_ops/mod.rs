@@ -13,7 +13,6 @@ mod process_lifecycle;
 pub(crate) mod route_caddy;
 pub(crate) mod route_target_set;
 pub(crate) mod schedule_cron;
-mod schedule_cron_calendar;
 pub(crate) mod schedule_enable;
 pub(crate) mod schedule_install;
 pub(crate) mod schedule_run;

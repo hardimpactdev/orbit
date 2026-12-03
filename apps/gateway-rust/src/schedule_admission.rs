@@ -3,6 +3,7 @@
 pub mod broadcast;
 pub mod native_record;
 pub mod request;
+pub mod trigger;
 pub use crate::schedule_material::{Identity as MaterialIdentity, put as put_material};
 
 use laravel::{axum::http::StatusCode, db::AnyTransaction};
