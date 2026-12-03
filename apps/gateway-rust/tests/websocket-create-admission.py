@@ -96,9 +96,10 @@ def verify(binary, nats):
               (1,'gateway','10.232.0.1','10.232.0.1','active'),
               (2,'peer','10.232.0.2','10.232.0.2','active'),
               (3,'denied','10.232.0.3','10.232.0.3','active'),
-              (4,'inactive','10.232.0.4','10.232.0.4','provisioning');
+              (4,'inactive','10.232.0.4','10.232.0.4','provisioning'),
+              (5,'other-peer','10.232.0.5','10.232.0.5','active');
             insert into node_roles (node_id,role,status) values (1,'gateway','active');
-            insert into node_access (consumer_node_id,serving_node_id) values (2,1);
+            insert into node_access (consumer_node_id,serving_node_id) values (2,1), (5,1);
         """)
 
         seed_file = root / "nats.seed"
@@ -163,9 +164,9 @@ exit(strlen($secret) === 40 && ctype_alnum($secret) ? 0 : 1);
 
         php_read()
         original_ciphertext = db.execute("select secret from websocket_apps where name='target'").fetchone()[0]
-        def rotate(**options):
+        def rotate(name="target", body=None, **options):
             status, reply, request_id = exchange(
-                listener_socket, "POST", "/api/v1/websocket-apps/target/rotate", None, **options,
+                listener_socket, "POST", f"/api/v1/websocket-apps/{name}/rotate", body, **options,
             )
             assert db.execute("select count(*) from activity_log where request_id=?", (request_id,)).fetchone() == (1,)
             return status, reply
@@ -191,6 +192,22 @@ exit(strlen($secret) === 40 && ctype_alnum($secret) ? 0 : 1);
         worker.terminate()
         worker.wait(timeout=10)
         assert create({"name": "target"}, key="create")[1]["data"]["id"] == operation
+        status, replayed = rotate(key="rotate")
+        assert status == 202, (status, replayed.get("error", {}).get("code"))
+        assert replayed["data"]["id"] == rotated["data"]["id"]
+        status, rejected = rotate(key="rotate", peer="10.232.0.3")
+        assert (status, rejected["error"]["code"]) == (403, "node_access.required")
+        status, rejected = rotate(key="rotate", peer="10.232.0.9")
+        assert (status, rejected["error"]["code"]) == (403, "peer.identity_unknown")
+        status, rejected = rotate(name="invalid_slug", key="rotate")
+        assert (status, rejected["error"]["code"]) == (404, "http.404")
+        for options in [{"name": "other-app"}, {"body": {"changed": True}}, {"peer": "10.232.0.5"}]:
+            status, rejected = rotate(key="rotate", **options)
+            assert (status, rejected["error"]["code"]) == (409, "operation.idempotency_conflict")
+        assert db.execute(
+            "select secret, credential_generation from websocket_apps where name='target'"
+        ).fetchone() == (rotated_ciphertext, generation)
+
         status, unavailable = create({"name": "unavailable"}, key="unavailable")
         assert (status, unavailable["error"]["code"]) == (503, "websocket.gateway_unavailable")
         status, unavailable = rotate(key="worker-down")
