@@ -18,7 +18,6 @@ mount --bind "$here/data" /var/lib/orbit
 mount --bind "$here/passwd" /etc/passwd
 mount -t tmpfs -o mode=1777,size=64m tmpfs /tmp
 cp "$here/gateway.pub" /etc/orbit/executor/gateway.pub
-if [[ $proof == launch ]]; then install -m 600 "$here/conn.key" /etc/orbit/executor/conn.key; fi
 printf 'host\nincus\n' >/etc/orbit/executor/enabled
 printf '2\n' >/etc/orbit/executor/node
 printf '16\n' >/etc/orbit/executor/restore-threads

@@ -1,8 +1,6 @@
 # Stock PHP start · conn-owned-stopped-clone
 
-Existing-target launch against an eligible physically stopped kept-fleet clone with a tunnel-ready seed. Wait for the child Operation independently of the parent.
-
-Issue `POST /api/v1/conn/launches` once with a fixture idempotency key and poll the admitted Operation through `GET /api/v1/operations/{id}`. Use the stock PHP Gateway built at `f9f06d2cb1`.
+A start against an eligible physically stopped kept-fleet clone with a tunnel-ready seed. Use the stock PHP Gateway built at `f9f06d2cb1`.
 
 `proof.yaml` is a scaffold. It requires a fixture driver staged at `/home/orbit/instance-phase1/driver` on nested-gateway. Its three arguments are the operation, unique fixture ID and workflow step. Implement the driver against the disposable private namespaces, database and Nodes before registering the workflow. Each step emits exactly the fixed verdict specified in its assertion after checking the actual state. The request step must capture admission and public terminal projection. The observation step must read the Node effects independently. Keep credentials and control output private. The cleanup step must be idempotent and verify absence even after partial setup.
 
