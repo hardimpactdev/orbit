@@ -44,7 +44,7 @@ final readonly class RustReceiptSettlement
         try {
             $result = app(ExecutorJournalLookup::class)->find($operation, $step->action,
                 $expiry - ExecutorOrderSigner::ExpiresAfterMs, $step->first_sent_ms,
-                identity: $operation->id.':'.$step->name, target: $step->target);
+                identity: $operation->id.':'.$step->name, target: $step->target, executorNode: $step->node_id);
         } catch (RuntimeException) {
             return;
         }

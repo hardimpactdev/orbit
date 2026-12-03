@@ -11,6 +11,19 @@ use orbit_nats::{crypto::OrderSigner, machine::OrderPayload};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::{
+    engine::StepRow,
+    families::{EngineHandler, receipt_plan},
+};
+
+pub(crate) const PLAN: &str = "node.remove.r1";
+
+pub(super) const HANDLER: EngineHandler = EngineHandler {
+    supports: |kind| kind == "node.remove",
+    advance: |id, deadline| Box::pin(receipt_plan::advance(id, deadline)),
+    on_receipt: |node, line| Box::pin(receipt_plan::on_receipt(node, line)),
+};
+
 type PeerSet = BTreeMap<String, BTreeSet<String>>;
 
 #[derive(Deserialize)]
@@ -218,6 +231,99 @@ fn peer_update(
     Ok(order)
 }
 
+/// Build the three Hub writes from the admitted revisions and the observations
+/// persisted before dispatch. A replay uses the same completed observations.
+pub(in crate::families) fn guard_input(
+    id: i64,
+    step: &StepRow,
+    spec: &Value,
+    plan: &Value,
+    steps: &[StepRow],
+) -> Option<Value> {
+    let output = |name| -> Option<Value> {
+        let read = steps
+            .iter()
+            .find(|read| read.id < step.id && read.name == name && read.status == "done")?;
+        serde_json::from_str(read.output.as_deref()?).ok()
+    };
+    let expected = |name: &str| &plan["steps"][name]["expect"];
+    let revision = |value: &Value| {
+        serde_json::from_value::<FileRevision>(json!({
+            "sha256": value["sha256"],
+            "uid": value["uid"],
+            "gid": value["gid"],
+            "mode": value["mode"],
+        }))
+        .ok()
+    };
+    let input = &spec["input"];
+    match step.name.as_str() {
+        "ensure-hub-config" => {
+            let admitted = revision(expected("read-hub-config"))?;
+            let observed = serde_json::from_value(output("read-hub-config")?).ok()?;
+            let mut guarded = hub_config_update(&admitted, &observed, &admitted.sha256).ok()?;
+            guarded["content"] = input["content"].clone();
+            Some(guarded)
+        }
+        "remove-peer-file" => {
+            let admitted = revision(expected("read-peer-file"))?;
+            let observed = serde_json::from_value(output("read-peer-file")?).ok()?;
+            peer_file_removal(input["path"].as_str()?, &admitted, &observed).ok()
+        }
+        "apply-hub-peers" => {
+            let link: HubLink = serde_json::from_value(output("read-hub-link")?).ok()?;
+            let key = output("read-hub-key")?;
+            let admitted =
+                serde_json::from_value(expected("read-hub-peers")["peers"].clone()).ok()?;
+            let live = serde_json::from_value(output("read-hub-peers")?["peers"].clone()).ok()?;
+            let order = serde_json::from_value(json!({
+                "action": step.action,
+                "node": step.node_id.to_string(),
+                "target": step.target,
+                "operation": format!("{id}:{}", step.name),
+                "nonce": "000102030405060708090a0b0c0d0e0f",
+                "expires_ms": crate::engine::now_ms() + 8_000,
+            }))
+            .ok()?;
+            Some(
+                peer_update(
+                    order,
+                    expected("read-hub-key")["public_key"].as_str()?,
+                    key["public_key"].as_str(),
+                    &link,
+                    u16::try_from(expected("read-hub-link")["listen_port"].as_u64()?).ok()?,
+                    input["departing_key"].as_str()?,
+                    &admitted,
+                    &live,
+                )
+                .ok()?
+                .input,
+            )
+        }
+        "publish-dns" => {
+            let link = serde_json::from_value(output("verify-hub-link")?).ok()?;
+            let remaining =
+                serde_json::from_value(expected("verify-hub-peers")["peers"].clone()).ok()?;
+            let live = serde_json::from_value(output("verify-hub-peers")?["peers"].clone()).ok()?;
+            let file = serde_json::from_value(output("verify-peer-file")?).ok()?;
+            verify_hub(
+                &link,
+                expected("read-hub-key")["public_key"].as_str()?,
+                u16::try_from(expected("read-hub-link")["listen_port"].as_u64()?).ok()?,
+                &remaining,
+                &live,
+                &file,
+            )
+            .ok()?;
+            let neighbor = serde_json::from_value(output("read-neighbor-dns")?).ok()?;
+            let departing = serde_json::from_value(output("read-departing-dns")?).ok()?;
+            verify_dns(&neighbor, &departing).ok()?;
+            Some(input.clone())
+        }
+        _ => Some(input.clone()),
+    }
+}
+
 fn valid_key(key: &str) -> bool {
     key.len() == 44
         && STANDARD
@@ -228,6 +334,21 @@ fn valid_key(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guarded_file_reads_accept_executor_revision_shape() {
+        let read = json!({
+            "state": "present", "type": "file", "sha256": "a".repeat(64),
+            "uid": 0, "gid": 0, "mode": "0600"
+        });
+        let observed = serde_json::from_value(read).expect("executor file.read");
+        let revision = FileRevision { sha256: "a".repeat(64), uid: 0, gid: 0, mode: "0600".into() };
+        assert_eq!(
+            peer_file_removal("/etc/wireguard/orbit-peers.d/42.conf", &revision, &observed)
+                .unwrap()["from_revision"],
+            json!(revision)
+        );
+    }
 
     fn key(byte: u8) -> String {
         STANDARD.encode([byte; 32])

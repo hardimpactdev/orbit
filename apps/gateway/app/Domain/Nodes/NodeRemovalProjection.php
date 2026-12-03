@@ -4,17 +4,20 @@ declare(strict_types=1);
 
 namespace App\Domain\Nodes;
 
+use App\Domain\Engine\EngineRun;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Operations\DirectOperationTimeout;
 use App\Domain\Routes\RouteExecutionProof;
 use App\Infrastructure\Swamp\NativeRunResult;
 use App\Models\Operation;
 use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
+use RuntimeException;
 
 /** Terminal database projection only; no live input endpoint or host verification. */
-final readonly class NodeRemovalProjection implements DirectOperationProjection, DirectOperationTimeout
+final readonly class NodeRemovalProjection implements DirectOperationProjection, DirectOperationReceiptProjection, DirectOperationTimeout
 {
     public function input(Operation $operation): array
     {
@@ -48,6 +51,29 @@ final readonly class NodeRemovalProjection implements DirectOperationProjection,
 
             return $projected;
         });
+    }
+
+    public function applyReceipt(Operation $operation): void
+    {
+        $engine = ValidatedData::object($operation->state['engine']);
+        $outcome = ValidatedData::object($engine['receipt_outcome']);
+        $status = ValidatedData::string($outcome['status']);
+        if (! in_array($status, ['succeeded', 'failed', 'cancelled'], true)
+            || ! is_int($engine['started_ms'] ?? null) || ! is_int($engine['finished_ms'] ?? null)) {
+            throw new RuntimeException('engine.receipt_outcome_invalid');
+        }
+        $code = match (true) {
+            ($outcome['timed_out'] ?? null) === true => 'operation.timed_out',
+            $status === 'failed' => 'operation.native_failed',
+            default => null,
+        };
+        $this->apply($operation, [
+            ...(new EngineRun($operation->id, [], $engine['started_ms'], $engine['finished_ms']))->times(),
+            'status' => $status,
+            'error_code' => $code,
+            'result' => $status === 'succeeded' ? ['steps' => ['Confirm Node removal' => ['status' => 'succeeded']]]
+                : ($code === null ? [] : ['error_code' => $code]),
+        ]);
     }
 
     public function timedOut(Operation $operation): void

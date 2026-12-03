@@ -38,6 +38,10 @@ $worker->forceFill([
 ])->saveQuietly();
 assert($worker->id === 1 && $target->id === 2);
 
+if ($proof === 'remove') {
+    require "$argv[2]/hub.php";
+}
+
 if ($proof === 'add') {
     $target->deleteQuietly();
     app(App\Domain\WireGuard\VpnSettings::class)->configure('127.0.0.0/24');

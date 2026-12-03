@@ -72,6 +72,9 @@ ORBIT_SWAMP_RUN_TOKEN=$(cat "$base/user-run.token")
 ORBIT_SWAMP_READ_TOKEN=$(cat "$base/user-read.token")
 APP_KEY="base64:$(php -r 'echo base64_encode(random_bytes(32));')"
 proof=$(<"$base/proof")
+if [[ $proof == remove ]]; then
+    cp "$base/recovery.pub" "$ORBIT_HOME/ssh/id_ed25519.pub"
+fi
 if [[ $proof == add ]]; then
     cp "$base/gateway-id.pub" "$ORBIT_HOME/ssh/id_ed25519.pub"
 fi
@@ -83,6 +86,14 @@ fi
 touch "$DB_DATABASE"
 php artisan migrate --force --no-interaction >"$base/migrate.log" 2>&1
 php "$base/seed.php" seed "$base" >"$base/seed.log" 2>&1
+if [[ $proof == remove ]]; then
+    sudo -n install -m 0600 "$base/hub.conf" /etc/wireguard/orbit.conf
+    sudo -n install -m 0600 "$base/departing.conf" /etc/wireguard/orbit-peers.d/2.conf
+    sudo -n install -m 0600 "$base/neighbor.conf" /etc/wireguard/orbit-peers.d/3.conf
+    sudo -n install -m 0644 "$base/records" /etc/dnsmasq.d/orbit-records.conf
+    sudo -n install -m 0644 "$base/catalog" /var/lib/orbit/private-dns/catalog.json
+    sudo -n systemctl start wg-quick@orbit.service dnsmasq.service orbit-private-dns.socket
+fi
 mkdir -m 700 "$base/keys" "$base/private"
 php "$base/bus.php" keys "$base" >"$base/bus-keys.log" 2>&1 || { echo bus-keys-failed; exit 1; }
 export ORBIT_NATS_PORT=14222 ORBIT_NATS_SEED="$(cat "$base/keys/account")"
@@ -109,7 +120,7 @@ if [[ $owner == rust ]]; then
     "$base/worker" engine:worker >"$base/rust.log" 2>&1 &
     timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
     curl --noproxy '*' -fsS -H 'Accept: application/json' --unix-socket "$ORBIT_RUST_ENGINE_SOCKET" http://127.0.0.1/engine/local-plans >"$base/plans.json"
-    if [[ $proof == agent_rekey || $proof == converge ]]; then
+    if [[ $proof == remove || $proof == agent_rekey || $proof == converge ]]; then
         export ORBIT_RUST_RECEIPT_PLANS="node.$proof"
         if [[ $proof == agent_rekey ]]; then
             export ORBIT_NODE_AGENT_REKEY_RECIPIENTS
@@ -145,7 +156,7 @@ for i in {1..15}; do
     if curl --noproxy '*' --cacert "$base/cert.pem" -sf -o /dev/null https://127.0.0.2:18443/up; then break; fi
     sleep 1
 done
-if [[ -f $base/target.sh ]]; then
+if [[ -f $base/target.sh && $proof != remove ]]; then
     sudo -n systemctl start orbit-agent.service
 fi
 python3 "$base/observe.py" "$base" "$owner"

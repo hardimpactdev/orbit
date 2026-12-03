@@ -18,7 +18,7 @@ fi
 if [[ ( $proof == agent_rekey || $proof == converge ) && $owner == stock-php ]]; then
     swamp vault create local_encryption orbit-control-inputs --json >"$base/vault.log" 2>&1
 fi
-if [[ ( $proof == update || $proof == agent_rekey || $proof == converge ) && $owner == stock-php ]]; then
+if [[ ( $proof == remove || $proof == update || $proof == agent_rekey || $proof == converge ) && $owner == stock-php ]]; then
     mkdir -p "$SWAMP_HOME"
     cp -a --reflink=auto /home/orbit/.swamp/{deno,deno-cache} "$SWAMP_HOME/"
     export DENO_DIR="$SWAMP_HOME/deno-cache"
@@ -56,6 +56,9 @@ if [[ $proof == add || $proof == base_inventory || $proof == ssh_access_converge
             extensions/behaviors/operations/ansible-input/write.ts --output "$base/ansible-input.bundle.js" >"$base/deno-prime.log" 2>&1
         rm "$base/ansible-input.bundle.js"
     fi
+fi
+if [[ $proof == remove && $owner == stock-php ]]; then
+    cp -a "$base/product/"{extensions,workflows,manifest.yaml} .
 fi
 mkdir -p grants
 cp "$base/grants/"*.yaml grants/
@@ -122,6 +125,7 @@ if [[ -f $base/setup.sh ]]; then
 fi
 if [[ -f $base/target.sh ]]; then
     source "$base/target.sh" setup
+    if [[ -f $base/hub.sh ]]; then source "$base/hub.sh"; fi
 fi
 cat >"$base/sshd.conf" <<SSHD
 ListenAddress $ssh_host

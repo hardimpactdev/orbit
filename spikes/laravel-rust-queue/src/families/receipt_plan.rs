@@ -5,7 +5,7 @@ use super::conn_tasks::environment_restart as restart;
 
 use crate::{
     activity_http::gateway_db,
-    families::node_tool::agent_rekey,
+    families::node_tool::{agent_rekey, remove},
     engine::{self, OpRow, StepRow, WRITER, receipt_bound},
 };
 
@@ -222,6 +222,16 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                     tx.commit().await?;
                     continue;
                 };
+                if row.kind == "node.remove" {
+                    let Some(input) = remove::guard_input(id, step, &spec, &plan, &steps) else {
+                        engine::step_update(&mut tx, step.id,
+                            "status='failed', done_ms=?, error_code='engine.evidence_mismatch'",
+                            vec![json!(now)]).await?;
+                        tx.commit().await?;
+                        continue;
+                    };
+                    spec["input"] = input;
+                }
                 if conn_restart && step.name == "restart" {
                     let guard = restart::guard(&steps)
                         .map_err(|_| engine::fail("conn.restart_guard_missing"))?;

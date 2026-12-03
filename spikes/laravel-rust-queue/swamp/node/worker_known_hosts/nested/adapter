@@ -15,7 +15,7 @@ case "$action" in
         for item in launch.sh runtime.sh seed.php bus.php scope.py observe.py delivery.php tls-front.php workflow.yaml agent-manifest.json agent nats worker proof; do
             ln -s "$bundle/$item" "$base/$item"
         done
-        for item in setup.sh swamp target.sh cli cli-manifest.json digests.php converge-setup.sh stage-converge-bundle.sh; do
+        for item in hub.sh hub.php setup.sh swamp target.sh cli cli-manifest.json digests.php converge-setup.sh stage-converge-bundle.sh; do
             if [[ $item == swamp && -d $bundle/swamp ]]; then
                 ln -s "$bundle/swamp" "$base/product"
             elif [[ -e $bundle/$item ]]; then
@@ -87,7 +87,7 @@ elif (base / "proof").read_text().strip() in {"base_inventory", "ssh_access_conv
               "replay_same_operation", "observations", "signed_orders", "signed_receipts", "terminal_ms")
     if (base / "proof").read_text().strip() == "base_inventory":
         fields += ("verifier_retired_at_terminal",)
-elif (base / "proof").read_text().strip() in {"add", "agent_rekey", "converge"}:
+elif (base / "proof").read_text().strip() in {"add", "agent_rekey", "converge", "remove"}:
     fields = tuple(verdict)
 else:
     fields = ("owner", "status", "http_status", "native_run_id", "native_steps", "native_job", "native_steps_succeeded",

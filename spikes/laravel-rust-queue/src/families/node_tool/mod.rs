@@ -27,15 +27,14 @@ pub(crate) mod converge;
 #[allow(dead_code, reason = "relocation dispatch requires the complete signed manifest")]
 mod role_relocate;
 mod roles;
-#[allow(dead_code, reason = "removal candidate remains private until fleet qualification")]
-mod remove;
+pub(crate) mod remove;
 mod scope;
 pub(crate) mod update;
 pub(crate) mod worker_known_hosts;
 mod worker_known_hosts_runtime;
 
 use scope::Scope;
-pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[add::HANDLER, worker_known_hosts_runtime::HANDLER, update::HANDLER, ssh_operations::HANDLER, agent_rekey::HANDLER, converge::HANDLER];
+pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[add::HANDLER, worker_known_hosts_runtime::HANDLER, update::HANDLER, ssh_operations::HANDLER, agent_rekey::HANDLER, converge::HANDLER, remove::HANDLER];
 
 pub(crate) fn register(routing: &mut Routing) {
     routing.api(|route| {

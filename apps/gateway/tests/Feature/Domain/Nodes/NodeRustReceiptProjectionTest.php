@@ -7,6 +7,7 @@ use App\Domain\Nodes\NodeConvergeResult;
 use App\Domain\Nodes\RustNodeAgentRekey;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
+use App\Domain\Operations\RoutePublicationHolds;
 use App\Infrastructure\Engine\RustReceiptSettlement;
 use App\Models\Node;
 use App\Models\Operation;
@@ -88,4 +89,50 @@ it('uses the stock converge result and retains held digests only after the end c
     'verified' => ['succeeded', null],
     'platform failed' => ['failed', 'verify-platform'],
     'CLI check failed' => ['failed', 'verify-cli-file'],
+]);
+
+it('settles removal through the stock projection and releases its publication hold', function (string $status, bool $timedOut, ?string $error): void {
+    $node = nodeReceiptTarget();
+    $node->update(['status' => 'removing']);
+    $operation = nodeReceiptOutcome($node, 'node.remove', [
+        '_node_removal' => ['node_id' => $node->id, 'name' => $node->name, 'roles' => [], 'route_ids' => []],
+        'intent' => ['node_id' => $node->id, 'name' => $node->name, 'roles' => [],
+            'preserved_on_node' => ['host-side WireGuard'], 'retained_on_node' => ['Orbit management SSH keys']],
+    ], $status, 'verify-departing-dns');
+    $state = $operation->state;
+    $state['engine']['receipt_outcome']['timed_out'] = $timedOut;
+    $operation->forceFill(['state' => $state])->save();
+    $hub = Node::withoutEvents(fn (): Node => Node::query()->forceCreate([
+        'name' => 'receipt-hub', 'status' => 'active', 'platform' => 'linux', 'architecture' => 'x86_64',
+        'wireguard_ip' => '10.44.0.1', 'public_ssh_host' => '10.44.0.1', 'user' => 'orbit',
+    ]));
+    expect(app(RoutePublicationHolds::class)->holdRun($operation, [$hub->id]))->toBeTrue();
+
+    app(RustReceiptSettlement::class)->apply($operation->id);
+    app(RustReceiptSettlement::class)->apply($operation->id);
+
+    $succeeded = $status === 'succeeded';
+    expect($operation->refresh()->status->value)->toBe($status)
+        ->and($operation->error_code)->toBe($error)
+        ->and($operation->lock_key)->toBeNull()
+        ->and(DB::table('route_publication_holds')->where('operation_id', $operation->id)->exists())->toBeFalse()
+        ->and($hub->fresh())->not->toBeNull();
+    if ($succeeded) {
+        expect($node->fresh())->toBeNull()
+            ->and($operation->result)->toBe([
+                'schema_version' => 1, 'node_id' => $node->id, 'name' => $node->name,
+                'removed' => true, 'offline' => true, 'roles_shed' => [],
+                'retained_on_node' => ['host-side WireGuard', 'Orbit management SSH keys'],
+                'follow_up' => 'Discard the Node or clear the reported retained artifacts when it is reachable.',
+            ]);
+
+        return;
+    }
+    expect($node->refresh()->status->value)->toBe('failed')
+        ->and($operation->result)->toBe($error === null ? [] : ['error_code' => $error]);
+})->with([
+    'verified' => ['succeeded', false, null],
+    'failed observation' => ['failed', false, 'operation.native_failed'],
+    'cancelled' => ['cancelled', false, null],
+    'settled timeout' => ['failed', true, 'operation.timed_out'],
 ]);
