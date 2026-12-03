@@ -102,7 +102,8 @@ switch ($action) {
             $require(app(GatewayReleaseRunProjection::class)->workflowInput($operation)['execution_secrets'] === [], 'stock has no GitHub token input');
             $require(is_string($native) && preg_match('/^[a-f0-9-]{36}$/D', $native) === 1 && $steps->isEmpty(), 'stock Swamp owner');
         }
-        echo json_encode(['operation_id' => $id, 'release_record_id' => $record, 'product_run_id' => $native], JSON_THROW_ON_ERROR);
+        $evidence = json_encode(['operation_id' => $id, 'release_record_id' => $record, 'product_run_id' => $native], JSON_THROW_ON_ERROR);
+        $require(file_put_contents("$base/audit.json", $evidence) === strlen($evidence), 'proof audit write');
         break;
     default:
         exit(2);
