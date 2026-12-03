@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Verify cold-boot durability independently of Gateway and route setup.
+set -euo pipefail
+export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+guest=wake-web-$(openssl rand -hex 6)
+node() { sudo -n incus exec nested-app-dev -- incus --project orbit-instances "$@"; }
+
+exec 9>/run/lock/mig-instance-fleet-proof.lock
+flock -w 60 9
+df -P / /srv/inner-pool | awk 'NR > 1 {sub(/%$/, "", $5); if ($5 >= 75) exit 1}'
+
+retire() {
+    local status=$? guests volumes
+    trap - EXIT
+    if [[ $(node config get "$guest" user.orbit.wake-proof 2>/dev/null || :) == "$guest" ]]; then
+        node delete "$guest" --force || status=1
+    fi
+    guests=$(node list -f csv -c n) || status=1
+    volumes=$(node storage volume list orbit-instances -f csv -c tn) || status=1
+    if grep -Fxq "$guest" <<<"$guests" || grep -Fxq "container,$guest" <<<"$volumes"; then
+        status=1
+    fi
+    if (( status == 0 )); then
+        printf '%s\n' '{"web_healthy_after_cold_boot":true,"new_service_invocation":true,"leftovers":0}'
+    fi
+    exit "$status"
+}
+trap retire EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+wait_system() {
+    for _ in {1..60}; do
+        if node exec "$guest" -- systemctl show -p SystemState --value 2>/dev/null | grep -Eq '^(running|degraded)$'; then
+            return
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+check_web() {
+    for _ in {1..30}; do
+        if node exec "$guest" -- /bin/bash -s -- check < "$here/reboot-web" 2>/dev/null; then
+            return
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+node init ubuntu-26.04-instance-stock "$guest" --no-profiles --storage orbit-instances \
+    -c security.idmap.isolated=true -c user.orbit.wake-proof="$guest" >&2
+node start "$guest"
+wait_system
+node exec "$guest" -- /bin/bash -s -- install < "$here/reboot-web" >&2
+check_web
+before=$(node exec "$guest" -- systemctl show orbit-wake-proof-web.service -p InvocationID --value)
+node stop "$guest" --timeout 20
+node start "$guest"
+wait_system
+check_web
+after=$(node exec "$guest" -- systemctl show orbit-wake-proof-web.service -p InvocationID --value)
+[[ -n $before && -n $after && $before != "$after" ]]
