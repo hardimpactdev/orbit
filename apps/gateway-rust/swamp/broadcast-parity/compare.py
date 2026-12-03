@@ -53,6 +53,10 @@ def capture(path):
         data = payload["data"]
         identifier = payload["id"]
         request = None
+        if channel != "private-orbit":
+            assert event == "operation.updated" and identifier in ids and channel == f"private-operation.{identifier}", (
+                path, "unexpected private Operation frame", frame
+            )
         if event.startswith("operation.") and identifier in ids:
             operation = ids[identifier]
             allocated_id = operation
@@ -60,7 +64,6 @@ def capture(path):
                 assert channel == "private-orbit", frame
                 request = admissions[identifier]
             elif channel != "private-orbit":
-                assert channel == f"private-operation.{identifier}", frame
                 channel = f"private-operation.{operation}"
             if data["target_type"] == "firewall_rule":
                 assert data["target_id"] == operation_rules[identifier], frame
