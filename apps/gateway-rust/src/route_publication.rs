@@ -9,6 +9,7 @@ pub mod certificates;
 pub mod checkout;
 pub mod contributions;
 pub mod dns;
+pub(crate) mod php_pools;
 pub mod topology;
 pub mod withdrawal;
 

@@ -3,7 +3,10 @@
 use laravel::db::AnyTransaction;
 use sha2::{Digest, Sha256};
 
-use super::caddy::{RouteSite, WebSocketAttachment};
+use super::{
+    caddy::{RouteSite, WebSocketAttachment},
+    php_pools::Pool,
+};
 use crate::route_engine::{invalid, valid_domain};
 
 #[derive(laravel::db::FromRow)]
@@ -68,6 +71,9 @@ struct ProductionCheckout {
     web_root: Option<String>,
     php_version: Option<String>,
     php_socket: Option<String>,
+    production_user: Option<String>,
+    production_home: String,
+    project_slug: String,
     has_unselected_clone: bool,
     vite_port: Option<i64>,
     websocket_key: Option<String>,
@@ -83,6 +89,7 @@ async fn production(
         "select r.id as route,i.id as instance,i.node_id as node,r.domain,
             i.production_home||'/current' as path,coalesce(i.root,p.root) as root,r.web_root,
             i.selected_php_version as php_version,i.production_php_socket as php_socket,
+            i.production_user,i.production_home,p.slug as project_slug,
             i.clone_candidate_id is not null and i.production_release is null as has_unselected_clone,
             i.vite_port,app.key as websocket_key,app.app_id as websocket_id
          from routes r join route_targets t on t.route_id=r.id
@@ -121,6 +128,13 @@ async fn production(
                 return Err(invalid("caddy.input_invalid"));
             }
             site.php_socket = Some(socket);
+            site.shared_php = None;
+        } else if let Some(pool) = &mut site.shared_php {
+            pool.production_account = Some((
+                row.production_user
+                    .unwrap_or_else(|| format!("orbit-{}", row.project_slug)),
+                row.production_home,
+            ));
         }
         Ok(site)
     })
@@ -196,7 +210,7 @@ fn material(row: Checkout) -> laravel::Result<RouteSite> {
         ))[..8]
             .to_owned()
     });
-    let php_socket = row.php_version.map(|_| {
+    let php_socket = row.php_version.as_ref().map(|_| {
         let suffix = pool_suffix.map_or_else(String::new, |suffix| format!("-{suffix}"));
         format!("/run/php/orbit-{scope}{suffix}.sock")
     });
@@ -216,6 +230,10 @@ fn material(row: Checkout) -> laravel::Result<RouteSite> {
         document_root: served_root.to_owned(),
         certificate_scope: row.web_root.map(|_| format!("route-{}", row.route)),
         php_socket,
+        shared_php: row.php_version.map(|version| Pool {
+            version,
+            production_account: None,
+        }),
         vite_port: row
             .vite_port
             .map(u16::try_from)
@@ -226,7 +244,7 @@ fn material(row: Checkout) -> laravel::Result<RouteSite> {
     })
 }
 
-fn application_directory(root: &str) -> &str {
+pub(super) fn application_directory(root: &str) -> &str {
     match root {
         "public" | "." => "",
         _ => root.strip_suffix("/public").unwrap_or(root),
@@ -320,8 +338,11 @@ mod tests {
 
             for sql in [
                 "alter table instances add column production_home text",
+                "alter table instances add column production_user text",
                 "alter table instances add column production_php_socket text",
                 "alter table instances add column production_release text",
+                "alter table projects add column slug text",
+                "update projects set slug='fixture'",
                 "update instances set production_home='/srv/production/app',production_php_socket='/run/php/production.sock' where id=4",
                 "update node_roles set role='app-prod' where node_id=2",
             ] {
@@ -331,6 +352,7 @@ mod tests {
             assert_eq!(prod[0].production_instance_id, Some(4));
             assert_eq!(prod[0].checkout_path, "/srv/production/app/current");
             assert_eq!(prod[0].php_socket.as_deref(), Some("/run/php/production.sock"));
+            assert!(prod[0].shared_php.is_none());
             tx.query("update routes set transition_node_id=9 where id=6").statement().await?;
             assert!(crate::route_publication::catalog_routes::capture(&mut tx, 2).await.is_err());
             Ok(())

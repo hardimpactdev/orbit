@@ -8,6 +8,7 @@ use std::{
 use crate::route_publication::{
     caddy::RouteSite,
     catalog::{Config, StoredCatalog},
+    dns, php_pools,
 };
 use laravel::db::AnyTransaction;
 use serde_json::{Map, Value, json};
@@ -34,10 +35,10 @@ pub(crate) async fn capture_caddy_and_policy(
     let mut nodes = BTreeMap::new();
     for publication in &mut capture.publications {
         let id = publication["node_id"].as_i64().ok_or_else(invalid)?;
-        let address = tx
-            .query("select lan_ip from nodes where id=?")
+        let (address, user) = tx
+            .query("select lan_ip,user from nodes where id=?")
             .bind(id)
-            .scalar::<Option<String>>()
+            .select_one_as::<(Option<String>, String)>()
             .await?
             .ok_or_else(invalid)?;
         let address = address
@@ -48,14 +49,63 @@ pub(crate) async fn capture_caddy_and_policy(
             .map_err(|_| invalid())?;
         nodes.insert(id, address);
         let catalog = StoredCatalog::capture_withdrawal(tx, id, config, removing).await?;
+        publication["before"]["php"] = php_pools::render(&user, &catalog.before)?;
+        let after_pools = php_pools::render(&user, &catalog.after)?;
         publication["before"]["caddy"] = catalog.before_caddy;
         for phase in ["prepared", "withdrawn", "after"] {
             publication[phase]["caddy"] = catalog.after_caddy.clone();
+            publication[phase]["php"] = after_pools.clone();
         }
         before.extend(catalog.before);
         after.extend(catalog.after);
     }
     stage_policy(capture, &nodes, &before, &after)
+}
+
+/// Render private DNS for the whole fleet, using the worker's extension
+/// hostname contributions for both sides.
+#[allow(dead_code, reason = "Used by native Instance removal capture")]
+pub(crate) async fn capture_dns(
+    tx: &mut AnyTransaction<'_>,
+    capture: &mut Capture,
+    removing: &BTreeSet<i64>,
+    before: &[dns::Site<'_>],
+    after: &[dns::Site<'_>],
+    request: &str,
+    caller: i64,
+) -> laravel::Result<()> {
+    let participants = tx
+        .query(
+            "select n.id from nodes n where n.status='active' and exists(
+        select 1 from node_roles r where r.node_id=n.id and r.role='vpn' and r.status='active')",
+        )
+        .select_as::<(i64,)>()
+        .await?
+        .into_iter()
+        .map(|(node,)| node)
+        .collect::<BTreeSet<_>>();
+    if participants.is_empty() {
+        return Ok(());
+    }
+    let contributions = crate::credential_admission::dns_contributions(request, caller).await?;
+    let before = dns::capture(tx, before, &contributions).await?;
+    let after = dns::capture_excluding(tx, after, &contributions, removing).await?;
+    let for_node = |node: i64, data: &dns::Publication| {
+        json!({
+            "node_id":node,"records":data.records,"catalog":data.catalog,
+            "digest":data.digest,"retired":data.retired,
+        })
+    };
+    for publication in &mut capture.publications {
+        let id = publication["node_id"].as_i64().ok_or_else(invalid)?;
+        if participants.contains(&id) {
+            publication["before"]["dns"] = for_node(id, &before);
+            for phase in ["prepared", "withdrawn", "after"] {
+                publication[phase]["dns"] = for_node(id, &after);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Compute Node-wide policy from both catalogs. Other Routes can own the same
