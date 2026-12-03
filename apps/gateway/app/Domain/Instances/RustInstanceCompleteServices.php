@@ -9,6 +9,7 @@ use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Operation;
 use App\Support\ValidatedData;
+use Illuminate\Support\Facades\Log;
 
 /**
  * Captures the bounded Complete lane for a current app account, a prepared Node store and one non-Node Process.
@@ -40,32 +41,38 @@ final readonly class RustInstanceCompleteServices
      */
     public function qualify(Instance $instance, InstanceRuntime $runtime, Operation $create, array $input, ?string $caller): ?array
     {
+        if (! in_array('instance.complete', config()->array('orbit.rust_receipt_plans'), true)) {
+            return null;
+        }
         $node = $runtime->node_id;
         $deadline = hrtime(true) / 1e9 + 5;
         $read = fn (array $requests): ?array => $this->receipts->read($node, $requests, $deadline);
         $plan = ValidatedData::object($input['direct_provisioning']);
         $container = ValidatedData::object($plan['container']);
         $processes = $container['processes'] ?? [];
-        if (! in_array('instance.complete', config()->array('orbit.rust_receipt_plans'), true)
-            || $caller !== 'node:'.$node || $instance->name === 'default' || $instance->task_workspace_owner_id !== null
+        if ($caller !== 'node:'.$node || $instance->name === 'default' || $instance->task_workspace_owner_id !== null
             || $create->node_id !== $node || $instance->node_id !== $node || ! $instance->placedOnAppDev()
             || $runtime->power_state !== InstanceRuntimePowerState::Running || $runtime->incus_project !== 'orbit-instances'
             || $runtime->container_name !== 'instance-'.$instance->id || $runtime->fleet_start_pending || NestedFleetIntent::cloneKeepsFleet($instance, $runtime)
             || $input['route_id'] !== null || isset($input['route_create']) || isset($create->state['conn_launch_owner'])
             || $instance->routes()->exists() || ($plan['database'] ?? null) !== null || ($plan['server_database'] ?? null) !== null
             || ($plan['server_valkey'] ?? null) !== null
-            || $create->status->value !== 'succeeded' || ($create->state['swamp_run_id'] ?? null) !== 'engine-'.$create->id
-            || ($create->result['services'] ?? null) === 'seed' || ($container['units'] ?? null) !== []
+            || $create->status->value !== 'succeeded' || ($create->state['swamp_run_id'] ?? null) !== 'engine-'.$create->id) {
+            return $this->refused('handover');
+        }
+        if (($create->result['services'] ?? null) === 'seed' || ($container['units'] ?? null) !== []
             || ($container['web_config'] ?? null) !== null
             || ($container['php'] ?? null) !== null || ($container['php_cli_ini'] ?? null) !== null
             || ($container['workspace_ids'] ?? null) !== ['group' => InstanceHostIntent::AppGid, 'writer' => InstanceHostIntent::AppUid]
             || ! is_array($processes) || count($processes) !== 1 || ! is_array($process = $processes[0] ?? null)
-            || ! $this->supportedProcess($process) || ! self::path($workspace = $container['workspace'] ?? null)
-            || ! $this->receipts->available('instance.complete', $node,
-                ['account.read', 'file.ensure', 'file.read', 'file.stat', 'git.config.read', 'systemd.manager.ensure', 'systemd.unit.ensure', 'systemd.unit.read'],
-                ['file.read.guest_entries', 'file.stat.guest_metadata', 'file.ensure.guest_metadata', 'systemd.manager.ensure_force_at',
-                    'systemd.unit.strict', 'systemd.unit.ensure_at', 'systemd.unit.read_at'])) {
-            return null;
+            || ! $this->supportedProcess($process) || ! self::path($workspace = $container['workspace'] ?? null)) {
+            return $this->refused('captured-services');
+        }
+        if (! $this->receipts->available('instance.complete', $node,
+            ['account.read', 'file.ensure', 'file.read', 'file.stat', 'git.config.read', 'systemd.manager.ensure', 'systemd.unit.ensure', 'systemd.unit.read'],
+            ['file.read.guest_entries', 'file.stat.guest_metadata', 'file.ensure.guest_metadata', 'systemd.manager.ensure_force_at',
+                'systemd.unit.strict', 'systemd.unit.ensure_at', 'systemd.unit.read_at'])) {
+            return $this->refused('capabilities');
         }
         $at = ['instance' => ['project' => $runtime->incus_project, 'name' => $runtime->container_name]];
         $unit = ValidatedData::string($process['name']);
@@ -88,21 +95,30 @@ final readonly class RustInstanceCompleteServices
             'runtime' => $this->entries($at, self::Runtime),
         ];
         $observed = $read($requests);
-        if ($observed === null || ! $this->currentAccount($observed)
-            || ($observed['nested']['state'] ?? null) !== 'absent'
-            || ($observed['git']['present'] ?? null) !== true
+        if ($observed === null) {
+            return $this->refused('initial-reads');
+        }
+        if (! $this->currentAccount($observed) || ($observed['nested']['state'] ?? null) !== 'absent') {
+            return $this->refused('app-account');
+        }
+        if (
+            ($observed['git']['present'] ?? null) !== true
             || ($observed['php-cli']['state'] ?? null) !== 'absent'
             || ($observed['unit']['state'] ?? null) !== 'absent'
             || ! is_string($mark = $this->content($observed['mark']))
             || data_get(json_decode($mark, true), 'instance_id') !== $input['instance_id']
-            || ! is_string($markDigest = $observed['mark']['sha256'] ?? null)
-            || ! $this->preparedStore($read, $at, $observed)
-            || ! $this->currentUnits($read, $at, $observed)) {
-            return null;
+            || ! is_string($markDigest = $observed['mark']['sha256'] ?? null)) {
+            return $this->refused('checkout-or-files');
+        }
+        if (! $this->preparedStore($read, $at, $observed)) {
+            return $this->refused('node-store');
+        }
+        if (! $this->currentUnits($read, $at, $observed)) {
+            return $this->refused('existing-units');
         }
         $workspaceChanges = $this->workspace($read, $at, ValidatedData::string($workspace));
         if ($workspaceChanges === null) {
-            return null;
+            return $this->refused('workspace-inventory');
         }
         $helper = ValidatedData::string(data_get(app(CloneStage::class)->payload($container, 'orbit'), 'bundle.node'));
         $owner = ['uid' => 0, 'gid' => 0, 'mode' => '0644'];
@@ -122,6 +138,13 @@ final readonly class RustInstanceCompleteServices
             'check-git' => ['action' => 'git.config.read', 'input' => $requests['git'][1], 'expect' => ['present' => true]],
             'check-unit' => ['action' => 'systemd.unit.read', 'input' => $unitRequest, 'expect' => ['load_state' => 'loaded', 'active_state' => 'active']],
         ];
+    }
+
+    private function refused(string $check): null
+    {
+        Log::debug('complete.scope.refused.'.$check);
+
+        return null;
     }
 
     /** @param array<mixed> $process */

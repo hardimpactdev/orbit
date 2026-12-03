@@ -95,6 +95,7 @@ cleanup() {
             orbit sh -ec '
                 cd "$1"; if [ -f stage ]; then printf "Stock default stage: "; cat stage; fi
                 if [ -f native-exit ]; then printf "Native retry exit: "; cat native-exit; fi
+                if [ -r consumer.log ]; then grep -oE "complete[.]scope[.]refused[.][a-z-]+" consumer.log | sort -u || :; fi
                 for log in holder.log seed.log php.log swamp.log worker.log token.err create-dispatch.log retry-init.log retry-validate.log retry-run.log retry-history.log retry-dispatch.log native-retry.err; do
                   if [ -r "$log" ]; then
                     grep -oE "SQLSTATE\[[A-Z0-9]+\]|Permission denied|Connection refused|No such file or directory|ErrorException|InvalidArgumentException|no such table|extension asset not found|certificate verify failed|unknown authority|Failed to bind|Address already in use|unsupported worker|[A-Za-z]+Exception|TypeError|[A-Za-z0-9_]+[.]php:[0-9]+|configuration value [a-z_.]+" "$log" | sort -u || :
@@ -352,7 +353,35 @@ if [[ $mode == clone || $mode == r5-* || $mode == composed-* || $mode == finaliz
         node incus exec "$guest" --project orbit-instances -- systemctl is-enabled --quiet "$unit"
         actual=$(node incus exec "$guest" --project orbit-instances -- sha256sum "/etc/systemd/system/$unit" | cut -d " " -f1)
         [[ $actual == "$(jq -er .unit_sha256 <<<"$composed")" ]]
-        composed=$(jq -ce --arg run "$native_run" '. + {proof_run_id:$run,unit_matches_and_runs:true,original_t3_live:true}' <<<"$composed")
+        node incus exec "$guest" --project orbit-instances -- python3 -c '
+import os
+import re
+import stat
+from pathlib import Path
+
+workspace = Path("/srv/workspace")
+for root, dirs, files in os.walk(workspace):
+    for path in [Path(root), *(Path(root) / name for name in files + dirs)]:
+        info = path.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            assert info.st_mode & 0o70 == 0o70
+        elif stat.S_ISREG(info.st_mode):
+            assert info.st_mode & 0o60 == 0o60
+        if stat.S_ISDIR(info.st_mode) or info.st_nlink == 1:
+            assert info.st_uid != 33
+
+shared = Path("/opt/orbit-runtime/current/vite-plus-home/js_runtime/node")
+store = Path("/var/lib/orbit/vite-plus-home/js_runtime")
+private = store / "node"
+assert store.is_dir() and not store.is_symlink() and private.is_dir() and not private.is_symlink()
+for version in shared.iterdir():
+    if re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+", version.name) and (version / "bin/node").is_file():
+        local = private / version.name
+        assert local.is_dir() and not local.is_symlink()
+'
+        composed=$(jq -ce --arg run "$native_run" '
+            . + {proof_run_id:$run,unit_matches_and_runs:true,original_t3_live:true,workspace_rights:true,prepared_store:true}
+        ' <<<"$composed")
         exit
     fi
     run_phase clone >&2
