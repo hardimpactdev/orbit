@@ -41,6 +41,16 @@ pub(super) async fn rollback(
     headers: HeaderMap,
     bytes: Bytes,
 ) -> Response {
+    if !super::release_layout::is_id(&release) {
+        let id = request_id(&headers);
+        let (status, body, _) = error(
+            StatusCode::NOT_FOUND,
+            "http.404",
+            "Resource not found.",
+            json!({}),
+        );
+        return crate::activity_http::respond(status, &id, body);
+    }
     handle(peer, uri, headers, bytes, Some(release)).await
 }
 

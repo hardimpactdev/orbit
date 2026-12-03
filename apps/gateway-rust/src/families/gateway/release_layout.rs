@@ -37,7 +37,7 @@ pub(super) enum RollbackError {
 
 impl Inventory {
     pub(super) fn rollback_commit(&self, id: &str) -> Result<&str, RollbackError> {
-        if !is_hex(id, 12) {
+        if !is_id(id) {
             return Err(RollbackError::InvalidId);
         }
 
@@ -152,6 +152,10 @@ impl Layout {
             Err(error) => Err(error.into()),
         }
     }
+}
+
+pub(super) fn is_id(value: &str) -> bool {
+    is_hex(value, 12)
 }
 
 pub(super) fn is_sha(value: &str) -> bool {
