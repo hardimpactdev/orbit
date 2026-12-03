@@ -7,13 +7,14 @@ vaults: [orbit-control-inputs]
 inputs:
   type: object
   additionalProperties: false
-  required: [operation_id, node_id, kind, worktree, repository_commit, account, ssh_execution, script, timeout_seconds]
+  required: [operation_id, node_id, kind, worktree, repository_commit, branch, account, ssh_execution, script, timeout_seconds]
   properties:
     operation_id: {type: string, pattern: '^[1-9][0-9]{0,18}$'}
     node_id: {type: string, pattern: '^[1-9][0-9]{0,18}$'}
     kind: {type: string, enum: [instance.deploy]}
     worktree: {type: string, pattern: '^/[^\r\n]+$', maxLength: 4096}
     repository_commit: {type: string, pattern: '^[a-f0-9]{40}$'}
+    branch: {type: string, minLength: 1, maxLength: 240}
     timeout_seconds: {type: integer, minimum: 1, maximum: 5400}
     account:
       type: object
@@ -31,7 +32,7 @@ inputs:
       required: [vault, key]
       properties:
         vault: {type: string, enum: [orbit-control-inputs]}
-        key: {type: string, pattern: '^instance-deploy-operation-[1-9][0-9]{0,18}-step-0$'}
+        key: {type: string, pattern: '^development-deploy-operation-[1-9][0-9]{0,18}-step-0$'}
 jobs:
 - name: project-script
   labels: {role: swamp}
@@ -41,7 +42,7 @@ jobs:
       type: assert
       severity: high
       message: The private script must belong to this deployment.
-      expr: 'inputs.script.key == "instance-deploy-operation-" + inputs.operation_id + "-step-0"'
+      expr: 'inputs.script.key == "development-deploy-operation-" + inputs.operation_id + "-step-0"'
   - name: run-script
     writes: true
     dependsOn: [{step: check-script-owner, condition: {type: succeeded}}]
@@ -74,7 +75,7 @@ jobs:
           set -eu
           exec 2>/dev/null
           umask 077
-          worktree=$1 commit=$2 account=$3 uid=$4 gid=$5 home=$6 operation=$7 budget=$8
+          worktree=$1 commit=$2 account=$3 uid=$4 gid=$5 home=$6 operation=$7 budget=$8 branch=$9
           [[ $(/usr/bin/id -u) == "$uid" && $(/usr/bin/id -g) == "$gid" ]]
           [[ $(/usr/bin/id -un) == "$account" ]]
           IFS=: read -r name _ owned_uid owned_gid _ owned_home _ < <(/usr/bin/getent passwd "$account")
@@ -96,6 +97,8 @@ jobs:
           }
           [[ $(git_read rev-parse --show-toplevel) == "$worktree" ]]
           [[ $(git_read rev-parse --verify HEAD) == "$commit" ]]
+          git_read check-ref-format "refs/heads/$branch"
+          [[ $(git_read symbolic-ref --quiet HEAD) == "refs/heads/$branch" ]]
           gitdir=$(git_read rev-parse --absolute-git-dir)
           claims="$gitdir/orbit-deploy-script"
           [[ ! -L $claims ]]
@@ -138,3 +141,4 @@ jobs:
         - ${{ inputs.account.home }}
         - ${{ inputs.operation_id }}
         - ${{ string(inputs.timeout_seconds) }}
+        - ${{ inputs.branch }}
