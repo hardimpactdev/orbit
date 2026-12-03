@@ -38,7 +38,7 @@ pub(crate) async fn qualify(
         .select_one_as::<Project>()
         .await?
     else {
-        return Ok(Some(super::super::missing()));
+        return Ok(Some(super::missing()));
     };
     if let Some(refusal) = source(&project)? {
         return Ok(Some(refusal));
@@ -47,7 +47,7 @@ pub(crate) async fn qualify(
         exists(select 1 from node_roles r where r.node_id = n.id and r.role = 'app-prod' and r.status = 'active') as production,
         exists(select 1 from node_roles r where r.node_id = n.id and r.role = 'app-dev' and r.status = 'active') as development
         from nodes n where id = ?").bind(node).select_one_as::<Placement>().await? else {
-        return Ok(Some(super::super::missing()));
+        return Ok(Some(super::missing()));
     };
     if let Some(refusal) = placement_refusal(&placement) {
         return Ok(Some(refusal));
@@ -248,7 +248,7 @@ pub(crate) fn instance_recipe() -> laravel::Result<Value> {
         )?)?
     } else {
         serde_json::from_str::<Value>(include_str!(
-            "../../../../../../../gateway/resources/machine-software/core.yaml"
+            "../../../../../../gateway/resources/machine-software/core.yaml"
         ))?
     };
     Ok(recipe["instances"].clone())

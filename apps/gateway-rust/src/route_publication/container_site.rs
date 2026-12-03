@@ -138,7 +138,10 @@ mod tests {
             checked_vite_port(&[json!({"preset":"vp-dev"})], Some(5174), None)?,
             Some(5174)
         );
-        assert_eq!(checked_vite_port(&[json!({"preset":"vite"})], None, None)?, None);
+        assert_eq!(
+            checked_vite_port(&[json!({"preset":"vite"})], None, None)?,
+            None
+        );
         assert!(checked_vite_port(&[json!({"preset":"vp-dev"})], Some(8080), None).is_err());
         assert!(
             checked_vite_port(

@@ -10,7 +10,7 @@ use crate::{
     public_http::{accepted_operation, replay_operation_answer},
 };
 
-use super::launch::development_unit;
+use super::development_unit;
 
 const KIND: &str = "instance.complete";
 

@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     activity_http::{Answer, error},
-    families::conn_tasks::conn::public::launch::readiness::instance_recipe,
+    families::conn_tasks::conn::public::readiness::instance_recipe,
 };
 
 const WORKSPACE: &str = "/srv/workspace";
