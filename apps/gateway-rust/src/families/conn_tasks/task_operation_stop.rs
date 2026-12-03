@@ -12,13 +12,53 @@ use crate::{
     engine,
 };
 
+// Operations with native or engine work on a Task group. Old Pi-loop kinds
+// remain visible as history but do not participate in TaskOperations::holders.
+const HOLDERS: &str = "('tasks.provision','tasks.maintenance_finish','tasks.sync','tasks.publish',
+    'tasks.check','tasks.copy_turn','tasks.dependency_merge','tasks.pr_ready','tasks.pr_merge',
+    'proof.command','proof.verify')";
+
+/// Quiesce existing work before cancellation or completion. A group ending
+/// asks timed-out native runs to stop before checking the live holder.
+pub async fn stop_open(group: i64, subtask: Option<i64>) -> laravel::Result<Option<Answer>> {
+    let store = gateway_db()?;
+    if subtask.is_none() {
+        let timed_out = store
+            .query(laravel::db::sqlx::AssertSqlSafe(format!(
+                "select id from operations where target_type='task_group' and target_id=?
+                 and kind in {HOLDERS} and status='failed' and error_code='operation.timed_out'
+                 order by id"
+            )))
+            .bind(group)
+            .select_as::<(i64,)>()
+            .await?;
+        for (id,) in timed_out {
+            if let Some(refusal) = stop(id, group, None).await? {
+                return Ok(Some(refusal));
+            }
+        }
+    }
+
+    let holder = store
+        .query(laravel::db::sqlx::AssertSqlSafe(format!(
+            "select id from operations where target_type='task_group' and target_id=?
+             and kind in {HOLDERS} and status in ('queued','running','waiting')
+             and (? is null or json_extract(input,'$.subtask')=?) order by id limit 1"
+        )))
+        .bind(group)
+        .bind(subtask)
+        .bind(subtask)
+        .scalar::<i64>()
+        .await?;
+    match holder {
+        Some(id) => stop(id, group, subtask).await,
+        None => Ok(None),
+    }
+}
+
 /// Called by credential-worker admission with no SQLite writer held. A live
 /// holder must confirm its end before the caller can admit a conflicting write.
-pub async fn stop(
-    operation: i64,
-    group: i64,
-    subtask: Option<i64>,
-) -> laravel::Result<Option<Answer>> {
+async fn stop(operation: i64, group: i64, subtask: Option<i64>) -> laravel::Result<Option<Answer>> {
     let store = gateway_db()?;
     let Some((status, rust)) = store.query(
         "select status, coalesce(json_extract(state,'$.engine.owner')='rust', 0) as rust
@@ -185,16 +225,24 @@ mod tests {
             ] {
                 db.query(sql).statement().await?;
             }
+            db.query("insert into operations(id,kind,target_type,target_id,status,sequence,input,state)
+                      values (1,'tasks.prep','task_group',2,'queued',1,'{}','{}')")
+                .statement().await?;
             db.query("insert into operations(id,kind,target_type,target_id,status,sequence,input,state,lock_key)
-                      values (1,'tasks.pr_ready','task_group',2,'queued',1,?,?,'task_group:2')")
-                .bind(json!({"group_id":2,"repository":"owner/repo","pr_number":3,
+                      values (2,'tasks.pr_ready','task_group',2,'queued',1,?,?,'task_group:2')")
+                .bind(json!({"group_id":2,"subtask":3,"repository":"owner/repo","pr_number":3,
                     "head_sha":"a".repeat(40),"mode":"automatic"}).to_string())
-                .bind(json!({"swamp_run_id":"engine-1", "engine":{"owner":"rust","local_plan":"tasks.pr_ready.r1",
+                .bind(json!({"swamp_run_id":"engine-2", "engine":{"owner":"rust","local_plan":"tasks.pr_ready.r1",
                     "start_pending":true,"base_ref":"main","deadline_ms":engine::now_ms()+60_000}}).to_string())
                 .statement().await?;
-            assert!(stop(1, 2, None).await?.is_none());
-            assert_eq!(db.query("select status from operations where id=1 and cancel_requested_at is not null and lock_key is null")
+            assert!(stop_open(2, Some(99)).await?.is_none());
+            assert_eq!(db.query("select count(*) from operations where cancel_requested_at is not null")
+                .scalar::<i64>().await?, Some(0));
+            assert!(stop_open(2, None).await?.is_none());
+            assert_eq!(db.query("select status from operations where id=2 and cancel_requested_at is not null and lock_key is null")
                 .scalar::<String>().await?.as_deref(), Some("cancelled"));
+            assert_eq!(db.query("select cancel_requested_at is null from operations where id=1")
+                .scalar::<bool>().await?, Some(true));
             Ok(())
         }).await
     }

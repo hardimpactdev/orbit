@@ -3,10 +3,64 @@
 //! evidence before entry. The existing terminal projection follows the child receipt
 //! through result.destroy_operation_id.
 
-use laravel::db::AnyTransaction;
+use laravel::{axum::http::StatusCode, db::AnyTransaction};
 use serde_json::{Value, json};
 
+use crate::activity_http::{Answer, error};
+
 use super::instance_admission::{CopyOwner, InstanceAdmission, destroy_copy};
+
+pub fn discard_requested(body: &[u8]) -> Result<bool, Answer> {
+    let fields = crate::public_http::strict_body(body, &["discard"], true)?;
+    match fields.get("discard") {
+        None => Ok(false),
+        Some(Value::Bool(discard)) => Ok(*discard),
+        _ => Err(error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+            "The request data is invalid.",
+            json!({"discard":["The discard field must be true or false."]}),
+        )),
+    }
+}
+
+/// Evaluate the saved workspace read before asking any holder to stop.
+pub fn refuse_discard(workspace: &Value, discard: bool) -> Option<Answer> {
+    if discard || workspace["state"] == "clean" {
+        return None;
+    }
+    if workspace["state"] == "dirty" {
+        const KEYS: &[&str] = &[
+            "head",
+            "commits",
+            "unpushed",
+            "work",
+            "uncommitted",
+            "modified",
+            "untracked",
+            "stashes",
+        ];
+        let details = workspace
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(key, _)| KEYS.contains(&key.as_str()))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect::<serde_json::Map<_, _>>();
+        return Some(error(
+            StatusCode::CONFLICT,
+            "tasks.copy_unpublished_work",
+            "The task copy holds work that is not on the default branch or origin; publish it, run task:sync to read it again, or cancel with discard to destroy it.",
+            Value::Object(details),
+        ));
+    }
+    Some(error(
+        StatusCode::CONFLICT,
+        "tasks.copy_workspace_unknown",
+        "The task copy's workspace cannot be read; cancel with discard to destroy it unread.",
+        json!({"reason":workspace["reason"]}),
+    ))
+}
 
 pub struct CopyCancellation<'a> {
     pub owner: CopyOwner,
@@ -164,5 +218,48 @@ impl CopyCancellation<'_> {
             operation: id,
             destroy,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discard_requires_a_literal_boolean_in_the_public_body() {
+        for body in [b"".as_slice(), b"[]", b"{}", br#"{"discard":false}"#] {
+            assert!(!discard_requested(body).unwrap());
+        }
+        assert!(discard_requested(br#"{"discard":true}"#).unwrap());
+        for body in [
+            br#"{"discard":"true"}"#.as_slice(),
+            br#"{"discard":1}"#,
+            br#"{"discard":null}"#,
+            br#"{"discard":true,"discard":false}"#,
+            br#"{"scope":"copy"}"#,
+        ] {
+            assert_eq!(
+                discard_requested(body).unwrap_err().0,
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+        }
+    }
+
+    #[test]
+    fn protects_dirty_and_unread_work_without_discard() {
+        let dirty = json!({"state":"dirty","head":"task-2","untracked":3,"read_at":"ignored"});
+        let (_, reply, _) = refuse_discard(&dirty, false).unwrap();
+        assert_eq!(reply["error"]["code"], "tasks.copy_unpublished_work");
+        assert_eq!(
+            reply["error"]["details"],
+            json!({"head":"task-2","untracked":3})
+        );
+        let unknown = json!({"state":"unknown","reason":"stopped"});
+        let (_, reply, _) = refuse_discard(&unknown, false).unwrap();
+        assert_eq!(reply["error"]["code"], "tasks.copy_workspace_unknown");
+        assert_eq!(reply["error"]["details"], json!({"reason":"stopped"}));
+        assert!(refuse_discard(&dirty, true).is_none());
+        assert!(refuse_discard(&unknown, true).is_none());
+        assert!(refuse_discard(&json!({"state":"clean"}), false).is_none());
     }
 }
