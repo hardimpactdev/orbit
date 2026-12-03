@@ -19,7 +19,7 @@ use Orbit\Extensions\Vault\Domain\VaultException;
 use Orbit\Extensions\Vault\Domain\VaultRustResultProjection;
 use Orbit\Extensions\Vault\Domain\VaultSettings;
 
-it('retains the encrypted Vault setup snapshot and lock until the worker confirms cleanup', function (): void {
+it('retains the encrypted Vault setup snapshot and lock until its effects settle', function (OperationStatus $terminal): void {
     $database = tempnam(sys_get_temp_dir(), 'orbit-gateway-test-vault-');
     config(['database.connections.sqlite.database' => $database, 'orbit.rust_vault_cli' => '/bin/true', 'orbit.rust_engine_socket' => '/test/engine.sock']);
     DB::purge('sqlite');
@@ -72,13 +72,24 @@ it('retains the encrypted Vault setup snapshot and lock until the worker confirm
         ->and(Setting::query()->whereKey($snapshot->id)->exists())->toBeTrue()
         ->and(app(VaultSettings::class)->configuration())->toBeNull();
 
-    $state['engine']['vault_effects']['probe-delete'] = $effect;
+    if ($terminal === OperationStatus::Succeeded) {
+        $state['engine']['vault_effects']['probe-delete'] = $effect;
+    } else {
+        $state['engine']['vault_effects'] = ['probe-create' => [...$effect, 'phase' => 'not_applied', 'cipher' => null]];
+        $operation->update(['state' => $state]);
+        expect(fn () => $projection->applyReceipt($operation))->toThrow(VaultException::class, 'The Vault worker has not settled every admitted effect.');
+        $state['engine']['receipt_outcome'] = [
+            'status' => $terminal->value,
+            'error_code' => $terminal === OperationStatus::Failed ? 'vault.setup_failed' : null,
+            'result' => $terminal === OperationStatus::Failed ? ['error_code' => 'vault.setup_failed'] : [],
+        ];
+    }
     $operation->update(['state' => $state]);
     $projection->applyReceipt($operation);
     $projection->applyReceipt($operation);
 
-    expect($operation->refresh()->status)->toBe(OperationStatus::Succeeded)
+    expect($operation->refresh()->status)->toBe($terminal)
         ->and($operation->lock_key)->toBeNull()
-        ->and(app(VaultSettings::class)->configuration()?->collectionId)->toBe('collection-id')
+        ->and(app(VaultSettings::class)->configuration()?->collectionId)->toBe($terminal === OperationStatus::Succeeded ? 'collection-id' : null)
         ->and(Setting::query()->whereKey($snapshot->id)->exists())->toBeFalse();
-});
+})->with([OperationStatus::Succeeded, OperationStatus::Failed, OperationStatus::Cancelled]);

@@ -53,8 +53,14 @@ jobs:
               assert leg["setup"] == "configured" and leg["sync"] == "synced"
               assert leg["probe_leftovers"] == 0 and leg["verified_database_items"] == 1
               assert leg["edited_existing_cipher"] is True and leg["deleted_existing_cipher"] is True
+              assert leg["replaced_trashed_cipher"] is True and leg["adopted_kept_marker"] is True
               assert leg["released"] is True
-              for run in (leg["setup_run"], leg["sync_run"], leg["edit_run"], leg["delete_run"]):
+              if owner == "stock-php":
+                  assert leg["fault_runs"] == []
+              else:
+                  assert set(leg["fault_runs"]) == {"setup", "sync"}
+                  assert all(run.startswith("engine-") for run in leg["fault_runs"].values())
+              for run in (leg["setup_run"], leg["sync_run"], leg["edit_run"], leg["replace_run"], leg["adopt_run"], leg["delete_run"]):
                   if owner == "stock-php":
                       UUID(run)
                   else:

@@ -72,6 +72,19 @@ touch "$DB_DATABASE"
 php artisan migrate --force --no-interaction >"$base/migrate.log" 2>&1
 php "$base/observe.php" "$base" seed >"$base/seed.log" 2>&1
 if [[ $owner == rust ]]; then
+    cat >"$base/bin/bw-fault-fixture" <<'DISPATCH'
+#!/usr/bin/env bash
+set -eu
+base=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+if [[ ${1:-} == create && ${2:-} == item && -f $base/refuse-cipher-create ]]; then
+    rm -- "$base/refuse-cipher-create"
+    touch "$base/cipher-create-refused"
+    exit 1
+fi
+exec "$base/bitwarden/node_modules/.bin/bw" "$@"
+DISPATCH
+    chmod 700 "$base/bin/bw-fault-fixture"
+    export ORBIT_RUST_VAULT_CLI="$base/bin/bw-fault-fixture"
     export ORBIT_NATS_PORT=14222
     php -r '
         require "vendor/autoload.php";

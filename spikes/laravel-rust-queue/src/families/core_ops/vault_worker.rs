@@ -13,7 +13,7 @@ use super::{
 
 static VAULT: Mutex<()> = Mutex::const_new(());
 const DELIVERY_WAIT: Duration = Duration::from_secs(1);
-const WORKER_BUDGET: Duration = Duration::from_secs(90);
+const WORKER_BUDGET: Duration = Duration::from_secs(120);
 
 pub(super) fn for_kind(kind: &str) -> bool {
     matches!(kind, "vault.setup" | "vault.sync")
@@ -102,9 +102,9 @@ impl Run {
 
     fn unresolved(&self) -> bool {
         self.effects().as_object().is_some_and(|effects| {
-            effects
-                .values()
-                .any(|effect| effect["phase"] != "confirmed")
+            effects.values().any(|effect| {
+                !matches!(effect["phase"].as_str(), Some("confirmed" | "not_applied"))
+            })
         })
     }
 
@@ -177,6 +177,19 @@ impl Run {
         )
         .await?;
         Ok(())
+    }
+
+    async fn not_applied(&mut self, name: &str, code: &'static str) -> laravel::Result<Outcome> {
+        self.save(
+            |state| state["engine"]["vault_effects"][name]["phase"] = json!("not_applied"),
+            true,
+        )
+        .await?;
+        self.refusal(code).await
+    }
+
+    async fn refusal(&self, code: &'static str) -> laravel::Result<Outcome> {
+        Ok(Outcome::Refused(self.stop().await?.unwrap_or(code)))
     }
 
     async fn issue_cipher(
@@ -428,35 +441,50 @@ async fn setup(run: &mut Run, session: &Session) -> laravel::Result<Outcome> {
     {
         return Ok(Outcome::Pending);
     }
+    if run.effects()[create]["phase"] == "not_applied" {
+        return run.refusal("vault.setup_failed").await;
+    }
     if run.effects()[create]["phase"] != "confirmed" {
-        let Ok(Some(cipher)) = scope.probe(session, &marker).await else {
-            return Ok(Outcome::Pending);
+        let cipher = match scope.probe(session, &marker).await {
+            Ok(Some(cipher)) => cipher,
+            Ok(None) => return run.not_applied(create, "vault.setup_failed").await,
+            Err(_) => return Ok(Outcome::Pending),
         };
         run.confirm(create, &cipher).await?;
     }
     let cipher = row_text(&run.effects()[create], "cipher")
         .map_err(engine::fail)?
         .to_owned();
+    if run.effects()[delete]["phase"] == "not_applied" {
+        return run.refusal("vault.setup_cleanup_failed").await;
+    }
     if run.effects()[delete]["phase"] != "confirmed" {
-        let observed = match scope.probe(session, &marker).await {
+        let mut observed = match scope.probe(session, &marker).await {
             Ok(observed) => observed,
             Err(_) => return Ok(Outcome::Pending),
         };
-        if run.effects()[delete].is_null() {
-            run.issue(delete, &scope, Some(&cipher), true).await?;
-        }
         if observed.as_deref().is_some_and(|id| id != cipher) {
             return Ok(Outcome::Pending);
         }
-        if observed.is_some() {
-            let _ = session
-                .command(&["delete", "item", &cipher, "--permanent"])
-                .await;
-            if !matches!(scope.probe(session, &marker).await, Ok(None)) {
-                return Ok(Outcome::Pending);
+        if run.effects()[delete].is_null() {
+            run.issue(delete, &scope, Some(&cipher), true).await?;
+            if observed.is_some() {
+                let _ = session
+                    .command(&["delete", "item", &cipher, "--permanent"])
+                    .await;
+                observed = match scope.probe(session, &marker).await {
+                    Ok(observed) => observed,
+                    Err(_) => return Ok(Outcome::Pending),
+                };
             }
         }
-        run.confirm(delete, &cipher).await?;
+        match observed.as_deref() {
+            None => run.confirm(delete, &cipher).await?,
+            Some(id) if id == cipher => {
+                return run.not_applied(delete, "vault.setup_cleanup_failed").await;
+            }
+            Some(_) => return Ok(Outcome::Pending),
+        }
     }
     if let Some(stop) = run.stop().await? {
         return Ok(Outcome::Refused(stop));
@@ -546,6 +574,22 @@ fn sync_record(
     .map_err(|_| "vault.result_invalid")
 }
 
+fn created_record(
+    source: &str,
+    fingerprint: &str,
+    payload: &Value,
+    mut active: Vec<Value>,
+    mut trash: Vec<Value>,
+    ignored: &Value,
+) -> Result<Option<Value>, &'static str> {
+    // Preexisting marker copies are not evidence of delivery. A newly trashed candidate is still ambiguous.
+    if let Some(ignored) = ignored.as_array() {
+        active.retain(|item| !ignored.contains(&item["id"]));
+        trash.retain(|item| !ignored.contains(&item["id"]));
+    }
+    sync_record(source, fingerprint, payload, &active, &trash)
+}
+
 fn source_matches(item: &Value, source: &str) -> bool {
     item["fields"].as_array().is_some_and(|fields| {
         fields
@@ -603,70 +647,64 @@ impl LedgerItem {
     }
 }
 
-async fn sync_delete(
+fn same_revision(effect: &Value, observed: Option<&str>) -> bool {
+    observed.is_some_and(|revision| effect["revision"].as_str() == Some(revision))
+}
+
+async fn delete_cipher(
     run: &mut Run,
     session: &Session,
     scope: &Scope,
-    ledger: Option<&LedgerItem>,
-) -> laravel::Result<Outcome> {
-    if let Some(ledger) = ledger {
-        let delete = "cipher-delete";
-        let read = scope
-            .read_inventory(session, false)
-            .await
-            .and_then(|(active, trash)| {
-                ledger.find(scope, &active, &trash).and_then(|found| {
-                    found
-                        .map(|(item, _)| row_text(item, "revisionDate").map(str::to_owned))
-                        .transpose()
-                })
-            });
-        let observed = match read {
-            Ok(value) => value,
-            Err(code) => return Ok(Outcome::Refused(code)),
-        };
-        if let Some(revision) = observed {
-            if !run.effects()[delete].is_null() {
-                // A repeated event resolves the issued delete by absence, never by blindly issuing a second delete.
-                return Ok(Outcome::Pending);
-            }
-            if !run
-                .issue_cipher(delete, scope, &ledger.cipher, &revision)
-                .await?
-            {
-                return Ok(Outcome::Refused(
-                    run.stop().await?.unwrap_or("operation.cancelled"),
-                ));
-            }
-            let _ = session
-                .command(&["delete", "item", &ledger.cipher, "--permanent"])
-                .await;
-            let Ok((active, trash)) = scope.read_inventory(session, false).await else {
-                return Ok(Outcome::Pending);
-            };
-            if !matches!(ledger.find(scope, &active, &trash), Ok(None)) {
-                return Ok(Outcome::Pending);
-            }
-        }
-        if run.effects()[delete]["phase"] == "issued" {
-            if !ledger.claim_matches(&run.effects()[delete], scope) {
-                return Ok(Outcome::Pending);
-            }
-            run.confirm(delete, &ledger.cipher).await?;
-        }
-    }
-    let verified = SyncVerified {
-        sources: vec![],
-        cipher_ids: vec![],
-        revisions: vec![],
-        fingerprints: vec![],
+    ledger: &LedgerItem,
+) -> laravel::Result<Option<Outcome>> {
+    let name = "cipher-delete";
+    let read = || async {
+        let (active, trash) = scope.read_inventory(session, false).await?;
+        ledger
+            .find(scope, &active, &trash)?
+            .map(|(item, _)| row_text(item, "revisionDate").map(str::to_owned))
+            .transpose()
     };
-    Ok(run.stop().await?.map(Outcome::Refused).unwrap_or_else(|| {
-        verified
-            .project()
-            .map(Outcome::Success)
-            .unwrap_or(Outcome::Refused("vault.result_invalid"))
-    }))
+    let mut revision = match read().await {
+        Ok(revision) => revision,
+        Err(code) => return Ok(Some(Outcome::Refused(code))),
+    };
+    if let Some(current) = &revision
+        && run.effects()[name].is_null()
+    {
+        if !run
+            .issue_cipher(name, scope, &ledger.cipher, current)
+            .await?
+        {
+            return Ok(Some(run.refusal("operation.cancelled").await?));
+        }
+        let _ = session
+            .command(&["delete", "item", &ledger.cipher, "--permanent"])
+            .await;
+        revision = match read().await {
+            Ok(revision) => revision,
+            Err(_) => return Ok(Some(Outcome::Pending)),
+        };
+    }
+    let effect = &run.effects()[name];
+    if effect.is_null() && revision.is_none() {
+        return Ok(None);
+    }
+    if !ledger.claim_matches(effect, scope) {
+        return Ok(Some(Outcome::Pending));
+    }
+    match (effect["phase"].as_str(), revision) {
+        (Some("issued"), None) => {
+            run.confirm(name, &ledger.cipher).await?;
+            Ok(None)
+        }
+        (Some("issued"), Some(revision)) if same_revision(effect, Some(&revision)) => {
+            Ok(Some(run.not_applied(name, "vault.sync_failed").await?))
+        }
+        (Some("not_applied"), _) => Ok(Some(run.refusal("vault.sync_failed").await?)),
+        (Some("confirmed"), None) => Ok(None),
+        _ => Ok(Some(Outcome::Pending)),
+    }
 }
 
 async fn sync_edit(
@@ -676,8 +714,9 @@ async fn sync_edit(
     ledger: &LedgerItem,
     fingerprint: &str,
     payload: &Value,
+    force: bool,
 ) -> laravel::Result<Outcome> {
-    let edit = "cipher-edit";
+    let name = "cipher-edit";
     let read = || async {
         let (active, trash) = scope.read_inventory(session, false).await?;
         match ledger.find(scope, &active, &trash)? {
@@ -685,7 +724,7 @@ async fn sync_edit(
             _ => Err("vault.cipher_missing"),
         }
     };
-    let current = match read().await {
+    let mut current = match read().await {
         Ok(item) => item,
         Err(code) => return Ok(Outcome::Refused(code)),
     };
@@ -700,44 +739,137 @@ async fn sync_edit(
         .ok()
         .flatten()
     };
-    let observed = match verify(&current) {
-        Some(verified) => verified,
-        None if run.effects()[edit].is_null() => {
-            let revision = row_text(&current, "revisionDate").map_err(engine::fail)?;
-            if !run
-                .issue_cipher(edit, scope, &ledger.cipher, revision)
-                .await?
-            {
-                return Ok(Outcome::Refused(
-                    run.stop().await?.unwrap_or("operation.cancelled"),
-                ));
-            }
-            let mut change = payload.clone();
-            change["revisionDate"] = json!(revision);
-            let _ = session
-                .write(&["edit", "item", &ledger.cipher], &change)
-                .await;
-            let Ok(item) = read().await else {
-                return Ok(Outcome::Pending);
-            };
-            let Some(verified) = verify(&item) else {
-                return Ok(Outcome::Pending);
-            };
-            verified
+    if run.effects()[name].is_null() && (force || verify(&current).is_none()) {
+        let revision = row_text(&current, "revisionDate").map_err(engine::fail)?;
+        if !run
+            .issue_cipher(name, scope, &ledger.cipher, revision)
+            .await?
+        {
+            return run.refusal("operation.cancelled").await;
         }
-        None => return Ok(Outcome::Pending),
-    };
-    if run.effects()[edit]["phase"] == "issued" {
-        if !ledger.claim_matches(&run.effects()[edit], scope) {
+        let mut change = payload.clone();
+        change["revisionDate"] = json!(revision);
+        let _ = session
+            .write(&["edit", "item", &ledger.cipher], &change)
+            .await;
+        current = match read().await {
+            Ok(item) => item,
+            Err(_) => return Ok(Outcome::Pending),
+        };
+    }
+    let effect = &run.effects()[name];
+    if effect["phase"] == "not_applied" {
+        return run.refusal("vault.sync_failed").await;
+    }
+    let observed = verify(&current);
+    if effect["phase"] == "issued" {
+        if !ledger.claim_matches(effect, scope) {
             return Ok(Outcome::Pending);
         }
-        run.confirm(edit, &ledger.cipher).await?;
+        if same_revision(effect, current["revisionDate"].as_str()) {
+            return run.not_applied(name, "vault.sync_failed").await;
+        }
+        if observed.is_none() {
+            return Ok(Outcome::Pending);
+        }
+        run.confirm(name, &ledger.cipher).await?;
     }
     Ok(run
         .stop()
         .await?
         .map(Outcome::Refused)
-        .unwrap_or(Outcome::Success(observed)))
+        .or_else(|| observed.map(Outcome::Success))
+        .unwrap_or(Outcome::Pending))
+}
+
+fn adopt_marker(
+    scope: &Scope,
+    source: &str,
+    active: &[Value],
+) -> Result<Option<LedgerItem>, &'static str> {
+    let mut matches = active.iter().filter(|item| source_matches(item, source));
+    let Some(item) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some()
+        || item["type"] != 2
+        || item["organizationId"] != scope.organization_id
+    {
+        return Err("vault.effect_ambiguous");
+    }
+    if item["collectionIds"] != json!([scope.collection_id]) {
+        return Err("vault.item_shared");
+    }
+    LedgerItem::parse(&json!({"source":source,"cipher_id":item["id"]})).map(Some)
+}
+
+async fn sync_create(
+    run: &mut Run,
+    session: &Session,
+    scope: &Scope,
+    source: &str,
+    fingerprint: &str,
+    payload: &Value,
+    before: (&[Value], &[Value]),
+) -> laravel::Result<Outcome> {
+    let name = "cipher-create";
+    if run.effects()[name].is_null() {
+        // With a ledger, other same-source items are user copies. Exclude exactly the IDs present before delivery.
+        let ignored = before
+            .0
+            .iter()
+            .chain(before.1)
+            .filter(|item| source_matches(item, source))
+            .map(|item| row_text(item, "id"))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(engine::fail)?;
+        if !run.save(|state| {
+            state["engine"]["vault_effects"][name] = json!({
+                "phase":"issued","organization":scope.organization_id,"collection":scope.collection_id,
+                "ignored":ignored,
+            });
+        }, false).await? {
+            return run.refusal("operation.cancelled").await;
+        }
+        let _ = session.write(&["create", "item"], payload).await;
+    }
+    let effect = &run.effects()[name];
+    if effect["organization"] != scope.organization_id
+        || effect["collection"] != scope.collection_id
+    {
+        return Ok(Outcome::Pending);
+    }
+    if effect["phase"] == "not_applied" {
+        return run.refusal("vault.sync_failed").await;
+    }
+    let Ok((live, trash)) = scope.inventory(session).await else {
+        return Ok(Outcome::Pending);
+    };
+    let record = match created_record(
+        source,
+        fingerprint,
+        payload,
+        live,
+        trash,
+        &effect["ignored"],
+    ) {
+        Ok(Some(record)) => record,
+        Ok(None) if effect["phase"] == "issued" => {
+            return run.not_applied(name, "vault.sync_failed").await;
+        }
+        _ => return Ok(Outcome::Pending),
+    };
+    if effect["phase"] == "issued" {
+        let cipher = record["data"]["cipher_ids"][0]
+            .as_str()
+            .ok_or_else(invalid)?;
+        run.confirm(name, cipher).await?;
+    }
+    Ok(run
+        .stop()
+        .await?
+        .map(Outcome::Refused)
+        .unwrap_or(Outcome::Success(record)))
 }
 
 async fn sync(run: &mut Run, session: &Session) -> laravel::Result<Outcome> {
@@ -774,49 +906,75 @@ async fn sync(run: &mut Run, session: &Session) -> laravel::Result<Outcome> {
         Err(code) => return Ok(Outcome::Refused(code)),
     };
     let Some((source, fingerprint, payload)) = wanted else {
-        return sync_delete(run, session, &scope, ledger.as_ref()).await;
-    };
-    if let Some(ledger) = ledger {
-        return sync_edit(run, session, &scope, &ledger, &fingerprint, &payload).await;
-    }
-    let create = "cipher-create";
-    let observe = || async {
-        let (live, trash) = scope.inventory(session).await?;
-        sync_record(&source, &fingerprint, &payload, &live, &trash)
-    };
-    let record = match observe().await {
-        Ok(Some(record)) => record,
-        Ok(None) if run.effects()[create].is_null() => {
-            if !run.issue(create, &scope, None, false).await? {
-                return Ok(Outcome::Refused(
-                    run.stop().await?.unwrap_or("operation.cancelled"),
-                ));
-            }
-            let _ = session.write(&["create", "item"], &payload).await;
-            match observe().await {
-                Ok(Some(record)) => record,
-                _ => return Ok(Outcome::Pending),
-            }
+        if let Some(ledger) = &ledger
+            && let Some(outcome) = delete_cipher(run, session, &scope, ledger).await?
+        {
+            return Ok(outcome);
         }
-        Ok(None) => return Ok(Outcome::Pending),
+        let verified = SyncVerified {
+            sources: vec![],
+            cipher_ids: vec![],
+            revisions: vec![],
+            fingerprints: vec![],
+        };
+        return Ok(run.stop().await?.map(Outcome::Refused).unwrap_or_else(|| {
+            verified
+                .project()
+                .map(Outcome::Success)
+                .unwrap_or(Outcome::Refused("vault.result_invalid"))
+        }));
+    };
+    let (active, trash) = match scope.read_inventory(session, ledger.is_none()).await {
+        Ok(inventory) => inventory,
         Err(code) => return Ok(Outcome::Refused(code)),
     };
-    if run.effects()[create]["phase"] == "issued" {
-        if run.effects()[create]["organization"] != scope.organization_id
-            || run.effects()[create]["collection"] != scope.collection_id
-        {
-            return Ok(Outcome::Pending);
-        }
-        let cipher = record["data"]["cipher_ids"][0]
-            .as_str()
-            .ok_or_else(invalid)?;
-        run.confirm(create, cipher).await?;
+    let exposure = &run.effects()["cipher-edit"];
+    if !exposure.is_null() {
+        let saved = LedgerItem::parse(&json!({"source":source,"cipher_id":exposure["cipher"]}))
+            .map_err(engine::fail)?;
+        return sync_edit(run, session, &scope, &saved, &fingerprint, &payload, false).await;
     }
-    Ok(run
-        .stop()
-        .await?
-        .map(Outcome::Refused)
-        .unwrap_or(Outcome::Success(record)))
+    if run.effects()["cipher-create"].is_null() {
+        if let Some(ledger) = &ledger {
+            match ledger.find(&scope, &active, &trash) {
+                Ok(Some((_, false))) if run.effects()["cipher-delete"].is_null() => {
+                    return sync_edit(run, session, &scope, ledger, &fingerprint, &payload, false)
+                        .await;
+                }
+                Ok(Some(_)) => {
+                    if let Some(outcome) = delete_cipher(run, session, &scope, ledger).await? {
+                        return Ok(outcome);
+                    }
+                }
+                Ok(None) if !run.effects()["cipher-delete"].is_null() => {
+                    if let Some(outcome) = delete_cipher(run, session, &scope, ledger).await? {
+                        return Ok(outcome);
+                    }
+                }
+                Ok(None) => {}
+                Err(code) => return Ok(Outcome::Refused(code)),
+            }
+        } else {
+            match adopt_marker(&scope, &source, &active) {
+                Ok(Some(marker)) => {
+                    return sync_edit(run, session, &scope, &marker, &fingerprint, &payload, true)
+                        .await;
+                }
+                Ok(None) => {}
+                Err(code) => return Ok(Outcome::Refused(code)),
+            }
+        }
+    }
+    sync_create(
+        run,
+        session,
+        &scope,
+        &source,
+        &fingerprint,
+        &payload,
+        (&active, &trash),
+    )
+    .await
 }
 
 pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
@@ -980,6 +1138,67 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn only_a_fresh_matching_revision_proves_an_issued_write_did_not_apply() {
+        let issued = json!({"revision":"2026-12-02T20:00:00Z"});
+        assert!(same_revision(&issued, Some("2026-12-02T20:00:00Z")));
+        assert!(!same_revision(&issued, Some("2026-12-02T20:01:00Z")));
+        assert!(!same_revision(&issued, None));
+        assert!(!same_revision(&Value::Null, None));
+    }
+
+    #[test]
+    fn preexisting_marker_copies_prove_no_create_and_new_trashed_markers_are_ambiguous() {
+        let payload = json!({"type":2,"organizationId":"org","collectionIds":["collection"],
+            "name":"current","notes":null,"secureNote":{"type":0},
+            "fields":[{"name":"orbit.source","value":"database:1","type":0}]});
+        let mut old = payload.clone();
+        old["id"] = json!("05b2ba2f-874f-419e-9ac8-a2e41e3cb4d3");
+        old["revisionDate"] = json!("2026-12-02T20:00:00Z");
+        let mut new = old.clone();
+        new["id"] = json!("05b2ba2f-874f-419e-9ac8-a2e41e3cb4d4");
+        let ignored = json!([old["id"]]);
+        let read = |active, trash| {
+            created_record(
+                "database:1",
+                "fingerprint",
+                &payload,
+                active,
+                trash,
+                &ignored,
+            )
+        };
+        assert!(read(vec![old.clone()], vec![]).unwrap().is_none());
+        assert!(read(vec![], vec![old.clone()]).unwrap().is_none());
+        assert!(read(vec![], vec![old.clone(), new.clone()]).is_err());
+        assert_eq!(
+            read(vec![old, new.clone()], vec![]).unwrap().unwrap()["data"]["cipher_ids"],
+            json!([new["id"]])
+        );
+    }
+
+    #[test]
+    fn marker_adoption_requires_one_live_item_in_the_exact_scope() {
+        let scope = Scope {
+            organization_id: "org".into(),
+            organization_name: "Organization".into(),
+            collection_id: "collection".into(),
+            collection_name: "Collection".into(),
+        };
+        let id = "05b2ba2f-874f-419e-9ac8-a2e41e3cb4d3";
+        let mut item = json!({"id":id,"type":2,"organizationId":"org","collectionIds":["collection"],
+            "fields":[{"name":"orbit.source","value":"database:1","type":0}]});
+        let pick = |inventory: &[Value]| adopt_marker(&scope, "database:1", inventory);
+        assert!(pick(&[]).unwrap().is_none());
+        assert_eq!(pick(&[item.clone()]).unwrap().unwrap().cipher, id);
+        assert_eq!(
+            pick(&[item.clone(), item.clone()]).err(),
+            Some("vault.effect_ambiguous")
+        );
+        item["collectionIds"] = json!(["collection", "other"]);
+        assert_eq!(pick(&[item]).err(), Some("vault.item_shared"));
     }
 
     #[tokio::test]

@@ -41,11 +41,12 @@ final readonly class VaultRustResultProjection implements DirectOperationProject
             $result = ValidatedData::object($outcome['result'] ?? []);
             $effects = ValidatedData::object($engine['vault_effects'] ?? []);
             $revision = $this->secrets->protectedRevision($current);
+            $settledPhases = $status === 'succeeded' ? ['confirmed'] : ['confirmed', 'not_applied'];
             if (! RustLocalOperation::owns($current) || ! in_array($status, ['succeeded', 'failed', 'cancelled'], true)
                 || $revision === null || $revision !== ($engine['vault_snapshot'] ?? null)
                 || isset($engine['vault_workspace_until'])
                 || ! is_int($engine['started_ms'] ?? null) || ! is_int($engine['finished_ms'] ?? null)
-                || array_any($effects, static fn (mixed $effect): bool => ! is_array($effect) || ($effect['phase'] ?? null) !== 'confirmed')) {
+                || array_any($effects, static fn (mixed $effect): bool => ! is_array($effect) || ! in_array($effect['phase'] ?? null, $settledPhases, true))) {
                 throw new VaultException('operation.completion_unproven', 'The Vault worker has not settled every admitted effect.', 409);
             }
             if ($status === 'succeeded') {
