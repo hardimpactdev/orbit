@@ -315,9 +315,15 @@ it('declares and grants no vault pattern that nothing writes, and keeps the nest
         ->and($granted)->toContain('^nested-fleet-club-api-key$');
 });
 
-it('names in the registry only workflows and alternates that exist under swamp/workflows', function (): void {
-    // The top-level name of each workflow file; Swamp starts a workflow by it.
-    $names = collect(glob(dirname(base_path(), 2).'/swamp/workflows/*.yaml') ?: [])
+it('names in the registry only shipped workflows and checked-in opt-in providers', function (): void {
+    $root = dirname(base_path(), 2);
+    $shipped = glob($root.'/swamp/workflows/*.yaml') ?: [];
+    $providers = [
+        $root.'/spikes/laravel-rust-queue/swamp/process/install_instance_definitions/operation-instance-register-rust-member.yaml',
+        $root.'/spikes/laravel-rust-queue/swamp/tasks/publish/provider.yaml',
+        $root.'/spikes/laravel-rust-queue/swamp/tasks/dependency_merge/provider.yaml',
+    ];
+    $names = collect([...$shipped, ...$providers])
         ->map(static fn (string $file): ?string => preg_match('/^name: "?([a-z0-9_.-]+)"?$/m', (string) file_get_contents($file), $match) === 1 ? $match[1] : null)->all();
     $named = collect(app(DirectOperation::class)->definitions())->flatMap(static fn (array $definition): array => [$definition['workflow'], ...($definition['alternate_workflows'] ?? [])])->unique();
 
