@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T07:29:11Z",
+  "updated_at": "2026-12-03T07:34:07Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -9,9 +9,9 @@
     "proven_operations": 128,
     "passed_swamp_baselines": 127,
     "active_instances": 1,
-    "running_subagents": 0,
-    "in_progress_families_count": 1,
-    "in_progress_operations_count": 1,
+    "running_subagents": 1,
+    "in_progress_families_count": 0,
+    "in_progress_operations_count": 0,
     "reviewed_families_approved": 28
   },
   "instances": [
@@ -19,14 +19,14 @@
       "name": "mig-core-ops-sabre",
       "instance_id": 4262,
       "branch": "migration/core-ops",
-      "head_sha": "512492051e",
+      "head_sha": "1200819afe",
       "env_id": "c094e895-c59e-4ec0-bf85-76e9dccc4470",
       "thread_id": "orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "21%",
-      "inner_pool_pct": "73%",
+      "inner_pool_pct": "61%",
       "owned_families": [
         "firewall",
         "route",
@@ -36,13 +36,17 @@
         "vault",
         "ai_router"
       ],
-      "active_families": [
-        "metrics"
+      "active_families": [],
+      "active_operations": [],
+      "running_subagents": [
+        {
+          "id": "node:delegated-task:command:mcp:30a1c142-73e9-4b48-a1b0-f3479421c94b:delegate-task:d0a38b26-e855-4fff-98ca-fe4825e5da41",
+          "title": "Recall ZFS collector teardown re-review",
+          "status": "running",
+          "families": [],
+          "operations": []
+        }
       ],
-      "active_operations": [
-        "metrics.disable"
-      ],
-      "running_subagents": [],
       "completed_subagents_count": 13,
       "summary": "also checks systemd load state directly, so it can stop timers as well as services. All 28 focused Pest tests and the Swamp control shape gate passed. The paired run now checks that the timer is inactive and disabled and that all four collector paths are gone."
     },
@@ -143,18 +147,18 @@
       "env_id": "470f4f89-22f1-4e7f-a596-5dc5adb1d69e",
       "thread_id": "orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
       "thread_url": "conn://thread/470f4f89-22f1-4e7f-a596-5dc5adb1d69e/orch-3ab26129-a6b2-4a90-9415-9bf85165939d",
-      "status": "idle",
-      "coordinator_run_status": "completed",
-      "root_disk_pct": "25%",
-      "inner_pool_pct": "61%",
+      "status": "sleeping",
+      "coordinator_run_status": "sleeping",
+      "root_disk_pct": null,
+      "inner_pool_pct": null,
       "owned_families": [
         "instance"
       ],
       "active_families": [],
       "active_operations": [],
       "running_subagents": [],
-      "completed_subagents_count": 3,
-      "summary": "el-rust-queue/ledger/reviews/recall-outage-wait-online.json)  Signed wake can still boot an older, unprepared guest before the mask is installed. On nested guests, the mask also removes the former wait for `eth0` to obtain an address before inner Incus starts."
+      "completed_subagents_count": 0,
+      "summary": ""
     },
     {
       "name": "mig-conn-shark",
@@ -225,27 +229,8 @@
       "summary": ""
     }
   ],
-  "in_progress_families": {
-    "metrics": {
-      "instance": "mig-core-ops-sabre",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
-      "activity": "Coordinator active on migration/core-ops",
-      "status": "running",
-      "updated_at": "2026-12-03T07:29:11Z"
-    }
-  },
-  "in_progress_operations": {
-    "metrics.disable": {
-      "instance": "mig-core-ops-sabre",
-      "family": "metrics",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
-      "activity": "Coordinator active on migration/core-ops",
-      "status": "running",
-      "updated_at": "2026-12-03T07:29:11Z"
-    }
-  },
+  "in_progress_families": {},
+  "in_progress_operations": {},
   "family_reviews": {
     "ai_router": {
       "schema_version": 1,
