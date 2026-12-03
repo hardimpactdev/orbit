@@ -55,7 +55,7 @@ wait_for() {
 }
 stage prepare
 node "$remote/worker-node" prepare >guest.json 2>prepare.log || {
-    grep -oEi "permission denied|not found|does not exist|already exists|failed to|no such file" prepare.log | sort -u >>"$base/gateway-stage" || :
+    grep -oEi "permission denied|not found|does not exist|already exists|failed to|no such file|timed out|operation is busy|unexpected EOF|signal|exit status|connection reset|not running|broken pipe|returned" prepare.log | sort -u >>"$base/gateway-stage" || :
     exit 1
 }
 mkdir -p keys cache home storage/{logs,framework/{cache/data,views,sessions}}
