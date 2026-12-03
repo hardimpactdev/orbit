@@ -28,7 +28,7 @@ class HostAdmission(unittest.TestCase):
         self.worker = self.root / "worker.sock"
 
     def capture(self, action, **fields):
-        kind = {"cli": "fleet.cli_converge", "set": "cluster.router_set"}.get(action, f"fleet.{action}")
+        kind = {"cli": "fleet.cli_converge", "set": "cluster.router_set", "conn_server": "fleet.conn_server_rollout"}.get(action, f"fleet.{action}")
         capture = dict(ok=True, kind=kind, target_type="fleet", target_id=1, node_id=1,
                        lock_key=kind.replace(".", "_") + ":1", input={})
         capture.update(fields)
@@ -36,6 +36,8 @@ class HostAdmission(unittest.TestCase):
 
     def admit(self, action, replay=None):
         operation = {"kind": "fleet", "input": {"action": action, "node_ids": [2]}}
+        if action == "conn_server":
+            operation["input"].update(dry_run=True, scope="nodes", withdraw=False)
         if action == "set":
             operation = {"kind": "cluster_router", "input": {"action": "set", "cluster_id": 7, "node_id": 2}}
         request = {"caller": 1, "request_id": str(uuid.uuid4()), "operation": operation, "replay": replay}
@@ -77,17 +79,17 @@ class HostAdmission(unittest.TestCase):
         self.assertEqual(status, "404")
 
     def test_release_stage_replay_aliases(self):
-        self.capture("cli", stage_key="release-stage", stage_fingerprint="c" * 64,
-                     publication_nodes=[], swamp_workflow="operation-fleet-cli-converge")
+        self.capture("conn_server", stage_key="release-stage", stage_fingerprint="c" * 64,
+                     swamp_workflow="operation-fleet-conn-server-rollout")
         first = {"key": "first", "fingerprint": "a" * 64}
-        status, reply = self.admit("cli", first)
+        status, reply = self.admit("conn_server", first)
         self.assertEqual(status, 202, reply)
         operation = reply["data"]["id"]
-        self.capture("cli", existing_operation_id=operation)
+        self.capture("conn_server", existing_operation_id=operation)
         second = {"key": "second", "fingerprint": "b" * 64}
-        self.assertEqual(self.admit("cli", second)[0], 202)
+        self.assertEqual(self.admit("conn_server", second)[0], 202)
         for replay in [first, second]:
-            self.assertEqual(self.admit("cli", replay)[1]["data"]["id"], operation)
+            self.assertEqual(self.admit("conn_server", replay)[1]["data"]["id"], operation)
         self.assertEqual(self.rows("select key,operation_id from operation_idempotency_aliases order by key"),
                          [("first", operation), ("second", operation)])
 
