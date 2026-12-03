@@ -1,4 +1,4 @@
-"""Fixture matrices share twenty planned shards without admitting fork code or losing units."""
+"""Fixture matrices share a bounded runner pool without admitting fork code or losing units."""
 from pathlib import Path
 import heapq
 import json
@@ -71,7 +71,7 @@ class FixturePoolTest(unittest.TestCase):
         # Observed shared runners are a reporting denominator, not a per-run job limit.
         table = tomllib.loads((ROOT / '.github/ci/checks.toml').read_text())
         self.assertEqual(10, table['runner-pool']['slots'])
-        self.assertEqual((21, 20, 10), (budget['runner_shards'], budget['pr_shards'], budget['self_hosted_shards']))
+        self.assertEqual((29, 20, 10), (budget['runner_shards'], budget['pr_shards'], budget['self_hosted_shards']))
         self.assertEqual(16, budget['spread_shards'])
         self.assertEqual((150, 180, 210, 240), tuple(budget[key] for key in
                          ('shard_seconds', 'unit_ceiling_seconds', 'shard_deadline_seconds', 'shard_ceiling_seconds')))
@@ -83,6 +83,20 @@ class FixturePoolTest(unittest.TestCase):
             self.assertEqual(4, workflow['jobs'][name]['timeout-minutes'])
         self.assertEqual(1.15, table['runner-pool']['slowest_runner_factor'])
         self.assertEqual(130, budget['lane_seconds'])
+
+    def test_migration_inputs_select_their_fixture(self):
+        budget, fixtures, defaults = units.configuration()
+        for path, fixture in {
+            'swamp/extensions/behaviors/operations/node-removal-command/workflows.ts':
+                'swamp/extensions/behaviors/operations/node-removal-command/workflows_test.ts',
+            'swamp/proof/selection.txt': 'swamp/tests/proof_selection_test.ts',
+            'swamp/scripts/gateway-release-web.sh': 'swamp/tests/gateway_release_web_test.ts',
+        }.items():
+            with self.subTest(path=path):
+                plan = units.plan([path], budget, fixtures, defaults)
+                self.assertEqual([], plan['unmapped'])
+                self.assertNotIn('capacity', plan)
+                self.assertIn(fixture, {unit.split('#')[0] for unit in units.planned_units(plan)})
 
     def test_a_lane_that_holds_several_units_is_packed_for_the_slowest_runner(self):
         budget = {**BUDGET, 'shard_workers': 2, 'lane_seconds': 130}
