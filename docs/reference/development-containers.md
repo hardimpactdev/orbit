@@ -108,7 +108,7 @@ A Node converge builds the runtime folder, so every container sees the Rust tool
 orbit project:dev-deploy-step:create build-toolchain --project=<project-id> --command="/opt/orbit-runtime/current/bin/install-build-toolchain" --timeout=600
 ```
 
-The program returns at once when every package has the dpkg status `install ok installed`. `dpkg -s` would also pass for a package that a timeout left unpacked or half configured, so the program asks `dpkg-query -W -f='${Status}'`. Otherwise it runs `dpkg --configure -a` to finish any unfinished setup, installs with `sudo apt-get`, and fails unless every package is then installed. A deploy step runs as `agent`, whose passwordless sudo is the one root path.
+The program returns at once when every package has the dpkg status `install ok installed`. `dpkg -s` would also pass for a package that a timeout left unpacked or half configured, so the program asks `dpkg-query -W -f='${Status}'`. Otherwise it runs `dpkg --configure -a` to finish any unfinished setup. When that fails, as for an unpacked package that lacks a dependency, it runs `apt-get -f install` and configures again. It then installs with `sudo apt-get`, and fails unless every package is then installed. A deploy step runs as `agent`, whose passwordless sudo is the one root path.
 
 The step is required, so a Node that has not converged (no program, `command not found`) or an install that fails fails the deployment and does not pass silently. It has no `inputs` because the status check is the guard.
 
