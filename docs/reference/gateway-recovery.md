@@ -9,6 +9,7 @@ covers:
   - "{apps/gateway/app/Actions/Fleet/*Rollout*.php,apps/gateway/app/Actions/Fleet/AdmitFleetCliAction.php,apps/gateway/app/Actions/Fleet/ContinueReleaseFleetAction.php}"
   - apps/gateway/app/**/GatewayReleases/**
   - apps/gateway/app/**/*GatewayRelease*.php
+  - spikes/laravel-rust-queue/src/families/instance_fleet/reboot.rs
   - apps/gateway/{app/Domain/Nodes/NodeUpdat*.php,app/Data/Nodes/NodeUpdatingData.php,app/Domain/Fleet/**,app/Infrastructure/Fleet/**,app/Data/Fleet/**,config/fleet.php}
 ---
 
@@ -534,7 +535,7 @@ Each Node runs three Ansible phases (`drain`, `reboot`, `check`) from the Swamp 
 
 On a container Gateway, `drain` stops the scheduler timer and a running `schedule:run` in live. The timer stays enabled, so live starts it at boot, and `check` waits for it to be active. A host Gateway drains and checks its `schedule-work` Process unit, or `orbit-gateway-schedule.service` when that Process does not exist. When the pass undoes a drain, it starts the serving container's timer again before it resumes Horizon, so a Horizon that fails to resume leaves the scheduler running.
 
-A failed or unreachable Node (`fleet.node_unreachable`, `fleet.reboot_old_kernel`, `fleet.reboot_units_failed`, `fleet.reboot_lost`, or `fleet.reboot_check_failed`) halts later Nodes and raises `reboot_halted`. If the root run is interrupted without Node evidence, unrecorded Nodes report `unknown` (`run_interrupted`), fail the pass, and require manual verification of stopped runners or scheduled Swamp reboots.
+A failed or unreachable Node (`fleet.node_unreachable`, `fleet.reboot_cut`, `fleet.reboot_drain_failed`, `fleet.reboot_old_kernel`, `fleet.reboot_units_failed`, `fleet.reboot_lost`, or `fleet.reboot_check_failed`) halts later Nodes and raises `reboot_halted`. If the root run is interrupted without Node evidence, unrecorded Nodes report `unknown` (`run_interrupted`), fail the pass, and require manual verification of stopped runners or scheduled Swamp reboots.
 
 Every 5 minutes, the Gateway confirms `scheduled` Swamp Node reboots via agent `metrics` uptime and raises `reboot_unconfirmed` after 30 minutes without a new boot. Doctor reports `node.reboot_due` and raises `reboot_overdue` when a Node stays reboot-due for more than 3 days (even with a reboot hold).
 
