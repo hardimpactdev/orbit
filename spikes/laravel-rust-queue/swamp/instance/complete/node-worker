@@ -19,6 +19,14 @@ install -d -m 755 /etc/orbit/agent
 install -m 644 "$base/gateway-ca.pem" /etc/orbit/agent/ca.pem
 printf '%s\n' "${base##*worker-}" > /var/lib/orbit/complete-worker
 test -d /run/sshd
+if [[ -f $base/origin-port ]]; then
+    read -r origin_port <"$base/origin-port"
+    [[ $origin_port =~ ^[0-9]{5}$ ]]
+    cat /etc/ssl/certs/ca-certificates.crt "$base/origin/tls-cert" >"$base/ca-bundle"
+    chmod 644 "$base/ca-bundle"
+    mount --bind "$base/ca-bundle" /etc/ssl/certs/ca-certificates.crt
+    /usr/bin/python3 "$base/git-origin" serve "$base/origin" --port "$origin_port" >"$base/origin.log" 2>&1 &
+fi
 
 cat >"$base/sshd.conf" <<CONFIG
 Port $port

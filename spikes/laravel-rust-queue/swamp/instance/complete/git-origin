@@ -107,10 +107,10 @@ class GitHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def serve(root):
+def serve(root, port):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(root / "tls-cert", root / "tls-key")
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), GitHandler) as server:
+    with http.server.ThreadingHTTPServer(("127.0.0.1", port), GitHandler) as server:
         server.root = root.resolve()
         server.backend = str(pathlib.Path(git("--exec-path")) / "git-http-backend")
         server.socket = context.wrap_socket(server.socket, server_side=True)
@@ -122,11 +122,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["prepare", "serve"])
     parser.add_argument("root", type=pathlib.Path)
+    parser.add_argument("--port", type=int, default=0, metavar="PORT")
     args = parser.parse_args()
+    if not 0 <= args.port <= 65535:
+        parser.error("port must be between 0 and 65535")
     if args.action == "prepare":
         prepare(args.root)
     else:
-        serve(args.root)
+        serve(args.root, args.port)
 
 
 if __name__ == "__main__":

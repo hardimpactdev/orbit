@@ -2,6 +2,9 @@
 set -euo pipefail
 umask 077
 here=$(cd -- "$(dirname -- "$0")" && pwd)
+repo=$(git -C "$here" rev-parse --show-toplevel)
+mode=${1:-check}
+[[ $# -le 1 && $mode =~ ^(check|default)$ ]]
 revision=$(git -C "$here" rev-parse --verify "${MIG_GATEWAY_REVISION:-HEAD}^{commit}")
 exec 9>/run/lock/mig-instance-fleet-proof.lock
 flock -w 60 9
@@ -20,27 +23,63 @@ node_base="/var/lib/mig-complete-worker-$fixture"
 gateway_base="/home/orbit/mig-complete-worker-$fixture"
 port=$((30000 + 16#${fixture:0:4} % 25000))
 unit="mig-complete-worker-$fixture.service"
-node_owned= gateway_owned=
+gateway_unit="mig-complete-gateway-$fixture.service"
+ssh_relay_unit="mig-complete-relay-$fixture.service"
+node_owned= gateway_owned= egress= placement_owned=
+retire() {
+    local runner=$1 stop_unit=$2
+    "$runner" systemctl stop "$stop_unit" 2>/dev/null || true
+    "$runner" systemctl reset-failed "$stop_unit" 2>/dev/null || true
+    [[ $("$runner" systemctl show "$stop_unit" -p LoadState --value) == not-found ]]
+}
 cleanup() {
     local status=$?
     trap - EXIT
+    if [[ -n $gateway_owned && $mode == default ]]; then
+        retire gateway "$gateway_unit"
+        retire gateway "$ssh_relay_unit"
+    fi
     if [[ -n $node_owned ]]; then
-        node systemctl stop "$unit" 2>/dev/null || true
-        node systemctl reset-failed "$unit" 2>/dev/null || true
-        if [[ $(node systemctl show "$unit" -p LoadState --value) != not-found ]]; then
-            printf '%s\n' 'Temporary app-dev SSH service is still present.' >&2
-            exit 1
+        retire node "$unit"
+        if [[ -n $placement_owned ]]; then
+            name="instance-$high_id"
+            if node incus info "$name" --project orbit-instances >/dev/null 2>&1; then
+                node incus delete "$name" --force --project orbit-instances
+            fi
+            if node incus network acl show "$name" --project default >/dev/null 2>&1; then
+                node incus network acl delete "$name" --project default
+            fi
+            if node incus info "$name" --project orbit-instances >/dev/null 2>&1 ||
+                node incus network acl show "$name" --project default >/dev/null 2>&1; then
+                printf '%s\n' 'A run-owned default placement resource remains.' >&2
+                exit 1
+            fi
         fi
         node python3 -c 'from shutil import rmtree; import sys; rmtree(sys.argv[1])' "$node_base"
         node test ! -e "$node_base"
     fi
     if [[ -n $gateway_owned ]]; then
+        if (( status != 0 )) && [[ $mode == default ]]; then
+            orbit sh -ec '
+                cd "$1"; if [ -f stage ]; then printf "Stock default stage: "; cat stage; fi
+                for log in holder.log seed.log php.log swamp.log worker.log token.err create-dispatch.log; do
+                  if [ -r "$log" ]; then
+                    grep -oE "SQLSTATE\[[A-Z0-9]+\]|Permission denied|Connection refused|No such file or directory|ErrorException|InvalidArgumentException|no such table|extension asset not found|certificate verify failed|unknown authority|Failed to bind|Address already in use|unsupported worker|[A-Za-z]+Exception|TypeError|[A-Za-z0-9_]+[.]php:[0-9]+|configuration value [a-z_.]+" "$log" | sort -u || :
+                  fi
+                done
+            ' _ "$gateway_base" >&2 || true
+        fi
         orbit python3 -c 'from shutil import rmtree; import sys; rmtree(sys.argv[1])' "$gateway_base"
         orbit test ! -e "$gateway_base"
     fi
+    if [[ -n $egress ]]; then
+        sudo -n incus config device remove nested-gateway "$egress" >/dev/null
+    fi
     if (( status == 0 )); then
         jq -n --arg revision "$revision" --argjson first_id "$high_id" \
-            '{stock_revision:$revision,worker_ssh_passed:true,shared_instance_present:true,first_unused_fixture_id:$first_id,leftovers:0}'
+            --argjson create "${create:-null}" --argjson deploy "${deploy:-null}" \
+            '{stock_revision:$revision,worker_ssh_passed:true,shared_instance_present:true,first_unused_fixture_id:$first_id,leftovers:0}
+                + (if $create == null then {} else {default_create:$create,default_deploy:$deploy} end)'
     fi
     exit "$status"
 }
@@ -59,14 +98,30 @@ orbit cat "$gateway_base/identity.pub" |
 node cat "$node_base/host.pub" |
     orbit sh -ec 'umask 077; cat > "$1/host.pub"' _ "$gateway_base"
 orbit openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
-    -subj '/CN=Complete proof worker' -keyout "$gateway_base/ca.key" -out "$gateway_base/ca.pem" >/dev/null 2>&1
+    -subj '/CN=Complete proof worker' -addext 'basicConstraints=critical,CA:TRUE' \
+    -keyout "$gateway_base/ca.key" -out "$gateway_base/ca.pem" >/dev/null 2>&1
 orbit cat "$gateway_base/ca.pem" |
     node sh -ec 'umask 077; cat > "$1/gateway-ca.pem"' _ "$node_base"
 node sh -ec 'umask 077; cat > "$1/node-worker"; chmod 700 "$1/node-worker"' _ "$node_base" < "$here/node-worker"
 orbit sh -ec 'umask 077; cat > "$1/worker-check.yml"' _ "$gateway_base" < "$here/worker-check.yml"
 git -C "$here" show "$revision:swamp/ansible/tasks/address-node.yml" |
     orbit sh -ec 'umask 077; cat > "$1/address-node.yml"' _ "$gateway_base"
-node systemd-run --quiet --unit="$unit" --property=RuntimeMaxSec=3min \
+if [[ $mode == default ]]; then
+    origin_port=$((55000 + 16#${fixture:0:4} % 10000))
+    if node ss -ltn "sport = :$origin_port" | grep -q ":$origin_port"; then exit 1; fi
+    orbit mkdir "$gateway_base/mig-$fixture"
+    orbit sh -ec 'umask 077; cat > "$1/git-origin"; chmod 700 "$1/git-origin"' _ "$gateway_base" < "$here/git-origin"
+    orbit "$gateway_base/git-origin" prepare "$gateway_base/mig-$fixture/origin"
+    orbit tar -cf - -C "$gateway_base/mig-$fixture" origin |
+        node tar -xf - --no-same-owner -C "$node_base"
+    for runner in node orbit; do
+        target=$node_base
+        if [[ $runner == orbit ]]; then target=$gateway_base; fi
+        printf '%s\n' "$origin_port" | "$runner" tee "$target/origin-port" >/dev/null
+    done
+    node sh -ec 'umask 077; cat > "$1/git-origin"; chmod 700 "$1/git-origin"' _ "$node_base" < "$here/git-origin"
+fi
+node systemd-run --quiet --unit="$unit" --property=RuntimeMaxSec=22min \
     /usr/bin/unshare --mount "$node_base/node-worker" "$node_base" "$port"
 for _ in {1..20}; do
     if node ss -ltn "sport = :$port" | grep -q "10.45.0.2:$port"; then break; fi
@@ -86,3 +141,71 @@ orbit sh -ec '
         exit 1
     }
 ' _ "$gateway_base" "$port" "$fixture" "$high_id"
+
+if [[ $mode == check ]]; then exit; fi
+node incus query /1.0/instances/instance-2?project=orbit-instances |
+    jq -e '.status == "Running" and .expanded_devices.eth0["ipv4.address"] == "10.253.1.2"' >/dev/null
+if node incus network acl show "instance-$high_id" --project default >/dev/null 2>&1; then exit 1; fi
+placement_owned=yes
+proxy=${HTTPS_PROXY:-${https_proxy:-}}
+[[ $proxy =~ ^http://([[:alnum:].-]+:[0-9]+)/?$ ]]
+egress="$fixture-egress"
+sudo -n incus config device add nested-gateway "$egress" proxy bind=instance \
+    listen=tcp:127.0.0.1:38081 "connect=tcp:${BASH_REMATCH[1]}" >/dev/null
+for asset in default-fixture.php default-runtime admit-default; do
+    orbit sh -ec 'umask 077; cat > "$1/$2"; chmod 700 "$1/$2"' _ "$gateway_base" "$asset" < "$here/$asset"
+done
+orbit sh -ec 'umask 077; cat > "$1/ssh-relay.py"' _ "$gateway_base" < "$here/../php_index/ssh-relay.py"
+printf '%s\n' "$high_id" | orbit tee "$gateway_base/high-id" >/dev/null
+agent_hash=$(node sha256sum /usr/local/bin/orbit-agent | cut -d ' ' -f1)
+jq -n --arg hash "$agent_hash" --arg revision "$revision" \
+    '{commit:$revision,version:"0.1.0",artifacts:{"linux-x86_64":{sha256:$hash,path:"/usr/local/bin/orbit-agent"}}}' |
+    orbit tee "$gateway_base/delivery.json" >/dev/null
+
+orbit mkdir "$gateway_base/source"
+git -C "$repo" archive "$revision" apps/gateway packages/php-sdk swamp |
+    orbit tar -xf - -C "$gateway_base/source"
+orbit bash -euo pipefail -c '
+    base=$1
+    cd /home/orbit/orbit
+    for package in apps/gateway packages/php-sdk; do
+        cmp "$base/source/$package/composer.lock" "$package/composer.lock"
+        cp -a --reflink=auto "$package/vendor" "$base/source/$package/"
+    done
+    mkdir -p "$base"/{deno,storage,orbit-home}
+    cp -a --reflink=auto /home/orbit/.swamp/deno-cache/{npm,remote} "$base/deno/"
+    for extension in ssh cfgmgmt; do
+        mkdir -p "$base/source/swamp/extensions/models/$extension"
+        cp -a --reflink=auto "swamp/.swamp/pulled-extensions/@swamp/$extension/models/." \
+            "$base/source/swamp/extensions/models/$extension/"
+    done
+    php -r '"'"'echo "base64:",base64_encode(random_bytes(32));'"'"' >"$base/app-key"
+    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=swamp.orbit" \
+        -keyout "$base/swamp.key" -out "$base/swamp.csr" >/dev/null 2>&1
+    printf "%s\n" "subjectAltName=DNS:swamp.orbit" "basicConstraints=critical,CA:FALSE" \
+        "extendedKeyUsage=serverAuth" >"$base/swamp.ext"
+    openssl x509 -req -in "$base/swamp.csr" -CA "$base/ca.pem" -CAkey "$base/ca.key" \
+        -set_serial 1 -days 1 -extfile "$base/swamp.ext" -out "$base/swamp.pem" >/dev/null 2>&1
+' _ "$gateway_base"
+orbit env HTTPS_PROXY=http://127.0.0.1:38081 https_proxy=http://127.0.0.1:38081 \
+    timeout -k 5 90 "$gateway_base/default-runtime" "$gateway_base" provision
+gateway systemd-run --quiet --uid=orbit --unit="$ssh_relay_unit" --property=RuntimeMaxSec=22min \
+    /usr/bin/python3 "$gateway_base/ssh-relay.py" outer "$gateway_base" "$port"
+gateway systemd-run --quiet --unit="$gateway_unit" --property=RuntimeMaxSec=22min \
+    /usr/bin/unshare --mount --net "$gateway_base/default-runtime" "$gateway_base" hold
+for _ in {1..100}; do
+    if [[ $(orbit cat "$gateway_base/stage" 2>/dev/null || true) == ready ]]; then break; fi
+    gateway systemctl is-active --quiet "$gateway_unit"
+    sleep 1
+done
+[[ $(orbit cat "$gateway_base/stage") == ready ]]
+pid=$(gateway systemctl show "$gateway_unit" -p MainPID --value)
+[[ $pid =~ ^[1-9][0-9]*$ ]]
+run_phase() {
+    gateway nsenter -t "$pid" -m -n -- runuser -u orbit -- \
+        timeout -k 5 520 "$gateway_base/default-runtime" "$gateway_base" "$1"
+}
+create=$(run_phase create)
+deploy=$(run_phase deploy)
+node incus exec "instance-$high_id" --project orbit-instances -- \
+    python3 -c 'import json; d=json.load(open("/etc/orbit/seed-manifest.json")); assert d["services_digest"] and d["agent_digest"]'

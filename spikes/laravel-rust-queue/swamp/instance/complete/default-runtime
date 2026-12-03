@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# Stock default Create and Deploy through a private Gateway, Swamp serve and role worker.
+set -euo pipefail
+umask 077
+base=$1
+phase=$2
+[[ $base =~ ^/home/orbit/mig-complete-worker-[a-f0-9]{24}$ ]]
+fixture=${base##*worker-}
+placement="$base/mig-$fixture"
+cd "$base"
+
+if [[ $phase == hold ]]; then
+    [[ $EUID == 0 ]]
+    exec >"$base/holder.log" 2>&1
+    mount --make-rprivate /
+    ip link set lo up
+    sysctl -q -w net.ipv4.ip_unprivileged_port_start=443
+    install -d -o orbit -g orbit -m 1777 "$base/private-tmp"
+    mount --bind "$base/private-tmp" /tmp
+    mount --bind "$base/identity" /etc/orbit/swamp-role-worker/ssh-identity
+    printf '127.0.0.1 localhost swamp.orbit\n' >"$base/hosts"
+    chmod 644 "$base/hosts"
+    mount --bind "$base/hosts" /etc/hosts
+    /usr/bin/python3 "$base/ssh-relay.py" inner "$base" 22 >"$base/ssh-inner.log" 2>&1 &
+    exec runuser -u orbit -- "$base/default-runtime" "$base" services
+fi
+
+[[ $(id -un) == orbit ]]
+export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+export SWAMP_HOME="$base/swamp-home" SWAMP_CONFIG_DIR="$base/swamp-config" DENO_DIR="$base/deno"
+export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
+product="$base/source/swamp"
+principal="user:${base##*/}"
+if [[ $phase == provision ]]; then
+    cd "$product"
+    sed -i "s/^repoId:.*/repoId: $(cat /proc/sys/kernel/random/uuid)/" .swamp.yaml
+    swamp vault create local_encryption orbit-control-inputs --json >"$base/vault.log" 2>&1
+    swamp access token mint gateway --principal "$principal" --duration 25m --json >/dev/null 2>"$base/token.err"
+    swamp access token reveal gateway --yes --json 2>>"$base/token.err" |
+        python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("token") or d.get("credential") or d["value"])' >"$base/api-token"
+    swamp worker token create "${base##*/}" --duration 25m --json 2>>"$base/token.err" |
+        python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/worker-token"
+    exit
+fi
+
+unset ALL_PROXY HTTP_PROXY HTTPS_PROXY all_proxy http_proxy https_proxy
+export APP_ENV=local APP_DEBUG=false APP_URL=http://127.0.0.1:18431
+export APP_KEY DB_CONNECTION=sqlite DB_DATABASE="$base/gateway.sqlite"
+export LARAVEL_STORAGE_PATH="$base/storage" ORBIT_HOME="$base/orbit-home"
+export ORBIT_GATEWAY_CHECKOUT="$base/source/apps/gateway"
+export ORBIT_AGENT_DELIVERY="$base/delivery.json"
+export ORBIT_GATEWAY_QUEUE_DRIVER=database CACHE_STORE=file BROADCAST_CONNECTION=null LOG_CHANNEL=stderr
+export ORBIT_SWAMP_ADDRESS=127.0.0.1 ORBIT_SWAMP_CA_PATH="$base/ca.pem"
+export ORBIT_SWAMP_SSH_PUBLIC_KEY ORBIT_SWAMP_RUN_TOKEN ORBIT_SWAMP_READ_TOKEN
+export GIT_SSL_CAINFO="$placement/origin/tls-cert"
+APP_KEY=$(cat "$base/app-key")
+ORBIT_SWAMP_SSH_PUBLIC_KEY=$(cat "$base/identity.pub")
+ORBIT_SWAMP_RUN_TOKEN=$(cat "$base/api-token")
+ORBIT_SWAMP_READ_TOKEN=$ORBIT_SWAMP_RUN_TOKEN
+cd "$base/source/apps/gateway"
+fixture_php() { php "$base/default-fixture.php" "$base" "$@"; }
+api() { curl --noproxy '*' -fsS --max-time 10 -H 'Accept: application/json' "$@"; }
+
+if [[ $phase == services ]]; then
+    echo database >"$base/stage"
+    touch "$base/gateway.sqlite"
+    php artisan migrate --force --no-interaction >"$base/migrate.log" 2>&1
+    fixture_php seed >"$base/seed.log" 2>&1
+    echo source >"$base/stage"
+    "$base/git-origin" serve "$placement/origin" --port "$(cat "$base/origin-port")" >"$base/origin.log" 2>&1 &
+    php -S 127.0.0.1:18431 -t public public/index.php >"$base/php.log" 2>&1 &
+    echo swamp >"$base/stage"
+    cd "$product"
+    swamp serve --host 127.0.0.1 --port 443 --auth-mode token --admins "$principal" \
+        --cert-file "$base/swamp.pem" --key-file "$base/swamp.key" --no-schedule --enable-internal-api \
+        --trusted-hosts swamp.orbit >"$base/swamp.log" 2>&1 &
+    serve=$!
+    for _ in {1..100}; do
+        kill -0 "$serve"
+        if api --cacert "$base/ca.pem" https://swamp.orbit/ready >/dev/null 2>&1; then break; fi
+        sleep .25
+    done
+    api --cacert "$base/ca.pem" https://swamp.orbit/ready >/dev/null
+    swamp worker connect wss://swamp.orbit --label role=swamp --concurrency 1 --ca-cert "$base/ca.pem" \
+        --token-file "$base/worker-token" --server-token-file "$base/api-token" --cache-dir "$base/worker-cache" >"$base/worker.log" 2>&1 &
+    worker=$!
+    for _ in {1..60}; do
+        kill -0 "$worker"
+        if grep -q 'Enrolled' "$base/worker.log" && api http://127.0.0.1:18431/up >/dev/null 2>&1; then break; fi
+        sleep 1
+    done
+    grep -q 'Enrolled' "$base/worker.log"
+    api http://127.0.0.1:18431/up >/dev/null
+    echo ready >"$base/stage"
+    wait -n
+    exit 1
+fi
+
+[[ $phase == create || $phase == deploy ]]
+field() {
+    python3 -c 'import json,sys; value=json.load(sys.stdin); print(value[sys.argv[1]])' "$1"
+}
+if [[ $phase == create ]]; then
+    "$base/admit-default" "$placement" 18431 2 >"$base/admitted.json"
+    ao=$(field create_operation_id <"$base/admitted.json")
+    iid=$(field default_instance_id <"$base/admitted.json")
+    [[ $iid == "$(cat "$base/high-id")" ]]
+else
+    iid=$(field default_instance_id <"$base/admitted.json")
+    commit=$(cat "$placement/origin/commit")
+    [[ $commit =~ ^[a-f0-9]{40}$ ]]
+    api -H 'Content-Type: application/json' -H "Idempotency-Key: mig-$fixture-deploy" \
+        -d "{\"commit\":\"$commit\"}" \
+        "http://127.0.0.1:18431/api/v1/instances/$iid/deploy" >"$base/deploy-admitted.json"
+    ao=$(python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; assert d["kind"]=="instance.deploy"; print(d["id"])' <"$base/deploy-admitted.json")
+fi
+[[ $ao =~ ^[1-9][0-9]*$ ]]
+echo "$phase-dispatch" >"$base/stage"
+php artisan queue:work gateway --queue=operation-starts --once --tries=1 --timeout=150 >"$base/$phase-dispatch.log" 2>&1
+echo "$phase-settle" >"$base/stage"
+for _ in {1..240}; do
+    fixture_php settle >>"$base/$phase-settle.log" 2>&1
+    fixture_php state "$ao" >"$base/$phase-state.json"
+    status=$(field status <"$base/$phase-state.json")
+    case $status in
+        succeeded)
+            python3 -c 'import json,re,sys; d=json.load(sys.stdin); assert re.fullmatch(r"[a-f0-9-]{36}",d["run_id"]); print(json.dumps({**d,"instance_id":int(sys.argv[1]),"operation_id":int(sys.argv[2])}))' "$iid" "$ao" <"$base/$phase-state.json"
+            exit 0 ;;
+        queued|running|waiting) sleep 2 ;;
+        *) cat "$base/$phase-state.json" >&2; exit 1 ;;
+    esac
+done
+exit 1
