@@ -1,0 +1,177 @@
+{
+  "scenario_id": "php-index-retakes-same-commit-seed",
+  "php_vs_rust_parity": true,
+  "php": {
+    "scenario_id": "php-index-retakes-same-commit-seed",
+    "run_id": "30902457-1640-4b2c-8de7-c2e8ec20fc36",
+    "php_build": "0513c31d0ad436aeb06d8ffbf4e1f6a372ebddcf",
+    "owner": "php",
+    "php_vs_rust_parity": false,
+    "status": "succeeded",
+    "steps": {
+      "stock": {
+        "setup": "succeeded",
+        "check-setup": "succeeded",
+        "act": "succeeded",
+        "check-act": "succeeded",
+        "observe": "succeeded",
+        "check-observe": "succeeded"
+      },
+      "cleanup": {
+        "cleanup": "succeeded",
+        "check-cleanup": "succeeded"
+      }
+    },
+    "operation_id": 2,
+    "product_run_id": "6becbbd0-574f-4ed7-a70d-db9a7dc10091",
+    "result": {
+      "commit": "b0e9b55f6df5c786d65ff086faec8cf83b0cdf0f",
+      "seed_agent_digest": "67407456682a1f83469d106660deaa76adbb4fb64852bcc1ffe71c077f2fb080",
+      "seed_promoted": true,
+      "phases_passed": [
+        "php_index",
+        "seed"
+      ]
+    },
+    "executor_steps": [],
+    "accepted_to_terminal_ms": 15152,
+    "checks": {
+      "stock_owner": true,
+      "stock_terminal_status": true,
+      "exact_seed_commit": true,
+      "seed_record_updated": true,
+      "seed_digest_projected": true,
+      "index_seed_promoted": true,
+      "guest_checks": true
+    },
+    "leftovers": 0
+  },
+  "rust": {
+    "scenario_id": "php-index-retakes-same-commit-seed",
+    "run_id": "2c16fdf3-7414-4e0b-a88e-ba09f7786039",
+    "php_build": "0513c31d0ad436aeb06d8ffbf4e1f6a372ebddcf",
+    "owner": "rust",
+    "php_vs_rust_parity": false,
+    "rust_source": "0513c31d0ad436aeb06d8ffbf4e1f6a372ebddcf",
+    "rust_binary_sha256": "2f9279e9c7a07df5b0b1fd1a6506e21dcf39aae81a40b0154b0eba7c99481a3e",
+    "executor_sha256": "5a4e3a2acd0c579c6898af2851a42b50b11d380a8a9eec73915ed8ddb82c8712",
+    "status": "succeeded",
+    "steps": {
+      "stock": {
+        "setup": "succeeded",
+        "check-setup": "succeeded",
+        "act": "succeeded",
+        "check-act": "succeeded",
+        "observe": "succeeded",
+        "check-observe": "succeeded"
+      },
+      "cleanup": {
+        "cleanup": "succeeded",
+        "check-cleanup": "succeeded"
+      }
+    },
+    "operation_id": 2,
+    "product_run_id": "engine-2",
+    "result": {
+      "commit": "dcb1545000f4413e151551f663fba8a9d623b70b",
+      "phases_passed": [
+        "php_index",
+        "seed"
+      ],
+      "seed_promoted": true,
+      "seed_agent_digest": "67407456682a1f83469d106660deaa76adbb4fb64852bcc1ffe71c077f2fb080"
+    },
+    "executor_steps": [
+      {
+        "name": "build",
+        "action": "phpactor.index.ensure",
+        "status": "done",
+        "sends": 1
+      },
+      {
+        "name": "cache",
+        "action": "file.ensure",
+        "status": "done",
+        "sends": 1
+      },
+      {
+        "name": "clean-read",
+        "action": "git.worktree.read",
+        "status": "done",
+        "sends": 1
+      },
+      {
+        "name": "head",
+        "action": "git.worktree.read",
+        "status": "done",
+        "sends": 1
+      },
+      {
+        "name": "manifest",
+        "action": "json.ensure",
+        "status": "done",
+        "sends": 1
+      },
+      {
+        "name": "pending",
+        "action": "file.ensure",
+        "status": "done",
+        "sends": 1
+      },
+      {
+        "name": "promote-delete",
+        "action": "incus.snapshot.ensure",
+        "status": "done",
+        "sends": 1
+      },
+      {
+        "name": "promote-rename",
+        "action": "incus.snapshot.rename",
+        "status": "done",
+        "sends": 1
+      },
+      {
+        "name": "recheck",
+        "action": "git.worktree.read",
+        "status": "done",
+        "sends": 1
+      },
+      {
+        "name": "resume-0",
+        "action": "systemd.unit.ensure",
+        "status": "done",
+        "sends": 1
+      },
+      {
+        "name": "stamp",
+        "action": "file.ensure",
+        "status": "done",
+        "sends": 1
+      },
+      {
+        "name": "stop-0",
+        "action": "systemd.unit.ensure",
+        "status": "done",
+        "sends": 1
+      },
+      {
+        "name": "take",
+        "action": "incus.snapshot.ensure",
+        "status": "done",
+        "sends": 1
+      }
+    ],
+    "accepted_to_terminal_ms": 14852,
+    "checks": {
+      "stock_owner": true,
+      "stock_terminal_status": true,
+      "exact_seed_commit": true,
+      "seed_record_updated": true,
+      "seed_digest_projected": true,
+      "index_seed_promoted": true,
+      "guest_checks": true
+    },
+    "leftovers": 0
+  },
+  "leftovers": 0
+}
