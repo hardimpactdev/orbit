@@ -15,6 +15,7 @@ use App\Models\Operation;
 use App\Support\ValidatedData;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use RuntimeException;
 
 final readonly class RustPhpIndex
@@ -38,12 +39,21 @@ final readonly class RustPhpIndex
         if ($runtime->incus_project !== 'orbit-instances' || $runtime->power_state !== InstanceRuntimePowerState::Running
             || $runtime->seed_commit === null || $runtime->seed_taken_at === null || ! is_array($container['php_index'] ?? null)
             || ! is_string($php = $container['php'] ?? null) || ($container['processes'] ?? null) !== []
-            || ($container['mail_units'] ?? null) !== [] || ! $this->plans->available(PhpSymbolIndexRefresh::Kind, $instance->node_id, self::Actions, self::Features)) {
+            || ($container['mail_units'] ?? null) !== []) {
+            Log::debug('php_index.rust_qualification', ['phase' => 'scope']);
+
+            return null;
+        }
+        if (! $this->plans->available(PhpSymbolIndexRefresh::Kind, $instance->node_id, self::Actions, self::Features)) {
+            Log::debug('php_index.rust_qualification', ['phase' => 'worker_or_capabilities']);
+
             return null;
         }
         try {
             $ca = app(LeafCertificateSigner::class)->rootCertificate();
         } catch (RuntimeException) {
+            Log::debug('php_index.rust_qualification', ['phase' => 'root_certificate']);
+
             return null;
         }
         $cert = openssl_x509_parse($ca);
@@ -67,10 +77,16 @@ final readonly class RustPhpIndex
                     'container' => $container, 'ca' => $ca, 'ca_subject_hash' => $cert['hash'],
                 ]);
         } catch (ConnectionException) {
+            Log::debug('php_index.rust_qualification', ['phase' => 'private_connection']);
+
             return null;
         }
         $prepared = $reply->ok() ? $reply->json() : null;
         if (! is_array($prepared) || ! is_array($prepared['manifest'] ?? null) || ! is_string($prepared['manifest_sha256'] ?? null)) {
+            $phase = $reply->json('phase');
+            $known = ['input', 'target', 'manifest', 'effects', 'snapshots', 'budget'];
+            Log::debug('php_index.rust_qualification', ['phase' => in_array($phase, $known, true) ? $phase : 'private_response', 'status' => $reply->status()]);
+
             return null;
         }
 
@@ -95,6 +111,10 @@ final readonly class RustPhpIndex
     {
         if ($prepared === null || $prepared['runtime_id'] !== $runtime->id || $prepared['seed_taken_at'] !== $runtime->seed_taken_at?->getTimestampMs()
             || $prepared['container'] !== $input['container'] || ($prepared['target']['seed_commit'] ?? null) !== $runtime->seed_commit) {
+            if ($prepared !== null) {
+                Log::debug('php_index.rust_qualification', ['phase' => 'admission_changed']);
+            }
+
             return null;
         }
         $op = app(StartOperationAction::class)->execute(PhpSymbolIndexRefresh::Kind, 'instance', $instance->id, $instance->node_id,

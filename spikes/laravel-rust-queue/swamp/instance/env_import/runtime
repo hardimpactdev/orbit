@@ -266,7 +266,7 @@ act)
             fixture=${base##*/mig-env-}
             ssh -F /dev/null -i "$base/keys/identity" -o IdentitiesOnly=yes -o BatchMode=yes                 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$base/keys/index-known-hosts"                 root@127.0.0.2 "/var/lib/php-index-$fixture/node-fixture" rebaseline "$fixture" >/dev/null
         fi
-        php artisan instances:php-index "$(cat "$base/index-instance")" >"$base/accepted.json"
+        LOG_LEVEL=debug php artisan instances:php-index "$(cat "$base/index-instance")" >"$base/accepted.json"
         php "$base/index-fixture.php" "$base" ownership
         cd "$base"
         id=$(python3 -c 'import json,sys; data=json.load(sys.stdin); assert data["instance"]==int(sys.argv[1]) and type(data["operation"]) is int; print(data["operation"])' "$(cat index-instance)" <accepted.json)

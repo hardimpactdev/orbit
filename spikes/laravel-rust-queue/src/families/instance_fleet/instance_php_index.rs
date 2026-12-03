@@ -903,15 +903,24 @@ pub(crate) struct Qualification {
 
 pub(crate) async fn qualify(
     laravel::axum::Json(request): laravel::axum::Json<Qualification>,
-) -> std::result::Result<laravel::axum::Json<Value>, laravel::axum::http::StatusCode> {
-    use laravel::axum::http::StatusCode;
-    match tokio::time::timeout(Duration::from_secs(55), qualified(&request)).await {
-        Ok(Ok(Some(target))) => Ok(laravel::axum::Json(target)),
-        _ => Err(StatusCode::PRECONDITION_FAILED),
+) -> impl laravel::axum::response::IntoResponse {
+    use laravel::axum::{Json, http::StatusCode};
+
+    let mut phase = "input";
+    match tokio::time::timeout(Duration::from_secs(55), qualified(&request, &mut phase)).await {
+        Ok(Ok(Some(target))) => (StatusCode::OK, Json(target)),
+        Ok(_) => (
+            StatusCode::PRECONDITION_FAILED,
+            Json(json!({"phase":phase})),
+        ),
+        Err(_) => (
+            StatusCode::PRECONDITION_FAILED,
+            Json(json!({"phase":"budget"})),
+        ),
     }
 }
 
-async fn qualified(request: &Qualification) -> Result<Option<Value>> {
+async fn qualified(request: &Qualification, phase: &mut &'static str) -> Result<Option<Value>> {
     use sha2::{Digest, Sha256};
     let project = "orbit-instances";
     let name = format!("instance-{}", request.id);
@@ -936,6 +945,7 @@ async fn qualified(request: &Qualification) -> Result<Option<Value>> {
     {
         return Ok(None);
     }
+    *phase = "target";
     let eligible = gateway_db()?.query("select count(*) from instances i join instance_runtimes r on r.instance_id=i.id and r.node_id=i.node_id
         where i.id=? and i.node_id=? and r.id=? and r.seed_commit=? and i.status='active' and i.name='default'
         and i.source_is_laravel=1 and r.power_state='running' and r.incus_project='orbit-instances' and r.container_name=?
@@ -945,6 +955,7 @@ async fn qualified(request: &Qualification) -> Result<Option<Value>> {
     if eligible != Some(1) {
         return Ok(None);
     }
+    *phase = "manifest";
     let observer = Observer {
         id: request.id,
         node: request.node,
@@ -957,6 +968,7 @@ async fn qualified(request: &Qualification) -> Result<Option<Value>> {
         return Ok(None);
     };
     let manifest: Value = serde_json::from_slice(&bytes).map_err(engine::fail)?;
+    *phase = "effects";
     if !super::instance_php_index_policy::qualified_seed(
         &observer,
         c,
@@ -968,6 +980,7 @@ async fn qualified(request: &Qualification) -> Result<Option<Value>> {
     {
         return Ok(None);
     }
+    *phase = "snapshots";
     let live = read(
         request.id,
         request.node,
