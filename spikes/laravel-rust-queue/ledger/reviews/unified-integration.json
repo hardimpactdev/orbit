@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "family": "unified-integration",
+  "status": "approved",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-03T07:52:36.793Z",
+  "commit": "102516cac1d2d6c6dc94ea5acc07898d119a46d3",
+  "blocking_findings": [],
+  "notes": "Read-only audit of all nine final migration refs, shared Rust and PHP dispatch, native workflow bindings, PHP fallback and idempotency, executor capabilities, and authoritative ledgers. Verified 129 approved, implemented and proven operations, all 25 Instance records, four hardware acceptances and the three reviews covering the four Recall fixes. The reviewer relied on the integration coordinator’s test results.",
+  "follow_up": {
+    "finding": "The PHP signer catalogue dropped postgres.database.journal.clear during conflict resolution. Instance Restore already signs this action in Rust.",
+    "commit": "833629541453efa280060f14973720f55ac0aa60",
+    "verification": "PHP lint, exact parity across 201 executor actions, and all 44 signer tests passed."
+  },
+  "verification": {
+    "rust_gateway_tests_passed": 316,
+    "final_executor_and_docker_tests_passed": 126,
+    "final_affected_gateway_tests_passed": 406,
+    "agent_workspace_exception": "Shark rejects mknod with Operation not permitted. The host rerun passed 681 tests with that case filtered, and all other workspace targets passed.",
+    "other_checks": [
+      "Cargo checks after every merge",
+      "PHP lint",
+      "check-flows",
+      "check-operation-kinds",
+      "git diff --check",
+      "Swamp shape lint",
+      "Recall checkout fixture",
+      "Prometheus ZFS alert rule tests"
+    ]
+  }
+}
