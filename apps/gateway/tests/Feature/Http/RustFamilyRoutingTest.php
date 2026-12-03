@@ -164,11 +164,12 @@ it('passes WebSocket admission through without furnishing private admission fiel
         && $request->hasHeader('Idempotency-Key', 'repeat.1')
         && ! $request->hasHeader('X-Orbit-Ingress-Fingerprint')
         && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
-    expect(Activity::query()->whereIn('command', ['websocket:sync', 'websocket:app:destroy', 'websocket:app:create'])->count())->toBe(0);
+    expect(Activity::query()->whereIn('command', ['websocket:sync', 'websocket:app:destroy', 'websocket:app:create', 'websocket:app:rotate'])->count())->toBe(0);
 })->with([
     ['POST', '/api/v1/websocket-sync', ''],
     ['DELETE', '/api/v1/websocket-apps/test-app', ''],
     ['POST', '/api/v1/websocket-apps', '{ "name": "test-app" }'],
+    ['POST', '/api/v1/websocket-apps/test-app/rotate', '{}'],
 ]);
 
 it('records a WebSocket listener outage and admits the same request after switching back to PHP', function (): void {
