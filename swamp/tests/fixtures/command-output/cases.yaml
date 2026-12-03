@@ -1,5 +1,32 @@
 # Production expressions are selected, never copied. Contexts are sanitized command-format samples.
 contexts:
+  tool-helper-refusal:
+    ansible_failed_result:
+      rc: 1
+      stdout:
+        sample: tool-helper-refusal.txt
+      msg: non-zero return code
+  tool-command-failure:
+    ansible_failed_result:
+      rc: 1
+      stdout: 'Error: fzf not installed
+
+        '
+      msg: non-zero return code
+  tool-output-around-a-code:
+    ansible_failed_result:
+      rc: 1
+      stdout: 'Error: build failed
+
+        {"error_code":"tool.package_held"}
+
+        and more output
+
+        '
+      msg: non-zero return code
+  tool-failed-assert:
+    ansible_failed_result:
+      msg: tool.repository_failed
   # A Mac Node of the Conn Server rollout: `printf` of $HOME, `id -u` and `id -un`, and `codesign -d -r -` of the staged and the
   # installed bundle, which prints the executable before the requirement.
   conn-server-mac-who:
@@ -3262,6 +3289,26 @@ cases:
     libc6: [2.42-0ubuntu3]
     libc6:i386: [2.42-0ubuntu2]
     tzdata: [2025b]
+- file: tasks/node-converge-tool.yml
+  task: Record this Tool failure and continue the loop
+  field: vars.tool_failure_codes
+  context: tool-helper-refusal
+  expected: [tool.package_protected]
+- file: tasks/node-converge-tool.yml
+  task: Record this Tool failure and continue the loop
+  field: vars.tool_failure_codes
+  context: tool-command-failure
+  expected: []
+- file: tasks/node-converge-tool.yml
+  task: Record this Tool failure and continue the loop
+  field: vars.tool_failure_codes
+  context: tool-output-around-a-code
+  expected: []
+- file: tasks/node-converge-tool.yml
+  task: Record this Tool failure and continue the loop
+  field: vars.tool_failure_codes
+  context: tool-failed-assert
+  expected: [tool.repository_failed]
 non_command_output:
 - file: tasks/node-converge-tools.yml
   task: Remove each named apt repository's files
