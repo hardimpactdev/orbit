@@ -201,6 +201,22 @@ pub(crate) async fn record_native_destroy(
     caller: &str,
     request_id: Option<&str>,
 ) -> laravel::Result<i64> {
+    record_destroy(tx, input, caller, request_id, None).await
+}
+
+pub(super) struct ConnDestroyKey<'a> {
+    pub caller_node: i64,
+    pub key: &'a str,
+    pub fingerprint: &'a str,
+}
+
+pub(super) async fn record_destroy(
+    tx: &mut AnyTransaction<'_>,
+    input: &Value,
+    caller: &str,
+    request_id: Option<&str>,
+    conn: Option<ConnDestroyKey<'_>>,
+) -> laravel::Result<i64> {
     let invalid = || crate::engine::fail("engine.instance_plan_mismatch");
     let instance = input["instance_id"].as_i64().ok_or_else(invalid)?;
     let node = input["node_id"].as_i64().ok_or_else(invalid)?;
@@ -224,6 +240,19 @@ pub(crate) async fn record_native_destroy(
         .await?
         .ok_or_else(invalid)?;
     bind_prepared(&mut child, operation, PreparedPlan::NativeDestroy, budget).await?;
+    if let Some(conn) = conn {
+        child
+            .query(
+                "update operations set idempotency_key=?,idempotency_fingerprint=?,
+                state=json_set(state,'$.conn_destroy_caller_node_id',?) where id=?",
+            )
+            .bind(conn.key)
+            .bind(conn.fingerprint)
+            .bind(conn.caller_node)
+            .bind(operation)
+            .statement()
+            .await?;
+    }
     crate::firewall_notices::operation(&mut child, operation, true, true).await?;
     child.commit().await?;
     Ok(operation)

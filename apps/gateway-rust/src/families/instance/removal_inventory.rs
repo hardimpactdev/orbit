@@ -9,6 +9,7 @@ fn conflict() -> laravel::Error {
 
 /// Whole-file withdrawal needs an exclusive hold on every rendered Node,
 /// including DNS Nodes. A retry that already withdrew the Routes takes none.
+#[cfg(test)]
 pub(super) async fn reserve_nodes(
     tx: &mut AnyTransaction<'_>,
     operation: i64,
@@ -253,7 +254,7 @@ mod tests {
                     target_type text, status text, started_at text, cancel_requested_at text,
                     lock_key text, parent_operation_id integer, child_versions text, sequence integer,
                     attempts integer, request_id text, created_at text, updated_at text,
-                    error_code text, finished_at text)",
+                    error_code text, finished_at text, idempotency_key text, idempotency_fingerprint text)",
                 "create table operation_engine_steps(operation_id integer)",
                 "create table rust_firewall_starts(operation_id integer primary key)",
                 "create table instance_removals(id text primary key, requested_instance_id integer, requested_name text,
@@ -295,7 +296,7 @@ mod tests {
             native.as_object_mut().unwrap().remove("route_engine");
             use super::super::admission::{PreparedPlan, bind_prepared, record_native_destroy};
             use super::super::native_destroy::{Captured, intent};
-            let native = intent(native, Captured {
+            let capture = || Captured {
                 ssh_execution: json!({"target":{"node_id":3,"user":"agent"}}),
                 runtime: json!({"processes":[],"schedules":[]}),
                 native_processes: vec![],
@@ -306,13 +307,21 @@ mod tests {
                 execution_secrets: json!({}),
                 publication_nodes: vec![5],
                 database: json!({"intent_id":17,"owner_instance_id":41,"connection_ids":[100]}),
-            })?;
+            };
+            let envelope = native;
+            let native = intent(envelope.clone(), capture())?;
             assert_eq!(native["run_budget_seconds"], 1110);
             let mut changed = native.clone();
             changed["members"][0]["route_id"] = Value::Null;
             assert!(record_native_destroy(&mut tx, &changed, "proof", None).await.is_err());
             assert_eq!(tx.query("select count(*) from operations").scalar::<i64>().await?, Some(0));
-            let operation = record_native_destroy(&mut tx, &native, "proof", None).await?;
+            let operation = super::super::alias_intents::destruction::record(
+                &mut tx, envelope, capture(), 2, "request", "destroy-key", "fingerprint"
+            ).await?;
+            assert_eq!(tx.query("select idempotency_key,idempotency_fingerprint,triggered_by,
+                json_extract(state,'$.conn_destroy_caller_node_id') from operations where id=?")
+                .bind(operation).select_one_as::<(String,String,String,i64)>().await?,
+                Some(("destroy-key".into(),"fingerprint".into(),"node:2".into(),2)));
             assert!(bind_prepared(&mut tx, operation, PreparedPlan::NativeDestroy, 1110).await.is_err());
             assert_eq!(tx.query("select json_extract(state,'$.swamp_start.workflow') from operations where id=?")
                 .bind(operation)

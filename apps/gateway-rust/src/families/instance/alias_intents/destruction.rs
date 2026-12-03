@@ -2,6 +2,72 @@
 use laravel::db::AnyTransaction;
 use serde_json::{Value, json};
 
+/// Conn requires explicit consent or a successful live workspace read.
+#[allow(
+    dead_code,
+    reason = "The Conn destroy alias consumes this after replay"
+)]
+pub(crate) fn acknowledge_unsaved(bytes: &[u8]) -> Result<bool, crate::activity_http::Answer> {
+    use crate::public_http::{strict_body, validation_error};
+
+    const FIELD: &str = "acknowledge_unsaved";
+    let fields = strict_body(bytes, &[FIELD], false)?;
+    match fields.get(FIELD) {
+        Some(Value::Bool(value)) => Ok(*value),
+        None | Some(Value::Null) => Err(validation_error(
+            FIELD,
+            "The acknowledge unsaved field is required.",
+        )),
+        Some(Value::String(value)) if value.trim().is_empty() => Err(validation_error(
+            FIELD,
+            "The acknowledge unsaved field is required.",
+        )),
+        Some(Value::Array(value)) if value.is_empty() => Err(validation_error(
+            FIELD,
+            "The acknowledge unsaved field is required.",
+        )),
+        Some(Value::Object(value)) if value.is_empty() => Err(validation_error(
+            FIELD,
+            "The acknowledge unsaved field is required.",
+        )),
+        _ => Err(validation_error(
+            FIELD,
+            "The acknowledge unsaved field must be true or false.",
+        )),
+    }
+}
+
+/// Record the public alias after request replay, workspace consent and capture.
+#[allow(
+    dead_code,
+    reason = "The Conn destroy handler consumes this after capture"
+)]
+pub(crate) async fn record(
+    tx: &mut AnyTransaction<'_>,
+    envelope: Value,
+    capture: crate::families::instance::native_destroy::Captured,
+    caller_node: i64,
+    request_id: &str,
+    key: &str,
+    fingerprint: &str,
+) -> laravel::Result<i64> {
+    use crate::families::instance::{admission, native_destroy};
+
+    let input = native_destroy::intent(envelope, capture)?;
+    admission::record_destroy(
+        tx,
+        &input,
+        &format!("node:{caller_node}"),
+        Some(request_id),
+        Some(admission::ConnDestroyKey {
+            caller_node,
+            key,
+            fingerprint,
+        }),
+    )
+    .await
+}
+
 #[derive(laravel::db::FromRow)]
 struct Runtime {
     incus_project: String,
@@ -79,6 +145,22 @@ pub(crate) async fn predecessor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removal_consent_requires_an_explicit_json_boolean() {
+        assert!(acknowledge_unsaved(br#"{"acknowledge_unsaved":true}"#).unwrap());
+        assert!(!acknowledge_unsaved(br#"{"acknowledge_unsaved":false}"#).unwrap());
+        let answer = acknowledge_unsaved(br#"{"acknowledge_unsaved":"true"}"#).unwrap_err();
+        assert_eq!(
+            answer.1["error"]["details"]["acknowledge_unsaved"],
+            json!(["The acknowledge unsaved field must be true or false."])
+        );
+        let answer = acknowledge_unsaved(b"{}").unwrap_err();
+        assert_eq!(
+            answer.1["error"]["details"]["acknowledge_unsaved"],
+            json!(["The acknowledge unsaved field is required."])
+        );
+    }
 
     #[test]
     fn removal_preserves_the_recorded_container_and_its_cleanup_ownership() {
