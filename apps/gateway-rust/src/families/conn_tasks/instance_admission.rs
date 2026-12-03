@@ -746,7 +746,7 @@ mod tests {
     }
     #[tokio::test]
     async fn nested_removal_keeps_its_volume_and_ci_hold_in_the_intent() {
-        use super::super::task_copy_removal::capture;
+        use super::super::task_copy_removal::{capture, capture_runtime};
 
         let (_directory, writer, _db) = store("todo").await;
         let mut tx = writer.begin().await.unwrap();
@@ -754,14 +754,14 @@ mod tests {
             .await
             .unwrap();
         tx.query("insert into instance_runtimes(instance_id,node_id,container_name,inner_volume,clone_source_instance_id)
-            values (41,3,'instance-41','instance-41-inner',9)").statement().await.unwrap();
+            values (41,3,'instance-41','inner-41',9)").statement().await.unwrap();
         tx.query("insert into proof_warm_copies(id,task_id,node_id) values (1,1,3)")
             .statement()
             .await
             .unwrap();
         let intent = capture(&mut tx, OWNER, 41).await.unwrap().unwrap();
-        let payload = serde_json::to_value(intent).unwrap();
-        assert_eq!(payload["inner_volume"], "instance-41-inner");
+        let payload = serde_json::to_value(&intent).unwrap();
+        assert_eq!(payload["inner_volume"], "inner-41");
         assert_eq!(payload["ci_hold"], true);
         let prepared = serde_json::json!({
             "instance_id": 41, "node_id": 3, "environment": "development", "force": true,
@@ -778,5 +778,44 @@ mod tests {
             "/data/caddy/orbit/hibernation/app-instance-41.asleep"
         );
         assert!(capture(&mut tx, OWNER, 42).await.unwrap().is_none());
+        for sql in [
+            "alter table nodes add column user text",
+            "alter table nodes add column platform text",
+            "alter table nodes add column wireguard_ip text",
+            "alter table nodes add column status text",
+            "alter table instances add column checkout_path text",
+            "insert into nodes values (3,'node',4,'agent','linux','10.44.0.3','active')",
+            "update instances set checkout_path='/copy' where id=41",
+            "create table processes (id integer primary key, name text, owner_type text, owner_id integer)",
+            "create table schedules (id text primary key, host_node_id integer, trigger text, target_type text, target_id integer)",
+            "insert into processes values (2,'worker','instance',41),(3,'other','instance',42)",
+            "insert into schedules values ('node-timer',3,'node','instance',41),('in-copy',3,'container','instance',41)",
+        ] {
+            tx.query(sql).statement().await.unwrap();
+        }
+        let runtime = capture_runtime(&mut tx, &intent).await.unwrap();
+        assert_eq!(
+            runtime.native_processes,
+            vec![serde_json::json!({"process_id":2,"name":"worker","runtime":"container"})]
+        );
+        assert_eq!(
+            runtime.runtime,
+            serde_json::json!({
+                "processes":[{"process_id":2,"runtime":"container"}],
+                "schedules":[
+                    {"id":"in-copy","group":"www-data","cascade":true},
+                    {"id":"node-timer","group":"agent","cascade":true},
+                ],
+            })
+        );
+        assert_eq!(
+            runtime.teardown,
+            serde_json::json!([{"instance_id":41,"checkout":"/copy","user":"agent","steps":[]}])
+        );
+        tx.query("update schedules set host_node_id=4 where id='node-timer'")
+            .statement()
+            .await
+            .unwrap();
+        assert!(capture_runtime(&mut tx, &intent).await.is_err());
     }
 }

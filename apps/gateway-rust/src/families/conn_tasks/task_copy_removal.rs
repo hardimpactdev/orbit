@@ -2,6 +2,7 @@
 
 use laravel::db::AnyTransaction;
 use serde::Serialize;
+use serde_json::{Value, json};
 
 use super::instance_admission::CopyOwner;
 
@@ -33,6 +34,80 @@ pub struct ContainerRemoval {
     pub inner_volume: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ci_hold: Option<bool>,
+}
+
+pub struct RuntimeRemoval {
+    pub runtime: Value,
+    pub native_processes: Vec<Value>,
+    pub teardown: Value,
+}
+
+/// Capture the runtime entries consumed by native container removal. The
+/// container owns process teardown and never runs checkout teardown commands.
+pub async fn capture_runtime(
+    tx: &mut AnyTransaction<'_>,
+    container: &ContainerRemoval,
+) -> laravel::Result<RuntimeRemoval> {
+    let node = tx
+        .query(
+            "select n.user, n.platform, n.wireguard_ip, i.checkout_path
+             from instances i join nodes n on i.node_id=n.id
+             where i.id=? and n.id=? and n.status='active'",
+        )
+        .bind(container.instance_id)
+        .bind(container.node)
+        .select_one_as::<(String, String, Option<String>, Option<String>)>()
+        .await?
+        .ok_or_else(|| laravel::abort_with(409, "route.withdrawal_node_unavailable"))?;
+    let (user, platform, address, checkout) = node;
+    let mut name = user.bytes();
+    if user == "root"
+        || user.len() > 32
+        || !name
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c == b'_')
+        || !name.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'))
+    {
+        return Err(laravel::abort_with(409, "instance.destroy_unsupported"));
+    }
+
+    let processes = tx
+        .query(
+            "select id, name from processes where owner_type='instance' and owner_id=? order by id",
+        )
+        .bind(container.instance_id)
+        .select_as::<(i64, String)>()
+        .await?;
+    let mut schedules = Vec::new();
+    for (id, host, trigger) in tx
+        .query("select id, host_node_id, trigger from schedules where target_type='instance' and target_id=? order by id")
+        .bind(container.instance_id)
+        .select_as::<(String, i64, String)>()
+        .await?
+    {
+        if platform != "linux" {
+            return Err(laravel::abort_with(422, "schedule.platform_unsupported"));
+        }
+        let group = if trigger == "container" { "www-data" } else { &user };
+        if host != container.node
+            || address.as_deref().is_none_or(str::is_empty)
+            || !matches!(group, "orbit" | "agent" | "www-data")
+        {
+            return Err(laravel::abort_with(409, "schedule.target_unavailable"));
+        }
+        schedules.push(json!({"id":id, "group":group, "cascade":true}));
+    }
+    Ok(RuntimeRemoval {
+        runtime: json!({
+            "processes": processes.iter().map(|(id, _)| json!({"process_id":id,"runtime":"container"})).collect::<Vec<_>>(),
+            "schedules": schedules,
+        }),
+        native_processes: processes
+            .into_iter()
+            .map(|(id, name)| json!({"process_id":id,"runtime":"container","name":name}))
+            .collect(),
+        teardown: json!([{"instance_id":container.instance_id, "checkout":checkout, "user":user, "steps":[]}]),
+    })
 }
 
 /// Capture the persisted container fields in the admission transaction.
