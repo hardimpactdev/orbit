@@ -150,6 +150,53 @@ function follow(string $kind, int $node, string $owner, object $app): array
     ];
 }
 
+function verifyZfsPoolAlerts(string $base): bool
+{
+    $timer = 'orbit-zfs-pools.timer';
+    $output = '/var/lib/prometheus/node-exporter/orbit_zfs_pools.prom';
+    $script = '/etc/orbit/service-metrics/zfs-pools.sh';
+    requireObservation(Process::run(['systemctl', 'is-enabled', $timer])->successful(), 'zfs-timer-enabled');
+    requireObservation(Process::run(['systemctl', 'is-active', $timer])->successful(), 'zfs-timer-active');
+    requireObservation(Process::run(['systemctl', 'stop', $timer, 'orbit-zfs-pools.service'])->successful(), 'zfs-timer-stop-for-test');
+
+    $tool = "$base/zpool";
+    $collect = static fn (string $device) => Process::env(['PATH' => "$base:/usr/sbin:/usr/bin:/bin"])
+        ->timeout(5)->run(['/bin/sh', $script, $output, $device]);
+    try {
+        file_put_contents($output, 'stale');
+        requireObservation($collect("$base/non-zfs-device")->successful() && ! is_file($output), 'zfs-no-device');
+        foreach ([850 => 'warning', 950 => 'critical'] as $allocated => $expected) {
+            file_put_contents($tool, "#!/bin/sh\nprintf 'orbit-instances\\t1000\\t{$allocated}\\ntank\\t1000\\t300\\n'\n");
+            chmod($tool, 0700);
+            requireObservation($collect('/dev/null')->successful(), 'zfs-pool-collection');
+            $deadline = hrtime(true) + 35_000_000_000;
+            do {
+                $active = Http::withoutRedirecting()->withOptions(['proxy' => ''])->timeout(3)
+                    ->get('http://127.0.0.1:9090/api/v1/query', [
+                        'query' => 'ALERTS{alertname=~"OrbitZfsPoolFill.*",alertstate="firing"}',
+                    ])->json('data.result');
+                if (is_array($active) && count($active) === 1
+                    && data_get($active, '0.metric.pool') === 'orbit-instances'
+                    && data_get($active, '0.metric.severity') === $expected) {
+                    continue 2;
+                }
+                usleep(300_000);
+            } while (hrtime(true) < $deadline);
+            requireObservation(false, 'zfs-alert-'.$expected);
+        }
+    } finally {
+        if (is_file($tool)) {
+            unlink($tool);
+        }
+        if (is_file($output)) {
+            unlink($output);
+        }
+        Process::run(['systemctl', 'start', $timer]);
+    }
+
+    return true;
+}
+
 function ownedVolumes(string $base): array
 {
     $paths = [];
@@ -314,6 +361,10 @@ try {
         'owned_containers' => $running,
         'owned_volumes' => count($paths),
     ];
+
+    if (is_file(__DIR__.'/zfs-proof')) {
+        $enabled['host']['zfs_pool_alerts'] = verifyZfsPoolAlerts($base);
+    }
 
     $enableCheckpoint = ['enable' => $enabled];
     if ($owner === 'stock-php') {

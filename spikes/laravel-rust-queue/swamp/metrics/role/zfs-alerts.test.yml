@@ -1,0 +1,36 @@
+rule_files:
+  - ../../../../../apps/gateway/resources/metrics/zfs-pools.rules.yml
+evaluation_interval: 10s
+tests:
+  - interval: 10s
+    input_series:
+      - series: 'orbit_zfs_pool_size_bytes{job="orbit-node-exporter",node="services",pool="orbit-instances"}'
+        values: '1000 1000 1000'
+      - series: 'orbit_zfs_pool_allocated_bytes{job="orbit-node-exporter",node="services",pool="orbit-instances"}'
+        values: '840 850 950'
+      - series: 'orbit_zfs_pool_size_bytes{job="orbit-node-exporter",node="other",pool="tank"}'
+        values: '1000 1000 1000'
+      - series: 'orbit_zfs_pool_allocated_bytes{job="orbit-node-exporter",node="other",pool="tank"}'
+        values: '100 100 100'
+      - series: 'up{job="orbit-node-exporter",node="no-zfs"}'
+        values: '1 1 1'
+    alert_rule_test:
+      - eval_time: 0s
+        alertname: OrbitZfsPoolFillWarning
+        exp_alerts: []
+      - eval_time: 10s
+        alertname: OrbitZfsPoolFillWarning
+        exp_alerts:
+          - exp_labels: {job: orbit-node-exporter, node: services, pool: orbit-instances, severity: warning}
+            exp_annotations: {summary: 'ZFS pool orbit-instances on services is at least 85% full'}
+      - eval_time: 10s
+        alertname: OrbitZfsPoolFillCritical
+        exp_alerts: []
+      - eval_time: 20s
+        alertname: OrbitZfsPoolFillWarning
+        exp_alerts: []
+      - eval_time: 20s
+        alertname: OrbitZfsPoolFillCritical
+        exp_alerts:
+          - exp_labels: {job: orbit-node-exporter, node: services, pool: orbit-instances, severity: critical}
+            exp_annotations: {summary: 'ZFS pool orbit-instances on services is at least 95% full'}

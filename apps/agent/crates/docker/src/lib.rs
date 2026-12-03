@@ -59,6 +59,7 @@ impl Failure {
 #[must_use]
 pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
     &[
+        (7, "docker.promtool.validate", &["docker.promtool.validate_rules"]),
         // `docker.container.ensure` takes `parity` and its `image`: the container branch of `process.ensure_state`.
         (7, "docker.container.ensure", &["docker.container.parity"]),
         // `docker.container.restart` takes `parity` and its `image`, `expect` and `restart_seconds`: the container branch of

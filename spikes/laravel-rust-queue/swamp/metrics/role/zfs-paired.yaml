@@ -1,0 +1,112 @@
+id: 9b42a345-31c1-40c4-8fad-078bf7874afc
+name: metrics-role-zfs-paired
+description: Prove ZFS warning and critical alerts through both Metrics Gateway owners.
+version: 1
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^role-[a-z0-9]{8}$'}
+    adapter: {type: string, pattern: '^/[^\s]+$'}
+    mode: {type: string, enum: [paired, stock, rust], default: paired}
+  required: [fixture, adapter]
+  additionalProperties: false
+jobs:
+- name: compare
+  steps:
+  - name: observe-lifecycle
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "metrics-role-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        timeout: 1250000
+        env: &env
+          ADAPTER: '${{ inputs.adapter }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          MODE: '${{ inputs.mode }}'
+        run: |-
+          set -eu
+          umask 077
+          observations=$(mktemp -d)
+          trap 'rm -rf -- "$observations"' EXIT
+          case "$MODE" in
+            stock) owners=stock-php ;;
+            rust) owners=rust ;;
+            paired) owners="stock-php rust" ;;
+          esac
+          for owner in $owners; do
+            test "$(timeout 120 "$ADAPTER" prepare "$FIXTURE" "$owner")" = "ready $FIXTURE $owner"
+            timeout 580 "$ADAPTER" observe "$FIXTURE" "$owner" >"$observations/$owner.json"
+            test "$(timeout 30 "$ADAPTER" down "$FIXTURE" "$owner")" = "down $FIXTURE $owner left=0"
+          done
+          python3 - "$observations" $owners <<'PYTHON'
+          import json
+          import sys
+          from pathlib import Path
+          from uuid import UUID
+
+          base = Path(sys.argv[1])
+          owners = sys.argv[2:]
+          comparable = []
+          for owner in owners:
+              leg = json.loads((base / f"{owner}.json").read_text())
+              assert leg["owner"] == owner
+              for kind, step in (("enable", "active"), ("disable", "removed")):
+                  operation = leg[kind]
+                  assert operation["http_status"] == 202
+                  assert operation["status"] == "succeeded"
+                  assert operation["result"]["status"] == step
+                  assert operation["result"]["ready"] is True
+                  assert operation["same_receipt"] and operation["fences_released"]
+                  assert operation["terminal_ms"] > 0
+                  if owner == "stock-php":
+                      UUID(operation["run_id"])
+                      assert operation["host_engine_steps"] == 0
+                  else:
+                      assert operation["run_id"].startswith("engine-")
+                      assert operation["host_engine_steps"] > 0
+              assert leg["enable"]["host"] == {
+                  "grafana_login": True, "prometheus_ready": True, "exporters_ready": True,
+                  "https_verified": True, "owned_containers": 2, "owned_volumes": 2, "zfs_pool_alerts": True,
+              }
+              assert leg["disable"]["host"] == {
+                  "owned_containers": 0, "owned_volumes": 2, "retained_sentinels": 2,
+                  "protected_credential_retained": True, "configuration_absent": True,
+                  "metrics_certificate_absent": True, "site_withdrawn": True, "metrics_tls_withdrawn": True,
+                  "caddy_restored": True, "gateway_still_served": True, "unrelated_retained": True,
+                  "firewall_cleared": True, "exporter_removed": True, "exporter_directories_retained": True,
+              }
+              comparable.append([(leg[kind]["result"], leg[kind]["host"]) for kind in ("enable", "disable")])
+          assert all(result == comparable[0] for result in comparable)
+          mode = "paired" if len(owners) == 2 else {"stock-php": "stock", "rust": "rust"}[owners[0]]
+          print("verified " + mode + " Metrics lifecycle")
+          PYTHON
+  - name: verify-comparison
+    dependsOn: [{step: observe-lifecycle, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["observe-lifecycle"].outputs.stdout.trim() == ("verified " + inputs.mode + " Metrics lifecycle")'
+      message: Each owner must activate Metrics, then withdraw it while retaining both data volumes.
+      severity: high
+- name: cleanup
+  dependsOn: [{job: compare, condition: {type: always}}]
+  steps:
+  - name: verify-empty
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "metrics-role-cleanup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        timeout: 90000
+        env: *env
+        run: |-
+          set -eu
+          failed=0
+          for owner in rust stock-php; do
+            status=$(timeout 30 "$ADAPTER" down "$FIXTURE" "$owner") || failed=1
+            test "$status" = "down $FIXTURE $owner left=0" || failed=1
+          done
+          test "$failed" = 0
+          printf 'both fixtures left=0'

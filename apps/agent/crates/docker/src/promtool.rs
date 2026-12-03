@@ -12,6 +12,7 @@ use crate::image::reference_ok;
 use crate::Failure;
 
 const CONFIG_PATH: &str = "/etc/prometheus/prometheus.yml";
+const POOL_RULES_PATH: &str = "/etc/prometheus/rules.yml";
 const OWNER_LABEL: &str = "com.prometheus.validation.order";
 const CLEANUP_SECONDS: u64 = 5;
 
@@ -22,6 +23,7 @@ struct Input {
     name: String,
     image: String,
     path: String,
+    rules_path: Option<String>,
     timeout_seconds: u64,
 }
 
@@ -38,12 +40,11 @@ pub fn promtool_validate(input: &Value, operation: &str) -> Result<u32, Failure>
     if input.timeout_seconds <= CLEANUP_SECONDS || !reference_ok(&input.image) {
         return Err(invalid("image or timeout_seconds"));
     }
-    if !path_ok(&input.path) || input.path.chars().any(char::is_control) {
-        return Err(invalid("path"));
-    }
-    let source = Path::new(&input.path);
-    if source.canonicalize().as_deref().ok() != Some(source)
-        || !source.symlink_metadata().is_ok_and(|metadata| metadata.is_file())
+    if !regular_file(&input.path)
+        || input
+            .rules_path
+            .as_deref()
+            .is_some_and(|path| !regular_file(path))
     {
         return Err(invalid("path must identify a regular file without links"));
     }
@@ -67,17 +68,37 @@ pub fn promtool_validate(input: &Value, operation: &str) -> Result<u32, Failure>
     result.map(|()| 0)
 }
 
-fn owned_container(docker: &NodeSystem, name: &str, operation: &str) -> Result<Option<String>, Failure> {
+fn regular_file(path: &str) -> bool {
+    let source = Path::new(path);
+    path_ok(path)
+        && !path.chars().any(char::is_control)
+        && source.canonicalize().as_deref().ok() == Some(source)
+        && source
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.is_file())
+}
+
+fn owned_container(
+    docker: &NodeSystem,
+    name: &str,
+    operation: &str,
+) -> Result<Option<String>, Failure> {
     let path = format!("/containers/{name}/json");
     match docker.request("GET", &path)? {
         Answer { status: 404, .. } => Ok(None),
         Answer { status: 200, body } => {
             let id = body["Id"].as_str().filter(|id| immutable_id(id));
-            let named = body["Name"].as_str().and_then(|value| value.strip_prefix('/')) == Some(name);
+            let named = body["Name"]
+                .as_str()
+                .and_then(|value| value.strip_prefix('/'))
+                == Some(name);
             let owned = body["Config"]["Labels"][OWNER_LABEL].as_str() == Some(operation);
             match id {
                 Some(id) if named && owned => Ok(Some(id.to_owned())),
-                _ => Err(Failure::new("docker.promtool_name_in_use", "validator name is in use")),
+                _ => Err(Failure::new(
+                    "docker.promtool_name_in_use",
+                    "validator name is in use",
+                )),
             }
         }
         other => Err(unexpected(&path, &other)),
@@ -87,13 +108,24 @@ fn owned_container(docker: &NodeSystem, name: &str, operation: &str) -> Result<O
 fn remove(docker: &NodeSystem, id: &str) -> Result<(), Failure> {
     let remove = format!("/containers/{id}?v=true&force=true");
     match docker.request("DELETE", &remove)? {
-        Answer { status: 204 | 404, .. } => Ok(()),
+        Answer {
+            status: 204 | 404, ..
+        } => Ok(()),
         other => Err(unexpected(&remove, &other)),
     }
 }
 
 fn create(docker: &NodeSystem, input: &Input, operation: &str) -> Result<String, Failure> {
     let url = format!("/containers/create?name={}", input.name);
+    let mount = |source: &str, target: &str| {
+        json!({
+            "Type": "bind", "Source": source, "Target": target, "ReadOnly": true
+        })
+    };
+    let mut mounts = vec![mount(&input.path, CONFIG_PATH)];
+    if let Some(path) = &input.rules_path {
+        mounts.push(mount(path, POOL_RULES_PATH));
+    }
     let body = json!({
         "Image": input.image,
         "Entrypoint": ["/bin/promtool"],
@@ -107,12 +139,7 @@ fn create(docker: &NodeSystem, input: &Input, operation: &str) -> Result<String,
             "LogConfig": {"Type": "none"},
             "CapDrop": ["ALL"],
             "SecurityOpt": ["no-new-privileges"],
-            "Mounts": [{
-                "Type": "bind",
-                "Source": input.path,
-                "Target": CONFIG_PATH,
-                "ReadOnly": true
-            }]
+            "Mounts": mounts
         }
     });
     match docker.request_json("POST", &url, body.to_string().as_bytes())? {
@@ -136,12 +163,26 @@ fn validate(docker: &NodeSystem, id: &str) -> Result<(), Failure> {
     if answer.status != 200 {
         return Err(unexpected(&wait, &answer));
     }
-    if answer.body.pointer("/Error/Message").and_then(Value::as_str).is_some_and(|error| !error.is_empty()) {
-        return Err(Failure::new(API_FAILED, "Docker could not wait for the validator"));
+    if answer
+        .body
+        .pointer("/Error/Message")
+        .and_then(Value::as_str)
+        .is_some_and(|error| !error.is_empty())
+    {
+        return Err(Failure::new(
+            API_FAILED,
+            "Docker could not wait for the validator",
+        ));
     }
     match answer.body["StatusCode"].as_i64() {
         Some(0) => Ok(()),
-        Some(_) => Err(Failure::new("docker.promtool_invalid_config", "validator exited unsuccessfully")),
-        None => Err(Failure::new(API_FAILED, "validator exit status was missing")),
+        Some(_) => Err(Failure::new(
+            "docker.promtool_invalid_config",
+            "validator exited unsuccessfully",
+        )),
+        None => Err(Failure::new(
+            API_FAILED,
+            "validator exit status was missing",
+        )),
     }
 }
