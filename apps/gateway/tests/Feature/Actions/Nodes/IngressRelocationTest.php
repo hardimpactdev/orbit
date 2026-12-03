@@ -525,3 +525,43 @@ it('projects a settled multi-Node Rust relocation with the stock result and rele
         ->and($assignment->refresh()->status)->toBe(LifecycleStatus::Active)
         ->and(DB::table('route_publication_holds')->where('operation_id', $operation->id)->count())->toBe(0);
 });
+
+it('settles a stopped Rust relocation on the serving Node', function (array $outcome, bool $sourceKept, ?string $flag, ?string $code): void {
+    Http::preventStrayRequests();
+    fakeIngressRelocationDispatch();
+    ['source' => $source, 'target' => $target, 'assignment' => $assignment] = ingressRelocationFleet();
+    ingressRelocationGateway();
+    $operation = app(AdmitNodeRoleOperationAction::class)->relocate($target, RoleName::Ingress, true);
+    $holdCount = DB::table('route_publication_holds')->where('operation_id', $operation->id)->count();
+    expect($holdCount)->toBeGreaterThan(1);
+
+    $at = now()->getTimestampMs();
+    $operation->forceFill(['status' => 'running', 'lock_key' => 'node_role_relocate:'.$assignment->id,
+        'state' => ['swamp_run_id' => 'engine-'.$operation->id, 'engine' => [
+            'owner' => 'rust', 'started_ms' => $at - 32000, 'finished_ms' => $at,
+            'receipt_plan' => ['kind' => 'node.role_relocate', 'revision' => 'node.role_relocate.r1'],
+            'receipt_outcome' => $outcome,
+        ]],
+    ])->save();
+
+    app(NodeRoleRelocateProjection::class)->applyReceipt($operation);
+
+    expect($operation->refresh()->status->value)->toBe($outcome['status'])
+        ->and($operation->lock_key)->toBeNull()
+        ->and($assignment->refresh()->node_id)->toBe($sourceKept ? $source->id : $target->id)
+        ->and($assignment->status)->toBe(LifecycleStatus::Active)
+        ->and(DB::table('route_publication_holds')->where('operation_id', $operation->id)->count())->toBe(0);
+    if ($flag !== null) {
+        expect($operation->result[$flag])->toBeTrue();
+    }
+    if ($code !== null) {
+        expect($operation->result['error_code'])->toBe($code);
+    }
+})->with([
+    'backend failure' => [['status' => 'failed', 'published' => false, 'dns_started' => false, 'failed_step' => 'target-backend-1'], true, 'source_kept', 'operation.native_failed'],
+    'Caddy preparation failure' => [['status' => 'failed', 'published' => true, 'dns_started' => false, 'failed_step' => 'prepare-caddy-write'], true, 'source_kept', 'operation.native_failed'],
+    'source cleanup failure' => [['status' => 'failed', 'published' => true, 'dns_started' => true, 'failed_step' => 'source-firewall'], false, 'source_cleanup_failed', 'operation.native_failed'],
+    'expiry during preparation' => [['status' => 'failed', 'published' => true, 'dns_started' => false, 'failed_step' => 'prepare-caddy-write', 'timed_out' => true], true, 'source_kept', 'operation.timed_out'],
+    'cancel before writes' => [['status' => 'cancelled', 'published' => false, 'dns_started' => false, 'failed_step' => null], true, null, null],
+    'cancel after target write before DNS' => [['status' => 'cancelled', 'published' => true, 'dns_started' => false, 'failed_step' => null], true, 'source_kept', null],
+]);

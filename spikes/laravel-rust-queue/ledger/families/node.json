@@ -421,7 +421,9 @@
       ]
     },
     "node.role_relocate": {
-      "blockers": [],
+      "blockers": [
+        "Live stop and recovery proof remains open for Relocate cancellation, expiry and executor journal loss."
+      ],
       "chart": {
         "approved_at": "2026-12-02T13:22:03Z",
         "approved_by": "delegated-parent",
@@ -454,7 +456,7 @@
         {
           "case_id": "role-relocate-dedicated-ingress",
           "evidence_path": "spikes/laravel-rust-queue/swamp/node/role_relocate/evidence/nested-gateway-live-pair.json",
-          "notes": "The live dedicated Ingress pair passed parity and cleanup under the host lock using isolated Gateway, source, target and private DNS Nodes.",
+          "notes": "The live dedicated Ingress pair passed parity and cleanup under the host lock using isolated Gateway, source, target and private DNS Nodes. Live cancellation, expiry, failure and journal-loss recovery were outside this success pair. Focused Gateway tests cover preparation and withdrawal failures, expiry during preparation, and cancellation before DNS.",
           "php_vs_rust_parity": true,
           "run_id": "7e3187e1-dffb-4611-b1b1-0e659ac9926e",
           "verdict": "passed",
@@ -715,5 +717,5 @@
   },
   "owner_instance": "mig-node-tool",
   "schema_version": 1,
-  "updated_at": "2026-12-03T02:18:18Z"
+  "updated_at": "2026-12-03T03:50:26Z"
 }

@@ -135,21 +135,27 @@ final readonly class NodeRoleRelocateProjection implements DirectOperationProjec
             if (($outcome['dns_started'] ?? null) === true) {
                 $steps[self::DnsStep] ??= ['status' => 'succeeded'];
             }
-            $this->apply($current, [...$times, 'status' => $status, 'error_code' => $code,
+            $this->project($current, [...$times, 'status' => $status, 'error_code' => $code,
                 'result' => ['steps' => $steps, 'summary' => ['failed_steps' => $succeeded ? [] : [$failedStep]]],
                 ...($status === 'failed' ? ['failure' => ['failed_step' => $failedStep, 'stderr_recorded' => false]] : []),
-            ]);
+            ], $status === 'cancelled' && ($outcome['dns_started'] ?? null) === false);
         });
     }
 
     public function apply(Operation $operation, array $data): Operation
+    {
+        return $this->project($operation, $data, false);
+    }
+
+    /** @param array<string, mixed> $data */
+    private function project(Operation $operation, array $data, bool $cancelledBeforeDns): Operation
     {
         $status = OperationStatus::from(ValidatedData::string($data['status'] ?? ''));
         if (! $status->terminal()) {
             throw new ResourceOperationException('operation.result_invalid', 'Role relocation projects terminal native results only.', 422);
         }
 
-        return DB::transaction(function () use ($operation, $data, $status): Operation {
+        return DB::transaction(function () use ($operation, $data, $status, $cancelledBeforeDns): Operation {
             $operation->setRawAttributes(Operation::query()->whereKey($operation->id)->lockForUpdate()->firstOrFail()->getAttributes(), true);
             $terminal = $operation->status->terminal();
             $intent = ValidatedData::object($operation->input['intent']);
@@ -172,7 +178,7 @@ final readonly class NodeRoleRelocateProjection implements DirectOperationProjec
             // A retry never restores: its earlier run may have switched private DNS to the target already.
             $retry = (ValidatedData::object($operation->input['_relocate'] ?? [])['retry'] ?? false) === true;
             $restored = ! $succeeded && $ingress && ! $retry && ! $this->dnsSwitched($raw)
-                && array_any(self::IngressPreparationSteps, static fn (string $step): bool => str_starts_with($failedStep, $step));
+                && ($cancelledBeforeDns || array_any(self::IngressPreparationSteps, static fn (string $step): bool => str_starts_with($failedStep, $step)));
             // After private DNS switched, a failed source removal leaves the target serving: it stays the active Ingress.
             $cleanupFailed = ! $succeeded && $ingress && $failedStep === self::SourceStep;
             $result = $succeeded
