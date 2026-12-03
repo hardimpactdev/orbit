@@ -7,6 +7,46 @@ fn conflict() -> laravel::Error {
     laravel::abort_with(409, "instance.removal_conflict")
 }
 
+/// Whole-file withdrawal needs an exclusive hold on every rendered Node,
+/// including DNS Nodes. A retry that already withdrew the Routes takes none.
+pub(super) async fn reserve_nodes(
+    tx: &mut AnyTransaction<'_>,
+    operation: i64,
+    input: &Value,
+) -> laravel::Result<()> {
+    if input["route_withdrawn"] == true {
+        return Ok(());
+    }
+    let Some(rows) = input["route_engine"].as_object() else {
+        if input["route_engine"].is_null()
+            || input["route_engine"].as_array().is_some_and(Vec::is_empty)
+        {
+            return Ok(());
+        }
+        return Err(conflict());
+    };
+    let mut nodes = Vec::with_capacity(rows.len());
+    for (node, row) in rows {
+        let id = node
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id > 0)
+            .ok_or_else(conflict)?;
+        if row["pool_removed"] == true || !input["route_guards"][node].is_object() {
+            return Err(conflict());
+        }
+        if crate::route_publication::held(tx, id).await? {
+            return Err(laravel::abort_with(409, "route.publication_held"));
+        }
+        nodes.push(id);
+    }
+    let now = crate::engine::now();
+    for id in nodes {
+        crate::route_publication::acquire(tx, operation, id, &now).await?;
+    }
+    Ok(())
+}
+
 /// Save the inventory before binding the child Operation. The caller supplies
 /// the captured execution intent and holds the outer admission transaction.
 pub(super) async fn record(tx: &mut AnyTransaction<'_>, input: &Value) -> laravel::Result<()> {
@@ -206,6 +246,8 @@ mod tests {
                     name text, checkout_path text, status text, updated_at text)",
                 "create table routes(id integer primary key, status text, sites_published integer, updated_at text)",
                 "create table route_targets(route_id integer, instance_id integer)",
+                "create table route_publication_holds(node_id integer primary key, operation_id integer, created_at text)",
+                "create table route_withdrawal_holds(node_id integer, operation_id integer)",
                 "create table instance_removals(id text primary key, requested_instance_id integer, requested_name text,
                     kind text, force integer, inventory_digest text, total integer, status text, current_step text,
                     native_intent text, created_at text, updated_at text, failed_step text, error_code text,
@@ -226,11 +268,18 @@ mod tests {
             let input = json!({
                 "removal_id":"admitted", "instance_id":41, "project_id":2, "node_id":3,
                 "inventory_digest":"saved", "force":true, "name":"task-1", "additional_route_ids":[], "direct_destroy":{"node_id":3},
+                "route_engine":{"3":{"caddy":{}},"4":{"dns":{}}},"route_guards":{"3":{},"4":{}},
                 "members":[{"position":0,"instance_id":41,"project_id":2,"node_id":3,"name":"task-1",
                     "environment":"development","stored_status":"active","route_id":7,"checkout_path":"/checkout",
                     "source_layout":"clone","linked_worktree_paths":[],"source_digest":"pending","runtime_published":true}]
             });
             let mut tx = db.begin().await?;
+            tx.query("insert into route_withdrawal_holds values (4,8)").statement().await?;
+            assert!(reserve_nodes(&mut tx, 9, &input).await.is_err());
+            assert_eq!(tx.query("select count(*) from route_publication_holds").scalar::<i64>().await?, Some(0));
+            tx.query("delete from route_withdrawal_holds").statement().await?;
+            reserve_nodes(&mut tx, 9, &input).await?;
+            assert_eq!(tx.query("select count(*) from route_publication_holds where operation_id=9").scalar::<i64>().await?, Some(2));
             let mut stale = input.clone();
             stale["members"][0]["route_id"] = Value::Null;
             assert!(record(&mut tx, &stale).await.is_err());

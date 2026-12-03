@@ -1,5 +1,6 @@
 //! Guarded DNS and shared PHP-pool inputs for a whole-Node Route withdrawal.
 
+use laravel::db::AnyTransaction;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -12,6 +13,25 @@ pub struct RuntimeFiles<'a> {
     /// PHP versions and their rendered shared pools, in publication order.
     pub pools: &'a [(&'a str, &'a str)],
     pub dns: Option<DnsFiles<'a>>,
+}
+
+/// Capture the complete guarded Node row consumed by Instance destroy.
+pub async fn capture_node(
+    tx: &mut AnyTransaction<'_>,
+    node_id: i64,
+    node: &super::CaddyNode<'_>,
+    before: (&super::caddy::Catalog<'_>, &RuntimeFiles<'_>),
+    after: (&super::caddy::Catalog<'_>, &RuntimeFiles<'_>),
+) -> laravel::Result<(Value, Value)> {
+    let (caddy, guards) =
+        super::caddy::capture_withdrawal(tx, node_id, node, before.0, after.0).await?;
+    let mut withdrawal = serde_json::Map::from_iter([("caddy".into(), caddy)]);
+    let mut guards = guards
+        .as_object()
+        .cloned()
+        .expect("Caddy guards are an object");
+    capture(before.1, after.1, &mut withdrawal, &mut guards)?;
+    Ok((Value::Object(withdrawal), Value::Object(guards)))
 }
 
 /// Merge the runtime file changes into an existing Node withdrawal and its

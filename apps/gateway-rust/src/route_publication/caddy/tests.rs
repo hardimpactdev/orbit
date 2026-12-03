@@ -265,14 +265,31 @@ async fn certificate_capture_and_caddy_bytes_match_php_for_all_callers() -> lara
                     routes: &catalog.routes[1..],
                     ..catalog
                 };
-                let (withdrawal, guard) =
-                    capture_withdrawal(&mut tx, case.node_id, &node, &catalog, &after).await?;
+                let before_files = crate::route_publication::withdrawal::RuntimeFiles {
+                    pools: &[("8.4", "before")],
+                    dns: None,
+                };
+                let after_files = crate::route_publication::withdrawal::RuntimeFiles {
+                    pools: &[("8.4", "after")],
+                    dns: None,
+                };
+                let (withdrawal, guard) = crate::route_publication::withdrawal::capture_node(
+                    &mut tx,
+                    case.node_id,
+                    &node,
+                    (&catalog, &before_files),
+                    (&after, &after_files),
+                )
+                .await?;
                 let desired = capture_catalog(&mut tx, case.node_id, &node, &after, None).await?;
                 let (previous, digest) = super::super::validate_caddy_snapshot(&case.expected)?;
-                assert_eq!(withdrawal["content"], desired["content"]);
-                assert_ne!(withdrawal["content"], previous);
-                assert_eq!(withdrawal["from_sha256"], digest);
-                assert_eq!(guard, json!({"caddy":digest,"caddy_content":previous}));
+                assert_eq!(withdrawal["caddy"]["content"], desired["content"]);
+                assert_ne!(withdrawal["caddy"]["content"], previous);
+                assert_eq!(withdrawal["caddy"]["from_sha256"], digest);
+                assert_eq!(withdrawal["pools"][0]["content"], "after");
+                assert_eq!(guard["caddy"], digest);
+                assert_eq!(guard["caddy_content"], previous);
+                assert_eq!(guard["php:8.4"], "before");
             }
             if case.name == "role_add" {
                 assert!(
