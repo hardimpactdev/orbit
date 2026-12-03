@@ -236,7 +236,7 @@ Each flow declares what the engine needs of its kind beside its steps (`EngineDe
 
 Keyed Route create, update, destroy and target-set requests replay through the PHP Gateway before Rust admission captures a fresh plan. Both open and terminal Operations replay as HTTP 202.
 
-Rust admission can use `route_publication::certificates` and `route_publication::caddy` to capture a Node's current and prospective publication in its writer transaction. The caller supplies the qualified topology, effective PHP sockets, and extension sites. The renderer checks the Node's publication holds, applies planned role leaf additions and withdrawals to the stored certificate markers in memory, and produces the whole Caddyfile with its version and listener addresses.
+Rust admission can use `route_publication::certificates` and `route_publication::caddy` to capture a Node's current and prospective publication in its writer transaction. The stored Route catalog projects development container sites from the serving bridge address and uses a separate PHP-FPM socket for each secondary production application directory. It carries a Route’s Reverb binding onto its workload, Router and Ingress sites. The renderer checks the Node's publication holds, applies planned role leaf additions and withdrawals to the stored certificate markers in memory, and produces the whole Caddyfile with its version and listener addresses.
 
 Certificate capture reads and hashes the public Orbit root and records the admitted leaf domain, version, and placement. The Gateway signer retains custody of the CA key. The PHP parity fixtures cover role publication, a Cluster Router transition, and a reserved registration Route.
 
@@ -985,6 +985,8 @@ With `instance.sync_environment` in `ORBIT_RUST_RECEIPT_PLANS`, PHP can bind the
 The subscriber forwards the delivering Node, the receipt line and the JetStream message ID separately. For signed power, the worker verifies that the message ID matches the issued attempt. The subscriber projects committed Instance results before acknowledging the delivery. If a signed Wake finds the container stopped, the original Operation keeps its hold and continues on its native boot workflow.
 
 Project admission checks the worker's plan list and the device and inode of its SQLite store before selecting Rust. Detect, Observe and PR merge persist terminal provider evidence before publishing an engine start. A fulfilled Routine can bind to the worker at admission. Removing `project` from `ORBIT_RUST_FAMILIES` restores PHP admission. Keep the engine socket and Rust worker available until the recorded Rust owners settle. [Project worker settings](/reference/gateway-environment#rust-development-sockets)
+
+For Project PR merges, PHP forwards the admission deadline on the private socket. Rust stops waiting for GitHub evidence at that deadline and checks it again before committing the Operation and native start.
 
 The Project Detect and Routine settlement handlers record `operation.timed_out` and release the Operation lock when the bound attempt reaches its deadline. A cancellation recorded before the deadline takes precedence.
 
