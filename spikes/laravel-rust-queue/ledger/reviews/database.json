@@ -1,43 +1,10 @@
 {
   "schema_version": 1,
   "family": "database",
-  "status": "changes_requested",
+  "status": "approved",
   "reviewer": "claude-opus-5-5",
-  "reviewed_at": "2026-12-02T22:40:09Z",
-  "commit": "d1bb99ec43ee78d3cf0b652c92faf0e747082041",
-  "blocking_findings": [
-    {
-      "id": "database-route-fallback",
-      "operations": [
-        "database.read",
-        "database.update",
-        "database.write",
-        "database.destroy",
-        "database.import"
-      ],
-      "path": "apps/gateway/app/Http/Middleware/RouteRustFamily.php",
-      "symbol": "RouteRustFamily::handle (lines 73, 136); apps/gateway/routes/api/database.php",
-      "defect": "With ORBIT_RUST_DATABASE_SOCKET or ORBIT_RUST_DATABASE_IMPORT_SOCKET set, every database-connection route is forwarded to Rust with no fallback. Unregistered routes (list/show/schema/describe), out-of-scope drivers or SQL (422 database.candidate_scope_unsupported), non-index PATCH (422 validation.failed via IndexPatch deny_unknown_fields before the scope check), and an unreachable socket (503) all diverge from stock PHP, contradicting the chart scope that other drivers and free-form SQL stay on PHP. Unproven: public-ingress covers rejection only.",
-      "required_fix": "Pre-select the backend in PHP to mirror Rust scope, or fall back to $next on database.candidate_scope_unsupported (always returned before any write); move the PATCH shape check after the scope check; remove the family middleware from routes Rust does not serve; add a routed-listener proof that out-of-scope requests match stock PHP."
-    },
-    {
-      "id": "database-create-permanent-hold",
-      "operations": [
-        "database.create",
-        "database.destroy",
-        "database.import"
-      ],
-      "path": "spikes/laravel-rust-queue/src/families/database/engine.rs",
-      "symbol": "finish (line 467), fail_run (line 492), on_receipt (lines 550-562); DatabaseDestroySafety::assertNoRustMutation",
-      "defect": "Any database.create failure after create-role (including deterministic owner-login or ACL failure, timeout or cancel) leaves a terminal Operation holding lock_key database_server:{id}. With operations_lock_key_unique and assertNoRustMutation's hold_resource clause, every later create, import, destroy, owner write and server removal on that server is refused, and no code path clears hold_resource or resumes the run as chart create-r2 requires. Stock PHP releases the lock on failure.",
-      "required_fix": "Hold only on genuinely ambiguous outcomes; release on definitive failures; implement same-attempt resume or a receipt-reconciled compensation/release path; prove a failed create leaves the server usable or recoverable."
-    }
-  ],
-  "notes": [
-    "Read/update/write (19:08Z) and destroy/import (19:20Z) signed evidence predates shared engine.rs changes in 50bcc6019f and 0788405586 and records no binary hash; re-run all six paired proofs after the fixes.",
-    "Three signed-public.json files share case_id migration-database-connection-signed while the ledger lists distinct case IDs.",
-    "read/signed.yaml runs $STAGE/connection.py, which is not committed under that name.",
-    "No secret or token exposure found in code paths, error responses, logs or committed evidence.",
-    "database.create PHP-side backend pre-selection is correct; signed create evidence matches 0788405586."
-  ]
+  "reviewed_at": "2026-12-03T00:23:59Z",
+  "commit": "29ffe2e901cc50b174c219f435efa8105061c29f",
+  "blocking_findings": [],
+  "notes": "Read-only recovery re-review (thread 5feb2812 on mig-tasks-sabre) approved both fixes at 1bafa53a8d/5ed91801ab and evidence commit 29ffe2e901: guarded CREATE_RECOVERY and create_binding role/database removal for definitively failed creates, matching executor.md and gateway-engine.md contracts, and all six live paired proofs bound to 5ed91801ab with zero leftovers and zero regressions."
 }
