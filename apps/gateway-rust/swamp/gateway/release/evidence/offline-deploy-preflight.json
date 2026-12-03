@@ -1,0 +1,19 @@
+{
+  "scenario": "offline-forward-deploy",
+  "status": "preflight-only",
+  "fixture_storage": {
+    "pool": "inner",
+    "driver": "btrfs",
+    "capacity_measurement": "Measure the live fixture root filesystem with du -sxB1 and pass that byte count to the production capacity calculation.",
+    "preparer_seeding": "Allow the production Incus snapshot, copy and cleanup sequence on the fixture Btrfs pool. Btrfs requires no ZFS clone-chain detach.",
+    "scope": "Both owners use the same dispatcher inside the fixture host's private libexec mount."
+  },
+  "production_zfs": {
+    "coverage": "The release container unit test exercises the live referenced-byte admission boundary.",
+    "live_rehearsal": "Phase 1 rehearsal on a staging ZFS Gateway VM."
+  },
+  "verification": {
+    "terminal_deploy": "pending",
+    "operation_reverb_parity": "pending"
+  }
+}

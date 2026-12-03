@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Stage the host-only release dispatcher inside the proof's private libexec bind mount.
+set -Eeuo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+repo=$(git -C "$here" rev-parse --show-toplevel)
+revision=${1:?Supply the deploy fixture commit}
+libexec=$(realpath -- "${2:?Supply the private libexec directory}")
+[[ $revision =~ ^[0-9a-f]{40}$ && -d $libexec ]]
+case "$libexec" in /tmp/*|/home/agent/mf-*) ;; *) exit 64 ;; esac
+install -m 0755 "$here/btrfs-controller.py" "$libexec/orbit-proof-btrfs-controller"
+python3 - "$repo" "$revision" > "$libexec/orbit-gateway-release-phase" <<'PYTHON'
+import subprocess
+import sys
+
+repo, revision = sys.argv[1:]
+def source(path):
+    return subprocess.check_output(["git", "-C", repo, "show", f"{revision}:{path}"], text=True)
+
+launcher = source("bin/gateway-release-phase")
+phase = source("swamp/scripts/gateway-release-container.sh")
+dispatch = 'exec bash <(git -c safe.directory="$repo" -C "$repo" show "$sha:$script") "$phase" "$sha" "$operation" "$@"'
+controller = 'ctl() { python3 <(src swamp/scripts/release-container.py) "$@"; }'
+assert launcher.count(dispatch) == 1 and phase.splitlines().count(controller) == 1
+fixture = 'ctl() { /usr/bin/python3 /usr/local/libexec/orbit-proof-btrfs-controller <(src swamp/scripts/release-container.py) "$@"; }'
+pattern = controller.replace("$", r"\$").replace(".", r"\.")
+rewrite = f"s#^{pattern}$#{fixture}#"
+pipe = 'show "$sha:$script" | sed "$ORBIT_PROOF_STORAGE_REWRITE"'
+sys.stdout.write(launcher.replace(dispatch, f"ORBIT_PROOF_STORAGE_REWRITE='{rewrite}'\n" +
+                                 dispatch.replace('show "$sha:$script"', pipe)))
+PYTHON
+chmod 0755 "$libexec/orbit-gateway-release-phase"
+bash -n "$libexec/orbit-gateway-release-phase"
