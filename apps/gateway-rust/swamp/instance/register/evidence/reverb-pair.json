@@ -1,0 +1,179 @@
+{
+  "source_commit": "b447b760536b16c2e1c500e27f4524476ba45dbb",
+  "instance_record_snapshot_sha256": "15bef44212e6cec2744b4d73c0067eb9f88dc6b5e80e972f2fec4b2c695c5d9d",
+  "php": {
+    "case_id": "instance-register-stock",
+    "source_commit": "b447b760536b16c2e1c500e27f4524476ba45dbb",
+    "run_id": "78f6884f-6d4d-43d4-ada7-ff08f17c9c4a",
+    "status": "succeeded",
+    "duration_ms": 32167,
+    "jobs": [
+      {
+        "name": "stock",
+        "status": "succeeded",
+        "steps": [
+          {
+            "name": "observe",
+            "status": "succeeded",
+            "duration": 30126
+          },
+          {
+            "name": "check",
+            "status": "succeeded",
+            "duration": 5
+          }
+        ]
+      },
+      {
+        "name": "cleanup",
+        "status": "succeeded",
+        "steps": [
+          {
+            "name": "remove-fixture",
+            "status": "succeeded",
+            "duration": 1939
+          },
+          {
+            "name": "check-cleanup",
+            "status": "succeeded",
+            "duration": 4
+          }
+        ]
+      }
+    ],
+    "observed": {
+      "http_status": 202,
+      "succeeded": true,
+      "operation_id": 2,
+      "stock_run_id": "5e8e4856-1343-4066-93aa-45b34e9b9e1a",
+      "native_workflow": {
+        "name": "operation-instance-register",
+        "status": "succeeded",
+        "duration_ms": 1490,
+        "jobs": [
+          {
+            "name": "register",
+            "status": "succeeded",
+            "steps": [
+              {
+                "name": "Protect the .env",
+                "status": "succeeded",
+                "duration_ms": 1379
+              },
+              {
+                "name": "Run Project setup steps",
+                "status": "skipped",
+                "duration_ms": null
+              },
+              {
+                "name": "Create, start Processes",
+                "status": "skipped",
+                "duration_ms": null
+              },
+              {
+                "name": "Hold the Route Nodes",
+                "status": "skipped",
+                "duration_ms": null
+              },
+              {
+                "name": "Create the Route",
+                "status": "skipped",
+                "duration_ms": null
+              },
+              {
+                "name": "Release the Route Nodes",
+                "status": "skipped",
+                "duration_ms": null
+              }
+            ]
+          }
+        ]
+      },
+      "mcp_replayed_http_operation": true,
+      "one_activity_per_request": true,
+      "instance_record_reverb_parity": true,
+      "rust_published_instance_record": false,
+      "instance_record_snapshot_sha256": "15bef44212e6cec2744b4d73c0067eb9f88dc6b5e80e972f2fec4b2c695c5d9d",
+      "same_reserved_instance": true,
+      "registered": true,
+      "commit_matches": true,
+      "instance_active": true,
+      "first_setup_cleared": true,
+      "env_inode_unchanged": true,
+      "env_owner_unchanged": true,
+      "env_hard_link_unchanged": true,
+      "env_bytes_unchanged": true,
+      "env_group_and_mode_correct": true,
+      "no_route_or_process_created": true
+    },
+    "leftovers": 0
+  },
+  "rust_worker": {
+    "case_id": "instance-register-rust",
+    "source_commit": "b447b760536b16c2e1c500e27f4524476ba45dbb",
+    "run_id": "f36d5723-b841-4fa6-be73-ca5b95ed9256",
+    "status": "succeeded",
+    "duration_ms": 15902,
+    "jobs": [
+      {
+        "name": "rust",
+        "status": "succeeded",
+        "steps": [
+          {
+            "name": "observe",
+            "status": "succeeded",
+            "duration": 13946
+          },
+          {
+            "name": "check",
+            "status": "succeeded",
+            "duration": 4
+          }
+        ]
+      },
+      {
+        "name": "cleanup",
+        "status": "succeeded",
+        "steps": [
+          {
+            "name": "remove-fixture",
+            "status": "succeeded",
+            "duration": 1919
+          },
+          {
+            "name": "check-cleanup",
+            "status": "succeeded",
+            "duration": 4
+          }
+        ]
+      }
+    ],
+    "observed": {
+      "http_status": 202,
+      "succeeded": true,
+      "operation_id": 1,
+      "stock_run_id": "engine-1",
+      "rust_worker": true,
+      "protect_step_applied": true,
+      "protect_step_sends": 1,
+      "worker_elapsed_ms": 3107,
+      "mcp_replayed_http_operation": true,
+      "one_activity_per_request": true,
+      "instance_record_reverb_parity": true,
+      "rust_published_instance_record": true,
+      "instance_record_snapshot_sha256": "15bef44212e6cec2744b4d73c0067eb9f88dc6b5e80e972f2fec4b2c695c5d9d",
+      "same_reserved_instance": true,
+      "registered": true,
+      "commit_matches": true,
+      "instance_active": true,
+      "first_setup_cleared": true,
+      "env_inode_unchanged": true,
+      "env_owner_unchanged": true,
+      "env_hard_link_unchanged": true,
+      "env_bytes_unchanged": true,
+      "env_group_and_mode_correct": true,
+      "no_route_or_process_created": true
+    },
+    "leftovers": 0
+  }
+}
