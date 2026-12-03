@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+fixture=$1
+base="/home/orbit/mig-complete-worker-$fixture"
+[[ $fixture =~ ^[a-f0-9]{24}$ && $(id -un) == orbit ]]
+[[ $(realpath "$0") == "$base/native-retry" ]]
+pid=$(systemctl show "mig-complete-gateway-$fixture.service" -p MainPID --value)
+[[ $pid =~ ^[1-9][0-9]*$ ]]
+sudo -n nsenter -t "$pid" -m -n -- runuser -u orbit -- \
+    timeout -k 5 90 "$base/default-runtime" "$base" retry >"$base/native-retry.json"
+python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin), separators=(",",":")))' <"$base/native-retry.json"

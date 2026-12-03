@@ -194,7 +194,7 @@ proxy=${HTTPS_PROXY:-${https_proxy:-}}
 egress="$fixture-egress"
 sudo -n incus config device add nested-gateway "$egress" proxy bind=instance \
     listen=tcp:127.0.0.1:38081 "connect=tcp:${BASH_REMATCH[1]}" >/dev/null
-for asset in default-fixture.php default-runtime admit-default; do
+for asset in default-fixture.php default-runtime admit-default native-retry proof-r5-retry.yaml; do
     orbit sh -ec 'umask 077; cat > "$1/$2"; chmod 700 "$1/$2"' _ "$gateway_base" "$asset" < "$here/$asset"
 done
 orbit sh -ec 'umask 077; cat > "$1/ssh-relay.py"' _ "$gateway_base" < "$here/../php_index/ssh-relay.py"
@@ -280,9 +280,26 @@ if [[ $mode == clone || $mode == r5-* ]]; then
                 python3 -c 'from urllib.request import urlopen; import json,hashlib; response=json.load(urlopen("http://127.0.0.1:3773/.well-known/t3/environment",timeout=5)); identity=response["environmentId"]; assert identity; print(hashlib.sha256(identity.encode()).hexdigest())'
         }
         before=$(node_facts)
-        retry=$(run_phase retry)
-        [[ $(node_facts) == "$before" ]]
         expected_owner=${mode#r5-}
-        retry=$(jq -ce --arg owner "$expected_owner" 'select(.owner == $owner) | . + {checkout_unchanged:true,original_t3_live:true}' <<<"$retry")
+        native_run=$(orbit bash -euo pipefail -c '
+            base=$1; fixture=$2; owner=$3
+            export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+            export SWAMP_HOME="$base/swamp-home" SWAMP_CONFIG_DIR="$base/swamp-config" DENO_DIR="$base/deno"
+            export HTTPS_PROXY=http://127.0.0.1:38081 https_proxy=http://127.0.0.1:38081
+            export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
+            swamp repo init "$base/proof-repo" --tool none --no-vault --json >/dev/null 2>"$base/retry-init.log"
+            cp "$base/proof-r5-retry.yaml" "$base/proof-repo/workflows/proof-r5-retry.yaml"
+            swamp workflow validate instance-complete-r5-retry --repo-dir "$base/proof-repo" --json >/dev/null 2>"$base/retry-validate.log"
+            swamp workflow run instance-complete-r5-retry --repo-dir "$base/proof-repo" \
+                --input "fixture=$fixture" --input "owner=$owner" --skip-reports --timeout 3m --json >"$base/native-run.json" 2>"$base/retry-run.log"
+            id=$(python3 -c '"'"'import json,sys; d=json.load(sys.stdin); print(d.get("id") or d["runId"])'"'"' <"$base/native-run.json")
+            [[ $id =~ ^[a-f0-9-]{36}$ ]]
+            swamp workflow history get "$id" --repo-dir "$base/proof-repo" --json >"$base/native-history.json" 2>"$base/retry-history.log"
+            python3 -c '"'"'import json,sys; d=json.load(sys.stdin); assert d["id"]==sys.argv[1] and d["status"]=="succeeded"; job,=d["jobs"]; check,=(s for s in job["steps"] if s["name"]=="check"); assert check["status"]=="succeeded"; print(d["id"])'"'"' "$id" <"$base/native-history.json"
+        ' _ "$gateway_base" "$fixture" "$expected_owner")
+        retry=$(orbit cat "$gateway_base/native-retry.json")
+        [[ $(node_facts) == "$before" ]]
+        retry=$(jq -ce --arg owner "$expected_owner" --arg run "$native_run" \
+            'select(.owner == $owner) | . + {run_id:$run,checkout_unchanged:true,original_t3_live:true}' <<<"$retry")
     fi
 fi
