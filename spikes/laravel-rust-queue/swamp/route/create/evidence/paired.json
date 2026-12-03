@@ -1,5 +1,5 @@
 {
-  "base_commit": "89ae3aace343a8767a26ee77763e2093ad5a361d",
+  "base_commit": "d324b7798e3382231dc131ffb0898f5a8f995d5b",
   "case_id": "private-development-create",
   "cleanup": {
     "php": {
@@ -13,9 +13,9 @@
       "scope_active": false
     }
   },
-  "completed_at": "2026-12-02T14:57:49.894Z",
-  "duration_ms": 44268,
-  "executor_sha256": "574b85e45459c33ac1a580f70f8d6a8c7a9608ebe2c05a43169aafa29026824c",
+  "completed_at": "2026-12-03T02:17:24.331Z",
+  "duration_ms": 24804,
+  "executor_sha256": "d27c15dcf00a6c7bfb41b24b78ce8eab4067d94bb42b304611d5ad474f60a539",
   "expected_php": {
     "admission": [
       202,
@@ -102,6 +102,16 @@
       ]
     }
   ],
+  "keyed_replay": {
+    "running": {
+      "http": 202,
+      "same_operation": true
+    },
+    "succeeded": {
+      "http": 202,
+      "same_operation": true
+    }
+  },
   "observed_rust": {
     "admission": [
       202,
@@ -132,9 +142,9 @@
   },
   "operation": "route.create",
   "php_vs_rust_parity": true,
-  "run_id": "d91d8e04-c55b-480e-8de6-9c667eb2fce7",
-  "rust_binary_sha256": "aa3b2a0ca2318b5bcdc08b4f4afe4d152b64f54c2db8844680d132c87abed3c0",
+  "run_id": "637a65fb-ce8e-46a9-8bfb-6980aae1ba5f",
+  "rust_binary_sha256": "f631188a7ece0d727abc2434277333af5060cd527db2e936eb109602cced58ef",
   "verdict": "passed",
   "workflow_path": "spikes/laravel-rust-queue/swamp/route/create/proof.yaml",
-  "workflow_sha256": "63bd0a15555652626ef0cb7f0a977c79a92389981f91890d180cae8a52dc7330"
+  "workflow_sha256": "c7b07c21b7cb62baa38405246c48f4842719d3f3855fa950886e70087aae5ee2"
 }

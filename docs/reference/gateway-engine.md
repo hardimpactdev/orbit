@@ -38,6 +38,8 @@ The worker records the observation and terminal decision against the Operation. 
 
 `ORBIT_RUST_RECEIPT_PLANS` selects individual Operation kinds for the private Rust worker. Public routes still authorize and admit requests in PHP. Selection requires the worker to share the Gateway SQLite store and the Node to advertise every required action and feature. The Operation retains its recorded worker owner and lock through cancellation, expiry and receipt reconciliation.
 
+When a receipt plan uses multiple Nodes, PHP checks the capabilities of each step's Node and freezes the participating Nodes, step targets and order at admission. Rust sends each step to its recorded Node and checks that Node on the receipt. An expired signed order is recovered from the journal of the Node that received it, using the same operation, step, action and target. The Operation keeps its fence while the outcome is unknown.
+
 The opt-in kinds cover first publication and unused removal of an APT repository, a first install of a bounded pinned release archive, and first-Router preparation for an empty Cluster. APT key retrieval requires an approved HTTPS host in `ORBIT_RUST_TOOL_KEY_HOSTS`.
 
 First-Router preparation selects `cluster.router_set.r2` for the first Router of a no-TLD, Route-free Cluster without an eligible LAN rule. It requires preinstalled Caddy and OpenSSL and a Caddy coordinate already at the required floor. The Node refreshes all configured APT sources and installs the current candidates in one transaction. A successful read-back confirms both packages are installed and Caddy still meets the floor before the Router can be selected. Requests that need the pinned Caddy DEB installed use the stock workflow.
@@ -57,6 +59,20 @@ Set `ORBIT_RUST_RECEIPT_PLANS=fleet.cli_converge` and list the qualified Linux C
 The scoped Node plans bind the `node:<id>` lock during PHP admission. Rekey sends the private file write and agent restart, then checks the agent and credential independently. Converge binds five reads after every saved mutation-phase digest matches. Both use the stock terminal projection. [Node agent and Converge](/reference/node-agent#agent-secret)
 
 Set `ORBIT_RUST_RECEIPT_PLANS=node.remove` to qualify forced offline removal of a roleless, unpinned peer with a single active VPN Hub that publishes private DNS. PHP checks the removal scope and binds the Hub and DNS holds before dispatch. The worker verifies the admitted WireGuard state before deleting the peer, then verifies the remaining peers and authoritative DNS before PHP projects the stock removal result.
+
+The private worker advertises Metrics role receipt plans as `metrics.enable.r1` and `metrics.disable.r1`. Enable requires a pinned Prometheus image and an enrolled recipient for protected Grafana file delivery. Retain-data removal checks the admitted container identities and observes the retained volumes after removal. The publication hold stays with the Operation through terminal projection. [Docker executor actions](/reference/executor#the-docker-family)
+
+The `analytics.update.r1` receipt plan covers an already-applied Plausible container. PHP takes the Process fence, and the worker verifies the container identity and health before PHP projects the Analytics version.
+
+The `analytics.enable.r1` plan covers one private tracking host on a stable Router with an existing Plausible site. The worker verifies the site and Stats access, signs the admitted certificate request, and applies the Route publication before checking private TLS. PHP projects the published tracking host while the Operation still owns the Route publication hold.
+
+The opt-in `ai_router.task_guard.r1` plan takes the existing Router fence for a first guard install or a removal without forwarders. It requires the managed WireGuard trust baseline, a distinct enrolled Swamp witness, and an executor recipient from `ORBIT_DATABASE_RECIPIENTS` for install. It binds the witness Node to the TCP observations and the Router to the protected credential, service and firewall steps. The worker checks the local refusal with the task credential and checks the outside source from the admitted witness, without placing the credential in public Operation input or observations.
+
+The opt-in `ai_router.model_forwarder.r1` plan uses the same Router fence. First install requires an applied guard generation, an eligible forwarder Node and a distinct outside witness. The worker checks the guard credential slots by digest and installs the forwarder's firewall protections before admitting its source at the guard.
+
+A temporary namespace attached to the admitted bridge observes the relayed HTTP response and the direct connection refusal. The worker checks increases in the exact firewall counters and removes the probe resources before settling. The withdrawal plan applies with the guard off and retains the shared fence until the forwarder resources are absent. [Network observation](/reference/executor#network-observation)
+
+The local `metrics.credentials_reset` plan uses the Metrics role fence and promotes the protected credential generation after confirming the new Grafana login. The `vault.setup.r1` and `vault.sync.r1` plans require a configured `ORBIT_RUST_VAULT_CLI` and keep the admitted credentials in an encrypted Gateway snapshot. The Vault worker records effect claims before remote writes and settles them before PHP projects the result.
 
 | Step code | Meaning |
 | --- | --- |
@@ -186,6 +202,8 @@ No composition has landed yet, so each kind's composed plan still holds main's s
 `instance.fleet` keeps its admission by capability and takes no Project switch. Its composed steps are live, and a Node without their primitives already runs its predating plan ([instance.fleet](#instancefleet)). A Project switch would turn every Project's live fleet wait back to the predating plan by default.
 
 Each flow declares what the engine needs of its kind beside its steps (`EngineDefinition`): whether it is `ReceiptBound`, its `RetiredActions`, and the `FencedSuccess` status of each fenced action it sends. The engine gathers them through `EngineKinds::Definitions`, so a new flow or action edits its own flow and no list in `Engine.php`.
+
+Keyed Route create, update, destroy and target-set requests replay through the PHP Gateway before Rust admission captures a fresh plan. Both open and terminal Operations replay as HTTP 202.
 
 ### route.create
 

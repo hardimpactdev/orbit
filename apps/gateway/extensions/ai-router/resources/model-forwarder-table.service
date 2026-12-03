@@ -1,0 +1,16 @@
+[Unit]
+Description=Orbit ai-router container model forwarder: its nftables table
+DefaultDependencies=no
+After=local-fs.target nftables.service
+Before=network-pre.target wg-quick@orbit.service docker.service incus.service @UNIT@
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft --file @DIRECTORY@/forwarder.nft
+ExecReload=/usr/sbin/nft --file @DIRECTORY@/forwarder.nft
+ExecStop=/usr/sbin/nft delete table inet @TABLE@
+
+[Install]
+WantedBy=sysinit.target

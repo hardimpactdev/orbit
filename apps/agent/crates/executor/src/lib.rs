@@ -87,6 +87,7 @@ impl Run for Families {
             Action::ArchiveMemberRead => host(order, orbit_executor_host::archive_member_read, output),
             Action::ArchivePack => host(order, orbit_executor_host::archive_pack, json),
             Action::ArchiveUnpack => host(order, orbit_executor_host::archive_unpack, applied),
+            Action::BridgeLinkRead => host(order, orbit_executor_host::bridge_link_read, json),
             Action::CaTrustEnsure => host(order, orbit_executor_host::trust_ensure, applied),
             Action::CgroupBusyRead => host(order, orbit_executor_host::cgroup_busy_read, json),
             Action::ConfigApply => host(order, orbit_executor_host::config_apply, applied),
@@ -136,6 +137,7 @@ impl Run for Families {
             Action::GitRefPush => git(order, orbit_executor_git::ref_push),
             Action::GitWorktreeRead => git(order, orbit_executor_git::worktree_read),
             Action::HostnameEnsure => host(order, orbit_executor_host::hostname_ensure, applied),
+            Action::HttpLocalBearerRead => host(order, orbit_executor_host::local_bearer_read, json),
             Action::HttpProbe => host(order, orbit_executor_host::probe, probed),
             Action::IncusAclEnsure => incus(order, orbit_executor_incus::acl_ensure),
             Action::IncusAclRead => incus_read(order, orbit_executor_incus::acl_read),
@@ -170,6 +172,8 @@ impl Run for Families {
             Action::InstanceStop => instance(order, orbit_executor_instance::stop, applied),
             Action::InstanceT3 => instance(order, orbit_executor_instance::t3, output),
             Action::InstanceWorkRead => work_read(order),
+            Action::Ipv4AddressEnsure => host(order, orbit_executor_host::ipv4_address_ensure, json),
+            Action::Ipv4RouteEnsure => host(order, orbit_executor_host::ipv4_route_ensure, json),
             Action::JsonEnsure => host(order, orbit_executor_host::json_ensure, applied),
             Action::MachineBootRead => host(order, orbit_executor_host::boot_read, json),
             Action::MachineKernelRead => host(order, orbit_executor_host::kernel_read, json),
@@ -179,6 +183,7 @@ impl Run for Families {
             Action::MysqlGrantEnsure => host(order, orbit_executor_host::mysql_grant_ensure, applied),
             Action::MysqlRestore => host(order, orbit_executor_host::mysql_restore, applied),
             Action::MysqlRoleEnsure => host(order, orbit_executor_host::mysql_role_ensure, applied),
+            Action::NetnsEnsure => host(order, orbit_executor_host::netns_ensure, json),
             Action::NftCounterRead => host(order, orbit_executor_host::nft_counter_read, json),
             Action::NftTableEnsure => host(order, orbit_executor_host::nft_table_ensure, applied),
             Action::PackageEnsure => host(order, orbit_executor_host::package_ensure, applied),
@@ -235,6 +240,7 @@ impl Run for Families {
                 orbit_executor_instance::t3_thread_send(&system, order, std::path::Path::new(&recipient))
                     .map_or_else(|failure| Outcome::failed(failure.code), json)
             }
+            Action::TcpConnectRead => host(order, orbit_executor_host::tcp_connect_read, json),
             Action::TcpListenRead => host(order, orbit_executor_host::tcp_listen_read, json),
             Action::TlsEnsureCsr => route(order, orbit_executor_route::ensure_csr, output),
             Action::UfwEnsureRule => ufw(order),
@@ -245,6 +251,7 @@ impl Run for Families {
             Action::ValkeyConfigRead => database(order, |key| orbit_executor_host::valkey_config_read(order, key)),
             Action::ValkeyEndpointAuthenticate => database(order, |key| orbit_executor_host::valkey_endpoint_authenticate(order, key)),
             Action::ValkeyEndpointRead => host(order, orbit_executor_host::valkey_endpoint_read, json),
+            Action::VethPairEnsure => host(order, orbit_executor_host::veth_pair_ensure, json),
             Action::Wake => self.wake(order),
             Action::WireguardKeyRead => host(order, orbit_executor_host::wireguard_key_read, json),
             Action::WireguardLinkRead => host(order, orbit_executor_host::wireguard_link_read, json),

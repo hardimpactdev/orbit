@@ -610,3 +610,21 @@ fn guest_session_uses_the_admitted_account_and_returns_only_a_sealed_token() {
     assert_eq!(wrong_subject.code, "conn.issue_outcome_unknown");
     assert!(!wrong_subject.detail.contains(TOKEN));
 }
+
+#[test]
+fn tcp_connect_at_refuses_a_guest_that_shares_the_hosts_network_namespace() {
+    let rig = Box::new();
+    rig.write("/proc/self/ns/net", b"host namespace identity");
+    std::fs::hard_link(rig.path("/proc/self/ns/net"), rig.path("/proc/4242/ns/net"))
+        .expect("shared namespace identity");
+    let input = json!({
+        "source": "127.0.0.1",
+        "destination": "127.0.0.1:99",
+        "budget_ms": 5000,
+        "connect_ms": 1000,
+        "at": {"instance": {"project": "copies", "name": "copy-1"}},
+    });
+    let failure = crate::tcp_connect_read(&rig, &input).expect_err("shared namespace");
+    assert_eq!(failure.code, "tcp.connect.read_failed");
+    assert_eq!(rig.queries(), 3);
+}

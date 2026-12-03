@@ -1,0 +1,124 @@
+id: 39effc28-f949-44db-ac66-9849220420b3
+name: ai-router-model-forwarder-gateway-paired
+description: Apply the first model forwarder and withdraw it with the guard off through both ordinary Gateway owners.
+version: 1
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^guard-[a-z0-9]{8}$'}
+    adapter: {type: string, pattern: '^/[^\s]+$'}
+    mode: {type: string, enum: [paired, stock, rust], default: paired}
+  required: [fixture, adapter]
+  additionalProperties: false
+jobs:
+- name: compare
+  steps:
+  - name: observe-lifecycle
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "ai-router-model-forwarder-gateway-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        timeout: 2300000
+        env: &env
+          ADAPTER: '${{ inputs.adapter }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          MODE: '${{ inputs.mode }}'
+        run: |-
+          set -eu
+          umask 077
+          observations=$(mktemp -d)
+          trap 'rm -rf -- "$observations"' EXIT
+          owners=stock-php
+          if [ "$MODE" = paired ]; then owners="stock-php rust"; fi
+          if [ "$MODE" = rust ]; then owners=rust; fi
+          failed=0
+          for owner in $owners; do
+            if ! test "$(timeout 120 "$ADAPTER" prepare "$FIXTURE" "$owner")" = "ready $FIXTURE $owner" ||
+                ! timeout 1070 "$ADAPTER" observe "$FIXTURE" "$owner" >"$observations/$owner.json"; then
+              failed=1
+            fi
+            test "$(timeout 30 "$ADAPTER" down "$FIXTURE" "$owner")" = "down $FIXTURE $owner left=0"
+          done
+          test "$failed" = 0
+          python3 - "$observations" $owners <<'PYTHON'
+          import json
+          import sys
+          from pathlib import Path
+          from uuid import UUID
+
+          base = Path(sys.argv[1])
+          owners = sys.argv[2:]
+          results = []
+          for owner in owners:
+              data = json.loads((base / f"{owner}.json").read_text())
+              assert data["owner"] == owner and data["status"] == "succeeded"
+              assert data["lock_released"] and data["redacted"]
+              assert data["relayed_status"] == 401
+              for key in ("forward_drop", "output_reset", "input_reset", "ssh_alive",
+                          "no_key_files", "boot_order_verified", "outside_timeout"):
+                  assert data[key], key
+              assert data["probe_leftovers"] == 0
+              guard = data["guard_removal"]
+              UUID(guard["run_id"])
+              assert guard["engine_steps"] == 0
+              assert guard["guard_absent"] and guard["outside_closed"] and guard["trust_preserved"]
+              assert guard["lock_released"] and guard["redacted"] and guard["same_operation"]
+              assert guard["result"] == {"origin": "http://10.44.0.3:8318"}
+              assert data["guard_off"]["guard_closed_before_withdrawal"]
+              assert data["guard_off"]["forwarder_still_installed"]
+              withdrawal = data["withdrawal"]
+              for key in ("guard_closed_after_withdrawal", "guard_still_absent", "ssh_alive",
+                          "units_removed", "files_removed", "table_removed", "firewall_removed",
+                          "account_removed", "listener_removed"):
+                  assert withdrawal[key], key
+              assert withdrawal["probe_leftovers"] == 0
+              for operation in (data, withdrawal):
+                  assert operation["owner"] == owner and operation["status"] == "succeeded"
+                  assert operation["lock_released"] and operation["redacted"]
+                  if owner == "stock-php":
+                      UUID(operation["run_id"])
+                      assert operation["engine_steps"] == 0
+                  else:
+                      assert operation["run_id"].startswith("engine-")
+                      assert operation["engine_steps"] > 0
+                  results.append(operation["result"])
+          assert all(result == {"origin": "http://10.77.0.1:8319"} for result in results)
+          print("verified " + ("paired" if len(owners) == 2 else ("stock" if owners[0] == "stock-php" else "rust")) + " AI Router model forwarder lifecycle")
+          PYTHON
+  - name: verify-comparison
+    dependsOn: [{step: observe-lifecycle, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["observe-lifecycle"].outputs.stdout.trim() == ("verified " + inputs.mode + " AI Router model forwarder lifecycle")'
+      message: Each owner must prove protected bridge behavior on apply, withdraw while the guard is off and leave no witness network resources.
+      severity: high
+- name: cleanup
+  dependsOn: [{job: compare, condition: {type: always}}]
+  steps:
+  - name: verify-empty
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "ai-router-model-forwarder-gateway-cleanup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        timeout: 90000
+        env: *env
+        run: |-
+          set -eu
+          failed=0
+          for owner in rust stock-php; do
+            status=$(timeout 30 "$ADAPTER" down "$FIXTURE" "$owner") || failed=1
+            test "$status" = "down $FIXTURE $owner left=0" || failed=1
+          done
+          test "$failed" = 0
+          printf 'both fixtures left=0'
+  - name: zero-leftovers
+    dependsOn: [{step: verify-empty, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["verify-empty"].outputs.stdout.trim() == "both fixtures left=0"'
+      message: Both disposable owners must leave empty fixtures.
+      severity: high

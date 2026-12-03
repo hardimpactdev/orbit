@@ -39,6 +39,7 @@
 //! - [`postgres_database_ensure`], [`postgres_dump`], [`postgres_role_ensure`], [`postgres_grant_ensure`],
 //!   [`postgres_restore`]: one `PostgreSQL` database, its snapshot, one role, or one privilege set of one role on one
 //!   database.
+//! - [`tcp_connect_read`] (`tcp.connect.read`): one TCP handshake from an explicit local source.
 //! - [`tcp_listen_read`] (`tcp.listen.read`): the listeners on one address or one port, read only.
 //! - [`user_tty_read`] (`user.tty.read`): whether one session or one tty is active, read only.
 //!
@@ -49,6 +50,7 @@ mod account;
 mod account_ensure;
 mod acl;
 mod archive;
+mod bridge;
 mod at;
 mod guest;
 mod guest_conn;
@@ -57,6 +59,7 @@ mod guest_conn_project;
 mod guest_conn_transport;
 mod guest_task;
 mod busy;
+mod tcp_connect;
 mod conn;
 mod caddy_publish;
 mod config;
@@ -78,9 +81,15 @@ mod package;
 mod hostname;
 mod json;
 mod machine;
+mod netns;
+mod veth;
+mod ipv4_address;
+mod ipv4_link;
+mod ipv4_route;
 mod line;
 mod lock;
 mod nft;
+mod local_bearer;
 mod probe;
 mod read;
 mod resolved;
@@ -161,6 +170,12 @@ pub use acl::{acl_ensure, Acl, Reason, Skipped};
 pub use archive::{archive_member_read, archive_pack, archive_unpack, Packed};
 pub use conn::{guest_session_issue, pairing_issue, project_ensure, session_issue, IssuedPairing, IssuedSession};
 pub use busy::{cgroup_busy_read, tcp_listen_read, user_tty_read};
+pub use tcp_connect::{tcp_connect_read, TcpConnect};
+pub use bridge::{bridge_link_read, BridgeIdentity};
+pub use netns::{netns_ensure, Namespace};
+pub use veth::{veth_pair_ensure, PairIdentity, VethPair};
+pub use ipv4_address::{ipv4_address_ensure, Ipv4Address};
+pub use ipv4_route::{ipv4_route_ensure, Ipv4Route};
 pub use config::config_apply;
 pub use mysql::{mysql_database_ensure, mysql_dump, mysql_grant_ensure, mysql_restore, mysql_role_ensure};
 pub use dotenv::dotenv_ensure;
@@ -181,6 +196,7 @@ pub use hostname::hostname_ensure;
 pub use json::json_ensure;
 pub use machine::{boot_read, kernel_read, machine_reboot, BootId, KernelRelease, Reboot};
 pub use line::line_ensure;
+pub use local_bearer::{local_bearer_read, LocalBearerStatus};
 pub use probe::{body_output, probe, Probed, MAX_BODY as PROBE_MAX_BODY};
 pub use executable::{executable_inspect, Inspection};
 pub use read::{file_read, Content, Read};
@@ -797,7 +813,8 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "file.read", &["file.read_content"]),
         (5, "file.read", &["file.read_root"]),
         // `http.probe` takes `at`: the Node's curl reads the answer in one Incus instance's network namespace, without a proxy.
-        (5, "http.probe", &["http.probe.at"]),
+        (5, "http.probe", &["http.probe.at", "http.probe.namespace"]),
+        (5, "tcp.connect.read", &["tcp.connect.read_at", "tcp.connect.read_namespace"]),
         // `http.probe` takes `method`, `body`, `headers` and `insecure`: a `GET` or `POST` with its body on curl's standard input,
         // and a 2xx final status.
         (5, "http.probe", &["http.probe.request"]),

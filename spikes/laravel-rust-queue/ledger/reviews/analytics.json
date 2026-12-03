@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "family": "analytics",
+  "status": "approved",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-03T03:27:20Z",
+  "commit": "32a57bea8c2774000abb3c9ac89c0eb23f3017af",
+  "blocking_findings": [],
+  "notes": [
+    "Disable matched the stock detach and settlement path for an existing site without tracking Routes. The Rust transaction checks the binding, detaches it, settles the Operation and records both notices. Keyed replay and conflict use the shared idempotency contract.",
+    "Disable proof 738f3096-abde-44e6-81e4-39245e315454 verified identical results, Rust ownership, one private ingress admission and zero leftovers. The later stock instance_analytics fence remains a non-blocking follow-up: a pending enable creates a tracking Route that routes disable to the stock fence check.",
+    "Enable strips execution secrets, acquires the instance fence and publication hold, and checks both, the run ID and the Rust owner at advance. The provider client pins the trusted CA, forbids redirects and proxies, bounds responses and cookies, sanitizes errors, and logs out. The management password and Stats key are protected settings.",
+    "Enable proof 97514a4f-d6bf-4366-b485-85f09af47bad verified the actual owners, matching script and terminal result, provider Stats, unchanged original Route, replay, released locks and holds, terminal redaction and zero leftovers.",
+    "Update remains scoped to an already healthy container with the target image, labels and spec. The plan reuses the process fence and omits the SSH and environment execution copies. Proof 2c28681d-1fcf-46c1-b3c6-aa70980239b1 checked owner, steps, unchanged container identity and start time, health, projected version, replay and cleanup.",
+    "Later shared receipt-plan drift at the reviewed commit is limited to enable handling and an equivalent read extraction. The approval is pinned to 32a57bea8c and does not cover subsequent AI Router receipt infrastructure changes.",
+    "Coverage is limited to the admitted Rust slices. Enable redaction proof covers the terminal response. The reviewer noted minor family ledger provenance gaps and an unlisted failed update attempt as non-blocking.",
+    "Coordinator compatibility recheck after the multi-Node receipt changes: paired Analytics enable run 3993544e-82e8-47d4-994a-10dcfadbd97d succeeded at candidate 8b7d41e280, including the stock and Rust terminal assertions and removal of all Analytics fixture bundles. The Opus verdict remains pinned to the original reviewed commit."
+  ]
+}

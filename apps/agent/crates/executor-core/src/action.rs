@@ -183,6 +183,8 @@ actions! {
     ArchivePack = "archive.pack", Host, Node, fenced;
     /// Unpack one local archive into one directory after its digest matches (ADR 0271 N3). Its target is the Node.
     ArchiveUnpack = "archive.unpack", Host, Node, fenced;
+    /// Read one Linux bridge qualified by its local IPv4 and optional interface index.
+    BridgeLinkRead = "bridge.link.read", Host, Node, read_only;
     /// Converge one certificate in the host's trust store (ADR 0271 N3). Its target is the Node.
     CaTrustEnsure = "ca.trust.ensure", Host, Node, fenced;
     /// Read whether one cgroup has a live member process (ADR 0271 N3). Read-only. Its target is the Node.
@@ -285,6 +287,8 @@ actions! {
     /// Converge the host name of the machine the executor runs on: the kernel's and `/etc/hostname` (ADR 0271 N3). Its target is
     /// the Node.
     HostnameEnsure = "hostname.ensure", Host, Node, fenced;
+    /// Read one local HTTP status with a protected bearer credential.
+    HttpLocalBearerRead = "http.local_bearer.read", Host, Node, read_only;
     /// Read one HTTP answer with a bounded wait and a typed expectation (ADR 0271 N3). Read-only. Its target is the Node.
     HttpProbe = "http.probe", Host, Node, read_only;
     /// One network ACL in one Incus project, with its rules, or absent, through the Incus API (ADR 0271 N3). Its target is the Node.
@@ -363,6 +367,10 @@ actions! {
     /// Read a copy's workspace Git state beyond its baseline (docs/reference/development-containers.md#workspace-work-state).
     /// Read-only: no journal record and no target lock. Its target is the copy.
     InstanceWorkRead = "instance.work_read", Instance, Instance, read_only;
+    /// Converge one IPv4 host address on an owned namespace veth.
+    Ipv4AddressEnsure = "ipv4.address.ensure", Host, Node, fenced;
+    /// Converge one IPv4 main-table route on a qualified bridge or namespace veth.
+    Ipv4RouteEnsure = "ipv4.route.ensure", Host, Node, fenced;
     /// Converge keys of one JSON file, each present with a value or absent (ADR 0271 N3). Its target is the Node.
     JsonEnsure = "json.ensure", Host, Node, fenced;
     /// Read the kernel boot id (ADR 0271 N3). Read-only. Its target is the Node.
@@ -382,6 +390,8 @@ actions! {
     MysqlRestore = "mysql.restore", Host, Node, fenced;
     /// Converge one `MySQL` role to present or absent. Its target is the Node.
     MysqlRoleEnsure = "mysql.role.ensure", Host, Node, fenced;
+    /// Converge one privately owned network namespace pin, with optional identity guarding.
+    NetnsEnsure = "netns.ensure", Host, Node, fenced;
     /// Read the anonymous counters of one inet nftables table (ADR 0271 N3). Read-only. Its target is the Node.
     NftCounterRead = "nft.counter.read", Host, Node, read_only;
     /// Converge one inet nftables table, or delete it (ADR 0271 N3). Its target is the Node.
@@ -487,6 +497,8 @@ actions! {
     T3ThreadRead = "t3.thread.read", Incus, Node, read_only;
     /// Dispatch one message to an idle guest thread with matching admitted settings.
     T3ThreadSend = "t3.thread.send", Incus, Node, fenced, once_per_order;
+    /// Observe one TCP handshake from a local source. Its target is the Node.
+    TcpConnectRead = "tcp.connect.read", Host, Node, read_only;
     /// Read the listeners on one address or one port (ADR 0271 N3). Read-only. Its target is the Node.
     TcpListenRead = "tcp.listen.read", Host, Node, read_only;
     /// Make a Route leaf's key once and answer a certificate request for it (ADR 0271). Its target is the Node.
@@ -509,6 +521,8 @@ actions! {
     ValkeyEndpointAuthenticate = "valkey.endpoint.authenticate", Host, Node, fenced, once_per_order;
     /// Probe passwordless access to one exact run on its published Valkey endpoint.
     ValkeyEndpointRead = "valkey.endpoint.read", Host, Node, fenced, once_per_order;
+    /// Converge one owned veth pair across a qualified bridge and pinned namespace.
+    VethPairEnsure = "veth.pair.ensure", Host, Node, fenced;
     /// Restore and resume a sleeping Instance container.
     Wake = "wake", Power, Instance;
     /// Replace the managed split-DNS hook of a local peer under the peer writer lock.

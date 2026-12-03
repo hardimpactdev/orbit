@@ -216,7 +216,7 @@ final readonly class RustMetricsEnableAdmission
     private static function reload(string $nonce, array $units): array
     {
         return self::step('systemd.manager.ensure', ['reloaded' => true, 'budget_ms' => 30_000,
-            'files' => ['nonce' => $nonce, 'marker' => '/var/lib/orbit/executor/metrics-systemd.marker', 'units' => $units]]);
+            'files' => ['nonce' => substr(hash('sha256', $nonce), 0, 32), 'marker' => '/var/lib/orbit/executor/metrics-systemd.marker', 'units' => $units]]);
     }
 
     /** @return array<string,mixed> */

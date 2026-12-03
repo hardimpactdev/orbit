@@ -1,0 +1,43 @@
+{
+  "case_id": "metrics-role-stock-grafana-probe",
+  "run_id": "cc694b53-9851-43be-b2c8-7a2ffdbaad36",
+  "workflow": "metrics-role-paired",
+  "mode": "paired",
+  "verified_at": "2026-12-02T23:06:49Z",
+  "verdict": "failed",
+  "php_vs_rust_parity": false,
+  "stock_gateway": "e39758c985",
+  "observed": {
+    "metrics.enable": {
+      "http_status": 202,
+      "native_run_bound": true,
+      "prometheus_configuration_mode": "0644",
+      "running_containers": 2,
+      "container_restarts": 0,
+      "stock_prometheus_readiness": "succeeded",
+      "stock_grafana_login_probe": "failed",
+      "independent_http_statuses": {
+        "prometheus_ready": 200,
+        "grafana_health": 200,
+        "grafana_authenticated_user": 200
+      },
+      "terminal_status": "failed",
+      "error_code": "operation.native_failed"
+    },
+    "metrics.disable": {
+      "reached": false
+    },
+    "rust_leg_reached": false
+  },
+  "isolated_ssh_probe": {
+    "sudo_retained_http_proxy": true,
+    "fixture_address_missing_from_no_proxy": true,
+    "stock_command_exit": 124,
+    "command_with_proxy_bypass_exit": 0
+  },
+  "cleanup": {
+    "product_fixtures_left": 0,
+    "outer_fixtures_left": 0,
+    "matching_cgroups_left": 0
+  }
+}

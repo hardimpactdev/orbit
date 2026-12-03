@@ -159,6 +159,10 @@ impl<'a, S: System> Server<'a, S> {
             .map_err(|_| Failure::new(CODE, "the guest changed during the session call"))
     }
 
+    pub(crate) fn network(&self) -> Result<std::os::fd::OwnedFd, String> {
+        self.guest.network(self.system)
+    }
+
     pub(crate) fn guest(&self) -> &Guest {
         &self.guest
     }

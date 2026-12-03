@@ -1012,3 +1012,24 @@ fn status_modes_match_only_completed_http_answers() {
     }
     assert!(script.curls().is_empty());
 }
+
+#[test]
+fn rejects_a_missing_namespace_pin_before_curl() {
+    let system = Script::new(vec![ok("unexpected")]);
+    let input = json!({
+        "url": "http://169.254.254.1:8319/v1/responses",
+        "status": 401, "method": "POST", "budget_ms": 100,
+        "namespace": {"path": "/run/witness/slot/net", "owner": "a".repeat(64), "device": 4, "inode": 10}
+    });
+    let error = probe(&system, &input).unwrap_err();
+    assert_eq!(error.code, "netns.conflict");
+    assert!(system.ran.borrow().is_empty());
+
+    let mut both = input;
+    both["at"] = json!({"instance": {"project": "default", "name": "guest"}});
+    assert_eq!(
+        probe(&system, &both).unwrap_err().code,
+        "host.input_invalid"
+    );
+    assert!(system.ran.borrow().is_empty());
+}

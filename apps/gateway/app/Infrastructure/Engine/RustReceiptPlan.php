@@ -8,6 +8,7 @@ use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\MachineBus;
 use App\Domain\Engine\NodeReadBus;
 use App\Domain\Executor\ExecutorOrderSigner;
+use App\Domain\Executor\NftTableAdmission;
 use App\Domain\Operations\OperationRunBudgets;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
@@ -83,6 +84,57 @@ final readonly class RustReceiptPlan
         $this->bindSteps($operation, $steps, null);
     }
 
+    /**
+     * Binds a graph whose caller has already admitted each additional Node.
+     *
+     * @param  array<string, array<string, mixed>>  $steps
+     * @param  list<int>  $participants
+     */
+    public function bindAcrossNodes(Operation $operation, array $steps, array $participants): void
+    {
+        if (! $operation->wasRecentlyCreated) {
+            return;
+        }
+        if ($operation->node_id === null || $operation->node_id < 1) {
+            throw new RuntimeException('engine.plan_node_invalid');
+        }
+        foreach ($participants as $node) {
+            if (! is_int($node) || $node < 1) {
+                throw new RuntimeException('engine.plan_node_invalid');
+            }
+        }
+        $allowed = array_values(array_unique([$operation->node_id, ...$participants]));
+        foreach ($steps as $name => $spec) {
+            $node = $spec['node'] ?? $operation->node_id;
+            if (! in_array($node, $allowed, true)) {
+                throw new RuntimeException('engine.plan_node_invalid');
+            }
+            $target = $spec['target'] ?? (string) $node;
+            $action = $spec['action'] ?? null;
+            if (! is_string($target) || ! is_string($action)) {
+                throw new RuntimeException('engine.plan_target_invalid');
+            }
+            if (in_array($action, ['nft.table.ensure', 'nft.counter.read'], true)) {
+                NftTableAdmission::admit($action, (string) $node, $target, ValidatedData::object($spec['input'] ?? []));
+            } elseif ($target !== (string) $node) {
+                throw new RuntimeException('engine.plan_target_invalid');
+            }
+            $steps[$name] = [...$spec, 'node' => $node, 'target' => $target];
+        }
+        DB::transaction(fn () => $this->bindSteps($operation, $steps, null, participants: $allowed));
+    }
+
+    /** Analytics builds its guarded Route graph from the immutable publication plan in the Rust worker. */
+    public function bindAnalyticsPublication(Operation $operation): void
+    {
+        if ($operation->kind !== 'analytics.enable') {
+            throw new RuntimeException('engine.plan_kind_invalid');
+        }
+        if ($operation->wasRecentlyCreated) {
+            $this->bindSteps($operation, [], null, deferred: true);
+        }
+    }
+
     /** A native parent remains bound to its Swamp run when its member takes signed steps.
      * @param  array<string, array<string, mixed>>  $steps
      */
@@ -112,10 +164,12 @@ final readonly class RustReceiptPlan
         $this->bindSteps($operation, $steps, null, $deadline->getTimestampMs());
     }
 
-    /** @param array<string, array<string, mixed>> $steps */
-    private function bindSteps(Operation $operation, array $steps, ?string $nativeRun, ?int $providerDeadline = null): void
+    /** @param array<string, array<string, mixed>> $steps
+     * @param  list<int>  $participants
+     */
+    private function bindSteps(Operation $operation, array $steps, ?string $nativeRun, ?int $providerDeadline = null, bool $deferred = false, array $participants = []): void
     {
-        if ($operation->lock_key === null || $steps === []) {
+        if ($operation->lock_key === null || ($steps === [] && ! $deferred)) {
             throw new RuntimeException('engine.fence_missing');
         }
         $after = [];
@@ -147,6 +201,7 @@ final readonly class RustReceiptPlan
             'deadline_ms' => $deadline,
             ...($operation->status === OperationStatus::Running || $nativeRun !== null || $providerDeadline !== null ? ['started_ms' => $operation->started_at?->getTimestampMs() ?? $now] : []),
             'receipt_plan' => ['kind' => $operation->kind, 'fence' => $operation->lock_key, 'steps' => $steps,
+                ...($participants === [] ? [] : ['participants' => $participants]),
                 ...($nativeRun === null ? [] : ['native_run' => $nativeRun])],
         ];
         $this->store->change($operation, ['state' => $state]);

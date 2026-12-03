@@ -1,5 +1,5 @@
 {
-  "base_commit": "89ae3aace343a8767a26ee77763e2093ad5a361d",
+  "base_commit": "c24cce19dfcb57dec6a673694ccd22b71355a360",
   "case_id": "deny-http-paired",
   "cleanup": {
     "php": {
@@ -11,8 +11,8 @@
       "processes": 0
     }
   },
-  "duration_ms": 21341,
-  "executor_sha256": "de04dee08a8243ddb9bddef596d7d7fb168effd24820a88a6715f4df7f2f2274",
+  "duration_ms": 15420,
+  "executor_sha256": "d27c15dcf00a6c7bfb41b24b78ce8eab4067d94bb42b304611d5ad474f60a539",
   "expected": {
     "admission": [
       202,
@@ -205,9 +205,10 @@
   },
   "operation": "firewall.deny",
   "php_vs_rust_parity": true,
-  "run_id": "f9aca989-08ab-43cb-a096-0cb874506a4d",
-  "rust_binary_sha256": "aa3b2a0ca2318b5bcdc08b4f4afe4d152b64f54c2db8844680d132c87abed3c0",
+  "run_id": "d22ef428-8393-4820-81bb-9a2b480c46ca",
+  "rust_binary_sha256": "f631188a7ece0d727abc2434277333af5060cd527db2e936eb109602cced58ef",
   "verdict": "passed",
+  "verified_at": "2026-12-03T02:12:52.427Z",
   "workflow_path": "spikes/laravel-rust-queue/swamp/firewall/deny/proof.yaml",
-  "workflow_sha256": "2f71195f4840f4b5753d878ef468f259c8f3a1643e9f075020e6f79cd599269b"
+  "workflow_sha256": "ec4a143cdb791ff882cf21a7e9f6aeca3010df67a8da3f274eff72e533685684"
 }

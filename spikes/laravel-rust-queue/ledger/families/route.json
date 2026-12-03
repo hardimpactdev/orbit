@@ -93,9 +93,9 @@
           "evidence_path": "spikes/laravel-rust-queue/swamp/route/create/evidence/paired.json",
           "notes": "Created a new private root Route and served its Instance bytes over trusted HTTPS. Both fixtures were removed.",
           "php_vs_rust_parity": true,
-          "run_id": "d91d8e04-c55b-480e-8de6-9c667eb2fce7",
+          "run_id": "637a65fb-ce8e-46a9-8bfb-6980aae1ba5f",
           "verdict": "passed",
-          "verified_at": "2026-12-02T14:58:25Z",
+          "verified_at": "2026-12-03T02:17:24.331Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/route/create/proof.yaml"
         }
       ]
@@ -128,9 +128,9 @@
           "evidence_path": "spikes/laravel-rust-queue/swamp/route/destroy/evidence/paired.json",
           "notes": "Withdrew the secondary Route while the sibling continued serving over trusted HTTPS. Both fixtures were removed.",
           "php_vs_rust_parity": true,
-          "run_id": "511e86f6-d3d6-4cf3-8ef1-ae1a193dd1bd",
+          "run_id": "3bd8b4ad-96b9-4a0b-9184-f790f8944dd1",
           "verdict": "passed",
-          "verified_at": "2026-12-02T14:57:30Z",
+          "verified_at": "2026-12-03T02:18:26.813Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/route/destroy/proof.yaml"
         }
       ]
@@ -226,9 +226,9 @@
           "evidence_path": "spikes/laravel-rust-queue/swamp/route/update/evidence/paired.json",
           "notes": "Published the new hostname and withdrew the old hostname over trusted HTTPS. Both fixtures were removed.",
           "php_vs_rust_parity": true,
-          "run_id": "46f054fa-3e5f-4bce-bd87-60799e3fbab5",
+          "run_id": "7154fcfa-c5b7-47b5-b161-b383f391de48",
           "verdict": "passed",
-          "verified_at": "2026-12-02T14:57:30Z",
+          "verified_at": "2026-12-03T02:34:25.838Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/route/update/proof.yaml"
         }
       ]
@@ -236,5 +236,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T17:47:04Z"
+  "updated_at": "2026-12-03T02:34:25.838Z"
 }

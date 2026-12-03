@@ -231,7 +231,7 @@ impl<'a, S: System> ProjectServer<'a, S> {
         expected_incarnation: Option<&str>,
         call: impl FnOnce(&tokio::runtime::Runtime, Transport, &str, &str) -> Result<T, Failure> + Send,
     ) -> Result<(T, String), Failure> {
-        let network = self.server.guest().network().map_err(|_| changed())?;
+        let network = self.server.network().map_err(|_| changed())?;
         let mut args = vec!["auth", "session", "issue", "--scope", "orchestration:read"];
         if operate {
             args.extend(["--scope", "orchestration:operate"]);

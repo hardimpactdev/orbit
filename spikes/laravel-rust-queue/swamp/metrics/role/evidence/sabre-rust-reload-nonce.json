@@ -1,0 +1,37 @@
+{
+  "case_id": "metrics-role-rust-reload-nonce",
+  "run_id": "d1e23352-0493-403e-962c-81528dadc60e",
+  "workflow": "metrics-role-paired",
+  "mode": "rust",
+  "verified_at": "2026-12-03T00:03:02Z",
+  "verdict": "failed",
+  "php_vs_rust_parity": false,
+  "observed": {
+    "metrics.enable": {
+      "http_status": 202,
+      "owner": "rust",
+      "terminal_status": "failed",
+      "error_code": "operation.native_failed",
+      "done_steps": 29,
+      "failed_steps": 1,
+      "pending_steps": 22,
+      "failed_step": "load-metrics-units",
+      "failed_action": "systemd.manager.ensure",
+      "executor_error_code": "host.input_invalid"
+    },
+    "metrics.disable": {
+      "reached": false
+    }
+  },
+  "follow_up": {
+    "both_reload_nonces_match_executor_format": true,
+    "distinct_metric_and_exporter_nonces": true,
+    "nonce_stable_on_retry": true,
+    "gateway_metrics_tests_passed": 7
+  },
+  "cleanup": {
+    "product_fixtures_left": 0,
+    "outer_fixtures_left": 0,
+    "matching_cgroups_left": 0
+  }
+}

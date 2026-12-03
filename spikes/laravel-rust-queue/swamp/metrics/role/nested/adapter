@@ -21,28 +21,115 @@ import json
 import re
 import sys
 from pathlib import Path
+from collections import Counter
+
+import yaml
 
 base, output = map(Path, sys.argv[1:])
 diagnostics = {}
-for path in sorted(base.glob("*.log")):
+checkpoint = base / "enable.observed.json"
+if checkpoint.is_file() and checkpoint.stat().st_size:
+    diagnostics["enable_checkpoint"] = json.loads(checkpoint.read_text())
+app_logs = base / "source/apps/gateway/storage/logs"
+for path in sorted([*base.glob("*.log"), *app_logs.glob("laravel*.log"), *(base / "orbit").glob("metrics-stock-start.log")]):
     try:
         log = path.read_text(errors="replace")
     except PermissionError:
         continue
     safe = re.findall(
         r"metrics (?:fixture: [a-z0-9_.-]+|launch line [0-9]+|runtime line [0-9]+)|"
-        r"operation\.(?:native_failed|timed_out)|swamp\.start_(?:uncertain|job_failed|rejected)|"
-        r"Permission denied|Connection refused|configuration failed|no matching worker|no ready worker|"
-        r"not found|exit code [0-9]+|timed out|mount point busy|certificate\.request_invalid",
+        r"metrics receipt: [a-z0-9._-]{1,100} [a-z0-9._-]{1,64} [a-z0-9._-]{1,128}|metrics receipt count: [0-9]+|"
+        r"metrics stock start throwable [A-Za-z0-9_\\]+ [A-Za-z0-9_]+\.php:[0-9]+|"
+        r"operation\.(?:native_failed|timed_out)|swamp\.(?:start_(?:unavailable|uncertain|job_failed|rejected)|vault_sync_unavailable)|"
+        r"Permission denied|Connection refused|configuration failed|config is not valid JSON|"
+        r"SSL certificate problem|Failed to connect|no matching worker|no ready worker|"
+        r"Host key verification failed|Connection closed|bad (?:owner|ownership) or modes|a password is required|"
+        r"could not open user authorized keys|account is locked|missing privilege separation directory|"
+        r"OpenSSL version mismatch|error while loading shared libraries|GLIBC_[0-9.]+|"
+        r"accepted publickey|session opened|session closed|invalid user|user not allowed|"
+        r"kex_exchange_identification|fork failed|resource temporarily unavailable|no such file or directory|"
+        r"preauth child [0-9]+ (?:exited with status|terminated by signal) [0-9]+|preauth|"
+        r"refusing connection|beginning maxstartups throttling|penalty: (?:caused crash|failed authentication)|"
+        r"error in libcrypto|could not load host key|bad packet length|fatal:|"
+        r"unable to load host key|ssh_msg_recv failed|stdfd_devnull failed|unable to create connection|"
+        r"cipher_init failed|dup2 stdin failed|dup2 stdout failed|could not chroot|chdir failed|"
+        r"internal error: (?:no startup pipe|hostkeys confused|monitor received no hostkeys)|"
+        r"ssh_sandbox_(?:init|child)|seccomp|privsep|operation not permitted|invalid argument|broken pipe|"
+        r"bad remote protocol version identification|fork of unprivileged child failed|"
+        r"exec of /usr/lib/openssh/sshd-(?:session|auth) failed|sshd-session|sshd-auth|"
+        r"prometheus config mode [0-7]{3,4}|(?:prometheus|grafana) state (?:created|running|restarting|exited|dead) exit [0-9]+ restarts [0-9]+|"
+        r"error loading config|failed to open|"
+        r"app-dev\.certificate_sign_failed: (?:[1-5][0-9]{2}|missing)|"
+        r"POST /api/v1/direct-operations/[0-9]+/certificates/sign [1-5][0-9]{2}|"
+        r"Swamp direct start response unavailable|Swamp direct start refused|swamp\.start_refused|"
+        r"error sending request|unknown issuer|invalid peer certificate|network is unreachable|"
+        r"private Gateway listener|engine\.bus_(?:connect_timeout|connect_failed|key_unreadable|unconfigured)|"
+        r"Gateway socket needs a private directory|unable to open database file|no such table|"
+        r"failed to mount|failed to start|failed to create|failed to set up|"
+        r"timed out waiting for (?:an? )?(?:available |matching )?worker(?: slot)?|"
+        r"not found|exit code [0-9]+|timed out|mount point busy|certificate\.request_invalid|address already in use|"
+        r'"stage":"(?:connect|submit|receive)"',
         log,
+        flags=re.IGNORECASE,
     )
     if safe:
         diagnostics[path.name] = sorted(set(safe))
+    if path.name == "sshd.log" and "by PAM account configuration" in log:
+        diagnostics.setdefault(path.name, []).append("PAM account authorization denied")
+statuses = {"pending", "running", "succeeded", "failed", "skipped", "cancelled", "interrupted"}
+workflows = {
+    "7398163d-b3e5-48dd-9b25-62cf89fe4c65": "metrics.enable",
+    "662587a5-f394-492c-8e7f-7eccbb124066": "metrics.disable",
+    "5b4345a1-1275-4443-a391-a69649f459b3": "metrics-docker",
+    "4ae59518-f877-4ab7-9a51-069cd462a7ec": "node-role-certificate-publish",
+}
+for workflow_id, label in workflows.items():
+    directory = base / "repo/.swamp/workflow-runs" / workflow_id
+    for path in directory.glob("workflow-run-*.yaml"):
+        try:
+            contents = path.read_text()
+            run = yaml.safe_load(contents)
+        except (OSError, yaml.YAMLError):
+            continue
+        if not isinstance(run, dict) or run.get("status") not in statuses:
+            continue
+        counts = Counter()
+        for job in run.get("jobs", []):
+            for step in job.get("steps", []):
+                if step.get("status") in statuses:
+                    counts[step["status"]] += 1
+        summary = {
+            "status": run["status"], "step_status_counts": dict(counts),
+        }
+        if label == "node-role-certificate-publish":
+            summary["step_statuses"] = [
+                step["status"] for job in run.get("jobs", []) for step in job.get("steps", [])
+                if step.get("status") in statuses
+            ]
+            certificate_errors = re.findall(
+                r"app-dev\.certificate_sign_failed: (?:[1-5][0-9]{2}|missing)|"
+                r"certificate\.(?:request_invalid|intent_mismatch|intent_missing|signer_unavailable|sign_failed)|"
+                r"error sending request|unknown issuer|invalid peer certificate|connection refused|"
+                r"network is unreachable|permission denied|no such file or directory|exit code [0-9]+",
+                contents,
+                flags=re.IGNORECASE,
+            )
+            if certificate_errors:
+                summary["allowed_errors"] = sorted(set(certificate_errors))
+        diagnostics.setdefault("native_workflows", {}).setdefault(label, []).append(summary)
 output.write_text(json.dumps(diagnostics))
 PYTHON
             exit 1
         fi
-        jq -e --arg owner "$owner" '.owner == $owner and .enable.status == "succeeded" and .disable.status == "succeeded"' "$base/verdict.json" >/dev/null
+        python3 - "$base/verdict.json" "$owner" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+
+result = json.loads(Path(sys.argv[1]).read_text())
+assert result["owner"] == sys.argv[2]
+assert result["enable"]["status"] == result["disable"]["status"] == "succeeded"
+PYTHON
         cp "$base/verdict.json" "$bundle/$owner.json"
         cat "$bundle/$owner.json"
         ;;

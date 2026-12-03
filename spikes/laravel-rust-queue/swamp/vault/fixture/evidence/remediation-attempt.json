@@ -1,0 +1,139 @@
+{
+  "workflow": "vault-setup-sync-paired",
+  "case_id": "vault-private-collection-effect-remediation",
+  "status": "failed",
+  "verified_at": "2026-12-03T02:04:06.175Z",
+  "stock_gateway_commit": "e39758c985e89f384508d2c7f698201e7c6c6f79",
+  "candidate_gateway_commit": "35b3b6870fe5794f1bc9044062f8c2222b6df6d3",
+  "candidate_sha256": "f631188a7ece0d727abc2434277333af5060cd527db2e936eb109602cced58ef",
+  "run": {
+    "id": "9fbdd6bd-c9a5-470d-b0bf-03c1d3b57034",
+    "workflowName": "vault-setup-sync-paired",
+    "status": "failed",
+    "jobs": [
+      {
+        "status": "failed",
+        "steps": [
+          {
+            "status": "failed",
+            "name": "setup-and-sync"
+          },
+          {
+            "status": "skipped",
+            "name": "verify-observations"
+          }
+        ],
+        "name": "compare"
+      },
+      {
+        "status": "succeeded",
+        "steps": [
+          {
+            "status": "succeeded",
+            "name": "remove-fixtures"
+          },
+          {
+            "status": "succeeded",
+            "name": "zero-leftovers"
+          }
+        ],
+        "name": "cleanup"
+      }
+    ]
+  },
+  "stock": {
+    "owner": "stock-php",
+    "setup_run": "f0f9bf95-868c-47ca-92ca-2e5380bd33b8",
+    "sync_run": "bfd0bacf-d345-4a86-b881-9a771867e404",
+    "setup": "configured",
+    "sync": "synced",
+    "edit_run": "f75ddcf9-4053-44fb-befe-37cba1254f48",
+    "edited_existing_cipher": true,
+    "replace_run": "3d0a0fc2-a815-46fb-86d3-ac6521ff79b1",
+    "replaced_trashed_cipher": true,
+    "adopt_run": "85484157-b655-4e1f-936f-1bf474b15759",
+    "adopted_kept_marker": true,
+    "fault_runs": [],
+    "delete_run": "31c2239e-04b4-4550-a796-7f398dbdd8e7",
+    "deleted_existing_cipher": true,
+    "probe_leftovers": 0,
+    "verified_database_items": 1,
+    "released": true
+  },
+  "rust": {
+    "operations": [
+      {
+        "kind": "vault.setup",
+        "status": "failed",
+        "attempts": 0,
+        "bound": true,
+        "code": "vault.setup_failed",
+        "step": null
+      },
+      {
+        "kind": "vault.setup",
+        "status": "succeeded",
+        "attempts": 0,
+        "bound": true,
+        "code": null,
+        "step": null
+      },
+      {
+        "kind": "vault.sync",
+        "status": "failed",
+        "attempts": 0,
+        "bound": true,
+        "code": "vault.sync_failed",
+        "step": null
+      },
+      {
+        "kind": "vault.sync",
+        "status": "failed",
+        "attempts": 0,
+        "bound": true,
+        "code": "vault.login_failed",
+        "step": null
+      },
+      {
+        "kind": "vault.sync",
+        "status": "succeeded",
+        "attempts": 0,
+        "bound": true,
+        "code": null,
+        "step": null
+      },
+      {
+        "kind": "vault.sync",
+        "status": "succeeded",
+        "attempts": 0,
+        "bound": true,
+        "code": null,
+        "step": null
+      }
+    ],
+    "jobs": 0,
+    "failed_jobs": 0,
+    "caddy.log": [
+      "swamp.orbit"
+    ],
+    "observe.log": [
+      "vault fixture: trashed-recorded-cipher-replaced",
+      "vault launch failed at line 29",
+      "vault runtime failed at line 120"
+    ],
+    "laravel.log": [
+      "RuntimeException",
+      "engine.rust_delivery_unconfirmed"
+    ]
+  },
+  "candidate_negative_readbacks": {
+    "setup": "vault.setup_failed",
+    "sync": "vault.sync_failed",
+    "both_effects": "not_applied",
+    "later_clean_setup_create_and_edit": "succeeded"
+  },
+  "cleanup": {
+    "outer_and_product_fixtures_left": 0
+  },
+  "php_vs_rust_parity": false
+}

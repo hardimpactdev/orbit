@@ -1,0 +1,54 @@
+{
+  "case_id": "analytics-update-already-applied",
+  "run_id": "2c28681d-1fcf-46c1-b3c6-aa70980239b1",
+  "verified_at": "2026-12-02T22:39:43.428Z",
+  "workflow": "analytics-update-paired",
+  "verdict": "passed",
+  "php_vs_rust_parity": true,
+  "stock_gateway": "7d4e4a6d0a",
+  "candidate_gateway": "3d60388725",
+  "stock_php": {
+    "http_status": 202,
+    "terminal_status": "succeeded",
+    "result": {
+      "ready": true,
+      "version": "3.2.1",
+      "previous_version": "3.2.0"
+    },
+    "same_receipt": true,
+    "fence_released": true,
+    "version_projected": true,
+    "container_unchanged": true,
+    "health_verified": true,
+    "run_id": "6df9b304-7f5b-4b6f-992d-67633cf63973",
+    "engine_steps": 0,
+    "terminal_ms": 9903
+  },
+  "rust": {
+    "http_status": 202,
+    "terminal_status": "succeeded",
+    "result": {
+      "ready": true,
+      "version": "3.2.1",
+      "previous_version": "3.2.0"
+    },
+    "same_receipt": true,
+    "fence_released": true,
+    "version_projected": true,
+    "container_unchanged": true,
+    "health_verified": true,
+    "run_id": "engine-1",
+    "engine_steps": 2,
+    "terminal_ms": 4440
+  },
+  "assertions": {
+    "exercise": "succeeded",
+    "assert-comparison": "succeeded",
+    "remove-fixtures": "succeeded",
+    "zero-leftovers": "succeeded"
+  },
+  "cleanup": {
+    "product_fixtures_left": 0,
+    "outer_fixtures_left": 0
+  }
+}

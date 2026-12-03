@@ -5,6 +5,7 @@ use super::conn_tasks::environment_restart as restart;
 use super::core_ops::schedule_run;
 use super::fleet::{cli_converge, conn_server_rollout, rollout};
 use super::gateway::release;
+use super::core_ops::analytics_enable;
 
 use crate::{
     activity_http::gateway_db,
@@ -32,10 +33,36 @@ fn plan(row: &OpRow, state: &Value) -> laravel::Result<Value> {
     Ok(plan)
 }
 
+fn bound_step(plan: &Value, step: &StepRow, local: bool) -> bool {
+    let spec = &plan["steps"][&step.name];
+    if spec["action"] != step.action || spec["node"] != step.node_id || !spec["input"].is_object() {
+        return false;
+    }
+    if local {
+        return step.target == "gateway";
+    }
+    let node = step.node_id.to_string();
+    if let Some(participants) = plan["participants"].as_array() {
+        return step.node_id > 0
+            && participants.contains(&json!(step.node_id))
+            && spec["target"] == step.target
+            && (step.target == node
+                || (matches!(
+                    step.action.as_str(),
+                    "nft.table.ensure" | "nft.counter.read"
+                ) && step
+                    .target
+                    .split_once(':')
+                    .is_some_and(|(owner, _)| owner == node)));
+    }
+    plan["participants"].is_null() && step.target == node
+}
+
 fn evidence(spec: &Value, stdout: &str) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(stdout) else {
         return false;
     };
+    let alternatives = spec["expect_one_of"].as_object();
     let exact = (spec["expect"] == true && value.is_object()) || spec["expect"].as_object().is_some_and(|fields| {
         fields.iter().all(|(key, expected)| {
             if matches!(key.as_str(), "execute" | "execute_owner") {
@@ -48,9 +75,22 @@ fn evidence(spec: &Value, stdout: &str) -> bool {
             }
             value.get(key) == Some(expected)
         })
-    });
+    }) || (spec["expect"].as_array().is_some_and(Vec::is_empty)
+        && (alternatives.is_some_and(|fields| !fields.is_empty())
+            || spec["counter_required"].is_object()
+            || spec["counter_floor"].is_object()));
     exact
-        && spec["expect_one_of"].as_object().is_none_or(|fields| {
+        && spec["counter_required"]
+            .as_object()
+            .is_none_or(|required| counter(&value, &required["chain"], &required["rule"]).is_some())
+        && spec["counter_floor"].as_object().is_none_or(|floor| {
+            let Some(minimum) = floor.get("packets").and_then(Value::as_u64) else {
+                return false;
+            };
+            counter(&value, &floor["chain"], &floor["rule"])
+                .is_some_and(|packets| packets > minimum)
+        })
+        && alternatives.is_none_or(|fields| {
             fields.iter().all(|(key, options)| {
                 options.as_array().is_some_and(|options| {
                     value
@@ -61,12 +101,201 @@ fn evidence(spec: &Value, stdout: &str) -> bool {
         })
 }
 
+fn counter(value: &Value, chain: &Value, rule: &Value) -> Option<u64> {
+    let chain = chain.as_str()?;
+    let rule = rule.as_u64()?;
+    let mut matching = value["counters"]
+        .as_array()?
+        .iter()
+        .filter(|row| row["chain"] == chain && row["rule"].as_u64() == Some(rule));
+    let count = matching.next()?["packets"].as_u64()?;
+    matching.next().is_none().then_some(count)
+}
+
 fn previous<'a>(steps: &'a [StepRow], step: &StepRow, name: &Value) -> laravel::Result<&'a str> {
     steps
         .iter()
         .find(|other| other.id < step.id && name == &other.name && other.status == "done")
         .and_then(|other| other.output.as_deref())
         .ok_or_else(|| engine::fail("engine.evidence_missing"))
+}
+
+fn local_resource(
+    steps: &[StepRow],
+    step: &StepRow,
+    source: &Value,
+    action: &str,
+) -> laravel::Result<Value> {
+    let source = steps
+        .iter()
+        .find(|other| {
+            other.id < step.id
+                && source == &other.name
+                && other.status == "done"
+                && other.node_id == step.node_id
+                && other.action == action
+        })
+        .and_then(|other| other.output.as_deref())
+        .ok_or_else(|| engine::fail("engine.evidence_missing"))?;
+    serde_json::from_str(source).map_err(|_| engine::fail("engine.evidence_invalid"))
+}
+
+fn published_resource(plan: &Value, spec: &Value, step: &StepRow, steps: &[StepRow]) -> bool {
+    let Some(parent) = spec["cleanup_if_published"].as_str() else {
+        return false;
+    };
+    if spec["cleanup_after"] != parent {
+        return false;
+    }
+    let order = &plan["steps"][parent];
+    let create = &order["input"];
+    let remove = &spec["input"];
+    let same_resource = match step.action.as_str() {
+        "netns.ensure" => {
+            spec["namespace_from"] == parent
+                && remove["path"].is_string()
+                && create["path"] == remove["path"]
+        }
+        "ipv4.route.ensure" => {
+            remove["target"]["kind"] == "bridge"
+                && create["target"] == remove["target"]
+                && spec["bridge_from"].is_string()
+                && order["bridge_from"] == spec["bridge_from"]
+                && remove["destination"].is_string()
+                && create["destination"] == remove["destination"]
+        }
+        _ => false,
+    };
+    same_resource
+        && create["state"] == "present"
+        && remove["state"] == "absent"
+        && remove["owner"].is_string()
+        && create["owner"] == remove["owner"]
+        && steps.iter().any(|other| {
+            other.id < step.id
+                && other.name == parent
+                && other.node_id == step.node_id
+                && other.action == step.action
+                && other.first_order_expires_ms.is_some()
+                && matches!(other.status.as_str(), "done" | "failed")
+        })
+}
+
+fn bind_network_resources(
+    spec: &mut Value,
+    step: &StepRow,
+    steps: &[StepRow],
+) -> laravel::Result<()> {
+    if !spec["namespace_from"].is_null() {
+        let observed = local_resource(steps, step, &spec["namespace_from"], "netns.ensure")?;
+        let (Some(device), Some(inode)) = (observed["device"].as_u64(), observed["inode"].as_u64())
+        else {
+            return Err(engine::fail("engine.evidence_invalid"));
+        };
+        if observed["state"] != "present" || inode == 0 {
+            return Err(engine::fail("engine.evidence_invalid"));
+        }
+        let input = &mut spec["input"];
+        if step.action == "netns.ensure" && input["state"] == "absent" && input["from"].is_null() {
+            input["from"] = json!({"device": device, "inode": inode});
+        } else {
+            let pin = match step.action.as_str() {
+                "veth.pair.ensure" | "tcp.connect.read" | "http.probe" => &mut input["namespace"],
+                "ipv4.address.ensure" => &mut input["target"]["namespace"],
+                "ipv4.route.ensure" if input["target"]["kind"] == "namespace_veth" => {
+                    &mut input["target"]["namespace"]
+                }
+                _ => return Err(engine::fail("engine.order_invalid")),
+            };
+            let pin = pin
+                .as_object_mut()
+                .ok_or_else(|| engine::fail("engine.order_invalid"))?;
+            if !pin.get("path").is_some_and(Value::is_string)
+                || !pin.get("owner").is_some_and(Value::is_string)
+                || pin.contains_key("device")
+                || pin.contains_key("inode")
+            {
+                return Err(engine::fail("engine.order_invalid"));
+            }
+            pin.insert("device".into(), json!(device));
+            pin.insert("inode".into(), json!(inode));
+        }
+    }
+    if !spec["bridge_from"].is_null() {
+        let observed = local_resource(steps, step, &spec["bridge_from"], "bridge.link.read")?;
+        let input = &mut spec["input"];
+        let bridge = match step.action.as_str() {
+            "veth.pair.ensure" => &mut input["bridge"],
+            "ipv4.route.ensure" if input["target"]["kind"] == "bridge" => &mut input["target"],
+            _ => return Err(engine::fail("engine.order_invalid")),
+        };
+        if !bridge.is_object()
+            || !bridge["ifindex"].is_null()
+            || !bridge["interface"].is_string()
+            || !bridge["address"].is_string()
+            || bridge["interface"] != observed["interface"]
+            || bridge["address"] != observed["address"]
+        {
+            return Err(engine::fail("engine.order_invalid"));
+        }
+        let ifindex = observed["ifindex"]
+            .as_u64()
+            .filter(|value| (1..=u64::from(u32::MAX)).contains(value))
+            .ok_or_else(|| engine::fail("engine.evidence_invalid"))?;
+        bridge["ifindex"] = json!(ifindex);
+    }
+    if !spec["pair_from"].is_null() {
+        let observed = local_resource(steps, step, &spec["pair_from"], "veth.pair.ensure")?;
+        let (Some(host), Some(peer)) = (
+            observed["host_ifindex"].as_u64(),
+            observed["peer_ifindex"].as_u64(),
+        ) else {
+            return Err(engine::fail("engine.evidence_invalid"));
+        };
+        if observed["state"] != "present"
+            || !(1..=u64::from(u32::MAX)).contains(&host)
+            || !(1..=u64::from(u32::MAX)).contains(&peer)
+        {
+            return Err(engine::fail("engine.evidence_invalid"));
+        }
+        let input = &mut spec["input"];
+        match step.action.as_str() {
+            "veth.pair.ensure" if input["state"] == "absent" && input["from"].is_null() => {
+                input["from"] = json!({"host_ifindex":host,"peer_ifindex":peer});
+            }
+            "ipv4.address.ensure"
+                if input["target"].is_object() && input["target"]["ifindex"].is_null() =>
+            {
+                input["target"]["ifindex"] = json!(peer);
+            }
+            "ipv4.route.ensure"
+                if input["target"]["kind"] == "namespace_veth"
+                    && input["target"]["ifindex"].is_null() =>
+            {
+                input["target"]["ifindex"] = json!(peer);
+            }
+            _ => return Err(engine::fail("engine.order_invalid")),
+        }
+    }
+    if !spec["counter_from"].is_null() {
+        let request = &spec["counter_from"];
+        if step.action != "nft.counter.read"
+            || !steps
+                .iter()
+                .any(|other| other.name == request["step"] && other.target == step.target)
+        {
+            return Err(engine::fail("engine.order_invalid"));
+        }
+        let observed = local_resource(steps, step, &request["step"], "nft.counter.read")?;
+        let packets = counter(&observed, &request["chain"], &request["rule"])
+            .ok_or_else(|| engine::fail("engine.evidence_invalid"))?;
+        spec["counter_floor"] =
+            json!({"chain":request["chain"],"rule":request["rule"],"packets":packets});
+    }
+    if !spec["counter_required"].is_null() && step.action != "nft.counter.read" {
+        return Err(engine::fail("engine.order_invalid"));
+    }
+    Ok(())
 }
 
 fn prepare(spec: &Value, step: &StepRow, steps: &[StepRow]) -> laravel::Result<Option<Value>> {
@@ -116,6 +345,7 @@ fn prepare(spec: &Value, step: &StepRow, steps: &[StepRow]) -> laravel::Result<O
         let expected = data.get(&key).filter(|value| !value.is_null()).ok_or_else(|| engine::fail("engine.evidence_invalid"))?;
         spec["expect"][key] = expected.clone();
     }
+    bind_network_resources(&mut spec, step, steps)?;
     Ok(Some(spec))
 }
 
@@ -153,6 +383,10 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                 return Ok(());
             }
             let plan = plan(&row, &state)?;
+            let analytics = row.kind == analytics_enable::KIND;
+            if analytics {
+                analytics_enable::assert_hold(&mut tx, &row).await?;
+            }
             let now = engine::now_ms();
             if row.status == "queued" {
                 state["engine"]["started_ms"] = json!(now);
@@ -193,7 +427,8 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                             steps.iter().any(|other| other.name == verified && other.status != "done")
                         });
                 }
-                spec(step)["cleanup_after"].as_str().is_some_and(|parent| {
+                (published_resource(&plan, spec(step), step, &steps)
+                    || spec(step)["cleanup_after"].as_str().is_some_and(|parent| {
                     steps.iter().any(|other| {
                         other.name == parent
                             && (other.status == "done"
@@ -202,7 +437,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                                     && other.status == "failed"
                                     && other.first_order_expires_ms.is_some()))
                     })
-                }) && spec(step)["only_before"].as_str().is_none_or(|guard| {
+                })) && spec(step)["only_before"].as_str().is_none_or(|guard| {
                     steps
                         .iter()
                         .any(|other| other.name == guard && other.first_order_expires_ms.is_none())
@@ -266,25 +501,54 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                     tx.commit().await?;
                     continue;
                 }
-                if spec["action"] != step.action
-                    || spec["node"] != step.node_id
-                    || (!power && step.target != step.node_id.to_string())
-                    || !spec["input"].is_object()
+                let local = analytics && step.node_id == 0;
+                if !(bound_step(&plan, step, local)
+                    || (power && spec["action"] == step.action && spec["node"] == step.node_id && spec["input"].is_object()))
                 {
                     return Err(engine::fail("engine.order_invalid"));
                 }
                 if let Some(parent) = spec["requires"].as_str() {
-                    let prerequisite = steps.iter().find(|other| other.name == parent)
+                    let prerequisite = steps
+                        .iter()
+                        .find(|other| other.name == parent)
                         .ok_or_else(|| engine::fail("engine.steps_missing"))?;
                     if prerequisite.status != "done" {
-                        engine::step_update(&mut tx, step.id,
+                        engine::step_update(
+                            &mut tx,
+                            step.id,
                             "status='failed', done_ms=?, error_code='engine.prerequisite_failed'",
-                            vec![json!(now)]).await?;
+                            vec![json!(now)],
+                        )
+                        .await?;
                         tx.commit().await?;
                         continue;
                     }
                 }
-                let Some(mut spec) = prepare(spec, step, &steps)? else {
+                let mut order = spec.clone();
+                if !spec["cleanup_if_published"].is_null() {
+                    if !published_resource(&plan, spec, step, &steps) {
+                        return Err(engine::fail("engine.order_invalid"));
+                    }
+                    if steps.iter().any(|other| {
+                        spec["namespace_from"] == other.name && other.status == "failed"
+                    }) {
+                        order["namespace_from"] = Value::Null;
+                    }
+                }
+                let prepared = prepare(&order, step, &steps)?;
+                let prepared = if analytics && !local {
+                    match analytics_enable::prepare_host(&row, step, &steps, prepared) {
+                        Err(_) if step.first_order_expires_ms.is_none() => {
+                            analytics_enable::fail_preparation(&mut tx, step.id, now).await?;
+                            tx.commit().await?;
+                            continue;
+                        }
+                        prepared => prepared?,
+                    }
+                } else {
+                    prepared
+                };
+                let Some(mut spec) = prepared else {
                     if step.status != "pending" {
                         return Err(engine::fail("engine.order_invalid"));
                     }
@@ -403,6 +667,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         schedule_probe,
                         row.kind == release::KIND,
                         plan["fence"].as_str().unwrap_or_default().to_owned(),
+                        local.then_some((row, steps)),
                     ))
                 }
             } else {
@@ -455,10 +720,13 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             tx.commit().await?;
             work
         };
-        let Some((step, spec, conn_restart, schedule_probe, retained_release, fence)) = work else {
+        let Some((step, spec, conn_restart, schedule_probe, retained_release, fence, local)) = work else {
             return Ok(());
         };
-        if spec["expect"].is_null() {
+        if let Some((row, steps)) = local {
+            let result = analytics_enable::execute_local(id, &row, &step, &steps).await?;
+            record_read(id, &step, Some(result), None).await?;
+        } else if spec["expect"].is_null() {
             let mut input = spec["input"].clone();
             if spec["action"] == "file.sealed.ensure" && step.name == agent_rekey::WRITE_STEP {
                 input["sealed"] = json!(agent_rekey::sealed_transfer(id).await?);
@@ -494,11 +762,12 @@ async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool, schedul
     let result = if conn_restart {
         restart::read(id, step, spec).await
     } else {
-        let result = engine::request_read(
+        let result = engine::request_read_at(
             id,
             step.node_id,
             &step.name,
             &step.action,
+            &step.target,
             spec["input"].clone(),
         )
         .await;
@@ -544,6 +813,20 @@ async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool, schedul
     let result_recorded = result.is_some();
     let poll = conn_restart && step.name == "label" && result.is_none();
     let poll_at = engine::now_ms() + 1_000;
+    record_read(id, step, result, poll.then_some(poll_at)).await?;
+    if poll {
+        // Keep the 10-second watchdog separate from the next normal poll.
+        engine::schedule_deadline(id, &step.name, step.sends, poll_at).await?;
+    }
+    Ok(result_recorded)
+}
+
+async fn record_read(
+    id: i64,
+    step: &StepRow,
+    result: Option<receipt_bound::Receipt>,
+    poll_at: Option<i64>,
+) -> laravel::Result<()> {
     {
         let _writer = WRITER.lock().await;
         let mut tx = gateway_db()?.begin().await?;
@@ -557,18 +840,14 @@ async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool, schedul
         if let Some(current) = current {
             if let Some(result) = result {
                 receipt_bound::record(&mut tx, &current, result).await?;
-            } else if poll {
+            } else if let Some(poll_at) = poll_at {
                 engine::step_update(&mut tx, current.id, "resend_at_ms=?", vec![json!(poll_at)])
                     .await?;
             }
         }
         tx.commit().await?;
     }
-    if poll {
-        // Keep the 10-second watchdog separate from the next normal poll.
-        engine::schedule_deadline(id, &step.name, step.sends, poll_at).await?;
-    }
-    Ok(result_recorded)
+    Ok(())
 }
 
 pub(super) async fn on_receipt(node: i64, line: Value) -> laravel::Result<()> {
@@ -595,7 +874,7 @@ pub(super) async fn on_receipt(node: i64, line: Value) -> laravel::Result<()> {
             return Ok(());
         };
         let spec = &plan["steps"][&name];
-        if spec["action"] != step.action || !spec["expect"].is_null() {
+        if !bound_step(&plan, step, false) || !spec["expect"].is_null() {
             return Ok(());
         }
         let Some(result) = mutation_result(step, &line, &format!("{id}:{name}"), spec, &steps)
@@ -625,7 +904,9 @@ fn mutation_result(
         identity,
         if output { "output" } else { "applied" },
         |stdout| {
-            if spec["fleet_rollout"] == true {
+            if spec["receipt_expect"]["certificate_request"] == true {
+                analytics_enable::csr_receipt(&step.action, stdout)
+            } else if spec["fleet_rollout"] == true {
                 (step.action == "systemd.unit.restart"
                     || evidence(&json!({"expect": spec["receipt_expect"]}), stdout))
                     && rollout::mutation_evidence(step, steps, stdout)
@@ -673,6 +954,12 @@ async fn apply_journal(
         return Ok(());
     };
     let mut step = steps[index].clone();
+    if !bound_step(plan, &step, false)
+        || (plan["participants"].is_array()
+            && (last["node"] != step.node_id || last["target"] != step.target))
+    {
+        return Ok(());
+    }
     let spec = &plan["steps"][&step.name];
     let receipt = match journal["result"].as_str() {
         Some("absent") => {
@@ -784,6 +1071,140 @@ mod tests {
     }
 
     #[test]
+    fn namespace_identity_comes_from_a_settled_create_on_the_same_node() {
+        let mut namespace = step(
+            1,
+            "make-witness",
+            Some(r#"{"state":"present","device":4,"inode":81}"#),
+        );
+        namespace.action = "netns.ensure".into();
+        let mut witness = step(2, "witness-check", None);
+        witness.action = "tcp.connect.read".into();
+        let request = json!({"namespace_from":"make-witness","input":{"namespace":{"path":"/run/proof/witness/net","owner":"fixed"}}});
+        let bound = prepare(&request, &witness, std::slice::from_ref(&namespace))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            bound["input"]["namespace"],
+            json!({"path":"/run/proof/witness/net","owner":"fixed","device":4,"inode":81})
+        );
+        namespace.node_id = 2;
+        assert!(prepare(&request, &witness, &[namespace]).is_err());
+    }
+
+    #[test]
+    fn failed_namespace_create_only_allows_cleanup_of_the_published_owner() {
+        let mut create = step(1, "make-witness", None);
+        create.action = "netns.ensure".into();
+        create.status = "failed".into();
+        let mut remove = step(2, "remove-witness", None);
+        remove.action = create.action.clone();
+        let plan = json!({"steps":{"make-witness":{"input":{
+            "path":"/run/proof/witness/net","owner":"fixed","state":"present"
+        }}}});
+        let mut spec = json!({
+            "namespace_from":"make-witness","cleanup_after":"make-witness","cleanup_if_published":"make-witness",
+            "input":{"path":"/run/proof/witness/net","owner":"fixed","state":"absent"}
+        });
+        assert!(!published_resource(
+            &plan,
+            &spec,
+            &remove,
+            std::slice::from_ref(&create)
+        ));
+        create.first_order_expires_ms = Some(100);
+        assert!(published_resource(
+            &plan,
+            &spec,
+            &remove,
+            std::slice::from_ref(&create)
+        ));
+        spec["input"]["owner"] = json!("foreign");
+        assert!(!published_resource(&plan, &spec, &remove, &[create]));
+    }
+
+    #[test]
+    fn failed_bridge_route_create_only_allows_cleanup_of_the_same_route() {
+        let mut create = step(1, "add-return", None);
+        create.action = "ipv4.route.ensure".into();
+        create.status = "failed".into();
+        create.first_order_expires_ms = Some(100);
+        let mut remove = step(2, "remove-return", None);
+        remove.action = create.action.clone();
+        let spec = json!({
+            "bridge_from":"bridge","cleanup_after":"add-return","cleanup_if_published":"add-return",
+            "input":{
+                "target":{"kind":"bridge","interface":"incusbr0","address":"10.12.0.1"},
+                "destination":"10.13.0.2","owner":"fixed","state":"absent"
+            }
+        });
+        let mut before = spec["input"].clone();
+        before["state"] = json!("present");
+        let mut plan = json!({"steps":{"add-return":{"bridge_from":"bridge","input":before}}});
+        assert!(published_resource(
+            &plan,
+            &spec,
+            &remove,
+            std::slice::from_ref(&create)
+        ));
+        plan["steps"]["add-return"]["input"]["destination"] = json!("10.13.0.3");
+        assert!(!published_resource(&plan, &spec, &remove, &[create]));
+    }
+
+    #[test]
+    fn counter_evidence_requires_an_increase_in_the_exact_chain_and_rule() {
+        let mut before = step(
+            1,
+            "before",
+            Some(r#"{"counters":[{"chain":"forward","rule":0,"packets":8}]}"#),
+        );
+        before.action = "nft.counter.read".into();
+        before.target = "1:ai-router-forwarder".into();
+        let baseline = json!({"expect":[],"counter_required":{"chain":"forward","rule":0}});
+        assert!(evidence(&baseline, before.output.as_deref().unwrap()));
+        assert!(!evidence(
+            &baseline,
+            r#"{"counters":[{"chain":"forward","rule":1,"packets":8}]}"#
+        ));
+        let mut after = step(2, "after", None);
+        after.action = before.action.clone();
+        after.target = before.target.clone();
+        let spec = json!({"expect":[],"counter_from":{"step":"before","chain":"forward","rule":0}});
+        let bound = prepare(&spec, &after, &[before]).unwrap().unwrap();
+        assert!(evidence(
+            &bound,
+            r#"{"counters":[{"chain":"forward","rule":0,"packets":9}]}"#
+        ));
+        assert!(!evidence(
+            &bound,
+            r#"{"counters":[{"chain":"forward","rule":0,"packets":8},{"chain":"output","rule":0,"packets":99}]}"#
+        ));
+    }
+
+    #[test]
+    fn multi_node_steps_require_the_admitted_node_and_target() {
+        let mut witness = step(1, "witness", None);
+        witness.node_id = 2;
+        witness.action = "nft.counter.read".into();
+        witness.target = "2:ai-router-forwarder".into();
+        let mut admitted = json!({
+            "participants": [1, 2],
+            "steps": {"witness": {
+                "node": 2, "target": "2:ai-router-forwarder", "action": "nft.counter.read", "input": {}
+            }},
+        });
+        assert!(bound_step(&admitted, &witness, false));
+
+        admitted["participants"] = json!([1]);
+        assert!(!bound_step(&admitted, &witness, false));
+        admitted["participants"] = json!([1, 2]);
+        witness.target = "1:ai-router-forwarder".into();
+        assert!(!bound_step(&admitted, &witness, false));
+        admitted["steps"]["witness"]["target"] = json!(witness.target);
+        assert!(!bound_step(&admitted, &witness, false));
+    }
+
+    #[test]
     fn conditional_orders_depend_on_a_settled_earlier_step() {
         let next = step(3, "reload", None);
         let changed =
@@ -862,6 +1283,17 @@ mod tests {
             r#"{"main_pid":0,"active_state":"failed"}"#
         ));
         assert!(!evidence(&spec, r#"{"main_pid":0}"#));
+    }
+
+    #[test]
+    fn a_php_empty_array_can_bind_explicit_alternatives() {
+        let spec = json!({"expect": [], "expect_one_of": {"state": ["timed_out", "refused"]}});
+        assert!(evidence(&spec, r#"{"state":"refused"}"#));
+        assert!(evidence(&spec, r#"{"state":"timed_out"}"#));
+        assert!(!evidence(&spec, r#"{"state":"connected"}"#));
+        assert!(!evidence(&spec, "{}"));
+        assert!(!evidence(&json!({"expect": []}), "{}"));
+        assert!(!evidence(&json!({"expect": [], "expect_one_of": {}}), "{}"));
     }
 
     #[test]

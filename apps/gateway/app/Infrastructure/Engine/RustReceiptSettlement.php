@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace App\Infrastructure\Engine;
 
 use App\Domain\Engine\EngineRun;
-use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Nodes\NodeSettingsProjection;
 use App\Domain\Nodes\RustNodeRoleRelocateAdmission;
 use App\Domain\Operations\DirectOperation;
@@ -42,10 +41,13 @@ final readonly class RustReceiptSettlement
         if ($step === null || $step->first_order_expires_ms === null) {
             return;
         }
+        $participants = $engine['receipt_plan']['participants'] ?? null;
+        if (is_array($participants) && (! in_array($step->node_id, $participants, true)
+            || ($publication['node'] ?? null) !== $step->node_id || ($publication['target'] ?? null) !== $step->target)) {
+            return;
+        }
         try {
-            $result = app(ExecutorJournalLookup::class)->find($operation, $step->action,
-                $expiry - ExecutorOrderSigner::ExpiresAfterMs, $step->first_sent_ms,
-                identity: $operation->id.':'.$step->name, target: $step->target, executorNode: $step->node_id);
+            $result = app(ExecutorJournalLookup::class)->findStep($step, $expiry);
         } catch (RuntimeException) {
             return;
         }

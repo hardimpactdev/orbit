@@ -11,4 +11,6 @@ spikes/laravel-rust-queue/swamp/metrics/role/nested/stage \
   <stock-commit> <candidate-commit> <orbit-agent> <rust-worker> <asset-directory> paired
 ```
 
-Use `stock` as the final argument to qualify the PHP leg alone. A paired run requires the candidate worker to advertise `metrics.enable.r1` and `metrics.disable.r1`. The proof fails if the candidate Gateway chooses the stock owner for either operation.
+Use `stock` or `rust` as the final argument to diagnose one leg. Parity evidence requires `paired`. The candidate worker must advertise `metrics.enable.r1` and `metrics.disable.r1`, and the ordinary Gateway must select the Rust owner for both operations.
+
+For a stock disable startup exception, set `METRICS_DEBUG_STOCK_DISABLE=1` in `stock` mode. This adds throwable type and source location logging to the disposable stock Gateway copy. Use the ordinary `paired` mode for parity evidence.

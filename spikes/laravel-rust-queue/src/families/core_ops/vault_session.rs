@@ -235,7 +235,7 @@ impl Session {
             }
             String::from_utf8(output).map_err(|_| "vault.cli_failed")
         };
-        tokio::time::timeout(Duration::from_secs(8), work)
+        tokio::time::timeout(Duration::from_secs(15), work)
             .await
             .map_err(|_| "vault.cli_timeout")?
     }

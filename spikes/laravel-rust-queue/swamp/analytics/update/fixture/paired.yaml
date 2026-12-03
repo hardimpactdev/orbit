@@ -1,0 +1,96 @@
+id: 5e1a97a9-c0eb-4f82-935a-33d9cd2a42a9
+name: analytics-update-paired
+description: Project a pre-applied Plausible version through both ordinary Gateway owners.
+version: 1
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^analytics-[a-z0-9]{8}$'}
+    adapter: {type: string, pattern: '^/[^\s]+$'}
+    mode: {type: string, enum: [paired, stock], default: paired}
+  required: [fixture, adapter]
+  additionalProperties: false
+jobs:
+- name: compare
+  steps:
+  - name: exercise
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "analytics-update-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        timeout: 950000
+        env: &env
+          ADAPTER: '${{ inputs.adapter }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          MODE: '${{ inputs.mode }}'
+          CASE: analytics-update-already-applied
+        run: |-
+          set -eu
+          umask 077
+          observations=$(mktemp -d)
+          trap 'rm -rf -- "$observations"' EXIT
+          owners=stock-php
+          if [ "$MODE" = paired ]; then owners="stock-php rust"; fi
+          for owner in $owners; do
+            test "$(timeout 120 "$ADAPTER" prepare "$CASE" "$FIXTURE" "$owner")" = "ready $FIXTURE $owner disposable"
+            timeout 410 "$ADAPTER" observe "$CASE" "$FIXTURE" "$owner" >"$observations/$owner.json"
+            test "$(timeout 30 "$ADAPTER" down "$CASE" "$FIXTURE" "$owner")" = "down $FIXTURE $owner left=0"
+          done
+          python3 - "$observations" $owners <<'PYTHON'
+          import json, sys
+          from pathlib import Path
+          from uuid import UUID
+
+          base = Path(sys.argv[1])
+          for owner in sys.argv[2:]:
+              observed = json.loads((base / f"{owner}.json").read_text())
+              assert observed["owner"] == owner and observed["status"] == "succeeded"
+              assert observed["http_status"] == 202
+              assert observed["result"] == {"ready": True, "version": "3.2.1", "previous_version": "3.2.0"}
+              for check in ("same_receipt", "fence_released", "version_projected", "container_unchanged", "health_verified"):
+                  assert observed[check] is True
+              if owner == "stock-php":
+                  UUID(observed["run_id"])
+                  assert observed["engine_steps"] == 0
+              else:
+                  assert observed["run_id"].startswith("engine-")
+                  assert observed["engine_steps"] == 2
+          print("analytics update verified")
+          PYTHON
+  - name: assert-comparison
+    dependsOn: [{step: exercise, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["exercise"].outputs.stdout.trim() == "analytics update verified"'
+      message: The selected owners must settle the same update without replacing the healthy container.
+      severity: high
+- name: cleanup
+  dependsOn: [{job: compare, condition: {type: always}}]
+  steps:
+  - name: remove-fixtures
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "analytics-update-cleanup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        timeout: 75000
+        env: *env
+        run: |-
+          set -eu
+          failed=0
+          for owner in rust stock-php; do
+            status=$(timeout 30 "$ADAPTER" down "$CASE" "$FIXTURE" "$owner") || failed=1
+            test "$status" = "down $FIXTURE $owner left=0" || failed=1
+          done
+          test "$failed" = 0
+          printf 'both fixtures left=0'
+  - name: zero-leftovers
+    dependsOn: [{step: remove-fixtures, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["remove-fixtures"].outputs.stdout.trim() == "both fixtures left=0"'
+      message: Both disposable namespaces and stores must be absent.
+      severity: high

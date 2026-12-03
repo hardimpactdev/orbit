@@ -144,6 +144,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `archive.member.read` | One exact regular member of a digest-pinned gzip tar archive | Built | Conn Server rollout dry run |
 | `archive.pack` | One archive file packed from one directory | Built | The archive a transfer writes on the source Node |
 | `archive.unpack` | One directory unpacked from one local archive whose bytes hash to the order's digest | Built | The unpack of a release archive before its activation link, and of a transferred directory |
+| `bridge.link.read` | One Linux bridge with an exact local IPv4 address | Built | Qualify a bridge for a path observation |
 | `ca.trust.ensure` | One certificate in a trust store | Built | The trust steps of `route.publish_site` and `instance.prepare` |
 | `cgroup.busy.read` | Whether one cgroup path has a live member process, read only: busy, idle or absent | Built | Partial. A restart still needs the main PID, allowed workers, terminals and a readable child-cgroup layout. |
 | `config.apply` | One set of configuration files that share a lock | Built | `dns.publish_records`; the Caddy and PHP-FPM parts of `route.publish_site` and `route.withdraw_site` |
@@ -163,10 +164,10 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `docker.container.read` | The run, status and image of one Docker container, read only; with `replay` (feature `docker.container.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#the-docker-family) | The container branch of `process.read_instance` |
 | `docker.container.restart` | One run of one Docker container, restarted at most once per order | Built; [its contract](#the-docker-family) | The container branches of the process family |
 | `docker.image.ensure` | One Docker image at a named digest: present, or absent | Built; [its contract](#the-docker-family) | The pinned image of a container create |
-| `docker.promtool.validate` | Validate one staged Prometheus configuration in a container from a pinned image | Built; [its contract](#the-docker-family) | Configuration validation for `metrics` |
+| `docker.promtool.validate` | One Prometheus configuration checked by a pinned local image | Built. [Its contract](#dockerpromtoolvalidate) | The staged configuration of `metrics.enable` |
 | `docker.volume.dedicated` | Create or attest one unused local volume with exact labels, default options and a mountpoint under Docker’s data root | Built | |
 | `docker.volume.ensure` | One named Docker volume: present with the order's labels, or absent when those labels match and it is unused | Built; [its contract](#the-docker-family) | The named volume a flow keeps or removes |
-| `docker.volume.read` | Observe one named Docker volume and verify its ownership labels | Built; [its contract](#the-docker-family) | Read-only volume verification |
+| `docker.volume.read` | One named Docker volume and its ordered ownership labels | Built. [Its contract](#dockervolumeread) | Retained-volume observation of `metrics.disable` |
 | `dotenv.ensure` | Keys of one dotenv file, on the Node or inside one Incus instance (`at`, feature `dotenv.ensure_at`) | Built | The `APP_URL` edit of `route.publish_site`; the `.env` merge of `instance.checkout` |
 | `executable.inspect` | Read a sanitized version token and self-update help capability from one named executable as a non-root account. | Built | Fleet CLI convergence |
 | `file.create_if_absent` | Publish one file at a vacant name. | Built ([contract](#conditional-files-and-apt-observations)) | |
@@ -190,6 +191,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `git.ref.push` | Fast-forward one HTTPS remote branch under an expected-head lease | Built ([contract](#push-one-remote-git-branch)) | |
 | `git.worktree.read` | The state of one work tree, read only | Built | `instance.work_read`, the evidence reads of `instance.sync_base` |
 | `hostname.ensure` | The host name of the machine the executor runs on: the kernel's and `/etc/hostname` | Built; [its contract](#the-host-name) | The host name steps of `instance.start` and `instance.names` |
+| `http.local_bearer.read` | One status from a local IPv4 endpoint using a protected bearer credential | Built | Local credential-backed guard checks |
 | `http.probe` | One HTTP answer, read with a bounded wait and a typed expectation, on the Node or in one Incus instance's network namespace (feature `http.probe.at`) | Built | The Caddy read-back of `route.withdraw_site`; the readiness waits of `instance.t3` and `instance.fleet_ready` |
 | `incus.acl.ensure` | One network ACL | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.acl.read` | One network ACL: its owner, description, configuration, rules, users and ETag, or its absence, read only | Built; [its contract](#incusaclread) | The read a flow takes before it writes that ACL |
@@ -209,6 +211,8 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `incus.volume.list` | The type and name of each storage volume of one pool in one project, read only | Built; [its contract](#incusvolumelist) | The volume inventory and read-back of `instance.destroy` |
 | `incus.volume.read` | The state, description, configuration, users and snapshots of one Incus storage volume, read only | Built; [its contract](#incusvolumeread) | The seed take of `instance.copy_volume`, the take of `instance.spare_volume`, the volume keys of `instance.start` |
 | `incus.volume.snapshot.ensure` | One snapshot of one custom storage volume, or its absence | Built; [its contract](#incusvolumesnapshotensure) | Creating and deleting one custom volume snapshot. Rename and restore are separate operations |
+| `ipv4.address.ensure` | One IPv4 host address on an owned veth in a pinned namespace | Built | Give a private network witness its source address |
+| `ipv4.route.ensure` | One direct IPv4 host route or an on-link default route in a pinned namespace | Built | Establish the private witness path and its bridge return route |
 | `json.ensure` | Keys of one JSON file, each present with a value or absent | Built | The JSON merges of `instance.prepare` |
 | `machine.boot.read` | The kernel boot id of the machine the executor runs on | Built; [its contract](#the-machine-boot-id) | The boot-id read of `fleet.reboot` |
 | `machine.kernel.read` | The running kernel release of the machine | Built; [its contract](#the-machine-boot-id) | Fleet reboot assessment |
@@ -218,6 +222,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `mysql.grant.ensure` | One privilege set of one MySQL role on one database, present or absent | Built | The grants of `database.create` and `database_user.create` |
 | `mysql.restore` | One MySQL database replaced from a snapshot file | Built | The database install of `instance.clone` |
 | `mysql.role.ensure` | One MySQL role, present or absent | Built | The owner of `database.create` and `database_user.create` |
+| `netns.ensure` | One privately owned Linux network namespace pin, present or absent | Built | Isolate a network path observation |
 | `nft.counter.read` | The anonymous counters on the rules of one nftables table, read only | Built; [its contract](#one-nftables-table) | The counter reads of the model forwarder |
 | `nft.table.ensure` | One inet nftables table: present with its typed sets, chains and rules, or absent | Built; [its contract](#one-nftables-table) | The nftables tables of the model forwarder and the instance egress proxy |
 | `package.ensure` | One Debian package at one exact version, or absent | Built; [its contract](#one-debian-package) | The pinned apt install and removal of `tool.install`, `tool.update`, `tool.remove` and `tool.converge` |
@@ -269,6 +274,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `t3.run.stop` | Interrupt one run attributed to an exact thread message in an identified guest | Built ([contract](#guest-t3-thread-actions)) | |
 | `t3.thread.read` | Read one guest thread and the run attributed to a selected message | Built ([contract](#guest-t3-thread-actions)) | |
 | `t3.thread.send` | Dispatch one identified message to an idle guest thread at the admitted settings | Built ([contract](#guest-t3-thread-actions)) | |
+| `tcp.connect.read` | One TCP handshake from an explicit local address | Built | Witness-side reachability of a single endpoint |
 | `tcp.listen.read` | The listeners on one address or one port, read only, at most 32 | Built | The listening socket a caller reads before it binds |
 | `tls.ensure_csr` | One private key and its signing request | Built; its folder, owner, modes and certificate subject arrive in the input (feature `tls.csr_input`) | |
 | `ufw.ensure_rule` | One ufw rule, port or route; with the tuple fields its full tuple, owned by its exact comment (feature `ufw.ensure_rule_tuple`); receipt-fenced (feature `ufw.ensure_rule_fenced`); with a deny, a CIDR and a position (feature `ufw.ensure_rule_placed`) | Built; [its contract](#the-firewall-family) | The `ufw route allow` call inside `instance.clone`; the rule removals of `instance.destroy` |
@@ -279,6 +285,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `valkey.config.read` | The database count of one exact Valkey run | Built | |
 | `valkey.endpoint.authenticate` | Authenticate and require PONG at one exact run’s published Valkey TCP endpoint | Built | |
 | `valkey.endpoint.read` | Passwordless PING on one published Valkey TCP endpoint | Built | |
+| `veth.pair.ensure` | One owned veth pair across an admitted bridge and pinned network namespace | Built | Attach a private namespace for a bridge path observation |
 | `wake` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
 | `wireguard.dns_hook.ensure` | One managed WireGuard hook under its peer writer lock | Built ([contract](#host-identity-and-network-checks)) | Persistent DNS hook of `fleet.peer_dns` |
 | `wireguard.key.read` | The public key of one WireGuard key file | Built ([contract](#host-identity-and-network-checks)) | Key readiness check of `node.remove` |
@@ -460,6 +467,8 @@ The `ufw.ensure_rule_interface_ipv4_any` capability admits `port: "any"` and `pr
 
 An executor reports `ufw.ensure_rule_placed` when it accepts `deny`, a CIDR and `position` on the exact form. An older executor refuses `position` as a field it does not know, and refuses `deny` and a CIDR as a rule it does not write.
 
+An executor that reports `ufw.ensure_rule_untagged_input` also accepts an empty `comment` on the exact form for an inbound TCP allow from a single IPv4 address to `any`. Supply `route: false` and omit interfaces and position. The primitive refuses a tagged rule with the same traffic as `firewall.rule_foreign`.
+
 The order names the interface, the CIDR, the action and the position. The primitive builds `ufw insert` or an append from those fields and the fixed words `in`, `on`, `from`, `to`, `port`, `proto` and `comment`. It takes no command string. One rule stays one resource: an ordered pair is two rules, each with its own position.
 
 `ufw status numbered` lists every IPv4 rule, then every IPv6 rule. An application profile that expands to several protocol and port tuples is one number, the way ufw's `get_rules_count` counts stored tuples. A position names that number, so a rule from and to anywhere, which has one record per family, takes no position. Position `1` on an empty family appends, which is where ufw places the first rule of that family.
@@ -524,6 +533,7 @@ An executor with the `firewall` family reports these features (`orbit_executor_f
 | `ufw.ensure_rule_fenced` | `ufw.ensure_rule` | A receipt-fenced rule |
 | `ufw.ensure_rule_placed` | `ufw.ensure_rule` | A deny, a canonical CIDR and a position |
 | `ufw.ensure_rule_interface_ipv4_any` | `ufw.ensure_rule` | A named inbound interface and IPv4 destination with any port and protocol |
+| `ufw.ensure_rule_untagged_input` | `ufw.ensure_rule` | An exact inbound TCP allow with an empty comment |
 
 ### The host family
 
@@ -548,6 +558,7 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `mysql.grant.ensure` | The session fields, `database`, `role`, `state`, and for `present` a `privileges` list | Grants or revokes that privilege set and reads it back. See [Databases](#databases). |
 | `mysql.restore` | The session fields, `server`, `connection`, `database`, `source`, `path` and `sha256` | Replaces that database after the digest, engine, server, connection and source match. See [Databases](#databases). |
 | `mysql.role.ensure` | The session fields, `role`, `state`, and `credential_file` when `present` | Creates the account locked, installs that credential, then unlocks it, or drops it. See [Databases](#databases). |
+| `netns.ensure` | Absolute pin path, owner, state and optional prior identity | Claims or removes one owned namespace pin. See [Network observation](#network-observation). |
 | `nft.counter.read` | `family` `inet` and `table` | Reads the anonymous counters of that table and answers `{"counters": [{"chain", "rule", "packets", "bytes"}]}`. See [One nftables table](#one-nftables-table). |
 | `nft.table.ensure` | `family` `inet`, `table`, and `state` `present` or `absent`. Present adds `chains` and may add `sets` | Converges that one table, or deletes it. A repeat answers `0`. See [One nftables table](#one-nftables-table). |
 | `package.ensure` | `package`, and `state` `present` with one `version` or `absent` | Reads the installed version with `dpkg-query`, installs or removes only that package, and reads it back. See [One Debian package](#one-debian-package). |
@@ -565,6 +576,7 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `systemd.unit.restart` | `unit`, optional `template`, and `budget_ms` from 1 s to 300 s; optionally `at` (feature `systemd.unit.restart_at`), a nested `at` (feature `systemd.unit.restart_at_nested`, [Row 2 options](#row-2-options)) and `reset_failed` (feature `systemd.unit.restart_reset_failed`); with `"parity": true` instead `enabled`, `expect_invocation`, `call_ms`, `polls` and `poll_ms` | Restarts the unit once per order and reads back a new active run within the budget; answers it as JSON (`output`). See [parity](#systemdunitread-and-restart-parity) |
 | `systemd.unit.signal` | `unit`, optional `template`, `signal` from a fixed set, and `budget_ms` from 1 s to 300 s; optionally `at` (feature `systemd.unit.signal_at`) | Sends the signal to the unit's main process once per order; answers it as delivered (`output`) |
 | `config.apply` | Lock path, `recovery_dir`, the whole rendered files with `from_sha256` and owner, validators, and units with `reload` or `restart` | See below. |
+| `http.local_bearer.read` | Local IPv4 destination, path, credential path and budget | Sends one credential-backed loopback POST and returns its status. See [Network observation](#network-observation). |
 | `http.probe` | `http(s)` URL, a budget up to 60 s, `contains` and `lacks`; optionally `prefix`, `at`, `method`, `body`, `headers`, `insecure` and `answer: "body"` (see the features below) | Reads the URL with `curl` until an answer meets the expectation, within the budget, and answers no change or with `answer: "body"` the body as `{"body"}` (`output`). Reads only, outside the journal. See [`http.probe`'s options](#httpprobes-options). |
 | `file.read` | `path`, absolute, and optionally `content` `{"offset", "length"}`, `at` (feature `file.read_at`), `filesystem: true` (feature `file.read_filesystem`) and `seal_to` (feature `file.read_sealed`, [Row 2 options](#row-2-options)) | Opens the path without following a final link and answers what it holds as JSON (`output`), with `content` one range of its bytes. Reads only, outside the journal. |
 | `account.read` | `{"user": name}`, a user name, and optional `at` | Resolves the user through the host's NSS via `getent` (fixed argv), or with `at` from the instance's files, and answers it as JSON (`output`). Reads only, outside the journal. |
@@ -573,12 +585,18 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `account.ensure` | `present`: user, uid, group, gid, home, shell and `allow_id_change`, or with `assign` a uid or gid omitted. `group`: one standalone group, present or absent. `absent`: user and group | Changes only what differs with fixed shadow tools and reads it back through `account.read`'s lookup. See below. |
 | `conn.session.issue`, `conn.project.ensure`, `conn.pairing.issue` | A Conn Server's binary, home and account, and the session, project or link | See [The Conn Server primitives](#the-conn-server-primitives). |
 | `cgroup.busy.read` | `{"path"}`, one absolute cgroup path | Reads whether that cgroup has a live member. Answers `busy`, `idle` or `absent`. See below. |
+| `tcp.connect.read` | A literal source IP, destination socket address and budget of 1–15000 ms | Reports `connected`, `refused` or `timed_out`. The source must bind locally. No application bytes are sent. |
+| `bridge.link.read` | Interface name, local IPv4 `address` and optional positive `ifindex` | Returns `interface`, `address` and `ifindex` if the Linux bridge matches. An unreadable link fails with `bridge.link_read_failed`. A different link kind, address or index fails with `bridge.link_mismatch`. |
+| `veth.pair.ensure` | Endpoint names, bridge identity, namespace identity, state and optional prior indexes | Attaches or removes one owned veth pair. See [Network observation](#network-observation). |
+| `ipv4.address.ensure` | IPv4 `address`, `state` (`present` or `absent`), and `target` with `interface`, `ifindex` and the namespace pin | Adds or removes one global-scope /32 address with prefix-route creation disabled. Verifies the pinned endpoint's kind, index and ownership and observes the exact address before removal. |
+| `ipv4.route.ensure` | Owner, state, destination or gateway, and target interface | Adds or removes one owned IPv4 route. See [Network observation](#network-observation). |
 | `tcp.listen.read` | Exactly one of `{"port"}` and `{"address"}` | Reads listeners on that port or address. Answers `listening`, `idle` or `absent`. See below. |
 | `user.tty.read` | Exactly one of `{"session"}` and `{"tty"}` | Reads whether that session or tty is active. Answers `active`, `idle` or `absent`. See below. |
 
 On the Node, `file.read` runs no command. With `at`, the Node runs `incus file pull` ([file.read inside an instance](#fileread-inside-an-instance)).
 
 `resolve: true` (feature `file.read_resolve`) reads one existing host path without other options. It follows each symlink component and returns `{"state":"present","resolved_path":"/absolute/path"}`. An unresolved component fails the read.
+`ipv4.route.ensure` takes the bridge's `interface`, IPv4 `address` and `ifindex` for `bridge`, or the peer's `interface`, `ifindex` and `namespace` pin for `namespace_veth`. The latter requires the same owner as the pin. The route has numeric protocol 242 and a 32-bit metric derived from the supplied 64-digit lowercase hexadecimal owner. The action refuses competing routes at the same destination or a mismatched route's properties. A retried order can observe its exact existing route or confirm its absence. Keep the namespace and peer in place until their route and address cleanup settles.
 
 The `file.read_root` feature accepts `path: "/"` for a metadata read on the Node. The root path requires a host read without `at`, `entries`, `content`, `seal_to` or `filesystem`.
 
@@ -659,7 +677,9 @@ The WireGuard link read returns zero for a disabled mark and null for `public_ke
 
 The authorized keys file must belong to the named non-root account and allow writes only by that account. The parent must exist. Other writers share the caller's hold across the update.
 
-The Gateway seals private input to an independently provisioned executor recipient, a file with a 32-byte raw X25519 private key. The signature binds the ciphertext and digest to the Node and operation reference. Both files require root ownership and mode 0600. Both parents must be root-owned and allow writes only by their owner. A guarded replacement locks the existing file, so a service can hold a lock on the containing directory while the executor rotates its credential.
+The Gateway seals private input to an independently provisioned executor recipient, a root-owned mode-0600 file with a 32-byte raw X25519 private key. The signature binds the ciphertext and digest to the Node and operation reference. When the order names a user and group, the destination requires root ownership and mode `0600`. Both parents must be root-owned and allow writes only by their owner. A guarded replacement locks the existing file, so a service can hold a lock on the containing directory while the executor rotates its credential.
+
+Both private file actions accept `owner: {uid, gid, mode: "0400"}` for one non-root numeric reader. The executor advertises this input as `file.sealed.ensure_numeric_owner` and `file.private.match_numeric_owner`, respectively. The match returns a boolean for the digest, owner and mode together.
 
 Private-file writes and match checks have a 1 KiB plaintext limit. Match checks fail on symlinks and unsafe or unreadable files. Keep plaintext out of arguments, logs, receipts, and operation state. The caller manages recipient provisioning, recovery and verifier promotion.
 
@@ -927,6 +947,8 @@ So `archive.pack` meets the [five conditions](#what-a-primitive-may-be). It is o
 | `user.tty.read` | Exactly one of `{"session"}` (1 to 4194304) and `{"tty"}` (`pts/<n>`, `tty<n>`, `ttyS<n>`, `tty` or `console`) | `active` for a process that still has that session or controlling terminal on a second read; `idle` for none; `absent` when `/proc` cannot be read |
 
 Any other input answers `host.input_invalid` before a descriptor opens. A read that cannot finish answers `cgroup.busy.read_failed`, `tcp.listen.read_failed` or `user.tty.read_failed`.
+
+`tcp.connect.read` binds the requested source with an ephemeral port and makes one TCP handshake to the destination. It closes the connection without application data. An unavailable source returns `tcp.connect.source_unavailable`. Network errors other than connection refusal or the probe deadline return `tcp.connect.read_failed`, so a missing route cannot look like a refused connection. The optional `at: {"instance": {"project", "name"}}` takes `connect_ms` at least two seconds shorter than the total budget. It requires `tcp.connect.read_at` and verifies that the local Incus container’s network namespace is distinct and held by the same init after the read.
 
 The cgroup path compared with a process is the mounted subtree's root joined to the path under the mount point. Mountinfo field 4 is that root and field 5 is the mount point. A subtree bind therefore stays busy while a member is still in the mounted cgroup.
 
@@ -1765,6 +1787,8 @@ An object with any other member is a request. curl keeps `--fail`, and adds `--m
 A request's members have one shape each. Only an omitted `at` selects the Node. `"at": null`, a positional array for `at` or `instance`, a header given as an array, an enum given as an object, and an explicit `null` for `method`, `body`, `prefix`, `answer`, `headers` or `insecure` fail `host.input_invalid` before any command runs.
 
 `at: {"instance": {"project", "name"}}` (feature `http.probe.at`) reads the answer inside the network namespace of that one Incus instance. The Node's own `/usr/bin/curl` runs under `nsenter --net=/proc/<pid>/ns/net` with `--noproxy '*'`, so nothing runs inside the instance. The pid is the instance's init, from the Incus API's `/1.0/instances/<name>/state` (`incus query`), and must be above 1. The names are checked as `file.ensure`'s `at` checks them.
+
+Both `http.probe` (feature `http.probe.namespace`) and `tcp.connect.read` (feature `tcp.connect.read_namespace`) take `namespace: {path, owner, device, inode}` for a private pin created by `netns.ensure`. The executor opens the owned pin before observing, enters the held namespace for the connection, and checks its identity again before reporting a result. The request names either a private pin or an Incus Instance. A TCP request sets `connect_ms` and reserves at least two seconds of its total budget for identity checks.
 
 The probe reads that state again after each read that would answer. When the instance stopped, the read failed or the pid changed, the pid may have named another process's namespace. That answer is a miss, and the next read uses the new pid. An instance that does not run, or that Incus does not know, is a miss within the budget, and no `curl` runs.
 
@@ -3065,11 +3089,11 @@ The fenced `docker.container.configured.create` order takes the container `name`
 
 The fenced `docker.container.configured.health` order takes that same `profile` plus `id` and `started_at`. It checks the image, command, working directory, volume, labels, bindings, restart policy and probe before accepting Docker's healthy report for the exact run. The health wait has a 60-second budget.
 
-#### Docker validation and volume reads
+#### docker.promtool.validate
 
-`docker.promtool.validate` accepts a validator container `name`, a digest-pinned `image`, an absolute regular file `path`, `timeout_seconds` greater than 5 and at most 600, and optional `socket`. The executor mounts the file read-only and runs the fixed configuration check without network access. It removes its validator after success or failure. A nonzero validator exit answers `docker.promtool_invalid_config`.
+`docker.promtool.validate` takes the disposable container `name`, a local digest-pinned `image`, the absolute `path` of one regular configuration file, and `timeout_seconds`. It also accepts `socket`. The time budget must exceed five seconds to leave time for cleanup. The executor runs the image's fixed `/bin/promtool check config` command with the configuration mounted read-only and networking disabled.
 
-`docker.volume.read` accepts the volume `name`, expected `labels`, `timeout_seconds`, and optional `socket`. It returns null for an absent volume and reports only the name and requested labels for a matching volume.
+A nonzero validator exit returns `docker.promtool_invalid_config`. The executor removes the disposable container and its anonymous volumes before returning the result. A repeat can reclaim a container labeled for the same operation reference. A name owned by another operation returns `docker.promtool_name_in_use`.
 
 #### docker.volume.ensure
 
@@ -3091,6 +3115,10 @@ The fenced `docker.container.configured.health` order takes that same `profile` 
 `RefCount` of -1 or 0 does not by itself mean the volume is free. The label check comes first: a volume whose labels differ is refused and no container list or delete runs. When the labels match, a `GET /containers/json?all=1` filtered to that volume name answers whether a container mounts it, and only then may a delete run. A kept volume is read again and left as it is. A created or deleted volume is read back by the same name, and a created one must show the order's labels.
 
 It meets the [five conditions](#what-a-primitive-may-be). It acts on one Docker volume. It holds no Orbit name or path: the only fixed path is the Docker default socket, and the driver is fixed in Rust. The order sends the volume name, the labels that mark it, and whether it should remain. The label keys and values come from the order. It reads the volume, creates a missing one with those labels or deletes an unused one whose labels match, reads it back, and answers 0 on a repeat. The input is typed and carries no command.
+
+#### docker.volume.read
+
+`docker.volume.read` takes `name`, the expected `labels`, `timeout_seconds` and optional `socket`, with the same input checks as `docker.volume.ensure`. Docker HTTP 404 returns JSON `null`. A successful match returns `{name, labels}` with only the ordered labels. A different name or a label mismatch returns the same error as `docker.volume.ensure`. The action sends only an inspect request.
 
 #### Features of the docker family
 
@@ -3150,11 +3178,13 @@ An executor with the `process` family reports no feature ([Features](#features))
 
 ### Signed reads
 
-A read-only action (today `instance.work_read`, `http.probe`, `file.read`, `account.read`, `machine.boot.read`, `cgroup.busy.read`, `tcp.listen.read`, `user.tty.read`, `nft.counter.read`, `git.worktree.read`, `git.history.read`, `git.export.scan`, `incus.instance.read`, `incus.volume.list`, `systemd.unit.read` and `docker.container.read`) needs no Operation, stream or receipt.
+A read-only action (today `instance.work_read`, `http.probe`, `file.read`, `account.read`, `machine.boot.read`, `cgroup.busy.read`, `tcp.connect.read`, `tcp.listen.read`, `user.tty.read`, `nft.counter.read`, `git.worktree.read`, `git.history.read`, `git.export.scan`, `incus.instance.read`, `incus.volume.list`, `systemd.unit.read` and `docker.container.read`) needs no Operation, stream or receipt.
 
 When the Node enables such an action, the executor also subscribes to `orbit.node.<id>.reads` on core NATS. The Gateway sends one signed order there as a request (`ExecutorOrderSigner::signRead`: `operation` `read:<target>`, expiry the request's remaining budget, at most 4 s) and waits for the reply. The executor checks the order exactly as it checks every order, fetches the content it names, runs it and answers its result line as the reply. It answers no other action there, and no [journaled read](#journaled-reads), so a change always takes the durable order stream.
 
 A copy that does not run is `asleep` or `stopped` by the Node's asleep marker, and is never woken. A read writes no journal record, waits for no target lock and stores no result: a lost reply is read again with a fresh nonce, and the second read is fresh. The nonce map still refuses the same order twice, and an order that expired before it ran answers `executor.order_expired`.
+
+The journal for a signed mutation belongs to the Node that received the order. The Gateway looks up the operation identity, action and target on that Node when recovering a [receipt-bound step](/reference/gateway-engine#receipt-bound-tool-and-router-plans).
 
 The Gateway's whole read ends 4 s after it starts. The capability lookup (at most 1 s), the content publication and each send run on a connection of their own (`DeadlineRequest`). Its connect, the server's greeting, the handshake and the request all end by that deadline, and a reply after it is dropped. A request that never went out whole, that the server refuses (`-ERR`) or that nobody subscribes to is a failure to send. A connection that closes after the order went out, or a missing content acknowledgement, counts as a lost reply.
 
@@ -3181,6 +3211,36 @@ A read that saw run A answers A after B replaced the run, and a failed read neve
 The record stays small. An answer whose encoded outcome is over 4 KiB (`MAX_FIRST_ANSWER_BYTES`) is journaled and answered as `executor.answer_too_large`; the read of a run is a few short fields, and a failure keeps only its code. The signed-read path refuses a journaled read (`executor.not_a_read`): its `operation` `read:<target>` is the same for every read of the target, so the order takes the durable order stream as an Operation's step. Without `replay`, a read is unchanged: outside the journal and the target lock, and a resend is a fresh read.
 
 The option keeps the reads within the [five conditions](#what-a-primitive-may-be). Each still reads one unit or one container and holds no Orbit name. It takes one more typed value from the order and changes nothing. The answer is kept in the executor's own journal, which every order already uses.
+
+## Network observation
+
+Build a temporary network path with a namespace pin, a veth pair and a route. Each action verifies its own resource identity.
+
+### Namespace pin
+
+`netns.ensure` takes an absolute pin `path`, a 64-digit lowercase hexadecimal `owner` and `state` (`present` or `absent`). The pin's parent directory must be protected and root-owned. The action returns `state` and, for a present pin, the namespace's `device` and `inode`.
+
+Supply those fields in `from` to require the same namespace on a later order. A foreign owner or a changed pin returns `netns.conflict`. Removal unmounts the pin and removes its private directory.
+
+### Veth pair
+
+`veth.pair.ensure` takes `host` and `peer` interface names, `state` and an optional `from` with `host_ifindex` and `peer_ifindex`. The `bridge` has `interface`, IPv4 `address` and `ifindex`. The `namespace` has `path`, `owner`, `device` and `inode`.
+
+The kernel creates both endpoints with owner-derived MAC addresses in one request. A retry verifies those MACs and the reciprocal indexes before finishing the aliases and bridge attachment. A foreign endpoint or a mismatched `from` returns `veth.pair_conflict`.
+
+The action returns `state` and both endpoint indexes when present. Keep the namespace pinned until removal confirms that both endpoints are absent.
+
+### IPv4 route
+
+`ipv4.route.ensure` takes `owner`, `state`, `target` and either `destination` or `gateway`. The target kind is `bridge` or `namespace_veth`. A destination selects a direct /32 route in the main table. A gateway selects an on-link default route and requires a pinned veth.
+
+The response contains `state`, the CIDR `destination` and the route `metric`.
+
+### Local HTTP observation
+
+`http.local_bearer.read` takes a local IPv4 `destination`, an origin-relative `path`, a `credential_path` and `budget_ms` up to 15 seconds. It sends one empty POST from `127.0.0.1` over loopback and returns `{"status"}`.
+
+The token comes from a root-owned mode-0600 file and must be 64 lowercase hexadecimal digits. The action follows no redirects and keeps the token out of orders, command lines and replies.
 
 ## The observer pass-through
 

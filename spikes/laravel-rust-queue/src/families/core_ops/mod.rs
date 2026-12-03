@@ -109,6 +109,11 @@ pub(crate) fn container_schedule_rearm_plan(kind: &str, state: &serde_json::Valu
 }
 
 pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
+    super::EngineHandler {
+        supports: |kind| kind == analytics_enable::KIND,
+        advance: |id, deadline| Box::pin(analytics_enable::advance(id, deadline)),
+        on_receipt: |node, line| Box::pin(super::receipt_plan::on_receipt(node, line)),
+    },
     process_lifecycle::HANDLER,
     schedule_install::ENGINE,
     schedule_run::ENGINE,
@@ -123,7 +128,7 @@ pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
         on_receipt: |_, _| Box::pin(async { Ok(()) }),
     },
     super::EngineHandler {
-        supports: |kind| kind == "analytics.update",
+        supports: |kind| matches!(kind, "analytics.update" | "ai_router.task_guard" | "ai_router.model_forwarder"),
         advance: |id, deadline| Box::pin(super::receipt_plan::advance(id, deadline)),
         on_receipt: |node, line| Box::pin(super::receipt_plan::on_receipt(node, line)),
     },
@@ -184,3 +189,4 @@ mod container_schedule_dispatch_tests {
         assert!(!container_schedule_plan("process.start", r#"{"container_schedule":true}"#, &state));
     }
 }
+pub(crate) mod analytics_enable;

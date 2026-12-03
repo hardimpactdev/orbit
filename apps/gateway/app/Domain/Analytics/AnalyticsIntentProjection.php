@@ -53,6 +53,7 @@ final readonly class AnalyticsIntentProjection implements DirectOperationProject
             $outcome = ValidatedData::object($engine['receipt_outcome'] ?? []);
             $status = $outcome['status'] ?? null;
             if ($current->kind !== 'analytics.enable' || $current->target_type !== 'instance'
+                || $current->lock_key !== RustAnalyticsEnable::fence($current->target_id)
                 || ! in_array($status, ['succeeded', 'failed', 'cancelled'], true)
                 || ! is_int($engine['started_ms'] ?? null) || ! is_int($engine['finished_ms'] ?? null)) {
                 throw new RuntimeException('analytics.receipt_outcome_invalid');
