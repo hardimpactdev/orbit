@@ -795,6 +795,8 @@ mod tests {
             "git.worktree.heads_bound",
             "git.worktree.stashes_except",
             "git.worktree.head_tree",
+            "git.bundle.ensure_guest",
+            "git.ref.push_stable_base",
         ]),
         ("docker", &[
             "docker.container.parity",

@@ -28,6 +28,7 @@ SUCCESS = (
     "Check the environment file",
     "Read the copy check",
     "Read the .env check",
+    "Check the stable-base publication range",
 )
 
 
@@ -47,7 +48,37 @@ def build(stock_path):
         "name": "operation-task-publish-read",
         "description": "Check the admitted publication range using the stock copy and dotenv guards.",
         "jobs": [
-            {**publish, "steps": steps[:len(STEPS)]},
+            {**publish, "steps": [
+                *steps[:len(STEPS)],
+                {
+                    "name": "Check the stable-base publication range",
+                    "labels": {"role": "swamp"},
+                    "queueTimeout": 30,
+                    "dependsOn": [{"step": "Check imported commit", "condition": {"type": "succeeded"}}],
+                    "task": {
+                        "type": "behavior",
+                        "behaviorType": "command/shell",
+                        "behaviorName": "task-publish-read-stable-base",
+                        "methodName": "execute",
+                        "inputs": {
+                            "run": (
+                                'timeout 10 git -C "$ORBIT_REPOSITORY" merge-base --is-ancestor '
+                                '"$ORBIT_START" refs/heads/candidate && '
+                                'timeout 10 git -C "$ORBIT_REPOSITORY" diff --quiet '
+                                '"$ORBIT_START" refs/heads/candidate -- .github/workflows/'
+                            ),
+                            "env": {
+                                "GIT_CONFIG_GLOBAL": "/dev/null",
+                                "GIT_CONFIG_NOSYSTEM": "1",
+                                "ORBIT_START": "${{ inputs.intent.workspace.start }}",
+                                "ORBIT_REPOSITORY": (
+                                    '${{ steps["Create publication scratch"].outputs.stdout.trim() + "/repository.git" }}'
+                                ),
+                            },
+                        },
+                    },
+                },
+            ]},
             {
                 **cleanup,
                 "steps": [

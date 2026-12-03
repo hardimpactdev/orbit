@@ -82,8 +82,24 @@ final readonly class RustReceiptPlan
         $this->bindSteps($operation, $steps, $run);
     }
 
+    /** Continue under the native provider's fence and deadline once its result has been validated.
+     * @param  array<string, array<string, mixed>>  $steps
+     */
+    public function bindProviderResult(Operation $operation, array $steps, string $providerRun): void
+    {
+        $deadline = OperationRunBudgets::deadline($operation);
+        if (($operation->state['swamp_run_id'] ?? null) !== $providerRun
+            || $operation->status !== OperationStatus::Running || $operation->started_at === null
+            || $operation->cancel_requested_at !== null || isset($operation->state['engine'])
+            || $deadline === null || ! $deadline->isFuture()) {
+            throw new RuntimeException('engine.provider_result_invalid');
+        }
+
+        $this->bindSteps($operation, $steps, null, $deadline->getTimestampMs());
+    }
+
     /** @param array<string, array<string, mixed>> $steps */
-    private function bindSteps(Operation $operation, array $steps, ?string $nativeRun): void
+    private function bindSteps(Operation $operation, array $steps, ?string $nativeRun, ?int $providerDeadline = null): void
     {
         if ($operation->lock_key === null || $steps === []) {
             throw new RuntimeException('engine.fence_missing');
@@ -107,11 +123,11 @@ final readonly class RustReceiptPlan
         }
         $operation->state = $state;
         $seconds = OperationRunBudgets::seconds($operation);
-        $deadline = $nativeRun === null ? $now + 1000 * $seconds : (OperationRunBudgets::deadline($operation)?->getTimestampMs() ?? $now);
+        $deadline = $providerDeadline ?? ($nativeRun === null ? $now + 1000 * $seconds : (OperationRunBudgets::deadline($operation)?->getTimestampMs() ?? $now));
         $state['engine'] = [
             'owner' => 'rust', 'start_pending' => true, 'admitted_ms' => $now, 'budget_seconds' => $seconds,
             'deadline_ms' => $deadline,
-            ...($nativeRun === null ? [] : ['started_ms' => $now]),
+            ...($nativeRun !== null || $providerDeadline !== null ? ['started_ms' => $operation->started_at?->getTimestampMs() ?? $now] : []),
             'receipt_plan' => ['kind' => $operation->kind, 'fence' => $operation->lock_key, 'steps' => $steps,
                 ...($nativeRun === null ? [] : ['native_run' => $nativeRun])],
         ];

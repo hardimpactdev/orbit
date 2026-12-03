@@ -2169,6 +2169,10 @@ A head or start that is not a commit fails `git.export_unavailable` before a ver
 
 `git.ref.push` takes a Node-local `repository`, a plain HTTPS `url`, a branch `ref`, the desired `head`, `expected_remote`, the scan’s `start` and `objects_sha256`, a host-scoped store credential as a `credential` blob, and `budget_ms` (1 to 10000). The executor checks that the desired commit descends from the expected remote commit. It checks the scan covers the range through the expected remote commit and verifies the local object-set digest. It submits a push with an explicit lease on that branch, then reads the ref back independently.
 
+The `git.ref.push_stable_base` feature accepts `stable_base: {ref, commit}`, where the other branch's commit is the scan start. A receipt includes that `base_commit` after the executor independently observes it before pushing. If that commit differs, the executor refuses with `git.push_base_changed`. This form checks that the scanned tree has no change to `.github/workflows/` since the start. The branch lease still guards the named update.
+
+With that feature the order can use `credential_file: {path, sha256}` in place of its blob. The file sits beside the scratch repository in a root-owned 0700 directory and must be a single-link root-owned 0600 file of at most 8192 bytes. The executor opens it without following a link and verifies its digest. The Gateway uses sealed file placement and owns removal and token retirement. The action changes only the ordered branch. Its fixed Git calls get the repository, ref, expected head and credential binding from the order.
+
 A read that already observes the desired head succeeds with `submitted: false`. Both outcomes record `ref`, `head`, and `objects_sha256`. A push attempt returns `submitted: true` only after readback matches. An unexpected starting head answers `git.push_lease_changed`; an outcome whose final ref cannot be confirmed answers `git.push_unconfirmed`.
 
 #### Git inside an instance

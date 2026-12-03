@@ -1,0 +1,77 @@
+"""Submit an ordinary publish, then compare Gateway, forge and signed receipts."""
+import http.client
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import time
+
+base = Path(sys.argv[1])
+port = int((base / "gateway-port").read_text())
+fixture = json.loads((base / "fixture.json").read_text())
+check = int((base / "check").read_text())
+
+
+def request(path, status, body=None):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+    headers = {"Accept": "application/json", "Content-Type": "application/json", "Idempotency-Key": "task-publish-live"}
+    try:
+        connection.request("GET" if body is None else "POST", "/api/v1/" + path,
+                           None if body is None else json.dumps(body), headers)
+        response = connection.getresponse()
+        value = json.load(response)
+        assert response.status == status, (path, response.status, value.get("error", {}).get("code"))
+        return value["data"]
+    finally:
+        connection.close()
+
+
+started = time.monotonic()
+payload = {"check": check, "pull_request": {"title": "Checked publication", "body": "Fixture contents.", "draft": True}}
+operation = request("tasks/1/publish", 202, payload)["id"]
+for attempt in range(260):
+    row = request(f"operations/{operation}", 200)
+    if row["status"] in {"succeeded", "failed", "cancelled", "interrupted"}:
+        break
+    time.sleep(.5)
+assert row["status"] == "succeeded", (row["status"], row.get("error", {}).get("code"))
+expected = {
+    "branch": "task-1", "commit": fixture["head"], "base_commit": fixture["start"], "default_commit": fixture["start"],
+    "behind_by": 0, "overlapping_paths": [], "overlapping_more": 0, "merged_default": None,
+    "pull_request_number": 7, "pull_request_url": "https://github.com/example/proof/pull/7",
+}
+assert row["result"] == expected, row["result"]
+remote = base / "git/example/proof.git"
+git = ["git", "--git-dir", str(remote), "rev-parse"]
+assert subprocess.check_output(git + ["refs/heads/main"], text=True).strip() == fixture["start"]
+assert subprocess.check_output(git + ["refs/heads/task-1"], text=True).strip() == fixture["head"]
+with sqlite3.connect(base / "gateway.sqlite") as db:
+    raw_state, fence = db.execute("SELECT state, lock_key FROM operations WHERE id = ?", (operation,)).fetchone()
+    pr = db.execute("SELECT watched_pr_number, watched_pr_state FROM tasks WHERE id=1").fetchone()
+    steps = db.execute("SELECT name,status,sends FROM operation_engine_steps WHERE operation_id=? ORDER BY id", (operation,)).fetchall()
+assert fence is None and pr == (7, "open")
+state = json.loads(raw_state)
+signed = [name for name, status, sends in steps if status == "done" and sends > 0]
+events = [json.loads(line) for line in (base / "forge-audit.jsonl").read_text().splitlines()]
+push = [event for event in events if event["event"] == "receive_pack"]
+assert push == [{"event": "receive_pack", "before": fixture["start"], "after": fixture["head"]}]
+assert sum(event["event"] == "mint" for event in events) == sum(event["event"] == "revoke" for event in events)
+forged_patches = sum(event["event"] == "same_draft_patch" for event in events)
+if base.name == "rust":
+    assert state["engine"]["owner"] == "rust" and "publish_grant" not in state
+    assert signed == ["prepare-publication", "export-candidate", "stage-candidate", "import-candidate",
+                      "write-push-grant", "push-candidate", "remove-publication"], steps
+    assert forged_patches == 0
+    run = state["publish_provider_run_id"]
+else:
+    assert not signed and forged_patches == 1
+    run = state["swamp_run_id"]
+assert request("tasks/1/publish", 202, payload)["id"] == operation
+(base / "result.json").write_text(json.dumps({
+    "operation": operation, "owner": base.name,
+    "observed": {"result": row["result"], "head_updated": True, "draft_reused": True, "grants_retired": True},
+    "provider_run": run, "signed_steps": signed, "same_value_patch_count": forged_patches,
+    "seconds": round(time.monotonic() - started, 2),
+}))
+print("publish_live=passed")
