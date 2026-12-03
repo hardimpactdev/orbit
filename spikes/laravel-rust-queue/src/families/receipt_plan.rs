@@ -12,6 +12,7 @@ pub(super) enum Next {
     Step { name: String, spec: Value },
     Finish(Value),
     Fail(&'static str),
+    FailObserved { code: &'static str, result: Value },
 }
 
 pub(super) type Planner = fn(&Value, &[StepRow]) -> laravel::Result<Next>;
@@ -112,7 +113,11 @@ pub(super) async fn advance_plan(
             let conn_restart = row.kind == restart::KIND;
             let settled = conn_restart.then(|| restart::settled(&steps)).flatten();
             let spec = |step: &StepRow| &plan["steps"][&step.name];
+            let rollback = row.kind == "instance.rollback" && !plan["intent"].is_null();
             let cleanup = |step: &StepRow| {
+                if rollback && spec(step)["rollback_recovery"] == true {
+                    return true;
+                }
                 spec(step)["cleanup_after"].as_str().is_some_and(|parent| {
                     steps
                         .iter()
@@ -212,7 +217,7 @@ pub(super) async fn advance_plan(
                         step.status == "failed" && (planner.is_none() || step.optional == 0)
                     });
                     let mut planner_error = None;
-                    if let Some(planner) = planner.filter(|_| !stop) {
+                    if let Some(planner) = planner.filter(|_| !stop || rollback) {
                         let mut input: Value = serde_json::from_str(&row.input)
                             .map_err(|_| engine::fail("engine.plan_input_invalid"))?;
                         if let Some(fields) = plan["intent"].as_object() {
@@ -221,14 +226,25 @@ pub(super) async fn advance_plan(
                                 .ok_or_else(|| engine::fail("engine.plan_input_invalid"))?;
                             input.extend(fields.clone());
                         }
+                        if rollback && stop {
+                            input["rollback_stopping"] = json!(true);
+                        }
                         match planner(&input, &steps)? {
-                            Next::Step { name, spec } => {
+                            Next::Step { name, mut spec } => {
+                                if rollback && stop {
+                                    spec["rollback_recovery"] = json!(true);
+                                }
                                 append_step(&mut tx, &row, &mut state, &name, spec).await?;
                                 tx.commit().await?;
                                 continue;
                             }
                             Next::Finish(result) => state["engine"]["receipt_result"] = result,
                             Next::Fail(code) => planner_error = Some(code),
+                            Next::FailObserved { code, result } => {
+                                state["engine"]["receipt_result"] = result;
+                                planner_error = Some(code);
+                            }
+
                         }
                     }
                     state["engine"]["receipt_plan"]["steps"] = Value::Null;
@@ -295,6 +311,7 @@ pub(super) async fn advance_plan(
 
 fn is_read(spec: &Value) -> bool {
     spec["observe"] == true || !spec["expect"].is_null()
+        || (spec["action"] == "http.probe" && spec["check_only"] == true)
 }
 
 fn target(spec: &Value, node: i64) -> String {
@@ -433,6 +450,9 @@ async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool, project
 }
 
 fn read_result(spec: &Value, line: &Value) -> receipt_bound::Receipt {
+    if spec["action"] == "http.probe" && spec["check_only"] == true && line["status"] == "applied" {
+        return receipt_bound::Receipt::Done(String::new());
+    }
     if let Some(stdout) = line["stdout"].as_str().filter(|stdout| {
         line["status"] == "output" && (spec["expect"].is_null() || evidence(spec, stdout))
     }) {

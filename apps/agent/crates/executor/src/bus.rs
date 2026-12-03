@@ -771,6 +771,7 @@ mod tests {
             "systemd.unit.read_guest_runtime",
             "systemd.unit.read_guest_processes",
             "file.read_content",
+            "file.read_link_revision",
             "file.read_root",
             "http.probe.at",
             "http.probe.request",

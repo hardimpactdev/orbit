@@ -8,6 +8,7 @@ use App\Domain\Engine\Engine;
 use App\Domain\Engine\RustHostControl;
 use App\Domain\Engine\RustLocalOperation;
 use App\Domain\Instances\Deployment\RustHostDeploy;
+use App\Domain\Instances\Deployment\RustRetainedRollback;
 use App\Domain\Instances\Environment\ContainerConnectionEnvironment;
 use App\Domain\Instances\Environment\RustInstanceEnvironmentSync;
 use App\Domain\Instances\Power\InstanceStart;
@@ -92,6 +93,9 @@ final readonly class RustEngineWorker
         if ($endpoint === 'event' && $hostDeploy) {
             app(RustHostDeploy::class)->prepare($operation);
             app(RustHostDeploy::class)->pump($operationId);
+        }
+        if ($endpoint === 'event' && $operation->kind === 'instance.rollback' && RustReceiptPlan::owns($operation)) {
+            app(RustRetainedRollback::class)->prepare($operation);
         }
         if ($endpoint === 'event' && $operation->kind === InstanceStart::Kind && RustReceiptPlan::owns($operation)
             && ! app(RustInstanceStart::class)->prepare($operation)) {

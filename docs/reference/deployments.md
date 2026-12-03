@@ -206,6 +206,8 @@ Run `php artisan orbit:instance-deploy-copies-prune` (with optional `--dry-run`)
 
 Rollback is production-only; development Instances refuse with `deployment_config.unavailable` (409). A rollback switches traffic back to a retained release, refreshes the serving PHP runtime, and restarts active opted-in Processes. It fetches no code, writes no environment changes (other than applying current `.env` to the restarted container), runs no deploy steps, and never alters databases or shared data.
 
+
+See [production container rollback](/reference/production-containers#rollback) for the retained container path and the Rust receipt plan.
 - **Production containers:** `orbit instance:rollback <instance>` (with optional `old` SHA) restarts `old`, checks readiness, switches traffic, and stops the active live release as `old`.
 - **Legacy host homes:** Selects one of the up to three retained releases by updating `current` atomically, reloading PHP-FPM, and restarting opted-in Processes.
 

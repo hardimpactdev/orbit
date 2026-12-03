@@ -2,6 +2,7 @@ mod connection_environment;
 mod deploy;
 mod mail_update;
 mod node_service_detach;
+mod rollback;
 mod server_switch;
 mod start;
 
@@ -13,6 +14,7 @@ pub(crate) const LOCAL_PLANS: &[&str] = &[
     "instance.deploy.r1",
     "instance.mail_update.r1",
     "instance.node_service_detach.r1",
+    "instance.rollback.r1",
     "instance.server_switch.r1",
 ];
 
@@ -43,6 +45,7 @@ pub(super) const ENGINE_HANDLERS: &[EngineHandler] = &[
     handler!("instance.deploy", deploy),
     handler!("instance.mail_update", mail_update),
     handler!("instance.node_service_detach", node_service_detach),
+    handler!("instance.rollback", rollback),
     handler!("instance.server_switch", server_switch),
     handler!("instance.start", start),
 ];

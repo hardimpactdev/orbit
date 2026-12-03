@@ -1600,7 +1600,7 @@ A Node that reports `config.apply_guarded_link` accepts one `guarded_link` in th
 
 A Node that reports `config.caddy_staged_publication` accepts a `config.apply` order with a single member, `caddy_publication`. This form manages one Caddyfile. The order supplies the absolute live `path`, an absolute sibling `lock`, a `content` blob, an `owner` with mode `0640`, a `validator_user`, a service `unit` and a `replace` policy. The containing folder must belong to the requested file owner and allow writes only by its owner.
 
-The `guard` is `{"state":"absent"}`, `{"state":"present","type":"file","sha256":"…"}` or `{"state":"present","type":"symlink","link_sha256":"…"}`. Send `link_revision: true` with only the Node `path` to `file.read` to obtain the digest of a symlink's stored target. This read leaves the link and its referent untouched.
+The `guard` is `{"state":"absent"}`, `{"state":"present","type":"file","sha256":"…"}` or `{"state":"present","type":"symlink","link_sha256":"…"}`. A Node that reports `file.read_link_revision` accepts `link_revision: true` with only the Node `path` to `file.read` to obtain the digest of a symlink's stored target. This read leaves the link and its referent untouched.
 
 Under the lock, publication accepts the guarded revision or a regular file that already has the desired digest, owner and mode. It validates a reserved sibling with the fixed Caddy validator, checks the candidate and live revision again, and promotes by rename. `replace: "if_different"` preserves an already matching inode. `replace: "always"` promotes the validated file even when its bytes and metadata match. Both policies reload the named unit and verify the installed inode, bytes and metadata. The answer counts promotions.
 

@@ -817,7 +817,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "tcp.listen.read", &["tcp.listen.read_at"]),
         (5, "systemd.unit.read", &["systemd.unit.read_runtime", "systemd.unit.read_guest_runtime", "systemd.unit.read_guest_processes"]),
         // `file.read` takes `content: {offset, length}`: one range of a plain file's bytes, beside the whole file's digest.
-        (5, "file.read", &["file.read_content"]),
+        (5, "file.read", &["file.read_content", "file.read_link_revision"]),
         (5, "file.read", &["file.read_root"]),
         // `http.probe` takes `at`: the Node's curl reads the answer in one Incus instance's network namespace, without a proxy.
         (5, "http.probe", &["http.probe.at"]),
