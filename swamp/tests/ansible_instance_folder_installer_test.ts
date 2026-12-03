@@ -1,35 +1,44 @@
 import { hostTasks } from "./_support/host_task_scope.ts";
-/** Exercise the shared folder install of a part that ships its own installer, against disposable local boundaries. */
+/**
+ * Exercise the shared folder install of a part that ships its own installer, against disposable local boundaries.
+ *
+ * Each case is its own fixture and one run of the install, with the one part and the smallest installer that shows it: a case that
+ * builds a folder twice or fails in a second run is cut by CI's time limit and proves nothing (the fixture budget report).
+ */
 import { assert, assertEquals, assertStringIncludes } from "jsr:@std/assert@1";
 import { fixture, hasAnsible, program } from "./_support/instance_host.ts";
 
-/** An installer like Rust's: it copies its components into --prefix and records where it did, the staging path included. */
-const installer = (extra: string) =>
+/** An installer like Rust's: it copies its component into --prefix and records where it did, the staging path included. */
+const installer = (extra = "") =>
     `for a in "$@"; do case "$a" in --prefix=*) prefix=\${a#--prefix=};; esac; done
 mkdir -p "$prefix/bin" && cp "$(dirname "$0")/payload" "$prefix/bin/fake-tool"
 printf 'file:%s/bin/fake-tool\\n' "$prefix" > "$prefix/manifest-fake"
 printf '$ mkdir %s\\n' "$prefix" > "$prefix/install.log"
 ${extra}`;
 
-/** The fixture with one installer part; `install` runs the same pin each time and only the folder version changes. */
+const RECORDS = ["out/install.log", "out/manifest-*"];
+
+/** The fixture with only the installer part in the runtime folder and none in the agent folder, which this test does not read. */
 async function installerFixture() {
     const f = await fixture();
     hostTasks(f.folder, ["Bring the T3 unit drop-ins of the existing containers to their text", "Install the shared folders"]);
-    const archive = (name: string, body: string) =>
-        program(f.folder, name, {
-            "fake-1.0/install.sh": body,
-            "fake-1.0/payload": "echo fake-tool installed",
-            "fake-1.0/unused-component": "echo never installed",
-        });
-    const install = (version: string, name: string, sha256: string, remove: string[] = ["out/install.log", "out/manifest-*"]) => {
+    f.write({
+        ...f.instances,
+        folders: {
+            runtime: { ...f.instances.folders.runtime, parts: [] },
+            agent: { ...f.instances.folders.agent, parts: [] },
+        },
+    });
+    const archive = (name: string, body: string, files: Record<string, string> = {}) =>
+        program(f.folder, name, { "fake-1.0/install.sh": body, "fake-1.0/payload": "echo fake-tool installed", ...files });
+    const install = (version: string, name: string, sha256: string, remove = RECORDS) => {
         f.write({
             ...f.instances,
             folders: {
-                ...f.instances.folders,
                 runtime: {
                     ...f.instances.folders.runtime,
                     version,
-                    parts: [...f.instances.folders.runtime.parts, {
+                    parts: [{
                         name: "fake",
                         version: "1.0",
                         url: `https://example.test/download/${name}`,
@@ -39,6 +48,7 @@ async function installerFixture() {
                         bin: { "fake-tool": "out/bin/fake-tool" },
                     }],
                 },
+                agent: { ...f.instances.folders.agent, parts: [] },
             },
         });
         return f.run();
@@ -46,42 +56,58 @@ async function installerFixture() {
     return { f, archive, install };
 }
 
+const text = (output: Uint8Array) => new TextDecoder().decode(output);
+
 Deno.test({
-    name:
-        "a part that ships an installer runs it in a scratch folder, keeps only what it wrote into the part, and a failing installer leaves current alone",
+    name: "an installer runs in a scratch folder with an environment of its own, and only what it wrote into the part stays",
     ignore: !hasAnsible,
     async fn() {
         const { f, archive, install } = await installerFixture();
         try {
             const where = `${f.folder}/where`;
-            const good = await archive(
+            const sha = await archive(
                 "fake-good.tar.gz",
                 installer(`printf '%s\\n' "$prefix" "$PWD" "$*" "$HOME" > ${where}
 env | cut -d= -f1 | sort > ${where}-env`),
+                { "fake-1.0/unused-component": "echo never installed" },
             );
-            let result = await install("555555555551", "fake-good.tar.gz", good);
+            const result = await install("555555555551", "fake-good.tar.gz", sha);
             assert(result.ok, result.output);
             const version = `${f.folder}/opt/orbit-runtime/555555555551`;
             assertEquals(Deno.readLinkSync(`${version}/bin/fake-tool`), "../fake/out/bin/fake-tool");
             const run = new Deno.Command(`${f.folder}/opt/orbit-runtime/current/bin/fake-tool`).outputSync();
-            assertEquals(new TextDecoder().decode(run.stdout).trim(), "fake-tool installed");
+            assertEquals(text(run.stdout).trim(), "fake-tool installed");
             // `{part}` was the part's folder in the staging version, and the installer ran inside its unpacked archive.
             const [prefix, cwd, args, home] = Deno.readTextFileSync(where).trim().split("\n");
             assertStringIncludes(prefix, ".555555555551.stage/fake/out");
             assertStringIncludes(cwd, ".555555555551.stage/.install/fake");
             assertEquals(args, `--prefix=${prefix} --components=payload`);
-            // It ran in an environment of its own: nothing of the host's, and a home in its scratch folder.
+            // Nothing of the host's environment, and a home in its scratch folder.
             assertEquals(home, cwd);
             const names = Deno.readTextFileSync(`${where}-env`).trim().split("\n");
             assertEquals(names.filter((name) => !["HOME", "LC_ALL", "PATH", "PWD", "OLDPWD", "_", "SHLVL"].includes(name)), []);
-            // The unpacked archive, with the components nobody installed, never reaches the version.
+            // The unpacked archive, with the component nobody installed, never reaches the version.
             assert(!f.has("opt/orbit-runtime/555555555551/.install"));
             assert(!f.has("opt/orbit-runtime/555555555551/fake/fake-1.0"));
             assert(!f.has("opt/orbit-runtime/555555555551/fake/out/bin/unused-component"));
             assertEquals(Deno.statSync(`${version}/fake/out/bin/fake-tool`).mode! & 0o555, 0o555);
+        } finally {
+            f.cleanup();
+        }
+    },
+});
 
-            const bad = await archive("fake-bad.tar.gz", "echo installer failed >&2; exit 3");
-            result = await install("555555555552", "fake-bad.tar.gz", bad);
+Deno.test({
+    name: "a failing installer publishes no version and leaves current where it was",
+    ignore: !hasAnsible,
+    async fn() {
+        const { f, archive, install } = await installerFixture();
+        try {
+            // A version in use, as an earlier run left it.
+            Deno.mkdirSync(`${f.folder}/opt/orbit-runtime/555555555551`, { recursive: true });
+            Deno.symlinkSync("555555555551", `${f.folder}/opt/orbit-runtime/current`);
+            const sha = await archive("fake-bad.tar.gz", "echo installer failed >&2; exit 3");
+            const result = await install("555555555552", "fake-bad.tar.gz", sha);
             assert(!result.ok);
             assertStringIncludes(result.output, "installer failed");
             assert(!f.has("opt/orbit-runtime/555555555552"));
@@ -93,53 +119,75 @@ env | cut -d= -f1 | sort > ${where}-env`),
 });
 
 Deno.test({
-    name:
-        "two builds of one installer pin give identical trees, and an installer record or link that holds the staging path, or is missing, is refused",
+    name: "the installed part is exactly its fixed tree, whatever the staging path: records are removed and a relative link is kept",
     ignore: !hasAnsible,
     async fn() {
         const { f, archive, install } = await installerFixture();
         try {
-            // A link with a relative target is fine, and the same in every build.
+            // The installer records the staging path, which differs in every build. A tree that equals a fixed listing, whose
+            // contents hold no path, is the same tree in every build: it needs no second build to compare with.
             const sha = await archive("fake-pin.tar.gz", installer(`ln -s fake-tool "$prefix/bin/alias"`));
-            // The same pin at two folder versions is built at two staging paths, which the installer records.
-            let result = await install("666666666661", "fake-pin.tar.gz", sha);
+            const result = await install("666666666661", "fake-pin.tar.gz", sha);
             assert(result.ok, result.output);
-            // The folder drops a version that nothing maps once the next is current, so keep the first build's part.
-            const first = `${f.folder}/first-build`;
-            assert(new Deno.Command("cp", { args: ["-a", `${f.folder}/opt/orbit-runtime/666666666661/fake`, first] }).outputSync().success);
-            result = await install("666666666662", "fake-pin.tar.gz", sha);
-            assert(result.ok, result.output);
-            const second = `${f.folder}/opt/orbit-runtime/666666666662/fake`;
-            assert(!f.has("opt/orbit-runtime/666666666662/fake/out/install.log"));
-            assert(!f.has("opt/orbit-runtime/666666666662/fake/out/manifest-fake"));
-            const same = new Deno.Command("python3", {
-                args: ["-I", new URL("../ansible/instance_folder_same.py", import.meta.url).pathname, first, second],
-            }).outputSync();
-            assertEquals(JSON.parse(new TextDecoder().decode(same.stdout)), { same: true, differs: [] });
-            const diff = new Deno.Command("diff", { args: ["-r", first, second] }).outputSync();
-            assert(diff.success, new TextDecoder().decode(diff.stdout));
-            assertEquals(Deno.readLinkSync(`${second}/out/bin/alias`), "fake-tool");
+            const part = `${f.folder}/opt/orbit-runtime/666666666661/fake`;
+            const listing = new Deno.Command("find", { args: [part, "-mindepth", "1", "-printf", "%y %P %l\n"] }).outputSync();
+            assertEquals(
+                text(listing.stdout).replace(/\n$/, "").split("\n").sort(),
+                ["d out ", "d out/bin ", "f out/bin/fake-tool ", "l out/bin/alias fake-tool"].sort(),
+            );
+            assertEquals(Deno.readTextFileSync(`${part}/out/bin/fake-tool`), "#!/bin/sh\necho fake-tool installed\n");
+        } finally {
+            f.cleanup();
+        }
+    },
+});
 
-            // A record that the recipe does not list stays, holds the staging path, and fails the build.
-            result = await install("666666666663", "fake-pin.tar.gz", sha, ["out/install.log"]);
+Deno.test({
+    name: "an installer record that the recipe does not list holds the staging path and fails the build",
+    ignore: !hasAnsible,
+    async fn() {
+        const { f, archive, install } = await installerFixture();
+        try {
+            const sha = await archive("fake-record.tar.gz", installer());
+            const result = await install("666666666662", "fake-record.tar.gz", sha, ["out/install.log"]);
             assert(!result.ok);
             assertStringIncludes(result.output, "left the staging path");
-            assert(!f.has("opt/orbit-runtime/666666666663"));
+            assert(!f.has("opt/orbit-runtime/666666666662"));
+        } finally {
+            f.cleanup();
+        }
+    },
+});
 
-            // A link whose target is the staging path is no file that grep reads, so it is looked for on its own.
-            const linked = await archive("fake-link.tar.gz", installer(`ln -s "$prefix/bin/fake-tool" "$prefix/bin/alias"`));
-            result = await install("666666666665", "fake-link.tar.gz", linked);
+Deno.test({
+    name: "a link into the staging folder fails the build, though grep never reads a link's target",
+    ignore: !hasAnsible,
+    async fn() {
+        const { f, archive, install } = await installerFixture();
+        try {
+            const sha = await archive("fake-link.tar.gz", installer(`ln -s "$prefix/bin/fake-tool" "$prefix/bin/alias"`));
+            const result = await install("666666666663", "fake-link.tar.gz", sha);
             assert(!result.ok);
             assertStringIncludes(result.output, "left the staging path in the link");
             assertStringIncludes(result.output, "out/bin/alias");
-            assert(!f.has("opt/orbit-runtime/666666666665"));
+            assert(!f.has("opt/orbit-runtime/666666666663"));
+        } finally {
+            f.cleanup();
+        }
+    },
+});
 
-            // A listed record that the installer did not write is a recipe that no longer matches its pin.
-            result = await install("666666666664", "fake-pin.tar.gz", sha, ["out/install.log", "out/manifest-*", "out/uninstall.sh"]);
+Deno.test({
+    name: "a record that the recipe lists and the installer did not write fails the build",
+    ignore: !hasAnsible,
+    async fn() {
+        const { f, archive, install } = await installerFixture();
+        try {
+            const sha = await archive("fake-missing.tar.gz", installer());
+            const result = await install("666666666664", "fake-missing.tar.gz", sha, [...RECORDS, "out/uninstall.sh"]);
             assert(!result.ok);
             assertStringIncludes(result.output, "wrote no out/uninstall.sh");
             assert(!f.has("opt/orbit-runtime/666666666664"));
-            assertEquals(Deno.readLinkSync(`${f.folder}/opt/orbit-runtime/current`), "666666666662");
         } finally {
             f.cleanup();
         }
