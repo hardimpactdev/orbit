@@ -60,6 +60,15 @@ function callApi(Kernel $kernel, string $method, string $url, ?string $key = nul
 }
 
 $path = "/api/v1/schedules/$id/disable";
+if (in_array($mode, ['rust-disable', 'php-disable'], true)) {
+    [$status, $response] = callApi($kernel, 'POST', $path, 'schedule-concurrent-'.$mode);
+    if ($status !== 202) {
+        throw new RuntimeException('Unexpected concurrent disable '.$status.' '.($response['error']['code'] ?? ''));
+    }
+    echo json_encode($response['data']['input']['desired'], JSON_THROW_ON_ERROR);
+    exit;
+}
+
 [$admission, $body] = callApi($kernel, 'POST', $path, 'schedule-disable-proof');
 if ($admission !== 202) {
     throw new RuntimeException('Unexpected admission '.$admission.' '.($body['error']['code'] ?? ''));

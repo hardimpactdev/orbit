@@ -9,6 +9,7 @@ use App\Data\Schedules\ScheduleData;
 use App\Domain\Broadcasting\RecordEventBroadcaster;
 use App\Domain\Broadcasting\RecordEventType;
 use App\Domain\InstanceMigration\InstanceMigration;
+use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Swamp\SwampCommandStep;
@@ -39,74 +40,102 @@ final readonly class NativeSchedules
 
     public function create(#[SensitiveParameter] Schedule $schedule, bool $created, ?Node $caller, ?string $requestId): Operation
     {
-        $input = $this->input($schedule, $caller, ['created' => $created]);
-        try {
-            $this->publish($schedule, $schedule->desired_timer_state);
-        } catch (ResourceOperationException $exception) {
-            $schedule->update(['status' => LifecycleStatus::Failed, 'failed_step' => 'publish', 'error_code' => $exception->errorCode]);
+        return ScheduleChangeLock::run($schedule->id, function () use ($schedule, $created, $caller, $requestId): Operation {
+            if (($replay = app(OperationIdempotency::class)->replay('schedule.create')) !== null) {
+                return $replay;
+            }
+            $schedule->refresh();
 
-            throw $exception;
-        }
+            $input = $this->input($schedule, $caller, ['created' => $created]);
+            try {
+                $this->publish($schedule, $schedule->desired_timer_state);
+            } catch (ResourceOperationException $exception) {
+                $schedule->update(['status' => LifecycleStatus::Failed, 'failed_step' => 'publish', 'error_code' => $exception->errorCode]);
 
-        return $this->record($schedule, 'create', $input, $requestId, [
-            'status' => LifecycleStatus::Active, 'failed_step' => null, 'error_code' => null,
-        ], $created ? RecordEventType::ScheduleCreated : RecordEventType::ScheduleUpdated);
+                throw $exception;
+            }
+
+            return $this->record($schedule, 'create', $input, $requestId, [
+                'status' => LifecycleStatus::Active, 'failed_step' => null, 'error_code' => null,
+            ], $created ? RecordEventType::ScheduleCreated : RecordEventType::ScheduleUpdated);
+        });
     }
 
     public function enable(Schedule $schedule, ?Node $caller, ?string $requestId): Operation
     {
-        if (RustScheduleCron::owns($schedule)) {
-            return app(RustNativeSchedules::class)->setTrigger($schedule, DesiredTimerState::Enabled, $caller, $requestId);
-        }
-        $input = $this->input($schedule, $caller);
-        if ($schedule->swamp_workflow_id === null) {
-            // A copy from a Project definition starts with no workflow; enable writes it first.
-            $this->publish($schedule, DesiredTimerState::Enabled);
-        } else {
-            $this->targets->placementOf($schedule);
-            $this->applyTrigger($schedule, DesiredTimerState::Enabled);
-        }
+        return ScheduleChangeLock::run($schedule->id, function () use ($schedule, $caller, $requestId): Operation {
+            if (($replay = app(OperationIdempotency::class)->replay('schedule.enable')) !== null) {
+                return $replay;
+            }
+            $schedule->refresh();
 
-        return $this->record($schedule, 'enable', $input, $requestId, ['desired_timer_state' => DesiredTimerState::Enabled], RecordEventType::ScheduleUpdated);
+            if (RustScheduleCron::owns($schedule)) {
+                return app(RustNativeSchedules::class)->setTrigger($schedule, DesiredTimerState::Enabled, $caller, $requestId);
+            }
+            $input = $this->input($schedule, $caller);
+            if ($schedule->swamp_workflow_id === null) {
+                // A copy from a Project definition starts with no workflow; enable writes it first.
+                $this->publish($schedule, DesiredTimerState::Enabled);
+            } else {
+                $this->targets->placementOf($schedule);
+                $this->applyTrigger($schedule, DesiredTimerState::Enabled);
+            }
+
+            return $this->record($schedule, 'enable', $input, $requestId, ['desired_timer_state' => DesiredTimerState::Enabled], RecordEventType::ScheduleUpdated);
+        });
     }
 
     /** Removes the trigger; the workflow stays, and a fire that already started finishes. */
     public function disable(Schedule $schedule, ?Node $caller, ?string $requestId): Operation
     {
-        if ($schedule->trigger === ScheduleTrigger::Container) {
-            return app(ScheduleOperationAdmission::class)->execute($schedule, 'disable', caller: $caller, requestId: $requestId);
-        }
-        if (RustScheduleCron::owns($schedule)) {
-            return app(RustNativeSchedules::class)->setTrigger($schedule, DesiredTimerState::Disabled, $caller, $requestId);
-        }
-        if ($schedule->trigger !== ScheduleTrigger::Swamp || $schedule->status !== LifecycleStatus::Active) {
-            throw new ResourceOperationException(ScheduleErrorCode::StateInvalid->value, 'Only an active native Schedule can be disabled.', 409);
-        }
-        $this->targets->placementOf($schedule);
-        $input = $this->input($schedule, $caller);
-        $this->applyTrigger($schedule, DesiredTimerState::Disabled);
+        return ScheduleChangeLock::run($schedule->id, function () use ($schedule, $caller, $requestId): Operation {
+            if (($replay = app(OperationIdempotency::class)->replay('schedule.disable')) !== null) {
+                return $replay;
+            }
+            $schedule->refresh();
 
-        return $this->record($schedule, 'disable', $input, $requestId, ['desired_timer_state' => DesiredTimerState::Disabled], RecordEventType::ScheduleUpdated);
+            if ($schedule->trigger === ScheduleTrigger::Container) {
+                return app(ScheduleOperationAdmission::class)->execute($schedule, 'disable', caller: $caller, requestId: $requestId);
+            }
+            if (RustScheduleCron::owns($schedule)) {
+                return app(RustNativeSchedules::class)->setTrigger($schedule, DesiredTimerState::Disabled, $caller, $requestId);
+            }
+            if ($schedule->trigger !== ScheduleTrigger::Swamp || $schedule->status !== LifecycleStatus::Active) {
+                throw new ResourceOperationException(ScheduleErrorCode::StateInvalid->value, 'Only an active native Schedule can be disabled.', 409);
+            }
+            $this->targets->placementOf($schedule);
+            $input = $this->input($schedule, $caller);
+            $this->applyTrigger($schedule, DesiredTimerState::Disabled);
+
+            return $this->record($schedule, 'disable', $input, $requestId, ['desired_timer_state' => DesiredTimerState::Disabled], RecordEventType::ScheduleUpdated);
+        });
     }
 
     public function destroy(Schedule $schedule, ?Node $caller, ?string $requestId): Operation
     {
-        if (RustScheduleCron::owns($schedule)) {
-            return app(RustNativeSchedules::class)->destroy($schedule, $caller, $requestId);
-        }
-        if (Instance::isMorphType($schedule->target_type) && ($instance = Instance::query()->find($schedule->target_id)) !== null) {
-            InstanceMigration::assertSettled($instance);
-        }
-        $input = ['id' => $schedule->id, 'node_id' => $schedule->host_node_id, 'caller_node_id' => $caller?->id, 'cascade' => false];
-        $this->remove($schedule);
+        return ScheduleChangeLock::run($schedule->id, function () use ($schedule, $caller, $requestId): Operation {
+            if (($replay = app(OperationIdempotency::class)->replay('schedule.destroy')) !== null) {
+                return $replay;
+            }
+            $schedule->refresh();
 
-        return DB::transaction(function () use ($schedule, $input, $requestId): Operation {
-            $operation = $this->operations->record('schedule.destroy', self::owner($schedule), $schedule->target_id, $schedule->host_node_id,
-                $input, ['ready' => true], 'operator', $requestId);
-            $schedule->delete();
-            $this->broadcaster->broadcast(RecordEventType::ScheduleDeleted, $schedule->id, ['id' => $schedule->id, 'name' => $schedule->name]);
+            if (RustScheduleCron::owns($schedule)) {
+                return app(RustNativeSchedules::class)->destroy($schedule, $caller, $requestId);
+            }
+            if (Instance::isMorphType($schedule->target_type) && ($instance = Instance::query()->find($schedule->target_id)) !== null) {
+                InstanceMigration::assertSettled($instance);
+            }
+            $input = ['id' => $schedule->id, 'node_id' => $schedule->host_node_id, 'caller_node_id' => $caller?->id, 'cascade' => false];
+            $this->remove($schedule);
 
-            return $operation;
+            return DB::transaction(function () use ($schedule, $input, $requestId): Operation {
+                $operation = $this->operations->record('schedule.destroy', self::owner($schedule), $schedule->target_id, $schedule->host_node_id,
+                    $input, ['ready' => true], 'operator', $requestId);
+                $schedule->delete();
+                $this->broadcaster->broadcast(RecordEventType::ScheduleDeleted, $schedule->id, ['id' => $schedule->id, 'name' => $schedule->name]);
+
+                return $operation;
+            });
         });
     }
 

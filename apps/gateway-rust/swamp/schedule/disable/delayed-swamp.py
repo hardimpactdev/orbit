@@ -7,8 +7,14 @@ from pathlib import Path
 
 async def relay(source, target, delay_acknowledgement=False):
     while chunk := await source.read(65536):
-        if delay_acknowledgement and Path("delay-trigger-removal").exists() and b'"type":"workflow.trigger.remove"' in chunk:
-            delay_acknowledgement = False
+        marker = Path("delay-trigger-removal")
+        if (
+            delay_acknowledgement
+            and marker.exists()
+            and b'"type":"workflow.trigger.remove"' in chunk
+        ):
+            marker.unlink()
+            Path("waiting-for-acknowledgement").touch()
             await asyncio.sleep(29)
             Path("delayed-acknowledgement").touch()
         target.write(chunk)

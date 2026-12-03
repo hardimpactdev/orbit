@@ -156,6 +156,23 @@ JSON
     swamp workflow trigger get "schedule-$uuid" --server "$SWAMP_SERVE_URL" --json --no-telemetry >after.json
     python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["override"] is None and d["effective"]["schedule"] is None' <after.json
     swamp workflow get "schedule-$uuid" --repo-dir serve --no-telemetry >workflow.log 2>&1
+    if [[ $owner == rust ]]; then
+      swamp workflow trigger set "schedule-$uuid" --schedule '0 0 1 1 *' --server "$SWAMP_SERVE_URL" \
+        --json --no-telemetry >concurrent-trigger.json
+      sqlite3 "$DB_DATABASE" "update schedules set desired_timer_state='enabled' where id='$uuid'"
+      rm -f waiting-for-acknowledgement delayed-acknowledgement
+      touch delay-trigger-removal
+      php "$base/gateway.php" "$checkout" rust-disable >rust-disable.json &
+      admission=$!
+      timeout 10 bash -c 'until [[ -f waiting-for-acknowledgement ]]; do sleep .05; done'
+      sqlite3 "$DB_DATABASE" 'pragma busy_timeout=1000; create table unrelated_write (id integer primary key);' >/dev/null
+      env -u ORBIT_RUST_SOCKET -u ORBIT_RUST_FAMILIES php "$base/gateway.php" "$checkout" php-disable >php-disable.json
+      wait "$admission"
+      test "$(cat rust-disable.json)" = '"enabled"'
+      test "$(cat php-disable.json)" = '"disabled"'
+      test "$(sqlite3 "$DB_DATABASE" "select count(*) from operations where idempotency_key like 'schedule-concurrent-%'")" = 2
+      echo concurrency=passed
+    fi
     for service in proxy serve; do
       kill "$(cat "$service.pid")"
       wait "$(cat "$service.pid")" || true

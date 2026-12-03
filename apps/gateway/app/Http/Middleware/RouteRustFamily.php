@@ -120,9 +120,9 @@ final readonly class RouteRustFamily
     {
         // Each Swamp CLI call can spend 15 seconds connecting and 30 waiting for a response.
         return $this->deadline->cap(match ($request->route()?->getName()) {
-            'schedule:create', 'schedule:enable', 'schedule:run' => 195,
-            'schedule:destroy' => 150,
-            'schedule:disable' => 50,
+            'schedule:create', 'schedule:enable', 'schedule:run' => 230,
+            'schedule:destroy' => 185,
+            'schedule:disable' => 85,
             default => 15,
         });
     }

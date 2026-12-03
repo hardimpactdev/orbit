@@ -1,6 +1,7 @@
 //! Resolve the serving Node for a Schedule operation from the public target.
 
 pub mod broadcast;
+pub(crate) mod change_lock;
 pub mod container;
 pub mod container_operation;
 pub mod native_record;

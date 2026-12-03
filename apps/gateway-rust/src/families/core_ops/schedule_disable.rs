@@ -91,11 +91,16 @@ async fn admit(
     key: Option<(&str, &str)>,
     request: &str,
 ) -> laravel::Result<Result<(Value, bool), Answer>> {
-    let mut tx = gateway_db()?.begin().await?;
-    // Serialize the private handler's replay and trigger change with SQLite mutation.
-    tx.query("update schedules set id=id where 0")
-        .statement()
-        .await?;
+    let Ok(_guard) = crate::schedule_admission::change_lock::acquire(id).await else {
+        return Ok(Err(error(
+            StatusCode::CONFLICT,
+            "operation.target_busy",
+            "Another Operation owns this target.",
+            json!({}),
+        )));
+    };
+    let db = gateway_db()?;
+    let mut tx = db.begin().await?;
     if let Some((key, fingerprint)) = key {
         match crate::public_http::operation_replay(&mut tx, KIND, key, fingerprint).await? {
             Ok(Some(id)) => {
@@ -171,17 +176,11 @@ async fn admit(
         )));
     }
 
-    let command_hash = if row.runtime_owner.as_deref() == Some("rust_schedule_v1") {
-        let Some(command_hash) = remove_native_trigger(&mut tx, &id).await? else {
-            return Ok(Err(error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "swamp.schedule_publish_unavailable",
-                "The Schedule runtime is unavailable.",
-                json!({}),
-            )));
-        };
-        command_hash
-    } else {
+    // End the read transaction before waiting on Swamp, then acquire the
+    // writer for the authoritative key check and record mutation.
+    tx.commit().await?;
+    let native = row.runtime_owner.as_deref() == Some("rust_schedule_v1");
+    if !native {
         let response = crate::credential_admission::post(
             crate::swamp_schedule::REMOVE_TRIGGER,
             &id,
@@ -202,6 +201,34 @@ async fn admit(
                 json!({}),
             )));
         }
+    }
+
+    let mut tx = db.begin().await?;
+    tx.query("update schedules set id=id where 0")
+        .statement()
+        .await?;
+    if let Some((key, fingerprint)) = key {
+        match crate::public_http::operation_replay(&mut tx, KIND, key, fingerprint).await? {
+            Ok(Some(id)) => {
+                let data = operation_data(&mut tx, id, true).await?;
+                tx.commit().await?;
+                return Ok(Ok((data, false)));
+            }
+            Ok(None) => {}
+            Err(answer) => return Ok(Err(answer)),
+        }
+    }
+    let command_hash = if native {
+        let Some(command_hash) = remove_native_trigger(&mut tx, &id).await? else {
+            return Ok(Err(error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "swamp.schedule_publish_unavailable",
+                "The Schedule runtime is unavailable.",
+                json!({}),
+            )));
+        };
+        command_hash
+    } else {
         hex::encode(Sha256::digest(row.command.as_bytes()))
     };
 
