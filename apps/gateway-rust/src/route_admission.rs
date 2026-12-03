@@ -21,12 +21,6 @@ struct Placement {
     domain_suffix: Option<String>,
 }
 
-#[derive(laravel::db::FromRow)]
-struct ExistingStart {
-    id: i64,
-    idempotency_fingerprint: Option<String>,
-}
-
 /// Admit an already captured private Route for an authenticated caller.
 /// Publish the returned start ID after admission succeeds.
 pub(crate) async fn admit_create(
@@ -121,37 +115,18 @@ pub(crate) async fn admit_create(
         )));
     }
 
-    if let Some((key, fingerprint)) = keyed
-        && let Some(existing) = tx.query("select id, idempotency_fingerprint from operations where kind = 'route.create' and idempotency_key = ?")
-            .bind(key).select_one_as::<ExistingStart>().await? {
-            if existing.idempotency_fingerprint.as_deref() != Some(fingerprint) {
-                return Ok(Err(error(StatusCode::CONFLICT, "operation.idempotency_conflict",
-                    "This operation kind already has the Idempotency-Key with another target or input.", json!({}))));
+    if let Some((key, fingerprint)) = keyed {
+        match crate::public_http::operation_replay(&mut tx, "route.create", key, fingerprint)
+            .await?
+        {
+            Ok(Some(id)) => {
+                let answer = crate::firewall::operation_data(&mut tx, id, true).await?;
+                tx.commit().await?;
+                return Ok(Ok((answer, None)));
             }
-            let answer = crate::firewall::operation_data(&mut tx, existing.id, true).await?;
-            tx.commit().await?;
-            return Ok(Ok((answer,None)));
+            Ok(None) => {}
+            Err(answer) => return Ok(Err(answer)),
         }
-
-    let domain_used = tx
-        .query("select id from routes where domain = ?")
-        .bind(domain)
-        .scalar::<i64>()
-        .await?;
-    let target_used = tx.query("select r.id from routes r join route_targets t on t.route_id = r.id where t.instance_id = ? and r.web_root is null limit 1")
-        .bind(instance).scalar::<i64>().await?;
-    if domain_used.is_some() || target_used.is_some() {
-        let code = if domain_used.is_some() {
-            "route.domain_conflict"
-        } else {
-            "route.target_conflict"
-        };
-        return Ok(Err(error(
-            StatusCode::CONFLICT,
-            code,
-            "The Route hostname or Instance is already assigned.",
-            json!({}),
-        )));
     }
     if crate::route_publication::held(&mut tx, node).await? {
         return Ok(Err(error(
@@ -223,12 +198,6 @@ impl RouteMutation {
             Self::Destroy => "route.destroy",
         }
     }
-}
-
-#[derive(laravel::db::FromRow)]
-struct StoredStart {
-    id: i64,
-    idempotency_fingerprint: Option<String>,
 }
 
 /// Admit an already captured update or withdrawal for an authenticated caller.
@@ -305,30 +274,16 @@ pub(crate) async fn admit_change(
         .bind(route)
         .statement()
         .await?;
-    if let Some((key, fingerprint)) = keyed
-        && let Some(existing) = tx.query("select id, idempotency_fingerprint from operations where kind = ? and idempotency_key = ?")
-            .bind(kind).bind(key).select_one_as::<StoredStart>().await? {
-            if existing.idempotency_fingerprint.as_deref() != Some(fingerprint) {
-                return Ok(Err(error(StatusCode::CONFLICT,"operation.idempotency_conflict","This operation kind already has the Idempotency-Key with another target or input.",json!({}))));
+    if let Some((key, fingerprint)) = keyed {
+        match crate::public_http::operation_replay(&mut tx, kind, key, fingerprint).await? {
+            Ok(Some(id)) => {
+                let answer = crate::firewall::operation_data(&mut tx, id, true).await?;
+                tx.commit().await?;
+                return Ok(Ok((answer, None)));
             }
-            let answer = crate::firewall::operation_data(&mut tx, existing.id, true).await?;
-            tx.commit().await?;
-            return Ok(Ok((answer,None)));
+            Ok(None) => {}
+            Err(answer) => return Ok(Err(answer)),
         }
-    let stamp = capture["updated_at"]
-        .as_str()
-        .ok_or_else(|| invalid("route.capture_stale"))?;
-    let matched = tx.query("select id from routes where id=? and node_id=? and cluster_id is null and publication='private'
-             and ((?='route.destroy' and web_root is not null) or (?='route.update' and web_root is null)) and status='active' and sites_published=1 and updated_at=?
-             and replaces_route_id is null and replaced_by_route_id is null")
-        .bind(route).bind(node).bind(kind).bind(kind).bind(stamp).scalar::<i64>().await?;
-    if matched != Some(route) {
-        return Ok(Err(error(
-            StatusCode::CONFLICT,
-            "route.publication_stale",
-            "The Route changed during planning.",
-            json!({}),
-        )));
     }
     for &target in &nodes {
         if crate::route_publication::held(&mut tx, target).await? {
