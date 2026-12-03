@@ -135,6 +135,9 @@ fn published_resource(plan: &Value, spec: &Value, step: &StepRow, steps: &[StepR
     let Some(parent) = spec["cleanup_if_published"].as_str() else {
         return false;
     };
+    if spec["cleanup_after"] != parent {
+        return false;
+    }
     let order = &plan["steps"][parent];
     let create = &order["input"];
     let remove = &spec["input"];
@@ -835,7 +838,7 @@ mod tests {
             "path":"/run/proof/witness/net","owner":"fixed","state":"present"
         }}}});
         let mut spec = json!({
-            "namespace_from":"make-witness","cleanup_if_published":"make-witness",
+            "namespace_from":"make-witness","cleanup_after":"make-witness","cleanup_if_published":"make-witness",
             "input":{"path":"/run/proof/witness/net","owner":"fixed","state":"absent"}
         });
         assert!(!published_resource(
@@ -864,7 +867,7 @@ mod tests {
         let mut remove = step(2, "remove-return", None);
         remove.action = create.action.clone();
         let spec = json!({
-            "bridge_from":"bridge","cleanup_if_published":"add-return",
+            "bridge_from":"bridge","cleanup_after":"add-return","cleanup_if_published":"add-return",
             "input":{
                 "target":{"kind":"bridge","interface":"incusbr0","address":"10.12.0.1"},
                 "destination":"10.13.0.2","owner":"fixed","state":"absent"

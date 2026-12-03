@@ -228,12 +228,14 @@ final readonly class RustAiRouterModelForwarderApply
             'read-input-reset-counter' => $this->counter($id),
             'probe-root-forwarder-refusal' => $this->connect($id, $bridge['address'], $listener, 'refused'),
             'verify-input-reset' => $this->counter($id, 'read-input-reset-counter', 'input'),
-            'remove-probe-return-route' => [...$this->step($id, 'ipv4.route.ensure', [...$return, 'state' => 'absent']), ...$bridgeFrom, 'cleanup_if_published' => 'route-probe-return'],
+            'remove-probe-return-route' => [...$this->step($id, 'ipv4.route.ensure', [...$return, 'state' => 'absent']), ...$bridgeFrom,
+                'cleanup_after' => 'route-probe-return', 'cleanup_if_published' => 'route-probe-return'],
             'remove-probe-default-route' => [...$this->step($id, 'ipv4.route.ensure', [...$default, 'state' => 'absent']), ...$peerBindings, 'cleanup_after' => 'route-probe-default'],
             'remove-probe-bridge-route' => [...$this->step($id, 'ipv4.route.ensure', [...$direct, 'state' => 'absent']), ...$peerBindings, 'cleanup_after' => 'route-probe-to-bridge'],
             'remove-probe-address' => [...$this->step($id, 'ipv4.address.ensure', [...$probeAddress, 'state' => 'absent']), ...$peerBindings, 'cleanup_after' => 'assign-probe-address'],
             'remove-probe-pair' => [...$this->step($id, 'veth.pair.ensure', [...$veth, 'state' => 'absent']), ...$namespaceFrom, ...$bridgeFrom, ...$pairFrom, 'cleanup_after' => 'create-probe-pair'],
-            'remove-probe-namespace' => [...$this->step($id, 'netns.ensure', [...$namespace, 'state' => 'absent']), ...$namespaceFrom, 'cleanup_if_published' => 'create-probe-namespace'],
+            'remove-probe-namespace' => [...$this->step($id, 'netns.ensure', [...$namespace, 'state' => 'absent']), ...$namespaceFrom,
+                'cleanup_after' => 'create-probe-namespace', 'cleanup_if_published' => 'create-probe-namespace'],
         ];
     }
 

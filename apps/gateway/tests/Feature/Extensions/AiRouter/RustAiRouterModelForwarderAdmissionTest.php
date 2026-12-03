@@ -118,7 +118,9 @@ it('protects the first forwarder before admitting its source and verifies its pr
     }
 
     expect($plan['remove-probe-return-route']['cleanup_if_published'])->toBe('route-probe-return')
+        ->and($plan['remove-probe-return-route']['cleanup_after'])->toBe('route-probe-return')
         ->and($plan['remove-probe-namespace']['cleanup_if_published'])->toBe('create-probe-namespace')
+        ->and($plan['remove-probe-namespace']['cleanup_after'])->toBe('create-probe-namespace')
         ->and($positions['remove-probe-return-route'])->toBeLessThan($positions['remove-probe-pair'])
         ->and($positions['remove-probe-pair'])->toBeLessThan($positions['remove-probe-namespace'])
         ->and($plan['remove-probe-pair']['pair_from'])->toBe('create-probe-pair')
