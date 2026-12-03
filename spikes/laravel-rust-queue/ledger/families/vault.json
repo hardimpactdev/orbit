@@ -135,11 +135,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T15:28:50.258Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/vault/teardown/proof.yaml"
+        },
+        {
+          "case_id": "vault-teardown-paired",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/vault/teardown/evidence/sabre-fresh.json",
+          "notes": "Fresh Sabre proof against the remediation branch passed keep-items admission, replay, key conflict, terminal receipt and notice parity. Both fixtures cleaned up.",
+          "php_vs_rust_parity": true,
+          "run_id": "be8ea7b6-3010-49bc-a2fd-e9606ded9f2d",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T02:34:39.852Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/vault/teardown/proof.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T22:06:10Z"
+  "updated_at": "2026-12-03T02:34:39.852Z"
 }

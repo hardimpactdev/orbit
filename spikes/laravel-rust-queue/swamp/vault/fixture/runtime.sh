@@ -56,6 +56,25 @@ https://swamp.orbit {
 https://vault-proof.orbit {
     bind 127.0.0.1
     tls $base/root.pem $base/tls.key
+    @outside not path /identity/connect/token /api/sync
+    @login path /identity/connect/token
+    @sync path /api/sync
+    log_skip @outside
+    log_append @login phase login
+    log_append @sync phase sync
+    log {
+        output file $base/vault-status.log {
+            mode 0600
+        }
+        format filter {
+            wrap json
+            fields {
+                request delete
+                resp_headers delete
+                user_id delete
+            }
+        }
+    }
     reverse_proxy 127.0.0.1:8222
 }
 CADDY

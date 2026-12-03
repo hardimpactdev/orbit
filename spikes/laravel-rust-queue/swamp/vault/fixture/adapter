@@ -48,6 +48,17 @@ cli = base / "bw-fixture-phases.log"
 if cli.exists():
     phases = re.findall(r"^(?:--version|config|login|unlock|status|list|sync|create|edit|delete|logout)$", cli.read_text(), re.M)
     diagnostics["last_cli_phases"] = phases[-12:]
+http = base / "vault-status.log"
+if http.exists():
+    responses = []
+    for line in http.read_text().splitlines():
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if row.get("phase") in ("login", "sync") and type(row.get("status")) is int:
+            responses.append({"phase": row["phase"], "status": row["status"]})
+    diagnostics["vault_http"] = responses[-40:]
 for path in sorted([*base.glob("*.log"), *base.glob("source/apps/gateway/storage/logs/*.log")]):
     try:
         log = path.read_text(errors="replace")
