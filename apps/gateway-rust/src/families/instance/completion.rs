@@ -322,6 +322,90 @@ pub(crate) async fn cancel_complete(
     Ok(CancellationOutcome::Settled)
 }
 
+/// Check a completion that installs services through the native workflow.
+/// The caller has captured the current Process plan and reserved publication Nodes.
+pub(super) async fn check_native_retry(
+    tx: &mut AnyTransaction<'_>,
+    operation: i64,
+    instance: i64,
+    node: i64,
+    caller: i64,
+    input: &Value,
+) -> laravel::Result<()> {
+    let invalid = || engine::fail("engine.instance_plan_mismatch");
+    let active = tx
+        .query("select exists(select 1 from nodes where id=? and status='active')")
+        .bind(caller)
+        .scalar::<bool>()
+        .await?
+        .unwrap_or_default();
+    if !active || !crate::activity_http::allows_serving(caller, node).await? {
+        return Err(laravel::abort_with(403, "node_access.required"));
+    }
+
+    // Public admission has already checked the runtime contribution's registration.
+    let Ok(source) = prepare_complete(tx, instance, true).await? else {
+        return Err(invalid());
+    };
+    let plan = &input["direct_provisioning"];
+    let original = &source.create_input["direct_provisioning"];
+    let mut container = original["container"].clone();
+    let processes = plan["container"]["processes"]
+        .as_array()
+        .ok_or_else(invalid)?;
+    if processes.iter().any(|process| !process.is_object()) {
+        return Err(invalid());
+    }
+    container["processes"] = json!(processes);
+    if source.node_id != node
+        || input["create_operation_id"] != source.create_operation_id
+        || input["project_id"] != source.project_id
+        || input["name"] != source.name
+        || input["ssh_execution"] != source.create_input["ssh_execution"]
+        || !input["ssh_execution"].is_object()
+        || input["route_id"] != source.create_input["route_id"]
+        || plan["instance_id"] != instance
+        || plan["container"] != container
+        || ["database", "server_database", "server_valkey"]
+            .iter()
+            .any(|key| plan[*key] != original[*key])
+    {
+        return Err(invalid());
+    }
+
+    if let Some(route) = input["route_id"].as_i64() {
+        let published = tx.query("select r.sites_published from routes r
+            where r.id=? and exists(select 1 from route_targets t where t.route_id=r.id and t.instance_id=?)")
+            .bind(route).bind(instance).scalar::<bool>().await?.ok_or_else(invalid)?;
+        if (published && !input["route_create"].is_null())
+            || (!published && input["route_create"]["route_id"] != route)
+        {
+            return Err(invalid());
+        }
+    } else if !input["route_id"].is_null() || !input["route_create"].is_null() {
+        return Err(invalid());
+    }
+    let missing_holds = tx
+        .query(
+            "select exists(
+        select 1 from json_tree(?) as entry
+        join json_each(case when entry.type='array' then entry.value else '[]' end) as publication
+        where entry.key='publications' and entry.type='array'
+        and json_extract(publication.value,'$.serves_routes')=1
+        and not exists(select 1 from route_publication_holds h
+            where h.operation_id=? and h.node_id=json_extract(publication.value,'$.node_id')))",
+        )
+        .bind(input.to_string())
+        .bind(operation)
+        .scalar::<bool>()
+        .await?
+        .unwrap_or_default();
+    if missing_holds {
+        return Err(laravel::abort_with(409, "route.publication_held"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

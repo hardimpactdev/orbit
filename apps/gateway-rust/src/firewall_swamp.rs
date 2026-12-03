@@ -109,6 +109,11 @@ pub async fn start(
         .bind(id)
         .statement()
         .await?;
+    enqueue_start(tx, id).await
+}
+
+/// Deliver an already recorded native start through the existing Gateway start queue.
+pub(crate) async fn enqueue_start(tx: &mut AnyTransaction<'_>, id: i64) -> laravel::Result<()> {
     tx.query("insert into rust_firewall_starts (operation_id) values (?)")
         .bind(id)
         .statement()
