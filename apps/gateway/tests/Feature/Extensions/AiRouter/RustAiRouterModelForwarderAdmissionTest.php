@@ -103,6 +103,8 @@ it('protects the first forwarder before admitting its source and verifies its pr
         ->and($positions['verify-forwarder-listener'])->toBeLessThan($positions['allow-forwarder-at-guard'])
         ->and($plan['apply-guard-sources']['input']['files'][0]['from_sha256'])->toBe($guardSha)
         ->and($plan['guard-current']['input']['credential_path'])->toBe(AiRouterTaskGuard::Directory.'/task.key')
+        ->and($plan['verify-table-unit']['input']['budget_ms'])->toBe(1500)
+        ->and($plan['verify-forwarder-unit']['input']['budget_ms'])->toBe(1500)
         ->and($plan['verify-guard-anchor-slot']['input'])->toBe($credentials['anchor-key'])
         ->and($plan['load-forwarder-protection']['target'])->toBe('22:ai-router-forwarder')
         ->and(array_column($plan['load-forwarder-protection']['input']['chains'], 'hook'))->toBe(['input', 'forward', 'output'])

@@ -68,7 +68,7 @@ final readonly class RustAiRouterModelForwarderApply
         ];
         $guardConfig = $this->worker->read($router->id, [
             'guard' => ['file.read', ['path' => AiRouterTaskGuard::Directory.'/Caddyfile']],
-            'unit' => ['systemd.unit.read', ['unit' => AiRouterTaskGuard::Unit]],
+            'unit' => ['systemd.unit.read', ['unit' => AiRouterTaskGuard::Unit, 'budget_ms' => 1500]],
             'forwarders' => ['ufw.rule.list', ['comment_prefix' => AiRouterTaskGuard::AllowComment.'-node-']],
             ...array_map(static fn (array $input): array => ['file.private.match', $input], $credentials),
         ]);
@@ -167,9 +167,9 @@ final readonly class RustAiRouterModelForwarderApply
             'install-forwarder-unit' => ['node' => $node->id, ...RustReceiptPlan::createFile('/etc/systemd/system/'.$unit, $this->unit('model-forwarder.service'))],
             'reload-service-manager' => $this->step($node->id, 'systemd.manager.ensure', ['reloaded' => true, 'force' => true, 'budget_ms' => 30_000]),
             'start-table-unit' => $this->step($node->id, 'systemd.unit.ensure', [...RouteHostSteps::running($tableUnit), 'strict' => true]),
-            'verify-table-unit' => $this->step($node->id, 'systemd.unit.read', ['unit' => $tableUnit], $running),
+            'verify-table-unit' => $this->step($node->id, 'systemd.unit.read', ['unit' => $tableUnit, 'budget_ms' => 1500], $running),
             'start-forwarder' => $this->step($node->id, 'systemd.unit.ensure', [...RouteHostSteps::running($unit), 'strict' => true]),
-            'verify-forwarder-unit' => $this->step($node->id, 'systemd.unit.read', ['unit' => $unit], $running),
+            'verify-forwarder-unit' => $this->step($node->id, 'systemd.unit.read', ['unit' => $unit, 'budget_ms' => 1500], $running),
             'verify-forwarder-listener' => $this->step($node->id, 'tcp.listen.read', ['address' => $listener], ['state' => 'listening']),
             'allow-forwarder-listener' => $this->rule($node->id, $this->forwarder->rule($bridge['interface'], $bridge['address'])->shape),
             'apply-guard-sources' => $this->step($router->id, 'config.apply', RouteHostSteps::apply('/etc/orbit/.ai-router-guard.lock', 'ai-router-guard',

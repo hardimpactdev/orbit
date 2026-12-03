@@ -66,7 +66,7 @@ function reportCandidateAdmission(): void
     $checks = [
         'guard-config' => [2, 'file.read', ['path' => AiRouterTaskGuard::Directory.'/Caddyfile'],
             ['state' => 'present', 'type' => 'file', 'sha256' => hash('sha256', $prior['caddyfile']), 'uid' => 0]],
-        'guard-unit' => [2, 'systemd.unit.read', ['unit' => AiRouterTaskGuard::Unit], ['active_state' => 'active']],
+        'guard-unit' => [2, 'systemd.unit.read', ['unit' => AiRouterTaskGuard::Unit, 'budget_ms' => 1500], ['active_state' => 'active']],
         'guard-ufw' => [2, 'ufw.rule.list', ['comment_prefix' => AiRouterTaskGuard::AllowComment.'-node-'], ['rules' => []]],
         'guard-task-slot' => [2, 'file.private.match', [
             'path' => AiRouterTaskGuard::Directory.'/task.key', 'sha256' => hash('sha256', $secrets->task()),
