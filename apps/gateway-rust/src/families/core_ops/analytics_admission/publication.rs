@@ -1,5 +1,6 @@
 //! Render before and prospective Caddy artifacts inside Analytics admission.
-use std::collections::BTreeMap;
+use futures_util::{StreamExt, TryStreamExt, stream};
+use std::collections::{BTreeMap, BTreeSet};
 
 use laravel::db::AnyTransaction;
 use serde_json::{Value, json};
@@ -19,14 +20,17 @@ pub async fn contributions_from_worker(
     caller: i64,
     nodes: impl IntoIterator<Item = i64>,
 ) -> laravel::Result<BTreeMap<i64, Contributions>> {
-    let mut contributions = BTreeMap::new();
-    for node in nodes {
-        if let std::collections::btree_map::Entry::Vacant(entry) = contributions.entry(node) {
-            entry
-                .insert(credential_admission::caddy_contributions(request_id, caller, node).await?);
-        }
-    }
-    Ok(contributions)
+    let nodes: BTreeSet<_> = nodes.into_iter().collect();
+    stream::iter(nodes)
+        .map(|node| async move {
+            Ok((
+                node,
+                credential_admission::caddy_contributions(request_id, caller, node).await?,
+            ))
+        })
+        .buffer_unordered(8)
+        .try_collect()
+        .await
 }
 
 pub async fn capture(

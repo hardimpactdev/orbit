@@ -210,3 +210,47 @@ async fn bound_route_renders_reverb_on_separate_router_and_ingress() -> laravel:
         Ok(())
     }).await
 }
+
+#[tokio::test]
+async fn public_tracking_dns_prefers_router_over_lower_id_ingress() -> laravel::Result<()> {
+    with_catalog(async |tx| {
+        for sql in [
+            "alter table nodes add column tld text",
+            "alter table nodes add column wireguard_public_key text",
+            "alter table clusters add column tld text",
+            "alter table routes add column failed_step text",
+            "update nodes set cluster_id=1 where id=2",
+            "insert into node_roles values (9,'router',2,'active',1,null,null),(2,'ingress',3,'active',1,null,null),(9,'analytics',4,'active',null,null,null)",
+            "update routes set node_id=null,cluster_id=1,kind='analytics_tracking',publication='public',replacement_step='public-activated' where id=6",
+        ] {
+            tx.query(sql).statement().await?;
+        }
+        let snapshot = crate::families::core_ops::metrics_admission::role_input::snapshot_dns(tx, &[]).await?;
+        assert!(snapshot["records"].as_str().unwrap().lines().any(|line| line == "host-record=secondary.test,10.44.0.9"), "{}", snapshot["records"]);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn pending_replacement_serves_each_certificate_only_after_its_checkpoint()
+-> laravel::Result<()> {
+    with_catalog(async |tx| {
+        tx.query("update routes set node_id=null,cluster_id=1,replaced_by_route_id=7 where id=6").statement().await?;
+        tx.query("insert into routes values (7,null,'new.test','app','private',1,null,'pending',0,null,null,6,null,'reserved')").statement().await?;
+        tx.query("insert into route_targets values (7,4,0,2)").statement().await?;
+        tx.query("insert into node_roles values (9,'router',2,'active',1,null,null)").statement().await?;
+        for (step, workload, router) in [
+            ("reserved",false,false), ("workload-certificate",true,false),
+            ("workload-caddy",true,false), ("router-certificate",true,true),
+        ] {
+            tx.query("update routes set replacement_step=? where id=7").bind(step).statement().await?;
+            for (node, staged, scope) in [(2,workload,"app-instance-4-hostname-change"),(9,router,"route-7-router-hostname-change")] {
+                let sites = capture(tx,node).await?;
+                assert!(sites.iter().any(|site| site.domain=="secondary.test"), "{step}");
+                let candidate = sites.iter().find(|site|site.domain=="new.test");
+                assert_eq!(candidate.map(|site|site.certificate_scope.as_deref()), staged.then_some(Some(scope)), "{step}");
+            }
+        }
+        Ok(())
+    }).await
+}

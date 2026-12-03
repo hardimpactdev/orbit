@@ -423,3 +423,8 @@ async fn listener_finishes_the_same_activity_with_sanitized_input_and_an_ordered
         ]
     );
 }
+
+#[tokio::test]
+async fn analytics_audits_before_receiving_the_body() {
+    assert_activity_after_kill("/api/v1/instances/1/analytics", "instance:analytics:enable").await;
+}

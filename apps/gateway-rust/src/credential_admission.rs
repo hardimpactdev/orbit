@@ -129,19 +129,29 @@ pub(crate) enum Operation {
     },
 }
 
+impl Operation {
+    fn request_timeout(&self) -> Duration {
+        match self {
+            Self::AnalyticsEnable { payload } => payload.deadline.remaining(),
+            Self::AnalyticsDisable { payload } => payload.deadline.remaining(),
+            Self::MetricsEnable { payload } => payload.deadline.remaining(),
+            Self::MetricsDisable { payload } => payload.deadline.remaining(),
+            Self::MetricsExporterEnable { payload } | Self::MetricsExporterDisable { payload } => {
+                payload.deadline.remaining()
+            }
+            Self::ProjectMergeEvidence { .. } => Duration::from_secs(120),
+            _ => Duration::from_secs(8),
+        }
+    }
+}
+
 async fn request_worker(request: &Request) -> Option<reqwest::Response> {
     let socket = std::env::var_os("ORBIT_RUST_ENGINE_SOCKET").filter(|p| !p.is_empty())?;
     let client = reqwest::Client::builder()
         .unix_socket(std::path::PathBuf::from(socket))
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(
-            if matches!(request.operation, Operation::ProjectMergeEvidence { .. }) {
-                120
-            } else {
-                8
-            },
-        ))
+        .timeout(request.operation.request_timeout())
         .build()
         .ok()?;
     client
@@ -673,6 +683,9 @@ mod tests {
             }),
             operation: Operation::AnalyticsEnable {
                 payload: crate::families::core_ops::analytics_admission::admit_enable::Request {
+                    deadline: crate::families::core_ops::publication_http::Deadline::from_headers(
+                        &Default::default(),
+                    ),
                     instance: 1,
                     instance_node: 1,
                     input: crate::families::core_ops::analytics_admission::input::EnableInput {

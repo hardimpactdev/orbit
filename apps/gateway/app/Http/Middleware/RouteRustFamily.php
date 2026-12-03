@@ -169,6 +169,9 @@ final readonly class RouteRustFamily
                 // Both listeners run on the Gateway. Leave time to finish the Activity and return the response.
                 $headers['X-Orbit-Merge-Deadline-Ms'] = (string) (int) ((microtime(true) + $timeout - 0.25) * 1000);
             }
+            if ($request->routeIs('instance:analytics:*', 'metrics:enable', 'metrics:disable', 'metrics:exporter:*')) {
+                $headers['X-Orbit-Admission-Deadline-Ms'] = (string) (int) ((microtime(true) + $timeout - 0.25) * 1000);
+            }
             $upstream = Http::withoutRedirecting()->connectTimeout(1)->timeout($timeout)
                 ->setHandler(new CurlHandler(['handle_factory' => new PassThroughCurlFactory($target)]))
                 ->withOptions([

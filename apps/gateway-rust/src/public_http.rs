@@ -376,6 +376,14 @@ pub async fn stage_native_start(
     Ok(())
 }
 
+pub async fn stage_ordered_native_start(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    id: i64,
+    workflow: &str,
+) -> laravel::Result<()> {
+    stage_native_start(tx, id, &json!({"swamp_start":{"workflow": workflow, "key":format!("operation:{id}"),"broadcast":"rust"}})).await
+}
+
 pub fn validation_error(field: &str, message: &str) -> Answer {
     error(
         StatusCode::UNPROCESSABLE_ENTITY,

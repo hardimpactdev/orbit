@@ -167,40 +167,7 @@ pub(super) async fn dns_publishers(tx: &mut AnyTransaction<'_>) -> laravel::Resu
         .select_as::<Publisher>().await?.into_iter().map(|row| row.id).collect())
 }
 
-pub(super) async fn snapshot_dns(
-    tx: &mut AnyTransaction<'_>,
-    contributions: &[dns::Hostname],
-) -> laravel::Result<Value> {
-    #[derive(laravel::db::FromRow)]
-    struct SiteNode {
-        id: i64,
-    }
-    let nodes = tx
-        .query("select id from nodes order by id")
-        .select_as::<SiteNode>()
-        .await?;
-    let mut projected = Vec::new();
-    for node in nodes {
-        projected.extend(route_publication::catalog_routes::capture(tx, node.id).await?);
-    }
-    let sites: Vec<_> = projected
-        .iter()
-        .map(|site| dns::Site {
-            domain: &site.domain,
-            node: site.node_id,
-            proxy: !site.upstreams.is_empty()
-                || site.analytics_upstream.is_some()
-                || site.local_unix_upstream.is_some()
-                || site.local_http_upstream.is_some()
-                || site.managed_tls_upstream.is_some(),
-            secondary: site.secondary,
-        })
-        .collect();
-    let files = dns::capture(tx, &sites, contributions).await?;
-    Ok(
-        json!({"records":files.records,"catalog":files.catalog,"digest":files.digest,"retired":files.retired}),
-    )
-}
+pub(super) use crate::route_publication::dns::snapshot as snapshot_dns;
 
 pub(crate) async fn requirements(instance: i64) -> laravel::Result<(BTreeSet<i64>, bool)> {
     let db = gateway_db()?;
@@ -221,6 +188,7 @@ pub(crate) async fn requirements(instance: i64) -> laravel::Result<(BTreeSet<i64
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
+    pub deadline: crate::families::core_ops::publication_http::Deadline,
     pub instance: i64,
     pub instance_node: i64,
     pub input: EnableInput,
@@ -235,6 +203,7 @@ pub(crate) async fn commit(
     request: Request,
 ) -> laravel::Result<Answer> {
     let Request {
+        deadline,
         instance,
         instance_node,
         mut input,
@@ -642,7 +611,7 @@ pub(crate) async fn commit(
     }
     firewall_notices::operation(&mut tx, id, true, true).await?;
     let answer = public_http::operation_receipt(&mut tx, id, request_id).await?;
-    tx.commit().await?;
+    deadline.commit(tx).await?;
     drop(_writer);
     if signed && engine::publish_start(id).await.is_err() {
         tracing::warn!(operation = id, "Analytics enable start remains pending");

@@ -57,6 +57,7 @@ pub(crate) async fn requirements(instance: i64) -> laravel::Result<(BTreeSet<i64
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
+    pub deadline: crate::families::core_ops::publication_http::Deadline,
     pub instance: i64,
     pub instance_node: i64,
     pub caddy: Vec<(i64, Contributions)>,
@@ -70,6 +71,7 @@ pub(crate) async fn commit(
     request: Request,
 ) -> laravel::Result<Answer> {
     let Request {
+        deadline,
         instance,
         instance_node,
         caddy,
@@ -244,7 +246,7 @@ pub(crate) async fn commit(
         .await?;
         firewall_notices::operation(&mut tx, id, false, true).await?;
         let answer = public_http::operation_receipt(&mut tx, id, request_id).await?;
-        tx.commit().await?;
+        deadline.commit(tx).await?;
         return Ok(answer);
     }
 
@@ -431,15 +433,10 @@ pub(crate) async fn commit(
         .insert_returning_id()
         .await?
         .ok_or_else(|| invalid("analytics.operation_missing"))?;
-    public_http::stage_native_start(
-        &mut tx,
-        id,
-        &json!({"swamp_start": {"key": format!("operation:{id}"), "workflow": WORKFLOW}}),
-    )
-    .await?;
+    public_http::stage_ordered_native_start(&mut tx, id, WORKFLOW).await?;
     firewall_notices::operation(&mut tx, id, true, true).await?;
     let answer = public_http::operation_receipt(&mut tx, id, request_id).await?;
-    tx.commit().await?;
+    deadline.commit(tx).await?;
     Ok(answer)
 }
 
@@ -494,6 +491,7 @@ mod tests {
             }
 
             let req = || Request {
+                deadline: crate::families::core_ops::publication_http::Deadline::from_headers(&Default::default()),
                 instance: 42,
                 instance_node: 1,
                 caddy: Vec::new(),
@@ -505,6 +503,15 @@ mod tests {
                     fingerprint: "a".repeat(64),
                 })
             };
+
+            let mut late = req();
+            let headers = laravel::axum::http::HeaderMap::from_iter([
+                (laravel::axum::http::HeaderName::from_static("x-orbit-admission-deadline-ms"), "1".parse().unwrap()),
+            ]);
+            late.deadline = crate::families::core_ops::publication_http::Deadline::from_headers(&headers);
+            assert!(commit("late", 1, None, late).await.is_err());
+            assert_eq!(db.query("select count(*) from operations").scalar::<i64>().await?, Some(0));
+            assert_eq!(db.query("select count(*) from settings where key='analytics.site.42'").scalar::<i64>().await?, Some(1));
 
             let (status, body, _) = commit("req-1", 1, replay(), req()).await?;
             assert_eq!(status, StatusCode::ACCEPTED);

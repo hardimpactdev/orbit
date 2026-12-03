@@ -13,6 +13,7 @@ pub(crate) mod metrics_http;
 pub(crate) mod metrics_packages;
 pub(crate) mod process_control;
 mod process_lifecycle;
+pub(crate) mod publication_http;
 pub(crate) mod route_caddy;
 pub(crate) mod route_target_set;
 pub(crate) mod schedule_cron;

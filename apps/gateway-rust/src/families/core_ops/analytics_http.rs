@@ -1,9 +1,10 @@
+use super::publication_http::{Action, Admission};
 use std::net::SocketAddr;
 
 use laravel::axum::{
     body::Bytes,
-    extract::{ConnectInfo, Path},
-    http::{HeaderMap, Method, StatusCode, Uri},
+    extract::{ConnectInfo, Path, Request as HttpRequest},
+    http::{HeaderMap, StatusCode, Uri},
     response::Response,
 };
 use serde_json::{Value, json};
@@ -13,10 +14,6 @@ use crate::{
     credential_admission::{self, Operation, Request},
     public_http::{self, CommandAudit, PublicInput, validation_error},
 };
-
-const DISABLE: &str = "instance:analytics:disable";
-
-const ENABLE: &str = "instance:analytics:enable";
 
 const UPDATE: &str = "analytics:update";
 
@@ -154,58 +151,9 @@ async fn prepare(
 pub(super) async fn enable(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(instance): Path<String>,
-    uri: Uri,
-    headers: HeaderMap,
-    bytes: Bytes,
+    request: HttpRequest,
 ) -> Response {
-    let id = activity_http::request_id(&headers);
-    laravel::task::spawn(run_enable(peer, instance, uri, headers, bytes, id.clone()))
-        .await
-        .unwrap_or_else(|_| {
-            activity_http::gateway_response(
-                ENABLE,
-                &id,
-                Err(std::io::Error::other("Analytics enable admission task failed").into()),
-            )
-        })
-}
-
-async fn run_enable(
-    peer: SocketAddr,
-    instance: String,
-    uri: Uri,
-    headers: HeaderMap,
-    bytes: Bytes,
-    id: String,
-) -> Response {
-    let input = PublicInput::from_http(&headers, &uri, bytes);
-    let mut audit = match CommandAudit::start(ENABLE, &id, peer, &uri, &input.fields).await {
-        Ok(audit) => audit,
-        Err(error) => return activity_http::gateway_response(ENABLE, &id, Err(error)),
-    };
-    let (status, body, _) =
-        match prepare_enable(peer, &instance, &headers, input, &id, &mut audit).await {
-            Ok(answer) => answer,
-            Err(cause) => {
-                public_http::report_failure(
-                    &id,
-                    ENABLE,
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Some("gateway.unhandled"),
-                    Some(&cause),
-                );
-                error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "gateway.unhandled",
-                    "The gateway could not complete the request.",
-                    json!({}),
-                )
-            }
-        };
-    if audit.finish(None, status.as_u16(), &body).await.is_err() {
-        tracing::error!("Analytics enable Activity completion failed");
-    }
-    activity_http::respond(status, &id, body)
+    Action::AnalyticsEnable(instance).serve(peer, request).await
 }
 
 #[derive(laravel::db::FromRow)]
@@ -274,14 +222,18 @@ async fn resolve_instance_caller(
     Ok(Ok((caller, target)))
 }
 
-async fn prepare_enable(
-    peer: SocketAddr,
+pub(super) async fn prepare_enable(
+    admission: Admission<'_>,
     selector: &str,
-    headers: &HeaderMap,
     input: PublicInput,
-    request_id: &str,
     audit: &mut CommandAudit,
 ) -> laravel::Result<Answer> {
+    let Admission {
+        peer,
+        headers,
+        id: request_id,
+        deadline,
+    } = admission;
     let (caller, target) = match resolve_instance_caller(peer, selector, audit).await? {
         Ok(pair) => pair,
         Err(answer) => return Ok(answer),
@@ -343,6 +295,7 @@ async fn prepare_enable(
         replay,
         operation: Operation::AnalyticsEnable {
             payload: super::analytics_admission::admit_enable::Request {
+                deadline,
                 instance,
                 instance_node: target.node_id,
                 input,
@@ -358,71 +311,25 @@ async fn prepare_enable(
 pub(super) async fn disable(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(instance): Path<String>,
-    uri: Uri,
-    headers: HeaderMap,
-    bytes: Bytes,
+    request: HttpRequest,
 ) -> Response {
-    let id = activity_http::request_id(&headers);
-    laravel::task::spawn(run_disable(peer, instance, uri, headers, bytes, id.clone()))
+    Action::AnalyticsDisable(instance)
+        .serve(peer, request)
         .await
-        .unwrap_or_else(|_| {
-            activity_http::gateway_response(
-                DISABLE,
-                &id,
-                Err(std::io::Error::other("Analytics disable admission task failed").into()),
-            )
-        })
 }
 
-async fn run_disable(
-    peer: SocketAddr,
-    instance: String,
-    uri: Uri,
-    headers: HeaderMap,
-    bytes: Bytes,
-    id: String,
-) -> Response {
-    let input = PublicInput::from_http(&headers, &uri, bytes);
-    let mut audit =
-        match CommandAudit::start_for(DISABLE, &id, peer, &Method::DELETE, &uri, &input.fields)
-            .await
-        {
-            Ok(audit) => audit,
-            Err(error) => return activity_http::gateway_response(DISABLE, &id, Err(error)),
-        };
-    let (status, body, _) =
-        match prepare_disable(peer, &instance, &headers, input, &id, &mut audit).await {
-            Ok(answer) => answer,
-            Err(cause) => {
-                public_http::report_failure(
-                    &id,
-                    DISABLE,
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Some("gateway.unhandled"),
-                    Some(&cause),
-                );
-                error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "gateway.unhandled",
-                    "The gateway could not complete the request.",
-                    json!({}),
-                )
-            }
-        };
-    if audit.finish(None, status.as_u16(), &body).await.is_err() {
-        tracing::error!("Analytics disable Activity completion failed");
-    }
-    activity_http::respond(status, &id, body)
-}
-
-async fn prepare_disable(
-    peer: SocketAddr,
+pub(super) async fn prepare_disable(
+    admission: Admission<'_>,
     selector: &str,
-    headers: &HeaderMap,
     input: PublicInput,
-    request_id: &str,
     audit: &mut CommandAudit,
 ) -> laravel::Result<Answer> {
+    let Admission {
+        peer,
+        headers,
+        id: request_id,
+        deadline,
+    } = admission;
     let (caller, target) = match resolve_instance_caller(peer, selector, audit).await? {
         Ok(pair) => pair,
         Err(answer) => return Ok(answer),
@@ -482,6 +389,7 @@ async fn prepare_disable(
         replay,
         operation: Operation::AnalyticsDisable {
             payload: super::analytics_admission::admit_disable::Request {
+                deadline,
                 instance,
                 instance_node: target.node_id,
                 caddy: caddy.into_iter().collect(),

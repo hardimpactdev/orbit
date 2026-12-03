@@ -21,7 +21,6 @@ struct StoredRoute {
     transition_node_id: Option<i64>,
     transition_cluster_id: Option<i64>,
     replaces_route_id: Option<i64>,
-    replaced_by_route_id: Option<i64>,
     cluster_active: bool,
     has_live_removal: bool,
 }
@@ -59,7 +58,7 @@ pub(super) async fn capture(
     let stored = tx
         .query(
             "select r.id,r.domain,r.status,r.publication,r.replacement_step,r.node_id,r.cluster_id,
-            r.transition_node_id,r.transition_cluster_id,r.replaces_route_id,r.replaced_by_route_id,
+            r.transition_node_id,r.transition_cluster_id,r.replaces_route_id,
             coalesce(c.state='active',0) as cluster_active,
             exists(select 1 from instance_removal_members m where m.route_id=r.id
                 and m.row_deleted_at is null and m.abandoned_at is null) as has_live_removal
@@ -71,10 +70,8 @@ pub(super) async fn capture(
         .ok_or_else(unsupported)?;
     let handover = stored.transition_node_id.is_some()
         || stored.transition_cluster_id.is_some()
-        || stored.replaces_route_id.is_some()
-        || stored.replaced_by_route_id.is_some()
-        || !matches!(stored.status.as_str(), "active" | "activating")
-        || stored.has_live_removal;
+        || !(matches!(stored.status.as_str(), "active" | "activating" | "retiring")
+            || (stored.status == "pending" && stored.replaces_route_id.is_some()));
     if handover {
         return Err(unsupported());
     }
@@ -86,6 +83,11 @@ async fn project(
     route: StoredRoute,
     node: i64,
 ) -> laravel::Result<Vec<RouteSite>> {
+    let pending = route.status == "pending" && route.replaces_route_id.is_some();
+    let step = route.replacement_step.as_deref();
+    if pending && matches!(step, None | Some("reserved")) {
+        return Ok(Vec::new());
+    }
     let sql = format!(
         "select i.id as instance_id,i.node_id,n.lan_ip,n.wireguard_ip
          from route_targets t join instances i on i.id=t.instance_id join nodes n on n.id=i.node_id
@@ -111,6 +113,7 @@ async fn project(
          where r.role='router' and r.status='active' and r.cluster_id=? order by r.id limit 1",
     ).bind(route.cluster_id).select_one_as::<Host>().await?;
     let public = route.publication == "public"
+        && matches!(route.status.as_str(), "active" | "activating")
         && route.node_id.is_none()
         && route.cluster_active
         && matches!(
@@ -141,9 +144,10 @@ async fn project(
         }),
         ingress,
         workload_certificate_staged: true,
-        router_certificate_staged: true,
-        authoritative: true,
-        has_live_removal: false,
+        router_certificate_staged: !pending
+            || !matches!(step, Some("workload-certificate" | "workload-caddy")),
+        authoritative: matches!(route.status.as_str(), "active" | "activating"),
+        has_live_removal: route.has_live_removal,
     };
     let result = topology::project(&placement);
     let mut sites = Vec::new();
@@ -202,6 +206,11 @@ async fn materialize(
         domain: route.domain.clone(),
         ..RouteSite::default()
     };
+    let stages_certificate = route.replaces_route_id.is_some()
+        && matches!(route.status.as_str(), "pending" | "activating")
+        && route.replacement_step.as_deref() != Some("cleanup");
+    let staged_router_scope =
+        || stages_certificate.then(|| format!("route-{}-router-hostname-change", route.id));
     let projected = match site {
         Site::Workload { target, public } if target.node == node => {
             let mut site = checkout::placed(
@@ -212,6 +221,10 @@ async fn materialize(
             )
             .await?
             .ok_or_else(unsupported)?;
+            if stages_certificate && !public {
+                site.certificate_scope =
+                    Some(format!("app-instance-{}-hostname-change", target.instance));
+            }
             if public {
                 site.scope = ingress_scope();
                 site.public_listener = true;
@@ -234,6 +247,7 @@ async fn materialize(
             public,
             public_upstream,
         } if host == node => RouteSite {
+            certificate_scope: if public { None } else { staged_router_scope() },
             public_listener: public,
             upstreams: upstreams(targets, &remote),
             preserve_forwarded_identity: public,
@@ -258,9 +272,10 @@ async fn materialize(
             )
             .await?
             .ok_or_else(unsupported)?;
-            if site.certificate_scope.is_some() {
+            if site.certificate_scope.is_some() && !stages_certificate {
                 return Err(unsupported());
             }
+            site.certificate_scope = staged_router_scope();
             site.scope = router_scope();
             site.upstreams = upstreams(targets, &remote);
             site.local_unix_upstream =

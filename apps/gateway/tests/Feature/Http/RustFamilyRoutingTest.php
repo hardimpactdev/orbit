@@ -247,6 +247,25 @@ it('sets the Project merge admission cutoff from the remaining relay budget', fu
     });
 });
 
+it('sets the Analytics and Metrics admission cutoff from the remaining relay budget', function (string $method, string $path): void {
+    config(['orbit.rust_families' => 'analytics,metrics', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(fn () => Http::response(['data' => ['id' => 77]], 202));
+    $before = microtime(true);
+    app(CommandDeadline::class)->within(3, fn () => $this->json($method, $path, [], [
+        'X-Orbit-Admission-Deadline-Ms' => '1',
+    ])->assertAccepted());
+
+    Http::assertSent(function (Request $request) use ($before): bool {
+        $cutoff = (int) ($request->header('X-Orbit-Admission-Deadline-Ms')[0] ?? 0);
+
+        return $cutoff > $before * 1000 && $cutoff <= (microtime(true) + 2.75) * 1000;
+    });
+})->with([
+    ['POST', '/api/v1/instances/1/analytics'], ['DELETE', '/api/v1/instances/1/analytics'],
+    ['POST', '/api/v1/metrics'], ['DELETE', '/api/v1/metrics'],
+    ['PUT', '/api/v1/metrics/exporters/1'], ['DELETE', '/api/v1/metrics/exporters/1'],
+]);
+
 it('forwards held-session acquisition without PHP reading the credentials', function (): void {
     config(['orbit.rust_families' => 'conn', 'orbit.rust_socket' => '/test/backend.sock']);
     Http::fake(fn () => Http::response(['data' => ['pairing_id' => 77]], 200, ['Cache-Control' => 'no-store']));

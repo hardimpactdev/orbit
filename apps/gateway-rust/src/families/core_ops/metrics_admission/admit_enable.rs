@@ -29,6 +29,7 @@ const WORKFLOW: &str = "operation-metrics-enable";
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
+    pub deadline: crate::families::core_ops::publication_http::Deadline,
     pub node_id: i64,
     pub caddy: Vec<(i64, Contributions)>,
     pub dns: Option<Vec<dns::Hostname>>,
@@ -68,6 +69,7 @@ pub(crate) async fn commit(
     request: Request,
 ) -> laravel::Result<Answer> {
     let Request {
+        deadline,
         node_id,
         caddy,
         dns: dns_contributions,
@@ -286,7 +288,7 @@ pub(crate) async fn commit(
     let _ = role_input::LOCK_KEY;
     firewall_notices::operation(&mut tx, id, true, true).await?;
     let answer = public_http::operation_receipt(&mut tx, id, request_id).await?;
-    tx.commit().await?;
+    deadline.commit(tx).await?;
     drop(writer);
     if receipt_owned && let Err(error) = engine::publish_start(id).await {
         tracing::warn!(operation = id, %error, "Metrics enable start remains pending");

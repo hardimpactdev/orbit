@@ -1,10 +1,10 @@
 //! Keyless public HTTP handlers for Metrics operations.
+use super::publication_http::{Action, Admission};
 use std::net::SocketAddr;
 
 use laravel::axum::{
-    body::Bytes,
-    extract::{ConnectInfo, Path},
-    http::{HeaderMap, Method, StatusCode, Uri},
+    extract::{ConnectInfo, Path, Request as HttpRequest},
+    http::StatusCode,
     response::Response,
 };
 use serde_json::{Value, json};
@@ -14,67 +14,14 @@ use super::metrics_admission::{admit_disable, admit_enable, admit_exporter, role
 use crate::{
     activity_http::{self, Answer, error, gateway_db},
     credential_admission::{self, Operation, Request},
-    public_http::{self, CommandAudit, PublicInput, strict_body},
+    public_http::{self, strict_body},
 };
-
-const DISABLE: &str = "metrics:disable";
-const ENABLE: &str = "metrics:enable";
-const EXPORTER_DISABLE: &str = "metrics:exporter:disable";
-const EXPORTER_ENABLE: &str = "metrics:exporter:enable";
 
 pub(super) async fn enable(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    uri: Uri,
-    mut headers: HeaderMap,
-    bytes: Bytes,
+    request: HttpRequest,
 ) -> Response {
-    headers.remove("x-orbit-ingress-peer");
-    let id = activity_http::request_id(&headers);
-    laravel::task::spawn(run_enable(peer, uri, headers, bytes, id.clone()))
-        .await
-        .unwrap_or_else(|_| {
-            activity_http::gateway_response(
-                ENABLE,
-                &id,
-                Err(std::io::Error::other("Metrics enable admission task failed").into()),
-            )
-        })
-}
-
-async fn run_enable(
-    peer: SocketAddr,
-    uri: Uri,
-    headers: HeaderMap,
-    bytes: Bytes,
-    id: String,
-) -> Response {
-    let input = PublicInput::from_http(&headers, &uri, bytes);
-    let audit = match CommandAudit::start(ENABLE, &id, peer, &uri, &input.fields).await {
-        Ok(audit) => audit,
-        Err(error) => return activity_http::gateway_response(ENABLE, &id, Err(error)),
-    };
-    let (status, body, _) = match prepare_enable(peer, &headers, &input.bytes, &id).await {
-        Ok(answer) => answer,
-        Err(cause) => {
-            public_http::report_failure(
-                &id,
-                ENABLE,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Some("gateway.unhandled"),
-                Some(&cause),
-            );
-            error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "gateway.unhandled",
-                "The gateway could not complete the request.",
-                json!({}),
-            )
-        }
-    };
-    if audit.finish(None, status.as_u16(), &body).await.is_err() {
-        tracing::error!("Metrics enable Activity completion failed");
-    }
-    activity_http::respond(status, &id, body)
+    Action::MetricsEnable.serve(peer, request).await
 }
 
 async fn validate_enable_node_id(bytes: &[u8]) -> laravel::Result<Result<i64, Answer>> {
@@ -126,12 +73,16 @@ async fn validate_enable_node_id(bytes: &[u8]) -> laravel::Result<Result<i64, An
     Ok(Ok(node_id))
 }
 
-async fn prepare_enable(
-    peer: SocketAddr,
-    headers: &HeaderMap,
+pub(super) async fn prepare_enable(
+    admission: Admission<'_>,
     bytes: &[u8],
-    request_id: &str,
 ) -> laravel::Result<Answer> {
+    let Admission {
+        peer,
+        headers,
+        id: request_id,
+        deadline,
+    } = admission;
     let consumer = match activity_http::active_peer(peer).await? {
         Ok(consumer) => consumer,
         Err(answer) => return Ok(answer),
@@ -184,6 +135,7 @@ async fn prepare_enable(
         replay,
         operation: Operation::MetricsEnable {
             payload: admit_enable::Request {
+                deadline,
                 node_id,
                 caddy: caddy.into_iter().collect(),
                 dns,
@@ -196,60 +148,9 @@ async fn prepare_enable(
 
 pub(super) async fn disable(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    uri: Uri,
-    mut headers: HeaderMap,
-    bytes: Bytes,
+    request: HttpRequest,
 ) -> Response {
-    headers.remove("x-orbit-ingress-peer");
-    let id = activity_http::request_id(&headers);
-    laravel::task::spawn(run_disable(peer, uri, headers, bytes, id.clone()))
-        .await
-        .unwrap_or_else(|_| {
-            activity_http::gateway_response(
-                DISABLE,
-                &id,
-                Err(std::io::Error::other("Metrics disable admission task failed").into()),
-            )
-        })
-}
-
-async fn run_disable(
-    peer: SocketAddr,
-    uri: Uri,
-    headers: HeaderMap,
-    bytes: Bytes,
-    id: String,
-) -> Response {
-    let input = PublicInput::from_http(&headers, &uri, bytes);
-    let audit =
-        match CommandAudit::start_for(DISABLE, &id, peer, &Method::DELETE, &uri, &input.fields)
-            .await
-        {
-            Ok(audit) => audit,
-            Err(error) => return activity_http::gateway_response(DISABLE, &id, Err(error)),
-        };
-    let (status, body, _) = match prepare_disable(peer, &headers, &input.bytes, &id).await {
-        Ok(answer) => answer,
-        Err(cause) => {
-            public_http::report_failure(
-                &id,
-                DISABLE,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Some("gateway.unhandled"),
-                Some(&cause),
-            );
-            error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "gateway.unhandled",
-                "The gateway could not complete the request.",
-                json!({}),
-            )
-        }
-    };
-    if audit.finish(None, status.as_u16(), &body).await.is_err() {
-        tracing::error!("Metrics disable Activity completion failed");
-    }
-    activity_http::respond(status, &id, body)
+    Action::MetricsDisable.serve(peer, request).await
 }
 
 fn validate_disable_body(bytes: &[u8]) -> Result<(bool, bool), Answer> {
@@ -298,12 +199,16 @@ fn validate_disable_body(bytes: &[u8]) -> Result<(bool, bool), Answer> {
     Ok((force, purge_data))
 }
 
-async fn prepare_disable(
-    peer: SocketAddr,
-    headers: &HeaderMap,
+pub(super) async fn prepare_disable(
+    admission: Admission<'_>,
     bytes: &[u8],
-    request_id: &str,
 ) -> laravel::Result<Answer> {
+    let Admission {
+        peer,
+        headers,
+        id: request_id,
+        deadline,
+    } = admission;
     let consumer = match activity_http::active_peer(peer).await? {
         Ok(consumer) => consumer,
         Err(answer) => return Ok(answer),
@@ -360,6 +265,7 @@ async fn prepare_disable(
         replay,
         operation: Operation::MetricsDisable {
             payload: admit_disable::Request {
+                deadline,
                 force,
                 purge_data,
                 caddy: caddy.into_iter().collect(),
@@ -374,129 +280,32 @@ async fn prepare_disable(
 pub(super) async fn enable_exporter(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(node): Path<String>,
-    uri: Uri,
-    mut headers: HeaderMap,
-    bytes: Bytes,
+    request: HttpRequest,
 ) -> Response {
-    headers.remove("x-orbit-ingress-peer");
-    let id = activity_http::request_id(&headers);
-    laravel::task::spawn(run_exporter(
-        EXPORTER_ENABLE,
-        Method::PUT,
-        true,
-        peer,
-        node,
-        uri,
-        headers,
-        bytes,
-        id.clone(),
-    ))
-    .await
-    .unwrap_or_else(|_| {
-        activity_http::gateway_response(
-            EXPORTER_ENABLE,
-            &id,
-            Err(std::io::Error::other("Metrics exporter admission task failed").into()),
-        )
-    })
+    Action::ExporterEnable(node).serve(peer, request).await
 }
 
 pub(super) async fn disable_exporter(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(node): Path<String>,
-    uri: Uri,
-    mut headers: HeaderMap,
-    bytes: Bytes,
+    request: HttpRequest,
 ) -> Response {
-    headers.remove("x-orbit-ingress-peer");
-    let id = activity_http::request_id(&headers);
-    laravel::task::spawn(run_exporter(
-        EXPORTER_DISABLE,
-        Method::DELETE,
-        false,
-        peer,
-        node,
-        uri,
-        headers,
-        bytes,
-        id.clone(),
-    ))
-    .await
-    .unwrap_or_else(|_| {
-        activity_http::gateway_response(
-            EXPORTER_DISABLE,
-            &id,
-            Err(std::io::Error::other("Metrics exporter admission task failed").into()),
-        )
-    })
+    Action::ExporterDisable(node).serve(peer, request).await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_exporter(
-    command: &'static str,
-    method: Method,
+pub(super) async fn prepare_exporter(
+    admission: Admission<'_>,
     enabled: bool,
-    peer: SocketAddr,
-    selector: String,
-    uri: Uri,
-    headers: HeaderMap,
-    bytes: Bytes,
-    id: String,
-) -> Response {
-    let input = PublicInput::from_http(&headers, &uri, bytes);
-    let audit =
-        match CommandAudit::start_for(command, &id, peer, &method, &uri, &input.fields).await {
-            Ok(audit) => audit,
-            Err(error) => return activity_http::gateway_response(command, &id, Err(error)),
-        };
-    let mut target_node = None;
-    let (status, body, _) = match prepare_exporter(
-        enabled,
-        peer,
-        &selector,
-        &headers,
-        &input.bytes,
-        &id,
-        &mut target_node,
-    )
-    .await
-    {
-        Ok(answer) => answer,
-        Err(cause) => {
-            public_http::report_failure(
-                &id,
-                command,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Some("gateway.unhandled"),
-                Some(&cause),
-            );
-            error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "gateway.unhandled",
-                "The gateway could not complete the request.",
-                json!({}),
-            )
-        }
-    };
-    if audit
-        .finish(target_node, status.as_u16(), &body)
-        .await
-        .is_err()
-    {
-        tracing::error!("Metrics exporter Activity completion failed");
-    }
-    activity_http::respond(status, &id, body)
-}
-
-async fn prepare_exporter(
-    enabled: bool,
-    peer: SocketAddr,
     selector: &str,
-    headers: &HeaderMap,
     bytes: &[u8],
-    request_id: &str,
     target_node: &mut Option<i64>,
 ) -> laravel::Result<Answer> {
+    let Admission {
+        peer,
+        headers,
+        id: request_id,
+        deadline,
+    } = admission;
     let consumer = match activity_http::active_peer(peer).await? {
         Ok(consumer) => consumer,
         Err(answer) => return Ok(answer),
@@ -570,6 +379,7 @@ async fn prepare_exporter(
         Vec::new()
     };
     let payload = admit_exporter::Request {
+        deadline,
         node_id: node.id,
         caddy,
     };

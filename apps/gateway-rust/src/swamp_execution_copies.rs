@@ -152,7 +152,13 @@ async fn record_failure(tx: &mut AnyTransaction<'_>, row: &Pending) -> laravel::
         return Ok(());
     }
 
-    if row.kind == "analytics.enable" {
+    if row.kind == "metrics.enable" {
+        tx.query("update node_roles set status='failed', failed_step='converge:operation', error_code=?, updated_at=?
+                  where id=(select json_extract(input,'$.assignment_id') from operations where id=?)
+                  and node_id=? and role='metrics' and status='provisioning'")
+            .bind(COPY_ERROR_CODE).bind(engine::now()).bind(row.id).bind(row.node_id).statement().await?;
+    }
+    if matches!(row.kind.as_str(), "analytics.enable" | "metrics.enable") {
         // The workflow never started, so no remote publisher still owns its holds.
         tx.query("delete from route_publication_holds where operation_id=?")
             .bind(row.id)
@@ -238,8 +244,8 @@ mod tests {
         .await;
     }
     #[tokio::test]
-    async fn repeated_vault_refusals_fail_the_operation_and_release_its_lock() -> laravel::Result<()>
-    {
+    async fn repeated_metrics_vault_refusals_settle_assignment_and_release_only_owned_holds()
+    -> laravel::Result<()> {
         let file = tempfile::NamedTempFile::new()?;
         let database = format!("sqlite://{}", file.path().display());
         let app = laravel::Application::configure()
@@ -257,15 +263,24 @@ mod tests {
             for sql in [
                 "create table operations (id integer primary key, kind text, target_type text, target_id integer,
                     node_id integer, state text, status text, cancel_requested_at text, sequence integer,
-                    lock_key text, finished_at text, error_code text, current_step text, failed_step text,
+                    input text, lock_key text, finished_at text, error_code text, current_step text, failed_step text,
                     result text, updated_at text)",
                 "create table rust_firewall_starts (operation_id integer)",
                 "create table rust_firewall_notices (type text, fleet integer, notice text)",
                 "insert into operations (id,kind,target_type,target_id,node_id,state,status,sequence,lock_key)
-                    values (1,'analytics.update','node',7,7,'[]','queued',1,'process:42')",
+                    values (1,'metrics.enable','metrics',7,7,'[]','queued',1,'metrics:role')",
+                "update operations set input=json_object('assignment_id',23) where id=1",
+                "create table node_roles (id integer primary key,node_id integer,role text,status text,failed_step text,error_code text,updated_at text)",
+                "insert into node_roles values (23,7,'metrics','provisioning',null,null,null),(24,7,'vpn','active',null,null,null)",
+                "create table route_publication_holds (operation_id integer,node_id integer)",
+                "insert into route_publication_holds values (1,7),(99,9)",
             ] {
                 db.query(sql).statement().await?;
             }
+            let mut probe = db.begin().await?;
+            crate::public_http::stage_ordered_native_start(&mut probe,1,"native").await?;
+            assert_eq!(probe.query("select json_extract(state,'$.swamp_start.broadcast') from operations where id=1").scalar::<Option<String>>().await?.flatten().as_deref(), Some("rust"));
+            probe.rollback().await?;
             let mut tx = db.begin().await?;
             stage(
                 &mut tx,
@@ -285,7 +300,7 @@ mod tests {
                 .await?;
                 let attempts = db.query(
                     "select json_extract(state,'$.swamp_execution_copies.failures') from operations
-                     where status='queued' and lock_key='process:42' and sequence=1",
+                     where status='queued' and lock_key='metrics:role' and sequence=1",
                 ).scalar::<i64>().await?;
                 assert_eq!(attempts, Some(expected));
             }
@@ -299,6 +314,9 @@ mod tests {
             assert_eq!(serde_json::from_str::<serde_json::Value>(&result)?, json!({
                 "error":{"code":"swamp.vault_sync_unavailable","message":"The Swamp execution copy could not be stored.","details":[]}
             }));
+            assert_eq!(db.query("select group_concat(operation_id) from route_publication_holds").scalar::<String>().await?.as_deref(), Some("99"));
+            assert_eq!(db.query("select status || '/' || failed_step || '/' || error_code from node_roles where id=23").scalar::<String>().await?.as_deref(), Some("failed/converge:operation/swamp.vault_sync_unavailable"));
+            assert_eq!(db.query("select status from node_roles where id=24").scalar::<String>().await?.as_deref(),Some("active"));
             assert_eq!(db.query("select count(*) from rust_firewall_starts").scalar::<i64>().await?, Some(0));
             Ok(())
         })

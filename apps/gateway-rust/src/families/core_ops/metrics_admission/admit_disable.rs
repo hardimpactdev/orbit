@@ -27,6 +27,7 @@ const WORKFLOW: &str = "operation-metrics-disable";
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
+    pub deadline: crate::families::core_ops::publication_http::Deadline,
     pub force: bool,
     pub purge_data: bool,
     pub caddy: Vec<(i64, Contributions)>,
@@ -40,6 +41,7 @@ pub(crate) async fn commit(
     request: Request,
 ) -> laravel::Result<Answer> {
     let Request {
+        deadline,
         force,
         purge_data,
         caddy,
@@ -269,18 +271,13 @@ pub(crate) async fn commit(
         .await?;
         true
     } else {
-        public_http::stage_native_start(
-            &mut tx,
-            id,
-            &json!({"swamp_start": {"key": format!("operation:{id}"), "workflow": WORKFLOW}}),
-        )
-        .await?;
+        public_http::stage_ordered_native_start(&mut tx, id, WORKFLOW).await?;
         false
     };
 
     firewall_notices::operation(&mut tx, id, true, true).await?;
     let answer = public_http::operation_receipt(&mut tx, id, request_id).await?;
-    tx.commit().await?;
+    deadline.commit(tx).await?;
     drop(writer);
     if receipt_owned && let Err(error) = engine::publish_start(id).await {
         tracing::warn!(operation = id, %error, "Metrics disable start remains pending");

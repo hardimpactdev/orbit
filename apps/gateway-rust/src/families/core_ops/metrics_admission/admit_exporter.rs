@@ -30,6 +30,7 @@ const ADMISSION_BUDGET_SECONDS: i64 = 600;
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Request {
+    pub deadline: crate::families::core_ops::publication_http::Deadline,
     pub(crate) node_id: i64,
     pub(crate) caddy: Vec<(i64, Contributions)>,
 }
@@ -439,17 +440,12 @@ pub(crate) async fn commit(
         } else {
             "operation-metrics-exporter-disable"
         };
-        public_http::stage_native_start(
-            &mut tx,
-            id,
-            &json!({"swamp_start": {"key": format!("operation:{id}"), "workflow": workflow}}),
-        )
-        .await?;
+        public_http::stage_ordered_native_start(&mut tx, id, workflow).await?;
     }
 
     crate::firewall_notices::operation(&mut tx, id, true, true).await?;
     let answer = public_http::accepted_operation(&mut tx, id, false, request_id).await?;
-    tx.commit().await?;
+    request.deadline.commit(tx).await?;
     drop(writer);
 
     if local && let Err(error) = engine::publish_start(id).await {

@@ -169,43 +169,7 @@ pub(crate) async fn dns_publishers(tx: &mut AnyTransaction<'_>) -> laravel::Resu
         .collect())
 }
 
-pub(crate) async fn snapshot_dns(
-    tx: &mut AnyTransaction<'_>,
-    contributions: &[dns::Hostname],
-) -> laravel::Result<Value> {
-    #[derive(laravel::db::FromRow)]
-    struct SiteNode {
-        id: i64,
-    }
-    let nodes = tx
-        .query("select id from nodes order by id")
-        .select_as::<SiteNode>()
-        .await?;
-    let mut projected = Vec::new();
-    for node in nodes {
-        projected.extend(route_publication::catalog_routes::capture(tx, node.id).await?);
-    }
-    let sites: Vec<_> = projected
-        .iter()
-        .map(|site| dns::Site {
-            domain: &site.domain,
-            node: site.node_id,
-            proxy: !site.upstreams.is_empty()
-                || site.analytics_upstream.is_some()
-                || site.local_unix_upstream.is_some()
-                || site.local_http_upstream.is_some()
-                || site.managed_tls_upstream.is_some(),
-            secondary: site.secondary,
-        })
-        .collect();
-    let files = dns::capture(tx, &sites, contributions).await?;
-    Ok(json!({
-        "records": files.records,
-        "catalog": files.catalog,
-        "digest": files.digest,
-        "retired": files.retired,
-    }))
-}
+pub(crate) use crate::route_publication::dns::snapshot as snapshot_dns;
 
 pub(crate) fn node_expects_caddy(roles: &[RoleRow], node_id: i64) -> bool {
     roles.iter().any(|r| {

@@ -65,13 +65,47 @@ function mcpEnable(string $base, int $instance, array $fields, string $address):
             'params' => ['name' => 'instance-analytics-enable', 'arguments' => ['instance' => $instance, ...$fields]]]);
 }
 
+function seedPublicationRoutes(Project $project, string $checkout): void
+{
+    $cluster = Cluster::query()->create(['name' => 'edge', 'state' => 'active', 'tld' => 'edge.test']);
+    foreach (['ingress' => '10.44.0.7', 'router' => '10.44.0.8'] as $role => $address) {
+        $node = Node::withoutEvents(fn (): Node => Node::query()->create([
+            'name' => 'edge-'.$role, 'wireguard_ip' => $address, 'public_ssh_host' => $address,
+            'platform' => 'linux', 'architecture' => 'x86_64', 'status' => 'active', 'user' => 'orbit', 'cluster_id' => $cluster->id,
+        ]));
+        $node->roles()->create(['role' => $role, 'status' => 'active', 'cluster_id' => $cluster->id]);
+    }
+    $router = $cluster->routerAssignment()->firstOrFail()->node;
+    $router->roles()->create(['role' => 'app-dev', 'status' => 'active']);
+    $instance = Instance::query()->create(['project_id' => $project->id, 'node_id' => $router->id, 'name' => 'edge-shop',
+        'checkout_path' => $checkout, 'status' => 'source_resolved', 'source_is_laravel' => false]);
+    $app = ['project_id' => $project->id, 'cluster_id' => $cluster->id, 'kind' => 'app', 'provenance' => 'explicit',
+        'publication' => 'private', 'status' => 'pending'];
+    $original = Route::query()->create([...$app, 'domain' => 'edge-shop.example']);
+    $original->targets()->create(['instance_id' => $instance->id, 'position' => 0]);
+    $original->update(['status' => 'active', 'sites_published' => true]);
+    $candidate = Route::query()->create([...$app, 'domain' => 'edge-candidate.example',
+        'replaces_route_id' => $original->id, 'replacement_step' => 'workload-certificate']);
+    $candidate->targets()->create(['instance_id' => $instance->id, 'position' => 0]);
+    $original->update(['replaced_by_route_id' => $candidate->id]);
+    $tracking = Route::query()->create(['domain' => 'edge-stats.example', 'cluster_id' => $cluster->id,
+        'kind' => 'analytics_tracking', 'provenance' => 'explicit', 'publication' => 'public', 'status' => 'pending']);
+    $tracking->analyticsTracking()->create(['instance_id' => $instance->id]);
+    $tracking->update(['status' => 'active', 'sites_published' => true, 'replacement_step' => 'public-activated']);
+}
+
 function dnsDigests(): array
 {
     $renderer = app(\App\Infrastructure\AppDev\DevelopmentDnsConfigRenderer::class);
     $catalog = json_encode(['requesters' => $renderer->registeredRequesters(), ...$renderer->catalog()->toPublished()],
         JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES)."\n";
 
-    return [hash('sha256', $renderer->render()), hash('sha256', $catalog)];
+    $records = $renderer->render();
+    foreach (['edge-stats.example', 'edge-candidate.example'] as $name) {
+        requireObservation(in_array("host-record={$name},10.44.0.8", explode("\n", $records), true), 'router-answer-'.$name);
+    }
+
+    return [hash('sha256', $records), hash('sha256', $catalog)];
 }
 
 function observeEvents(string $base, int $operation, array $requests): array
@@ -185,6 +219,7 @@ try {
         $route->targets()->create(['instance_id' => $instance->id, 'position' => 0]);
         $route->update(['status' => 'active', 'sites_published' => true]);
         $instance->update(['status' => 'active']);
+        seedPublicationRoutes($project, "$base/shop");
         $environment = parse_ini_file("$base/provider.env", scanner_mode: INI_SCANNER_RAW);
         requireObservation(is_array($environment) && isset($environment['FIXTURE_EMAIL'], $environment['FIXTURE_PASSWORD'], $environment['FIXTURE_STATS_KEY']), 'provider-settings');
         $settings = app(SettingRepository::class);
@@ -250,7 +285,7 @@ try {
 
     $owner = $argv[3] ?? '';
     requireObservation($mode === 'enable' && in_array($owner, ['stock-php', 'rust'], true), 'owner');
-    $instance = Instance::query()->sole();
+    $instance = Instance::query()->where('name', 'shop')->sole();
     $routePath = 'instances/'.$instance->id.'/analytics';
     $application = 'https://shop.fixture.test/proof.txt';
     $tracking = 'https://analytics.shop.fixture.test';
