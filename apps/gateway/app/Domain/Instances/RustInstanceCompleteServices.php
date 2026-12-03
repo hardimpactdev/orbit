@@ -41,6 +41,10 @@ final readonly class RustInstanceCompleteServices
 
     private const int InventoryLimit = 192;
 
+    private const int ObservationSeconds = 15;
+
+    private const int FreshnessSeconds = 2;
+
     public function __construct(private RustReceiptPlan $receipts) {}
 
     /** @param array<string, mixed> $result */
@@ -71,15 +75,20 @@ final readonly class RustInstanceCompleteServices
         } catch (ResourceOperationException) {
             return $this->refused('captured-services');
         }
-        $deadline = hrtime(true) / 1e9 + 5;
+        $deadline = hrtime(true) / 1e9 + self::ObservationSeconds;
         try {
             $steps = $this->observe($runtime, $plan, $deadline);
         } catch (InvalidArgumentException|RuntimeException) {
             return $this->refused('observation-unavailable');
         }
 
-        return $steps === null ? null : new PreparedCompleteServices(
-            $create->id, $runtime->id, $runtime->node_id, $instance->id, $caller, $deadline, $plan, $steps,
+        $verified = hrtime(true) / 1e9;
+        if ($steps === null || $verified >= $deadline) {
+            return null;
+        }
+
+        return new PreparedCompleteServices(
+            $create->id, $runtime->id, $runtime->node_id, $instance->id, $caller, $verified + self::FreshnessSeconds, $plan, $steps,
         );
     }
 
