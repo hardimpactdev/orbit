@@ -230,10 +230,12 @@ pub fn unit_read(system: &impl System, input: &Value) -> Result<String, Failure>
         Some(_) => return Err(invalid("stability: true, on the host without runtime")),
     };
     let input: ReadInput = parse(&input)?;
-    if !(crate::unit_once::plain(&input.unit)
-        || input.template && crate::unit_once::concrete_service(&input.unit))
-        || !(MIN_CALL_MS..=MAX_CALL_MS).contains(&input.budget_ms)
-    {
+    let valid_name = if input.template {
+        !runtime && !input.processes && crate::unit_once::template_instance(&input.unit)
+    } else {
+        crate::unit_once::plain(&input.unit)
+    };
+    if !valid_name || !(MIN_CALL_MS..=MAX_CALL_MS).contains(&input.budget_ms) {
         return Err(invalid("unit"));
     }
     if input.diagnostics && (at.is_none() || !input.unit.ends_with(".service") || input.processes || runtime) {

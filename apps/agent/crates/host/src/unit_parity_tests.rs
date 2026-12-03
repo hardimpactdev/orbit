@@ -290,7 +290,7 @@ fn read_refuses_names_and_budgets_outside_their_shape_before_any_call() {
         json!({"unit": "worker@1.service", "budget_ms": 20_000}),
         json!({"unit": "worker@.service", "budget_ms": 20_000, "template": true}),
         json!({"unit": "worker@1.service", "budget_ms": 20_000, "template": true, "runtime": true}),
-        json!({"unit": "worker@1.service", "budget_ms": 20_000, "template": true, "at": {"instance": {"project": "default", "name": "guest"}}}),
+        json!({"unit": "worker@.service", "budget_ms": 20_000, "template": true, "at": {"instance": {"project": "default", "name": "guest"}}}),
         json!({"unit": "-x.service", "budget_ms": 20_000}),
         json!({"unit": UNIT, "budget_ms": 999}),
         json!({"unit": UNIT, "budget_ms": 300_001}),

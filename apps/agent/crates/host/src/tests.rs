@@ -3182,7 +3182,6 @@ fn apt_candidates_install_refuses_apt_errors_and_a_success_below_the_floor() {
 }
 
 #[test]
-#[test]
 fn config_apply_guarded_link_restores_with_the_configuration_and_replays() {
     let mut fake = Fake::new();
     lock_folder(&fake);

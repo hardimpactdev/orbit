@@ -13,6 +13,7 @@ use crate::{manager_ensure, strings, unit_read, unit_restart, unit_signal, Attem
 const UNIT: &str = "tunnel.service";
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
 const QUERY: &str = "/1.0/instances/copy-1/state?project=copies";
+const LOCAL_QUERY: &str = "local:/1.0/instances/copy-1/state?project=copies";
 const RESTART_SHOW: &[&str] = &[
     "show",
     "--property=LoadState,ActiveState,InvocationID,ActiveEnterTimestampMonotonic,MainPID",
@@ -108,7 +109,9 @@ impl Guest {
             stdout: Vec::new(),
             stderr: message.as_bytes().to_vec(),
         };
-        if argv == strings(&["/usr/bin/incus", "query", QUERY]) {
+        if argv == strings(&["/usr/bin/incus", "query", QUERY])
+            || argv == strings(&["/usr/bin/incus", "query", LOCAL_QUERY])
+        {
             if let Some(body) = *self.body.borrow() {
                 return done(body.to_owned());
             }
@@ -117,7 +120,7 @@ impl Guest {
                 None => error(1, "Error: Failed to fetch instance \"copy-1\" in project \"copies\": Instance not found"),
             };
         }
-        let prefix = strings(&[
+        let mut prefix = strings(&[
             "/usr/bin/incus",
             "--project",
             "copies",
@@ -129,6 +132,9 @@ impl Guest {
             "-i",
             "/usr/bin/timeout",
         ]);
+        if argv.get(5).is_some_and(|target| target == "local:copy-1") {
+            prefix[5] = "local:copy-1".into();
+        }
         let inner = if argv.starts_with(&prefix) {
             if argv.get(prefix.len()) != Some(&crate::at::seconds(limit)) {
                 return error(2, "the bound inside is not the call's limit");
@@ -194,8 +200,8 @@ fn forced_manager_reload_targets_only_the_running_guest() {
     assert_eq!(
         system.argvs(),
         [
-            strings(&["/usr/bin/incus", "query", QUERY]),
-            strings(&["/usr/bin/incus", "--project", "copies", "exec", "--disable-stdin", "copy-1",
+            strings(&["/usr/bin/incus", "query", LOCAL_QUERY]),
+            strings(&["/usr/bin/incus", "--project", "copies", "exec", "--disable-stdin", "local:copy-1",
                 "--", "/usr/bin/env", "-i", "/usr/bin/timeout", &crate::at::seconds(Duration::from_secs(5)),
                 SYSTEMCTL, "daemon-reload"]),
         ]
@@ -209,7 +215,7 @@ fn manager_refuses_a_stopped_guest_or_an_implicit_guest_reload() {
     let mut input = json!({"reloaded": true, "force": true, "budget_ms": 5000,
         "at": {"instance": {"project": "copies", "name": "copy-1"}}});
     assert_eq!(manager_ensure(&system, &input).unwrap_err().code, "manager.ensure_failed");
-    assert_eq!(system.argvs(), [strings(&["/usr/bin/incus", "query", QUERY])]);
+    assert_eq!(system.argvs(), [strings(&["/usr/bin/incus", "query", LOCAL_QUERY])]);
     system.calls.borrow_mut().clear();
     input.as_object_mut().unwrap().remove("force");
     assert_eq!(manager_ensure(&system, &input).unwrap_err().code, "host.input_invalid");

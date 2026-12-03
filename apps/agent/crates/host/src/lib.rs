@@ -1019,7 +1019,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "conn.guest_session.issue", &["conn.guest_session.verify"]),
         (5, "ca.trust.ensure", &["ca.trust.ensure_guest_bundle", "ca.trust.ensure_guest_nss"]),
         (5, "file.ensure", &["file.ensure.link_at", "file.ensure.private_at"]),
-        (5, "file.read", &["file.read_entries", "file.read_entries_at"]),
+        (5, "file.read", &["file.read_entries_at"]),
         (5, "file.stat", &["file.stat.guest_revision"]),
         (5, "file.stat", &["file.stat.guest_permissions"]),
         (5, "file.stat", &["file.stat.guest_metadata"]),

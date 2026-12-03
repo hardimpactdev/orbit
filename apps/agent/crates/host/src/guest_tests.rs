@@ -868,6 +868,8 @@ fn stopped_guest_links_and_inventory_use_only_file_api() {
     assert_eq!(crate::file_ensure(&guest, &input), Ok(1));
 
     let read = |path, entries: Value| {
+        let mut entries = entries;
+        entries["allow_stopped"] = json!(true);
         let input = json!({"at":at(),"path":path,"entries":entries});
         serde_json::to_value(crate::file_read(&guest, &input).expect("inventory")).expect("json")
     };
