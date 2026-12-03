@@ -191,11 +191,11 @@ try {
     verify($replace->status() === 202 && is_int($replaceId), 'ordinary-replace-admission');
     $settledReplace = awaitOperation($base, $replaceId, $owner === 'rust');
     [$items, $trash] = $observe();
+    verify($settledReplace->json('data.status') === 'succeeded', 'trashed-replacement-terminal');
+    verify(count($items) === 1 && $trash === [], 'trashed-replacement-inventory');
     $ledger = VaultItem::query()->sole();
     $replacementId = $ledger->cipher_id;
-    verify($settledReplace->json('data.status') === 'succeeded' && $ledger->source === $marker
-        && $replacementId !== $currentId && count($items) === 1 && $items[0]['id'] === $replacementId
-        && $trash === [] && array_column($items[0]['fields'], 'value', 'name')['password'] === $rotation,
+    verify($ledger->source === $marker && $replacementId !== $currentId && $items[0]['id'] === $replacementId && array_column($items[0]['fields'], 'value', 'name')['password'] === $rotation,
         'trashed-recorded-cipher-replaced');
 
     $revision = $ledger->revision_date;

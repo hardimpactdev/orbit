@@ -76,6 +76,11 @@ if [[ $owner == rust ]]; then
 #!/usr/bin/env bash
 set -eu
 base=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+case "${1:-}" in
+    --version|config|login|unlock|status|list|sync|create|edit|delete|logout)
+        printf '%s\n' "$1" >>"$base/bw-fixture-phases.log"
+        ;;
+esac
 if [[ ${1:-} == create && ${2:-} == item && -f $base/refuse-cipher-create ]]; then
     rm -- "$base/refuse-cipher-create"
     touch "$base/cipher-create-refused"
