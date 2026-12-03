@@ -1,20 +1,20 @@
 //! Typed, Node-bound observations from Gateway extension site sources.
 use std::{net::Ipv4Addr, process::Stdio, time::Duration};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt as _;
 
 use super::{CaddyListener, CaddySite};
 use crate::route_engine::invalid;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Contributions {
     node_id: i64,
     sites: Vec<Site>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Site {
     source: String,
@@ -28,7 +28,7 @@ struct Site {
     client: Option<Ipv4Addr>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Listener {
     Public,
@@ -38,13 +38,23 @@ enum Listener {
     Bridge,
 }
 
+pub(crate) const MAX_BYTES: usize = 1_048_576;
+
 impl Contributions {
     pub fn from_provider(node: i64, data: &[u8]) -> laravel::Result<Self> {
-        let reply: Self =
-            serde_json::from_slice(data).map_err(|_| invalid("caddy.contributions_unavailable"))?;
+        let unavailable = || invalid("caddy.contributions_unavailable");
+        if data.len() > MAX_BYTES {
+            return Err(unavailable());
+        }
+        let reply: Self = serde_json::from_slice(data).map_err(|_| unavailable())?;
+        reply.check_node(node)?;
+        Ok(reply)
+    }
+
+    pub(super) fn check_node(&self, node: i64) -> laravel::Result<()> {
         if node < 1
-            || reply.node_id != node
-            || reply.sites.iter().any(|site| {
+            || self.node_id != node
+            || self.sites.iter().any(|site| {
                 site.source.is_empty()
                     || site.source.contains(['\n', '\r', '\0'])
                     || site.name.is_empty()
@@ -55,7 +65,7 @@ impl Contributions {
         {
             return Err(invalid("caddy.contributions_unavailable"));
         }
-        Ok(reply)
+        Ok(())
     }
 
     /// The provider reads the Node's extension facts from the committed Gateway store.
@@ -76,8 +86,11 @@ impl Contributions {
         let stdout = child.stdout.take().ok_or_else(unavailable)?;
         let reply = tokio::time::timeout(Duration::from_secs(3), async {
             let mut reply = Vec::new();
-            stdout.take(1_048_577).read_to_end(&mut reply).await?;
-            if reply.len() > 1_048_576 || !child.wait().await?.success() {
+            stdout
+                .take(MAX_BYTES as u64 + 1)
+                .read_to_end(&mut reply)
+                .await?;
+            if reply.len() > MAX_BYTES || !child.wait().await?.success() {
                 return Err(std::io::Error::other("Caddy provider unavailable"));
             }
             Ok(reply)
