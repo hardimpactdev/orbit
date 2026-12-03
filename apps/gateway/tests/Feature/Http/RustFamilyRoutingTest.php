@@ -381,6 +381,22 @@ it('passes database query and import bodies through without narrowing the accept
     ['database_import', 'import', '{"file":"/home/orbit/sample.sql.gz"}'],
 ]);
 
+it('keeps excluded database writes in PHP while forwarding reads to Rust', function (): void {
+    config([
+        'orbit.rust_families' => 'database',
+        'orbit.rust_socket' => '/test/database.sock',
+        'orbit.rust_excluded_operations' => 'database.write',
+    ]);
+    $url = '/api/v1/database-connections/sample/query';
+    Http::fake(fn () => Http::response(['data' => ['kind' => 'database.read']], 202));
+
+    $this->postJson($url, ['sql' => 'INSERT INTO sample VALUES (1)', 'write' => true])->assertNotFound();
+    Http::assertNothingSent();
+
+    $this->postJson($url, ['sql' => 'SELECT 1'])->assertAccepted()->assertJsonPath('data.kind', 'database.read');
+    Http::assertSentCount(1);
+});
+
 it('routes only fresh Valkey on the approved Node to the server creation worker', function (): void {
     config([
         'orbit.rust_families' => 'database_server_create', 'orbit.rust_socket' => '/test/valkey.sock',

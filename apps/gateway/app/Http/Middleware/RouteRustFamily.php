@@ -68,9 +68,18 @@ final readonly class RouteRustFamily
     public static function publicBackend(Request $request): ?array
     {
         $route = $request->route();
-        $name = $route instanceof Route ? $route->getName() : null;
+        if (! $route instanceof Route) {
+            return null;
+        }
+
+        $name = $route->getName();
         $capability = $name === null ? null : (self::PUBLIC_OPERATIONS[$request->method()][$name] ?? null);
-        if ($capability === null || RustGatewayRouting::excludes($capability[1])) {
+        if ($capability === null) {
+            return null;
+        }
+
+        $kind = StartsOperation::forRoute($route)?->requestKind($request) ?? $capability[1];
+        if (RustGatewayRouting::excludes($kind)) {
             return null;
         }
 
