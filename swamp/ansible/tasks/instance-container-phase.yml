@@ -1267,7 +1267,8 @@
           else 'failed: ' ~ (workspace_repack.stderr | default('') | trim)[-400:] }}
   always:
     - name: Remove the bundle in the container
-      ansible.builtin.command: { argv: "{{ as_root + ['rm', '-f', '--', container_bundle] }}" }
+      when: (checkout_guest_ready.rc | default(1)) == 0
+      ansible.builtin.command: { argv: "{{ ['timeout', '-k', '1', '10'] + as_root + ['rm', '-f', '--', container_bundle] }}" }
       changed_when: false
 
 # A default's tree keeps no untracked file that Git does not ignore, so its seed is clean and a task copy's clean finds nothing: a

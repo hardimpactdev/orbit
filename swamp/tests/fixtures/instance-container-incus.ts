@@ -387,12 +387,15 @@ if (family === "list") {
   if (command[0] === "runuser") command = command.slice(command.indexOf("--") + 1);
   const commandTimeout = command[0] === "timeout" ? Number(command[1]) : null;
   if (command[0] === "timeout") command = command.slice(2);
-  if (command[0] === "/usr/bin/true" && state.checkout_probe_failures > 0) {
-    state.checkout_probe_failures--;
+  if (state.checkout_probe_failures > 0) {
+    if (command[0] === "/usr/bin/true") {
+      state.checkout_probe_failures--;
+    } else {
+      state.unready_guest_execs = (state.unready_guest_execs ?? 0) + 1;
+    }
     save();
     fail("Instance is not running");
   }
-  if (cwd === "/srv/workspace" && state.checkout_probe_failures > 0) fail("checkout raced guest readiness");
   // Who runs each call in the workspace, and what (ADR 0268: `agent` owns it).
   if (cwd === "/srv/workspace") {
     state.workspace_calls ??= [];
