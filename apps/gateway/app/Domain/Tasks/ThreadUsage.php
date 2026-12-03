@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Domain\Tasks;
 
 use App\Models\AgentThread;
+use DateTimeInterface;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -94,12 +95,15 @@ final readonly class ThreadUsage
         $cost = 0.0;
         $anyKnownCost = false;
         foreach ($members as $member) {
+            if (! self::hasSnapshotActivity($member)) {
+                continue;
+            }
             if ($member['cost_usd'] !== null) {
                 $anyKnownCost = true;
                 if ($cost !== null) {
                     $cost += $member['cost_usd'];
                 }
-            } elseif ($member['tokens'] > 0) {
+            } else {
                 $cost = null;
             }
         }
@@ -146,14 +150,36 @@ final readonly class ThreadUsage
     }
 
     /**
+     * Fills missing `cost_usd` on a snapshot (and its `by_model` entries) using the contributed {@see ModelCostEstimator}s at `$at`.
+     * Keeps any provider-supplied cost, including 0, and leaves the snapshot untouched when no estimator is enabled.
+     *
+     * @param  Snapshot  $snapshot
+     * @return Snapshot
+     */
+    public static function estimate(array $snapshot, ?string $model, ModelCostEstimators $estimators, DateTimeInterface $at): array
+    {
+        if ($snapshot['cost_usd'] !== null) {
+            return $snapshot;
+        }
+
+        return $estimators->estimateSnapshot($snapshot, $model, $at);
+    }
+
+    /**
      * The columns a copy turn's `usage` sets on its thread. A family snapshot carries its family `revision` and applies only when that
-     * revision is not lower than the thread's stored one. A legacy usage of five cache-exclusive counts, from an older worker, sets those
-     * five. Anything else sets nothing.
+     * revision is strictly higher than the thread's stored one (so an equal revision never reprices). A legacy usage of five
+     * cache-exclusive counts, from an older worker, sets those five. Anything else sets nothing.
      *
      * @return array<string, mixed>
      */
-    public static function turn(mixed $usage, ?int $storedRevision, ?string $storedRoot = null): array
-    {
+    public static function turn(
+        mixed $usage,
+        ?int $storedRevision,
+        ?string $storedRoot = null,
+        ?string $model = null,
+        ?ModelCostEstimators $estimators = null,
+        ?DateTimeInterface $at = null,
+    ): array {
         if ($storedRoot !== null) {
             return [];
         }
@@ -161,22 +187,41 @@ final readonly class ThreadUsage
             $revision = $usage['revision'];
             $snapshot = self::snapshot($usage);
 
-            return $snapshot === null || ! self::isCount($revision) || ! self::applies($storedRevision, $revision)
-                ? [] : [...self::columns($snapshot), 'usage_revision' => $revision];
-        }
-        if ($storedRevision !== null || ! is_array($usage) || array_diff_key($usage, array_flip(self::Required)) !== []) {
-            return [];
-        }
-        $metrics = [];
-        foreach (self::Required as $column) {
-            $count = $usage[$column] ?? null;
-            if (! self::isCount($count)) {
+            if ($snapshot === null || ! self::isCount($revision) || ($storedRevision !== null && $revision <= $storedRevision)) {
                 return [];
             }
-            $metrics[$column] = $count;
+            if ($estimators !== null && $at !== null) {
+                $snapshot = self::estimate($snapshot, $model, $estimators, $at);
+            }
+
+            return [...self::columns($snapshot), 'usage_revision' => $revision];
+        }
+        if ($storedRevision !== null || ! is_array($usage)) {
+            return [];
+        }
+        // Five legacy cache-exclusive counts from an older worker (exact five keys).
+        if (array_diff_key($usage, array_flip(self::Required)) === []) {
+            $metrics = [];
+            foreach (self::Required as $column) {
+                $count = $usage[$column] ?? null;
+                if (! self::isCount($count)) {
+                    return [];
+                }
+                $metrics[$column] = $count;
+            }
+
+            return $metrics;
+        }
+        // An unrevisioned rich copy-turn snapshot applies only on an unversioned thread (never displacing a versioned Conn family).
+        $snapshot = self::snapshot($usage);
+        if ($snapshot === null) {
+            return [];
+        }
+        if ($estimators !== null && $at !== null) {
+            $snapshot = self::estimate($snapshot, $model, $estimators, $at);
         }
 
-        return $metrics;
+        return self::columns($snapshot);
     }
 
     /** A usage of a revision applies over a stored revision that is not higher; a thread without one takes any. */
@@ -357,15 +402,19 @@ final readonly class ThreadUsage
      */
     private static function addModel(?array $sum, array $entry): array
     {
+        $entryActive = self::hasModelActivity($entry);
+        $entryCost = $entryActive ? $entry['cost_usd'] : null;
         if ($sum === null) {
-            return $entry;
+            return [...$entry, 'cost_usd' => $entryCost];
         }
-        $sumCostUnknown = $sum['cost_usd'] === null && self::hasModelUsage($sum);
-        $entryCostUnknown = $entry['cost_usd'] === null && self::hasModelUsage($entry);
-        if ($sumCostUnknown || $entryCostUnknown || ($sum['cost_usd'] === null && $entry['cost_usd'] === null)) {
+        $sumActive = self::hasModelActivity($sum);
+        $sumCost = $sumActive ? $sum['cost_usd'] : null;
+        $sumCostUnknown = $sumActive && $sumCost === null;
+        $entryCostUnknown = $entryActive && $entryCost === null;
+        if ($sumCostUnknown || $entryCostUnknown || ($sumCost === null && $entryCost === null)) {
             $cost = null;
         } else {
-            $cost = ($sum['cost_usd'] ?? 0.0) + ($entry['cost_usd'] ?? 0.0);
+            $cost = ($sumCost ?? 0.0) + ($entryCost ?? 0.0);
         }
         foreach (self::ModelCounts as $key) {
             if ($key === 'peak_context_tokens') {
@@ -379,10 +428,35 @@ final readonly class ThreadUsage
         return $sum;
     }
 
-    /** @param  ModelUsage  $entry */
-    private static function hasModelUsage(array $entry): bool
+    /** @param  Snapshot  $snapshot */
+    public static function hasSnapshotActivity(array $snapshot): bool
     {
-        foreach (['tokens', 'input_tokens', 'cached_input_tokens', 'cache_creation_tokens', 'output_tokens', 'reasoning_tokens'] as $key) {
+        if ($snapshot['tokens'] > 0
+            || $snapshot['input_tokens'] > 0
+            || $snapshot['cached_input_tokens'] > 0
+            || ($snapshot['cache_creation_tokens'] ?? 0) > 0
+            || $snapshot['output_tokens'] > 0
+            || ($snapshot['reasoning_tokens'] ?? 0) > 0
+            || $snapshot['model_calls'] > 0
+            || ($snapshot['tool_uses'] ?? 0) > 0
+            || ($snapshot['turn_count'] ?? 0) > 0) {
+            return true;
+        }
+        if ($snapshot['by_model'] !== null) {
+            foreach ($snapshot['by_model'] as $entry) {
+                if (self::hasModelActivity($entry)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /** @param  ModelUsage  $entry */
+    public static function hasModelActivity(array $entry): bool
+    {
+        foreach (['tokens', 'input_tokens', 'cached_input_tokens', 'cache_creation_tokens', 'output_tokens', 'reasoning_tokens', 'model_calls', 'tool_uses', 'turn_count'] as $key) {
             if (($entry[$key] ?? 0) > 0) {
                 return true;
             }

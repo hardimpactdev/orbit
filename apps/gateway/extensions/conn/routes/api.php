@@ -13,6 +13,7 @@ use Orbit\Extensions\Conn\Http\Controllers\ConnEnvironmentsController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnInstancesController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnLaunchesController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnManagedTargetsController;
+use Orbit\Extensions\Conn\Http\Controllers\ConnModelPricesController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnNodesController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnOperationsController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnPairingsController;
@@ -109,6 +110,8 @@ Route::middleware([
             Route::post('environments/{environment}/threads/{threadId}/usage', [ConnThreadUsageController::class, 'store'])->name('conn:thread:usage:record');
             Route::get('environments/{environment}/threads/{threadId}/usage', [ConnThreadUsageController::class, 'show'])->name('conn:thread:usage:show');
         });
+        Route::get('model-prices', [ConnModelPricesController::class, 'index'])->name('conn:model-price:list');
+        Route::post('model-prices', [ConnModelPricesController::class, 'store'])->name('conn:model-price:create');
         Route::get('environments/{environment}/pairings', [ConnPairingsController::class, 'index'])->name('conn:pairing:list');
         Route::get('environments/{environment}/pairings/{pairing}', [ConnPairingsController::class, 'show'])->whereNumber('pairing')->name('conn:pairing:show');
         Route::post('environments/{environment}/pairings', [ConnPairingsController::class, 'store'])->name('conn:pairing:create');

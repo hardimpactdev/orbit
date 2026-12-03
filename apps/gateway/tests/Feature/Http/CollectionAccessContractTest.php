@@ -103,6 +103,8 @@ function collection_access_policies(): array
         'fleet-global by design' => [
             // app/Actions/Activities/ListActivitiesAction.php:23; Activities require Gateway authority.
             'activity:list' => ServingNode::Gateway,
+            // extensions/conn/src/Http/Controllers/ConnModelPricesController.php; model list prices are fleet-wide and require Gateway authority.
+            'conn:model-price:list' => ServingNode::Gateway,
             // extensions/ai-router/src/Actions/ListAiRouterProvidersAction.php:24; provider configuration requires Gateway authority.
             'ai-router:provider:list' => ServingNode::Gateway,
             // extensions/ai-router/src/Actions/ListAiRouterModelsAction.php:26; model configuration requires Gateway authority.

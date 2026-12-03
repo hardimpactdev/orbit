@@ -395,7 +395,7 @@ Developers interact with a clone's T3 server directly through Conn; task copies 
 
 `operation-task-copy-turn` drives container T3 turns using `swamp/ansible/t3_copy_rpc.mjs`.
 
-The Gateway projects a turn's `usage` onto its agent thread through the shared thread usage mapper. A family snapshot applies only when its revision is not lower than the thread's, and five legacy counts still apply ([task:turn](/cli/task/turn), [Thread usage](/reference/conn#thread-usage)).
+The Gateway projects a turn's `usage` onto its agent thread through the shared thread usage mapper. A family snapshot applies only when its revision is strictly higher than the thread's (so equal-revision copy turns never reprice), and five legacy counts still apply on unversioned threads ([task:turn](/cli/task/turn), [Thread usage](/reference/conn#thread-usage)).
 
 #### Idle task copies
 

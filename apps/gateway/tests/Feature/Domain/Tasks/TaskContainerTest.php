@@ -3252,9 +3252,10 @@ describe('a turn of a group that owns a copy', function (): void {
             'tool_uses' => 9, 'turn_count' => 2, 'duration_ms' => 61000, 'cost_usd' => 1.5,
             'by_model' => ['claude-opus-5-5' => ['tokens' => 2300, 'input_tokens' => 2000, 'cached_input_tokens' => 1500, 'output_tokens' => 300]]];
 
-        // On a legacy (unversioned) thread, a rich payload missing revision changes nothing, while a 5-field payload sets those five counts.
+        // On an unversioned thread, an unrevisioned rich copy-turn snapshot applies with cache-exclusive input and leaves usage_revision null,
+        // and a 5-field legacy payload still sets those five counts.
         copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => Arr::except($rich, ['revision'])]);
-        expect($thread()->tokens)->toBeNull();
+        expect($thread()->tokens)->toBe(2300)->and($thread()->input_tokens)->toBe(500)->and($thread()->usage_revision)->toBeNull();
         copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'),
             'usage' => ['tokens' => 2400, 'input_tokens' => 550, 'cached_input_tokens' => 1500, 'output_tokens' => 350, 'model_calls' => 7]]);
         expect(Arr::only($thread()->toArray(), $columns))->toMatchArray(['tokens' => 2400, 'input_tokens' => 550, 'cached_input_tokens' => 1500,
@@ -3267,23 +3268,75 @@ describe('a turn of a group that owns a copy', function (): void {
         expect(Arr::only($thread()->toArray(), $columns))->toEqual($stored)
             ->and($thread()->by_model['claude-opus-5-5'] ?? null)->toMatchArray(['input_tokens' => 500, 'cached_input_tokens' => 1500]);
 
-        // A lower family revision, a Conn push's total already newer, changes nothing; an equal one applies.
+        // A lower or equal family revision leaves the stored usage and frozen cost untouched.
         copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => [...$rich, 'revision' => 4, 'tokens' => 99, 'output_tokens' => 1]]);
         expect(Arr::only($thread()->toArray(), $columns))->toEqual($stored);
         copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => [...$rich, 'cost_usd' => null]]);
-        expect($thread()->cost_usd)->toBeNull();
+        expect($thread()->cost_usd)->toBe(1.5);
 
-        // An unrevisioned 5-field payload cannot displace a versioned family.
+        // An unrevisioned 5-field payload or unrevisioned rich copy-turn snapshot cannot displace a versioned family.
+        copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => [...Arr::except($rich, ['revision']), 'tokens' => 300, 'cost_usd' => null]]);
         copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'),
             'usage' => ['tokens' => 2400, 'input_tokens' => 550, 'cached_input_tokens' => 1500, 'output_tokens' => 350, 'model_calls' => 7]]);
         expect(Arr::only($thread()->toArray(), $columns))->toMatchArray(['tokens' => 2300, 'input_tokens' => 500, 'cached_input_tokens' => 1500,
-            'output_tokens' => 300, 'model_calls' => 6, 'reasoning_tokens' => 40, 'usage_revision' => 5]);
+            'output_tokens' => 300, 'model_calls' => 6, 'reasoning_tokens' => 40, 'cost_usd' => 1.5, 'usage_revision' => 5]);
 
         // A family snapshot whose cached input exceeds its input, or without a revision count, changes nothing.
         foreach ([[...$rich, 'revision' => 9, 'cached_input_tokens' => 2001], [...$rich, 'revision' => '9']] as $usage) {
             copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => $usage]);
             expect($thread()->tokens)->toBe(2300);
         }
+
+        // A higher revision without a provider cost gets an API-equivalent estimate through the ModelCostEstimator plug-in when conn is enabled.
+        app(ExtensionStore::class)->set('conn', true);
+        $estimatedUsage = [
+            'revision' => 6,
+            'status' => 'completed',
+            'tokens' => 1100,
+            'input_tokens' => 1000,
+            'cached_input_tokens' => 600,
+            'cache_creation_tokens' => 100,
+            'output_tokens' => 100,
+            'model_calls' => 2,
+            'cost_usd' => null,
+            'by_model' => [
+                'claude-opus-5-5' => [
+                    'tokens' => 1100,
+                    'input_tokens' => 1000,
+                    'cached_input_tokens' => 600,
+                    'cache_creation_tokens' => 100,
+                    'output_tokens' => 100,
+                    'model_calls' => 2,
+                    'cost_usd' => null,
+                ],
+            ],
+        ];
+        copyTurnEnded(copyTurn($group), 'succeeded', [...copyTurnDone('mcp:66105c2c'), 'usage' => $estimatedUsage]);
+        expect($thread()->cost_usd)->toEqualWithDelta(0.003820, 1e-9)
+            ->and($thread()->usage_revision)->toBe(6);
+
+        // An unpriced reported model from an unrecognized provider instance yields null (never bills the stored Opus model).
+        copyTurnEnded(copyTurn($group), 'succeeded', [
+            ...copyTurnDone('mcp:66105c2c'),
+            'provider_instance' => 'unknown-provider',
+            'model' => 'unpriced-custom-model',
+            'usage' => [...$estimatedUsage, 'revision' => 7, 'by_model' => null],
+        ]);
+        expect($thread()->cost_usd)->toBeNull()
+            ->and($thread()->usage_revision)->toBe(7);
+
+        // With conn disabled, a higher revision without a provider cost stays null even if by_model carries a provider cost.
+        app(ExtensionStore::class)->set('conn', false);
+        copyTurnEnded(copyTurn($group), 'succeeded', [
+            ...copyTurnDone('mcp:66105c2c'),
+            'usage' => [
+                ...$estimatedUsage,
+                'revision' => 8,
+                'by_model' => ['claude-opus-5-5' => [...$estimatedUsage['by_model']['claude-opus-5-5'], 'cost_usd' => 2.0]],
+            ],
+        ]);
+        expect($thread()->cost_usd)->toBeNull()
+            ->and($thread()->usage_revision)->toBe(8);
     });
 
     it('preserves by_model object shape and rejects lists on copy turns', function (): void {
