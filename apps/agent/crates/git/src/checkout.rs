@@ -255,7 +255,7 @@ fn rename_guarded(
         return Err(invalid("guarded rename is a guest branch order of its own"));
     }
     let destination = branch(input.branch.as_deref().ok_or_else(|| invalid("branch is required"))?)?;
-    let system = system.targeted(input.at.as_ref(), Some(45_000))?;
+    let system = system.targeted(input.at.as_ref(), Some(10_000))?;
     require_repository(&system, CODE, tree, crate::Kind::WorkTree)?;
     crate::ref_move::invoke(&system, tree, destination, intent)
 }

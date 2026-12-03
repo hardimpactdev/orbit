@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+# Verify one signed guarded checkout through the installed binary and a disposable guest.
+set -euo pipefail
+umask 077
+artifact=${1:?Provide the tracked orbit-agent build}
+test -x "$artifact"
+exec 9>/run/lock/mig-instance-fleet-proof.lock
+flock -w 60 9
+df -P / /srv/inner-pool | awk 'NR > 1 {sub(/%/,"",$5); if ($5 >= 75) exit 1}'
+node() { incus exec nested-app-dev -- "$@"; }
+node df -P / | awk 'NR == 2 {sub(/%/,"",$5); if ($5 >= 75) exit 1}'
+base=$(node mktemp -d /var/tmp/mig-finalize-carrier-XXXXXXXX)
+[[ $base =~ ^/var/tmp/mig-finalize-carrier-[A-Za-z0-9]{8}$ ]]
+retire() {
+    local status=$?
+    trap - EXIT
+    if ! node python3 -c 'from shutil import rmtree; import sys; rmtree(sys.argv[1])' "$base"; then status=1; fi
+    if ! node test ! -e "$base"; then status=1; fi
+    exit "$status"
+}
+trap retire EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+node chmod 0711 "$base"
+node sh -ec 'cat > "$1/orbit-agent"; chmod 755 "$1/orbit-agent"' _ "$base" < "$artifact"
+test "$(sha256sum < "$artifact")" = "$(node sha256sum -- "$base/orbit-agent" | awk '{print $1"  -"}')"
+node sh -ec 'cat > "$1/check"; chmod 700 "$1/check"' _ "$base" <<'GUEST_CARRIER'
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+base=$1
+export LC_ALL=C
+export HOME=$base
+project=orbit-instances
+guest="finalize-carrier-${base##*-}"
+guest=${guest,,}
+executor=
+created=
+ctl() { /usr/bin/incus --force-local --project "$project" "$@"; }
+inspect() { /usr/bin/incus --force-local query "/1.0/instances/$guest?project=$project"; }
+cleanup() {
+    local status=$?
+    trap - EXIT
+    if [[ -n $executor ]]; then
+        kill "$executor" 2>/dev/null || true
+        wait "$executor" 2>/dev/null || true
+    fi
+    if [[ -n $created ]]; then
+        ctl delete --force "$guest" >/dev/null || status=1
+        if ctl info "$guest" >/dev/null 2>&1; then status=1; fi
+    fi
+    if (( status == 0 )); then
+        printf '%s\n' '{"signed_rename":true,"replay_unchanged":true,"stale_commit_refused":true,"mount_removed":true,"leftovers":0}'
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+if ctl info "$guest" >/dev/null 2>&1; then exit 1; fi
+ctl init orbit-instance "$guest" -c security.idmap.isolated=true >/dev/null
+created=yes
+ctl start "$guest"
+commit=
+for attempt in {1..20}; do
+    if ctl exec "$guest" -- /usr/bin/getent passwd agent >/dev/null; then break; fi
+    sleep 1
+done
+readarray -t ids < <(ctl exec "$guest" -- /usr/bin/id agent | sed -E 's/^uid=([0-9]+)\([^)]*\) gid=([0-9]+)\([^)]*\).*/\1\n\2/')
+[[ ${#ids[@]} == 2 && ${ids[0]} =~ ^[1-9][0-9]*$ && ${ids[1]} =~ ^[1-9][0-9]*$ ]]
+workspace=/home/agent/carrier-worktree
+git_guest() {
+    ctl exec "$guest" --user "${ids[0]}" --group "${ids[1]}" --env HOME=/home/agent -- /usr/bin/git -C "$workspace" "$@"
+}
+ctl exec "$guest" --user "${ids[0]}" --group "${ids[1]}" -- /usr/bin/mkdir "$workspace"
+git_guest init --ref-format=files -b draft >/dev/null
+git_guest config user.name "Carrier Fixture"
+git_guest config user.email "fixture@example.invalid"
+git_guest commit --allow-empty -m seed >/dev/null
+commit=$(git_guest rev-parse HEAD)
+uuid=$(inspect | python3 -c 'import json, sys; print(json.load(sys.stdin)["config"]["volatile.uuid"])')
+
+# The executor configuration, state, socket and relay account live only in this mount namespace.
+mkdir -p "$base/etc/executor" "$base/state/executor" "$base/run"
+cp /etc/passwd "$base/passwd"
+cp /etc/group "$base/group"
+if ! getent passwd orbit-executor-relay >/dev/null; then
+    ! getent passwd 29581
+    ! getent group 29581
+    printf '%s\n' 'orbit-executor-relay:x:29581:29581::/nonexistent:/usr/sbin/nologin' >> "$base/passwd"
+    printf '%s\n' 'orbit-executor-relay:x:29581:' >> "$base/group"
+fi
+chmod 644 "$base/passwd" "$base/group"
+chmod 0755 "$base/run"
+mount --bind "$base/passwd" /etc/passwd
+mount --bind "$base/group" /etc/group
+mount --bind "$base/etc" /etc/orbit
+mount --bind "$base/state" /var/lib/orbit
+mount --bind "$base/run" /run
+
+openssl genpkey -algorithm ED25519 -out "$base/key" 2>/dev/null
+openssl pkey -in "$base/key" -pubout -outform DER 2>/dev/null | tail -c 32 | base64 -w0 > /etc/orbit/executor/gateway.pub
+printf '%s\n' git > /etc/orbit/executor/enabled
+printf '%s\n' 7 > /etc/orbit/executor/node
+printf '%s\n' 16 > /etc/orbit/executor/restore-threads
+"$base/orbit-agent" execute serve >"$base/executor.log" 2>&1 &
+executor=$!
+for attempt in {1..40}; do
+    if [[ -S /run/orbit-executor.sock ]]; then break; fi
+    if ! kill -0 "$executor" 2>/dev/null; then
+        sed -n '1,4p' "$base/executor.log" >&2
+        exit 1
+    fi
+    sleep 0.1
+done
+test -S /run/orbit-executor.sock
+
+order() {
+    local operation=$1 source=$2 destination=$3 transaction=$4
+    local nonce expiry
+    nonce=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+    expiry=$(( $(date +%s%3N) + 7000 ))
+    python3 - "$operation" "$nonce" "$expiry" "$guest" "$project" "$uuid" "$workspace" \
+        "$source" "$destination" "$commit" "$transaction" > "$base/order" <<'ORDER'
+import json
+import sys
+op, nonce, expiry, guest, project, uuid, tree, source, destination, commit, transaction = sys.argv[1:]
+print(json.dumps({
+    "operation": op, "action": "git.checkout", "node": "7", "target": "7",
+    "nonce": nonce, "expires_ms": int(expiry),
+    "input": {
+        "worktree": tree, "branch": destination,
+        "at": {"instance": {"project": project, "name": guest}, "user": "agent"},
+        "guarded_rename": {"source": source, "expected_commit": commit, "instance_uuid": uuid, "transaction": transaction},
+    },
+}))
+ORDER
+    openssl pkeyutl -rawin -sign -inkey "$base/key" -in "$base/order" > "$base/signature"
+    { base64 -w0 < "$base/order"; printf .; base64 -w0 < "$base/signature"; printf '\n'; } |
+        runuser -u orbit-executor-relay -- "$base/orbit-agent" execute relay > "$base/receipt"
+}
+detached() {
+    local device="git-guarded-$1"
+    inspect | python3 -c '
+import json, sys
+instance = json.load(sys.stdin)
+assert all(sys.argv[1] not in instance[key] for key in ["devices", "expanded_devices"])
+' "$device"
+    ctl exec "$guest" -- /usr/bin/test ! -e "/run/$device"
+}
+
+check_receipt() {
+    python3 - "$base/receipt" "$commit" "$1" <<'RECEIPT'
+import json
+import sys
+path, commit, expected = sys.argv[1:]
+with open(path) as file:
+    lines = [json.loads(line) for line in file]
+    receipt = lines[-1]
+status, code = receipt.get("status"), receipt.get("code")
+if expected == "failed":
+    assert (status, code) == ("failed", "git.checkout_refused"), (status, code)
+else:
+    assert status == "output", (status, code, receipt.get("reason"))
+    assert json.loads(receipt["stdout"]) == {"branch": "final", "head": commit, "changes": int(expected)}
+RECEIPT
+}
+
+transaction=$(< /proc/sys/kernel/random/uuid)
+printf '%s\n' 'Checking signed guest rename.' >&2
+order finalize-carrier-first draft final "$transaction"
+if ! check_receipt 1; then
+    sed -n '1,8p' "$base/executor.log" >&2
+    exit 1
+fi
+[[ $(git_guest symbolic-ref --short HEAD) == final && $(git_guest rev-parse HEAD) == "$commit" ]]
+detached "$transaction"
+printf '%s\n' 'Checking completed transaction replay.' >&2
+order finalize-carrier-replay draft final "$transaction"
+check_receipt 0
+detached "$transaction"
+git_guest switch -c changed >/dev/null 2>&1
+git_guest commit --allow-empty -m later >/dev/null
+new_commit=$(git_guest rev-parse HEAD)
+new_transaction=$(< /proc/sys/kernel/random/uuid)
+printf '%s\n' 'Checking stale commit rejection.' >&2
+order finalize-carrier-stale changed unused "$new_transaction"
+check_receipt failed
+[[ $(git_guest symbolic-ref --short HEAD) == changed && $(git_guest rev-parse HEAD) == "$new_commit" ]]
+detached "$new_transaction"
+GUEST_CARRIER
+node unshare --mount --propagation private -- "$base/check" "$base"

@@ -33,9 +33,10 @@ final readonly class RustInstanceFinalize
         $branch = ValidatedData::object($input['branch']);
         $runtime = ValidatedData::object($input['container']);
         $machine = ValidatedData::object($input['machine_name']);
+        $instance = ValidatedData::integer($input['instance_id']);
         if (($branch['mode'] ?? null) !== 'rename'
             || ($runtime['project'] ?? null) !== 'orbit-instances'
-            || ($runtime['name'] ?? null) !== 'instance-'.$input['instance_id']
+            || ($runtime['name'] ?? null) !== 'instance-'.$instance
             || ! $this->receipts->available(InstanceFinalize::Kind, $node, self::Actions, self::Features)) {
             return null;
         }
@@ -48,13 +49,14 @@ final readonly class RustInstanceFinalize
             'guest' => ['incus.instance.read', [...$container, 'timeout_seconds' => 3]],
             'hosts' => ['file.read', [...$hostsRead, 'content' => ['offset' => 0, 'length' => 32768]]],
         ]);
+        $guestConfig = ValidatedData::object($facts['guest']['config'] ?? []);
         if ($facts === null || ($facts['checkout']['state'] ?? null) !== 'present'
             || ($facts['checkout']['branch_exists'] ?? false) !== true
             || ($facts['checkout']['branch'] ?? null) !== $branch['from']
             || ($facts['checkout']['toplevel'] ?? null) !== $runtime['workspace']
             || ! is_string($commit = $facts['checkout']['head'] ?? null) || preg_match('/^[a-f0-9]{40}$/D', $commit) !== 1
             || ($facts['guest']['status'] ?? null) !== 'Running'
-            || ! is_string($uuid = ($facts['guest']['config']['volatile.uuid'] ?? null))
+            || ! is_string($uuid = ($guestConfig['volatile.uuid'] ?? null))
             || ! Str::isUuid($uuid)
             || ($facts['hosts']['type'] ?? null) !== 'file'
             || ! is_string($hostsHash = $facts['hosts']['sha256'] ?? null)

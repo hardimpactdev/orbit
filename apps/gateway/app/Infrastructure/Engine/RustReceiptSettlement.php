@@ -5,9 +5,9 @@ declare(strict_types=1);
 namespace App\Infrastructure\Engine;
 
 use App\Domain\Engine\EngineRun;
+use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Instances\InstanceFinalize;
 use App\Domain\Instances\RustInstanceFinalize;
-use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Nodes\NodeSettingsProjection;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationReceiptProjection;
