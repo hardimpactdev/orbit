@@ -70,7 +70,7 @@ pub use phpactor_index::{phpactor_index_ensure, PhpactorIndex};
 mod php_version;
 pub use php_version::{php_version_read, PhpVersion};
 mod vite_node;
-pub use vite_node::{vite_node_select, ViteNodeSelection};
+pub use vite_node::{vite_node_install, vite_node_select, ViteNodeSelection};
 mod wireguard;
 mod download;
 mod file;

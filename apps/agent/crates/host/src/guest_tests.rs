@@ -833,6 +833,36 @@ fn vite_node_select_uses_one_guest_working_directory_and_bounds_the_selection() 
 }
 
 #[test]
+fn vite_node_install_runs_only_for_an_absent_version_and_verifies_its_binary() {
+    fn command(guest: &Box, argv: &[String]) -> Result<Exit, String> {
+        assert!(argv.iter().any(|arg| arg == "--init-groups"));
+        let code = if argv.ends_with(&strings(&["/runtime/bin/vp", "env", "install", "24.1.0"])) {
+            if guest.invocation.get() == 0 {
+                guest.invocation.set(1);
+            }
+            0
+        } else {
+            assert!(argv.ends_with(&strings(&["/usr/bin/test", "-f", "/private/vite/js_runtime/node/24.1.0/bin/node"])));
+            i32::from(guest.invocation.get() != 1)
+        };
+        Ok(Exit { code: Some(code), stdout: Vec::new(), stderr: Vec::new() })
+    }
+
+    let mut guest = Box::new();
+    guest.command = Some(command);
+    guest.invocation.set(0);
+    let mut input = json!({"context": {"at": at(), "uid": 1000, "gid": 1001, "home": "/home/user", "store": "/private/vite",
+        "cache": "/private/cache", "directory": "/workspace/app", "vite": "/runtime/bin/vp"}, "version": "24.1.0"});
+    assert_eq!(crate::vite_node_install(&guest, &input).unwrap(), 1);
+    assert_eq!(crate::vite_node_install(&guest, &input).unwrap(), 0);
+    assert_eq!(guest.calls.borrow().iter().filter(|argv| argv.iter().any(|arg| arg == "install")).count(), 1);
+    guest.invocation.set(2);
+    assert_eq!(crate::vite_node_install(&guest, &input).unwrap_err().code, "vite.node_unavailable");
+    input["version"] = json!("--help");
+    assert_eq!(crate::vite_node_install(&guest, &input).unwrap_err().code, "host.input_invalid");
+}
+
+#[test]
 fn guest_file_read_lists_one_directory_and_never_follows_its_final_link() {
     let guest = Box::new();
     for name in ["a.php", "b.txt", "folder/nested.php"] {
