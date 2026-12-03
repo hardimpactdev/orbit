@@ -90,17 +90,14 @@ impl<'a> StoredCatalog<'a> {
         Self::capture_with_contributions(tx, node_id, config, contributions).await
     }
 
-    /// Capture stored facts after the listener obtains the Node's extension
-    /// observations from the private worker.
+    /// Use the Node-bound contributions fetched from the worker before opening the writer.
     pub async fn capture_with_contributions(
         tx: &mut AnyTransaction<'_>,
         node_id: i64,
         config: Config<'a>,
         contributions: Contributions,
     ) -> laravel::Result<Self> {
-        if !contributions.belongs_to(node_id) {
-            return Err(invalid("caddy.contributions_unavailable"));
-        }
+        contributions.check_node(node_id)?;
         let routes = super::catalog_routes::capture(tx, node_id).await?;
         let mut catalog = Self::from_sources(tx, node_id, config, contributions).await?;
         catalog.routes = routes;
