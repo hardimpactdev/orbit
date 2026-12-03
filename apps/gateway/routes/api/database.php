@@ -22,10 +22,10 @@ Route::middleware([
         ->name('database:show');
     Route::get('database-connections/{database_connection}/users', [DatabaseConnectionsController::class, 'users'])
         ->where('database_connection', '[a-z0-9]+(?:-[a-z0-9]+)*')
-        ->middleware(RouteRustFamily::class.':database_user')->name('database:user:list');
+        ->name('database:user:list');
     Route::post('database-connections/{database_connection}/users', [DatabaseConnectionsController::class, 'storeUser'])
         ->where('database_connection', '[a-z0-9]+(?:-[a-z0-9]+)*')
-        ->middleware(RouteRustFamily::class.':database_user_create')->name('database:user:create');
+        ->name('database:user:create');
     Route::patch('database-connections/{database_connection}', [DatabaseConnectionsController::class, 'update'])
         ->where('database_connection', '[a-z0-9]+(?:-[a-z0-9]+)*')
         ->middleware(RouteRustFamily::class.':database')->name('database:update');
@@ -40,7 +40,7 @@ Route::middleware([
         ->name('database:import');
     Route::get('database-connections/{database_connection}/tables', [DatabaseConnectionsController::class, 'tables'])
         ->where('database_connection', '[a-z0-9]+(?:-[a-z0-9]+)*')
-        ->middleware(RouteRustFamily::class.':database')->name('database:tables');
+        ->name('database:tables');
     Route::get('database-connections/{database_connection}/schema', [DatabaseConnectionsController::class, 'schema'])
         ->where('database_connection', '[a-z0-9]+(?:-[a-z0-9]+)*')
         ->name('database:schema');
@@ -57,8 +57,8 @@ Route::middleware([
         ->name('database:server:show');
     Route::patch('database-servers/{database_server}', [DatabaseServersController::class, 'update'])
         ->where('database_server', '[a-z0-9]+(?:-[a-z0-9]+)*')
-        ->middleware(RouteRustFamily::class.':database_server')->name('database:server:update');
+        ->name('database:server:update');
     Route::delete('database-servers/{database_server}', [DatabaseServersController::class, 'destroy'])
         ->where('database_server', '[a-z0-9]+(?:-[a-z0-9]+)*')
-        ->middleware(RouteRustFamily::class.':database_server')->name('database:server:destroy');
+        ->name('database:server:destroy');
 });

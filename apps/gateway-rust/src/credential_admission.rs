@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::activity_http::{self, Answer};
-use crate::families::database::{public_sql, user_create};
+use crate::families::database::{public_sql, server_close, user_create};
 
 pub(crate) const PATH: &str = "/engine/credential-admission";
 
@@ -43,11 +43,17 @@ pub(crate) enum Operation {
         connection: i64,
         input: public_sql::Sql,
     },
-    DatabaseUserCreate {
+
+    #[serde(rename = "database_user_create")]
+    UserCreate {
         slug: String,
         connection: i64,
         input: user_create::Input,
     },
+    #[serde(rename = "database_server_close")]
+    ServerClose { slug: String, server: i64 },
+    #[serde(rename = "database_server_destroy")]
+    ServerDestroy { slug: String, server: i64 },
 }
 
 pub(crate) async fn send(request: &Request) -> Option<Answer> {
@@ -135,7 +141,8 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 )
                 .await
             }
-            Operation::DatabaseUserCreate {
+
+            Operation::UserCreate {
                 slug,
                 connection,
                 input,
@@ -147,6 +154,26 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                     connection,
                     slug,
                     input,
+                )
+                .await
+            }
+            Operation::ServerClose { slug, server } => {
+                server_close::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    server,
+                    slug,
+                )
+                .await
+            }
+            Operation::ServerDestroy { slug, server } => {
+                server_close::destroy(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    server,
+                    slug,
                 )
                 .await
             }

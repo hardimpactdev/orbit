@@ -1,21 +1,23 @@
 """Check public admission and caller handling on a disposable PHP Gateway."""
 import json
+import os
+import signal
 import secrets
 import sqlite3
 import subprocess
 import sys
 import uuid
 
-base, dbpath = sys.argv[1:]
+base, stock, dbpath, listener_pid = sys.argv[1:]
 db = sqlite3.connect(dbpath)
 password = secrets.token_urlsafe(27)
 
 
-def request(path, data, key=None, peer="127.0.0.1"):
+def request(path, data, key=None, peer="127.0.0.1", endpoint=None, method="POST"):
     request_id = str(uuid.uuid4())
     cmd = ["curl", "-sS", "--noproxy", "*", "--interface", peer,
-           "--max-time", "12", "-H", "Content-Type: application/json", "-H", "Accept: application/json",
-           "-H", "X-Orbit-Request-Id: " + request_id, "-w", "\n%{http_code}", "--data-binary", "@-", base + path]
+           "--max-time", "12", "--request", method, "-H", "Content-Type: application/json", "-H", "Accept: application/json",
+           "-H", "X-Orbit-Request-Id: " + request_id, "-w", "\n%{http_code}", "--data-binary", "@-", (endpoint or base) + path]
     if key is not None:
         cmd.extend(["-H", "Idempotency-Key: " + key])
     raw, status = subprocess.check_output(cmd, input=json.dumps(data), text=True).rsplit("\n", 1)
@@ -70,5 +72,40 @@ assert db.execute("select count(*) from rust_firewall_starts").fetchone()[0] == 
 assert db.execute("select count(*) from database_execution_intents where instr(payload, ?) <> 0",
                   (password,)).fetchone()[0] == 0, "intent contained plaintext password"
 assert db.execute("select count(*) from activity_log where command='database:user:create' and status='succeeded'").fetchone()[0] == 3, "one Activity per accepted call"
+code, response, request_id = request("/api/v1/database-servers/proof-valkey", {"require_password": True},
+                                    "proof-close", method="PATCH")
+assert code == 202, f"server close admission returned {code} {response.get('error', {}).get('code')}"
+close_id = response["data"]["id"]
+closed = db.execute("select input from operations where id=? and kind='database_server.close'", (close_id,)).fetchone()
+assert closed and "intent_id" in json.loads(closed[0]), "server close intent"
+rows = db.execute("select status,properties from activity_log where request_id=? and command='database:server:update'",
+                  (request_id,)).fetchall()
+assert len(rows) == 1 and rows[0][0] == "succeeded" and json.loads(rows[0][1])["method"] == "PATCH", "server Activity"
+
+code, response, request_id = request("/api/v1/database-servers/proof-pgsql", {}, method="DELETE")
+assert code == 409 and response["error"]["code"] == "database.server_in_use", "server in use"
+code, response, request_id = request("/api/v1/database-servers/proof-unused", {}, method="DELETE")
+assert code == 202, f"server destroy admission returned {code} {response.get('error', {}).get('code')}"
+row = db.execute("select status,result from operations where id=? and kind='database_server.destroy'",
+                 (response["data"]["id"],)).fetchone()
+assert row and row[0] == "succeeded" and json.loads(row[1])["backend"] == "absent", "record-only destroy"
+assert not db.execute("select id from database_servers where slug='proof-unused'").fetchone()
+assert db.execute("select status from activity_log where request_id=? and command='database:server:destroy'",
+                  (request_id,)).fetchall() == [("succeeded",)], "server destroy Activity"
+
+os.kill(int(listener_pid), signal.SIGTERM)
+for _ in range(20):
+    code, response, id_ = request(route, payload, "proof-mysql")
+    if code == 503:
+        break
+    activity(id_, "succeeded")
+else:
+    raise AssertionError("Rust listener did not stop")
+assert response["error"]["code"] == "database_user.gateway_unavailable", "Rust outage error"
+activity(id_, "failed")
+code, response, id_ = request(route, payload, "proof-mysql", endpoint=stock)
+assert code == 202 and response["data"]["id"] == op, "PHP switchback replay"
+activity(id_, "succeeded")
+assert db.execute("select count(*) from operations").fetchone()[0] == 4, "switchback replay admitted another Operation"
 print(json.dumps({"verified": True, "http": 202, "mcp": 200, "replay": True, "denied_peers": 3,
-                  "validation": 422, "admitted": 2, "sealed": True, "activity": 7}))
+                  "validation": 422, "admitted": 2, "sealed": True, "rust_down": 503, "php_switchback_replay": True, "server_close_http": 202, "server_destroy_http": 202}))

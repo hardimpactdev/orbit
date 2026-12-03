@@ -40,4 +40,16 @@ foreach (['mysql' => 3307, 'pgsql' => 5433] as $driver => $port) {
     ]);
 }
 
+DatabaseServer::query()->create([
+    'slug' => 'proof-valkey', 'driver' => 'redis', 'node_id' => $gatewayNode->id,
+    'tag' => '8.1', 'port' => 6388, 'status' => 'active', 'default_open' => false,
+    'root_password' => bin2hex(random_bytes(16)),
+]);
+
+DatabaseServer::query()->create([
+    'slug' => 'proof-unused', 'driver' => 'redis', 'node_id' => $gatewayNode->id,
+    'tag' => '8.1', 'port' => 6389, 'status' => 'active', 'default_open' => false,
+    'root_password' => bin2hex(random_bytes(16)),
+]);
+
 echo "Database user seed ready\n";

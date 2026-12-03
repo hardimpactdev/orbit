@@ -30,7 +30,7 @@ final class RustDatabaseScope
         }
 
         return match ($route->getName()) {
-            'database:tables', 'database:destroy' => [],
+            'database:destroy' => [],
             'database:update' => self::index($connection),
             default => null,
         };

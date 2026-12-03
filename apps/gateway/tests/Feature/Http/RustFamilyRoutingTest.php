@@ -514,7 +514,7 @@ it('serves database server reads in PHP with the Rust socket configured', functi
     Http::assertNothingSent();
 });
 
-it('returns database server mutations to PHP only for explicit pre-admission declines', function (string $code, int $status): void {
+it('returns a server create to PHP on an explicit pre-admission decline and preserves public route errors', function (string $code, int $status): void {
     config([
         'orbit.rust_families' => 'database_server,database_server_create',
         'orbit.rust_socket' => '/test/valkey.sock',
@@ -532,8 +532,8 @@ it('returns database server mutations to PHP only for explicit pre-admission dec
 
     if ($status === 409 && $code !== 'operation.target_busy') {
         $responses[0]->assertServiceUnavailable()->assertJsonPath('error.code', 'swamp.ssh_target_unavailable');
-        $responses[1]->assertNotFound();
-        $responses[2]->assertNotFound();
+        $responses[1]->assertStatus($status)->assertJsonPath('error.code', $code);
+        $responses[2]->assertStatus($status)->assertJsonPath('error.code', $code);
     } else {
         foreach ($responses as $response) {
             $response->assertStatus($status)->assertJsonPath('error.code', $code);

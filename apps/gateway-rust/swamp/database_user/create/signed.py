@@ -14,7 +14,8 @@ import traceback
 stage_arg, stock, candidate, scenario, phase = sys.argv[1:]
 stage = Path(stage_arg)
 assert stage.parent == Path.home() and re.fullmatch(r"mdbd-[a-f0-9]{16}", stage.name)
-assert scenario == "user"
+assert scenario in ("user", "user-pass-through")
+pass_through = scenario == "user-pass-through"
 
 node = (stage / "node").read_text().strip()
 db_path = f"file:{Path.home()}/.orbit/gateway.sqlite?mode=ro"
@@ -88,6 +89,10 @@ def exercise(runtime, endpoint):
     identifier = admitted["id"]
     with (f.directory / "operations").open("a") as out:
         print(identifier, file=out)
+    if runtime == "rust" and pass_through:
+        assert isinstance(identifier, int)
+        subprocess.run(["php", str(stage / "dispatch-native.php"), str(identifier), key],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=15)
     receipt = f.wait(identifier, limit=120)
     assert receipt["status"] == "succeeded", (receipt["status"], receipt["error_code"], receipt["failed_step"])
     assert receipt["result"] == {"backend": "active"}
@@ -102,7 +107,13 @@ def exercise(runtime, endpoint):
                where c.slug=? and u.username=?""", (f.slug, reader),
         ).fetchone()
         assert row and row[:3] == (reader, f'CONNECT, USAGE, SELECT ON "{f.target_db}"', 0) and row[3]
-        if runtime == "rust":
+        if runtime == "rust" and pass_through:
+            intent, request_id = db.execute("select input,request_id from operations where id=?", (identifier,)).fetchone()
+            assert "intent_id" in json.loads(intent) and password not in intent
+            rows = db.execute("select status,properties from activity_log where command='database:user:create' and request_id=?",
+                              (request_id,)).fetchall()
+            assert len(rows) == 1 and rows[0][0] == "succeeded" and password not in rows[0][1]
+        elif runtime == "rust":
             assert owner == "rust"
             steps = db.execute(
                 """select action,status,first_order_expires_ms,output from operation_engine_steps
@@ -139,8 +150,10 @@ def compare():
     php = json.loads((stage / "php.json").read_text())
     rust = json.loads((stage / "rust.json").read_text())
     assert php["observed"] == rust["observed"]
-    emit("comparison.json", {"matched": True, "php": php, "rust": rust, "signed_rust_actions": actions,
-                             "rust_credential_redaction": True})
+    result = {"matched": True, "php": php, "rust": rust, "rust_credential_redaction": True}
+    if not pass_through:
+        result["signed_rust_actions"] = actions
+    emit("comparison.json", result)
 
 
 def cleanup():

@@ -19,7 +19,6 @@ use App\Domain\Processes\ProcessTargetResolver;
 use App\Domain\Schedules\RustScheduleCron;
 use App\Http\Requests\Activities\ListActivitiesRequest;
 use App\Http\Requests\DatabaseConnections\StoreDatabaseConnectionRequest;
-use App\Http\Requests\DatabaseConnections\StoreDatabaseUserRequest;
 use App\Http\Requests\DatabaseServers\StoreDatabaseServerRequest;
 use App\Http\Requests\Operations\StartsOperation;
 use App\Http\Requests\Routes\RemoveRouteRequest;
@@ -62,6 +61,12 @@ final readonly class RouteRustFamily
             'database:query' => ['database', 'database.read'],
             'database:user:create' => ['database_user', 'database_user.create'],
             'database:import' => ['database_import', 'database.import'],
+        ],
+        'PATCH' => [
+            'database:server:update' => ['database_server', 'database_server.close'],
+        ],
+        'DELETE' => [
+            'database:server:destroy' => ['database_server', 'database_server.destroy'],
         ],
     ];
 
@@ -178,7 +183,7 @@ final readonly class RouteRustFamily
             return $next($request);
         }
 
-        if (in_array($family, ['database_server', 'database_server_create'], true)) {
+        if ($family === 'database_server_create') {
             $reply = $this->forward($request, $family, $socket);
             // These declines are returned before Rust admits the operation.
             if ($reply->getStatusCode() === 409 && in_array($request->attributes->get('orbit.error_code'), [
@@ -234,23 +239,6 @@ final readonly class RouteRustFamily
                     return $this->forward($request, 'database', $socket);
                 },
             );
-        }
-
-        if ($family === 'database_user_create') {
-            $input = app(StoreDatabaseUserRequest::class)->payload();
-            if (! $input->readOnly || $input->replication) {
-                return $next($request);
-            }
-
-            $reply = $this->forward($request, 'database_user', $socket);
-            if ($request->attributes->get('orbit.error_code') === 'database.candidate_scope_unavailable') {
-                $request->attributes->remove('orbit.error_code');
-                $request->attributes->remove('orbit.error_message');
-
-                return $next($request);
-            }
-
-            return $reply;
         }
 
         if ($family === 'route' && ! $route->named('route:create', 'route:update', 'route:destroy', 'route:target:set')) {
