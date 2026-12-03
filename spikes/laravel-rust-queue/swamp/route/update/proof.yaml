@@ -69,11 +69,17 @@ jobs:
               test "$(tail -n1 <<<"$response")" = 202
               sed '$d' <<<"$response" | jq -e --argjson id "$id" --arg expected "$expected" '
                 .data.id == $id and
-                (if $expected == "open" then (.data.status | IN("queued","running")) else .data.status == "succeeded" end)
+                (.data.status == $expected)
               ' >/dev/null
             }
-            assert_replay open
             deadline=$((SECONDS + 120))
+            while (( SECONDS < deadline )); do
+              running=$(request "$url/operations/$id" | jq -er '.data.status')
+              [[ $running == queued ]] || break
+              sleep .1
+            done
+            test "$running" = running
+            assert_replay running
             while (( SECONDS < deadline )); do
               show=$(request "$url/operations/$id")
               if jq -e '.data.status | IN("succeeded","failed","cancelled","interrupted")' <<<"$show" >/dev/null; then break; fi
@@ -85,7 +91,7 @@ jobs:
             if ! jq -e '.status == "succeeded"' <<<"$terminal" >/dev/null; then
               sqlite3 -cmd '.timeout 5000' "$db" "SELECT name,error_code FROM operation_engine_steps WHERE operation_id=$id AND status='failed' ORDER BY id" >&2
             fi
-            assert_replay terminal
+            assert_replay succeeded
             after=$(site new.parity.test)
             sibling_after=$(site old.parity.test)
             catalog=$(sqlite3 -cmd '.timeout 5000' -json "$db" 'SELECT domain, publication, status FROM routes ORDER BY domain')
