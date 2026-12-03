@@ -131,8 +131,16 @@ final readonly class InstanceRegisterResult implements DirectOperationProjection
             } else {
                 $instance->update(['status' => InstanceState::Reserved, 'failed_step' => $step ?? 'registration', 'error_code' => $code]);
             }
-            $this->broadcaster->broadcast(RecordEventType::InstanceUpdated, $instance->id,
-                InstanceData::fromModel($instance->load(['project', 'node', 'routes.targets']))->toArray());
+            $snapshot = InstanceData::fromModel($instance->load(['project', 'node', 'routes.targets']))->toArray();
+            if (config()->boolean('orbit.rust_direct_broadcast') && data_get($operation->state, 'engine.owner') === 'rust') {
+                DB::table('rust_broadcast_outbox')->insert([
+                    'event' => RecordEventType::InstanceUpdated->value,
+                    'channel' => 'orbit',
+                    'snapshot' => json_encode($snapshot, JSON_THROW_ON_ERROR),
+                ]);
+            } else {
+                $this->broadcaster->broadcast(RecordEventType::InstanceUpdated, $instance->id, $snapshot);
+            }
 
             return $projected;
         });
