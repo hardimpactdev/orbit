@@ -301,7 +301,9 @@ impl<C: Cache, A: Api> Collector<C, A> {
                     (
                         array(&previous[name])
                             .iter()
-                            .filter(|m| !text(&m["id"]).is_empty() && !text(&m["provider"]).is_empty())
+                            .filter(|m| {
+                                !text(&m["id"]).is_empty() && !text(&m["provider"]).is_empty()
+                            })
                             .map(|m| json!({"id": m["id"], "provider": m["provider"]}))
                             .collect(),
                         fallback_ids
@@ -375,8 +377,8 @@ impl<C: Cache, A: Api> Collector<C, A> {
             .and_then(|s| s.parse::<u64>().ok())
             .is_some_and(|until| until as f64 > now.floor());
         if number(&previous["next_check_at"]).unwrap_or(0.) > now || backed_off {
-            if let Some(status) = previous.get("status") {
-                account["status"] = status.clone();
+            if matches!(text(&previous["status"]), "backoff" | "error") {
+                account["status"] = previous["status"].clone();
             }
             return Ok(Some(account));
         }

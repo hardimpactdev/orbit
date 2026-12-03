@@ -322,6 +322,119 @@ async fn toggle_preserves_live_status_across_collect_tick() {
     );
     assert_eq!(*quota_calls.lock().unwrap(), 0);
 }
+#[tokio::test]
+async fn cached_successful_poll_does_not_overwrite_later_live_error_status() {
+    let cache = Memory::default();
+    let live_status = Arc::new(Mutex::new("active"));
+    let quota_calls = Arc::new(Mutex::new(0usize));
+    let api_status = live_status.clone();
+    let api_quota_calls = quota_calls.clone();
+    let collector = Collector::new(
+        cache.clone(),
+        api(move |method, path, _| match (method, path) {
+            ("GET", "/auth-files") => {
+                let mut f = file("codex");
+                f["status"] = json!(*api_status.lock().unwrap());
+                Ok(json!({"files": [f]}))
+            }
+            ("GET", "/auth-files/models?name=account.json") => Ok(json!({"models": []})),
+            ("POST", "/api-call") => {
+                let mut calls = api_quota_calls.lock().unwrap();
+                *calls += 1;
+                assert_eq!(*calls, 1, "cached tick must not fetch quota");
+                Ok(quota())
+            }
+            _ => panic!("unexpected request: {method} {path}"),
+        }),
+    );
+    collector.collect(4600.).await.unwrap();
+    assert_eq!(*quota_calls.lock().unwrap(), 1);
+    assert_eq!(
+        cache.value("orbit:ai-router:account:account")["status"],
+        "active"
+    );
+
+    *live_status.lock().unwrap() = "error";
+    collector.collect(4660.).await.unwrap();
+    let snapshot = collector.snapshot(4660.).await.unwrap();
+    assert_eq!(snapshot["accounts"][0]["status"], "error");
+    assert_eq!(snapshot["accounts"][0]["next_check_at"], 4900.);
+    assert_eq!(
+        snapshot::codexbar(&snapshot)["providers"][0]["accounts"][0]["unavailable"],
+        true
+    );
+    assert_eq!(*quota_calls.lock().unwrap(), 1);
+}
+#[tokio::test]
+async fn toggle_with_snapshot_only_fallback_preserves_live_status_across_collect_tick() {
+    let cache = Memory::default();
+    cache
+        .set(
+            SNAPSHOT_KEY,
+            &json!({
+                "accounts": [{
+                    "id": "account",
+                    "provider": "codex",
+                    "disabled": true,
+                    "status": "error",
+                    "error": "HTTP 500",
+                    "windows": [],
+                    "failures": 1,
+                    "checked_at": 1000.,
+                    "next_check_at": 4600.
+                }],
+                "models": [],
+                "collected_at": "2026-12-03T01:18:00+00:00"
+            })
+            .to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+    let enabled = Arc::new(Mutex::new(false));
+    let quota_calls = Arc::new(Mutex::new(0usize));
+    let api_enabled = enabled.clone();
+    let api_quota_calls = quota_calls.clone();
+    let collector = Collector::new(
+        cache.clone(),
+        api(move |method, path, body| match (method, path) {
+            ("GET", "/auth-files") => {
+                let mut f = file("codex");
+                let is_enabled = *api_enabled.lock().unwrap();
+                f["disabled"] = json!(!is_enabled);
+                f["status"] = json!(if is_enabled { "active" } else { "disabled" });
+                Ok(json!({"files": [f]}))
+            }
+            ("PATCH", "/auth-files/status") => {
+                let body = body.unwrap();
+                assert_eq!(body["name"], "account.json");
+                *api_enabled.lock().unwrap() = body["disabled"] == false;
+                Ok(json!({}))
+            }
+            ("GET", "/auth-files/models?name=account.json") => Ok(json!({"models": []})),
+            (_, "/api-call") => {
+                *api_quota_calls.lock().unwrap() += 1;
+                panic!("toggle and cached collect tick must not fetch quota");
+            }
+            _ => panic!("unexpected request: {method} {path}"),
+        }),
+    );
+    collector.toggle("account", false, 1100.).await.unwrap();
+    assert_eq!(*quota_calls.lock().unwrap(), 0);
+    assert!(cache
+        .get("orbit:ai-router:account:account")
+        .await
+        .unwrap()
+        .is_none());
+
+    collector.collect(1160.).await.unwrap();
+    let snapshot = collector.snapshot(1160.).await.unwrap();
+    let account = &snapshot["accounts"][0];
+    assert_eq!(account["disabled"], false);
+    assert_eq!(account["status"], "active");
+    assert_eq!(account["next_check_at"], 4600.);
+    assert_eq!(*quota_calls.lock().unwrap(), 0);
+}
 #[test]
 fn provider_windows_and_projection_keep_the_published_contract() {
     let cases = [
