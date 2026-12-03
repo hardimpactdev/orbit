@@ -152,8 +152,8 @@ fn write_str(s: &str, out: &mut String) {
 mod tests {
     #[test]
     fn preserves_php_float_digits_and_exponent_layout() {
-        let values =
-            serde_json::json!([1e-4, 1e-5, 1.25e17, 1e16, -0.0, 1000000000000000.25, 5e-324]);
+        let halfway = 1_000_000_000_000_000.0 + 0.25;
+        let values = serde_json::json!([1e-4, 1e-5, 1.25e17, 1e16, -0.0, halfway, 5e-324]);
         assert_eq!(
             super::encode_preserving_fractions(&values),
             "[0.0001,1.0e-5,1.25e+17,10000000000000000.0,-0.0,1000000000000000.2,5.0e-324]"
