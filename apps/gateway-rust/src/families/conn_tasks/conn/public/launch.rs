@@ -31,6 +31,15 @@ trait InstanceAdmission {
         caller: &NodeRow,
         project: i64,
     ) -> impl Future<Output = laravel::Result<Result<Instance, Answer>>> + Send;
+
+    /// Render the effective development unit for a retry of the failed completion.
+    fn development_retry_unit(
+        &self,
+        tx: &mut AnyTransaction<'_>,
+        instance: i64,
+        process: i64,
+        definition: i64,
+    ) -> impl Future<Output = laravel::Result<Option<serde_json::Value>>> + Send;
 }
 
 struct MissingInstanceAdmission;
@@ -43,6 +52,16 @@ impl InstanceAdmission for MissingInstanceAdmission {
         _project: i64,
     ) -> laravel::Result<Result<Instance, Answer>> {
         Ok(Err(unavailable()))
+    }
+
+    async fn development_retry_unit(
+        &self,
+        _tx: &mut AnyTransaction<'_>,
+        _instance: i64,
+        _process: i64,
+        _definition: i64,
+    ) -> laravel::Result<Option<serde_json::Value>> {
+        Ok(None)
     }
 }
 
@@ -229,7 +248,7 @@ async fn record(
                 json!({}),
             ));
         }
-        let answer = snapshot::response(&mut tx, saved.id, request_id).await?;
+        let answer = snapshot::response(&mut tx, saved.id, request_id, readiness).await?;
         tx.commit().await?;
         return Ok(answer);
     }
@@ -369,7 +388,7 @@ async fn record(
         .bind(sealed.request)
         .statement()
         .await?;
-    let answer = snapshot::response(&mut tx, id, request_id).await?;
+    let answer = snapshot::response(&mut tx, id, request_id, readiness).await?;
     tx.commit().await?;
     *created = Some(id);
     Ok(answer)
@@ -423,6 +442,18 @@ mod tests {
             self.calls.fetch_add(1, Ordering::Relaxed);
             Ok(Ok(Instance { id: 3, node_id: 17 }))
         }
+
+        async fn development_retry_unit(
+            &self,
+            _tx: &mut AnyTransaction<'_>,
+            _instance: i64,
+            _process: i64,
+            _definition: i64,
+        ) -> laravel::Result<Option<serde_json::Value>> {
+            Ok(Some(
+                json!({"id": 8, "name": "orbit-web.service", "content": "updated unit"}),
+            ))
+        }
     }
 
     #[tokio::test]
@@ -449,7 +480,14 @@ mod tests {
                 "create table settings (scope_type text, scope_id integer, key text, value text, is_secret integer)",
                 "create table projects (id integer primary key, default_branch text)",
                 "insert into projects values (2, 'main')",
-                "create table instances (id integer primary key, project_id integer, name text)",
+                "create table instances (id integer primary key, project_id integer, name text, node_id integer, status text)",
+                "insert into instances values (4,2,'owned-clone',17,'source_resolved')",
+                "create table conn_environments (id integer primary key, instance_id integer, node_id integer, environment_id text)",
+                "insert into conn_environments values (3,4,17,'owned-environment')",
+                "create table processes (id integer primary key, owner_type text, owner_id integer, status text, source_definition_id integer)",
+                "insert into processes values (8,'instance',4,'failed',11)",
+                "create table process_definitions (id integer primary key, project_id integer, environments text)",
+                "insert into process_definitions values (11,2,'[\"development\"]')",
                 "create table conn_profile_bindings (node_id integer, conn_profile_id integer)",
                 "insert into conn_profile_bindings values (17,6)",
                 "create table operations (id integer primary key, operation_version integer, child_versions text, kind text,
@@ -490,6 +528,7 @@ mod tests {
             assert_eq!(first["data"]["phase"], "preparing");
             assert_eq!(first["data"]["instance_id"], serde_json::Value::Null);
             assert_eq!(first["data"]["profile_id"], 6);
+            assert_eq!(first["data"]["target_node_id"], 17);
             assert_eq!(first["data"]["stages"]["first_message"]["status"], "pending");
             assert_eq!(first["data"]["actions"]["cancel"]["available"], true);
             let ((_, replay, _), created) = admit("fingerprint").await?;
@@ -511,6 +550,29 @@ mod tests {
             assert_eq!(db.query("select count(*) from activity_log").scalar::<i64>().await?, Some(0));
             let stored: String = db.query("select input from operations").scalar().await?.unwrap();
             assert!(!stored.contains("first message"));
+            db.query(r#"insert into operations (id, kind, target_type, target_id, node_id, input, status, sequence, attempts, result)
+                values (8,'instance.create','instance',4,17,'{}','succeeded',2,1,'{"t3":{"environment_id":"owned-environment"}}'),
+                (9,'instance.wake','instance',4,24,'{}','failed',2,1,null),
+                (10,'instance.complete','instance',4,17,
+                '{"direct_provisioning":{"container":{"processes":[{"id":8,"name":"orbit-web.service","content":"failed unit"}]}}}',
+                'failed',2,1,'{"process_failure":{"process_id":8},"recovery":{"retry":{"requires":"project_process_definition"}}}')"#)
+                .statement().await?;
+            db.query(r#"update operations set status = 'succeeded', state =
+                '{"launch_phase":"ready","launch_instance_id":4,"launch_children":{"create_operation_id":{"id":8},
+                "wake_operation_id":{"id":9},"completion_operation_id":{"id":10}}}' where id = 1"#).statement().await?;
+            let ((_, updated, _), created) = admit("fingerprint").await?;
+            assert_eq!(created, None);
+            assert_eq!(updated["data"]["stages"]["workspace_server"]["status"], "succeeded");
+            assert_eq!(updated["data"]["stages"]["application_preview"]["status"], "failed");
+            assert_eq!(updated["data"]["actions"]["retry_application"]["available"], true);
+            db.query("update operations set input = json_set(input, '$.direct_provisioning.container.processes[0].content', 'updated unit') where id = 10")
+                .statement().await?;
+            let ((_, unchanged, _), _) = admit("fingerprint").await?;
+            assert_eq!(unchanged["data"]["actions"]["retry_application"]["requires"], "project_process_definition");
+            db.query("update processes set status = 'removing' where id = 8").statement().await?;
+            let ((_, removed, _), _) = admit("fingerprint").await?;
+            assert_eq!(removed["data"]["actions"]["retry_application"]["available"], true);
+
             Ok(())
         }).await
     }

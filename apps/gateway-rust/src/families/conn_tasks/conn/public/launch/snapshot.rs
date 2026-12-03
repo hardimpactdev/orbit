@@ -4,6 +4,8 @@ use serde_json::{Value, json};
 
 use crate::activity_http::Answer;
 
+use super::InstanceAdmission;
+
 const STAGES: &[&str] = &[
     "workspace_server",
     "first_message",
@@ -22,16 +24,26 @@ pub(super) async fn response(
     tx: &mut AnyTransaction<'_>,
     id: i64,
     request_id: &str,
+    instances: &impl InstanceAdmission,
 ) -> laravel::Result<Answer> {
     let details = crate::firewall::operation_data(tx, id, false).await?;
-    let state: Value = tx
-        .query("select state from operations where id = ?")
+    #[derive(laravel::db::FromRow)]
+    struct LaunchState {
+        node_id: Option<i64>,
+        state: Option<String>,
+    }
+    let row = tx
+        .query("select node_id, state from operations where id = ?")
         .bind(id)
-        .scalar::<String>()
+        .select_one_as::<LaunchState>()
         .await?
+        .ok_or_else(|| laravel::abort_with(500, "Conn launch vanished"))?;
+    let state: Value = row
+        .state
         .as_deref()
-        .and_then(|state| serde_json::from_str(state).ok())
-        .unwrap_or_default();
+        .map(serde_json::from_str)
+        .transpose()?
+        .unwrap_or(Value::Null);
     let input = &details["input"];
     let mut snapshot = serde_json::Map::new();
     for field in [
@@ -55,8 +67,11 @@ pub(super) async fn response(
         .or_else(|| state["launch_instance_id"].as_i64());
     snapshot.insert("instance_id".into(), json!(instance));
     snapshot.insert("profile_id".into(), details["target_id"].clone());
-    snapshot.insert("target_node_id".into(), details["node_id"].clone());
-    snapshot.insert("initiator_node_id".into(), input["caller_node_id"].clone());
+    snapshot.insert("target_node_id".into(), json!(row.node_id));
+    snapshot.insert(
+        "initiator_node_id".into(),
+        json!(input["caller_node_id"].as_i64()),
+    );
 
     let mut children = serde_json::Map::new();
     for &name in CHILDREN {
@@ -76,7 +91,7 @@ pub(super) async fn response(
     if !cancelled && stages["workspace_server"]["status"] != "succeeded" {
         let mut workspace = child(
             tx,
-            &details,
+            row.node_id,
             instance,
             state["launch_children"]["wake_operation_id"]["id"].as_i64(),
             &["instance.wake", "instance.start"],
@@ -85,7 +100,7 @@ pub(super) async fn response(
         if workspace.is_none() {
             workspace = child(
                 tx,
-                &details,
+                row.node_id,
                 instance,
                 state["launch_children"]["create_operation_id"]["id"].as_i64(),
                 &["instance.create"],
@@ -104,7 +119,7 @@ pub(super) async fn response(
                 and (? != 'instance.create' or environment_id = ?) limit 1",
                 )
                 .bind(instance)
-                .bind(details["node_id"].as_i64())
+                .bind(row.node_id)
                 .bind(workspace["kind"].as_str().unwrap_or_default().to_owned())
                 .bind(code)
                 .scalar::<i64>()
@@ -127,7 +142,7 @@ pub(super) async fn response(
 
     let completion = child(
         tx,
-        &details,
+        row.node_id,
         instance,
         state["launch_children"]["completion_operation_id"]["id"].as_i64(),
         &["instance.complete"],
@@ -153,7 +168,7 @@ pub(super) async fn response(
     if stages["cleanup"]["status"] != "succeeded"
         && let Some(destroy) = child(
             tx,
-            &details,
+            row.node_id,
             instance,
             state["launch_children"]["destroy_operation_id"]["id"].as_i64(),
             &["instance.destroy"],
@@ -174,13 +189,15 @@ pub(super) async fn response(
         );
     }
 
-    let recorded_phase = state["launch_phase"].as_str().unwrap_or("preparing");
+    let retry_launch = state["launch_retry_requests"].get("launch").is_some();
+    let retry_application = state["launch_retry_requests"].get("application").is_some();
+    let recorded_phase = state.get("launch_phase").filter(|phase| !phase.is_null());
     let phase = if cancelled {
         "cancelled"
     } else if details["cancel_requested"] == true {
         "cancelling"
-    } else if recorded_phase == "preparing"
-        && state["launch_retry_requests"]["launch"].is_null()
+    } else if recorded_phase.is_none_or(|phase| phase == "preparing")
+        && !retry_launch
         && matches!(
             stages["workspace_server"]["status"].as_str(),
             Some("failed" | "cancelled")
@@ -189,8 +206,9 @@ pub(super) async fn response(
         "needs_retry"
     } else {
         recorded_phase
+            .and_then(Value::as_str)
+            .unwrap_or("preparing")
     };
-    let retry_application = !state["launch_retry_requests"]["application"].is_null();
     if phase == "ready"
         && (retry_application
             || matches!(
@@ -223,7 +241,7 @@ pub(super) async fn response(
     } else {
         None
     };
-    let launch = if !state["launch_retry_requests"]["launch"].is_null() {
+    let launch = if retry_launch {
         Some("A launch retry is already recorded.")
     } else if phase != "needs_retry" {
         Some("The launch does not need a retry.")
@@ -239,22 +257,29 @@ pub(super) async fn response(
         .as_ref()
         .filter(|completion| terminal(&completion["status"]) && completion["status"] != "succeeded")
     {
-        let status = tx
-            .query("select status from instances where id = ? and node_id = ?")
+        #[derive(laravel::db::FromRow)]
+        struct Target {
+            id: i64,
+            project_id: i64,
+        }
+        let target = tx
+            .query("select id, project_id from instances where id = ? and node_id = ? and status = 'source_resolved'")
             .bind(instance)
-            .bind(details["node_id"].as_i64())
-            .scalar::<String>()
+            .bind(row.node_id)
+            .select_one_as::<Target>()
             .await?;
-        if status.as_deref() != Some("source_resolved") {
-            Some("The Instance no longer has an application to complete.")
-        } else if completion["result"]["recovery"]["retry"]["requires"]
-            == "project_process_definition"
-        {
-            // The Instance admission module supplies the comparison against the live process definition.
-            requires = Some("project_process_definition");
-            Some("Update the failing Project process definition before retrying.")
+        if let Some(target) = target {
+            if completion["result"]["recovery"]["retry"]["requires"] == "project_process_definition"
+                && !definition_changed(tx, target.id, target.project_id, completion, instances)
+                    .await?
+            {
+                requires = Some("project_process_definition");
+                Some("Update the failing Project process definition before retrying.")
+            } else {
+                None
+            }
         } else {
-            None
+            Some("The Instance no longer has an application to complete.")
         }
     } else {
         Some("The application does not need a retry.")
@@ -280,9 +305,72 @@ pub(super) async fn response(
     ))
 }
 
+async fn definition_changed(
+    tx: &mut AnyTransaction<'_>,
+    instance: i64,
+    project: i64,
+    completion: &Value,
+    instances: &impl InstanceAdmission,
+) -> laravel::Result<bool> {
+    let Some(process_id) = completion["result"]["process_failure"]["process_id"].as_i64() else {
+        return Ok(false);
+    };
+    let Some(failed) = completion["input"]["direct_provisioning"]["container"]["processes"]
+        .as_array()
+        .and_then(|units| {
+            units
+                .iter()
+                .rev()
+                .find(|unit| unit["id"].as_i64() == Some(process_id))
+        })
+        .and_then(Value::as_object)
+    else {
+        return Ok(false);
+    };
+    #[derive(laravel::db::FromRow)]
+    struct Process {
+        status: String,
+        source_definition_id: Option<i64>,
+    }
+    let record = tx
+        .query(
+            "select status, source_definition_id from processes
+            where id = ? and owner_type = 'instance' and owner_id = ?",
+        )
+        .bind(process_id)
+        .bind(instance)
+        .select_one_as::<Process>()
+        .await?;
+    let Some(record) = record.filter(|record| record.status != "removing") else {
+        return Ok(true);
+    };
+    let Some(definition) = record.source_definition_id else {
+        return Ok(false);
+    };
+    let active = tx
+        .query(
+            "select id from process_definitions where id = ? and project_id = ?
+            and exists (select 1 from json_each(environments) where value = 'development')",
+        )
+        .bind(definition)
+        .bind(project)
+        .scalar::<i64>()
+        .await?;
+    if active.is_none() {
+        return Ok(true);
+    }
+    let expected = instances
+        .development_retry_unit(tx, instance, process_id, definition)
+        .await?;
+    Ok(expected
+        .as_ref()
+        .and_then(Value::as_object)
+        .is_some_and(|expected| expected.keys().eq(failed.keys()) && expected != failed))
+}
+
 async fn child(
     tx: &mut AnyTransaction<'_>,
-    parent: &Value,
+    node_id: Option<i64>,
     instance: Option<i64>,
     operation: Option<i64>,
     kinds: &[&str],
@@ -291,7 +379,7 @@ async fn child(
         return Ok(None);
     };
     if tx.query("select id from operations where id = ? and target_type = 'instance' and target_id = ? and node_id = ?")
-        .bind(id).bind(instance).bind(parent["node_id"].as_i64()).scalar::<i64>().await?.is_none() {
+        .bind(id).bind(instance).bind(node_id).scalar::<i64>().await?.is_none() {
         return Ok(None);
     }
     let row = crate::firewall::operation_data(tx, id, false).await?;
@@ -377,10 +465,12 @@ fn fact(name: &str, status: &str, started: Value, finished: Value, code: Option<
                 "instance.complete_unavailable",
                 "The Instance cannot currently be completed.",
             ),
-            (
-                "application_preview" | "cleanup",
-                Some(code @ ("operation.target_busy" | "instance.lifecycle_busy")),
-            ) => (code, "The Instance still has lifecycle work to settle."),
+            ("application_preview" | "cleanup", Some(code @ "operation.target_busy")) => {
+                (code, "The Instance still has lifecycle work to settle.")
+            }
+            ("cleanup", Some(code @ "instance.lifecycle_busy")) => {
+                (code, "The Instance still has lifecycle work to settle.")
+            }
             ("cleanup", Some("instance.unsaved_work")) => (
                 "instance.unsaved_work",
                 "The Instance has work that teardown must preserve.",
