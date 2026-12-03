@@ -4,11 +4,11 @@ declare(strict_types=1);
 
 namespace Orbit\Extensions\Conn\Http\Requests;
 
-use App\Models\Project;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 use Orbit\Extensions\Conn\Domain\ConnProfileSections;
 use stdClass;
+use Uri\WhatWg\Url;
 
 /** Validate the JSON sent by the client, before Laravel trims strings or turns empty objects into lists. */
 final class ConnPanelRules
@@ -49,8 +49,8 @@ final class ConnPanelRules
 
         if ($driver === 'orbit') {
             $rules += [
-                'orbitProject' => ['required', 'string'],
-                'url' => ['required', 'string'],
+                'orbitProject' => ['bail', 'required', 'string', 'exists:projects,slug'],
+                'url' => ['required_without_all:previewUrl,dev.url', 'filled', 'string'],
                 'previewUrl' => ['sometimes', 'required', 'string'],
                 'tools' => ['sometimes', 'list', 'max:'.ConnProfileSections::MaxPanelTools],
                 'tools.*' => ['array:name,description,inputSchema'],
@@ -90,8 +90,8 @@ final class ConnPanelRules
         }
 
         if ($driver === 'orbit') {
-            self::validateRoutes($raw, $path);
-            if (isset($raw->dev) && ! self::isLoopbackUrl($raw->dev->url, requirePort: true)) {
+            self::validateUrls($raw, $path);
+            if (isset($raw->dev) && ! self::isDevUrl($raw->dev->url)) {
                 throw ValidationException::withMessages(["{$path}.dev.url" => 'Use an HTTP loopback URL with an explicit port and no credentials.']);
             }
         }
@@ -99,43 +99,27 @@ final class ConnPanelRules
         return $item;
     }
 
-    private static function validateRoutes(stdClass $item, string $path): void
+    private static function validateUrls(stdClass $item, string $path): void
     {
-        $project = Project::query()->where('slug', $item->orbitProject)->first();
-        if ($project === null) {
-            throw ValidationException::withMessages(["{$path}.orbitProject" => 'The Orbit Project slug does not exist.']);
-        }
-
         foreach (['url', 'previewUrl'] as $field) {
             if (! property_exists($item, $field)) {
                 continue;
             }
 
             $url = $item->{$field};
-            if ($field === 'previewUrl' && self::isLoopbackUrl($url, requirePort: false)) {
-                continue;
-            }
-            $parts = parse_url($url);
-            if (filter_var($url, FILTER_VALIDATE_URL) === false || ! is_array($parts) || strtolower($parts['scheme'] ?? '') !== 'https'
-                || ! isset($parts['host']) || isset($parts['user']) || str_contains($url, '\\')) {
-                throw ValidationException::withMessages(["{$path}.{$field}" => $field === 'previewUrl'
-                    ? 'Use an HTTPS Instance route or an HTTP loopback URL without credentials.'
-                    : 'Use an HTTPS URL without embedded credentials.']);
-            }
-
-            if (! $project->instances()->whereHas('routes', fn ($query) => $query->where('domain', strtolower($parts['host'])))->exists()) {
-                throw ValidationException::withMessages(["{$path}.{$field}" => "The host must be a route domain of an Instance of Project {$project->slug}."]);
+            if (! preg_match('~\Ahttps?://[^/?#@\x00-\x20\x7f\\\\]+(?:[/?#][^\x00-\x20\x7f\\\\]*)?\z~i', $url) || Url::parse($url) === null) {
+                throw ValidationException::withMessages(["{$path}.{$field}" => 'Use an absolute HTTP or HTTPS URL without embedded credentials.']);
             }
         }
     }
 
-    private static function isLoopbackUrl(string $url, bool $requirePort): bool
+    private static function isDevUrl(string $url): bool
     {
         if (filter_var($url, FILTER_VALIDATE_URL) === false || str_contains($url, '\\')
-            || ! preg_match('~\Ahttp://(?:localhost|127\.0\.0\.1|\[::1\])(?::([0-9]+))?(?=[/?#]|\z)~i', $url, $matches)) {
+            || ! preg_match('~\Ahttp://(?:localhost|127\.0\.0\.1|\[::1\]):([0-9]+)(?=[/?#]|\z)~i', $url, $matches)) {
             return false;
         }
 
-        return isset($matches[1]) ? (int) $matches[1] > 0 && (int) $matches[1] <= 65535 : ! $requirePort;
+        return (int) $matches[1] > 0 && (int) $matches[1] <= 65535;
     }
 }
