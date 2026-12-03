@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Use Btrfs storage for the disposable Gateway deploy pair."""
 import json
-import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -9,9 +8,8 @@ from pathlib import Path
 
 def main():
     source, *arguments = sys.argv[1:]
-    controller = runpy.run_path(source)
-    entry = controller["main"]
-    scope = entry.__globals__
+    scope = {"__name__": "orbit_release_fixture", "__file__": source}
+    exec(compile(Path(source).read_bytes(), source, "exec"), scope)
     if scope["PROJECT"] != "orbit-releases" or arguments[1:2] != ["gateway"]:
         raise ValueError("the fixture supports only the disposable Gateway release project")
 
@@ -32,7 +30,7 @@ def main():
     scope["live_release_size"] = measure_live
     # Incus still snapshots, copies and cleans the preparer. Btrfs has no ZFS clone chain to detach.
     scope["require_clone_copy"] = require_fixture_pool
-    result = entry(arguments)
+    result = scope["main"](arguments)
     print(json.dumps(result) if isinstance(result, dict) else result)
 
 
