@@ -5,8 +5,14 @@ declare(strict_types=1);
 use App\Domain\GatewayReleases\GatewayReleaseAutomation;
 use App\Domain\GatewayReleases\GatewayReleaseLayout;
 use App\Domain\GatewayReleases\GatewayReleaseRunProjection;
+use App\Domain\GatewayReleases\RustRetainedRelease;
+use App\Infrastructure\Processes\CommandResult;
+use App\Infrastructure\Ssh\RemoteCommand;
+use App\Infrastructure\Ssh\SshConnection;
+use App\Infrastructure\Ssh\SshExecutor;
 use App\Jobs\Fleet\AdmitFleetRollout;
 use App\Models\GatewayRelease;
+use App\Models\Node;
 use App\Models\Operation;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\File;
@@ -214,3 +220,53 @@ it('keeps migration failures excluded while a same-live reconciliation preserves
         ->and(GatewayRelease::failedShas())->toContain($failed->sha)
         ->and(GatewayRelease::query()->where('outcome', 'verified')->exists())->toBeFalse();
 });
+
+it('settles the retained Rust result and releases its lease on terminal replay', function (
+    string $status, bool $refusal, bool $timedOut, string $operationCode, string $releaseCode, ?string $failedStep,
+): void {
+    $old = str_repeat('a', 40);
+    $live = str_repeat('b', 40);
+    $node = Node::withoutEvents(fn (): Node => Node::query()->create([
+        'name' => 'gateway', 'wireguard_ip' => '10.44.0.2', 'public_ssh_host' => '192.0.2.2',
+        'user' => 'orbit', 'status' => 'active', 'platform' => 'linux', 'architecture' => 'x86_64',
+    ]));
+    $record = GatewayRelease::query()->create([
+        'requested' => $old, 'trigger' => 'rollback', 'outcome' => GatewayRelease::Running,
+        'force' => true, 'phases' => [], 'duration_ms' => 0,
+    ]);
+    $operation = Operation::query()->create([
+        'kind' => 'gateway.release', 'target_type' => 'gateway_release', 'target_id' => $record->id,
+        'node_id' => $node->id, 'status' => 'running', 'triggered_by' => 'gateway-release',
+        'input' => ['sha' => $old, 'id' => substr($old, 0, 12), 'previous' => substr($live, 0, 12),
+            'target' => 'gateway', 'retained' => true, 'retained_refusal' => ['live' => $live]],
+    ]);
+    $operation->forceFill(['state' => [
+        'swamp_run_id' => 'engine-'.$operation->id,
+        'engine' => ['owner' => 'rust', 'started_ms' => 1_800_000_000_000, 'finished_ms' => 1_800_000_000_100,
+            'receipt_outcome' => ['retained_refusal' => $refusal, 'status' => $status, 'timed_out' => $timedOut]],
+    ]])->save();
+
+    $lease = $this->mock(SshExecutor::class);
+    foreach (['retained-refusal-acquire' => 1, 'retained-refusal-release' => 2] as $phase => $calls) {
+        $lease->shouldReceive('execute')->times($calls)->withArgs(
+            fn (SshConnection $connection, RemoteCommand $command): bool => $connection->host === '10.44.0.2'
+                && $command->arguments === ['sudo', '-n', '/usr/bin/timeout', '8', '/usr/local/libexec/orbit-gateway-release-phase',
+                    $phase, $old, (string) $operation->id, (string) $record->id, $live],
+        )->andReturn(new CommandResult(0, '', '', 1, false));
+    }
+    $worker = app(RustRetainedRelease::class);
+    $worker->acquire($operation);
+    $worker->acquire($operation);
+    expect($operation->refresh()->state['engine']['retained_lease_acquired'])->toBeTrue();
+
+    $worker->settle($operation->id);
+    $worker->settle($operation->id);
+    expect($operation->refresh()->status->value)->toBe($status)
+        ->and($operation->error_code)->toBe($operationCode)
+        ->and($operation->failed_step)->toBe($failedStep)
+        ->and($record->refresh()->error_code)->toBe($releaseCode);
+})->with([
+    'incompatible' => ['failed', true, false, 'gateway.release_recovery_incompatible', 'gateway.release_recovery_incompatible', 'Build the release'],
+    'timeout' => ['failed', false, true, 'operation.timed_out', 'gateway.release_run_timed_out', null],
+    'cancel' => ['cancelled', false, false, 'operation.cancelled', 'gateway.release_run_failed', null],
+]);

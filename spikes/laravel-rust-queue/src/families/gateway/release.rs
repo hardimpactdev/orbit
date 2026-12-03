@@ -173,6 +173,145 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    const LIVE: &str = "1111111111111111111111111111111111111111";
+    const OLD: &str = "2222222222222222222222222222222222222222";
+
+    fn row() -> OpRow {
+        OpRow {
+            id: 7,
+            kind: KIND.into(),
+            input: json!({"sha": OLD, "retained_refusal": {"node": 1, "live": LIVE}}).to_string(),
+            state: None,
+            status: "running".into(),
+            current_step: None,
+            cancel_requested_at: None,
+            lock_key: None,
+        }
+    }
+
+    fn step(name: &str, value: Value) -> StepRow {
+        StepRow {
+            id: 1,
+            name: name.into(),
+            node_id: 1,
+            action: String::new(),
+            target: "1".into(),
+            after: "[]".into(),
+            status: "done".into(),
+            sends: 1,
+            budget_ms: 4000,
+            resend_ms: 4000,
+            first_sent_ms: None,
+            resend_at_ms: None,
+            done_ms: None,
+            output: Some(value.to_string()),
+            error_code: None,
+            first_order_expires_ms: None,
+            optional: 0,
+            on_failure: 0,
+            success: None,
+        }
+    }
+
+    fn reads(version: u8, size: usize) -> Vec<StepRow> {
+        let marker = |version| format!("# orbit-gateway-recovery-protocol: {version}\n");
+        let controller = marker(4);
+        let mut workflow = marker(version);
+        workflow.push_str(&" ".repeat(size - workflow.len()));
+        let digest = hex::encode(Sha256::digest(workflow.as_bytes()));
+        let container = |sha| {
+            json!({"config": {
+                "boot.autostart": "false", "user.orbit.release.commit": sha,
+                "user.orbit.release.target": "gateway", "user.orbit.release.role": "candidate"
+            }})
+        };
+        let mut steps = vec![
+            step(
+                "controller",
+                json!({"text": controller, "size": controller.len()}),
+            ),
+            step("preparation", json!({"state": "absent"})),
+            step("old", container(OLD)),
+            step("live", container(LIVE)),
+            step(
+                "public-status",
+                json!({"body": json!({"data": {"status":"ok","version":LIVE}}).to_string()}),
+            ),
+        ];
+        for offset in [0, 4096, 8192, 12288] {
+            let text = &workflow[offset.min(size)..(offset + 4096).min(size)];
+            steps.push(step(
+                &format!("activation-workflow-{offset}"),
+                json!({"size": size, "text": text, "sha256": digest}),
+            ));
+        }
+        steps
+    }
+
+    fn replace(steps: &mut [StepRow], name: &str, change: impl FnOnce(&mut Value)) {
+        let step = steps.iter_mut().find(|step| step.name == name).unwrap();
+        let mut value = serde_json::from_str(step.output.as_deref().unwrap()).unwrap();
+        change(&mut value);
+        step.output = Some(value.to_string());
+    }
+
+    #[test]
+    fn refuses_only_an_incompatible_complete_pinned_workflow() {
+        for (version, size, expected) in [
+            (3, 12288, true),
+            (3, 16384, true),
+            (4, 13000, false),
+            (3, 12287, false),
+            (3, 16385, false),
+        ] {
+            assert_eq!(
+                refusal(&row(), &reads(version, size)),
+                expected,
+                "{version}, {size}"
+            );
+        }
+        let mut steps = reads(3, 13000);
+        replace(&mut steps, "activation-workflow-4096", |value| {
+            value["text"] = json!("short")
+        });
+        assert!(!refusal(&row(), &steps));
+
+        let mut steps = reads(3, 13000);
+        replace(&mut steps, "activation-workflow-4096", |value| {
+            value["sha256"] = json!("wrong")
+        });
+        assert!(!refusal(&row(), &steps));
+    }
+
+    #[test]
+    fn does_not_refuse_with_owned_preparation_or_wrong_serving_identity() {
+        let mut steps = reads(3, 13000);
+        for preparation in [
+            json!({"state":"present","config":{"user.orbit.release.operation":"7"},"snapshots":[]}),
+            json!({"state":"present","config":{},"snapshots":[{"name":"built-7"}]}),
+        ] {
+            replace(&mut steps, "preparation", |value| *value = preparation);
+            assert!(!refusal(&row(), &steps));
+        }
+        for (name, field) in [
+            ("old", "boot.autostart"),
+            ("old", "user.orbit.release.commit"),
+            ("live", "user.orbit.release.target"),
+            ("live", "user.orbit.release.role"),
+        ] {
+            let mut steps = reads(3, 13000);
+            replace(&mut steps, name, |value| {
+                value["config"][field] = json!("unexpected")
+            });
+            assert!(!refusal(&row(), &steps));
+        }
+        let mut steps = reads(3, 13000);
+        replace(&mut steps, "public-status", |value| {
+            value["body"] = json!(json!({"status":"ok","version":OLD}).to_string())
+        });
+        assert!(!refusal(&row(), &steps));
+    }
+
     #[test]
     fn exact_stock_protocol_and_range_boundary() {
         let marker = "# orbit-gateway-recovery-protocol: ";
