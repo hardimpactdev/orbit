@@ -435,15 +435,8 @@ elif mode == "compare":
         r_norm = normalize_input(r_in)
         diffs = leaf_diffs(p_norm, r_norm)
         if diffs:
-            import difflib
-            for path, pv, rv in diffs[:15]:
-                print(f"DIFF {key}.{path}:", file=sys.stderr)
-                if isinstance(pv, str) and isinstance(rv, str) and ("\n" in pv or "\n" in rv):
-                    for line in difflib.unified_diff(pv.splitlines(), rv.splitlines(), fromfile="PHP", tofile="RUST", lineterm=""):
-                        print(f"  {line}", file=sys.stderr)
-                else:
-                    print("  PHP :", json.dumps(pv, sort_keys=True)[:600], file=sys.stderr)
-                    print("  RUST:", json.dumps(rv, sort_keys=True)[:600], file=sys.stderr)
+            for path, _, _ in diffs[:15]:
+                print(f"DIFF {key}.{path}", file=sys.stderr)
             all_failures.append((key, len(diffs)))
     if all_failures:
         raise AssertionError(f"destroy input mismatches: {all_failures}")

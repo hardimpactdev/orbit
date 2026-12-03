@@ -1457,10 +1457,16 @@ pub(crate) async fn renders(
     if sole_target != Some(instance) {
         return Err(invalid());
     }
-    let site = checkout::placed(tx, route, instance, checkout::WorkloadSite::Instance)
+    let mut site = checkout::placed(tx, route, instance, checkout::WorkloadSite::Instance)
         .await?
         .filter(|site| site.node_id == node && node == certificate_node.id)
         .ok_or_else(invalid)?;
+    crate::route_publication::catalog_routes::attach_websocket(
+        tx,
+        route,
+        std::slice::from_mut(&mut site),
+    )
+    .await?;
     let scope = site.leaf_scope().ok_or_else(invalid)?;
     let leaf = certificates::route_leaf(certificate_node, scope, &site.domain, root)?;
     let catalog =

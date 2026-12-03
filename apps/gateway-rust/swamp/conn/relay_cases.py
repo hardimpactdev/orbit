@@ -5,7 +5,9 @@ from uuid import uuid4
 
 
 def check_rejections(host, db, path, subject, subject_id, node_id):
+    form = b'--orbit\r\nContent-Disposition: form-data; name="name"\r\n\r\nclone\r\n--orbit--\r\n'
     for content_type, payload, expected in [
+        ("multipart/form-data; boundary=orbit", form, 422),
         ("multipart/form-data; boundary=orbit", b"", 422),
         ("application/json", b" " * (2 * 1024 * 1024 + 1), 413),
     ]:
@@ -17,9 +19,11 @@ def check_rejections(host, db, path, subject, subject_id, node_id):
             "X-Orbit-Request-Id": request_id, "Idempotency-Key": key,
         })
         response = client.getresponse()
-        response.read()
+        body = response.read()
         client.close()
         assert response.status == expected, (path, response.status, expected)
+        if expected == 422:
+            assert json.loads(body)["error"]["details"]["body"], (path, request_id)
         rows = db.execute(
             "select status, subject_type, subject_id, target_node_id, properties from activity_log where request_id=?",
             (request_id,),

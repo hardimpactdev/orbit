@@ -60,13 +60,22 @@ pub(crate) async fn capture(
         } else {
             super::catalog_app::capture(tx, route, node_id).await?
         };
-        let binding = websocket(tx, route).await?;
-        for site in &mut projected {
-            site.websocket = binding.clone();
-        }
+        attach_websocket(tx, route, &mut projected).await?;
         sites.extend(projected);
     }
     Ok(sites)
+}
+
+pub(crate) async fn attach_websocket(
+    tx: &mut AnyTransaction<'_>,
+    route: i64,
+    sites: &mut [RouteSite],
+) -> laravel::Result<()> {
+    let binding = websocket(tx, route).await?;
+    for site in sites {
+        site.websocket = binding.clone();
+    }
+    Ok(())
 }
 
 pub(super) async fn websocket(

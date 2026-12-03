@@ -69,7 +69,11 @@ pub(crate) async fn capture_prospective(
     route: i64,
     node: i64,
 ) -> laravel::Result<Vec<RouteSite>> {
-    capture_state(tx, route, node, true).await
+    let mut sites = capture_state(tx, route, node, true).await?;
+    if !sites.is_empty() {
+        super::catalog_routes::attach_websocket(tx, route, &mut sites).await?;
+    }
+    Ok(sites)
 }
 
 async fn capture_state(
