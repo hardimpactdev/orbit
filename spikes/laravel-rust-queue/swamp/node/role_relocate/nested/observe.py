@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 from uuid import UUID
 
@@ -85,7 +86,8 @@ def has_result(tree, name, status):
 
 def executor_evidence(operation, plan):
     records = [json.loads(line) for line in (base / "wire.log").read_text().splitlines() if line.startswith("{")]
-    orders, reads, receipts = {}, {}, {}
+    orders, receipts = {}, {}
+    reads = Counter()
     actions = {}
     for entry in records:
         body = entry["body"]
@@ -102,16 +104,33 @@ def executor_evidence(operation, plan):
             receipts[key] = entry["headers"]
         else:
             assert entry["signature_verified"]
-            (orders if entry["sid"] == 3 else reads)[key] = body["nonce"]
+            if entry["sid"] == 3:
+                orders[key] = body["nonce"]
+            else:
+                reads[key] += 1
     if owner == "stock-php":
         assert not orders and not receipts and not reads
     else:
         assert orders.keys() == receipts.keys()
         assert all(nonce in receipts[key] for key, nonce in orders.items())
-        actual = {(row["node_id"], row["name"]): row["action"] for row in plan if row["node_id"] and row["status"] == "done"}
-        assert actions == actual
+        read_actions = {"account.read", "file.read", "http.probe", "package.read", "systemd.unit.read", "ufw.rule.list"}
+        mutations = {}
+        expected_reads = Counter()
+        for row in plan:
+            assert row["status"] == "done"
+            key = (row["node_id"], row["name"])
+            if row["first_order_expires_ms"] is not None:
+                mutations[key] = row["action"]
+            elif row["node_id"] and row["action"] in read_actions:
+                expected_reads[key] = 1
+                assert actions.get(key) == row["action"]
+        # The DNS compose step reads its predecessor records and catalog separately.
+        expected_reads[(4, "relocation-dns-read")] = 2
+        assert actions.get((4, "relocation-dns-read")) == "file.read"
+        assert {key: actions[key] for key in orders} == mutations
+        assert reads == expected_reads
         assert orders and reads
-    return len(orders), len(receipts), len(reads)
+    return len(orders), len(receipts), reads.total()
 
 
 checkpoint("fixture-predecessor")
