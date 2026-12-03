@@ -1,5 +1,5 @@
 {
-  "branch": "migration/core-ops",
+  "branch": "migration/process-schedule",
   "family": "process",
   "operations": {
     "process.create": {
@@ -256,9 +256,7 @@
       ]
     },
     "process.upgrade": {
-      "blockers": [
-        "Paired operation proof requires an eligible Rust candidate."
-      ],
+      "blockers": [],
       "chart": {
         "approved_at": "2026-12-02T13:52:38Z",
         "approved_by": "delegated-parent",
@@ -270,23 +268,32 @@
       },
       "family": "process",
       "implementation": {
-        "missing_primitives": [
-          "Verified Node-local download of the admitted archive.",
-          "Version argv under the release owner and no-clobber publication of a validated release tree.",
-          "Two active-state and NRestarts observations ten seconds apart during verification and rollback.",
-          "Resolve the full set of release references across symlink components before pruning."
+        "missing_primitives": [],
+        "rust_modules": [
+          "spikes/laravel-rust-queue/src/families/core_ops/process_lifecycle.rs",
+          "spikes/laravel-rust-queue/src/families/receipt_plan.rs"
         ],
-        "rust_modules": [],
-        "status": "blocked",
-        "uses_laravel_rust_012": false,
-        "uses_orbit_nats": false
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
       },
       "kind": "process.upgrade",
-      "stage": "blocked",
-      "swamp_proofs": []
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "nested-gateway-process-upgrade",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/process/upgrade/evidence/nested-gateway-live-pair.json",
+          "notes": "The ordinary Gateway route produced matching upgrade and prune results, a recorded-version shortcut with no fetch, and verified rollback to the prior release. Each owner used a separate disposable Gateway and systemd fixture.",
+          "php_vs_rust_parity": true,
+          "run_id": "93101586-2cd0-4c4f-ae84-ef6f7d5f44c6",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:31:36.930Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/process/upgrade/proof.yaml"
+        }
+      ]
     }
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T20:55:56.679Z"
+  "updated_at": "2026-12-02T21:56:52.558Z"
 }

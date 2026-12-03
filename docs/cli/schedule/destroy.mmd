@@ -13,6 +13,8 @@ sequenceDiagram
   participant GW as Gateway<br/>Laravel API
   participant SW as Swamp<br/>serve on Node 209
   participant N as Target Node<br/>reached over ssh
+  %% lane EX icon=server pill=executes tone=amber
+  participant EX as Executor<br/>Node agent
   CLI->>GW: schedule:destroy 7f3c…<br/>Schedule UUID
   %%> Command:
   %%> - `orbit schedule:destroy 7f3c9a2e-41d0-4b8a-9c11-2f6e0d5b7a10`
@@ -28,6 +30,11 @@ sequenceDiagram
   %%> - without a terminal, or with `--json`, `--yes` is required
   %%> With `--project`:
   %%> - only the Project Schedule definition is deleted (R1); Instance copies stay
+  alt running development container
+    GW->>EX: Retire local timer
+    EX-->>GW: Confirm removal
+    GW-->>CLI: Operation result
+  else host or retained release Schedule
   Note over GW: Validate, mark removing<br/>Schedule 7f3c… · Instance 42
   %%> Requirements:
   %%> - your Node has an access grant to Node 12, which runs Instance 42
@@ -126,5 +133,6 @@ sequenceDiagram
     Note over GW: Record the fire<br/>task #5139 · trigger: schedule
     %%> Result:
     %%> - the fire's task, recorded when it started, gets its result, although the Schedule is gone
+  end
   end
   end

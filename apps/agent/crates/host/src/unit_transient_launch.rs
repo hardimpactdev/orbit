@@ -6,7 +6,7 @@ use std::{
     io::{Seek as _, Write as _},
     os::fd::AsFd as _,
     os::unix::fs::MetadataExt as _,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -15,14 +15,14 @@ use orbit_executor_core::{order::VerifiedOrder, seal};
 use rustix::fs::{fcntl_add_seals, memfd_create, MemfdFlags, SealFlags};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use zbus::zvariant::{Fd, OwnedObjectPath, Value as Variant};
+use zbus::zvariant::{Fd, Value as Variant};
 use zeroize::Zeroizing;
 
 use crate::{
     account, bounded, invalid, parse,
     private_file::private_contents,
     sha256,
-    unit_transient::{boot_id, identity, transient_exec_read},
+    unit_transient::{boot_id, identity, transient_exec_read, transient_exec_read_with_budget},
     BlobRef, Failure, System, DIGEST, NAME,
 };
 
@@ -71,14 +71,16 @@ struct Profile {
 
 type Catalogue = BTreeMap<String, Profile>;
 
-/// Whether a host has both a readable local profile catalogue and an installed sealed-input recipient.
+/// The SHA-256 digests of the local profile catalogue and the installed recipient public key.
 #[must_use]
-pub fn transient_exec_available(
+pub fn transient_exec_identity(
     system: &impl System,
     catalogue_path: &str,
     recipient_path: &str,
-) -> bool {
-    catalogue(system, catalogue_path).is_ok() && recipient(system, recipient_path).is_ok()
+) -> Option<(String, String)> {
+    let (catalogue, _) = catalogue(system, catalogue_path).ok()?;
+    let key = recipient(system, recipient_path).ok()?;
+    Some((catalogue, sha256(SecretKey::from(*key).public_key().as_bytes())))
 }
 
 /// Start one transient service. A journal note written before submitting the job fences ambiguous outcomes and prevents
@@ -158,8 +160,8 @@ pub fn transient_exec_start(
         .ok_or_else(profile_unavailable)?;
     let stdin = private_stdin(system, order, &input.stdin, recipient_path)?;
     let budget = Duration::from_millis(input.budget_ms);
+    let deadline = Instant::now() + budget;
     manager(budget, async |connection| {
-        let proxy = manager_proxy(&connection).await?;
         if orbit_executor_core::server::now_ms() >= order.expires_ms() || note(&evidence).is_err() {
             return Err(zbus::Error::Failure("launch journal unavailable".to_owned()));
         }
@@ -184,15 +186,37 @@ pub fn transient_exec_start(
             ("ExecStart", Variant::from(executable)),
         ];
         let auxiliary: Vec<(&str, Vec<(&str, Variant<'_>)>)> = Vec::new();
-        let job: OwnedObjectPath = proxy.call("StartTransientUnit", &(input.unit.as_str(), "fail", properties, auxiliary)).await?;
-        Ok(job.to_string())
-    }).map(|job| json!({"state":"submitted", "job":job, "boot_id":input.boot_id, "launch_id":input.launch_id}))
+        // Confirm the launch using manager state after sending the fd-bearing private request.
+        let message = zbus::Message::method_call("/org/freedesktop/systemd1", "StartTransientUnit")?
+            .interface("org.freedesktop.systemd1.Manager")?
+            .with_flags(zbus::message::Flags::NoReplyExpected)?
+            .build(&(input.unit.as_str(), "fail", properties, auxiliary))?;
+        connection.send(&message).await
+    })?;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(unconfirmed());
+        }
+        let observed = transient_exec_read_with_budget(system, &json!({
+            "unit": input.unit,
+            "boot_id": input.boot_id,
+            "launch_id": input.launch_id,
+            "budget_ms": input.budget_ms,
+        }), remaining)
+        .map_err(|_| unconfirmed())?;
+        if observed["state"] != "absent" {
+            return Ok(observed);
+        }
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(50)));
+    }
 }
 
 fn manager(
     budget: Duration,
-    invoke: impl AsyncFnOnce(zbus::Connection) -> Result<String, zbus::Error>,
-) -> Result<String, Failure> {
+    invoke: impl AsyncFnOnce(zbus::Connection) -> Result<(), zbus::Error>,
+) -> Result<(), Failure> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -209,16 +233,6 @@ fn manager(
         .map_err(|_| unconfirmed())?
         .map_err(|_| unconfirmed())
     })
-}
-
-async fn manager_proxy(connection: &zbus::Connection) -> Result<zbus::Proxy<'_>, zbus::Error> {
-    zbus::Proxy::new(
-        connection,
-        "org.freedesktop.systemd1",
-        "/org/freedesktop/systemd1",
-        "org.freedesktop.systemd1.Manager",
-    )
-    .await
 }
 
 fn valid_identifier(value: &str) -> bool {

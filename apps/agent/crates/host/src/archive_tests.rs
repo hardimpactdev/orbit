@@ -1644,3 +1644,25 @@ fn a_hard_link_keeps_its_mode_when_the_archive_mode_differs() {
     assert_eq!(inode(&root, "/work/also.tar"), linked);
     assert_eq!(full_mode(&root, "/work/also.tar"), 0o4644);
 }
+
+#[test]
+fn an_owned_archive_uses_only_a_protected_sibling_destination() {
+    let root = root();
+    fs::create_dir_all(root.path("/work")).expect("parent");
+    fs::set_permissions(root.path("/work"), fs::Permissions::from_mode(0o755)).expect("mode");
+    let (uid, gid) = super::installed_owner();
+    if uid == 0 || gid == 0 {
+        return;
+    }
+    let (bytes, digest) = release("tar");
+    write_file(&root, "/work/release.tar", &bytes);
+    let mut input = order("/work/release.tar", &digest, "/work/dest", "tar");
+    input["owner"] = json!({"uid":uid,"gid":gid});
+    assert_eq!(archive_unpack(&root, &input), Ok(1));
+    assert_eq!(archive_unpack(&root, &input), Ok(0));
+    write_file(&root, "/work/dest/file", b"changed");
+    assert_eq!(archive_unpack(&root, &input).unwrap_err().code, "archive.unpack_failed");
+    assert_eq!(text(&root, "/work/dest/file"), "changed");
+    input["destination"] = json!("/other/dest");
+    assert_eq!(archive_unpack(&root, &input).unwrap_err().code, "host.input_invalid");
+}

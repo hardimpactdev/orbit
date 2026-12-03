@@ -2,16 +2,29 @@
 set -euo pipefail
 umask 077
 D=$1 base=$2 owner=$3
+export FIXTURE_KIND
+FIXTURE_KIND=$(<"$base/kind")
 set -E
 phase=environment
 failure() {
     {
         printf '%s:%s\n' "$phase" "$1"
+        if [[ $phase == gateway-tls ]]; then
+            grep -Eo 'command not found|permission denied|address already in use|unknown directive|unrecognized directive|wrong argument count|invalid Caddyfile|no such file or directory' "$D/gateway-tls.log" | sort -u || true
+        fi
+        if [[ $phase == native-lifecycle ]]; then
+            cat "$D/scenario-failure" 2>/dev/null || true
+            sqlite3 "$DB_DATABASE" "select kind,status,error_code from operations; select disposition from schedule_native_fires;" 2>/dev/null || true
+            grep -Eo 'Schedule cron lease could not be renewed|no active application|database is locked|no such table' "$D/rust-worker.log" | sort -u || true
+        fi
         if [[ $phase == wrapper || $phase == operation-result ]]; then
+            grep -E '^qualification failed [a-z_]+$' "$D/admit.log" 2>/dev/null || true
             grep -E '^fixture failure [A-Za-z\\]+ [A-Za-z]+\.php:[0-9]+ ([a-z_.]+)?$' "$D/admit.log" 2>/dev/null || true
             sqlite3 "$DB_DATABASE" "select status,error_code,current_step,json_extract(state,'$.failure.failed_step') from operations; select name,status,error_code from operation_engine_steps;" 2>/dev/null || true
             if [[ $owner == php && $phase == operation-result && -n ${status:-} && $status == failed ]]; then
-                for workflow in operation-schedule-install-instance-definitions operation-schedule-create; do
+                local workflows=(operation-schedule-install-instance-definitions operation-schedule-create)
+                if [[ $FIXTURE_KIND == schedule.run ]]; then workflows=(task-command-run); fi
+                for workflow in "${workflows[@]}"; do
                     swamp workflow history get "$workflow" --server ws://127.0.0.1:9418 \
                         --repo-dir "$D/swamp" --token-file "$D/keys/swamp-access" --json \
                         >"$D/$workflow.history" 2>/dev/null || true
@@ -33,7 +46,8 @@ if p.stat().st_size:
     print(json.dumps(summary(data)))
     matches = re.findall(r"extension_not_found|Permission denied|Connection refused|"
                          r"could not resolve|Host key verification failed|no ready worker|"
-                         r"not permitted|failed to load|schema validation|timed out|model_not_found",
+                         r"not permitted|failed to load|schema validation|timed out|model_not_found|"
+                         r"schedule\.[a-z_]+|exit [1-9][0-9]*|journal unavailable|sudo: a password is required",
                          p.read_text(), re.IGNORECASE)
     print("history indicators:", ", ".join(sorted(set(matches))))
 PYTHON
@@ -50,7 +64,7 @@ export APP_ENV=testing APP_DEBUG=false APP_URL=http://10.231.0.1:18431
 export APP_KEY="base64:$(openssl rand -base64 32)" DB_CONNECTION=sqlite DB_DATABASE="$D/gateway.sqlite"
 export LARAVEL_STORAGE_PATH="$D/storage" APP_CONFIG_CACHE="$D/cache/config.php" APP_PACKAGES_CACHE="$D/cache/packages.php" APP_SERVICES_CACHE="$D/cache/services.php"
 export LOG_CHANNEL=stderr CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database ORBIT_DOCUMENT_CLEANUP_RUNTIME="$D/documents"
-export ORBIT_ENGINE_KINDS=schedule.enable ORBIT_NATS_PORT=14222
+export ORBIT_ENGINE_KINDS="$FIXTURE_KIND,schedule.enable" ORBIT_NATS_PORT=14222
 export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat "$D/keys/fixture-ssh.pub")"
 unset ORBIT_RUST_ENGINE_SOCKET ORBIT_RUST_HOST_CONTROL ORBIT_RUST_RECEIPT_PLANS
 php -r 'require "vendor/autoload.php"; use App\Infrastructure\Engine\NatsCredentials as N; $seed=N::newSeed(); file_put_contents($argv[1],$seed); file_put_contents($argv[2],N::userSeed($seed,"gateway"));' "$D/keys/account" "$D/keys/user"
@@ -60,6 +74,8 @@ touch "$DB_DATABASE"
 phase=migrate
 php artisan migrate --force --no-interaction >"$D/migrate.log" 2>&1
 phase=seed
+placement=app-prod
+if [[ $FIXTURE_KIND == schedule.run || $FIXTURE_KIND == schedule.create ]]; then placement=app-dev; fi
 read -r key_type host_key _ <"$D/target/host.pub"
 fingerprint=$(ssh-keygen -lf "$D/target/host.pub" -E sha256 | awk '{print $2}')
 sqlite3 "$DB_DATABASE" "
@@ -69,7 +85,7 @@ sqlite3 "$DB_DATABASE" "
     INSERT INTO node_roles (node_id,role,status,created_at,updated_at)
     VALUES (1,'gateway','active',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
         (1,'swamp','active',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
-        (2,'app-prod','active',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+        (2,'$placement','active',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
 "
 php -r 'require "vendor/autoload.php"; $app=require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); echo App\Infrastructure\Engine\GatewayBus::config();' | sed "s@/var/lib/nats@$D/nats@" >"$D/nats.conf"
 printf 'http: 127.0.0.1:18222\n' >>"$D/nats.conf"
@@ -80,12 +96,24 @@ timeout 10 bash -c 'until curl --noproxy "*" -fsS http://127.0.0.1:18222/varz >/
 if [[ $owner == rust ]]; then
     phase=rust-worker
     export ORBIT_RUST_ENGINE_SOCKET="$D/private/engine.sock"
-    export ORBIT_RUST_RECEIPT_PLANS=schedule.install_instance_definitions
+    export ORBIT_RUST_RECEIPT_PLANS="$FIXTURE_KIND"
+    if [[ $FIXTURE_KIND == schedule.create ]]; then
+        export ORBIT_RUST_SCHEDULE_DUE=1 ORBIT_RUST_RECEIPT_PLANS=schedule.create,schedule.run
+        export ORBIT_SCHEDULE_MATERIAL_KEY_FILE="$D/keys/schedule-material"
+        openssl rand -base64 32 >"$ORBIT_SCHEDULE_MATERIAL_KEY_FILE"
+    fi
+    if [[ $FIXTURE_KIND == schedule.run || $FIXTURE_KIND == schedule.create ]]; then
+        export ORBIT_SCHEDULE_TRANSIENT_RECIPIENTS
+        ORBIT_SCHEDULE_TRANSIENT_RECIPIENTS=$(php -r 'echo json_encode([2 => trim(file_get_contents($argv[1]))], JSON_THROW_ON_ERROR);' "$D/target/transient.pub")
+    fi
     launch rust-worker "$base/artifacts/worker" engine:worker
     timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
 fi
 if [[ $owner == php ]]; then
     phase=swamp-tls
+    if [[ $FIXTURE_KIND == schedule.run || $FIXTURE_KIND == schedule.create ]]; then
+        install -d -m 0700 /tmp/swamp-ssh/schedule-run-10-231-0-2
+    fi
     export SWAMP_HOME="$D/swamp-home" SWAMP_CONFIG_DIR=/home/orbit/.config/swamp DENO_DIR="$D/swamp-home/deno-cache"
     export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
     export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
@@ -104,8 +132,10 @@ https://swamp.orbit {
     reverse_proxy 127.0.0.1:9418
 }
 CADDY
+    schedule_args=(--no-schedule)
+    if [[ $FIXTURE_KIND == schedule.create ]]; then schedule_args=(); fi
     launch swamp swamp serve --repo-dir "$D/swamp" --host 127.0.0.1 --port 9418 --auth-mode token \
-        --admins user:stock-proof --trusted-hosts swamp.orbit --no-schedule --remote-only --enable-internal-api \
+        --admins user:stock-proof --trusted-hosts swamp.orbit "${schedule_args[@]}" --remote-only --enable-internal-api \
         --club-api-key-file "$SWAMP_API_KEY_FILE"
     launch caddy caddy run --config "$D/Caddyfile"
     phase=swamp-ready
@@ -142,7 +172,8 @@ if [[ $owner == php ]]; then
         $expire = app(App\Actions\Operations\ExpireOperationAction::class);
         $until = hrtime(true) + 360_000_000_000;
         do {
-            $operations = $job::open(["schedule.install_instance_definitions"]);
+            $kind = (string) getenv("FIXTURE_KIND");
+            $operations = $job::open($kind === "schedule.create" ? ["schedule.run"] : [$kind]);
             foreach ($operations->pluck("id") as $id) {
                 $job->settleOne($id, $step, $expire);
             }
@@ -173,6 +204,18 @@ php -r '
     exit(1);
 ' "$D/capability-status"
 phase=wrapper
+if [[ $FIXTURE_KIND == schedule.create ]]; then
+    launch presence php "$base/seed-native.php" "$D/presence-ready"
+    timeout 10 bash -c 'until [[ -f $1 ]]; do sleep .1; done' _ "$D/presence-ready"
+    phase=native-lifecycle
+    if [[ $owner == php ]]; then launch poll-fires php "$base/poll-fires.php"; fi
+    python3 "$base/scenario.py" "$base" "$D" "$owner"
+    exit
+fi
+if [[ $FIXTURE_KIND == schedule.run ]]; then
+    source "$base/run-gateway"
+    exit
+fi
 php "$base/fixture.php" admit >"$D/admitted.json" 2>"$D/admit.log"
 id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["operation"])' "$D/admitted.json")
 phase=operation-result

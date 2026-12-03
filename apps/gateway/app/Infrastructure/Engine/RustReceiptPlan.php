@@ -25,9 +25,9 @@ final readonly class RustReceiptPlan
     /** @param list<string> $actions
      * @param  list<string>  $features
      */
-    public function available(string $kind, int $node, array $actions, array $features): bool
+    public function available(string $kind, int $node, array $actions, array $features, bool $owned = false): bool
     {
-        if (! in_array($kind, config()->array('orbit.rust_receipt_plans'), true) || ! $this->worker->supportsLocalPlan($kind.'.r1')) {
+        if ((! $owned && ! in_array($kind, config()->array('orbit.rust_receipt_plans'), true)) || ! $this->worker->supportsLocalPlan($kind.'.r1')) {
             return false;
         }
 
@@ -69,6 +69,19 @@ final readonly class RustReceiptPlan
         $this->bindSteps($operation, $steps, null);
     }
 
+    /**
+     * Continue a verified native boot under its existing Operation fence.
+     *
+     * @param  array<string, array<string, mixed>>  $steps
+     * @param  array<string, mixed>  $result
+     */
+    public function bindContainerRearm(Operation $operation, array $steps, array $result): void
+    {
+        $operation->state = [...($operation->state ?? []), 'container_schedule_rearm' => $result,
+            'container_schedule_native_run' => $operation->state['swamp_run_id'] ?? null];
+        $this->bindSteps($operation, $steps, null);
+    }
+
     /** A native parent remains bound to its Swamp run when its member takes signed steps.
      * @param  array<string, array<string, mixed>>  $steps
      */
@@ -93,8 +106,8 @@ final readonly class RustReceiptPlan
             $steps[$name]['node'] = $operation->node_id;
             OperationEngineStep::query()->create([
                 'operation_id' => $operation->id, 'name' => $name, 'node_id' => $operation->node_id,
-                'action' => $spec['action'], 'target' => (string) $operation->node_id, 'after' => $after,
-                'budget_ms' => 180_000, 'resend_ms' => 10_000, 'optional' => $spec['optional'] ?? false,
+                'action' => $spec['action'], 'target' => $spec['target'] ?? (string) $operation->node_id, 'after' => $after,
+                'budget_ms' => 180_000, 'resend_ms' => $spec['resend_ms'] ?? 10_000, 'optional' => $spec['optional'] ?? false,
                 'success' => isset($spec['expect']) || isset($spec['receipt_expect']) ? 'output' : 'applied',
             ]);
             $after = [$name];
@@ -111,7 +124,7 @@ final readonly class RustReceiptPlan
         $state['engine'] = [
             'owner' => 'rust', 'start_pending' => true, 'admitted_ms' => $now, 'budget_seconds' => $seconds,
             'deadline_ms' => $deadline,
-            ...($nativeRun === null ? [] : ['started_ms' => $now]),
+            ...($operation->status === OperationStatus::Running ? ['started_ms' => $now] : []),
             'receipt_plan' => ['kind' => $operation->kind, 'fence' => $operation->lock_key, 'steps' => $steps,
                 ...($nativeRun === null ? [] : ['native_run' => $nativeRun])],
         ];

@@ -72,6 +72,25 @@ class ProductionReleaseTest(unittest.TestCase):
             "shared_paths": ["storage"], "health_path": "/up", "application_suffix": "", "units": [], "steps": [],
         }
 
+    def test_stop_work_quiesces_schedule_triggers_without_waiting_for_services(self):
+        timer = "orbit-schedule-1234.timer"
+        service = "orbit-schedule-1234.service"
+        process = "orbit-process-42-worker.service"
+        calls = []
+
+        def units(machine, *args, **kwargs):
+            calls.append((machine, *args))
+            return CompletedProcess([], 3 if args[0] == "is-active" else 0)
+
+        with patch.object(self.r, "units", side_effect=units):
+            self.r.stop_work("outgoing", [service, process, timer])
+
+        self.assertEqual(calls, [
+            ("outgoing", "disable", "--now", "--", timer),
+            ("outgoing", "disable", "--now", "--", process),
+            ("outgoing", "is-active", "--quiet", "--", process),
+        ])
+
     def test_all_private_identities_are_bound_before_a_guest_operation(self):
         self.r.parse_plan(self.plan)
         for key, changed in [("node_id", 18), ("instance_id", 22), ("operation_id", 301), ("sha", OLD)]:

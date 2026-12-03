@@ -241,7 +241,7 @@ const FEATURES: [Features; 8] = [
 /// Builds the capability report stored in KV `NODES`: enabled actions, which of them accept `<node>:<part>` targets,
 /// the optional inputs its actions take (`features`), version, and kernel clock synchronization state.
 fn capability_report(settings: &Settings) -> serde_json::Value {
-    let mut report = capability_report_with(settings, super::transient_runtime_available());
+    let mut report = capability_report_with(settings, super::transient_runtime_identity().as_ref());
     if settings.enabled.allows(orbit_executor_core::action::Action::ConnGuestThreadSend) {
         if let Some(fingerprint) = super::conn_recipient_fingerprint() {
             report["features"].as_array_mut().expect("capability features are an array")
@@ -251,7 +251,7 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
     report
 }
 
-fn capability_report_with(settings: &Settings, transient_ready: bool) -> serde_json::Value {
+fn capability_report_with(settings: &Settings, transient: Option<&(String, String)>) -> serde_json::Value {
     let actions = orbit_executor_core::action::Action::ALL
         .iter()
         .copied()
@@ -276,8 +276,12 @@ fn capability_report_with(settings: &Settings, transient_ready: bool) -> serde_j
     // A stable sort: each block keeps its family's order.
     enabled.sort_by_key(|(block, _, _)| *block);
     let mut features: Vec<String> = enabled.iter().flat_map(|(_, _, features)| features.iter().map(|name| (*name).to_owned())).collect();
-    if transient_ready && settings.enabled.allows(orbit_executor_core::action::Action::SystemdTransientExecStart) {
-        features.push("systemd.transient.exec.protected_stdin".to_owned());
+    if let Some((catalogue, recipient)) = transient.filter(|_| settings.enabled.allows(orbit_executor_core::action::Action::SystemdTransientExecStart)) {
+        features.extend([
+            "systemd.transient.exec.protected_stdin".to_owned(),
+            format!("systemd.transient.exec.catalogue.{catalogue}"),
+            format!("systemd.transient.exec.recipient.{recipient}"),
+        ]);
     }
     serde_json::json!(NodeCapabilities {
         actions,
@@ -693,13 +697,14 @@ mod tests {
         use orbit_executor_core::caller::Policy;
         use orbit_executor_core::order::PinnedKeys;
 
+        let identity = ("a".repeat(64), "b".repeat(64));
         capability_report_with(&Settings {
             policy: Policy::production(None, PathBuf::from("/usr/local/bin/orbit-agent")),
             // RFC 8032 test vector 1 public key (32 bytes, base64).
             keys: PinnedKeys::parse("11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=").expect("valid key"),
             enabled: Enabled::parse(families).expect("families"),
             node: "7".parse().expect("node"),
-        }, transient_ready)
+        }, transient_ready.then_some(&identity))
     }
 
     #[test]
@@ -708,6 +713,9 @@ mod tests {
         assert!(!names(&report_with_transient("host", false), "features", feature));
         assert!(!names(&report_with_transient("route", true), "features", feature));
         assert!(names(&report_with_transient("host", true), "features", feature));
+        let ready = report_with_transient("host", true);
+        assert!(names(&ready, "features", &format!("systemd.transient.exec.catalogue.{}", "a".repeat(64))));
+        assert!(names(&ready, "features", &format!("systemd.transient.exec.recipient.{}", "b".repeat(64))));
     }
 
     /// Whether the report's `list` (`actions`, `node_targets` or `features`) names `name`.
@@ -754,6 +762,7 @@ mod tests {
             "systemd.unit.read_replay",
             "systemd.unit.read_runtime",
             "systemd.unit.read_guest_processes",
+            "systemd.unit.read_stability",
             "file.read_content",
             "file.read_root",
             "http.probe.at",
@@ -782,6 +791,8 @@ mod tests {
             "file.read_sealed",
             "file.read_sealed_guard",
             "file.read_entries",
+            "file.read_resolve",
+            "archive.unpack_owner",
             "apt.index_refresh_require_packages",
             "package.ensure_verify_only",
             "hostname.ensure_at",

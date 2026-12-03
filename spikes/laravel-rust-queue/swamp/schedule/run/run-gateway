@@ -1,0 +1,48 @@
+# Sourced after the ordinary PHP Gateway, Node executor, and worker become ready.
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=gateway.orbit \
+    -addext 'subjectAltName=DNS:gateway.orbit' -keyout "$D/keys/gateway.key" -out "$D/keys/gateway.pem" >"$D/gateway-tls.log" 2>&1
+cat >"$D/GatewayCaddyfile" <<CADDY
+{
+    admin off
+    auto_https disable_redirects
+    persist_config off
+}
+https://gateway.orbit {
+    bind 10.231.0.1
+    tls $D/keys/gateway.pem $D/keys/gateway.key
+    log {
+        output file $D/gateway-access.log
+    }
+    reverse_proxy 10.231.0.1:18431
+}
+CADDY
+phase=gateway-tls
+launch gateway-tls env XDG_DATA_HOME="$D/gateway-caddy" XDG_CONFIG_HOME="$D/gateway-config" caddy run --adapter caddyfile --config "$D/GatewayCaddyfile"
+until curl --noproxy '*' -fsS --cacert "$D/keys/gateway.pem" --resolve gateway.orbit:443:10.231.0.1 https://gateway.orbit/up >/dev/null 2>&1; do
+    if [[ -z ${started_waiting:-} ]]; then started_waiting=$SECONDS; fi
+    (( SECONDS - started_waiting < 15 ))
+    sleep .1
+done
+phase=wrapper
+php "$base/fixture.php" "$D" >"$D/scenario.partial" 2>"$D/admit.log"
+mv "$D/scenario.partial" "$D/scenario.json"
+phase=operation-result
+id=''
+for _ in {1..360}; do
+    id=$(sqlite3 "$DB_DATABASE" "select id from operations where kind='schedule.run' limit 1;")
+    if [[ -n $id ]]; then
+        curl --noproxy '*' -fsS "http://10.231.0.1:18431/api/v1/operations/$id" >"$D/result.json"
+        status=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["data"]["status"])' "$D/result.json")
+        case "$status" in
+            succeeded) break ;;
+            failed|cancelled|interrupted) false ;;
+        esac
+    fi
+    sleep .25
+done
+[[ -n $id && ${status:-} == succeeded ]]
+schedule=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["schedule"])' "$D/scenario.json")
+key=$(sqlite3 "$DB_DATABASE" "select idempotency_key from operations where id=$id;")
+[[ $key =~ ^[0-9a-f]{32}$ ]]
+curl --noproxy '*' -fsS -X POST -H "Idempotency-Key: $key" -w '%{http_code}' \
+    -o "$D/replay.json" "http://10.231.0.1:18431/api/v1/schedules/$schedule/run" >"$D/replay-status"

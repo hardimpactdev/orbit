@@ -22,6 +22,7 @@ use App\Domain\Instances\Power\InstanceWake;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
+use App\Domain\Schedules\ContainerSchedulePower;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Executor\ExecutorJournalLookup;
 use App\Infrastructure\Executor\ExecutorReply;
@@ -41,6 +42,7 @@ use App\Jobs\Operations\RereadExecutorJournal;
 use App\Jobs\Operations\StartAdmittedSwampRun;
 use App\Models\Instance;
 use App\Models\Operation;
+use App\Models\Schedule;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Queue;
@@ -150,6 +152,39 @@ it('projects a signed sleep and keeps its engine for the wake after disabling ne
     Queue::assertNotPushed(StartAdmittedSwampRun::class);
     config(['orbit.executor.power_enabled' => false]);
     expect(app(InstanceWake::class)->admitDeferred($instance, 'conn', null)->input[ExecutorPowerIntent::Managed])->toBeTrue();
+});
+
+it('refuses to freeze a scheduled guest when managed executor power is disabled', function (): void {
+    $instance = managedPowerFixture();
+    $runtime = $instance->runtime()->firstOrFail();
+    $runtime->update(['power_state' => InstanceRuntimePowerState::Running]);
+    Schedule::query()->create([
+        'target_type' => $instance->getMorphClass(), 'target_id' => $instance->id, 'host_node_id' => $instance->node_id,
+        'name' => 'scheduled-work', 'calendar' => '*-*-* *:*:00', 'command' => 'true', 'timeout_seconds' => 60,
+        'status' => 'active', 'desired_timer_state' => 'enabled', 'trigger' => 'container',
+    ]);
+    config(['orbit.executor.power_enabled' => false]);
+
+    expect(fn () => app(ContainerSchedulePower::class)->admit('sleep', $instance, $runtime, [], 'cli', null))
+        ->toThrow(ResourceOperationException::class, 'Managed executor power is required');
+    expect(Operation::query()->where('kind', InstanceSleep::Kind)->exists())->toBeFalse();
+});
+
+it('keeps lifecycle ownership for a receipt-bound freeze after disabling new signed power admissions', function (): void {
+    $instance = managedPowerFixture();
+    $runtime = $instance->runtime()->firstOrFail();
+    $runtime->update(['power_state' => InstanceRuntimePowerState::Stopped]);
+    $sleep = Operation::query()->create([
+        'kind' => InstanceSleep::Kind, 'target_type' => 'instance', 'target_id' => $instance->id,
+        'node_id' => $instance->node_id, 'status' => OperationStatus::Succeeded,
+        'input' => ['signed_power' => true, 'container_schedule_power' => true], 'result' => ['sleep' => 'frozen'],
+    ]);
+    config(['orbit.executor.power_enabled' => false]);
+
+    expect(ExecutorPowerIntent::action($sleep))->toBeNull()
+        ->and(ExecutorPowerIntent::lifecycle($instance, $runtime))->toBe([
+            'signed_power' => true, 'executor_lifecycle_phase' => 'resume',
+        ]);
 });
 
 it('projects the residual-memory safety stop as stopped, with no frozen plan for the next wake', function (): void {

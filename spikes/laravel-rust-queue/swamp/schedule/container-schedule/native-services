@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Sourced by the private Gateway and executor fixture inside its mount and network namespaces.
+native=$base/native
+export ORBIT_SWAMP_ADDRESS=127.0.0.1 ORBIT_SWAMP_CA_PATH="$base/ca/root.pem"
+export ORBIT_SWAMP_RUN_TOKEN ORBIT_SWAMP_READ_TOKEN ORBIT_SWAMP_SSH_PUBLIC_KEY
+ORBIT_SWAMP_RUN_TOKEN=$(<"$native/user-run.token")
+ORBIT_SWAMP_READ_TOKEN=$(<"$native/user-read.token")
+ORBIT_SWAMP_SSH_PUBLIC_KEY=$(<"$native/worker-key.pub")
+
+# Overlay only this fixture's view of the Node's trust, programs and temporary files.
+for dir in /opt/orbit /usr/local /usr/local/share/ca-certificates; do
+    mkdir -p "$native/mounts$dir"/{upper,work}
+    chmod --reference="$dir" "$native/mounts$dir/upper"
+    mount -t overlay schedule-proof -o "lowerdir=$dir,upperdir=$native/mounts$dir/upper,workdir=$native/mounts$dir/work" "$dir"
+done
+mount -t tmpfs -o mode=1777 schedule-proof /tmp
+mount -t tmpfs -o mode=0700 schedule-proof /root
+mount -t tmpfs -o mode=0700,uid="$(id -u orbit)",gid="$(id -g orbit)" schedule-proof /home/orbit/.ansible
+mkdir -p /opt/orbit/ansible /usr/local/libexec /run/sshd
+mount --bind "$native/ansible" /opt/orbit/ansible
+chmod 0755 /etc/orbit
+install -d -m 0755 /etc/orbit/swamp-role-worker /etc/orbit/agent
+install -o orbit -g orbit -m 0600 "$native/worker-key" /etc/orbit/swamp-role-worker/ssh-identity
+install -m 0644 "$base/ca/root.pem" /etc/orbit/agent/ca.pem
+install -m 0644 "$base/ca/root.pem" /usr/local/share/ca-certificates/orbit-managed-root-ca.crt
+cat /etc/ssl/certs/ca-certificates.crt "$base/ca/root.pem" >"$native/ca-bundle.pem"
+chmod 0644 "$native/ca-bundle.pem"
+mount --bind "$native/ca-bundle.pem" /etc/ssl/certs/ca-certificates.crt
+printf '127.0.0.1 localhost swamp.orbit gateway.orbit\n' >"$native/hosts"
+chmod 0644 "$native/hosts"
+mount --bind "$native/hosts" /etc/hosts
+# The kernel sees the same executor binary for serve and the relay peer.
+printf '#!/bin/sh\nexec /run/fixture-executor execute "$@"\n' >/usr/local/libexec/orbit-executor
+chmod 0755 /usr/local/libexec/orbit-executor
+cat >"$native/sshd.conf" <<SSHD
+ListenAddress 127.0.0.2
+Port 22
+HostKey $base/host
+AuthorizedKeysFile $native/worker-key.pub
+UsePAM yes
+StrictModes no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AllowUsers orbit
+SSHD
+launch native-ssh /usr/sbin/sshd -D -e -f "$native/sshd.conf"
+
+swamp_as_worker() (
+    cd "$native/repo"
+    exec runuser -u orbit -- env -i HOME="$native" XDG_CONFIG_HOME="$native/config" \
+        PATH="$native/bin:$PATH" DENO_DIR="$native/swamp-home/deno-cache" \
+        SWAMP_HOME="$native/swamp-home" SWAMP_CONFIG_DIR="$native/config" \
+        SWAMP_API_KEY_FILE="$native/api-key" SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 \
+        SWAMP_NO_INBOX_NOTICE=1 "$native/bin/swamp" "$@"
+)
+launch_native() {
+    local service=$1
+    shift
+    swamp_as_worker "$@" </dev/null >"$base/$service.log" 2>&1 &
+    service_names[$!]=$service
+}
+launch_native native-serve serve --port 9418 --host 127.0.0.1 --auth-mode token --admins user:nckrtl \
+    --club-api-key-file "$native/api-key" --trusted-hosts swamp.orbit --remote-only
+wait_for curl --noproxy '*' --max-time 1 -fsS http://127.0.0.1:9418/ready
+launch_native native-worker worker connect ws://127.0.0.1:9418 --token-file="$native/enrollment.token" \
+    --server-token-file="$native/worker-access.token" --cache-dir="$native/worker-cache" --concurrency 1 --label role=swamp --label node=1
+worker_enrolled() {
+    swamp_as_worker worker list --server ws://127.0.0.1:9418 --token-file "$native/driver.token" --json |
+        python3 -c 'import json,sys; assert "swamp" in str(json.load(sys.stdin))'
+}
+wait_for worker_enrolled
+launch native-git python3 "$native/git_http.py" "$native/git"

@@ -17,6 +17,8 @@ With signed power enabled, the Gateway sends the wake to the Node once, over its
 
 Wake one sleeping development container Instance: a clone, a Project's default, or a nested-fleet Instance. A visit to its Route does the same, so you rarely need this command. Planned: a production Instance's live release container wakes the same way, and Caddy holds its visitor instead of the Gateway ([Production containers](/reference/production-containers#sleep-and-wake)). A deployment of a sleeping Instance wakes it too. After an [automatic deployment](/reference/deployments#automatic-development-defaults), a default may sleep again at the next sweep. A clone or a task copy of an asleep default needs no wake: it copies the default's seed snapshot. [Sleep and wake](/reference/development-containers#sleep-and-wake) explains the lifecycle.
 
+After a managed thaw or cold boot, Orbit re-arms enabled container Schedule timers before settling the Operation. Disabled timers stay inactive, and timer slots missed during sleep stay skipped. [Container timers](/reference/schedules#container-timers)
+
 ## Usage
 
 ```sh
@@ -80,6 +82,7 @@ A signed Wake that finds the container stopped can continue with a boot under th
 
 | Code | Meaning |
 | --- | --- |
+| `schedule.activation_failed` | An enabled container Schedule timer could not be re-armed after the guest started. |
 | `instance.id_invalid` | The Instance ID is not a positive number. |
 | `operation.kind_unavailable` | The Instance has no container. |
 | `instance.sleep_unsupported` | The Instance is not a development Instance, or it is a nested-fleet default that its last sleep did not freeze. Such a default starts only through its deployment. |

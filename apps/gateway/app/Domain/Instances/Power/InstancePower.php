@@ -5,15 +5,18 @@ declare(strict_types=1);
 namespace App\Domain\Instances\Power;
 
 use App\Actions\Operations\StartOperationAction;
+use App\Domain\Engine\EngineRun;
 use App\Domain\Hibernation\RuntimeHibernation;
 use App\Domain\Instances\InstanceContainer;
 use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\InstanceState;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
+use App\Domain\Schedules\ContainerSchedulePower;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskGroupStatus;
 use App\Infrastructure\Executor\ExecutorResults;
@@ -21,7 +24,9 @@ use App\Infrastructure\Swamp\SwampSshExecutionInput;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use App\Models\Task;
+use App\Support\ValidatedData;
 use Closure;
 use Illuminate\Support\Facades\DB;
 use LogicException;
@@ -31,7 +36,7 @@ use LogicException;
  * container behind the asleep marker, with its memory in swap; the wake resumes it (or starts a stopped one) and removes the marker.
  * Each terminal success records `power_state`, and so does a wake that ends after the container runs and its site serves.
  */
-abstract readonly class InstancePower implements DirectOperationProjection
+abstract readonly class InstancePower implements DirectOperationProjection, DirectOperationReceiptProjection
 {
     abstract protected function kind(): string;
 
@@ -175,6 +180,10 @@ abstract readonly class InstancePower implements DirectOperationProjection
             ->whereNotIn('status', OperationStatus::terminalValues())->exists()) {
             throw new ResourceOperationException('instance.lifecycle_busy', 'The Instance has unfinished lifecycle work.', 409);
         }
+        if (Operation::query()->where('target_type', 'instance_schedules')->where('target_id', $instance->id)
+            ->where('input->container_schedule', true)->whereIn('status', OperationStatus::openValues())->exists()) {
+            throw new ResourceOperationException('instance.lifecycle_busy', 'A container Schedule change is still settling.', 409);
+        }
     }
 
     /** An open Operation of this kind that a second caller joins; only a wake is joined. */
@@ -198,11 +207,57 @@ abstract readonly class InstancePower implements DirectOperationProjection
             'ssh_execution' => app(SwampSshExecutionInput::class)->forNode($instance->node)]];
     }
 
+    public function applyReceipt(Operation $operation): void
+    {
+        if (isset($operation->state['container_schedule_rearm'])) {
+            if (($ended = app(ContainerSchedulePower::class)->settleBoot($operation)) !== null) {
+                $this->ended($ended);
+            }
+
+            return;
+        }
+        if (($operation->input['container_schedule_power'] ?? false) !== true) {
+            return;
+        }
+        DB::transaction(function () use ($operation): void {
+            $operation = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            if ($operation->status->terminal()) {
+                return;
+            }
+            $engine = ValidatedData::object($operation->state['engine'] ?? []);
+            $outcome = ValidatedData::object($engine['receipt_outcome'] ?? []);
+            $step = OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'power-transition')->firstOrFail();
+            $status = ValidatedData::string($outcome['status']);
+            $powerReached = $step->status === 'done';
+            // Once the Node confirms freeze, wake must be able to find this sleep even if cancellation raced the receipt.
+            $froze = $powerReached && $operation->kind === InstanceSleep::Kind;
+            if ($froze) {
+                $status = OperationStatus::Succeeded->value;
+            }
+            $result = $powerReached && $step->output !== null ? ValidatedData::object(json_decode($step->output, true, flags: JSON_THROW_ON_ERROR)) : [];
+            if ($powerReached || $step->error_code === InstanceSleep::IncompleteFreeze) {
+                InstanceRuntime::query()->where('instance_id', $operation->target_id)->update(['power_state' => $this->powerState()]);
+            }
+            $run = new EngineRun($operation->id, [], ValidatedData::integer($engine['started_ms']), ValidatedData::integer($engine['finished_ms']));
+            $this->apply($operation, [...$run->times(), 'status' => $status, 'result' => $result, 'error_code' => match (true) {
+                $status !== 'failed' => null,
+                ($outcome['timed_out'] ?? false) === true => 'operation.timed_out',
+                default => $step->error_code ?? 'schedule.activation_failed',
+            }]);
+        });
+    }
+
     public function apply(Operation $operation, array $data): Operation
     {
         [$operation, $endedBefore] = DB::transaction(function () use ($operation, $data): array {
             $operation = Operation::query()->lockForUpdate()->findOrFail($operation->id);
             $endedBefore = $operation->status->terminal();
+            if (isset($operation->state['container_schedule_rearm'])) {
+                app(ContainerSchedulePower::class)->assertNativeRun($operation, ValidatedData::string($data['run_id']));
+
+                return [$operation, true];
+            }
+            app(DirectOperation::class)->assertRun($operation, ValidatedData::string($data['run_id']));
             $phase = is_array($data['result'] ?? null) ? $data['result'] : [];
             $succeeded = ($data['status'] ?? null) === OperationStatus::Succeeded->value;
             $kept = $this->kept($phase);
@@ -233,9 +288,14 @@ abstract readonly class InstancePower implements DirectOperationProjection
                     $result += ['sleep' => 'incomplete', 'power_state' => InstanceRuntimePowerState::Stopped->value];
                 }
             }
+            $result = $action === null ? [...$result, ...$kept] : [...$kept, ...$result];
+            if ($succeeded && $operation->kind === InstanceWake::Kind
+                && app(ContainerSchedulePower::class)->continueBoot($operation, $result)) {
+                return [$operation, true];
+            }
             $operation = app(DirectOperation::class)->project($operation,
                 [...$data, 'error_code' => $succeeded ? null : ($phase['error_code'] ?? $data['error_code'] ?? null)],
-                $action === null ? [...$result, ...$kept] : [...$kept, ...$result]);
+                $result);
             if (! $endedBefore && ($this->reached($operation) || ($action === 'sleep' && InstanceSleep::isIncompleteFreeze($receipt)))) {
                 InstanceRuntime::query()->where('instance_id', $operation->target_id)->update(['power_state' => $this->powerState()]);
             }
@@ -271,6 +331,9 @@ abstract readonly class InstancePower implements DirectOperationProjection
      */
     public function settle(Operation $current, array $changes): array
     {
+        if (isset($current->state['container_schedule_rearm'])) {
+            return $changes;
+        }
         $receipt = ExecutorPowerIntent::action($current) === null ? null : $current->executor_result;
         if ($receipt === null) {
             return $changes;

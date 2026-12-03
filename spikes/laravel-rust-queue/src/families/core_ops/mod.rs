@@ -1,7 +1,10 @@
 pub(crate) mod process_control;
 mod process_lifecycle;
+mod schedule_cron_calendar;
 pub(crate) mod schedule_enable;
 pub(crate) mod schedule_install;
+pub(crate) mod schedule_run;
+pub(crate) mod schedule_cron;
 pub(crate) mod metrics_exporter;
 mod metrics_credentials_reset;
 mod metrics_credentials_worker;
@@ -85,9 +88,35 @@ async fn advance_metrics(id: i64, deadline: bool) -> laravel::Result<()> {
     Ok(())
 }
 
+pub(crate) fn container_schedule_power_plan(kind: &str, input: &str, state: &serde_json::Value) -> bool {
+    matches!(kind, "instance.sleep" | "instance.wake")
+        && state["engine"]["receipt_plan"]["kind"] == kind
+        && serde_json::from_str::<serde_json::Value>(input)
+            .is_ok_and(|input| input["container_schedule_power"] == true)
+}
+
+pub(crate) fn container_schedule_plan(kind: &str, input: &str, state: &serde_json::Value) -> bool {
+    matches!(kind, "schedule.create" | "schedule.destroy" | "schedule.enable" | "schedule.disable" | "schedule.run")
+        && state["engine"]["receipt_plan"]["kind"] == kind
+        && serde_json::from_str::<serde_json::Value>(input)
+            .is_ok_and(|input| input["container_schedule"] == true)
+}
+
+pub(crate) fn container_schedule_rearm_plan(kind: &str, state: &serde_json::Value) -> bool {
+    matches!(kind, "instance.wake" | "instance.start" | "instance.deploy")
+        && state["container_schedule_rearm"].is_object()
+        && state["engine"]["receipt_plan"]["kind"] == kind
+}
+
 pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
     process_lifecycle::HANDLER,
     schedule_install::ENGINE,
+    schedule_run::ENGINE,
+    super::EngineHandler {
+        supports: |kind| kind == "schedule.container",
+        advance: |id, deadline| Box::pin(super::receipt_plan::advance(id, deadline)),
+        on_receipt: |node, line| Box::pin(super::receipt_plan::on_receipt(node, line)),
+    },
     super::EngineHandler {
         supports: vault_worker::for_kind,
         advance: |id, deadline| Box::pin(vault_worker::advance(id, deadline)),
@@ -122,4 +151,36 @@ pub(crate) const PROCESS_LIFECYCLE_PLANS: &[&str] = process_lifecycle::PLANS;
 
 pub(crate) fn host_control(kind: &str) -> bool {
     process_control::for_kind(kind) || kind == schedule_enable::KIND
+}
+
+#[cfg(test)]
+mod container_schedule_dispatch_tests {
+    use serde_json::json;
+
+    use super::{container_schedule_plan, container_schedule_rearm_plan};
+
+    #[test]
+    fn a_completed_native_boot_routes_only_its_bound_rearm_to_the_container_handler() {
+        for kind in ["instance.wake", "instance.start", "instance.deploy"] {
+            let mut state = json!({"engine": {"receipt_plan": {"kind": kind}}});
+            assert!(!container_schedule_rearm_plan(kind, &state));
+            state["container_schedule_rearm"] = json!({"power_state":"running"});
+            assert!(container_schedule_rearm_plan(kind, &state));
+            state["engine"]["receipt_plan"]["kind"] = json!("instance.sleep");
+            assert!(!container_schedule_rearm_plan(kind, &state));
+            assert!(!container_schedule_rearm_plan("instance.sleep", &state));
+        }
+    }
+
+    #[test]
+    fn only_a_bound_container_schedule_uses_the_container_handler() {
+        for kind in ["schedule.create", "schedule.destroy", "schedule.enable", "schedule.disable", "schedule.run"] {
+            let state = json!({"engine": {"receipt_plan": {"kind": kind}}});
+            assert!(container_schedule_plan(kind, r#"{"container_schedule":true}"#, &state));
+            assert!(!container_schedule_plan(kind, "{}", &state));
+            assert!(!container_schedule_plan(kind, r#"{"container_schedule":true}"#, &json!({})));
+        }
+        let state = json!({"engine": {"receipt_plan": {"kind": "process.start"}}});
+        assert!(!container_schedule_plan("process.start", r#"{"container_schedule":true}"#, &state));
+    }
 }

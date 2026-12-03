@@ -100,6 +100,10 @@ The pinned executor has the host catalogue primitives `config.apply`, `file.ensu
 
 A Docker-enabled executor that supports guarded removal lists `docker.container.read_presence` and `docker.container.expected_id` in its capability report. The Gateway uses those capabilities to confirm absence and bind deletion to an immutable container ID. See [the Docker family](/reference/executor#the-docker-family).
 
+A Node reports `directory.publish_if_absent` when its executor can publish a prepared directory without replacing an occupied destination. [Conditional file contracts](/reference/executor#conditional-files-and-apt-observations)
+
+The `file.executable.version_typed_probe` capability identifies a Node that can check a pinned executable with one of its fixed version probes. [Executable version checks](/reference/executor#conditional-files-and-apt-observations)
+
 For guarded unit installation and removal on the Node, check the capability report for `file.ensure.path_guard`, `file.read_root`, `systemd.manager.ensure_force` and `systemd.unit.read_runtime`. The report identifies support for these options on the selected Node. [Host action contracts](/reference/executor#the-host-family)
 
 The transient execution actions check the boot and launch identity of one systemd service. The executor advertises `systemd.transient.exec.protected_stdin` when the selected Node has a valid local profile catalogue and recipient key. [Transient service start and stop](/reference/executor#transient-service-start-and-stop)

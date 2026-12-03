@@ -60,6 +60,7 @@ impl Run for Families {
     // Restarts and guarded database effects record evidence through the journal callback before they act.
     fn run_noted(&self, order: &VerifiedOrder, note: &dyn Fn(&serde_json::Value) -> Result<(), String>) -> Outcome {
         match order.action() {
+            Action::DirectoryPublishIfAbsent => directory_publish(order, note),
             Action::DockerContainerEnsure => docker_ensure(order),
             Action::DockerContainerRestart => docker_restart(order, note),
             Action::SystemdUnitRestart => unit_restart(order, note),
@@ -94,6 +95,7 @@ impl Run for Families {
             Action::ConnPairingIssue => host(order, orbit_executor_host::pairing_issue, json),
             Action::ConnProjectEnsure => host(order, orbit_executor_host::project_ensure, applied),
             Action::ConnSessionIssue => host(order, orbit_executor_host::session_issue, json),
+            Action::DirectoryPublishIfAbsent => directory_publish(order, &|_| Err("no journal".to_owned())),
             Action::Discard => self.discard(order),
             Action::DnsPrivateQuery => host(order, orbit_executor_host::private_dns_query, json),
             Action::DockerContainerConfiguredCreate => orbit_executor_docker::container_configured_create(order.input()).map_or_else(|failure| docker_failed(order, &failure), json),
@@ -112,6 +114,7 @@ impl Run for Families {
             Action::FileCreateIfAbsent => host(order, orbit_executor_host::file_create_if_absent, applied),
             Action::FileDeleteIfDigest => host(order, orbit_executor_host::file_delete_if_digest, applied),
             Action::FileDownloadEnsure => host(order, orbit_executor_host::download_ensure, json),
+            Action::FileExecutableVersion => host(order, orbit_executor_host::file_version_check, applied),
             Action::FileEnsure => host(order, orbit_executor_host::file_ensure, applied),
             Action::FileLineEnsure => host(order, orbit_executor_host::line_ensure, applied),
             Action::FilePrivateMatch => host(order, orbit_executor_host::private_file_match, json),
@@ -726,6 +729,17 @@ fn unit_restart(order: &VerifiedOrder, note: &dyn Fn(&serde_json::Value) -> Resu
     )
 }
 
+fn directory_publish(order: &VerifiedOrder, note: &dyn Fn(&serde_json::Value) -> Result<(), String>) -> Outcome {
+    let system = orbit_executor_host::NodeSystem::new(bus::BLOBS_PATH);
+    orbit_executor_host::publish_directory(&system, order, note).map_or_else(
+        |failure| {
+            log(&format!("{} {} failed: {}", order.action(), order.operation(), failure.code));
+            Outcome::failed(failure.code)
+        },
+        applied,
+    )
+}
+
 fn transient_start(order: &VerifiedOrder, note: &dyn Fn(&serde_json::Value) -> Result<(), String>) -> Outcome {
     let system = orbit_executor_host::NodeSystem::new(bus::BLOBS_PATH);
     let (catalogue, recipient) = transient_paths();
@@ -738,10 +752,10 @@ fn transient_start(order: &VerifiedOrder, note: &dyn Fn(&serde_json::Value) -> R
     )
 }
 
-fn transient_runtime_available() -> bool {
+fn transient_runtime_identity() -> Option<(String, String)> {
     let system = orbit_executor_host::NodeSystem::new(bus::BLOBS_PATH);
     let (catalogue, recipient) = transient_paths();
-    orbit_executor_host::transient_exec_available(&system, &catalogue, &recipient)
+    orbit_executor_host::transient_exec_identity(&system, &catalogue, &recipient)
 }
 
 fn transient_paths() -> (String, String) {

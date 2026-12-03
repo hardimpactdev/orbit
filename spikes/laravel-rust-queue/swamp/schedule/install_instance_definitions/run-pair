@@ -6,6 +6,7 @@ base=$1
 export FX_ROOT="$base/runs" FX_ARTIFACTS="$base/artifacts"
 export FX_GATEWAY_BIN="$FX_ARTIFACTS/worker"
 cd "$base"
+kind=$(<"$base/kind")
 tag=$(printf '%s' "${base##*-}" | tr '[:upper:]' '[:lower:]')
 fx() { "$base/fixture/fx" "$@"; }
 cleanup() {
@@ -66,7 +67,9 @@ sqlite3 "$FX_ARTIFACTS/gateway.sqlite" 'PRAGMA user_version=0;'
 # fx seeds its disposable database before PHP migrates the real fixture.
 fx_fixtures="$base/fixture/fixtures.sql"
 : >"$fx_fixtures"
-for owner in rust php; do
+owners=(rust php)
+if [[ $kind == schedule.create ]]; then owners=(php rust); fi
+for owner in "${owners[@]}"; do
     name="pl-$tag-$owner"
     dir="$FX_ROOT/$name"
     phase="$owner-namespaces"
@@ -91,6 +94,9 @@ for owner in rust php; do
         (
             cd "$D/swamp"
             cp "$base/stock/workflows"/workflow-operation-schedule-*.yaml workflows/
+            if [[ $kind == schedule.run || $kind == schedule.create ]]; then
+                cp "$base/stock/workflows/workflow-task-command-run.yaml" workflows/
+            fi
             mkdir -p extensions/behaviors/operations
             cp -a "$base/stock/extensions/behaviors/operations/"* extensions/behaviors/operations/
             printf 'trustedCollectives: [swamp, nckrtl]\n' >>.swamp.yaml
@@ -106,7 +112,14 @@ for owner in rust php; do
     phase="$owner-control-unit"
     fx target "$name" -- mkdir -p /home/orbit/current
     phase="$owner-gateway"
-    fx in "$name" -- "$base/control" "$dir" "$base" "$owner"
+    if [[ $kind == schedule.run ]]; then
+        bash "$base/fire-timer" "$base" "$name" "$owner"
+    elif [[ $kind == schedule.create ]]; then
+        source "$base/prepare-manager"
+        fx in "$name" -- "$base/control" "$dir" "$base" "$owner"
+    else
+        fx in "$name" -- "$base/control" "$dir" "$base" "$owner"
+    fi
     phase="$owner-observe"
     python3 "$base/observe.py" "$base" "$name" "$owner" >"$dir/observe.log" 2>&1
 done

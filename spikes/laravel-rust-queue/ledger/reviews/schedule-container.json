@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "family": "schedule-container",
+  "status": "approved",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-03T03:05:21Z",
+  "commit": "23dc7d00366f713e4cd05eb362d4221e486cc068",
+  "blocking_findings": [],
+  "notes": [
+    "Verified native cold wake and development deploy re-arm through real Swamp workflows, with ordered receipts, released Instance fences and zero leftovers.",
+    "Reviewed activation failure, run identity, deploy-to-wake deduplication and documentation. Process and host Schedule approvals remain intact."
+  ]
+}

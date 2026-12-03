@@ -200,6 +200,8 @@ actions! {
     ConnProjectEnsure = "conn.project.ensure", Host, Node;
     /// Issue one session of a Conn Server, its token sealed to the Gateway (ADR 0271 N3). Its target is the Node.
     ConnSessionIssue = "conn.session.issue", Host, Node, issues_once;
+    /// Publish one prepared directory at a vacant name and journal its inode before the rename.
+    DirectoryPublishIfAbsent = "directory.publish_if_absent", Host, Node, fenced, once_per_order;
     /// Drop a stopped or replaced Instance's prepared state; with `legacy`, the legacy power helper's state first. Fenced: it
     /// runs inside a receipt-bound removal.
     Discard = "discard", Power, Instance, fenced;
@@ -237,6 +239,8 @@ actions! {
     FileDownloadEnsure = "file.download.ensure", Host, Node, fenced;
     /// Converge one file, folder or link, or its absence (ADR 0271 N3). Its target is the Node.
     FileEnsure = "file.ensure", Host, Node, fenced;
+    /// Ask one checked non-root executable to confirm its version in a bounded service.
+    FileExecutableVersion = "file.executable.version", Host, Node, fenced, at_most_once;
     /// Converge one line or one marked block of lines in one file, present or absent (ADR 0271 N3). Its target is the Node.
     FileLineEnsure = "file.line.ensure", Host, Node, fenced;
     /// Compare one private file to a digest and answer only a boolean.

@@ -2,6 +2,7 @@
 use serde_json::{Value, json};
 
 use super::conn_tasks::environment_restart as restart;
+use super::core_ops::schedule_run;
 
 use crate::{
     activity_http::gateway_db,
@@ -35,12 +36,13 @@ fn evidence(spec: &Value, stdout: &str) -> bool {
     };
     let exact = spec["expect"].as_object().is_some_and(|fields| {
         fields.iter().all(|(key, expected)| {
-            if key == "execute" {
+            if matches!(key.as_str(), "execute" | "execute_owner") {
+                let mask = if key == "execute_owner" { 0o100 } else { 0o111 };
                 return expected == true
                     && value["mode"]
                         .as_str()
                         .and_then(|mode| u32::from_str_radix(mode, 8).ok())
-                        .is_some_and(|mode| mode & 0o111 != 0);
+                        .is_some_and(|mode| mode & mask != 0);
             }
             value.get(key) == Some(expected)
         })
@@ -66,6 +68,11 @@ fn previous<'a>(steps: &'a [StepRow], step: &StepRow, name: &Value) -> laravel::
 }
 
 fn prepare(spec: &Value, step: &StepRow, steps: &[StepRow]) -> laravel::Result<Option<Value>> {
+    if spec["require_done"].as_array().is_some_and(|names| {
+        names.iter().any(|name| !steps.iter().any(|prior| prior.id < step.id && name == &prior.name && prior.status == "done"))
+    }) {
+        return Ok(None);
+    }
     let mut spec = spec.clone();
     let when = &spec["when"];
     if !when.is_null() {
@@ -99,7 +106,24 @@ fn prepare(spec: &Value, step: &StepRow, steps: &[StepRow]) -> laravel::Result<O
             .ok_or_else(|| engine::fail("engine.evidence_invalid"))?;
         spec["input"][target] = json!(value);
     }
+    let source = &spec["expect_from"];
+    if !source.is_null() {
+        let output = previous(steps, step, &source["step"])?;
+        let data = serde_json::from_str::<Value>(output).map_err(|_| engine::fail("engine.evidence_invalid"))?;
+        let key = source["field"].as_str().ok_or_else(|| engine::fail("engine.order_invalid"))?.to_owned();
+        let expected = data.get(&key).filter(|value| !value.is_null()).ok_or_else(|| engine::fail("engine.evidence_invalid"))?;
+        spec["expect"][key] = expected.clone();
+    }
     Ok(Some(spec))
+}
+
+fn delay_due(spec: &Value, step: &StepRow, steps: &[StepRow]) -> laravel::Result<Option<i64>> {
+    let Some(prior) = spec["delay_after"].as_str() else { return Ok(None) };
+    let done = steps.iter().find(|other| other.id < step.id && other.name == prior && other.status == "done")
+        .and_then(|other| other.done_ms).ok_or_else(|| engine::fail("engine.evidence_missing"))?;
+    let delay = spec["delay_ms"].as_i64().filter(|ms| (1..=300_000).contains(ms))
+        .ok_or_else(|| engine::fail("engine.order_invalid"))?;
+    Ok(Some(done.saturating_add(delay)))
 }
 
 pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
@@ -130,7 +154,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                     vec![json!(engine::now()), json!(engine::now()), state.clone()],
                 )
                 .await?;
-            } else if plan["native_run"].is_string() && state["engine"]["start_pending"] == true {
+            } else if state["engine"]["start_pending"] == true {
                 state["engine"]["start_pending"] = json!(false);
                 engine::change(&mut tx, id, false, "state=?", vec![state.clone()]).await?;
             }
@@ -151,10 +175,17 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             let settled = conn_restart.then(|| restart::settled(&steps)).flatten();
             let spec = |step: &StepRow| &plan["steps"][&step.name];
             let cleanup = |step: &StepRow| {
+                if let Some(switch) = spec(step)["rollback_from"].as_str() {
+                    return steps.iter().any(|other| other.name == switch && other.first_order_expires_ms.is_some())
+                        && spec(step)["rollback_until"].as_str().is_some_and(|verified| {
+                            steps.iter().any(|other| other.name == verified && other.status != "done")
+                        });
+                }
                 spec(step)["cleanup_after"].as_str().is_some_and(|parent| {
                     steps
                         .iter()
-                        .any(|other| other.name == parent && other.status == "done")
+                        .any(|other| other.name == parent && (other.status == "done"
+                            || (spec(step)["cleanup_published"] == true && other.first_order_expires_ms.is_some())))
                 }) && spec(step)["only_before"].as_str().is_none_or(|guard| {
                     steps
                         .iter()
@@ -180,15 +211,20 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         && if stop {
                             cleanup(step)
                         } else {
-                            spec(step)["only_before"].is_null()
+                            spec(step)["only_before"].is_null() && spec(step)["rollback_from"].is_null() && spec(step)["cleanup_only"] != true
                         }
                 }),
             };
             let work = if let Some(step) = next {
                 let spec = spec(step);
+                let power = super::core_ops::container_schedule_power_plan(&row.kind, &row.input, &state)
+                    && step.name == "power-transition"
+                    && row.kind.strip_prefix("instance.") == Some(step.action.as_str())
+                    && row.lock_key.as_deref() == Some(format!("instance:{}", step.target).as_str())
+                    && spec["target"] == step.target;
                 if spec["action"] != step.action
                     || spec["node"] != step.node_id
-                    || step.target != step.node_id.to_string()
+                    || (!power && step.target != step.node_id.to_string())
                     || !spec["input"].is_object()
                 {
                     return Err(engine::fail("engine.order_invalid"));
@@ -218,6 +254,21 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                     tx.commit().await?;
                     continue;
                 };
+                if let Some(due) = delay_due(&spec, step, &steps)?.filter(|due| now < *due) {
+                    tx.commit().await?;
+                    drop(_writer);
+                    return engine::schedule_deadline(id, &step.name, 0, due).await;
+                }
+                if spec["rollback_from"].is_string() {
+                    // A normal read can still answer after cancellation. Once restoration starts, that
+                    // old attempt cannot prove the switched link or the new run.
+                    for abandoned in steps.iter().filter(|candidate| {
+                        candidate.status == "sent" && candidate.first_order_expires_ms.is_none()
+                            && plan["steps"][&candidate.name]["rollback_from"].is_null()
+                    }) {
+                        engine::step_update(&mut tx, abandoned.id, "status='skipped', done_ms=?", vec![json!(now)]).await?;
+                    }
+                }
                 if conn_restart && step.name == "restart" {
                     let guard = restart::guard(&steps)
                         .map_err(|_| engine::fail("conn.restart_guard_missing"))?;
@@ -248,10 +299,15 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         vec![json!(step.name)],
                     )
                     .await?;
+                    let schedule_probe = (row.kind == schedule_run::KIND && step.action == "systemd.transient.exec.read").then_some((
+                        stop,
+                        state["engine"]["receipt_publication"]["expires_ms"].as_i64().is_some_and(|expiry| now >= expiry),
+                    ));
                     Some((
                         step,
                         spec,
                         conn_restart,
+                        schedule_probe,
                         plan["fence"].as_str().unwrap_or_default().to_owned(),
                     ))
                 }
@@ -259,9 +315,11 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                 let completed = steps.iter().all(|step| {
                     matches!(step.status.as_str(), "done" | "failed" | "skipped")
                         || spec(step)["only_before"].is_string()
+                        || spec(step)["cleanup_only"] == true
+                        || spec(step)["rollback_from"].is_string()
                 });
                 if waiting.is_none() && (stop || completed || settled.is_some()) {
-                    let failed = steps.iter().find(|step| step.status == "failed");
+                    let failed = steps.iter().find(|step| step.status == "failed" && spec(step)["ignore_failure"] != true);
                     state["engine"]["receipt_plan"]["steps"] = Value::Null;
                     state["engine"]["receipt_publication"] = Value::Null;
                     state["engine"]["receipt_journal"] = Value::Null;
@@ -299,7 +357,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             tx.commit().await?;
             work
         };
-        let Some((step, spec, conn_restart, fence)) = work else {
+        let Some((step, spec, conn_restart, schedule_probe, fence)) = work else {
             return Ok(());
         };
         if spec["expect"].is_null() {
@@ -307,19 +365,22 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             if spec["action"] == "file.sealed.ensure" && step.name == agent_rekey::WRITE_STEP {
                 input["sealed"] = json!(agent_rekey::sealed_transfer(id).await?);
             }
+            if step.name == "power-transition" && matches!(step.action.as_str(), "sleep" | "wake") {
+                input = json!({"power_check": spec["power_check"], "input": input});
+            }
             engine::put_content(step.node_id, &mut input).await?;
             if !receipt_bound::publish_step(id, &step, input, &fence).await? {
                 return Ok(());
             }
         } else {
-            if !read(id, &step, &spec, conn_restart).await? {
+            if !read(id, &step, &spec, conn_restart, schedule_probe).await? {
                 return Ok(());
             }
         }
     }
 }
 
-async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool) -> laravel::Result<bool> {
+async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool, schedule_probe: Option<(bool, bool)>) -> laravel::Result<bool> {
     let schedule = if conn_restart && step.name == "label" {
         "label-watchdog"
     } else {
@@ -344,6 +405,10 @@ async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool) -> lara
         )
         .await;
         match result {
+            Ok(Some(line)) if schedule_probe.is_some() => {
+                let (closing, expired) = schedule_probe.unwrap_or_default();
+                schedule_run::observation(line, spec, closing, expired)
+            }
             Ok(Some(line))
                 if line["status"] == "output"
                     && line["stdout"].as_str().is_some_and(|s| evidence(spec, s)) =>
@@ -435,8 +500,11 @@ fn mutation_result(
     spec: &Value,
     steps: &[StepRow],
 ) -> Option<receipt_bound::Receipt> {
+    if step.name == "power-transition" && matches!(step.action.as_str(), "sleep" | "wake") {
+        return receipt_bound::result(step, line, identity, "schedule-power", |_| false);
+    }
     let output = spec["receipt_expect"].is_object();
-    receipt_bound::result(
+    let result = receipt_bound::result(
         step,
         line,
         identity,
@@ -446,11 +514,24 @@ fn mutation_result(
                 restart::guard(steps).is_ok_and(|guard| {
                     restart::restart_evidence(stdout, &guard["expect_invocation"])
                 })
+            } else if step.action == "systemd.transient.exec.start" {
+                schedule_run::start_evidence(stdout, &spec["input"])
+            } else if step.action == "systemd.transient.exec.stop" {
+                let invocation = previous(steps, step, &spec["input_from"]["step"])
+                    .ok().and_then(|output| serde_json::from_str::<Value>(output).ok());
+                schedule_run::stop_evidence(stdout, &spec["input"], invocation.as_ref().and_then(|value| value["invocation_id"].as_str()))
             } else {
                 evidence(&json!({"expect": spec["receipt_expect"]}), stdout)
             }
         },
-    )
+    );
+    match (step.action.as_str(), result) {
+        ("systemd.transient.exec.start", Some(receipt_bound::Receipt::Failed { code })) if code == "transient.launch_unconfirmed" => {
+            Some(receipt_bound::Receipt::Done(r#"{"state":"submission_unconfirmed"}"#.to_owned()))
+        }
+        ("systemd.transient.exec.stop", Some(receipt_bound::Receipt::Failed { code })) if code == "transient.stop_unconfirmed" => None,
+        (_, result) => result,
+    }
 }
 
 async fn apply_journal(
@@ -528,6 +609,45 @@ mod tests {
             on_failure: 0,
             success: None,
         }
+    }
+
+    #[test]
+    fn schedule_power_advances_only_on_a_matching_power_receipt() {
+        let mut power = step(1, "power-transition", None);
+        power.action = "sleep".into();
+        power.target = "42".into();
+        power.first_order_expires_ms = Some(1500);
+        let mut line = json!({"status":"done", "operation":"1:power-transition", "action":"sleep",
+            "target":"42", "receipt":{"sleep":"frozen"}});
+        assert!(matches!(mutation_result(&power, &line, "1:power-transition", &json!({}), &[]),
+            Some(receipt_bound::Receipt::Done(value)) if value == r#"{"sleep":"frozen"}"#));
+        line["target"] = json!("43");
+        assert!(mutation_result(&power, &line, "1:power-transition", &json!({}), &[]).is_none());
+        line["target"] = json!("42");
+        line["receipt"] = Value::Null;
+        assert!(matches!(mutation_result(&power, &line, "1:power-transition", &json!({}), &[]),
+            Some(receipt_bound::Receipt::Failed { code }) if code == "executor.sleep_receipt_missing"));
+        power.action = "wake".into();
+        line["action"] = json!("wake");
+        assert!(matches!(mutation_result(&power, &line, "1:power-transition", &json!({}), &[]),
+            Some(receipt_bound::Receipt::Done(_))));
+    }
+
+    #[test]
+    fn stability_observation_waits_and_pins_the_previous_restart_count() {
+        let next = step(3, "verify-stability", None);
+        let mut first = step(2, "verify-active", Some(r#"{"n_restarts":2}"#));
+        first.done_ms = Some(1500);
+        let spec = json!({
+            "delay_after": "verify-active", "delay_ms": 10000,
+            "expect": {"active_state": "active"},
+            "expect_from": {"step": "verify-active", "field": "n_restarts"}
+        });
+        assert_eq!(delay_due(&spec, &next, &[first.clone()]).unwrap(), Some(11500));
+        assert!(delay_due(&spec, &next, &[]).is_err());
+        let prepared = prepare(&spec, &next, &[first]).unwrap().unwrap();
+        assert!(evidence(&prepared, r#"{"active_state":"active","n_restarts":2}"#));
+        assert!(!evidence(&prepared, r#"{"active_state":"active","n_restarts":3}"#));
     }
 
     #[test]

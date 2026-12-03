@@ -311,3 +311,62 @@ fn apt_manager_version_uses_only_the_banner_line() {
         "--version"
     );
 }
+
+#[test]
+fn directory_publish_moves_the_checked_inode_and_recovers_its_result() {
+    let system = Fake::new();
+    let (uid, gid) = me();
+    fs::create_dir_all(system.path("/staging/tree")).expect("staging");
+    fs::create_dir(system.path("/published")).expect("parent");
+    fs::write(system.path("/staging/tree/readme"), "published bytes").expect("file");
+    let input = json!({"source":"/staging/tree","path":"/published/one","uid":uid,"gid":gid});
+    let recorded = std::cell::RefCell::new(None);
+    assert_eq!(crate::directory::publish(&system, &input, None, &|value| {
+        assert!(system.path("/staging/tree/readme").is_file());
+        assert!(!system.path("/published/one").exists());
+        recorded.replace(Some(value.clone()));
+        Ok(())
+    }), Ok(1));
+    assert_eq!(fs::read(system.path("/published/one/readme")).expect("published"), b"published bytes");
+    assert!(!system.path("/staging/tree").exists());
+    assert_eq!(crate::directory::publish(&system, &input, recorded.borrow().as_ref(), &|_| panic!("new note")), Ok(0));
+    assert_eq!(crate::directory::publish(&system, &input, None, &|_| panic!("new note")).expect_err("unowned replay").code,
+        "owned_revision_conflict");
+}
+
+#[test]
+fn directory_publish_an_entry_created_after_the_note_is_preserved() {
+    let system = Fake::new();
+    let (uid, gid) = me();
+    fs::create_dir(system.path("/source")).expect("source");
+    let input = json!({"source":"/source","path":"/destination","uid":uid,"gid":gid});
+    let err = crate::directory::publish(&system, &input, None, &|_| {
+        fs::create_dir(system.path("/destination")).expect("competitor");
+        Ok(())
+    }).expect_err("occupied");
+    assert_eq!(err.code, "owned_revision_conflict");
+    assert!(system.path("/source").is_dir());
+    assert!(system.path("/destination").is_dir());
+}
+
+#[test]
+fn directory_publish_refuses_ownership_symlinks_and_an_unwritten_note_before_effects() {
+    let system = Fake::new();
+    let (uid, gid) = me();
+    fs::create_dir(system.path("/source")).expect("source");
+    std::os::unix::fs::symlink(system.path("/source"), system.path("/alias")).expect("link");
+    for (from, path, owner, code) in [
+        ("/source", "/published", uid ^ 1, "owned_revision_conflict"),
+        ("/alias", "/published", uid, "owned_revision_conflict"),
+        ("/source", "/alias", uid, "owned_revision_conflict"),
+        ("/source", "/alias/published", uid, "directory.publish_failed"),
+        ("/source", "/source/child", uid, "host.input_invalid"),
+        ("/source", "/published", uid, "directory.publish_failed"),
+    ] {
+        let input = json!({"source":from,"path":path,"uid":owner,"gid":gid});
+        assert_eq!(crate::directory::publish(&system, &input, None, &|_| Err("no journal".to_owned()))
+            .expect_err("refused").code, code);
+    }
+    assert!(system.path("/source").is_dir());
+    assert!(!system.path("/published").exists());
+}

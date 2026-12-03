@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+base=$1 name=$2 owner=$3
+dir="$FX_ROOT/$name"
+fx() { "$base/fixture/fx" "$@"; }
+fx target "$name" -- install -d -o orbit -g orbit /home/orbit/current
+fx target "$name" -- sh -ec 'printf "10.231.0.1 gateway.orbit\n" >>/etc/hosts'
+source "$base/prepare-manager"
+fx in "$name" -- "$base/control" "$dir" "$base" "$owner" &
+controller=$!
+trap 'kill "$controller" 2>/dev/null || true' EXIT
+for _ in {1..300}; do
+    [[ -s $dir/scenario.json ]] && break
+    kill -0 "$controller"
+    sleep .2
+done
+schedule=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["schedule"])' "$dir/scenario.json")
+[[ $schedule =~ ^[a-f0-9-]{36}$ ]]
+fx target "$name" -- install -d /etc/orbit/agent
+fx target "$name" -- sh -ec 'cat > /etc/orbit/agent/ca.pem' <"$dir/keys/gateway.pem"
+for file in service timer; do
+    fx target "$name" -- sh -ec 'umask 022; cat >"/etc/systemd/system/$1"' _ "orbit-schedule-$schedule.$file" <"$dir/schedule.$file"
+done
+fx target "$name" -- systemctl daemon-reload
+fx target "$name" -- systemctl start "orbit-schedule-$schedule.timer"
+wait "$controller"
+trap - EXIT

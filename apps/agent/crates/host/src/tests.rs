@@ -1457,6 +1457,32 @@ fn file_read_stats_the_host_root_without_admitting_other_root_operations() {
 }
 
 #[test]
+fn file_read_resolves_every_component_or_refuses_an_unresolved_chain() {
+    let fake = Fake::new();
+    fake.write("/srv/releases/1/tool", b"fixture");
+    std::os::unix::fs::symlink("releases/1", fake.path("/srv/current")).unwrap();
+    std::os::unix::fs::symlink("current", fake.path("/srv/reference")).unwrap();
+    assert_eq!(
+        file_read(&fake, &json!({"path": "/srv/reference/tool", "resolve": true})),
+        Ok(Read::Resolved { resolved_path: "/srv/releases/1/tool".to_owned() }),
+    );
+    std::os::unix::fs::symlink("missing", fake.path("/srv/dangling")).unwrap();
+    std::os::unix::fs::symlink("cycle", fake.path("/srv/cycle")).unwrap();
+    for path in ["/srv/missing", "/srv/dangling", "/srv/cycle"] {
+        assert_eq!(file_read(&fake, &json!({"path": path, "resolve": true})).unwrap_err().code, "file.read_failed");
+    }
+    for input in [
+        json!({"path": "/srv/current", "resolve": false}),
+        json!({"path": "/srv/current", "resolve": null}),
+        json!({"path": "/srv/current", "resolve": true, "entries": {"limit": 1}}),
+        json!({"path": "/srv/../srv/current", "resolve": true}),
+        json!({"path": "/srv/current", "resolve": true, "at": {"instance": {"project": "test", "name": "guest"}}}),
+    ] {
+        assert_eq!(file_read(&fake, &input).unwrap_err().code, "host.input_invalid", "{input}");
+    }
+}
+
+#[test]
 fn file_read_answers_a_files_digest_owner_and_mode_and_a_repeat_answers_the_same() {
     let fake = Fake::new();
     fake.write("/etc/app.conf", b"listen = 9000\n");

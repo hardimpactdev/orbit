@@ -5,9 +5,13 @@ declare(strict_types=1);
 namespace App\Models;
 
 use App\Domain\Schedules\DesiredTimerState;
+use App\Domain\Schedules\RustScheduleCron;
+use App\Domain\Schedules\SchedulePrivateMaterial;
 use App\Domain\Schedules\ScheduleRunStatus;
 use App\Domain\Schedules\ScheduleTrigger;
 use App\Domain\Shared\LifecycleStatus;
+use App\Support\ValidatedData;
+use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\MorphTo;
@@ -32,6 +36,7 @@ use Illuminate\Support\Str;
  * @property ScheduleRunStatus|null $last_run_status
  * @property ScheduleTrigger $trigger
  * @property string|null $swamp_workflow_id
+ * @property string|null $runtime_owner
  * @property-read Node|Instance $target
  * @property-read Node $hostNode
  */
@@ -71,7 +76,7 @@ final class Schedule extends Model
 
     /** @var list<string> */
     #[\Override]
-    protected $hidden = ['calendar', 'command'];
+    protected $hidden = ['calendar', 'command', 'runtime_owner'];
 
     protected static function booted(): void
     {
@@ -97,6 +102,13 @@ final class Schedule extends Model
     public function hostNode(): BelongsTo
     {
         return $this->belongsTo(Node::class, 'host_node_id');
+    }
+
+    /** @return Attribute<string, never> */
+    protected function command(): Attribute
+    {
+        return Attribute::get(fn (mixed $stored): string => RustScheduleCron::owns($this)
+            ? app(SchedulePrivateMaterial::class)->command($this) : ValidatedData::string($stored));
     }
 
     /** @return array<string, string> */

@@ -813,6 +813,16 @@ Destroy stops the unit, removes its file and private directory, and verifies bot
 
 The development fixture also supports `process.install_instance_definitions` in `ORBIT_RUST_RECEIPT_PLANS` with the `operation-instance-register-rust-member` workflow available in its Swamp repository. PHP selects it for a retained host checkout with one new running systemd definition and no other work. The native run requests the captured member by its run and Process IDs. Signed reads verify the Node account and root path, then the worker installs the unit and checks that it is active and disabled. PHP retains the registration run ID and uses the indexed native result to settle the member and Instance.
 
+With `process.upgrade` selected, eligible Node-owned development systemd Processes use signed steps for a checked release upgrade. PHP resolves the GitHub asset and qualifies the release store and its non-root owner before binding the plan. Rust checks the admitted store again, downloads and verifies the archive on the Node, and publishes the checked release to a vacant name.
+
+The worker verifies the current link and reads the service twice at least ten seconds apart after restart. A failed activation triggers the same checks after restoration. Pruning requires another complete store read and a canonical current target. PHP records the installed version only after verified activation.
+
+#### Development container Schedules
+
+With `schedule.container` in `ORBIT_RUST_RECEIPT_PLANS`, the worker accepts development container Schedule plans on a Node with the required Incus and host actions. The Gateway fences the Schedule UUID and binds the written unit paths to its recorded Incus project and instance. The worker first reads the guest's power state and then applies file or timer changes. Manual Run settles once the local one-shot timer is armed. The worker dispatches each bound container Schedule plan through the receipt graph using its stored kind, Schedule fence, and container admission marker.
+
+Managed sleep and wake use the Instance fence for a single receipt graph. Sleep quiesces the local timers before the signed power order. If sleep fails after quiescing a timer, the worker verifies the guest is running before restoring its enabled timer. Wake re-arms only enabled recurring timers after the matching power receipt. When a cold boot, development deploy that starts the guest, or deferred server switch takes the native lifecycle path, its verified result continues under the same Instance fence. The receipt plan checks that the guest is running and re-arms the enabled timers before settling the Operation.
+
 #### Schedule definition installation
 
 With `schedule.install_instance_definitions` in `ORBIT_RUST_RECEIPT_PLANS`, the internal Schedule installation wrapper can bind the Rust worker for a retained AppProd checkout. PHP captures disabled timer members in UUID order and qualifies the worker and executor. The parent holds the Instance and its captured Schedule UUIDs. The worker installs the public unit files, checks manager reload and stopped timer receipts, and verifies the unit digests, ownership, modes and timer state. PHP then settles the parent and projects the same result to its members. The Gateway refuses admission if a unit file or obsolete path holds an unowned revision.

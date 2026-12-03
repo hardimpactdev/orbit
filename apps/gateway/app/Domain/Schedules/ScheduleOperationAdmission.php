@@ -7,6 +7,7 @@ namespace App\Domain\Schedules;
 use App\Actions\Operations\StartOperationAction;
 use App\Domain\Engine\EngineTargetFence;
 use App\Domain\InstanceMigration\DeferredMigrationScheduleRuns;
+use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Models\Instance;
@@ -24,9 +25,29 @@ final readonly class ScheduleOperationAdmission
     {
         return DB::transaction(function () use ($schedule, $verb, $cascade, $caller, $requestId, $created): Operation {
             if (Instance::isMorphType($schedule->target_type)) {
-                Instance::query()->whereKey($schedule->target_id)->lockForUpdate()->firstOrFail();
+                $instance = Instance::query()->whereKey($schedule->target_id)->lockForUpdate()->firstOrFail();
+                $schedule = Schedule::query()->lockForUpdate()->findOrFail($schedule->id);
+                if ($schedule->trigger === ScheduleTrigger::Container && ! $cascade) {
+                    if (($replay = app(OperationIdempotency::class)->replay('schedule.'.$verb)) !== null) {
+                        return $replay;
+                    }
+
+                    return app(RustContainerSchedule::class)->admit($schedule, $instance, $verb, $caller, $requestId, $created);
+                }
                 if ($verb === 'run' && ($deferred = app(DeferredMigrationScheduleRuns::class)->admit($schedule, $caller, $requestId)) !== null) {
                     return $deferred;
+                }
+            }
+            if ($verb === 'run') {
+                if (RustScheduleCron::owns($schedule)) {
+                    RustScheduleCron::writer();
+                }
+                if (($existing = app(OperationIdempotency::class)->replay(RustScheduleRun::Kind)) !== null) {
+                    return $existing;
+                }
+                $schedule = Schedule::query()->lockForUpdate()->findOrFail($schedule->id);
+                if ($schedule->status !== LifecycleStatus::Active) {
+                    throw new ResourceOperationException('schedule.state_invalid', 'The Schedule cannot run in its current state.', 409);
                 }
             }
             $input = $this->inputFor($schedule, $verb, $cascade, $caller, $created);
@@ -36,6 +57,14 @@ final readonly class ScheduleOperationAdmission
             // owner's other Schedules stay free.
             EngineTargetFence::free(EngineTargetFence::scheduleKey($schedule->id));
             $nodeId = ValidatedData::integer($input['node_id']);
+            if ($verb === 'run') {
+                if (($native = app(RustScheduleRun::class)->admit($schedule, $input, $owner, $requestId)) !== null) {
+                    return $native;
+                }
+                if (RustScheduleCron::owns($schedule)) {
+                    throw RustScheduleCron::unavailable();
+                }
+            }
             $operation = $this->operations->execute('schedule.'.$verb, $owner, $schedule->target_id, $nodeId, $input, 'operator', $requestId);
             if (in_array($verb, ['create', 'destroy'], true)) {
                 $schedule->update(['status' => $verb === 'destroy' ? LifecycleStatus::Removing : LifecycleStatus::Provisioning, 'failed_step' => null, 'error_code' => null]);
@@ -50,7 +79,7 @@ final readonly class ScheduleOperationAdmission
     {
         if ($schedule->trigger === ScheduleTrigger::Container && ! $cascade) {
             throw new ResourceOperationException('schedule.target_unsupported',
-                'Container Schedule mutations are not available yet; list, show and logs remain available.', 409);
+                'Container Schedules require the local unit plan.', 409);
         }
         $target = match ($verb) {
             'create' => $this->targets->forInstallation($schedule),

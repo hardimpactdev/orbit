@@ -6,6 +6,7 @@ namespace App\Console\Commands;
 
 use App\Domain\Engine\Engine;
 use App\Domain\Engine\NodeBusAccess;
+use App\Domain\Schedules\RustScheduleDue;
 use App\Infrastructure\Engine\EngineBus;
 use App\Infrastructure\Engine\GatewayBus;
 use App\Infrastructure\Engine\RustFirewallNotices;
@@ -49,6 +50,7 @@ final class EngineConsumeCommand extends Command
         };
         $maintainClientConsumers();
         $rustEngine = config()->string('orbit.rust_engine_socket') !== '';
+        $cron = $rustEngine && config()->string('orbit.schedule_material_key_file') !== '' ? app(RustScheduleDue::class) : null;
         $relayTasks = config()->string('task_cancel.rust_socket') !== '';
         $relayNotices = $relayTasks || $rustEngine
             || config()->string('orbit.rust_family_sockets.vault') !== ''
@@ -66,7 +68,7 @@ final class EngineConsumeCommand extends Command
                     Process::run(['systemd-notify', '--ready', '--pid='.getmypid()]);
                 }
             },
-            static function () use ($maintainClientConsumers, $notices, $starts, $rustEngine, $relayNotices, $relayTasks, &$nextRustTick): void {
+            static function () use ($maintainClientConsumers, $notices, $starts, $cron, $rustEngine, $relayNotices, $relayTasks, &$nextRustTick): void {
                 $maintainClientConsumers();
                 if (! $relayNotices || hrtime(true) < $nextRustTick) {
                     return;
@@ -80,6 +82,7 @@ final class EngineConsumeCommand extends Command
                     if ($rustEngine) {
                         $starts->dispatch();
                     }
+                    $cron?->dispatch();
                 } catch (Throwable $exception) {
                     report($exception);
                     $nextRustTick = hrtime(true) + 1_000_000_000;

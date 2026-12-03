@@ -471,6 +471,15 @@ async fn rust_kind(id: i64, allow_php: bool) -> laravel::Result<Option<String>> 
     if row.kind == "instance.register" && state["engine"]["receipt_plan"]["native_run"].is_string() {
         return Ok(Some("process.install_instance_definitions".into()));
     }
+    if crate::families::core_ops::container_schedule_power_plan(&row.kind, &row.input, &state) {
+        return Ok(Some("schedule.container".into()));
+    }
+    if crate::families::core_ops::container_schedule_rearm_plan(&row.kind, &state) {
+        return Ok(Some("schedule.container".into()));
+    }
+    if crate::families::core_ops::container_schedule_plan(&row.kind, &row.input, &state) {
+        return Ok(Some("schedule.container".into()));
+    }
     Ok(Some(row.kind))
 }
 

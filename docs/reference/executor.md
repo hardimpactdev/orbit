@@ -122,6 +122,8 @@ The only exception to one resource is the tree scope of `posix.acl.ensure`: one 
 
 On 2026-11-29 Nick widened it for hard links only. With `hard_links: change`, the tree walk changes a plain file that has more than one name, so the entry also reaches the file's names outside the tree. Main's `setfacl -R -m` over a checkout and its served roots does the same. Package managers such as bun and pnpm install `node_modules` as hard links, and a Route that refused them would fail where main succeeds. No other primitive acts on a tree, and the tree scope takes no other entry, root or command.
 
+Nick approved one exception to typed input for host Schedule execution through `systemd.transient.exec.start`. It covers one transient service using the Node's root-owned profile catalogue, one verified non-root account, and at most 4,096 bytes of stdin sealed to that Node. The order selects a catalogue entry by name and digest. The executable and argument list come from that entry.
+
 Desired state applies wherever the resource allows it; a restart, for example, is bound to its order instead. A workspace folder and a unit name pattern are examples of Orbit paths and names that arrive in the input. The order of the steps, the content of each file, and what a failure means for the Operation belong to the Operation's flow in the Gateway.
 
 ### The catalogue
@@ -148,6 +150,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `conn.pairing.issue` | One pairing link of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 | `conn.project.ensure` | One project of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 | `conn.session.issue` | One session of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
+| `directory.publish_if_absent` | Move one prepared directory to a vacant name on the same filesystem | Built; [its contract](#conditional-files-and-apt-observations) | Publish a checked release directory |
 | `discard` | The frozen state of one container; fenced (feature `discard.fenced`); with `legacy` (feature `discard.legacy`) the legacy power helper's state too | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | The power helper call and the state removal of `instance.destroy` |
 | `dns.private.query` | A or AAAA answer from an explicit private resolver | Built ([contract](#host-identity-and-network-checks)) | Private DNS checks of `node.role_relocate` and `node.remove` |
 | `docker.container.configured.create` | Create and start one container at a vacant name using a digest, dedicated volume, private TCP publications, command and health probe | Built | |
@@ -165,6 +168,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `file.delete_if_digest` | Delete one plain file matching a digest. | Built ([contract](#conditional-files-and-apt-observations)) |  The guarded peer-file deletion of `node.remove` |
 | `file.download.ensure` | One absent or digest-pinned file from a digest-pinned HTTPS URL, with byte and time limits and explicit owner, mode and redirect hosts. An identical file reports zero changes. | Built | Versioned release assets |
 | `file.ensure` | One file, folder or link on the Node or in one Incus instance (`at`): content from a blob or another file, owner, mode, a digest it must still hold, or absent | Built | Most of `instance.prepare`, `instance.club_key` and `instance.names`; the file removals of `instance.destroy`, `instance.clear_base` and `instance.sync_base`; its bundle push |
+| `file.executable.version` | One digest-pinned executable run under its non-root owner to confirm a version | Built ([contract](#conditional-files-and-apt-observations)) | Check a prepared Process release |
 | `file.line.ensure` | One line or one marked block of lines in a file, present or absent | Built ([contract](#one-line-of-a-file)) | The `/etc/hosts` and NSS edits of `instance.start` and `instance.prepare` |
 | `file.private.match` | One private file compared with an admitted digest | Built ([contract](#host-identity-and-network-checks)) | Independent file check of `node.agent_rekey` |
 | `file.read` | The digest, type, owner and mode of one path, read only; content only when asked, by range (feature `file.read_content`) | Built | The unguarded Caddyfile, pool and dnsmasq catalog writes of `route.publish_site` and `dns.publish_records`: it reads the live digest that `config.apply` takes as `from_sha256` |
@@ -560,6 +564,8 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 
 On the Node, `file.read` runs no command. With `at`, the Node runs `incus file pull` ([file.read inside an instance](#fileread-inside-an-instance)).
 
+`resolve: true` (feature `file.read_resolve`) reads one existing host path without other options. It follows each symlink component and returns `{"state":"present","resolved_path":"/absolute/path"}`. An unresolved component fails the read.
+
 The `file.read_root` feature accepts `path: "/"` for a metadata read on the Node. The root path requires a host read without `at`, `entries`, `content`, `seal_to` or `filesystem`.
 
 `file.read` answers `{"state": "absent"}` only when nothing is at the path. Otherwise it answers `{"state": "present", "type", "sha256", "uid", "gid", "mode"}`: `type` is `file`, `directory`, `symlink`, `fifo`, `socket`, `char_device` or `block_device`, `mode` the octal permission bits such as `0644`, and `sha256` the digest of a plain file's bytes, absent for any other type.
@@ -642,6 +648,10 @@ Private-file writes and match checks have a 1 KiB plaintext limit. Match checks 
 Private DNS queries accept private, loopback and shared-address IPv4 servers and unique-local and loopback IPv6 servers.
 
 #### Conditional files and APT observations
+
+`directory.publish_if_absent` takes absolute `source` and `path` names and the source directory's numeric `uid` and `gid`. Both parents must exist without symlink components. The caller validates the prepared contents and reserves the two names against other writers.
+
+The executor journals the original directory identity before issuing a no-replace rename. A successful move returns 1. Recovery confirms the recorded directory at the destination and an absent source before returning 0. An occupied name or changed directory returns `owned_revision_conflict`. An unavailable parent, failed journal write or unverifiable rename returns `directory.publish_failed`.
 
 These actions take object inputs on the Node. Signed reads run outside the journal. Writes are fenced and answer a change count.
 
@@ -818,11 +828,13 @@ A refused input runs no reboot command. The same is true when the boot id cannot
 | `machine.reboot_failed` | The reboot cannot read the boot id, cannot write, sync, or read back the marker, or `/usr/bin/systemctl reboot` fails |
 #### An archive
 
-`archive.unpack` makes one directory from one local archive. The input is `{"archive", "sha256", "destination", "format"}`. `archive` and `destination` are absolute paths. `sha256` is 64 lower-case hex digits. `format` is `tar` or `tar.gz`. Any other shape, an unknown field included, fails `host.input_invalid` and writes nothing.
+`archive.unpack` makes one directory from one local archive. The required inputs are `archive`, `sha256`, `destination` and `format`. `archive` and `destination` are absolute paths. `sha256` is 64 lower-case hex digits. `format` is `tar` or `tar.gz`. Invalid inputs fail with `host.input_invalid` before any write.
+
+With `owner: {uid, gid}` (feature `archive.unpack_owner`), the archive and destination must be distinct names in one canonical directory owned by the executor and protected from group or other writes. Both entries must share that directory's mount. The executor assigns the positive numeric owner and group to the staged tree, including its root and links. An identical existing tree answers 0. A different existing tree is refused.
 
 The executor opens the archive file and the destination parent, and proves those descriptors disjoint. It refuses when the two are the same location or one lies inside the other, including a bind of a descendant and a mount on the archive file. Higher ancestors are read from the opened directories. If a higher ancestor or a mount source cannot be proved disjoint, the executor refuses before it writes. Staging and the exchange use the opened parent. When that parent changes before publication, the unpack publishes into the opened directory and the original source entry stays.
 
-The archive is a file `file.ensure` has already placed, from a blob or from `source_path`. This primitive takes no URL and downloads nothing. A release that fetches on the Node still uses `file.ensure` for the bytes, and a later `file.ensure` for the activation link. An https source on this primitive would be a second fetch, and the download would have to be removed afterwards. A local path expresses both, so the order carries a path.
+Place the local archive with `file.download.ensure` for an HTTPS asset or `file.ensure` for a blob or a host file. Use a separate `file.ensure` order for the activation link.
 
 The opened archive is copied to a private snapshot, hashing the bytes as they are copied. The digest is checked against that snapshot. The manifest and the extraction read only the snapshot. The destination's parent must already be a directory.
 
@@ -1298,6 +1310,10 @@ A failed unit is cleared only while it is `failed`, and the final read must be o
 
 The fixed client follows up to three HTTPS redirects to the original host or an explicit host in `redirect_hosts`. It validates the digest before publishing the name atomically. The result reports `changes`, `sha256`, `uid`, `gid` and `mode`. An existing entry with unexpected content or metadata returns `owned_revision_conflict`.
 
+`file.executable.version` takes absolute `path` and `working_directory`, a SHA-256 digest, positive numeric `uid` and `gid`, a typed `probe`, a `version` string and `seconds` from 1 to 10. The probe is one of `long_version` (`--version`), `short_version` (`-V`), `version_subcommand` (`version`) or `help` (`--help`). Nodes advertise `file.executable.version_typed_probe` for this input contract.
+
+The executable must be beneath the working directory. The executor checks owner, mode and digest before starting it with the requested identity, then checks the file again. The transient service has a bounded runtime, runs without capabilities and cannot gain privileges. The command must succeed and write the requested version within the output limit. The fenced order runs at most once and exposes only the verdict.
+
 #### One line of a file
 
 `file.line.ensure` changes one line, or one block of lines between a begin and an end marker, in one existing plain file. The default selectors preserve other lines, their order, their whitespace, their line endings and whether the file ends with a newline. The file keeps its owner and mode. It answers `1` when the file changed and `0` when it already held the state, so a repeat answers `0`.
@@ -1585,11 +1601,13 @@ The read reports `pending`, `running`, `quiescent`, `exited`, `signalled`, or `t
 
 #### Transient service start and stop
 
+Each transient action targets one generic systemd service. The Gateway supplies the unit identity and launch inputs. Start is fenced and journaled once per launch, read observes that launch, and stop verifies quiescence of the same invocation. The manager calls are fixed. Start's Node-sealed stdin is the approved typed-input exception described above.
+
 `systemd.transient.exec.start` takes the service and boot and launch IDs, a local `profile` and `profile_sha256`, the exact runtime `account` with `user`, `uid`, `gid`, and `shell`, a `working_directory`, `journal_identifier`, and `runtime_seconds` from 1 to 86,400. It takes a `budget_ms` from 1,000 to 300,000 for the manager submission. The Node must resolve the admitted non-root account.
 
-The executor uses the root-owned profile catalogue at `/etc/orbit/executor/transient-profiles.json` and the recipient key at `/etc/orbit/executor/transient.key`. Both files require mode `0600`. Each catalogue key names a fixed profile with an absolute `executable` and an `arguments` array. The executable must be owned by root and executable. The key file holds one base64 X25519 private key. The executor advertises `systemd.transient.exec.protected_stdin` for the host family after it can validate both files. The Gateway supplies the Node public key through its trusted provisioning.
+The executor uses the root-owned profile catalogue at `/etc/orbit/executor/transient-profiles.json` and the recipient key at `/etc/orbit/executor/transient.key`. Both files require mode `0600`. Each catalogue key names a fixed profile with an absolute `executable` and an `arguments` array. The executable must be owned by root and executable. The key file holds one base64 X25519 private key. After it validates both files, the host executor advertises `systemd.transient.exec.protected_stdin`, `systemd.transient.exec.catalogue.<sha256>` for the catalogue bytes, and `systemd.transient.exec.recipient.<sha256>` for the derived public key. The Gateway enrolls the Node public key through trusted provisioning.
 
-The `stdin` object names the `recipient` public-key digest, `command_sha256`, and a `ciphertext` blob reference. Seal a JSON object with `command` and `context`. The context contains the signed `action`, logical `step`, target `node`, and `input` with `stdin.ciphertext` set to null. The command can be up to 4,096 bytes. The executor passes its bytes to systemd through a sealed anonymous file descriptor. The journal stores the pre-submit identity and prevents another submission after recovery. The manager returns the submitted job path. The caller reads the invocation separately to determine its result.
+The `stdin` object names the `recipient` public-key digest, `command_sha256`, and a `ciphertext` blob reference. Seal a JSON object with `command` and `context`. The context contains the signed `action`, logical `step`, target `node`, and `input` with `stdin.ciphertext` set to null. The command can be up to 4,096 bytes. The executor passes its bytes to systemd through a sealed anonymous file descriptor. The journal stores the pre-submit identity and prevents another submission after recovery. The executor submits once over the private manager socket and confirms the exact launch with an independent, bounded manager read. The receipt contains that observation. The caller reads the invocation separately to determine its terminal result.
 
 `systemd.transient.exec.stop` takes the same identity as the read, with a required invocation ID and a budget of 3,000 to 300,000 ms. It refuses to stop a pending or mismatched invocation. It verifies quiescence after the manager completes the stop. Each launch must have its own service name and keep that name under the same fence through retirement.
 
@@ -1598,6 +1616,8 @@ The `stdin` object names the `recipient` public-key digest, `command_sha256`, an
 `systemd.unit.executable.read` reads an active service on the Node. It hashes the executable through a held procfs process directory, then checks the unit invocation, MainPID and executable identity again. The optional expected invocation must be 32 lowercase hexadecimal characters with at least one nonzero digit. The reply contains the digest and identity fields. Invalid input fails with `host.input_invalid`. An inactive, unreadable, changing or oversized executable, or an expired read, fails with `unit.executable_unreadable`.
 
 On the Node, `systemd.unit.read` with `runtime: true` (feature `systemd.unit.read_runtime`) returns `load_state`, `active_state`, `sub_state`, `unit_file_state`, numeric `main_pid` and `control_pid`, `control_group` and `job` from one successful systemd observation. An unloaded unit can return `load_state: "not-found"` with all eight properties. Missing or duplicate properties and invalid PIDs fail with `unit.read_failed`. Send separate orders without `replay` for independent observations.
+
+On the Node, `systemd.unit.read` with `stability: true` (feature `systemd.unit.read_stability`) returns `active_state` and numeric `n_restarts` from one successful observation of a service. Schedule each observation as a separate read.
 
 `systemd.unit.read` and `systemd.unit.restart` with `"parity": true` keep the unit branch of `process.read_instance` and `process.restart` call for call. Each call is `systemctl <args> -- <unit>` in the executor's environment with its own limit, as each of the process family's calls had its own `timeout`; no deadline spans the order. Only `timeout`'s exit (124 or 137) marks a call as outlasting its limit. `unit` is a plain unit name, as above, for the read; the restart keeps its own rule for `template`.
 
@@ -1730,6 +1750,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `systemd.unit.restart_parity` | `systemd.unit.restart` | `parity`, the unit branch of `process.restart` |
 | `systemd.unit.read_replay` | `systemd.unit.read` | `replay: "first"` |
 | `systemd.unit.read_runtime` | `systemd.unit.read` | `runtime: true`: one complete runtime observation, including unloaded units |
+| `systemd.unit.read_stability` | `systemd.unit.read` | `stability: true` reads service activity and restart count |
 | `file.read_content` | `file.read` | `content: {offset, length}` |
 | `file.read_root` | `file.read` | `path: "/"`: metadata on the Node root |
 | `file.ensure.path_guard` | `file.ensure` | Expected-absent file creation and revision-guarded unlink on the Node |
@@ -1755,6 +1776,8 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `file.read_sealed` | `file.read` | `seal_to` with `content`: the range sealed to an X25519 key, never in clear |
 | `file.read_sealed_guard` | `file.read` | Guard the opened Node file by numeric UID and whole-file size before reading a sealed range |
 | `file.read_entries` | `file.read` | `entries: {limit, after}`: a symlink target or directory names, continued with `after` |
+| `file.read_resolve` | `file.read` | `resolve: true` reads the canonical host path |
+| `archive.unpack_owner` | `archive.unpack` | `owner: {uid, gid}` sets tree ownership in protected sibling staging |
 | `hostname.ensure_at` | `hostname.ensure` | `at`: one running Incus instance's `/etc/hostname` and its kernel name in its init's UTS namespace |
 | `dotenv.ensure_at` | `dotenv.ensure` | `at`: one file of at most 1 MiB; owner from the open file; the original stays linked until verified |
 | `systemd.unit.read_guest_processes` | `systemd.unit.read` | `processes: true` with local `at` returns facts for one active invocation |

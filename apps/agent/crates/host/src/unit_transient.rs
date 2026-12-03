@@ -32,6 +32,22 @@ struct Read {
 /// Invalid input, a changed launch or invocation identity, or a failed or incomplete manager observation.
 pub fn transient_exec_read(system: &impl System, input: &Value) -> Result<Value, Failure> {
     let input: Read = parse(input)?;
+    if !(1000..=300_000).contains(&input.budget_ms) {
+        return Err(invalid("transient service identity"));
+    }
+    let budget = Duration::from_millis(input.budget_ms);
+    read(system, input, budget)
+}
+
+pub(crate) fn transient_exec_read_with_budget(
+    system: &impl System,
+    input: &Value,
+    budget: Duration,
+) -> Result<Value, Failure> {
+    read(system, parse(input)?, budget)
+}
+
+fn read(system: &impl System, input: Read, budget: Duration) -> Result<Value, Failure> {
     if !unit_once::plain(&input.unit)
         || !input.unit.ends_with(".service")
         || !identity(&input.boot_id)
@@ -40,7 +56,6 @@ pub fn transient_exec_read(system: &impl System, input: &Value) -> Result<Value,
             .invocation_id
             .as_deref()
             .is_some_and(|id| !identity(id))
-        || !(1000..=300_000).contains(&input.budget_ms)
     {
         return Err(invalid("transient service identity"));
     }
@@ -52,7 +67,7 @@ pub fn transient_exec_read(system: &impl System, input: &Value) -> Result<Value,
     let properties = format!("--property={PROPERTIES}");
     let command = strings(&[SYSTEMCTL, "show", "--all", &properties, "--", &input.unit]);
     let result = system
-        .run_clean(Duration::from_millis(input.budget_ms), &command)
+        .run_clean(budget, &command)
         .map_err(|_| failed())?;
     if result.len() > 8192 {
         return Err(failed());

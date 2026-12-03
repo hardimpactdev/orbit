@@ -62,7 +62,9 @@ pub async fn local_plans() -> Result<Json<serde_json::Value>, StatusCode> {
     let plans = [
         "process.systemd-control",
         "schedule.first-timer-enable",
+        "schedule.container.r1",
         crate::families::core_ops::schedule_install::PLAN,
+        crate::families::core_ops::schedule_run::PLAN,
         crate::families::core_ops::metrics_exporter::METRICS_EXPORTER,
         crate::families::instance_fleet::complete::PLAN,
         crate::families::instance_fleet::peer_dns::PLAN,

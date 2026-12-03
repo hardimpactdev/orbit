@@ -250,6 +250,19 @@ describe('process:upgrade admission', function (): void {
         expect(Operation::query()->findOrFail($response->json('data.id'))->input['sha256'])->toBe(str_repeat('b', 64));
     });
 
+    it('sends a previous release in the native execution intent only when one is recorded', function (?string $previous): void {
+        $process = upgrade_router();
+        Node::query()->findOrFail($process->owner_id)->roles()->create(['role' => RoleName::Swamp, 'status' => 'active']);
+        upgrade_artifact($process)->update(['previous_version' => $previous]);
+        upgrade_github();
+        $response = $this->postJson('/api/v1/processes/'.$process->id.'/upgrade', ['version' => '8.0.80'])->assertAccepted();
+        $operation = Operation::query()->findOrFail($response->json('data.id'));
+
+        $intent = app(ProcessUpgradeProjection::class)->input($operation)['intent']['upgrade'];
+        expect(array_key_exists('previous_version', $intent))->toBe($previous !== null)
+            ->and($intent['previous_version'] ?? null)->toBe($previous);
+    })->with(['first upgrade' => [null], 'retained previous release' => ['8.0.62']]);
+
     it('succeeds at once with outcome unchanged for the recorded version and contacts nobody', function (): void {
         $process = upgrade_router();
         upgrade_artifact($process, '8.0.80');

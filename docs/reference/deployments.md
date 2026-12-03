@@ -81,6 +81,8 @@ Additional behavior for container defaults:
 - **Nested-fleet defaults:** Verify [fleet rules](/reference/development-containers#fleet-rules) before the first seed (`instance.container_fleet_drift`), receive `nested_fleet_club_key`, and refresh the inner fleet.
 - **Proof Project defaults:** A passed deploy starts asynchronous [CI seed copies](/reference/development-containers#the-seed-on-each-ci-node).
 
+When a deployment starts a quiesced container, Orbit verifies the guest is running. It re-arms the timers for enabled Schedules under the deployment fence before reporting success.
+
 ### Container source facts
 
 Before admitting a manual or automatic deployment of a container default, Orbit refreshes the Project's source facts (PHP version, source classification, and environment template) for the requested commit or current default-branch head, and pins the deployment to that SHA. Orbit first checks that any [container migration](/reference/development-containers#migrate-a-checkout-instance) has settled; if the source configuration changes during the read, admission refuses with `deployment.source_changed` (409).

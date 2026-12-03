@@ -13,9 +13,11 @@ use App\Domain\Instances\NestedFleetIntent;
 use App\Domain\Logs\LogRedactor;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
+use App\Domain\Schedules\ContainerSchedulePower;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Swamp\NativeStepFailure;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
@@ -32,7 +34,7 @@ use Illuminate\Support\Facades\DB;
  * takes it for a clone that no sleep froze; a start that leaves the container running removes the asleep marker a sleep left. A
  * nested-fleet default starts only through its deployment.
  */
-final readonly class InstanceStart implements DirectOperationProjection
+final readonly class InstanceStart implements DirectOperationProjection, DirectOperationReceiptProjection
 {
     public const string Kind = 'instance.start';
 
@@ -107,6 +109,16 @@ final readonly class InstanceStart implements DirectOperationProjection
             ...(is_int($phase['fleet_seconds'] ?? null) || is_float($phase['fleet_seconds'] ?? null) ? ['fleet_seconds' => $phase['fleet_seconds']] : [])];
 
         return DB::transaction(function () use ($operation, $data, $errorCode, $result, $succeeded): Operation {
+            $operation = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            if (isset($operation->state['container_schedule_rearm'])) {
+                app(ContainerSchedulePower::class)->assertNativeRun($operation, ValidatedData::string($data['run_id']));
+
+                return $operation;
+            }
+            app(DirectOperation::class)->assertRun($operation, ValidatedData::string($data['run_id']));
+            if ($succeeded && app(ContainerSchedulePower::class)->continueBoot($operation, $result)) {
+                return $operation;
+            }
             $ended = $operation->status->terminal();
             $operation = app(DirectOperation::class)->project($operation, [...$data, 'error_code' => $errorCode], $result);
             if ($succeeded && $operation->status === OperationStatus::Succeeded) {
@@ -119,6 +131,16 @@ final readonly class InstanceStart implements DirectOperationProjection
             }
 
             return $operation;
+        });
+    }
+
+    public function applyReceipt(Operation $operation): void
+    {
+        DB::transaction(static function () use ($operation): void {
+            $ended = app(ContainerSchedulePower::class)->settleBoot($operation);
+            if ($ended !== null) {
+                InstanceFleetOperation::record((int) $ended->target_id, $ended->error_code);
+            }
         });
     }
 }

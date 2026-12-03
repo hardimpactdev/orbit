@@ -8,6 +8,8 @@ description: "Remove the trigger of one Schedule, so its calendar starts no new 
 orbit schedule:disable <schedule> [--idempotency-key=KEY] [--json]
 ```
 
+On a running development container, disable stops the local timer and preserves the installed service for manual Run or future enable.
+
 ## How it works
 
 <div className="flow-at" data-chart="schedule/disable"></div>

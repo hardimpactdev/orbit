@@ -64,10 +64,12 @@ mod mysql;
 mod dotenv;
 mod apt;
 mod conditional;
+mod directory;
 mod observe;
 mod private_file;
 mod wireguard;
 mod download;
+mod file_version;
 mod file;
 mod file_stat;
 mod fs;
@@ -162,10 +164,12 @@ pub use config::config_apply;
 pub use mysql::{mysql_database_ensure, mysql_dump, mysql_grant_ensure, mysql_restore, mysql_role_ensure};
 pub use dotenv::dotenv_ensure;
 pub use download::download_ensure;
+pub use file_version::file_version_check;
 pub use file::file_ensure;
 pub use file_stat::{file_stat, FileStat};
 pub use apt::{apt_apply, apt_index_refresh, apt_manager_version, apt_plan, ManagerVersion, Plan};
 pub use conditional::{file_create_if_absent, file_delete_if_digest, symlink_publish_if_absent};
+pub use directory::publish_directory;
 pub use observe::{platform_read, private_dns_query, symlink_digest_read};
 pub use guest_conn_message::{guest_thread_read, guest_thread_recipient, guest_thread_send};
 pub use guest_conn_project::guest_project_inspect;
@@ -186,7 +190,7 @@ pub use unit_once::{unit_restart, unit_signal};
 pub use unit_executable::unit_executable_read;
 pub use unit_parity::{unit_read, Attempt};
 pub use unit_transient::{transient_exec_read, transient_exec_stop};
-pub use unit_transient_launch::{transient_exec_available, transient_exec_start};
+pub use unit_transient_launch::{transient_exec_identity, transient_exec_start};
 pub use postgres_acl::{
     postgres_acl_ensure, postgres_acl_read, postgres_acl_restrict, postgres_schema_acl_read,
 };
@@ -785,6 +789,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `systemd.unit.read` takes `replay: "first"`: the journal answers its first answer to every later delivery of its order.
         (5, "systemd.unit.read", &["systemd.unit.read_replay"]),
         (5, "systemd.unit.read", &["systemd.unit.read_runtime", "systemd.unit.read_guest_processes"]),
+        (5, "systemd.unit.read", &["systemd.unit.read_stability"]),
         (5, "file.download.ensure", &["file.download.ensure_expected_digest"]),
         // `file.read` takes `content: {offset, length}`: one range of a plain file's bytes, beside the whole file's digest.
         (5, "file.read", &["file.read_content"]),
@@ -834,6 +839,9 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "file.read", &["file.read_sealed_guard"]),
         // `file.read` takes `entries`: the stored symlink target or a directory's names, bounded, without following the path.
         (5, "file.read", &["file.read_entries"]),
+        (5, "file.read", &["file.read_resolve"]),
+        (5, "file.executable.version", &["file.executable.version_typed_probe"]),
+        (5, "archive.unpack", &["archive.unpack_owner"]),
         // A refresh can require a package index, and a package ensure can verify its pin without writing.
         (5, "apt.index_refresh", &["apt.index_refresh_require_packages"]),
         (5, "package.ensure", &["package.ensure_verify_only"]),
