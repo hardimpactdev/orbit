@@ -6,7 +6,8 @@
 //! 2. RequireActiveWireGuardPeer (403), then binding: Operation::resolveRouteBinding with `publiclyVisible()` (private
 //!    Conn kinds are a 404) and `caller_node_name` from the Node named by `input.caller_node_id`.
 //! 3. RequireNodeAccess with ServingNode::OperationOwning: the Operation's Node (whatever its status) or, without one,
-//!    the single active Gateway; NodeAccessAuthorizer::allows() against it (crate::activity_http::allows_serving).
+//!    the single active Gateway; NodeAccessAuthorizer::allows() against it (crate::activity_http::allows_serving). A
+//!    caller refused there still reads an Operation it requested (OperationRequester::follows) with an edge to any Node.
 //! 4. ShowOperationRequest: `after_sequence` (integer ≥ 0) is validated, then unused.
 //! 5. OperationData::summary(): `input` kept to scalars and strings of at most 512 bytes, `steps` from
 //!    `state.native_progress.steps`, the last `native_progress.active` entry for the current step's times, the failure
@@ -21,7 +22,7 @@ use laravel::axum::response::Response;
 use serde_json::{Map, Value, json};
 
 use crate::activity_http::{
-    Answer, NodeRow, active_peer, allows_serving, error, gateway_db, gateway_nodes_access,
+    Answer, NodeRow, One, active_peer, allows_serving, error, gateway_db, gateway_nodes_access,
     request_id, respond,
 };
 use crate::sanitizer::{php_filter, php_value};
@@ -177,7 +178,9 @@ async fn show_inner(
     };
     match owner {
         Some(serving) => {
-            if !allows_serving(consumer.id, serving.id).await? {
+            if !allows_serving(consumer.id, serving.id).await?
+                && !requested_with_access(&row, consumer.id).await?
+            {
                 return Ok((
                     error(
                         StatusCode::FORBIDDEN,
@@ -191,7 +194,11 @@ async fn show_inner(
         }
         None => {
             if let Some(denied) = gateway_nodes_access(&consumer).await? {
-                return Ok((denied, target));
+                // Exactly one active Gateway is what the requester's fallback needs; without it the PHP resolver refuses first.
+                let one_gateway = !denied.1["error"]["details"]["serving_node"].is_null();
+                if !(one_gateway && requested_with_access(&row, consumer.id).await?) {
+                    return Ok((denied, target));
+                }
             }
         }
     }
@@ -229,6 +236,60 @@ async fn show_inner(
         ),
         target,
     ))
+}
+
+/// RequireNodeAccess's fallback after a refusal: the Node that requested the Operation reads it with an edge to any Node
+/// (NodeAccessAuthorizer::hasAnyAccess). A refused consumer is neither a Gateway node nor the serving host, and has no edge
+/// to the Gateway, so what is left of hasAnyAccess is an edge to some Node.
+async fn requested_with_access(row: &OperationRow, consumer: i64) -> laravel::Result<bool> {
+    if !requested(row, consumer).await? {
+        return Ok(false);
+    }
+    Ok(gateway_db()?
+        .query("select null as value from node_access where consumer_node_id = ? limit 1")
+        .bind(consumer)
+        .select_one_as::<One>()
+        .await?
+        .is_some())
+}
+
+/// OperationRequester::follows(): the kinds a requester follows, each with the target type it records. Instance lifecycle
+/// admission records its caller as `node:<id>`; a clone's completion is also read by the Node that created the clone.
+async fn requested(row: &OperationRow, consumer: i64) -> laravel::Result<bool> {
+    let target = match row.kind.as_str() {
+        "conn.pairing_create" | "conn.session_hold" => "conn_pairing",
+        "conn.pairing_revoke" => "conn_pairing_node",
+        "conn.gateway_sessions_revoke" | "conn.environment_renew" => "conn_environment",
+        "instance.create" | "instance.finalize" | "instance.complete" | "instance.destroy" => {
+            "instance"
+        }
+        _ => return Ok(false),
+    };
+    if row.target_type != target {
+        return Ok(false);
+    }
+    let node = format!("node:{consumer}");
+    let by_node = row.triggered_by.as_deref() == Some(node.as_str());
+    match row.kind.as_str() {
+        "instance.create" | "instance.finalize" => Ok(by_node),
+        "instance.destroy" => Ok(by_node
+            && decoded(row.state.as_deref())["conn_destroy_caller_node_id"].as_i64()
+                == Some(consumer)),
+        "instance.complete" => {
+            if by_node {
+                return Ok(true);
+            }
+            Ok(gateway_db()?
+                .query("select null as value from operations where kind = 'instance.create' and target_type = 'instance'
+                    and target_id = ? and triggered_by = ? limit 1")
+                .bind(row.target_id)
+                .bind(node)
+                .select_one_as::<One>()
+                .await?
+                .is_some())
+        }
+        _ => Ok(decoded(Some(row.input.as_str()))["caller_node_id"].as_i64() == Some(consumer)),
+    }
 }
 
 /// ShowOperationRequest: `['sometimes', 'integer', 'min:0']` with Laravel's messages (numeric form).
@@ -280,7 +341,7 @@ fn after_sequence_error(query: Option<&str>) -> Option<Vec<String>> {
 
 /// OperationData::summary($operation, $operation->caller_node_name)->toArray().
 pub(crate) fn summary(row: &OperationRow) -> Value {
-    let input = decoded(Some(&row.input));
+    let input = decoded(Some(row.input.as_str()));
     let state = decoded(row.state.as_deref());
     let result = decoded(row.result.as_deref());
     let caller_node_id = input.get("caller_node_id").filter(|v| v.is_i64()).cloned();
