@@ -77,6 +77,7 @@ trap cleanup EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 export DENO_DIR="$bundle/cache/deno"
+export PATH="$bundle/bin:$PATH"
 export APP_ENV=local APP_DEBUG=false DB_CONNECTION=sqlite DB_URL= QUEUE_CONNECTION=gateway
 export ORBIT_GATEWAY_QUEUE_DRIVER=database BROADCAST_CONNECTION=null CACHE_STORE=file SESSION_DRIVER=array LOG_CHANNEL=stderr
 export APP_KEY="base64:$(openssl rand -base64 32)" ORBIT_HOME="$base/private" DB_DATABASE="$base/gateway.sqlite"

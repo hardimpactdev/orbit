@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import yaml
 
 base = Path(sys.argv[1])
 port = int((base / "gateway-port").read_text())
@@ -50,6 +51,7 @@ with sqlite3.connect(base / "gateway.sqlite") as db:
     raw_state, fence = db.execute("SELECT state, lock_key FROM operations WHERE id = ?", (operation,)).fetchone()
     pr = db.execute("SELECT watched_pr_number, watched_pr_state FROM tasks WHERE id=1").fetchone()
     steps = db.execute("SELECT name,status,sends FROM operation_engine_steps WHERE operation_id=? ORDER BY id", (operation,)).fetchall()
+    captured = dict(db.execute("SELECT name,output FROM operation_engine_steps WHERE operation_id=? AND action IN ('git.bundle.ensure','git.ref.push')", (operation,)))
 assert fence is None and pr == (7, "open")
 state = json.loads(raw_state)
 signed = [name for name, status, sends in steps if status == "done" and sends > 0]
@@ -67,11 +69,30 @@ if base.name == "rust":
 else:
     assert not signed and forged_patches == 1
     run = state["swamp_run_id"]
+history = yaml.safe_load(next((base / "repo").rglob(f"workflow-run-{run}.yaml")).read_text())
+assert history["status"] == "succeeded"
+by_name = {step["stepName"]: step for job in history["jobs"] for step in job["steps"]}
+cleanup_steps = ("Discard the copy scratch", "Remove local scratch")
+assert all(by_name[name]["status"] == "succeeded" for name in cleanup_steps)
+guard = "Confirm the checked publication identity" if base.name == "rust" else "Confirm publication"
+assert by_name[guard]["status"] == "succeeded"
+receipts = {}
+if base.name == "rust":
+    bundle = json.loads(captured["export-candidate"])
+    pushed = json.loads(captured["push-candidate"])
+    assert bundle["heads"] == [{"ref": "refs/heads/task-1", "commit": fixture["head"]}]
+    assert pushed["head"] == fixture["head"] and pushed["base_commit"] == fixture["start"]
+    assert pushed["submitted"] is True
+    receipts = {"bundle_sha256": bundle["sha256"], "objects_sha256": pushed["objects_sha256"]}
 assert request("tasks/1/publish", 202, payload)["id"] == operation
 (base / "result.json").write_text(json.dumps({
     "operation": operation, "owner": base.name,
     "observed": {"result": row["result"], "head_updated": True, "draft_reused": True, "grants_retired": True},
     "provider_run": run, "signed_steps": signed, "same_value_patch_count": forged_patches,
+    "native_workflow": history["workflowName"], "native_jobs": {
+        job["jobName"]: job["status"] for job in history["jobs"]
+    }, "native_assert": guard, "native_cleanup": list(cleanup_steps),
+    "receipts": receipts,
     "seconds": round(time.monotonic() - started, 2),
 }))
 print("publish_live=passed")

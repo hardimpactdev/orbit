@@ -113,6 +113,8 @@ stage "$here/live/proof.yaml" live.yaml 600
 stage "$here/provider.yaml" provider.yaml 600
 stage "$worker" worker 700
 stage "$nats" nats 700
+managed mkdir -m 700 "$bundle/bin"
+stage "$(command -v gh)" bin/gh 700
 for file in gateway.pub executor.key hosts ca.pem; do
     managed cat "$bundle/$file" | "${target[@]}" tee "$node_stage/$file" >/dev/null
 done
