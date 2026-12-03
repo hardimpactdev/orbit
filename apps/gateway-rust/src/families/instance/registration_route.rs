@@ -137,6 +137,85 @@ pub(crate) async fn reserve_for_registration(
     Ok(Ok(route))
 }
 
+/// Captured files and leaf authority for the Route published within the registration.
+#[allow(
+    dead_code,
+    reason = "The public registration transaction will record this publication"
+)]
+pub(super) struct Publication {
+    pub(super) route: i64,
+    pub(super) before: serde_json::Value,
+    pub(super) after: serde_json::Value,
+    pub(super) leaf: crate::route_publication::certificates::RouteLeaf,
+}
+
+#[allow(
+    dead_code,
+    reason = "The public registration transaction will supply the Node site catalog"
+)]
+pub(super) struct PublicationTarget<'a> {
+    pub(super) listener: &'a crate::route_publication::CaddyNode<'a>,
+    pub(super) certificate_node: &'a crate::route_publication::certificates::CertificateNode<'a>,
+    pub(super) root: &'a crate::route_publication::certificates::PublicRoot,
+    pub(super) current_catalog: &'a crate::route_publication::caddy::Catalog<'a>,
+    pub(super) planned_catalog: &'a crate::route_publication::caddy::Catalog<'a>,
+    pub(super) domain: &'a str,
+}
+
+/// Freeze publication in the Instance's admission transaction under its existing writer.
+/// The caller provides the current Node catalog and the reserved Route's projected site.
+/// The parent Operation holds the publication Node after its own Operation row exists.
+#[allow(
+    dead_code,
+    reason = "The public registration transaction will record this publication"
+)]
+pub(super) async fn capture_publication(
+    tx: &mut AnyTransaction<'_>,
+    instance: i64,
+    target: PublicationTarget<'_>,
+) -> laravel::Result<Result<Publication, Answer>> {
+    use crate::route_publication::{caddy, certificates};
+
+    let node = target.certificate_node;
+    let scope = format!("app-instance-{instance}");
+    let domain = target.domain.trim().to_ascii_lowercase();
+    let mut sites = target
+        .planned_catalog
+        .routes
+        .iter()
+        .filter(|site| site.domain == domain && site.node_id == node.id);
+    let Some(site) = sites.next() else {
+        return Err(crate::engine::fail("certificate.scope_invalid"));
+    };
+    if sites.next().is_some() || site.public_listener || site.leaf_scope() != Some(scope.as_str()) {
+        return Err(crate::engine::fail("certificate.scope_invalid"));
+    }
+    let before =
+        caddy::capture_catalog(tx, node.id, target.listener, target.current_catalog, None).await?;
+    let route = match reserve_for_registration(tx, instance, &site.domain).await? {
+        Ok(route) => route,
+        Err(answer) => return Ok(Err(answer)),
+    };
+    let placement = tx
+        .query("select node_id from instances where id=?")
+        .bind(instance)
+        .scalar::<i64>()
+        .await?;
+    if placement != Some(node.id) {
+        return Err(crate::engine::fail("certificate.scope_invalid"));
+    }
+
+    let leaf = certificates::route_leaf(node, &scope, &site.domain, target.root)?;
+    let after =
+        caddy::capture_catalog(tx, node.id, target.listener, target.planned_catalog, None).await?;
+    Ok(Ok(Publication {
+        route,
+        before,
+        after,
+        leaf,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,6 +224,15 @@ mod tests {
     #[tokio::test]
     async fn uses_the_registration_transaction_and_reuses_the_reserved_route() -> laravel::Result<()>
     {
+        use crate::route_publication::{CaddyNode, caddy, certificates};
+
+        let home = tempfile::tempdir()?;
+        std::fs::create_dir(home.path().join("ca"))?;
+        std::fs::write(
+            home.path().join("ca/root.pem"),
+            include_bytes!("../../../tests/fixtures/publication-root.pem"),
+        )?;
+        let root = certificates::PublicRoot::load(home.path()).await?;
         let file = tempfile::NamedTempFile::new()?;
         let url = format!("sqlite://{}", file.path().display());
         let application = laravel::Application::configure()
@@ -165,6 +253,9 @@ mod tests {
                     provenance text, publication text, status text, kind text, sites_published integer,
                     web_root text, created_at text, updated_at text)",
                 "create table route_targets(route_id integer, instance_id integer, position integer, created_at text, updated_at text)",
+                "create table route_publication_holds(node_id integer,operation_id integer)",
+                "create table route_withdrawal_holds(node_id integer,operation_id integer)",
+                "create table settings(key text,value text,scope_type text,scope_id integer)",
                 "insert into instances values (4,1,2,'reserved'), (5,1,2,'reserved'), (6,1,2,'active')",
                 "insert into nodes values (2,'dev.test','active','linux',null)",
                 "insert into node_roles values (2,'app-dev','active')",
@@ -172,7 +263,31 @@ mod tests {
                 db.query(sql).statement().await?;
             }
             let mut tx = db.begin().await?;
-            let route = reserve_for_registration(&mut tx, 4, "Fixture.dev.test").await?.unwrap();
+            let node = certificates::CertificateNode {
+                id: 2, platform: "linux", user: "orbit",
+                agent_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            };
+            let listener = CaddyNode {
+                wireguard: Some("10.80.0.2".parse().unwrap()),
+                lan: None, bridge: None, vpn_subnet: "10.80.0.0/24", ingress: false, expects_caddy: true,
+            };
+            let sites = [caddy::RouteSite {
+                node_id: 2, scope: "app-instance-4".to_owned(), domain: "fixture.dev.test".to_owned(),
+                checkout_path: "/home/orbit/site".to_owned(), document_root: "/home/orbit/site/public".to_owned(),
+                ..caddy::RouteSite::default()
+            }];
+            let current = caddy::Catalog::default();
+            let planned = caddy::Catalog { routes: &sites, ..caddy::Catalog::default() };
+            let captured = capture_publication(&mut tx, 4, PublicationTarget {
+                listener: &listener, certificate_node: &node, root: &root,
+                current_catalog: &current, planned_catalog: &planned, domain: "Fixture.dev.test",
+            }).await?.unwrap();
+            let route = captured.route;
+            assert_eq!(captured.leaf.domain, "fixture.dev.test");
+            assert_eq!(captured.leaf.placement.scope, "app-instance-4");
+            assert_eq!(captured.leaf.root_hash, root.sha256());
+            assert!(!captured.before.to_string().contains("fixture.dev.test"));
+            assert!(captured.after["content"].as_str().unwrap().contains("fixture.dev.test"));
             assert_eq!(reserve_for_registration(&mut tx, 4, "fixture.dev.test").await?.unwrap(), route);
             for (id, domain, code) in [
                 (4, "other.dev.test", "instance.registration_conflict"),
