@@ -1,5 +1,7 @@
 //! Public Route mutation input before publication planning.
 
+pub mod targets;
+
 use laravel::axum::http::StatusCode;
 use serde_json::{Map, Value, json};
 
@@ -264,8 +266,23 @@ async fn identifier(
     required: bool,
     errors: &mut Map<String, Value>,
 ) -> laravel::Result<Option<i64>> {
-    let label = key.replace('_', " ");
-    let Some(value) = fields.get(key) else {
+    identifier_value(tx, fields.get(key), key, existence_query, required, errors).await
+}
+
+async fn identifier_value(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    value: Option<&Value>,
+    key: &str,
+    existence_query: &'static str,
+    required: bool,
+    errors: &mut Map<String, Value>,
+) -> laravel::Result<Option<i64>> {
+    let label = if key.contains('.') {
+        key.to_owned()
+    } else {
+        key.replace('_', " ")
+    };
+    let Some(value) = value else {
         if required {
             add(errors, key, &format!("The {label} field is required."));
         }
