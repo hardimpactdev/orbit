@@ -28,9 +28,29 @@ NFT
     done
     stage workspace-group
     inc exec "$guest" -- groupadd -g 2760 work
+    stage stage-nft-runtime
+    if ! inc exec "$guest" -- test -x /usr/sbin/nft; then
+        while read -r library source; do
+            [[ $library =~ ^[A-Za-z0-9._+-]+$ && $source == /* ]]
+            if ! inc exec "$guest" -- test -r "$source"; then
+                inc file push --uid 0 --gid 0 --mode 0644 "$source" "$guest/usr/local/lib/$library"
+            fi
+        done < <(ldd /usr/sbin/nft | awk '$2 == "=>" && $3 ~ /^\// {print $1, $3}')
+        inc file push --uid 0 --gid 0 --mode 0755 /usr/sbin/nft "$guest/usr/sbin/nft"
+        inc exec "$guest" -- ldconfig
+    fi
     stage enable-firewall
+    inc file push --uid 0 --gid 0 --mode 0644 - "$guest/etc/systemd/system/nftables.service" <<'UNIT'
+[Unit]
+Before=network.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/nftables.conf
+[Install]
+WantedBy=multi-user.target
+UNIT
     inc exec "$guest" -- systemctl enable nftables.service
-    inc exec "$guest" -- test -x /usr/sbin/nft
     inc exec "$guest" -- rm -f /var/lib/orbit-proof-php-restarts
     inc stop "$guest" --timeout 20
     rm -f "$here/guest.json"
