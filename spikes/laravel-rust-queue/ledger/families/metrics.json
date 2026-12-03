@@ -105,6 +105,16 @@
           "verdict": "failed",
           "verified_at": "2026-12-02T13:54:52.890Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/disable/proof.yaml"
+        },
+        {
+          "case_id": "metrics-role-stock-disable-start-logger",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/metrics/role/evidence/sabre-stock-disable-log.json",
+          "notes": "The instrumented stock-only run found a Monolog append exception before native dispatch. A controlled reproduction confirmed the same exception when the queue user appended to a root-owned mode-0600 log. Cleanup passed.",
+          "php_vs_rust_parity": false,
+          "run_id": "c5bb88df-195e-4dd6-b9d4-2356de0c320f",
+          "verdict": "failed",
+          "verified_at": "2026-12-03T01:40:21Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/metrics/role/paired.yaml"
         }
       ]
     },

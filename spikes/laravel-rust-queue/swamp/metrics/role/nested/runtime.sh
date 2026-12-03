@@ -190,7 +190,9 @@ if [[ $owner == stock-php ]]; then
         }
     ' "$ORBIT_HOME/ca/root.pem" >"$base/gateway-deno-ready.log" 2>&1
 fi
-if ! php "$bundle/observe.php" lifecycle "$base" "$owner" >"$base/result.pending.json"; then
+# The observer needs root for Docker volume readback. Keep its logs off the
+# Gateway queue's orbit-owned log file so either process can log first.
+if ! LOG_CHANNEL=stderr php "$bundle/observe.php" lifecycle "$base" "$owner" >"$base/result.pending.json"; then
     {
         stat -c 'prometheus config mode %a' /etc/orbit/metrics/prometheus.yml 2>/dev/null || true
         for service in prometheus grafana; do

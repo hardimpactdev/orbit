@@ -1,0 +1,33 @@
+{
+  "case_id": "metrics-role-stock-disable-start-logger",
+  "run_id": "c5bb88df-195e-4dd6-b9d4-2356de0c320f",
+  "workflow": "metrics-role-paired",
+  "mode": "stock",
+  "verified_at": "2026-12-03T01:40:21Z",
+  "verdict": "failed",
+  "php_vs_rust_parity": false,
+  "stock_gateway": "e39758c985",
+  "observed": {
+    "enable_native_run_id": "51e65a74-4c8b-4ced-8f8b-067dce1e1fad",
+    "enable_terminal_status": "succeeded",
+    "enable_terminal_ms": 113954,
+    "disable_terminal_status": "failed",
+    "disable_error_code": "swamp.start_unavailable",
+    "disable_native_run_bound": false,
+    "throwable_class": "UnexpectedValueException",
+    "throwable_source": "StreamHandler.php:170",
+    "authenticated_tls_upgrade": true,
+    "disable_workflow_visible_to_run_principal": true,
+    "worker_registered": true
+  },
+  "logger_permission_reproduction": {
+    "root_log_mode": "0600",
+    "orbit_append_to_root_log": "UnexpectedValueException StreamHandler.php:170",
+    "orbit_append_to_orbit_log": "succeeded"
+  },
+  "cleanup": {
+    "product_fixtures_left": 0,
+    "outer_fixtures_left": 0,
+    "matching_cgroups_left": 0
+  }
+}
