@@ -249,6 +249,7 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
                 ][..],
             ),
             ("/api/v1/database-connections/", &["query", "import"][..]),
+            ("/api/v1/fleet/nodes/", &["peer-dns"][..]),
         ]
         .iter()
         .any(|(prefix, actions)| {

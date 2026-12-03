@@ -65,6 +65,8 @@ final readonly class RouteRustFamily
             'gateway:release:deploy' => ['gateway', 'gateway.release'],
             'gateway:release:rollback' => ['gateway', 'gateway.release'],
 
+            'fleet:peer-dns:reconcile' => ['fleet', 'fleet.peer_dns'],
+
             'node:executor:proof' => ['executor', 'executor.proof'],
 
             'node:ssh-access:converge' => ['node', 'node.ssh_access_converge'],

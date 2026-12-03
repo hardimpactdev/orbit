@@ -277,6 +277,15 @@ if [[ $case_name == peer_dns ]]; then
     peer_file_identity >"$state/peer-files.before"
     [[ $(submit "$state/data/replay.json") == 202 ]]
     as_orbit php "$base/stock.php" replay
+    mcp=$(php -r 'echo json_encode(["jsonrpc"=>"2.0","id"=>1,"method"=>"tools/call",
+        "params"=>["name"=>"fleet-peer-dns-reconcile","arguments"=>["node"=>1,"Idempotency-Key"=>$argv[1]]]], JSON_THROW_ON_ERROR);' "${base##*/}")
+    as_orbit curl --noproxy '*' --interface "$caller" --max-time 10 --silent --show-error         -H 'Accept: application/json, text/event-stream' -H 'Content-Type: application/json' --data "$mcp"         -o "$state/data/mcp.json" http://127.0.0.1:8080/mcp
+    php -r '
+        $public = json_decode(file_get_contents($argv[1]), true, flags: JSON_THROW_ON_ERROR);
+        $mcp = json_decode(file_get_contents($argv[2]), true, flags: JSON_THROW_ON_ERROR);
+        $tool = json_decode($mcp["result"]["content"][0]["text"] ?? "null", true, flags: JSON_THROW_ON_ERROR);
+        if (($mcp["result"]["isError"] ?? true) || ($tool["data"]["id"] ?? null) !== ($public["data"]["id"] ?? null)) exit(1);
+    ' "$state/data/replay.json" "$state/data/mcp.json"
     peer_file_identity | cmp "$state/peer-files.before" -
     observe_peer_dns
     as_orbit swamp workflow history search --workflow operation-fleet-peer-dns --repo-dir "$repo" --json \

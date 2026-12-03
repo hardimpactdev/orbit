@@ -23,6 +23,7 @@ pub(crate) fn register(routing: &mut Routing) {
     instance_fleet::register(routing);
     tool::register_public(routing);
     gateway::register(routing);
+    fleet::register(routing);
 }
 
 pub(crate) fn register_conn_provider(routing: &mut Routing) {

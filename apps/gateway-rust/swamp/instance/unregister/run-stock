@@ -100,6 +100,10 @@ orbit bash -ec '
     cmp "$src/composer.lock" "$dst/composer.lock"
     cp -a --reflink=auto "$src/vendor" "$dst/"
 ' _ "$base"
+if [[ $scenario == peer_dns* ]]; then
+    orbit mkdir -p "$base/source/apps/gateway/resources/mcp"
+    stage source/apps/gateway/resources/mcp/tools.json "$here/../../../../../apps/gateway/resources/mcp/tools.json"
+fi
 swamp() { orbit env SWAMP_CONFIG_DIR="$base/config" swamp "$@" --repo-dir "$base/repo"; }
 orbit bash -ec 'cd "$1"; export SWAMP_CONFIG_DIR="$1/config"; swamp repo init repo --tool none --no-vault --json >init.json 2>init.stderr' _ "$base"
 stage repo/workflows/workflow-stock.yaml "$case_dir/${proof:-proof.yaml}"

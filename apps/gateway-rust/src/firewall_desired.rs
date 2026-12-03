@@ -256,7 +256,7 @@ struct Count {
     n: i64,
 }
 
-async fn setting(
+pub(crate) async fn setting(
     db: &mut AnyTransaction<'_>,
     scope_type: &str,
     scope_id: i64,
@@ -748,7 +748,7 @@ fn container_node(input: &CatalogInput) -> Desired<bool> {
 }
 
 /// Ipv4Subnet::from(): (network, prefix, start, end); Err is its InvalidArgumentException.
-fn subnet(value: &str) -> Desired<(String, u32, u32, u32)> {
+pub(crate) fn subnet(value: &str) -> Desired<(String, u32, u32, u32)> {
     let invalid = || DesiredError::Unhandled(format!("IPv4 subnet [{value}] is invalid."));
     let (address, prefix) = value.split_once('/').ok_or_else(invalid)?;
     let network: Ipv4Addr = address.parse().map_err(|_| invalid())?;
