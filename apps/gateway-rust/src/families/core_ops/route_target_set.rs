@@ -172,7 +172,15 @@ pub(crate) async fn admit(
         .get("idempotency-key")
         .and_then(|value| value.to_str().ok());
     let keyed = key.zip(ingress.fingerprint.as_deref());
-    let (status, body, _) = match admit_once(peer, route, capture, keyed, &request).await {
+    let admission = match active_peer(peer).await {
+        Ok(Ok(caller)) => {
+            crate::route_admission::admit_target_set(caller.id, route, capture, keyed, &request)
+                .await
+        }
+        Ok(Err(answer)) => Ok(Err(answer)),
+        Err(failure) => Err(failure),
+    };
+    let (status, body, _) = match admission {
         Ok(Ok((result, operation))) => {
             if let Some(operation) = operation {
                 publish_start(operation).await;
@@ -233,20 +241,17 @@ struct Association {
     status: String,
 }
 
-async fn admit_once(
-    peer: SocketAddr,
+/// Admit an already captured target change for an authenticated caller.
+pub(crate) async fn admit_target_set(
+    caller: i64,
     route: i64,
     capture: Value,
     keyed: Option<(&str, &str)>,
     request: &str,
 ) -> laravel::Result<Result<(Value, Option<i64>), Answer>> {
-    let caller = match active_peer(peer).await? {
-        Ok(caller) => caller,
-        Err(answer) => return Ok(Err(answer)),
-    };
     let node = id(&capture, "node_id")?;
     let version = id(&capture, "operation_version")?;
-    if !allows_serving(caller.id, node).await? {
+    if !allows_serving(caller, node).await? {
         return Ok(Err(error(
             StatusCode::FORBIDDEN,
             "node_access.required",
@@ -439,7 +444,7 @@ async fn admit_once(
             .await?;
     }
     crate::route_publication::stage_record(&mut tx, route, false).await?;
-    plan["caller_node_id"] = json!(caller.id);
+    plan["caller_node_id"] = json!(caller);
     plan["write_nodes"] = json!([node]);
     let operation = tx.query(
         "insert into operations (operation_version,kind,target_type,target_id,node_id,lock_key,input,state,status,sequence,attempts,

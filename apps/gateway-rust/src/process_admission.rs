@@ -1,4 +1,5 @@
 //! Bind a qualified Process receipt plan to a running Instance registration.
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use laravel::db::AnyTransaction;
 use serde_json::{Value, json};
 
@@ -114,6 +115,87 @@ pub async fn admit_registration_member(
     Ok(())
 }
 
+/// Placement and account evidence captured by Instance registration.
+pub struct RegistrationUnit<'a> {
+    pub process: i64,
+    pub name: &'a str,
+    pub rendered_unit: &'a str,
+    pub user: &'a str,
+    pub group: &'a str,
+    pub uid: u32,
+    pub home: &'a str,
+}
+
+/// Build and bind the signed host-unit installation plan for a registration.
+/// The caller supplies the qualified account and rendered unit.
+pub async fn admit_registration_unit(
+    tx: &mut AnyTransaction<'_>,
+    operation: i64,
+    native_run: uuid::Uuid,
+    deadline_ms: i64,
+    unit: &RegistrationUnit<'_>,
+) -> laravel::Result<()> {
+    let steps = installation_steps(unit)?;
+    admit_registration_member(tx, operation, unit.process, native_run, deadline_ms, &steps).await
+}
+
+fn installation_steps(unit: &RegistrationUnit<'_>) -> laravel::Result<Vec<(String, Value)>> {
+    let invalid = || engine::fail("process.installation_input_invalid");
+    let name = unit.name.as_bytes();
+    let alphanumeric = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    if unit.process <= 0
+        || !name.first().is_some_and(alphanumeric)
+        || !name.last().is_some_and(alphanumeric)
+        || name.iter().any(|byte| !alphanumeric(byte) && *byte != b'-')
+        || unit.user.is_empty()
+        || unit.user == "root"
+        || unit.group.is_empty()
+        || unit.uid == 0
+        || !unit.home.starts_with('/')
+        || unit.rendered_unit.is_empty()
+    {
+        return Err(invalid());
+    }
+
+    let service = format!("orbit-process-{}-{}.service", unit.process, unit.name);
+    let path = format!("/etc/systemd/system/{service}");
+    let marker = format!("/run/orbit-process-reload-{}", unit.process);
+    let encoded = STANDARD.encode(unit.rendered_unit);
+    let mut nonce = [0; 16];
+    getrandom::fill(&mut nonce).map_err(|_| invalid())?;
+    const BUDGET_MS: i64 = 20_000;
+
+    Ok([
+        ("confirm-account", json!({
+            "action":"account.read", "input":{"user":unit.user},
+            "expect":{"state":"present","user":unit.user,"group":unit.group,"uid":unit.uid,"home":unit.home},
+        })),
+        ("check-mount", json!({
+            "action":"file.read", "input":{"path":"/"}, "expect":{"state":"present","type":"directory"},
+        })),
+        ("publish-unit", json!({
+            "action":"file.ensure", "input":{"path":path,"state":"file","content":{"blob":{"base64":encoded}},
+                "owner":{"user":"root","group":"root","mode":"0644"}},
+        })),
+        ("load-unit-file", json!({
+            "action":"systemd.manager.ensure",
+            "input":{"reloaded":true,"budget_ms":BUDGET_MS,"files":{"nonce":hex::encode(nonce),"marker":marker,"units":[service]}},
+            "when":{"step":"publish-unit","changed":true},
+        })),
+        ("apply-unit", json!({
+            "action":"systemd.unit.ensure",
+            "input":{"unit":service,"enabled":false,"state":"running","budget_ms":BUDGET_MS,"strict":true},
+        })),
+        ("verify-unit", json!({
+            "action":"systemd.unit.read", "input":{"unit":service,"budget_ms":BUDGET_MS},
+            "expect":{"load_state":"loaded","active_state":"active","unit_file_state":"disabled"},
+        })),
+        ("clear-reload-marker", json!({
+            "action":"file.ensure", "input":{"path":marker,"state":"absent"},
+        })),
+    ].into_iter().map(|(name, spec)| (name.to_owned(), spec)).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,19 +236,26 @@ mod tests {
             .bind(json!({"rust_process_member": 7}).to_string())
             .statement()
             .await?;
-            let steps = [("check-unit".to_owned(), json!({
-                "action": "systemd.unit.read",
-                "input": {"unit": "example.service"}
-            }))];
+            let unit = RegistrationUnit {
+                process: 7,
+                name: "worker",
+                rendered_unit: "[Service]\nExecStart=/bin/true\n",
+                user: "orbit",
+                group: "orbit",
+                uid: 1000,
+                home: "/home/orbit",
+            };
+            let steps = installation_steps(&unit)?;
+            assert_eq!(steps[2].1["input"]["path"], "/etc/systemd/system/orbit-process-7-worker.service");
             let mut tx = db.begin().await?;
             let deadline = engine::now_ms() + 60_000;
             assert!(admit_registration_member(&mut tx, 1, 8, run, deadline, &steps).await.is_err());
             assert!(admit_registration_member(&mut tx, 1, 7, uuid::Uuid::new_v4(), deadline, &steps).await.is_err());
-            admit_registration_member(&mut tx, 1, 7, run, deadline, &steps).await?;
+            admit_registration_unit(&mut tx, 1, run, deadline, &unit).await?;
             assert!(admit_registration_member(&mut tx, 1, 7, run, deadline, &steps).await.is_err());
             tx.commit().await?;
             assert_eq!(db.query("select count(*) from operation_engine_steps")
-                .scalar::<i64>().await?, Some(1));
+                .scalar::<i64>().await?, Some(7));
             assert_eq!(db.query("select json_extract(state, '$.engine.receipt_plan.native_run') from operations")
                 .scalar::<String>().await?, Some(run.to_string()));
             Ok(())
