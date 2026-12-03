@@ -1090,6 +1090,8 @@ A link at the path answers `symlink`. A reader that follows the link, such as `g
 
 `systemd.unit.read` (feature `systemd.unit.read_at`), `systemd.unit.restart` (feature `systemd.unit.restart_at`) and `systemd.unit.signal` (feature `systemd.unit.signal_at`) take the same optional `at`, `{"instance": {"project", "name"}}`, with the same naming rules and refusals as [Inside an instance](#inside-an-instance). The unit is then the unit of that instance's system manager. Only an omitted `at` selects the Node. An `at` of `null`, an array, or an extra field fails `host.input_invalid` before any call.
 
+With `systemd.unit.read_guest_diagnostics`, pass `diagnostics: true` and `at` to read one guest service's `active_state`, `sub_state`, `result`, `exec_main_status`, and `n_restarts` from the same systemd query.
+
 Each call runs the same fixed `systemctl` argv as on the Node, as root inside the instance with an empty environment:
 
 `incus --project <project> exec --disable-stdin <name> -- /usr/bin/env -i /usr/bin/timeout <limit> /usr/bin/systemctl <fixed verb and properties> -- <unit>`
