@@ -284,6 +284,10 @@ fn create(state: &mut State, target: &str, body: &Value) -> (u16, Value, Option<
         return (409, json!({"error": "already exists"}), None);
     }
     let mut stored = body.clone();
+    if collection == "/1.0/instances" && body["source"]["type"] == "image" {
+        stored["status"] = json!("Stopped");
+        stored["config"]["volatile.base_image"] = body["source"]["fingerprint"].clone();
+    }
     {
         let object = stored.as_object_mut().expect("an object body");
         object.entry("description").or_insert_with(|| json!(""));

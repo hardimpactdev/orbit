@@ -68,6 +68,19 @@ struct NewInput {
     owner: Owner,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestNewInput {
+    at: crate::at::At,
+    archive: String,
+    sha256: String,
+    destination: String,
+    format: Format,
+    owner: crate::at::Ids,
+    #[serde(default)]
+    replace_empty: bool,
+}
+
 /// The directory that an absent-only unpack published.
 #[derive(Debug, Serialize)]
 pub struct Unpacked {
@@ -141,6 +154,8 @@ enum Place {
     Create,
     /// The destination is a different tree: one exchange, then the previous tree is removed.
     Exchange,
+    /// The destination is an observed empty directory. Preserve it until verification commits.
+    ExchangeEmpty((u64, u64)),
 }
 
 /// The archive file and the destination parent this call uses. Later steps read this file and
@@ -300,6 +315,9 @@ pub fn archive_unpack_new(
     system: &impl System,
     raw: &serde_json::Value,
 ) -> Result<Unpacked, Failure> {
+    if raw.get("at").is_some() {
+        return archive_unpack_guest(system, raw);
+    }
     let raw: NewInput = parse(raw)?;
     if !raw.owner.valid() {
         return Err(invalid("archive owner"));
@@ -312,9 +330,74 @@ pub fn archive_unpack_new(
         format: raw.format,
     };
     let (parent, name, mut snapshot, want) = read_archive(system, &input)?;
-    publish_new(&input, &parent, &name, &mut snapshot, &want, owner, || {
+    publish_new(&input, &parent, &name, &mut snapshot, &want, (owner, || Ok(())), false)
+}
+
+fn archive_unpack_guest(
+    system: &impl System,
+    raw: &serde_json::Value,
+) -> Result<Unpacked, Failure> {
+    if !crate::at::objects(raw, &[&["at"], &["at", "instance"], &["owner"]]) {
+        return Err(invalid("at and owner are objects"));
+    }
+    let order: GuestNewInput = parse(raw)?;
+    let input = Input {
+        archive: order.archive,
+        sha256: order.sha256,
+        destination: order.destination,
+        format: order.format,
+    };
+    let Some(mode) = order.owner.bits() else {
+        return Err(invalid("guest archive owner"));
+    };
+    if !order.at.valid()
+        || !crate::bounded(&input.archive)
+        || !crate::bounded(&input.destination)
+        || !DIGEST.is_match(&input.sha256)
+        || [0, u32::MAX].contains(&order.owner.uid)
+        || [0, u32::MAX].contains(&order.owner.gid)
+    {
+        return Err(invalid("guest archive input"));
+    }
+    let guest = order.at.guest(system).map_err(failed)?;
+    let (parent_path, name) = crate::guest::split(&input.destination)
+        .ok_or_else(|| invalid("guest archive destination"))?;
+    let parent = guest
+        .folder(parent_path)
+        .map_err(failed)?
+        .ok_or_else(|| failed("the guest destination parent is missing"))?;
+    let owner = guest
+        .host_ids(Ids {
+            uid: order.owner.uid,
+            gid: order.owner.gid,
+            mode,
+        })
+        .map_err(failed)?;
+    let (source, source_name, _) = open_parent(&system.path(&input.archive))?;
+    let archive = open_archive_at(&source, &source_name)?;
+    let mut snapshot = Snapshot::capture(archive, &source, &source_name)?;
+    let want = checked_manifest(&mut snapshot, &input)?;
+    let unchanged = || {
+        order.at.still(system, &guest).map_err(failed)?;
+        let current = guest
+            .folder(parent_path)
+            .map_err(failed)?
+            .ok_or_else(|| failed("the guest destination parent disappeared"))?;
+        if held_inode(&parent)? != held_inode(&current)? {
+            return Err(failed("the guest destination parent changed"));
+        }
         Ok(())
-    })
+    };
+    unchanged()?;
+    publish_new(
+        &input,
+        &parent,
+        OsStr::new(name),
+        &mut snapshot,
+        &want,
+        (owner, unchanged),
+        order.replace_empty,
+    )
 }
 
 fn publish_new(
@@ -323,11 +406,14 @@ fn publish_new(
     name: &OsStr,
     snapshot: &mut Snapshot,
     want: &BTreeMap<PathBuf, Node>,
-    owner: Ids,
-    unchanged: impl Fn() -> Result<(), Failure>,
+    publication: (Ids, impl Fn() -> Result<(), Failure>),
+    replace_empty: bool,
 ) -> Result<Unpacked, Failure> {
-    match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Err(Errno::NOENT) => {}
+    let place = match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => Place::Create,
+        Ok(stat) if replace_empty && FileType::from_raw_mode(stat.st_mode).is_dir() => {
+            Place::ExchangeEmpty(empty_identity(parent, name)?)
+        }
         Ok(_) => {
             return Err(Failure::new(
                 "archive.destination_occupied",
@@ -335,11 +421,12 @@ fn publish_new(
             ))
         }
         Err(error) => return Err(failed(error.to_string())),
-    }
+    };
+    let (owner, unchanged) = publication;
     let (device, inode) = install(
         parent,
         name,
-        Place::Create,
+        place,
         &mut snapshot.file,
         input.format,
         want,
@@ -349,6 +436,14 @@ fn publish_new(
         path: input.destination.clone(),
         identity: crate::directory::DirectoryIdentity { device, inode },
     })
+}
+
+fn empty_identity(parent: &OwnedFd, name: &OsStr) -> Result<(u64, u64), Failure> {
+    let dir = open_dir(parent, name).map_err(|error| failed(error.to_string()))?;
+    if !list_names(&dir).map_err(|error| failed(error.to_string()))?.is_empty() {
+        return Err(Failure::new("archive.destination_occupied", "the destination is not empty"));
+    }
+    held_inode(&dir)
 }
 
 type ReadArchive = (OwnedFd, OsString, Snapshot, BTreeMap<PathBuf, Node>);
@@ -881,6 +976,14 @@ pub fn archive_pack(system: &impl System, input: &serde_json::Value) -> Result<P
         return Err(invalid("archive"));
     }
     let checked = open_checked(&system.path(&input.source), &system.path(&input.archive))?;
+    if let Some(identity) = input.source_identity {
+        if input.checkout.is_some() {
+            return Err(invalid("the source has two identity bindings"));
+        }
+        if held_inode(&checked.source)? != (identity.device, identity.inode) {
+            return Err(pack_failed("the source identity changed"));
+        }
+    }
     #[cfg(test)]
     note_checked()?;
     let checkout = input
@@ -955,7 +1058,7 @@ pub fn archive_pack(system: &impl System, input: &serde_json::Value) -> Result<P
     if read_back != digest {
         return Err(pack_failed("the archive read-back differs"));
     }
-    let bound = input.checkout.is_some();
+    let bound = input.checkout.is_some() || input.source_identity.is_some();
     let bytes = bound
         .then(|| {
             written
@@ -998,6 +1101,7 @@ struct PackInput {
     format: Format,
     mode: String,
     checkout: Option<CheckoutInput>,
+    source_identity: Option<crate::directory::DirectoryIdentity>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2148,7 +2252,7 @@ fn install(
     let (owner, unchanged) = publication;
     #[cfg(test)]
     relocate_parent()?;
-    let private = owner
+    let mut private = owner
         .is_some()
         .then(|| Stage::create(parent, dest_name))
         .transpose()?;
@@ -2175,21 +2279,52 @@ fn install(
     sync_tree(&stage.dir)?;
     let identity = held_inode(&stage.dir)?;
     unchanged()?;
+    if let Place::ExchangeEmpty(previous) = place {
+        if empty_identity(parent, dest_name)? != previous {
+            return Err(failed("the empty destination changed before publication"));
+        }
+    }
     publish(parent, &stage, dest_name, place)?;
-    if let Err(error) = confirm(parent, dest_name, want, owner, identity).and_then(|()| unchanged())
-    {
-        if directory_at(parent, dest_name)? != Some(identity) {
+    let verify = || {
+        if let Place::ExchangeEmpty(previous) = place {
+            if empty_identity(&stage.parent, &stage.name)? != previous {
+                return Err(failed("the empty destination changed during publication"));
+            }
+        }
+        confirm(parent, dest_name, want, owner, identity)?;
+        unchanged()
+    };
+    if let Err(error) = verify() {
+        if !matches!(directory_at(parent, dest_name), Ok(Some(found)) if found == identity) {
             stage.disarm();
+            if let Some(private) = &mut private {
+                private.disarm();
+            }
             return Err(Failure::new(
                 "archive.restore_failed",
                 "the published directory was replaced",
             ));
         }
-        return Err(restore_after(parent, &mut stage, dest_name, place, error));
+        let error = restore_after(parent, &mut stage, dest_name, place, error);
+        if error.code == "archive.restore_failed" {
+            if let Some(private) = &mut private {
+                private.disarm();
+            }
+        }
+        return Err(error);
     }
     stage.disarm();
-    if place == Place::Exchange {
-        remove_previous(parent, &stage.name)?;
+    match place {
+        Place::Create => {}
+        Place::Exchange => remove_previous(&stage.parent, &stage.name)?,
+        Place::ExchangeEmpty(_) => {
+            if let Err(error) = rustix::fs::unlinkat(&stage.parent, &stage.name, AtFlags::REMOVEDIR) {
+                if let Some(private) = &mut private {
+                    private.disarm();
+                }
+                return Err(Failure::new("archive.cleanup_failed", error.to_string()));
+            }
+        }
     }
     Ok(identity)
 }
@@ -2236,7 +2371,7 @@ fn restore_after(
     place: Place,
     error: Failure,
 ) -> Failure {
-    match undo(parent, &stage.name, dest, place) {
+    match undo(parent, stage, dest, place) {
         Ok(()) => error,
         Err(Undo::Kept(detail)) => {
             // The reverse exchange failed. The stage name still holds the previous tree, and
@@ -2268,7 +2403,7 @@ fn publish(parent: &OwnedFd, stage: &Stage, dest: &OsStr, place: Place) -> Resul
             RenameFlags::NOREPLACE,
         )
         .map_err(|error| failed(format!("rename: {error}"))),
-        Place::Exchange => exchange(parent, &stage.name, dest),
+        Place::Exchange | Place::ExchangeEmpty(_) => exchange(&stage.parent, &stage.name, parent, dest),
     }
 }
 
@@ -2278,25 +2413,25 @@ enum Undo {
     Lost(String),
 }
 
-fn undo(parent: &OwnedFd, stage: &OsStr, dest: &OsStr, place: Place) -> Result<(), Undo> {
+fn undo(parent: &OwnedFd, stage: &Stage, dest: &OsStr, place: Place) -> Result<(), Undo> {
     match place {
         Place::Create => {
             remove_tree(parent, dest).map_err(|error| Undo::Lost(format!("restore: {error}")))?;
         }
-        Place::Exchange => {
-            exchange(parent, stage, dest).map_err(|error| Undo::Kept(error.detail))?;
+        Place::Exchange | Place::ExchangeEmpty(_) => {
+            exchange(&stage.parent, &stage.name, parent, dest).map_err(|error| Undo::Kept(error.detail))?;
         }
     }
     rustix::fs::fsync(parent).map_err(|error| Undo::Lost(format!("restore: {error}")))?;
     Ok(())
 }
 
-fn exchange(parent: &OwnedFd, left: &OsStr, right: &OsStr) -> Result<(), Failure> {
+fn exchange(left_parent: &OwnedFd, left: &OsStr, right_parent: &OwnedFd, right: &OsStr) -> Result<(), Failure> {
     #[cfg(test)]
     if block_reverse_exchange() {
         return Err(failed("exchange: the reverse exchange was interrupted"));
     }
-    rustix::fs::renameat_with(parent, left, parent, right, RenameFlags::EXCHANGE)
+    rustix::fs::renameat_with(left_parent, left, right_parent, right, RenameFlags::EXCHANGE)
         .map_err(|error| failed(format!("exchange: {error}")))
 }
 

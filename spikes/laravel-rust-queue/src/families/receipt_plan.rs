@@ -2,7 +2,7 @@
 use serde_json::{Value, json};
 
 use super::conn_tasks::environment_restart as restart;
-use super::instance::{clone, create, restore};
+use super::instance::{clone, create, migrate, restore};
 use super::instance::seed_copy;
 use super::instance::transfer;
 
@@ -87,6 +87,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             let conn_restart = row.kind == restart::KIND;
             let seed = row.kind == seed_copy::KIND;
             let transferring = row.kind == transfer::KIND;
+            let migrating = row.kind == migrate::KIND;
             let cloning = row.kind == clone::KIND;
             let creating = row.kind == create::KIND;
             if seed && !stop && seed_copy::expand_release(&mut tx, &row, &steps, &mut state).await? {
@@ -107,10 +108,13 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         .iter()
                         .any(|other| other.name == guard && other.first_order_expires_ms.is_none())
                 }) && spec(step)["before_cutover"].as_str().is_none_or(|guard| {
-                    transferring && steps.iter().any(|other| other.name == guard && other.status != "done")
+                    steps.iter().any(|other| other.name == guard
+                        && (transferring && other.status != "done"
+                            || migrating && other.first_order_expires_ms.is_none()))
                 })
                     && (spec(step)["requires_route_restore"] != true
-                        || transferring && transfer::route_restored(&steps))
+                        || transferring && transfer::route_restored(&steps)
+                        || migrating && migrate::route_restored(&steps))
             };
             let waiting = steps.iter().find(|step| {
                 step.status == "sent"
@@ -161,8 +165,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         && if stop {
                             cleanup(step)
                         } else {
-                            spec(step)["only_before"].is_null() && spec(step)["before_cutover"].is_null()
-                                && (!creating || spec(step)["cleanup_after"].is_null())
+                            spec(step)["only_before"].is_null() && spec(step)["before_cutover"].is_null() && (!creating || spec(step)["cleanup_after"].is_null())
                         }
                 }),
             };
@@ -171,13 +174,27 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                 let restore = row.kind == restore::KIND;
                 if spec["action"] != step.action
                     || spec["node"] != step.node_id
-                    || step.target != if (restore || transferring || cloning || creating) && step.node_id == 0 { "gateway".into() } else { step.node_id.to_string() }
+                    || step.target != if (restore || transferring || migrating || cloning || creating) && step.node_id == 0 { "gateway".into() } else { step.node_id.to_string() }
                     || !spec["input"].is_object()
                 {
                     return Err(engine::fail("engine.order_invalid"));
                 }
-                if transferring {
+                if transferring || migrating && spec["transfer"] == "caddy" {
                     transfer::resolve(step, &mut spec, &steps)?;
+                }
+                if migrating {
+                    if let Err(error) = migrate::resolve(step, &mut spec, &steps) {
+                        if step.first_order_expires_ms.is_some() {
+                            return Err(error);
+                        }
+                        engine::step_update(&mut tx, step.id, "status='failed', done_ms=?, error_code=?, resend_at_ms=null",
+                            vec![json!(now), json!("instance.migrate_checkout_binding_invalid")]).await?;
+                        tx.commit().await?;
+                        continue;
+                    }
+                    if migrate::is_restoration(&step) {
+                        spec["restored"] = json!(migrate::recovery_ready(&steps));
+                    }
                 }
                 if seed && !seed_copy::resolve(&row, &steps, step, &mut spec)? {
                     if step.first_order_expires_ms.is_some() {
@@ -279,6 +296,12 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                         let input: Value = serde_json::from_str(&row.input).map_err(engine::fail)?;
                         state["engine"]["receipt_outcome"]["result"] = create::report(&input, &restore::outputs(&steps))?;
                     }
+                    if migrating {
+                        let input: Value = serde_json::from_str(&row.input).map_err(engine::fail)?;
+                        let success = state["engine"]["receipt_outcome"]["status"] == "succeeded";
+                        let node = input["node_id"].as_i64().ok_or_else(|| engine::fail("instance.migrate_checkout_binding_invalid"))?;
+                        state["engine"]["receipt_outcome"]["result"] = migrate::report(&input, &steps, success, node)?;
+                    }
                     if seed {
                         state["engine"]["receipt_outcome"]["targets"] =
                             json!(seed_copy::reports(&row, &steps)?);
@@ -313,6 +336,15 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             if !executed {
                 return Ok(());
             }
+        } else if migrate::is_restoration(&step) {
+            let receipt = if spec["restored"] == true {
+                receipt_bound::Receipt::Done(String::new())
+            } else {
+                receipt_bound::Receipt::Failed { code: "instance.migrate_restoration_unverified".into() }
+            };
+            if !restore::record(id, &step, receipt).await? {
+                return Ok(());
+            }
         } else if transfer::confirms_publication(&step) && spec["transfer"] == "confirm-publication" {
             if !restore::record(id, &step, receipt_bound::Receipt::Done(String::new())).await? {
                 return Ok(());
@@ -320,7 +352,8 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
         } else if transfer::is_local(&step) && spec["transfer"] == "relay" {
             transfer::queue_relay(id, &step, &fence, spec["input"].clone()).await?;
             return Ok(());
-        } else if spec["expect"].is_null() && spec["transfer"] != "layout" {
+        } else if spec["expect"].is_null() && spec["transfer"] != "layout"
+            && !matches!(spec["migrate"].as_str(), Some("image" | "checkout" | "runtime-source" | "retention-parent" | "source-git" | "guest-git" | "seed-read" | "seed-inventory")) {
             let mut input = spec["input"].clone();
             engine::put_content(step.node_id, &mut input).await?;
             if !receipt_bound::publish_step(id, &step, input, &fence).await? {
@@ -361,6 +394,17 @@ async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool) -> lara
         )
         .await;
         match result {
+            outcome if spec["migrate"] == "boot-systemd" => {
+                if outcome.ok().flatten().is_some_and(|line| {
+                    line["status"] == "output" && line["stdout"].as_str().is_some_and(|stdout| evidence(spec, stdout))
+                }) {
+                    Some(receipt_bound::Receipt::Done(String::new()))
+                } else if step.first_sent_ms.is_some_and(|first| first + step.budget_ms <= engine::now_ms()) {
+                    Some(receipt_bound::Receipt::Failed { code: "instance.migrate_guest_boot_timeout".into() })
+                } else {
+                    None
+                }
+            }
             Ok(Some(line)) if spec["seed"].is_object() && line["status"] == "output" => {
                 line["stdout"]
                     .as_str()
@@ -371,6 +415,48 @@ async fn read(id: i64, step: &StepRow, spec: &Value, conn_restart: bool) -> lara
                     Some(stdout) if transfer::output_evidence(stdout, "layout", &spec["input"]) =>
                         receipt_bound::Receipt::Done(stdout.to_owned()),
                     _ => receipt_bound::Receipt::Failed { code: "engine.evidence_mismatch".into() },
+                })
+            }
+            Ok(Some(line)) if matches!(spec["migrate"].as_str(), Some("image" | "checkout" | "runtime-source" | "retention-parent")) => {
+                let phase = spec["migrate"].as_str().unwrap_or_default();
+                Some(match line["stdout"].as_str() {
+                    Some(stdout) if line["status"] == "output"
+                        && migrate::evidence(phase, &spec["input"], stdout) =>
+                        receipt_bound::Receipt::Done(stdout.to_owned()),
+                    _ => receipt_bound::Receipt::Failed { code: "engine.evidence_mismatch".into() },
+                })
+            }
+            Ok(Some(line)) if matches!(spec["migrate"].as_str(), Some("source-git" | "guest-git")) => {
+                let evidence = line["stdout"].as_str().filter(|_| line["status"] == "output")
+                    .and_then(|stdout| migrate::git_evidence(step, spec, stdout).ok());
+                Some(evidence.map_or_else(
+                    || receipt_bound::Receipt::Failed { code: "engine.evidence_mismatch".into() },
+                    receipt_bound::Receipt::Done,
+                ))
+            }
+            Ok(Some(line)) if spec["migrate"] == "seed-read" && line["status"] == "output" => {
+                Some(line["stdout"].as_str().and_then(|stdout| migrate::seed_evidence(spec, stdout)).map_or_else(
+                    || receipt_bound::Receipt::Failed { code: "engine.evidence_mismatch".into() },
+                    receipt_bound::Receipt::Done,
+                ))
+            }
+            Ok(Some(line)) if spec["migrate"] == "seed-inventory" && line["status"] == "output" => {
+                Some(line["stdout"].as_str().and_then(migrate::seed_inventory).map_or_else(
+                    || receipt_bound::Receipt::Failed { code: "engine.evidence_mismatch".into() },
+                    receipt_bound::Receipt::Done,
+                ))
+            }
+            Ok(Some(line)) if spec["migrate"] == "seed-material" && line["status"] == "output" => {
+                Some(match line["stdout"].as_str() {
+                    Some(stdout) if evidence(spec, stdout) => receipt_bound::Receipt::Done(stdout.into()),
+                    _ => receipt_bound::Receipt::Failed { code: "engine.evidence_mismatch".into() },
+                })
+            }
+            Ok(Some(line)) if spec["migrate"] == "guest-owned" && line["status"] == "output" => {
+                Some(if line["stdout"].as_str().is_some_and(|stdout| migrate::guest_owned(spec, stdout)) {
+                    receipt_bound::Receipt::Done(String::new())
+                } else {
+                    receipt_bound::Receipt::Failed { code: "engine.evidence_mismatch".into() }
                 })
             }
             Ok(Some(line))
@@ -477,6 +563,16 @@ fn mutation_result(
     spec: &Value,
     steps: &[StepRow],
 ) -> Option<receipt_bound::Receipt> {
+    if spec["migrate"] == "recheck" {
+        return receipt_bound::result(step, line, identity, "output", |stdout| {
+            migrate::recheck(step, &spec["input"], stdout, steps)
+        });
+    }
+    if let Some(phase @ ("pack" | "stage" | "retention-root" | "unpack" | "runtime-pack" | "runtime-unpack")) = spec["migrate"].as_str() {
+        return receipt_bound::result(step, line, identity, "output", |stdout| {
+            migrate::evidence(phase, &spec["input"], stdout)
+        });
+    }
     if let Some(phase @ ("pack" | "stage" | "unpack")) = spec["transfer"].as_str() {
         return receipt_bound::result(step, line, identity, "output", |stdout| {
             transfer::output_evidence(stdout, phase, &spec["input"])

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Domain\InstanceMigration;
 
 use App\Actions\Operations\ExpireOperationAction;
+use App\Domain\Engine\EngineRun;
 use App\Domain\GitHub\GitHubAppStore;
 use App\Domain\GitHub\GitHubRepository;
 use App\Domain\Instances\ContainerModelRoute;
@@ -19,17 +20,20 @@ use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\InstanceSourceLayout;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Operations\OperationRunBudgets;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Projects\ProjectSourceAccess;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Swamp\NativeStepFailure;
 use App\Infrastructure\Swamp\SwampCommandStep;
 use App\Models\DatabaseConnection;
 use App\Models\DatabaseConnectionTarget;
 use App\Models\Instance;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use App\Support\ValidatedData;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Carbon;
@@ -40,9 +44,79 @@ use Illuminate\Support\Facades\DB;
  * the Instance's runtime: its checkout path becomes the workspace, the runtime runs, and a non-default Instance's T3 server is
  * recorded. A move that failed and restored drops the reserved runtime row, so the Instance is the checkout Instance it was.
  */
-final readonly class InstanceMigrateProjection implements DirectOperationProjection
+final readonly class InstanceMigrateProjection implements DirectOperationProjection, DirectOperationReceiptProjection
 {
     public function __construct(private DirectOperation $direct) {}
+
+    public function applyReceipt(Operation $operation): void
+    {
+        DB::transaction(function () use ($operation): void {
+            $operation = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            if ($operation->status->terminal()) {
+                return;
+            }
+
+            $engine = ValidatedData::object($operation->state['engine'] ?? []);
+            $outcome = ValidatedData::object($engine['receipt_outcome'] ?? []);
+            $status = ValidatedData::string($outcome['status']);
+            $run = new EngineRun($operation->id, [], ValidatedData::integer($engine['started_ms']),
+                ValidatedData::integer($engine['finished_ms']));
+            if ($operation->kind !== InstanceMigration::Kind || $operation->target_type !== 'instance'
+                || $operation->status !== OperationStatus::Running || ! RustReceiptPlan::owns($operation)
+                || $operation->lock_key !== OperationStore::lockKey('instance', $operation->target_id)
+                || $operation->lock_key !== data_get($engine, 'receipt_plan.fence')
+                || ! in_array($status, ['succeeded', 'failed', 'cancelled'], true)) {
+                throw self::invalidReceipt();
+            }
+            $this->direct->assertRun($operation, $run->runId());
+
+            $steps = OperationEngineStep::query()->where('operation_id', $operation->id)->get()->keyBy('name');
+            $done = static function (string $name, string $action) use ($operation, $steps): bool {
+                $step = $steps->get($name);
+
+                return $step !== null && $step->status === 'done'
+                    && $step->action === $action && $step->node_id === $operation->node_id;
+            };
+            $retired = $done('retire-host-checkout', 'directory.retire');
+            $result = ValidatedData::object($outcome['result'] ?? []);
+            if ($retired || $status === 'succeeded' || ($result['moved'] ?? false) === true) {
+                $retained = $operation->input['rust_migrate_retained_checkout'] ?? null;
+                $retainedAt = $steps->get('prepare-retained-checkout')?->done_ms;
+                if (! $retired || $retainedAt === null || ! $done('prepare-retained-checkout', 'directory.create.private')
+                    || ! $done('write-retention-receipt', 'file.create_if_absent') || ! $done('probe-migrated-route', 'http.probe')
+                    || ! $done('read-first-seed', 'incus.instance.read')
+                    || ! $done('verify-migrated-guest-process', 'systemd.unit.read')
+                    || ($result['instance_id'] ?? null) !== $operation->target_id
+                    || ($result['moved'] ?? null) !== true || ($result['ready'] ?? null) !== true
+                    || ($result['restored'] ?? false) !== false || ! is_string($retained)
+                    || ($result['retained_git_path'] ?? null) !== $retained
+                    || ! is_string($result['commit'] ?? null)
+                    || preg_match('/\A[a-f0-9]{40}(?:[a-f0-9]{24})?\z/D', $result['commit']) !== 1) {
+                    throw self::invalidReceipt();
+                }
+                $result['retained_git_at'] = CarbonImmutable::createFromTimestampMs($retainedAt)->toISOString();
+            } else {
+                $recovery = $steps->get('verify-migration-restored');
+                $result['restored'] = $recovery !== null && $recovery->status === 'done'
+                    && $recovery->node_id === 0 && $recovery->target === 'gateway'
+                    && $recovery->action === 'instance.migrate.restore.confirm';
+            }
+
+            $data = [...$run->times(), 'status' => $status];
+            if ($status === 'failed') {
+                $name = ValidatedData::nullableString($outcome['failed_step'] ?? null);
+                $result['error_code'] = ($outcome['timed_out'] ?? false) === true ? 'operation.timed_out'
+                    : ($name === null ? null : $steps->get($name)?->error_code) ?? 'instance.migrate_failed';
+                $data['failure'] = ['failed_step' => $name, 'stderr_recorded' => false];
+            }
+            $this->apply($operation, [...$data, 'result' => $result]);
+        });
+    }
+
+    private static function invalidReceipt(): ResourceOperationException
+    {
+        return new ResourceOperationException('instance.result_invalid', 'The migration receipts do not prove the admitted cutover.');
+    }
 
     /** The one settlement rule, called by OperationStore in the first terminal transition's transaction. */
     public function terminal(Operation $operation, Operation $before): void

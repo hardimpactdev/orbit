@@ -1,0 +1,55 @@
+{
+  "scenario_id": "host-default-migrates-with-first-seed",
+  "paired": [
+    {
+      "scenario_id": "host-default-migrates-with-first-seed",
+      "run_id": "662121a7-7a7d-476c-879c-fd1a039d131c",
+      "owner": "php",
+      "gateway_base_commit": "845c1e18a23c99ab0b1381820b940e912d9e36b1",
+      "elapsed_ms": 135990,
+      "leftovers": 0,
+      "observed": {
+        "operation_id": 1,
+        "engine_owner_checked": true,
+        "same_instance": true,
+        "seed_commit_matches": true,
+        "route_retained": true,
+        "project": "orbit-instances",
+        "guest": "instance-1",
+        "git_preserved": true,
+        "source_retained": true,
+        "retained_layout_checked": true,
+        "process_started": true,
+        "host_process_retired": true,
+        "tls_ready": true,
+        "incus_seed_matches_verified_head": true
+      }
+    },
+    {
+      "scenario_id": "host-default-migrates-with-first-seed",
+      "run_id": "5c87300c-6c23-4669-b688-af1057ad19af",
+      "owner": "rust",
+      "gateway_base_commit": "845c1e18a23c99ab0b1381820b940e912d9e36b1",
+      "elapsed_ms": 87133,
+      "leftovers": 0,
+      "observed": {
+        "operation_id": 1,
+        "engine_owner_checked": true,
+        "same_instance": true,
+        "seed_commit_matches": true,
+        "route_retained": true,
+        "project": "orbit-instances",
+        "guest": "instance-1",
+        "git_preserved": true,
+        "source_retained": true,
+        "retained_layout_checked": true,
+        "process_started": true,
+        "host_process_retired": true,
+        "tls_ready": true,
+        "incus_seed_matches_verified_head": true
+      },
+      "rust_worker_sha256": "770cf16f4096f808a9deff7a6c0670a88823d9c7e78cc6f92f656adaeeb14004",
+      "executor_sha256": "dc5a1b94881e4374ce5ce4152ba835f9690d153b211acbbaa1d8c68fdfda9ad4"
+    }
+  ]
+}

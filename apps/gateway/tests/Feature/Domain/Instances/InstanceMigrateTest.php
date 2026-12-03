@@ -32,6 +32,7 @@ use App\Domain\AppDev\VitePortAllocator;
 use App\Domain\AppDev\VitePortRuntime;
 use App\Domain\Certificates\LeafCertificateSigner;
 use App\Domain\DatabaseConnections\DatabaseDriver;
+use App\Domain\Engine\EngineRun;
 use App\Domain\Extensions\ExtensionStore;
 use App\Domain\GitHub\GitHubAppCredentials;
 use App\Domain\GitHub\GitHubAppStore;
@@ -98,6 +99,7 @@ use App\Models\InstanceRuntime;
 use App\Models\Node;
 use App\Models\NodeFact;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use App\Models\ProblemCollectorState;
 use App\Models\Process;
 use App\Models\ProcessDefinition;
@@ -1051,6 +1053,86 @@ describe('the databases of a move', function (): void {
 });
 
 describe('the end of a move', function (): void {
+    it('projects a Rust cutover only after its bound physical receipts', function (bool $retired): void {
+        $default = migrateCheckout(containerDefaultProject(), containerDefaultNode());
+        $operation = migrateStart($default);
+        $path = $default->checkout_path.'.orbit-retired-git';
+        $commit = str_repeat('d', 40);
+        $fence = OperationStore::lockKey('instance', $default->id);
+        $now = now()->getTimestampMs();
+        $operation->forceFill([
+            'status' => 'running',
+            'lock_key' => $fence,
+            'input' => [...$operation->input, 'rust_migrate_retained_checkout' => $path],
+            'state' => ['swamp_run_id' => EngineRun::runIdOf($operation->id), 'engine' => [
+                'owner' => 'rust', 'started_ms' => $now, 'finished_ms' => $now,
+                'receipt_plan' => ['kind' => 'instance.migrate', 'fence' => $fence],
+                'receipt_outcome' => ['status' => 'succeeded', 'result' => [
+                    'instance_id' => $default->id, 'ready' => true, 'moved' => true, 'restored' => false,
+                    'commit' => $commit, 'retained_git_path' => $path,
+                ]],
+            ]],
+        ])->save();
+        $receipts = [
+            'verify-migrated-guest-process' => 'systemd.unit.read',
+            'read-first-seed' => 'incus.instance.read',
+            'probe-migrated-route' => 'http.probe',
+            'prepare-retained-checkout' => 'directory.create.private',
+            'write-retention-receipt' => 'file.create_if_absent',
+            ...($retired ? ['retire-host-checkout' => 'directory.retire'] : []),
+        ];
+        foreach ($receipts as $name => $action) {
+            OperationEngineStep::query()->create([
+                'operation_id' => $operation->id, 'name' => $name, 'action' => $action,
+                'node_id' => $default->node_id, 'target' => (string) $default->node_id, 'after' => [],
+                'status' => 'done', 'done_ms' => $now, 'budget_ms' => 1000, 'resend_ms' => 100,
+            ]);
+        }
+
+        $project = app(InstanceMigrateProjection::class);
+        if (! $retired) {
+            expect(containerRefusal(fn () => $project->applyReceipt($operation)))->toBe('instance.result_invalid')
+                ->and($operation->refresh()->lock_key)->toBe($fence)
+                ->and($default->refresh()->retained_git_path)->toBeNull();
+
+            return;
+        }
+
+        $project->applyReceipt($operation);
+        expect($operation->refresh()->status)->toBe(OperationStatus::Succeeded)
+            ->and($operation->lock_key)->toBeNull()
+            ->and($default->refresh()->retained_git_path)->toBe($path)
+            ->and($default->runtime()->firstOrFail()->seed_commit)->toBe($commit);
+    })->with(['recorded retirement' => true, 'missing retirement' => false]);
+
+    it('releases a Rust migration reservation only after verified recovery', function (bool $recovered): void {
+        $default = migrateCheckout(containerDefaultProject(), containerDefaultNode());
+        $operation = migrateStart($default);
+        $fence = OperationStore::lockKey('instance', $default->id);
+        $now = now()->getTimestampMs();
+        $operation->forceFill([
+            'status' => 'running',
+            'lock_key' => $fence,
+            'state' => ['swamp_run_id' => EngineRun::runIdOf($operation->id), 'engine' => [
+                'owner' => 'rust', 'started_ms' => $now, 'finished_ms' => $now,
+                'receipt_plan' => ['kind' => 'instance.migrate', 'fence' => $fence],
+                'receipt_outcome' => ['status' => 'failed', 'result' => ['restored' => true]],
+            ]],
+        ])->save();
+        OperationEngineStep::query()->create([
+            'operation_id' => $operation->id, 'name' => 'verify-migration-restored',
+            'action' => 'instance.migrate.restore.confirm', 'node_id' => 0, 'target' => 'gateway',
+            'after' => [], 'status' => $recovered ? 'done' : 'failed', 'done_ms' => $now,
+            'budget_ms' => 1000, 'resend_ms' => 100,
+        ]);
+
+        app(InstanceMigrateProjection::class)->applyReceipt($operation);
+
+        expect($operation->refresh()->status)->toBe(OperationStatus::Failed)
+            ->and($operation->result['restored'])->toBe($recovered)
+            ->and($default->runtime()->exists())->toBe(! $recovered);
+    })->with(['verified restoration' => true, 'failed restoration' => false]);
+
     it('admits a routed migrated default deployment without a policy tick', function (): void {
         $this->mock(LeafCertificateSigner::class)->shouldReceive('rootCertificate')->andReturn('root-certificate');
         $default = migrateCheckout(containerDefaultProject(ProjectType::LaravelApp, '8.5'), containerDefaultNode());

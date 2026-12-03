@@ -487,6 +487,8 @@ Destroying an active default container Instance requires the Project ID to be li
 
 `instance:migrate` moves an existing host-checkout development Instance into a container while preserving branches, stashes, staging, untracked files, and verified file hashes.
 
+The Rust migration's checkout phases bind the local image fingerprint and source checkout inode before writing. A private archive on the Node supplies the guest's checkout. The executor verifies its digest and installed tree and returns the guest checkout's device and inode. [Archive primitives](/reference/executor#an-archive)
+
 #### Migration symlinks
 
 Migration validates all symlinks before downtime using the same resolver as the final copied tree, refusing unsafe external links.

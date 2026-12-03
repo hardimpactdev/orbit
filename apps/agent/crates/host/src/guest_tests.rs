@@ -579,6 +579,54 @@ fn guest_file_stat_reports_exact_change_time_and_lstat_size() {
 }
 
 #[test]
+fn guest_archive_publication_replaces_only_an_admitted_empty_workspace() {
+    let guest = Box::new();
+    let owner = std::fs::metadata(guest.guest("/srv")).expect("guest parent");
+    guest.write("/proc/4242/uid_map", format!("1000 {} 1\n", owner.uid()).as_bytes());
+    guest.write("/proc/4242/gid_map", format!("1001 {} 1\n", owner.gid()).as_bytes());
+    guest.write("/source/marker", b"checkout bytes");
+    let source = serde_json::to_value(crate::directory_read(&guest, &json!({"path": "/source"})).unwrap()).unwrap();
+    let mut pack = json!({
+        "source": "/source", "archive": "/checkout.tar", "format": "tar", "mode": "0600",
+        "source_identity": source["identity"]
+    });
+    pack["source_identity"]["inode"] = json!(0);
+    assert_eq!(crate::archive_pack(&guest, &pack).unwrap_err().code, "archive.pack_failed");
+    assert!(!guest.path("/checkout.tar").exists());
+    pack["source_identity"] = source["identity"].clone();
+    let packed = crate::archive_pack(&guest, &pack).expect("pack fixture");
+    let input = json!({
+        "at": {"instance": {"project": "copies", "name": "copy-1"}},
+        "archive": "/checkout.tar", "sha256": packed.sha256, "format": "tar",
+        "destination": "/srv/workspace", "owner": {"uid": 1000, "gid": 1001, "mode": "0770"}
+    });
+    let mut bad = input.clone();
+    bad["sha256"] = json!("0".repeat(64));
+    assert_eq!(crate::archive_unpack_new(&guest, &bad).unwrap_err().code, "archive.digest_mismatch");
+    assert!(!guest.guest("/srv/workspace").exists());
+    let placeholder = guest.guest("/srv/workspace");
+    std::fs::create_dir(&placeholder).expect("image workspace");
+    let placeholder_inode = std::fs::metadata(&placeholder).unwrap().ino();
+    assert_eq!(crate::archive_unpack_new(&guest, &input).unwrap_err().code, "archive.destination_occupied");
+    let mut input = input;
+    input["replace_empty"] = json!(true);
+    {
+        let _interrupt = crate::archive::Interrupt::before_commit();
+        assert_eq!(crate::archive_unpack_new(&guest, &input).unwrap_err().code, "archive.unpack_failed");
+        assert_eq!(std::fs::metadata(&placeholder).unwrap().ino(), placeholder_inode);
+        assert_eq!(std::fs::read_dir(guest.guest("/srv")).unwrap().count(), 1);
+    }
+    let result = crate::archive_unpack_new(&guest, &input).expect("install archive");
+    let evidence = serde_json::to_value(result).unwrap();
+    assert_eq!(std::fs::read(guest.guest("/srv/workspace/marker")).unwrap(), b"checkout bytes");
+    let installed = std::fs::metadata(guest.guest("/srv/workspace")).unwrap();
+    assert_eq!(installed.permissions().mode() & 0o777, 0o770);
+    assert_eq!(evidence["identity"]["inode"], installed.ino());
+    assert_ne!(installed.ino(), placeholder_inode);
+    assert_eq!(crate::archive_unpack_new(&guest, &input).unwrap_err().code, "archive.destination_occupied");
+}
+
+#[test]
 fn guest_file_move_uses_the_admitted_account_and_verifies_publication() {
     fn move_file(guest: &Box, argv: &[String]) -> Result<Exit, String> {
         assert_eq!(

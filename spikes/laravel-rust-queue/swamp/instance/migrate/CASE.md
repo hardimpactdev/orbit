@@ -1,12 +1,12 @@
 # host-default-migrates-with-first-seed
 
-Phase 1 scaffold for `instance.migrate`. Run with local Swamp in the disposable nested Gateway, using one unique `p1-<16 lowercase hex>` fixture, its own run directory and an isolated Gateway database. Hold the outer `/run/lock/mig-instance-fleet-proof.lock` across setup, the workflow, and final cleanup. Check disk on all participants before provisioning. Each must be below 80%.
+Run the stock `instance.migrate` case with `run-proof php` and the candidate with `run-proof rust`. The Rust leg takes rebuilt binaries from `MIG_MIGRATE_GATEWAY` and `MIG_MIGRATE_AGENT` and the pinned NATS executable from `MIG_MIGRATE_NATS`. Both use local Swamp in a disposable copy of the nested Gateway and an isolated database. The launcher holds `/run/lock/mig-instance-fleet-proof.lock` across setup, execution and cleanup, and checks root and inner pool usage before copying either Node.
 
-Provisioning and wiring the fixture driver to stock PHP and the Nodes are pending. Place it at `/run/orbit-instance-proof/<fixture>/driver`. It receives the Operation suffix, phase, and fixture ID as positional arguments.
+`run-proof` places the driver at `/run/orbit-instance-proof/<fixture>/driver` in the Gateway copy. The app Node copy uses its local Incus image and a fixture checkout in tmpfs, which permits the nested disk device's ID mapping. The copied checkout's origin is the fixture's own HTTPS Git repository on the private bridge. The driver receives the Operation suffix, phase and fixture ID as positional arguments.
 
 - **setup** reserves the unique fixture, provisions its disposable resources and records baseline observations. Track each created resource so cleanup can settle partial setup.
 - **act** submits once through the stock caller and polls the exact Operation kind to its expected terminal result within the workflow deadline.
-- **observe** verifies effects independently of the Operation response. Use instance:migrate and compare HEAD, refs, index, stash and workspace fingerprints. Verify first seed, serving cutover and old checkout retention.
+- **observe** verifies the admitted owner, then compares HEAD, refs, index, stash and workspace bytes in the guest and the retained original. It reads the retention marker, checks the old host unit and new guest Process, lists the first Incus seed, and reads the new site over trusted HTTPS.
 - **cleanup** settles in-flight work, deletes only this fixture's resources and verifies zero leftovers, including staging, vault copies, credentials, workload and isolated database.
 
-Run the idempotent cleanup again on interruption. Remove the driver directory after verifying cleanup. Use only disposable authentication inside the driver. Store no raw requests, environment values or logs. For an executed case, save only the scenario ID, run ID, Operation ID, stock owner/build, checks, timings and cleanup verdict.
+The launcher removes both Node copies and the bridge even on failure. Evidence records the scenario, run and Operation IDs, stock owner and build, observed checks, elapsed time and fixture cleanup. [Paired evidence](evidence/host-default-pair.json)

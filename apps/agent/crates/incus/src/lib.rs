@@ -34,11 +34,13 @@ mod api;
 mod config;
 mod device;
 mod exec;
+mod image;
 #[cfg(test)]
 mod exec_tests;
 #[cfg(test)]
 mod fake;
 mod instance;
+mod launch;
 mod listener;
 mod list;
 mod network;
@@ -75,7 +77,9 @@ pub use api::NodeSystem;
 pub use config::config_ensure;
 pub use device::device_ensure;
 pub use exec::{plain_path, Executed, Inner};
+pub use image::{image_read, Image};
 pub use instance::instance_ensure;
+pub use launch::instance_launch;
 pub use listener::{listener_read, Listener};
 pub use list::{volume_list, Volume, VolumeList};
 pub use network::network_ensure;

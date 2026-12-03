@@ -6,6 +6,7 @@ namespace App\Domain\Operations;
 
 use App\Actions\Instances\StartInstanceRestoreAction;
 use App\Actions\Operations\ExpireOperationAction;
+use App\Domain\InstanceMigration\RustInstanceMigrate;
 use App\Domain\Instances\ClonePublication;
 use App\Domain\Instances\InstanceDestroyKind;
 use App\Domain\Instances\RustInstanceClone;
@@ -792,6 +793,10 @@ final class RoutePublicationHolds
                 if ($operation->kind === RustInstanceRestore::Kind && isset($operation->input['rust_restore'])) {
                     app(RustInstanceRestore::class)->promote($operation);
 
+                    continue;
+                }
+                if ($operation->kind === 'instance.migrate' && RustInstanceMigrate::pending($operation)
+                    && app(RustInstanceMigrate::class)->promote($operation)) {
                     continue;
                 }
                 if ($operation->kind === RustInstanceTransfer::Kind && ($operation->input['rust_transfer_candidate'] ?? false) === true

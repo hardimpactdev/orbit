@@ -27,6 +27,22 @@ struct Read {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Create {
+    path: String,
+    parent_identity: Option<DirectoryIdentity>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Retire {
+    source: String,
+    destination: String,
+    identity: DirectoryIdentity,
+    destination_parent: Option<DirectoryIdentity>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Discard {
     path: String,
     staging: String,
@@ -67,13 +83,21 @@ pub fn directory_create_private(
     system: &impl System,
     raw: &Value,
 ) -> Result<DirectoryIdentity, Failure> {
-    let order: Read = parse(raw)?;
+    let order: Create = parse(raw)?;
     let (parent, name) = parent(system, &order.path)?;
     let uid = rustix::process::geteuid().as_raw();
     let parent_stat = rustix::fs::fstat(&parent).map_err(failed)?;
-    if parent_stat.st_uid != uid
-        || (parent_stat.st_mode & 0o022 != 0 && parent_stat.st_mode & 0o1000 == 0)
-    {
+    let observed = DirectoryIdentity {
+        device: parent_stat.st_dev,
+        inode: parent_stat.st_ino,
+    };
+    if !order.parent_identity.map_or_else(
+        || {
+            parent_stat.st_uid == uid
+                && (parent_stat.st_mode & 0o022 == 0 || parent_stat.st_mode & 0o1000 != 0)
+        },
+        |expected| expected == observed,
+    ) {
         return Err(conflict());
     }
     rustix::fs::mkdirat(&parent, name, Mode::from_raw_mode(0o700)).map_err(failed)?;
@@ -91,6 +115,48 @@ pub fn directory_create_private(
     }
     rustix::fs::fsync(&parent).map_err(failed)?;
     Ok(created)
+}
+
+/// Atomically retire one directory to an absent sibling or a name in an observed private directory beside it.
+///
+/// # Errors
+/// Refuses invalid paths, an occupied destination, or a changed directory identity.
+pub fn directory_retire(system: &impl System, raw: &Value) -> Result<u32, Failure> {
+    let order: Retire = parse(raw)?;
+    let (source_parent, source) = parent(system, &order.source)?;
+    if let Some(expected) = order.destination_parent {
+        let path = Path::new(&order.destination);
+        let target_path = path
+            .parent()
+            .and_then(Path::to_str)
+            .ok_or_else(|| invalid("destination parent"))?;
+        let target_name = sibling(&order.source, target_path)?;
+        let target = open_dir(&source_parent, target_name).map_err(failed)?;
+        let stat = rustix::fs::fstat(&target).map_err(failed)?;
+        if expected
+            != (DirectoryIdentity {
+                device: stat.st_dev,
+                inode: stat.st_ino,
+            })
+            || stat.st_mode & 0o7777 != 0o700
+            || stat.st_uid != rustix::process::geteuid().as_raw()
+        {
+            return Err(conflict());
+        }
+        let destination = path
+            .file_name()
+            .filter(|_| bounded(&order.destination))
+            .ok_or_else(|| invalid("destination name"))?;
+        return claim(&source_parent, source, &target, destination, order.identity);
+    }
+    let destination = sibling(&order.source, &order.destination)?;
+    claim(
+        &source_parent,
+        source,
+        &source_parent,
+        destination,
+        order.identity,
+    )
 }
 
 /// Remove a directory with a previously observed identity through a private sibling stage.
@@ -310,6 +376,60 @@ mod tests {
             "directory.conflict"
         );
         fs::set_permissions(fixture.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn retires_only_the_observed_inode_to_a_vacant_sibling() {
+        let (fixture, system, directory, identity) = prepare();
+        let retired = fixture.path().join("retired");
+        fs::create_dir(&retired).expect("occupied sibling");
+        let order = json!({"source": directory, "destination": retired, "identity": identity});
+
+        assert_eq!(
+            directory_retire(&system, &order).unwrap_err().code,
+            "directory.conflict"
+        );
+        assert!(directory.join("marker").is_file());
+        fs::remove_dir(&retired).expect("vacant");
+
+        assert_eq!(directory_retire(&system, &order), Ok(1));
+        assert_eq!(directory_retire(&system, &order), Ok(0));
+        assert!(!directory.exists());
+        assert_eq!(
+            serde_json::to_value(directory_read(&system, &json!({"path": retired})).expect("read"))
+                .expect("identity")["identity"],
+            identity,
+        );
+    }
+
+    #[test]
+    fn retires_into_the_bound_private_directory_beside_the_source() {
+        let (fixture, system, directory, identity) = prepare();
+        let retained = fixture.path().join("retained");
+        let parent =
+            directory_read(&system, &json!({"path": fixture.path()})).expect("read parent");
+        let parent = serde_json::to_value(parent).expect("parent identity");
+        let mut create = json!({"path": retained, "parent_identity": parent["identity"]});
+        create["parent_identity"]["inode"] = json!(0);
+        assert_eq!(
+            directory_create_private(&system, &create).unwrap_err().code,
+            "directory.conflict"
+        );
+        create["parent_identity"] = parent["identity"].clone();
+        let root = directory_create_private(&system, &create).expect("create retained directory");
+        let destination = retained.join("checkout");
+        let mut order = json!({"source": directory, "destination": destination, "identity": identity, "destination_parent": root});
+        order["destination_parent"]["inode"] = json!(0);
+        assert_eq!(
+            directory_retire(&system, &order).unwrap_err().code,
+            "directory.conflict"
+        );
+        assert!(directory.join("marker").is_file());
+        order["destination_parent"] = json!(root);
+        assert_eq!(directory_retire(&system, &order), Ok(1));
+        assert_eq!(directory_retire(&system, &order), Ok(0));
+        assert!(destination.join("marker").is_file());
+        assert!(!directory.exists());
     }
 
     #[test]

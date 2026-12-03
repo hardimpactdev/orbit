@@ -149,6 +149,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `directory.create.private` | One vacant directory created with mode `0700` | Built; [its contract](#a-directory) | Stage a private archive |
 | `directory.discard` | One directory removed by device and inode | Built; [its contract](#a-directory) | Discard an introduced checkout after a failed transfer |
 | `directory.read` | One directory's device and inode, read only | Built; [its contract](#a-directory) | Bind a checkout's identity to retirement or discard |
+| `directory.retire` | One directory renamed to a vacant path by device and inode | Built; [its contract](#a-directory) | Preserve the previous host checkout during migration |
 | `discard` | The frozen state of one container; fenced (feature `discard.fenced`); with `legacy` (feature `discard.legacy`) the legacy power helper's state too | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | The power helper call and the state removal of `instance.destroy` |
 | `dns.private.query` | A or AAAA answer from an explicit private resolver | Built ([contract](#host-identity-and-network-checks)) | Private DNS checks of `node.role_relocate` and `node.remove` |
 | `docker.container.ensure` | One Docker container: running, stopped or absent; with `create` (feature `docker.container.create`) a missing container is created from a pinned image | Built; [its contract](#the-docker-family) | The container branches of the process family |
@@ -182,7 +183,9 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `incus.acl.read` | One network ACL: its owner, description, configuration, rules, users and ETag, or its absence, read only | Built; [its contract](#incusaclread) | The read a flow takes before it writes that ACL |
 | `incus.config.ensure` | Sets the given keys on one existing instance and does not clear omitted keys | Built; [its contract](#incusconfigensure) | The `environment.NO_PROXY` and `environment.no_proxy` keys `instance.node_service_detach` sets on a running instance |
 | `incus.device.ensure` | One device of one Incus instance | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
+| `incus.image.read` | One local container image alias and its full fingerprint | Built; [its contract](#incus-image-launch) | Read the image identity before checkout migration |
 | `incus.instance.ensure` | One Incus instance: copied from a snapshot, running, stopped or absent. Features: a forced stop from `Frozen` (`incus.instance.stop_frozen`), a socket inside a root (`incus.socket_root`), `config` (`incus.instance.ensure_config`), [the id-map shift](#the-id-map-shift) (`incus.instance.unshift`) | Built; [its contract](#the-incus-family) | The copy in `instance.clone`, `instance.start`, `instance.stop`, the removal in `instance.destroy`, the guest starts of `instance.fleet_ready` |
+| `incus.instance.launch` | One stopped container from a pinned local Incus image | Built; [its contract](#incus-image-launch) | Create the destination container before checkout migration |
 | `incus.instance.push` | One stopped Incus instance at a pinned remote | Built; [its contract](#incus-push) | The remote holder of `instance.seed_copy` |
 | `incus.instance.read` | The state, configuration and snapshots of one Incus instance, read only; with `expanded` (feature `incus.instance.read_expanded`) its type, `ephemeral` and expanded disks; with `ready` (`incus.instance.read_ready`) after Incus is ready; with `devices` (`incus.instance.read_devices`); also inside a root (`incus.socket_root`) | Built; [its contract](#the-incus-family) | The seed choice of `instance.clone`; the machine id read of `instance.prepare` |
 | `incus.listener.read` | One Incus listener's address and public TLS identity, read only | Built; [its contract](#incus-push) | Qualifying the destination of `instance.seed_copy` |
@@ -792,7 +795,9 @@ A refused input runs no reboot command. The same is true when the boot id cannot
 
 `directory.read` takes one absolute `path`. It returns `state: absent` for a missing name under an existing parent, or `state: present` with `identity` containing the device and inode. Every ancestor and the named directory must be free of symlinks.
 
-`directory.create.private` takes one absolute `path` under an existing parent owned by the executor. A group- or world-writable parent must have its sticky bit set. The action requires a vacant name, creates the directory with mode `0700` under the executor's account, and returns its device and inode for cleanup. The signed order runs at most once and its reply is journaled.
+`directory.create.private` takes an absolute `path` and an optional `parent_identity`. With an identity it verifies the opened parent's device and inode. Without an identity the executor must own the parent, and a group- or world-writable parent must have its sticky bit set. The action requires a vacant name, creates the directory with mode `0700` under the executor's account, and returns its device and inode for cleanup. The signed order runs at most once and its reply is journaled.
+
+`directory.retire` takes absolute paths `source` and `destination` with the observed source `identity`. The destination is either a sibling or a name inside a sibling directory. The latter requires `destination_parent` with the observed identity of an executor-owned directory with mode `0700`. The action opens that parent without following symlinks, moves the source atomically to the vacant name, and checks its identity there. When that directory already occupies the destination and the source is absent, a repeat answers zero changes.
 
 `directory.discard` takes `path`, a private sibling `staging` path and the observed `identity`. It claims the matching directory in the private stage, checks its identity, and removes it without descending into other mounts. A retry can finish removing a matching staged directory. An already absent directory and stage answer zero changes.
 
@@ -802,6 +807,9 @@ A refused input runs no reboot command. The same is true when the boot id cannot
 
 `archive.unpack.new` takes the same fields as `archive.unpack`, plus `owner` with `user`, `group` and the root directory's octal `mode`. It applies that owner to the staged tree while keeping the modes of individual entries. It publishes only to a vacant name and answers `path` and `identity` with the installed device and inode. The signed order runs at most once and its reply is journaled.
 
+With `at` (feature `archive.unpack.new.at`), the archive stays on the Node and the destination is inside the specified running guest. The owner gives numeric guest `uid` and `gid` plus `mode`. The executor opens the destination parent through the verified guest root, without crossing mounts or following links. It checks the guest and parent again at publication, and reads back the installed tree against the digest-checked archive manifest.
+
+The guest order may set `replace_empty: true` (feature `archive.unpack.new.replace_empty`) for an empty workspace supplied by an image. The executor checks the empty directory's device and inode before the exchange and reads the displaced directory again before committing publication. A nonempty directory is refused.
 
 `archive.unpack` makes one directory from one local archive. The input is `{"archive", "sha256", "destination", "format"}`. `archive` and `destination` are absolute paths. `sha256` is 64 lower-case hex digits. `format` is `tar` or `tar.gz`. Any other shape, an unknown field included, fails `host.input_invalid` and writes nothing.
 
@@ -833,6 +841,8 @@ The previous tree is kept until the destination reads back and the parent direct
 So `archive.unpack` meets the [five conditions](#what-a-primitive-may-be). It is one destination directory. The name holds no Orbit path. The order sends the paths, the digest and the format. It reads the tree, changes it only where it differs, and reads it back. The format is a named field, and the primitive runs no command.
 
 `archive.pack` writes one archive file from one directory. The input is `{"source", "archive", "format", "mode"}`. `source` and `archive` are absolute paths. `format` is `tar` or `tar.gz`. `mode` is four octal digits from `0000` to `0777`. The archive must sit outside the source. The primitive writes to the local path.
+
+The optional `source_identity` binds a full-directory pack to the device and inode observed by `directory.read` (feature `archive.pack.source_identity`). A mismatch fails before packing. This form returns the archive's path and byte length with its digest.
 
 The `archive.pack.checkout` feature accepts `checkout` with the absolute `git_dir` and `common_dir` and checkout `identity` from `archive.checkout.read`, plus the relative `environment` path to omit. A different device or inode causes the pack to refuse. The executor verifies the Git layout and refuses a standalone checkout that owns other worktrees or a repository that uses object alternates.
 
@@ -2635,6 +2645,14 @@ It meets the [five conditions](#what-a-primitive-may-be): one custom volume snap
 `incus.volume.snapshot.rename` takes `project`, `pool`, `volume`, distinct snapshot names `from` and `to`, the source snapshot's `created_at` from `incus.volume.read`, `timeout_ms` (1000 to 600000) and optionally `socket`. It checks that the project owns its volumes before reading either name. It returns `incus.snapshot_conflict` if the destination is occupied or the source creation time has changed.
 
 The executor waits for the rename and verifies that the source name is absent and the destination has the supplied creation time. A retry that already observes that state returns zero changes.
+
+#### Incus image launch
+
+`incus.image.read` takes the `project`, local image `alias`, `timeout_ms` and optional Incus `socket`. It returns the alias and full fingerprint after checking the referenced local container image.
+
+`incus.instance.launch` takes the `project`, container `name`, local image `fingerprint`, exact `profiles`, creation `identity`, `timeout_ms` and optional local Incus `socket`. The admitted `root` supplies the disk `device`, `pool` and optional `size`. An optional `nic` supplies a `device`, `network`, IPv4 `address` and an ordered list of `acls`. Its address and MAC filters are enabled, with reject as the ingress and egress defaults. Optional `config` takes the same resource limits, boot flag and proxy keys as `incus.instance.ensure`.
+
+The container is initialized stopped, non-ephemeral and with an isolated ID map. The executor verifies its pinned base image, creation identity and supplied configuration and devices. A repeat answers zero changes when the container still satisfies the order. The Gateway prepares runtime resources before ordering the start.
 
 #### Incus push
 

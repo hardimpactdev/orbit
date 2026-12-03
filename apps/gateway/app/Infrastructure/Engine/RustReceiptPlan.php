@@ -79,6 +79,8 @@ final readonly class RustReceiptPlan
                 'optional' => $spec['optional'] ?? false,
                 'success' => isset($spec['expect']) || isset($spec['receipt_expect']) || ($spec['restore'] ?? $spec['clone'] ?? $spec['create'] ?? null) === 'output'
                     || data_get($spec, 'transfer_preparation.mode') === 'output'
+                    || in_array($spec['migrate'] ?? null, ['image', 'checkout', 'stage', 'retention-root', 'pack', 'unpack', 'recheck', 'source-git', 'guest-git',
+                        'runtime-source', 'runtime-pack', 'runtime-unpack', 'seed-read', 'seed-inventory'], true)
                     || in_array($spec['transfer'] ?? null, ['layout', 'stage', 'pack', 'unpack'], true) ? 'output' : 'applied',
             ]);
             $after = [$name];

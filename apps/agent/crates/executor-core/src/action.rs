@@ -204,6 +204,8 @@ actions! {
     DirectoryDiscard = "directory.discard", Host, Node, fenced;
     /// Read one directory's filesystem identity, or its absence. Its target is the Node.
     DirectoryRead = "directory.read", Host, Node, read_only;
+    /// Rename one directory to an absent sibling after matching its filesystem identity. Its target is the Node.
+    DirectoryRetire = "directory.retire", Host, Node, fenced;
     /// Drop a stopped or replaced Instance's prepared state; with `legacy`, the legacy power helper's state first. Fenced: it
     /// runs inside a receipt-bound removal.
     Discard = "discard", Power, Instance, fenced;
@@ -280,9 +282,13 @@ actions! {
     IncusConfigEnsure = "incus.config.ensure", Incus, Node, fenced;
     /// One device key of one Incus instance, or absent, through the Incus API (ADR 0271 N3). Its target is the Node.
     IncusDeviceEnsure = "incus.device.ensure", Incus, Node, fenced;
+    /// Resolve one local container image alias to the full fingerprint for fresh initialization. Its target is the Node.
+    IncusImageRead = "incus.image.read", Incus, Node, read_only;
     /// Converge one Incus instance: copied from a snapshot, running, stopped or absent, through the Incus API over its unix
     /// socket (ADR 0271 N3). Its target is the Node, because the instance may not exist yet.
     IncusInstanceEnsure = "incus.instance.ensure", Incus, Node, fenced;
+    /// Initialize one stopped container from a pinned local image. Its target is the Node.
+    IncusInstanceLaunch = "incus.instance.launch", Incus, Node, fenced;
     /// Push and refresh one instance on a pinned remote Incus server. Its target is the source Node.
     IncusInstancePush = "incus.instance.push", Incus, Node, fenced, at_most_once;
     /// Read the state, configuration and snapshots of one Incus instance through the Incus API over its unix socket (ADR 0271
