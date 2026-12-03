@@ -1,6 +1,6 @@
 {
   "admission": {
-    "run": "a55ba26f-2404-42c3-9a97-73b7365cbbd2",
+    "run": "05deb9d5-ead3-4581-8702-88d46778074c",
     "observed": {
       "verified": true,
       "http": 202,
@@ -16,12 +16,12 @@
       "server_destroy_http": 202
     }
   },
-  "terminal": {
-    "run": "5690c4b5-2545-48af-94fb-168362d7a8ec",
+  "terminal_reverb": {
+    "run": "fe8183c2-838e-411f-a197-b971eb2d4bff",
     "observed": {
       "matched": true,
       "php": {
-        "elapsed_ms": 7295,
+        "elapsed_ms": 7381,
         "observed": {
           "default_table_and_sequence_select": true,
           "http": 202,
@@ -34,10 +34,11 @@
           "sequence_select_only": true,
           "sibling_unchanged": true
         },
-        "operation": 419
+        "operation": 518
       },
+      "reverb_frames": 6,
       "rust": {
-        "elapsed_ms": 6020,
+        "elapsed_ms": 12119,
         "observed": {
           "default_table_and_sequence_select": true,
           "http": 202,
@@ -50,19 +51,12 @@
           "sequence_select_only": true,
           "sibling_unchanged": true
         },
-        "operation": 423
+        "operation": 522
       },
       "rust_credential_redaction": true
     },
     "cleanup": {
       "leftovers": 0
     }
-  },
-  "reverb": {
-    "run": "d3568e2e-6ce4-465f-9715-750ee7a26e19",
-    "matched_frames_per_runtime": 6,
-    "php_operation": 433,
-    "rust_operation": 437,
-    "leftovers": 0
   }
 }

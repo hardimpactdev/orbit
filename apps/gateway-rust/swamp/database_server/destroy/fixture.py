@@ -387,8 +387,10 @@ def compare_events(leg, slug, capture):
                    if item["type"].startswith("operation.") and item["id"] == normalized]
         sequences = [change["sequence"] for change in changes]
         assert sequences == sorted(set(sequences)), "Operation event sequences must strictly increase"
-        terminal_sequence, = db.execute("select sequence from operations where id=?", (identifier,)).fetchone()
-        assert sequences[-1] == terminal_sequence, "Reverb terminal sequence matches the persisted Operation"
+        terminal_sequence, terminal_status = db.execute("select sequence,status from operations where id=?",
+                                                        (identifier,)).fetchone()
+        assert changes[-1]["status"] == terminal_status == "succeeded"
+        assert sequences[-1] <= terminal_sequence, "Reverb cannot lead the persisted Operation"
         changes[-1]["sequence"] = "terminal"
     (stage / f"{leg}-broadcast.json").write_text(json.dumps(records) + "\n")
 

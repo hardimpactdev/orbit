@@ -137,7 +137,7 @@ async fn prepare(
         request_id: id.to_owned(),
         caller: caller.id,
         replay,
-        operation: Operation::UserCreate {
+        operation: Operation::DatabaseUserCreate {
             slug,
             connection,
             input,

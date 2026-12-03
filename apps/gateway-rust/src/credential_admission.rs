@@ -43,9 +43,7 @@ pub(crate) enum Operation {
         connection: i64,
         input: public_sql::Sql,
     },
-
-    #[serde(rename = "database_user_create")]
-    UserCreate {
+    DatabaseUserCreate {
         slug: String,
         connection: i64,
         input: user_create::Input,
@@ -141,8 +139,7 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 )
                 .await
             }
-
-            Operation::UserCreate {
+            Operation::DatabaseUserCreate {
                 slug,
                 connection,
                 input,
