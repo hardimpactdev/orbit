@@ -17,7 +17,7 @@ covers:
 
 ## Where it runs
 
-Node convergence installs the executor on every managed Linux Node, because every such Node enables the `firewall` family whatever its roles (`NodeExecutorInput::LinuxFamilies`): [`node:add`](/reference/node-provisioning) installs and enables ufw on each one. A macOS Node runs no executor. A Node's roles add their families to that one: `app-dev` adds `docker`, `git`, `host`, `incus`, `instance`, `power`, `process`, `proof`, and `route`; `vpn` adds `dns` and `host`; `gateway` adds `proof`. So a Node with no role, or with `app-prod`, enables `firewall` alone, and the Gateway's own Node enables `firewall` and `proof`.
+Convergence installs the executor on active Linux Nodes with a WireGuard address and a pinned SSH host fingerprint. Every such Node enables the [firewall family](#the-firewall-family) from agent `0.16.0`, including Nodes with no role. Roles add their own families. `app-dev` adds `docker`, `git`, `host`, `incus`, `instance`, `power`, `process`, `proof` and `route`. `vpn` adds `dns` and `host`. `gateway` adds `proof`. A Node whose only role is `app-prod` enables `firewall` alone.
 
 | Path | Content |
 | --- | --- |
@@ -59,7 +59,7 @@ Before enabling `ORBIT_EXECUTOR_WAKE_ENABLED` or `ORBIT_EXECUTOR_POWER_ENABLED`,
 php artisan orbit:executor-parity [--json]
 ```
 
-The command inspects each executor Node over pinned SSH and exits `0` only when every Node runs the pinned binary on disk and in memory, has an active `orbit-executor.service`, has no unrecorded frozen containers (`instance.frozen_unrecorded`), and passes the [activation proxy](#activation-proxy) check.
+The command inspects each executor Node over pinned SSH and exits `0` only when every Node runs the pinned binary on disk and in memory, has an active `orbit-executor.service`, and has no unrecorded frozen containers (`instance.frozen_unrecorded`). On `app-dev` Nodes, parity also requires a readable Caddy configuration and checks each loaded [activation proxy](#activation-proxy).
 
 | Problem | Fix |
 | --- | --- |
@@ -368,7 +368,7 @@ Each list of actions holds one entry per line in wire-name order, ending in its 
 | The dispatch in `apps/agent/crates/executor/src/lib.rs` | `Action::Variant => family(order, crate::primitive, answer),` in `Families::run`, which names each action's own primitive |
 | `ExecutorOrderSigner::Actions` in the Gateway | `'wire.name',` |
 | The catalogue above | Its own row, marked Built |
-| `NodeExecutorInput::RoleFamilies` (or `LinuxFamilies` for a family every Linux Node needs) and `FamilySince` | Only for a new family: `'family',` under each role that enables it, and `'family' => 'x.y.z',` |
+| `NodeExecutorInput::RoleFamilies` (or `LinuxFamilies` for a family every managed Linux Node needs) and `FamilySince` | Only for a new family: `'family',` under each role that enables it, and `'family' => 'x.y.z',` |
 
 A new primitive ships in an agent release and reaches a Node through the pin. A flow that uses only existing primitives ships in a Gateway release alone.
 
@@ -459,7 +459,7 @@ An executor with the `route` family reports these features (`orbit_executor_rout
 
 ### The firewall family
 
-Every managed Linux Node enables the family, with or without a role, once the pinned agent is `0.16.0` or later, so each one reports `ufw.ensure_rule` and `ufw.rule.list` and a firewall order never finds a Node without them ([Where it runs](#where-it-runs)). The Node has ufw from its base packages (`NodeBootstrapPackageCatalog::forNode`, installed and enabled by `node:add`).
+[`node:add`](/reference/node-provisioning) installs and enables ufw on every managed Linux Node. Agent `0.16.0` introduces the `firewall` family and its `ufw.ensure_rule` action. Listing rules with `ufw.rule.list` requires agent `0.53.0` or later. Before admitting work that lists rules, the Gateway checks that the target executor reports `ufw.rule.list`.
 
 `ufw.ensure_rule` has two forms. An input that names any tuple field (`route`, `interface_in`, `interface_out`, `destination` or `position`) takes the exact form.
 

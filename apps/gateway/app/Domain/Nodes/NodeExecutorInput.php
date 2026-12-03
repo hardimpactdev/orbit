@@ -12,7 +12,7 @@ use App\Models\NodeRole;
 /**
  * The executor install of a converge (ADR 0266 slice 1, ADR 0267 P10; docs/reference/executor.md). Every managed Linux Node gets
  * it: the pinned binary from the agent delivery, its plain service, the relay user's one sudo rule, the pinned Gateway keys, the
- * Node id and the allowlist. The allowlist is the families of every Linux Node plus those of each of its roles, as a union.
+ * Node id and the allowlist. The allowlist is the families of every managed Linux Node plus those of each of its roles, as a union.
  */
 final readonly class NodeExecutorInput
 {
@@ -91,8 +91,7 @@ final readonly class NodeExecutorInput
     /** @return array<string,mixed>|null */
     public static function for(Node $node): ?array
     {
-        // A macOS Node runs no executor: the families below are Linux host primitives.
-        if ($node->platform !== 'linux') {
+        if (! app(ManagedNodeEligibility::class)->allows($node)) {
             return null;
         }
 

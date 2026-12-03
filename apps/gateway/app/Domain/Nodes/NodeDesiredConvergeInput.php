@@ -174,7 +174,6 @@ final readonly class NodeDesiredConvergeInput
             'vp_lock' => VitePlusRuntimeLock::read($recipe->tools['vp']->forArchitecture('amd64')),
             ...(GatewayReleaseHost::retiredFpm($node) ? ['retired_gateway_fpm' => true] : []),
             'tools' => $tools, 'repositories' => app(ToolConvergeIntent::class)->repositories($tools), 'network' => $network, 'role_units' => NodeRoleUnits::for($node),
-            // Only a Node whose roles enable an executor family carries the install (docs/reference/executor.md).
             ...(($executor = NodeExecutorInput::for($node)) === null ? [] : ['executor' => $executor]),
             ...($playbook === null ? [] : ['playbook' => $playbook]),
             // The roles phase of an Instance fleet Node may build its first Instance host, the stock and Instance images included

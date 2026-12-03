@@ -104,7 +104,7 @@ Role removal stops the timer and deletes the script, unit files, and `.prom` fil
 
 ### Proof copies on a CI Node
 
-A proof's batch setup reuses the converge's executor tasks on the nested fleet of a copy. `swamp/ansible/proof-executors.yml` imports `tasks/node-executor.yml` for each nested Node, as every Linux Node enables the `firewall` family, with the install the nested Gateway plans. The cases then run the proof's one executor delivery ([the agent under test](/cli/proof/proof#the-agent-under-test)).
+A proof's batch setup reuses the converge's executor tasks on the nested fleet of a copy. `swamp/ansible/proof-executors.yml` imports `tasks/node-executor.yml` for each nested Node, as every managed Linux Node enables the `firewall` family, with the install the nested Gateway plans. The cases then run the proof's one executor delivery ([the agent under test](/cli/proof/proof#the-agent-under-test)).
 
 `ProofCopyHosts` classifies every Node with `ci-runner` into three rules for [proof](/cli/proof/run) copies (each copy consumes one CI place):
 
@@ -174,7 +174,7 @@ Admission locks the Node (sharing the lock with enrollment, role operations, and
 | Phase | Work |
 | --- | --- |
 | `input` | Stages private inventory, variables, pinned `known_hosts`, and phase digests |
-| `agent` | Reconciles `orbit-agent`, executor (on `app-dev`, `vpn`, `gateway`), CLI state, [role units](#role-units-at-a-converge), [kernel policy](#kernel-policy), and [update policy](#update-policy) without rotating the agent secret |
+| `agent` | Reconciles `orbit-agent`, executor on managed Linux Nodes, CLI state, [role units](#role-units-at-a-converge), [kernel policy](#kernel-policy), and [update policy](#update-policy) without rotating the agent secret |
 | `software` | Installs and holds recipe packages from `core.yaml` (plus pinned Deno on the Swamp Node) |
 | `roles` | Repairs assigned role configuration (including `/etc/tmpfiles.d/orbit.conf` and container host setup on `app-dev`) |
 | `tools` | Runs the Deno Tool helper and applies recorded Tools (individual Tool failures do not fail the parent Operation), then makes the Linux Homebrew prefix [readable](/reference/tools#readable-homebrew-prefix) |
