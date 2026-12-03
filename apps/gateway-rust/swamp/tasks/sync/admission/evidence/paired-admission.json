@@ -8,5 +8,10 @@
     "Reverb admission frame order and normalized payloads match. Rust journal evidence attributes publication to the worker, and the subscriber sees Rust frames after the HTTP response.",
     "A stopped Rust listener answers 503 and disabling the family restores PHP admission."
   ],
-  "execution": "Start queue paused. Fixture covers admission and committed broadcasts."
+  "execution": "Start queue paused. Fixture covers admission and committed broadcasts.",
+  "instance_integration_rerun": {
+    "head": "52e474cf2118e108622c8133a16688e55eaac483",
+    "run_id": "0ddb6066-e9bf-439e-9422-da799da1843f",
+    "status": "succeeded"
+  }
 }
