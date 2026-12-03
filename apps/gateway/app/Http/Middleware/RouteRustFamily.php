@@ -78,6 +78,7 @@ final readonly class RouteRustFamily
             'project:pr-merge' => ['project', 'project.pr_merge'],
         ],
         'PATCH' => [
+            'process:update' => ['process', 'process.update'],
             'database:update' => ['database', 'database.update'],
             'database:server:update' => ['database_server', 'database_server.close'],
         ],

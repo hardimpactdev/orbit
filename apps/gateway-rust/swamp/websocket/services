@@ -180,6 +180,8 @@ CADDY
             php "$bundle/schedule-destroy-record.php" "$dir" "$backend"
         elif [[ $4 == process_create_record ]]; then
             php "$bundle/process-create-record.php" "$dir" "$backend"
+        elif [[ $4 == process_update_record ]]; then
+            php "$bundle/process-update-record.php" "$dir" "$backend"
         else
             php "$bundle/probe.php" "$dir" "$backend" "$4"
         fi

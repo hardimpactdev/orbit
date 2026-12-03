@@ -11,6 +11,7 @@ pub(crate) mod metrics_packages;
 pub(crate) mod process_control;
 mod process_create_public;
 mod process_lifecycle;
+mod process_update_public;
 pub(crate) mod route_caddy;
 pub(crate) mod route_target_set;
 pub(crate) mod schedule_create;
@@ -42,6 +43,10 @@ use crate::{firewall, firewall_deny, firewall_list, firewall_remove, route_creat
 pub(crate) fn register(routing: &mut Routing) {
     routing.api(|route| {
         route.post("/v1/processes", process_create_public::public_create);
+        route.patch(
+            "/v1/processes/{process}",
+            process_update_public::public_update,
+        );
         route
             .post("/v1/schedules", schedule_create::public_create)
             .middleware(Timeout::after(Duration::from_secs(229)));

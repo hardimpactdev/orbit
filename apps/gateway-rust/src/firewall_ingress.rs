@@ -295,8 +295,11 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
             "/api/v1/metrics/credentials/reset" | "/api/v1/analytics/update"
         );
     let public_process = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
-        && request.method() == laravel::axum::http::Method::POST
-        && path == "/api/v1/processes";
+        && ((request.method() == laravel::axum::http::Method::POST && path == "/api/v1/processes")
+            || (request.method() == laravel::axum::http::Method::PATCH
+                && path
+                    .strip_prefix("/api/v1/processes/")
+                    .is_some_and(|id| !id.is_empty() && !id.contains('/'))));
     let public_schedule = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
         && ((request.method() == laravel::axum::http::Method::POST
             && (path == "/api/v1/schedules"

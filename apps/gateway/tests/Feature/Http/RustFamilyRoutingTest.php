@@ -81,6 +81,27 @@ it('forwards public Process create unchanged while keeping Process start and res
     Http::assertSentCount(1);
 });
 
+it('forwards public Process update unchanged while leaving Process start and restart on PHP', function (): void {
+    config(['orbit.rust_families' => 'process', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(['http://127.0.0.1/api/v1/processes/7' => Http::response(['data' => ['id' => 96]], 202)]);
+
+    $body = json_encode(['command' => ['/bin/sleep', '30']], JSON_THROW_ON_ERROR);
+    $this->call('PATCH', '/api/v1/processes/7', server: [
+        'REMOTE_ADDR' => $this->caller->wireguard_ip,
+        'HTTP_ACCEPT' => 'application/json',
+        'CONTENT_TYPE' => 'application/json',
+        'HTTP_IDEMPOTENCY_KEY' => 'process-update-1',
+    ], content: $body)->assertAccepted()->assertJsonPath('data.id', 96);
+
+    Http::assertSent(fn (Request $request): bool => $request->method() === 'PATCH'
+        && $request->url() === 'http://127.0.0.1/api/v1/processes/7'
+        && $request->body() === $body
+        && $request->hasHeader('Idempotency-Key', 'process-update-1')
+        && ! $request->hasHeader('X-Orbit-Ingress-Fingerprint')
+        && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
+    expect(Activity::query()->where('command', 'process:update')->count())->toBe(0);
+});
+
 it('holds the broadcast drain until the forwarded response completes', function (): void {
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock', 'orbit.rust_direct_broadcast' => true]);
     $responseLock = config()->string('orbit.home').'/rust-broadcast-response.lock';
