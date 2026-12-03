@@ -72,6 +72,8 @@ if ($action === 'seed-reverb') {
         $caller->accessibleNodes()->attach(Node::query()->where('name', 'caller')->sole());
     } elseif ($case === 'ssh_access_converge') {
         $caller->accessibleNodes()->attach(Node::query()->where('name', 'worker')->sole());
+    } elseif ($case === 'gateway.release') {
+        $caller->accessibleNodes()->attach(Node::query()->where('name', 'gateway')->sole());
     } elseif ($case === 'tool.apt_repository_remove') {
         $caller->accessibleNodes()->attach(Node::query()->where('name', 'proof')->sole());
     } else {

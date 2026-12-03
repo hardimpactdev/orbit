@@ -24,6 +24,7 @@ https://reverb.orbit {
 }
 CADDY
 caddy run --config "$fixture/reverb/Caddyfile" >"$fixture/caddy.log" 2>&1 &
+reverb_proxy_pid=$!
 (
     cd "$bundle/reverb"
     export APP_CONFIG_CACHE="$fixture/reverb/cache/config.php"
@@ -33,3 +34,4 @@ caddy run --config "$fixture/reverb/Caddyfile" >"$fixture/caddy.log" 2>&1 &
     export CACHE_STORE=array
     exec php artisan reverb:start --host=127.0.0.1 --port=18080
 ) >"$fixture/reverb.log" 2>&1 &
+reverb_server_pid=$!

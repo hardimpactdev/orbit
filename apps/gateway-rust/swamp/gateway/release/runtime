@@ -60,6 +60,24 @@ export APP_KEY="base64:$(php -r 'echo base64_encode(random_bytes(32));')"
 touch "$DB_DATABASE"
 php artisan migrate --force --no-interaction >"$base/migrate.log" 2>&1
 php "$base/audit.php" seed "$base" >"$base/seed.log" 2>&1
+if [[ -d $base/reverb-proof ]]; then
+    fixture="$base/reverb-proof"
+    bundle="$fixture"
+    php "$bundle/fixture.php" seed-reverb gateway.release >"$fixture/credentials.env"
+    set -a
+    source "$fixture/credentials.env"
+    set +a
+    printf 'APP_KEY=%s
+' "$APP_KEY" > .env
+    source "$bundle/start-reverb.sh"
+    runtime_pids+=("$reverb_proxy_pid" "$reverb_server_pid")
+    if [[ $owner == rust ]]; then
+        export ORBIT_RUST_DIRECT_BROADCAST=true
+        export ORBIT_RUST_BROADCAST_PROJECTOR="$base/source/swamp/ansible/files/gateway-web/orbit-gateway-rust-start.php"
+        export ORBIT_RUST_BROADCAST_PHP
+        ORBIT_RUST_BROADCAST_PHP=$(command -v php)
+    fi
+fi
 if [[ $owner == rust ]]; then
     export ORBIT_NATS_PORT=14222 ORBIT_NATS_SEED="$(cat "$base/keys/account")"
     export SPIKE_NATS_URL=nats://192.0.2.1:14222 SPIKE_NATS_SEED_FILE="$base/keys/user"
@@ -89,6 +107,13 @@ php -S 192.0.2.1:18431 -t public public/index.php >"$base/http.log" 2>&1 &
 http_pid=$!
 php artisan queue:work gateway --queue=operation-starts,operations --sleep=1 >"$base/queue.log" 2>&1 &
 queue_pid=$!
+if [[ -d $base/reverb-proof ]]; then
+    timeout 15 bash -c 'until curl --noproxy "*" -sS -o /dev/null http://192.0.2.1:18431/up &&
+        curl --noproxy "*" -sS --cacert "$ORBIT_HOME/ca/root.pem" --resolve reverb.orbit:443:127.0.0.4 -o /dev/null https://reverb.orbit/up; do sleep .2; done'
+    PROOF_CASE=gateway.release php "$fixture/subscribe.php" "$fixture" 18431 192.0.2.1 >"$fixture/subscriber.log" 2>&1 &
+    runtime_pids+=("$!")
+    timeout 15 bash -c 'until [[ -f $1/subscribed ]]; do sleep .2; done' _ "$fixture"
+fi
 printf '%s\n' "$queue_pid" "$http_pid" "${runtime_pids[@]}" >"$base/runtime-pids"
 printf '%s\n' "$http_pid" "$queue_pid" >"$base/service-pids"
 timeout 20 bash -c 'until curl --noproxy "*" -fsS -o /dev/null http://192.0.2.1:18431/up; do sleep .2; done'

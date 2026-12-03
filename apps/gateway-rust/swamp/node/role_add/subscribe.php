@@ -41,7 +41,7 @@ while ($client->isConnected()) {
         } elseif ($event === 'pusher_internal:subscription_succeeded' && $frame['channel'] === $channel) {
             touch("$fixture/subscribed");
         } elseif ($frame['channel'] === $channel && ($event === 'node.updated'
-            || (in_array(getenv('PROOF_CASE'), ['executor_proof', 'ssh_access_converge', 'tool.apt_repository_remove'], true) && (str_starts_with($event, 'operation.') || str_starts_with($event, 'activity.'))))) {
+            || (in_array(getenv('PROOF_CASE'), ['executor_proof', 'ssh_access_converge', 'tool.apt_repository_remove', 'gateway.release'], true) && (str_starts_with($event, 'operation.') || str_starts_with($event, 'activity.'))))) {
             file_put_contents("$fixture/reverb.jsonl", json_encode($payload, JSON_THROW_ON_ERROR)."\n", FILE_APPEND | LOCK_EX);
         } elseif ($event === 'pusher:ping') {
             $client->send(['event' => 'pusher:pong', 'data' => (object) []]);

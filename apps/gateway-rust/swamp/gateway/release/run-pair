@@ -172,6 +172,23 @@ JQ
     done' _ "$guest/source"
     orbit mkdir -p "$guest/source/apps/gateway/resources/mcp"
     orbit tee "$guest/source/apps/gateway/resources/mcp/tools.json" >/dev/null <"$repo/apps/gateway/resources/mcp/tools.json"
+    if [[ ${ORBIT_RELEASE_PROOF_REVERB:-0} == 1 ]]; then
+        orbit mkdir "$guest/reverb-proof"
+        for file in start-reverb.sh subscribe.php fixture.php; do
+            orbit tee "$guest/reverb-proof/$file" >/dev/null <"$here/../../node/role_add/$file"
+        done
+        orbit bash -ec '
+            src=$(readlink -f /opt/orbit/websocket)
+            dst="$1/reverb"
+            mkdir -p "$dst/bootstrap/cache"
+            for path in vendor artisan app config composer.lock routes; do
+                cp -a --reflink=auto "$src/$path" "$dst/"
+            done
+            cp "$src/bootstrap/app.php" "$dst/bootstrap/"
+            echo "<?php return [];" >"$dst/bootstrap/providers.php"
+            cp "$dst/vendor/laravel/reverb/config/reverb.php" "$dst/config/reverb.php"
+        ' _ "$guest/reverb-proof"
+    fi
     if [[ $owner == rust ]]; then
         objcopy --strip-debug "$worker" "$base/worker"
         orbit tee "$guest/worker" >/dev/null <"$base/worker"
@@ -235,5 +252,13 @@ JQ
     summary=$(jq -ce --arg code_revision "$revision" --argjson audit "$audit" '. + $audit + {code_revision:$code_revision}' <<<"$summary")
     disk
 )
-run_owner stock-php "$(git -C "$repo" rev-parse f9f06d2cb1917ed750371897a5805e0af5b797fe)"
-run_owner rust "$(git -C "$repo" rev-parse HEAD)"
+stock=$(run_owner stock-php "$(git -C "$repo" rev-parse f9f06d2cb1917ed750371897a5805e0af5b797fe)")
+printf '%s
+' "$stock"
+candidate=$(run_owner rust "$(git -C "$repo" rev-parse HEAD)")
+printf '%s
+' "$candidate"
+if [[ ${ORBIT_RELEASE_PROOF_REVERB:-0} == 1 ]]; then
+    jq -ne --argjson stock "$stock" --argjson candidate "$candidate" '
+        ($stock.reverb_activity | length) == 4 and $stock.reverb_activity == $candidate.reverb_activity' >/dev/null
+fi

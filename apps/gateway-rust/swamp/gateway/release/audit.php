@@ -102,7 +102,32 @@ switch ($action) {
             $require(app(GatewayReleaseRunProjection::class)->workflowInput($operation)['execution_secrets'] === [], 'stock has no GitHub token input');
             $require(is_string($native) && preg_match('/^[a-f0-9-]{36}$/D', $native) === 1 && $steps->isEmpty(), 'stock Swamp owner');
         }
-        $evidence = json_encode(['operation_id' => $id, 'release_record_id' => $record, 'product_run_id' => $native], JSON_THROW_ON_ERROR);
+        $activities = DB::table('activity_log')->where('command', 'gateway:release:rollback')->orderBy('id')->get();
+        $require($activities->count() === 2, 'one Activity per HTTP and MCP request');
+        $audit = ['operation_id' => $id, 'release_record_id' => $record, 'product_run_id' => $native];
+        $eventsFile = "$base/reverb-proof/reverb.jsonl";
+        if (is_dir(dirname($eventsFile))) {
+            $events = array_map(static fn (string $line): array => json_decode($line, true, flags: JSON_THROW_ON_ERROR), file($eventsFile, FILE_IGNORE_NEW_LINES) ?: []);
+            $frames = [];
+            foreach ($activities as $activity) {
+                $pair = array_values(array_filter($events, static fn (array $event): bool => in_array($event['type'], ['activity.created', 'activity.updated'], true)
+                    && (int) $event['id'] === (int) $activity->id));
+                $require(array_column($pair, 'type') === ['activity.created', 'activity.updated'], 'paired Activity frames');
+                foreach ($pair as $frame) {
+                    $payload = $frame['data'];
+                    unset($payload['id'], $payload['occurred_at'], $payload['request_id'], $payload['duration_ms']);
+                    $frames[] = ['type' => $frame['type'], 'data' => $payload];
+                }
+            }
+            $nodeEvents = array_values(array_filter($events, static fn (array $event): bool => $event['type'] === 'node.updated'
+                && (int) $event['id'] === 1));
+            $require(count($nodeEvents) >= 2, 'Gateway Node updates bracket the release');
+            $updates = array_column(array_column($nodeEvents, 'data'), 'updating');
+            $require(($updates[0]['kind'] ?? null) === 'gateway_release'
+                && ($updates[0]['release'] ?? null) === $record && end($updates) === null, 'Gateway Node release update state');
+            $audit['reverb_activity'] = $frames;
+        }
+        $evidence = json_encode($audit, JSON_THROW_ON_ERROR);
         $require(file_put_contents("$base/audit.json", $evidence) === strlen($evidence), 'proof audit write');
         break;
     default:
