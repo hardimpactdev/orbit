@@ -480,7 +480,6 @@ def run_cluster_router(bundle, fixture):
     require(not is_err and mcp_unset["operation"]["id"] == op_unset["id"], f"router unset MCP replay mismatch: {is_err} {mcp_unset}")
     check_one_activity(before_mcp, observe(bundle, "cluster_router"), "cluster:router:unset")
 
-    time.sleep(1.5)
     pre_outage_obs = observe(bundle, "cluster_router")
     results["pre_outage_operations"] = [
         {"kind": o["kind"], "status": o["status"], "sequence": o["sequence"], "target_type": o["target_type"], "target_id": o["target_id"]}
@@ -490,7 +489,23 @@ def run_cluster_router(bundle, fixture):
         {"command": a["command"], "status": a["status"], "error_code": a["error_code"], "caller_node_id": a["caller_node_id"], "target_node_id": a["target_node_id"]}
         for a in pre_outage_obs["activities"]
     ]
-    results["reverb_frames"] = read_reverb(fixture)
+    expected = {(event, row["request_id"]) for row in pre_outage_obs["activities"]
+                for event in ("activity.created", "activity.updated")}
+    deadline = time.monotonic() + 15
+    while True:
+        frames = read_reverb(fixture)
+        received = {(frame.get("type"), frame.get("data", {}).get("request_id")) for frame in frames}
+        missing = expected - received
+        if not missing:
+            break
+        if time.monotonic() >= deadline:
+            worker_log = fixture / "worker.log"
+            failures = [line for line in worker_log.read_text().splitlines() if line.startswith("Could not ")
+                        and " broadcast_failures=" in line] if worker_log.exists() else []
+            raise RuntimeError(f"Router subscriber missed {len(missing)} Activity frames from {owner}. "
+                               f"Worker broadcast failures: {failures}")
+        time.sleep(0.1)
+    results["reverb_frames"] = frames
 
     # 5. Rust-down 503 + 1 Activity, and switchback to PHP
     if owner == "rust":
