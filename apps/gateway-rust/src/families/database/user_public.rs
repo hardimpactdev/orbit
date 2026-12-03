@@ -365,14 +365,22 @@ pub(crate) async fn commit(
             "A PostgreSQL password must contain printable ASCII characters.",
         ));
     }
+    if let Some(answer) = super::public_create::server_guard(&mut tx, server).await? {
+        return Ok(answer);
+    }
     let lock = format!("database_user:{server}");
-    if tx.query("select id from operations o where (lock_key=? or (lock_key=? and json_extract(state,'$.engine.owner')='rust'
-        and (status in ('queued','running','waiting') or json_extract(state,'$.engine.hold_resource')=1)))
-        or (status in ('queued','running','waiting') and ((kind='database.destroy' and target_type='database_server' and target_id=?)
-        or (kind='instance.destroy' and exists (select 1 from json_each(o.input,'$.direct_destroy.database.servers') s
-            where json_extract(s.value,'$.server_id')=?)))) limit 1")
-        .bind(&lock).bind(format!("database_server:{server}")).bind(server).bind(server).scalar::<i64>().await?.is_some() {
-        return Ok(reject(StatusCode::CONFLICT, "operation.target_busy", "Another Operation owns this target."));
+    if tx
+        .query("select id from operations where lock_key=? limit 1")
+        .bind(&lock)
+        .scalar::<i64>()
+        .await?
+        .is_some()
+    {
+        return Ok(reject(
+            StatusCode::CONFLICT,
+            "operation.target_busy",
+            "Another Operation owns this target.",
+        ));
     }
     let username = &input.username;
     if reserved(driver, username) {

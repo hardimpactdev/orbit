@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::{
     server_close,
-    server_create::{accepted, invalid, missing, reject, server},
+    server_create::{accepted, invalid, invalid_fields, missing, reject, required_fields, server},
     server_destroy,
     user_public::{fingerprint_for, replay_kind},
 };
@@ -169,6 +169,22 @@ async fn prepare(
     } else {
         None
     };
+    if matches!(command, ServerCommand::Close) {
+        let fields = match super::create::object(body, &["require_password"]) {
+            Ok(fields) => fields,
+            Err(error) => return Ok(invalid("body", error)),
+        };
+        let errors = required_fields(&fields, &["require_password"]);
+        if !errors.is_empty() {
+            return Ok(invalid_fields(Value::Object(errors)));
+        }
+        if fields.get("require_password") != Some(&Value::Bool(true)) {
+            return Ok(invalid(
+                "require_password",
+                "The require_password field must be true.",
+            ));
+        }
+    }
     let target = gateway_db()?
         .query("select id from database_servers where slug=?")
         .bind(&slug)
@@ -182,33 +198,10 @@ async fn prepare(
             slug,
             server: target,
         },
-        ServerCommand::Close => {
-            let fields = match super::create::object(body, &["require_password"]) {
-                Ok(fields) => fields,
-                Err(error) => return Ok(invalid("body", error)),
-            };
-            let field = fields.get("require_password");
-            if field.is_none_or(|value| {
-                value.is_null()
-                    || value.as_str().is_some_and(|text| text.trim().is_empty())
-                    || value.as_array().is_some_and(Vec::is_empty)
-            }) {
-                return Ok(invalid(
-                    "require_password",
-                    "The require password field is required.",
-                ));
-            }
-            if field != Some(&Value::Bool(true)) {
-                return Ok(invalid(
-                    "require_password",
-                    "The require_password field must be true.",
-                ));
-            }
-            Operation::ServerClose {
-                slug,
-                server: target,
-            }
-        }
+        ServerCommand::Close => Operation::ServerClose {
+            slug,
+            server: target,
+        },
     };
     Ok(credential_admission::send(&Request {
         request_id: id.to_owned(),

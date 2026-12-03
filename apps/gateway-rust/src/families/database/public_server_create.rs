@@ -98,7 +98,7 @@ async fn prepare(
             return Ok(answer);
         }
     }
-    let input = match server_create::parse::<Input>(body) {
+    let input = match Input::parse(body) {
         Ok(input) => input,
         Err(answer) => return Ok(answer),
     };

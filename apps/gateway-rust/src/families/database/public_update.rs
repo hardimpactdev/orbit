@@ -158,6 +158,18 @@ pub(super) fn validate(fields: &Map<String, Value>) -> Result<(), Answer> {
         ));
     }
     let mut errors = Map::new();
+    validate_fields(fields, &mut errors)?;
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(super::server_create::invalid_fields(Value::Object(errors)))
+    }
+}
+
+pub(super) fn validate_fields(
+    fields: &Map<String, Value>,
+    errors: &mut Map<String, Value>,
+) -> Result<(), Answer> {
     for (field, value) in fields {
         let label = field.replace('_', " ");
         let message = match field.as_str() {
@@ -210,16 +222,7 @@ pub(super) fn validate(fields: &Map<String, Value>) -> Result<(), Answer> {
             errors.insert(field.clone(), json!([message]));
         }
     }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(activity_http::error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "validation.failed",
-            "The request data is invalid.",
-            Value::Object(errors),
-        ))
-    }
+    Ok(())
 }
 
 #[derive(laravel::db::FromRow)]

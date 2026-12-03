@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 use super::{
     create::{self, managed_name, system_database, system_database_error, valid_slug},
     notices, public_update,
-    server_create::{accepted, invalid, reject},
+    server_create::{accepted, invalid, invalid_fields, reject, required_fields},
     user_public::replay_kind,
 };
 use crate::{
@@ -119,10 +119,10 @@ async fn prepare(
         Ok(fields) => fields,
         Err(message) => return Ok(invalid("body", message)),
     };
-    if let Err(answer) = slug(&fields, "slug") {
-        return Ok(answer);
-    }
     if fields.contains_key("server") {
+        if let Err(answer) = slug(&fields, "slug") {
+            return Ok(answer);
+        }
         let selector = match slug(&fields, "server") {
             Ok(selector) => selector,
             Err(answer) => return Ok(answer),
@@ -135,7 +135,7 @@ async fn prepare(
         if let Err(answer) = managed(&fields, driver.as_deref()) {
             return Ok(answer);
         }
-    } else if let Err(answer) = profile(&fields) {
+    } else if let Err(answer) = registration(&fields) {
         return Ok(answer);
     }
     Ok(credential_admission::send(&Request {
@@ -156,22 +156,36 @@ fn slug<'a>(fields: &'a Map<String, Value>, field: &str) -> Result<&'a str, Answ
         .ok_or_else(|| invalid(field, "Provide a valid slug."))
 }
 
-fn profile(fields: &Map<String, Value>) -> Result<Map<String, Value>, Answer> {
-    let mut supplied = fields.clone();
-    supplied.remove("slug");
-    if let Some(field) = supplied
-        .keys()
-        .find(|field| !REGISTER.contains(&field.as_str()))
-    {
-        return Err(invalid(
-            field,
-            "This field is not allowed when registering a connection.",
-        ));
+fn registration(fields: &Map<String, Value>) -> Result<(&str, Map<String, Value>), Answer> {
+    let mut errors = required_fields(fields, &["slug", "driver"]);
+    let mut supplied = Map::new();
+    for (field, value) in fields {
+        if errors.contains_key(field) {
+            continue;
+        }
+        if field == "slug" {
+            let messages = registration_slug_errors(value);
+            if !messages.is_empty() {
+                errors.insert(field.clone(), json!(messages));
+            }
+        } else if REGISTER.contains(&field.as_str()) {
+            supplied.insert(field.clone(), value.clone());
+        } else {
+            let label = field.replace('_', " ");
+            errors.insert(
+                field.clone(),
+                json!([format!("The {label} field must be missing.")]),
+            );
+        }
     }
-    if !supplied.contains_key("driver") {
-        return Err(invalid("driver", "The driver field is required."));
-    }
-    public_update::validate(&supplied)?;
+    public_update::validate_fields(&supplied, &mut errors)?;
+    let Some(slug) = fields
+        .get("slug")
+        .and_then(Value::as_str)
+        .filter(|_| errors.is_empty())
+    else {
+        return Err(invalid_fields(Value::Object(errors)));
+    };
     if matches!(
         supplied.get("driver").and_then(Value::as_str),
         Some("mysql" | "pgsql")
@@ -187,7 +201,40 @@ fn profile(fields: &Map<String, Value>) -> Result<Map<String, Value>, Answer> {
         .iter()
         .map(|name| ((*name).to_owned(), Value::Null))
         .collect();
-    public_update::normalized(&defaults, &supplied)
+    Ok((slug, public_update::normalized(&defaults, &supplied)?))
+}
+
+fn registration_slug_errors(value: &Value) -> Vec<&'static str> {
+    let mut messages = Vec::new();
+    if !value.is_string() {
+        messages.push("The slug field must be a string.");
+    }
+    if value.as_str().is_some_and(|text| text.chars().count() > 63) {
+        messages.push("The slug field must not be greater than 63 characters.");
+    }
+    if value.as_array().is_some_and(|items| items.len() > 63)
+        || value.as_object().is_some_and(|items| items.len() > 63)
+    {
+        messages.push("The slug field must not have more than 63 items.");
+    }
+    // Laravel also evaluates its regex rule for a numeric value after the string rule fails.
+    let valid_format = match value {
+        Value::String(text) => create::slug_format(text),
+        Value::Number(number) => match number.as_i64() {
+            Some(integer) => integer >= 0,
+            // PHP stringifies a float with 14 significant digits. A sign, decimal point
+            // or exponent makes the resulting text fail the slug regex.
+            None => number
+                .as_f64()
+                .and_then(|n| format!("{n:.13e}").parse::<f64>().ok())
+                .is_some_and(|n| !n.is_sign_negative() && n < 1e14 && n.fract() == 0.0),
+        },
+        _ => false,
+    };
+    if !valid_format {
+        messages.push("The slug field format is invalid.");
+    }
+    messages
 }
 
 #[derive(laravel::db::FromRow)]
@@ -371,10 +418,6 @@ pub(crate) async fn commit(
     {
         return Ok(answer);
     }
-    let slug = match slug(&fields, "slug") {
-        Ok(value) => value,
-        Err(answer) => return Ok(answer),
-    };
     let answer = if let Some(selector) = fields.get("server") {
         let server = tx.query("select s.id,s.node_id as node,s.driver,s.status,s.port,n.wireguard_ip as host,p.id as process,p.name as process_name
             from database_servers s join nodes n on n.id=s.node_id left join processes p on p.id=s.process_id where s.slug=?")
@@ -398,7 +441,7 @@ pub(crate) async fn commit(
             Err(answer) => return Ok(answer),
         }
     } else {
-        let profile = match profile(&fields) {
+        let (slug, profile) = match registration(&fields) {
             Ok(profile) => profile,
             Err(answer) => return Ok(answer),
         };
@@ -645,7 +688,10 @@ async fn admit_managed(
         .map(Ok)
 }
 
-async fn server_guard(tx: &mut AnyTransaction<'_>, server: i64) -> laravel::Result<Option<Answer>> {
+pub(super) async fn server_guard(
+    tx: &mut AnyTransaction<'_>,
+    server: i64,
+) -> laravel::Result<Option<Answer>> {
     if tx.query("select id from operations where kind in ('database.create','database.destroy','database.import')
         and lock_key=? and json_extract(state,'$.engine.owner')='rust'
         and (status in ('queued','running','waiting') or json_extract(state,'$.engine.hold_resource')=1)")

@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 
 use super::engine as worker;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::{
     activity_http::{self, Answer, error, gateway_db},
@@ -56,7 +56,7 @@ pub(super) async fn admit(
         if let Some(answer) = replay(&mut tx, KIND, &headers, &ingress, &request).await? {
             return Ok(answer);
         }
-        let input = match parse::<Input>(&raw).and_then(|input| input.validate()) {
+        let input = match Input::parse(&raw).and_then(|input| input.validate()) {
             Ok(input) => input,
             Err(answer) => return Ok(answer),
         };
@@ -202,6 +202,21 @@ pub(super) struct Create {
 }
 
 impl Input {
+    pub(super) fn parse(body: &[u8]) -> Result<Self, Answer> {
+        let fields = super::create::object(body, &["slug", "node_id", "driver", "tag", "port"])
+            .map_err(|message| invalid("body", message))?;
+        let errors = required_fields(&fields, &["slug", "node_id"]);
+        if !errors.is_empty() {
+            return Err(invalid_fields(Value::Object(errors)));
+        }
+        serde_json::from_value(Value::Object(fields)).map_err(|_| {
+            invalid(
+                "body",
+                "The request body contains missing or invalid fields.",
+            )
+        })
+    }
+
     pub(super) fn validate(&self) -> Result<Create, Answer> {
         if self.slug.len() > 63
             || !self.slug.split('-').all(|segment| {
@@ -394,15 +409,39 @@ pub(super) fn parse<T: for<'de> Deserialize<'de>>(raw: &[u8]) -> Result<T, Answe
 }
 
 pub(super) fn reject(status: StatusCode, code: &'static str, message: &str) -> Answer {
-    error(status, code, message, json!({}))
+    error(status, code, message, json!([]))
 }
 
 pub(super) fn invalid(field: &str, message: &str) -> Answer {
+    invalid_fields(json!({(field): [message]}))
+}
+
+pub(super) fn required_fields(fields: &Map<String, Value>, names: &[&str]) -> Map<String, Value> {
+    let mut errors = Map::new();
+    for &name in names {
+        if fields.get(name).is_none_or(|value| match value {
+            Value::Null => true,
+            Value::String(text) => super::sql_validation::trim(text).is_empty(),
+            Value::Array(values) => values.is_empty(),
+            Value::Object(values) => values.is_empty(),
+            _ => false,
+        }) {
+            let label = name.replace('_', " ");
+            errors.insert(
+                name.to_owned(),
+                json!([format!("The {label} field is required.")]),
+            );
+        }
+    }
+    errors
+}
+
+pub(super) fn invalid_fields(details: Value) -> Answer {
     error(
         StatusCode::UNPROCESSABLE_ENTITY,
         "validation.failed",
         "The request data is invalid.",
-        json!({(field): [message]}),
+        details,
     )
 }
 
@@ -539,16 +578,16 @@ mod tests {
 
     #[test]
     fn validates_create_shape_and_valkey_defaults() {
-        let input = parse::<Input>(br#"{"slug":"cache-1","node_id":1,"driver":"redis"}"#)
+        let input = Input::parse(br#"{"slug":"cache-1","node_id":1,"driver":"redis"}"#)
             .unwrap()
             .validate()
             .unwrap();
         assert_eq!((input.tag.as_str(), input.port), ("8.1", 6379));
-        assert!(parse::<Input>(br#"{"slug":"cache","node_id":1,"node_id":2}"#).is_err());
-        assert!(parse::<Input>(br#"["cache",1]"#).is_err());
-        assert!(parse::<Input>(br#"{"slug":"cache","node_id":"1"}"#).is_err());
+        assert!(Input::parse(br#"{"slug":"cache","node_id":1,"node_id":2}"#).is_err());
+        assert!(Input::parse(br#"["cache",1]"#).is_err());
+        assert!(Input::parse(br#"{"slug":"cache","node_id":"1"}"#).is_err());
         assert!(
-            parse::<Input>(br#"{"slug":"cache","node_id":1,"port":"6379"}"#)
+            Input::parse(br#"{"slug":"cache","node_id":1,"port":"6379"}"#)
                 .unwrap()
                 .validate()
                 .is_err()
