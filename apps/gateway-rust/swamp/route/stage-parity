@@ -22,6 +22,7 @@ run chmod 755 "$bundle/artifacts/orbit-agent"
 tar -C "$spike/swamp" -cf - fixture route | run tar -xf - -C "$bundle"
 git -C "$checkout" archive HEAD apps/gateway packages/php-sdk | run tar -xf - -C "$bundle/artifacts/php" \
     --exclude='*.env*' --exclude='apps/gateway/storage' --exclude='apps/gateway/bootstrap/cache/*.php'
+put "$bundle/artifacts/php/apps/gateway/resources/mcp/tools.json" "$checkout/apps/gateway/resources/mcp/tools.json"
 put "$bundle/route/route-update-current.php" "$spike/bin/route-update-current.php"
 run python3 - "$bundle" <<'PY'
 from pathlib import Path
