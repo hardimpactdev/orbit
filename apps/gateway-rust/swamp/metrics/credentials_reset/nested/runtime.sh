@@ -54,9 +54,9 @@ php -r '
     require "vendor/autoload.php";
     $app = require "bootstrap/app.php";
     $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
-    foreach (["gateway" => "127.0.0.1", "target" => "127.0.0.3"] as $name => $address) {
+    foreach (["gateway" => "127.0.0.1", "target" => "127.0.0.3", "inactive" => "127.0.0.4"] as $name => $address) {
         $node = App\Models\Node::withoutEvents(fn () => App\Models\Node::query()->create([
-            "name"=>$name, "wireguard_ip"=>$address, "public_ssh_host"=>$address, "status"=>"active",
+            "name"=>$name, "wireguard_ip"=>$address, "public_ssh_host"=>$address, "status"=>$name === "inactive" ? "failed" : "active",
             "platform"=>"linux", "architecture"=>"x86_64", "user"=>"orbit",
         ]));
         if ($name === "gateway") {
@@ -98,6 +98,10 @@ if [[ $owner == rust ]]; then
     timeout 20 bash -c 'until grep -q "consuming receipts" "$1"; do sleep .1; done' _ "$base/consumer.log"
 fi
 php -S 127.0.0.2:18431 -t public public/index.php >"$base/http.log" 2>&1 &
+if [[ $owner == rust ]]; then
+    ORBIT_RUST_FAMILIES='' php -S 127.0.0.2:18432 -t public public/index.php >"$base/switchback.log" 2>&1 &
+    timeout 15 bash -c 'until curl --noproxy "*" -fs -o /dev/null http://127.0.0.2:18432/up; do sleep .3; done'
+fi
 php artisan queue:work gateway --queue=operation-starts,operations-prompt,operations --sleep=1 -v >"$base/queue.log" 2>&1 &
 timeout 15 bash -c 'until curl --noproxy "*" --cacert "$1/cert.pem" -fs -o /dev/null https://127.0.0.2:18443/up; do sleep .3; done' _ "$base"
 if ! php "$base/metrics-fixture.php" observe "$base" "$owner"; then

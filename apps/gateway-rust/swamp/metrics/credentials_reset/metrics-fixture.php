@@ -87,6 +87,18 @@ try {
         $client = static fn () => Http::acceptJson()->withoutRedirecting()->timeout(5)
             ->withOptions(['verify' => "$base/cert.pem", 'proxy' => '']);
         $activityCount = static fn (): int => DB::table('activity_log')->where('command', 'metrics:credentials:reset')->count();
+        foreach ([
+            '127.0.0.3' => 'node_access.required',
+            '127.0.0.4' => 'peer.identity_unknown',
+            '127.0.0.5' => 'peer.identity_unknown',
+        ] as $peer => $error) {
+            $count = $activityCount();
+            $denied = $client()->withOptions(['curl' => [CURLOPT_INTERFACE => $peer]])
+                ->withHeader('X-Orbit-Ingress-Peer', '127.0.0.1')
+                ->withBody('{}', 'application/json')->send('POST', 'http://127.0.0.2:18431/api/v1/metrics/credentials/reset');
+            requireObservation($denied->status() === 403 && $denied->json('error.code') === $error
+                && $activityCount() === $count + 1, 'peer-access-refusal-with-one-activity');
+        }
         $settings->delete($scope, $activeKey);
         try {
             $count = $activityCount();
@@ -168,6 +180,15 @@ try {
     $replay = gateway($base, 'metrics/credentials/reset', 'POST');
     requireObservation($replay->status() === 202 && $replay->json('data.id') === $id && Operation::query()
         ->where('kind', 'metrics.credentials_reset')->count() === 1, 'same-idempotency-receipt');
+    if ($rust) {
+        $count = $activityCount();
+        $switchback = Http::acceptJson()->withoutRedirecting()->timeout(5)->withOptions(['proxy' => ''])
+            ->withHeader('Idempotency-Key', 'rotate-grafana-admin-once')->withBody('{}', 'application/json')
+            ->send('POST', 'http://127.0.0.2:18432/api/v1/metrics/credentials/reset');
+        requireObservation($switchback->status() === 202 && $switchback->json('data.id') === $id
+            && $activityCount() === $count + 1 && Operation::query()->where('kind', 'metrics.credentials_reset')->count() === 1,
+            'switchback-replays-with-one-activity');
+    }
     $operation->refresh();
     requireObservation($operation->lock_key === null && ! Operation::query()->where('lock_key', MetricsMutationFence::LockKey)->exists(),
         'metrics-fence-released');
