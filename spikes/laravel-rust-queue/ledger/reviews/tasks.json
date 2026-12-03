@@ -3,15 +3,10 @@
   "family": "tasks",
   "status": "changes_requested",
   "reviewer": "claude-opus-5-5",
-  "reviewed_at": "2026-12-03T02:26:13Z",
-  "commit": "818771968f2d0d19d3ee01f516fa121facdad73d",
+  "reviewed_at": "2026-12-03T02:51:58Z",
+  "commit": "3dde52445f20a1118ee73359e65766698e89214c",
   "blocking_findings": [
-    "Publish draft reuse can omit docs waiver lines from the proposed PR body.",
-    "Publish stable-base workflow refusal loses the stock code and refused paths.",
-    "Publish may report failure after a confirmed push if the base or PR body changes before settlement.",
-    "Copy-turn timeout interrupts the bound run and settles it as ended instead of leaving it for later stock settlement.",
-    "Copy-turn proof omits most projected receipt and thread fields and hides the thought-level mismatch.",
-    "Cancel proof and ledger reference unreachable candidate source."
+    "Routed publish repeatedly refuses drafts when the checked copy adds docs waiver lines. Stock publishes the waiver-adjusted body."
   ],
-  "notes": "Pinned read-only family review. Rust routing is off by default. Resolve these findings and re-verify the affected operations before approval."
+  "notes": "Re-review confirmed the prior fixes. Publish must preserve stock behavior for a checked waiver-adjusted body."
 }
