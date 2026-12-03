@@ -65,6 +65,12 @@ struct FirewallDeleted {
 }
 
 #[derive(Deserialize, Serialize)]
+struct TaskGroupCreated {
+    id: i64,
+    status: String,
+}
+
+#[derive(Deserialize, Serialize)]
 struct TaskGroupUpdated {
     id: i64,
     status: String,
@@ -179,6 +185,7 @@ impl Row {
                 let data: Schedule = serde_json::from_str(&self.snapshot)?;
                 encode(self, &data.id, &data).map(Some)
             }
+            "task_group.created" => payload!(TaskGroupCreated),
             "task_group.updated" => payload!(TaskGroupUpdated),
             _ => Ok(None),
         }

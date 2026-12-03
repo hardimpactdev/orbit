@@ -55,6 +55,18 @@ pub async fn reserve_copy<A: InstanceAdmission>(
     reservation: Reservation<'_>,
     prepared: A::PreparedCreate,
 ) -> laravel::Result<CreatedCopy> {
+    let child = bind_copy(tx, admission, owner, reservation, prepared).await?;
+    stage_group(tx, owner.task, false).await?;
+    Ok(child)
+}
+
+pub(super) async fn bind_copy<A: InstanceAdmission>(
+    tx: &mut AnyTransaction<'_>,
+    admission: &A,
+    owner: CopyOwner,
+    reservation: Reservation<'_>,
+    prepared: A::PreparedCreate,
+) -> laravel::Result<CreatedCopy> {
     let (status, claim) = match reservation {
         Reservation::Todo => ("todo", None),
         Reservation::Claimed { key } => ("running", Some(key)),
@@ -87,18 +99,29 @@ pub async fn reserve_copy<A: InstanceAdmission>(
     if result.rows_affected() != 1 {
         return Err(crate::engine::fail("tasks.copy_binding_changed"));
     }
+    Ok(child)
+}
+
+pub(super) async fn stage_group(
+    tx: &mut AnyTransaction<'_>,
+    task: i64,
+    created: bool,
+) -> laravel::Result<()> {
     if crate::broadcast_stage::enabled() {
-        tx.query(
+        tx.query(if created {
+            "insert into rust_broadcast_outbox (event, channel, snapshot)
+             select 'task_group.created', 'orbit', json_array(id, status) from tasks where id = ?"
+        } else {
             "insert into rust_broadcast_outbox (event, channel, snapshot)
              select 'task_group.updated', 'orbit',
                 json_array(id, status, lines_added, lines_deleted, line_diff)
-             from tasks where id = ?",
-        )
-        .bind(owner.task)
+             from tasks where id = ?"
+        })
+        .bind(task)
         .statement()
         .await?;
     }
-    Ok(child)
+    Ok(())
 }
 
 /// Admit removal only for the copy that still belongs to the qualified group.
@@ -182,12 +205,14 @@ mod tests {
             instance: i64,
             parent: Option<i64>,
         ) -> laravel::Result<i64> {
-            tx.query("insert into child_removals values (43, ?, ?)")
+            let id = tx
+                .query("insert into child_removals values ((select 43+1000*count(*) from child_removals), ?, ?) returning id")
                 .bind(instance)
                 .bind(parent)
-                .statement()
-                .await?;
-            Ok(43)
+                .insert_returning_id()
+                .await?
+                .unwrap();
+            Ok(id)
         }
     }
 
@@ -206,12 +231,23 @@ mod tests {
                 capacity_wait_reason text, updated_at text, lines_added integer,
                 lines_deleted integer, line_diff integer);
              create table instances (id integer primary key, project_id integer,
-                task_workspace_owner_id integer, node_id integer);
+                task_workspace_owner_id integer, node_id integer, name text default 'task-1');
              create table task_drive_claims (id integer primary key, task_id integer, idempotency_key text, status text);
-             create table instance_runtimes (instance_id integer, node_id integer);
+             create table instance_runtimes (instance_id integer, node_id integer, incus_project text default 'orbit-instances-nested');
+             create table settings (scope_type text, scope_id integer, key text, value text, is_secret integer,
+                created_at text, updated_at text, unique(scope_type,scope_id,key));
+             create table proof_warm_copies (id integer primary key, task_id integer unique, node_id integer,
+                seed_commit text, seed_taken_at text, dropped_at text, created_at text, updated_at text);
              create table child_starts (id integer primary key, instance_id integer);
              create table child_removals (id integer primary key, instance_id integer, parent integer);
-             create table rust_broadcast_outbox (event text, channel text, snapshot text);",
+             create table rust_broadcast_outbox (event text, channel text, snapshot text);
+             create table operations (id integer primary key, operation_version integer, child_versions text,
+                kind text, target_type text, target_id integer, node_id integer, lock_key text unique,
+                input text, state text, status text, sequence integer, attempts integer, triggered_by text,
+                request_id text, idempotency_key text, idempotency_fingerprint text, created_at text,
+                updated_at text, result text, started_at text, current_step text);
+             create table operation_idempotency_aliases (kind text, key text, operation_id integer, fingerprint text);
+             create table rust_firewall_notices (type text, fleet integer, notice text);",
         )
         .execute(&mut connection)
         .await
@@ -252,10 +288,7 @@ mod tests {
         .fetch_one(&mut db)
         .await
         .unwrap();
-        assert_eq!(
-            group,
-            ("reserved".into(), 41, "instance".into(), 42)
-        );
+        assert_eq!(group, ("reserved".into(), 41, "instance".into(), 42));
     }
 
     #[tokio::test]
@@ -285,7 +318,7 @@ mod tests {
         reserve_copy(&mut tx, &Fake, OWNER, Reservation::Todo, prepared)
             .await
             .unwrap();
-        tx.query("insert into instance_runtimes values (41, 3)")
+        tx.query("insert into instance_runtimes(instance_id, node_id) values (41, 3)")
             .statement()
             .await
             .unwrap();
@@ -306,5 +339,276 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(children, vec![(43, 41, 50)]);
+    }
+    #[tokio::test]
+    async fn cancellation_replays_its_destroy_and_a_failed_destroy_allows_a_new_key() {
+        use super::super::task_copy_cancel::{Cancellation, CopyCancellation};
+
+        let (_directory, writer, mut db) = store("todo").await;
+        let prepared = Fake.prepare_create(OWNER, Some(3)).await.unwrap();
+        let mut tx = writer.begin().await.unwrap();
+        reserve_copy(&mut tx, &Fake, OWNER, Reservation::Todo, prepared)
+            .await
+            .unwrap();
+        tx.query("insert into instance_runtimes(instance_id, node_id) values (41, 3)")
+            .statement()
+            .await
+            .unwrap();
+
+        let workspace = serde_json::json!({"state":"clean","commits":0});
+        let mut cancel = CopyCancellation {
+            owner: OWNER,
+            instance: 41,
+            node: 3,
+            caller: "proof-run",
+            request_id: None,
+            key: "first",
+            fingerprint: "request-1",
+            workspace: &workspace,
+        };
+        assert_eq!(
+            cancel.record(&mut tx, &Fake).await.unwrap(),
+            Cancellation::Admitted {
+                operation: 1,
+                destroy: 43
+            }
+        );
+        assert_eq!(
+            cancel.record(&mut tx, &Fake).await.unwrap(),
+            Cancellation::Replay { operation: 1 }
+        );
+        cancel.key = "second";
+        cancel.fingerprint = "request-2";
+        assert_eq!(
+            cancel.record(&mut tx, &Fake).await.unwrap(),
+            Cancellation::Busy {
+                operation: Some(43)
+            }
+        );
+        tx.query("update operations set status='failed' where id=1")
+            .statement()
+            .await
+            .unwrap();
+        assert_eq!(
+            cancel.record(&mut tx, &Fake).await.unwrap(),
+            Cancellation::Admitted {
+                operation: 2,
+                destroy: 1043
+            }
+        );
+        tx.commit().await.unwrap();
+
+        let linked: Vec<(i64, i64, String)> = sqlx::query_as(
+            "select id, json_extract(result,'$.destroy_operation_id'), status from operations order by id",
+        ).fetch_all(&mut db).await.unwrap();
+        assert_eq!(
+            linked,
+            vec![(1, 43, "failed".into()), (2, 1043, "running".into())]
+        );
+    }
+
+    #[tokio::test]
+    async fn refusal_does_not_leave_a_waiting_cancel_without_a_destroy() {
+        use super::super::task_copy_cancel::CopyCancellation;
+
+        let (_directory, writer, mut db) = store("todo").await;
+        let mut tx = writer.begin().await.unwrap();
+        let workspace = serde_json::json!({"state":"unknown"});
+        let cancel = CopyCancellation {
+            owner: OWNER,
+            instance: 41,
+            node: 3,
+            caller: "proof-pool",
+            request_id: None,
+            key: "declined",
+            fingerprint: "request",
+            workspace: &workspace,
+        };
+        assert!(cancel.record(&mut tx, &Fake).await.is_err());
+        tx.commit().await.unwrap();
+        let counts: (i64, i64) = sqlx::query_as(
+            "select (select count(*) from operations), (select count(*) from child_removals)",
+        )
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+        assert_eq!(counts, (0, 0));
+    }
+    #[tokio::test]
+    async fn warm_pool_refill_obeys_the_drain_and_does_not_drop_a_taken_copy() {
+        use super::super::proof_warm_pool::{
+            QualifiedRefill, begin_drain, begin_resume, claim_drop, refill, state,
+        };
+
+        let (_directory, writer, _db) = store("todo").await;
+        let slot = || QualifiedRefill {
+            owner: OWNER,
+            node: 3,
+            seed_commit: "seed",
+            seed_taken_at: "2026-01-01 10:00:00",
+        };
+        let mut tx = writer.begin().await.unwrap();
+        assert!(
+            begin_drain(&mut tx, "2026-01-01T10:00:01+00:00")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(refill(&mut tx, &Fake, slot(), 3).await.unwrap().is_none());
+        assert!(state(&mut tx).await.unwrap().drained);
+        begin_resume(&mut tx).await.unwrap();
+        assert_eq!(
+            refill(&mut tx, &Fake, slot(), 3)
+                .await
+                .unwrap()
+                .unwrap()
+                .operation,
+            42
+        );
+        tx.query("insert into instance_runtimes(instance_id, node_id) values (41, 3)")
+            .statement()
+            .await
+            .unwrap();
+        assert_eq!(state(&mut tx).await.unwrap().warm_copies, vec![41]);
+        assert_eq!(
+            begin_drain(&mut tx, "2026-01-01T10:00:02+00:00")
+                .await
+                .unwrap(),
+            vec![1]
+        );
+        tx.query("delete from proof_warm_copies where id=1")
+            .statement()
+            .await
+            .unwrap();
+        tx.query("insert into operations (kind,target_type,target_id) values ('proof.command','task_group',1)")
+            .statement().await.unwrap();
+        assert_eq!(claim_drop(&mut tx, 1).await.unwrap(), None);
+        let pool = state(&mut tx).await.unwrap();
+        assert!(pool.drained);
+        assert!(pool.warm_copies.is_empty());
+        assert_eq!(pool.proof_copies, vec![41]);
+        tx.commit().await.unwrap();
+    }
+    #[tokio::test]
+    async fn warm_pool_reuses_a_drop_key_until_the_destroy_fails() {
+        use super::super::proof_warm_pool::{
+            QualifiedRefill, begin_drain, cancel_dropped_copy, claim_drop, refill,
+        };
+        use super::super::task_copy_cancel::Cancellation;
+
+        let (_directory, writer, mut db) = store("todo").await;
+        let mut tx = writer.begin().await.unwrap();
+        refill(
+            &mut tx,
+            &Fake,
+            QualifiedRefill {
+                owner: OWNER,
+                node: 3,
+                seed_commit: "seed",
+                seed_taken_at: "2026-01-01 10:00:00",
+            },
+            3,
+        )
+        .await
+        .unwrap();
+        tx.query("insert into instance_runtimes(instance_id, node_id) values (41, 3)")
+            .statement()
+            .await
+            .unwrap();
+        let workspace = serde_json::json!({"state":"unknown","reason":"stopped"});
+        assert_eq!(
+            cancel_dropped_copy(&mut tx, &Fake, 1, &workspace)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            begin_drain(&mut tx, "2026-01-01T10:00:02+00:00")
+                .await
+                .unwrap(),
+            vec![1]
+        );
+        assert_eq!(claim_drop(&mut tx, 1).await.unwrap(), Some(1));
+        assert_eq!(
+            cancel_dropped_copy(&mut tx, &Fake, 1, &workspace)
+                .await
+                .unwrap(),
+            Some(Cancellation::Admitted {
+                operation: 1,
+                destroy: 43
+            })
+        );
+        assert_eq!(
+            cancel_dropped_copy(&mut tx, &Fake, 1, &workspace)
+                .await
+                .unwrap(),
+            Some(Cancellation::Replay { operation: 1 })
+        );
+        tx.query("update operations set status='failed' where id=1")
+            .statement()
+            .await
+            .unwrap();
+        tx.query("insert into operations (id,kind,target_type,target_id,status) values (43,'instance.destroy','instance',41,'failed')")
+            .statement().await.unwrap();
+        assert_eq!(
+            cancel_dropped_copy(&mut tx, &Fake, 1, &workspace)
+                .await
+                .unwrap(),
+            Some(Cancellation::Admitted {
+                operation: 44,
+                destroy: 1043
+            })
+        );
+        tx.commit().await.unwrap();
+        let keys: Vec<String> = sqlx::query_scalar(
+            "select idempotency_key from operations where kind='tasks.cancel' order by id",
+        )
+        .fetch_all(&mut db)
+        .await
+        .unwrap();
+        assert_eq!(keys, vec!["proof:1:tasks.cancel", "proof:1:tasks.cancel:1"]);
+    }
+    #[tokio::test]
+    async fn completion_waits_for_an_open_destroy_or_admits_one() {
+        use super::super::task_copy_complete::{WorkspaceRemoval, remove_workspace};
+
+        let (_directory, writer, _db) = store("todo").await;
+        let mut tx = writer.begin().await.unwrap();
+        assert_eq!(
+            remove_workspace(&mut tx, &Fake, OWNER).await.unwrap(),
+            WorkspaceRemoval::Gone
+        );
+        reserve_copy(&mut tx, &Fake, OWNER, Reservation::Todo, 3)
+            .await
+            .unwrap();
+        assert_eq!(
+            remove_workspace(&mut tx, &Fake, OWNER).await.unwrap(),
+            WorkspaceRemoval::Unsupported
+        );
+        tx.query("insert into instance_runtimes(instance_id, node_id) values (41, 3)")
+            .statement()
+            .await
+            .unwrap();
+        tx.query("insert into operations (id,kind,target_type,target_id,status) values (19,'instance.destroy','instance',41,'running')")
+            .statement().await.unwrap();
+        assert_eq!(
+            remove_workspace(&mut tx, &Fake, OWNER).await.unwrap(),
+            WorkspaceRemoval::Waiting {
+                operation: 19,
+                copy: "task-1".into()
+            }
+        );
+        tx.query("update operations set status='failed' where id=19")
+            .statement()
+            .await
+            .unwrap();
+        assert_eq!(
+            remove_workspace(&mut tx, &Fake, OWNER).await.unwrap(),
+            WorkspaceRemoval::Waiting {
+                operation: 43,
+                copy: "task-1".into()
+            }
+        );
+        tx.commit().await.unwrap();
     }
 }
