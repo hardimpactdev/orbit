@@ -14,4 +14,8 @@ A prepared source verification on the files backend holds both the source's ref 
 
 A disposable-repository check held an exclusive advisory lock at `.git/finalize.lock` and ran a separate ordinary `git commit`. The commit succeeded and moved the source ref. An advisory lock can serialize Finalize callers that acquire it. The rename also needs a Git ref guard that covers interactive writes to the checkout.
 
+A second disposable-repository check created Git's native HEAD, source, destination, packed-refs and config lockfiles with exclusive creation. A separate `git commit` failed and left the source commit unchanged. It succeeded after the locks were released.
+
+Publishing a ref by renaming its lockfile releases that ref's guard. A separate `git update-ref` could change the published destination while HEAD and source locks were still held. Publishing from a distinct staged file with the destination lock retained blocked that update. A recoverable rename also needs to distinguish an interrupted publication from a destination that already existed before the request.
+
 The stock reservation test suite exercises the Gateway boundary and mocked executor receipts. The live workflow still needs a fixture driver. Its Rust leg also requires the bound Git mutation, the Finalize candidate, and shared worker registration.
