@@ -20,12 +20,13 @@ $command = 'printf fixture';
 $keyFile = config()->string('orbit.schedule_material_key_file');
 file_put_contents($keyFile, base64_encode(random_bytes(32))."\n");
 chmod($keyFile, 0600);
-$schedule = Schedule::query()->create([
+$schedule = new Schedule([
     'id' => $id, 'target_type' => Node::class, 'target_id' => $actor->id, 'host_node_id' => $actor->id,
     'name' => 'sealed disable proof', 'calendar' => '0 0 1 1 *', 'command' => '',
-    'runtime_owner' => 'rust_schedule_v1', 'desired_timer_state' => 'enabled',
+    'desired_timer_state' => 'enabled',
     'trigger' => 'swamp', 'status' => 'active',
 ]);
+$schedule->forceFill(['runtime_owner' => 'rust_schedule_v1'])->save();
 DB::table('schedule_native_definitions')->insert([
     'schedule_id' => $id, 'revision' => 'fixture-definition', 'material_revision' => 'fixture-material',
     'command_sha256' => hash('sha256', $command), 'placement_hash' => str_repeat('0', 64), 'trigger_epoch' => 1,
