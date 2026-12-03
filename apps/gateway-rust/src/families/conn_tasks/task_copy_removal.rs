@@ -42,6 +42,82 @@ pub struct RuntimeRemoval {
     pub teardown: Value,
 }
 
+pub struct DatabaseRemoval {
+    pub connection_ids: Vec<i64>,
+    pub managed_connection_ids: Vec<i64>,
+    pub sqlite: Vec<Value>,
+}
+
+/// Read the complete owned database inventory. Managed server identities still
+/// need their own guarded drop plans before these inputs can be admitted.
+pub async fn capture_databases(
+    tx: &mut AnyTransaction<'_>,
+    container: &ContainerRemoval,
+) -> laravel::Result<DatabaseRemoval> {
+    #[derive(laravel::db::FromRow)]
+    struct Connection {
+        id: i64,
+        node_id: Option<i64>,
+        database_server_id: Option<i64>,
+        driver: String,
+        path: Option<String>,
+        checkout_path: Option<String>,
+        attached_elsewhere: bool,
+    }
+
+    let connections = tx
+        .query(
+            "select c.id, c.node_id, c.database_server_id, c.driver, c.path, i.checkout_path,
+                    exists(select 1 from database_connection_targets t where t.database_connection_id=c.id
+                        and t.instance_id<>i.id) as attached_elsewhere
+             from database_connections c join instances i on i.id=c.owner_instance_id
+             where i.id=? and i.node_id=? order by c.id limit 1001",
+        )
+        .bind(container.instance_id)
+        .bind(container.node)
+        .select_as::<Connection>()
+        .await?;
+    let conflict = || laravel::abort_with(409, "database.removal_conflict");
+    if connections.len() > 1000 {
+        return Err(conflict());
+    }
+    let mut result = DatabaseRemoval {
+        connection_ids: Vec::with_capacity(connections.len()),
+        managed_connection_ids: Vec::new(),
+        sqlite: Vec::new(),
+    };
+    for connection in connections {
+        if connection.attached_elsewhere {
+            return Err(laravel::abort_with(409, "database.connection_attached"));
+        }
+        result.connection_ids.push(connection.id);
+        if connection.database_server_id.is_some() {
+            result.managed_connection_ids.push(connection.id);
+        } else if connection.driver == "sqlite" {
+            let checkout = connection.checkout_path.as_deref().ok_or_else(conflict)?;
+            let path = connection.path.as_deref().ok_or_else(conflict)?;
+            if connection.node_id != Some(container.node) || !sqlite_inside_checkout(path, checkout)
+            {
+                return Err(conflict());
+            }
+            result.sqlite.push(json!({
+                "connection_id":connection.id, "node_id":container.node, "checkout":checkout, "path":path,
+            }));
+        }
+    }
+    Ok(result)
+}
+
+fn sqlite_inside_checkout(path: &str, checkout: &str) -> bool {
+    !checkout.is_empty()
+        && path
+            .strip_prefix(checkout)
+            .is_some_and(|suffix| suffix.starts_with('/'))
+        && !path.bytes().any(|byte| byte.is_ascii_control())
+        && !path.contains("//")
+        && !path.split('/').any(|part| matches!(part, "." | ".."))
+}
+
 /// Capture the runtime entries consumed by native container removal. The
 /// container owns process teardown and never runs checkout teardown commands.
 pub async fn capture_runtime(

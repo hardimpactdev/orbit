@@ -746,7 +746,7 @@ mod tests {
     }
     #[tokio::test]
     async fn nested_removal_keeps_its_volume_and_ci_hold_in_the_intent() {
-        use super::super::task_copy_removal::{capture, capture_runtime};
+        use super::super::task_copy_removal::{capture, capture_databases, capture_runtime};
 
         let (_directory, writer, _db) = store("todo").await;
         let mut tx = writer.begin().await.unwrap();
@@ -817,5 +817,37 @@ mod tests {
             .await
             .unwrap();
         assert!(capture_runtime(&mut tx, &intent).await.is_err());
+        for sql in [
+            "create table database_connections (id integer primary key, owner_instance_id integer, node_id integer,
+                database_server_id integer, driver text, path text)",
+            "create table database_connection_targets (database_connection_id integer, instance_id integer)",
+            "insert into database_connections values (1,41,3,null,'sqlite','/copy/db.sqlite'),
+                (2,41,4,8,'pgsql',null),(3,42,3,null,'sqlite','/other/db.sqlite')",
+        ] {
+            tx.query(sql).statement().await.unwrap();
+        }
+        let databases = capture_databases(&mut tx, &intent).await.unwrap();
+        assert_eq!(databases.connection_ids, vec![1, 2]);
+        assert_eq!(databases.managed_connection_ids, vec![2]);
+        assert_eq!(
+            databases.sqlite,
+            vec![serde_json::json!({
+                "connection_id":1,"node_id":3,"checkout":"/copy","path":"/copy/db.sqlite",
+            })]
+        );
+        tx.query("update database_connections set path='/copy/../outside.sqlite' where id=1")
+            .statement()
+            .await
+            .unwrap();
+        assert!(capture_databases(&mut tx, &intent).await.is_err());
+        tx.query("update database_connections set path='/copy/db.sqlite' where id=1")
+            .statement()
+            .await
+            .unwrap();
+        tx.query("insert into database_connection_targets values (2,42)")
+            .statement()
+            .await
+            .unwrap();
+        assert!(capture_databases(&mut tx, &intent).await.is_err());
     }
 }
