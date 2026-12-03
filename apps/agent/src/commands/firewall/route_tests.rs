@@ -80,9 +80,9 @@ fn removes_every_exact_comment_in_descending_order_and_repeats() {
     assert_eq!(
         &host.calls[1..4],
         &[
-            guarded_delete(9, "orbit:route-7-lan"),
-            guarded_delete(5, "orbit:route-7-lan"),
-            guarded_delete(2, "orbit:route-7-lan"),
+            vec!["--force".to_owned(), "delete".into(), "9".into()],
+            vec!["--force".to_owned(), "delete".into(), "5".into()],
+            vec!["--force".to_owned(), "delete".into(), "2".into()],
         ]
     );
     route(&input, &mut host).unwrap();

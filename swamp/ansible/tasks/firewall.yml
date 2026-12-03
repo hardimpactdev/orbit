@@ -1,4 +1,7 @@
 ---
+# Role reconciliation can run before a Node's first base converge after an upgrade.
+- name: Ensure the ownership check before comparing firewall rules
+  ansible.builtin.import_tasks: node-ufw.yml
 - name: Start the owned rule comparison
   ansible.builtin.set_fact: { firewall_retire: [] }
 - name: Read the public firewall rules

@@ -993,8 +993,11 @@ def take_baseline(run, steps):
 
 
 def ufw_concurrency(run, args):
-    guest = Path(__file__).resolve().parents[3] / 'tools/swamp-proof-guest/ufw_concurrency.py'
-    done = run.fleet.sh(args['on'], 'python3 -', timeout=150, stdin_text=guest.read_text())
+    root = Path(__file__).resolve().parents[3]
+    guest = root / 'tools/swamp-proof-guest/ufw_concurrency.py'
+    manifest = json.loads((root / 'apps/gateway/resources/agent/frozen-manifest.json').read_text())
+    digest = manifest['artifacts']['linux-x86_64']['sha256']
+    done = run.fleet.sh(args['on'], f'python3 - {shlex.quote(digest)}', timeout=175, stdin_text=guest.read_text())
     run.evidence_text('ufw-concurrency.txt', done.stdout + done.stderr)
     return ['Concurrent routes failed the saved and live rule proof'] if done.returncode else []
 

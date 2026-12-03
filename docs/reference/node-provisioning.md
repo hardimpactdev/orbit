@@ -374,7 +374,7 @@ The Gateway multiplexes remote commands over one shared OpenSSH connection per N
 
 ## Public SSH
 
-Linux enrollment and Node converge install the UFW frontend at `/usr/sbin/ufw` using a local dpkg diversion. Each privileged invocation takes `/run/lock/orbit-firewall.lock` before the packaged frontend reads its rules. An add verifies its exact saved rule in each applicable address family before releasing the lock. Instance removal matches both the forwarding rule and its ownership comment.
+Linux enrollment and Node converge install the UFW frontend at `/usr/sbin/ufw` using a local dpkg diversion. Each privileged invocation takes `/run/orbit-firewall/lock` before the packaged frontend reads its rules. The first call after boot creates the root-owned directory with mode `0700` and the lock file with mode `0600`. An add verifies its exact saved rule in each applicable address family before releasing the lock. Instance removal matches both the forwarding rule and its ownership comment.
 
 Bootstrap opens `orbit:public-ssh-recovery` and enables UFW, then adds `orbit:wireguard-members` once the tunnel answers. Adding the first active role removes `orbit:public-ssh-recovery` so the Node is reachable only over WireGuard. Removing the last role restores `orbit:public-ssh-recovery` before deleting the assignment. A record-only role such as `agent` neither closes nor keeps public SSH closed, so removing the last other role restores it while `agent` stays (`node.firewall_recovery_failed` if restoration fails).
 

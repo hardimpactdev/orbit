@@ -73,7 +73,11 @@ fn route(input: &Input, host: &mut impl Host) -> Result<Output, Error> {
                 .map(|r| r.number.ok_or(Error::Collision {}))
                 .collect::<Result<_, _>>()?;
             for number in numbers.into_iter().rev() {
-                change(host, guarded_delete(number, &comment), Error::Remove {})?;
+                change(
+                    host,
+                    vec!["--force".into(), "delete".into(), number.to_string()],
+                    Error::Remove {},
+                )?;
             }
             let (_, rows) = status(host)?;
             if rows.iter().any(|r| r.comment == comment) {

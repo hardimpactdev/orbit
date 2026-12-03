@@ -1,14 +1,16 @@
 #!/usr/bin/python3 -I
 """Node entry point for the packaged UFW. Hold the lock before its frontend reads either rule file."""
 import fcntl
+import json
 import os
 import re
 import stat
 import subprocess
 import sys
+from pathlib import Path
 
 UFW = '/usr/sbin/ufw.distrib'
-LOCK = '/run/lock/orbit-firewall.lock'
+STATE = Path('/run/orbit-firewall')
 
 
 def check_args(args):
@@ -30,11 +32,31 @@ def check_args(args):
     return None
 
 
+def numbered_owners(status):
+    return dict(re.findall(r'^\[\s*(\d+)\] [^\n]*? # (.+)$', status, re.MULTILINE))
+
+
+def agent_observed_owner(snapshot, invocation, number):
+    try:
+        previous, owners = json.loads(snapshot.read_text())
+    except (FileNotFoundError, ValueError):
+        sys.exit('ufw: missing agent firewall observation')
+    owner = owners.get(number)
+    if not invocation or previous != invocation or not owner:
+        sys.exit('ufw: no owned rule observed by this agent command')
+    return owner
+
+
 def main(args):
     # UFW also serves unprivileged --help and --version. Its privileged frontend enforces root.
     if os.getuid() != 0:
         os.execv(UFW, [UFW, *args])
-    fd = os.open(LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    # /run is root-owned and cleared on boot. Recreate the private directory on first use.
+    STATE.mkdir(mode=0o700, exist_ok=True)
+    directory = STATE.lstat()
+    if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.geteuid() or directory.st_mode & 0o077:
+        sys.exit('ufw: unsafe Node firewall directory')
+    fd = os.open(STATE / 'lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     with os.fdopen(fd, 'r+b') as lock:
         held = os.fstat(fd)
         if held.st_uid != os.geteuid() or not stat.S_ISREG(held.st_mode) or held.st_mode & 0o077:
@@ -42,12 +64,23 @@ def main(args):
         fcntl.flock(lock, fcntl.LOCK_EX)
         # Keep the lock in the package process too, even if a caller kills only this parent.
         inherit = (lock.fileno(),)
+        if os.environ.get('ORBIT_AGENT_SUPERVISED'):
+            # These commands hold the agent's firewall resource lock. systemd gives each execution
+            # a new invocation ID. One snapshot suffices and cannot authorize the next execution.
+            invocation = os.environ.get('INVOCATION_ID')
+            snapshot = STATE / 'agent-observation.json'
+            if args == ['status', 'numbered']:
+                status = subprocess.check_output([UFW, *args], pass_fds=inherit)
+                snapshot.write_text(json.dumps([invocation, numbered_owners(status.decode())]))
+                sys.stdout.buffer.write(status)
+                return 0
+            if len(args) == 3 and args[:2] == ['--force', 'delete'] and args[2].isdecimal():
+                args = ['--if-comment', agent_observed_owner(snapshot, invocation, args[2]), *args]
         if args[:1] == ['--if-comment']:
             if len(args) != 5 or args[2:4] != ['--force', 'delete'] or not args[4].isdecimal():
                 sys.exit('ufw: invalid conditional delete')
             status = subprocess.check_output([UFW, 'status', 'numbered'], pass_fds=inherit, text=True)
-            owners = {number: owner for number, owner in re.findall(r'^\[\s*(\d+)\] [^\n]*? # (.*)$', status, re.MULTILINE)}
-            if owners.get(args[4]) != args[1]:
+            if numbered_owners(status).get(args[4]) != args[1]:
                 sys.exit('ufw: rule number changed owner before deletion')
             args = args[2:]
         check = check_args(args)

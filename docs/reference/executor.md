@@ -403,7 +403,7 @@ A logical place `set_rule` cannot reach refuses `firewall.input_invalid` before 
 
 The exact form reads ufw's own records: the `### tuple ###` lines of `/etc/ufw/user.rules` and `/etc/ufw/user6.rules`. ufw keeps them whether or not the firewall is active. They hold each family apart and each comment hex-encoded, so a comment over several lines is read whole. The rule's own record matches it in traffic, action, log and comment.
 
-ufw keeps one rule per traffic tuple and family. An add that differs only in action, log or comment replaces that rule. The executor includes the ownership comment in its delete so UFW preserves a rule reassigned after the inventory read. Another record with the rule's traffic refuses `firewall.rule_foreign` before any change, for `present` and `absent` alike. A route rule and a plain rule are different traffic: the delete of one leaves the other.
+ufw keeps one rule per traffic tuple and family. An add that differs only in action, log or comment replaces that rule. The next executor pin adds the ownership comment to the delete. The pinned 0.56.0 executor checks the comment at inventory time and deletes by traffic specification. Another record with the rule's traffic refuses `firewall.rule_foreign` before any change, for `present` and `absent` alike. A route rule and a plain rule are different traffic: the delete of one leaves the other.
 
 | Ensure | Families | Change |
 | --- | --- | --- |
