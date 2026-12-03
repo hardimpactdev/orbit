@@ -155,9 +155,16 @@ impl CopyCancellation<'_> {
             if intent["instance_id"] != self.instance || intent["node_id"] != self.node {
                 return Err(crate::engine::fail("tasks.workspace_ownership_refused"));
             }
+            let retained = super::task_copy_removal::retained_intent(
+                tx,
+                self.instance,
+                self.node,
+                self.owner.project,
+            )
+            .await?;
             super::super::instance::admission::record_native_destroy(
                 tx,
-                intent,
+                retained.as_ref().unwrap_or(intent),
                 self.caller,
                 self.request_id,
             )

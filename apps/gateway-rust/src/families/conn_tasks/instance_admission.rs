@@ -434,6 +434,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancellation_reuses_the_saved_removal_and_skips_withdrawal_after_release() {
+        use super::super::task_copy_removal::retained_intent;
+
+        let (_directory, writer, _db) = store("todo").await;
+        let mut tx = writer.begin().await.unwrap();
+        reserve_copy(&mut tx, &Fake, OWNER, Reservation::Todo, 3)
+            .await
+            .unwrap();
+        assert!(retained_intent(&mut tx, 41, 3, 2).await.unwrap().is_none());
+        for sql in [
+            "create table instance_removals (id text, requested_instance_id integer, native_intent text,
+                route_withdrawn_at text, kind text, force integer, total integer, status text, created_at text)",
+            "create table instance_removal_members (instance_removal_id text, instance_id integer, project_id integer,
+                node_id integer, row_deleted_at text)",
+            "update instances set status='removing' where id=41",
+            r#"insert into instance_removals values ('retained',41,
+                '{"after_operation_id":19,"members":[{"route_id":7}],"additional_route_ids":[],"direct_destroy":{"database":{"intent_id":15,"connection_ids":[100]}}}',
+                '2026-01-01 10:00:00','destroy',1,1,'failed','2026-01-01 09:00:00')"#,
+            "insert into instance_removal_members values ('retained',41,2,3,null)",
+        ] {
+            tx.query(sql).statement().await.unwrap();
+        }
+        let saved = retained_intent(&mut tx, 41, 3, 2).await.unwrap().unwrap();
+        assert_eq!(saved["route_withdrawn"], true);
+        assert_eq!(saved["direct_destroy"]["database"]["intent_id"], 15);
+        assert_eq!(saved["run_budget_seconds"], 1110);
+        assert!(saved.get("after_operation_id").is_none());
+        tx.query("update instance_removals set kind='unregister' where id='retained'")
+            .statement()
+            .await
+            .unwrap();
+        assert!(retained_intent(&mut tx, 41, 3, 2).await.is_err());
+    }
+
+    #[tokio::test]
     async fn refusal_does_not_leave_a_waiting_cancel_without_a_destroy() {
         use super::super::task_copy_cancel::CopyCancellation;
 
@@ -899,7 +934,7 @@ mod tests {
             let removal = record_intent(
                 &mut tx,
                 &intent,
-                json!({"instance_id":41,"node_id":3,"members":[{"route_id":null}],"additional_route_ids":[]}),
+                json!({"instance_id":41,"node_id":3,"project_id":2,"members":[{"route_id":null}],"additional_route_ids":[]}),
                 json!({"target":{"node_id":3,"user":"agent"}}),
                 RouteWithdrawal {
                     mutations: json!({"restore":{"routes":[]}}),

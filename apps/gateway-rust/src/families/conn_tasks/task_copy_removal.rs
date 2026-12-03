@@ -100,6 +100,55 @@ pub(super) struct RouteWithdrawal {
     pub publication_nodes: Vec<i64>,
 }
 
+/// Retry with the admitted removal inventory and database intent. A retry of
+/// the same copy must use the original database scope even after some effects
+/// have already succeeded.
+pub(super) async fn retained_intent(
+    tx: &mut AnyTransaction<'_>,
+    instance: i64,
+    node: i64,
+    project: i64,
+) -> laravel::Result<Option<Value>> {
+    let active = tx
+        .query("select status from instances where id=? and node_id=? and project_id=?")
+        .bind(instance)
+        .bind(node)
+        .bind(project)
+        .scalar::<String>()
+        .await?;
+    let conflict = || laravel::abort_with(409, "instance.removal_conflict");
+    match active.as_deref() {
+        Some("removing") => {}
+        Some(_) => return Ok(None),
+        None => return Err(conflict()),
+    }
+    let (saved, withdrawn) = tx
+        .query(
+            "select r.native_intent, r.route_withdrawn_at from instance_removals r
+            join instance_removal_members m on m.instance_removal_id=r.id
+            where r.requested_instance_id=? and m.instance_id=? and m.node_id=? and m.project_id=?
+              and m.row_deleted_at is null and r.kind='destroy' and r.force=1 and r.total=1
+              and r.status in ('removing','failed') order by r.created_at desc limit 1",
+        )
+        .bind(instance)
+        .bind(instance)
+        .bind(node)
+        .bind(project)
+        .select_one_as::<(String, Option<String>)>()
+        .await?
+        .ok_or_else(conflict)?;
+    let mut saved: serde_json::Map<String, Value> =
+        serde_json::from_str(&saved).map_err(|_| conflict())?;
+    // A Task removal never arms a Conn create/completion predecessor.
+    saved.remove("after_operation_id");
+    if withdrawn.is_some() {
+        saved.insert("route_withdrawn".into(), json!(true));
+    }
+    let mut saved = Value::Object(saved);
+    saved["run_budget_seconds"] = json!(native_destroy::container_budget(&saved)?);
+    Ok(Some(saved))
+}
+
 /// Assemble the native worker input from the qualified copy and the captured
 /// Route withdrawal, with the protected database intent in the same transaction.
 #[allow(
@@ -116,6 +165,14 @@ pub(super) async fn record_intent(
 ) -> laravel::Result<Value> {
     if envelope["instance_id"] != container.instance_id || envelope["node_id"] != container.node {
         return Err(laravel::abort_with(409, "instance.removal_conflict"));
+    }
+    let project = envelope["project_id"]
+        .as_i64()
+        .ok_or_else(|| laravel::abort_with(409, "instance.removal_conflict"))?;
+    if let Some(retained) =
+        retained_intent(tx, container.instance_id, container.node, project).await?
+    {
+        return Ok(retained);
     }
     let runtime = capture_runtime(tx, container).await?;
     let mut capture = tx.begin().await?;

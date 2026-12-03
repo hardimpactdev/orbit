@@ -55,7 +55,17 @@ pub(crate) fn intent(mut envelope: Value, capture: Captured) -> laravel::Result<
         "ssh_execution":capture.ssh_execution,"native_runtime":native_runtime,
         "route_mutations":capture.route_mutations,"execution_secrets":capture.execution_secrets,
     });
-    let database = &capture.database;
+    envelope["direct_destroy"] = json!({
+        "node_id":node,"node_user":user,"runtime":capture.runtime,"teardown":capture.teardown,
+        "routes":[],"publication_node_ids":capture.publication_nodes,"database":capture.database,
+    });
+    envelope["run_budget_seconds"] = json!(container_budget(&envelope)?);
+    Ok(envelope)
+}
+
+pub(crate) fn container_budget(envelope: &Value) -> laravel::Result<usize> {
+    let invalid = || engine::fail("engine.instance_plan_mismatch");
+    let database = &envelope["direct_destroy"]["database"];
     let has_databases = ["servers", "sqlite", "connection_ids"]
         .into_iter()
         .any(|key| {
@@ -73,13 +83,7 @@ pub(crate) fn intent(mut envelope: Value, capture: Captured) -> laravel::Result<
             .as_array()
             .ok_or_else(invalid)?
             .len();
-    envelope["run_budget_seconds"] =
-        json!(600 + 330 * routes + if has_databases { 180 } else { 0 });
-    envelope["direct_destroy"] = json!({
-        "node_id":node,"node_user":user,"runtime":capture.runtime,"teardown":capture.teardown,
-        "routes":[],"publication_node_ids":capture.publication_nodes,"database":capture.database,
-    });
-    Ok(envelope)
+    Ok(600 + 330 * routes + if has_databases { 180 } else { 0 })
 }
 
 /// Persist the stock removal ledger and admit or wait using the same tables
