@@ -38,6 +38,15 @@ beforeEach(function (): void {
     $this->allow = '/api/v1/nodes/'.$this->target->id.'/firewall-rules/allow';
 });
 
+it('serves Process reads in PHP with the Process family enabled', function (): void {
+    config(['orbit.rust_families' => 'process', 'orbit.rust_socket' => '/test/process.sock']);
+    Http::fake();
+
+    $this->getJson('/api/v1/processes')->assertOk()->assertJsonPath('data', []);
+
+    Http::assertNothingSent();
+});
+
 it('holds the broadcast drain until the forwarded response completes', function (): void {
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock', 'orbit.rust_direct_broadcast' => true]);
     $responseLock = config()->string('orbit.home').'/rust-broadcast-response.lock';
