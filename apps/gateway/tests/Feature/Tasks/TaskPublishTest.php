@@ -237,7 +237,7 @@ it('names a refused environment file, its content and an unchecked content with 
     'typed read of an error' => ['Read the .env check', 'tasks.publish_secret_unchecked', 'tasks.publish_secret_unchecked'],
 ]);
 
-it('refuses Rust draft reuse when the checked body contains added waiver lines', function (): void {
+it('hands a waiver-adjusted body to stock before issuing any signed effect', function (): void {
     [$group, $check] = copyPublishWorld();
     $operation = app(TaskPublishIntent::class)->start($group, StartTaskPublishData::from(['check' => $check->id]), 'test', null);
     $input = $operation->input;
@@ -247,18 +247,28 @@ it('refuses Rust draft reuse when the checked body contains added waiver lines',
         'state' => [...$operation->state, 'swamp_run_id' => $run, 'publish_read_provider' => []]]);
     $workspace = ValidatedData::object($input['workspace']);
     Http::preventStrayRequests();
+    Queue::fake([StartAdmittedSwampRun::class]);
 
-    $projected = app(TaskPublishProjection::class)->apply($operation->refresh(), ['run_id' => $run, 'status' => 'succeeded',
+    $data = ['run_id' => $run, 'status' => 'succeeded',
         'started_at' => now()->subMinute()->toIso8601String(), 'finished_at' => now()->toIso8601String(),
         'result' => ['publish_identity' => json_encode([
             'head' => $input['commit'], 'tree' => $input['tree'], 'start' => $workspace['start'],
             'objects_sha256' => str_repeat('c', 64),
             'pull_body_sha256' => hash('sha256', "Checked body.\n\nDocs-unaffected: docs/reference/tasks.md: fixture"),
         ], JSON_THROW_ON_ERROR)],
-    ]);
+    ];
 
-    expect($projected->status)->toBe(OperationStatus::Failed)
-        ->and($projected->error_code)->toBe('tasks.publish_failed');
+    $projected = app(TaskPublishProjection::class)->apply($operation->refresh(), $data);
+    expect($projected->id)->toBe($operation->id)
+        ->and($projected->status)->toBe(OperationStatus::Queued)
+        ->and($projected->lock_key)->toBe($operation->lock_key)
+        ->and($projected->started_at)->toBeNull()
+        ->and($projected->state)->not->toHaveKeys(['swamp_run_id', 'publish_read_provider', 'publish_grant'])
+        ->and($projected->state['publish_waiver_handoff'])->toBe($run)
+        ->and($projected->state['swamp_start'])->toBe(['key' => 'operation:'.$operation->id.':publish-waivers', 'workflow' => TaskRustPublish::StockWorkflow]);
+    expect(fn () => app(TaskPublishProjection::class)->apply($projected, $data))
+        ->toThrow(fn (ResourceOperationException $e) => expect($e->errorCode)->toBe('operation.run_unbound'));
+    Queue::assertPushed(StartAdmittedSwampRun::class, 1);
     Http::assertNothingSent();
 });
 

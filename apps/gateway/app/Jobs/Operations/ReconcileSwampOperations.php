@@ -22,8 +22,10 @@ use App\Domain\Projects\ProjectRustSettlement;
 use App\Domain\Proof\ProofRunWatch;
 use App\Domain\Proof\ProofWarmPool;
 use App\Domain\Tasks\TaskEnd;
+use App\Domain\Tasks\TaskRustPublish;
 use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Swamp\SwampCommandStep;
+use App\Infrastructure\Swamp\SwampDispatch;
 use App\Infrastructure\Swamp\SwampTerminalOutputUnavailable;
 use App\Infrastructure\Swamp\SwampTerminalReadUnavailable;
 use App\Models\Operation;
@@ -280,6 +282,10 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
         }
         if (! isset($operation->state['swamp_run_id'])) {
             $operation = $expire->execute($operation)->refresh();
+            // The handoff can commit before its start job is queued. Only a queued start with no submission can be retried.
+            if ($operation->status === OperationStatus::Queued && $operation->started_at === null && TaskRustPublish::stockStartKey($operation) !== null) {
+                app(SwampDispatch::class)->retry($operation);
+            }
             if ($operation->error_code === 'swamp.start_uncertain' || ExpireOperationAction::needsTerminalReceipt($operation) || InstanceMigrateProjection::unsettled($operation)) {
                 $step->recoverUnbound($operation);
                 $operation->refresh();

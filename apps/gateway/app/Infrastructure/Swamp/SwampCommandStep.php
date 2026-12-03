@@ -63,7 +63,7 @@ final readonly class SwampCommandStep
     {
         $direct = app(DirectOperation::class);
         $workflow = $direct->workflowFor($operation);
-        $start = ['key' => 'operation:'.$operation->id, 'workflow' => $workflow];
+        $start = ['key' => $direct->startKey($operation), 'workflow' => $workflow];
         $timedOut = ExpireOperationAction::needsTerminalReceipt($operation) || InstanceMigrateProjection::unsettled($operation);
         if ($workflow === null || ! $direct->usesNativeTerminal($operation) || isset($operation->state['swamp_run_id'])
             || (isset($operation->state['swamp_start']) && $operation->state['swamp_start'] !== $start)

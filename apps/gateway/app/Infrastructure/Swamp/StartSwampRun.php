@@ -124,7 +124,7 @@ final readonly class StartSwampRun
                 $payload = [
                     'workflowIdOrName' => app(DirectOperation::class)->workflowFor($operation),
                     'inputs' => app(DirectOperation::class)->workflowInputs($operation),
-                    'runtimeTags' => ['orbit_start_key' => 'operation:'.$operation->id],
+                    'runtimeTags' => ['orbit_start_key' => app(DirectOperation::class)->startKey($operation)],
                 ];
                 $phases['inputs_ms'] = $this->milliseconds($started);
 

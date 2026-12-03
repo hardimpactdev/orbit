@@ -19,7 +19,7 @@ jobs:
       inputs:
         env:
           PROOF_ROOT: '${{ inputs.proof_root }}'
-        timeout: 140000
+        timeout: 235000
         run: 'python3 "${PROOF_ROOT%/*}/observe.py" "$PROOF_ROOT" 2>"$PROOF_ROOT/observe.log"'
   - name: public-result-and-signed-effects
     dependsOn:

@@ -18,6 +18,9 @@ api_root = "/repos/" + repository
 git_root = "/" + repository + ".git"
 remote = root / "git" / (repository + ".git")
 token_grants = {}
+scenario = (root / "scenario").read_text().strip()
+waiver = "Docs-unaffected: docs/reference/tasks.md: fixture waiver"
+written_body = root / "draft-body"
 
 
 def branch(name):
@@ -32,9 +35,11 @@ def pull():
     ref = "task-1"
     return {
         "number": 7, "state": "open", "draft": True, "title": "Checked publication",
-        "body": "Fixture contents.\n\n<!-- orbit:base -->\n## Base\n\n"
-                f"- Checked base: `{base}`\n- Default branch head: `{base}`\n"
-                "- Behind by: 0 commits\n- Overlapping paths: none\n",
+        "body": written_body.read_text() if written_body.exists() else (
+            "Fixture contents.\n\n<!-- orbit:base -->\n## Base\n\n"
+            f"- Checked base: `{base}`\n- Default branch head: `{base}`\n"
+            "- Behind by: 0 commits\n- Overlapping paths: none\n"
+        ),
         "html_url": f"https://github.com/{repository}/pull/7",
         "created_at": "2026-01-02T00:00:00Z",
         "head": {"ref": ref, "sha": branch(ref), "repo": {"full_name": repository}},
@@ -139,7 +144,15 @@ class Request(BaseHTTPRequestHandler):
             if self.command == "PATCH" and path == api_root + "/pulls/7" and grant["pull_requests"] == "write":
                 current = pull()
                 data = json.loads(self.body(65536))
-                if data != {field: current[field] for field in ("title", "body")}:
+                expected = {field: current[field] for field in ("title", "body")}
+                if scenario == "docs-waiver" and not written_body.exists():
+                    expected["body"] = expected["body"].replace("Fixture contents.\n\n", f"Fixture contents.\n\n{waiver}\n\n", 1)
+                    if data != expected:
+                        return self.send(422)
+                    written_body.write_text(expected["body"])
+                    audit({"event": "waiver_draft_patch"})
+                    return self.send(200, pull())
+                if data != expected:
                     return self.send(422)
                 audit({"event": "same_draft_patch"})
                 return self.send(200, current)

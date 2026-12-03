@@ -28,7 +28,7 @@ final readonly class TaskPublishProjection implements DirectOperationProjection,
 {
     public function workflow(Operation $operation): string
     {
-        return TaskRustPublish::ownsProvider($operation) ? TaskRustPublish::Workflow : 'operation-task-publish';
+        return TaskRustPublish::ownsProvider($operation) ? TaskRustPublish::Workflow : TaskRustPublish::StockWorkflow;
     }
 
     public function applyReceipt(Operation $operation): void

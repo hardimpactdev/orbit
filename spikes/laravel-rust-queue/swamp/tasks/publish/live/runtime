@@ -166,7 +166,7 @@ if [[ $owner == rust ]]; then
 fi
 cd "$base/repo"
 swamp workflow validate tasks-publish-live --json >"$base/validate.log" 2>&1
-swamp workflow run tasks-publish-live --input "proof_root=$base" --json --timeout 160s >"$base/run.json"
+swamp workflow run tasks-publish-live --input "proof_root=$base" --json --timeout 250s >"$base/run.json"
 python3 - "$base" <<'PY'
 import json, pathlib, sys
 root = pathlib.Path(sys.argv[1])

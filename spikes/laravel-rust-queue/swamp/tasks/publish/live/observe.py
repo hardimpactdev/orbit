@@ -12,6 +12,7 @@ base = Path(sys.argv[1])
 port = int((base / "gateway-port").read_text())
 fixture = json.loads((base / "fixture.json").read_text())
 check = int((base / "check").read_text())
+scenario = (base / "scenario").read_text().strip()
 
 
 def request(path, status, body=None):
@@ -31,12 +32,12 @@ def request(path, status, body=None):
 started = time.monotonic()
 payload = {"check": check, "pull_request": {"title": "Checked publication", "body": "Fixture contents.", "draft": True}}
 operation = request("tasks/1/publish", 202, payload)["id"]
-for attempt in range(260):
+for attempt in range(440):
     row = request(f"operations/{operation}", 200)
     if row["status"] in {"succeeded", "failed", "cancelled", "interrupted"}:
         break
     time.sleep(.5)
-if (base / "scenario").read_text().strip() == "workflow-refusal":
+if scenario == "workflow-refusal":
     expected = {"error_code": "tasks.publish_workflow_change", "refused": [".github/workflows/check.yml"], "refused_more": 0}
     assert row["status"] == "failed" and row["result"] == expected, row["result"]
     with sqlite3.connect(base / "gateway.sqlite") as db:
@@ -92,6 +93,45 @@ push = [event for event in events if event["event"] == "receive_pack"]
 assert push == [{"event": "receive_pack", "before": fixture["start"], "after": fixture["head"]}]
 assert sum(event["event"] == "mint" for event in events) == sum(event["event"] == "revoke" for event in events)
 forged_patches = sum(event["event"] == "same_draft_patch" for event in events)
+if scenario == "docs-waiver":
+    assert not signed and forged_patches == 0
+    assert sum(event["event"] == "waiver_draft_patch" for event in events) == 1
+    assert (base / "draft-body").read_text().splitlines().count("Docs-unaffected: docs/reference/tasks.md: fixture waiver") == 1
+    assert sum(event["event"] == "mint" and event["permissions"]["contents"] == "write" for event in events if "contents" in event.get("permissions", {})) == 1
+    run = state["swamp_run_id"]
+    provider_run = state.get("publish_waiver_handoff")
+    start_key = f"operation:{operation}"
+    if base.name == "rust":
+        assert provider_run and provider_run != run
+        assert "publish_read_provider" not in state and "publish_grant" not in state
+        start_key += ":publish-waivers"
+    else:
+        assert provider_run is None
+    assert state["swamp_start"] == {"key": start_key, "workflow": "operation-task-publish"}
+    histories = [(path.stem, yaml.safe_load(path.read_text())) for path in (base / "repo").rglob("workflow-run-*.yaml")]
+
+    def history_for(run_id, workflow):
+        matches = [(name, item) for name, item in histories if item["workflowName"] == workflow]
+        assert len(matches) == 1
+        name, history = matches[0]
+        assert name == f"workflow-run-{run_id}" and history["status"] == "succeeded"
+        steps = {step["stepName"]: step for job in history["jobs"] for step in job["steps"]}
+        assert all(steps[name]["status"] == "succeeded" for name in ("Discard the copy scratch", "Remove local scratch"))
+        return history
+
+    history_for(run, "operation-task-publish")
+    if provider_run:
+        history_for(provider_run, "operation-task-publish-read")
+    assert request("tasks/1/publish", 202, payload)["id"] == operation
+    (base / "result.json").write_text(json.dumps({
+        "operation": operation, "owner": base.name,
+        "observed": {"result": row["result"], "head_updated": True, "waiver_published_once": True, "grants_retired": True},
+        "provider_run": provider_run, "stock_run": run, "stock_start_key": start_key, "signed_steps": signed,
+        "native_assert": "Confirm publication", "native_cleanup": ["Discard the copy scratch", "Remove local scratch"],
+        "keyed_replay": True, "seconds": round(time.monotonic() - started, 2),
+    }))
+    print("publish_live=passed")
+    sys.exit(0)
 if base.name == "rust":
     assert state["engine"]["owner"] == "rust" and "publish_grant" not in state
     assert signed == ["prepare-publication", "export-candidate", "stage-candidate", "import-candidate",
