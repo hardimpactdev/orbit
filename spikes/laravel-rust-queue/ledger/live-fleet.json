@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T07:38:53Z",
+  "updated_at": "2026-12-03T07:42:45Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
     "approved_operations": 129,
     "implemented_operations": 129,
-    "proven_operations": 128,
+    "proven_operations": 129,
     "passed_swamp_baselines": 127,
     "active_instances": 0,
     "running_subagents": 0,
@@ -19,14 +19,14 @@
       "name": "mig-core-ops-sabre",
       "instance_id": 4262,
       "branch": "migration/core-ops",
-      "head_sha": "52bbb0e113",
+      "head_sha": "4b04fa0a82",
       "env_id": "c094e895-c59e-4ec0-bf85-76e9dccc4470",
       "thread_id": "orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
-      "status": "idle",
-      "coordinator_run_status": "completed",
-      "root_disk_pct": "21%",
-      "inner_pool_pct": "61%",
+      "status": "sleeping",
+      "coordinator_run_status": "sleeping",
+      "root_disk_pct": null,
+      "inner_pool_pct": null,
       "owned_families": [
         "firewall",
         "route",
@@ -39,8 +39,8 @@
       "active_families": [],
       "active_operations": [],
       "running_subagents": [],
-      "completed_subagents_count": 14,
-      "summary": "e covered by capture tests and workflow checks.  The checkout is clean, fixture leftovers are zero, and disk usage is 21% on `/` and 61% on `/srv/inner-pool`. Production was untouched. Existing Metrics roles pick up the rules and collector on role convergence."
+      "completed_subagents_count": 0,
+      "summary": ""
     },
     {
       "name": "mig-tasks-sabre",
