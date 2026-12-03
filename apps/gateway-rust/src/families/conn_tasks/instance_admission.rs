@@ -230,12 +230,14 @@ mod tests {
                 taskable_type text, taskable_id integer, status text, reserved_at text,
                 capacity_wait_reason text, updated_at text, lines_added integer,
                 lines_deleted integer, line_diff integer);
-             create table projects (id integer primary key, nested_fleet integer not null);
+             create table projects (id integer primary key, nested_fleet integer not null, slug text default 'project');
              create table nodes (id integer primary key, name text, tasks_max integer);
              create table instances (id integer primary key, project_id integer,
-                task_workspace_owner_id integer, node_id integer, name text default 'task-1');
+                task_workspace_owner_id integer, node_id integer, name text default 'task-1', status text default 'active');
              create table task_drive_claims (id integer primary key, task_id integer, idempotency_key text, status text);
-             create table instance_runtimes (instance_id integer, node_id integer, incus_project text default 'orbit-instances-nested');
+             create table instance_runtimes (instance_id integer, node_id integer, incus_project text default 'orbit-instances-nested',
+                container_name text, power_state text, seed_commit text, seed_taken_at text, inner_volume text, idmap_size integer, clone_source_instance_id integer);
+             create table proof_seeds (node_id integer, holder text, [commit] text, taken_at text);
              create table settings (scope_type text, scope_id integer, key text, value text, is_secret integer,
                 created_at text, updated_at text, unique(scope_type,scope_id,key));
              create table proof_warm_copies (id integer primary key, task_id integer unique, node_id integer,
@@ -620,7 +622,7 @@ mod tests {
         let (_directory, writer, _db) = store("backlog").await;
         let mut tx = writer.begin().await.unwrap();
         for sql in [
-            "insert into projects values (2,0)",
+            "insert into projects(id,nested_fleet) values (2,0)",
             "insert into nodes values (3,'node',0)",
             "insert into instances (id,project_id,node_id,name) values (9,2,3,'default')",
         ] {
@@ -704,5 +706,76 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(in_motion(&mut tx, 3, None).await.unwrap(), 0);
+    }
+    #[tokio::test]
+    async fn proof_seed_must_match_the_current_default_and_the_sleep_must_be_recorded() {
+        use super::super::task_copy_seed::select;
+
+        let (_directory, writer, _db) = store("todo").await;
+        let mut tx = writer.begin().await.unwrap();
+        for sql in [
+            "insert into projects(id,nested_fleet) values (2,1)",
+            "insert into nodes values (3,'default-node',4),(4,'ci-node',4)",
+            "insert into instances(id,project_id,node_id,name) values (9,2,3,'default')",
+            "insert into instance_runtimes(instance_id,node_id,container_name,power_state,seed_commit,seed_taken_at,inner_volume,idmap_size)
+                values (9,3,'instance-9','running','seed-a','2026-01-01 10:00:00','instance-9-inner',101000000)",
+            "insert into proof_seeds values (4,'seed-holder','seed-a','2026-01-01 09:00:00')",
+        ] {
+            tx.query(sql).statement().await.unwrap();
+        }
+        let local = select(&mut tx, 2, 2, 3, false).await.unwrap().unwrap();
+        assert_eq!(local.source, "instance-9");
+        assert_eq!(local.snapshot, "seed-seed-a");
+        assert!(select(&mut tx, 2, 2, 4, false).await.unwrap().is_err());
+        tx.query("update proof_seeds set taken_at='2026-01-01 10:00:00'")
+            .statement()
+            .await
+            .unwrap();
+        let remote = select(&mut tx, 2, 2, 4, false).await.unwrap().unwrap();
+        assert_eq!(remote.inner_volume.as_deref(), Some("seed-holder-inner"));
+        assert!(select(&mut tx, 2, 12, 4, false).await.unwrap().is_err());
+        tx.query("update instance_runtimes set power_state='stopped'")
+            .statement()
+            .await
+            .unwrap();
+        assert!(select(&mut tx, 2, 2, 3, true).await.unwrap().is_err());
+        tx.query("insert into operations (id,kind,target_type,target_id,status) values (11,'instance.sleep','instance',9,'succeeded')")
+            .statement().await.unwrap();
+        assert!(select(&mut tx, 2, 2, 3, true).await.unwrap().is_ok());
+        assert!(select(&mut tx, 2, 2, 3, false).await.unwrap().is_err());
+    }
+    #[tokio::test]
+    async fn nested_removal_keeps_its_volume_and_ci_hold_in_the_intent() {
+        use super::super::task_copy_removal::capture;
+
+        let (_directory, writer, _db) = store("todo").await;
+        let mut tx = writer.begin().await.unwrap();
+        reserve_copy(&mut tx, &Fake, OWNER, Reservation::Todo, 3)
+            .await
+            .unwrap();
+        tx.query("insert into instance_runtimes(instance_id,node_id,container_name,inner_volume,clone_source_instance_id)
+            values (41,3,'instance-41','instance-41-inner',9)").statement().await.unwrap();
+        tx.query("insert into proof_warm_copies(id,task_id,node_id) values (1,1,3)")
+            .statement()
+            .await
+            .unwrap();
+        let intent = capture(&mut tx, OWNER, 41).await.unwrap().unwrap();
+        let payload = serde_json::to_value(intent).unwrap();
+        assert_eq!(payload["inner_volume"], "instance-41-inner");
+        assert_eq!(payload["ci_hold"], true);
+        let prepared = serde_json::json!({
+            "instance_id": 41, "node_id": 3, "environment": "development", "force": true,
+            "name": "task-1", "container_destroy": payload,
+        });
+        assert!(
+            !crate::families::instance_fleet::instance_destroy::matches_admitted_clone(
+                &prepared, 41, 3,
+            )
+        );
+        assert_eq!(
+            payload["asleep_marker"],
+            "/data/caddy/orbit/hibernation/app-instance-41.asleep"
+        );
+        assert!(capture(&mut tx, OWNER, 42).await.unwrap().is_none());
     }
 }

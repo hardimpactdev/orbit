@@ -13,6 +13,8 @@ pub mod task_copy_complete;
 pub mod task_copy_completion;
 pub mod task_copy_host;
 pub mod task_copy_placement;
+pub mod task_copy_removal;
+pub mod task_copy_seed;
 pub(crate) mod task_sync_admission;
 pub(crate) mod tasks_check;
 pub(crate) mod tasks_copy_turn;
