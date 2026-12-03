@@ -18,8 +18,8 @@ use App\Models\GatewayRelease;
 use App\Models\Node;
 use App\Models\Operation;
 use Illuminate\Database\Events\TransactionBeginning;
+use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Foundation\Testing\RefreshDatabaseState;
-use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
@@ -28,9 +28,9 @@ use Illuminate\Support\Facades\Queue;
 use Tests\Support\ServingRecipeFixture;
 use Tests\Support\SwampNodeFixture;
 
-afterEach(function (): void {
-    RefreshDatabaseState::$migrated = false;
-});
+// The class prepares the migrated in-memory database once per process, before any test's 5 s limit starts (TestCase::setUpBeforeClass).
+// A migrate:fresh in each beforeEach took 1.4 to 3.3 s of that limit on an idle host and failed it under parallel CI load.
+uses(RefreshDatabase::class);
 
 beforeEach(function (): void {
     Queue::fake();
@@ -46,9 +46,14 @@ beforeEach(function (): void {
             DB::purge($name);
         }
         DB::setDefaultConnection($default);
+        // RefreshDatabase's teardown found its default connection outside a transaction, as the test left it, and marked the database
+        // unmigrated. It is as migrated as it was: the next test must not migrate again.
+        RefreshDatabaseState::$migrated = true;
         File::deleteDirectory($root);
     });
-    expect(Artisan::call('migrate:fresh'))->toBe(0);
+    // VACUUM refuses to run inside the test's transaction. The test writes only through its two file connections, so the shared
+    // in-memory database stays as it was migrated.
+    DB::rollBack();
     DB::statement('VACUUM INTO ?', [$database]);
     foreach ($connections as $name) {
         config(["database.connections.{$name}" => [...config("database.connections.{$default}"), 'database' => $database, 'busy_timeout' => 0]]);
