@@ -17,6 +17,8 @@ export PATH="$base/bin:$base:$PATH" LD_LIBRARY_PATH="$base"
 export ORBIT_RUST_VAULT_CLI="$base/bitwarden/node_modules/.bin/bw"
 [[ $("$ORBIT_RUST_VAULT_CLI" --version 2>"$base/bw-version.log") == 2026.6.0 ]]
 export DATA_FOLDER="$base/vault-data" ROCKET_ADDRESS=127.0.0.1 ROCKET_PORT=8222 WEB_VAULT_ENABLED=false SIGNUPS_ALLOWED=true LOG_LEVEL=off
+# The paired suite creates more disposable CLI sessions than the production one-per-minute budget.
+export LOGIN_RATELIMIT_SECONDS=1
 "$base/vaultwarden" >"$base/vaultwarden.log" 2>&1 &
 timeout 20 bash -c 'until curl --noproxy "*" -fs -o /dev/null http://127.0.0.1:8222/alive; do sleep .3; done'
 node "$base/seed.mjs" "$base/credentials.json" >"$base/account.log" 2>&1
