@@ -39,6 +39,8 @@ case $action in
                 echo App\Infrastructure\Engine\GatewayBus::gatewaySeed();
             ' >"$SPIKE_NATS_SEED_FILE"
             export SPIKE_TRACE_FAMILY_INGRESS=1
+            export ORBIT_RUST_BROADCAST_PROJECTOR="$bundle/projector.php" ORBIT_RUST_BROADCAST_PHP="$(command -v php)"
+            php artisan config:cache --no-interaction >"$dir/cache.log" 2>&1
             launch rust-worker env -u ORBIT_RUST_LISTEN_SOCKET "$bundle/rust-gateway" engine:worker
             timeout 12 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
             launch rust env -u APP_KEY -u APP_PREVIOUS_KEYS "$bundle/rust-gateway" serve
@@ -102,6 +104,13 @@ CADDY
         timeout 30 bash -c "until sqlite3 -cmd '.timeout 1000' '$DB_DATABASE' \"select 1 from websocket_runtimes where state='serving' and boot_id is not null\" | grep -qx 1; do sleep .2; done" \
             || { tail -n 8 "$dir"/{reverb,gateway-caddy,fpm-error}.log; exit 1; }
         ;;
-    observe) php "$bundle/probe.php" "$dir" "$backend" "$4" ;;
+    observe)
+        capture="$dir/capture"
+        mkdir "$capture"
+        launch subscriber php -d "curl.cainfo=$dir/ca/root.pem" "$bundle/subscriber.php" \
+            "$capture" https://gateway.orbit 10.232.0.2 10.232.0.2 "$dir/ca/root.pem" --wireguard-only
+        timeout 12 bash -c 'until [[ -f $1/subscribed-private-orbit ]]; do sleep .1; done' _ "$capture"
+        php "$bundle/probe.php" "$dir" "$backend" "$4"
+        ;;
     *) exit 2 ;;
 esac

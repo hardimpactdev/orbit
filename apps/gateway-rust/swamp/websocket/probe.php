@@ -71,6 +71,64 @@ function received(TargetSocket $socket, string $nonce): void
         'Reverb did not deliver the signed fixture event.');
 }
 
+function recordFrames(string $capture, string $command, int $operation): array
+{
+    $deadline = hrtime(true) + 10_000_000_000;
+    do {
+        $activities = [];
+        $operations = [];
+        if (is_file($capture)) {
+            foreach (file($capture, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [] as $line) {
+                $frame = json_decode($line, true);
+                $row = json_decode($frame['data'] ?? '{}', true);
+                if (($frame['channel'] ?? null) !== 'private-orbit') {
+                    continue;
+                }
+                if (str_starts_with($frame['event'], 'activity.') && ($row['data']['command'] ?? null) === $command) {
+                    $activities[$row['id']][] = $row;
+                }
+                if (str_starts_with($frame['event'], 'operation.') && ($row['id'] ?? null) === $operation) {
+                    $operations[] = $row;
+                }
+            }
+        }
+        if (count($activities) === 3 && count(array_filter($activities, static fn (array $events): bool => count($events) >= 2)) === 3
+            && ($operations[array_key_last($operations)]['data']['status'] ?? null) === 'succeeded') {
+            break;
+        }
+        usleep(100_000);
+    } while (hrtime(true) < $deadline);
+
+    check(count($activities) === 3, 'Expected Reverb Activity frames for each HTTP and MCP request.');
+    check(count(array_filter($operations, static fn (array $event): bool => $event['type'] === 'operation.created')) === 1,
+        'Expected one Reverb Operation creation after admission and replay.');
+    check(($operations[array_key_last($operations)]['data']['status'] ?? null) === 'succeeded',
+        'Reverb did not publish the terminal Operation.');
+
+    $activityFrames = [];
+    foreach (array_values($activities) as $index => $events) {
+        check(array_column($events, 'type') === ['activity.created', 'activity.updated'],
+            'Expected one Reverb Activity create and update per request.');
+        foreach ($events as $row) {
+            $row['at'] = '<timestamp>';
+            $row['id'] = $row['data']['id'] = $index + 1;
+            $row['data']['request_id'] = '<request>';
+            $row['data']['occurred_at'] = '<timestamp>';
+            if ($row['data']['duration_ms'] !== null) {
+                $row['data']['duration_ms'] = 1;
+            }
+            $activityFrames[] = $row;
+        }
+    }
+    foreach ($operations as &$row) {
+        $row['at'] = '<timestamp>';
+        $row['id'] = $row['data']['id'] = 1;
+    }
+    unset($row);
+
+    return ['activity' => $activityFrames, 'operation' => $operations];
+}
+
 [$script, $dir, $backend, $operation] = $argv;
 $client = new Client(['base_uri' => 'https://gateway.orbit/api/v1/', 'verify' => "$dir/ca/root.pem",
     'proxy' => '', 'http_errors' => false, 'timeout' => 5, 'headers' => ['Accept' => 'application/json']]);
@@ -168,6 +226,8 @@ check(match ($operation) {
     'app_rotate' => $oldStatus === 401,
     default => $oldStatus === 200,
 }, 'Previously accepted credential has unexpected behavior.');
+$records = recordFrames("$dir/capture/frames.jsonl", $command, $id);
 echo json_encode(['kind' => $kind, 'http' => 202, 'replay' => true, 'mcp_replay' => true, 'terminal' => $terminal['status'],
     'backend' => $terminal['result']['data']['backend'], 'same_runtime' => true,
-    'socket_close' => $closeCode, 'signed_events_delivered' => true, 'revision_delta' => (int) ($operation !== 'sync'), 'old_event_status' => $oldStatus, 'new_event_status' => $newStatus], JSON_THROW_ON_ERROR)."\n";
+    'socket_close' => $closeCode, 'signed_events_delivered' => true, 'revision_delta' => (int) ($operation !== 'sync'), 'old_event_status' => $oldStatus, 'new_event_status' => $newStatus,
+    'records' => $records], JSON_THROW_ON_ERROR)."\n";
