@@ -19,6 +19,7 @@ mod activity_list;
 mod analytics_disable_r2;
 mod broadcast_stage;
 mod ci_runners;
+mod credential_admission;
 mod doctor_role;
 mod engine;
 mod engine_worker;
@@ -720,6 +721,10 @@ fn main() -> ExitCode {
         .with_routing(move |routing, _| {
             if worker {
                 routing.routes(|route| {
+                    route.post(
+                        "/engine/credential-admission/websocket",
+                        families::core_ops::websocket_admission::credential_worker,
+                    );
                     route.post("/engine/event", engine_worker::event);
                     route.post("/engine/receipt", engine_worker::receipt);
                     route.get("/engine/local-plans", engine_worker::local_plans);
@@ -761,7 +766,6 @@ fn main() -> ExitCode {
                 families::core_ops::register_private_routes(routing);
                 families::core_ops::register_analytics_disable(routing);
                 families::core_ops::register_vault(routing);
-                families::core_ops::register_websocket_credential_routes(routing);
                 families::node_tool::register(routing);
                 return;
             }
@@ -818,7 +822,6 @@ fn main() -> ExitCode {
             }
             if private_websocket {
                 families::core_ops::register(routing);
-                families::core_ops::register_websocket_credential_routes(routing);
                 return;
             }
             if private_conn {

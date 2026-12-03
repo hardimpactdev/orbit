@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use App\Models\WebSocketApp;
+use App\Models\Activity;
 use GuzzleHttp\Client;
 use Illuminate\Contracts\Console\Kernel;
 use Pusher\Pusher;
@@ -84,12 +85,14 @@ $socketId = $original->socketId;
 check(signedEvent($client, $before, 'before') === 200, 'Seeded credential was refused before admission.');
 received($original, 'before');
 [$method, $path, $options] = match ($operation) {
-    'sync' => ['POST', 'websocket-sync', []],
+    'sync' => ['POST', 'websocket-sync', ['json' => (object) []]],
     'app_create' => ['POST', 'websocket-apps', ['json' => ['name' => 'added-'.$name]]],
     'app_destroy' => ['DELETE', 'websocket-apps/'.$name, []],
     'app_rotate' => ['POST', 'websocket-apps/'.$name.'/rotate', []],
 };
 $options['headers'] = ['Idempotency-Key' => $name];
+$command = 'websocket:'.str_replace('_', ':', $operation);
+$beforeActivity = Activity::query()->where('command', $command)->count();
 $response = $client->request($method, $path, $options);
 $data = json_decode((string) $response->getBody(), true);
 check($response->getStatusCode() === 202, 'Admission HTTP '.$response->getStatusCode().' '.($data['error']['code'] ?? ''));
@@ -103,6 +106,23 @@ if ($backend === 'rust') {
 $replay = $client->request($method, $path, $options);
 check($replay->getStatusCode() === 202 && (json_decode((string) $replay->getBody(), true)['data']['id'] ?? null) === $id,
     'Replay did not return the same Operation.');
+$arguments = ['Idempotency-Key' => $name] + match ($operation) {
+    'app_create' => ['name' => 'added-'.$name],
+    'app_destroy', 'app_rotate' => ['websocket_app' => $name],
+    default => [],
+};
+$mcp = $client->post('/mcp', ['json' => [
+    'jsonrpc' => '2.0',
+    'id' => 1,
+    'method' => 'tools/call',
+    'params' => ['name' => 'websocket-'.str_replace('_', '-', $operation), 'arguments' => $arguments],
+]]);
+$mcpResult = json_decode((string) $mcp->getBody(), true)['result'] ?? [];
+$mcpPayload = json_decode($mcpResult['content'][0]['text'] ?? '{}', true);
+check($mcp->getStatusCode() === 200 && ! ($mcpResult['isError'] ?? false)
+    && ($mcpPayload['operation']['id'] ?? null) === $id, 'MCP replay did not return the same Operation.');
+check(Activity::query()->where('command', $command)->count() === $beforeActivity + 3,
+    'Expected one command Activity per HTTP and MCP request.');
 $deadline = hrtime(true) + 35_000_000_000;
 do {
     $show = $client->get('operations/'.$id);
@@ -148,6 +168,6 @@ check(match ($operation) {
     'app_rotate' => $oldStatus === 401,
     default => $oldStatus === 200,
 }, 'Previously accepted credential has unexpected behavior.');
-echo json_encode(['kind' => $kind, 'http' => 202, 'replay' => true, 'terminal' => $terminal['status'],
+echo json_encode(['kind' => $kind, 'http' => 202, 'replay' => true, 'mcp_replay' => true, 'terminal' => $terminal['status'],
     'backend' => $terminal['result']['data']['backend'], 'same_runtime' => true,
     'socket_close' => $closeCode, 'signed_events_delivered' => true, 'revision_delta' => (int) ($operation !== 'sync'), 'old_event_status' => $oldStatus, 'new_event_status' => $newStatus], JSON_THROW_ON_ERROR)."\n";

@@ -64,6 +64,7 @@ final readonly class RouteRustFamily
     private const array WEBSOCKET_OPERATIONS = [
         'POST' => [
             'websocket:sync' => ['websocket', 'websocket.sync'],
+            'websocket:app:create' => ['websocket', 'websocket.app_create'],
         ],
         'DELETE' => [
             'websocket:app:destroy' => ['websocket', 'websocket.app_destroy'],
