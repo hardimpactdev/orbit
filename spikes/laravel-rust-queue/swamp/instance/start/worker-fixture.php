@@ -164,7 +164,7 @@ fact($operation->lock_key === null && $operation->status->value === 'failed', 's
 echo json_encode([
     'scope' => 'Rust-worker NATS execution through the kept-fleet boundary',
     'operation_kind' => $operation->kind, 'operation_id' => $operation->id,
-    'terminal_status' => $operation->status->value, 'boundary_code' => $operation->error_code,
+    'terminal_status' => $operation->status->value,
     'durable_orders' => $steps->whereNotNull('first_order_expires_ms')->count(),
     'successful_reads' => $steps->whereNull('first_order_expires_ms')->where('status', 'done')->count(),
     'last_successful_step' => 'remove-asleep-marker',
@@ -172,4 +172,5 @@ echo json_encode([
     'php_restart_changes' => (int) $steps->get('php-unit-0')->output,
     't3_restart_changes' => (int) $steps->get('restart-proxy-t3')->output,
     'production_start_gated' => true, 'fence_released' => true,
+    'boundary_code' => $operation->error_code,
 ], JSON_THROW_ON_ERROR), "\n";
