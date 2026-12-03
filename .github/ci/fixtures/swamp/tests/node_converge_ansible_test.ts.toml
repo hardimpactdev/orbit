@@ -41,11 +41,11 @@ cases = [
   "the executor plan check rejects an invalid plan with its error code without writes",
   "an automatic converge leaves a newer selected CLI to fleet delivery",
   "a hand converge selects the recorded CLI release",
-  "bounded apt downloads cap attempts and async time to the remaining software phase budget",
+  "each apt attempt gets the seconds left before its deadline, and no more attempts than the deadline holds",
   "an interrupted dpkg configuration is recovered before apt runs so the next converge succeeds",
 ]
 file = "swamp/tests/node_converge_ansible_test.ts"
-cost = 200 # ESTIMATE: previous 135s plus 65s for the bounded apt download budget and interrupted dpkg recovery cases (about 31s locally x 2.1).
+cost = 200 # ESTIMATE: previous 135s plus 65s for the apt attempt budget and interrupted dpkg recovery cases (about 40s locally x 2.1, 19 and 20 s each).
 inputs = [
   "apps/gateway/resources/machine-software/core.yaml",
   "bin/swamp-shape-gate",
@@ -59,6 +59,8 @@ inputs = [
   "swamp/ansible/swamp-worker-renewal.yml",
   "swamp/ansible/tasks/node-converge-apt.yml",
   "swamp/ansible/tasks/node-converge-apt-budget.yml",
+  "swamp/ansible/tasks/node-converge-apt-run.yml",
+  "swamp/ansible/tasks/node-converge-apt-attempt.yml",
   "swamp/ansible/tasks/node-converge-apt-config.yml",
   "swamp/ansible/tasks/node-converge-base.yml",
   "swamp/ansible/tasks/node-converge-role.yml",

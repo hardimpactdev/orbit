@@ -1,9 +1,13 @@
 ---
 # Each phase is a separate invocation; input's facts are not an implicit cache for software.
-- name: Record the software phase apt deadline
+# The phase ends at `software_phase_seconds` after this task. Apt work shares two deadlines: retrieval (indexes and downloads) ends
+# early enough that the local unpack and configuration, which a kill would leave half done, always have `apt_install_reserve_seconds`;
+# the install deadline keeps `apt_phase_reserve_seconds` for the rest of the phase.
+- name: Record the software phase apt deadlines
   when: apt_phase_deadline is not defined
   ansible.builtin.set_fact:
     apt_phase_deadline: "{{ now().timestamp() + (software_phase_seconds | int) - (apt_phase_reserve_seconds | int) }}"
+    apt_fetch_deadline: "{{ now().timestamp() + (software_phase_seconds | int) - (apt_phase_reserve_seconds | int) - (apt_install_reserve_seconds | int) }}"
 - name: Read the package platform
   ansible.builtin.setup: { gather_subset: [min], filter: [ansible_distribution_release] }
 - name: Select only admitted software and manager prerequisites

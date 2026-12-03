@@ -26,12 +26,16 @@
       APT::Get::List-Cleanup "false";
       APT::Update::Error-Mode "any";
       DPkg::Lock::Timeout "300";
+      Acquire::http::Timeout "30";
+      Acquire::https::Timeout "30";
     owner: root
     group: root
     mode: "0644"
+# A fetch that stalls fails on the idle timeouts above (apt gives up on a connection that sends nothing for 30 s), so the retrieval
+# calls need no wall-clock cap shorter than the phase: they run for as long as they make progress (node-converge-apt-run.yml).
 # The snapshot service answers 503 now and then, and the error mode makes one failed index fatal: the module tries again.
-# The read runs as an async job capped at `apt_call_seconds` and the remaining phase budget, which the Node enforces: when a
-# hung fetch passes its bound, the Node kills it and its apt children without touching dpkg. The phase's own `timeout` ends
+# The read runs as an async job bounded by the time left for retrieval, which the Node enforces: when it passes that bound, the Node
+# kills it and its apt children. It runs no dpkg, so the job's process group is all there is to kill. The phase's own `timeout` ends
 # only Ansible on the controller and leaves remote apt running. A killed read fails the phase with its own error.
 - name: Compute the budget for reading the package indexes
   ansible.builtin.import_tasks: node-converge-apt-budget.yml

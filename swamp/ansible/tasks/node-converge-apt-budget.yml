@@ -1,17 +1,15 @@
 ---
-# Compute how many seconds this bounded apt retrieval call may run without crossing `apt_phase_deadline`, leaving room for async polling.
-- name: Record the software phase apt deadline if absent
-  when: apt_phase_deadline is not defined
+# The seconds the package index read (the apt module, as an async job) may run: what is left before `apt_fetch_deadline`, less the
+# polling interval. The read gets all of it: a fetch that makes progress is not cut, and one that stalls fails on apt's idle timeouts
+# (node-converge-apt-config.yml) long before. The commands that hold dpkg run in their own unit instead (node-converge-apt-run.yml).
+- name: Compute the remaining index read budget
   ansible.builtin.set_fact:
-    apt_phase_deadline: "{{ now().timestamp() + (software_phase_seconds | int) - (apt_phase_reserve_seconds | int) }}"
-- name: Compute the remaining apt call budget
-  ansible.builtin.set_fact:
-    apt_call_budget: >-
-      {{ [apt_call_seconds | int, ((apt_phase_deadline | float) - now().timestamp() - (apt_poll_seconds | int)) | int] | min }}
-- name: Require remaining software phase budget before starting apt
+    apt_call_budget: "{{ ((apt_fetch_deadline | float) - now().timestamp() - (apt_poll_seconds | int)) | int }}"
+- name: Require remaining software phase budget before reading the indexes
   ansible.builtin.assert:
-    that: apt_call_budget | int > 0
+    that: (apt_call_budget | int) >= (apt_min_call_seconds | int)
     fail_msg: >-
-      Software phase apt budget exhausted ({{ ((apt_phase_deadline | float) - now().timestamp()) | round(1) }} s left before the
-      {{ software_phase_seconds }} s phase bound with {{ apt_phase_reserve_seconds }} s reserve).
+      Software phase apt budget exhausted ({{ apt_call_budget }} s left before the retrieval deadline, {{ apt_min_call_seconds }} s
+      needed; the {{ software_phase_seconds }} s phase keeps {{ apt_phase_reserve_seconds }} s for its other work and
+      {{ apt_install_reserve_seconds }} s for unpacking and configuring packages).
     quiet: true

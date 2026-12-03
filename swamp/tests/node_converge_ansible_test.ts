@@ -885,135 +885,117 @@ for (const automatic of [true, false]) {
     });
 }
 
-Deno.test("bounded apt downloads cap attempts and async time to the remaining software phase budget", async () => {
+/** Stand-ins for `systemd-run` and `systemctl` beside a test's fake apt-get and dpkg. `systemd-run` records its unit's bound and runs the command after `--`,
+ * or only records it when `UNIT_FAILS` is set; `systemctl` records the call and finds no unit. They write `units.log`, which keeps `calls.log` the commands'. */
+async function fakeUnits(folder: string, bin: string) {
+    await Deno.writeTextFile(`${bin}/systemd-run`, `#!/usr/bin/env python3
+import os, sys
+args = sys.argv[1:]
+env = dict(os.environ)
+runtime = unit = None
+i = 0
+while i < len(args) and args[i] != "--":
+    if args[i] == "--unit":
+        i += 1
+        unit = args[i]
+    elif args[i].startswith("--property=RuntimeMaxSec="):
+        runtime = args[i].split("=", 2)[2]
+    elif args[i].startswith("--setenv="):
+        key, value = args[i][len("--setenv="):].split("=", 1)
+        env[key] = value
+    i += 1
+command = args[i + 1:]
+with open(${JSON.stringify(`${folder}/units.log`)}, "a") as log:
+    log.write(f"{env.get('CASE_ID', '')}|{unit}|{runtime}|{' '.join(command)}\\n")
+if env.get("UNIT_FAILS") == "1":
+    sys.stderr.write("Job for unit failed: timeout\\n")
+    sys.exit(1)
+os.execvpe(command[0], command, env)
+`);
+    await Deno.chmod(`${bin}/systemd-run`, 0o755);
+    await Deno.writeTextFile(`${bin}/systemctl`, `#!/bin/sh\necho "systemctl $*" >> '${folder}/systemctl.log'\nexit 5\n`);
+    await Deno.chmod(`${bin}/systemctl`, 0o755);
+}
+/** Points every static import and include of a task tree at its shipped file, so a play can run from a temp folder. */
+function rewriteTaskFiles(node: unknown): unknown {
+    if (Array.isArray(node)) return node.map(rewriteTaskFiles);
+    if (node === null || typeof node !== "object") return node;
+    const record = { ...(node as Record<string, unknown>) };
+    for (const key of ["ansible.builtin.import_tasks", "ansible.builtin.include_tasks"]) {
+        if (typeof record[key] === "string") record[key] = taskPath((record[key] as string).replace(/\.yml$/, ""));
+    }
+    for (const key of ["block", "rescue", "always"]) {
+        if (key in record) record[key] = rewriteTaskFiles(record[key]);
+    }
+    return record;
+}
+
+Deno.test("each apt attempt gets the seconds left before its deadline, and no more attempts than the deadline holds", async () => {
     const folder = await Deno.makeTempDir();
     try {
         const bin = `${folder}/bin`;
-        const calls = `${folder}/calls.log`;
         await Deno.mkdir(bin);
-        await Deno.writeTextFile(`${bin}/apt-get`, `#!/bin/sh
-echo "$CASE_ID:$*" >> '${calls}'
-exit 100
-`);
-        await Deno.chmod(`${bin}/apt-get`, 0o755);
-
+        await fakeUnits(folder, bin);
         const playVars = (await targetPlay()).vars as Record<string, unknown>;
         const aptTasks = parse(await Deno.readTextFile(taskPath("node-converge-apt"))) as Array<Record<string, unknown>>;
         const installBlock = aptTasks.find((task) => task.name === "Install what misses its pin")!.block as Array<Record<string, unknown>>;
         const ubuntuBlock = installBlock.find((task) => task.name === "Download and install the Ubuntu packages")!;
         const debBlock = installBlock.find((task) => task.name === "Download and install the packages that come as files")!;
-
-        // Rewrite relative static imports to their shipped files so the play runs from a temp folder.
-        const rewriteImports = (node: unknown): unknown => {
-            if (Array.isArray(node)) return node.map(rewriteImports);
-            if (node === null || typeof node !== "object") return node;
-            const record = { ...(node as Record<string, unknown>) };
-            if (typeof record["ansible.builtin.import_tasks"] === "string") {
-                const name = (record["ansible.builtin.import_tasks"] as string).replace(/\.yml$/, "");
-                record["ansible.builtin.import_tasks"] = taskPath(name);
-            }
-            for (const key of ["block", "rescue", "always"]) {
-                if (key in record) record[key] = rewriteImports(record[key]);
-            }
-            return record;
-        };
-
-        const runCases = async (label: string, block: Record<string, unknown>, downloadTask: string) => {
-            const started = Date.now() / 1000;
-            const cases = [
-                { id: "full", remaining: 800, delay: 1 },
-                { id: "partial_no_retry", remaining: 240, delay: 60 },
-                { id: "partial_clamped", remaining: 120, delay: 60 },
-                { id: "exhausted", remaining: 0, delay: 60 },
-            ];
+        const cases = [
+            // Seconds left to the fetch deadline, the delay between attempts, and the attempts and failing task that follow.
+            { id: "full", remaining: 800, delay: 1, attempts: 3, failed: "Require the apt command to have succeeded" },
+            { id: "no_retry", remaining: 100, delay: 60, attempts: 1, failed: "Require the apt command to have succeeded" },
+            { id: "last_fit", remaining: 70, delay: 30, attempts: 1, failed: "Require the apt command to have succeeded" },
+            { id: "exhausted", remaining: 40, delay: 1, attempts: 0, failed: "Require time for the first attempt" },
+        ];
+        for (const [label, block] of [["ubuntu", ubuntuBlock], ["deb", debBlock]] as const) {
+            await Deno.writeTextFile(`${folder}/units.log`, "");
             const plays = cases.map((item) => ({
-                name: `${label} ${item.id}`,
-                hosts: "localhost",
-                connection: "local",
-                gather_facts: false,
+                name: `${label} ${item.id}`, hosts: "localhost", connection: "local", gather_facts: false,
                 vars: {
-                    software_phase_seconds: playVars.software_phase_seconds,
-                    apt_phase_reserve_seconds: playVars.apt_phase_reserve_seconds,
-                    apt_retries: playVars.apt_retries,
-                    apt_call_seconds: playVars.apt_call_seconds,
+                    software_phase_seconds: playVars.software_phase_seconds, apt_phase_reserve_seconds: playVars.apt_phase_reserve_seconds,
+                    apt_install_reserve_seconds: playVars.apt_install_reserve_seconds, apt_stop_grace_seconds: playVars.apt_stop_grace_seconds,
+                    apt_min_call_seconds: playVars.apt_min_call_seconds, apt_retries: playVars.apt_retries, apt_unit: playVars.apt_unit,
                     apt_delay: item.delay,
-                    apt_poll_seconds: 1,
-                    apt_environment: { PATH: `${bin}:${Deno.env.get("PATH")}`, DEBIAN_FRONTEND: "noninteractive", NEEDRESTART_MODE: "l", CASE_ID: item.id },
-                    ubuntu_missing: ["git=1:2.43.0-1"],
-                    snapshot_missing: [],
-                    deb_missing: [{ name: "caddy", path: `${folder}/caddy.deb` }],
+                    apt_environment: { PATH: `${bin}:${Deno.env.get("PATH")}`, CASE_ID: item.id, UNIT_FAILS: "1" },
+                    ubuntu_missing: ["git=1:2.43.0-1"], snapshot_missing: [], deb_missing: [{ name: "caddy", path: `${folder}/caddy.deb` }],
                 },
                 tasks: [
-                    {
-                        name: `Pin ${label} ${item.id} deadline`,
-                        "ansible.builtin.set_fact": { apt_phase_deadline: `{{ now().timestamp() + ${item.remaining} }}` },
-                    },
-                    {
-                        name: `Run ${label} ${item.id}`,
-                        block: [rewriteImports(block)],
-                        rescue: [
-                            {
-                                name: `Record ${label} ${item.id}`,
-                                "ansible.builtin.copy": {
-                                    dest: `${folder}/${label}-${item.id}.json`,
-                                    content: "{{ {'budget': apt_call_budget | default(none), 'failed_task': ansible_failed_task.name} | to_json }}",
-                                    mode: "0600",
-                                },
-                            },
-                        ],
-                    },
+                    { name: "Pin the deadlines", "ansible.builtin.set_fact": { apt_fetch_deadline: `{{ now().timestamp() + ${item.remaining} }}` } },
+                    { name: `Run ${item.id}`, block: [rewriteTaskFiles(block)], rescue: [{
+                        name: `Record ${item.id}`,
+                        "ansible.builtin.copy": { dest: `${folder}/${label}-${item.id}.json`, content: "{{ {'failed_task': ansible_failed_task.name} | to_json }}", mode: "0600" },
+                    }] },
                 ],
             }));
-            await Deno.writeTextFile(calls, "");
-            const playPath = `${folder}/${label}.json`;
-            await Deno.writeTextFile(playPath, JSON.stringify(plays));
-            const result = await new Deno.Command("ansible-playbook", {
-                args: ["-i", "localhost,", playPath],
-                env: { ANSIBLE_NOCOLOR: "1", ANSIBLE_STDOUT_CALLBACK: "default", PATH: `${bin}:${Deno.env.get("PATH")}` },
-                stdout: "piped",
-                stderr: "piped",
-            }).output();
+            await Deno.writeTextFile(`${folder}/${label}.json`, JSON.stringify(plays));
+            const started = Date.now() / 1000;
+            const result = await new Deno.Command("ansible-playbook", { args: ["-i", "localhost,", `${folder}/${label}.json`],
+                env: { ANSIBLE_NOCOLOR: "1", ANSIBLE_STDOUT_CALLBACK: "default", PATH: `${bin}:${Deno.env.get("PATH")}` }, stdout: "piped", stderr: "piped" }).output();
             const output = new TextDecoder().decode(result.stdout) + new TextDecoder().decode(result.stderr);
             assertEquals(result.code, 0, output);
-            const allLines = (await Deno.readTextFile(calls)).trim().split("\n").filter(Boolean);
-            const linesOf = (id: string) => allLines.filter((line) => line.startsWith(`${id}:`)).map((line) => line.slice(id.length + 1));
-            const recordOf = async (id: string) => JSON.parse(await Deno.readTextFile(`${folder}/${label}-${id}.json`)) as { budget: number | null; failed_task: string };
-            const elapsed = Date.now() / 1000 - started;
-
-            // 1. Full remaining budget (800 s): Ansible 2.20.11 runs apt_retries + 1 = 3 attempts (not 4), never reaching --no-download.
-            const fullLines = linesOf("full");
-            const fullRec = await recordOf("full");
-            assertEquals(fullLines.length, 3, `${label} full budget attempts`);
-            assertEquals(fullLines.every((line) => line.includes("--download-only")), true, `${label} only download-only ran`);
-            assertEquals(fullRec.budget, 200, `${label} full budget capped at apt_call_seconds`);
-            assertEquals(fullRec.failed_task, downloadTask, `${label} full budget failed task`);
-
-            // 2. Partially consumed budget (> 200 s left, but < delay(30) + call(200) + poll(1)): stops after 1 attempt without sleeping 30 s.
-            const noRetryLines = linesOf("partial_no_retry");
-            const noRetryRec = await recordOf("partial_no_retry");
-            assertEquals(noRetryLines.length, 1, `${label} partial budget stops before retry`);
-            assertEquals(noRetryRec.budget, 200, `${label} partial budget uses apt_call_seconds`);
-            assertEquals(noRetryRec.failed_task, downloadTask);
-
-            // 3. Partially consumed budget (< 200 s left): async call budget clamps below apt_call_seconds and stops after 1 attempt.
-            const clampedLines = linesOf("partial_clamped");
-            const clampedRec = await recordOf("partial_clamped");
-            assertEquals(clampedLines.length, 1, `${label} clamped budget runs 1 attempt`);
-            assertEquals((clampedRec.budget as number) > 0 && (clampedRec.budget as number) < 120, true, `${label} budget clamped: ${clampedRec.budget}`);
-            assertEquals(clampedRec.failed_task, downloadTask);
-
-            // 4. Exhausted budget: fails before starting apt-get at all.
-            const exhaustedLines = linesOf("exhausted");
-            const exhaustedRec = await recordOf("exhausted");
-            assertEquals(exhaustedLines.length, 0, `${label} exhausted budget starts no apt-get`);
-            assertEquals(exhaustedRec.failed_task, "Require remaining software phase budget before starting apt");
-
-            // Neither partial-budget case slept the 60 s retry delay.
-            assertEquals(elapsed < 50, true, `${label} did not sleep apt_delay (${elapsed}s)`);
-        };
-
-        await runCases("ubuntu", ubuntuBlock, "Download the Ubuntu packages");
-        await runCases("deb", debBlock, "Download the dependencies of the file packages");
+            const lines = (await Deno.readTextFile(`${folder}/units.log`)).trim().split("\n").filter(Boolean).map((line) => line.split("|"));
+            for (const item of cases) {
+                const units = lines.filter((line) => line[0] === item.id);
+                assertEquals(units.length, item.attempts, `${label} ${item.id} attempts`);
+                // Every attempt runs the download in the one unit, bounded by the seconds left less the stop grace: never more than what the
+                // deadline holds, and each shorter than the last by the time the earlier attempts and their delays took.
+                const budgets = units.map((line) => Number(line[2]));
+                for (const [index, budget] of budgets.entries()) {
+                    assertEquals(units[index][1], playVars.apt_unit);
+                    assertEquals(units[index][3].includes("--download-only"), true);
+                    assertEquals(budget <= item.remaining - (playVars.apt_stop_grace_seconds as number), true, `${label} ${item.id} budget ${budget}`);
+                    assertEquals(budget >= (playVars.apt_min_call_seconds as number), true, `${label} ${item.id} budget ${budget}`);
+                    if (index > 0) assertEquals(budget <= budgets[index - 1] - item.delay, true, `${label} ${item.id} budgets ${budgets}`);
+                }
+                if (item.id === "full") assertEquals(budgets[0] > 700, true, `a call that progresses gets the time left, not 200 s: ${budgets[0]}`);
+                const failed = JSON.parse(await Deno.readTextFile(`${folder}/${label}-${item.id}.json`)) as { failed_task: string };
+                assertEquals(failed.failed_task, item.failed, `${label} ${item.id}`);
+            }
+            // A unit an earlier run left behind is ended before each attempt, and the only waits are the 1 s delays of the full case.
+            assertEquals((await Deno.readTextFile(`${folder}/systemctl.log`)).includes(`systemctl stop ${playVars.apt_unit}.service`), true);
+            assertEquals(Date.now() / 1000 - started < 60, true, "the cases that do not retry slept no delay");
+        }
     } finally { await Deno.remove(folder, { recursive: true }); }
 });
 
@@ -1027,6 +1009,7 @@ Deno.test("an interrupted dpkg configuration is recovered before apt runs so the
         await Deno.mkdir(bin);
         await Deno.mkdir(updatesDir);
         await Deno.writeTextFile(stateFile, JSON.stringify({ status: "clean", installed: [] }));
+        await fakeUnits(folder, bin);
 
         // Stateful fake dpkg: supports --audit and --force-confdef --force-confold --configure -a.
         await Deno.writeTextFile(`${bin}/dpkg`, `#!/usr/bin/env python3
@@ -1111,20 +1094,6 @@ sys.exit(2)
         const ubuntuBlock = installBlock.find((task) => task.name === "Download and install the Ubuntu packages")!;
         const debBlock = installBlock.find((task) => task.name === "Download and install the packages that come as files")!;
 
-        const rewriteImports = (node: unknown): unknown => {
-            if (Array.isArray(node)) return node.map(rewriteImports);
-            if (node === null || typeof node !== "object") return node;
-            const record = { ...(node as Record<string, unknown>) };
-            if (typeof record["ansible.builtin.import_tasks"] === "string") {
-                const name = (record["ansible.builtin.import_tasks"] as string).replace(/\.yml$/, "");
-                record["ansible.builtin.import_tasks"] = taskPath(name);
-            }
-            for (const key of ["block", "rescue", "always"]) {
-                if (key in record) record[key] = rewriteImports(record[key]);
-            }
-            return record;
-        };
-
         const runConverge = async (tasks: unknown[], envExtra: Record<string, string> = {}, extraVars: Record<string, unknown> = {}) => {
             await Deno.writeTextFile(callsFile, "");
             const playPath = `${folder}/play.json`;
@@ -1135,8 +1104,11 @@ sys.exit(2)
                 vars: {
                     software_phase_seconds: playVars.software_phase_seconds,
                     apt_phase_reserve_seconds: playVars.apt_phase_reserve_seconds,
+                    apt_install_reserve_seconds: playVars.apt_install_reserve_seconds,
+                    apt_stop_grace_seconds: playVars.apt_stop_grace_seconds,
+                    apt_min_call_seconds: playVars.apt_min_call_seconds,
+                    apt_unit: playVars.apt_unit,
                     apt_retries: playVars.apt_retries,
-                    apt_call_seconds: playVars.apt_call_seconds,
                     apt_delay: 1,
                     apt_poll_seconds: 1,
                     dpkg_updates_directory: updatesDir,
@@ -1147,7 +1119,7 @@ sys.exit(2)
                     deb_missing: [{ name: "caddy", path: `${folder}/caddy.deb` }],
                     ...extraVars,
                 },
-                tasks: rewriteImports(tasks),
+                tasks: [{ name: "Pin the deadlines", "ansible.builtin.set_fact": { apt_phase_deadline: "{{ now().timestamp() + 800 }}", apt_fetch_deadline: "{{ now().timestamp() + 560 }}" } }, ...(rewriteTaskFiles(tasks) as unknown[])],
             }]));
             const result = await new Deno.Command("ansible-playbook", {
                 args: ["-i", "localhost,", playPath],
@@ -1190,7 +1162,7 @@ sys.exit(2)
         await Deno.writeTextFile(stateFile, JSON.stringify({ status: "unpacked-missing-dep", installed: [] }));
         const broken = await runConverge(recoveryTasks);
         assertEquals(broken.code, 0, broken.output);
-        assertEquals(broken.state.status, "clean");
+        assertEquals(broken.state.status, "clean", broken.output + JSON.stringify(broken.calls));
         assertEquals(broken.calls, [
             "dpkg --audit",
             "dpkg --force-confdef --force-confold --configure -a",

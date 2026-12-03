@@ -209,9 +209,10 @@ To avoid extra SSH round trips, phases batch read-only checks into a single call
 - `software` reads all package holds in one `dpkg --get-selections` call.
 - `software` reads the Ubuntu snapshot directly over HTTPS, through no package cache.
 - `software` recovers an interrupted dpkg transaction before checking or installing packages.
-- Apt index reads and `--download-only` fetches run as async jobs capped at 200 s and the remaining 900 s phase budget.
-- Failed downloads wait 30 s and retry up to twice only while another attempt fits the budget.
-- Package unpack and configuration run locally with `--no-download`, outside the retrieval timeout.
+- Every `apt-get` and `dpkg` call of `software` that takes the dpkg lock runs as a systemd service of its own, which the Node stops whole at its bound, dpkg and the children it left the session with included.
+- A fetch or install gets the seconds left before its deadline, not a fixed cap. Retrieval ends 240 s before the phase's usable time so that unpacking and configuring packages always have it; apt's 30 s idle timeouts end a fetch that stalls.
+- A failed download waits 30 s and retries up to twice, and a retry starts only when its wait and 30 s of work still fit before the deadline.
+- Package unpack and configuration run locally with `--no-download`, after the download.
 - `network` uses `tasks/managed-files-check.yml` to compare file types, modes, ownership, and SHA-256 digests in one read per file group.
 - `check` uses `tasks/check-read.yml` to batch file stats, `systemctl is-active` checks, and version commands (`dpkg-query`, JS, browser, Deno) into one call per section.
 

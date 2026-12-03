@@ -298,6 +298,8 @@ additionalFiles:
   - ansible/shape-gate-requirements.txt
   - ansible/tasks/node-converge-apt.yml
   - ansible/tasks/node-converge-apt-budget.yml
+  - ansible/tasks/node-converge-apt-run.yml
+  - ansible/tasks/node-converge-apt-attempt.yml
   - ansible/tasks/node-converge-apt-config.yml
   - ansible/tasks/node-converge-javascript.yml
   - ansible/tasks/node-converge-deno.yml
