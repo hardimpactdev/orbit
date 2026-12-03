@@ -100,7 +100,9 @@ it('destroys only a child while its parent is in backlog', function (): void {
     expect($this->parent->fresh())->not->toBeNull()->and(Task::query()->find($this->child->id))->toBeNull();
 });
 
-it('cancels the child alone without requiring parent operation admission', function (): void {
+it('cancels the child in PHP without requiring parent operation admission', function (): void {
+    config(['orbit.rust_families' => 'tasks', 'orbit.rust_socket' => '/test/backend.sock']);
+
     $this->postJson('/api/v1/tasks/'.$this->child->id.'/cancel')->assertOk()->assertJsonPath('data.status', 'cancelled');
     expect($this->parent->fresh()->status)->toBe(TaskGroupStatus::Backlog)->and(Operation::query()->count())->toBe(0);
 });

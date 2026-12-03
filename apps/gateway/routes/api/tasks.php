@@ -60,8 +60,8 @@ Route::middleware([
             ->whereNumber('task')->name('task:comment:list');
         Route::post('proof/run', [ProofRunsController::class, 'store'])->middleware(RouteRustFamily::class.':proof')->name('proof:run');
         Route::post('proof/verify', [ProofRunsController::class, 'verify'])->middleware(RouteRustFamily::class.':proof')->name('proof');
-        Route::post('proof/pool/drain', [ProofPoolController::class, 'drain'])->middleware(RouteRustFamily::class.':proof')->name('proof:pool:drain');
-        Route::post('proof/pool/resume', [ProofPoolController::class, 'resume'])->middleware(RouteRustFamily::class.':proof')->name('proof:pool:resume');
+        Route::post('proof/pool/drain', [ProofPoolController::class, 'drain'])->name('proof:pool:drain');
+        Route::post('proof/pool/resume', [ProofPoolController::class, 'resume'])->name('proof:pool:resume');
 
         Route::post('tasks/{task}/sync', [TaskGroupsController::class, 'sync'])
             ->whereNumber('task')->middleware(RequireTaskLevel::class.':parent')->name('task:sync');
@@ -80,8 +80,7 @@ Route::middleware([
         Route::post('tasks/{task}/start', [TaskGroupsController::class, 'provision'])
             ->whereNumber('task')->middleware(RequireTaskLevel::class.':parent')->name('task:start');
         Route::post('tasks/{task}/cancel', [TaskGroupsController::class, 'cancel'])
-            ->whereNumber('task')
-            ->middleware(RouteRustFamily::class.':tasks')->name('task:cancel');
+            ->whereNumber('task')->name('task:cancel');
         Route::post('tasks/{task}/complete', [TaskGroupsController::class, 'complete'])
             ->whereNumber('task')
             ->middleware(RequireTaskLevel::class.':parent')->name('task:complete');
