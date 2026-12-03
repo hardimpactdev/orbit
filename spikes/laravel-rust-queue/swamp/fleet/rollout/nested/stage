@@ -231,6 +231,7 @@ done
 # no rules for internal D-Bus mediation. Keep ordinary D-Bus policy active.
 install -d -m 0755 "$1/etc/dbus-1"
 printf '%s\n' '<busconfig><apparmor mode="disabled"/></busconfig>' >"$1/etc/dbus-1/system-local.conf"
+chmod 0644 "$1/etc/dbus-1/system-local.conf"
 BUS_ACCOUNTS
         fi
         sudo -n install -d -m 0755 "$root/usr/local" "$root/usr/local/bin"
@@ -271,8 +272,7 @@ UNIT
         done
         incus exec "$name" -- systemctl is-active --quiet orbit-agent.service
         if [[ $scenario == conn_server_rollout ]]; then
-            incus exec "$name" -- systemctl start dbus.service
-            if ! incus exec "$name" -- busctl --timeout=3 call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+            if ! incus exec "$name" -- systemctl start dbus.service || ! incus exec "$name" -- busctl --timeout=3 call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
                 org.freedesktop.systemd1.Manager GetUnit s orbit-agent.service >/dev/null; then
                 incus exec "$name" -- journalctl -u dbus.service --no-pager -o cat -n 20 >&2
                 return 1
