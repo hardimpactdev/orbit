@@ -1,6 +1,7 @@
 pub mod analytics_admission;
 pub(crate) mod analytics_http;
 pub(crate) mod analytics_update;
+pub(crate) mod metrics_admission;
 pub(crate) mod metrics_credential_admission;
 mod metrics_credentials_http;
 mod metrics_credentials_reset;
@@ -8,6 +9,7 @@ mod metrics_credentials_worker;
 mod metrics_disable;
 mod metrics_enable;
 pub(crate) mod metrics_exporter;
+pub(crate) mod metrics_http;
 pub(crate) mod metrics_packages;
 pub(crate) mod process_control;
 mod process_lifecycle;
@@ -49,6 +51,7 @@ pub(crate) fn register(routing: &mut Routing) {
             firewall_remove::remove,
         );
         route.get("/v1/firewall-rules", firewall_list::list);
+        route.post("/v1/metrics", metrics_http::enable);
         route.post(
             "/v1/metrics/credentials/reset",
             metrics_credentials_http::reset,

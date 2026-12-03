@@ -2,7 +2,9 @@
 
 declare(strict_types=1);
 
+use App\Domain\Operations\OperationBroadcaster;
 use App\Http\Middleware\RouteRustFamily;
+use App\Models\Operation;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
 
@@ -93,3 +95,25 @@ it('forwards Analytics disable only for the selected operation', function (): vo
     config(['orbit.rust_excluded_operations' => 'analytics.disable']);
     expect(RouteRustFamily::publicBackend($request))->toBeNull();
 });
+
+it('forwards Metrics enable only for the selected operation', function (): void {
+    config([
+        'orbit.rust_families' => 'metrics',
+        'orbit.rust_socket' => '/test/backend.sock',
+    ]);
+    $route = Route::getRoutes()->getByName('metrics:enable');
+    $request = Request::create('/api/v1/metrics', 'POST');
+    $request->setRouteResolver(static fn () => $route);
+
+    expect(RouteRustFamily::publicBackend($request))->toBe(['family' => 'metrics', 'socket' => '/test/backend.sock']);
+    config(['orbit.rust_excluded_operations' => 'metrics.enable']);
+    expect(RouteRustFamily::publicBackend($request))->toBeNull();
+});
+
+it('stages Rust-owned Metrics and Analytics progress through the shared broadcast outbox', function (string $kind): void {
+    config(['orbit.rust_direct_broadcast' => true]);
+    $operation = new Operation(['kind' => $kind, 'state' => ['engine' => ['owner' => 'rust']]]);
+    expect(OperationBroadcaster::stagesProgressInTransaction($operation))->toBeTrue();
+    $native = new Operation(['kind' => $kind, 'state' => []]);
+    expect(OperationBroadcaster::stagesProgressInTransaction($native))->toBeFalse();
+})->with(['metrics.enable', 'metrics.disable', 'metrics.exporter_enable', 'metrics.exporter_disable', 'analytics.enable', 'analytics.disable']);

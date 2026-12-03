@@ -23,6 +23,8 @@ final class RoleAssignmentException extends DomainException implements RendersAp
     #[\Override]
     public function render(Request $request): JsonResponse
     {
+        $request->attributes->set('orbit.error_code', $this->apiErrorCode());
+
         return ApiErrorResponse::make($request, $this->apiErrorCode(), $this->getMessage(), [], GatewayExceptionStatus::for($this));
     }
 }

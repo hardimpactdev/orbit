@@ -292,7 +292,7 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
     let public_analytics_metrics = (request.method() == laravel::axum::http::Method::POST
         && matches!(
             path,
-            "/api/v1/metrics/credentials/reset" | "/api/v1/analytics/update"
+            "/api/v1/metrics" | "/api/v1/metrics/credentials/reset" | "/api/v1/analytics/update"
         ))
         || (matches!(
             *request.method(),

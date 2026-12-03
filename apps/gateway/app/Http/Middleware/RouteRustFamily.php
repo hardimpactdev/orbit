@@ -98,6 +98,7 @@ final readonly class RouteRustFamily
 
     private const array METRICS_OPERATIONS = [
         'POST' => [
+            'metrics:enable' => ['metrics', 'metrics.enable'],
             'metrics:credentials:reset' => ['metrics', 'metrics.credentials_reset'],
         ],
     ];
