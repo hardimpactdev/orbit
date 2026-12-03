@@ -82,7 +82,7 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
         $cancellation = app(NativeRunCancellation::class);
         OperationRunBudgets::duringTick(function () use ($kinds, $step, $expire, $cancellation, $started, $health, &$operations): void {
             $forward = [];
-            foreach (self::open($kinds)->lazyById() as $operation) {
+            foreach (self::open([...$kinds, RetiredOperationSettlement::Restart])->lazyById() as $operation) {
                 $operations++;
                 if (RustLocalOperation::owns($operation)) {
                     app(RustLocalOperation::class)->recover($operation);
@@ -107,7 +107,7 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
             }
         });
         $expire->releaseStaleHolds();
-        // An Operation of a kind that left the registry is read by nothing above; it ends on a cancel request or at its budget.
+        // Retired Operations without a live restart run end on a cancel request or at their budget.
         try {
             app(RetiredOperationSettlement::class)->sweep();
         } catch (Throwable $exception) {
@@ -151,7 +151,7 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
     public function settleOne(int $operationId, SwampCommandStep $step, ExpireOperationAction $expire): void
     {
         $kinds = array_keys(app(DirectOperation::class)->definitions());
-        $operation = $kinds === [] ? null : self::open($kinds, includeReleasedTimeouts: true)->whereKey($operationId)->first();
+        $operation = $kinds === [] ? null : self::open([...$kinds, RetiredOperationSettlement::Restart], includeReleasedTimeouts: true)->whereKey($operationId)->first();
         if (! $operation instanceof Operation || RustLocalOperation::owns($operation)) {
             return;
         }
@@ -174,15 +174,24 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
      */
     private function settle(Operation $operation, SwampCommandStep $step, ExpireOperationAction $expire, OperationReconcileHealth $health): Operation
     {
-        if (app(DirectOperation::class)->definition($operation) === null) {
-            return $operation;
-        }
         $completedAt = null;
         $settled = true;
         $onTerminal = static function (CarbonImmutable $at) use (&$completedAt): void {
             $completedAt = $at;
         };
         try {
+            if (! $operation->status->terminal() && ($run = RetiredOperationSettlement::restartRun($operation)) !== null) {
+                if ($operation->cancel_requested_at !== null || OperationRunBudgets::deadline($operation)?->isPast()) {
+                    app(NativeRunCancellation::class)->request($operation, reconcile: false);
+                }
+                $history = $step->boundHistory($operation, $run, 'operation-conn-environment-restart');
+                $status = is_string($history['status'] ?? null) ? OperationStatus::tryFrom($history['status']) : null;
+
+                return app(RetiredOperationSettlement::class)->settle($operation, $status);
+            }
+            if (app(DirectOperation::class)->definition($operation) === null) {
+                return $operation;
+            }
             if (InstanceMigrateProjection::unsettled($operation)) {
                 app(InstanceMigrateProjection::class)->rememberSettlementLimit($operation);
             }

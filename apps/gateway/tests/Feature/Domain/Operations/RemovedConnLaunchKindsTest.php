@@ -25,8 +25,7 @@ uses(LazilyRefreshDatabase::class);
 
 /*
  * Durable Conn launches and the T3 restart left the registry. Their old Operations stay in the database as history: lists and shows
- * render them under their recorded kind, and the reconcile pass ends an open one by its cancel request or its budget, as for every
- * retired kind (docs/reference/old-paths.md).
+ * render them under their recorded kind. An open restart with a bound run still follows its native terminal result.
  */
 const REMOVED_CONN_KINDS = ['conn.launch' => 'conn_profile', 'conn.launch_inspect' => 'instance', 'conn.launch_dispatch' => 'instance',
     'conn.environment_restart' => 'instance'];
@@ -84,7 +83,8 @@ it('leaves a finished Operation of a removed kind as it is on a reconcile pass',
 it('ends an open Operation of a removed kind at its budget on a reconcile pass, and frees its target', function (string $kind): void {
     $young = removedConnOperation($kind, OperationStatus::Running, minutes: 5);
     $young->forceFill(['target_id' => 10, 'lock_key' => REMOVED_CONN_KINDS[$kind].':10'])->save();
-    $stale = removedConnOperation($kind, OperationStatus::Running, minutes: 31, state: ['swamp_run_id' => 'ea55ab37-bcbe-4459-81dc-cbb397e7d870'], attempts: 1);
+    $stale = removedConnOperation($kind, OperationStatus::Running, minutes: 31,
+        state: $kind === 'conn.environment_restart' ? [] : ['swamp_run_id' => 'ea55ab37-bcbe-4459-81dc-cbb397e7d870'], attempts: 1);
 
     app()->call([new ReconcileSwampOperations, 'handle']);
 

@@ -184,7 +184,7 @@ When the `websocket` role is active, subscribe to `private-operation.{id}` (auth
 
 ## Cancel an operation
 
-`POST /api/v1/operations/{operation}/cancel` immediately cancels an unstarted queued Operation and frees its target. Once a native run is bound (or starting), it records `cancel_requested: true` and forwards `workflow.cancel` to Swamp, letting the workflow's terminal result settle the Operation.
+`POST /api/v1/operations/{operation}/cancel` immediately cancels an unstarted queued Operation and frees its target. Once a native run is bound (or starting), it records `cancel_requested: true` and forwards `workflow.cancel` to Swamp, letting the workflow's terminal result settle the Operation. A T3 restart admitted by an earlier release keeps its Instance lock until the bound run ends, including after its budget expires.
 
 Two special rules protect data integrity:
 

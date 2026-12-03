@@ -68,8 +68,8 @@ final readonly class NativeRunCancellation
         return DB::transaction(function () use ($operation, $again, $reconcile): bool {
             $operation->setRawAttributes(Operation::query()->whereKey($operation->id)->lockForUpdate()->firstOrFail()->getAttributes(), true);
             $run = $operation->state['swamp_run_id'] ?? null;
-            if (! is_string($run) || ! Str::isUuid($run) || ! DirectOperation::owns($operation)
-                || ! app(DirectOperation::class)->usesNativeTerminal($operation)
+            if (! is_string($run) || ! Str::isUuid($run) || (RetiredOperationSettlement::restartRun($operation) === null
+                    && (! DirectOperation::owns($operation) || ! app(DirectOperation::class)->usesNativeTerminal($operation)))
                 || (! $again && isset($operation->state['native_cancel_requested_at']))) {
                 return false;
             }

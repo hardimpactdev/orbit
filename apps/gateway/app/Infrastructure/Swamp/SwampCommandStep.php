@@ -219,14 +219,10 @@ final readonly class SwampCommandStep
         if ($operation->status->terminal() && ! ExpireOperationAction::needsTerminalReceipt($operation) && ! InstanceMigrateProjection::unsettled($operation)) {
             return $operation;
         }
-        $run = $this->history($runId);
-        $inputs = $run['inputs'] ?? null;
         $workflow = $direct->workflowFor($operation) ?? throw $this->unavailable();
-        if (($run['id'] ?? null) !== $runId || ($run['workflowName'] ?? null) !== $workflow
-            || ! in_array($run['status'] ?? null, [...$terminalStatuses, 'pending', 'running', 'suspended'], true)
-            || ($hasStatus && $run['status'] !== $terminalRun['status']) || ! is_array($inputs)
-            || ($inputs['operation_id'] ?? null) !== $operation->id || ($inputs['node_id'] ?? null) !== $operation->node_id
-            || ($inputs['kind'] ?? null) !== $operation->kind) {
+        $run = $this->boundHistory($operation, $runId, $workflow);
+        if (! in_array($run['status'] ?? null, [...$terminalStatuses, 'pending', 'running', 'suspended'], true)
+            || ($hasStatus && $run['status'] !== $terminalRun['status'])) {
             throw $this->unavailable();
         }
         if ($onTerminal !== null && in_array($run['status'], $terminalStatuses, true)
@@ -874,6 +870,20 @@ final readonly class SwampCommandStep
 
         return $this->terminalOutput($run, ['job' => 'process', 'step' => 'Read Process result', 'native' => true,
             'captures' => ['inspection' => ['job' => 'process', 'step' => 'Read Process result', 'field' => 'inspection']]]);
+    }
+
+    /** @return array<string,mixed> */
+    public function boundHistory(Operation $operation, string $runId, string $workflow): array
+    {
+        $run = $this->history($runId);
+        $inputs = $run['inputs'] ?? null;
+        if (($run['id'] ?? null) !== $runId || ($run['workflowName'] ?? null) !== $workflow || ! is_array($inputs)
+            || ($inputs['operation_id'] ?? null) !== $operation->id || ($inputs['node_id'] ?? null) !== $operation->node_id
+            || ($inputs['kind'] ?? null) !== $operation->kind) {
+            throw $this->unavailable();
+        }
+
+        return $run;
     }
 
     /** One request following a native terminal event. Receiving its response is not status polling.
