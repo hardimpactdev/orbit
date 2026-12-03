@@ -17,7 +17,6 @@ use crate::{
     activity_http::{Answer, error, gateway_db, request_id, respond},
     firewall::operation_data,
     firewall_ingress::PhpIngress,
-    firewall_notices::committed_operation,
 };
 
 const KIND: &str = "schedule.disable";
@@ -202,19 +201,19 @@ async fn admit(
         "desired": row.desired_timer_state, "command_hash": command_hash,
         "command": {"$secret":"schedule.command","id":row.target_id}
     });
-    let op = tx.query("insert into operations (operation_version,kind,target_type,target_id,node_id,
-        input,state,child_versions,status,sequence,attempts,triggered_by,request_id,
-        idempotency_key,idempotency_fingerprint,created_at,updated_at)
-        values (1,?,'node_schedules',?,?,?,'[]','[]','queued',1,0,'operator',?,?,?,datetime('now'),datetime('now')) returning id")
-        .bind(KIND).bind(row.target_id).bind(row.host_node_id).bind(input.to_string()).bind(request)
-        .bind(key.map(|(key, _)| key)).bind(key.map(|(_, fingerprint)| fingerprint))
-        .insert_returning_id().await?.ok_or_else(|| laravel::abort_with(500, "Schedule disable Operation missing"))?;
-    committed_operation(&mut tx, op, true, true).await?;
-    tx.query("update operations set status='succeeded', sequence=2, result='{\"ready\":true}',
-        state=json_object('swamp_start',json_object('key','operation:' || id,'workflow','operation-schedule-control')),
-        started_at=datetime('now'), finished_at=datetime('now') where id=?")
-        .bind(op).statement().await?;
-    committed_operation(&mut tx, op, false, true).await?;
+    let op = crate::schedule_admission::native_record::stage(
+        &mut tx,
+        crate::schedule_admission::native_record::Completed {
+            kind: KIND,
+            owner: "node_schedules",
+            target: row.target_id,
+            node: row.host_node_id,
+            input: &input,
+            request,
+            key,
+        },
+    )
+    .await?;
     tx.query("update schedules set desired_timer_state='disabled', updated_at=datetime('now') where id=?")
         .bind(&id).statement().await?;
     let direct_broadcast = crate::broadcast_stage::enabled();

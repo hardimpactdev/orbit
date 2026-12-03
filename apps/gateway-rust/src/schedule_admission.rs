@@ -1,6 +1,7 @@
 //! Resolve the serving Node for a Schedule operation from the public target.
 
 pub mod broadcast;
+pub mod native_record;
 pub mod request;
 pub use crate::schedule_material::{Identity as MaterialIdentity, put as put_material};
 
