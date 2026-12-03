@@ -72,8 +72,8 @@ if ($phase === 'seed') {
     }
     if ($owner === 'rust') {
         DB::table('nodes')->insert([
-            ['id' => 3, 'name' => 'proof-inactive', 'status' => 'failed', 'wireguard_ip' => '127.0.0.3'],
-            ['id' => 4, 'name' => 'proof-no-access', 'status' => 'active', 'wireguard_ip' => '127.0.0.4'],
+            ['id' => 3, 'name' => 'proof-inactive', 'status' => 'failed', 'public_ssh_host' => 'localhost', 'wireguard_ip' => '127.0.0.3'],
+            ['id' => 4, 'name' => 'proof-no-access', 'status' => 'active', 'public_ssh_host' => 'localhost', 'wireguard_ip' => '127.0.0.4'],
         ]);
     }
     DB::table('node_roles')->insert([
@@ -144,6 +144,10 @@ if ($owner === 'rust') {
     }
     $checks['one_activity_per_request'] = count(array_unique($requests)) === count($requests)
         && array_all($requests, static fn (string $id): bool => DB::table('activity_log')->where('request_id', $id)->count() === 1);
+    $checks['rust_served_http_and_mcp'] = substr_count(
+        file_get_contents($base.'/instance.log'),
+        'family-ingress ["POST","/api/v1/instances/1/environment/import","127.0.0.1",202]',
+    ) === 3;
     $outcome = $operation->state['engine']['instance_outcome'] ?? [];
     $checks['idempotent_replay'] = $replay['id'] === $operation->id;
     $checks['owner_bound_at_public_admission'] = ($operation->state['engine']['owner'] ?? null) === 'rust'
