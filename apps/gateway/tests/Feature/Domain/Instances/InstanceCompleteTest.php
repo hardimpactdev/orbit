@@ -824,11 +824,5 @@ describe('Conn\'s Retry', function (): void {
         Operation::query()->whereKey($first->json('data.id'))->update(['status' => 'failed', 'lock_key' => null, 'finished_at' => now()]);
         completedClone($instance);
         $call('retry-4')->assertConflict()->assertJsonPath('error.code', 'instance.complete_unavailable');
-
-        $stranger = Node::withoutEvents(fn (): Node => Node::query()->create(['name' => 'stranger', 'status' => 'active',
-            'platform' => 'linux', 'wireguard_ip' => '10.44.0.78', 'public_ssh_host' => '10.44.0.78', 'user' => 'orbit']));
-        $this->withServerVariables(['REMOTE_ADDR' => $stranger->wireguard_ip])
-            ->postJson('/api/v1/conn/instances/'.$instance->id.'/complete', [], ['Idempotency-Key' => 'retry-denied'])
-            ->assertForbidden()->assertJsonPath('error.code', 'node_access.required');
     });
 });

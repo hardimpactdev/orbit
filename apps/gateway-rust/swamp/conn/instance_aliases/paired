@@ -42,12 +42,8 @@ capture_alias_leg() {
     test -e "$capture/unauthorized-denied"
     python3 "$alias_proof/parity.py" capture-create "$proof" "$address" "$leg"
     as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" "$alias_proof/fixture.php" clear-holds "$fixture"
-    python3 "$alias_proof/parity.py" capture-complete "$proof" "$address" "$leg"
-    as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" "$alias_proof/fixture.php" clear-holds "$fixture"
     as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" "$alias_proof/fixture.php" set-vpn "$fixture" inactive
     python3 "$alias_proof/parity.py" capture-novpn-create "$proof" "$address" "$leg"
-    as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" "$alias_proof/fixture.php" clear-holds "$fixture"
-    python3 "$alias_proof/parity.py" capture-novpn-complete "$proof" "$address" "$leg"
     as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" "$alias_proof/fixture.php" clear-holds "$fixture"
     as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" "$alias_proof/fixture.php" set-vpn "$fixture" active
     sleep 2

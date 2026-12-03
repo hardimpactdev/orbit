@@ -1,7 +1,7 @@
 id: 92d69f0d-1474-4e54-8a8d-7d5d36be1e42
 name: gateway-conn-instance-aliases-broadcast-parity
 version: 1
-description: Compare Conn Instance alias create and completion across PHP and Rust over HTTP and MCP (standalone, clustered, clustered-with-VPN, two-owner retry, peer refusals, validation, outage, switchback, Reverb parity).
+description: Compare Conn Instance alias create across PHP and Rust over HTTP and MCP (standalone, clustered, clustered-with-VPN, two-owner retry, peer refusals, validation, outage, switchback, Reverb parity).
 jobs:
   - name: compare
     steps:

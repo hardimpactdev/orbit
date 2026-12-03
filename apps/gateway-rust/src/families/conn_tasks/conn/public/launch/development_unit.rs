@@ -94,7 +94,10 @@ struct RetryPlacement {
 }
 
 /// Refresh the Process records for a container clone retry under the admission writer reservation.
-#[cfg(test)]
+#[allow(
+    dead_code,
+    reason = "Retained for the pre-existing unwired completion alias helper"
+)]
 pub(in crate::families::conn_tasks::conn::public) async fn refresh_retry(
     tx: &mut AnyTransaction<'_>,
     instance: i64,

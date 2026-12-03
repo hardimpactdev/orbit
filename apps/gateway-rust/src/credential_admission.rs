@@ -76,9 +76,6 @@ pub(crate) enum Operation {
         project_id: i64,
         body: Vec<u8>,
     },
-    ConnAliasComplete {
-        instance_id: i64,
-    },
     ConnAliasDestroy {
         instance_id: i64,
         acknowledge_unsaved: bool,
@@ -137,7 +134,6 @@ async fn request_worker(request: &Request) -> Option<reqwest::Response> {
             } else if matches!(
                 request.operation,
                 Operation::ConnAliasCreate { .. }
-                    | Operation::ConnAliasComplete { .. }
                     | Operation::ConnAliasDestroy { .. }
                     | Operation::ConnEnvironmentRenew { .. }
             ) {
@@ -323,15 +319,6 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                     request.replay,
                     project_id,
                     body,
-                )
-                .await
-            }
-            Operation::ConnAliasComplete { instance_id } => {
-                crate::families::conn_tasks::conn::public::complete_alias::commit(
-                    &request.request_id,
-                    request.caller,
-                    request.replay,
-                    instance_id,
                 )
                 .await
             }

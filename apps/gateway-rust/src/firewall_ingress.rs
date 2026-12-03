@@ -345,9 +345,7 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
                 .path()
                 .strip_prefix("/api/v1/conn/instances/")
                 .and_then(|path| path.split_once('/'))
-                .is_some_and(|(instance, action)| {
-                    !instance.is_empty() && matches!(action, "complete" | "destroy")
-                }));
+                .is_some_and(|(instance, action)| !instance.is_empty() && action == "destroy"));
     if !public_write
         && !public_websocket
         && !public_analytics_metrics

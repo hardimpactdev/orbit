@@ -340,6 +340,10 @@ pub(crate) async fn admit_clone_create_publication(
 /// Admit `instance.complete` Route publication holds (matches `RoutePublicationHolds::admit`).
 /// Returns `Ok(true)` when ready to start now (holds acquired or no Route); returns `Ok(false)` when
 /// the Operation was moved to `waiting` with `hold_nodes` and `hold_wait_reason`.
+#[allow(
+    dead_code,
+    reason = "Shared completion publication helper retained for core instance completion"
+)]
 pub(crate) async fn admit_completion_publication(
     tx: &mut AnyTransaction<'_>,
     operation_id: i64,

@@ -176,47 +176,24 @@ def leaf_diffs(a, b, path=""):
 
 def verify_peer_and_validation(leg):
     sa_pid = fixture["standalone"]["project_id"]
-    comp_id = fixture["standalone"]["complete"][leg]["instance_id"]
     unauth_ip = fixture["unauth_ip"]
     unknown_ip = fixture["unknown_ip"]
 
-    # Unknown peer -> 403 peer.identity_unknown on create & complete
-    for path, body, hdrs in [
-        (f"/api/v1/conn/projects/{sa_pid}/instances", {"name": f"unk-{leg}"}, {}),
-        (f"/api/v1/conn/instances/{comp_id}/complete", {}, {"Idempotency-Key": f"unk-{leg}"}),
-    ]:
-        st, payload, _ = http_req("POST", path, body, hdrs, source_ip=unknown_ip)
-        assert st == 403 and payload["error"]["code"] == "peer.identity_unknown", (leg, path, st, payload)
+    # Unknown peer -> 403 peer.identity_unknown on create
+    path = f"/api/v1/conn/projects/{sa_pid}/instances"
+    st, payload, _ = http_req("POST", path, {"name": f"unk-{leg}"}, {}, source_ip=unknown_ip)
+    assert st == 403 and payload["error"]["code"] == "peer.identity_unknown", (leg, path, st, payload)
 
-    # Unauthorized active peer -> 403 node_access.required on create & complete
-    for path, body, hdrs in [
-        (f"/api/v1/conn/projects/{sa_pid}/instances", {"name": f"unauth-{leg}"}, {}),
-        (f"/api/v1/conn/instances/{comp_id}/complete", {}, {"Idempotency-Key": f"unauth-{leg}"}),
-    ]:
-        st, payload, _ = http_req("POST", path, body, hdrs, source_ip=unauth_ip)
-        assert st == 403 and payload["error"]["code"] == "node_access.required", (leg, path, st, payload)
+    # Unauthorized active peer -> 403 node_access.required on create
+    st, payload, _ = http_req("POST", path, {"name": f"unauth-{leg}"}, {}, source_ip=unauth_ip)
+    assert st == 403 and payload["error"]["code"] == "node_access.required", (leg, path, st, payload)
 
     # Validation: create with default alias -> 422
-    st, create_val, _ = http_req("POST", f"/api/v1/conn/projects/{sa_pid}/instances", {"name": "default"})
+    st, create_val, _ = http_req("POST", path, {"name": "default"})
     assert st == 422 and create_val["error"]["code"] == "validation.failed", (leg, st, create_val)
-
-    # Validation: complete without Idempotency-Key -> 422
-    st, comp_nokey, _ = http_req("POST", f"/api/v1/conn/instances/{comp_id}/complete", {})
-    assert st == 422 and comp_nokey["error"]["code"] == "validation.failed", (leg, st, comp_nokey)
-
-    # Validation: complete with extra body field -> 422
-    st, comp_body, _ = http_req(
-        "POST",
-        f"/api/v1/conn/instances/{comp_id}/complete",
-        {"extra": 1},
-        {"Idempotency-Key": f"bad-body-{leg}-{uuid.uuid4().hex[:6]}"},
-    )
-    assert st == 422 and comp_body["error"]["code"] == "validation.failed", (leg, st, comp_body)
 
     return {
         "create_default_details": create_val["error"]["details"],
-        "complete_nokey_details": comp_nokey["error"]["details"],
-        "complete_body_message": comp_body["error"]["message"],
     }
 
 
@@ -281,47 +258,10 @@ if mode == "capture-create":
     assert st == 202, (owner, "cl-vpn-create", st, cl_data)
     cases["cl_vpn_create"] = {"op": cl_data["data"]["id"], "req_id": cl_req, "key": cl_vpn_key}
 
-    (capture / "cases.json").write_text(json.dumps(cases))
-
-elif mode == "capture-complete":
-    sa = fixture["standalone"]
-    cl = fixture["clustered"]
-    cases = json.loads((capture / "cases.json").read_text())
-
-    # 1. Standalone complete (HTTP + MCP replay)
-    comp_inst = sa["complete"][owner]["instance_id"]
-    comp_key = f"sa-complete-{owner}-{uuid.uuid4().hex[:8]}"
-    st, cdata, creq = http_req(
-        "POST",
-        f"/api/v1/conn/instances/{comp_inst}/complete",
-        {},
-        {"Idempotency-Key": comp_key},
-    )
-    assert st == 202, (owner, "sa-http-complete", st, cdata)
-    comp_op = cdata["data"]["id"]
-    mcp_comp, _ = mcp_call(
-        "conn-instance-complete",
-        {"instance_id": comp_inst, "Idempotency-Key": comp_key},
-    )
-    assert (mcp_comp.get("operation") or mcp_comp["data"])["id"] == comp_op, (owner, "sa-mcp-complete-replay", mcp_comp)
-    cases["sa_complete"] = {"op": comp_op, "req_id": creq, "key": comp_key, "instance_id": comp_inst}
-
-    # 2. Clustered-with-VPN complete (HTTP)
-    cl_vpn_comp_inst = cl["complete_vpn"][owner]["instance_id"]
-    cl_vpn_comp_key = f"cl-vpn-comp-{owner}-{uuid.uuid4().hex[:8]}"
-    st, cl_cdata, cl_creq = http_req(
-        "POST",
-        f"/api/v1/conn/instances/{cl_vpn_comp_inst}/complete",
-        {},
-        {"Idempotency-Key": cl_vpn_comp_key},
-    )
-    assert st == 202, (owner, "cl-vpn-complete", st, cl_cdata)
-    cases["cl_vpn_complete"] = {"op": cl_cdata["data"]["id"], "req_id": cl_creq, "key": cl_vpn_comp_key}
-
-    # 3. Peer refusals & validation
+    # 4. Peer refusals & validation
     cases["validation"] = verify_peer_and_validation(owner)
 
-    # 4. Cross-owner retry when running on Rust: replay PHP-admitted keys!
+    # 5. Cross-owner retry when running on Rust: replay PHP-admitted create key + verify conflict
     if owner == "rust":
         php_cases = json.loads((root / "php" / "cases.json").read_text())
         pc = php_cases["sa_create_http"]
@@ -343,14 +283,6 @@ elif mode == "capture-complete":
             st_c,
             c_err,
         )
-        pcomp = php_cases["sa_complete"]
-        st, rcdata, _ = http_req(
-            "POST",
-            f"/api/v1/conn/instances/{pcomp['instance_id']}/complete",
-            {},
-            {"Idempotency-Key": pcomp["key"]},
-        )
-        assert st == 202 and rcdata["data"]["id"] == pcomp["op"], ("php->rust complete replay", st, rcdata)
         print("conn-aliases-two-owners-php-to-rust=matched")
 
     (capture / "cases.json").write_text(json.dumps(cases))
@@ -370,39 +302,20 @@ elif mode == "capture-novpn-create":
     cases["cl_novpn_create"] = {"op": data["data"]["id"], "req_id": req, "key": cl_key}
     (capture / "cases.json").write_text(json.dumps(cases))
 
-elif mode == "capture-novpn-complete":
-    cl = fixture["clustered"]
-    cases = json.loads((capture / "cases.json").read_text())
-    comp_inst = cl["complete_novpn"][owner]["instance_id"]
-    comp_key = f"cl-novpn-comp-{owner}-{uuid.uuid4().hex[:8]}"
-    st, cdata, creq = http_req(
-        "POST",
-        f"/api/v1/conn/instances/{comp_inst}/complete",
-        {},
-        {"Idempotency-Key": comp_key},
-    )
-    assert st == 202, (owner, "cl-novpn-complete", st, cdata)
-    cases["cl_novpn_complete"] = {"op": cdata["data"]["id"], "req_id": creq, "key": comp_key}
-    (capture / "cases.json").write_text(json.dumps(cases))
-
 elif mode == "offline":
     sa = fixture["standalone"]
-    comp_inst = sa["complete"]["rust"]["instance_id"]
-    for path, body, hdrs in [
-        (f"/api/v1/conn/projects/{sa['project_id']}/instances", {"name": "offline-clone"}, {"Idempotency-Key": "offline-create"}),
-        (f"/api/v1/conn/instances/{comp_inst}/complete", {}, {"Idempotency-Key": "offline-complete"}),
-    ]:
-        st, payload, req_id = http_req("POST", path, body, hdrs)
-        assert st == 503 and payload["error"]["code"] == "conn.gateway_unavailable", (path, st, payload)
-        count = db.execute(
-            "select count(*) from activity_log where request_id = ? and error_code = ?",
-            (req_id, "conn.gateway_unavailable"),
-        ).fetchone()[0]
-        assert count == 1, (path, req_id, count)
+    path = f"/api/v1/conn/projects/{sa['project_id']}/instances"
+    st, payload, req_id = http_req("POST", path, {"name": "offline-clone"}, {"Idempotency-Key": "offline-create"})
+    assert st == 503 and payload["error"]["code"] == "conn.gateway_unavailable", (path, st, payload)
+    count = db.execute(
+        "select count(*) from activity_log where request_id = ? and error_code = ?",
+        (req_id, "conn.gateway_unavailable"),
+    ).fetchone()[0]
+    assert count == 1, (path, req_id, count)
     print("conn-aliases-backend-outage=matched")
 
 elif mode == "switchback":
-    # Replay Rust-admitted create & complete keys on PHP!
+    # Replay Rust-admitted create key on PHP!
     rust_cases = json.loads((root / "rust" / "cases.json").read_text())
     rc = rust_cases["sa_create_http"]
     st, rdata, _ = http_req(
@@ -412,14 +325,6 @@ elif mode == "switchback":
         {"Idempotency-Key": rc["key"]},
     )
     assert st == 202 and rdata["data"]["id"] == rc["op"], ("rust->php create replay", st, rdata)
-    rcomp = rust_cases["sa_complete"]
-    st, rcdata, _ = http_req(
-        "POST",
-        f"/api/v1/conn/instances/{rcomp['instance_id']}/complete",
-        {},
-        {"Idempotency-Key": rcomp["key"]},
-    )
-    assert st == 202 and rcdata["data"]["id"] == rcomp["op"], ("rust->php complete replay", st, rcdata)
 
     # Fresh create admitted by PHP after switchback
     st, fresh, _ = http_req(
@@ -447,11 +352,8 @@ elif mode == "compare":
     all_failures = []
     for key, slug in [
         ("sa_create_http", fixture["standalone"]["project_slug"]),
-        ("sa_complete", fixture["standalone"]["project_slug"]),
         ("cl_vpn_create", fixture["clustered"]["project_slug"]),
-        ("cl_vpn_complete", fixture["clustered"]["project_slug"]),
         ("cl_novpn_create", fixture["clustered"]["project_slug"]),
-        ("cl_novpn_complete", fixture["clustered"]["project_slug"]),
     ]:
         p_in, p_wn, _ = op_input(php_cases[key]["op"])
         r_in, r_wn, _ = op_input(rust_cases[key]["op"])
@@ -490,7 +392,7 @@ elif mode == "compare":
         raise AssertionError(f"input mismatches: {all_failures}")
     print("conn-aliases-topologies-parity=matched")
 
-    # 3. Reverb parity: compare operation.created and activity.created frames for standalone create & complete
+    # 3. Reverb parity: compare operation.created and activity.created frames for standalone create
     notices = Counter()
     for line in (root / "publishers").read_text().splitlines():
         _, runtime, notice = line.split(" ", 2)
@@ -500,11 +402,9 @@ elif mode == "compare":
     for leg, leg_cases in (("php", php_cases), ("rust", rust_cases)):
         watched_ops = {
             leg_cases["sa_create_http"]["op"]: "create",
-            leg_cases["sa_complete"]["op"]: "complete",
         }
         watched_reqs = {
             leg_cases["sa_create_http"]["req_id"]: "create",
-            leg_cases["sa_complete"]["req_id"]: "complete",
         }
         batch = []
         for frame in frames(root / leg / "frames.jsonl"):
@@ -535,8 +435,6 @@ elif mode == "compare":
                 batch.append((label, event, payload))
         batch.sort(key=lambda row: (row[0], row[1]))
         assert [(r[0], r[1]) for r in batch] == [
-            ("complete", "activity.created"),
-            ("complete", "operation.created"),
             ("create", "activity.created"),
             ("create", "operation.created"),
         ], (leg, [(r[0], r[1]) for r in batch])

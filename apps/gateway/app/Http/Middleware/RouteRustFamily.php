@@ -64,7 +64,6 @@ final readonly class RouteRustFamily
             'conn:launch:cancel' => ['conn', 'conn.launch'],
             'conn:launch:retry' => ['conn', 'conn.launch'],
             'conn:instance:create' => ['conn', 'instance.create'],
-            'conn:instance:complete' => ['conn', 'instance.complete'],
             'conn:instance:destroy' => ['conn', 'instance.destroy'],
             'conn:operation:cancel' => ['conn', 'conn.operation_cancel'],
             'conn:environment:cleanup' => ['conn', 'conn.gateway_sessions_revoke'],
