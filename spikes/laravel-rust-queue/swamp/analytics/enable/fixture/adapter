@@ -19,6 +19,7 @@ case "$1" in
             python3 - "$base" "$bundle/$owner-failure.json" <<'PYTHON'
 import json
 import re
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -108,6 +109,29 @@ for path in workflow_outputs:
         seen_errors.update(re.findall(ansible_errors, contents, re.IGNORECASE))
 if seen_tasks or seen_errors:
     diagnostics["route_site_output"] = {"tasks": sorted(seen_tasks), "allowed_errors": sorted(seen_errors)}
+
+database = base / "gateway.sqlite"
+if database.is_file():
+    identifier = lambda value: value is None or re.fullmatch(r"[a-z0-9._-]{1,120}", value)
+    connection = sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)
+    operations = connection.execute(
+        "select id, status, error_code, failed_step from operations where kind = 'analytics.enable' order by id"
+    )
+    for operation_id, status, error, failed_step in operations:
+        if not identifier(status) or not identifier(error):
+            continue
+        rows = connection.execute(
+            "select name, action, status, error_code from operation_engine_steps where operation_id = ? order by id",
+            (operation_id,),
+        )
+        diagnostics.setdefault("operation_steps", []).append({
+            "status": status, "error": error,
+            "failed_step": failed_step if failed_step is None or re.fullmatch(r"[A-Za-z0-9 ,-]{1,120}", failed_step) else None,
+            "steps": [
+                {"name": name, "action": action, "status": stage, "error": code}
+                for name, action, stage, code in rows if all(map(identifier, (name, action, stage, code)))
+            ],
+        })
 
 certificates = base / "overlay/etc/upper/caddy/orbit-certificates"
 for scope in certificates.glob("route-*"):

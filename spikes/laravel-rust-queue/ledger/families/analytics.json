@@ -40,7 +40,7 @@
     },
     "analytics.enable": {
       "blockers": [
-        "The stock fixture passed pinned SSH and private Swamp readiness, then the Gateway /up check timed out before ordinary admission. Restore stock Gateway readiness and rerun both owners."
+        "Stock PHP passed the private tracking proof. Rust accepted the ordinary request with confirmed Rust ownership, then settled route.publish_failed. Diagnose the first failed engine step and rerun both owners."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:55:47Z",
@@ -93,6 +93,16 @@
           "run_id": "949ec5dd-8e14-4ede-85b0-1db5f1c5d709",
           "verdict": "failed",
           "verified_at": "2026-12-02T23:01:53Z",
+          "workflow_path": "spikes/laravel-rust-queue/swamp/analytics/enable/fixture/paired.yaml"
+        },
+        {
+          "case_id": "analytics-enable-existing-site-private-tracking",
+          "evidence_path": "spikes/laravel-rust-queue/swamp/analytics/enable/evidence/stock-gateway.json",
+          "notes": "Stock PHP passed private TLS tracking, Stats access, original Route stability, replay and fence release. Rust reached ordinary admission and failed in publication. Teardown verified zero leftovers.",
+          "php_vs_rust_parity": false,
+          "run_id": "200592d5-20ff-4608-93d1-5a02efe6b52c",
+          "verdict": "failed",
+          "verified_at": "2026-12-03T00:09:51Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/analytics/enable/fixture/paired.yaml"
         }
       ]
@@ -147,5 +157,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-02T23:01:53Z"
+  "updated_at": "2026-12-03T00:09:51Z"
 }

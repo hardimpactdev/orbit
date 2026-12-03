@@ -1,0 +1,46 @@
+{
+  "workflow": "analytics-enable-gateway-paired",
+  "scenario_id": "analytics-enable-existing-site-private-tracking",
+  "run_id": "200592d5-20ff-4608-93d1-5a02efe6b52c",
+  "status": "failed",
+  "verified_at": "2026-12-03T00:09:51Z",
+  "stock_gateway_commit": "e39758c985e89f384508d2c7f698201e7c6c6f79",
+  "candidate_gateway_commit": "a196d664bd9df9f01995074dc89f7734378b6903",
+  "job": "compare",
+  "step": "observe-publication",
+  "expected": "Both ordinary Gateways publish the same private tracking host and return matching settled Operations.",
+  "observations": {
+    "stock-php": {
+      "status": "succeeded",
+      "http_status": 202,
+      "result": {
+        "ready": true,
+        "enabled": true,
+        "readable": true,
+        "domain": "shop.fixture.test",
+        "timezone": "Europe/Amsterdam"
+      },
+      "run_id": "19547a41-db16-4a90-bfda-d89f860728fe",
+      "tracking_script_sha256": "a34d5ce3e989b828c42fe4994c8c1e21693c311db3b076fcbf5202cdc505e5ac",
+      "dashboard_private": true,
+      "same_receipt": true,
+      "fences_released": true,
+      "provider_stats_verified": true,
+      "original_route_unchanged": true,
+      "public_outputs_redacted": true,
+      "engine_steps": 0,
+      "terminal_ms": 17069
+    },
+    "rust": {
+      "worker_owner": "rust",
+      "ordinary_admission_reached": true,
+      "status": "failed",
+      "observed_error": "route.publish_failed"
+    }
+  },
+  "cleanup": {
+    "status": "verified",
+    "outer_and_product_fixtures_left": 0
+  },
+  "php_vs_rust_parity": false
+}
