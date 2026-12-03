@@ -289,11 +289,15 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
         );
     let public_database_connection = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
         && public_database_connection_write(request.method(), path);
-    let public_analytics_metrics = request.method() == laravel::axum::http::Method::POST
-        && (matches!(
+    let public_analytics_metrics = (request.method() == laravel::axum::http::Method::POST
+        && matches!(
             path,
             "/api/v1/metrics/credentials/reset" | "/api/v1/analytics/update"
-        ) || path
+        ))
+        || (matches!(
+            *request.method(),
+            laravel::axum::http::Method::POST | laravel::axum::http::Method::DELETE
+        ) && path
             .strip_prefix("/api/v1/instances/")
             .and_then(|path| path.split_once('/'))
             .is_some_and(|(instance, action)| !instance.is_empty() && action == "analytics"));

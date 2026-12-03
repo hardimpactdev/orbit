@@ -1,0 +1,64 @@
+{
+  "run_id": "7b74bab9-3d99-4c87-ae0a-176e6683cdf1",
+  "status": "succeeded",
+  "workflow": "analytics-disable-gateway-paired",
+  "stock_commit": "612c134218",
+  "candidate_snapshot": "674c594904e42b97bb16a91c547c9a9b0651a6b4",
+  "stock_php": {
+    "operation_run_id": "d7146b6e-9c82-4ee2-95a2-0015232d28f4",
+    "terminal_ms": 12535,
+    "engine_steps": 0
+  },
+  "rust": {
+    "operation_run_id": "fdb1b34f-82bb-4ef2-8298-c17d6ef5cd0a",
+    "terminal_ms": 15220,
+    "engine_steps": 0,
+    "listener_outage": {
+      "HTTP": 503,
+      "MCP": "analytics.gateway_unavailable"
+    },
+    "switchback": "same Operation after PHP-FPM reload"
+  },
+  "result": {
+    "ready": true,
+    "enabled": false,
+    "detached": true,
+    "domain": "shop.fixture.test",
+    "timezone": "Europe/Amsterdam"
+  },
+  "record_only_result": {
+    "ready": true,
+    "enabled": false,
+    "detached": true,
+    "domain": "detached.fixture.test",
+    "timezone": "Europe/Amsterdam"
+  },
+  "reverb": {
+    "operation_lifecycle": [
+      "queued",
+      "running",
+      "succeeded"
+    ],
+    "record_only_lifecycle": [
+      "queued",
+      "succeeded"
+    ],
+    "common_activity_cases": 12,
+    "rust_activity_cases": 15,
+    "one_activity_per_dispatched_api_request": true,
+    "private_operation_terminal": true
+  },
+  "private_dns": {
+    "before": {
+      "records_sha256": "7882dc6ee75029983090c0697b55b5e84015abcde1c4fde712e87739ba06322d",
+      "catalog_sha256": "e1e2de7ef21647b78a3fad1da525458ef08738b6f9b9d1607edb046826f09722"
+    },
+    "after": {
+      "records_sha256": "02024407aeaeb71820602d61c5cd4d9931ebe80bd9d7616f79abf4699ab202a6",
+      "catalog_sha256": "113e71ba3c85f52757bdc593c5b8ad394dfe7cd1a2a14be9d4c15d008f2b5eac"
+    }
+  },
+  "extension_site_sha256": "8cac895054dd0314c3b0886a48b82a1ed6367670b18384a0426ab2aa1ba0d131",
+  "credential_redaction": true,
+  "fixtures_left": 0
+}

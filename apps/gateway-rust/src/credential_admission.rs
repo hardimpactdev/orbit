@@ -53,6 +53,9 @@ pub(crate) enum Operation {
     AnalyticsEnable {
         payload: crate::families::core_ops::analytics_admission::admit_enable::Request,
     },
+    AnalyticsDisable {
+        payload: crate::families::core_ops::analytics_admission::admit_disable::Request,
+    },
     MetricsCredentialReset {},
     CaddyContributions {
         node: i64,
@@ -246,6 +249,30 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                     crate::public_http::report_failure(
                         &request.request_id,
                         "instance:analytics:enable",
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Some("analytics.gateway_unavailable"),
+                        Some(&cause),
+                    );
+                    Ok(activity_http::error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "analytics.gateway_unavailable",
+                        "The Gateway could not reach the handler for this family.",
+                        json!({}),
+                    ))
+                })
+            }
+            Operation::AnalyticsDisable { payload } => {
+                crate::families::core_ops::analytics_admission::admit_disable::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    payload,
+                )
+                .await
+                .or_else(|cause| {
+                    crate::public_http::report_failure(
+                        &request.request_id,
+                        "instance:analytics:disable",
                         StatusCode::SERVICE_UNAVAILABLE,
                         Some("analytics.gateway_unavailable"),
                         Some(&cause),

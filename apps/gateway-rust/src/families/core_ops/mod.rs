@@ -38,6 +38,10 @@ pub(crate) fn register(routing: &mut Routing) {
     routing.api(|route| {
         route.post("/v1/analytics/update", analytics_http::update);
         route.post("/v1/instances/{instance}/analytics", analytics_http::enable);
+        route.delete(
+            "/v1/instances/{instance}/analytics",
+            analytics_http::disable,
+        );
         route.post("/v1/nodes/{node}/firewall-rules/allow", firewall::allow);
         route.post("/v1/nodes/{node}/firewall-rules/deny", firewall_deny::deny);
         route.post(

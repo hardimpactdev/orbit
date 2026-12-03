@@ -32,26 +32,26 @@ const KIND: &str = "analytics.enable";
 const WORKFLOW: &str = "operation-analytics-enable-direct";
 
 #[derive(laravel::db::FromRow)]
-struct Analytics {
-    node_id: i64,
-    assignment_id: i64,
-    wireguard_ip: String,
+pub(super) struct Analytics {
+    pub(super) node_id: i64,
+    pub(super) assignment_id: i64,
+    pub(super) wireguard_ip: String,
 }
 
 #[derive(laravel::db::FromRow)]
-struct Host {
-    user: String,
-    platform: String,
-    architecture: String,
-    wireguard_ip: Option<String>,
-    lan_ip: Option<String>,
+pub(super) struct Host {
+    pub(super) user: String,
+    pub(super) platform: String,
+    pub(super) architecture: String,
+    pub(super) wireguard_ip: Option<String>,
+    pub(super) lan_ip: Option<String>,
 }
 
-fn reject(status: StatusCode, code: &'static str, message: &'static str) -> Answer {
+pub(super) fn reject(status: StatusCode, code: &'static str, message: &'static str) -> Answer {
     error(status, code, message, json!({}))
 }
 
-fn busy() -> Answer {
+pub(super) fn busy() -> Answer {
     reject(
         StatusCode::CONFLICT,
         "operation.target_busy",
@@ -59,7 +59,7 @@ fn busy() -> Answer {
     )
 }
 
-fn unavailable() -> Answer {
+pub(super) fn unavailable() -> Answer {
     reject(
         StatusCode::SERVICE_UNAVAILABLE,
         "analytics.gateway_unavailable",
@@ -67,7 +67,7 @@ fn unavailable() -> Answer {
     )
 }
 
-fn router(route: &Identity) -> laravel::Result<i64> {
+pub(super) fn router(route: &Identity) -> laravel::Result<i64> {
     route
         .node_id
         .or(route.router_node_id)
@@ -87,7 +87,7 @@ fn affected(owner: &Identity, old: &[Identity]) -> laravel::Result<BTreeSet<i64>
     Ok(nodes)
 }
 
-async fn host(tx: &mut AnyTransaction<'_>, node: i64) -> laravel::Result<Host> {
+pub(super) async fn host(tx: &mut AnyTransaction<'_>, node: i64) -> laravel::Result<Host> {
     tx.query("select user,platform,architecture,wireguard_ip,lan_ip from nodes where id=?")
         .bind(node)
         .select_one_as()
@@ -101,7 +101,10 @@ struct Setting {
     is_secret: bool,
 }
 
-async fn setting(tx: &mut AnyTransaction<'_>, key: &str) -> laravel::Result<Option<String>> {
+pub(super) async fn setting(
+    tx: &mut AnyTransaction<'_>,
+    key: &str,
+) -> laravel::Result<Option<String>> {
     let row = tx.query("select value,is_secret from settings where scope_type='gateway' and scope_id=0 and key=? and value is not null")
         .bind(key).select_one_as::<Setting>().await?;
     row.map(|row| {
@@ -154,7 +157,7 @@ async fn credentials(
     Ok(Ok(value))
 }
 
-async fn dns_publishers(tx: &mut AnyTransaction<'_>) -> laravel::Result<Vec<i64>> {
+pub(super) async fn dns_publishers(tx: &mut AnyTransaction<'_>) -> laravel::Result<Vec<i64>> {
     #[derive(laravel::db::FromRow)]
     struct Publisher {
         id: i64,
@@ -164,7 +167,7 @@ async fn dns_publishers(tx: &mut AnyTransaction<'_>) -> laravel::Result<Vec<i64>
         .select_as::<Publisher>().await?.into_iter().map(|row| row.id).collect())
 }
 
-async fn snapshot_dns(
+pub(super) async fn snapshot_dns(
     tx: &mut AnyTransaction<'_>,
     contributions: &[dns::Hostname],
 ) -> laravel::Result<Value> {
@@ -647,7 +650,9 @@ pub(crate) async fn commit(
     Ok(answer)
 }
 
-async fn active_analytics(tx: &mut AnyTransaction<'_>) -> laravel::Result<Option<Analytics>> {
+pub(super) async fn active_analytics(
+    tx: &mut AnyTransaction<'_>,
+) -> laravel::Result<Option<Analytics>> {
     tx.query("select r.node_id,r.id as assignment_id,n.wireguard_ip from node_roles r join nodes n on n.id=r.node_id
         where r.role='analytics' and r.status='active' and n.status='active' and nullif(n.wireguard_ip,'') is not null
         order by r.id limit 1").select_one_as().await

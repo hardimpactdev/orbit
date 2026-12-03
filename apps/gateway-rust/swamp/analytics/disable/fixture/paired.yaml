@@ -1,0 +1,112 @@
+id: 37bb2a3e-9a43-4953-b037-c851f9c28104
+name: analytics-disable-gateway-paired
+description: Withdraw an Instance Analytics tracking host and detach a record-only site through both ordinary Gateway owners.
+version: 1
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^disable-[a-z0-9]{8}$'}
+    adapter: {type: string, pattern: '^/[^\s]+$'}
+    mode: {type: string, enum: [paired, stock, rust], default: paired}
+  required: [fixture, adapter]
+  additionalProperties: false
+jobs:
+- name: compare
+  steps:
+  - name: observe-withdrawal
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "analytics-disable-gateway-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        timeout: 1250000
+        env: &env
+          ADAPTER: '${{ inputs.adapter }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          MODE: '${{ inputs.mode }}'
+        run: |-
+          set -eu
+          umask 077
+          observations=$(mktemp -d)
+          trap 'rm -rf -- "$observations"' EXIT
+          owners=stock-php
+          case "$MODE" in
+              paired) owners="stock-php rust" ;;
+              rust) owners=rust ;;
+          esac
+          for owner in $owners; do
+            test "$(timeout 120 "$ADAPTER" prepare "$FIXTURE" "$owner")" = "ready $FIXTURE $owner"
+            timeout 580 "$ADAPTER" observe "$FIXTURE" "$owner" >"$observations/$owner.json"
+            test "$(timeout 30 "$ADAPTER" down "$FIXTURE" "$owner")" = "down $FIXTURE $owner left=0"
+          done
+          python3 - "$observations" $owners <<'PYTHON'
+          import json
+          import sys
+          from pathlib import Path
+          from re import fullmatch
+          from uuid import UUID
+
+          base = Path(sys.argv[1])
+          owners = sys.argv[2:]
+          comparable = []
+          for owner in owners:
+              leg = json.loads((base / f"{owner}.json").read_text())
+              assert leg["owner"] == owner
+              assert leg["http_status"] == 202 and leg["status"] == "succeeded"
+              assert leg["result"] == {"ready": True, "enabled": False, "detached": True,
+                                       "domain": "shop.fixture.test", "timezone": "Europe/Amsterdam"}
+              assert leg["record_only_result"] == {"ready": True, "enabled": False, "detached": True,
+                                                   "domain": "detached.fixture.test", "timezone": "Europe/Amsterdam"}
+              for check in ("same_receipt", "original_route_unchanged", "public_outputs_redacted"):
+                  assert leg[check] is True
+              assert leg["terminal_ms"] > 0
+              UUID(leg["run_id"])
+              assert leg["engine_steps"] == 0
+              common = ["peer-10.44.0.3", "peer-10.44.0.5", "peer-10.44.0.6", "mcp-peer-access",
+                        "http-invalid", "http-missing", "r1-start", "r1-replay",
+                        "http-start", "http-replay", "mcp-replay", "mcp-search-replay"]
+              comparable.append((leg["result"], leg["record_only_result"], leg["dns"],
+                                 leg["reverb"]["operation"], leg["reverb"]["record_only"],
+                                 [leg["reverb"]["activity"][label] for label in common]))
+          assert all(result == comparable[0] for result in comparable)
+          digests = [json.loads((base / f"{owner}.json").read_text())["extension_site_sha256"] for owner in owners]
+          assert all(fullmatch("[a-f0-9]{64}", digest) for digest in digests)
+          assert len(set(digests)) == 1, "PHP and Rust workers published different extension sites"
+          print("verified " + ("paired" if len(owners) == 2 else "stock" if owners == ["stock-php"] else "rust") + " Analytics disable")
+          PYTHON
+  - name: verify-comparison
+    dependsOn: [{step: observe-withdrawal, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["observe-withdrawal"].outputs.stdout.trim() == ("verified " + inputs.mode + " Analytics disable")'
+      message: Each owner must withdraw the tracking site, preserve unrelated sites, and match Reverb and DNS state.
+      severity: high
+- name: cleanup
+  dependsOn: [{job: compare, condition: {type: always}}]
+  steps:
+  - name: verify-empty
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "analytics-disable-gateway-cleanup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        timeout: 90000
+        env: *env
+        run: |-
+          set -eu
+          failed=0
+          for owner in rust stock-php; do
+            status=$(timeout 30 "$ADAPTER" down "$FIXTURE" "$owner") || failed=1
+            test "$status" = "down $FIXTURE $owner left=0" || failed=1
+          done
+          test "$failed" = 0
+          printf 'both fixtures left=0'
+  - name: zero-leftovers
+    dependsOn: [{step: verify-empty, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["verify-empty"].outputs.stdout.trim() == "both fixtures left=0"'
+      message: Each owner must leave an empty, stopped fixture.
+      severity: high
