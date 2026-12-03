@@ -226,9 +226,9 @@
           "evidence_path": "spikes/laravel-rust-queue/swamp/route/update/evidence/paired.json",
           "notes": "Published the new hostname and withdrew the old hostname over trusted HTTPS. Both fixtures were removed.",
           "php_vs_rust_parity": true,
-          "run_id": "46f054fa-3e5f-4bce-bd87-60799e3fbab5",
+          "run_id": "7154fcfa-c5b7-47b5-b161-b383f391de48",
           "verdict": "passed",
-          "verified_at": "2026-12-02T14:57:30Z",
+          "verified_at": "2026-12-03T02:34:25.838Z",
           "workflow_path": "spikes/laravel-rust-queue/swamp/route/update/proof.yaml"
         }
       ]
@@ -236,5 +236,5 @@
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-03T02:18:26.813Z"
+  "updated_at": "2026-12-03T02:34:25.838Z"
 }
