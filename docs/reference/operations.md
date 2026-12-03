@@ -206,7 +206,7 @@ Cancelling a parent Operation cascades to all non-terminal children in the same 
 
 Node publication leases keep conflicting Fleet and Node requests from writing to the same Node. A timed-out Operation keeps its lease while a native run or a signed write may still be active.
 
-After commit, the Gateway pushes any required execution copies to Swamp's vault and queues a start job on `operation-starts`. When the root run finishes, the event observer queues immediate projection on `operations-prompt` (retried on HTTP 429 after `Retry-After`), while the minute `ReconcileSwampOperations` job on `operations` acts as a safety net. If a run succeeds while its declared end-check step was skipped or failed, the projector fails the Operation immediately with `operation.result_unreadable`.
+After commit, the Gateway pushes any required execution copies to Swamp's vault and queues a start job on `operation-starts`. When the root run finishes, the event observer queues immediate projection on `operations-prompt` (retried on HTTP 429 after `Retry-After`), while the minute `ReconcileSwampOperations` job on `operations` acts as a safety net. If a run succeeds while its declared end-check step was skipped or failed, the projector fails the Operation immediately with `operation.result_unreadable`. The projector records missing steps from the verified root history before it publishes the terminal status, including when reconciliation reaches the end before the live progress subscriber does.
 
 ### One Route write per Node
 

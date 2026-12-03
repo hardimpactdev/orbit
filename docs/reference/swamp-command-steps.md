@@ -106,6 +106,8 @@ The shared subscriber calls `projectTerminal(Operation $operation, array $termin
 
 Beside the decoded result, `apply` receives the native run as `native_run`, so a projection can tell which steps ran when the result step printed nothing; `process.upgrade` uses it to decide whether `Switch current` ran.
 
+The same verified root history supplies missing step progress while the Operation is open. The progress write rechecks the run binding under a row lock and leaves the live event cursor intact.
+
 Each family commits its domain changes and terminal result in its own short transaction; the shared result writer locks and rechecks the original run binding and terminal status. No history request runs under that row lock. It does not repeat host or domain checks, poll status, resume a run or invoke an effect.
 
 The development dependency merge path binds a read-only policy workflow to the admitted Operation. Its terminal selector supplies the qualified pull request and base identity after the read grant is revoked. PHP verifies the run binding before handing the Operation and its existing group lock to the Rust worker. [Dependency merge settings](/reference/gateway-environment#rust-development-sockets)
