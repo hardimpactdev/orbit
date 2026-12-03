@@ -11,6 +11,7 @@ mod removal_inventory;
 pub(crate) mod restore;
 pub(crate) mod seed_copy;
 pub(crate) mod transfer;
+pub mod workspace_read;
 
 mod connection_environment;
 mod deploy;
