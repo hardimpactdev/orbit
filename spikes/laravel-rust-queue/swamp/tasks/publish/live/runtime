@@ -19,7 +19,7 @@ cleanup() {
         printf 'publish leg failed: %s\n' "$owner" >&2
         for log in "$base"/*.log; do
             printf '%s\n' "${log##*/}" >&2
-            grep -oE 'AssertionError.{0,100}|RuntimeException|TypeError|SQLSTATE\[[A-Z0-9]+\]|engine\.[a-z_]+|systemd\.[a-z_.]+|tasks\.[a-z_]+|swamp\.[a-z_]+|Permission denied|Connection refused|Address already in use|No such file or directory|Certificate problem' "$log" | sort -u >&2 || true
+            grep -oE 'AssertionError.{0,100}|RuntimeException|TypeError|NOT NULL constraint failed: [a-z_.]+|SQLSTATE\[[A-Z0-9]+\]|engine\.[a-z_]+|systemd\.[a-z_.]+|tasks\.[a-z_]+|swamp\.[a-z_]+|Permission denied|Connection refused|Address already in use|No such file or directory|Certificate problem' "$log" | sort -u >&2 || true
         done
         if [[ -f "$base/swamp-worker.log" ]]; then
             grep -oE '[a-zA-Z0-9_./ -]{0,80}: (No such file or directory|Permission denied)|fatal: [[:alpha:] .-]{1,70}' "$base/swamp-worker.log" | sort -u >&2 || true
@@ -107,6 +107,7 @@ php=(php -d zend.exception_ignore_args=1 -d "curl.cainfo=$SWAMP_CA_CERT" -d "ope
 touch "$DB_DATABASE"
 "${php[@]}" artisan migrate --force --no-interaction >"$base/migrate.log" 2>&1
 "${php[@]}" "$bundle/scenario.php" seed "$base" >"$base/seed.log" 2>&1
+test -s "$base/nats.seed"
 export ORBIT_NATS_SEED="$(<"$base/nats.seed")"
 "${php[@]}" "$bundle/scenario.php" bus "$base" >"$base/bus.log" 2>&1
 "$bundle/nats" -c "$base/nats.conf" >"$base/nats.log" 2>&1 &

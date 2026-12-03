@@ -85,7 +85,7 @@ $copy->runtime()->create([
 $group->taskable()->associate($copy);
 $group->save();
 $task = Task::query()->create(['parent_id' => $group->id, 'position' => 1, 'title' => 'Checked work', 'brief' => 'Publish the candidate.', 'status' => 'todo']);
-$check = TaskCheck::query()->create(['task_id' => $task->id, 'kind' => 'handoff', 'status' => 'passed',
+$check = TaskCheck::query()->create(['task_id' => $task->id, 'kind' => 'handoff', 'status' => 'passed', 'pid' => 1, 'process_started' => 'fixture',
     'head_before' => $fixture['start'], 'tree_before' => $fixture['start_tree'], 'head_after' => $fixture['head'], 'tree_after' => $fixture['tree'],
     'commit_sha' => $fixture['head'], 'exit_code' => 0, 'output' => '', 'started_at' => now(), 'finished_at' => now()]);
 Operation::query()->create(['kind' => 'tasks.check', 'target_type' => 'task_group', 'target_id' => $group->id, 'node_id' => 210,
