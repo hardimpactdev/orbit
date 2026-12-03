@@ -18,6 +18,12 @@ if ! getent passwd sshd >/dev/null; then
     ! getent passwd 985 >/dev/null
     printf '%s\n' 'sshd:x:985:65534::/run/sshd:/usr/sbin/nologin' >>/etc/passwd
 fi
+# Stock Swamp runs the retained-refusal commands as the disposable SSH account.
+# Keep these grants inside the private /etc overlay.
+cat >/etc/sudoers.d/release-proof <<'SUDOERS'
+orbit ALL=(root) NOPASSWD: /usr/local/libexec/orbit-proof-observe *, /usr/bin/timeout 2400 /usr/local/libexec/orbit-production-release-phase gateway build-checked *, /usr/bin/timeout 165 /usr/local/libexec/orbit-production-release-phase gateway park-preparation *, /usr/bin/timeout 240 /usr/local/libexec/orbit-production-release-phase gateway release-unused *, /usr/bin/timeout 60 /usr/local/libexec/orbit-production-release-phase gateway readback *
+SUDOERS
+chmod 0440 /etc/sudoers.d/release-proof
 mkdir -p /etc/orbit/executor
 mount --bind "$base/executor" /etc/orbit/executor
 awk -F: 'BEGIN { OFS=":" } $1=="orbit" { $2="NP" } { print }' /etc/shadow >"$base/etc/shadow"
