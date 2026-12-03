@@ -308,6 +308,7 @@ pub(crate) async fn bind_prepared(
                 row.node_id,
                 steps,
             )?;
+            super::removal_inventory::record(tx, &input).await?;
             route_engine::bind_steps(tx, operation, &steps).await?;
             worker["plan"] = json!(token);
         }
