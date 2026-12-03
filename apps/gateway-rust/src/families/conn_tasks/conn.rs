@@ -12,6 +12,7 @@ mod launch;
 )]
 mod notices;
 mod selection;
+pub(super) mod thread_refresh;
 
 use selection::{
     MAX_ROWS, Pairing, Receipt, RevocationError, Session, link_receipt, select, valid_id,
