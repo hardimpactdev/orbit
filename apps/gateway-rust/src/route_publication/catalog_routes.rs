@@ -84,7 +84,7 @@ async fn standalone_site(tx: &mut AnyTransaction<'_>, route: i64) -> laravel::Re
              where t.route_id=? order by t.position,t.id",
         );
     let targets = tx
-        .query(&sql)
+        .query(laravel::db::sqlx::AssertSqlSafe(sql))
         .bind(route)
         .select_as::<CheckoutTarget>()
         .await?;

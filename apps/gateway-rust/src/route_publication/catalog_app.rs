@@ -101,7 +101,11 @@ async fn project(
          order by t.position,t.id",
         eligible = super::catalog_routes::ELIGIBLE_INSTANCE,
     );
-    let targets = tx.query(&sql).bind(route.id).select_as::<Target>().await?;
+    let targets = tx
+        .query(laravel::db::sqlx::AssertSqlSafe(sql))
+        .bind(route.id)
+        .select_as::<Target>()
+        .await?;
     let workloads: Vec<_> = targets
         .iter()
         .map(|target| Workload {
