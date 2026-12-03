@@ -199,7 +199,9 @@ try {
     echo json_encode(['owner' => $owner, 'status' => 'succeeded', 'http_status' => 202, 'result' => ['reset' => true],
         'run_id' => $run, 'protected_generation_promoted' => true, 'old_login' => 401, 'new_admin_login' => 200,
         'same_receipt' => true, 'fence_released' => true, 'host_engine_steps' => 0, 'grafana_version' => '12.1.1',
-        'terminal_ms' => $terminalMs], JSON_THROW_ON_ERROR).PHP_EOL;
+        'terminal_ms' => $terminalMs,
+        ...(is_file("$base/vault-probe-passed") ? ['swamp_vault_probe' => 'succeeded'] : []),
+    ], JSON_THROW_ON_ERROR).PHP_EOL;
 } catch (Throwable) {
     // Framework exceptions may contain credentials. The fixture emits only fixed diagnostic codes.
     fwrite(STDERR, "metrics-credentials fixture: unexpected-fixture-failure\n");

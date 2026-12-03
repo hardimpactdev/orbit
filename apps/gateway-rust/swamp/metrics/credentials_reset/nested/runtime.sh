@@ -22,6 +22,21 @@ if [[ $owner == stock-php ]]; then
         sleep 1
     done
     test -e "$base/enrolled"
+    swamp_cert="$base/cert.pem"
+    swamp_key="$base/tls.key"
+    swamp_ca="$base/cert.pem"
+    if [[ -x $base/vault-probe ]]; then
+        swamp_cert="$base/swamp-leaf.pem"
+        swamp_key="$base/swamp-leaf.key"
+        swamp_ca="$base/swamp-ca.pem"
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=swamp-proof-ca \
+            -addext 'basicConstraints=critical,CA:TRUE' -keyout "$base/swamp-ca.key" -out "$swamp_ca" >>"$base/tls.log" 2>&1
+        openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=swamp.orbit \
+            -keyout "$swamp_key" -out "$base/swamp-leaf.csr" >>"$base/tls.log" 2>&1
+        printf 'subjectAltName=DNS:swamp.orbit\nextendedKeyUsage=serverAuth\n' >"$base/swamp-leaf.ext"
+        openssl x509 -req -in "$base/swamp-leaf.csr" -CA "$swamp_ca" -CAkey "$base/swamp-ca.key" -CAcreateserial \
+            -days 1 -extfile "$base/swamp-leaf.ext" -out "$swamp_cert" >>"$base/tls.log" 2>&1
+    fi
     cat >"$base/Caddyfile" <<CADDY
 {
     admin off
@@ -30,12 +45,23 @@ if [[ $owner == stock-php ]]; then
 }
 https://swamp.orbit {
     bind 127.0.0.1
-    tls $base/cert.pem $base/tls.key
+    tls $swamp_cert $swamp_key
     reverse_proxy 127.0.0.1:9418
 }
 CADDY
     XDG_DATA_HOME="$base/caddy-data" XDG_CONFIG_HOME="$base/caddy-config" caddy run --config "$base/Caddyfile" >"$base/caddy.log" 2>&1 &
-    export ORBIT_SWAMP_ADDRESS=127.0.0.1 ORBIT_SWAMP_CA_PATH="$base/cert.pem"
+    export ORBIT_SWAMP_ADDRESS=127.0.0.1 ORBIT_SWAMP_CA_PATH="$swamp_ca"
+    if [[ -x $base/vault-probe ]]; then
+        timeout 15 bash -c 'until curl --noproxy "*" --cacert "$ORBIT_SWAMP_CA_PATH" --resolve swamp.orbit:443:127.0.0.1 -fs -o /dev/null https://swamp.orbit/ready; do sleep .3; done' _ "$base"
+        SWAMP_VAULT_FIRST_TOKEN_FILE="$base/user-run.token" SWAMP_VAULT_SECOND_TOKEN_FILE="$base/rotated-run.token" \
+            "$base/vault-probe" --ignored >"$base/vault-probe.log" 2>&1
+        if grep -Fq -e 'fixture-first' -e 'fixture-second' -e 'fixture-refused' \
+            "$base/vault-probe.log" "$base/serve.log" "$base/caddy.log"; then
+            printf 'Swamp vault copy leaked fixture value\n' >&2
+            exit 1
+        fi
+        touch "$base/vault-probe-passed"
+    fi
     export ORBIT_SWAMP_RUN_TOKEN ORBIT_SWAMP_READ_TOKEN
     read -r ORBIT_SWAMP_RUN_TOKEN <"$base/user-run.token"
     read -r ORBIT_SWAMP_READ_TOKEN <"$base/user-read.token"

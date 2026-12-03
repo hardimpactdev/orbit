@@ -41,6 +41,10 @@ stage "$here/../metrics-fixture.php" metrics-fixture.php
 spike="$root/apps/gateway-rust"
 stage "$spike/swamp/fixture/tls-front.php" tls-front.php
 stage "$worker" worker
+if [[ -n ${SWAMP_VAULT_PROBE_EXE:-} ]]; then
+    stage "$SWAMP_VAULT_PROBE_EXE" vault-probe
+    remote chmod 700 "$base/bundle/vault-probe"
+fi
 stage "$here/registry.py" registry.py
 [[ $(sha256sum <"$assets/nats-server-v2.15.2-linux-amd64.tar.gz" | cut -d' ' -f1) == 67cb8e10bc6f0c4b47f75a728529a20953dbae2a4f9a4a52ae8517d65ae303ff ]]
 tar -xOf "$assets/nats-server-v2.15.2-linux-amd64.tar.gz" nats-server-v2.15.2-linux-amd64/nats-server \

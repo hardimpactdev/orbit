@@ -38,7 +38,12 @@ const MAX_MESSAGE_BYTES: usize = 1_048_576;
 
 /// Errors deliberately exclude remote data, credentials, and execution values.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CopyUnavailable;
+pub enum CopyUnavailable {
+    Configuration,
+    Connect,
+    Upgrade,
+    Reply,
+}
 
 impl std::fmt::Display for CopyUnavailable {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -71,17 +76,17 @@ impl VaultTransport {
     /// Returns a redacted error if the copy could not be confirmed.
     pub async fn put(&self, vault: &str, key: &str, value: &str) -> Result<(), CopyUnavailable> {
         if !valid_vault(vault) || !valid_key(key) || value.len() > MAX_MESSAGE_BYTES {
-            return Err(CopyUnavailable);
+            return Err(CopyUnavailable::Configuration);
         }
         let mut connection = timeout(Duration::from_secs(15), self.connect())
             .await
-            .map_err(|_| CopyUnavailable)??;
+            .map_err(|_| CopyUnavailable::Connect)??;
         timeout(
             Duration::from_secs(30),
             put(&mut connection, vault, key, value),
         )
         .await
-        .map_err(|_| CopyUnavailable)?
+        .map_err(|_| CopyUnavailable::Reply)?
     }
 
     async fn connect(
@@ -90,49 +95,51 @@ impl VaultTransport {
         let token = read_token(&self.environment)?;
         let ca = tokio::fs::read(&self.ca)
             .await
-            .map_err(|_| CopyUnavailable)?;
+            .map_err(|_| CopyUnavailable::Configuration)?;
         let mut roots = RootCertStore::empty();
         for certificate in CertificateDer::pem_slice_iter(&ca) {
             roots
-                .add(certificate.map_err(|_| CopyUnavailable)?)
-                .map_err(|_| CopyUnavailable)?;
+                .add(certificate.map_err(|_| CopyUnavailable::Configuration)?)
+                .map_err(|_| CopyUnavailable::Configuration)?;
         }
         if roots.is_empty() {
-            return Err(CopyUnavailable);
+            return Err(CopyUnavailable::Configuration);
         }
         let config =
             ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
                 .with_safe_default_protocol_versions()
-                .map_err(|_| CopyUnavailable)?
+                .map_err(|_| CopyUnavailable::Configuration)?
                 .with_root_certificates(roots)
                 .with_no_client_auth();
         let socket = TcpStream::connect((self.address.as_str(), 443))
             .await
-            .map_err(|_| CopyUnavailable)?;
+            .map_err(|_| CopyUnavailable::Connect)?;
         let stream = TlsConnector::from(Arc::new(config))
             .connect(
-                ServerName::try_from(SERVER).map_err(|_| CopyUnavailable)?,
+                ServerName::try_from(SERVER).map_err(|_| CopyUnavailable::Configuration)?,
                 socket,
             )
             .await
-            .map_err(|_| CopyUnavailable)?;
+            .map_err(|_| CopyUnavailable::Connect)?;
         let mut request = "wss://swamp.orbit/"
             .into_client_request()
-            .map_err(|_| CopyUnavailable)?;
+            .map_err(|_| CopyUnavailable::Configuration)?;
         request.headers_mut().insert(AUTHORIZATION, token);
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_MESSAGE_BYTES))
             .max_frame_size(Some(MAX_MESSAGE_BYTES));
         let (websocket, _) = client_async_with_config(request, stream, Some(config))
             .await
-            .map_err(|_| CopyUnavailable)?;
+            .map_err(|_| CopyUnavailable::Upgrade)?;
         Ok(websocket)
     }
 }
 
 fn read_token(path: &Path) -> Result<HeaderValue, CopyUnavailable> {
-    let source = File::open(path).map_err(|_| CopyUnavailable)?;
-    let metadata = source.metadata().map_err(|_| CopyUnavailable)?;
+    let source = File::open(path).map_err(|_| CopyUnavailable::Configuration)?;
+    let metadata = source
+        .metadata()
+        .map_err(|_| CopyUnavailable::Configuration)?;
     // SAFETY: geteuid has no preconditions or pointer arguments.
     let owner = unsafe { libc::geteuid() };
     if !metadata.is_file()
@@ -140,18 +147,18 @@ fn read_token(path: &Path) -> Result<HeaderValue, CopyUnavailable> {
         || metadata.mode() & 0o7777 != 0o600
         || metadata.len() > MAX_ENV_BYTES
     {
-        return Err(CopyUnavailable);
+        return Err(CopyUnavailable::Configuration);
     }
     let mut credential = None;
     for setting in dotenvy::from_read_iter(source.take(MAX_ENV_BYTES + 1)) {
-        let (key, value) = setting.map_err(|_| CopyUnavailable)?;
+        let (key, value) = setting.map_err(|_| CopyUnavailable::Configuration)?;
         if key == TOKEN && (value.is_empty() || credential.replace(value).is_some()) {
-            return Err(CopyUnavailable);
+            return Err(CopyUnavailable::Configuration);
         }
     }
-    let credential = credential.ok_or(CopyUnavailable)?;
-    let mut header =
-        HeaderValue::from_str(&format!("Bearer {credential}")).map_err(|_| CopyUnavailable)?;
+    let credential = credential.ok_or(CopyUnavailable::Configuration)?;
+    let mut header = HeaderValue::from_str(&format!("Bearer {credential}"))
+        .map_err(|_| CopyUnavailable::Configuration)?;
     header.set_sensitive(true);
     Ok(header)
 }
@@ -189,11 +196,12 @@ async fn put<S: AsyncRead + AsyncWrite + Unpin>(
             .to_string(),
         ))
         .await
-        .map_err(|_| CopyUnavailable)?;
+        .map_err(|_| CopyUnavailable::Reply)?;
     while let Some(frame) = stream.next().await {
-        match frame.map_err(|_| CopyUnavailable)? {
+        match frame.map_err(|_| CopyUnavailable::Reply)? {
             Message::Text(frame) => {
-                let frame: Value = serde_json::from_str(&frame).map_err(|_| CopyUnavailable)?;
+                let frame: Value =
+                    serde_json::from_str(&frame).map_err(|_| CopyUnavailable::Reply)?;
                 if frame["id"] != id {
                     continue;
                 }
@@ -205,15 +213,15 @@ async fn put<S: AsyncRead + AsyncWrite + Unpin>(
                 {
                     Ok(())
                 } else {
-                    Err(CopyUnavailable)
+                    Err(CopyUnavailable::Reply)
                 };
             }
-            Message::Ping(_) => stream.flush().await.map_err(|_| CopyUnavailable)?,
+            Message::Ping(_) => stream.flush().await.map_err(|_| CopyUnavailable::Reply)?,
             Message::Close(_) => break,
             _ => {}
         }
     }
-    Err(CopyUnavailable)
+    Err(CopyUnavailable::Reply)
 }
 
 #[cfg(test)]
@@ -241,10 +249,10 @@ mod tests {
         assert_eq!(read_token(&path).unwrap(), "Bearer second");
 
         project("ORBIT_SWAMP_RUN_TOKEN=second\nORBIT_SWAMP_RUN_TOKEN=unexpected\n");
-        assert_eq!(read_token(&path), Err(CopyUnavailable));
+        assert_eq!(read_token(&path), Err(CopyUnavailable::Configuration));
         project("ORBIT_SWAMP_RUN_TOKEN=second\n");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(read_token(&path), Err(CopyUnavailable));
+        assert_eq!(read_token(&path), Err(CopyUnavailable::Configuration));
     }
 
     #[tokio::test]
@@ -292,7 +300,14 @@ mod tests {
                 ),
                 stub
             );
-            assert_eq!(result, if accept { Ok(()) } else { Err(CopyUnavailable) });
+            assert_eq!(
+                result,
+                if accept {
+                    Ok(())
+                } else {
+                    Err(CopyUnavailable::Reply)
+                }
+            );
             assert!(!format!("{result:?}").contains("disposable-secret"));
         }
     }

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use App\Domain\Broadcasting\RealtimeConnection;
 use App\Domain\Broadcasting\RealtimeConnectionData;
+use App\Domain\GatewayReleases\GatewayReleaseLayout;
 use App\Domain\Operations\RustGatewayRouting;
 use App\Infrastructure\Engine\GatewayBus;
 use Illuminate\Contracts\Console\Kernel;
@@ -86,7 +87,9 @@ try {
     $environment = getenv();
     // Public WebSocket admission receives ciphertext prepared by PHP and runs without the encryption keys.
     unset($environment['APP_KEY'], $environment['APP_PREVIOUS_KEYS'],
-        $environment['ORBIT_RUST_BROADCAST_PROJECTOR'], $environment['ORBIT_RUST_BROADCAST_PHP']);
+        $environment['ORBIT_RUST_BROADCAST_PROJECTOR'], $environment['ORBIT_RUST_BROADCAST_PHP'],
+        $environment['ORBIT_SWAMP_RUN_TOKEN'], $environment['ORBIT_SWAMP_READ_TOKEN'],
+        $environment['ORBIT_RUST_SWAMP_ENVIRONMENT']);
     $environment = array_replace($environment, [
         'DB_DATABASE' => config()->string('database.connections.sqlite.database'),
         'ORBIT_ENGINE_KINDS' => implode(',', config()->array('orbit.engine.kinds')),
@@ -107,6 +110,9 @@ try {
     if ($command === 'serve') {
         $environment['ORBIT_RUST_LISTEN_SOCKET'] = config()->string('orbit.rust_socket');
     } else {
+        $environment['ORBIT_RUST_SWAMP_ENVIRONMENT'] = $app->make(GatewayReleaseLayout::class)->environmentPath();
+        $environment['ORBIT_SWAMP_ADDRESS'] = config()->string('swamp.address');
+        $environment['ORBIT_SWAMP_CA_PATH'] = config()->string('swamp.ca_path');
         $environment['APP_KEY'] = config()->string('app.key');
         $environment['APP_PREVIOUS_KEYS'] = implode(',', config()->array('app.previous_keys'));
     }
