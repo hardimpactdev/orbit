@@ -252,7 +252,13 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
         .and_then(|path| path.split_once('/'))
         .is_some_and(|(environment, action)| !environment.is_empty() && action == "session");
     let public_conn_launch = request.method() == laravel::axum::http::Method::POST
-        && request.uri().path() == "/api/v1/conn/launches";
+        && (request.uri().path() == "/api/v1/conn/launches"
+            || request
+                .uri()
+                .path()
+                .strip_prefix("/api/v1/conn/launches/")
+                .and_then(|path| path.split_once('/'))
+                .is_some_and(|(operation, action)| !operation.is_empty() && action == "cancel"));
     let public_conn_cancel = request.method() == laravel::axum::http::Method::POST
         && request
             .uri()

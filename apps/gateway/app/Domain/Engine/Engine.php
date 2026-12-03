@@ -134,7 +134,7 @@ final readonly class Engine
                 return;
             }
             if ($subject === 'orbit.engine.start' && Operation::query()->whereKey($operation)
-                ->where('kind', OperationKinds::ConnLaunch)->where('status', OperationStatus::Queued)->exists()) {
+                ->where('kind', OperationKinds::ConnLaunch)->whereIn('status', [OperationStatus::Queued, OperationStatus::Waiting])->exists()) {
                 ReconcileSwampOperations::dispatch();
 
                 return;

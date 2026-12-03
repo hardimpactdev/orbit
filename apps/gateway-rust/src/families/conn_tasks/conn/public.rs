@@ -12,6 +12,10 @@ pub(in crate::families::conn_tasks) fn register(routing: &mut laravel::routing::
     routing.api(|route| {
         route.post("/v1/conn/operations/{operation}/cancel", cancel::cancel);
         route.post("/v1/conn/launches", launch::create);
+        route.post(
+            "/v1/conn/launches/{operation_id}/cancel",
+            launch::control::cancel,
+        );
         route.get(
             "/v1/conn/environments/{environment}/session",
             held_session::show,
