@@ -4,7 +4,7 @@ umask 077
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 repo=$(git -C "$here" rev-parse --show-toplevel)
 mode=${1:-check}
-[[ $# -le 1 && $mode =~ ^(check|default|clone|r5-php|r5-rust|composed-php|composed-rust|composed-runtime-php|composed-runtime-rust|finalize-php|finalize-rust)$ ]]
+[[ $# -le 1 && $mode =~ ^(check|default|clone|r5-php|r5-rust|composed-php|composed-rust|composed-runtime-php|composed-runtime-rust|composed-runtime-fetch-php|composed-runtime-fetch-rust|finalize-php|finalize-rust)$ ]]
 revision=$(git -C "$here" rev-parse --verify "${MIG_GATEWAY_REVISION:-HEAD}^{commit}")
 exec 9>/run/lock/mig-instance-fleet-proof.lock
 flock -w 60 9
@@ -185,6 +185,10 @@ if [[ $mode != check ]]; then
     if [[ $mode == composed-runtime-* ]]; then
         node_version=$(/opt/orbit-runtime/current/bin/node --version)
         node_version=${node_version#v}
+        if [[ $mode == composed-runtime-fetch-* ]]; then
+            node_version=24.22.0
+            orbit touch "$gateway_base/composed-runtime-fetch"
+        fi
         [[ $node_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
         pin=(--node-version "$node_version")
         orbit touch "$gateway_base/composed-runtime"
@@ -473,12 +477,22 @@ assert line.split()[1:] == [label, "finalize-proof", guest]
         run_phase composed-definition
         run_phase clone >&2
         before=$(node_facts)
+        guest="instance-$((high_id + 1))"
+        if [[ $mode == composed-runtime-fetch-* ]]; then
+            if ! node incus exec "$guest" --project orbit-instances -- sh -ec '
+                test -L /var/lib/orbit/vite-plus-home/js_runtime
+                test ! -e "/var/lib/orbit/vite-plus-home/js_runtime/node/$1"
+                test ! -e "/opt/orbit-runtime/current/vite-plus-home/js_runtime/node/$1"
+            ' _ "$node_version"; then
+                printf '%s\n' 'The fetch fixture requires a version absent from the inherited store and recipe.' >&2
+                exit 1
+            fi
+        fi
         expected_owner=${mode##*-}
         native_run=$(native_case await-composed "$expected_owner" instance-complete-prepared-services proof-composed-paired.yaml)
         composed=$(orbit cat "$gateway_base/native-composed.json")
         [[ $(node_facts) == "$before" ]]
         process_unit=$(jq -er '.unit | select(test("^orbit-process-[1-9][0-9]*-[a-z0-9-]+[.]service$"))' <<<"$composed")
-        guest="instance-$((high_id + 1))"
         node incus exec "$guest" --project orbit-instances -- systemctl is-active --quiet "$process_unit"
         node incus exec "$guest" --project orbit-instances -- systemctl is-enabled --quiet "$process_unit"
         actual=$(node incus exec "$guest" --project orbit-instances -- sha256sum "/etc/systemd/system/$process_unit" | cut -d " " -f1)
@@ -514,6 +528,9 @@ for version in shared.iterdir():
             actual_version=$(node incus exec "$guest" --project orbit-instances -- "/var/lib/orbit/vite-plus-home/js_runtime/node/$node_version/bin/node" --version)
             [[ $actual_version == "v$node_version" ]]
             composed=$(jq -ce --arg version "$node_version" '. + {converted_store:true,pinned_node:$version,installed_binary_verified:true}' <<<"$composed")
+        fi
+        if [[ $mode == composed-runtime-fetch-* ]]; then
+            composed=$(jq -ce '. + {pinned_version_absent_before_complete:true}' <<<"$composed")
         fi
         composed=$(jq -ce --arg run "$native_run" '
             . + {proof_run_id:$run,unit_matches_and_runs:true,original_t3_live:true,workspace_rights:true,prepared_store:true}

@@ -185,7 +185,8 @@ if (in_array($action, ['queued-completion', 'cancelled-completion', 'composed-re
         $install = $steps->firstWhere('name', 'node-install');
         $installed = $install === null || ! is_string($install->output) ? null : json_decode($install->output, true);
         if ($composedRuntime && $composedRust && $settled
-            && ($selected !== trim(file_get_contents($base.'/node-version')) || ! in_array($installed, [0, 1], true))) {
+            && ($selected !== trim(file_get_contents($base.'/node-version')) || ! in_array($installed, [0, 1], true)
+                || (is_file($base.'/composed-runtime-fetch') && $installed !== 1))) {
             fwrite(STDERR, "Complete fixture runtime-refused\n");
             exit(3);
         }
