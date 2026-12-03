@@ -68,6 +68,7 @@ poll() {
         as_orbit php "$base/rust.php" public
 }
 wait_for poll
+registration_replay 127.0.0.2 "$body"
 env_file=$guest$checkout/.env
 [[ $(stat -c '%i %u' "$env_file") == "$(cat "$state/data/env-stat")" ]]
 [[ "$env_file" -ef "$guest$checkout/.env-link" ]]

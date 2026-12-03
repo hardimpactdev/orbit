@@ -227,6 +227,23 @@ if ($scenario === 'peer_dns') {
     $instance = Instance::query()->findOrFail(1);
     requireFact(Instance::query()->count() === 1 && $instance->registration_request_id === 'proof-reservation', 'reservation changed');
     $commit = trim(file_get_contents($data.'/head'));
+    if (is_file($data.'/mcp-replay.json')) {
+        $rpc = json_decode(file_get_contents($data.'/mcp-replay.json'), true, flags: JSON_THROW_ON_ERROR);
+        requireFact($rpc['id'] === 1 && ($rpc['result']['isError'] ?? false) === false, 'MCP replay failed');
+        $replay = json_decode($rpc['result']['content'][0]['text'], true, flags: JSON_THROW_ON_ERROR);
+        requireFact(($replay['poll']['tool'] ?? null) === 'operation-show'
+            && ($replay['operation']['id'] ?? null) === $operation->id
+            && ($replay['operation']['kind'] ?? null) === 'instance.register'
+            && ($replay['operation']['status'] ?? null) === 'succeeded'
+            && Operation::query()->count() === 1, 'MCP replay changed the admitted Operation');
+        $httpRequest = $response['meta']['request_id'];
+        $mcpRequest = $replay['meta']['request_id'];
+        requireFact($httpRequest !== $mcpRequest
+            && Activity::query()->where('request_id', $httpRequest)->count() === 1
+            && Activity::query()->where('request_id', $mcpRequest)->count() === 1, 'registration Activity count differs');
+        $observed['mcp_replayed_http_operation'] = true;
+        $observed['one_activity_per_request'] = true;
+    }
     $observed += [
         'same_reserved_instance' => true,
         'registered' => ($operation->result['registered'] ?? false) === true,

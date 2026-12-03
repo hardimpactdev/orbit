@@ -1,9 +1,9 @@
 {
   "case_id": "instance-register-stock",
-  "source_commit": "573d474562632f53b4df807fb3bf1c60df2f4a30",
-  "run_id": "d49536f4-5321-4c5b-b10c-c3e57ac68b12",
+  "source_commit": "d88724d9cd30f95de1fecce41794b39365de4ab7",
+  "run_id": "6ad5fb36-eb07-4428-8e15-a27e93a20cdc",
   "status": "succeeded",
-  "duration_ms": 43637,
+  "duration_ms": 29939,
   "jobs": [
     {
       "name": "stock",
@@ -12,12 +12,12 @@
         {
           "name": "observe",
           "status": "succeeded",
-          "duration": 41025
+          "duration": 27364
         },
         {
           "name": "check",
           "status": "succeeded",
-          "duration": 10
+          "duration": 5
         }
       ]
     },
@@ -28,12 +28,12 @@
         {
           "name": "remove-fixture",
           "status": "succeeded",
-          "duration": 2558
+          "duration": 2528
         },
         {
           "name": "check-cleanup",
           "status": "succeeded",
-          "duration": 5
+          "duration": 4
         }
       ]
     }
@@ -42,11 +42,11 @@
     "http_status": 202,
     "succeeded": true,
     "operation_id": 1,
-    "stock_run_id": "98820ae7-6aa7-48ac-bcc1-6b8c5b465a65",
+    "stock_run_id": "e2c29c9e-ec3f-4cc9-8700-fafe9e5facfa",
     "native_workflow": {
       "name": "operation-instance-register",
       "status": "succeeded",
-      "duration_ms": 5815,
+      "duration_ms": 1572,
       "jobs": [
         {
           "name": "register",
@@ -55,7 +55,7 @@
             {
               "name": "Protect the .env",
               "status": "succeeded",
-              "duration_ms": 4283
+              "duration_ms": 1504
             },
             {
               "name": "Run Project setup steps",
@@ -86,6 +86,8 @@
         }
       ]
     },
+    "mcp_replayed_http_operation": true,
+    "one_activity_per_request": true,
     "same_reserved_instance": true,
     "registered": true,
     "commit_matches": true,
