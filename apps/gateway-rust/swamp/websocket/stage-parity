@@ -15,6 +15,8 @@ put() { run bash -ec 'umask 077; cat >"$1"' _ "$1" <"$2"; }
 run mkdir -m700 "$bundle"
 run mkdir -m700 "$bundle/php" "$bundle/reverb"
 git -C "$checkout" archive HEAD apps/gateway packages/php-sdk | run tar -xf - -C "$bundle/php" --exclude='*.env*'
+test -r "$checkout/apps/gateway/resources/mcp/tools.json"
+tar -C "$checkout" -cf - apps/gateway/resources/mcp/tools.json | run tar -xf - -C "$bundle/php"
 run bash -ec '
     cd "$1"
     artifacts="/home/orbit/$2/artifacts"
