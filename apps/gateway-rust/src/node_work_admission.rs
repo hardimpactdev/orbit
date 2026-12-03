@@ -358,7 +358,7 @@ mod tests {
                 let answer = check_with_wait(&mut tx, work("instance.complete"), async |_| Ok(wait(13).waits))
                     .await?.unwrap();
                 assert_eq!(answer.1["error"]["details"]["operation_ids"],json!([42,46]));
-                let answer = check_with_wait(&mut tx, work("conn.launch"), async |_| Err(unavailable()))
+                let answer = check_with_wait(&mut tx, work("conn.pairing_create"), async |_| Err(unavailable()))
                     .await?.unwrap();
                 assert_eq!(answer.0, StatusCode::SERVICE_UNAVAILABLE);
                 assert!(check_with_wait(&mut tx, work("instance.destroy"), async |_| {

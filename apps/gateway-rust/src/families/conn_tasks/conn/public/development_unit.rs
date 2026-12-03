@@ -1,9 +1,7 @@
-//! Render a live development systemd definition for Conn's failed-completion replay.
+//! Render a live development systemd definition for an Instance Process.
 use laravel::db::AnyTransaction;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-
-use super::readiness::instance_recipe;
 
 const WORKSPACE: &str = "/srv/workspace";
 const RUNTIME: &str = "/opt/orbit-runtime/current";
@@ -22,6 +20,27 @@ struct Unit {
     routes: String,
     first_setup_pending: bool,
     preparing: bool,
+}
+
+/// The Gateway's own recipe for Instances: the checkout it deployed from, or the one it was built with.
+fn instance_recipe() -> laravel::Result<Value> {
+    let checkout = std::env::var("ORBIT_GATEWAY_CHECKOUT")
+        .unwrap_or_else(|_| "/home/orbit/orbit/apps/gateway".into());
+    let checkout = std::path::Path::new(&checkout);
+    let deployed = checkout
+        .parent()
+        .and_then(std::path::Path::parent)
+        .is_some_and(std::path::Path::is_symlink);
+    let recipe = if deployed {
+        serde_json::from_slice::<Value>(&std::fs::read(
+            checkout.join("resources/machine-software/core.yaml"),
+        )?)?
+    } else {
+        serde_json::from_str::<Value>(include_str!(
+            "../../../../../../gateway/resources/machine-software/core.yaml"
+        ))?
+    };
+    Ok(recipe["instances"].clone())
 }
 
 pub(super) async fn render(
