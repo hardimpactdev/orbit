@@ -27,7 +27,7 @@ gateway_unit="mig-complete-gateway-$fixture.service"
 ssh_relay_unit="mig-complete-relay-$fixture.service"
 bus_unit="mig-complete-bus-$fixture.service"
 retry_unit="mig-complete-retry-$fixture.service"
-node_owned= gateway_owned= egress= placement_owned=
+node_owned= gateway_owned= egress= placement_owned= router_owned= router_nic=
 retire() {
     local runner=$1 stop_unit=$2
     "$runner" bash -ec '
@@ -44,6 +44,17 @@ retire() {
 cleanup() {
     local status=$?
     trap - EXIT
+    if [[ -n $router_nic ]]; then
+        local holder
+        holder=$(gateway systemctl show "$gateway_unit" -p MainPID --value)
+        if [[ $holder =~ ^[1-9][0-9]*$ ]] && gateway nsenter -t "$holder" -n -- ip link show "$router_nic" >/dev/null 2>&1; then
+            gateway nsenter -t "$holder" -n -- ip link set "$router_nic" netns 1 || status=1
+        fi
+        sudo -n incus config device remove nested-gateway "$router_nic" >/dev/null || status=1
+    fi
+    if [[ -n $router_owned ]]; then
+        "$here/../finalize/router-host" cleanup "$fixture" || status=1
+    fi
     if [[ -n $node_owned ]]; then
         retire node "$node_worker_unit" || exit 1
     fi
@@ -134,6 +145,16 @@ node_owned=yes
 orbit mkdir -m 700 "$gateway_base"
 gateway_owned=yes
 orbit ssh-keygen -q -t ed25519 -N '' -f "$gateway_base/identity"
+if [[ $mode == finalize-php ]]; then
+    router_owned=yes
+    read -r router_address router_client < <(orbit cat "$gateway_base/identity.pub" | "$here/../finalize/router-host" prepare "$fixture")
+    [[ $router_address =~ ^10[.]231[.]251[.]2$ && $router_client =~ ^10[.]231[.]251[.]3$ ]]
+    router_nic="g${fixture:0:12}"
+    sudo -n incus config device add nested-gateway "$router_nic" nic "network=gd${fixture:0:12}" "name=$router_nic" "ipv4.address=$router_client" >/dev/null
+    printf '%s\n' "$router_address" | orbit tee "$gateway_base/router-address" >/dev/null
+    printf '%s %s\n' "$router_nic" "$router_client" | orbit tee "$gateway_base/router-interface" >/dev/null
+    orbit tee "$gateway_base/router-host.pub" < "/tmp/mig-finalize-router-$fixture/host.pub" >/dev/null
+fi
 node ssh-keygen -q -t ed25519 -N '' -f "$node_base/host"
 orbit cat "$gateway_base/identity.pub" |
     node sh -ec 'printf "restrict,pty " > "$1/authorized_keys"; cat >> "$1/authorized_keys"; chmod 644 "$1/authorized_keys"' _ "$node_base"
@@ -332,6 +353,8 @@ if [[ $mode == clone || $mode == r5-* || $mode == composed-* || $mode == finaliz
             python3 -c 'from urllib.request import urlopen; import json,hashlib; response=json.load(urlopen("http://127.0.0.1:3773/.well-known/t3/environment",timeout=5)); identity=response["environmentId"]; assert identity; print(hashlib.sha256(identity.encode()).hexdigest())'
     }
     if [[ $mode == finalize-php ]]; then
+        run_phase router-config | "$here/../finalize/router-host" upstream "$fixture"
+        guard=$(run_phase guard-apply)
         reservation=$(run_phase reserve)
         guest="instance-$((high_id + 1))"
         draft=$(jq -er '.branch | select(test("^draft-[a-f0-9]{8}$"))' <<<"$reservation")

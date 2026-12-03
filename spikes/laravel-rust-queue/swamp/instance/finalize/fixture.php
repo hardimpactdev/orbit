@@ -9,6 +9,10 @@ use App\Models\Node;
 use App\Models\Operation;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Support\Facades\DB;
+use Orbit\Extensions\AiRouter\Actions\AdmitAiRouterTaskGuardAction;
+use Orbit\Extensions\AiRouter\Domain\AiRouterSecrets;
+use Orbit\Extensions\AiRouter\Domain\AiRouterState;
+use Orbit\Extensions\AiRouter\Domain\AiRouterTaskGuard;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
 use Orbit\Extensions\Conn\Models\ConnProfile;
 use Orbit\Extensions\Conn\Models\ConnProfileBinding;
@@ -50,6 +54,44 @@ if ($action === 'device') {
         ]);
     });
 
+    exit;
+}
+
+if ($action === 'router-config') {
+    $address = trim(file_get_contents($base.'/router-address') ?: '');
+    [$hostType, $hostKey] = explode(' ', trim(file_get_contents($base.'/router-host.pub') ?: ''), 3);
+    if (! preg_match('/\A10\.231\.251\.2\z/', $address) || $hostType !== 'ssh-ed25519'
+        || Node::query()->count() !== 3 || Node::query()->where('wireguard_ip', $address)->exists()) {
+        exit(2);
+    }
+    $router = Node::withoutEvents(static fn (): Node => Node::query()->create([
+        'name' => 'finalize-proof-router', 'status' => 'active', 'platform' => 'linux', 'architecture' => 'x86_64',
+        'wireguard_ip' => $address, 'public_ssh_host' => $address, 'user' => 'orbit',
+        'ssh_host_key_type' => $hostType, 'ssh_host_key' => $hostKey,
+    ]));
+    $origin = 'http://127.0.0.1:8317';
+    $management = bin2hex(random_bytes(32));
+    app(ExtensionStore::class)->set('ai-router', true);
+    app(AiRouterState::class)->enable($router->id, 'fixture-no-collector', $origin, $management, bin2hex(random_bytes(32)), bin2hex(random_bytes(32)));
+    echo json_encode(['host' => '127.0.0.1', 'port' => 8317, 'auth-dir' => '/var/lib/finalize-proof-router',
+        'remote-management' => ['allow-remote' => false, 'secret-key' => $management, 'disable-control-panel' => true],
+        'api-keys' => [app(AiRouterSecrets::class)->anchor($origin)]], JSON_THROW_ON_ERROR);
+    exit;
+}
+
+if ($action === 'guard-apply') {
+    echo app(AdmitAiRouterTaskGuardAction::class)->execute(triggeredBy: 'finalize-fixture')->id;
+    exit;
+}
+
+if ($action === 'guard-ready') {
+    $router = Node::query()->where('name', 'finalize-proof-router')->sole();
+    $operation = Operation::query()->findOrFail((int) ($argv[3] ?? 0));
+    if ($operation->kind !== 'ai_router.task_guard' || $operation->node_id !== $router->id
+        || $operation->status->value !== 'succeeded' || ! app(AiRouterTaskGuard::class)->applied($router)) {
+        exit(2);
+    }
+    echo json_encode(['guard_applied' => true, 'guard_run' => $operation->state['swamp_run_id'] ?? null], JSON_THROW_ON_ERROR);
     exit;
 }
 

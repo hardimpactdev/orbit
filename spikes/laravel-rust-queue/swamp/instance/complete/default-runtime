@@ -14,6 +14,13 @@ if [[ $phase == hold ]]; then
     exec >"$base/holder.log" 2>&1
     mount --make-rprivate /
     ip link set lo up
+    if [[ -f $base/router-interface ]]; then
+        read -r interface client < "$base/router-interface"
+        [[ $interface =~ ^g[0-9a-f]{12}$ && $client =~ ^10[.]231[.]251[.]3$ ]]
+        nsenter --net=/proc/1/ns/net -- ip link set "$interface" netns "$$"
+        ip address replace "$client/24" dev "$interface"
+        ip link set "$interface" up
+    fi
     sysctl -q -w net.ipv4.ip_unprivileged_port_start=443
     install -d -o orbit -g orbit -m 1777 "$base/private-tmp"
     mount --bind "$base/private-tmp" /tmp
@@ -163,7 +170,7 @@ if [[ $phase == services ]]; then
     exit 1
 fi
 
-[[ $phase =~ ^(create|deploy|clone|cancel-first-completion|retry|composed-definition|composed-complete|reserve|finalize)$ ]]
+[[ $phase =~ ^(create|deploy|clone|cancel-first-completion|retry|composed-definition|composed-complete|router-config|guard-apply|reserve|finalize)$ ]]
 field() {
     python3 -c 'import json,sys; value=json.load(sys.stdin); print(value[sys.argv[1]])' "$1"
 }
@@ -259,7 +266,13 @@ if [[ $phase == cancel-first-completion ]]; then
     exit
 fi
 
-if [[ $phase == reserve || $phase == finalize ]]; then
+if [[ $phase == router-config ]]; then
+    php "$base/finalize-fixture.php" "$base" router-config
+    exit
+fi
+if [[ $phase == guard-apply ]]; then
+    ao=$(php "$base/finalize-fixture.php" "$base" guard-apply)
+elif [[ $phase == reserve || $phase == finalize ]]; then
     [[ -f $base/finalize ]]
     iid=$(( $(cat "$base/high-id") + 1 ))
     finalize_request() {
@@ -323,6 +336,10 @@ for _ in {1..240}; do
     status=$(field status <"$base/$phase-state.json")
     case $status in
         succeeded)
+            if [[ $phase == guard-apply ]]; then
+                php "$base/finalize-fixture.php" "$base" guard-ready "$ao"
+                exit
+            fi
             if [[ $phase == reserve ]]; then
                 php "$base/finalize-fixture.php" "$base" reserved "$reservation"
                 exit
