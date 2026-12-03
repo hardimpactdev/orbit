@@ -41,6 +41,7 @@ fi
 if [[ $owner == rust ]]; then
     export ORBIT_NATS_PORT=$(cat nats-port)
     export ORBIT_RUST_RECEIPT_PLANS=instance.deploy ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock"
+    export RUST_LOG=error
     export SPIKE_NATS_SEED_FILE="$base/keys/worker" SPIKE_NATS_URL="nats://10.45.0.1:$ORBIT_NATS_PORT"
     if [[ -f keys/nats ]]; then
         export ORBIT_NATS_SEED="$(cat keys/nats)" ORBIT_EXECUTOR_SIGNING_KEY="$(cat keys/signing)"

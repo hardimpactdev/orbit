@@ -310,9 +310,15 @@ async fn append_step(
     name: &str,
     mut spec: Value,
 ) -> laravel::Result<()> {
+    // Eloquent's array cast round-trips an empty plan object as an empty list.
+    let plan_steps = &mut state["engine"]["receipt_plan"]["steps"];
+    if plan_steps.as_array().is_some_and(Vec::is_empty) {
+        *plan_steps = json!({});
+    }
+    let plan_steps = plan_steps.as_object_mut().ok_or_else(|| engine::fail("engine.plan_invalid"))?;
     let identity = json!({"operation": format!("{}:{name}", row.id)});
     if engine::receipt_step(&identity)?.is_none()
-        || !state["engine"]["receipt_plan"]["steps"][name].is_null()
+        || plan_steps.contains_key(name)
         || !spec["input"].is_object()
         || name.len() > 100
     {
@@ -344,7 +350,7 @@ async fn append_step(
         .bind(row.id).bind(name).bind(node).bind(action).bind(target).bind(success).bind(spec["optional"] == true)
         .bind(engine::now()).bind(engine::now()).statement().await?;
     spec["node"] = json!(node);
-    state["engine"]["receipt_plan"]["steps"][name] = spec;
+    plan_steps.insert(name.into(), spec);
     engine::change(tx, row.id, false, "state=?", vec![state.clone()]).await
 }
 
