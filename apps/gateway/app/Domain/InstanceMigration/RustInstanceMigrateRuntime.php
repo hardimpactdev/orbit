@@ -36,7 +36,9 @@ final class RustInstanceMigrateRuntime
         $unitPath = '/etc/systemd/system/'.$unit;
         $bootAccount = "[Unit]\nDescription=Initialize Orbit app account\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=".InstanceImage::AppUserSwap.
             "\n\n[Install]\nWantedBy=multi-user.target\n";
+        $mask = InstanceImage::waitOnlineMask();
         $stopped = [
+            'mask-migration-network-wait' => self::link($node, $at, $mask['path'], $mask['target']),
             'write-migration-machine-info' => self::file($node, $at, '/etc/machine-info', InstanceMachineName::machineInfo(
                 ValidatedData::string($machine['pretty'])), $root),
             'write-migration-app-account' => self::file($node, $at, InstanceImage::AppUserSwap,

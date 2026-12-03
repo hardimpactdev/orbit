@@ -444,7 +444,7 @@ final readonly class InstanceCreateEngineFlow implements EngineDefinition, Engin
     {
         // Inside the one `files_blob`, every content is inline.
         $blob = static fn (string $content): string => $content;
-        $items = [];
+        $items = [['link' => InstanceImage::waitOnlineMask()]];
         foreach (self::rows($clone['boot_files'] ?? []) as $raw) {
             $file = ValidatedData::object($raw);
             $items[] = match (true) {

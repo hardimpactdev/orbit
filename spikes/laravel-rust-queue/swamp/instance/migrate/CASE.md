@@ -2,6 +2,8 @@
 
 Run the stock `instance.migrate` case with `run-proof php` and the candidate with `run-proof rust`. The Rust leg takes rebuilt binaries from `MIG_MIGRATE_GATEWAY` and `MIG_MIGRATE_AGENT` and the pinned NATS executable from `MIG_MIGRATE_NATS`. Both use local Swamp in a disposable copy of the nested Gateway and an isolated database. The launcher holds `/run/lock/mig-instance-fleet-proof.lock` across setup, execution and cleanup, and checks root and inner pool usage before copying either Node.
 
+For the wait-online regression, set `MIG_MIGRATE_STOCK_REVISION` to the checkout commit containing the provisioning fix when running the PHP leg. The observer reads the booted guest's mask link and systemd load state and requires `network-online.target` to become active within 30 seconds.
+
 `run-proof` places the driver at `/run/orbit-instance-proof/<fixture>/driver` in the Gateway copy. The app Node copy uses its local Incus image and a fixture checkout in tmpfs, which permits the nested disk device's ID mapping. The copied checkout's origin is the fixture's own HTTPS Git repository on the private bridge. The driver receives the Operation suffix, phase and fixture ID as positional arguments.
 
 - **setup** reserves the unique fixture, provisions its disposable resources and records baseline observations. Track each created resource so cleanup can settle partial setup.

@@ -191,6 +191,8 @@ Each container writes its presented machine name into `/etc/hostname`, `/etc/mac
 
 ### Network
 
+The Instance image masks `systemd-networkd-wait-online.service`. Provisioning installs the same mask before starting a stopped guest from a cached image or seed. Services ordered after `network-online.target` can start without waiting for networkd's interface and DNS checks.
+
 Every container's `eth0` enforces `security.ipv4_filtering=true`, `security.mac_filtering=true`, the shared `orbitinst0-proxy` NIC ACL, and a per-container `instance-<id>` default-reject ACL. Host-level UFW rules under `orbit:instance-<id>-` expose the container's T3 proxy port over WireGuard and allow attached database servers.
 
 ### Private names of the access plan

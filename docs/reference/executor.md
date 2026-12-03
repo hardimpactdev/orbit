@@ -3001,6 +3001,8 @@ The `instance` family (enabled on `app-dev`) executes clone lifecycle steps from
 | `instance.t3` | Starts T3, waits up to 30 seconds for readiness, registers the project, and returns sessions (plus optional reserved-clone pairing) sealed to `seal_to` |
 | `instance.work_read` | Read-only [signed read](#signed-reads) of the copy's workspace Git state beyond its baseline, as `agent`; answers the reader's JSON. Sent only where [the composed read](/reference/gateway-engine#the-workspace-read) is not reported |
 
+`instance.prepare` masks the guest network wait by linking `/etc/systemd/system/systemd-networkd-wait-online.service` to `/dev/null` on a stopped copy. This also covers seed snapshots made before the image mask was added.
+
 `instance.prepare` writes a link only when it is missing or names another file, compared by the resolved target, and a failed inspection fails the order. It takes no agent folder: an order that names one is refused (`instance.prepare_input_invalid`), because a clone inherits the folder from its seed ([Agent instructions](/reference/development-containers#agent-instructions)).
 
 [`tasks.sync`](/reference/gateway-engine#taskssync) composes the git family, `file.ensure` and `account.read` for the import and cleanup that `instance.sync_base` and `instance.clear_base` held; both actions are deleted.

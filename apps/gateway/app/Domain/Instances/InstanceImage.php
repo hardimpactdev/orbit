@@ -23,9 +23,6 @@ final readonly class InstanceImage
 
     public const string NestedAlias = 'orbit-instance-nested';
 
-    /** The nested-fleet variant's network wait (self::nestedFiles). */
-    public const string NestedWaitOnline = '/etc/systemd/system/systemd-networkd-wait-online.service.d/90-orbit-no-dns.conf';
-
     /**
      * The nested-fleet variant's packages beyond the normal ones: the tunnel to its fleet, the fleet's database client,
      * `zstd` for the `.tar.zst` archives of an inner fleet's containers, and `btrfs-progs` for the inner Incus's btrfs pool on the
@@ -72,6 +69,14 @@ final readonly class InstanceImage
     /** A login shell puts the same folders before the PATH it inherits. */
     public const string ShellPath = InstanceHostIntent::RuntimeFolder.'/current/bin:/usr/local/bin:$PATH';
 
+    public const string WaitOnlineUnit = 'systemd-networkd-wait-online.service';
+
+    /** @return array{path:string,target:string} */
+    public static function waitOnlineMask(): array
+    {
+        return ['path' => '/etc/systemd/system/'.self::WaitOnlineUnit, 'target' => '/dev/null'];
+    }
+
     /**
      * The normal image, or with `$incus` (MachineRecipe::incus) the nested-fleet variant. The normal definition never depends on it.
      *
@@ -111,6 +116,7 @@ final readonly class InstanceImage
             // The build writes it after it checked the module's library in the image (docs/reference/development-containers.md#trust).
             'browser_trust' => self::browserTrust(),
             'finish' => [
+                ['systemctl', 'mask', 'systemd-networkd-wait-online.service'],
                 ['systemctl', 'enable', 'nftables.service', 't3.service'],
                 // The build has pushed the Node's Orbit root CA (docs/reference/development-containers.md#trust): the bundle and the
                 // links in /etc/ssl/certs. It is part of the definition, so an image without the root gets a new name and is built again.
@@ -341,11 +347,7 @@ final readonly class InstanceImage
      * The nested-fleet variant's own files: the inner Incus maps root's range and the outer `orbit` into its containers, Docker in
      * them reads the AppArmor marker. Its user namespaces stay on, so it has no limit file.
      *
-     * Two unit drop-ins. The inner Incus wants `network-online.target`, so each start after the first waits for it. Netplan's wait
-     * asks for a DNS server on eth0, which the container never gets (self::egress), so it would hold the boot for its full 120 s;
-     * this wait asks only that eth0 has a route, and gives up after 30 s. The wait stays, unlike a mask, so the inner Incus still
-     * starts after eth0 has its address. Its name sorts after netplan's `10-netplan.conf`, so its `ExecStart` wins. And a stop of
-     * nftables removes only Orbit's own table: the stock unit's `flush ruleset` would also remove the inner Incus's tables.
+     * A stop of nftables removes only Orbit's own table, preserving the inner Incus tables.
      *
      * @return list<array{path: string, content: string, uid: int, gid: int, mode: string}>
      */
@@ -359,8 +361,6 @@ final readonly class InstanceImage
             ['path' => '/etc/subuid', 'content' => $ids, 'uid' => 0, 'gid' => 0, 'mode' => '0644'],
             ['path' => '/etc/subgid', 'content' => $ids, 'uid' => 0, 'gid' => 0, 'mode' => '0644'],
             ['path' => '/etc/orbit/apparmor-off', 'content' => "N\n", 'uid' => 0, 'gid' => 0, 'mode' => '0644'],
-            ['path' => self::NestedWaitOnline, 'content' => "# Managed by Orbit.\n[Service]\nExecStart=\nExecStart=/usr/lib/systemd/systemd-networkd-wait-online --interface=eth0:routable --timeout=30\n",
-                'uid' => 0, 'gid' => 0, 'mode' => '0644'],
             ['path' => '/etc/systemd/system/nftables.service.d/90-orbit-own-table.conf', 'content' => "# Managed by Orbit.\n[Service]\nExecStop=\nExecStop=/usr/sbin/nft destroy table inet orbit_agent_guard\n",
                 'uid' => 0, 'gid' => 0, 'mode' => '0644'],
         ];

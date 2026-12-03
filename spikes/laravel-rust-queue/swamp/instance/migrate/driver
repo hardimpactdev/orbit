@@ -66,6 +66,11 @@ assert datetime.datetime.fromisoformat(receipt["retained_git_at"]).tzinfo is not
         [[ $("${ssh[@]}" "${node_guest[@]}" cat "$workspace/untracked.txt") == 'Untracked fixture bytes' ]]
         [[ $("${ssh[@]}" "${node_guest[@]}" cat "$workspace/.env") == 'PROOF_IGNORED=fixture' ]]
         "${ssh[@]}" "${node_guest[@]}" systemctl is-active --quiet "$unit_name"
+        wait_unit=systemd-networkd-wait-online.service
+        [[ $("${ssh[@]}" "${node_guest[@]}" readlink "/etc/systemd/system/$wait_unit") == /dev/null ]]
+        [[ $("${ssh[@]}" "${node_guest[@]}" systemctl show "$wait_unit" --property=LoadState --value) == masked ]]
+        "${ssh[@]}" "${node_guest[@]}" timeout 30 systemctl start network-online.target
+        "${ssh[@]}" "${node_guest[@]}" systemctl is-active --quiet network-online.target
         [[ $("${ssh[@]}" systemctl show -p LoadState --value "$unit_name") == not-found ]]
         [[ $(curl --noproxy '*' -fsS --max-time 10 --cacert "$base/home/ca/root.pem" \
             --resolve "$domain:443:10.237.27.3" -H 'X-Orbit-Probe: 1' "https://$domain/") == 'Migrate fixture' ]]
@@ -76,7 +81,7 @@ import json,sys
 result=json.load(sys.stdin)
 del result["retained_path"], result["workspace"]
 result.update(git_preserved=True, source_retained=True, retained_layout_checked=True, process_started=True, host_process_retired=True,
-              tls_ready=True, incus_seed_matches_verified_head=True)
+              tls_ready=True, incus_seed_matches_verified_head=True, network_wait_masked=True, network_online_within_30s=True)
 print(json.dumps(result))
 ' <observed.json >observed.tmp
         mv observed.tmp observed.json

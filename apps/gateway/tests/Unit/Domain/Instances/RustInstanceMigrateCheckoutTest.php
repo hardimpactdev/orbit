@@ -52,7 +52,10 @@ it('plans the fresh app account, a private Node store, and the seed manifest sep
     $source = '/opt/orbit-runtime/vite-plus/abcdef123456/js_runtime';
     $runtime = RustInstanceMigrateRuntime::steps($operation, '', $source);
 
-    expect($runtime['stopped']['write-migration-app-account']['input']['owner']['mode'])->toBe('0755')
+    expect($runtime['stopped']['mask-migration-network-wait']['input'])->toMatchArray([
+        'state' => 'link', 'path' => '/etc/systemd/system/systemd-networkd-wait-online.service', 'target' => '/dev/null',
+    ])
+        ->and($runtime['stopped']['write-migration-app-account']['input']['owner']['mode'])->toBe('0755')
         ->and($runtime['running']['read-migration-app-account']['expect']['uid'])->toBe(33)
         ->and($runtime['running']['pack-migration-runtime']['input']['source'])->toBe($source)
         ->and($runtime['running']['unlink-migration-runtime']['input']['path'])->toBe('/var/lib/orbit/vite-plus-home/js_runtime')

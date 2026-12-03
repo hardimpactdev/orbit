@@ -619,6 +619,16 @@
     server_drop_in: "{{ (container.clone.files | selectattr('path', 'equalto', '/etc/systemd/system/t3.service.d/20-orbit-server.conf') | list)[0] }}"
   changed_when: true
 
+# Cached images and seed snapshots can predate the mask. Install it while the guest is stopped.
+- name: Mask the network wait before boot
+  tags: [container, clone, start]
+  when: phase in ['container', 'clone', 'start'] and (container_read.rc != 0 or (container_read.stdout | from_json).status == 'Stopped')
+  ansible.builtin.command:
+    argv: >-
+      {{ incus_project + ['file', 'create', '--type=symlink', '--force',
+          container.name ~ '/etc/systemd/system/systemd-networkd-wait-online.service', '/dev/null'] }}
+  changed_when: true
+
 - name: Start the container
   tags: [container, clone, start]
   when: phase in ['container', 'clone', 'start'] and (container_read.rc != 0 or (container_read.stdout | from_json).status != 'Running')
