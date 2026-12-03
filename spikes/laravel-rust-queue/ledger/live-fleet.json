@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T03:06:51Z",
+  "updated_at": "2026-12-03T03:07:54Z",
   "summary": {
     "total_durable_operations": 129,
     "ledgered_operations": 129,
@@ -11,7 +11,7 @@
     "active_instances": 5,
     "running_subagents": 2,
     "in_progress_families_count": 3,
-    "in_progress_operations_count": 5,
+    "in_progress_operations_count": 6,
     "reviewed_families_approved": 18
   },
   "instances": [
@@ -19,14 +19,14 @@
       "name": "mig-core-ops-sabre",
       "instance_id": 4262,
       "branch": "migration/core-ops",
-      "head_sha": "33c517d68e",
+      "head_sha": "ffa5e28948",
       "env_id": "c094e895-c59e-4ec0-bf85-76e9dccc4470",
       "thread_id": "orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
       "status": "running",
       "coordinator_run_status": "running",
       "root_disk_pct": "19%",
-      "inner_pool_pct": "64%",
+      "inner_pool_pct": "60%",
       "owned_families": [
         "firewall",
         "route",
@@ -37,21 +37,25 @@
         "ai_router"
       ],
       "active_families": [
-        "analytics"
+        "vault"
       ],
-      "active_operations": [],
+      "active_operations": [
+        "vault.sync"
+      ],
       "running_subagents": [
         {
-          "id": "node:provider:codex:native-item:call_421ad1fa998546a9a10efa7b309f86c3%3A01a23983-df92-7bc1-8cc5-5fc38aa0f596",
-          "title": "/root/analytics_resume",
+          "id": "node:delegated-task:command:mcp:82115c5f-35e7-479e-9e00-c3e643cf6a8d:delegate-task:ed10d861-bd53-4eca-b6ee-f276273b411f",
+          "title": "Vault settlement and sync remediation re-review",
           "status": "running",
           "families": [
-            "analytics"
+            "vault"
           ],
-          "operations": []
+          "operations": [
+            "vault.sync"
+          ]
         }
       ],
-      "completed_subagents_count": 3,
+      "completed_subagents_count": 4,
       "summary": "Vault\u2019s expanded pair passed on both owners. It covered trash replacement, marker adoption, and delete. The Rust failure cases also settled as not applied and released their fences. The same-build keep-items teardown is the final check before Vault re-review."
     },
     {
@@ -111,8 +115,8 @@
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "status": "running",
       "coordinator_run_status": "running",
-      "root_disk_pct": "31%",
-      "inner_pool_pct": "62%",
+      "root_disk_pct": "32%",
+      "inner_pool_pct": "60%",
       "owned_families": [
         "instance"
       ],
@@ -204,7 +208,7 @@
       "status": "running",
       "coordinator_run_status": "completed",
       "root_disk_pct": "47%",
-      "inner_pool_pct": "60%",
+      "inner_pool_pct": "57%",
       "owned_families": [
         "cluster",
         "tool",
@@ -252,21 +256,13 @@
     }
   ],
   "in_progress_families": {
-    "analytics": {
-      "instance": "mig-core-ops-sabre",
-      "branch": "migration/core-ops",
-      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
-      "activity": "/root/analytics_resume",
-      "status": "running",
-      "updated_at": "2026-12-03T03:06:51Z"
-    },
     "instance": {
       "instance": "mig-instance-shark",
       "branch": "migration/instance",
       "thread_url": "conn://thread/7eb34c66-16a6-44c9-bee0-a888987c42f9/orch-9443eee4-9573-46f6-99fc-a0eb8944879a",
       "activity": "Coordinator active on migration/instance",
       "status": "running",
-      "updated_at": "2026-12-03T03:06:51Z"
+      "updated_at": "2026-12-03T03:07:54Z"
     },
     "tool": {
       "instance": "mig-node-tool",
@@ -274,7 +270,15 @@
       "thread_url": "conn://thread/01643a52-b386-49b0-a4bb-34353be4f5fc/orch-cdf32cb1-b320-4b1c-8c7f-9a1473b514a2",
       "activity": "Wave 16 \u2014 Disposable Relocate adapter and live proof",
       "status": "running",
-      "updated_at": "2026-12-03T03:06:51Z"
+      "updated_at": "2026-12-03T03:07:54Z"
+    },
+    "vault": {
+      "instance": "mig-core-ops-sabre",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Vault settlement and sync remediation re-review",
+      "status": "running",
+      "updated_at": "2026-12-03T03:07:54Z"
     }
   },
   "in_progress_operations": {
@@ -312,6 +316,15 @@
       "branch": "migration/instance-deploy",
       "activity": "Active in ledger",
       "status": "in_progress"
+    },
+    "vault.sync": {
+      "instance": "mig-core-ops-sabre",
+      "family": "vault",
+      "branch": "migration/core-ops",
+      "thread_url": "conn://thread/c094e895-c59e-4ec0-bf85-76e9dccc4470/orch-953bf62c-d827-4703-969d-b7e473c49d94",
+      "activity": "Vault settlement and sync remediation re-review",
+      "status": "running",
+      "updated_at": "2026-12-03T03:07:54Z"
     }
   },
   "family_reviews": {
