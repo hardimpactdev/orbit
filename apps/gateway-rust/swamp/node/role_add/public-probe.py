@@ -2,6 +2,7 @@
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -66,9 +67,34 @@ def mcp_call(tool_name, arguments, req_id=None, source="127.0.0.1"):
     return bool(result.get("isError", False)), parsed
 
 
-def observe(bundle, suite):
+def observe(bundle, suite, fixture=None):
+    if fixture is not None and suite in ("fleet", "fleet_peer_dns", "tool"):
+        conn = sqlite3.connect(str(fixture / "gateway.sqlite"), timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            ops = [dict(r) for r in conn.execute("select id, kind, status, sequence, target_type, target_id, node_id, lock_key from operations order by id")]
+            acts = [dict(r) for r in conn.execute("select id, request_id, command, status, error_code, caller_node_id, target_node_id from activity_log where log_name = 'commands' order by id")]
+            return {"operations": ops, "activities": acts}
+        finally:
+            conn.close()
     raw = subprocess.check_output(["php", str(bundle / "public-seed.php"), "observe", suite])
     return json.loads(raw)
+
+
+def wait_outbox_drained(fixture, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        conn = sqlite3.connect(str(fixture / "gateway.sqlite"), timeout=5.0)
+        try:
+            count = conn.execute("select count(*) from rust_broadcast_outbox").fetchone()[0]
+        except sqlite3.OperationalError:
+            count = 0
+        finally:
+            conn.close()
+        if count == 0:
+            break
+        time.sleep(0.1)
+    time.sleep(1.0)
 
 
 def read_reverb(fixture):
@@ -494,6 +520,147 @@ def run_cluster_router(bundle, fixture):
     print(json.dumps(results, sort_keys=True))
 
 
+def run_fleet(bundle, fixture):
+    seed = json.loads((fixture / "seed.json").read_text())
+    target = seed["target_id"]
+    target2 = seed["target2_id"]
+    owner = os.environ["PROOF_OWNER"]
+    results = {"owner": owner, "probes": {}, "caddies": {}}
+    obs = lambda: observe(bundle, "fleet", fixture)
+
+    # 1. Peer refusals on Fleet routes
+    for name, src, path, payload, cmd, status_exp, code_exp in [
+        ("unknown_peer", "127.0.0.6", "fleet/rollout", {}, "fleet:rollout", 403, "peer.identity_unknown"),
+        ("inactive_peer", "127.0.0.5", "fleet/reboot", {}, "fleet:reboot", 403, "peer.identity_unknown"),
+        ("no_access_peer", "127.0.0.3", "fleet/cli/converge", {}, "fleet:cli:converge", 403, "node_access.required"),
+        ("no_access_conn", "127.0.0.3", "fleet/conn-server/rollout", {"dry_run": True, "scope": "canary"}, "fleet:conn-server:rollout", 403, "node_access.required"),
+    ]:
+        before = obs()
+        rid = str(uuid.uuid4())
+        st, body = http_req("POST", path, payload, req_id=rid, source=src)
+        require((st, body.get("error", {}).get("code")) == (status_exp, code_exp), f"{name}: got {st} {body}")
+        check_one_activity(before, obs(), cmd, code_exp, rid)
+        results["probes"][name] = {"status": st, "code": code_exp}
+
+    # 2. Validation refusals
+    for name, path, payload, cmd in [
+        ("rollout_empty_nodes", "fleet/rollout", {"node_ids": []}, "fleet:rollout"),
+        ("reboot_bad_node", "fleet/reboot", {"node_ids": [999999]}, "fleet:reboot"),
+        ("cli_dup_nodes", "fleet/cli/converge", {"node_ids": [target, target]}, "fleet:cli:converge"),
+        ("conn_missing_fields", "fleet/conn-server/rollout", {}, "fleet:conn-server:rollout"),
+        ("conn_bad_scope", "fleet/conn-server/rollout", {"dry_run": True, "scope": "invalid"}, "fleet:conn-server:rollout"),
+    ]:
+        before = obs()
+        rid = str(uuid.uuid4())
+        st, body = http_req("POST", path, payload, req_id=rid)
+        require((st, body.get("error", {}).get("code")) == (422, "validation.failed"), f"{name}: got {st} {body}")
+        check_one_activity(before, obs(), cmd, "validation.failed", rid)
+        results["probes"][name] = {"status": st, "code": "validation.failed"}
+
+    # 3. fleet:rollout (HTTP + HTTP replay + MCP replay + idempotency conflict)
+    before = obs()
+    rid = str(uuid.uuid4())
+    st, body = http_req("POST", "fleet/rollout", {"node_ids": [target]}, key="fleet-rollout-1", req_id=rid)
+    require(st == 202 and body["data"]["kind"] == "fleet.rollout", f"fleet rollout failed: {st} {body}")
+    op_roll = body["data"]
+    check_one_activity(before, obs(), "fleet:rollout", None, rid)
+
+    st, rep = http_req("POST", "fleet/rollout", {"node_ids": [target]}, key="fleet-rollout-1")
+    require(st == 202 and rep["data"]["id"] == op_roll["id"], f"rollout replay mismatch: {st} {rep}")
+
+    before_mcp = obs()
+    is_err, mcp_rep = mcp_call("fleet-rollout", {"node_ids": [target], "Idempotency-Key": "fleet-rollout-1"})
+    require(not is_err and mcp_rep["operation"]["id"] == op_roll["id"], f"rollout MCP replay mismatch: {is_err} {mcp_rep}")
+    check_one_activity(before_mcp, obs(), "fleet:rollout")
+
+    st, conf = http_req("POST", "fleet/rollout", {"node_ids": [target2]}, key="fleet-rollout-1")
+    require((st, conf.get("error", {}).get("code")) == (409, "operation.idempotency_conflict"), f"rollout conflict expected: {st} {conf}")
+
+    subprocess.check_call(["php", str(bundle / "public-seed.php"), "settle-op", "fleet", str(op_roll["id"])])
+
+    # 4. fleet:reboot (HTTP + MCP replay)
+    before = obs()
+    rid = str(uuid.uuid4())
+    st, body = http_req("POST", "fleet/reboot", {"node_ids": [target]}, key="fleet-reboot-1", req_id=rid)
+    require(st == 202 and body["data"]["kind"] == "fleet.reboot", f"fleet reboot failed: {st} {body}")
+    op_reb = body["data"]
+    check_one_activity(before, obs(), "fleet:reboot", None, rid)
+
+    before_mcp = obs()
+    is_err, mcp_rep = mcp_call("fleet-reboot", {"node_ids": [target], "Idempotency-Key": "fleet-reboot-1"})
+    require(not is_err and mcp_rep["operation"]["id"] == op_reb["id"], f"reboot MCP replay mismatch: {is_err} {mcp_rep}")
+    check_one_activity(before_mcp, obs(), "fleet:reboot")
+
+    subprocess.check_call(["php", str(bundle / "public-seed.php"), "settle-op", "fleet", str(op_reb["id"])])
+
+    # 5. fleet:cli:converge (HTTP + MCP replay)
+    before = obs()
+    rid = str(uuid.uuid4())
+    st, body = http_req("POST", "fleet/cli/converge", {"node_ids": [target2]}, key="fleet-cli-1", req_id=rid)
+    require(st == 202 and body["data"]["kind"] == "fleet.cli_converge", f"fleet cli failed: {st} {body}")
+    op_cli = body["data"]
+    check_one_activity(before, obs(), "fleet:cli:converge", None, rid)
+
+    before_mcp = obs()
+    is_err, mcp_rep = mcp_call("fleet-cli-converge", {"node_ids": [target2], "Idempotency-Key": "fleet-cli-1"})
+    require(not is_err and mcp_rep["operation"]["id"] == op_cli["id"], f"cli MCP replay mismatch: {is_err} {mcp_rep}")
+    check_one_activity(before_mcp, obs(), "fleet:cli:converge")
+
+    subprocess.check_call(["php", str(bundle / "public-seed.php"), "settle-op", "fleet", str(op_cli["id"])])
+
+    # 6. fleet:conn-server:rollout (HTTP + MCP replay)
+    before = obs()
+    rid = str(uuid.uuid4())
+    st, body = http_req("POST", "fleet/conn-server/rollout", {"dry_run": True, "scope": "nodes", "node_ids": [target]}, key="fleet-conn-1", req_id=rid)
+    require(st == 202 and body["data"]["kind"] == "fleet.conn_server_rollout", f"conn-server rollout failed: {st} {body}")
+    op_conn = body["data"]
+    check_one_activity(before, obs(), "fleet:conn-server:rollout", None, rid)
+
+    before_mcp = obs()
+    is_err, mcp_rep = mcp_call("fleet-conn-server-rollout", {"dry_run": True, "scope": "nodes", "node_ids": [target], "Idempotency-Key": "fleet-conn-1"})
+    require(not is_err and mcp_rep["operation"]["id"] == op_conn["id"], f"conn-server MCP replay mismatch: {is_err} {mcp_rep}")
+    check_one_activity(before_mcp, obs(), "fleet:conn-server:rollout")
+
+    wait_outbox_drained(fixture)
+    pre_outage_obs = obs()
+    results["pre_outage_operations"] = [
+        {"kind": o["kind"], "status": o["status"], "sequence": o["sequence"], "target_type": o["target_type"], "target_id": o["target_id"]}
+        for o in pre_outage_obs["operations"]
+    ]
+    results["pre_outage_activities"] = [
+        {"command": a["command"], "status": a["status"], "error_code": a["error_code"], "caller_node_id": a["caller_node_id"], "target_node_id": a["target_node_id"]}
+        for a in pre_outage_obs["activities"]
+    ]
+    results["reverb_frames"] = read_reverb(fixture)
+
+    # 7. Rust-down 503 + 1 Activity, and switchback to PHP
+    if owner == "rust":
+        stop_rust_listener(fixture)
+        before_down = obs()
+        rid_down = str(uuid.uuid4())
+        st, down = http_req("POST", "fleet/cli/converge", {"node_ids": [target2]}, req_id=rid_down)
+        require((st, down.get("error", {}).get("code")) == (503, "fleet.gateway_unavailable"), f"Expected 503 when Rust down, got {st} {down}")
+        after_down = obs()
+        check_one_activity(before_down, after_down, "fleet:cli:converge", "fleet.gateway_unavailable", rid_down)
+        require(len(after_down["operations"]) == len(before_down["operations"]), "503 created an Operation")
+        results["rust_down_503"] = True
+
+        switchback_php(fixture)
+        before_sb = obs()
+        st, sb_rep = http_req("POST", "fleet/conn-server/rollout", {"dry_run": True, "scope": "nodes", "node_ids": [target]}, key="fleet-conn-1")
+        require(st == 202 and sb_rep["data"]["id"] == op_conn["id"], f"Switchback replay mismatch: {st} {sb_rep}")
+        check_one_activity(before_sb, obs(), "fleet:conn-server:rollout")
+
+        before_fresh = obs()
+        rid_fresh = str(uuid.uuid4())
+        st, fresh = http_req("POST", "fleet/cli/converge", {"node_ids": [target2]}, key="fleet-cli-switchback", req_id=rid_fresh)
+        require(st == 202 and fresh["data"]["kind"] == "fleet.cli_converge", f"Switchback fresh write failed: {st} {fresh}")
+        check_one_activity(before_fresh, obs(), "fleet:cli:converge", None, rid_fresh)
+        results["switchback_to_php"] = True
+
+    print(json.dumps(results, sort_keys=True))
+
+
 def normalize_frames(frames):
     out = []
     for frame in frames:
@@ -574,6 +741,8 @@ def main():
             run_node_roles(bundle, fixture)
         elif suite == "cluster_router":
             run_cluster_router(bundle, fixture)
+        elif suite == "fleet":
+            run_fleet(bundle, fixture)
         else:
             raise SystemExit(f"Unknown suite: {suite}")
     elif cmd == "compare":

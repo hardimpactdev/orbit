@@ -2,15 +2,20 @@
 
 declare(strict_types=1);
 
+use App\Domain\Gateway\GatewayServingHost;
 use App\Domain\WebSocket\WebSocketAppIssuer;
 use App\Domain\WebSocket\WebSocketRegistry;
 use App\Infrastructure\Caddy\Build\CaddySiteCertificates;
 use App\Infrastructure\WebSocket\WebSocketDnsTarget;
 use App\Models\Activity;
 use App\Models\Cluster;
+use App\Models\ConnServerNode;
+use App\Models\GatewayRelease;
 use App\Models\Node;
 use App\Models\NodeRole;
 use App\Models\Operation;
+use App\Models\Tool;
+use App\Models\ToolManagerRecord;
 use App\Models\WebSocketApp;
 use App\Models\WebSocketRuntime;
 use Illuminate\Contracts\Console\Kernel;
@@ -81,6 +86,7 @@ if ($action === 'seed' && in_array($suite, ['node_roles', 'cluster_router'], tru
 
     $caller = $make('caller', '127.0.0.1');
     $caller->roles()->create(['role' => 'gateway', 'status' => 'active']);
+    app(GatewayServingHost::class)->remember($caller);
 
     $target = $make('target', '127.0.0.2', $cluster->id, 'active', '192.0.2.2');
     $neighbor = $make('neighbor', '127.0.0.3');
@@ -129,6 +135,99 @@ if ($action === 'settle-router' && $suite === 'cluster_router') {
     DB::table('node_roles')->where('cluster_id', $clusterId)->where('role', 'router')->where('node_id', $nodeId)->update([
         'status' => 'active',
         'node_untouched' => 0,
+        'updated_at' => now(),
+    ]);
+    exit(0);
+}
+
+if ($action === 'seed' && $suite === 'fleet') {
+    $make = static fn (string $name, string $ip, string $status = 'active'): Node => Node::withoutEvents(
+        static fn (): Node => Node::query()->create([
+            'name' => $name,
+            'wireguard_ip' => $ip,
+            'status' => $status,
+            'platform' => 'linux',
+            'architecture' => 'x86_64',
+            'public_ssh_host' => $ip,
+            'ssh_host_fingerprint' => 'SHA256:fixture-'.$name,
+            'ssh_host_key_type' => 'ssh-ed25519',
+            'ssh_host_key' => base64_encode(pack('N', 11).'ssh-ed25519'.pack('N', 32).str_repeat('F', 32)),
+            'user' => 'orbit',
+        ])
+    );
+
+    $caller = $make('caller', '127.0.0.1');
+    $caller->roles()->create(['role' => 'gateway', 'status' => 'active']);
+    app(GatewayServingHost::class)->remember($caller);
+
+    $target = $make('target', '127.0.0.2');
+    $target->roles()->create(['role' => 'app-dev', 'status' => 'active']);
+
+    $target2 = $make('target2', '127.0.0.7');
+    $target2->roles()->create(['role' => 'ci-runner', 'status' => 'active']);
+
+    $neighbor = $make('neighbor', '127.0.0.3');
+    $inactive = $make('inactive', '127.0.0.5', 'provisioning');
+    $swamp = $make('swamp', '127.0.0.8');
+    $swamp->roles()->create(['role' => 'swamp', 'status' => 'active']);
+
+    $caller->accessibleNodes()->attach([$caller->id, $target->id, $target2->id, $swamp->id]);
+
+    $sha = str_repeat('a', 40);
+    GatewayRelease::withoutEvents(static fn (): GatewayRelease => GatewayRelease::query()->create([
+        'release_id' => substr($sha, 0, 12),
+        'sha' => $sha,
+        'trigger' => 'manual',
+        'outcome' => 'verified',
+        'migrations_ran' => false,
+        'retryable' => false,
+        'cleanup_paused' => false,
+        'phases' => ['verify' => ['version' => $sha]],
+        'duration_ms' => 10,
+    ]));
+
+    $mgr = ToolManagerRecord::query()->create([
+        'node_id' => $target->id,
+        'name' => 'conn-server',
+        'status' => 'active',
+    ]);
+    Tool::query()->create([
+        'node_id' => $target->id,
+        'tool_manager_id' => $mgr->id,
+        'package' => 'conn-server',
+        'desired_version' => '0.7.0',
+        'installed_version' => '0.6.0',
+        'status' => 'installed',
+        'owned' => true,
+    ]);
+    ConnServerNode::query()->create([
+        'node_id' => $target->id,
+        'platform' => 'linux',
+        'path' => '/usr/local/lib/conn-server/current',
+        'service' => 'conn-server.service',
+        'port' => 3111,
+        'user' => 'orbit',
+        'canary' => true,
+        'notify_before_restart' => false,
+        'tool_withdrawn' => false,
+    ]);
+
+    echo json_encode([
+        'caller_id' => $caller->id,
+        'target_id' => $target->id,
+        'target2_id' => $target2->id,
+        'neighbor_id' => $neighbor->id,
+        'inactive_id' => $inactive->id,
+        'swamp_id' => $swamp->id,
+    ], JSON_THROW_ON_ERROR);
+    exit(0);
+}
+
+if ($action === 'settle-op') {
+    $opId = (int) $argv[3];
+    DB::table('operations')->where('id', $opId)->update([
+        'status' => 'succeeded',
+        'lock_key' => null,
         'updated_at' => now(),
     ]);
     exit(0);

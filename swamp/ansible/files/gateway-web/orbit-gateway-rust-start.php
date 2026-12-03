@@ -6,6 +6,7 @@ use App\Domain\Broadcasting\RealtimeConnection;
 use App\Domain\Broadcasting\RealtimeConnectionData;
 use App\Domain\Clusters\RustClusterRouterCapture;
 use App\Domain\Executor\ExecutorProofOperation;
+use App\Domain\Fleet\RustFleetCapture;
 use App\Domain\GatewayReleases\GatewayReleaseException;
 use App\Domain\GatewayReleases\GatewayReleaseLayout;
 use App\Domain\Nodes\RustNodeRoleCapture;
@@ -26,7 +27,7 @@ use Illuminate\Contracts\Console\Kernel;
 
 try {
     $command = $argv[1] ?? '';
-    if (! in_array($command, ['serve', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions', 'executor-proof-observe', 'release-facts', 'node-work-waits', 'node-role-capture', 'cluster-router-capture'], true)) {
+    if (! in_array($command, ['serve', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions', 'executor-proof-observe', 'release-facts', 'node-work-waits', 'node-role-capture', 'cluster-router-capture', 'fleet-capture', 'fleet-continue-release'], true)) {
         throw new RuntimeException('Invalid Rust Gateway service command.');
     }
 
@@ -69,6 +70,22 @@ try {
     if ($command === 'cluster-router-capture') {
         $request = ValidatedData::object(json_decode(stream_get_contents(STDIN, 65536), true, flags: JSON_THROW_ON_ERROR));
         echo json_encode($app->make(RustClusterRouterCapture::class)->capture($request), JSON_THROW_ON_ERROR);
+        exit(0);
+    }
+
+    if ($command === 'fleet-capture') {
+        $request = ValidatedData::object(json_decode(stream_get_contents(STDIN, 65536), true, flags: JSON_THROW_ON_ERROR));
+        echo json_encode($app->make(RustFleetCapture::class)->capture($request), JSON_THROW_ON_ERROR);
+        exit(0);
+    }
+
+    if ($command === 'fleet-continue-release') {
+        $id = filter_var($argv[2] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if (count($argv) !== 3 || $id === false) {
+            throw new RuntimeException('A release ID is required.');
+        }
+        App\Jobs\Fleet\AdmitFleetRollout::dispatch($id);
+        echo '{"dispatched":true}';
         exit(0);
     }
 

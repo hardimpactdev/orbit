@@ -22,6 +22,7 @@ use crate::families::database::{
     public_create, public_destroy, public_server_create, public_sql, public_update, server_close,
     server_create, user_create,
 };
+use crate::families::fleet::worker as fleet_worker;
 use crate::families::gateway::release_facts::ReleaseFact;
 use crate::families::node_tool::role_worker;
 use crate::route_publication::contributions::{Contributions, MAX_BYTES};
@@ -117,6 +118,9 @@ pub(crate) enum Operation {
     ClusterRouter {
         input: cluster_worker::Request,
     },
+    Fleet {
+        input: fleet_worker::Request,
+    },
 }
 
 async fn request_worker(request: &Request) -> Option<reqwest::Response> {
@@ -130,7 +134,9 @@ async fn request_worker(request: &Request) -> Option<reqwest::Response> {
                 120
             } else if matches!(
                 request.operation,
-                Operation::NodeRole { .. } | Operation::ClusterRouter { .. }
+                Operation::NodeRole { .. }
+                    | Operation::ClusterRouter { .. }
+                    | Operation::Fleet { .. }
             ) {
                 20
             } else {
@@ -362,6 +368,9 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
             }
             Operation::ClusterRouter { input } => {
                 cluster_worker::admit(&request.request_id, request.replay.as_ref(), input).await
+            }
+            Operation::Fleet { input } => {
+                fleet_worker::admit(&request.request_id, request.replay.as_ref(), input).await
             }
             Operation::ServerDestroy { slug, server } => {
                 server_close::destroy(

@@ -275,6 +275,32 @@ it('passes Cluster Router mutations through untouched when the cluster capabilit
     }
 });
 
+it('passes Fleet maintenance routes through untouched when the fleet capability is enabled', function (): void {
+    config(['orbit.rust_families' => 'fleet', 'orbit.rust_socket' => '/test/fleet.sock']);
+    Http::fake(fn () => Http::response(['data' => ['id' => 91]], 202));
+
+    foreach ([
+        ['/api/v1/fleet/rollout', '{}', 'fleet:rollout'],
+        ['/api/v1/fleet/reboot', '{}', 'fleet:reboot'],
+        ['/api/v1/fleet/cli/converge', '{}', 'fleet:cli:converge'],
+        ['/api/v1/fleet/conn-server/rollout', '{"dry_run":true,"scope":"canary"}', 'fleet:conn-server:rollout'],
+    ] as [$url, $body, $command]) {
+        $this->call('POST', $url, server: [
+            'REMOTE_ADDR' => '192.0.2.125',
+            'HTTP_ACCEPT' => 'application/json',
+            'CONTENT_TYPE' => 'application/json',
+            'HTTP_IDEMPOTENCY_KEY' => 'fleet-proof',
+        ], content: $body)->assertAccepted()->assertJsonPath('data.id', 91);
+
+        Http::assertSent(fn (Request $request): bool => $request->method() === 'POST'
+            && $request->url() === 'http://127.0.0.1'.$url
+            && $request->body() === $body
+            && $request->header('X-Orbit-Ingress-Peer') === ['192.0.2.125']
+            && $request->header('Idempotency-Key') === ['fleet-proof']);
+        expect(Activity::query()->where('command', $command)->count())->toBe(0);
+    }
+});
+
 it('keeps node add on PHP when the Node family is enabled', function (): void {
     $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
     config(['orbit.rust_families' => 'node', 'orbit.rust_socket' => '/test/node.sock']);

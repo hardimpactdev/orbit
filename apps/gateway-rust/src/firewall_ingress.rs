@@ -327,6 +327,15 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
         && public_node_role_route(request.method(), path);
     let public_cluster_router = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
         && public_cluster_router_route(request.method(), path);
+    let public_fleet = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
+        && request.method() == axum::http::Method::POST
+        && matches!(
+            path,
+            "/api/v1/fleet/rollout"
+                | "/api/v1/fleet/reboot"
+                | "/api/v1/fleet/cli/converge"
+                | "/api/v1/fleet/conn-server/rollout"
+        );
     let public_analytics_metrics = request.method() == laravel::axum::http::Method::POST
         && matches!(
             path,
@@ -381,6 +390,7 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
         && !public_database_connection
         && !public_node_roles
         && !public_cluster_router
+        && !public_fleet
         && !public_tool
         && !public_release
     {

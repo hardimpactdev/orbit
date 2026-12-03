@@ -40,13 +40,18 @@ case "$action" in
         export ORBIT_GATEWAY_WEB="$fixture/web"
         export ORBIT_SWAMP_SSH_PUBLIC_KEY
         ORBIT_SWAMP_SSH_PUBLIC_KEY="ssh-ed25519 $(php -r 'echo base64_encode(pack("N", 11)."ssh-ed25519".pack("N", 32).str_repeat("S", 32));') orbit@swamp"
+        export APP_VERSION="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        export ORBIT_CLI_RELEASE_STATIC_MANIFEST="$fixture/static-cli-release.json"
+        cat >"$ORBIT_CLI_RELEASE_STATIC_MANIFEST" <<'MANIFEST'
+{"number":9001,"checksums_url":"https://example.test/checksums.txt","assets":[{"platform":"linux-x86_64","url":"https://example.test/orbit-linux-x86_64","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+MANIFEST
         mkdir -p -- "$ORBIT_HOME" "$ORBIT_GATEWAY_WEB/current"
         touch -- "$DB_DATABASE"
         export APP_KEY
         APP_KEY="base64:$(php -r 'echo base64_encode(random_bytes(32));')"
         cd -- "$fixture/source/apps/gateway"
-        printf 'APP_KEY=%s\nDB_CONNECTION=sqlite\nDB_DATABASE=%s\nORBIT_HOME=%s\nORBIT_GATEWAY_CHECKOUT=%s\nORBIT_GATEWAY_WEB=%s\nORBIT_SWAMP_SSH_PUBLIC_KEY="%s"\n' \
-            "$APP_KEY" "$DB_DATABASE" "$ORBIT_HOME" "$ORBIT_GATEWAY_CHECKOUT" "$ORBIT_GATEWAY_WEB" "$ORBIT_SWAMP_SSH_PUBLIC_KEY" > .env
+        printf 'APP_KEY=%s\nAPP_VERSION=%s\nORBIT_CLI_RELEASE_STATIC_MANIFEST=%s\nDB_CONNECTION=sqlite\nDB_DATABASE=%s\nORBIT_HOME=%s\nORBIT_GATEWAY_CHECKOUT=%s\nORBIT_GATEWAY_WEB=%s\nORBIT_SWAMP_SSH_PUBLIC_KEY="%s"\n' \
+            "$APP_KEY" "$APP_VERSION" "$ORBIT_CLI_RELEASE_STATIC_MANIFEST" "$DB_DATABASE" "$ORBIT_HOME" "$ORBIT_GATEWAY_CHECKOUT" "$ORBIT_GATEWAY_WEB" "$ORBIT_SWAMP_SSH_PUBLIC_KEY" > .env
         php artisan migrate --force --no-interaction >"$fixture/migrate.log" 2>&1
         php "$bundle/public-seed.php" seed "$suite" >"$fixture/seed.json" 2>"$fixture/seed.log" || {
             cat "$fixture/seed.log" "$fixture/seed.json" >&2 || true

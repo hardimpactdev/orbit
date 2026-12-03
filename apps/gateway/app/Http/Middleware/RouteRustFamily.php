@@ -61,6 +61,10 @@ final readonly class RouteRustFamily
 
             'gateway:release:rollback' => ['gateway', 'gateway.release'],
 
+            'fleet:rollout' => ['fleet', 'fleet.rollout'],
+            'fleet:reboot' => ['fleet', 'fleet.reboot'],
+            'fleet:conn-server:rollout' => ['fleet', 'fleet.conn_server_rollout'],
+            'fleet:cli:converge' => ['fleet', 'fleet.cli_converge'],
             'fleet:peer-dns:reconcile' => ['fleet', 'fleet.peer_dns'],
 
             'node:executor:proof' => ['executor', 'executor.proof'],
