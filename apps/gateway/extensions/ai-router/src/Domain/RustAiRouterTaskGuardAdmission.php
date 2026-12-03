@@ -176,7 +176,7 @@ final readonly class RustAiRouterTaskGuardAdmission
     private function connect(int $node, string $source, string $destination, string $state): array
     {
         return ['action' => 'tcp.connect.read', 'node' => $node, 'input' => [
-            'source' => $source, 'destination' => $destination, 'budget_ms' => 5000,
+            'source' => $source, 'destination' => $destination, 'budget_ms' => 1500,
         ], 'expect' => ['state' => $state]];
     }
 }

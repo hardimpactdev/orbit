@@ -219,7 +219,7 @@ final readonly class RustAiRouterModelForwarderApply
             ]), ...$namespaceFrom],
             'read-forward-drop-counter' => $this->counter($id, 'forward'),
             'probe-direct-refusal' => [...$this->step($id, 'tcp.connect.read', [
-                'source' => self::ProbeAddress, 'destination' => $guard, 'budget_ms' => 6000, 'connect_ms' => 4000, 'namespace' => $namespace,
+                'source' => self::ProbeAddress, 'destination' => $guard, 'budget_ms' => 4000, 'connect_ms' => 1500, 'namespace' => $namespace,
             ], ['state' => 'timed_out']), ...$namespaceFrom],
             'verify-forward-drop' => $this->counter($id, 'forward', 'read-forward-drop-counter'),
             'probe-host-ssh' => $this->connect($id, $node->wireguard_ip, $router->wireguard_ip.':22', 'connected'),
@@ -289,7 +289,7 @@ final readonly class RustAiRouterModelForwarderApply
     /** @return array<string,mixed> */
     private function connect(int $node, string $source, string $destination, string $state): array
     {
-        return $this->step($node, 'tcp.connect.read', ['source' => $source, 'destination' => $destination, 'budget_ms' => 5000], ['state' => $state]);
+        return $this->step($node, 'tcp.connect.read', ['source' => $source, 'destination' => $destination, 'budget_ms' => 1500], ['state' => $state]);
     }
 
     /**
