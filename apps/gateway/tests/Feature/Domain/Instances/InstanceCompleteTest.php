@@ -186,6 +186,18 @@ it('keeps the original Create caller when its handover targets a different Node'
         ->and($binding->invoke(null, $create, 'node:01'))->toBeFalse();
 });
 
+it('keeps the Process workspace environment directive without admitting private Process files', function (): void {
+    $scope = new ReflectionMethod(RustInstanceCompleteServices::class, 'supportedProcess');
+    $check = fn (array $process): bool => $scope->invoke(app(RustInstanceCompleteServices::class), $process);
+    $process = ['id' => 1, 'name' => 'orbit-process-1-sleep.service', 'desired' => 'running', 'environment' => null,
+        'content' => "EnvironmentFile=-/srv/workspace/.env\nExecStart=\"/usr/bin/sleep\" \"infinity\"\n"];
+
+    expect($check($process))->toBeTrue()
+        ->and($check([...$process, 'environment' => '/etc/orbit/processes/1/private.env']))->toBeFalse()
+        ->and($check([...$process, 'content' => $process['content']."EnvironmentFile=/another.env\n"]))->toBeFalse()
+        ->and($check([...$process, 'content' => str_replace('workspace/.env', 'workspace/.other', $process['content'])]))->toBeFalse();
+});
+
 /** @param array<string, mixed> $result */
 function completionEnds(Operation $operation, string $status, array $result, ?string $code = null): Operation
 {

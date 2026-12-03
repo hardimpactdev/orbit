@@ -63,10 +63,14 @@ final readonly class RustInstanceCompleteServices
         if (($create->result['services'] ?? null) === 'seed' || ($container['units'] ?? null) !== []
             || ($container['web_config'] ?? null) !== null
             || ($container['php'] ?? null) !== null || ($container['php_cli_ini'] ?? null) !== null
-            || ($container['workspace_ids'] ?? null) !== ['group' => InstanceHostIntent::AppGid, 'writer' => InstanceHostIntent::AppUid]
-            || ! is_array($processes) || count($processes) !== 1 || ! is_array($process = $processes[0] ?? null)
-            || ! $this->supportedProcess($process) || ! self::path($workspace = $container['workspace'] ?? null)) {
+            || data_get($container, 'workspace_ids.group') !== InstanceHostIntent::AppGid
+            || data_get($container, 'workspace_ids.writer') !== InstanceHostIntent::AppUid
+            || ! self::path($workspace = $container['workspace'] ?? null)) {
             return $this->refused('captured-services');
+        }
+        if (! is_array($processes) || count($processes) !== 1 || ! is_array($process = $processes[0] ?? null)
+            || ! $this->supportedProcess($process)) {
+            return $this->refused('captured-process');
         }
         if (! $this->receipts->available('instance.complete', $node,
             ['account.read', 'file.ensure', 'file.read', 'file.stat', 'git.config.read', 'systemd.manager.ensure', 'systemd.unit.ensure', 'systemd.unit.read'],
@@ -161,7 +165,8 @@ final readonly class RustInstanceCompleteServices
             && ($process['environment'] ?? null) === null && is_string($process['content'] ?? null)
             && preg_match_all('/^ExecStart=/m', $process['content']) === 1
             && preg_match('~^ExecStart="/usr/bin/sleep" "infinity"$~m', $process['content']) === 1
-            && ! str_contains($process['content'], 'EnvironmentFile=');
+            && preg_match_all('/^EnvironmentFile=.*$/m', $process['content'], $environment) === 1
+            && $environment[0] === ['EnvironmentFile=-/srv/workspace/.env'];
     }
 
     /** @param Observations $observed */
