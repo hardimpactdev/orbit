@@ -532,7 +532,7 @@ jobs:
     needs: changes
     if: ${{ toJSON(fromJSON(needs.changes.outputs.jobs)['web']) != 'false' }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    timeout-minutes: 4
     defaults:
       run:
         working-directory: apps/web
@@ -566,21 +566,6 @@ jobs:
         run: bun run test:browser
       - name: Build
         run: bun run build && test -s dist/index.html && test -s dist/version.json
-      - name: Build and verify the Rust Gateway
-        working-directory: spikes/laravel-rust-queue
-        env:
-          CARGO_BUILD_JOBS: "2"
-          RUST_TEST_THREADS: "2"
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libpcre2-dev libsqlite3-dev
-          rustup toolchain install 1.100.1 --profile minimal
-          if [[ "${{ github.event_name }}" == merge_group ]]; then
-            cargo +1.100.1 build --locked --release
-            install -m 0755 target/release/orbit-gateway-laravel-rust-queue ../../apps/web/dist/.orbit-gateway-rust
-          else
-            cargo +1.100.1 check --locked
-          fi
       # Main delivery promotes this build: the queue tested the commit that main receives.
       - name: Publish web build
         id: web-artifact
@@ -707,11 +692,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 bin/ci-tree-receipt attempt "$RUNNER_TEMP/reused-web"
-      - name: Publish the verified web build for main
+      - name: Stage the verified web build for main
         if: steps.reuse.outputs.reuse == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: web-dist-${{ github.sha }}
+          name: web-verified-${{ github.sha }}
           path: ${{ runner.temp }}/reused-web
           include-hidden-files: true
           if-no-files-found: error
@@ -1115,6 +1100,31 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 bin/ci-queue
+      - name: Download verified Gateway release inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name "web-verified-$GITHUB_SHA" --dir "$RUNNER_TEMP/gateway-release"
+          gh run download "$GITHUB_RUN_ID" --name rust-gateway-linux-x86_64 --dir "$RUNNER_TEMP/rust-gateway"
+      - name: Stage the Rust Gateway in the release archive
+        run: |
+          set -o pipefail
+          cd "$RUNNER_TEMP/rust-gateway"
+          binary=$(jq -er --arg commit "$GITHUB_SHA" '
+            select(.commit == $commit and .target == "x86_64-unknown-linux-musl")
+            | .binary | select(test("^orbit-gateway-rust-0\\.[1-9][0-9]*\\.0-linux-x86_64$"))
+          ' rust-gateway-version.json)
+          sha256sum -- "$binary" rust-gateway-version.json | cmp - SHA256SUMS
+          install -m 0755 "$binary" "$RUNNER_TEMP/gateway-release/.orbit-gateway-rust"
+      - name: Publish the verified Gateway release archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-dist-${{ github.sha }}
+          path: ${{ runner.temp }}/gateway-release
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
       - name: Verify main delivery for the Gateway
         env:
           GH_TOKEN: ${{ github.token }}

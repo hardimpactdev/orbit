@@ -179,9 +179,57 @@ class RequiredGateTest(unittest.TestCase):
         publish = next(step for step in caller['web']['steps'] if step.get('id') == 'web-artifact')
         self.assertEqual(publish['if'], "github.event_name == 'merge_group'")
         self.assertEqual(publish['with']['name'], 'web-queue-${{ github.run_id }}-${{ github.run_attempt }}')
-        promote = next(step for step in caller['changes']['steps'] if step.get('name') == 'Publish the verified web build for main')
-        self.assertEqual(promote['if'], "steps.reuse.outputs.reuse == 'true'")
+        stage = next(step for step in caller['changes']['steps'] if step.get('name') == 'Stage the verified web build for main')
+        self.assertEqual(stage['if'], "steps.reuse.outputs.reuse == 'true'")
+        self.assertEqual(stage['with']['name'], 'web-verified-${{ github.sha }}')
+        steps = caller['main-required']['steps']
+        prepare = next(step for step in steps if step.get('name') == 'Stage the Rust Gateway in the release archive')
+        promote = next(step for step in steps if step.get('name') == 'Publish the verified Gateway release archive')
+        self.assertLess(steps.index(prepare), steps.index(promote))
         self.assertEqual(promote['with']['name'], 'web-dist-${{ github.sha }}')
+        self.assertTrue(promote['with']['include-hidden-files'])
+
+    def test_release_archive_stages_only_the_matching_verified_rust_binary(self):
+        import hashlib
+        import os
+        import tempfile
+
+        import yaml
+
+        jobs = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())['jobs']
+        step = next(step for step in jobs['main-required']['steps']
+                    if step.get('name') == 'Stage the Rust Gateway in the release archive')
+        with tempfile.TemporaryDirectory() as directory:
+            rust = Path(directory) / 'rust-gateway'
+            release = Path(directory) / 'gateway-release'
+            rust.mkdir()
+            release.mkdir()
+            binary = rust / 'orbit-gateway-rust-0.123.0-linux-x86_64'
+            metadata = rust / 'rust-gateway-version.json'
+            commit = 'a' * 40
+            binary.write_bytes(b'gateway binary')
+            metadata.write_text(json.dumps({
+                'version': '0.123.0', 'target': 'x86_64-unknown-linux-musl', 'binary': binary.name, 'commit': commit,
+            }))
+            (rust / 'SHA256SUMS').write_text(''.join(
+                f'{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n' for path in (binary, metadata)
+            ))
+
+            def stage(sha):
+                return subprocess.run(['bash', '-ec', step['run']],
+                                      env=os.environ | {'GITHUB_SHA': sha, 'RUNNER_TEMP': directory},
+                                      capture_output=True, text=True, check=False)
+
+            destination = release / '.orbit-gateway-rust'
+            self.assertNotEqual(stage('b' * 40).returncode, 0)
+            self.assertFalse(destination.exists())
+            success = stage(commit)
+            self.assertEqual(success.returncode, 0, success.stderr)
+            self.assertEqual(destination.read_bytes(), binary.read_bytes())
+            destination.unlink()
+            binary.write_bytes(b'wrong binary')
+            self.assertNotEqual(stage(commit).returncode, 0)
+            self.assertFalse(destination.exists())
 
     def test_web_tests_gate_the_build_with_locked_browsers(self):
         import yaml

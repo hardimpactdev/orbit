@@ -138,7 +138,7 @@ The claim records the minute the condition saw, not the minute PHP evaluates the
 
 #### Start the Rust Gateway
 
-A container release installs the Rust Gateway binary from the same commit-specific archive and digest as its web build. The release extracts the binary into `/usr/local/libexec` before publishing the web directory. With Rust families enabled, preparation checks for the signing key and NATS seed. The private candidate waits for `orbit-gateway-rust.service` and `orbit-gateway-rust-worker.service` to report ready before it checks the PHP endpoint. With an empty family list, activation attempts to start both Rust units and logs failures while continuing the PHP release.
+Main delivery checks the Rust Gateway build’s commit, target and checksums before adding its binary to the commit-specific web archive. A container release verifies that archive’s digest. The release extracts the binary into `/usr/local/libexec` before publishing the web directory. With Rust families enabled, preparation checks for the signing key and NATS seed. The private candidate waits for `orbit-gateway-rust.service` and `orbit-gateway-rust-worker.service` to report ready before it checks the PHP endpoint. With an empty family list, activation attempts to start both Rust units and logs failures while continuing the PHP release.
 
 The HTTP service validates access to the Gateway SQLite store before binding. The worker also connects to the authenticated machine bus. PHP keeps the durable NATS consumers and delegates deliveries for persisted Rust-owned Operations to the private worker. Both Rust units derive their database and bus configuration from the deployed Laravel configuration. Their journals are available through systemd.
 

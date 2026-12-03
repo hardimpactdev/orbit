@@ -307,8 +307,6 @@ inputs = [
   "bin/docs-navigation",
   "bin/api-fixtures",
   "bin/check-operation-kinds",
-  "spikes/laravel-rust-queue/Cargo.*",
-  "spikes/laravel-rust-queue/src/**",
   "apps/web/**",
   "!apps/gateway/tests/**",
   "!apps/cli/tests/**",
