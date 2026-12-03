@@ -45,10 +45,17 @@ pub(super) async fn placed(
         .bind(instance)
         .select_as::<AppRole>()
         .await?;
-    match role.as_slice() {
-        [role] if role.role == "app-prod" => production(tx, route, instance).await,
-        [role] if role.role == "app-dev" => checkout(tx, route, instance, false).await,
-        _ => Ok(None),
+    let [role] = role.as_slice() else {
+        return Ok(None);
+    };
+    let development = role.role == "app-dev";
+    if let Some(site) = super::catalog_container::capture(tx, route, instance, development).await? {
+        return Ok(Some(site));
+    }
+    if development {
+        checkout(tx, route, instance, false).await
+    } else {
+        production(tx, route, instance).await
     }
 }
 
@@ -259,10 +266,10 @@ mod tests {
                 "create table routes (id integer primary key,node_id integer,domain text,kind text,publication text,cluster_id integer,web_root text, status text, sites_published integer, transition_node_id integer, transition_cluster_id integer, replaces_route_id integer, replaced_by_route_id integer, replacement_step text)",
                 "create table route_targets (route_id integer,instance_id integer,position integer,id integer)",
                 "create table projects (id integer,root text)",
-                "create table instances (id integer,node_id integer,project_id integer,checkout_path text,root text,selected_php_version text,development_release_layout integer,vite_port integer,status text,clone_candidate_id integer,clone_completed_at text)",
+                "create table instances (id integer,node_id integer,project_id integer,checkout_path text,root text,selected_php_version text,development_release_layout integer,vite_port integer,status text,clone_candidate_id integer,clone_completed_at text,ssr_port integer)",
                 "create table nodes (id integer,cluster_id integer,status text,lan_ip text,wireguard_ip text)",
                 "create table node_roles (node_id integer,role text,id integer,status text,cluster_id integer,failed_step text,error_code text)",
-                "create table instance_runtimes (instance_id integer, clone_source_instance_id integer)",
+                "create table instance_runtimes (instance_id integer, clone_source_instance_id integer,bridge_address text,t3_port integer)",
                 "create table websocket_app_targets (id integer,route_id integer,websocket_app_id integer)",
                 "create table websocket_apps (id integer,key text,app_id text)",
                 "create table settings (key text,scope_type text,scope_id integer,value text)",
@@ -271,7 +278,7 @@ mod tests {
                 "insert into routes values (6,2,'secondary.test','app','private',null,'docs/public','active',1,null,null,null,null,null)",
                 "insert into route_targets values (6,4,0,1)",
                 "insert into projects values (1,'public')",
-                "insert into instances values (4,2,1,'/srv/checkout',null,'8.5',1,null,'active',null,null)",
+                "insert into instances values (4,2,1,'/srv/checkout',null,'8.5',1,null,'active',null,null,null)",
                 "create table clusters (id integer,state text)",
                 "insert into clusters values (1,'active')",
                 "insert into nodes values (2,null,'active','192.0.2.2','10.44.0.2'), (9,1,'active','192.0.2.9','10.44.0.9')",
@@ -331,6 +338,20 @@ mod tests {
             assert_eq!(prod[0].production_instance_id, Some(4));
             assert_eq!(prod[0].checkout_path, "/srv/production/app/current");
             assert_eq!(prod[0].php_socket.as_deref(), Some("/run/php/production.sock"));
+            for sql in [
+                "create table operations (id integer,kind text,target_type text,target_id integer,status text,result text)",
+                "create table processes (id integer,owner_type text,owner_id integer,status text,runtime_config text)",
+                "update node_roles set role='app-dev' where node_id=2",
+                "insert into instance_runtimes values (4,null,'10.150.1.5',3773)",
+                "update instances set vite_port=5174 where id=4",
+                "insert into processes values (1,'instance',4,'active',json_object('preset','vp-dev'))",
+            ] {
+                tx.query(sql).statement().await?;
+            }
+            let container = crate::route_publication::catalog_routes::capture(&mut tx, 2).await?;
+            assert_eq!(container[0].local_http_upstream.as_deref(), Some("10.150.1.5:8080"));
+            assert_eq!(container[0].vite_upstream.as_deref(), Some("10.150.1.5:5174"));
+            assert_eq!(container[0].asleep_marker.as_deref(), Some("/data/caddy/orbit/hibernation/app-instance-4.asleep"));
             tx.query("update routes set transition_node_id=9 where id=6").statement().await?;
             assert!(crate::route_publication::catalog_routes::capture(&mut tx, 2).await.is_err());
             Ok(())
