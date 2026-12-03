@@ -18,4 +18,6 @@ A second disposable-repository check created Git's native HEAD, source, destinat
 
 Publishing a ref by renaming its lockfile releases that ref's guard. A separate `git update-ref` could change the published destination while HEAD and source locks were still held. Publishing from a distinct staged file with the destination lock retained blocked that update. A recoverable rename also needs to distinguish an interrupted publication from a destination that already existed before the request.
 
+A process-exit check staged one inode for each lock and linked it to the native lock name with an exclusive hard-link creation. The next process identified the interrupted writer's locks by inode equality and left a preexisting foreign lock alone. Ordinary `git commit` stayed blocked until the recovered locks were released. A guest implementation needs the same native protocol under the workspace account, with a durable record of the expected ref and each publication. The app-dev Node's `orbit-agent` binary is outside the runtime mounts normally visible to the guest.
+
 The stock reservation test suite exercises the Gateway boundary and mocked executor receipts. The live workflow still needs a fixture driver. Its Rust leg also requires the bound Git mutation, the Finalize candidate, and shared worker registration.
