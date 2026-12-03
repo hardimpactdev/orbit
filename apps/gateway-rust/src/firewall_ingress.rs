@@ -224,7 +224,17 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
                 .and_then(|path| path.split_once('/'))
                 .is_some_and(|(_, action)| actions.contains(&action))
         });
-    if !public_write {
+
+    let public_websocket = match *request.method() {
+        laravel::axum::http::Method::POST => request.uri().path() == "/api/v1/websocket-sync",
+        laravel::axum::http::Method::DELETE => request
+            .uri()
+            .path()
+            .strip_prefix("/api/v1/websocket-apps/")
+            .is_some_and(|app| !app.is_empty() && !app.contains('/')),
+        _ => false,
+    };
+    if !public_write && !public_websocket {
         let ingress = PhpIngress::from_headers(request.headers())?;
         request.extensions_mut().insert(ingress);
     }

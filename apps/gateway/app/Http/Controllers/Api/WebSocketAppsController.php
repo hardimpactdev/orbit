@@ -10,7 +10,6 @@ use App\Actions\WebSocket\StartRustWebSocketOperationAction;
 use App\Actions\WebSocket\StartWebSocketOperationAction;
 use App\Data\Operations\OperationData;
 use App\Data\WebSocket\WebSocketAppData;
-use App\Domain\Operations\RustGatewayRouting;
 use App\Http\Authorization\RequiresNodeAccess;
 use App\Http\Authorization\ServingNode;
 use App\Http\Controllers\Controller;
@@ -60,13 +59,8 @@ final class WebSocketAppsController extends Controller
     }
 
     #[StartsOperation('websocket.app_destroy', bindCaller: true)]
-    public function destroy(WebSocketChangeRequest $request, string $websocketApp, ChangeWebSocketRegistryAction $action, StartWebSocketOperationAction $operations, StartRustWebSocketOperationAction $rust): JsonResponse
+    public function destroy(WebSocketChangeRequest $request, string $websocketApp, ChangeWebSocketRegistryAction $action, StartWebSocketOperationAction $operations): JsonResponse
     {
-        $data = $rust->destroy($request, $this->actor($request)->id, $websocketApp);
-        if ($data !== null) {
-            return $this->accepted($request, $data);
-        }
-
         return $this->change($request, $action, $operations, 'destroy', $websocketApp);
     }
 
@@ -82,13 +76,8 @@ final class WebSocketAppsController extends Controller
     }
 
     #[StartsOperation('websocket.sync', bindCaller: true)]
-    public function sync(WebSocketChangeRequest $request, ChangeWebSocketRegistryAction $action, StartWebSocketOperationAction $operations, StartRustWebSocketOperationAction $rust): JsonResponse
+    public function sync(WebSocketChangeRequest $request, ChangeWebSocketRegistryAction $action, StartWebSocketOperationAction $operations): JsonResponse
     {
-        $socket = RustGatewayRouting::socket('websocket');
-        if ($socket !== '') {
-            return $this->accepted($request, $rust->sync($request, $this->actor($request)->id, $socket));
-        }
-
         return $this->change($request, $action, $operations, 'sync', null);
     }
 

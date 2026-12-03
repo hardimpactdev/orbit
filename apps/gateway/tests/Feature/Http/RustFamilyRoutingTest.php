@@ -138,6 +138,27 @@ it('forwards the encoded target, raw body and original peer and leaves Activity 
     expect(Activity::query()->where('command', 'firewall:allow')->count())->toBe(0);
 });
 
+it('passes WebSocket sync and destroy through without furnishing private admission fields', function (string $method, string $path): void {
+    config(['orbit.rust_families' => 'websocket', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(fn () => Http::response(['data' => ['id' => 77]], 202));
+
+    $this->call($method, $path, server: [
+        'HTTP_IDEMPOTENCY_KEY' => 'repeat.1',
+        'HTTP_X_ORBIT_INGRESS_FINGERPRINT' => str_repeat('f', 64),
+    ])->assertAccepted()->assertJsonPath('data.id', 77);
+
+    Http::assertSent(fn (Request $request): bool => $request->method() === $method
+        && $request->url() === 'http://127.0.0.1'.$path
+        && $request->body() === ''
+        && $request->hasHeader('Idempotency-Key', 'repeat.1')
+        && ! $request->hasHeader('X-Orbit-Ingress-Fingerprint')
+        && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
+    expect(Activity::query()->whereIn('command', ['websocket:sync', 'websocket:app:destroy'])->count())->toBe(0);
+})->with([
+    ['POST', '/api/v1/websocket-sync'],
+    ['DELETE', '/api/v1/websocket-apps/test-app'],
+]);
+
 it('passes form bytes and query independently', function (): void {
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
     Http::fake(fn () => Http::response(['data' => []]));

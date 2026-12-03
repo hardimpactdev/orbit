@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::time::Instant;
 
 use laravel::axum::body::Bytes;
-use laravel::axum::http::{HeaderMap, StatusCode, Uri};
+use laravel::axum::http::{HeaderMap, Method, StatusCode, Uri};
 use laravel::db::sqlx;
 use serde_json::{Value, json};
 
@@ -156,6 +156,32 @@ pub fn unique_json(content: &[u8]) -> Option<Value> {
     }
 }
 
+pub fn fingerprint_input(content: &[u8]) -> String {
+    use sha2::Digest as _;
+    fn canonical(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                Value::Object(
+                    keys.into_iter()
+                        .map(|k| (k.clone(), canonical(&map[k])))
+                        .collect(),
+                )
+            }
+            Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
+            other => other.clone(),
+        }
+    }
+    match crate::public_http::unique_json(content) {
+        Some(value) => crate::php_json::encode(&canonical(&value)),
+        None => format!(
+            "invalid-json:{}",
+            hex::encode(sha2::Sha256::digest(content))
+        ),
+    }
+}
+
 pub struct CommandAudit {
     id: i64,
     started: Instant,
@@ -175,13 +201,14 @@ impl CommandAudit {
         command: &str,
         request_id: &str,
         peer: SocketAddr,
+        method: &Method,
         uri: &Uri,
         fields: &Value,
     ) -> laravel::Result<Self> {
         let started = Instant::now();
         let caller = crate::activity_http::active_peer(peer).await?.ok();
         let properties = json!({
-            "method": "POST",
+            "method": method.as_str(),
             "path": uri.path().trim_matches('/'),
             "input": audit_input(fields)
         });

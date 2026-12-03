@@ -64,6 +64,15 @@ final readonly class RouteRustFamily
         ],
     ];
 
+    private const array WEBSOCKET_OPERATIONS = [
+        'POST' => [
+            'websocket:sync' => ['websocket', 'websocket.sync'],
+        ],
+        'DELETE' => [
+            'websocket:app:destroy' => ['websocket', 'websocket.app_destroy'],
+        ],
+    ];
+
     /** @return array{family: string, socket: string}|null */
     public static function publicBackend(Request $request): ?array
     {
@@ -73,7 +82,9 @@ final readonly class RouteRustFamily
         }
 
         $name = $route->getName();
-        $capability = $name === null ? null : (self::PUBLIC_OPERATIONS[$request->method()][$name] ?? null);
+        $capability = $name === null ? null : (self::PUBLIC_OPERATIONS[$request->method()][$name]
+            ?? self::WEBSOCKET_OPERATIONS[$request->method()][$name]
+            ?? null);
         if ($capability === null) {
             return null;
         }

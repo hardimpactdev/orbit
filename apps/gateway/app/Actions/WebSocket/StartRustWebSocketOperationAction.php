@@ -27,40 +27,11 @@ use Throwable;
 
 final readonly class StartRustWebSocketOperationAction
 {
-    private const string Sync = 'websocket.sync';
-
-    private const string Destroy = 'websocket.app_destroy';
-
     private const string Create = 'websocket.app_create';
 
     private const string Rotate = 'websocket.app_rotate';
 
     public function __construct(private OperationIdempotency $idempotency, private CommandDeadline $deadline, private WebSocketAppIssuer $issuer) {}
-
-    /** @return array<string, mixed> */
-    public function sync(WebSocketChangeRequest $request, int $actorId, string $socket): array
-    {
-        return $this->admit($request, $actorId, $socket, self::Sync, 'POST', 'websocket-sync', OperationVersions::policies()[self::Sync] ?? null);
-    }
-
-    /** @return array<string, mixed>|null */
-    public function destroy(WebSocketChangeRequest $request, int $actorId, string $name): ?array
-    {
-        $socket = RustGatewayRouting::socket('websocket');
-        if ($socket === '' || $name === WebSocketApp::GatewayName
-            || $this->idempotency->kind !== self::Destroy || $this->idempotency->key === null) {
-            return null;
-        }
-        $policy = OperationVersions::policies()[self::Destroy] ?? null;
-        if (($policy['current'] ?? 1) !== 1) {
-            return null;
-        }
-
-        $data = $this->admit($request, $actorId, $socket, self::Destroy, 'DELETE', 'websocket-apps/'.rawurlencode($name), $policy);
-        $this->validateAppReceipt($data, $actorId, $name, self::Destroy);
-
-        return $data;
-    }
 
     /** @return array<string, mixed>|null */
     public function create(StoreWebSocketAppRequest $request, int $actorId): ?array
@@ -115,7 +86,7 @@ final readonly class StartRustWebSocketOperationAction
      */
     private function admit(WebSocketChangeRequest $request, int $actorId, string $socket, string $kind, string $method, string $path, ?array $policy, ?string $createName = null): array
     {
-        if (($kind !== self::Sync && DB::connection()->getDriverName() !== 'sqlite')
+        if (DB::connection()->getDriverName() !== 'sqlite'
             || (in_array($kind, [self::Create, self::Rotate], true) && DB::scalar('PRAGMA foreign_keys') !== 1)
             || config()->string('orbit.rust_engine_socket') === '' || ! Schema::hasTable('rust_firewall_notices')) {
             throw $this->unavailable($kind);
@@ -237,7 +208,7 @@ final readonly class StartRustWebSocketOperationAction
             || ! is_int($input['revision'] ?? null) || $input['revision'] <= 0 || $input['revision'] !== ($data['target_id'] ?? null)
             || ! is_array($app) || count($app) !== ($kind === self::Rotate ? 6 : 5) || ($app['name'] ?? null) !== $name
             || ! is_array($ids) || ! array_is_list($ids)
-            || ($kind === self::Destroy ? $ids !== [] : array_any($ids, static fn (mixed $id): bool => ! is_int($id) || $id <= 0))
+            || array_any($ids, static fn (mixed $id): bool => ! is_int($id) || $id <= 0)
             || ! is_int($app['id'] ?? null) || $app['id'] <= 0
             || ! is_string($app['app_id'] ?? null) || $app['app_id'] === '' || ! is_string($app['key'] ?? null) || $app['key'] === ''
             || ($kind === self::Rotate && ! $this->validRollout($app['instance_rollout'] ?? null, $ids))) {
@@ -258,8 +229,6 @@ final readonly class StartRustWebSocketOperationAction
     private function unavailable(string $kind): ResourceOperationException
     {
         $operation = match ($kind) {
-            self::Sync => 'Sync',
-            self::Destroy => 'Destroy',
             self::Rotate => 'Rotate',
             default => 'Create',
         };

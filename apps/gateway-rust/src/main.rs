@@ -763,7 +763,7 @@ fn main() -> ExitCode {
                 families::core_ops::register_private_routes(routing);
                 families::core_ops::register_analytics_disable(routing);
                 families::core_ops::register_vault(routing);
-                families::core_ops::register_websocket_routes(routing);
+                families::core_ops::register_websocket_credential_routes(routing);
                 families::node_tool::register(routing);
                 return;
             }
@@ -819,7 +819,8 @@ fn main() -> ExitCode {
                 return;
             }
             if private_websocket {
-                families::core_ops::register_websocket_routes(routing);
+                families::core_ops::register(routing);
+                families::core_ops::register_websocket_credential_routes(routing);
                 return;
             }
             if private_conn {

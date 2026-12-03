@@ -1,14 +1,20 @@
 //! Registry admission from the ordinary authenticated PHP Gateway over its private socket.
 use laravel::axum::extract::rejection::JsonRejection;
-use laravel::axum::extract::{Extension, Path};
-use laravel::axum::http::{HeaderMap, StatusCode};
-use laravel::axum::response::Response;
+use std::net::SocketAddr;
+
+use laravel::axum::body::Bytes;
+use laravel::axum::extract::{ConnectInfo, Extension, Path};
+use laravel::axum::http::{HeaderMap, Method, StatusCode, Uri};
+use laravel::axum::response::{IntoResponse, Response};
 use laravel::db::AnyTransaction;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::activity_http::{gateway_db, request_id, respond};
+use crate::activity_http::{
+    Answer, active_peer, error, gateway_access, gateway_db, request_id, respond,
+};
 use crate::firewall_ingress::PhpIngress;
+use crate::public_http::{CommandAudit, PublicInput};
 use crate::{firewall, firewall_notices};
 
 const VERSION_DEPRECATED: &str = "operation.version_deprecated";
@@ -250,33 +256,143 @@ pub(crate) async fn rotate(
     .await
 }
 
-pub(crate) async fn sync(
-    Extension(ingress): Extension<PhpIngress>,
+pub(crate) async fn public_sync(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    uri: Uri,
     headers: HeaderMap,
-    laravel::axum::Json(request): laravel::axum::Json<Request>,
+    body: Bytes,
 ) -> Response {
-    respond_to_admission(
-        Change::Sync,
-        &request,
-        &headers,
-        ingress.fingerprint.as_deref(),
-    )
-    .await
+    public_http(None, peer, uri, headers, body).await
 }
 
-pub(crate) async fn destroy(
-    Extension(ingress): Extension<PhpIngress>,
+pub(crate) async fn public_destroy(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(name): Path<String>,
+    uri: Uri,
     headers: HeaderMap,
-    laravel::axum::Json(request): laravel::axum::Json<Request>,
+    body: Bytes,
 ) -> Response {
-    respond_to_admission(
-        Change::Destroy(&name),
-        &request,
-        &headers,
-        ingress.fingerprint.as_deref(),
-    )
+    public_http(Some(name), peer, uri, headers, body).await
+}
+
+async fn public_http(
+    name: Option<String>,
+    peer: SocketAddr,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    laravel::task::spawn(async move {
+        let request_id = request_id(&headers);
+        let input = PublicInput::from_http(&headers, &uri, body);
+        let (change, command, method) = match &name {
+            Some(name) => (
+                Change::Destroy(name),
+                "websocket:app:destroy",
+                Method::DELETE,
+            ),
+            None => (Change::Sync, "websocket:sync", Method::POST),
+        };
+        let audit =
+            CommandAudit::start(command, &request_id, peer, &method, &uri, &input.fields).await;
+        let (status, body, _) = match audit.as_ref() {
+            Ok(_) => public_admit(change, command, peer, &headers, &input.bytes)
+                .await
+                .unwrap_or_else(|_| {
+                    public_error(StatusCode::INTERNAL_SERVER_ERROR, "gateway.unhandled")
+                }),
+            Err(_) => public_error(StatusCode::INTERNAL_SERVER_ERROR, "gateway.unhandled"),
+        };
+        if let Ok(audit) = audit
+            && let Err(error) = audit.finish(None, status.as_u16(), &body).await
+        {
+            tracing::error!(%error, "Activity completion failed");
+        }
+        let mut body = body;
+        if status.is_success() {
+            body["meta"] = json!({"request_id": request_id});
+        }
+        respond(status, &request_id, body)
+    })
     .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn public_admit(
+    change: Change<'_>,
+    command: &str,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    content: &[u8],
+) -> laravel::Result<Answer> {
+    let actor = match active_peer(peer).await? {
+        Ok(actor) => actor,
+        Err(answer) => return Ok(answer),
+    };
+    if let Some(answer) = gateway_access(&actor).await? {
+        return Ok(answer);
+    }
+    let mut keys = headers.get_all("idempotency-key").iter();
+    let (registry_key, fingerprint) = if let Some(key) = keys.next() {
+        let key = key.to_str().unwrap_or_default();
+        if keys.next().is_some()
+            || !(1..=128).contains(&key.len())
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+        {
+            return Ok(error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation.failed",
+                "The request data is invalid.",
+                json!({"Idempotency-Key": ["The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -."]}),
+            ));
+        }
+        use sha2::Digest as _;
+        let target = change
+            .name()
+            .map_or_else(|| json!([]), |name| json!({"websocket_app": name}));
+        let identity = format!(
+            r#"{{"caller_node_id":{},"command":{},"target":{},"input":{}}}"#,
+            actor.id,
+            crate::php_json::encode(&json!(command)),
+            crate::php_json::encode(&target),
+            crate::php_json::encode(&json!(crate::public_http::fingerprint_input(content))),
+        );
+        (
+            key.to_owned(),
+            Some(hex::encode(sha2::Sha256::digest(identity))),
+        )
+    } else {
+        (uuid::Uuid::new_v4().to_string(), None)
+    };
+    let request = Request {
+        actor_node_id: actor.id,
+        registry_key,
+        operation_version: 1,
+        version_deprecated: false,
+    };
+    Ok(
+        match admit(change, &request, fingerprint.as_deref()).await? {
+            Ok(data) => (StatusCode::ACCEPTED, json!({"data": data}), None),
+            Err((status, code)) => public_error(status, code),
+        },
+    )
+}
+
+fn public_error(status: StatusCode, code: &'static str) -> Answer {
+    let message = match code {
+        "http.404" => "Resource not found.",
+        "websocket.app_reserved" => "The gateway app is reserved.",
+        "websocket.app_in_use" => "Remove the app from each Instance first.",
+        "websocket.gateway_missing" => "A registry change requires an active Gateway Node.",
+        "websocket.idempotency_conflict" => "This operation key belongs to another change.",
+        "operation.idempotency_conflict" => {
+            "This operation kind already has the Idempotency-Key with another target or input."
+        }
+        _ => "The gateway could not complete the request.",
+    };
+    error(status, code, message, json!({}))
 }
 
 pub(crate) fn trace_attachment_queries() {
@@ -581,7 +697,7 @@ async fn record(
 ) -> laravel::Result<Result<(Value, bool), Refusal>> {
     let kind = change.kind();
     let key = request.registry_key.as_str();
-    if matches!(change, Change::Sync)
+    if matches!(change, Change::Sync | Change::Destroy(_))
         && let Some(previous) = replay(tx, kind, key, fingerprint).await?
     {
         return match previous {
