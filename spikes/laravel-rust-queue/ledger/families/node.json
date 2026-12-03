@@ -422,7 +422,7 @@
     },
     "node.role_relocate": {
       "blockers": [
-        "The persistent paired Swamp workflow has no qualified disposable multi-Node relocation adapter. Real stock-versus-Rust receipts, DNS grace, source withdrawal, operation projection, and fixture teardown still require a passing live pair."
+        "The persistent paired Swamp workflow has a disposable multi-Node adapter. A passing stock-versus-Rust pair is still required to qualify terminal receipts, replay, DNS grace, source withdrawal, hold release and teardown."
       ],
       "chart": {
         "approved_at": "2026-12-02T13:22:03Z",
@@ -456,17 +456,7 @@
         {
           "case_id": "role-relocate-dedicated-ingress",
           "evidence_path": null,
-          "notes": "Stock PHP baseline scaffold requires a qualified disposable adapter. No fleet run or Rust parity recorded.",
-          "php_vs_rust_parity": false,
-          "run_id": null,
-          "verdict": "planned",
-          "verified_at": null,
-          "workflow_path": "spikes/laravel-rust-queue/swamp/node/role_relocate/proof.yaml"
-        },
-        {
-          "case_id": "role-relocate-dedicated-ingress",
-          "evidence_path": null,
-          "notes": "Local graph, executor and Gateway checks passed. Matching worker and agent builds and isolated validation of paired.yaml under the host lock are recorded in swamp/node/role_relocate/evidence/wave12-worker-local.json. The live pair is pending.",
+          "notes": "Use paired.yaml with the nested adapter to observe the stock and Rust legs under the same host lock.",
           "php_vs_rust_parity": false,
           "run_id": null,
           "verdict": "planned",

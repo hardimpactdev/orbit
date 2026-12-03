@@ -1,4 +1,5 @@
 """Run one keyed relocation and measure only fixture-owned state and sanitized wire metadata."""
+import hashlib
 import http.client
 import json
 import os
@@ -133,8 +134,15 @@ checkpoint("relocation-admission")
 started = time.monotonic()
 accepted = request(path, body)
 operation = accepted["id"]
+row = db.execute("select input,state from operations where id=?", (operation,)).fetchone()
+target = json.loads(row["input"])["intent"]["ingress"]
+target_caddy, = [publication["after"]["caddy"] for publication in target["publications"]
+                 if publication["node_id"] == 3 and publication["after"]["caddy"] is not None]
+caddy_digest = hashlib.sha256(target_caddy["content"].encode()).hexdigest()
+trust_digest = hashlib.sha256((base / "orbit/ca/root.pem").read_bytes()).hexdigest()
+wanted_rules = {rule[-1] for rule in target["firewall"]["desired"]}
+retired_rules = {rule[-1] for rule in target["firewall"]["remove"]}
 if owner == "rust":
-    row = db.execute("select state from operations where id=?", (operation,)).fetchone()
     engine = json.loads(row["state"]).get("engine", {})
     assert engine.get("owner") == "rust", "relocation was not bound to the Rust receipt plan"
     assert engine["receipt_plan"]["revision"] == "node.role_relocate.r1"
@@ -162,8 +170,11 @@ while time.monotonic() - started < 380:
     now = time.monotonic()
     if ready is None:
         try:
-            if "orbit:ingress-http" in ssh(3, "ufw", "status", "numbered"):
-                if ssh(3, "systemctl", "is-active", "caddy.service") == "active":
+            rules = set(re.findall(r"# (orbit:[a-z-]+)$", ssh(3, "ufw", "status", "numbered"), re.MULTILINE))
+            if wanted_rules <= rules and not retired_rules & rules:
+                if (ssh(3, "systemctl", "is-active", "caddy.service") == "active"
+                        and ssh(3, "sha256sum", "/etc/caddy/Caddyfile").split()[0] == caddy_digest
+                        and ssh(3, "sha256sum", "/usr/local/share/ca-certificates/orbit-managed-root-ca.crt").split()[0] == trust_digest):
                     ready = now
         except subprocess.CalledProcessError:
             pass
