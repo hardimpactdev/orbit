@@ -124,7 +124,16 @@ if [[ $owner == rust ]]; then
     timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
     curl --noproxy '*' -fsS -H 'Accept: application/json' --unix-socket "$ORBIT_RUST_ENGINE_SOCKET" http://127.0.0.1/engine/local-plans >"$base/plans.json"
     if [[ $proof == remove ]]; then
-        jq -e --argjson dev "$(stat -c %d "$DB_DATABASE")" --argjson inode "$(stat -c %i "$DB_DATABASE")"             '(.plans | index("node.remove.r1") != null) and .store == {device: $dev, inode: $inode}'             "$base/plans.json" >/dev/null
+        python3 - "$base/plans.json" "$DB_DATABASE" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+
+manifest = json.loads(Path(sys.argv[1]).read_text())
+store = Path(sys.argv[2]).stat()
+assert "node.remove.r1" in manifest["plans"]
+assert manifest["store"] == {"device": store.st_dev, "inode": store.st_ino}
+PYTHON
     fi
     if [[ $proof == remove || $proof == agent_rekey || $proof == converge ]]; then
         export ORBIT_RUST_RECEIPT_PLANS="node.$proof"
