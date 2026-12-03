@@ -15,9 +15,14 @@ from gateway_admission_fixture import exchange, gateway_fixture
 class HostAdmission(unittest.TestCase):
     def setUp(self):
         stack = self.enterContext(ExitStack())
+        # Generate a disposable signer. Only the worker gets the secret key.
+        key, self.fingerprint = subprocess.check_output(["php", "-r", """
+            $pair = sodium_crypto_sign_keypair();
+            echo base64_encode(sodium_crypto_sign_secretkey($pair)), " ", hash("sha256", sodium_crypto_sign_publickey($pair));
+        """], text=True).split()
         self.db, self.root, _, _ = stack.enter_context(gateway_fixture(
             Path(os.environ["GATEWAY_BINARY"]).resolve(), os.environ["NATS_BINARY"],
-            {"ORBIT_RUST_CADDY_PHP": shutil.which("php"), "ORBIT_RUST_CADDY_PROVIDER": str(Path(__file__).with_name("host-capture.php").resolve())},
+            {"ORBIT_EXECUTOR_SIGNING_KEY": key, "ORBIT_RUST_CADDY_PHP": shutil.which("php"), "ORBIT_RUST_CADDY_PROVIDER": str(Path(__file__).with_name("host-capture.php").resolve())},
         ))
         # Give the private provider one read-only capture per action.
         self.worker = self.root / "worker.sock"
@@ -60,6 +65,12 @@ class HostAdmission(unittest.TestCase):
         self.assertEqual(engine["deadline_ms"] - engine["admitted_ms"], 300_000)
         self.assertEqual(engine["receipt_plan"], {"kind": reply["data"]["kind"], "fence": fence,
                                                  "steps": {s["name"]: s["spec"] for s in plan}})
+
+    def test_ssh_signer_fingerprint_is_private(self):
+        def fingerprint(socket):
+            return exchange(socket, "GET", "/engine/signer-fingerprint", None)[:2]
+        self.assertEqual(fingerprint(self.worker), (200, self.fingerprint))
+        self.assertEqual(fingerprint(self.root / "http.sock")[0], 404)
 
     def test_release_stage_replay_aliases(self):
         self.capture("cli", stage_key="release-stage", stage_fingerprint="c" * 64,
