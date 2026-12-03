@@ -37,3 +37,17 @@ it('keeps non-operation routes and the excluded AI Router task guard off the Rus
     'ai-router:account:disable',
     'ai-router:task-guard',
 ]);
+
+it('selects only the converted Metrics reset when its family is enabled', function (): void {
+    config([
+        'orbit.rust_families' => 'analytics,metrics,ai_router',
+        'orbit.rust_socket' => '/test/backend.sock',
+    ]);
+    $route = Route::getRoutes()->getByName('metrics:credentials:reset');
+    $request = Request::create('/api/v1/metrics/credentials/reset', 'POST');
+    $request->setRouteResolver(static fn () => $route);
+
+    expect(RouteRustFamily::publicBackend($request))->toBe(['family' => 'metrics', 'socket' => '/test/backend.sock']);
+    config(['orbit.rust_families' => 'analytics']);
+    expect(RouteRustFamily::publicBackend($request))->toBeNull();
+});

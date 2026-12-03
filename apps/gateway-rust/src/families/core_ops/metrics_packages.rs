@@ -27,30 +27,31 @@ fn pins(raw: &str) -> Option<BTreeMap<&'static str, String>> {
         .collect()
 }
 
-async fn coordinates(node: i64, versions: &BTreeMap<&str, String>) -> Option<()> {
-    for (&package, expected) in versions {
-        let line = crate::engine::request_read(
-            node,
-            node,
-            &format!(
-                "metrics-package-{}-{}",
-                package.replace('.', "-"),
-                uuid::Uuid::new_v4()
-            ),
-            "package.read",
-            json!({"package":package}),
-        )
-        .await
-        .ok()??;
-        if line["status"] != "output" {
-            return None;
-        }
-        let output: Value = serde_json::from_str(line["stdout"].as_str()?).ok()?;
-        if output["coordinate"].as_str()? != expected {
-            return None;
-        }
+async fn coordinate(node: i64, package: &str, expected: &str) -> Option<()> {
+    let line = crate::engine::request_read(
+        node,
+        node,
+        &format!("metrics-package-{}", uuid::Uuid::new_v4()),
+        "package.read",
+        json!({"package":package}),
+    )
+    .await
+    .ok()??;
+    if line["status"] != "output" {
+        return None;
     }
-    Some(())
+    let output: Value = serde_json::from_str(line["stdout"].as_str()?).ok()?;
+    (output["coordinate"].as_str()? == expected).then_some(())
+}
+
+async fn coordinates(node: i64, versions: &BTreeMap<&str, String>) -> Option<()> {
+    let [docker, openssl, exporter] = PACKAGES;
+    let (a, b, c) = tokio::join!(
+        coordinate(node, docker, versions.get(docker)?),
+        coordinate(node, openssl, versions.get(openssl)?),
+        coordinate(node, exporter, versions.get(exporter)?),
+    );
+    a.and(b).and(c)
 }
 
 pub(crate) async fn qualify(

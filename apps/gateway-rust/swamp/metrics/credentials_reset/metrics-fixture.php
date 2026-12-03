@@ -91,6 +91,14 @@ try {
         try {
             $count = $activityCount();
             $missing = $client()->withBody('{}', 'application/json')->send('POST', $url.'/api/v1/metrics/credentials/reset');
+            if ($missing->status() !== 409 || $activityCount() !== $count + 1) {
+                fwrite(STDERR, sprintf(
+                    "metrics credential refusal status=%d activities=%d expected_code=%s\n",
+                    $missing->status(),
+                    $activityCount() - $count,
+                    $missing->json('error.code') === 'metrics.credentials_missing' ? 'yes' : 'no',
+                ));
+            }
             requireObservation($missing->status() === 409 && $missing->json('error.code') === 'metrics.credentials_missing'
                 && $activityCount() === $count + 1, 'credential-failure-with-one-activity');
 
