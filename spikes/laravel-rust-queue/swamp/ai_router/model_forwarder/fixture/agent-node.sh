@@ -81,6 +81,11 @@ case "$mode" in
             mount -t overlay "forwarder-$path" \
                 -o "lowerdir=/$path,upperdir=$base/forwarder-overlay/$path/upper,workdir=$base/forwarder-overlay/$path/work" "/$path"
         done
+        # SSH and sudo PAM load the fleet egress proxy. The stock curl checks use
+        # disposable private destinations and must reach this Node's own bridge.
+        sed -i '/^[[:space:]]*\(no_proxy\|NO_PROXY\)[[:space:]]*=/d' /etc/environment
+        local_networks='localhost,127.0.0.1,10.44.0.0/24,10.77.0.0/24,169.254.0.0/16'
+        printf 'no_proxy=%s\nNO_PROXY=%s\n' "$local_networks" "$local_networks" >>/etc/environment
         install -d -m 0755 /run/sshd /etc/orbit/agent /etc/orbit/executor /var/lib/orbit/executor
         install -d -m 0755 -o orbit -g orbit /run/orbit
         mount -t tmpfs -o mode=0755 forwarder-executor-config /etc/orbit/executor
