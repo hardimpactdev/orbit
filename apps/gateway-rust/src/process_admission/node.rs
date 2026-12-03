@@ -91,6 +91,30 @@ pub struct Files {
 }
 
 pub fn render(unit: &Unit<'_>, placement: &Placement) -> laravel::Result<Files> {
+    render_host(unit, placement, None)
+}
+
+/// Render an ordinary Instance checkout service with its admitted environment and certificate paths.
+pub fn render_registration(
+    unit: &Unit<'_>,
+    placement: &Placement,
+    environment_file: &str,
+    certificate_dir: &str,
+) -> laravel::Result<Files> {
+    if !valid_mount(environment_file) || !valid_mount(certificate_dir) {
+        return Err(laravel::abort_with(
+            422,
+            "process.installation_input_invalid",
+        ));
+    }
+    render_host(unit, placement, Some((environment_file, certificate_dir)))
+}
+
+fn render_host(
+    unit: &Unit<'_>,
+    placement: &Placement,
+    instance: Option<(&str, &str)>,
+) -> laravel::Result<Files> {
     let invalid = || laravel::abort_with(422, "process.installation_input_invalid");
     let service = super::service_name(unit.id, unit.name).ok_or_else(invalid)?;
     let user = unit.user.unwrap_or(&placement.user);
@@ -176,19 +200,35 @@ pub fn render(unit: &Unit<'_>, placement: &Placement) -> laravel::Result<Files> 
         "\n[Service]\nType=simple\nUser={user}\nWorkingDirectory={directory}\n"
     ));
     content.push_str("Environment=PATH=/usr/local/bin:/opt/orbit/composer/vendor/bin:/usr/bin:/bin\nEnvironment=NODE_USE_SYSTEM_CA=1\n");
+    if let Some((path, _)) = instance {
+        content.push_str(&format!("EnvironmentFile=-{}\n", directive_path(path)));
+    }
     if let Some((path, _)) = &environment {
         content.push_str(&format!("EnvironmentFile={path}\n"));
     }
-    let command = unit
-        .command
+    let mut prefix = Vec::new();
+    if let Some((_, certificate_dir)) = instance {
+        prefix.push("/usr/bin/env".to_owned());
+        for (key, file) in [
+            ("VITE_DEV_SERVER_CERT", "cert.pem"),
+            ("VITE_DEV_SERVER_KEY", "key.pem"),
+        ] {
+            let path = format!("{certificate_dir}/{file}");
+            content.push_str(&format!("Environment={key}={}\n", directive_path(&path)));
+            prefix.push(format!("{key}={path}"));
+        }
+    }
+    let command = prefix
         .iter()
+        .chain(unit.command)
         .map(|arg| quote_argument(arg))
         .collect::<Vec<_>>()
         .join(" ");
     content.push_str(&format!(
         "ExecStart={command}\nRestart={restart}\nRestartSec=2\n"
     ));
-    if let [_, artisan, horizon, ..] = unit.command
+    if instance.is_none()
+        && let [_, artisan, horizon, ..] = unit.command
         && artisan == "artisan"
         && horizon == "horizon"
     {
