@@ -212,6 +212,8 @@ Both `task:update` and turn admission validate that the provider honours the res
 
 Container task copies are driven either interactively via Conn or autonomously via Swamp turns (`tasks.copy_turn`, 3,600-second turn bound, 100,000-character prompt cap).
 
+The optional Rust worker handles an idle implementer continuation at the admitted settings for an ungated group. Swamp handles turns that use handoff gates. A turn that reaches its wait bound can leave its provider run active for the next turn to settle.
+
 ### Run an external turn
 
 `POST /api/v1/tasks/{task}/turn` (`tasks.copy_turn`) runs an implementer or reviewer turn inside the task copy via T3, returning the turn receipt, thread state, workspace evidence, and token metrics.
