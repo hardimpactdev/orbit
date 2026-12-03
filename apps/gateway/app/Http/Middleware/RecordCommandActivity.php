@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Http\Middleware;
 
 use App\Data\Instances\InstanceRemovalData;
+use App\Domain\Activity\ActivityBroadcaster;
 use App\Domain\Activity\ActivityInputRedaction;
 use App\Domain\AppDev\RuntimeConvergenceException;
 use App\Domain\Doctor\DoctorFamily;
@@ -96,6 +97,10 @@ final readonly class RecordCommandActivity
     private function record(Request $request, Closure $next, Closure $endDeadline): Response
     {
         $startedAt = microtime(true);
+        $route = $request->route();
+        if ($route instanceof Route) {
+            ActivityBroadcaster::deferRoutedFirewallBroadcasts($route->getName() ?? '');
+        }
         $activity = $this->start($request);
         // A persisted `running` row is ended at shutdown if a fatal error stops the request first.
         $shutdown = $activity->exists ? ActivityShutdownFinalizer::arm($activity) : null;

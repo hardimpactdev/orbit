@@ -17,6 +17,7 @@
 mod activity_http;
 mod activity_list;
 mod analytics_disable_r2;
+mod broadcast_stage;
 mod ci_runners;
 mod doctor_role;
 mod engine;
@@ -39,6 +40,7 @@ mod mcp;
 mod operation_show;
 mod php_json;
 mod read_audit;
+mod record_broadcast;
 mod route_create;
 mod route_destroy;
 mod route_engine;
@@ -607,7 +609,7 @@ fn main() -> ExitCode {
             config
                 .redis
                 .add_connection("default", ConnectionConfig::new(redis).database(database));
-            let gateway = if private_extension {
+            let mut gateway = if private_extension {
                 use laravel::db::sqlx::sqlite::SqliteConnectOptions;
                 DatabaseConnection::sqlite(
                     SqliteConnectOptions::new()
@@ -636,6 +638,14 @@ fn main() -> ExitCode {
             } else {
                 DatabaseConnection::new(format!("sqlite://{gateway_db}"))
             };
+            if (managed_gateway || worker) && broadcast_stage::enabled() {
+                gateway.init_sql.extend(
+                    broadcast_stage::HOOKS
+                        .iter()
+                        .copied()
+                        .map(laravel::db::sqlx::SqlStr::from_static),
+                );
+            }
             config.database.add_connection("gateway", gateway);
             config.database.add_connection(
                 "native",

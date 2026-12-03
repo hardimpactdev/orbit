@@ -1,0 +1,36 @@
+#!/bin/bash
+# Run from the task copy that hosts the disposable nested fleet.
+set -euo pipefail
+
+case ${1:-} in
+    start)
+        sudo incus exec nested-app-dev -- test ! -e /etc/orbit/executor
+        sudo incus exec nested-app-dev -- test ! -e /var/lib/orbit/executor
+        PHP_FIXTURE=/opt/orbit-runtime/current/php/8.5/bin/php
+        umask 077
+        keys=$(mktemp -d)
+        trap 'rm -rf "$keys"' EXIT
+        "$PHP_FIXTURE" -r '
+        $pair = sodium_crypto_sign_keypair();
+        file_put_contents($argv[1]."/executor-signing-key", base64_encode(sodium_crypto_sign_secretkey($pair))."\n");
+        file_put_contents($argv[1]."/gateway.pub", base64_encode(sodium_crypto_sign_publickey($pair))."\n");
+        ' "$keys"
+        sudo incus exec nested-gateway -- install -d -m 0755 /run/orbit-rust-packaging
+        sudo incus file push --mode=0600 "$keys/executor-signing-key" nested-gateway/run/orbit-rust-packaging/executor-signing-key
+        sudo incus exec nested-app-dev -- install -d -m 0700 /etc/orbit/executor /var/lib/orbit/executor
+        sudo incus file push --mode=0644 "$keys/gateway.pub" nested-app-dev/etc/orbit/executor/gateway.pub
+        sudo incus exec nested-app-dev -- bash -eu -c '
+            printf "firewall\n" >/etc/orbit/executor/enabled
+            printf "3\n" >/etc/orbit/executor/node
+            printf "16\n" >/etc/orbit/executor/restore-threads
+            printf "{\"url\":\"nats://10.45.0.1:4222\"}\n" >/etc/orbit/executor/nats.json
+            systemd-run --unit=orbit-proof-executor /usr/local/bin/orbit-agent execute serve
+        '
+        ;;
+    stop)
+        sudo incus exec nested-app-dev -- systemctl stop orbit-proof-executor.service
+        sudo incus exec nested-app-dev -- rm -rf /etc/orbit/executor /var/lib/orbit/executor
+        sudo incus exec nested-gateway -- rm -f /run/orbit-rust-packaging/executor-signing-key
+        ;;
+    *) exit 2 ;;
+esac

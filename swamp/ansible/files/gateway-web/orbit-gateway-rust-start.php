@@ -2,19 +2,47 @@
 
 declare(strict_types=1);
 
+use App\Domain\Broadcasting\RealtimeConnection;
+use App\Domain\Broadcasting\RealtimeConnectionData;
 use App\Domain\Operations\RustGatewayRouting;
 use App\Infrastructure\Engine\GatewayBus;
 use Illuminate\Contracts\Console\Kernel;
 
 try {
     $command = $argv[1] ?? '';
-    if (! in_array($command, ['serve', 'engine:worker', 'check-release'], true)) {
+    if (! in_array($command, ['serve', 'engine:worker', 'check-release', 'broadcast-config'], true)) {
         throw new RuntimeException('Invalid Rust Gateway service command.');
     }
 
     require 'vendor/autoload.php';
     $app = require 'bootstrap/app.php';
     $app->make(Kernel::class)->bootstrap();
+
+    if ($command === 'broadcast-config') {
+        try {
+            $connections = $app->make(RealtimeConnection::class)->all();
+            $reverbError = false;
+        } catch (Throwable) {
+            $connections = [];
+            $reverbError = true;
+        }
+        $destinations = array_map(static fn (RealtimeConnectionData $connection): array => [
+            'REVERB_APP_ID' => $connection->appId,
+            'REVERB_APP_KEY' => $connection->key,
+            'REVERB_APP_SECRET' => $connection->secret,
+            'REVERB_SCHEME' => $connection->scheme,
+            'REVERB_HOST' => $connection->host,
+            'REVERB_PORT' => $connection->port,
+            'ca' => $connection->caCertificatePath,
+            'address' => $connection->resolveAddress,
+        ], $connections);
+        echo json_encode([
+            'destinations' => $destinations,
+            'reverb_error' => $reverbError,
+            'nats_seed' => GatewayBus::enabled() ? GatewayBus::realtimeSeed() : null,
+        ], JSON_THROW_ON_ERROR);
+        exit(0);
+    }
 
     if ($command === 'check-release' && RustGatewayRouting::enabledFamilies() === []) {
         echo "optional\n";
@@ -57,9 +85,11 @@ try {
 
     $environment = getenv();
     // Public WebSocket admission receives ciphertext prepared by PHP and runs without the encryption keys.
-    unset($environment['APP_KEY'], $environment['APP_PREVIOUS_KEYS']);
+    unset($environment['APP_KEY'], $environment['APP_PREVIOUS_KEYS'],
+        $environment['ORBIT_RUST_BROADCAST_PROJECTOR'], $environment['ORBIT_RUST_BROADCAST_PHP']);
     $environment = array_replace($environment, [
         'DB_DATABASE' => config()->string('database.connections.sqlite.database'),
+        'ORBIT_ENGINE_KINDS' => implode(',', config()->array('orbit.engine.kinds')),
         'ORBIT_RUST_FAMILIES' => config()->string('orbit.rust_families'),
         'ORBIT_RUST_ENGINE_SOCKET' => config()->string('orbit.rust_engine_socket'),
         'ORBIT_RUST_PHP_UID' => (string) $peer['uid'],
@@ -68,6 +98,10 @@ try {
         'SPIKE_NATS_SEED_FILE' => $runtime.'/nats.seed',
         'SPIKE_NATIVE_DB' => $runtime.'/native.sqlite',
     ]);
+    if (config()->boolean('orbit.rust_direct_broadcast')) {
+        $environment['ORBIT_RUST_BROADCAST_PROJECTOR'] = __FILE__;
+        $environment['ORBIT_RUST_BROADCAST_PHP'] = PHP_BINARY;
+    }
     if ($command === 'serve') {
         $environment['ORBIT_RUST_LISTEN_SOCKET'] = config()->string('orbit.rust_socket');
     } else {

@@ -24,6 +24,10 @@ For observer-only Fleet Rollout, set `ORBIT_RUST_OBSERVER_ROLLOUT_NODES` to the 
 
 `ORBIT_RUST_EXCLUDED_OPERATIONS` is a comma-separated list of Operation kinds that PHP handles inside a selected family. The default list is `ai_router.task_guard,instance.start,node.add,instance.fleet`. `ORBIT_RUST_ENGINE_SOCKET` identifies the separate worker for persisted Rust-owned Operations. [Rust development worker](/reference/gateway-engine#rust-development-worker)
 
+### Rust record broadcasts
+
+Set `ORBIT_RUST_DIRECT_BROADCAST=true` when switching a family to Rust after its Reverb parity rehearsal passes. The switch defaults to false. Refresh the Gateway configuration cache, restart both Rust units, and reload PHP ingress workers to apply the change. The publisher reads serving and retiring Reverb credentials and the Orbit CA from the same Gateway configuration that PHP uses. Keep PHP's relay running to drain the notices already queued there.
+
 ### Task cancel writer
 
 Set `ORBIT_RUST_TASK_CANCEL_SOCKET` on PHP and the Rust writer to enable the private exchange. Set `ORBIT_RUST_TASK_CANCEL_STORE` on PHP to the writable SQLite file's `device:inode` from `stat -Lc '%d:%i'`. Both processes need the same account, canonical database path and `ORBIT_HOME`. Both settings default to empty.

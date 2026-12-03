@@ -1,0 +1,23 @@
+id: b8387701-e8b7-4e9c-a3c1-8cb50d92e602
+name: gateway-broadcast-recovery
+version: 1
+description: Exercise Reverb outage and Rust publisher restart on the nested Gateway.
+jobs:
+  - name: compare
+    steps:
+      - name: capture
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: gateway-broadcast-recovery
+          methodName: execute
+          inputs:
+            timeout: 175000
+            run: sudo -n /bin/bash /home/orbit/orbit/apps/gateway-rust/swamp/service-packaging/probe broadcast-recovery
+      - name: verdict
+        dependsOn: [{ step: capture, condition: { type: succeeded } }]
+        task:
+          type: assert
+          expr: steps.capture.outputs.stdout.contains("broadcast-outage=succeeded committed-restart-notice=once unauthorized=denied")
+          message: Outage or restart assertion failed
+          severity: high

@@ -118,6 +118,10 @@ pub fn serve(app: io::Result<Application>, path: &Path, forward_peer: bool) -> E
                             .await,
                     )
                 };
+                if !forward_peer && crate::broadcast_stage::enabled() {
+                    app.scope(async || laravel::task::spawn(crate::record_broadcast::drain()))
+                        .await;
+                }
                 let mut router = app.into_router();
                 if forward_peer {
                     router = router.layer(middleware::from_fn(original_peer));
