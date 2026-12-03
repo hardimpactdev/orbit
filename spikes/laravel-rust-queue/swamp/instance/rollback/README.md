@@ -1,9 +1,7 @@
-# Retained AppProd rollback
+# Retained AppProd Rollback
 
-The fixture gives AppProd two releases of one checkout. Live B serves a unique HTTPS Route and runs the worker. Retained A starts stopped. A rollback through `POST /api/v1/instances/{id}/rollback` must select A, retire B, and commit the same selection in the public Operation, deployment history, and Node inventory.
+Run the same retained-release Rollback through the public Gateway API with PHP and Rust ownership. Each leg starts with two sealed guests on a disposable AppProd target. Release B serves through real Caddy and owns a running Process. Release A has a reserved address and is stopped. Both releases use a real pinned PHP and FrankenPHP runtime.
 
-Run `./run-stock` on Shark for the stock PHP leg. `./run-pair` also requires the rebuilt `MIG_ROLLBACK_WORKER` and `MIG_ROLLBACK_AGENT` and the verified `MIG_ROLLBACK_NATS` binary. Set `MIG_GATEWAY_REVISION` to pin the PHP tree used by both legs. The launcher holds the shared nested fleet lock from preparation through teardown and checks the 75% disk limit on each participating filesystem.
+Run `./run-pair` on Shark. Set `MIG_ROLLBACK_AGENT` to the rebuilt agent, `MIG_ROLLBACK_WORKER` to the rebuilt Rust Gateway worker, and `MIG_ROLLBACK_NATS` to the verified NATS server. The launcher holds the shared fleet proof lock during preparation, execution and cleanup. The PHP and Rust legs use the same Gateway revision and deterministic Git commits.
 
-The fixture verifies the public HTTPS response and independently checks the live selector, upstream, worker, inventory and stopped former live container. Cleanup removes both guests, the preparer, their shared volume, the disposable Route and its certificate, and the private Gateway and executor state.
-
-The stock run is recorded in [retained-stock.json](evidence/retained-stock.json).
+The proof checks deployment history, the public result and the released Instance hold. On the Node it independently checks the live selector, exact inventory, previous and current boot ownership, running retained worker, confirmed retirement, selected upstream and real HTTPS content. The Rust leg also requires the signed observation and durable order milestones. Cleanup removes both guest releases, the dedicated Caddy site and trust material, and the isolated Gateway state.

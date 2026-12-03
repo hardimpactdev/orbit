@@ -30,8 +30,8 @@ sequenceDiagram
   GW->>EN: Deliver durable start
   %%> 6. Container path rechecks exact owner, retained SHA and digest under the hold. Resolve private environment with no fetch credential or build scripts. Host path resolves the admitted link list. Both keep the admitted Node.
   alt retained container
-  Note over EN: Gate before resuming A<br/>Retained case blocked at pin
-  %%> 7. Test the complete B-to-A plan, including the guarded serving selector, reversible publication, candidate preparation, exact HTTP status, previous-live drain and post-cleanup selection readback. Missing any prerequisite rules out Rust before issuing orders or waking A.
+  Note over EN: Gate before resuming A
+  %%> 7. Gate the already converted B-to-A plan on reported executor primitives and an admitted Process-only runtime without SQL listeners or a separate testing environment. Missing capabilities rule out Rust before issuing orders or waking A.
   opt only with the complete retained-release contract
   Note over EN,N: First gap at pin<br/>Guard physical live selection
   %%> 8. Read the actual live symlink. Separately read inventory live/old and the upstream bytes. Bind selector B, inventory B/A and upstream to the predecessor for a guarded publication on this Node. Ordinary independent file reads cannot authorize that switch.
@@ -45,9 +45,9 @@ sequenceDiagram
   %%> 12. Read A separately. Require the exact retained full SHA, owner and sealed artifact before allowing resume.
   EN->>N: Resume retained A
   %%> 13. Start the verified retained guest on its recorded Node. Keep B serving during preparation.
-  Note over EN,N: Prepare retained A<br/>Guest cache refresh open
+  Note over EN,N: Prepare retained A<br/>Refresh an existing guest cache
   %%> 14. One guest dotenv update for the changed environment, one SQL action per applicable target, a cache-file check and a bounded config:cache only if present. Use dotenv.ensure_at where the running guest and existing file qualify. Keep the cache refresh gate separate.
-  Note over EN,N: Install candidate units<br/>Guest manager reload blocked
+  Note over EN,N: Install candidate units<br/>Reload the guest manager
   %%> 15. Enumerate installed units, remove obsolete units, write each admitted file, reload the guest manager, then disable each candidate worker. Count each file, manager call and unit independently. No build or clone on rollback.
   EN->>N: Recheck candidate identity
   %%> 16. Observe A’s artifact again after resume. Bind this identity to the same admitted target.
@@ -57,7 +57,7 @@ sequenceDiagram
   %%> 18. Start FrankenPHP on A. Read its active state separately. The prior unit installation does not certify readiness.
   EN->>N: Observe the web unit
   %%> 19. Require active FrankenPHP on A before the direct probes.
-  Note over EN,N: Check PHP extensions<br/>Guest observation blocked at pin
+  Note over EN,N: Check PHP extensions<br/>Observe the pinned guest CLI
   %%> 20. Exclude pcov and php_data_bridge in the candidate runtime.
   EN->>N: Read A’s address
   %%> 21. Resolve the candidate IPv4 while B still serves the hostname.
@@ -65,8 +65,8 @@ sequenceDiagram
   %%> 22. Use http.probe with the admitted expected status. One request per admitted domain per round with Host and X-Forwarded-Proto. Require three consecutive 200 rounds under the common deadline. Join readiness with preparation park bookkeeping before handover.
   Note over EN: Capture predecessor
   %%> 23. Recheck B’s live selector and identity, ensure it is running, save actual upstream bytes, enumerate its member units and read each active/enabled policy before touching traffic.
-  Note over EN,N: Publication blocked at pin<br/>Guard selector and Caddy together
-  %%> 24. Under the Node-wide publication lock, guard B, replace upstream, update each Route import, validate Caddy, promote the live link to A and reload. Each is a distinct host action. On pre-verification failure restore saved bytes, imports, selector and worker policy and verify B.
+  Note over EN,N: Guard selector and Caddy together
+  %%> 24. Verify the existing shared upstream import on the already converted target. Under the Node routing lock, a guarded config transaction journals the prior upstream bytes and selector, installs the upstream, validates Caddy, replaces the live link and reloads. A failure before public verification restores the previous upstream, selector and worker policy and verifies B.
   EN->>N: Clear B autostart
   %%> 25. Disable autostart on the previous live before enabling any candidate worker.
   EN->>N: Stop each B worker
@@ -88,7 +88,7 @@ sequenceDiagram
   %%> 33. Gracefully stop B’s web unit once A is verified. Persist the wait start before the first drain probe.
   EN->>N: Read B’s runtime state
   %%> 34. Only a successful read showing stopped or absent settles the wait immediately.
-  Note over EN,N: Drain blocked at pin<br/>Read prior live TCP Send-Q
+  Note over EN,N: Read prior live TCP Send-Q
   %%> 35. Each poll observes queued response bytes on B’s port 8080. Confirmed stopped/absent or an empty eligible Send-Q drains. Unknown stays busy until the persisted 600 s bound. A listener count cannot decide.
   EN->>N: Retire previous live
   %%> 36. After drained or timeout, park B with autostart off.
