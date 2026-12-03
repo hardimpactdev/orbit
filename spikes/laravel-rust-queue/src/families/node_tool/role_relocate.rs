@@ -1,5 +1,8 @@
 //! Frozen resource steps for dedicated Ingress relocation.
-use std::collections::BTreeSet;
+use std::{
+    collections::BTreeSet,
+    net::{Ipv4Addr, SocketAddrV4},
+};
 
 use orbit_executor_core::action::Action;
 use serde_json::{Value, json};
@@ -134,14 +137,17 @@ impl TargetRuntime {
 
 /// Source SSH recovery precedes Caddy withdrawal. Ingress port retirement follows it.
 pub(super) struct SourceFirewall {
-    pub(super) recovery: Option<SourceRule>,
-    pub(super) retire: Vec<SourceRule>,
+    pub(super) recovery: Option<FirewallRule>,
+    pub(super) retire: Vec<FirewallRule>,
 }
 
-pub(super) struct SourceRule {
+pub(super) struct FirewallRule {
     node: i64,
+    side: &'static str,
     comment: String,
     port: String,
+    interface: Option<&'static str>,
+    destination: String,
     present: bool,
 }
 
@@ -158,7 +164,7 @@ impl SourceFirewall {
         {
             return Err(malformed());
         }
-        let rules = |field: &str, present: bool| -> laravel::Result<Vec<SourceRule>> {
+        let rules = |field: &str, present: bool| -> laravel::Result<Vec<FirewallRule>> {
             let mut seen = BTreeSet::new();
             child[field]
                 .as_array()
@@ -227,10 +233,13 @@ impl SourceFirewall {
                     {
                         return Err(malformed());
                     }
-                    Ok(SourceRule {
+                    Ok(FirewallRule {
                         node,
+                        side: "source",
                         comment: comment.to_owned(),
                         port: port.to_owned(),
+                        interface: None,
+                        destination: "any".into(),
                         present,
                     })
                 })
@@ -243,7 +252,306 @@ impl SourceFirewall {
     }
 }
 
-impl SourceRule {
+/// Parse only the stock Ingress target's managed rule shapes. WireGuard trust must precede public SSH retirement.
+pub(super) fn target_firewall(
+    intent: &Value,
+    address: Ipv4Addr,
+) -> laravel::Result<Vec<FirewallRule>> {
+    let bad = || invalid("node.relocation_manifest_invalid");
+    let node = node_id(&intent["target_node_id"])?;
+    let child = &intent["ingress"];
+    if intent["role"] != "ingress"
+        || child["role"] != "ingress"
+        || child["node_id"] != node
+        || child["assignment_id"] != node_id(&intent["assignment_id"])?
+    {
+        return Err(bad());
+    }
+
+    let address = address.to_string();
+    let mut rules = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (field, present) in [("desired", true), ("remove", false)] {
+        for entry in child["firewall"][field].as_array().ok_or_else(bad)? {
+            let args = entry
+                .as_array()
+                .ok_or_else(bad)?
+                .iter()
+                .map(Value::as_str)
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(bad)?;
+            let args = match args.as_slice() {
+                ["ufw", args @ ..] if present => args,
+                ["ufw", "--force", "delete", args @ ..] if !present => args,
+                _ => return Err(bad()),
+            };
+            let (port, comment, interface, destination) = match args {
+                [
+                    "allow",
+                    "in",
+                    "on",
+                    "orbit",
+                    "to",
+                    destination,
+                    "comment",
+                    "orbit:wireguard-members",
+                ] if present && *destination == address => (
+                    "any",
+                    "orbit:wireguard-members",
+                    Some("orbit"),
+                    *destination,
+                ),
+                [
+                    "allow",
+                    "in",
+                    "on",
+                    "orbit",
+                    "proto",
+                    "tcp",
+                    "to",
+                    destination,
+                    "port",
+                    "22",
+                    "comment",
+                    "orbit:vpn-ssh",
+                ] if !present && *destination == address => {
+                    ("22", "orbit:vpn-ssh", Some("orbit"), *destination)
+                }
+                [
+                    "allow",
+                    "in",
+                    "proto",
+                    "tcp",
+                    "to",
+                    "any",
+                    "port",
+                    port,
+                    "comment",
+                    "orbit:public-ssh-recovery",
+                ] if !present
+                    && port
+                        .parse::<u16>()
+                        .is_ok_and(|n| n > 0 && n.to_string() == *port) =>
+                {
+                    (*port, "orbit:public-ssh-recovery", None, "any")
+                }
+                [
+                    "allow",
+                    "in",
+                    "proto",
+                    "tcp",
+                    "to",
+                    "any",
+                    "port",
+                    "80",
+                    "comment",
+                    "orbit:ingress-http",
+                ] => ("80", "orbit:ingress-http", None, "any"),
+                [
+                    "allow",
+                    "in",
+                    "proto",
+                    "tcp",
+                    "to",
+                    "any",
+                    "port",
+                    "443",
+                    "comment",
+                    "orbit:ingress-https",
+                ] => ("443", "orbit:ingress-https", None, "any"),
+                _ => return Err(bad()),
+            };
+            if !seen.insert(comment) {
+                return Err(bad());
+            }
+            rules.push(FirewallRule {
+                node,
+                side: "target",
+                comment: comment.into(),
+                port: port.into(),
+                interface,
+                destination: destination.into(),
+                present,
+            });
+        }
+    }
+    if rules
+        .first()
+        .is_none_or(|rule| rule.comment != "orbit:wireguard-members")
+        || ![
+            "orbit:public-ssh-recovery",
+            "orbit:vpn-ssh",
+            "orbit:ingress-http",
+            "orbit:ingress-https",
+        ]
+        .iter()
+        .all(|comment| seen.contains(comment))
+    {
+        return Err(bad());
+    }
+    let http = rules
+        .iter()
+        .find(|rule| rule.comment == "orbit:ingress-http");
+    let https = rules
+        .iter()
+        .find(|rule| rule.comment == "orbit:ingress-https");
+    if http.map(|rule| rule.present) != https.map(|rule| rule.present) {
+        return Err(bad());
+    }
+    Ok(rules)
+}
+
+/// The target service starts after installing prerequisites and reloading the manager.
+pub(super) fn target_service(intent: &Value, after: Vec<String>) -> laravel::Result<[Step; 2]> {
+    let node = node_id(&intent["target_node_id"])?;
+    let child = &intent["ingress"];
+    if intent["role"] != "ingress"
+        || child["role"] != "ingress"
+        || child["node_id"] != node
+        || child["assignment_id"] != node_id(&intent["assignment_id"])?
+        || child["services"] != json!([{"name":"caddy.service","index":0}])
+    {
+        return Err(invalid("node.relocation_manifest_invalid"));
+    }
+    Ok([
+        Step::host(
+            "target-caddy-start",
+            node,
+            Action::SystemdUnitEnsure,
+            after,
+            90_000,
+            15_000,
+        ),
+        Step::host(
+            "target-caddy-active",
+            node,
+            Action::SystemdUnitRead,
+            vec!["target-caddy-start".into()],
+            30_000,
+            10_000,
+        ),
+    ])
+}
+
+pub(super) fn target_service_input(step: &Step) -> laravel::Result<Value> {
+    match step.name.as_str() {
+        "target-caddy-start" => {
+            Ok(json!({"unit":"caddy.service","enabled":true,"state":"running","budget_ms":60_000}))
+        }
+        "target-caddy-active" => Ok(json!({"unit":"caddy.service","budget_ms":10_000})),
+        _ => Err(invalid("node.relocation_manifest_invalid")),
+    }
+}
+
+pub(super) fn verify_target_service(evidence: &Value) -> laravel::Result<()> {
+    if evidence["load_state"] != "loaded"
+        || evidence["active_state"] != "active"
+        || evidence["unit_file_state"] != "enabled"
+    {
+        return Err(invalid("node.relocation_service_mismatch"));
+    }
+    Ok(())
+}
+
+pub(super) struct TargetProbe {
+    node: i64,
+    name: String,
+    input: Value,
+    budget_ms: i64,
+}
+
+pub(super) fn target_probes(intent: &Value) -> laravel::Result<Vec<TargetProbe>> {
+    let bad = || invalid("node.relocation_manifest_invalid");
+    let node = node_id(&intent["target_node_id"])?;
+    let domain = |value: &Value| {
+        value
+            .as_str()
+            .filter(|domain| {
+                domain.len() <= 253
+                    && domain.split('.').all(|label| {
+                        !label.is_empty()
+                            && label.len() <= 63
+                            && label.as_bytes()[0].is_ascii_alphanumeric()
+                            && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
+                            && label
+                                .bytes()
+                                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                    })
+            })
+            .map(str::to_owned)
+            .ok_or_else(bad)
+    };
+
+    let mut plan = Vec::new();
+    for (field, name, budget_ms) in [
+        ("process_probes", "backend", 20_000),
+        ("router_probes", "router", 20_000),
+        ("public_certificates", "public-tls", 330_000),
+    ] {
+        for (index, record) in intent[field].as_array().ok_or_else(bad)?.iter().enumerate() {
+            let input = match field {
+                "process_probes" => {
+                    let host = text(record, "host")?
+                        .parse::<Ipv4Addr>()
+                        .map_err(|_| bad())?;
+                    let port = record["port"]
+                        .as_u64()
+                        .and_then(|n| u16::try_from(n).ok())
+                        .filter(|n| *n > 0)
+                        .ok_or_else(bad)?;
+                    let authority = SocketAddrV4::new(host, port);
+                    json!({"url":format!("http://{authority}/"),"method":"HEAD","status":"any","budget_ms":10_000,
+                        "headers":[{"name":"Host","value":domain(&record["domain"])?}]})
+                }
+                "router_probes" => {
+                    let host = text(record, "host")?
+                        .parse::<Ipv4Addr>()
+                        .map_err(|_| bad())?;
+                    let domain = domain(&record["domain"])?;
+                    json!({"url":format!("https://{domain}/"),"method":"HEAD","status":"any","budget_ms":10_000,
+                        "ca":"/etc/ssl/certs/ca-certificates.crt","resolve":format!("{domain}:443:{host}")})
+                }
+                _ => {
+                    let domain = domain(record)?;
+                    json!({"url":format!("https://{domain}/"),"status":"non5xx","budget_ms":10_000,
+                        "resolve":format!("{domain}:443:127.0.0.1")})
+                }
+            };
+            plan.push(TargetProbe {
+                node,
+                name: format!("target-{name}-{index}"),
+                input,
+                budget_ms,
+            });
+        }
+    }
+    Ok(plan)
+}
+
+impl TargetProbe {
+    pub(super) fn step(&self, after: Vec<String>) -> Step {
+        Step::host(
+            &self.name,
+            self.node,
+            Action::HttpProbe,
+            after,
+            self.budget_ms,
+            15_000,
+        )
+    }
+
+    pub(super) fn input(&self, step: &Step) -> laravel::Result<Value> {
+        if step.node_id != self.node
+            || step.name != self.name
+            || step.action != Action::HttpProbe.name()
+        {
+            return Err(invalid("node.relocation_manifest_invalid"));
+        }
+        Ok(self.input.clone())
+    }
+}
+
+impl FirewallRule {
     pub(super) fn steps(&self, after: Vec<String>) -> [Step; 2] {
         let name = self.name();
         [
@@ -267,12 +575,21 @@ impl SourceRule {
     }
 
     fn name(&self) -> String {
-        format!("source-{}", self.comment.trim_start_matches("orbit:"))
+        format!(
+            "{}-{}",
+            self.side,
+            self.comment.trim_start_matches("orbit:")
+        )
     }
 
     fn tuple(&self) -> Value {
-        json!({"route":false,"action":"allow","source":"any","destination":"any",
-            "port":self.port,"protocol":"tcp","comment":self.comment})
+        let protocol = if self.port == "any" { "any" } else { "tcp" };
+        let mut tuple = json!({"route":false,"action":"allow","source":"any","destination":self.destination,
+            "port":self.port,"protocol":protocol,"comment":self.comment});
+        if let Some(interface) = self.interface {
+            tuple["interface_in"] = json!(interface);
+        }
+        tuple
     }
 
     pub(super) fn input(&self, step: &Step) -> laravel::Result<Value> {
@@ -511,6 +828,83 @@ mod tests {
         json!({"role":"ingress", "assignment_id": 60, "source_node_id": 1, "target_node_id": 2,
             "ingress":{"node_id": 2, "role":"ingress", "assignment_id": 60, "publications":[publication(2, false), publication(3, false)]},
             "source":{"node_id": 1, "role":"ingress", "assignment_id": 60, "publications":[publication(1, true), publication(3, false)]}})
+    }
+
+    #[test]
+    fn role_relocate_target_firewall_keeps_wireguard_scope_and_exact_retirements() {
+        let mut input = intent();
+        let address = "10.44.0.2".parse().unwrap();
+        input["ingress"]["firewall"] = json!({
+            "desired":[
+                ["ufw","allow","in","on","orbit","to","10.44.0.2","comment","orbit:wireguard-members"],
+                ["ufw","allow","in","proto","tcp","to","any","port","80","comment","orbit:ingress-http"],
+                ["ufw","allow","in","proto","tcp","to","any","port","443","comment","orbit:ingress-https"]
+            ],
+            "remove":[
+                ["ufw","--force","delete","allow","in","proto","tcp","to","any","port","22","comment","orbit:public-ssh-recovery"],
+                ["ufw","--force","delete","allow","in","on","orbit","proto","tcp","to","10.44.0.2","port","22","comment","orbit:vpn-ssh"]
+            ]
+        });
+        let rules = target_firewall(&input, address).unwrap();
+        let trust = &rules[0];
+        let [write, read] = trust.steps(vec![]);
+        assert_eq!(write.node_id, 2);
+        assert_eq!(read.after, vec!["target-wireguard-members"]);
+        assert_eq!(
+            trust.input(&write).unwrap(),
+            json!({"route":false,"action":"allow","source":"any","destination":"10.44.0.2",
+            "port":"any","protocol":"any","interface_in":"orbit","comment":"orbit:wireguard-members","ensure":"present"})
+        );
+        let ssh = &rules[3];
+        let [write, _] = ssh.steps(vec![read.name]);
+        assert_eq!(ssh.input(&write).unwrap()["ensure"], "absent");
+        assert!(ssh.verify(&json!({"rules":[ssh.tuple()]})).is_err());
+
+        input["ingress"]["firewall"]["desired"][0][5] = json!("10.44.0.7");
+        assert!(target_firewall(&input, address).is_err());
+    }
+
+    #[test]
+    fn role_relocate_binds_the_target_service_and_reads_active_state() {
+        let mut input = intent();
+        input["ingress"]["services"] = json!([{"name":"caddy.service","index":0}]);
+        let [start, read] = target_service(&input, vec!["target-reload-manager".into()]).unwrap();
+        assert_eq!(start.node_id, 2);
+        assert_eq!(read.after, vec![start.name.clone()]);
+        assert_eq!(target_service_input(&start).unwrap()["state"], "running");
+        assert_eq!(
+            target_service_input(&read).unwrap()["unit"],
+            "caddy.service"
+        );
+        let mut evidence =
+            json!({"load_state":"loaded","active_state":"active","unit_file_state":"enabled"});
+        verify_target_service(&evidence).unwrap();
+        evidence["active_state"] = json!("failed");
+        assert!(verify_target_service(&evidence).is_err());
+    }
+
+    #[test]
+    fn role_relocate_preserves_backend_host_router_sni_and_public_tls_pins() {
+        let mut input = intent();
+        input["process_probes"] =
+            json!([{"host":"10.44.0.3","port":8080,"domain":"backend.example"}]);
+        input["router_probes"] = json!([{"host":"10.44.0.4","domain":"router.example"}]);
+        input["public_certificates"] = json!(["public.example"]);
+        let probes = target_probes(&input).unwrap();
+        let orders: Vec<_> = probes
+            .iter()
+            .map(|probe| probe.input(&probe.step(vec![])).unwrap())
+            .collect();
+        assert_eq!(orders[0]["url"], "http://10.44.0.3:8080/");
+        assert_eq!(orders[0]["headers"][0]["value"], "backend.example");
+        assert_eq!(orders[0]["status"], "any");
+        assert_eq!(orders[1]["ca"], "/etc/ssl/certs/ca-certificates.crt");
+        assert_eq!(orders[1]["resolve"], "router.example:443:10.44.0.4");
+        assert_eq!(orders[2]["resolve"], "public.example:443:127.0.0.1");
+        assert_eq!(orders[2]["status"], "non5xx");
+        assert_eq!(probes[2].step(vec![]).budget_ms, 330_000);
+        input["public_certificates"] = json!(["public.example@127.0.0.1"]);
+        assert!(target_probes(&input).is_err());
     }
 
     #[test]

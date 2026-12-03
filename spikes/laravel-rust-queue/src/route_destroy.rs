@@ -664,7 +664,15 @@ pub(crate) fn guard(plan: &Value, outputs: &Outputs, live: Option<&str>) -> Resu
 
 /// Fetch Caddy's complete file on the core signed-read subject. The transport signs each call's
 /// input, verifies the response subject, and returns the executor result line or None on a lost reply.
-pub(crate) async fn read_caddy<F, Fut>(mut send: F) -> Result<String>
+pub(crate) async fn read_caddy<F, Fut>(send: F) -> Result<String>
+where
+    F: FnMut(Value) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<Value>>>,
+{
+    read_published_file(CADDY, send).await
+}
+
+pub(crate) async fn read_published_file<F, Fut>(path: &str, mut send: F) -> Result<String>
 where
     F: FnMut(Value) -> Fut,
     Fut: std::future::Future<Output = Result<Option<Value>>>,
@@ -676,7 +684,7 @@ where
     let mut revision = None;
     while let Some(left) = end.checked_duration_since(tokio::time::Instant::now()) {
         let offset = bytes.len();
-        let request = json!({"path":CADDY,"content":{"offset":offset,"length":32768}});
+        let request = json!({"path":path,"content":{"offset":offset,"length":32768}});
         let Ok(Ok(Some(line))) =
             tokio::time::timeout(left.min(Duration::from_secs(4)), send(request)).await
         else {

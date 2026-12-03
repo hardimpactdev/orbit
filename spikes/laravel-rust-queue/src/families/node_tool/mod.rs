@@ -26,6 +26,8 @@ pub(crate) mod agent_rekey;
 pub(crate) mod converge;
 #[allow(dead_code, reason = "relocation dispatch requires the complete signed manifest")]
 mod role_relocate;
+#[allow(dead_code, reason = "relocation dispatch requires the complete signed manifest")]
+mod role_relocate_dns;
 mod roles;
 pub(crate) mod remove;
 mod scope;

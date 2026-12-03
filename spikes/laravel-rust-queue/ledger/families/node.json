@@ -422,7 +422,7 @@
     },
     "node.role_relocate": {
       "blockers": [
-        "The private manifests cover Caddy publication, target drop-in and trust, source firewall and the DNS grace deadline. Target package, service and firewall preparation and DNS composition, apply and read-back still require qualification.",
+        "The private manifests cover Caddy publication, target drop-in, trust, service, firewall, probes, private DNS composition and guarded publication, source firewall and the DNS grace deadline. The stock Caddy installation from a digest-pinned local Debian artifact still requires a signed package operation. Live qualification remains pending.",
         "Stock admission holds Cluster members and private DNS publishers before rendering or moving the assignment. Rust must bind and retain those holds through grace, withdrawal and late receipt settlement.",
         "The multi-Node Rust worker, direct admission binding, stock terminal projection integration and qualified live fixture adapter remain pending."
       ],
@@ -443,7 +443,8 @@
         "rust_modules": [
           "spikes/laravel-rust-queue/src/families/node_tool/mod.rs",
           "spikes/laravel-rust-queue/src/families/node_tool/scope.rs",
-          "spikes/laravel-rust-queue/src/families/node_tool/role_relocate.rs"
+          "spikes/laravel-rust-queue/src/families/node_tool/role_relocate.rs",
+          "spikes/laravel-rust-queue/src/families/node_tool/role_relocate_dns.rs"
         ],
         "status": "blocked",
         "uses_laravel_rust_012": true,
