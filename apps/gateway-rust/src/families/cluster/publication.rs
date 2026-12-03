@@ -4,19 +4,20 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::route_publication::{
-    caddy::{Catalog, RouteSite, capture_catalog},
+    caddy::RouteSite,
+    catalog::{Config, StoredCatalog},
     certificates::{
         CertificateNode, PublicRoot, RouteCertificateScope, RouteLeaf, capture_route_leaves,
         changed_route_leaves, withdrawn_route_scopes,
     },
-    stored_node::StoredCaddyNode,
+    contributions::Contributions,
 };
 
 /// The topology owner supplies whole-file catalogs at the three stages of the transition.
 pub(super) struct RouterCatalogs<'a> {
-    pub(super) before: Catalog<'a>,
-    pub(super) prepared: Catalog<'a>,
-    pub(super) after: Catalog<'a>,
+    pub(super) before: StoredCatalog<'a>,
+    pub(super) prepared: StoredCatalog<'a>,
+    pub(super) after: StoredCatalog<'a>,
 }
 
 #[derive(Serialize)]
@@ -27,32 +28,28 @@ pub(super) struct RouterCaddy {
     pub(super) after: Value,
 }
 
-pub(super) async fn capture_caddy(
+/// Read extension facts for each participant before claiming the Router writer.
+pub(super) async fn contributions(
+    request_id: &str,
+    caller: i64,
+    node: i64,
+) -> laravel::Result<Contributions> {
+    crate::credential_admission::caddy_contributions(request_id, caller, node).await
+}
+
+pub(super) async fn catalog<'a>(
     tx: &mut AnyTransaction<'_>,
-    node_id: i64,
-    before_node: &StoredCaddyNode,
-    prepared_node: &StoredCaddyNode,
-    after_node: &StoredCaddyNode,
-    catalogs: &RouterCatalogs<'_>,
-) -> laravel::Result<RouterCaddy> {
-    let before = capture_catalog(
-        tx,
-        node_id,
-        &before_node.listeners(),
-        &catalogs.before,
-        None,
-    )
-    .await?;
-    let prepared = capture_catalog(
-        tx,
-        node_id,
-        &prepared_node.listeners(),
-        &catalogs.prepared,
-        None,
-    )
-    .await?;
-    let after =
-        capture_catalog(tx, node_id, &after_node.listeners(), &catalogs.after, None).await?;
+    node: i64,
+    config: Config<'a>,
+    contributions: Contributions,
+) -> laravel::Result<StoredCatalog<'a>> {
+    StoredCatalog::capture_with_contributions(tx, node, config, contributions).await
+}
+
+pub(super) fn capture_caddy(catalogs: &RouterCatalogs<'_>) -> laravel::Result<RouterCaddy> {
+    let before = catalogs.before.render_stored()?;
+    let prepared = catalogs.prepared.render_stored()?;
+    let after = catalogs.after.render_stored()?;
     Ok(RouterCaddy {
         before,
         prepared,

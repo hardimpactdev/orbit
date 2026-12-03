@@ -6,9 +6,9 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::route_publication::{
-    caddy::{Catalog, capture_catalog},
+    catalog::{Config, StoredCatalog},
     certificates::{RoleCertificatePlan, capture_role_plan},
-    stored_node::StoredCaddyNode,
+    contributions::Contributions,
 };
 
 pub(super) struct RoleChange<'a> {
@@ -34,25 +34,35 @@ pub(super) struct RoleCaddy {
     pub(super) after: Value,
 }
 
-/// The admitting action supplies a catalog for the Node before and after the role mutation.
-pub(super) async fn capture_caddy(
+/// Fetch extension facts before the transaction that claims the role.
+pub(super) async fn contributions(
+    request_id: &str,
+    caller: i64,
+    node: i64,
+) -> laravel::Result<Contributions> {
+    crate::credential_admission::caddy_contributions(request_id, caller, node).await
+}
+
+pub(super) async fn catalog<'a>(
     tx: &mut AnyTransaction<'_>,
-    node_id: i64,
-    before_node: &StoredCaddyNode,
-    before: &Catalog<'_>,
-    after_node: &StoredCaddyNode,
-    after: &Catalog<'_>,
+    node: i64,
+    config: Config<'a>,
+    contributions: Contributions,
+) -> laravel::Result<StoredCatalog<'a>> {
+    StoredCatalog::capture_with_contributions(tx, node, config, contributions).await
+}
+
+/// The writer captures both stored views around the assignment change.
+pub(super) fn capture_caddy(
+    before: &StoredCatalog<'_>,
+    after: &StoredCatalog<'_>,
     certificates: &RoleCertificatePlan,
 ) -> laravel::Result<RoleCaddy> {
     Ok(RoleCaddy {
-        before: capture_catalog(tx, node_id, &before_node.listeners(), before, None).await?,
-        after: capture_catalog(
-            tx,
-            node_id,
-            &after_node.listeners(),
-            after,
-            Some(certificates),
-        )
-        .await?,
+        before: before.render_stored()?,
+        after: after.render(
+            after.routes(),
+            &after.certificates.prospective(certificates),
+        )?,
     })
 }
