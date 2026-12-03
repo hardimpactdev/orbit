@@ -563,6 +563,41 @@ async fn late_project_merge_evidence_cannot_admit_an_operation() {
 }
 
 #[tokio::test]
+async fn firewall_mutations_refuse_an_empty_cidr_prefix() {
+    let mut gateway = Gateway::start().await;
+    sqlx::raw_sql(
+        "CREATE TABLE node_roles (node_id INTEGER, role TEXT, status TEXT);
+         INSERT INTO node_roles VALUES (1,'gateway','active');",
+    )
+    .execute(&mut gateway.db)
+    .await
+    .unwrap();
+    let input = br#"{"port":"8443","source":"10.0.0.1/"}"#;
+    for action in ["allow", "deny", "remove"] {
+        let path = format!("/api/v1/nodes/1/firewall-rules/{action}");
+        let mut stream = gateway.request(&path, "127.0.0.1", input.len()).await;
+        stream.write_all(input).await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(3), stream.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 422 "), "{action}: {response}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(body).unwrap(),
+            serde_json::json!({"error": {
+                "code": "validation.failed",
+                "message": "The request data is invalid.",
+                "details": {"source": ["The source must be any or a valid IPv4 or IPv6 CIDR."]}
+            }}),
+            "{action}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn listener_reports_one_redacted_internal_error_without_changing_the_response() {
     assert_internal_failure(
         ALLOW,

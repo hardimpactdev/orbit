@@ -30,7 +30,7 @@ JOB = dict(id=43, name=delivery.DELIVERY, run_attempt=1, head_sha=SHA,
 
 def needs_for():
     needs = {name: {'result': 'success'} for name in JOBS['required']['needs']}
-    selected = {name: True for name in needs if name not in ('changes', 'ci-policy', 'gateway-release', 'fixtures', 'self-hosted-fixtures')}
+    selected = {name: True for name in needs if name not in ('changes', 'ci-policy', 'gateway-release', 'fixtures', 'self-hosted-fixtures', 'agent-release')}
     needs['changes']['outputs'] = dict(jobs=json.dumps(selected), gateway_release='true',
                                       fixture_shards='[{"name":"01"}]',
                                       fixture_capacity='[]',
@@ -156,6 +156,21 @@ class DeliveryGateTest(unittest.TestCase):
         needs['changes']['outputs']['jobs'] = json.dumps(selections)
         with self.assertRaisesRegex(SystemExit, 'Incomplete build selections'):
             self.run_gate(needs)
+
+    def test_agent_delivery_gates_the_same_changes_as_agent_checks(self):
+        for selected in (True, False):
+            needs = needs_for()
+            jobs = json.loads(needs['changes']['outputs']['jobs'])
+            jobs['agent'] = selected
+            needs['changes']['outputs']['jobs'] = json.dumps(jobs)
+            for result in ('success', 'skipped', 'failure', 'cancelled'):
+                needs['agent-release']['result'] = result
+                with self.subTest(selected=selected, result=result):
+                    if result == 'success' or (not selected and result == 'skipped'):
+                        self.run_gate(needs)
+                    else:
+                        with self.assertRaisesRegex(SystemExit, 'agent-release'):
+                            self.run_gate(needs)
 
     def test_self_hosted_units_require_the_merge_queue_run_and_success(self):
         shards = [{'name': '01', 'units': ['swamp/tests/frankenphp_proxy_test.ts']}]

@@ -325,6 +325,8 @@ inputs = [
 ]
 cost = 11
 ceiling = 240
+# The Linux release job builds both optimized binaries on a cold cache.
+job_ceilings = { agent-release = 1800 }
 
 [check.rust-gateway]
 inputs = [

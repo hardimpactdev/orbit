@@ -20,12 +20,20 @@ final readonly class FirewallMutationInput
         $rule->loadMissing('node');
         $intent = ['node_id' => $rule->node_id, 'action' => $rule->action->value, 'port' => $rule->port,
             'protocol' => $rule->protocol, 'source' => $rule->source, 'comment' => $rule->comment()];
-        // A role-managed rule with the same tuple owns that ufw row too; removal leaves it in place.
-        $intent['retain'] = $removing && array_any(app(NodeFirewallDesiredRules::class)->forNode($rule->node),
-            static fn (DesiredFirewallRule $other): bool => $other->shape->action === $rule->action->value
-                && $other->shape->source === $rule->source && $other->shape->port === $rule->port
-                && in_array($other->shape->protocol, $rule->protocols(), true) && $other->shape->direction === 'in'
-                && $other->shape->destination === 'any' && $other->shape->inInterface === null && $other->shape->outInterface === null);
+        $intent['retain'] = false;
+        if ($removing) {
+            $desired = app(NodeFirewallDesiredRules::class)->forNode($rule->node);
+            $retain = ['tcp' => false, 'udp' => false];
+            // A role-managed rule with the same tuple owns only its protocol's ufw lines.
+            foreach ($rule->protocols() as $protocol) {
+                $retain[$protocol] = array_any($desired,
+                    static fn (DesiredFirewallRule $other): bool => $other->shape->action === $rule->action->value
+                        && $other->shape->source === $rule->source && $other->shape->port === $rule->port
+                        && $other->shape->protocol === $protocol && $other->shape->direction === 'in'
+                        && $other->shape->destination === 'any' && $other->shape->inInterface === null && $other->shape->outInterface === null);
+            }
+            $intent['retain'] = $retain;
+        }
 
         return ['ssh' => $this->ssh->forNode($rule->node), 'rule' => $intent, 'ensure' => $removing ? 'absent' : 'present'];
     }

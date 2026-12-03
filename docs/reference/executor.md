@@ -743,7 +743,7 @@ Pass `{"package":"curl","state":"present"}` to `apt.plan` to select the default 
 
 Refresh accepts `/etc/apt/sources.list` or a direct `.list` or `.sources` file in `/etc/apt/sources.list.d`. APT uses the host's configured trust and fails the refresh on any source error. With `require_package_index: true`, the source must also list at least one regular, nonempty Packages index in APT's lists directory. The executor advertises this input as `apt.index_refresh_require_packages`. The `apt.index_refresh_all_sources` feature supports `source_list: null`. Use a named source with `require_package_index`.
 
-Conditional file and symlink actions require canonical absolute paths and refuse symlink parents. Publication claims a vacant name atomically. A conflicting entry returns `owned_revision_conflict`. Deletion checks the inode and revision again before unlinking. Writers outside the executor must coordinate changes to that name because Linux performs the last check and unlink as separate operations.
+Conditional file and symlink actions require canonical absolute paths and refuse symlink parents. Publication claims a vacant name atomically. A conflicting entry returns `owned_revision_conflict`. Deletion holds the parent directory lock while it checks the inode and revision, unlinks the file and verifies absence. It releases the lock before returning. Writers outside the executor must coordinate changes to that name because Linux performs the last check and unlink as separate operations.
 
 The `file.ensure.path_guard` feature adds two guarded forms for a Node path. Both hold the parent directory lock and verify the resulting path state.
 
@@ -758,7 +758,7 @@ Both forms refuse a conflicting live entry with `owned_revision_conflict`. Combi
 
 `apt.apply` takes `package`, an `expected` object with `coordinate` (an exact installed version or null) and `held` (a boolean), and a `desired` object with `state` (`present` or `absent`). Supply an exact `version` for `present`.
 
-The executor takes the dpkg frontend and database locks before reading the installed coordinate and hold. It keeps the frontend lock through the final read. A changed prior state returns `apt.prior_changed`. A matching desired state returns zero changes, including for a held package. A held package that needs a change returns `package.held`.
+The executor takes the dpkg frontend and database locks before reading the installed coordinate and hold. It releases the database lock immediately before invoking dpkg and keeps the frontend lock through the final read. A changed prior state returns `apt.prior_changed`. A matching desired state returns zero changes, including for a held package. A held package that needs a change returns `package.held`.
 
 The live APT simulation must select one unqualified package at the requested version for installation, or just that package for removal. A wider transaction returns `apt.plan_changed`. For installation the executor downloads the exact archive through APT, checks its package and version, and gives that archive alone to dpkg with `--force-confold`. For removal it uses `dpkg --remove`, which retains conffiles. Both use the sources already on the host.
 
