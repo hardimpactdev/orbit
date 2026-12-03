@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use App\Data\Operations\OperationData;
 use App\Domain\GitHub\GitHubApiException;
+use App\Domain\GitHub\GitHubComparisonStatus;
 use App\Domain\GitHub\GitHubReadFailure;
 use App\Domain\GitHub\GitHubReadFailureKind;
 use App\Domain\GitHub\GitHubReview;
@@ -154,7 +155,12 @@ function proofSource(): object
 
         public function range(string $from, string $to): ?ProofCommitRange
         {
-            return $this->ranges[$from] ?? null;
+            if (array_key_exists($from, $this->ranges)) {
+                return $this->ranges[$from];
+            }
+
+            // A range proof's net diff: the configured changed files from the base to the head.
+            return $this->history === null ? null : new ProofCommitRange(GitHubComparisonStatus::Ahead, new ProofChangedFiles($from, $this->files, $this->complete));
         }
     };
 }
@@ -462,17 +468,21 @@ describe('proof:run admission', function (): void {
             ->and($proof->input['uncovered'])->toBe([['path' => $import, 'reason' => 'none: no case yet']]);
     });
 
-    it('refuses an explicitly mapped command when its cases file declares a different command', function (): void {
+    it('refuses an explicitly mapped command when its cases file declares a different command', function (bool $range): void {
         $source = proofSource();
-        $source->files = [new ProofChangedFile('swamp/workflows/workflow-firewall-direct.yaml', 'modified')];
+        $workflow = new ProofChangedFile('swamp/workflows/workflow-firewall-direct.yaml', 'modified');
+        $source->files = [$workflow];
         $source->documents[PROOF_SHA.':swamp/proof/firewall/allow.cases.yaml'] = "command: firewall:deny\ncases:\n  - {id: deny, batch: fresh-fleet}\n";
+        if ($range) {
+            $source->history = [PROOF_SHA => new ProofChangedFiles(str_repeat('a', 40), [$workflow], true)];
+        }
         proofWorld($source);
 
-        $proof = proofAdmitted();
+        $proof = proofAdmitted(base: $range ? str_repeat('a', 40) : null);
 
         expect($proof->error_code)->toBe('proof.selection_invalid')
             ->and(proofFailureDetail($proof))->toBe('Selected command firewall:allow has no valid cases.');
-    });
+    })->with(['head' => false, 'range with --base' => true]);
 
     it('lists a cases file with no case as uncovered, for --all and when its command code changed', function (): void {
         config(['proof.execution' => false]);
@@ -763,6 +773,28 @@ it('uses the historical selection list and current population for a whole-file s
         expect(app(ProofBatchPlan::class)->read(PROOF_SHA, $proof->input['cases'])[0]['cases'])->toBe(['newly-added']);
     }
 })->with(['current', 'empty', 'missing']);
+
+it('selects with the head rules over the whole range when a later commit maps an earlier commit path', function (): void {
+    config(['proof.execution' => false]);
+    $source = proofSource();
+    $source->branches = ['main'];
+    $base = str_repeat('a', 40);
+    $middle = str_repeat('c', 40);
+    $code = new ProofChangedFile('apps/cli/app/Commands/Firewall/AllowCommand.php', 'modified');
+    $list = new ProofChangedFile('swamp/proof/selection.txt', 'modified');
+    // Commit 1 changes code that its own rules skip; commit 2 maps that code to firewall:allow.
+    $source->history = [$middle => new ProofChangedFiles($base, [$code], true), PROOF_SHA => new ProofChangedFiles($middle, [$list], true)];
+    $source->files = [$code, $list];
+    $source->documents[$middle.':swamp/proof/selection.txt'] = "apps/**  skip\n";
+    $source->list = "apps/cli/app/Commands/Firewall/**  firewall:allow\nswamp/proof/selection.txt  skip\n";
+    proofWorld($source);
+
+    $proof = proofAdmitted(base: $base);
+
+    expect($proof->input['selected_commands'])->toBe(['firewall:allow'])
+        ->and($proof->input['cases'])->toBe([['command' => 'firewall:allow', 'file' => 'swamp/proof/firewall/allow.cases.yaml', 'reasons' => ['*' => 'command code changed']]])
+        ->and($proof->error_code)->toBe('proof.execution_disabled');
+});
 
 it('refuses a nonancestor range without admitting copies', function (): void {
     $source = proofSource();

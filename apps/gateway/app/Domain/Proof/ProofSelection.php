@@ -101,7 +101,9 @@ final readonly class ProofSelection
             $selected[] = ['command' => $case['command'] ?? self::declaredCommand($spec), 'file' => $case['file']];
         }
 
-        return new ProofSelectionResult($selected, $uncovered, $everything, $changes->mergeBase);
+        $mapped = array_column(array_filter($cases, static fn (array $case): bool => isset($case['command'])), 'file');
+
+        return new ProofSelectionResult($selected, $uncovered, $everything, $changes->mergeBase, $mapped);
     }
 
     /** @param  array<string,mixed>  $spec */

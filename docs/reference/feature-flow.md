@@ -25,7 +25,7 @@ These two terms separate Orbit-owned files from user workloads on a Node:
 The job selects and runs cases against the PR head without checking out the PR code onto the runner:
 
 - `bin/ci-build-plan` reads `swamp/proof/selection.txt` and starts `proof-run` for any changed path that selects a command or matches no rule (docs-only changes skip it).
-- `proof-run` runs `orbit proof:run HEAD --base BASE` with the PR event’s SHAs and a run/attempt idempotency key.
+- `proof-run` runs `orbit proof:run HEAD --base BASE` with a run/attempt idempotency key. `BASE` is the merge base of the PR’s base and head, as `bin/ci-build-plan` computes it. Orbit selects with the head’s selection list over the full diff from that merge base, and unions each commit’s own selection.
 - The workflow timeout is `275` minutes (`WAIT=270m` in `bin/ci-proof-run`: admission wait plus execution budget). A new push or cancelled job cancels the active proof run.
 - The job summary lists cases, uncovered paths, and a private receipt link without command output or hostnames.
 - A run with uncovered paths and no cases passes and states that clearly; a capacity failure or any failed/unrun selected case fails the job.

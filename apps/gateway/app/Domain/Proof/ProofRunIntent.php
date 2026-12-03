@@ -425,11 +425,21 @@ final readonly class ProofRunIntent
         try {
             $history = $this->source->history($base, $commit)
                 ?? throw new ResourceOperationException('proof.base_not_ancestor', 'The proof base must be an ancestor of the tested commit.', 409);
+            // The head's rules also select over the whole range, so a later rule change covers an earlier commit's paths.
+            $range = $this->source->range($base, $commit);
+            if ($range === null || $range->changes->mergeBase !== $base) {
+                throw GitHubApiException::unavailable();
+            }
+            $selections = [];
+            foreach ($history as $sha => $changes) {
+                $selections[] = $this->select($sha, false, $changes);
+            }
+            $selections[] = $this->select($commit, false, $range->changes);
             $wanted = [];
+            $mapped = [];
             $uncovered = [];
             $everything = null;
-            foreach ($history as $sha => $changes) {
-                $selection = $this->select($sha, false, $changes);
+            foreach ($selections as $selection) {
                 $everything ??= $selection->everythingBecause;
                 foreach ($selection->uncovered as $row) {
                     $uncovered[$row['path'].':'.$row['reason']] = $row;
@@ -437,6 +447,9 @@ final readonly class ProofRunIntent
                 foreach ($selection->cases as $case) {
                     $file = $case['file'];
                     $wanted[$file] = isset($wanted[$file]) ? self::unionCase($wanted[$file], $case) : $case;
+                    if (in_array($file, $selection->mapped, true)) {
+                        $mapped[$file] = $case['command'];
+                    }
                 }
             }
             $current = ProofSelection::casesFiles($this->source->proofPaths($commit));
@@ -448,7 +461,8 @@ final readonly class ProofRunIntent
                     continue;
                 }
                 $spec = $this->plan->definition($commit, $file);
-                $case['command'] = ProofSelection::declaredCommand($spec);
+                // A command the selection list names stays, so the batch plan refuses a cases file that declares another one.
+                $case['command'] = $mapped[$file] ?? ProofSelection::declaredCommand($spec);
                 $ids = array_keys(ProofBatchPlan::population($spec));
                 if (isset($case['only'])) {
                     foreach (array_diff($case['only'], $ids) as $gone) {
@@ -503,7 +517,7 @@ final readonly class ProofRunIntent
                 }
             }
 
-            return new ProofSelectionResult($selected, $selection->uncovered, $selection->everythingBecause, $selection->mergeBase);
+            return new ProofSelectionResult($selected, $selection->uncovered, $selection->everythingBecause, $selection->mergeBase, $selection->mapped);
         } catch (GitHubApiException $exception) {
             throw ProofGitHubRefusal::from($exception, 'the cases cannot be selected');
         }

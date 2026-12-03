@@ -34,7 +34,7 @@ The selection list maps the CLI, Gateway, SDK and native execution files for `no
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--base=SHA` | none | Prove the union selected by every commit after this ancestor through `commit`, on the `commit` tree. Cannot be combined with `--all`. |
+| `--base=SHA` | none | Prove the union selected by every commit after this ancestor through `commit`, and by `commit`'s selection list over the whole range, on the `commit` tree. Cannot be combined with `--all`. |
 | `--all` | off | Run every case, not only the cases that the commit selects. A cases file with no case yet is listed as uncovered. |
 | `--report-only` | off | Record reporting intent. Capacity waits and pool eligibility are the same with or without this flag. |
 | `--idempotency-key=KEY` | generated | Retry the same start with a permanent key. See [Start keys](/reference/operations#retry-a-start-with-a-key). |
@@ -46,7 +46,7 @@ orbit proof:run 0123456789abcdef0123456789abcdef01234567
 
 In a terminal, an omitted commit is asked for with a text prompt. A noninteractive or `--json` call that omits it is refused with `proof.commit_invalid`, and so is a value that is not a full lowercase SHA. A refused call sends no request.
 
-Orbit selects the cases from the commit and optional ancestor base. The calling Node needs an access grant to the Gateway Node. [Proof CI](/reference/feature-flow#the-proof-ci) supplies the pull request’s base SHA for same-repository pull requests. The base must be an ancestor of the tested head.
+Orbit selects the cases from the commit and optional ancestor base. The calling Node needs an access grant to the Gateway Node. [Proof CI](/reference/feature-flow#the-proof-ci) supplies the merge base of the pull request’s base and head for same-repository pull requests. The base must be an ancestor of the tested head.
 
 Built so far: the trust check, the case selection, the run in copies and the verdict of each case. The CI job `proof-run` is part of Required checks: when it runs, its result always gates the merge, and no switch makes it report-only. Main runs no proof after the merge. CI starts selected proofs when the repository variable `ORBIT_PROOF_ENABLED` is `true`. A failed case or missing verdict fails it. Capacity waits never pass as a proof. Not built yet: the receipt store.
 
@@ -62,7 +62,7 @@ Orbit proves only code that it can trust. The commit must be the head of a branc
 
 Orbit lists the files that differ between the commit and its merge base with `main`, and maps each path to commands with the selection list in the commit. A code change runs the command’s whole cases file. A change only to its cases selects added or changed entries and users of changed fixtures, vars or batch setup. The runner expands and compares both definitions. Changes to the runner, selection code or selection list disable narrowing for every selected command. Tooling alone selects no commands. Unknown fixture keys select the whole file. CI publishes its exact base/head result, and Orbit reads it; a missing or invalid result runs the whole file. Deleted entries select nothing. `--all` and an incomplete file list run every case. A selection-list change alone selects nothing. [Choose the cases](/reference/feature-flow#choose-the-cases) holds the mapping rule.
 
-With `--base`, Orbit first verifies that the full lowercase SHA is an ancestor of the tested commit. It selects each intervening commit against that commit's first parent, with that commit's selection list, and unions the selections. Changes that are later reverted still select their cases. Only the newest tree executes, and only the newest exact SHA must pass trust. This does not prove every intermediate tree.
+With `--base`, Orbit first verifies that the full lowercase SHA is an ancestor of the tested commit. It selects each intervening commit against that commit's first parent, with that commit's selection list. It also selects the whole diff from the base to the commit with the commit's own selection list, so a later rule change covers paths that an earlier commit changed. It unions all these selections. Changes that are later reverted still select their cases. A command that the selection list names must match the `command` of its cases file, or the proof is refused with `proof.selection_invalid`. Only the newest tree executes, and only the newest exact SHA must pass trust. This does not prove every intermediate tree.
 
 A whole-file selection runs every current case of that file. Narrow selections union case ids, retaining those still present at the tested SHA. Removed files and ids are listed as uncovered with `gone at tested SHA`; they do not fail the proof. The case receipt format stays the same. An equal base and commit selects nothing. Missing or non-ancestor bases are refused; an incomplete history read cannot pass.
 
