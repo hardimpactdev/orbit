@@ -8,6 +8,7 @@ pub(crate) mod migrate;
 pub(crate) mod registration_route;
 pub(crate) mod restore;
 pub(crate) mod seed_copy;
+pub(crate) mod sleep_admission;
 pub(crate) mod transfer;
 
 mod connection_environment;
