@@ -53,9 +53,10 @@ final readonly class RustDevelopmentInstanceCreate
         $draft = (new Operation)->forceFill(['kind' => self::Kind, 'target_type' => 'instance',
             'target_id' => $target->id, 'node_id' => $target->node_id, 'input' => $input]);
         [$items, $material] = $this->prepare($draft, $target, $container, $clone);
+        $account = ValidatedData::object($container['app_account']);
         $intent = ['node_id' => $target->node_id, 'seed' => ['services_digest' => InstanceContainer::servicesDigest($container),
-            'app_account' => $container['app_account']['path'],
-            'app_account_digest' => hash('sha256', ValidatedData::string($container['app_account']['content']))], 'prepare' => $items,
+            'app_account' => ValidatedData::string($account['path']),
+            'app_account_digest' => hash('sha256', ValidatedData::string($account['content']))], 'prepare' => $items,
             'bundle' => '/var/lib/orbit/app-instance-sources/'.$target->id.'/source.bundle',
             'seal_to' => ExecutorOrderSigner::fromConfig()->sealRecipient()];
         $input['rust_create'] = $intent;
@@ -109,9 +110,13 @@ final readonly class RustDevelopmentInstanceCreate
         };
         foreach ($this->stock->files($operation, $target, $container, $clone) as $row) {
             $type = array_key_first($row);
+            if ($type === null || count($row) !== 1) {
+                throw self::unavailable();
+            }
             $file = ValidatedData::object($row[$type]);
             $path = ValidatedData::string($file['path']);
-            $owner = ['uid' => $file['uid'] ?? 0, 'gid' => $file['gid'] ?? 0, 'mode' => $file['mode'] ?? '0644'];
+            $owner = ['uid' => ValidatedData::integer($file['uid'] ?? 0), 'gid' => ValidatedData::integer($file['gid'] ?? 0),
+                'mode' => ValidatedData::string($file['mode'] ?? '0644')];
             switch ($type) {
                 case 'file':
                     $bytes = ValidatedData::string($file['content']);
@@ -175,14 +180,14 @@ final readonly class RustDevelopmentInstanceCreate
         return [[...$items, $last], $material];
     }
 
-    /** @param array<string,mixed> $value
+    /** @param array<array-key,mixed> $value
      * @return list<array{state:string,pointer:string,value:mixed}>
      */
     private function jsonKeys(array $value, ?string $placeholder, ?string $key, string $prefix = ''): array
     {
         $keys = [];
         foreach ($value as $name => $entry) {
-            $pointer = $prefix.'/'.str_replace(['~', '/'], ['~0', '~1'], $name);
+            $pointer = $prefix.'/'.str_replace(['~', '/'], ['~0', '~1'], (string) $name);
             if (is_array($entry) && $entry !== [] && ! array_is_list($entry)) {
                 $keys = [...$keys, ...$this->jsonKeys($entry, $placeholder, $key, $pointer)];
             } else {
@@ -232,7 +237,9 @@ final readonly class RustDevelopmentInstanceCreate
         $credential = app(InstanceGitHubReadTokens::class)->line($operation);
         if ($credential !== '') {
             $input = $operation->input;
-            $input['rust_create']['credential_sha256'] = $this->bus->putContent($operation->node_id, $credential)['sha256'];
+            $intent = ValidatedData::object($input['rust_create']);
+            $intent['credential_sha256'] = $this->bus->putContent(ValidatedData::integer($operation->node_id), $credential)['sha256'];
+            $input['rust_create'] = $intent;
             $operation->forceFill(['input' => $input])->save();
         }
         $this->receipts->bind($operation, $steps);

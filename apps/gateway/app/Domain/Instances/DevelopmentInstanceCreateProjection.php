@@ -75,7 +75,7 @@ final readonly class DevelopmentInstanceCreateProjection implements DirectOperat
                 throw new ResourceOperationException('operation.result_invalid', 'The create sessions are not distinct.', 422);
             }
             $token = $gateway['token'];
-            $result['t3']['expires_at'] = $gateway['expires_at'];
+            $result['t3'] = [...ValidatedData::object($result['t3']), 'expires_at' => $gateway['expires_at']];
             $data['result'] = $result;
         } else {
             if (($outcome['timed_out'] ?? false) === true) {
