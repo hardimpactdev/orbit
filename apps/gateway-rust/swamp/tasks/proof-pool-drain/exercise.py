@@ -244,7 +244,7 @@ def do_leg(proof_dir: Path, address: str, leg: str) -> None:
         ).fetchone()
         assert drained_row is None, f"{leg}: drain flag was set despite refusals"
 
-    # 4. Authorized drain -> 200 OK, no meta key, destroys idle warm copy, skips busy, preserves running proof copy.
+    # 4. Authorized drain -> 200 OK, no meta key, destroys the idle copy, drops the busy copy and preserves the running proof.
     req_id = str(uuid.uuid4())
     s_ok, b_ok, h_ok = http_call(
         address,
@@ -276,15 +276,25 @@ def do_leg(proof_dir: Path, address: str, leg: str) -> None:
             (leg_data["idle_instance"],),
         ).fetchone()
         assert destroy_op is not None, f"{leg}: missing instance.destroy for idle warm copy"
-        if leg == "rust":
-            dropped = conn.execute(
+        dropped = dict(
+            conn.execute(
                 "select id, dropped_at is not null from proof_warm_copies where id in (?,?)",
                 (leg_data["idle_warm"], leg_data["busy_warm"]),
             )
-            assert dict(dropped) == {leg_data["idle_warm"]: 1, leg_data["busy_warm"]: 0}
+        )
+        assert dropped.get(leg_data["busy_warm"]) == 1, f"{leg}: busy warm copy was not marked dropped"
+        if leg == "rust":
+            assert dropped.get(leg_data["idle_warm"]) == 1, f"{leg}: idle warm copy was not marked dropped"
+        busy_ops = conn.execute(
+            "select id, kind, status from operations where target_type='instance' and target_id=?",
+            (leg_data["busy_instance"],),
+        )
+        assert [tuple(row) for row in busy_ops] == [(leg_data["busy_op"], "instance.create", "running")], leg
         destroy_id = destroy_op["id"]
         cancel_id = cancel_op["id"]
 
+    # Admission is verified. Let the queue run the idle copy's destroy and settle the cancel.
+    subprocess.run(["systemctl", "kill", "--kill-whom=all", "--signal=CONT", "orbit-gateway-horizon.service"], check=True)
     wait_operation(destroy_id)
     wait_operation(cancel_id)
 
@@ -350,7 +360,7 @@ def do_leg(proof_dir: Path, address: str, leg: str) -> None:
     )
     (proof_dir / f"summary-{leg}.json").write_text(json.dumps(summary, indent=2))
     print(
-        f"pool-drain-{leg}=ok idle_destroy=succeeded busy=skipped proof=preserved",
+        f"pool-drain-{leg}=ok idle_destroy=succeeded busy=dropped-create-running proof=preserved",
         flush=True,
     )
 

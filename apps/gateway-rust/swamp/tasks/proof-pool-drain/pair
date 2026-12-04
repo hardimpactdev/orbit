@@ -21,7 +21,11 @@ capture_drain_leg() {
     done
     test -e "$capture/subscribed-private-orbit"
     test -e "$capture/unauthorized-denied"
+    # Observe the request's writes before scheduled pool maintenance can drop either fixture.
+    systemctl kill --kill-whom=all --signal=STOP orbit-gateway-horizon.service
+    horizon_paused=1
     python3 "$drain_proof/exercise.py" "$proof" "$address" "$leg"
+    horizon_paused=0
     sleep 1
     kill "$subscriber_pid"
     wait "$subscriber_pid" || true

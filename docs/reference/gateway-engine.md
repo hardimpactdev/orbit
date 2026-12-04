@@ -950,7 +950,7 @@ Removing `tasks` from the enabled list restores PHP admission. An HTTP or MCP re
 
 #### Task copy cleanup
 
-The Rust credential worker admits the destroy of an owned copy when cancellation discards a failed checkout. A CI-only Node with proof places hosts development copies. Draining the proof pool marks an idle copy dropped in the same transaction that admits its destroy. A refusal leaves the copy available to a later drain.
+The Rust credential worker admits the destroy of an owned copy when cancellation discards a failed checkout. A CI-only Node with proof places hosts development copies. Draining the proof pool marks each warm copy dropped before attempting to cancel its group. If an open create holds the copy, the pool retries destruction on its next maintenance pass. New proof runs cannot take a dropped copy.
 
 Task completion revalidates a [carried approval](/reference/tasks#a-carried-approval) before reporting the work as approved. Retrying completion on an already completed group with no copy, binding or removal failure returns the current group without broadcasting a group update.
 

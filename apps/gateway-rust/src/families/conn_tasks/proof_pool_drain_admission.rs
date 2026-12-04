@@ -137,10 +137,22 @@ pub(crate) async fn commit(caller: i64, id: &str) -> laravel::Result<Answer> {
     let warm_ids = proof_warm_pool::begin_drain(&mut tx, &at).await?;
     crate::credential_admission::task_deadline::commit(tx).await?;
 
-    for (warm_id, group) in warm_ids {
+    for (warm_id,) in warm_ids {
+        let mut tx = store.begin().await?;
+        let group = proof_warm_pool::drop_copy(&mut tx, warm_id).await?;
+        crate::credential_admission::task_deadline::commit(tx).await?;
+        let Some(group) = group else { continue };
         let replay = cancel_attempt_replay(&store, group).await?;
-        match task_group_cancel::admit_for_caller(&caller, group, replay, id, true, Some(warm_id))
-            .await
+        match task_group_cancel::admit_for_caller(
+            caller.id,
+            group,
+            replay,
+            id,
+            true,
+            "proof-pool",
+            None,
+        )
+        .await
         {
             Ok((status, _, _)) if status.is_success() => {}
             Ok((_, body, _)) => {
@@ -352,7 +364,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(dropped, 0, "Neither group admitted a copy destroy");
+            assert_eq!(dropped, 2, "Both warm copies must be unavailable to proofs");
         })
         .await;
     }

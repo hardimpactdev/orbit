@@ -30,7 +30,7 @@ The command does three things:
 
 Running proofs are not touched. Their copies, also those taken from the pool, are destroyed at the end of each run, as always. A proof that starts while the pool is drained finds no warm copy and creates its copies.
 
-The answer lists the warm copies whose destroy started and the proof copies that still run. Run the command again to see both lists. The window can start when both are empty. A second drain changes nothing else.
+The answer lists every remaining warm copy, including copies still being created, and the copies held by running proofs. Run the command again to see both lists. The window can start when both are empty. A second drain changes nothing else.
 
 The caller needs Gateway access, as for [`orbit proof:run`](/cli/proof/run).
 

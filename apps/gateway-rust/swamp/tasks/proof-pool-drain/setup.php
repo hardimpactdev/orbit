@@ -166,7 +166,7 @@ if ($argv[1] === 'seed-leg') {
             'seed_taken_at' => $seedTaken,
         ]);
 
-        // 2. Busy warm copy (held by an open tasks.cancel lock so drain skips without error).
+        // 2. The open create holds the warm copy while it is provisioning.
         $busyGroup = Task::withoutEvents(static fn (): Task => Task::query()->create([
             'project_id' => $projectId,
             'title' => "Proof warm copy ({$leg} busy {$slug})",
@@ -181,7 +181,7 @@ if ($argv[1] === 'seed-leg') {
             'checkout_path' => "/var/lib/incus/storage-pools/orbit-instances/containers/orbit-instances-nested_pd-{$leg}-busy-{$slug}/rootfs/srv/workspace",
             'branch' => 'main',
             'starting_commit' => $seedCommit,
-            'status' => InstanceState::Active,
+            'status' => InstanceState::CheckoutPrepared,
             'php_version' => '8.5',
             'source_layout' => 'checkout',
             'task_workspace_owner_id' => $busyGroup->id,
@@ -210,11 +210,11 @@ if ($argv[1] === 'seed-leg') {
         $busyOp = Operation::withoutEvents(static fn (): Operation => Operation::query()->create([
             'operation_version' => 1,
             'child_versions' => [],
-            'kind' => 'tasks.cancel',
-            'target_type' => 'task_group',
-            'target_id' => $busyGroup->id,
-            'node_id' => 1,
-            'lock_key' => "task_group:{$busyGroup->id}",
+            'kind' => 'instance.create',
+            'target_type' => 'instance',
+            'target_id' => $busyInstance->id,
+            'node_id' => $nodeId,
+            'lock_key' => "instance:{$busyInstance->id}",
             'input' => ['group_id' => $busyGroup->id],
             'state' => [],
             'status' => 'running',
