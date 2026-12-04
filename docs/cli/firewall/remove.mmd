@@ -29,8 +29,8 @@ sequenceDiagram
   %%> - exactly one rule on the target matches the port, source and protocol: none is `firewall.rule_not_found`, several is `firewall.rule_ambiguous` and lists each match
   %%> - no other firewall change runs on the target; the Gateway holds one lock per Node
   %%> Works out what to keep:
-  %%> - a ufw line that another rule, or a rule Orbit itself needs, also uses stays on the Node (`retain` records TCP and UDP ownership separately)
-  %%> - only lines that belong to this rule alone are removed
+  %%> - a ufw line that Orbit also needs stays on the Node
+  %%> - if Orbit needs exactly one protocol, the saved intent targets the unowned protocol with `retain: false`
   Note over GW: Record step, start event<br/>ensure-0 · orbit.engine.start
   %%> Result:
   %%> - the rule is recorded as removing, with the full intent and the engine step `ensure-0`

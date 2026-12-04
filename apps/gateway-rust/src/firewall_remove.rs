@@ -20,7 +20,6 @@ use std::net::SocketAddr;
 use laravel::axum::extract::{ConnectInfo, Path, Request};
 use laravel::axum::http::StatusCode;
 use laravel::axum::response::Response;
-use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::activity_http::{Answer, error};
@@ -99,8 +98,7 @@ async fn admit(
     };
     let target = &prelude.target;
     // The route is a Node read outside the transaction (EngineKinds::routes); the run is recorded only on the engine path.
-    let routed =
-        target.platform == "linux" && engine::routed(target.id, Kind::Remove.name()).await?;
+    let routed = target.platform == "linux" && engine::routed(target.id, Kind::Remove.name()).await;
     let _writer = WRITER.lock().await;
     let mut tx = firewall::admission_transaction().await?;
     let rows = tx
@@ -200,10 +198,21 @@ async fn admit(
     ))
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, PartialEq, Eq)]
 struct RetainedProtocols {
     tcp: bool,
     udp: bool,
+}
+
+impl RetainedProtocols {
+    fn removal(self, protocol: &str) -> (&str, bool) {
+        match (protocol, self.tcp, self.udp) {
+            ("any", true, false) => ("udp", false),
+            ("any", false, true) => ("tcp", false),
+            ("udp", _, udp) => (protocol, udp),
+            (_, tcp, _) => (protocol, tcp),
+        }
+    }
 }
 
 /// Record the desired rules that share each ufw line. Read Node and role state while the writer holds the rule lock.
@@ -239,10 +248,11 @@ fn retains(rule: &RuleRow, desired: &[crate::firewall_desired::DesiredRule]) -> 
 
 /// The Operation's input as RemoveFirewallRuleAction records it (without PHP's Swamp `firewall.ssh`, which the engine
 /// does not read).
-fn intent(rule: &RuleRow, node: i64, caller: i64, retain: RetainedProtocols) -> Value {
+fn intent(rule: &RuleRow, node: i64, caller: i64, retained: RetainedProtocols) -> Value {
+    let (protocol, retain) = retained.removal(&rule.protocol);
     json!({"rule_id": rule.id, "node_id": node, "label": rule.label, "action": rule.action, "source": rule.source,
         "protocol": rule.protocol, "port": rule.port, "caller_node_id": caller,
-        "firewall": {"rule": {"node_id": node, "action": rule.action, "port": rule.port, "protocol": rule.protocol,
+        "firewall": {"rule": {"node_id": node, "action": rule.action, "port": rule.port, "protocol": protocol,
             "source": rule.source, "comment": firewall::comment(rule.label.as_deref()), "retain": retain}, "ensure": "absent"}})
 }
 
@@ -505,19 +515,60 @@ mod tests {
     }
 
     #[test]
-    fn any_records_ownership_for_each_protocol() {
-        let rule = row(4, "any", "10.231.0.1");
-        for (tcp, udp) in [(true, false), (false, true), (true, true), (false, false)] {
-            let desired = [("tcp", tcp), ("udp", udp)]
-                .into_iter()
-                .filter(|&(_, owned)| owned)
-                .map(|(protocol, _)| desired(protocol, None, "any"))
+    fn any_records_rollback_compatible_intent_and_orders() {
+        use orbit_executor_firewall::plan;
+
+        let cases: Map<String, Value> = serde_json::from_str(include_str!(
+            "../tests/fixtures/firewall-remove-rollback.json"
+        ))
+        .unwrap();
+        let rows = plan::inventory(
+            "Status: active\n[ 1] 443/tcp ALLOW IN Anywhere\n[ 2] 443/udp ALLOW IN Anywhere\n\
+             [ 3] 443/tcp (v6) ALLOW IN Anywhere (v6)\n[ 4] 443/udp (v6) ALLOW IN Anywhere (v6)",
+        )
+        .unwrap();
+        let rule = RuleRow {
+            port: "443".into(),
+            label: None,
+            ..row(4, "any", "any")
+        };
+        for (name, case) in cases {
+            let desired = case["owned"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|protocol| crate::firewall_desired::DesiredRule {
+                    port: rule.port.clone(),
+                    source: rule.source.clone(),
+                    ..desired(protocol.as_str().unwrap(), None, "any")
+                })
                 .collect::<Vec<_>>();
             let input = intent(&rule, 2, 1, retains(&rule, &desired));
-            assert_eq!(
-                input["firewall"]["rule"]["retain"],
-                json!({"tcp": tcp, "udp": udp})
-            );
+            assert_eq!(input["protocol"], "any", "{name}");
+            let mut expected = case["intent"].clone();
+            expected["rule"]["node_id"] = json!(2);
+            assert_eq!(input["firewall"], expected, "{name}");
+
+            let mut expected_order = case["intent"]["rule"].clone();
+            expected_order["ensure"] = case["intent"]["ensure"].clone();
+            let order = engine::rule_input(&input).unwrap();
+            assert_eq!(order, expected_order, "{name}");
+
+            let node_rule = plan::validated(serde_json::from_value(order).unwrap()).unwrap();
+            let deletes = plan::plan(&node_rule, rows.clone());
+            let expected_deletes: Vec<_> = ["tcp", "udp"]
+                .into_iter()
+                .filter(|protocol| !desired.iter().any(|rule| rule.protocol == *protocol))
+                .flat_map(|protocol| [(protocol, "0.0.0.0/0"), (protocol, "::/0")])
+                .collect();
+            let actual_deletes: Vec<_> = deletes
+                .iter()
+                .map(|args| {
+                    assert_eq!(&args[..2], ["--force", "delete"], "{name}");
+                    (args[5].as_str(), args[7].as_str())
+                })
+                .collect();
+            assert_eq!(actual_deletes, expected_deletes, "{name}");
         }
     }
 
@@ -535,7 +586,7 @@ mod tests {
         assert_eq!(
             input["firewall"],
             json!({"rule": {"node_id": 2, "action": "allow", "port": "8447", "protocol": "any",
-            "source": "10.231.0.1", "comment": "orbit proof", "retain": {"tcp": false, "udp": false}}, "ensure": "absent"})
+            "source": "10.231.0.1", "comment": "orbit proof", "retain": false}, "ensure": "absent"})
         );
         assert_eq!(
             (input["rule_id"].clone(), input["caller_node_id"].clone()),

@@ -324,6 +324,35 @@ it('relays each committed Rust role snapshot once through both Gateway broadcast
         ->and(DB::table('rust_firewall_notices')->count())->toBe(0);
 });
 
+it('relays both committed firewall Activity snapshots to Reverb with direct broadcast off', function (): void {
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_direct_broadcast' => false]);
+    $reverb = reverb_recorder();
+    $notice = [
+        'id' => 17, 'request_id' => '11111111-2222-4333-8444-555555555555', 'command' => 'firewall:allow',
+        'status' => 'running', 'caller_node_id' => 1, 'target_node_id' => null, 'error_code' => null,
+        'duration_ms' => null, 'occurred_at' => '2026-01-01T00:00:00+00:00',
+    ];
+    $updated = [...$notice, 'status' => 'succeeded', 'target_node_id' => 2, 'duration_ms' => 10];
+    $snapshots = [];
+    Event::listen(RecordBroadcast::class, static function (RecordBroadcast $event) use (&$snapshots): void {
+        $snapshots[] = $event->data;
+    });
+    foreach (['activity.created' => $notice, 'activity.updated' => $updated] as $type => $data) {
+        DB::table('rust_firewall_notices')->insert([
+            'type' => $type, 'fleet' => true, 'notice' => json_encode($data, JSON_THROW_ON_ERROR),
+        ]);
+    }
+
+    $relay = app(RustFirewallNotices::class);
+    $relay->relay();
+    $relay->relay();
+
+    expect(array_column($reverb->sent, 'type'))->toBe(['activity.created', 'activity.updated'])
+        ->and(array_column($reverb->sent, 'channels'))->toBe([['private-orbit'], ['private-orbit']])
+        ->and($snapshots)->toBe([$notice, $updated])
+        ->and(DB::table('rust_firewall_notices')->count())->toBe(0);
+});
+
 it('stages PHP settlement of a Rust-owned Operation behind committed worker progress', function (): void {
     config(['orbit.rust_direct_broadcast' => true]);
     $reverb = reverb_recorder();

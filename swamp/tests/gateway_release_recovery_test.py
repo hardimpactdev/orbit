@@ -603,6 +603,25 @@ esac
 
 
 class GatewayReleaseRecovery(GatewayReleaseFixture):
+    def test_main_load_checks_both_rollback_and_forward_targets(self):
+        for live, target in ((self.sha, self.old), (self.old, self.sha)):
+            with self.subTest(live=live, target=target):
+                inventory = {"version": 2, "live": live, "old": target, "host_retired": True}
+                self.inventory.write_text(json.dumps(inventory))
+                self.assert_ok(self.run_script(self.phase, "check-load", target, OPERATION))
+                self.assertEqual(json.loads(self.inventory.read_text()), inventory)
+                self.assertFalse((self.journal / "publication").exists())
+
+        incompatible = self.run_script(self.phase, "check-load", EARLIER, OPERATION)
+        self.assertIn("gateway.release_recovery_incompatible", incompatible.stderr)
+        self.assertNotEqual(incompatible.returncode, 0)
+        for marker in ("operation", "reconcile"):
+            with self.subTest(marker=marker):
+                path = self.journal / marker
+                path.touch()
+                self.assertNotEqual(self.run_script(self.phase, "check-load", self.sha, OPERATION).returncode, 0)
+                path.unlink()
+
     def test_retained_refusal_fences_recovery_and_publication_across_processes(self):
         self.inventory.write_text(json.dumps({"version": 2, "live": self.sha, "old": self.old, "host_retired": True}))
         lease = self.journal / "retained-refusal"
@@ -627,10 +646,10 @@ class GatewayReleaseRecovery(GatewayReleaseFixture):
                 self.assertFalse(lease.exists())
                 path.unlink()
 
+        self.assert_ok(self.run_script(self.phase, "begin-load", *publication))
         legacy = self.run_script(self.phase, "check-load", self.sha, OPERATION)
         self.assertNotEqual(legacy.returncode, 0)
-        self.assertFalse((self.journal / "publication").exists())
-        self.assert_ok(self.run_script(self.phase, "begin-load", *publication))
+        self.assertIn("A Swamp run owns Gateway workflow publication", legacy.stderr)
         self.assertNotEqual(self.run_script(self.phase, "retained-refusal-acquire", *identity).returncode, 0)
         self.assertFalse(lease.exists())
         self.assertNotEqual(self.run_script(self.phase, "end-load", *publication[:2],
@@ -645,6 +664,7 @@ class GatewayReleaseRecovery(GatewayReleaseFixture):
         for script, args in (
             (self.console, (self.old[:12],)),
             (self.phase, ("begin-load", *publication)),
+            (self.phase, ("check-load", self.sha, OPERATION)),
             (self.phase, ("reconcile-begin", self.sha, OPERATION)),
         ):
             with self.subTest(script=script, args=args):

@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace App\Domain\Firewall;
 
-use App\Infrastructure\Firewall\DesiredFirewallRule;
 use App\Infrastructure\Firewall\NodeFirewallDesiredRules;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
 use App\Models\FirewallRule;
@@ -22,17 +21,19 @@ final readonly class FirewallMutationInput
             'protocol' => $rule->protocol, 'source' => $rule->source, 'comment' => $rule->comment()];
         $intent['retain'] = false;
         if ($removing) {
-            $desired = app(NodeFirewallDesiredRules::class)->forNode($rule->node);
-            $retain = ['tcp' => false, 'udp' => false];
-            // A role-managed rule with the same tuple owns only its protocol's ufw lines.
-            foreach ($rule->protocols() as $protocol) {
-                $retain[$protocol] = array_any($desired,
-                    static fn (DesiredFirewallRule $other): bool => $other->shape->action === $rule->action->value
-                        && $other->shape->source === $rule->source && $other->shape->port === $rule->port
-                        && $other->shape->protocol === $protocol && $other->shape->direction === 'in'
-                        && $other->shape->destination === 'any' && $other->shape->inInterface === null && $other->shape->outInterface === null);
+            $unowned = array_fill_keys($rule->protocols(), true);
+            foreach (app(NodeFirewallDesiredRules::class)->forNode($rule->node) as $other) {
+                $shape = $other->shape;
+                if ($shape->action === $rule->action->value && $shape->source === $rule->source && $shape->port === $rule->port
+                    && $shape->direction === 'in' && $shape->destination === 'any' && $shape->inInterface === null && $shape->outInterface === null) {
+                    unset($unowned[$shape->protocol]);
+                }
             }
-            $intent['retain'] = $retain;
+            // Narrow a partial removal so both executors can use the same boolean retain field.
+            if ($rule->protocol === 'any' && count($unowned) === 1) {
+                $intent['protocol'] = array_key_first($unowned);
+            }
+            $intent['retain'] = $unowned === [];
         }
 
         return ['ssh' => $this->ssh->forNode($rule->node), 'rule' => $intent, 'ensure' => $removing ? 'absent' : 'present'];

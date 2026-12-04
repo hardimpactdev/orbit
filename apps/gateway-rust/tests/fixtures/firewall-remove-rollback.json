@@ -1,0 +1,30 @@
+{
+  "tcp": {
+    "owned": ["tcp"],
+    "intent": {
+      "rule": {"action": "allow", "port": "443", "protocol": "udp", "source": "any", "comment": "orbit", "retain": false},
+      "ensure": "absent"
+    }
+  },
+  "udp": {
+    "owned": ["udp"],
+    "intent": {
+      "rule": {"action": "allow", "port": "443", "protocol": "tcp", "source": "any", "comment": "orbit", "retain": false},
+      "ensure": "absent"
+    }
+  },
+  "both": {
+    "owned": ["tcp", "udp"],
+    "intent": {
+      "rule": {"action": "allow", "port": "443", "protocol": "any", "source": "any", "comment": "orbit", "retain": true},
+      "ensure": "absent"
+    }
+  },
+  "neither": {
+    "owned": [],
+    "intent": {
+      "rule": {"action": "allow", "port": "443", "protocol": "any", "source": "any", "comment": "orbit", "retain": false},
+      "ensure": "absent"
+    }
+  }
+}

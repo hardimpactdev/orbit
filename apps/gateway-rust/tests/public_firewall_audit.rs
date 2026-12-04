@@ -4,11 +4,13 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use laravel::db::sqlx::{self, Connection as _};
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixDatagram, UnixStream};
+use tokio::net::{UnixDatagram, UnixListener, UnixStream};
 
 const REQUEST_ID: &str = "11111111-2222-4333-8444-555555555555";
 const ALLOW: &str = "/api/v1/nodes/1/firewall-rules/allow";
+const REMOVE: &str = "/api/v1/nodes/1/firewall-rules/remove";
 const QUERY: &str = "/api/v1/database-connections/sample/query";
 const IMPORT: &str = "/api/v1/database-connections/sample/import";
 /// How long a child Gateway may take to boot and bind its listener. Loaded CI runners need
@@ -23,6 +25,14 @@ struct Gateway {
 
 impl Gateway {
     async fn start() -> Self {
+        Self::start_with_projector(true).await
+    }
+
+    async fn start_with_projector(projector: bool) -> Self {
+        Self::start_configured(projector, "").await
+    }
+
+    async fn start_configured(projector: bool, engine_kinds: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
         let database = dir.path().join("gateway.sqlite");
@@ -43,6 +53,8 @@ impl Gateway {
                 properties TEXT, request_id TEXT, command TEXT, caller_node_id INTEGER, caller_ip TEXT, status TEXT,
                 created_at TEXT, updated_at TEXT, duration_ms INTEGER, error_code TEXT, subject_type TEXT,
                 subject_id INTEGER, target_node_id INTEGER);
+             CREATE TABLE rust_firewall_notices (id INTEGER PRIMARY KEY, type TEXT, fleet INTEGER, notice TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP);
              CREATE TABLE rust_broadcast_outbox (id INTEGER PRIMARY KEY, event TEXT, channel TEXT, snapshot TEXT);",
         )
         .execute(&mut db)
@@ -53,7 +65,8 @@ impl Gateway {
         // The listener sends READY=1 here once its socket is bound (firewall_ingress::notify_ready).
         let notify_path = dir.path().join("notify.sock");
         let notify = UnixDatagram::bind(&notify_path).unwrap();
-        let child = Command::new(executable)
+        let mut command = Command::new(executable);
+        command
             .arg("serve")
             .env_clear()
             .env("NOTIFY_SOCKET", &notify_path)
@@ -61,11 +74,17 @@ impl Gateway {
             .env("SPIKE_NATIVE_DB", dir.path().join("native.sqlite"))
             .env("ORBIT_RUST_LISTEN_SOCKET", dir.path().join("gateway.sock"))
             .env("ORBIT_RUST_ENGINE_SOCKET", dir.path().join("evidence.sock"))
-            .env("ORBIT_RUST_BROADCAST_PROJECTOR", "1")
+            .env("ORBIT_ENGINE_KINDS", engine_kinds)
+            .env(
+                "ORBIT_SWAMP_SSH_PUBLIC_KEY",
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh",
+            )
             .stdout(Stdio::null())
-            .stderr(File::create(dir.path().join("gateway.stderr")).unwrap())
-            .spawn()
-            .unwrap();
+            .stderr(File::create(dir.path().join("gateway.stderr")).unwrap());
+        if projector {
+            command.env("ORBIT_RUST_BROADCAST_PROJECTOR", "1");
+        }
+        let child = command.spawn().unwrap();
         let mut gateway = Self { child, dir, db };
         gateway.wait_until_ready(notify).await;
         gateway
@@ -456,6 +475,313 @@ impl Drop for Gateway {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+#[tokio::test]
+async fn firewall_activity_stages_both_snapshots_for_php_without_direct_broadcast() {
+    let mut gateway = Gateway::start_with_projector(false).await;
+    let input = br#"{"port":"22","port":"443"}"#;
+    let mut request = gateway.request(ALLOW, "127.0.0.1", input.len()).await;
+    request.write_all(input).await.unwrap();
+    let mut response = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        request.read_to_string(&mut response),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(response.starts_with("HTTP/1.1 422 "), "{response}");
+
+    let rows: Vec<(String, bool, String)> =
+        sqlx::query_as("SELECT type, fleet, notice FROM rust_firewall_notices ORDER BY id")
+            .fetch_all(&mut gateway.db)
+            .await
+            .unwrap();
+    let snapshots: Vec<_> = rows
+        .iter()
+        .map(|(event, fleet, snapshot)| {
+            assert!(fleet);
+            let snapshot: serde_json::Value = serde_json::from_str(snapshot).unwrap();
+            assert_eq!(snapshot["id"], 1);
+            assert_eq!(snapshot["request_id"], REQUEST_ID);
+            assert_eq!(snapshot["command"], "firewall:allow");
+            assert_eq!(snapshot["caller_node_id"], 1);
+            assert_eq!(snapshot.as_object().unwrap().len(), 9);
+            assert!(
+                snapshot["occurred_at"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("+00:00")
+            );
+            (
+                event.as_str(),
+                snapshot["status"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        snapshots,
+        [
+            ("activity.created", "running".into()),
+            ("activity.updated", "failed".into())
+        ]
+    );
+    assert!(gateway.notices().await.is_empty());
+}
+
+#[tokio::test]
+async fn firewall_capability_lookup_timeout_admits_swamp_work() {
+    assert_firewall_capability_failure_admits_swamp(true).await;
+}
+
+#[tokio::test]
+async fn firewall_capability_lookup_disconnect_admits_swamp_work() {
+    assert_firewall_capability_failure_admits_swamp(false).await;
+}
+
+async fn prepare_firewall_admission(gateway: &mut Gateway) {
+    sqlx::raw_sql(
+        "DROP TABLE operations;
+         CREATE TABLE operations (id INTEGER PRIMARY KEY, operation_version INTEGER, kind TEXT, target_type TEXT,
+             target_id INTEGER, node_id INTEGER, lock_key TEXT, input TEXT, state TEXT, result TEXT, status TEXT,
+             sequence INTEGER, attempts INTEGER, triggered_by TEXT, request_id TEXT, idempotency_key TEXT,
+             idempotency_fingerprint TEXT, created_at TEXT, updated_at TEXT, cancel_requested_at TEXT,
+             started_at TEXT, finished_at TEXT, current_step TEXT, failed_step TEXT, error_code TEXT);
+         DROP TABLE firewall_rules;
+         CREATE TABLE firewall_rules (id INTEGER PRIMARY KEY, node_id INTEGER, action TEXT, source TEXT,
+             protocol TEXT, port TEXT, status TEXT, label TEXT, failed_step TEXT, error_code TEXT, created_at TEXT, updated_at TEXT);
+         ALTER TABLE nodes ADD COLUMN public_ssh_host TEXT;
+         ALTER TABLE nodes ADD COLUMN wireguard_public_key TEXT;
+         ALTER TABLE nodes ADD COLUMN lan_ip TEXT;
+         ALTER TABLE nodes ADD COLUMN cluster_id INTEGER;
+         ALTER TABLE nodes ADD COLUMN instance_bridge TEXT;
+         ALTER TABLE nodes ADD COLUMN settings TEXT;
+         ALTER TABLE nodes ADD COLUMN ssh_host_fingerprint TEXT;
+         ALTER TABLE nodes ADD COLUMN user TEXT NOT NULL DEFAULT 'orbit';
+         ALTER TABLE nodes ADD COLUMN ssh_host_key_type TEXT NOT NULL DEFAULT 'ssh-ed25519';
+         ALTER TABLE nodes ADD COLUMN ssh_host_key TEXT NOT NULL DEFAULT 'fixture';
+         CREATE TABLE node_roles (id INTEGER PRIMARY KEY, node_id INTEGER, role TEXT, status TEXT, cluster_id INTEGER, failed_step TEXT);
+         INSERT INTO node_roles (node_id, role, status) VALUES (1, 'gateway', 'active'), (1, 'swamp', 'active');
+         CREATE TABLE settings (scope_type TEXT, scope_id INTEGER, key TEXT, value TEXT, is_secret INTEGER);
+         CREATE TABLE instance_runtimes (instance_id INTEGER, node_id INTEGER, incus_project TEXT);
+         CREATE TABLE node_facts (node_id INTEGER, kind TEXT, data TEXT);
+         CREATE TABLE instances (id INTEGER PRIMARY KEY, project_id INTEGER, node_id INTEGER, name TEXT, status TEXT,
+             production_user TEXT, production_home TEXT, selected_php_version TEXT, production_php_service TEXT,
+             production_php_pool TEXT, production_php_socket TEXT, root TEXT);
+         CREATE TABLE projects (id INTEGER PRIMARY KEY, root TEXT);
+         CREATE TABLE routes (id INTEGER PRIMARY KEY, kind TEXT, publication TEXT, status TEXT,
+             domain TEXT, cluster_id INTEGER, node_id INTEGER, replacement_step TEXT);
+         CREATE TABLE clusters (id INTEGER PRIMARY KEY, state TEXT);
+         CREATE TABLE operation_engine_steps (operation_id INTEGER, name TEXT, node_id INTEGER, action TEXT,
+             target TEXT, after TEXT, status TEXT, sends INTEGER, budget_ms INTEGER, resend_ms INTEGER,
+             on_failure INTEGER, optional INTEGER, created_at TEXT, updated_at TEXT);
+         CREATE TABLE rust_firewall_starts (operation_id INTEGER);",
+    )
+    .execute(&mut gateway.db)
+    .await
+    .unwrap();
+}
+
+async fn assert_firewall_capability_failure_admits_swamp(timeout: bool) {
+    let mut gateway = Gateway::start_configured(false, "firewall.allow").await;
+    prepare_firewall_admission(&mut gateway).await;
+
+    // The public listener looks up NATS capabilities through its private worker.
+    // Accept the real RPC, then close it or leave it pending through the client deadline.
+    let worker = UnixListener::bind(gateway.dir.path().join("evidence.sock")).unwrap();
+    let (observed, report) = tokio::sync::oneshot::channel();
+    let worker = tokio::spawn(async move {
+        let (mut stream, _) = worker.accept().await.unwrap();
+        let mut bytes = vec![];
+        while !bytes.ends_with(br#"{"kind":"node_report","node":1}"#) {
+            assert_ne!(stream.read_buf(&mut bytes).await.unwrap(), 0);
+        }
+        assert!(bytes.starts_with(b"POST /engine/bus HTTP/1.1\r\n"));
+        observed.send(()).unwrap();
+        if timeout {
+            std::future::pending::<()>().await;
+        }
+    });
+    let input = br#"{"port":"8443","protocol":"tcp","source":"192.0.2.1"}"#;
+    let mut request = gateway.request(ALLOW, "127.0.0.1", input.len()).await;
+    request.write_all(input).await.unwrap();
+    let mut response = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(12),
+        request.read_to_string(&mut response),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    report.await.unwrap();
+    worker.abort();
+    assert!(response.starts_with("HTTP/1.1 202 "), "{response}");
+
+    let (kind, workflow, target): (String, String, String) = sqlx::query_as(
+        "SELECT kind, json_extract(state, '$.swamp_start.workflow'), json_extract(input, '$.firewall.ssh.target.host')
+         FROM operations JOIN rust_firewall_starts ON operations.id = rust_firewall_starts.operation_id",
+    )
+    .fetch_one(&mut gateway.db)
+    .await
+    .unwrap();
+    assert_eq!(kind, "firewall.allow");
+    assert_eq!(workflow, "operation-firewall-direct");
+    assert_eq!(target, "127.0.0.1");
+    let activity: Vec<(String, String)> = sqlx::query_as(
+        "SELECT type, json_extract(notice, '$.status') FROM rust_firewall_notices WHERE type LIKE 'activity.%' ORDER BY id",
+    )
+    .fetch_all(&mut gateway.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        activity,
+        [
+            ("activity.created".into(), "running".into()),
+            ("activity.updated".into(), "succeeded".into())
+        ],
+    );
+}
+
+#[tokio::test]
+async fn firewall_remove_targets_unowned_udp_when_executor_reports_capability() {
+    assert_firewall_remove_admission(true, "tcp").await;
+}
+
+#[tokio::test]
+async fn firewall_remove_targets_unowned_udp_on_swamp_after_capability_timeout() {
+    assert_firewall_remove_admission(false, "tcp").await;
+}
+
+#[tokio::test]
+async fn firewall_remove_targets_both_unowned_protocols_on_executor_and_swamp() {
+    tokio::join!(
+        assert_firewall_remove_admission(true, "neither"),
+        assert_firewall_remove_admission(false, "neither"),
+    );
+}
+
+async fn assert_firewall_remove_admission(executor: bool, ownership: &str) {
+    let mut gateway = Gateway::start_configured(false, "firewall.remove").await;
+    prepare_firewall_admission(&mut gateway).await;
+    sqlx::raw_sql(
+        "INSERT INTO firewall_rules (id, node_id, action, source, protocol, port, status)
+             VALUES (9, 1, 'allow', 'any', 'any', '443', 'active');",
+    )
+    .execute(&mut gateway.db)
+    .await
+    .unwrap();
+    if ownership == "tcp" {
+        sqlx::raw_sql(
+            "INSERT INTO clusters VALUES (7, 'active');
+             INSERT INTO node_roles (node_id, role, status, cluster_id) VALUES (1, 'ingress', 'active', 7);
+             INSERT INTO routes (kind, publication, status, domain, cluster_id, replacement_step)
+                 VALUES ('custom_proxy', 'public', 'active', 'fixture.example', 7, 'public-activated');",
+        )
+        .execute(&mut gateway.db)
+        .await
+        .unwrap();
+    }
+
+    let worker = UnixListener::bind(gateway.dir.path().join("evidence.sock")).unwrap();
+    let (observed, report) = tokio::sync::oneshot::channel();
+    let worker = tokio::spawn(async move {
+        let (mut stream, _) = worker.accept().await.unwrap();
+        let mut bytes = vec![];
+        while !bytes.ends_with(br#"{"kind":"node_report","node":1}"#) {
+            assert_ne!(stream.read_buf(&mut bytes).await.unwrap(), 0);
+        }
+        observed.send(()).unwrap();
+        if !executor {
+            std::future::pending::<()>().await;
+        }
+        respond_to_firewall_engine(&mut stream, br#"{"actions":["ufw.ensure_rule"]}"#).await;
+        let (mut stream, _) = worker.accept().await.unwrap();
+        bytes.clear();
+        while !bytes.ends_with(br#"{"kind":"start","operation":1}"#) {
+            assert_ne!(stream.read_buf(&mut bytes).await.unwrap(), 0);
+        }
+        respond_to_firewall_engine(&mut stream, b"null").await;
+    });
+    let input = br#"{"port":"443","protocol":"any","source":"any"}"#;
+    let mut request = gateway.request(REMOVE, "127.0.0.1", input.len()).await;
+    request.write_all(input).await.unwrap();
+    let mut response = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(12),
+        request.read_to_string(&mut response),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(response.starts_with("HTTP/1.1 202 "), "{response}");
+    report.await.unwrap();
+    if executor {
+        tokio::time::timeout(Duration::from_secs(3), worker)
+            .await
+            .unwrap()
+            .unwrap();
+    } else {
+        worker.abort();
+    }
+
+    let (input, state, status, rule_protocol): (String, String, String, String) = sqlx::query_as(
+        "SELECT input, state, firewall_rules.status, firewall_rules.protocol
+         FROM operations JOIN firewall_rules ON firewall_rules.id = json_extract(input, '$.rule_id')
+         WHERE operations.kind = 'firewall.remove'",
+    )
+    .fetch_one(&mut gateway.db)
+    .await
+    .unwrap();
+    let input: Value = serde_json::from_str(&input).unwrap();
+    let state: Value = serde_json::from_str(&state).unwrap();
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/firewall-remove-rollback.json")).unwrap();
+    let mut expected = fixture[ownership]["intent"].clone();
+    expected["rule"]["node_id"] = json!(1);
+    let mut firewall = input["firewall"].clone();
+    let ssh = firewall.as_object_mut().unwrap().remove("ssh");
+    assert_eq!(firewall, expected);
+    assert_eq!(input["protocol"], "any");
+    assert_eq!(status, "removing");
+    assert_eq!(rule_protocol, "any");
+    if executor {
+        assert!(ssh.is_none());
+        assert_eq!(state["engine"]["owner"], "rust");
+        let (action, status): (String, String) = sqlx::query_as(
+            "SELECT action, status FROM operation_engine_steps WHERE operation_id = 1 AND name = 'ensure-0'",
+        )
+        .fetch_one(&mut gateway.db)
+        .await
+        .unwrap();
+        assert_eq!(action, "ufw.ensure_rule");
+        assert_eq!(status, "pending");
+    } else {
+        assert_eq!(ssh.unwrap()["target"]["host"], "127.0.0.1");
+        assert_eq!(
+            state["swamp_start"]["workflow"],
+            "operation-firewall-direct"
+        );
+        let operation: i64 = sqlx::query_scalar("SELECT operation_id FROM rust_firewall_starts")
+            .fetch_one(&mut gateway.db)
+            .await
+            .unwrap();
+        assert_eq!(operation, 1);
+    }
+}
+
+async fn respond_to_firewall_engine(stream: &mut UnixStream, body: &[u8]) {
+    stream
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    stream.write_all(body).await.unwrap();
 }
 
 #[tokio::test]

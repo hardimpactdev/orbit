@@ -5,6 +5,7 @@ declare(strict_types=1);
 use App\Domain\Engine\Engine;
 use App\Domain\Engine\MachineBus;
 use App\Domain\Executor\SignedExecutorOrder;
+use App\Domain\Firewall\FirewallIntentProjection;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Shared\LifecycleStatus;
@@ -284,37 +285,56 @@ it('records a remove that found no line as already removed', function (): void {
         ->and($remove->result)->toBe(['backend' => 'absent', 'skipped' => 'firewall.rule_absent']);
 });
 
-it('targets only the unowned protocols when removing a rule for any protocol', function (bool $tcp, bool $udp, string $protocol, bool $retain): void {
+it('removes only unowned protocols and deletes the PHP rule record', function (string $ownership, bool $engine): void {
+    $cases = json_decode((string) file_get_contents(base_path('../gateway-rust/tests/fixtures/firewall-remove-rollback.json')), true, flags: JSON_THROW_ON_ERROR);
+    $case = $cases[$ownership];
+    $intent = $case['intent'];
     $rules = [];
-    foreach (['tcp' => $tcp, 'udp' => $udp] as $ownedProtocol => $owned) {
-        if ($owned) {
-            $rules[] = new UfwManagedRule(new UfwRuleShape('orbit:managed', 'allow', 'in', '192.0.2.1', 'any', '8447', $ownedProtocol, null, null, 'v4'), []);
-        }
+    foreach ($case['owned'] as $protocol) {
+        $rules[] = new UfwManagedRule(new UfwRuleShape('orbit:managed', 'allow', 'in', 'any', 'any', '443', $protocol, null, null, 'v4'), []);
     }
     $contribution = Mockery::mock(ContributedNodeFirewallRules::class);
     $contribution->shouldReceive('forNode')->andReturn($rules);
     app()->instance($contribution::class, $contribution);
     app()->tag([$contribution::class], ContributedNodeFirewallRules::class);
 
-    FirewallRule::query()->create([
-        'node_id' => $this->node->id, 'action' => 'allow', 'port' => '8447', 'protocol' => 'any',
-        'source' => '192.0.2.1', 'status' => LifecycleStatus::Active,
+    $this->bus->actions = $engine ? ['ufw.ensure_rule'] : [];
+    $rule = FirewallRule::query()->create([
+        'node_id' => $this->node->id, 'action' => 'allow', 'port' => '443', 'protocol' => 'any',
+        'source' => 'any', 'status' => LifecycleStatus::Active,
     ]);
-    $response = $this->postJson('/api/v1/nodes/'.$this->node->id.'/firewall-rules/remove', ['port' => '8447', 'protocol' => 'any', 'source' => '192.0.2.1']);
+    $response = $this->postJson('/api/v1/nodes/'.$this->node->id.'/firewall-rules/remove', ['port' => '443', 'protocol' => 'any', 'source' => 'any']);
     $response->assertStatus(202);
     $remove = Operation::query()->findOrFail($response->json('data.id'));
-    expect($remove->input['firewall']['rule'])->toMatchArray(['protocol' => 'any', 'retain' => ['tcp' => $tcp, 'udp' => $udp]]);
+    expect($rule->refresh()->status)->toBe(LifecycleStatus::Removing)
+        ->and($rule->protocol)->toBe('any')
+        ->and($remove->input['protocol'])->toBe('any')
+        ->and($remove->input['firewall']['rule'])->toBe(['node_id' => $this->node->id, ...$intent['rule']]);
 
     app(StartSwampRun::class)->start($remove);
-    app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $remove->id]);
-    expect($this->bus->orders)->toHaveCount(1)
-        ->and($this->bus->payload(0)['input'])->toMatchArray(['protocol' => $protocol, 'ensure' => 'absent', 'retain' => $retain]);
-})->with([
-    'only tcp owned' => [true, false, 'udp', false],
-    'only udp owned' => [false, true, 'tcp', false],
-    'both owned' => [true, true, 'any', true],
-    'neither owned' => [false, false, 'any', false],
-]);
+    $changes = 2 - count($case['owned']);
+    $result = ['backend' => 'absent', ...($engine && $changes === 0 ? ['skipped' => 'firewall.rule_absent'] : [])];
+    if ($engine) {
+        app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $remove->id]);
+        expect($this->bus->orders)->toHaveCount(1)
+            ->and($this->bus->payload(0)['input'])->toMatchArray([...$intent['rule'], 'ensure' => 'absent'])
+            ->and($this->bus->payload(0)['input']['retain'])->toBe($intent['rule']['retain']);
+        ($this->receipt)($remove, ['status' => 'applied', 'changes' => $changes]);
+    } else {
+        expect($this->bus->orders)->toBeEmpty()
+            ->and($this->lastRequest['payload']['inputs']['intent']['rule'])->toBe(['node_id' => $this->node->id, ...$intent['rule']])
+            ->and($this->lastRequest['payload']['inputs']['intent']['ensure'])->toBe('absent');
+        app(FirewallIntentProjection::class)->apply($remove->refresh(), [
+            'run_id' => $remove->state['swamp_run_id'], 'status' => 'succeeded', 'error_code' => null,
+            'started_at' => now()->toIso8601String(), 'finished_at' => now()->toIso8601String(), 'result' => $result,
+        ]);
+    }
+
+    expect($remove->refresh()->status)->toBe(OperationStatus::Succeeded)
+        ->and($remove->result)->toBe($result)
+        ->and($remove->lock_key)->toBeNull();
+    $this->assertModelMissing($rule);
+})->with(['tcp', 'udp', 'both', 'neither'])->with(['executor' => [true], 'Swamp' => [false]]);
 
 it('keeps what happened on the Node when a cancel came after the step ended', function (): void {
     $operation = ($this->allow)();

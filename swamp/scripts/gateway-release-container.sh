@@ -974,7 +974,7 @@ case "$action" in
     printf 'migrate-exit=%s\n' "$result"
     ;;
   wait-idle)
-    artisan "$candidate" gateway:release:wait-idle --no-interaction
+    artisan "$candidate" gateway:release:wait-idle --no-interaction "$@"
     ;;
   swamp-credentials)
     # The guest sees the shared env only as a read-only projection. The candidate mints (or resumes) and verifies each due token,

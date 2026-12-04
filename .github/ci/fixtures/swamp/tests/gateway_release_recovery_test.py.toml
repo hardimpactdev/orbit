@@ -1,6 +1,6 @@
 order = 776
 file = "swamp/tests/gateway_release_recovery_test.py"
-cost = 69
+cost = 70
 inputs = [
   "bin/gateway-container-move",
   "bin/gateway-horizon-ready",
@@ -17,6 +17,7 @@ inputs = [
   "swamp/workflows/workflow-production-release-activate.yaml",
 ]
 cases = [
+  "test_main_load_checks_both_rollback_and_forward_targets",
   "test_retained_refusal_fences_recovery_and_publication_across_processes",
   "test_first_move_publishes_before_draining_host_horizon",
   "test_interruption_after_caddy_publication_republishes_only_the_candidate",
@@ -32,6 +33,7 @@ cases = [
   "test_the_serving_release_repairs_the_fence_right_after_it_publishes_on_switch_and_recover",
 ]
 [case_costs]
+"test_main_load_checks_both_rollback_and_forward_targets" = 1
 "test_retained_refusal_fences_recovery_and_publication_across_processes" = 1
 "test_first_move_publishes_before_draining_host_horizon" = 6
 "test_interruption_after_caddy_publication_republishes_only_the_candidate" = 6

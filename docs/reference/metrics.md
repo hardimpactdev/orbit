@@ -93,6 +93,8 @@ All Metrics API routes require exactly one active Gateway Node and an access gra
 
 The Grafana user is `admin` with a random password generated on first enable and stored encrypted on the Metrics Node. `orbit metrics:credentials` (`GET /api/v1/metrics/credentials`, `Cache-Control: no-store`) reads the stored password without contacting the Node. `orbit metrics:credentials --reset` (`POST /api/v1/metrics/credentials/reset`) starts an Operation (202) that updates the password via Grafana's API, verifies login, and promotes the new password only on HTTP 200. Enable, removal, and credential reset share an admission lock. A competing mutation returns `operation.target_busy` while the first Operation owns the role.
 
+Credential reset uses Swamp with the `metrics` family off. The Rust reset worker in a Gateway release container reaches Grafana through the release bridge and the host’s WireGuard source translation.
+
 ## Disable and purge
 
 `orbit metrics:disable --force` (`DELETE /api/v1/metrics`) requires `--force` (`metrics.force_required`, 422) and returns an Operation (202). It withdraws `metrics.orbit`, removes the Prometheus and Grafana containers, unit files, `/etc/orbit/metrics`, fleet exporters, and Grafana firewall rules, and deletes the role assignment on success.

@@ -73,7 +73,7 @@ The opt-in `ai_router.model_forwarder.r1` plan uses the same Router fence. First
 
 A temporary namespace attached to the admitted bridge observes the relayed HTTP response and the direct connection refusal. The worker checks increases in the exact firewall counters and removes the probe resources before settling. The withdrawal plan applies with the guard off and retains the shared fence until the forwarder resources are absent. [Network observation](/reference/executor#network-observation)
 
-The local `metrics.credentials_reset` plan uses the Metrics role fence and promotes the protected credential generation after confirming the new Grafana login. The `vault.setup.r1` and `vault.sync.r1` plans require a configured `ORBIT_RUST_VAULT_CLI` and keep the admitted credentials in an encrypted Gateway snapshot. The Vault worker records effect claims before remote writes and settles them before PHP projects the result.
+With the `metrics` family selected, the local `metrics.credentials_reset` plan holds the Metrics role fence and promotes the protected credential generation after confirming the new Grafana login. The worker uses the guest’s network route so the Gateway host can translate the source address on WireGuard. The `vault.setup.r1` and `vault.sync.r1` plans require a configured `ORBIT_RUST_VAULT_CLI` and keep the admitted credentials in an encrypted Gateway snapshot. The Vault worker records effect claims before remote writes and settles them before PHP projects the result.
 
 With `vault` enabled in `ORBIT_RUST_FAMILIES`, the public Vault routes admit setup, sync and teardown through the private worker. An accepted Operation records an encrypted execution snapshot and remains queued until the worker confirms its copy in Swamp. The existing native workflow then performs the remote changes. Keep-items teardown clears the local Vault configuration and ledger without contacting Vaultwarden.
 
@@ -824,6 +824,8 @@ A projection does its network work outside the database writer: a Node read, a b
 
 Each step is one signed order with `operation` set to `<id>:<step>` and `target` set to the resource being mutated. For `ufw.ensure_rule`, the target is the Node, serializing firewall writes per Node.
 
+A firewall removal stores a boolean `retain` for both the executor order and the Swamp workflow. For an `any` rule with exactly one protocol still needed by Orbit, the saved removal targets the other protocol with `retain: false`. The Operation keeps the original rule ID so completion deletes the operator record.
+
 Engine orders expire 8 seconds after signing, and the executor refuses expiries more than 10 seconds ahead. A `refused` receipt with `expired` or a `failed` receipt with `executor.order_expired` resets the step to pending for resend. Signed removal instead keeps its publication fence and the scheduled retry. A `replayed_nonce` receipt applies the original result when present.
 
 The engine reads the Node ID from the receipt subject (`orbit.receipts.<node>`), never from the payload, and terminates unreadable receipts. A receipt's `output` field carries public text needed by later steps, such as a CSR. A fenced `posix.acl.ensure` step settles only on `output`: its changes and the paths its tree walk skipped, as JSON. A read step settles only on `output` too: `file.read`, `account.read`, `incus.instance.read` and `incus.volume.list` answer what they read as JSON.
@@ -903,7 +905,9 @@ The private Rust worker recovers stalled Rust-owned firewall and Route engine gr
 
 Add a family to `ORBIT_RUST_FAMILIES` to select the Rust HTTP listener for supported routes. An empty list serves every family in PHP. Existing private adapters, such as `database_user`, keep their PHP admission checks.
 
-For `firewall`, only the public allow, deny and remove POST routes pass through the Unix socket. PHP forwards the request with the original caller's WireGuard address in `X-Orbit-Ingress-Peer`, replacing any client copy. Rust uses the header only on the private listener and performs peer and directed Node access checks, validation, keyed replay and Activity recording. PHP serves firewall lists and public Operation reads. PHP also adds `X-Orbit-Cli-Version` to eligible firewall write responses using its cached desired fleet state.
+For `firewall`, only the public allow, deny and remove POST routes pass through the Unix socket. PHP forwards the request with the original caller's WireGuard address in `X-Orbit-Ingress-Peer`, replacing any client copy. Rust uses the header only on the private listener and performs peer and directed Node access checks, validation, keyed replay and Activity recording.
+
+With direct broadcasting off, PHP’s engine subscriber relays the committed `activity.created` and `activity.updated` notices on `private-orbit`. PHP serves firewall lists and public Operation reads. PHP also adds `X-Orbit-Cli-Version` to eligible firewall write responses using its cached desired fleet state. A capability lookup that times out or disconnects selects the same Swamp plan as a missing capability report.
 
 The Rust firewall, database query and database import handlers save a running Activity when they receive the request headers, before reading the body or admitting an Operation. They finish that row with the sanitized input and request outcome. Database query Activities always store an empty input list to keep SQL out of the audit. The Gateway sweeps running rows after the same age limit it uses for PHP requests and marks them `failed` with `activity.interrupted`.
 

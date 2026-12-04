@@ -1,4 +1,4 @@
-import { assertEquals } from "jsr:@std/assert@1.0.19";
+import { assertEquals, assertRejects } from "jsr:@std/assert@1.0.19";
 import { parse } from "jsr:@std/yaml@1.0.12";
 
 const source = await Deno.readTextFile(
@@ -311,7 +311,7 @@ Deno.test("a resumed load checks the exact Gateway target before changing the st
         const runId = "c62d10e9-9861-457b-ac08-339ade1d995e";
 
         const env = { PATH: `${folder}:${Deno.env.get("PATH")}` };
-        async function phase(argv: string[], sha: string) {
+        async function phase(argv: string[], sha: string, serving = false) {
             return await new Deno.Command(argv[0], {
                 args: argv.slice(1).map((arg) => {
                     if (arg === "${{ run.id }}") return runId;
@@ -319,7 +319,7 @@ Deno.test("a resumed load checks the exact Gateway target before changing the st
                         arg ===
                             "${{ string(has(inputs.intent.serving) && inputs.intent.serving) }}"
                     ) {
-                        return "false";
+                        return String(serving);
                     }
                     if (arg === "${{ inputs.intent.sha }}") return sha;
                     if (arg === "${{ string(inputs.operation_id) }}") {
@@ -378,6 +378,29 @@ Deno.test("a resumed load checks the exact Gateway target before changing the st
             );
             assertEquals((await phase(release.task.inputs.argv!, sha)).code, 0);
         }
+
+        // Older installed dispatchers accept the stock check names and ignore
+        // extra arguments. They cannot acquire or release publication leases.
+        const legacyDispatcher = `${libexec}/orbit-gateway-release-phase`;
+        await Deno.writeTextFile(
+            legacyDispatcher,
+            "#!/bin/sh\ncase \"$1\" in check-load|reconcile-verify) exit 0;; *) exit 64;; esac\n",
+            { mode: 0o700 },
+        );
+        for (const sha of [retained, live]) {
+            const result = await enterLoad(sha);
+            assertEquals(
+                result.code,
+                0,
+                new TextDecoder().decode(result.stderr),
+            );
+            assertEquals(await git(staging, "rev-parse", "HEAD"), sha);
+            await assertRejects(() => Deno.stat(`${journal}/publication`), Deno.errors.NotFound);
+            assertEquals((await phase(release.task.inputs.argv!, sha)).code, 0);
+        }
+        assertEquals((await phase(checkArgv, live, true)).code, 0);
+        assertEquals((await phase(release.task.inputs.argv!, live, true)).code, 0);
+        await Deno.writeTextFile(legacyDispatcher, hostPaths(dispatcher));
 
         await Deno.remove(`${state}/gateway-containers.json`);
         await Deno.mkdir(journal, { recursive: true });

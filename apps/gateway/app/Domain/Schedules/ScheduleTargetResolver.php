@@ -56,9 +56,9 @@ final readonly class ScheduleTargetResolver
                 ScheduleTargetType::Instance => $this->instance(Instance::query()->with('node')->findOrFail($id), lookup: false),
             };
             if ($target->container !== null && ! isset($target->container['release']) && ! $allowContainer
-                && ! ($target->instance?->placedOnAppDev() ?? false)) {
+                && ! (RustContainerSchedule::selected() && ($target->instance?->placedOnAppDev() ?? false))) {
                 throw new ResourceOperationException('schedule.target_unsupported',
-                    'Creating a container Schedule requires development container placement.', 409);
+                    'Creating container Schedules is not available yet; migrated Schedules support list, show and logs.', 409);
             }
 
             return $target;

@@ -27,7 +27,7 @@ final readonly class ScheduleOperationAdmission
             if (Instance::isMorphType($schedule->target_type)) {
                 $instance = Instance::query()->whereKey($schedule->target_id)->lockForUpdate()->firstOrFail();
                 $schedule = Schedule::query()->lockForUpdate()->findOrFail($schedule->id);
-                if ($schedule->trigger === ScheduleTrigger::Container && ! $cascade) {
+                if ($schedule->trigger === ScheduleTrigger::Container && ! $cascade && RustContainerSchedule::selected()) {
                     if (($replay = app(OperationIdempotency::class)->replay('schedule.'.$verb)) !== null) {
                         return $replay;
                     }
@@ -79,7 +79,7 @@ final readonly class ScheduleOperationAdmission
     {
         if ($schedule->trigger === ScheduleTrigger::Container && ! $cascade) {
             throw new ResourceOperationException('schedule.target_unsupported',
-                'Container Schedules require the local unit plan.', 409);
+                'Container Schedule mutations are not available yet; list, show and logs remain available.', 409);
         }
         $target = match ($verb) {
             'create' => $this->targets->forInstallation($schedule),

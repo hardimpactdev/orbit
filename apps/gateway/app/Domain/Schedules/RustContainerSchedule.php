@@ -22,9 +22,16 @@ use App\Models\Schedule;
 
 final readonly class RustContainerSchedule
 {
+    private const string Kind = 'schedule.container';
+
     private const array Actions = ['incus.instance.read', 'file.ensure', 'systemd.unit.ensure'];
 
     public function __construct(private RustReceiptPlan $receipts, private StartOperationAction $operations, private MigrateSchedules $commands) {}
+
+    public static function selected(): bool
+    {
+        return in_array(self::Kind, config()->array('orbit.rust_receipt_plans'), true);
+    }
 
     public function admit(Schedule $schedule, Instance $instance, string $verb, ?Node $caller, ?string $requestId, bool $created): Operation
     {
@@ -44,7 +51,7 @@ final readonly class RustContainerSchedule
         if ($verb !== 'create' && $verb !== 'destroy' && $schedule->status !== LifecycleStatus::Active) {
             throw new ResourceOperationException('schedule.state_invalid', 'The Schedule is not active.', 409);
         }
-        if (! $this->receipts->available('schedule.container', $instance->node_id, self::Actions, ['systemd.unit.ensure_at'])) {
+        if (! $this->receipts->available(self::Kind, $instance->node_id, self::Actions, ['systemd.unit.ensure_at'])) {
             throw new ResourceOperationException('schedule.target_unavailable', 'The container Schedule worker is unavailable.', 503);
         }
         $command = $verb === 'create'

@@ -3183,7 +3183,8 @@ describe('migrate registered Schedule timers', function (): void {
             ->and($admission->inputFor($schedule, 'destroy', cascade: true)['cascade'])->toBeTrue();
     });
 
-    it('refuses container mutations without waking a stopped container', function (string $verb): void {
+    it('refuses Schedule mutations without waking a stopped container', function (string $verb, bool $receiptPlan, string $error): void {
+        config(['orbit.rust_receipt_plans' => $receiptPlan ? ['schedule.container'] : []]);
         $instance = migrateCheckout(containerDefaultProject(), containerDefaultNode());
         $schedule = migrationSchedule($instance, ['desired_timer_state' => 'disabled']);
         migrateEnd(migrateStart($instance), 'succeeded', ['ready' => true, 'moved' => true, 'restored' => false, 'commit' => str_repeat('d', 40)]);
@@ -3194,9 +3195,16 @@ describe('migrate registered Schedule timers', function (): void {
         expect(containerRefusal(fn () => $verb === 'create'
             ? app(CreateScheduleAction::class)->admit(new AddScheduleData(ScheduleTargetType::Instance, $instance->id,
                 $schedule->name, $schedule->calendar, $schedule->command, $schedule->timeout_seconds))
-            : app(ScheduleOperationAdmission::class)->execute($schedule, $verb)))->toBe('schedule.target_inactive');
+            : app(ScheduleOperationAdmission::class)->execute($schedule, $verb)))->toBe($error);
         expect($schedule->refresh()->getAttributes())->toBe($before)->and(Operation::query()->count())->toBe($count);
-    })->with(['run', 'enable', 'disable', 'destroy', 'create']);
+    })->with([
+        'stock run' => ['run', false, 'schedule.target_unsupported'],
+        'stock enable' => ['enable', false, 'schedule.target_unsupported'],
+        'stock disable' => ['disable', false, 'schedule.target_unsupported'],
+        'stock destroy' => ['destroy', false, 'schedule.target_unsupported'],
+        'stock create' => ['create', false, 'schedule.target_unsupported'],
+        'receipt plan run' => ['run', true, 'schedule.target_inactive'],
+    ]);
 });
 
 /** A Schedule journal read's real event, history and sensitive-value protocol, without contacting Swamp. */

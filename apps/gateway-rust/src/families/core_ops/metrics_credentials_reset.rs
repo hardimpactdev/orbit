@@ -40,7 +40,6 @@ pub(super) async fn rotate(grafana: &mut impl Grafana) -> Rotation {
 /// Transport for a verified Gateway-to-Metrics placement. The caller supplies the protected
 /// generations from its claim and keeps that claim through the HTTP exchange and projection.
 pub(super) struct GatewayGrafana<'a> {
-    pub source: std::net::IpAddr,
     pub target: std::net::SocketAddr,
     pub active: &'a str,
     pub pending: &'a str,
@@ -54,13 +53,11 @@ impl GatewayGrafana<'_> {
         password: &str,
     ) -> laravel::http::client::PendingRequest {
         use laravel::{http::client, time::ToSpan};
-        let source = self.source;
         client::request(method, format!("http://{}{path}", self.target))
             .basic_auth("admin", password)
             .timeout(2.seconds())
             .configure_transport(move |transport| {
                 transport
-                    .local_address(source)
                     .no_proxy()
                     .redirect(client::reqwest::redirect::Policy::none())
                     .retry(client::reqwest::retry::never())
@@ -170,6 +167,8 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
+        // The release guest connects from its own address. The Gateway host
+        // rewrites the source when it routes traffic onto WireGuard.
         for redirected in [false, true] {
             let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let target = server.local_addr().unwrap();
@@ -203,7 +202,7 @@ mod tests {
                 };
                 for (request, auth, status, headers, body) in script {
                     let (mut socket, peer) = server.accept().await.unwrap();
-                    assert_eq!(peer.ip().to_string(), "127.0.0.2");
+                    assert_eq!(peer.ip().to_string(), "127.0.0.1");
                     let mut raw = Vec::new();
                     loop {
                         assert_ne!(socket.read_buf(&mut raw).await.unwrap(), 0);
@@ -251,7 +250,6 @@ mod tests {
                 }
             });
             let mut grafana = GatewayGrafana {
-                source: "127.0.0.2".parse().unwrap(),
                 target,
                 active: "old",
                 pending: "new",

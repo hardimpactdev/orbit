@@ -629,6 +629,9 @@ fn main() -> ExitCode {
             .into_iter()
             .filter_map(|name| std::env::var(name).ok().map(|value| (name, value))),
     );
+    let relay_firewall_activity = serving
+        && (managed_gateway || firewall_socket.is_some())
+        && firewall_notices::shared_worker();
     let app = Application::configure()
         // laravel-rust reads Laravel's variable names (LOG_CHANNEL, DB_*, REDIS_*, QUEUE_CONNECTION) with its own
         // allowed values. Pass only the Gateway's encryption settings and configure other services explicitly.
@@ -673,6 +676,8 @@ fn main() -> ExitCode {
                         .copied()
                         .map(laravel::db::sqlx::SqlStr::from_static),
                 );
+            } else if relay_firewall_activity {
+                gateway.init_sql.extend(firewall_notices::activity_hooks());
             }
             config.database.add_connection("gateway", gateway);
             config.database.add_connection(
