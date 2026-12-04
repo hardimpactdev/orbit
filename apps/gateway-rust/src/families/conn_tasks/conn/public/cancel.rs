@@ -3,8 +3,8 @@ use std::net::SocketAddr;
 
 use laravel::axum::{
     body::Bytes,
-    extract::{ConnectInfo, FromRequest, Path, Request},
-    http::StatusCode,
+    extract::{ConnectInfo, Path, Request},
+    http::{StatusCode, header::CONTENT_LENGTH},
     response::Response,
 };
 use laravel::db::AnyTransaction;
@@ -16,7 +16,7 @@ use crate::families::instance::admission::{
     CancellationOutcome, CompleteCancellation, cancel_complete,
 };
 use crate::operation_show::{Requester, owning_access};
-use crate::public_http::{CommandAudit, PublicInput, unique_json};
+use crate::public_http::{CommandAudit, PublicInput, payload_too_large, unique_json};
 
 const COMMAND: &str = "operation:cancel";
 
@@ -162,9 +162,9 @@ pub(super) async fn cancel(
         let answer = match denied {
             Some(answer) => answer,
             None => {
-                let content = match Bytes::from_request(request, &()).await {
+                let content = match bounded_body(request).await {
                     Ok(content) => content,
-                    Err(rejection) => return audit.refuse_extraction(&request_id, rejection).await,
+                    Err(answer) => return audit.refuse_input(&request_id, answer).await,
                 };
                 let input = match PublicInput::from_http(&headers, &uri, content) {
                     Ok(input) => input,
@@ -206,6 +206,38 @@ pub(super) async fn cancel(
         let answer = unhandled();
         respond(answer.0, &response_id, answer.1)
     })
+}
+
+/// The 2 MiB in-memory body limit, which the route lifts from the router so it applies after the access check.
+const MAX_BODY: usize = 2 * 1024 * 1024;
+
+/// The body, read up to MAX_BODY. A declared or streamed length past the limit is a 413.
+async fn bounded_body(request: Request) -> Result<Bytes, Answer> {
+    use futures_util::StreamExt as _;
+    let declared = request
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|length| length.to_str().ok()?.parse::<u64>().ok());
+    if declared.is_some_and(|length| length > MAX_BODY as u64) {
+        return Err(payload_too_large());
+    }
+    let mut stream = request.into_body().into_data_stream();
+    let mut content = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| {
+            error(
+                StatusCode::BAD_REQUEST,
+                "gateway.unhandled",
+                "The gateway could not complete the request.",
+                json!({}),
+            )
+        })?;
+        if content.len() + chunk.len() > MAX_BODY {
+            return Err(payload_too_large());
+        }
+        content.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(content))
 }
 
 /// The access answer before the body: None when the caller may cancel, else the answer to return. `admit` repeats the
@@ -641,6 +673,83 @@ mod tests {
             assert_eq!(db.query("select count(*) from operations where id = 8 and status = 'queued'
                 and sequence = 1 and cancel_requested_at is null").scalar::<i64>().await?, Some(1));
             assert_eq!(db.query("select count(*) from activity_log where status = 'running'").scalar::<i64>().await?, Some(0));
+            Ok(())
+        }).await
+    }
+
+    #[tokio::test]
+    async fn access_denials_come_before_the_declared_body_limit() -> laravel::Result<()> {
+        use laravel::testing::MakesHttpRequests;
+
+        let file = tempfile::NamedTempFile::new()?;
+        let app = application(&file);
+        app.scope(async || {
+            let db = gateway_db()?;
+            for statement in [
+                "create table nodes (id integer primary key, name text, wireguard_ip text, status text)",
+                "insert into nodes values (1,'caller','127.0.0.1','inactive'), (2,'gateway','10.6.0.1','active')",
+                "create table node_roles (node_id integer, role text, status text)",
+                "insert into node_roles values (2,'gateway','active')",
+                "create table node_access (consumer_node_id integer, serving_node_id integer)",
+                "create table settings (scope_type text, scope_id integer, key text, value text, is_secret integer)",
+                "create table activity_log (id integer primary key, log_name text, description text, event text,
+                    properties text, request_id text, command text, caller_node_id integer, caller_ip text, status text,
+                    created_at text, updated_at text, duration_ms integer, error_code text, subject_type text,
+                    subject_id integer, target_node_id integer)",
+                "create table instances (id integer primary key, task_workspace_owner_id integer)",
+                "insert into instances values (10,null)",
+                "create table operations (id integer primary key, kind text, target_type text, target_id integer,
+                    node_id integer, operation_version integer, parent_operation_id integer, triggered_by text,
+                    input text, state text, status text, sequence integer, attempts integer, started_at text,
+                    cancel_requested_at text, error_code text, executor_result text, result text, finished_at text,
+                    current_step text, failed_step text, lock_key text, created_at text, updated_at text)",
+                "insert into operations (id,kind,target_type,target_id,node_id,operation_version,input,status,sequence,attempts)
+                    values (8,'instance.create','instance',10,2,1,'{}','queued',1,0)",
+                "create table route_publication_holds (operation_id integer)",
+                "create table route_withdrawal_holds (operation_id integer)",
+                "create table rust_firewall_starts (operation_id integer)",
+            ] {
+                db.query(statement).statement().await?;
+            }
+            let oversized = async || {
+                app.post("/api/v1/operations/8/cancel")
+                    .header("content-type", "application/json")
+                    .header("content-length", (MAX_BODY + 1).to_string())
+                    .body("{}")
+                    .await
+            };
+            let failed = async |code: &str| {
+                db.query("select count(*) from activity_log where command = 'operation:cancel' and status = 'failed'
+                    and error_code = ?").bind(code).scalar::<i64>().await
+            };
+
+            oversized()
+                .await
+                .assert_status(403)
+                .assert_json_path("error.code", "peer.identity_unknown");
+            assert_eq!(failed("peer.identity_unknown").await?, Some(1));
+
+            db.query("update nodes set status = 'active' where id = 1").statement().await?;
+            oversized()
+                .await
+                .assert_status(403)
+                .assert_json_path("error.code", "node_access.required");
+            assert_eq!(failed("node_access.required").await?, Some(1));
+
+            db.query("insert into node_access values (1,2)").statement().await?;
+            oversized().await.assert_status(413);
+            assert_eq!(failed("gateway.unhandled").await?, Some(1));
+
+            // A body sent past the limit is refused as it is read.
+            app.post("/api/v1/operations/8/cancel")
+                .header("content-type", "application/json")
+                .body(" ".repeat(MAX_BODY + 1))
+                .await
+                .assert_status(413);
+            assert_eq!(failed("gateway.unhandled").await?, Some(2));
+            assert_eq!(db.query("select count(*) from activity_log").scalar::<i64>().await?, Some(4));
+            assert_eq!(db.query("select count(*) from operations where id = 8 and status = 'queued'
+                and sequence = 1 and cancel_requested_at is null").scalar::<i64>().await?, Some(1));
             Ok(())
         }).await
     }

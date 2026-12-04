@@ -19,7 +19,12 @@ use crate::activity_http::{Answer, NodeRow, allows_serving, error, gateway_db};
 
 pub(in crate::families::conn_tasks) fn register(routing: &mut laravel::routing::Routing) {
     routing.api(|route| {
-        route.post("/v1/operations/{operation}/cancel", cancel::cancel);
+        // The handler holds the body to its limit after the access check, so a denied caller with an oversized
+        // declared body still gets the denial and its Activity.
+        route
+            .post("/v1/operations/{operation}/cancel", cancel::cancel)
+            .middleware(laravel::http::middleware::LimitBody::none())
+            .middleware(laravel::http::middleware::LimitUploads::none());
         route.post(
             "/v1/conn/projects/{project}/instances",
             async |parts, body| relay::Command::Create.handle(parts, body).await,
