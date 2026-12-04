@@ -227,9 +227,10 @@ pub(super) async fn record_destroy(
         .query("insert into operations
             (kind,operation_version,child_versions,target_type,target_id,node_id,lock_key,input,write_nodes,state,
              status,sequence,attempts,triggered_by,request_id,created_at,updated_at)
-            values ('instance.destroy',1,'[]','instance',?,?,null,?,?,'[]','queued',1,0,?,?,?,?) returning id")
+            values ('instance.destroy',1,'[]','instance',?,?,?,?,?,'[]','queued',1,0,?,?,?,?) returning id")
         .bind(instance)
         .bind(node)
+        .bind(conn.as_ref().is_none().then(|| format!("instance:{instance}")))
         .bind(input.to_string())
         .bind(write_nodes)
         .bind(caller)
@@ -358,7 +359,9 @@ pub(crate) async fn bind_prepared(
                 .as_array()
                 .filter(|rows| !rows.is_empty())
                 .ok_or_else(invalid)?;
-            if !input["rust_create"].is_object() {
+            if !input["rust_create"].is_object()
+                || !super::create::validates_nested_steps(&input, rows)?
+            {
                 return Err(invalid());
             }
             let mut graph = Vec::with_capacity(rows.len());
@@ -406,7 +409,14 @@ pub(crate) async fn bind_prepared(
             {
                 return Err(invalid());
             }
-            route_engine::bind_steps(tx, operation, steps).await?;
+            let steps = instance_fleet::instance_destroy::prepare_nested_cleanup(
+                &input,
+                row.node_id,
+                steps,
+            )?;
+            super::removal_inventory::reserve_nodes(tx, operation, &input).await?;
+            super::removal_inventory::record(tx, &input).await?;
+            route_engine::bind_steps(tx, operation, &steps).await?;
             worker["plan"] = json!(token);
         }
         PreparedPlan::Complete => {

@@ -6,10 +6,13 @@ use App\Domain\Broadcasting\RealtimeConnection;
 use App\Domain\Broadcasting\RealtimeConnectionData;
 use App\Domain\GatewayReleases\GatewayReleaseLayout;
 use App\Domain\GitHub\RepositoryReadAccess;
+use App\Domain\Instances\InstanceContainer;
 use App\Domain\Instances\InstanceDestroyReplicationSlots;
 use App\Domain\Instances\InstanceFolderPlan;
+use App\Domain\Instances\NestedFleetIntent;
 use App\Domain\Operations\NodeWorkAdmission;
 use App\Domain\Operations\RustGatewayRouting;
+use App\Domain\RoutedClients\RoutedAgentClients;
 use App\Domain\Routes\ContributedPrivateHostnames;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Caddy\Build\CaddyContributions;
@@ -17,6 +20,7 @@ use App\Infrastructure\Engine\GatewayBus;
 use App\Infrastructure\MachineSoftware\CurrentRecipe;
 use App\Jobs\Instances\RefreshDefaultAgentInstructions;
 use App\Models\Instance;
+use App\Models\InstanceRuntime;
 use App\Models\Node;
 use App\Models\Project;
 use Illuminate\Contracts\Console\Kernel;
@@ -24,7 +28,7 @@ use Orbit\Extensions\Conn\Domain\ConnInstanceWorkState;
 
 try {
     $command = $argv[1] ?? '';
-    if (! in_array($command, ['serve', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions', 'dns-contributions', 'node-work-waits', 'agent-instructions-digest', 'refresh-agent-instructions', 'conn-work-state', 'check-replication-slots', 'repository-read', 'conn-renewal-binary'], true)) {
+    if (! in_array($command, ['serve', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions', 'dns-contributions', 'node-work-waits', 'agent-instructions-digest', 'refresh-agent-instructions', 'conn-work-state', 'check-replication-slots', 'repository-read', 'conn-renewal-binary', 'instance-container-intent', 'task-turn-catalog'], true)) {
         throw new RuntimeException('Invalid Rust Gateway service command.');
     }
 
@@ -141,6 +145,36 @@ try {
         exit(0);
     }
 
+    if ($command === 'instance-container-intent') {
+        $id = filter_var($argv[2] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if (count($argv) !== 3 || $id === false) {
+            throw new RuntimeException('An admitted Instance ID is required.');
+        }
+
+        $instance = Instance::query()->with(['project', 'node', 'runtime'])->findOrFail($id);
+        $runtime = $instance->runtime;
+        if (! $runtime instanceof InstanceRuntime) {
+            throw new RuntimeException('The Instance has no container runtime.');
+        }
+        $fleet = $app->make(NestedFleetIntent::class)->forClone($instance, $runtime);
+        $container = $fleet === null ? null : $app->make(InstanceContainer::class)->intent($instance, $runtime);
+        echo json_encode(['instance_id' => $id, 'fleet' => $fleet, 'container' => $container], JSON_THROW_ON_ERROR);
+        exit(0);
+    }
+
+    if ($command === 'task-turn-catalog') {
+        $id = filter_var($argv[2] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if (count($argv) !== 3 || $id === false) {
+            throw new RuntimeException('An admitted Instance ID is required.');
+        }
+
+        $routedModels = $app->make(RoutedAgentClients::class)->offeredModels();
+        $runtime = InstanceRuntime::query()->with('node')->where('instance_id', $id)->first();
+        $copyCatalog = $runtime instanceof InstanceRuntime ? InstanceContainer::copyCatalog($runtime) : null;
+        echo json_encode(['routed_models' => $routedModels, 'copy_catalog' => $copyCatalog], JSON_THROW_ON_ERROR);
+        exit(0);
+    }
+
     if ($command === 'dns-contributions') {
         $records = [];
         /** @var ContributedPrivateHostnames $source */
@@ -226,11 +260,12 @@ try {
         $environment['ORBIT_RUST_BROADCAST_PROJECTOR'], $environment['ORBIT_RUST_BROADCAST_PHP'],
         $environment['ORBIT_SWAMP_RUN_TOKEN'], $environment['ORBIT_SWAMP_READ_TOKEN'],
         $environment['ORBIT_RUST_SWAMP_ENVIRONMENT'], $environment['ORBIT_RUST_CADDY_PROVIDER'],
-        $environment['ORBIT_RUST_CADDY_PHP']);
+        $environment['ORBIT_RUST_CADDY_PHP'], $environment['SWAMP_SERVER_TOKEN']);
     $environment = array_replace($environment, [
         'DB_DATABASE' => config()->string('database.connections.sqlite.database'),
         'ORBIT_ENGINE_KINDS' => implode(',', config()->array('orbit.engine.kinds')),
         'ORBIT_RUST_FAMILIES' => config()->string('orbit.rust_families'),
+        'ORBIT_DEPENDENCY_DETECTION_SERVICES_NODE_ID' => (string) (config('dependency_detection.services_node_id') ?? ''),
         'ORBIT_RUST_METRICS_PACKAGE_VERSIONS' => json_encode(config('metrics.rust_package_versions'), JSON_THROW_ON_ERROR),
         'ORBIT_SWAMP_SSH_PUBLIC_KEY' => config()->string('swamp.ssh_public_key'),
         'ORBIT_RUST_ENGINE_SOCKET' => config()->string('orbit.rust_engine_socket'),
@@ -245,6 +280,7 @@ try {
         $environment['ORBIT_RUST_BROADCAST_PHP'] = PHP_BINARY;
     }
     if ($command === 'serve') {
+        unset($environment['SWAMP_SERVER_TOKEN_FILE']);
         $environment['ORBIT_RUST_LISTEN_SOCKET'] = config()->string('orbit.rust_socket');
     } else {
         $layout = $app->make(GatewayReleaseLayout::class);
@@ -255,8 +291,21 @@ try {
             : $layout->environmentPath();
         $environment['ORBIT_SWAMP_ADDRESS'] = config()->string('swamp.address');
         $environment['ORBIT_SWAMP_CA_PATH'] = config()->string('swamp.ca_path');
+        $environment['SWAMP_SERVE_URL'] ??= 'wss://'.config()->string('swamp.address');
+        $environment['SWAMP_CA_CERT'] ??= config()->string('swamp.ca_path');
+        $environment['SWAMP_SERVER_TOKEN_FILE'] ??= '/home/orbit/.config/swamp/serve-driver-token';
         $environment['ORBIT_ANALYTICS_PLAUSIBLE_VERSION'] = config()->string('orbit.analytics.plausible_version');
         $environment['ORBIT_RUST_RECEIPT_PLANS'] = implode(',', config()->array('orbit.rust_receipt_plans'));
+        $environment['ORBIT_TASKS_PR_MODE'] = config()->string('orbit.tasks.pr_mode');
+        $environment['ORBIT_TASKS_NODE_MAX'] = (string) config()->integer('orbit.tasks.node_tasks_max', 1);
+        $environment['ORBIT_DEPENDENCY_MERGE_PROJECTS_JSON'] = json_encode(config('dependency_merge.projects', []), JSON_THROW_ON_ERROR);
+        $environment['ORBIT_TASK_PR_REVIEWER'] = (string) (config('task_pull_requests.reviewer') ?? '');
+        $environment['ORBIT_RUST_TASKS_PR_READY_REPOSITORIES'] = implode(',', config()->array('task_pull_requests.controlled_ready_repositories'));
+        foreach (['implementer', 'reviewer'] as $role) {
+            foreach (['provider', 'model', 'effort'] as $field) {
+                $environment['ORBIT_TASKS_COPY_'.strtoupper($role).'_'.strtoupper($field)] = config()->string("orbit.tasks.copy_agents.{$role}.{$field}");
+            }
+        }
         $environment['ORBIT_AGENT_DELIVERY'] = config()->string('orbit.agent.delivery');
         $environment['ORBIT_GATEWAY_CHECKOUT'] = config()->string('orbit.gateway_checkout');
         $environment['ORBIT_GATEWAY_WEB'] = config()->string('orbit.gateway_web');

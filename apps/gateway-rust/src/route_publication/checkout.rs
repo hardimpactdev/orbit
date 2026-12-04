@@ -3,7 +3,7 @@
 use laravel::db::AnyTransaction;
 use sha2::{Digest, Sha256};
 
-use super::caddy::RouteSite;
+use super::{caddy::RouteSite, php_pools::Pool};
 use crate::route_engine::{invalid, valid_domain};
 
 #[derive(laravel::db::FromRow)]
@@ -87,6 +87,9 @@ struct ProductionCheckout {
     web_root: Option<String>,
     php_version: Option<String>,
     php_socket: Option<String>,
+    production_user: Option<String>,
+    production_home: String,
+    project_slug: String,
     has_unselected_clone: bool,
     vite_port: Option<i64>,
 }
@@ -100,6 +103,7 @@ async fn production(
         "select r.id as route,i.id as instance,i.node_id as node,r.domain,
             i.production_home||'/current' as path,coalesce(i.root,p.root) as root,r.web_root,
             i.selected_php_version as php_version,i.production_php_socket as php_socket,
+            i.production_user,i.production_home,p.slug as project_slug,
             i.clone_candidate_id is not null and i.production_release is null as has_unselected_clone,
             i.vite_port
          from routes r join route_targets t on t.route_id=r.id
@@ -127,6 +131,13 @@ async fn production(
         })?;
         site.production = true;
         site.production_instance_id = Some(row.instance);
+        if let Some(pool) = &mut site.shared_php {
+            pool.production_account = Some((
+                row.production_user
+                    .unwrap_or_else(|| format!("orbit-{}", row.project_slug)),
+                row.production_home,
+            ));
+        }
         Ok(site)
     })
     .transpose()
@@ -200,7 +211,8 @@ fn material(row: Checkout) -> laravel::Result<RouteSite> {
         ))[..8]
             .to_owned()
     });
-    let php_socket = match (row.php_version, row.production_socket, pool_suffix) {
+    let shared_php = row.production_socket.is_none();
+    let php_socket = match (&row.php_version, row.production_socket, pool_suffix) {
         (None, _, _) => None,
         (Some(_), Some(socket), suffix) => {
             if !socket.starts_with('/')
@@ -237,6 +249,10 @@ fn material(row: Checkout) -> laravel::Result<RouteSite> {
         document_root: served_root.to_owned(),
         certificate_scope: row.web_root.map(|_| format!("route-{}", row.route)),
         php_socket,
+        shared_php: row.php_version.filter(|_| shared_php).map(|version| Pool {
+            version,
+            production_account: None,
+        }),
         vite_port: row
             .vite_port
             .map(u16::try_from)
@@ -246,7 +262,7 @@ fn material(row: Checkout) -> laravel::Result<RouteSite> {
     })
 }
 
-fn application_directory(root: &str) -> &str {
+pub(super) fn application_directory(root: &str) -> &str {
     match root {
         "public" | "." => "",
         _ => root.strip_suffix("/public").unwrap_or(root),

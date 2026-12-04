@@ -195,37 +195,18 @@ async fn prepare(
     } else {
         "database.read"
     };
-    let replay = if headers.contains_key("idempotency-key") {
-        let values = headers.get_all("idempotency-key");
-        let Some(key) = values
-            .iter()
-            .next()
-            .and_then(|value| value.to_str().ok())
-            .filter(|key| {
-                values.iter().count() == 1
-                    && (1..=128).contains(&key.len())
-                    && key
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
-            })
-        else {
-            return Ok(invalid(
-                "Idempotency-Key",
-                "The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -.",
-            ));
-        };
-        let replay = Replay {
-            key: key.to_owned(),
-            fingerprint: request_fingerprint(connection, body, (!import).then_some("sql")),
-        };
+    let replay = match Replay::from_headers(headers, false, || {
+        request_fingerprint(connection, body, (!import).then_some("sql"))
+    }) {
+        Ok(replay) => replay,
+        Err(answer) => return Ok(answer),
+    };
+    if let Some(replay) = &replay {
         let mut tx = gateway_db()?.begin().await?;
-        if let Some(answer) = replay_kind(kind, &mut tx, &replay, id).await? {
+        if let Some(answer) = replay_kind(kind, &mut tx, replay, id).await? {
             return Ok(answer);
         }
-        Some(replay)
-    } else {
-        None
-    };
+    }
     let input = match parse(body, import) {
         Ok(input) => input,
         Err(answer) => return Ok(answer),

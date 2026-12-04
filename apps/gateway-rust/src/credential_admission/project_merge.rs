@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::activity_http::{Answer, error, gateway_db};
 
-const API: &str = "https://api.github.com";
+pub(crate) const API: &str = "https://api.github.com";
 
 #[derive(laravel::db::FromRow)]
 struct Project {
@@ -107,6 +107,24 @@ pub(super) async fn evidence(
             "The Project needs a GitHub repository.",
         ));
     };
+    let Some((client, jwt)) = app_client().await? else {
+        return Ok(unreadable());
+    };
+    Ok(observe(
+        &client,
+        API,
+        &jwt,
+        &repository,
+        number,
+        &head,
+        check,
+        project.default_branch.as_deref(),
+    )
+    .await)
+}
+
+pub(crate) async fn app_client() -> laravel::Result<Option<(reqwest::Client, String)>> {
+    let db = gateway_db()?;
     let settings = db.query("select key, value, is_secret from settings where scope_type = 'gateway' and scope_id = 0
         and key in ('github.app', 'github.app.private_key')").select_as::<Setting>().await?;
     let encrypter = Encrypter::from_config(&laravel::config::config().app)?;
@@ -126,10 +144,10 @@ pub(super) async fn evidence(
         .and_then(|app| app["app_id"].as_i64())
         .filter(|id| *id > 0)
     else {
-        return Ok(unreadable());
+        return Ok(None);
     };
     let Some(jwt) = value("github.app.private_key").and_then(|pem| app_jwt(app_id, &pem)) else {
-        return Ok(unreadable());
+        return Ok(None);
     };
     let _ = rustls::crypto::ring::default_provider().install_default();
     let client = reqwest::Client::builder()
@@ -137,17 +155,7 @@ pub(super) async fn evidence(
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("orbit-gateway")
         .build()?;
-    Ok(observe(
-        &client,
-        API,
-        &jwt,
-        &repository,
-        number,
-        &head,
-        check,
-        project.default_branch.as_deref(),
-    )
-    .await)
+    Ok(Some((client, jwt)))
 }
 
 pub(crate) fn repository(origin: &str) -> laravel::Result<Option<String>> {
@@ -236,27 +244,11 @@ async fn observe(
     check: &str,
     default_branch: Option<&str>,
 ) -> Answer {
-    let base = format!("{api}/repos/{repository}");
-    let Some(installation) = send(client.get(format!("{base}/installation")), jwt)
-        .await
-        .and_then(|reply| reply["id"].as_i64().filter(|id| *id > 0))
-    else {
+    let Some(repo) = ReadRepository::open(client, api, jwt, repository).await else {
         return unreadable();
     };
-    let Some((_, name)) = repository.split_once('/') else {
-        return unreadable();
-    };
-    let mint = |permission: &str| {
-        client
-            .post(format!(
-                "{api}/app/installations/{installation}/access_tokens"
-            ))
-            .json(&json!({"repositories":[name], "permissions":{permission:"read"}}))
-    };
-    let Some(token) = send(mint("pull_requests"), jwt)
-        .await
-        .and_then(|reply| read_token(&reply, "pull_requests"))
-    else {
+    let base = &repo.base;
+    let Some(token) = repo.grant("pull_requests").await else {
         return unreadable();
     };
     let Some(pull) = send(client.get(format!("{base}/pulls/{number}")), &token).await else {
@@ -271,10 +263,7 @@ async fn observe(
             "The pull request head is not the admitted head.",
         );
     }
-    let Some(check_token) = send(mint("checks"), jwt)
-        .await
-        .and_then(|reply| read_token(&reply, "checks"))
-    else {
+    let Some(check_token) = repo.grant("checks").await else {
         return check_refusal("unreadable");
     };
     let mut runs = Vec::new();
@@ -348,19 +337,100 @@ async fn observe(
     )
 }
 
-async fn send(request: reqwest::RequestBuilder, token: &str) -> Option<Value> {
+pub(crate) struct ReadRepository<'a> {
+    client: &'a reqwest::Client,
+    api: &'a str,
+    jwt: &'a str,
+    name: &'a str,
+    installation: i64,
+    pub(crate) base: String,
+}
+
+impl<'a> ReadRepository<'a> {
+    pub(crate) async fn open(
+        client: &'a reqwest::Client,
+        api: &'a str,
+        jwt: &'a str,
+        repository: &'a str,
+    ) -> Option<Self> {
+        let (_, name) = repository.split_once('/')?;
+        let base = format!("{api}/repos/{repository}");
+        let installation = send(client.get(format!("{base}/installation")), jwt).await?["id"]
+            .as_i64()
+            .filter(|id| *id > 0)?;
+        Some(Self {
+            client,
+            api,
+            jwt,
+            name,
+            installation,
+            base,
+        })
+    }
+
+    pub(crate) async fn grant(&self, permission: &str) -> Option<String> {
+        let reply = send(
+            self.client
+                .post(format!(
+                    "{}/app/installations/{}/access_tokens",
+                    self.api, self.installation
+                ))
+                .json(&json!({"repositories":[self.name], "permissions":{permission:"read"}})),
+            self.jwt,
+        )
+        .await?;
+        read_token(&reply, permission)
+    }
+
+    pub(crate) async fn grant_write(&self, permission: &str) -> Option<String> {
+        let reply = send(
+            self.client
+                .post(format!(
+                    "{}/app/installations/{}/access_tokens",
+                    self.api, self.installation
+                ))
+                .json(&json!({"repositories":[self.name], "permissions":{permission:"write"}})),
+            self.jwt,
+        )
+        .await?;
+        let expires: jiff::Timestamp = reply["expires_at"].as_str()?.parse().ok()?;
+        let lifetime = expires.as_second() - jiff::Timestamp::now().as_second();
+        let grants = reply["permissions"].as_object()?;
+        if !(1..=3600).contains(&lifetime)
+            || reply["permissions"][permission] != "write"
+            || grants.iter().any(|(name, level)| {
+                (name != permission && name != "metadata")
+                    || (name == "metadata" && level != "read")
+            })
+        {
+            return None;
+        }
+        reply["token"]
+            .as_str()
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned)
+    }
+}
+
+pub(crate) async fn github_response(
+    request: reqwest::RequestBuilder,
+    token: &str,
+) -> Option<reqwest::Response> {
     request
         .bearer_auth(token)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
         .await
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .json()
-        .await
         .ok()
+}
+
+pub(crate) async fn send(request: reqwest::RequestBuilder, token: &str) -> Option<Value> {
+    let response = github_response(request, token).await?;
+    if !response.status().is_success() {
+        return None;
+    }
+    response.json().await.ok()
 }
 
 fn read_token(reply: &Value, permission: &str) -> Option<String> {
@@ -381,7 +451,7 @@ fn read_token(reply: &Value, permission: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn check_state(rows: &[Value], head: &str) -> &'static str {
+pub(crate) fn check_state(rows: &[Value], head: &str) -> &'static str {
     if rows.is_empty() {
         "missing"
     } else if rows

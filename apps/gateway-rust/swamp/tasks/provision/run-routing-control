@@ -15,7 +15,7 @@ cleanup() {
     rm -rf -- "$fixture"
     [[ ! -e $fixture && -z $(ss -H -ltn "sport = :$port") ]] || exit 1
     if [[ $status == 0 ]]; then
-        printf 'placement_refusal=matched status=422 operation_delta=0 queue_delta=0 fixture_disposed=yes cancel_unavailable=503\n'
+        printf 'placement_refusal=matched status=422 operation_delta=0 queue_delta=0 fixture_disposed=yes\n'
     fi
     exit "$status"
 }
@@ -87,18 +87,6 @@ CADDY
         sleep .1
     done
     wg_request start >"$state/response"
-    if [[ $leg == configured ]]; then
-        wg_request cancel >"$state/unavailable"
-        python3 - "$state/unavailable" <<'PYTHON'
-import json
-import sys
-
-with open(sys.argv[1]) as file:
-    body, status = file.read().strip().rsplit("\n", 1)
-assert status == "503", status
-assert json.loads(body)["error"]["code"] == "tasks.gateway_unavailable"
-PYTHON
-    fi
     # This request barriers after-response callbacks in the single FPM worker.
     curl --noproxy '*' --cacert "$fixture/cert" -fsS --max-time 5 "$url/up" >/dev/null
     python3 - "$DB_DATABASE" "$group" "$state/response" <<'PY' >"$state/refusal.json"

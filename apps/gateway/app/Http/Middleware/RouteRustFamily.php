@@ -12,6 +12,7 @@ use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Operations\OperationVersions;
 use App\Domain\Operations\RustGatewayRouting;
 use App\Domain\Schedules\RustScheduleCron;
+use App\Domain\Shared\ResourceOperationException;
 use App\Http\Requests\Activities\ListActivitiesRequest;
 use App\Http\Requests\Operations\StartsOperation;
 use App\Http\Requests\Routes\RemoveRouteRequest;
@@ -58,6 +59,17 @@ final readonly class RouteRustFamily
             'database:server:create' => ['database_server', 'database_server.create'],
             'database:user:create' => ['database_user', 'database_user.create'],
             'database:import' => ['database_import', 'database.import'],
+            'task:sync' => ['tasks', 'tasks.sync'],
+            'task:cancel' => ['tasks', 'tasks.cancel'],
+            'task:complete' => ['tasks', 'tasks.complete'],
+            'task:dependency-merge' => ['tasks', 'tasks.dependency_merge'],
+            'task:pr-ready' => ['tasks', 'tasks.pr_ready'],
+            'task:pr-merge' => ['tasks', 'tasks.pr_merge'],
+            'task:publish' => ['tasks', 'tasks.publish'],
+            'task:check' => ['tasks', 'tasks.check'],
+            'task:turn' => ['tasks', 'tasks.copy_turn'],
+            'proof' => ['proof', 'proof.verify'],
+            'proof:pool:drain' => ['proof', 'proof.pool_drain'],
             'vault:sync' => ['vault', 'vault.sync'],
 
             'conn:launch:create' => ['conn', 'conn.launch'],
@@ -143,6 +155,15 @@ final readonly class RouteRustFamily
 
     public function passThrough(Request $request, string $family, string $socket): Response
     {
+        $taskAdmission = in_array($family, ['tasks', 'proof'], true);
+        $mediaType = trim(explode(';', $request->headers->get('Content-Type') ?? '', 2)[0]);
+        if ($taskAdmission && strcasecmp($mediaType, 'multipart/form-data') === 0) {
+            // PHP-FPM can consume the bytes before the public relay sees them.
+            throw new ResourceOperationException('validation.failed', 'The request data is invalid.', details: [
+                'body' => ['The request body must be a valid JSON object.'],
+            ]);
+        }
+
         RustRecordOutbox::deferUntilResponse();
         $request->attributes->set('orbit.public_passthrough', true);
         $headers = ['X-Orbit-Ingress-Peer' => $request->server->getString('REMOTE_ADDR')];
@@ -160,7 +181,7 @@ final readonly class RouteRustFamily
                 // Both listeners run on the Gateway. Leave time to finish the Activity and return the response.
                 $headers['X-Orbit-Merge-Deadline-Ms'] = (string) (int) ((microtime(true) + $timeout - 0.25) * 1000);
             }
-            if ($request->routeIs('conn:instance:create', 'conn:instance:destroy', 'conn:environment:renew')) {
+            if ($taskAdmission || $request->routeIs('conn:instance:create', 'conn:instance:destroy', 'conn:environment:renew')) {
                 $headers['X-Orbit-Admission-Deadline-Ms'] = (string) (int) ((microtime(true) + $timeout - 0.25) * 1000);
             }
             $upstream = Http::withoutRedirecting()->connectTimeout(1)->timeout($timeout)

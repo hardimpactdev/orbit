@@ -2,6 +2,8 @@
 //! The private worker listener checks the Unix peer UID before this route is reached.
 pub(crate) mod conn;
 pub(crate) mod project_merge;
+pub(crate) mod task_deadline;
+pub(crate) mod task_final_review;
 
 use std::time::Duration;
 
@@ -13,6 +15,7 @@ use laravel::axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 
 use crate::activity_http::{self, Answer};
 use crate::families::conn_tasks::conn::public::relay::Deadline;
@@ -45,6 +48,47 @@ pub(crate) struct Replay {
     pub(crate) fingerprint: String,
 }
 
+impl Replay {
+    fn valid_key(key: &str) -> bool {
+        (1..=128).contains(&key.len())
+            && key
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
+    }
+
+    pub(crate) fn from_headers(
+        headers: &HeaderMap,
+        required: bool,
+        fingerprint: impl FnOnce() -> String,
+    ) -> Result<Option<Self>, Answer> {
+        let values = headers.get_all("idempotency-key");
+        let mut values = values.iter();
+        let message = match values.next() {
+            None if !required => return Ok(None),
+            None => "Idempotency-Key is required.",
+            Some(value) => {
+                if let Some(key) = value
+                    .to_str()
+                    .ok()
+                    .filter(|key| Self::valid_key(key) && values.next().is_none())
+                {
+                    return Ok(Some(Self {
+                        key: key.to_owned(),
+                        fingerprint: fingerprint(),
+                    }));
+                }
+                "The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -."
+            }
+        };
+        Err(activity_http::error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+            "The request data is invalid.",
+            json!({"Idempotency-Key": [message]}),
+        ))
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Operation {
@@ -64,6 +108,61 @@ pub(crate) enum Operation {
     },
     WebsocketAppRotate {
         name: String,
+    },
+    TaskFinalReview {
+        group: i64,
+    },
+    TaskGroupCancel {
+        group: i64,
+        discard: bool,
+    },
+    TaskSubtaskCancel {
+        group: i64,
+        task: i64,
+    },
+    TaskComplete {
+        group: i64,
+    },
+    TaskDependencyMerge {
+        group: i64,
+        publish_operation_id: i64,
+        head_sha: String,
+    },
+    TaskPrReady {
+        group: i64,
+        head_sha: String,
+        mode: String,
+    },
+    TaskPrMerge {
+        group: i64,
+        head_sha: String,
+    },
+    TaskPublish {
+        group: i64,
+        check: Option<i64>,
+        pull_request:
+            Option<crate::families::conn_tasks::task_publish_check_admission::PublishPullRequest>,
+    },
+    TaskCheck {
+        group: i64,
+        subtask: i64,
+        phase: String,
+    },
+    TaskTurn {
+        group: i64,
+        subtask: i64,
+        role: String,
+        prompt: String,
+        thread: Option<String>,
+        check: Option<i64>,
+    },
+    TaskSync {
+        group: i64,
+    },
+    ProofPoolDrain {},
+    ProofVerify {
+        command: String,
+        group: Option<i64>,
     },
     DatabaseSql {
         slug: String,
@@ -126,27 +225,44 @@ pub(crate) enum Operation {
     },
 }
 
-async fn request_worker(request: &Request) -> Option<reqwest::Response> {
-    let socket = std::env::var_os("ORBIT_RUST_ENGINE_SOCKET").filter(|p| !p.is_empty())?;
-    let client = reqwest::Client::builder()
+pub(crate) async fn post(
+    path: &str,
+    body: &impl Serialize,
+    timeout: Duration,
+) -> Option<reqwest::Response> {
+    post_with_deadline(path, body, timeout, None).await
+}
+
+async fn post_with_deadline(
+    path: &str,
+    body: &impl Serialize,
+    timeout: Duration,
+    deadline: Option<(&'static str, i64)>,
+) -> Option<reqwest::Response> {
+    let Some(socket) = std::env::var_os("ORBIT_RUST_ENGINE_SOCKET").filter(|p| !p.is_empty())
+    else {
+        eprintln!("Credential admission socket is unconfigured");
+        return None;
+    };
+    let Ok(client) = reqwest::Client::builder()
         .unix_socket(std::path::PathBuf::from(socket))
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(match &request.operation {
-            Operation::ProjectMergeEvidence { .. } => Duration::from_secs(120),
-            Operation::ConnAliasCreate { deadline, .. }
-            | Operation::ConnAliasDestroy { deadline, .. }
-            | Operation::ConnEnvironmentRenew { deadline, .. } => deadline.remaining(),
-            _ => Duration::from_secs(8),
-        })
+        .timeout(timeout)
         .build()
-        .ok()?;
-    client
-        .post(format!("http://127.0.0.1{PATH}"))
-        .json(request)
-        .send()
-        .await
-        .ok()
+    else {
+        eprintln!("Could not configure the credential admission client");
+        return None;
+    };
+    let mut call = client.post(format!("http://127.0.0.1{path}"));
+    if let Some((header, ms)) = deadline {
+        call = call.header(header, ms);
+    }
+    let Ok(response) = call.json(body).send().await else {
+        eprintln!("Credential admission worker did not answer");
+        return None;
+    };
+    Some(response)
 }
 
 #[allow(
@@ -190,7 +306,7 @@ async fn contribution_bytes(
     request: &Request,
     unavailable: impl Fn() -> laravel::Error + Copy,
 ) -> laravel::Result<Vec<u8>> {
-    let mut response = request_worker(request)
+    let mut response = post(PATH, request, Duration::from_secs(8))
         .await
         .filter(|reply| reply.status() == StatusCode::OK)
         .ok_or_else(unavailable)?;
@@ -209,10 +325,14 @@ fn contributions_unavailable() -> laravel::Error {
 }
 
 pub(crate) async fn send(request: &Request) -> Option<Answer> {
-    let Some(response) = request_worker(request).await else {
-        eprintln!("Credential admission worker did not answer");
-        return None;
+    let timeout = match &request.operation {
+        Operation::ProjectMergeEvidence { .. } => Duration::from_secs(120),
+        Operation::ConnAliasCreate { deadline, .. }
+        | Operation::ConnAliasDestroy { deadline, .. }
+        | Operation::ConnEnvironmentRenew { deadline, .. } => deadline.remaining(),
+        _ => Duration::from_secs(8),
     };
+    let response = post(PATH, request, timeout).await?;
     let status = response.status();
     match response.json().await {
         Ok(body) => Some((status, body, None)),
@@ -223,20 +343,23 @@ pub(crate) async fn send(request: &Request) -> Option<Answer> {
     }
 }
 
-pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Response {
+pub(crate) async fn admit(
+    headers: HeaderMap,
+    request: Result<Json<Request>, JsonRejection>,
+) -> Response {
     let Ok(Json(request)) = request else {
         let request_id = uuid::Uuid::new_v4().to_string();
         let (status, body, _) = invalid();
         return activity_http::respond(status, &request_id, body);
     };
+    task_deadline::dispatch(&headers, request).await
+}
+
+async fn dispatch(request: Request) -> Response {
     let valid = uuid::Uuid::parse_str(&request.request_id).is_ok()
         && request.caller > 0
         && request.replay.as_ref().is_none_or(|value| {
-            (1..=128).contains(&value.key.len())
-                && value
-                    .key
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
+            Replay::valid_key(&value.key)
                 && value.fingerprint.len() == 64
                 && value.fingerprint.bytes().all(|c| c.is_ascii_hexdigit())
         });
@@ -293,6 +416,188 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 )
                 .await,
             ),
+            Operation::TaskFinalReview { group } if group > 0 && request.replay.is_none() => {
+                task_final_review::check(request.caller, group).await
+            }
+            Operation::TaskFinalReview { .. } => Ok(invalid()),
+            Operation::TaskGroupCancel { group, discard }
+                if group > 0 && request.replay.is_some() =>
+            {
+                match request.replay {
+                    Some(replay) => {
+                        crate::families::conn_tasks::task_group_cancel::admit(
+                            request.caller,
+                            group,
+                            replay,
+                            &request.request_id,
+                            discard,
+                        )
+                        .await
+                    }
+                    None => Ok(invalid()),
+                }
+            }
+            Operation::TaskGroupCancel { .. } => Ok(invalid()),
+            Operation::TaskSubtaskCancel { group, task }
+                if group > 0 && task > 0 && request.replay.is_none() =>
+            {
+                return match crate::families::conn_tasks::task_subtask_cancel::admit(
+                    request.caller,
+                    group,
+                    task,
+                    &request.request_id,
+                )
+                .await
+                {
+                    Ok(response) => response,
+                    Err(_) => {
+                        let (status, body, _) = unavailable();
+                        activity_http::respond(status, &request.request_id, body)
+                    }
+                };
+            }
+            Operation::TaskSubtaskCancel { .. } => Ok(invalid()),
+            Operation::TaskComplete { group } if group > 0 && request.replay.is_none() => {
+                return match crate::families::conn_tasks::task_complete_worker::admit(
+                    request.caller,
+                    group,
+                    &request.request_id,
+                )
+                .await
+                {
+                    Ok(response) => response,
+                    Err(_) => {
+                        let (status, body, _) = unavailable();
+                        activity_http::respond(status, &request.request_id, body)
+                    }
+                };
+            }
+            Operation::TaskComplete { .. } => Ok(invalid()),
+            Operation::TaskDependencyMerge {
+                group,
+                publish_operation_id,
+                head_sha,
+            } if group > 0 && publish_operation_id > 0 && request.replay.is_some() => {
+                crate::families::conn_tasks::task_pr_admission::commit_dependency_merge(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    group,
+                    publish_operation_id,
+                    head_sha,
+                )
+                .await
+            }
+            Operation::TaskDependencyMerge { .. } => Ok(invalid()),
+            Operation::TaskPrReady {
+                group,
+                head_sha,
+                mode,
+            } if group > 0 && request.replay.is_some() => {
+                crate::families::conn_tasks::task_pr_admission::commit_pr_ready(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    group,
+                    head_sha,
+                    mode,
+                )
+                .await
+            }
+            Operation::TaskPrReady { .. } => Ok(invalid()),
+            Operation::TaskPrMerge { group, head_sha } if group > 0 && request.replay.is_some() => {
+                crate::families::conn_tasks::task_pr_admission::commit_pr_merge(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    group,
+                    head_sha,
+                )
+                .await
+            }
+            Operation::TaskPrMerge { .. } => Ok(invalid()),
+            Operation::TaskPublish {
+                group,
+                check,
+                pull_request,
+            } if group > 0 => {
+                crate::families::conn_tasks::task_publish_check_admission::commit_publish(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    group,
+                    check,
+                    pull_request,
+                )
+                .await
+            }
+            Operation::TaskPublish { .. } => Ok(invalid()),
+            Operation::TaskCheck {
+                group,
+                subtask,
+                phase,
+            } if group > 0 && subtask > 0 => {
+                crate::families::conn_tasks::task_publish_check_admission::commit_check(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    group,
+                    subtask,
+                    phase,
+                )
+                .await
+            }
+            Operation::TaskCheck { .. } => Ok(invalid()),
+            Operation::TaskTurn {
+                group,
+                subtask,
+                role,
+                prompt,
+                thread,
+                check,
+            } if group > 0 && subtask > 0 => {
+                crate::families::conn_tasks::task_turn_admission::commit_turn(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    group,
+                    subtask,
+                    role,
+                    prompt,
+                    thread,
+                    check,
+                )
+                .await
+            }
+            Operation::TaskTurn { .. } => Ok(invalid()),
+            Operation::TaskSync { group } => {
+                crate::families::conn_tasks::task_sync_admission::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    group,
+                )
+                .await
+            }
+            Operation::ProofPoolDrain {} if request.replay.is_none() => {
+                crate::families::conn_tasks::proof_pool_drain_admission::commit(
+                    request.caller,
+                    &request.request_id,
+                )
+                .await
+            }
+            Operation::ProofPoolDrain {} => Ok(invalid()),
+            Operation::ProofVerify { command, group } if request.replay.is_some() => {
+                crate::families::conn_tasks::proof_verify_admission::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    command,
+                    group,
+                )
+                .await
+            }
+            Operation::ProofVerify { .. } => Ok(invalid()),
             Operation::DatabaseSql {
                 slug,
                 connection,
@@ -470,31 +775,26 @@ fn unavailable() -> Answer {
     )
 }
 
+pub(crate) fn fingerprint(
+    target: &str,
+    id: impl Serialize,
+    body: &[u8],
+    secret: Option<&str>,
+) -> String {
+    let target = crate::php_json::encode(&json!({(target): id}));
+    fingerprint_target(&target, body, secret.as_slice())
+}
+
 pub(crate) fn untargeted_replay(
     headers: &HeaderMap,
     body: &[u8],
     secrets: &[&str],
 ) -> Result<Option<Replay>, Answer> {
-    let mut keys = headers.get_all("idempotency-key").iter();
-    let Some(key) = keys.next() else {
-        return Ok(None);
-    };
-    let Some(key) = key.to_str().ok().filter(|key| {
-        keys.next().is_none()
-            && (1..=128).contains(&key.len())
-            && key
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
-    }) else {
-        return Err(activity_http::error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "validation.failed",
-            "The request data is invalid.",
-            json!({"Idempotency-Key":["The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -."]}),
-        ));
-    };
-    use sha2::{Digest, Sha256};
-    let body = match crate::public_http::unique_json(body) {
+    Replay::from_headers(headers, false, || fingerprint_target("[]", body, secrets))
+}
+
+fn fingerprint_target(target: &str, body: &[u8], secrets: &[&str]) -> String {
+    let input = match crate::public_http::unique_json(body) {
         Some(mut value) => {
             if let Some(fields) = value.as_object_mut() {
                 for secret in secrets {
@@ -505,15 +805,10 @@ pub(crate) fn untargeted_replay(
         }
         None => format!("invalid-json:{}", hex::encode(Sha256::digest(body))),
     };
-    // Laravel fingerprints the route parameter array before the canonical input.
-    let fingerprint = hex::encode(Sha256::digest(format!(
-        "{{\"target\":[],\"input\":{}}}",
-        crate::php_json::encode(&json!(body))
-    )));
-    Ok(Some(Replay {
-        key: key.to_owned(),
-        fingerprint,
-    }))
+    let input = crate::php_json::encode(&json!(input));
+    hex::encode(Sha256::digest(format!(
+        r#"{{"target":{target},"input":{input}}}"#
+    )))
 }
 
 fn canonical(value: Value) -> Value {
@@ -534,6 +829,36 @@ fn canonical(value: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_headers_distinguish_optional_required_and_duplicate_keys() {
+        let mut headers = HeaderMap::new();
+        assert!(
+            Replay::from_headers(&headers, false, || unreachable!())
+                .unwrap()
+                .is_none()
+        );
+        let missing = Replay::from_headers(&headers, true, || unreachable!())
+            .err()
+            .unwrap();
+        assert_eq!(missing.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            missing.1["error"]["details"]["Idempotency-Key"][0],
+            "Idempotency-Key is required."
+        );
+
+        headers.append("idempotency-key", "task:check.2".parse().unwrap());
+        let replay = Replay::from_headers(&headers, true, || "fingerprint".into())
+            .unwrap()
+            .unwrap();
+        assert_eq!(replay.key, "task:check.2");
+        assert_eq!(replay.fingerprint, "fingerprint");
+        headers.append("idempotency-key", "task:check.2".parse().unwrap());
+        let duplicate = Replay::from_headers(&headers, true, || unreachable!())
+            .err()
+            .unwrap();
+        assert_eq!(duplicate.0, StatusCode::UNPROCESSABLE_ENTITY);
+    }
 
     #[tokio::test]
     async fn caddy_rpc_rejects_bad_nodes_and_operation_replay() {
@@ -559,7 +884,7 @@ mod tests {
                 json!({"kind":"caddy_contributions","node":node})
             );
             assert_eq!(
-                admit(Ok(Json(request))).await.status(),
+                admit(HeaderMap::new(), Ok(Json(request))).await.status(),
                 StatusCode::BAD_REQUEST
             );
         }

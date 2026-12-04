@@ -1,0 +1,23 @@
+id: 8c6e1b24-39a7-4f12-b85d-6e2a9d4c1f70
+name: gateway-task-pr-admission
+version: 1
+description: Compare Tasks PR-ready, PR-merge, and dependency-merge admission between PHP and the managed Rust worker.
+jobs:
+- name: parity
+  steps:
+  - name: compare
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: gateway-task-pr-admission
+      methodName: execute
+      inputs:
+        timeout: 175000
+        run: sudo -n /bin/bash /home/orbit/orbit/apps/gateway-rust/swamp/service-packaging/probe tasks-pr-admission
+  - name: verdict
+    dependsOn: [{step: compare, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.compare.outputs.stdout.contains("pr-admission=matched outage=503 switchback=php") && steps.compare.outputs.stdout.contains("pr-reverb=matched")'
+      message: Task PR admission and committed broadcasts must match.
+      severity: high

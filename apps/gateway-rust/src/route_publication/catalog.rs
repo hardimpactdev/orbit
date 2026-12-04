@@ -1,6 +1,6 @@
 //! Capture stored Node site sources for a whole-Node Caddy render.
 
-use std::{net::Ipv4Addr, path::Path};
+use std::{collections::BTreeSet, net::Ipv4Addr, path::Path};
 
 use laravel::db::AnyTransaction;
 use serde_json::Value;
@@ -102,6 +102,26 @@ impl<'a> StoredCatalog<'a> {
         let mut catalog = Self::from_sources(tx, node_id, config, contributions).await?;
         catalog.routes = routes;
         Ok(catalog)
+    }
+
+    /// Render both Route states against one set of role sources and certificate
+    /// markers. Keep the affected sites available to the policy projectors.
+    pub(crate) async fn capture_withdrawal(
+        tx: &mut AnyTransaction<'_>,
+        node_id: i64,
+        config: Config<'a>,
+        removing: &BTreeSet<i64>,
+    ) -> laravel::Result<Withdrawal> {
+        let contributions = Contributions::read(node_id).await?;
+        let sites = super::catalog_routes::capture_tagged(tx, node_id).await?;
+        let catalog = Self::from_sources(tx, node_id, config, contributions).await?;
+        let (before, after) = withdrawal_sites(sites, removing);
+        Ok(Withdrawal {
+            before_caddy: catalog.render(&before, &catalog.certificates)?,
+            after_caddy: catalog.render(&after, &catalog.certificates)?,
+            before,
+            after,
+        })
     }
 
     async fn from_sources(
@@ -283,6 +303,28 @@ impl<'a> StoredCatalog<'a> {
     }
 }
 
+pub(crate) struct Withdrawal {
+    pub before_caddy: Value,
+    pub after_caddy: Value,
+    pub before: Vec<RouteSite>,
+    pub after: Vec<RouteSite>,
+}
+
+fn withdrawal_sites(
+    sites: Vec<(i64, RouteSite)>,
+    removing: &BTreeSet<i64>,
+) -> (Vec<RouteSite>, Vec<RouteSite>) {
+    let mut before = Vec::with_capacity(sites.len());
+    let mut after = Vec::with_capacity(sites.len());
+    for (id, site) in sites {
+        if !removing.contains(&id) {
+            after.push(site.clone());
+        }
+        before.push(site);
+    }
+    (before, after)
+}
+
 fn address(input: Option<&str>) -> laravel::Result<Option<Ipv4Addr>> {
     input
         .filter(|value| !value.is_empty())
@@ -412,5 +454,49 @@ mod tests {
             Ok(())
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod withdrawal_tests {
+    use super::*;
+
+    #[test]
+    fn removes_the_stored_route_even_if_another_site_has_the_same_domain() {
+        let sites = vec![
+            (
+                41,
+                RouteSite {
+                    domain: "one.orbit".into(),
+                    scope: "old".into(),
+                    ..RouteSite::default()
+                },
+            ),
+            (
+                42,
+                RouteSite {
+                    domain: "one.orbit".into(),
+                    scope: "new".into(),
+                    ..RouteSite::default()
+                },
+            ),
+            (
+                43,
+                RouteSite {
+                    domain: "other.orbit".into(),
+                    scope: "neighbor".into(),
+                    ..RouteSite::default()
+                },
+            ),
+        ];
+        let (before, after) = withdrawal_sites(sites, &BTreeSet::from([41]));
+        assert_eq!(before.len(), 3);
+        assert_eq!(
+            after
+                .iter()
+                .map(|site| site.scope.as_str())
+                .collect::<Vec<_>>(),
+            ["new", "neighbor"]
+        );
     }
 }

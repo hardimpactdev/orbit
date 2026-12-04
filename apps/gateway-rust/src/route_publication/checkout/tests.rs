@@ -93,6 +93,7 @@ async fn stored_secondary_checkout_uses_shared_caddy_renderer() -> laravel::Resu
         let socket = site.php_socket.as_ref().unwrap();
         assert!(socket.starts_with("/run/php/orbit-app-instance-4-"));
         let bytes = render(tx, 2, &sites).await?;
+        assert!(socket.starts_with("/run/php/orbit-app-instance-4-"));
         assert!(bytes.contains("/etc/caddy/orbit-certificates/route-6/current/cert.pem"));
         assert!(bytes.contains("root * /srv/checkout/current/docs/public"));
         assert!(bytes.contains(&format!("php_fastcgi unix/{socket}")));
@@ -108,6 +109,9 @@ async fn stored_secondary_checkout_uses_shared_caddy_renderer() -> laravel::Resu
 
         for sql in [
             "alter table instances add column production_home text",
+            "alter table instances add column production_user text",
+            "alter table projects add column slug text",
+            "update projects set slug='fixture'",
             "alter table instances add column production_php_socket text",
             "alter table instances add column production_release text",
             "update instances set production_home='/srv/production/app',production_php_socket='/run/php/production.sock' where id=4",
@@ -116,6 +120,7 @@ async fn stored_secondary_checkout_uses_shared_caddy_renderer() -> laravel::Resu
             tx.query(sql).statement().await?;
         }
         let prod = capture(tx, 2).await?;
+        assert!(prod[0].shared_php.is_none());
         assert_eq!(prod[0].production_instance_id, Some(4));
         assert_eq!(prod[0].checkout_path, "/srv/production/app/current");
         assert_eq!(prod[0].php_socket.as_deref(), Some("/run/php/production.46b42b42.sock"));
@@ -148,6 +153,10 @@ async fn whole_node_keeps_checkout_and_container_sites() -> laravel::Result<()> 
         assert_eq!(container.vite_upstream.as_deref(), Some("10.253.1.5:5174"));
         assert_eq!(container.dev_upstream, Some("10.253.1.5".parse().unwrap()));
         assert_eq!(container.asleep_marker.as_deref(), Some("/data/caddy/orbit/hibernation/app-instance-5.asleep"));
+        assert!(container.shared_php.is_none());
+        let tagged = crate::route_publication::catalog_routes::capture_tagged(tx, 2).await?;
+        assert_eq!(tagged[1].0, 7);
+        assert_eq!(tagged[1].1.local_http_upstream, container.local_http_upstream);
         let bytes = render(tx, 2, &sites).await?;
         for fragment in ["https://clone.test:444", "10.253.1.5:8080", "10.253.1.5:5174", "/srv/checkout/current/docs/public", "root /data/caddy/orbit/hibernation", "try_files /app-instance-5.asleep"] {
             assert!(bytes.contains(fragment), "missing {fragment}");
@@ -172,6 +181,9 @@ async fn bound_route_renders_reverb_on_separate_router_and_ingress() -> laravel:
     with_catalog(async |tx| {
         for sql in [
             "alter table instances add column production_home text",
+            "alter table instances add column production_user text",
+            "alter table projects add column slug text",
+            "update projects set slug='fixture'",
             "alter table instances add column production_php_socket text",
             "alter table instances add column production_release text",
             "update instances set production_home='/srv/production/app',production_php_socket='/run/php/production.sock' where id=4",

@@ -9,7 +9,6 @@ use laravel::axum::{
     response::Response,
 };
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 
 use super::{
     server_create::{accepted, invalid, missing, reject, replay},
@@ -22,7 +21,7 @@ use crate::{
     engine,
     firewall::operation_data,
     firewall_ingress::PhpIngress,
-    public_http::{CommandAudit, PublicInput, unique_json},
+    public_http::{CommandAudit, PublicInput},
 };
 
 const COMMAND: &str = "database:user:create";
@@ -98,31 +97,9 @@ async fn prepare(
     if let Some(answer) = activity_http::gateway_access(&caller).await? {
         return Ok(answer);
     }
-    let replay = if headers.contains_key("idempotency-key") {
-        let keys = headers.get_all("idempotency-key");
-        let Some(key) = keys
-            .iter()
-            .next()
-            .and_then(|v| v.to_str().ok())
-            .filter(|key| {
-                keys.iter().count() == 1
-                    && (1..=128).contains(&key.len())
-                    && key
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
-            })
-        else {
-            return Ok(invalid(
-                "Idempotency-Key",
-                "The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -.",
-            ));
-        };
-        Some(Replay {
-            key: key.to_owned(),
-            fingerprint: fingerprint(connection, body),
-        })
-    } else {
-        None
+    let replay = match Replay::from_headers(headers, false, || fingerprint(connection, body)) {
+        Ok(replay) => replay,
+        Err(answer) => return Ok(answer),
     };
     if let Some(identity) = &replay {
         let mut tx = gateway_db()?.begin().await?;
@@ -154,7 +131,7 @@ async fn prepare(
     }))
 }
 
-pub(super) async fn replay_kind(
+pub(crate) async fn replay_kind(
     kind: &str,
     tx: &mut laravel::db::AnyTransaction<'_>,
     identity: &Replay,
@@ -227,41 +204,11 @@ pub(super) fn request_fingerprint(connection: i64, body: &[u8], secret: Option<&
 
 pub(super) fn fingerprint_for(
     target: &str,
-    selector: impl Into<Value>,
+    id: impl serde::Serialize,
     body: &[u8],
     secret: Option<&str>,
 ) -> String {
-    let input = match unique_json(body) {
-        Some(mut value) => {
-            if let (Some(fields), Some(secret)) = (value.as_object_mut(), secret) {
-                fields.remove(secret);
-            }
-            crate::php_json::encode(&canonical(value))
-        }
-        None => format!("invalid-json:{}", hex::encode(Sha256::digest(body))),
-    };
-    let target = crate::php_json::encode(&json!({target: selector.into()}));
-    let outer = format!(
-        "{{\"target\":{target},\"input\":{}}}",
-        crate::php_json::encode(&json!(input))
-    );
-    hex::encode(Sha256::digest(outer))
-}
-
-fn canonical(value: Value) -> Value {
-    match value {
-        Value::Object(fields) => {
-            let sorted: std::collections::BTreeMap<_, _> = fields.into_iter().collect();
-            Value::Object(
-                sorted
-                    .into_iter()
-                    .map(|(key, value)| (key, canonical(value)))
-                    .collect(),
-            )
-        }
-        Value::Array(values) => Value::Array(values.into_iter().map(canonical).collect()),
-        value => value,
-    }
+    credential_admission::fingerprint(target, id, body, secret)
 }
 
 #[derive(laravel::db::FromRow)]

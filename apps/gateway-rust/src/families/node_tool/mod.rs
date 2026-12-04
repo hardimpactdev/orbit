@@ -24,7 +24,7 @@ mod cluster_router_set;
     dead_code,
     reason = "private candidate transport pending Operation qualification"
 )]
-mod control_ssh;
+pub(crate) mod control_ssh;
 pub(crate) mod converge;
 mod inventory_receipt;
 pub(crate) mod remove;

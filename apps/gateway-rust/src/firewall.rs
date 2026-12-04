@@ -28,7 +28,8 @@ use laravel::axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 
 use crate::activity_http::{
-    Answer, active_peer, allows_serving, error, gateway_db, request_id, respond,
+    Answer, active_peer, admission_transaction, allows_serving, error, gateway_db, request_id,
+    respond,
 };
 use crate::engine::{self, WRITER};
 
@@ -675,17 +676,6 @@ pub fn now() -> String {
     laravel::time::Timestamp::now()
         .strftime("%Y-%m-%d %H:%M:%S")
         .to_string()
-}
-
-/// Reserve SQLite's writer before reading role and rule state. A deferred read
-/// snapshot cannot be promoted if a separate Gateway process commits meanwhile.
-pub(super) async fn admission_transaction() -> laravel::Result<laravel::db::AnyTransaction<'static>>
-{
-    let mut tx = gateway_db()?.begin().await?;
-    tx.query("update operations set sequence = sequence where 0")
-        .statement()
-        .await?;
-    Ok(tx)
 }
 
 /// StoreFirewallRuleAction::execute for allow and deny, in one transaction under the process's writer: the Linux check, deny's protected-port refusal,

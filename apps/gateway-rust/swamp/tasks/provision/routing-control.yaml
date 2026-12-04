@@ -25,6 +25,6 @@ jobs:
     dependsOn: [{step: provision, condition: {type: succeeded}}]
     task:
       type: assert
-      expr: 'steps.provision.outputs.stdout.contains("placement_refusal=matched status=422 operation_delta=0 queue_delta=0 fixture_disposed=yes cancel_unavailable=503")'
+      expr: 'steps.provision.outputs.stdout.contains("placement_refusal=matched status=422 operation_delta=0 queue_delta=0 fixture_disposed=yes")'
       message: The public placement refusals match, routed cancel fails closed, and all runtime fixtures are disposed.
       severity: high

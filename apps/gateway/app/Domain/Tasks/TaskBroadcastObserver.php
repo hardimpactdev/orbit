@@ -16,15 +16,13 @@ use Illuminate\Database\Eloquent\Model;
  */
 final readonly class TaskBroadcastObserver
 {
-    public function __construct(private TaskBroadcasts $broadcasts) {}
-
     public function created(Model $model): void
     {
         match (true) {
             $model instanceof Task => $this->createdTask($model),
             $model instanceof TaskCheck => $this->checkChanged($model),
-            $model instanceof TaskComment => $this->broadcasts->commentCreated($model->id),
-            $model instanceof AgentThread => $this->broadcasts->threadChanged($model->id),
+            $model instanceof TaskComment => $this->broadcasts()->commentCreated($model->id),
+            $model instanceof AgentThread => $this->broadcasts()->threadChanged($model->id),
             default => null,
         };
     }
@@ -36,7 +34,7 @@ final readonly class TaskBroadcastObserver
         match (true) {
             $model instanceof Task => TaskBroadcasts::broadcastsGroupChange($columns) ? $this->groupChanged($model) : null,
             $model instanceof TaskCheck => $this->checkChanged($model),
-            $model instanceof AgentThread => TaskBroadcasts::broadcastsThreadChange($columns) ? $this->broadcasts->threadChanged($model->id) : null,
+            $model instanceof AgentThread => TaskBroadcasts::broadcastsThreadChange($columns) ? $this->broadcasts()->threadChanged($model->id) : null,
             default => null,
         };
     }
@@ -51,7 +49,7 @@ final readonly class TaskBroadcastObserver
     private function createdTask(Task $task): void
     {
         if ($this->isTopLevel($task)) {
-            $this->broadcasts->groupCreated($task->id);
+            $this->broadcasts()->groupCreated($task->id);
 
             return;
         }
@@ -61,7 +59,7 @@ final readonly class TaskBroadcastObserver
 
     private function groupChanged(Task $task): void
     {
-        $this->broadcasts->groupChanged($this->isTopLevel($task) ? $task->id : $task->requireGroupId());
+        $this->broadcasts()->groupChanged($this->isTopLevel($task) ? $task->id : $task->requireGroupId());
     }
 
     private function isTopLevel(Task $task): bool
@@ -74,7 +72,13 @@ final readonly class TaskBroadcastObserver
         $groupId = Task::query()->whereKey($check->task_id)->value('parent_id');
 
         if (is_int($groupId)) {
-            $this->broadcasts->groupChanged($groupId);
+            $this->broadcasts()->groupChanged($groupId);
         }
+    }
+
+    /** Resolve from the active request container: under Octane, Eloquent's event dispatcher resolves observers from the base container while TaskBroadcasts is request-scoped. */
+    private function broadcasts(): TaskBroadcasts
+    {
+        return app(TaskBroadcasts::class);
     }
 }

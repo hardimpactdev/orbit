@@ -7,6 +7,7 @@ use App\Domain\Engine\Engine;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Shared\ResourceOperationException;
 use App\Http\Middleware\RecordCommandActivity;
+use App\Http\Middleware\RouteRustFamily;
 use App\Infrastructure\AgentCommands\AgentDelivery;
 use App\Infrastructure\Engine\RustFirewallStarts;
 use App\Infrastructure\Processes\CommandDeadline;
@@ -22,6 +23,7 @@ use GuzzleHttp\Promise\PromiseInterface;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Request;
+use Illuminate\Http\Request as GatewayRequest;
 use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -49,6 +51,18 @@ it('serves Process reads in PHP with the Process family enabled', function (): v
 
     Http::assertNothingSent();
 });
+it('keeps routes that can admit a fleet readiness Operation on PHP', function (string $path, string $name): void {
+    config(['orbit.rust_families' => 'tasks,proof,instance', 'orbit.rust_socket' => '/test/backend.sock', 'orbit.rust_excluded_operations' => 'instance.fleet']);
+    $request = GatewayRequest::create($path, 'POST');
+    $route = app('router')->getRoutes()->match($request);
+    $request->setRouteResolver(fn () => $route);
+
+    expect($route->getName())->toBe($name)
+        ->and(RouteRustFamily::publicBackend($request))->toBeNull();
+})->with([
+    'Tasks start' => ['/api/v1/tasks/1/start', 'task:start'],
+    'Proof pool resume' => ['/api/v1/proof/pool/resume', 'proof:pool:resume'],
+]);
 
 it('holds the broadcast drain until the forwarded response completes', function (): void {
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock', 'orbit.rust_direct_broadcast' => true]);
@@ -246,6 +260,38 @@ it('sets the Project merge admission cutoff from the remaining relay budget', fu
         return $cutoff > $before * 1000 && $cutoff <= (microtime(true) + 2.75) * 1000;
     });
 });
+
+it('refuses multipart consumed by PHP before admitting a Task or Proof command', function (string $path): void {
+    config(['orbit.rust_families' => 'tasks,proof', 'orbit.rust_socket' => '/test/backend.sock']);
+    $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
+    Http::fake();
+    $this->call('POST', '/api/v1/'.$path, parameters: ['discard' => 'true'], server: [
+        'CONTENT_TYPE' => 'multipart/form-data; boundary=example',
+        'CONTENT_LENGTH' => '96',
+        'HTTP_ACCEPT' => 'application/json',
+        'HTTP_IDEMPOTENCY_KEY' => 'multipart',
+    ], content: '')->assertUnprocessable()->assertJsonPath('error.code', 'validation.failed');
+    Http::assertNothingSent();
+    expect(Operation::query()->count())->toBe(0)
+        ->and(Activity::query()->where('status', 'failed')->where('error_code', 'validation.failed')->where('target_node_id', $this->target->id)->count())->toBe(1);
+})->with([
+    'tasks/7/cancel', 'tasks/7/complete', 'tasks/7/sync', 'tasks/7/check', 'tasks/7/turn', 'tasks/7/publish',
+    'tasks/7/pr-ready', 'tasks/7/pr-merge', 'tasks/7/dependency-merge', 'proof/pool/drain', 'proof/verify',
+]);
+
+it('sets a trusted Tasks and Proof cutoff from the remaining relay budget', function (string $family, string $path): void {
+    config(['orbit.rust_families' => $family, 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(fn () => Http::response([], 200));
+    $before = microtime(true);
+    app(CommandDeadline::class)->within(3, fn () => $this->postJson($path, [], [
+        'X-Orbit-Admission-Deadline-Ms' => '1',
+    ])->assertOk());
+    Http::assertSent(function (Request $request) use ($before): bool {
+        $cutoff = (int) ($request->header('X-Orbit-Admission-Deadline-Ms')[0] ?? 0);
+
+        return $cutoff > $before * 1000 && $cutoff <= (microtime(true) + 2.75) * 1000;
+    });
+})->with([['tasks', '/api/v1/tasks/61/pr-merge'], ['proof', '/api/v1/proof/pool/drain']]);
 
 it('records Conn body rejections that happen before the Rust route runs', function (string $path): void {
     config(['orbit.rust_families' => 'conn', 'orbit.rust_socket' => '/test/backend.sock']);
@@ -568,6 +614,129 @@ it('keeps excluded database writes in PHP while forwarding reads to Rust', funct
     $this->postJson($url, ['sql' => 'SELECT 1'])->assertAccepted()->assertJsonPath('data.kind', 'database.read');
     Http::assertSentCount(1);
 });
+
+it('forwards Tasks sync as raw input to the public Rust route', function (): void {
+    config(['orbit.rust_families' => 'tasks', 'orbit.rust_socket' => '/test/tasks.sock']);
+    $url = '/api/v1/tasks/61/sync';
+    Http::fake(fn () => Http::response(['data' => ['id' => 138]], 202));
+
+    $this->call('POST', $url, server: ['CONTENT_TYPE' => 'application/json', 'HTTP_IDEMPOTENCY_KEY' => 'sync:61'], content: ' [ ] ')
+        ->assertAccepted();
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1'.$url
+        && $request->body() === ' [ ] '
+        && $request->hasHeader('Idempotency-Key', 'sync:61'));
+    Http::assertSentCount(1);
+});
+
+it('forwards Tasks cancel whole for both groups and subtasks and records outage once', function (): void {
+    config(['orbit.rust_families' => 'tasks', 'orbit.rust_socket' => '/test/tasks.sock']);
+    Http::fake([
+        'http://127.0.0.1/api/v1/tasks/61/cancel' => Http::response(['data' => ['id' => 138, 'kind' => 'tasks.cancel']], 202),
+        'http://127.0.0.1/api/v1/tasks/62/cancel' => Http::response(['data' => ['id' => 62, 'status' => 'cancelled']], 200),
+    ]);
+
+    $this->call('POST', '/api/v1/tasks/61/cancel', server: [
+        'CONTENT_TYPE' => 'application/json',
+        'HTTP_IDEMPOTENCY_KEY' => 'cancel:61',
+    ], content: '{"discard":true}')->assertAccepted()->assertJsonPath('data.kind', 'tasks.cancel');
+    $this->call('POST', '/api/v1/tasks/62/cancel', server: ['CONTENT_TYPE' => 'application/json'], content: '{}')
+        ->assertOk()->assertJsonPath('data.status', 'cancelled');
+
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1/api/v1/tasks/61/cancel'
+        && $request->body() === '{"discard":true}'
+        && $request->hasHeader('Idempotency-Key', 'cancel:61')
+        && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1/api/v1/tasks/62/cancel'
+        && $request->body() === '{}'
+        && ! $request->hasHeader('Idempotency-Key'));
+    expect(Activity::query()->where('command', 'task:cancel')->count())->toBe(0);
+});
+
+it('forwards proof pool drain unchanged and keeps proof pool resume in PHP', function (): void {
+    config(['orbit.rust_families' => 'proof', 'orbit.rust_socket' => '/test/proof.sock']);
+    Http::fake([
+        'http://127.0.0.1/api/v1/proof/pool/drain' => Http::response([
+            'data' => ['drained' => true, 'warm_copies' => [12], 'proof_copies' => [13]],
+        ], 200),
+    ]);
+
+    $this->postJson('/api/v1/proof/pool/drain')->assertOk()
+        ->assertJsonPath('data.drained', true)
+        ->assertJsonPath('data.warm_copies', [12])
+        ->assertJsonPath('data.proof_copies', [13]);
+
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1/api/v1/proof/pool/drain'
+        && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
+    expect(Activity::query()->where('command', 'proof:pool:drain')->count())->toBe(0);
+});
+
+it('forwards proof verify unchanged and keeps proof run in PHP when proof family is enabled', function (): void {
+    config(['orbit.rust_families' => 'proof', 'orbit.rust_socket' => '/test/proof.sock']);
+    Http::fake([
+        'http://127.0.0.1/api/v1/proof/verify' => Http::response([
+            'data' => ['id' => 911, 'kind' => 'proof.verify', 'status' => 'queued'],
+        ], 202),
+    ]);
+
+    $this->postJson('/api/v1/proof/verify', ['command' => 'firewall:allow', 'group' => 14], ['Idempotency-Key' => 'proof:14'])
+        ->assertAccepted()
+        ->assertJsonPath('data.id', 911);
+
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1/api/v1/proof/verify'
+        && $request->data() === ['command' => 'firewall:allow', 'group' => 14]
+        && $request->hasHeader('Idempotency-Key', 'proof:14')
+        && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
+    expect(Activity::query()->where('command', 'proof')->count())->toBe(0);
+
+    // proof/run can admit instance.fleet and stays on PHP.
+    $this->postJson('/api/v1/proof/run', ['commit' => str_repeat('a', 40)], ['Idempotency-Key' => 'proof-run:1'])
+        ->assertStatus(403)
+        ->assertJsonPath('error.code', 'node_access.required');
+    Http::assertSentCount(1);
+});
+
+it('forwards task complete unchanged when tasks family is enabled', function (): void {
+    config(['orbit.rust_families' => 'tasks', 'orbit.rust_socket' => '/test/tasks.sock']);
+    Http::fake([
+        'http://127.0.0.1/api/v1/tasks/71/complete' => Http::response([
+            'data' => ['id' => 71, 'status' => 'completed'],
+        ], 200),
+    ]);
+
+    $this->postJson('/api/v1/tasks/71/complete')->assertOk()
+        ->assertJsonPath('data.id', 71)
+        ->assertJsonPath('data.status', 'completed');
+
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1/api/v1/tasks/71/complete'
+        && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
+    expect(Activity::query()->where('command', 'task:complete')->count())->toBe(0);
+});
+
+it('forwards task PR ready, PR merge, and dependency merge unchanged when tasks family is enabled', function (string $action, array $body, string $command): void {
+    config(['orbit.rust_families' => 'tasks', 'orbit.rust_socket' => '/test/tasks.sock']);
+    Http::fake([
+        "http://127.0.0.1/api/v1/tasks/72/{$action}" => Http::response([
+            'data' => ['id' => 901, 'status' => 'queued'],
+        ], 202),
+    ]);
+
+    $this->postJson("/api/v1/tasks/72/{$action}", $body, ['Idempotency-Key' => "{$action}:72"])
+        ->assertAccepted()
+        ->assertJsonPath('data.id', 901);
+
+    Http::assertSent(fn (Request $request): bool => $request->url() === "http://127.0.0.1/api/v1/tasks/72/{$action}"
+        && $request->data() === $body
+        && $request->hasHeader('Idempotency-Key', "{$action}:72")
+        && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
+    expect(Activity::query()->where('command', $command)->count())->toBe(0);
+})->with([
+    'pr-ready' => ['pr-ready', ['head_sha' => str_repeat('a', 40), 'mode' => 'manual'], 'task:pr-ready'],
+    'pr-merge' => ['pr-merge', ['head_sha' => str_repeat('a', 40)], 'task:pr-merge'],
+    'dependency-merge' => ['dependency-merge', ['publish_operation_id' => 12, 'head_sha' => str_repeat('a', 40)], 'task:dependency-merge'],
+    'publish' => ['publish', ['check' => 15], 'task:publish'],
+    'check' => ['check', ['phase' => 'handoff'], 'task:check'],
+    'turn' => ['turn', ['role' => 'implementer', 'prompt' => 'Implement feature'], 'task:turn'],
+]);
 
 it('forwards database server creation input unchanged', function (string $driver): void {
     config(['orbit.rust_families' => 'database_server', 'orbit.rust_socket' => '/test/database.sock']);

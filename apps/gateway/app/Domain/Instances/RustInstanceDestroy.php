@@ -54,9 +54,13 @@ final readonly class RustInstanceDestroy
 
     public static function binds(Operation $operation): bool
     {
+        return self::matchesPlan($operation) && self::qualified($operation->input);
+    }
+
+    private static function matchesPlan(Operation $operation): bool
+    {
         return $operation->kind === InstanceDestroyEngineFlow::Kind
             && ($operation->input['rust_destroy'] ?? null) === self::Plan
-            && self::qualified($operation->input)
             && $operation->operation_version === 1
             && $operation->parent_operation_id === null
             && $operation->target_type === 'instance';
@@ -64,7 +68,8 @@ final readonly class RustInstanceDestroy
 
     public static function owns(Operation $operation): bool
     {
-        return self::binds($operation)
+        // A prepared Rust graph can include nested cleanup steps that the PHP binder never emits.
+        return self::matchesPlan($operation)
             && ($operation->state['swamp_run_id'] ?? null) === EngineRun::runIdOf($operation->id)
             && RustEngineWorker::owns($operation)
             && data_get($operation->state, 'engine.plan') === self::Plan;

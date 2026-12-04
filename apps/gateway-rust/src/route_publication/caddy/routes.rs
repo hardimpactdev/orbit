@@ -24,6 +24,8 @@ pub struct RouteSite {
     pub checkout_path: String,
     pub document_root: String,
     pub php_socket: Option<String>,
+    #[serde(skip)]
+    pub(crate) shared_php: Option<super::super::php_pools::Pool>,
     pub production: bool,
     pub production_instance_id: Option<i64>,
     pub undeployed: bool,

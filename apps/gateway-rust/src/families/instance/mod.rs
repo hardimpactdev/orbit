@@ -1,5 +1,6 @@
 pub(crate) mod admission;
 pub(crate) mod alias_intents;
+pub(in crate::families) mod ci_runner_hold;
 pub(crate) mod clone;
 mod completion;
 pub(crate) mod create;
@@ -12,6 +13,7 @@ mod removal_inventory;
 pub(crate) mod restore;
 pub(crate) mod seed_copy;
 pub(crate) mod transfer;
+pub mod workspace_read;
 
 mod connection_environment;
 mod deploy;

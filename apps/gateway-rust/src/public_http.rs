@@ -499,6 +499,33 @@ impl CommandAudit {
         status: u16,
         body: &Value,
     ) -> laravel::Result<()> {
+        let target = subject.and_then(|(_, _, node)| node);
+        self.finish_target(
+            subject.map(|(kind, id, _)| (kind, id)),
+            target,
+            status,
+            body,
+        )
+        .await
+    }
+
+    /// Tasks and Proof are served by the active Gateway (ServingNode::Gateway).
+    pub async fn finish_gateway(self, status: u16, body: &Value) -> laravel::Result<()> {
+        let nodes = crate::activity_http::active_gateways().await?;
+        let target = match nodes.as_slice() {
+            [node] => Some(node.id),
+            _ => None,
+        };
+        self.finish_target(None, target, status, body).await
+    }
+
+    async fn finish_target(
+        self,
+        subject: Option<(&str, i64)>,
+        target: Option<i64>,
+        status: u16,
+        body: &Value,
+    ) -> laravel::Result<()> {
         let code = if status >= 400 {
             Some(
                 body["error"]["code"]
@@ -518,9 +545,9 @@ impl CommandAudit {
             .bind(i64::try_from(self.started.elapsed().as_millis()).unwrap_or(i64::MAX))
             .bind(code)
             .bind(crate::php_json::encode(&self.properties))
-            .bind(subject.map(|(model, _, _)| model))
-            .bind(subject.map(|(_, id, _)| id))
-            .bind(subject.and_then(|(_, _, node)| node))
+            .bind(subject.map(|(model, _)| model))
+            .bind(subject.map(|(_, id)| id))
+            .bind(target)
             .bind(self.id)
             .statement()
             .await?;

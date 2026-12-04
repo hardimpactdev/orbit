@@ -950,6 +950,18 @@ A Rust receipt plan can choose later steps from the results of earlier ones. PHP
 
 The manual development host checkout deploy plan can bind a Rust owner with no database target lock. The Node's worktree flock governs each mutation. The Gateway still records the bound plan and waits for each published order to settle.
 
+#### Task sync admission
+
+With `tasks` in `ORBIT_RUST_FAMILIES`, the public Task sync endpoint forwards the request to the Rust listener. The listener checks the WireGuard peer, Gateway access, the Tasks extension, and the request key. It sends qualified intent to the credential worker over the private engine socket. The worker takes the shared task execution lock, captures the copy and repository inputs, then commits the Operation and its durable start together. The existing start worker consumes the committed intent.
+
+Removing `tasks` from the enabled list restores PHP admission. An HTTP or MCP retry with the original idempotency key and input can replay the same Operation across that change. A failed socket connect returns HTTP 503 `tasks.gateway_unavailable`. Keep the credential and execution workers available for pending Operations.
+
+#### Task copy cleanup
+
+The Rust credential worker admits the destroy of an owned copy when cancellation discards a failed checkout. A CI-only Node with proof places hosts development copies. Draining the proof pool marks each warm copy dropped before attempting to cancel its group. If an open create holds the copy, the pool retries destruction on its next maintenance pass. New proof runs cannot take a dropped copy.
+
+Task completion revalidates a [carried approval](/reference/tasks#a-carried-approval) before reporting the work as approved. Retrying completion on an already completed group with no copy, binding or removal failure returns the current group without broadcasting a group update. The completion worker reserves SQLite’s writer before it reads the state used to admit a copy destroy or change removal assistance.
+
 #### Task publication receipt plan
 
 The optional task copy publication uses the native read provider for the stock copy and dotenv checks. The provider reports the exact start, head, tree and checked object-set digest after scratch cleanup. The Gateway keeps the task-group fence and provider deadline when binding the signed plan. The Node stages a bundle in private scratch and imports the verified candidate. The worker verifies the scope through the branch lease and base observation, then removes the scratch. The Gateway re-reads the open draft and retires the scoped push grant before terminal settlement.

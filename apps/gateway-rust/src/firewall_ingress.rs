@@ -238,6 +238,20 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
             ),
             ("/api/v1/database-connections/", &["query", "import"][..]),
             (
+                "/api/v1/tasks/",
+                &[
+                    "sync",
+                    "cancel",
+                    "complete",
+                    "dependency-merge",
+                    "pr-ready",
+                    "pr-merge",
+                    "publish",
+                    "check",
+                    "turn",
+                ][..],
+            ),
+            (
                 "/api/v1/projects/",
                 &["maintenance/inspect", "maintenance/routine", "pr-merge"][..],
             ),
@@ -247,7 +261,9 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
             path.strip_prefix(prefix)
                 .and_then(|path| path.split_once('/'))
                 .is_some_and(|(_, action)| actions.contains(&action))
-        });
+        })
+        || (request.method() == laravel::axum::http::Method::POST
+            && matches!(path, "/api/v1/proof/pool/drain" | "/api/v1/proof/verify"));
 
     let public_websocket = match *request.method() {
         laravel::axum::http::Method::POST => {

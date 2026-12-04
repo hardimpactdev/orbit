@@ -9,7 +9,6 @@ fn conflict() -> laravel::Error {
 
 /// Whole-file withdrawal needs an exclusive hold on every rendered Node,
 /// including DNS Nodes. A retry that already withdrew the Routes takes none.
-#[cfg(test)]
 pub(super) async fn reserve_nodes(
     tx: &mut AnyTransaction<'_>,
     operation: i64,
@@ -320,7 +319,7 @@ mod tests {
                 &mut tx, envelope, capture(), 2, "request", "destroy-key", "fingerprint"
             ).await?;
             assert_eq!(tx.query("select idempotency_key,idempotency_fingerprint,triggered_by,
-                json_extract(state,'$.conn_destroy_caller_node_id') from operations where id=?")
+                json_extract(state,'$.conn_destroy_caller_node_id') from operations where id=? and lock_key is null")
                 .bind(operation).select_one_as::<(String,String,String,i64)>().await?,
                 Some(("destroy-key".into(),"fingerprint".into(),"node:2".into(),2)));
             assert!(bind_prepared(&mut tx, operation, PreparedPlan::NativeDestroy, 1110).await.is_err());

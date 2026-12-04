@@ -1800,6 +1800,37 @@ it('binds the admitted Rust owner with the removal steps and settles through the
         ->and(Instance::query()->find($clone->id))->toBeNull();
 });
 
+it('projects cancellation of a Rust-prepared nested removal through the stock projector', function (): void {
+    $clone = destroyClone(destroyDefault());
+    destroyBus();
+    $operation = signedDestroy($clone);
+    $input = $operation->input;
+    $input['container_destroy']['inner_volume'] = 'inner-'.$clone->id;
+    $input['container_destroy']['ci_hold'] = true;
+    $input['rust_destroy'] = RustInstanceDestroy::Plan;
+    $operation->update(['input' => $input]);
+
+    expect(RustInstanceDestroy::binds($operation))->toBeFalse()
+        ->and(RustInstanceDestroy::owns($operation))->toBeFalse();
+
+    $now = Engine::nowMs();
+    $operation->forceFill(['status' => OperationStatus::Running, 'state' => [
+        'swamp_run_id' => EngineRun::runIdOf($operation->id),
+        'engine' => ['owner' => 'rust', 'plan' => RustInstanceDestroy::Plan, 'started_ms' => $now, 'finished_ms' => $now],
+    ]])->save();
+    OperationEngineStep::query()->create([
+        'operation_id' => $operation->id, 'name' => 'read', 'node_id' => $clone->node_id,
+        'action' => 'incus.instance.read', 'target' => (string) $clone->node_id,
+        'after' => [], 'status' => 'pending', 'sends' => 0, 'budget_ms' => 600_000, 'resend_ms' => 15_000,
+    ]);
+
+    expect(RustInstanceDestroy::owns($operation))->toBeTrue();
+    app(Engine::class)->onEvent('orbit.engine.deadline', ['operation' => $operation->id]);
+
+    expect($operation->refresh()->status)->toBe(OperationStatus::Cancelled)
+        ->and($clone->fresh())->not->toBeNull();
+});
+
 it('fails a never-published removal step bound on the deleted instance.destroy action, so a retry runs the composed steps', function (string $status): void {
     $clone = destroyClone(destroyDefault());
     $bus = destroyBus();

@@ -516,3 +516,229 @@ async fn listener_finishes_the_same_activity_with_sanitized_input_and_an_ordered
         ]
     );
 }
+
+#[tokio::test]
+async fn task_cancel_audits_validation_and_the_unavailable_worker() {
+    let mut gateway = Gateway::start().await;
+    sqlx::raw_sql(
+        "create table tasks (id integer primary key, parent_id integer, type text);
+         insert into tasks values (7,null,null),(8,7,'implementation');
+         create table node_roles (node_id integer, role text, status text);
+         insert into node_roles values (1,'gateway','active');
+         create table settings (scope_type text, scope_id integer, key text, value text, is_secret integer);
+         insert into settings values ('gateway',0,'extension.tasks.enabled','1',0);",
+    )
+    .execute(&mut gateway.db)
+    .await
+    .unwrap();
+
+    for (peer, path, body, status, code) in [
+        (
+            "127.0.0.2",
+            "/api/v1/tasks/8/cancel",
+            "{}",
+            403,
+            "peer.identity_unknown",
+        ),
+        (
+            "127.0.0.1",
+            "/api/v1/tasks/7/cancel",
+            "{}",
+            422,
+            "validation.failed",
+        ),
+        (
+            "127.0.0.1",
+            "/api/v1/tasks/8/cancel",
+            r#"{"discard":"yes"}"#,
+            422,
+            "validation.failed",
+        ),
+        (
+            "127.0.0.1",
+            "/api/v1/tasks/8/cancel",
+            "{}",
+            503,
+            "tasks.gateway_unavailable",
+        ),
+    ] {
+        let mut stream = gateway.request(path, peer, body.len()).await;
+        stream.write_all(body.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+        let (_, payload) = response.split_once("\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(json["error"]["code"], code);
+        let audit = sqlx::query_as::<_, (String, String, String, Option<i64>,i64)>(
+            "select command,status,error_code,subject_id,target_node_id from activity_log where request_id=?
+             order by id desc limit 1",
+        )
+        .bind(REQUEST_ID)
+        .fetch_one(&mut gateway.db)
+        .await
+        .unwrap();
+        assert_eq!(
+            audit,
+            (
+                "task:cancel".to_owned(),
+                "failed".to_owned(),
+                code.to_owned(),
+                None,
+                1
+            )
+        );
+    }
+    let count = sqlx::query_scalar::<_, i64>("select count(*) from activity_log")
+        .fetch_one(&mut gateway.db)
+        .await
+        .unwrap();
+    assert_eq!(count, 4);
+}
+
+#[tokio::test]
+async fn keyless_task_cancel_relays_the_php_cutoff_and_uses_json_for_discard() {
+    let mut gateway = Gateway::start().await;
+    seed_task_admission(&mut gateway).await;
+    let worker = tokio::net::UnixListener::bind(gateway.dir.path().join("evidence.sock")).unwrap();
+    let end = (std::time::SystemTime::now() + Duration::from_secs(2))
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let mut stream = gateway.connect().await;
+    let raw = format!(
+        "POST /api/v1/tasks/007/cancel?discard=true HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\nIdempotency-Key: cancel-test\r\nX-Orbit-Ingress-Peer: 127.0.0.1\r\nX-Orbit-Request-Id: {REQUEST_ID}\r\nX-Orbit-Admission-Deadline-Ms: {end}\r\nConnection: close\r\n\r\n{{}}"
+    );
+    stream.write_all(raw.as_bytes()).await.unwrap();
+    let (_upstream, headers, request) = worker_request(&worker).await;
+    assert!(headers.contains(&format!("x-orbit-admission-deadline-ms: {end}")));
+    assert_eq!(request["operation"]["discard"], false);
+    assert_eq!(request["operation"]["group"], 7);
+    // PHP SHA-256 over {"target":{"group":7},"input":"{}"}.
+    assert_eq!(
+        request["replay"]["fingerprint"],
+        "43b8a2ef24bb3b779e224357b282efa26c22b6605228534832548f4ef809d613"
+    );
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(3), stream.read_to_string(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(response.starts_with("HTTP/1.1 503 "), "{response}");
+    let query: String = sqlx::query_scalar(
+        "select json_extract(properties,'$.input.discard') from activity_log where request_id=?",
+    )
+    .bind(REQUEST_ID)
+    .fetch_one(&mut gateway.db)
+    .await
+    .unwrap();
+    assert_eq!(query, "true");
+}
+
+async fn seed_task_admission(gateway: &mut Gateway) {
+    sqlx::raw_sql(
+        "create table tasks (id integer primary key, parent_id integer, type text);
+         insert into tasks values (7,null,null),(8,7,'work');
+         create table node_roles (node_id integer, role text, status text);
+         insert into node_roles values (1,'gateway','active');
+         create table settings (scope_type text, scope_id integer, key text, value text, is_secret integer);
+         insert into settings values ('gateway',0,'extension.tasks.enabled','1',0);
+         alter table operations add column idempotency_key text;
+         alter table operations add column idempotency_fingerprint text;
+         create table operation_idempotency_aliases (operation_id integer, kind text, key text, fingerprint text);",
+    ).execute(&mut gateway.db).await.unwrap();
+}
+
+async fn worker_request(
+    worker: &tokio::net::UnixListener,
+) -> (UnixStream, String, serde_json::Value) {
+    let (mut upstream, _) = tokio::time::timeout(Duration::from_secs(1), worker.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut data = Vec::new();
+    let mut buf = [0; 2048];
+    let (headers, body) = loop {
+        let n = upstream.read(&mut buf).await.unwrap();
+        assert_ne!(n, 0);
+        data.extend_from_slice(&buf[..n]);
+        if let Some((headers, payload)) = std::str::from_utf8(&data).unwrap().split_once("\r\n\r\n")
+            && let Ok(body) = serde_json::from_str::<serde_json::Value>(payload)
+        {
+            break (headers.to_ascii_lowercase(), body);
+        }
+    };
+    (upstream, headers, body)
+}
+
+#[tokio::test]
+async fn keyless_listener_matches_php_query_precedence_binding_and_proof_replay() {
+    let mut gateway = Gateway::start().await;
+    seed_task_admission(&mut gateway).await;
+    let worker = tokio::net::UnixListener::bind(gateway.dir.path().join("evidence.sock")).unwrap();
+    for (path, media, content, field, expected, fingerprint) in [
+        (
+            "tasks/007/check?phase=handoff",
+            "text/plain",
+            r#"{"phase":"baseline"}"#,
+            "phase",
+            "handoff",
+            "a740e6fa42858c80d1a775f880df0af079d666fc49ce9bd9e656b6e800f4798f",
+        ),
+        (
+            "tasks/007/check?phase=handoff",
+            "application/json",
+            r#"{"phase":"baseline"}"#,
+            "phase",
+            "baseline",
+            "a740e6fa42858c80d1a775f880df0af079d666fc49ce9bd9e656b6e800f4798f",
+        ),
+        (
+            "proof/verify?command=ignored",
+            "application/json",
+            r#"{"command":"project:list"}"#,
+            "command",
+            "project:list",
+            "8b8a898920bf4209698ac30e92bdcfaf207c9173bdfee8ccb9eecbf5577f3d70",
+        ),
+    ] {
+        let mut stream = gateway.connect().await;
+        let raw = format!(
+            "POST /api/v1/{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: {media}\r\nContent-Length: {}\r\nIdempotency-Key: test\r\nX-Orbit-Ingress-Peer: 127.0.0.1\r\nX-Orbit-Request-Id: {REQUEST_ID}\r\nConnection: close\r\n\r\n{content}",
+            content.len()
+        );
+        stream.write_all(raw.as_bytes()).await.unwrap();
+        let (mut upstream, _, request) = worker_request(&worker).await;
+        assert_eq!(request["operation"][field], expected, "{path}");
+        assert_eq!(request["replay"]["fingerprint"], fingerprint, "{path}");
+        upstream
+            .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            .await
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 202"), "{path}: {response}");
+    }
+
+    // Public selectors exclude internal work rows. A parent's work row is selected by middleware.
+    let mut stream = gateway
+        .request(
+            "/api/v1/tasks/8/turn?prompt=private-example",
+            "127.0.0.1",
+            2,
+        )
+        .await;
+    stream.write_all(b"{}").await.unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+    let properties: String =
+        sqlx::query_scalar("select properties from activity_log where command='task:turn'")
+            .fetch_one(&mut gateway.db)
+            .await
+            .unwrap();
+    assert!(!properties.contains("prompt"));
+}

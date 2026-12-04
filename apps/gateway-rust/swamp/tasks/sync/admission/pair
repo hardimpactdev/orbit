@@ -1,0 +1,58 @@
+# Sourced by the managed-service probe on the disposable nested Gateway.
+sync_proof="$root/apps/gateway-rust/swamp/tasks/sync/admission"
+task_sync_cleanup() {
+    if [[ -s "$proof/tasks-fixture.json" ]]; then
+        as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" "$sync_proof/setup.php" cleanup <"$proof/tasks-fixture.json"
+    fi
+}
+systemctl kill --kill-whom=all --signal=STOP orbit-gateway-horizon.service
+horizon_paused=1
+systemctl kill --kill-whom=all --signal=STOP "$engine"
+engine_paused=1
+as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" "$sync_proof/setup.php" "sync-proof-$(date +%s)" >"$proof/tasks-fixture.json"
+if ! python3 -c 'import json,sys; assert "groups" in json.load(open(sys.argv[1]))' "$proof/tasks-fixture.json" 2>/dev/null; then
+    awk '/^(In | +SQLSTATE| +[A-Z].*(not be found|not exist|required|denied))/ { print substr($0, 1, 200) }' "$proof/tasks-fixture.json" >&2
+    tr '\n' ' ' <"$proof/tasks-fixture.json" | grep -oE 'constraint failed: [[:alnum:]_.]+' | head -1 >&2 || true
+    rm -f "$proof/tasks-fixture.json"
+    return 1
+fi
+
+capture_sync_leg() {
+    local leg=$1
+    local capture="$proof/$leg"
+    local subscriber="$root/apps/gateway-rust/swamp/broadcast-parity/subscriber.php"
+    install -d -o orbit -g orbit -m 0700 "$capture"
+    as_gateway "$php" "$subscriber" "$capture" "http://$address:18080" "$address" "$address" /home/orbit/.orbit/ca/root.pem \
+        >"$capture/subscriber.log" 2>&1 &
+    subscriber_pid=$!
+    for ((attempt=0; attempt<100; attempt++)); do
+        if [[ -e "$capture/subscribed-private-orbit" ]]; then break; fi
+        kill -0 "$subscriber_pid"
+        sleep 0.05
+    done
+    test -e "$capture/subscribed-private-orbit"
+    test -e "$capture/unauthorized-denied"
+    python3 "$sync_proof/exercise.py" "$proof" "$address" "$leg"
+    sleep 1
+    kill "$subscriber_pid"
+    wait "$subscriber_pid" || true
+    subscriber_pid=
+}
+
+capture_sync_leg php
+cache_config tasks
+systemctl restart "$web"
+wait_web
+capture_sync_leg rust
+journalctl --sync
+journalctl -u "$worker" --since "$proof_started" -o cat --no-pager |
+    sed -n 's/^record-broadcast rust //p' >"$proof/rust-publishers"
+python3 "$sync_proof/exercise.py" "$proof" "$address" compare
+systemctl stop "$api"
+python3 "$sync_proof/exercise.py" "$proof" "$address" outage
+cache_config ''
+systemctl restart "$web"
+wait_web
+python3 "$sync_proof/exercise.py" "$proof" "$address" switchback
+printf 'sync-admission=matched outage=503 switchback=php
+'

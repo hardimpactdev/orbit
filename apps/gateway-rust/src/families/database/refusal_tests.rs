@@ -1,4 +1,4 @@
-use laravel::axum::{Json, body::to_bytes};
+use laravel::axum::{Json, body::to_bytes, http::HeaderMap};
 use serde_json::{Value, json};
 
 use crate::{activity_http::gateway_db, credential_admission};
@@ -55,7 +55,7 @@ async fn refusal_with_details(
         let request = serde_json::from_value(json!({
             "request_id": uuid::Uuid::new_v4().to_string(), "caller": 1, "operation": operation
         })).unwrap();
-        let response = credential_admission::admit(Ok(Json(request))).await;
+        let response = credential_admission::admit(HeaderMap::new(), Ok(Json(request))).await;
         let actual_status = response.status().as_u16();
         let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
         let expected = json!({"error": {"code": code, "message": message, "details": details}});

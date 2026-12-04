@@ -1,0 +1,38 @@
+#!/bin/bash
+# Run as the Gateway account in a disposable nested fleet, with the live
+# no-network copy already populated. The test binary contains workspace_read.
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+proof="$root/swamp/instance/workspace-read"
+cd "$root/../gateway"
+fixture=$(mktemp -d)
+trap 'rm -rf -- "$fixture"' EXIT
+
+php "$proof/stock.php" prepare "$fixture/gateway.sqlite" "$1" "$2" "$3"
+php "$proof/stock.php" "$2" "$fixture/gateway.sqlite" >"$fixture/php.json"
+LOG_CHANNEL=stderr SESSION_DRIVER=memory CACHE_STORE=memory DB_DATABASE="$fixture/gateway.sqlite" ORBIT_WORKSPACE_PROOF_INSTANCE="$2" \
+    "$4" --exact families::instance::workspace_read::tests::read_live_workspace \
+      --ignored --nocapture >"$fixture/rust.log"
+
+python3 - "$fixture" <<'PY'
+import json
+import pathlib
+import sys
+
+root = pathlib.Path(sys.argv[1])
+php = json.loads((root / "php.json").read_text())
+line, = (line for line in (root / "rust.log").read_text().splitlines() if line.startswith("{"))
+rust = json.loads(line)
+for data in [php, rust]:
+    assert data["state"] == "dirty", (data["state"], data["reason"])
+    assert data["baseline"] == "recorded"
+    assert data["unpushed"] == 1
+    assert data["untracked"]["count"] == 1
+    assert data["untracked"]["names"] == ["new.txt"]
+    data.pop("read_at")
+    data.pop("duration_ms")
+compact = lambda v: json.dumps(v, ensure_ascii=False, separators=(",", ":")).encode()
+assert compact(php) == compact(rust), (php, rust)
+print("workspace-ssh-live=byte-equal (excluding read_at and duration_ms)")
+PY

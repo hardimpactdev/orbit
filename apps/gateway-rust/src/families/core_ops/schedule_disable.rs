@@ -1,6 +1,4 @@
 //! Disable a Node-owned native Schedule through the existing Swamp trigger owner.
-use std::{process::Stdio, time::Duration};
-
 use laravel::axum::{
     Extension, Json,
     extract::Path,
@@ -185,7 +183,19 @@ async fn admit(
         };
         command_hash
     } else {
-        if !remove_trigger(&id).await {
+        let response = crate::credential_admission::post(
+            crate::swamp_schedule::REMOVE_TRIGGER,
+            &id,
+            std::time::Duration::from_secs(12),
+        )
+        .await;
+        let removed = match response {
+            Some(response) if response.status().is_success() => {
+                response.json::<bool>().await.unwrap_or(false)
+            }
+            _ => false,
+        };
+        if !removed {
             return Ok(Err(error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "swamp.schedule_publish_unavailable",
@@ -262,37 +272,6 @@ async fn remove_native_trigger(
         .statement()
         .await?;
     Ok(digest)
-}
-
-async fn remove_trigger(id: &str) -> bool {
-    // Serve takes the same workflow.trigger.remove control request as the stock Gateway.
-    // Require explicit server transport so a missing configuration cannot edit a local checkout.
-    let (Some(server), Some(token)) = (
-        std::env::var_os("SWAMP_SERVE_URL").filter(|value| !value.is_empty()),
-        std::env::var_os("SWAMP_SERVER_TOKEN_FILE").filter(|value| !value.is_empty()),
-    ) else {
-        return false;
-    };
-    let mut command = tokio::process::Command::new("swamp");
-    command
-        .args([
-            "workflow",
-            "trigger",
-            "remove",
-            &format!("schedule-{id}"),
-            "--quiet",
-            "--no-telemetry",
-            "--server",
-        ])
-        .arg(server)
-        .arg("--token-file")
-        .arg(token)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    matches!(tokio::time::timeout(Duration::from_secs(10), command.status()).await,
-        Ok(Ok(status)) if status.success())
 }
 
 #[cfg(test)]

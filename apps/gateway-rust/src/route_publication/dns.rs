@@ -347,6 +347,7 @@ struct Cluster {
 
 #[derive(laravel::db::FromRow)]
 struct RouteName {
+    id: i64,
     cluster_id: i64,
     domain: String,
     kind: String,
@@ -358,6 +359,17 @@ pub async fn capture(
     tx: &mut AnyTransaction<'_>,
     sites: &[Site<'_>],
     contributions: &[Hostname],
+) -> laravel::Result<Publication> {
+    capture_excluding(tx, sites, contributions, &BTreeSet::new()).await
+}
+
+/// Render a prospective withdrawal without changing the catalog rows that
+/// the workflow will still need for its restore phase.
+pub(crate) async fn capture_excluding(
+    tx: &mut AnyTransaction<'_>,
+    sites: &[Site<'_>],
+    contributions: &[Hostname],
+    removing: &BTreeSet<i64>,
 ) -> laravel::Result<Publication> {
     let nodes = tx
         .query(
@@ -377,12 +389,12 @@ pub async fn capture(
         .query("select id,tld from clusters where state='active' order by id")
         .select_as::<Cluster>()
         .await?;
-    let names = tx.query("select cluster_id,domain,kind from routes
+    let names = tx.query("select id,cluster_id,domain,kind from routes
         where cluster_id is not null and status in ('active','activating','retiring','pending','failed')
         and (status not in ('retiring','failed') or exists (select 1 from route_targets t where t.route_id=routes.id))
         and not (sites_published=0 and (status='retiring' or coalesce(failed_step like 'targeted:%',0)))
         order by id").select_as::<RouteName>().await?;
-    let candidates = tx.query("select transition_cluster_id as cluster_id,domain,kind from routes
+    let candidates = tx.query("select id,transition_cluster_id as cluster_id,domain,kind from routes
         where transition_cluster_id is not null and failed_step is null and replacement_step in (
             'router-caddy','laravel-url','environment-synchronized','ingress-certificate','ingress-caddy',
             'public-edge-verified','dns-published')
@@ -442,7 +454,10 @@ pub async fn capture(
         };
         let mut current: Vec<_> = tld.into_iter().collect();
         let mut retired = Vec::new();
-        for name in names.iter().filter(|name| name.cluster_id == cluster.id) {
+        for name in names
+            .iter()
+            .filter(|name| name.cluster_id == cluster.id && !removing.contains(&name.id))
+        {
             if name.kind == "custom_proxy" {
                 retired.push(normalize(&name.domain));
             } else {
@@ -452,7 +467,7 @@ pub async fn capture(
         current.extend(
             candidates
                 .iter()
-                .filter(|name| name.cluster_id == cluster.id)
+                .filter(|name| name.cluster_id == cluster.id && !removing.contains(&name.id))
                 .map(|name| normalize(&name.domain)),
         );
         retired.retain(|name| !current.contains(name));
@@ -681,6 +696,20 @@ mod parity {
                         "{stage} retired overrides"
                     );
                 }
+                sites.retain(|site| site.domain != "shop.dev.test");
+                let withdrawn =
+                    capture_excluding(&mut tx, &sites, &contributions, &BTreeSet::from([1]))
+                        .await?;
+                assert!(!withdrawn.records.contains("shop.dev.test"));
+                assert!(!withdrawn.catalog.contains("shop.dev.test"));
+                assert!(withdrawn.records.contains("collector.example"));
+                assert_eq!(
+                    tx.query("select status from routes where id=1")
+                        .scalar::<String>()
+                        .await?
+                        .as_deref(),
+                    Some("active")
+                );
                 Ok(())
             })
             .await

@@ -10,6 +10,8 @@ use App\Domain\Tasks\TaskGroupStatus;
 use App\Domain\Tasks\TaskProvisionIntent;
 use App\Domain\Tasks\TaskStatus;
 use App\Http\Requests\Operations\StartsOperation;
+use App\Jobs\Operations\ReconcileSwampOperations;
+use App\Models\Activity;
 use App\Models\AgentThread;
 use App\Models\Node;
 use App\Models\Operation;
@@ -18,6 +20,7 @@ use App\Models\Task;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Queue;
+use Illuminate\Support\Str;
 use Tests\Support\SwampNodeFixture;
 
 uses(LazilyRefreshDatabase::class);
@@ -50,6 +53,61 @@ it('creates either level through the collection and inherits the parent project'
     $this->postJson('/api/v1/tasks', ['parent_id' => $this->parent->id, 'title' => 'Second', 'brief' => 'Brief'])->assertCreated()->assertJsonPath('data.parent_id', $this->parent->id);
     $this->postJson('/api/v1/tasks', ['project_id' => $this->project->id, 'title' => 'Another parent', 'brief' => 'Brief'])->assertCreated()->assertJsonPath('data.parent_id', null)->assertJsonPath('data.status', 'backlog');
     expect(Operation::query()->count())->toBe(0);
+});
+
+it('serves task reads and metadata writes in PHP with Rust Tasks enabled', function (): void {
+    config(['orbit.rust_families' => 'tasks', 'orbit.rust_socket' => '/test/backend.sock']);
+
+    $this->getJson('/api/v1/tasks/status')->assertOk();
+    $this->getJson('/api/v1/tasks')->assertOk();
+    $this->getJson('/api/v1/tasks/'.$this->parent->id)->assertOk()->assertJsonPath('data.id', $this->parent->id);
+    $this->postJson('/api/v1/tasks', ['project_id' => $this->project->id, 'title' => 'New task', 'brief' => 'Brief'])->assertCreated();
+    $this->patchJson('/api/v1/tasks/'.$this->parent->id, ['title' => 'Edited parent'])->assertOk()->assertJsonPath('data.title', 'Edited parent');
+
+    expect(Operation::query()->count())->toBe(0);
+});
+
+it('cancels a PHP-owned Task Operation through the private command', function (string $status, bool $terminal): void {
+    Queue::fake();
+    $operation = Operation::query()->create([
+        'kind' => 'tasks.sync', 'target_type' => 'task_group', 'target_id' => $this->parent->id, 'input' => [],
+        'node_id' => $this->gateway->id, 'status' => $status, 'attempts' => $terminal ? 0 : 1,
+        'state' => $terminal ? [] : [
+            'swamp_start' => ['workflow' => 'operation-task-sync-copy'],
+            'swamp_run_id' => (string) Str::uuid(),
+        ],
+    ]);
+
+    $this->artisan('operations:cancel-php-task-owner', ['operation' => $operation->id, 'group' => $this->parent->id])
+        ->expectsOutput(json_encode(['status' => 200, 'terminal' => $terminal], JSON_THROW_ON_ERROR))
+        ->assertSuccessful();
+
+    expect($operation->refresh()->status->value)->toBe($terminal ? 'cancelled' : 'running')
+        ->and($operation->cancel_requested_at)->not->toBeNull()
+        ->and(Activity::query()->count())->toBe(0);
+    if (! $terminal) {
+        expect($operation->state['native_cancel_requested_at'] ?? null)->not->toBeNull();
+        Queue::assertPushed(ReconcileSwampOperations::class);
+    }
+})->with([
+    'queued' => ['queued', true],
+    'running' => ['running', false],
+]);
+
+it('refuses to cancel a Rust-owned Task Operation through the PHP command', function (): void {
+    $operation = Operation::query()->create([
+        'kind' => 'tasks.sync', 'target_type' => 'task_group', 'target_id' => $this->parent->id, 'input' => [],
+        'node_id' => $this->gateway->id, 'status' => 'queued', 'state' => ['engine' => ['owner' => 'rust']],
+    ]);
+
+    $this->artisan('operations:cancel-php-task-owner', ['operation' => $operation->id, 'group' => $this->parent->id])
+        ->expectsOutput(json_encode(['status' => 409, 'error' => [
+            'code' => 'operation.owner_changed', 'message' => 'The Operation is owned by the Rust worker.', 'details' => [],
+        ]], JSON_THROW_ON_ERROR))
+        ->assertSuccessful();
+
+    expect($operation->refresh()->status->value)->toBe('queued')
+        ->and($operation->cancel_requested_at)->toBeNull();
 });
 
 it('filters children through their parent project', function (): void {
@@ -88,7 +146,13 @@ it('destroys only a child while its parent is in backlog', function (): void {
     expect($this->parent->fresh())->not->toBeNull()->and(Task::query()->find($this->child->id))->toBeNull();
 });
 
-it('cancels the child alone without requiring parent operation admission', function (): void {
+it('cancels the child in PHP when tasks.cancel is excluded from Rust', function (): void {
+    config([
+        'orbit.rust_families' => 'tasks',
+        'orbit.rust_socket' => '/test/backend.sock',
+        'orbit.rust_excluded_operations' => 'tasks.cancel',
+    ]);
+
     $this->postJson('/api/v1/tasks/'.$this->child->id.'/cancel')->assertOk()->assertJsonPath('data.status', 'cancelled');
     expect($this->parent->fresh()->status)->toBe(TaskGroupStatus::Backlog)->and(Operation::query()->count())->toBe(0);
 });

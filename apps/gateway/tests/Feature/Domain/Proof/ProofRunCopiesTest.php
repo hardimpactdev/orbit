@@ -945,7 +945,13 @@ describe('proof:run in copies: the warm pool', function (): void {
         expect(ProofWarmCopy::query()->count())->toBe(2);
     });
 
-    it('drains and resumes over the API for a caller with Gateway access, and answers the warm and the running proof copies', function (): void {
+    it('drains and resumes in PHP when proof.pool_drain is excluded, and answers the warm and the running proof copies', function (): void {
+        config([
+            'orbit.rust_families' => 'proof',
+            'orbit.rust_socket' => '/test/backend.sock',
+            'orbit.rust_excluded_operations' => 'proof.pool_drain',
+        ]);
+
         app(ProofWarmPool::class)->keep();
         $gateway = Node::withoutEvents(fn (): Node => Node::query()->create(['name' => 'gateway', 'status' => 'active', 'platform' => 'linux',
             'wireguard_ip' => '10.44.0.1', 'public_ssh_host' => '10.44.0.1', 'user' => 'orbit']));

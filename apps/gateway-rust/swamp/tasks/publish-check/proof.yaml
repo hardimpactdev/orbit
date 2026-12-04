@@ -1,0 +1,23 @@
+id: 8c5e3a14-7b29-4f61-a8d0-3e9c1b4f2a77
+name: gateway-task-publish-check
+version: 1
+description: Compare Tasks publish and check admission between PHP and the managed Rust worker.
+jobs:
+- name: parity
+  steps:
+  - name: compare
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: gateway-task-publish-check
+      methodName: execute
+      inputs:
+        timeout: 175000
+        run: sudo -n /bin/bash /home/orbit/orbit/apps/gateway-rust/swamp/service-packaging/probe tasks-publish-check
+  - name: verdict
+    dependsOn: [{step: compare, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.compare.outputs.stdout.contains("publish-check=matched outage=503 switchback=php") && steps.compare.outputs.stdout.contains("publish-check-reverb=matched")'
+      message: Tasks publish and check admission and committed broadcasts must match.
+      severity: high

@@ -137,12 +137,15 @@ mod tests {
     }
 
     async fn worker(caller: i64, input: Request) -> (StatusCode, Value) {
-        let reply = super::super::admit(Ok(Json(super::super::Request {
-            request_id: uuid::Uuid::new_v4().to_string(),
-            caller,
-            replay: None,
-            operation: super::super::Operation::Conn { input },
-        })))
+        let reply = super::super::admit(
+            Default::default(),
+            Ok(Json(super::super::Request {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                caller,
+                replay: None,
+                operation: super::super::Operation::Conn { input },
+            })),
+        )
         .await;
         assert_eq!(reply.headers()["cache-control"], "no-store");
         let status = reply.status();

@@ -11,7 +11,9 @@ pub mod checkout;
 mod container_site;
 pub mod contributions;
 pub mod dns;
+pub(crate) mod php_pools;
 pub mod topology;
+pub mod withdrawal;
 
 use std::{collections::BTreeSet, io::Write as _, net::Ipv4Addr, path::PathBuf, time::Duration};
 

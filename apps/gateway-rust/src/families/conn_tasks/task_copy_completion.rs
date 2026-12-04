@@ -3,6 +3,7 @@
 use laravel::db::AnyTransaction;
 use serde_json::{Value, json};
 
+use super::instance_admission::stage_group;
 /// Tasks' concrete projector for Instance cancellation settlement.
 pub struct TaskCompletionAssistance {
     pub(crate) request_id: Option<String>,
@@ -125,17 +126,7 @@ pub async fn project_completion_failure(
     .bind(&now)
     .statement()
     .await?;
-    if crate::broadcast_stage::enabled() {
-        tx.query(
-            "insert into rust_broadcast_outbox (event, channel, snapshot)
-            select 'task_group.updated', 'orbit',
-                json_array(id, status, lines_added, lines_deleted, line_diff)
-            from tasks where id = ?",
-        )
-        .bind(row.group_id)
-        .statement()
-        .await?;
-    }
+    stage_group(tx, row.group_id, false).await?;
     Ok(true)
 }
 

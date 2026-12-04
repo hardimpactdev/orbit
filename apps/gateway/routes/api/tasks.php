@@ -18,14 +18,13 @@ use App\Http\Middleware\RequireActiveWireGuardPeer;
 use App\Http\Middleware\RequireEnabledExtension;
 use App\Http\Middleware\RequireNodeAccess;
 use App\Http\Middleware\RequireTaskLevel;
-use App\Http\Middleware\RouteRustFamily;
 use Illuminate\Support\Facades\Route;
 
 Route::middleware([
     RequireActiveWireGuardPeer::class,
     RequireNodeAccess::class,
 ])->group(function (): void {
-    Route::get('tasks/status', [TasksController::class, 'status'])->middleware(RouteRustFamily::class.':tasks')->name('task:status');
+    Route::get('tasks/status', [TasksController::class, 'status'])->name('task:status');
     Route::middleware(RequireEnabledExtension::class.':tasks')->group(function (): void {
         Route::get('tasks/{task}/swamp-runs', [TaskSwampRunsController::class, 'show'])
             ->whereNumber('task')->withoutMiddleware(RecordCommandActivity::class)->middleware(RequireTaskLevel::class.':parent')->name('task:swamp-runs');
@@ -37,19 +36,19 @@ Route::middleware([
             ->whereNumber('task')->whereNumber('session')->middleware(RequireTaskLevel::class.':parent')->name('task:agent:show');
         Route::get('tasks/{task}/agents/{session}/stream', [AgentThreadsController::class, 'stream'])
             ->whereNumber('task')->whereNumber('session')->withoutMiddleware(RecordCommandActivity::class)->middleware(RequireTaskLevel::class.':parent')->name('task:agent:stream');
-        Route::get('tasks', [TaskGroupsController::class, 'index'])->middleware(RouteRustFamily::class.':tasks')->name('task:list');
+        Route::get('tasks', [TaskGroupsController::class, 'index'])->name('task:list');
         Route::get('task-insights', [TaskInsightsController::class, 'show'])->name('task:insights');
         Route::get('task-questions', [TaskQuestionsController::class, 'index'])->name('task:question:list');
         Route::post('task-questions/{question}/close', [TaskQuestionsController::class, 'close'])
             ->whereNumber('question')
             ->name('task:question:close');
-        Route::post('tasks', [TaskGroupsController::class, 'store'])->middleware(RouteRustFamily::class.':tasks')->name('task:create');
+        Route::post('tasks', [TaskGroupsController::class, 'store'])->name('task:create');
         Route::get('tasks/{task}', [TaskGroupsController::class, 'show'])
             ->whereNumber('task')
-            ->middleware(RouteRustFamily::class.':tasks')->name('task:show');
+            ->name('task:show');
         Route::patch('tasks/{task}', [TaskGroupsController::class, 'update'])
             ->whereNumber('task')
-            ->middleware(RouteRustFamily::class.':tasks')->name('task:update');
+            ->name('task:update');
         Route::delete('tasks/{task}', [TaskGroupsController::class, 'destroyTask'])
             ->whereNumber('task')->middleware(RequireTaskLevel::class.':child')->name('task:destroy');
         Route::post('tasks/{task}/check/cancel', [TaskGroupsController::class, 'cancelCheck'])
@@ -58,10 +57,10 @@ Route::middleware([
             ->whereNumber('task')->name('task:comment:create');
         Route::get('tasks/{task}/comments', [TaskGroupsController::class, 'comments'])
             ->whereNumber('task')->name('task:comment:list');
-        Route::post('proof/run', [ProofRunsController::class, 'store'])->middleware(RouteRustFamily::class.':proof')->name('proof:run');
-        Route::post('proof/verify', [ProofRunsController::class, 'verify'])->middleware(RouteRustFamily::class.':proof')->name('proof');
-        Route::post('proof/pool/drain', [ProofPoolController::class, 'drain'])->middleware(RouteRustFamily::class.':proof')->name('proof:pool:drain');
-        Route::post('proof/pool/resume', [ProofPoolController::class, 'resume'])->middleware(RouteRustFamily::class.':proof')->name('proof:pool:resume');
+        Route::post('proof/run', [ProofRunsController::class, 'store'])->name('proof:run');
+        Route::post('proof/verify', [ProofRunsController::class, 'verify'])->name('proof');
+        Route::post('proof/pool/drain', [ProofPoolController::class, 'drain'])->name('proof:pool:drain');
+        Route::post('proof/pool/resume', [ProofPoolController::class, 'resume'])->name('proof:pool:resume');
 
         Route::post('tasks/{task}/sync', [TaskGroupsController::class, 'sync'])
             ->whereNumber('task')->middleware(RequireTaskLevel::class.':parent')->name('task:sync');
@@ -80,8 +79,7 @@ Route::middleware([
         Route::post('tasks/{task}/start', [TaskGroupsController::class, 'provision'])
             ->whereNumber('task')->middleware(RequireTaskLevel::class.':parent')->name('task:start');
         Route::post('tasks/{task}/cancel', [TaskGroupsController::class, 'cancel'])
-            ->whereNumber('task')
-            ->middleware(RouteRustFamily::class.':tasks')->name('task:cancel');
+            ->whereNumber('task')->name('task:cancel');
         Route::post('tasks/{task}/complete', [TaskGroupsController::class, 'complete'])
             ->whereNumber('task')
             ->middleware(RequireTaskLevel::class.':parent')->name('task:complete');

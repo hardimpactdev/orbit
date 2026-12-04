@@ -24,6 +24,19 @@ pub(crate) async fn capture(
     tx: &mut AnyTransaction<'_>,
     node_id: i64,
 ) -> laravel::Result<Vec<RouteSite>> {
+    Ok(capture_tagged(tx, node_id)
+        .await?
+        .into_iter()
+        .map(|(_, site)| site)
+        .collect())
+}
+
+/// Keep the stored Route ID for withdrawal. Domains and scopes can be shared
+/// during a replacement, so neither identifies the Route being removed.
+pub(crate) async fn capture_tagged(
+    tx: &mut AnyTransaction<'_>,
+    node_id: i64,
+) -> laravel::Result<Vec<(i64, RouteSite)>> {
     let mut sites = Vec::new();
     for route in discover_route_ids(tx, Some(node_id)).await? {
         let kind = tx
@@ -33,11 +46,21 @@ pub(crate) async fn capture(
             .await?;
         match kind.as_deref() {
             Some("analytics_tracking") => {
-                sites.extend(super::catalog_tracking::capture(tx, route, node_id).await?);
+                sites.extend(
+                    super::catalog_tracking::capture(tx, route, node_id)
+                        .await?
+                        .into_iter()
+                        .map(|site| (route, site)),
+                );
                 continue;
             }
             Some("custom_proxy") => {
-                sites.extend(super::catalog_proxy::capture(tx, route, node_id).await?);
+                sites.extend(
+                    super::catalog_proxy::capture(tx, route, node_id)
+                        .await?
+                        .into_iter()
+                        .map(|site| (route, site)),
+                );
                 continue;
             }
             Some("app") => {}
@@ -61,7 +84,7 @@ pub(crate) async fn capture(
             super::catalog_app::capture(tx, route, node_id).await?
         };
         attach_websocket(tx, route, &mut projected).await?;
-        sites.extend(projected);
+        sites.extend(projected.into_iter().map(|site| (route, site)));
     }
     Ok(sites)
 }
