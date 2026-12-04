@@ -49,8 +49,14 @@ prepare)
     [[ -d $LIBEXEC ]] && mount --bind "$LIBEXEC" "$E/host-libexec"
     mkdir -p "$LIBEXEC"
     mount -t tmpfs -o mode=0755 tmpfs "$LIBEXEC"
-    for entry in "$E/host-libexec"/*; do [[ -e $entry ]] && ln -s "$entry" "$LIBEXEC/"; done
-    ln -s "$B" "$LIBEXEC/orbit-gateway-rust"
+    # A host that already runs a Rust Gateway release has its own orbit-gateway-rust*: the fixture's binary and start script
+    # replace those names, so they are not linked through.
+    for entry in "$E/host-libexec"/*; do
+        [[ -e $entry ]] || continue
+        case "${entry##*/}" in orbit-gateway-rust*) continue ;; esac
+        ln -s "$entry" "$LIBEXEC/"
+    done
+    ln -sfn "$B" "$LIBEXEC/orbit-gateway-rust"
     install -o root -g root -m 0644 "$(dirname "$B")/php/swamp/ansible/files/gateway-web/orbit-gateway-rust-start.php" \
         "$LIBEXEC/orbit-gateway-rust-start.php"
     # The PHP web worker (the fixture's user) reaches the listener's socket through the ACL the listener grants it.
