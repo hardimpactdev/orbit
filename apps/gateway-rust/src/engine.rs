@@ -1127,7 +1127,7 @@ pub(crate) async fn put_content(node: i64, input: &mut Value) -> laravel::Result
 }
 
 /// FirewallEngineFlow::input: the typed rule the executor's firewall family reads.
-fn rule_input(input: &Value) -> laravel::Result<Value> {
+pub(super) fn rule_input(input: &Value) -> laravel::Result<Value> {
     let rule = &input["firewall"]["rule"];
     let mut fields = serde_json::Map::new();
     for field in ["action", "port", "protocol", "source", "comment"] {
@@ -2100,6 +2100,76 @@ mod tests {
                 "source": "any", "comment": "orbit", "ensure": "absent", "retain": retain})
             );
         }
+    }
+
+    #[tokio::test]
+    async fn firewall_remove_projects_the_original_record_after_a_narrowed_order()
+    -> laravel::Result<()> {
+        let db = DatabaseManager::new(&Database::default(), ".")
+            .connect(ConnectionConfig::new("sqlite::memory:"))?;
+        let mut tx = db.begin().await?;
+        tx.query("create table operations (id integer primary key, kind text, target_type text,
+            target_id integer, status text, sequence integer, lock_key text, current_step text,
+            failed_step text, error_code text, result text, state text, finished_at text, updated_at text)")
+            .statement().await?;
+        tx.query("create table firewall_rules (id integer primary key, protocol text, port text, source text, status text)")
+            .statement().await?;
+        tx.query("create table rust_firewall_notices (type text, fleet integer, notice text)")
+            .statement()
+            .await?;
+        tx.query("create table rust_broadcast_outbox (event text, channel text, snapshot text)")
+            .statement()
+            .await?;
+        tx.query("insert into operations (id, kind, status, sequence, lock_key) values (8, 'firewall.remove', 'running', 1, 'node_firewall:2')")
+            .statement().await?;
+        tx.query("insert into firewall_rules values (4, 'any', '443', 'any', 'removing'), (5, 'tcp', '443', 'any', 'active')")
+            .statement().await?;
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/firewall-remove-rollback.json"
+        ))
+        .unwrap();
+        let row = OpRow {
+            id: 8,
+            kind: "firewall.remove".into(),
+            input: json!({"rule_id": 4, "protocol": "any", "firewall": fixture["tcp"]["intent"]})
+                .to_string(),
+            state: None,
+            status: "running".into(),
+            current_step: Some("ensure-0".into()),
+            cancel_requested_at: None,
+            lock_key: Some("node_firewall:2".into()),
+        };
+        super::terminal(
+            &mut tx,
+            &row,
+            "succeeded",
+            None,
+            None,
+            &json!({"backend":"absent"}),
+            None,
+        )
+        .await?;
+        assert_eq!(
+            tx.query("select count(*) from firewall_rules where id = 4")
+                .scalar::<i64>()
+                .await?,
+            Some(0)
+        );
+        assert_eq!(
+            tx.query("select status from firewall_rules where id = 5")
+                .scalar::<String>()
+                .await?
+                .as_deref(),
+            Some("active")
+        );
+        assert_eq!(
+            tx.query("select status from operations where id = 8 and lock_key is null")
+                .scalar::<String>()
+                .await?
+                .as_deref(),
+            Some("succeeded")
+        );
+        Ok(())
     }
 
     #[test]

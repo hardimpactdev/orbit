@@ -824,6 +824,8 @@ A projection does its network work outside the database writer: a Node read, a b
 
 Each step is one signed order with `operation` set to `<id>:<step>` and `target` set to the resource being mutated. For `ufw.ensure_rule`, the target is the Node, serializing firewall writes per Node.
 
+A firewall removal stores a boolean `retain` for both the executor order and the Swamp workflow. For an `any` rule with exactly one protocol still needed by Orbit, the saved removal targets the other protocol with `retain: false`. The Operation keeps the original rule ID so completion deletes the operator record.
+
 Engine orders expire 8 seconds after signing, and the executor refuses expiries more than 10 seconds ahead. A `refused` receipt with `expired` or a `failed` receipt with `executor.order_expired` resets the step to pending for resend. Signed removal instead keeps its publication fence and the scheduled retry. A `replayed_nonce` receipt applies the original result when present.
 
 The engine reads the Node ID from the receipt subject (`orbit.receipts.<node>`), never from the payload, and terminates unreadable receipts. A receipt's `output` field carries public text needed by later steps, such as a CSR. A fenced `posix.acl.ensure` step settles only on `output`: its changes and the paths its tree walk skipped, as JSON. A read step settles only on `output` too: `file.read`, `account.read`, `incus.instance.read` and `incus.volume.list` answer what they read as JSON.

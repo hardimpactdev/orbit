@@ -2804,6 +2804,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "orbit-executor-firewall"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "orbit-gateway"
 version = "0.0.0"
 dependencies = [
@@ -2823,6 +2832,7 @@ dependencies = [
  "libc",
  "libsqlite3-sys",
  "orbit-executor-core",
+ "orbit-executor-firewall",
  "orbit-nats",
  "pcre2",
  "reqwest",
