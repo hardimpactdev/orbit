@@ -206,7 +206,7 @@ async fn certificate_capture_and_caddy_bytes_match_php_for_all_callers() -> lara
                         ingress: None,
                         secondary: &[],
                     }
-                    .sites_on(case.node_id),
+                    .sites_on(Some(case.node_id)),
                 );
                 routes
             } else {

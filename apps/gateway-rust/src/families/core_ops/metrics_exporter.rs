@@ -19,7 +19,6 @@ struct Operation {
     input: String,
     state: String,
     status: String,
-    sequence: i64,
     cancel_ms: Option<i64>,
 }
 
@@ -75,7 +74,7 @@ pub async fn settle(
 ) -> laravel::Result<()> {
     let invalid = || crate::engine::fail("engine.local_plan_mismatch");
     let row = tx.query("select kind, operation_version, parent_operation_id, target_type, target_id, node_id,
-        input, state, status, sequence, cast(round(unixepoch(cancel_requested_at, 'subsec') * 1000) as integer) as cancel_ms
+        input, state, status, cast(round(unixepoch(cancel_requested_at, 'subsec') * 1000) as integer) as cancel_ms
         from operations where id = ?")
         .bind(id).select_one_as::<Operation>().await?.ok_or_else(invalid)?;
     let mut state: Value = serde_json::from_str(&row.state).map_err(|_| invalid())?;
@@ -130,19 +129,23 @@ pub async fn settle(
     state["engine"]["start_pending"] = json!(false);
     state["engine"]["started_ms"] = json!(start);
     state["engine"]["finished_ms"] = json!(finished_ms);
-    let updated = tx.query("update operations set status = ?, error_code = ?, result = ?, state = ?,
-        started_at = datetime(? / 1000, 'unixepoch'), finished_at = datetime(? / 1000, 'unixepoch'),
-        cancel_requested_at = coalesce(cancel_requested_at, datetime(? / 1000, 'unixepoch')),
-        current_step = null, failed_step = null, lock_key = null, sequence = sequence + 1,
-        updated_at = datetime(? / 1000, 'unixepoch')
-        where id = ? and sequence = ? and status = 'queued' and json_extract(state, '$.engine.start_pending') = 1")
-        .bind(status).bind(error).bind(result.map(|result| result.to_string())).bind(state.to_string())
-        .bind(start).bind(finished_ms).bind(cancel).bind(finished_ms).bind(id).bind(row.sequence)
-        .statement().await?;
-    if updated.rows_affected() != 1 {
-        return Err(crate::engine::fail("engine.local_settlement_unconfirmed"));
+    if start.is_some() {
+        crate::engine::change(
+            tx,
+            id,
+            true,
+            "status = 'running', started_at = datetime(? / 1000, 'unixepoch')",
+            vec![json!(start)],
+        )
+        .await?;
     }
-    crate::firewall_notices::operation(tx, id, false, true).await
+    crate::engine::change(
+        tx, id, true,
+        "status = ?, error_code = ?, result = ?, state = ?, finished_at = datetime(? / 1000, 'unixepoch'),
+         cancel_requested_at = coalesce(cancel_requested_at, datetime(? / 1000, 'unixepoch')),
+         current_step = null, failed_step = null, lock_key = null",
+        vec![json!(status), json!(error), json!(result), state, json!(finished_ms), json!(cancel)],
+    ).await
 }
 
 #[cfg(test)]
@@ -173,7 +176,6 @@ mod tests {
                 input: input.to_string(),
                 state: state.to_string(),
                 status: "queued".into(),
-                sequence: 1,
                 cancel_ms: None,
             };
             assert_eq!(

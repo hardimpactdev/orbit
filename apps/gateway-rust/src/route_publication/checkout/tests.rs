@@ -135,7 +135,7 @@ async fn stored_secondary_checkout_uses_shared_caddy_renderer() -> laravel::Resu
         assert_eq!(container[0].vite_upstream.as_deref(), Some("10.150.1.5:5174"));
         assert_eq!(container[0].asleep_marker.as_deref(), Some("/data/caddy/orbit/hibernation/app-instance-4.asleep"));
         tx.query("update routes set transition_node_id=9 where id=6").statement().await?;
-        assert!(capture(tx, 2).await.is_err());
+        assert_eq!(capture(tx, 2).await?.len(), 1);
         Ok(())
     })
     .await
@@ -229,6 +229,64 @@ async fn public_tracking_dns_prefers_router_over_lower_id_ingress() -> laravel::
         }
         let snapshot = crate::families::core_ops::metrics_admission::role_input::snapshot_dns(tx, &[]).await?;
         assert!(snapshot["records"].as_str().unwrap().lines().any(|line| line == "host-record=secondary.test,10.44.0.9"), "{}", snapshot["records"]);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn public_app_dns_uses_router_before_separate_lower_id_ingress() -> laravel::Result<()> {
+    with_catalog(async |tx| {
+        for sql in [
+            "alter table nodes add column tld text",
+            "alter table nodes add column wireguard_public_key text",
+            "alter table clusters add column tld text",
+            "alter table routes add column failed_step text",
+            "insert into nodes (id,cluster_id,status,wireguard_ip) values (1,1,'active','10.44.0.1')",
+            "insert into node_roles values (9,'router',2,'active',1,null,null),(1,'ingress',3,'active',1,null,null)",
+            "update routes set node_id=null,cluster_id=1,publication='public',replacement_step='public-activated' where id=6",
+        ] {
+            tx.query(sql).statement().await?;
+        }
+        let snapshot = crate::route_publication::dns::snapshot(tx, &[]).await?;
+        assert!(snapshot["records"].as_str().unwrap().lines().any(|line| line == "host-record=secondary.test,10.44.0.9"), "{}", snapshot["records"]);
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn placement_change_preserves_primary_and_secondary_router_certificates()
+-> laravel::Result<()> {
+    with_catalog(async |tx| {
+        for sql in [
+            "insert into clusters values (3,'active')",
+            "insert into nodes values (10,3,'active','192.0.2.10','10.44.0.10')",
+            "insert into node_roles values (9,'router',2,'active',1,null,null),(10,'router',3,'active',3,null,null)",
+            "update routes set node_id=null,cluster_id=1,transition_cluster_id=3 where id=6",
+        ] {
+            tx.query(sql).statement().await?;
+        }
+        for (step, second, cut_over) in [
+            ("reserved",false,false), ("workload-certificate",false,false),
+            ("router-certificate",true,false), ("dns-published",true,false),
+            ("database-cutover",true,true), ("public-activated",true,true), ("cleanup",false,true),
+        ] {
+            let (primary, old_or_candidate) = if cut_over { (10,9) } else { (9,10) };
+            tx.query("update routes set cluster_id=?,transition_cluster_id=?,replacement_step=? where id=6")
+                .bind(if cut_over {3} else {1}).bind(if cut_over {1} else {3}).bind(step).statement().await?;
+            for (node, expected, staged) in [(primary,true,cut_over && step!="cleanup"),(old_or_candidate,second,!cut_over)] {
+                let sites = capture(tx,node).await?;
+                assert_eq!(sites.len(), usize::from(expected), "{step} node {node}");
+                if let Some(site) = sites.first() {
+                    assert_eq!(site.secondary,node!=primary);
+                    assert_eq!(site.scope,"route-6-router");
+                    assert_eq!(site.certificate_scope.as_deref(),staged.then_some("route-6-router-hostname-change"));
+                    assert_eq!(site.upstreams,["192.0.2.2"]);
+                }
+            }
+            let workload = capture(tx,2).await?;
+            assert_eq!(workload.len(),1);
+            assert!(!workload[0].secondary);
+        }
         Ok(())
     }).await
 }

@@ -86,7 +86,7 @@ async fn assigned(
 pub(super) async fn capture(
     tx: &mut AnyTransaction<'_>,
     route: i64,
-    node: i64,
+    node: Option<i64>,
 ) -> laravel::Result<Vec<RouteSite>> {
     let stored = tx.query(
         "select r.id,r.domain,r.sites_published,r.status,r.publication,r.replacement_step,r.node_id,

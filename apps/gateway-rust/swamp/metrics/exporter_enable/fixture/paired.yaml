@@ -61,10 +61,9 @@ jobs:
               assert leg["terminal_ms"] > 0
               if owner == "stock-php":
                   UUID(leg["run_id"])
-                  assert leg["reverb"]["operation"] == ["queued", "running", "succeeded"]
               else:
                   assert leg["run_id"].startswith("engine-")
-                  assert leg["reverb"]["operation"] == ["queued", "succeeded"]
+              assert leg["reverb"]["operation"] == ["queued", "running", "succeeded"]
               common = [
                   "peer-10.44.0.3", "peer-10.44.0.5", "peer-10.44.0.6", "mcp-peer-access",
                   "http-missing-node", "http-inactive-node", "http-unsupported-platform",

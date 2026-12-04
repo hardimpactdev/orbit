@@ -50,6 +50,18 @@ pub enum Site {
     },
 }
 
+impl Site {
+    pub fn node(&self) -> i64 {
+        match self {
+            Self::Workload { target, .. } => target.node,
+            Self::Pool { node, .. }
+            | Self::Router { node, .. }
+            | Self::Unavailable { node }
+            | Self::Ingress { node } => *node,
+        }
+    }
+}
+
 /// Project a Route with the given Router. For ordinary Routes, the caller sets
 /// both certificate gates. For a pending replacement, the stored step owns each gate.
 pub fn project(route: &AppRoute<'_>) -> Vec<Site> {

@@ -1,11 +1,11 @@
 //! Public admission for Analytics and Metrics publication changes.
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, sync::OnceLock, time::Duration};
 
 use laravel::{
     axum::{
         body::Bytes,
         extract::{FromRequest, Request},
-        http::{HeaderMap, StatusCode},
+        http::{HeaderMap, StatusCode, Uri},
         response::Response,
     },
     db::AnyTransaction,
@@ -15,7 +15,8 @@ use serde_json::json;
 
 use super::{analytics_http, metrics_http};
 use crate::{
-    activity_http::{self, error},
+    activity_http::{self, Answer, error, gateway_db},
+    credential_admission::Replay,
     engine,
     public_http::{self, CommandAudit, PublicInput},
 };
@@ -102,6 +103,7 @@ impl Action {
                 }
                 _ => "metrics.gateway_unavailable",
             };
+            let mut body = None;
             let result = tokio::time::timeout(deadline.remaining(), async {
                 let uri = request.uri().clone();
                 let mut headers = request.headers().clone();
@@ -120,65 +122,46 @@ impl Action {
                         ));
                     }
                 };
-                let input = match PublicInput::from_http(&headers, &uri, bytes) {
-                    Ok(input) => input,
+                let media = match public_http::media_type(&headers) {
+                    Ok(media) => media,
                     Err(answer) => return Ok(answer),
                 };
-                if input.bytes.is_empty()
-                    && headers
-                        .get("content-type")
-                        .is_some_and(|value| !value.as_bytes().iter().all(u8::is_ascii_whitespace))
-                {
-                    return Ok(public_http::validation_error(
-                        "body",
-                        "The request body must be a valid JSON object.",
-                    ));
-                }
-                audit.record_input(&input.fields);
+                let body = body.insert(PublicationBody {
+                    bytes,
+                    media,
+                    uri,
+                    parsed: OnceLock::new(),
+                });
                 let admission = Admission {
                     peer,
                     headers: &headers,
                     id: &id,
                     deadline,
+                    body,
                 };
                 match self {
                     Self::AnalyticsEnable(instance) => {
-                        analytics_http::prepare_enable(admission, &instance, input, &mut audit)
-                            .await
+                        analytics_http::prepare_enable(admission, &instance, &mut audit).await
                     }
                     Self::AnalyticsDisable(instance) => {
-                        analytics_http::prepare_disable(admission, &instance, input, &mut audit)
-                            .await
+                        analytics_http::prepare_disable(admission, &instance, &mut audit).await
                     }
-                    Self::MetricsEnable => {
-                        metrics_http::prepare_enable(admission, &input.bytes).await
-                    }
-                    Self::MetricsDisable => {
-                        metrics_http::prepare_disable(admission, &input.bytes).await
-                    }
+                    Self::MetricsEnable => metrics_http::prepare_enable(admission).await,
+                    Self::MetricsDisable => metrics_http::prepare_disable(admission).await,
                     Self::ExporterEnable(node) => {
-                        metrics_http::prepare_exporter(
-                            admission,
-                            true,
-                            &node,
-                            &input.bytes,
-                            &mut target,
-                        )
-                        .await
+                        metrics_http::prepare_exporter(admission, true, &node, &mut target).await
                     }
                     Self::ExporterDisable(node) => {
-                        metrics_http::prepare_exporter(
-                            admission,
-                            false,
-                            &node,
-                            &input.bytes,
-                            &mut target,
-                        )
-                        .await
+                        metrics_http::prepare_exporter(admission, false, &node, &mut target).await
                     }
                 }
             })
             .await;
+            if let Some(body) = body
+                && let Ok(input) = body.input()
+            {
+                audit.record_input(&input.fields);
+            }
             let (status, body, _) = match result {
                 Ok(Ok(answer)) => answer,
                 Ok(Err(cause)) => {
@@ -220,4 +203,45 @@ pub(super) struct Admission<'a> {
     pub headers: &'a HeaderMap,
     pub id: &'a str,
     pub deadline: Deadline,
+    body: &'a PublicationBody,
+}
+
+struct PublicationBody {
+    bytes: Bytes,
+    media: String,
+    uri: Uri,
+    parsed: OnceLock<Result<PublicInput, Answer>>,
+}
+
+impl PublicationBody {
+    fn input(&self) -> Result<&PublicInput, Answer> {
+        self.parsed
+            .get_or_init(|| PublicInput::from_media(&self.media, &self.uri, self.bytes.clone()))
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+}
+
+impl<'a> Admission<'a> {
+    /// Activity records parsed fields even on a replay. As in PHP middleware, access
+    /// and an existing start key decide the response before the Form Request can refuse it.
+    pub(super) async fn input(
+        self,
+        kind: &str,
+        target: &serde_json::Value,
+    ) -> laravel::Result<Result<(&'a PublicInput, Option<Replay>), Answer>> {
+        let replay = match public_http::operation_identity(self.headers, &self.body.bytes, target) {
+            Ok(identity) => identity,
+            Err(answer) => return Ok(Err(answer)),
+        };
+        if let Some(identity) = &replay {
+            let mut tx = gateway_db()?.begin().await?;
+            if let Some(answer) =
+                public_http::operation_replay_receipt(&mut tx, kind, identity, self.id).await?
+            {
+                return Ok(Err(answer));
+            }
+        }
+        Ok(self.body.input().map(|input| (input, replay)))
+    }
 }

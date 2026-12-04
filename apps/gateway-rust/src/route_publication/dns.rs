@@ -356,21 +356,8 @@ pub(crate) async fn snapshot(
     tx: &mut AnyTransaction<'_>,
     contributions: &[Hostname],
 ) -> laravel::Result<serde_json::Value> {
-    #[derive(laravel::db::FromRow)]
-    struct SiteNode {
-        id: i64,
-    }
-    let nodes = tx
-        .query("select id from nodes order by id")
-        .select_as::<SiteNode>()
-        .await?;
-    let mut projected = Vec::new();
-    for node in nodes {
-        projected.extend(super::catalog_routes::capture(tx, node.id).await?);
-    }
-    // PHP emits a tracking Route's primary Router, its Ingress, then its secondary Routers.
-    // hostRecord takes the first equally ranked site for each domain.
-    projected.sort_by_key(|site| (site.secondary, site.analytics_upstream.is_none()));
+    // hostRecord takes the first equally ranked site in the Route projector's order.
+    let projected = super::catalog_routes::capture_scope(tx, None).await?;
     let sites: Vec<_> = projected
         .iter()
         .map(|site| Site {

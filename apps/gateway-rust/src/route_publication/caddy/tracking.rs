@@ -28,7 +28,7 @@ pub struct TrackingRoute<'a> {
 }
 
 impl TrackingRoute<'_> {
-    pub fn sites_on(&self, node: i64) -> Vec<RouteSite> {
+    pub fn sites_on(&self, node: Option<i64>) -> Vec<RouteSite> {
         let Some(upstream) = self.analytics_upstream else {
             return Vec::new();
         };
@@ -41,7 +41,7 @@ impl TrackingRoute<'_> {
             let shared = self
                 .ingress
                 .is_some_and(|ingress| ingress.node == router.node);
-            if router.node == node {
+            if node.is_none_or(|id| id == router.node) {
                 let mut site = self.proxy(router, upstream);
                 if shared {
                     site.scope = format!("route-{}-ingress", self.id);
@@ -55,9 +55,13 @@ impl TrackingRoute<'_> {
                 }
                 sites.push(site);
             }
-            if !shared && self.ingress.is_some_and(|ingress| ingress.node == node) {
+            if !shared
+                && let Some(ingress) = self
+                    .ingress
+                    .filter(|ingress| node.is_none_or(|id| id == ingress.node))
+            {
                 sites.push(RouteSite {
-                    node_id: node,
+                    node_id: ingress.node,
                     scope: format!("route-{}-ingress", self.id),
                     domain: self.domain.to_owned(),
                     public_listener: true,
@@ -68,9 +72,17 @@ impl TrackingRoute<'_> {
                 });
             }
         }
-        if sites.iter().all(|site| site.public_listener)
-            && let Some(router) = self.secondary.iter().find(|router| router.node == node)
+        for router in self
+            .secondary
+            .iter()
+            .filter(|router| node.is_none_or(|id| id == router.node))
         {
+            if sites
+                .iter()
+                .any(|site| site.node_id == router.node && !site.public_listener)
+            {
+                continue;
+            }
             let mut site = self.proxy(router, upstream);
             site.secondary = true;
             sites.push(site);
@@ -118,24 +130,24 @@ mod tests {
             ingress: Some(&ingress),
             secondary: &old,
         };
-        let primary = tracking.sites_on(1);
+        let primary = tracking.sites_on(Some(1));
         assert_eq!(primary[0].scope, "route-58-router");
         assert_eq!(
             primary[0].analytics_trusted_proxies,
             ["192.168.10.2", "10.44.0.2"]
         );
-        let edge = tracking.sites_on(2);
+        let edge = tracking.sites_on(Some(2));
         assert!(edge[0].public_listener);
         assert!(edge[0].upstream_system_roots);
         assert!(edge[0].preserve_forwarded_identity);
         assert_eq!(edge[0].upstreams, ["192.168.10.1"]);
-        let previous = tracking.sites_on(3);
+        let previous = tracking.sites_on(Some(3));
         assert!(!previous[0].public_listener);
         assert!(previous[0].analytics_trusted_proxies.is_empty());
 
         let shared = TrackingIngress { node: 1, ..ingress };
         tracking.ingress = Some(&shared);
-        let edge = tracking.sites_on(1);
+        let edge = tracking.sites_on(Some(1));
         assert_eq!(edge.len(), 1);
         assert_eq!(edge[0].scope, "route-58-ingress");
         assert!(edge[0].public_listener);
@@ -144,7 +156,7 @@ mod tests {
             Some("10.44.0.4:8000")
         );
         tracking.retiring = true;
-        assert!(tracking.sites_on(1).is_empty());
-        assert!(tracking.sites_on(3).is_empty());
+        assert!(tracking.sites_on(Some(1)).is_empty());
+        assert!(tracking.sites_on(Some(3)).is_empty());
     }
 }

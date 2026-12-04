@@ -111,7 +111,17 @@ function dnsDigests(): array
     return [hash('sha256', $records), hash('sha256', $catalog)];
 }
 
-function observeEvents(string $base, int $operation, array $requests): array
+function awaitTerminal(Operation $operation): void
+{
+    $deadline = hrtime(true) + 220_000_000_000;
+    while (! $operation->status->terminal() && hrtime(true) < $deadline) {
+        app()->call([new ReconcileSwampOperations, 'handle']);
+        usleep(650_000);
+        $operation->refresh();
+    }
+}
+
+function observeEvents(string $base, int $operation, int $bodylessOperation, array $requests): array
 {
     $deadline = microtime(true) + 10;
     $read = static function () use ($base): array {
@@ -139,6 +149,9 @@ function observeEvents(string $base, int $operation, array $requests): array
         $data = $frame['payload']['data'];
         requireObservation($frame['payload']['type'] === $event, 'reverb-envelope');
         if (str_starts_with($event, 'operation.')) {
+            if ($data['id'] === $bodylessOperation) {
+                continue;
+            }
             requireObservation($data['kind'] === 'analytics.enable' && $data['id'] === $operation
                 && $data['sequence'] >= ($sequences[$channel] ?? 0), 'reverb-operation-order');
             $sequences[$channel] = $data['sequence'];
@@ -373,12 +386,7 @@ try {
         requireObservation(str_contains($ingress, sprintf('family-ingress ["POST","/api/v1/%s","%s",202]', $routePath, $address)),
             'rust-listener-admission');
     }
-    $deadline = hrtime(true) + 220_000_000_000;
-    while (! $operation->status->terminal() && hrtime(true) < $deadline) {
-        $app->call([new ReconcileSwampOperations, 'handle']);
-        usleep(650_000);
-        $operation->refresh();
-    }
+    awaitTerminal($operation);
     if ($operation->status->value === 'failed' && preg_match('/\A[a-z][a-z0-9._-]{0,80}\z/', $operation->error_code ?? '')) {
         fwrite(STDERR, 'analytics fixture: '.$operation->error_code.PHP_EOL);
     }
@@ -408,6 +416,15 @@ try {
     requireObservation($search->ok() && Operation::query()->where('kind', 'analytics.enable')->count() === 1, 'mcp-search-replay');
     $record('mcp-search-replay', $count);
     requireObservation(analyticsActivities()->latest('id')->first()?->status === 'succeeded', 'mcp-search-replay-accepted');
+    // MCP replays the original JSON object. A fresh request with zero JSON bytes gets its own receipt.
+    $count = analyticsActivities()->count();
+    $empty = gatewayClient($base)->withBody('', 'application/json')->send('POST', 'https://gateway.orbit/api/v1/'.$routePath);
+    $emptyId = $empty->json('data.id');
+    requireObservation($empty->accepted() && is_int($emptyId) && $emptyId !== $id, 'empty-json-admission');
+    $record('empty-json-start', $count, $empty->header('X-Orbit-Request-Id'));
+    $bodyless = Operation::query()->findOrFail($emptyId);
+    awaitTerminal($bodyless);
+    requireObservation($bodyless->status->value === 'succeeded', 'empty-json-terminal');
     if ($owner === 'rust') {
         $count = analyticsActivities()->count();
         $traceBefore = (string) file_get_contents("$base/rust-listener.log");
@@ -419,7 +436,7 @@ try {
         requireObservation(is_file("$base/switched-back"), 'gateway-reloaded-with-php-admission');
         $switchback = gateway($routePath, 'POST', [], $key);
         requireObservation($switchback->status() === 202 && $switchback->json('data.id') === $id
-            && Operation::query()->where('kind', 'analytics.enable')->count() === 1, 'php-switchback');
+            && Operation::query()->where('kind', 'analytics.enable')->count() === 2, 'php-switchback');
         $record('switchback', $count, $switchback->header('X-Orbit-Request-Id'));
         requireObservation($traceBefore === (string) file_get_contents("$base/rust-listener.log")
             && file_exists((string) getenv('ORBIT_RUST_SOCKET')), 'php-switchback-bypasses-running-listener');
@@ -430,7 +447,7 @@ try {
         requireObservation(preg_match('/^analytics-dns-parity (\[[^\r\n]+\])$/m', $log, $match) === 1
             && json_decode($match[1], true, flags: JSON_THROW_ON_ERROR) === $dns, 'live-dns-byte-parity');
     }
-    $reverb = observeEvents($base, $id, $requests);
+    $reverb = observeEvents($base, $id, $emptyId, $requests);
     $placement = Route::query()->where('domain', 'analytics.shop.fixture.test')->sole();
     requireObservation($placement->status->value === 'active' && $placement->publication->value === 'private'
         && $placement->analyticsTracking?->instance_id === $instance->id, 'private-placement');

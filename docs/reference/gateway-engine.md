@@ -27,7 +27,7 @@ Set `ORBIT_RUST_METRICS_EXPORTER_PREFERENCE=1` on PHP to enable the candidate. S
 
 PHP writes and reads back the preference and admits a queued Operation in one transaction. It freezes the pre-start deadline, binds the Rust owner and returns the queued 202 snapshot. The binding has zero engine steps. PHP publishes the start after commit and reconciles a lost start with the same JetStream message ID. Cancellation and expiry wake the worker through a separate deadline event.
 
-The worker settles the stored readback. A cancel recorded before the deadline wins. At or after the deadline, an unsettled start times out. An early deadline wake leaves the start pending. Rust records the terminal state, next sequence and both private-channel notices in one transaction. The PHP subscriber acknowledges the delivery after the worker confirms it.
+The worker settles the stored readback. A cancel recorded before the deadline wins. At or after the deadline, an unsettled start times out. An early deadline wake leaves the start pending. On success, Rust records the running and succeeded transitions in one transaction. Each gets its own sequence and private-channel notices. The PHP subscriber acknowledges the delivery after the worker confirms it.
 
 ## Read-only macOS enrollment candidate
 
@@ -927,9 +927,11 @@ With the `analytics` family enabled, the public instance Analytics enable route 
 
 The Rust private DNS renderer reads Node, role and Route facts through the publication transaction and accepts the current or prospective fleet sites from admission. It renders the dnsmasq records and requester catalog together. The private worker supplies extension hostnames from the Gateway registry before admission opens its writer transaction.
 
-Analytics and Metrics enable, disable and exporter requests share the PHP relay's admission deadline. The PHP relay refuses multipart bodies before forwarding them. The listener starts Activity before reading the body and rejects an empty body with a declared content type. For a bodyless write, the relay preserves the absence of a client content type even when Caddy supplies a FastCGI form default. It reads Caddy contributions for up to eight Nodes concurrently. The private worker checks the same cutoff before committing an Operation.
+Analytics and Metrics enable, disable and exporter requests share the PHP relay's admission deadline. The PHP relay refuses multipart bodies before forwarding them. The listener starts Activity before reading the body and checks an authorized caller’s idempotency key before reporting body validation errors. Analytics enable accepts an empty JSON body and uses its default settings. For a bodyless write, the relay preserves the absence of a client content type even when Caddy supplies a FastCGI form default.
 
-A public tracking host with separate Router and Ingress Nodes answers private DNS with the Router address. During a domain change, the pending replacement enters the Caddy catalog after its workload certificate checkpoint. Its Router site enters after the Router certificate checkpoint. If a Metrics enable exhausts its vault copy retries before starting, the worker releases its publication holds and marks the assignment failed at `converge:operation`.
+The listener reads Caddy contributions for up to eight Nodes concurrently. The private worker checks the same cutoff before committing an Operation. Metrics enable returns the committed receipt while the worker publishes the durable pending start to NATS.
+
+For public app and tracking Routes with separate Router and Ingress proxy sites, private DNS uses the Router address. During a placement change, the candidate Router serves its staged certificate after the Router certificate checkpoint. After database cutover, the old Router keeps its live certificate until cleanup. During a domain change, the pending replacement enters the Caddy catalog after its workload certificate checkpoint. Its Router site enters after the Router certificate checkpoint. If a Metrics enable exhausts its vault copy retries before starting, the worker releases its publication holds and marks the assignment failed at `converge:operation`.
 
 With direct Rust broadcasting enabled, Rust stages `route.created` on Route reservation and `route.updated` on target-set admission. The withdrawal worker snapshots `route.deleted` before deleting the row. The shared outbox publishes these snapshots after the transaction commits.
 

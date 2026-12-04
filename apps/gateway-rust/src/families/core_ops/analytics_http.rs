@@ -238,38 +238,21 @@ async fn resolve_instance_caller(
 pub(super) async fn prepare_enable(
     admission: Admission<'_>,
     selector: &str,
-    input: PublicInput,
     audit: &mut CommandAudit,
 ) -> laravel::Result<Answer> {
-    let Admission {
-        peer,
-        headers,
-        id: request_id,
-        deadline,
-    } = admission;
+    let (peer, request_id, deadline) = (admission.peer, admission.id, admission.deadline);
     let (caller, target) = match resolve_instance_caller(peer, selector, audit).await? {
         Ok(pair) => pair,
         Err(answer) => return Ok(answer),
     };
     let instance = target.id;
-    let db = gateway_db()?;
-    let replay = match public_http::operation_identity(
-        headers,
-        &input.bytes,
-        &json!({"instance":target.id}),
-    ) {
-        Ok(identity) => identity,
+    let (input, replay) = match admission
+        .input("analytics.enable", &json!({"instance":instance}))
+        .await?
+    {
+        Ok(input) => input,
         Err(answer) => return Ok(answer),
     };
-    if let Some(identity) = &replay {
-        let mut tx = db.begin().await?;
-        if let Some(answer) =
-            public_http::operation_replay_receipt(&mut tx, "analytics.enable", identity, request_id)
-                .await?
-        {
-            return Ok(answer);
-        }
-    }
     let input =
         match super::analytics_admission::input::enable(&input.bytes, Some(&input.fields["goals"]))
         {
@@ -334,42 +317,21 @@ pub(super) async fn disable(
 pub(super) async fn prepare_disable(
     admission: Admission<'_>,
     selector: &str,
-    input: PublicInput,
     audit: &mut CommandAudit,
 ) -> laravel::Result<Answer> {
-    let Admission {
-        peer,
-        headers,
-        id: request_id,
-        deadline,
-    } = admission;
+    let (peer, request_id, deadline) = (admission.peer, admission.id, admission.deadline);
     let (caller, target) = match resolve_instance_caller(peer, selector, audit).await? {
         Ok(pair) => pair,
         Err(answer) => return Ok(answer),
     };
     let instance = target.id;
-    let db = gateway_db()?;
-    let replay = match public_http::operation_identity(
-        headers,
-        &input.bytes,
-        &json!({"instance":target.id}),
-    ) {
-        Ok(identity) => identity,
+    let (_, replay) = match admission
+        .input("analytics.disable", &json!({"instance":instance}))
+        .await?
+    {
+        Ok(input) => input,
         Err(answer) => return Ok(answer),
     };
-    if let Some(identity) = &replay {
-        let mut tx = db.begin().await?;
-        if let Some(answer) = public_http::operation_replay_receipt(
-            &mut tx,
-            "analytics.disable",
-            identity,
-            request_id,
-        )
-        .await?
-        {
-            return Ok(answer);
-        }
-    }
     let unavailable = || {
         error(
             StatusCode::SERVICE_UNAVAILABLE,

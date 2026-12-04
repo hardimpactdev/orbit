@@ -613,8 +613,8 @@ pub(crate) async fn commit(
     let answer = public_http::operation_receipt(&mut tx, id, request_id).await?;
     deadline.commit(tx).await?;
     drop(_writer);
-    if signed && engine::publish_start(id).await.is_err() {
-        tracing::warn!(operation = id, "Analytics enable start remains pending");
+    if signed {
+        engine::dispatch_start(id);
     }
     Ok(answer)
 }

@@ -473,11 +473,23 @@ pub async fn publish_start(id: i64) -> laravel::Result<()> {
     crate::worker_rpc::BusRequest::Start { operation: id }
         .execute()
         .await?;
+    if fault("slow-start-ack") {
+        tokio::time::sleep(Duration::from_secs(16)).await;
+    }
     if fault("start-ack-lost") {
         // Published and stored, but the caller cannot know it.
         return Err(fail("fault: start event acknowledgment lost"));
     }
     Ok(())
+}
+
+/// The admission transaction already persisted the pending start for reconciliation.
+pub(crate) fn dispatch_start(id: i64) {
+    laravel::task::spawn(async move {
+        if let Err(error) = publish_start(id).await {
+            tracing::warn!(operation = id, %error, "Operation start remains pending");
+        }
+    });
 }
 
 /// The first write of a transaction: the Operation's row, as PHP's `lockForUpdate`. SQLite has one writer, so taking it before

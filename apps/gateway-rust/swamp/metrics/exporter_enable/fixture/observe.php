@@ -59,7 +59,7 @@ function exporterActivities(): Builder
     return DB::table('activity_log')->where('command', 'metrics:exporter:enable');
 }
 
-function observeEvents(string $base, int $operation, array $requests, string $owner): array
+function observeEvents(string $base, int $operation, array $requests): array
 {
     $deadline = microtime(true) + 12;
     $read = static function () use ($base): array {
@@ -108,7 +108,7 @@ function observeEvents(string $base, int $operation, array $requests, string $ow
             }
         }
     }
-    $expected = $owner === 'stock-php' ? ['queued', 'running', 'succeeded'] : ['queued', 'succeeded'];
+    $expected = ['queued', 'running', 'succeeded'];
     requireObservation(($lifecycle["private-orbit:$operation"] ?? []) === $expected, 'reverb-operation-terminal');
     foreach ($requests as $label => $_) {
         requireObservation(array_column($activities[$label] ?? [], 0) === ['activity.created', 'activity.updated'],
@@ -361,7 +361,7 @@ try {
             && file_exists((string) getenv('ORBIT_RUST_SOCKET')), 'php-switchback-bypasses-running-listener');
     }
 
-    $reverb = observeEvents($base, $id, $requests, $owner);
+    $reverb = observeEvents($base, $id, $requests);
     requireObservation(! str_contains((string) file_get_contents("$base/reverb-events.jsonl"), 'metrics-exporter-enable-redaction-marker'), 'public-redaction');
 
     echo json_encode([

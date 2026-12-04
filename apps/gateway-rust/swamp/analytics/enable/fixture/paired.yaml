@@ -62,7 +62,7 @@ jobs:
               UUID(leg["run_id"])
               assert leg["engine_steps"] == 0
               common = ["peer-10.44.0.3", "peer-10.44.0.5", "peer-10.44.0.6", "mcp-peer-access",
-                        "http-invalid", "http-invalid-secret", "mcp-invalid", "http-start", "http-replay", "mcp-replay", "mcp-search-replay"]
+                        "http-invalid", "http-invalid-secret", "mcp-invalid", "http-start", "http-replay", "mcp-replay", "mcp-search-replay", "empty-json-start"]
               comparable.append((leg["result"], leg["tracking_script_sha256"], leg["dns"], leg["reverb"]["operation"],
                                  [leg["reverb"]["activity"][label] for label in common]))
           assert all(result == comparable[0] for result in comparable)

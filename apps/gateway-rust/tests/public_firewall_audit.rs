@@ -807,6 +807,47 @@ async fn a_bodyless_delete_with_an_empty_fpm_media_type_reaches_peer_validation(
 }
 
 #[tokio::test]
+async fn empty_json_analytics_enable_reaches_instance_resolution() {
+    let mut gateway = Gateway::start().await;
+    sqlx::query("CREATE TABLE instances (id INTEGER, node_id INTEGER, source_layout TEXT, branch_override TEXT)")
+        .execute(&mut gateway.db).await.unwrap();
+    let mut client = gateway
+        .request("/api/v1/instances/99/analytics", "127.0.0.1", 0)
+        .await;
+    let mut response = String::new();
+    client.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 404 "), "{response}");
+}
+
+#[tokio::test]
+async fn publication_checks_retry_conflicts_before_json_shape() {
+    let mut gateway = Gateway::start().await;
+    sqlx::raw_sql("CREATE TABLE node_roles (node_id INTEGER, role TEXT, status TEXT);
+        INSERT INTO node_roles VALUES (1,'gateway','active');
+        ALTER TABLE operations ADD COLUMN idempotency_key TEXT;
+        ALTER TABLE operations ADD COLUMN idempotency_fingerprint TEXT;
+        CREATE TABLE operation_idempotency_aliases (operation_id INTEGER, kind TEXT, key TEXT, fingerprint TEXT);
+        INSERT INTO operations (kind,idempotency_key,idempotency_fingerprint) VALUES ('metrics.enable','prior','original');")
+        .execute(&mut gateway.db).await.unwrap();
+    for (key, status, code) in [
+        ("prior", 409, "operation.idempotency_conflict"),
+        ("fresh", 422, "validation.failed"),
+    ] {
+        let mut client = gateway.connect().await;
+        let request = format!(
+            "POST /api/v1/metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 3\r\nIdempotency-Key: {key}\r\nX-Orbit-Ingress-Peer: 127.0.0.1\r\nConnection: close\r\n\r\n[1]"
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")) && response.contains(code),
+            "{response}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn analytics_and_metrics_refuse_multipart_before_admission() {
     let mut gateway = Gateway::start().await;
     sqlx::raw_sql(
@@ -839,7 +880,6 @@ async fn analytics_and_metrics_refuse_multipart_before_admission() {
                 11,
                 422,
             ),
-            ("application/json", "", 0, 422),
             ("application/json", "{", 1, 422),
             ("application/json", "", 3 * 1024 * 1024, 413),
         ] {

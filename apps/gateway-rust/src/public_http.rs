@@ -75,7 +75,11 @@ pub struct PublicInput {
 
 impl PublicInput {
     pub fn from_http(headers: &HeaderMap, uri: &Uri, bytes: Bytes) -> Result<Self, Answer> {
-        let mut fields = parse_body(headers, &bytes)?;
+        Self::from_media(&media_type(headers)?, uri, bytes)
+    }
+
+    pub(crate) fn from_media(media: &str, uri: &Uri, bytes: Bytes) -> Result<Self, Answer> {
+        let mut fields = parse_fields(media, &bytes)?;
         if let Value::Object(query) =
             crate::read_audit::query_values(uri.query()).map_err(|reason| {
                 error(
@@ -98,15 +102,8 @@ impl PublicInput {
 
 /// Parse the formats the public Gateway can forward losslessly. PHP may consume
 /// multipart bytes before forwarding, so even an empty multipart body is refused.
-pub(crate) fn parse_body(headers: &HeaderMap, bytes: &[u8]) -> Result<Map<String, Value>, Answer> {
-    let invalid = |message: &str| {
-        error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "validation.failed",
-            "The request data is invalid.",
-            json!({"body": [message]}),
-        )
-    };
+pub(crate) fn media_type(headers: &HeaderMap) -> Result<String, Answer> {
+    let invalid = |message: &str| validation_error("body", message);
     let mut types = headers.get_all("content-type").iter();
     let media = types
         .next()
@@ -122,6 +119,15 @@ pub(crate) fn parse_body(headers: &HeaderMap, bytes: &[u8]) -> Result<Map<String
     if types.next().is_some() || media.starts_with("multipart/") {
         return Err(invalid("The request content type is unsupported."));
     }
+    Ok(media)
+}
+
+pub(crate) fn parse_body(headers: &HeaderMap, bytes: &[u8]) -> Result<Map<String, Value>, Answer> {
+    parse_fields(&media_type(headers)?, bytes)
+}
+
+fn parse_fields(media: &str, bytes: &[u8]) -> Result<Map<String, Value>, Answer> {
+    let invalid = |message: &str| validation_error("body", message);
     if bytes.is_empty() {
         return Ok(Map::new());
     }

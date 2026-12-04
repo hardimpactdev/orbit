@@ -157,7 +157,8 @@ PYTHON
         export ORBIT_RUST_DIRECT_BROADCAST=true
         export ORBIT_RUST_BROADCAST_PROJECTOR="$bundle/extension-provider.php" ORBIT_RUST_BROADCAST_PHP="$ORBIT_RUST_CADDY_PHP"
     fi
-    as_orbit env SPIKE_TRACE_FAMILY_INGRESS=1 "$bundle/worker" engine:worker >"$base/rust.log" 2>&1 &
+    # Hold the start acknowledgement beyond the relay deadline after JetStream accepts it.
+    as_orbit env SPIKE_FAULT=slow-start-ack SPIKE_TRACE_FAMILY_INGRESS=1 "$bundle/worker" engine:worker >"$base/rust.log" 2>&1 &
     timeout 15 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .2; done'
     as_orbit curl --noproxy '*' -fsS --unix-socket "$ORBIT_RUST_ENGINE_SOCKET" http://127.0.0.1/engine/local-plans \
         | python3 -c 'import json,sys; assert {"metrics.enable.r1", "metrics.disable.r1"}.issubset(json.load(sys.stdin)["plans"])' >"$base/plans.log"

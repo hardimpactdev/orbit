@@ -448,8 +448,8 @@ pub(crate) async fn commit(
     request.deadline.commit(tx).await?;
     drop(writer);
 
-    if local && let Err(error) = engine::publish_start(id).await {
-        tracing::warn!(operation = id, %error, "Metrics exporter start remains pending");
+    if local {
+        engine::dispatch_start(id);
     }
 
     Ok(answer)

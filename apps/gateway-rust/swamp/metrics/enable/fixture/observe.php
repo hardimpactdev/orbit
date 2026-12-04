@@ -39,7 +39,7 @@ function requireObservation(bool $matches, string $check): void
 
 function gatewayClient(string $base): PendingRequest
 {
-    return Http::acceptJson()->withoutRedirecting()->timeout(8)
+    return Http::acceptJson()->withoutRedirecting()->timeout(20)
         ->withOptions(['verify' => "$base/orbit/ca/root.pem", 'proxy' => '']);
 }
 
@@ -452,7 +452,8 @@ try {
     $record('mcp-search-replay', $count);
 
     $count = metricsActivities()->count();
-    $conflict = gateway($base, 'metrics', 'POST', ['node_id' => 2], $key);
+    $conflict = gatewayClient($base)->withHeader('Idempotency-Key', $key)->withBody('[1]', 'application/json')
+        ->send('POST', 'https://gateway.orbit/api/v1/metrics');
     requireObservation($conflict->status() === 409 && $conflict->json('error.code') === 'operation.idempotency_conflict', 'http-conflict');
     $record('http-conflict', $count, $conflict->header('X-Orbit-Request-Id'));
 

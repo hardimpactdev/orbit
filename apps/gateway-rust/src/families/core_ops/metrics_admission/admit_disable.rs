@@ -279,8 +279,8 @@ pub(crate) async fn commit(
     let answer = public_http::operation_receipt(&mut tx, id, request_id).await?;
     deadline.commit(tx).await?;
     drop(writer);
-    if receipt_owned && let Err(error) = engine::publish_start(id).await {
-        tracing::warn!(operation = id, %error, "Metrics disable start remains pending");
+    if receipt_owned {
+        engine::dispatch_start(id);
     }
     Ok(answer)
 }

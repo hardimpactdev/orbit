@@ -73,16 +73,8 @@ async fn validate_enable_node_id(bytes: &[u8]) -> laravel::Result<Result<i64, An
     Ok(Ok(node_id))
 }
 
-pub(super) async fn prepare_enable(
-    admission: Admission<'_>,
-    bytes: &[u8],
-) -> laravel::Result<Answer> {
-    let Admission {
-        peer,
-        headers,
-        id: request_id,
-        deadline,
-    } = admission;
+pub(super) async fn prepare_enable(admission: Admission<'_>) -> laravel::Result<Answer> {
+    let (peer, request_id, deadline) = (admission.peer, admission.id, admission.deadline);
     let consumer = match activity_http::active_peer(peer).await? {
         Ok(consumer) => consumer,
         Err(answer) => return Ok(answer),
@@ -90,20 +82,11 @@ pub(super) async fn prepare_enable(
     if let Some(answer) = activity_http::gateway_access(&consumer).await? {
         return Ok(answer);
     }
-    let replay = match public_http::operation_identity(headers, bytes, &json!([])) {
-        Ok(identity) => identity,
+    let (input, replay) = match admission.input(admit_enable::KIND, &json!([])).await? {
+        Ok(input) => input,
         Err(answer) => return Ok(answer),
     };
-    if let Some(identity) = &replay {
-        let mut tx = gateway_db()?.begin().await?;
-        if let Some(answer) =
-            public_http::operation_replay_receipt(&mut tx, admit_enable::KIND, identity, request_id)
-                .await?
-        {
-            return Ok(answer);
-        }
-    }
-    let node_id = match validate_enable_node_id(bytes).await? {
+    let node_id = match validate_enable_node_id(&input.bytes).await? {
         Ok(node_id) => node_id,
         Err(answer) => return Ok(answer),
     };
@@ -199,16 +182,8 @@ fn validate_disable_body(bytes: &[u8]) -> Result<(bool, bool), Answer> {
     Ok((force, purge_data))
 }
 
-pub(super) async fn prepare_disable(
-    admission: Admission<'_>,
-    bytes: &[u8],
-) -> laravel::Result<Answer> {
-    let Admission {
-        peer,
-        headers,
-        id: request_id,
-        deadline,
-    } = admission;
+pub(super) async fn prepare_disable(admission: Admission<'_>) -> laravel::Result<Answer> {
+    let (peer, request_id, deadline) = (admission.peer, admission.id, admission.deadline);
     let consumer = match activity_http::active_peer(peer).await? {
         Ok(consumer) => consumer,
         Err(answer) => return Ok(answer),
@@ -216,24 +191,11 @@ pub(super) async fn prepare_disable(
     if let Some(answer) = activity_http::gateway_access(&consumer).await? {
         return Ok(answer);
     }
-    let replay = match public_http::operation_identity(headers, bytes, &json!([])) {
-        Ok(identity) => identity,
+    let (input, replay) = match admission.input(admit_disable::KIND, &json!([])).await? {
+        Ok(input) => input,
         Err(answer) => return Ok(answer),
     };
-    if let Some(identity) = &replay {
-        let mut tx = gateway_db()?.begin().await?;
-        if let Some(answer) = public_http::operation_replay_receipt(
-            &mut tx,
-            admit_disable::KIND,
-            identity,
-            request_id,
-        )
-        .await?
-        {
-            return Ok(answer);
-        }
-    }
-    let (force, purge_data) = match validate_disable_body(bytes) {
+    let (force, purge_data) = match validate_disable_body(&input.bytes) {
         Ok(pair) => pair,
         Err(answer) => return Ok(answer),
     };
@@ -297,15 +259,9 @@ pub(super) async fn prepare_exporter(
     admission: Admission<'_>,
     enabled: bool,
     selector: &str,
-    bytes: &[u8],
     target_node: &mut Option<i64>,
 ) -> laravel::Result<Answer> {
-    let Admission {
-        peer,
-        headers,
-        id: request_id,
-        deadline,
-    } = admission;
+    let (peer, request_id, deadline) = (admission.peer, admission.id, admission.deadline);
     let consumer = match activity_http::active_peer(peer).await? {
         Ok(consumer) => consumer,
         Err(answer) => return Ok(answer),
@@ -336,23 +292,15 @@ pub(super) async fn prepare_exporter(
     if let Some(answer) = activity_http::gateway_access(&consumer).await? {
         return Ok(answer);
     }
-    let replay = match public_http::operation_identity(headers, bytes, &json!({"node": node.id})) {
-        Ok(identity) => identity,
-        Err(answer) => return Ok(answer),
-    };
     let kind = if enabled {
         admit_exporter::ENABLE_KIND
     } else {
         admit_exporter::DISABLE_KIND
     };
-    if let Some(identity) = &replay {
-        let mut tx = db.begin().await?;
-        if let Some(answer) =
-            public_http::operation_replay_receipt(&mut tx, kind, identity, request_id).await?
-        {
-            return Ok(answer);
-        }
-    }
+    let (_, replay) = match admission.input(kind, &json!({"node":node.id})).await? {
+        Ok(input) => input,
+        Err(answer) => return Ok(answer),
+    };
     {
         let mut tx = db.begin().await?;
         if let Some(denied) = admit_exporter::check_eligibility(&mut tx, &node, enabled).await? {
