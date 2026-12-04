@@ -240,7 +240,7 @@ function connRemovalCall(int $id, array $body, string $key = 'fixture-remove'): 
 function connRemovalRead(Operation $operation): TestResponse
 {
     return test()->withServerVariables(['REMOTE_ADDR' => test()->phone->wireguard_ip])
-        ->getJson('/api/v1/conn/operations/'.$operation->id);
+        ->getJson('/api/v1/operations/'.$operation->id);
 }
 
 function connRemovalDuringPreflight(bool $conn, Closure $change): void
@@ -778,12 +778,19 @@ it('keeps a migrated Instances retired Git fact in the result after deletion', f
     expect($instance->fresh())->toBeNull();
 });
 
-it('does not expose another callers destroy Operation', function (): void {
+it('shows another callers destroy Operation only to a Node with access to its Node', function (): void {
     $instance = connRemovalClone();
     $response = connRemovalCall($instance->id, ['acknowledge_unsaved' => true])->assertAccepted();
     $operation = Operation::query()->findOrFail($response->json('data.id'));
     $operation->update(['triggered_by' => 'node:'.$this->node->id]);
-    connRemovalRead($operation)->assertNotFound();
+    connRemovalRead($operation)->assertOk();
+
+    connAccessOnlyElsewhere($this->phone);
+    connRemovalRead($operation)->assertForbidden()->assertJsonPath('error.code', 'node_access.required');
+    // The Node that started the removal follows it with access to any Node, and never cancels it.
+    $operation->update(['triggered_by' => 'node:'.$this->phone->id]);
+    connRemovalRead($operation)->assertOk();
+    expect(connCancelCall($operation)->status())->toBe(403);
 });
 
 it('requires a key and a strict JSON acknowledgement', function (): void {
@@ -1394,10 +1401,18 @@ function connCancelCreate(string $status = 'running', string $mode = 'free', ?No
     return [$instance, $create->refresh(), $route];
 }
 
+/** The Node keeps access to a Node other than the one that serves the Instances here. */
+function connAccessOnlyElsewhere(Node $caller): void
+{
+    $elsewhere = Node::query()->where('name', 'elsewhere')->first() ?? Node::withoutEvents(fn (): Node => Node::query()->create(['name' => 'elsewhere',
+        'status' => 'active', 'platform' => 'linux', 'wireguard_ip' => '10.44.0.88', 'public_ssh_host' => '10.44.0.88', 'user' => 'orbit']));
+    $caller->accessibleNodes()->sync([$elsewhere->id]);
+}
+
 function connCancelCall(Operation $operation, ?Node $caller = null): TestResponse
 {
     // The body Conn sends: an empty JSON object.
-    return test()->withServerVariables(['REMOTE_ADDR' => ($caller ?? test()->phone)->wireguard_ip])->call('POST', "/api/v1/conn/operations/{$operation->id}/cancel",
+    return test()->withServerVariables(['REMOTE_ADDR' => ($caller ?? test()->phone)->wireguard_ip])->call('POST', "/api/v1/operations/{$operation->id}/cancel",
         [], [], [], ['CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => 'application/json'], '{}');
 }
 
@@ -1407,7 +1422,7 @@ function connSwampCancels(): array
     return array_values(array_filter(array_column(test()->socket->messages, 'type'), static fn (string $type): bool => $type === 'workflow.cancel'));
 }
 
-describe('the Conn cancel', function (): void {
+describe('the core cancel for a Conn requester', function (): void {
     it('forwards a native cancellation recorded by the Rust listener', function (): void {
         $this->socket->confirmCancellation = true;
         [, $create] = connCancelCreate();
@@ -1475,14 +1490,15 @@ describe('the Conn cancel', function (): void {
         'running, its cancel requested: Swamp is asked again' => ['running', ['workflow.cancel', 'workflow.cancel']],
     ]);
 
-    it('answers 404 for another Node\'s create and leaves it running', function (): void {
+    it('refuses a Node with no access to another Node\'s create, and leaves it running', function (): void {
         $tablet = Node::withoutEvents(fn (): Node => Node::query()->create([
             'name' => 'tablet', 'status' => 'active', 'platform' => 'linux', 'wireguard_ip' => '10.44.0.78', 'public_ssh_host' => '10.44.0.78', 'user' => 'orbit',
         ]));
         $tablet->accessibleNodes()->attach($this->node->id);
         [, $create] = connCancelCreate(caller: $tablet);
 
-        connCancelCall($create)->assertNotFound();
+        connAccessOnlyElsewhere($this->phone);
+        connCancelCall($create)->assertForbidden()->assertJsonPath('error.code', 'node_access.required');
 
         expect($create->refresh()->cancel_requested_at)->toBeNull()->and(connSwampCancels())->toBe([]);
     });
@@ -1504,7 +1520,7 @@ describe('the Conn cancel', function (): void {
             ->and($completion->refresh()->lock_key)->toBeNull();
     })->with(['started the completion' => ['completion'], 'created the clone' => ['create']]);
 
-    it('records the cancel of a running completion and asks Swamp; another Node gets 404', function (): void {
+    it('records the cancel of a running completion and asks Swamp; a Node with no access to its Node gets 403', function (): void {
         [, $completion] = connCompletingClone();
         $completion->update(['triggered_by' => 'node:'.$this->phone->id]);
         $tablet = Node::withoutEvents(fn (): Node => Node::query()->create([
@@ -1512,25 +1528,28 @@ describe('the Conn cancel', function (): void {
         ]));
         $tablet->accessibleNodes()->attach($this->node->id);
 
-        connCancelCall($completion, $tablet)->assertNotFound();
+        connAccessOnlyElsewhere($tablet);
+        connCancelCall($completion, $tablet)->assertForbidden();
         expect($completion->refresh()->cancel_requested_at)->toBeNull();
 
         connCancelCall($completion)->assertOk()->assertJsonPath('data.status', 'running')->assertJsonPath('data.cancel_requested', true);
         expect($completion->refresh()->cancel_requested_at)->not->toBeNull()->and(connSwampCancels())->toBe(['workflow.cancel']);
     });
 
-    it('keeps a removal closed: 404, though Conn shows it', function (): void {
+    it('keeps a removal closed to its requester without access to its Node: 403, though it shows it', function (): void {
         $instance = connRemovalClone();
         connRemovalResources($instance);
         $removal = Operation::query()->findOrFail(connRemovalCall($instance->id, ['acknowledge_unsaved' => true])->assertAccepted()->json('data.id'));
         connRemovalRead($removal)->assertOk();
 
-        connCancelCall($removal)->assertNotFound();
+        connAccessOnlyElsewhere($this->phone);
+        connRemovalRead($removal)->assertOk();
+        connCancelCall($removal)->assertForbidden();
 
         expect($removal->refresh()->cancel_requested_at)->toBeNull();
     });
 
-    it('keeps the other kinds as they were: the caller\'s own Conn effect is cancelled, another kind answers 404', function (): void {
+    it('keeps the other kinds as they were: the caller\'s own Conn effect is cancelled, another kind answers 403 without access to its Node', function (): void {
         $renew = Operation::query()->create(['kind' => 'conn.environment_renew', 'target_type' => 'conn_environment', 'target_id' => 1,
             'node_id' => $this->node->id, 'input' => ['caller_node_id' => $this->phone->id], 'status' => 'queued', 'sequence' => 1, 'attempts' => 0]);
         $start = Operation::query()->create(['kind' => 'instance.start', 'target_type' => 'instance', 'target_id' => $this->default->id,
@@ -1538,7 +1557,8 @@ describe('the Conn cancel', function (): void {
             'status' => 'queued', 'sequence' => 1, 'attempts' => 0]);
 
         connCancelCall($renew)->assertOk()->assertJsonPath('data.status', 'cancelled');
-        connCancelCall($start)->assertNotFound();
+        connAccessOnlyElsewhere($this->phone);
+        connCancelCall($start)->assertForbidden();
 
         expect($start->refresh()->cancel_requested_at)->toBeNull();
     });

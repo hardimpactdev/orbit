@@ -27,7 +27,7 @@ Every caller is authenticated by its active WireGuard Node IP (`403 peer.identit
 | Endpoints | Required access |
 | --- | --- |
 | Server list, pairing endpoints, held session, thread record (`POST /environments/{id}/threads`), attention (`POST /environments/{id}/attention`) | The Node that registered the server, or node access to it |
-| `GET /me`, `PUT /me/profile`, `PUT/GET/DELETE /me/push-device`, profiles/settings, Conn Operations, `GET /projects`, `GET /threads` | Node access to at least one Node (results filter to accessible Nodes) |
+| `GET /me`, `PUT /me/profile`, `PUT/GET/DELETE /me/push-device`, profiles/settings, `GET /projects`, `GET /threads` | Node access to at least one Node (results filter to accessible Nodes) |
 | `POST /projects/{id}/instances`, `GET /projects/{id}/branches`, `GET /projects/{id}/instances/check` | Node access to the Node hosting the Project's default Instance |
 | `POST /launches` | Active peer; `expected_node_id`, `expected_profile_id`, and target Node access enforced inside the admission transaction (`withoutMiddleware(RequireNodeAccess::class)`) |
 | `GET /launches`, `GET /launches/{id}`, cancel, retry | Active peer bound to the recorded profile with access to the target Node |
@@ -198,11 +198,15 @@ Clone creation runs stable step names (`clone-container`, `clone-t3`, `clone-ses
 
 ### Retry a completion
 
-If `instance.complete` fails after clone creation, `POST /api/v1/conn/instances/{instance}/complete` retries completion on the retained `source_resolved` clone.
+If `instance.complete` fails after clone creation, `POST /api/v1/instances/{instance}/complete` ([`instance:complete`](/cli/instance/complete)) retries completion on the retained `source_resolved` clone. Send an `Idempotency-Key`: it binds to the calling Node. The caller needs node access to the clone's Node.
 
 ### Cancel a create or a completion
 
-`GET /api/v1/conn/operations/{operation}` returns `instance.create`, `instance.complete`, Conn-started `instance.destroy`, and (for the admitting Node) a reservation's `instance.finalize`. `POST /api/v1/conn/operations/{operation}/cancel` requests cancellation of an active clone create or completion Operation (returning HTTP `404` for destroy and finalize).
+`GET /api/v1/operations/{operation}` ([Read an operation](/reference/operations#read-an-operation)) returns a Conn Operation, `instance.create`, `instance.complete`, Conn-started `instance.destroy`, and (for the admitting Node) a reservation's `instance.finalize` to the Node that requested it while Conn is enabled, with node access to any Node; any other caller needs access to the serving Node.
+
+`POST /api/v1/operations/{operation}/cancel` ([Cancel an operation](/reference/operations#cancel-an-operation)) requests cancellation of an active clone create or completion Operation, or a Conn Operation, for its requester when Conn is enabled and the requester has node access to any Node. A removal (`instance.destroy`) and a reservation's finalize are cancelled only by a caller with access to the serving Node: their requester gets `403 node_access.required`. The answer is the compact Operation record, as for every cancel: `input` keeps its scalars and `steps` lists the recorded steps.
+
+A Conn Server release that calls these core paths instead of `/api/v1/conn/operations/{operation}` must go out together with the Gateway change that removes the Conn routes.
 
 ### Remove an Instance
 
@@ -281,7 +285,7 @@ All Conn endpoints live under `/api/v1/conn` and are summarized below:
 | `GET /threads`, `POST /environments/{env}/threads` | Thread index reads and recording |
 | `POST /environments/{env}/attention`, `POST /managed/attention` | Native and managed Conn Server attention event ingestion (behind `ORBIT_CONN_PUSH`) |
 | `GET /projects`, `GET /projects/{project}/branches`, `GET /projects/{project}/instances/check`, `POST /projects/{project}/instances` | Project discovery, branch listing, and clone creation |
-| `GET /instances/{instance}/work`, `POST /instances/{instance}/{complete,destroy,t3-restart}`, `POST /nodes/{node}/t3-restart` | Clone workspace inspection, completion, removal, and T3 restarts |
-| `GET /operations/{operation}`, `POST /operations/{operation}/cancel` | Conn Operation reads and cancellation |
+| `GET /instances/{instance}/work`, `POST /instances/{instance}/{destroy,t3-restart}`, `POST /nodes/{node}/t3-restart` | Clone workspace inspection, removal, and T3 restarts |
+| none | The Operation read and cancel and the completion retry are the core `GET /api/v1/operations/{operation}`, `POST /api/v1/operations/{operation}/cancel` and `POST /api/v1/instances/{instance}/complete` |
 | `GET/POST /launches`, `GET /launches/{launch}`, `POST /launches/{launch}/{cancel,retry}` | Durable launch lifecycle |
 | `GET /tasks`, `GET /tasks/{task}` | Tasks panel reads |

@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+fixture=$1
+cd "$fixture/apps/gateway"
+export APP_ENV=testing APP_DEBUG=false DB_CONNECTION=sqlite DB_URL= CACHE_STORE=array
+export SESSION_DRIVER=array QUEUE_CONNECTION=sync BROADCAST_CONNECTION=null ORBIT_RUST_ENGINE_SOCKET=
+export APP_KEY="base64:$(openssl rand -base64 32)"
+for owner in php rust; do
+    leg="$fixture/$owner"
+    mkdir -m700 "$leg"
+    export DB_DATABASE="$leg/gateway.sqlite" ORBIT_HOME="$leg" ORBIT_RUST_FAMILIES= ORBIT_RUST_SOCKET=
+    touch "$DB_DATABASE"
+    php artisan migrate --force --no-interaction >"$leg/migration.log"
+    php "$fixture/gateway.php" seed
+    if [[ $owner == rust ]]; then
+        export ORBIT_RUST_FAMILIES=conn ORBIT_RUST_SOCKET="$leg/public.sock"
+        env -u APP_KEY -u APP_PREVIOUS_KEYS ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" \
+            ORBIT_RUST_BROADCAST_PROJECTOR="$PWD/artisan" SPIKE_TRACE_FAMILY_INGRESS=1 \
+            SPIKE_NATIVE_DB="$leg/native.sqlite" "$fixture/bin" serve >"$leg/listener.log" 2>&1 &
+        listener=$!
+        trap 'kill "$listener" 2>/dev/null || true; wait "$listener" || true' EXIT
+        timeout 10 bash -c 'until test -S "$1"; do sleep 0.1; done' _ "$ORBIT_RUST_SOCKET"
+    fi
+    for scenario in disabled cancel repeat; do
+        php "$fixture/gateway.php" "$scenario" >"$leg/$scenario.json"
+    done
+done
+python3 - "$fixture" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+fixture = Path(sys.argv[1])
+trace = [json.loads(line.removeprefix('family-ingress ')) for line in
+         (fixture/'rust/listener.log').read_text().splitlines() if line.startswith('family-ingress ')]
+for index, case in enumerate(('disabled', 'cancel', 'repeat')):
+    php, rust = [json.loads((fixture/owner/f'{case}.json').read_text()) for owner in ('php', 'rust')]
+    for key in php:
+        assert php[key] == rust[key], (case, key, php[key], rust[key])
+    assert trace[index] == ['POST', php['path'], '127.0.0.2', php['status']], trace
+assert len(trace) == 3, trace
+print('core cancel parity passed')
+PY

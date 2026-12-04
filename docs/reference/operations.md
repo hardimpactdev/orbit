@@ -178,6 +178,8 @@ Use these endpoints (requiring access to the target's serving Node, or Gateway a
 | `GET /api/v1/operations` | Filtered, paginated list without `input`, `result`, or `steps` |
 | `POST /api/v1/operations/{operation}/cancel` | Requests cancellation and returns the record |
 
+`GET /api/v1/operations/{operation}` also admits the Node that requested the Operation while Conn is enabled, with node access to any Node and without access to the Node that serves it. It covers the Operations that [Conn](/reference/conn#cancel-a-create-or-a-completion) callers follow: a Conn Operation (`conn.pairing_create`, `conn.pairing_revoke`, `conn.gateway_sessions_revoke`, `conn.environment_renew`, `conn.session_hold`) whose `caller_node_id` is the caller, an `instance.create` or `instance.finalize` the caller admitted, an `instance.destroy` it started through Conn, and an `instance.complete` it admitted or of a clone whose create it admitted. With Conn disabled, requester-only access to show and cancel returns `409 extension.disabled`. Every other caller needs access to the serving Node and gets `403 node_access.required` without it; a launch Operation is `404` for all.
+
 `GET /api/v1/operations` supports optional `status`, `kind`, `target_type`, and `target_id` filters.
 
 ### Page the list
@@ -191,6 +193,10 @@ When the `websocket` role is active, subscribe to `private-operation.{id}` (auth
 ## Cancel an operation
 
 `POST /api/v1/operations/{operation}/cancel` immediately cancels an unstarted queued Operation and frees its target. Once a native run is bound (or starting), it records `cancel_requested: true` and forwards `workflow.cancel` to Swamp, letting the workflow's terminal result settle the Operation.
+
+A caller with access to the Operation's serving Node can cancel it. While Conn is enabled, a caller with access to any Node can also cancel a Conn Operation it requested, an `instance.create` it admitted, or an `instance.complete` it admitted or whose clone it created. A removal (`instance.destroy`) and a reservation's finalize are cancelled only with access to the serving Node. The answer is the compact record of a read: `input` keeps its scalars and `steps` lists the recorded steps.
+
+Use the PHP Gateway to cancel a task copy’s `instance.create`. Cancelling a queued create there fails the reserved task group and queues the copy for destruction. The standalone Rust listener returns `404 http.404` for a task-copy create and leaves the Operation and its holds intact.
 
 Two special rules protect data integrity:
 

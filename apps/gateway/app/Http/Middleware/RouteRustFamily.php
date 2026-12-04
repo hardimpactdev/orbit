@@ -26,12 +26,15 @@ use App\Infrastructure\Routes\RustRouteCreatePlan;
 use App\Infrastructure\Routes\RustRouteTargetPlan;
 use App\Infrastructure\Routes\RustRouteUpdatePlan;
 use App\Infrastructure\Routes\RustRouteWithdrawalPlan;
+use App\Models\Instance;
 use App\Models\Node;
+use App\Models\Operation;
 use App\Models\Schedule;
 use Closure;
 use GuzzleHttp\Exception\ConnectTimeoutException;
 use GuzzleHttp\Handler\CurlHandler;
 use GuzzleHttp\TransferStats;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\RequestException;
 use Illuminate\Http\Request;
@@ -65,9 +68,9 @@ final readonly class RouteRustFamily
             'conn:launch:create' => ['conn', 'conn.launch'],
             'conn:launch:cancel' => ['conn', 'conn.launch'],
             'conn:launch:retry' => ['conn', 'conn.launch'],
+            'operation:cancel' => ['conn', 'conn.operation_cancel'],
             'conn:instance:create' => ['conn', 'instance.create'],
             'conn:instance:destroy' => ['conn', 'instance.destroy'],
-            'conn:operation:cancel' => ['conn', 'conn.operation_cancel'],
             'conn:environment:cleanup' => ['conn', 'conn.gateway_sessions_revoke'],
             'conn:environment:renew' => ['conn', 'conn.environment_renew'],
             'conn:pairing:create' => ['conn', 'conn.pairing_create'],
@@ -114,6 +117,15 @@ final readonly class RouteRustFamily
         ],
     ];
 
+    /**
+     * The kinds whose `operation:cancel` Rust serves (apps/gateway-rust/src/families/conn_tasks/conn/public/cancel.rs `OWNED_KINDS`); the
+     * PHP action cancels every other kind.
+     */
+    private const array RUST_CANCEL_KINDS = [
+        'conn.pairing_create', 'conn.pairing_revoke', 'conn.gateway_sessions_revoke', 'conn.environment_renew', 'conn.session_hold',
+        'instance.create', 'instance.complete',
+    ];
+
     /** @return array{family: string, socket: string}|null */
     public static function publicBackend(Request $request): ?array
     {
@@ -128,7 +140,7 @@ final readonly class RouteRustFamily
             ?? self::METRICS_OPERATIONS[$request->method()][$name]
             ?? self::WEBSOCKET_OPERATIONS[$request->method()][$name]
             ?? null);
-        if ($capability === null) {
+        if ($capability === null || ($name === 'operation:cancel' && ! self::cancelsInRust($route))) {
             return null;
         }
 
@@ -143,10 +155,58 @@ final readonly class RouteRustFamily
         return $socket === '' ? null : ['family' => $family, 'socket' => $socket];
     }
 
+    /** Before route binding: the raw id names the Operation, and an unknown or non-numeric one is the PHP route's 404. */
+    private static function cancelsInRust(Route $route): bool
+    {
+        $id = $route->originalParameter('operation');
+
+        if (! is_string($id) || ! ctype_digit($id)) {
+            return false;
+        }
+
+        $operation = Operation::query()->find($id, ['kind', 'target_id']);
+        if ($operation === null || ! in_array($operation->kind, self::RUST_CANCEL_KINDS, true)) {
+            return false;
+        }
+
+        // TaskLifecycle fails the owning group and queues destruction when its create is cancelled.
+        return $operation->kind !== 'instance.create'
+            || ! Instance::query()->whereKey($operation->target_id)->whereNotNull('task_workspace_owner_id')->exists();
+    }
+
     public static function payloadTooLarge(Request $request): Response
     {
-        return app(RecordCommandActivity::class)->refuseBody($request, 'gateway.unhandled',
+        return self::cancelAccessDenial($request) ?? app(RecordCommandActivity::class)->refuseBody($request, 'gateway.unhandled',
             'The gateway could not complete the request.', [], 413);
+    }
+
+    /**
+     * A Rust-owned `operation:cancel` admits in Rust, but PHP refuses multipart and oversized bodies before forwarding. Run the
+     * route's own RequireActiveWireGuardPeer and RequireNodeAccess first, so an unknown peer or a Node without access gets its
+     * denial and never a body error. Null when the caller passes, or for any other route.
+     */
+    private static function cancelAccessDenial(Request $request): ?Response
+    {
+        $route = $request->route();
+        if (! $route instanceof Route || ! $route->named('operation:cancel')) {
+            return null;
+        }
+
+        $passed = new Response;
+        try {
+            $response = app(RequireActiveWireGuardPeer::class)->handle($request, static function (Request $request) use ($route, $passed): Response {
+                app('router')->substituteImplicitBindings($route);
+
+                return app(RequireNodeAccess::class)->handle($request, static fn (): Response => $passed);
+            });
+        } catch (ModelNotFoundException) {
+            return null;
+        }
+        if ($response === $passed) {
+            return null;
+        }
+
+        return app(RecordCommandActivity::class)->refuseAccess($request, $response);
     }
 
     public function passThrough(Request $request, string $family, string $socket): Response
@@ -164,7 +224,7 @@ final readonly class RouteRustFamily
                     }
                 }
 
-                return app(RecordCommandActivity::class)->refuseBody($request, 'validation.failed',
+                return self::cancelAccessDenial($request) ?? app(RecordCommandActivity::class)->refuseBody($request, 'validation.failed',
                     'The request data is invalid.', ['body' => ['The request content type is unsupported.']], 422);
             }
         }

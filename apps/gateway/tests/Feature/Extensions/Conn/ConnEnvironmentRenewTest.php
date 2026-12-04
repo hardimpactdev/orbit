@@ -405,7 +405,7 @@ it('admits a renewal through the route at once, past the wait for a stopped cont
     expect($operation->kind)->toBe('conn.environment_renew')
         ->and($operation->callerNodeId())->toBe($phone->id);
     $this->postJson($url, [], ['Idempotency-Key' => 'renew-2'])->assertConflict()->assertJsonPath('error.code', 'operation.target_busy');
-    $this->getJson('/api/v1/conn/operations/'.$operation->id)->assertOk()->assertJsonPath('data.kind', 'conn.environment_renew');
+    $this->getJson('/api/v1/operations/'.$operation->id)->assertOk()->assertJsonPath('data.kind', 'conn.environment_renew');
 });
 
 it('refuses the route without node access to the server, and for a host server', function (): void {

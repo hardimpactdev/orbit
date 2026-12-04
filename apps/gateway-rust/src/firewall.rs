@@ -965,25 +965,32 @@ pub async fn create_operation(
     Ok(id.map_or(Created::Busy, Created::New))
 }
 
+async fn operation_row(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    id: i64,
+    named: bool,
+) -> laravel::Result<crate::operation_show::OperationRow> {
+    tx.query(
+        "select o.id, o.kind, o.target_type, o.target_id, o.node_id, o.input, o.state, o.result, o.status, o.sequence,
+                o.current_step, o.failed_step, o.error_code, o.attempts, o.triggered_by, o.cancel_requested_at,
+                o.started_at, o.finished_at, o.created_at,
+                case when ? then (select n.name from nodes n where n.id = json_extract(o.input, '$.caller_node_id')) end as caller_node_name
+         from operations o where o.id = ?",
+    )
+    .bind(named)
+    .bind(id)
+    .select_one_as::<crate::operation_show::OperationRow>()
+    .await?
+    .ok_or_else(|| laravel::abort_with(500, "operation vanished"))
+}
+
 /// OperationData::fromModel()->toArray() for the 202: the full input, no `steps`; a replay names the caller Node.
 pub async fn operation_data(
     tx: &mut laravel::db::AnyTransaction<'_>,
     id: i64,
     named: bool,
 ) -> laravel::Result<Value> {
-    let row = tx
-        .query(
-            "select o.id, o.kind, o.target_type, o.target_id, o.node_id, o.input, o.state, o.result, o.status, o.sequence,
-                    o.current_step, o.failed_step, o.error_code, o.attempts, o.triggered_by, o.cancel_requested_at,
-                    o.started_at, o.finished_at, o.created_at,
-                    case when ? then (select n.name from nodes n where n.id = json_extract(o.input, '$.caller_node_id')) end as caller_node_name
-             from operations o where o.id = ?",
-        )
-        .bind(named)
-        .bind(id)
-        .select_one_as::<crate::operation_show::OperationRow>()
-        .await?
-        .ok_or_else(|| laravel::abort_with(500, "operation vanished"))?;
+    let row = operation_row(tx, id, named).await?;
     let mut data = crate::operation_show::summary(&row);
     if let Value::Object(map) = &mut data {
         map.insert(
@@ -993,6 +1000,16 @@ pub async fn operation_data(
         map.remove("steps");
     }
     Ok(data)
+}
+
+/// OperationData::summary()->toArray() naming the caller Node: the answer of `operation:cancel`, as the read answers.
+pub async fn operation_summary(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    id: i64,
+) -> laravel::Result<Value> {
+    Ok(crate::operation_show::summary(
+        &operation_row(tx, id, true).await?,
+    ))
 }
 
 #[cfg(test)]

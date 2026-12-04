@@ -1132,7 +1132,11 @@ describe('the end of the copy\'s create', function (): void {
         $group = copyGroup(copySource()->project);
         $operation = startCopy($group);
 
-        app(CancelOperationAction::class)->execute($operation);
+        copyApiCaller($this);
+        config(['orbit.rust_families' => 'conn', 'orbit.rust_socket' => '/test/backend.sock']);
+        Http::fake(['*' => Http::response([], 200)]);
+        $this->call('POST', '/api/v1/operations/'.$operation->id.'/cancel', server: ['CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => 'application/json'], content: '{}')
+            ->assertOk()->assertJsonPath('data.status', 'cancelled');
 
         expect($operation->refresh()->status)->toBe(OperationStatus::Cancelled)
             ->and($group->refresh()->status)->toBe(TaskGroupStatus::Failed)

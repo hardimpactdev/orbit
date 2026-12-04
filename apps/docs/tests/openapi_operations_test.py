@@ -1,5 +1,6 @@
 """Operation schemas describe the parent record without deleted Gateway step receipts."""
 import ast
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -40,6 +41,13 @@ class OpenApiOperationsTest(unittest.TestCase):
         self.assertEqual('{"stale": true}\n', document.read_text())
         self.assertEqual(navigation, (fixture / 'docs/docs.json').read_bytes())
 
+    def test_reference_lists_current_bodyless_post_commands(self):
+        reference = (ROOT / 'docs/reference/api-reference.md').read_text()
+        listed = re.search(r'Empty-body POST routes in this set \(([^)]+)\)', reference).group(1)
+        bodyless = next(node for node in ast.walk(SOURCE) if isinstance(node, ast.Assign)
+                        and any(isinstance(name, ast.Name) and name.id == 'BODYLESS_OUTCOME_3' for name in node.targets))
+        self.assertEqual(set(re.findall(r'`([^`]+)`', listed)), ast.literal_eval(bodyless.value))
+
     def test_show_and_cancel_return_operation_data_without_step_receipts(self):
         namespace = {
             'RESPONSE_OVERRIDES': {},
@@ -51,7 +59,7 @@ class OpenApiOperationsTest(unittest.TestCase):
                         if isinstance(node, ast.FunctionDef) and node.name == 'data_schema_for')
         exec(compile(ast.Module(body=[function], type_ignores=[]), '<data_schema_for>', 'exec'), namespace)
 
-        for action in ('OperationsController@show', 'OperationsController@cancel', 'ConnOperationsController@show'):
+        for action in ('OperationsController@show', 'OperationsController@cancel'):
             with self.subTest(action=action):
                 schema, is_list = namespace['data_schema_for']({'action': action})
 

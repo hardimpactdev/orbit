@@ -727,9 +727,9 @@ describe('Conn OpenAPI contract', function (): void {
         ]);
         assert_response_matches_openapi(openapi_http($caller, 'DELETE', "/api/v1/conn/reservations/{$res2->id}"), 'DELETE', '/api/v1/conn/reservations/{reservation}', 202, $covered);
 
-        // 30-32. Conn instances: work, complete, destroy (destroy uses a dedicated clone so $cloneInstance stays active for launches)
+        // 30-32. Conn instances: work, the core completion retry, destroy (destroy uses a dedicated clone so $cloneInstance stays active for launches)
         assert_response_matches_openapi(openapi_http($caller, 'GET', "/api/v1/conn/instances/{$cloneInstance->id}/work"), 'GET', '/api/v1/conn/instances/{instance_id}/work', 200, $covered);
-        assert_response_matches_openapi(openapi_http($caller, 'POST', "/api/v1/conn/instances/{$createdCloneId}/complete", [], ['Idempotency-Key' => (string) Str::uuid()]), 'POST', '/api/v1/conn/instances/{instance_id}/complete', 202, $covered);
+        assert_response_matches_openapi(openapi_http($caller, 'POST', "/api/v1/instances/{$createdCloneId}/complete", [], ['Idempotency-Key' => (string) Str::uuid()]), 'POST', '/api/v1/instances/{instance}/complete', 202, $covered);
         Operation::query()->where('kind', 'instance.complete')->where('target_id', $createdCloneId)->update(['status' => OperationStatus::Succeeded->value, 'lock_key' => null]);
         Instance::query()->whereKey($createdCloneId)->update(['status' => InstanceState::Active->value]);
         assert_response_matches_openapi(openapi_http($caller, 'POST', "/api/v1/conn/instances/{$createdCloneId}/destroy", ['acknowledge_unsaved' => true], ['Idempotency-Key' => (string) Str::uuid()]), 'POST', '/api/v1/conn/instances/{instance_id}/destroy', 202, $covered);
@@ -757,8 +757,7 @@ describe('Conn OpenAPI contract', function (): void {
                 ],
             ],
         ]);
-        assert_response_matches_openapi(openapi_http($caller, 'GET', "/api/v1/conn/operations/{$connOp->id}"), 'GET', '/api/v1/conn/operations/{operation}', 200, $covered);
-        assert_response_matches_openapi(openapi_http($caller, 'POST', "/api/v1/conn/operations/{$connOp->id}/cancel"), 'POST', '/api/v1/conn/operations/{operation}/cancel', 200, $covered);
+        assert_response_matches_openapi(openapi_http($caller, 'POST', "/api/v1/operations/{$connOp->id}/cancel"), 'POST', '/api/v1/operations/{operation}/cancel', 200, $covered);
 
         // Cancelled operation whose result is an empty PHP array (`[]`), as engine flows write on cancellation
         $cancelledEmptyResultOp = Operation::query()->create([
@@ -770,10 +769,9 @@ describe('Conn OpenAPI contract', function (): void {
             'status' => OperationStatus::Cancelled->value,
             'result' => [],
         ]);
-        $cancelledOpResp = openapi_http($caller, 'GET', "/api/v1/conn/operations/{$cancelledEmptyResultOp->id}");
-        assert_response_matches_openapi($cancelledOpResp, 'GET', '/api/v1/conn/operations/{operation}', 200, $covered);
+        $cancelledOpResp = openapi_http($caller, 'GET', "/api/v1/operations/{$cancelledEmptyResultOp->id}");
+        assert_response_matches_openapi($cancelledOpResp, 'GET', '/api/v1/operations/{operation}', 200, $covered);
         expect(openapi_decode_json((string) $cancelledOpResp->getContent())->data->result)->toBe([]);
-        assert_response_matches_openapi(openapi_http($caller, 'GET', "/api/v1/operations/{$cancelledEmptyResultOp->id}"), 'GET', '/api/v1/operations/{operation}', 200, $covered);
 
         // 37-41. Conn launches: create, list, show, retry, cancel
         $launchCreate = openapi_http($caller, 'POST', '/api/v1/conn/launches', [
@@ -910,7 +908,7 @@ describe('Conn OpenAPI contract', function (): void {
             'thread_title' => null,
         ], $managedHeaders), 'POST', '/api/v1/conn/managed/attention', 202, $covered);
 
-        // 50-55. The 6 operations Conn calls outside /api/v1/conn
+        // 50-57. The 8 operations Conn calls outside /api/v1/conn
         assert_response_matches_openapi(openapi_http($caller, 'GET', "/api/v1/operations/{$connOp->id}"), 'GET', '/api/v1/operations/{operation}', 200, $covered);
         assert_response_matches_openapi(openapi_http($caller, 'POST', "/api/v1/instances/{$sleepingInstance->id}/wake"), 'POST', '/api/v1/instances/{instance}/wake', 202, $covered);
         assert_response_matches_openapi(openapi_http($caller, 'GET', '/api/v1/realtime'), 'GET', '/api/v1/realtime', 200, $covered);
@@ -925,9 +923,9 @@ describe('Conn OpenAPI contract', function (): void {
         assert_response_matches_openapi(openapi_http($caller, 'GET', '/api/v1/task-insights?period=7d'), 'GET', '/api/v1/task-insights', 200, $covered);
         assert_response_matches_openapi(openapi_http($caller, 'GET', '/api/v1/projects'), 'GET', '/api/v1/projects', 200, $covered);
 
-        // Verify 100% coverage of every /api/v1/conn operation and all 6 outside operations in docs/openapi.json
+        // Verify 100% coverage of every /api/v1/conn operation and all 8 outside operations in docs/openapi.json
         $spec = openapi_document();
-        $outside = ['operation-show', 'instance-wake', 'realtime-show', 'realtime-auth', 'task-insights', 'project-list'];
+        $outside = ['operation-show', 'operation-cancel', 'instance-complete', 'instance-wake', 'realtime-show', 'realtime-auth', 'task-insights', 'project-list'];
         $expectedOps = [];
         foreach ($spec['paths'] as $path => $methods) {
             foreach ($methods as $op) {
@@ -954,7 +952,7 @@ describe('Conn OpenAPI contract', function (): void {
         $caller->accessibleNodes()->attach($gateway->id);
 
         // Error with empty details from ApiErrorResponse::make (and verify Error schema accepts both [] and {})
-        $emptyDetails = openapi_http($caller, 'GET', '/api/v1/conn/operations/999999');
+        $emptyDetails = openapi_http($caller, 'GET', '/api/v1/operations/999999');
         $emptyDetails->assertNotFound();
         expect($emptyDetails->headers->get('X-Orbit-Request-Id'))->not->toBeEmpty();
         $emptyDecoded = openapi_decode_json((string) $emptyDetails->getContent());

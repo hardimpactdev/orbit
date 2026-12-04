@@ -96,7 +96,7 @@ Most extension contributions stay active while an extension is disabled so clean
 
 ## The runtime switch
 
-Routes, migrations, console commands, and MCP schemas always register so route caching, OpenAPI generation, and database schemas stay deterministic. Extension routes apply `RequireEnabledExtension:<name>`, returning HTTP 409 `extension.disabled` while off, and MCP hides disabled tools.
+Routes, migrations, console commands, and MCP schemas always register so route caching, OpenAPI generation, and database schemas stay deterministic. Extension routes apply `RequireEnabledExtension:<name>`, returning HTTP 409 `extension.disabled` while off, and MCP hides disabled tools. Disabling Conn also closes [requester access to core Operation reads and cancellations](/reference/operations#read-an-operation). Callers with access to the serving Node keep their core access.
 
 `extension:enable` refuses with HTTP 409 `extension.dependency_disabled` if a required dependency is off, runs `enable()` before flipping the switch, and leaves the switch off if the hook throws (for example `extension:enable tasks` refuses with `ai_router.disabled` until AI router is configured). `extension:disable` refuses with HTTP 409 `extension.required` while another enabled extension depends on it, flips the switch off, and runs `disable()`.
 

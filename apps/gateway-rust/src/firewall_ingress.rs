@@ -411,7 +411,7 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
         && request
             .uri()
             .path()
-            .strip_prefix("/api/v1/conn/operations/")
+            .strip_prefix("/api/v1/operations/")
             .and_then(|path| path.split_once('/'))
             .is_some_and(|(operation, action)| !operation.is_empty() && action == "cancel");
     let public_conn_provider = request.method() == laravel::axum::http::Method::POST

@@ -120,7 +120,7 @@ sequenceDiagram
     %%> - use pairing_id to retry a revoked row whose session still lives; an empty retry fails with conn.revocation_unmatched
   end
   loop wait with progress until terminal
-    CLI->>GW: Read Operation #5171<br/>GET conn/operations/5171
+    CLI->>GW: Read Operation #5171<br/>GET operations/5171
     %%> What it does:
     %%> - waits on the task and shows each step label as progress
     GW-->>CLI: progress + result

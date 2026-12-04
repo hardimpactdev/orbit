@@ -62,10 +62,10 @@ def cancel(leg, mcp=False, expected=200):
     if mcp:
         client.request("POST", "/mcp", json.dumps({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "conn-operation-cancel", "arguments": {"operation": operation}},
+            "params": {"name": "operation-cancel", "arguments": {"operation": operation}},
         }), headers)
     else:
-        client.request("POST", f"/api/v1/conn/operations/{operation}/cancel", "{}", headers)
+        client.request("POST", f"/api/v1/operations/{operation}/cancel", "{}", headers)
     response = client.getresponse()
     assert response.status == expected, (mode, leg, response.status)
     payload = json.load(response)

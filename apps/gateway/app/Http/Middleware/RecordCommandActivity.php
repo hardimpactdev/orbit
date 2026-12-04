@@ -206,6 +206,24 @@ final readonly class RecordCommandActivity
         return $response;
     }
 
+    /** Records the failed Activity of an access denial answered before a forwarded route reaches its backend. */
+    public function refuseAccess(Request $request, Response $denial): Response
+    {
+        $startedAt = microtime(true);
+        $code = $request->attributes->get('orbit.error_code');
+        $route = $request->route();
+        if ($route instanceof Route && ! in_array(self::class, $route->excludedMiddleware(), true)) {
+            $activity = $this->start($request, includeInput: false);
+            $this->persist($activity, $request, [
+                'status' => 'failed',
+                'error_code' => is_string($code) ? $code : 'http.'.$denial->getStatusCode(),
+                'duration_ms' => $this->duration($startedAt),
+            ]);
+        }
+
+        return $denial;
+    }
+
     private function start(Request $request, bool $includeInput = true): Activity
     {
         $requestId = $request->attributes->get('orbit.request_id');

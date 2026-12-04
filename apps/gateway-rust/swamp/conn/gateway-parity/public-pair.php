@@ -7,6 +7,7 @@ use App\Domain\Instances\InstanceState;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\OperationStatus;
 use App\Infrastructure\Swamp\SwampCommandStep;
+use App\Infrastructure\Swamp\SwampTerminalReadUnavailable;
 use App\Models\Activity;
 use App\Models\Instance;
 use App\Models\Node;
@@ -14,10 +15,12 @@ use App\Models\Operation;
 use App\Models\Project;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Str;
 use Orbit\Extensions\Conn\Domain\ConnProviderStarts;
 use Orbit\Extensions\Conn\Domain\RustConnOperations;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
 use Orbit\Extensions\Conn\Models\ConnPairing;
+use Symfony\Component\Process\Process;
 
 require 'vendor/autoload.php';
 $app = require 'bootstrap/app.php';
@@ -70,7 +73,7 @@ try {
                 array_push($command, '-H', 'Idempotency-Key: '.$key);
             }
             $command[] = $argv[6].$url;
-            $request = new Symfony\Component\Process\Process($command);
+            $request = new Process($command);
             $request->setInput(json_encode($payload ?? (object) [], JSON_THROW_ON_ERROR));
             $request->run();
             check($request->isSuccessful(), 'WireGuard HTTP transport');
@@ -89,6 +92,7 @@ try {
         $response = $client->send($method, $gateway.$url, $method === 'POST' ? ['json' => $payload ?? (object) []] : []);
         $body = $response->json();
         check($response->status() === $status, $url.' HTTP '.$response->status().' '.($body['error']['code'] ?? ''));
+
         return $body['data'] ?? [];
     };
     $run = static function (string $kind, string $route, string $method = 'POST', ?array $payload = null, ?string $scenario = null, ?string $failure = null) use ($call, $rust, $live, &$observed): Operation {
@@ -105,7 +109,7 @@ try {
         do {
             $operation->refresh();
             $runId = $operation->state['swamp_run_id'] ?? '';
-            if ($rust ? $operation->status->terminal() : Illuminate\Support\Str::isUuid($runId)) {
+            if ($rust ? $operation->status->terminal() : Str::isUuid($runId)) {
                 break;
             }
             if ($operation->status->terminal() || microtime(true) >= $until) {
@@ -120,7 +124,7 @@ try {
                 try {
                     app(SwampCommandStep::class)->projectTerminal($operation, ['id' => $runId], $selector);
                     break;
-                } catch (App\Infrastructure\Swamp\SwampTerminalReadUnavailable $e) {
+                } catch (SwampTerminalReadUnavailable $e) {
                     if (microtime(true) >= $until) {
                         throw $e;
                     }
@@ -139,7 +143,7 @@ try {
         if ($key !== null) {
             check($call($method, $route, 202, $payload, $key)['id'] === $operation->id, $kind.' HTTP replay');
         }
-        $read = $call('GET', '/api/v1/conn/operations/'.$operation->id, 200);
+        $read = $call('GET', '/api/v1/operations/'.$operation->id, 200);
         check($read['id'] === $operation->id && $read['status'] === $expected->value, $kind.' public poll');
         $result = $read['result'];
         check(! str_contains(json_encode($result, JSON_THROW_ON_ERROR), 'fixture-link-credential')

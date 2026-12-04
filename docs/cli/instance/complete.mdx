@@ -35,7 +35,7 @@ The completion writes no tracked file in the workspace, so the user's work in th
 
 For a [task copy](/reference/tasks#a-failed-completion), a failed completion keeps the copy, and its task stays `reserved` with an assistance request that names this retry. A completion of the copy that succeeds runs the reserved task and ends that request; any other request stays.
 
-The API is `POST /api/v1/instances/{instance}/complete`. The MCP tool is `instance-complete`. Conn's Retry calls [`POST /api/v1/conn/instances/{instance}/complete`](/reference/conn#retry-a-completion), the same admission.
+The API is `POST /api/v1/instances/{instance}/complete`. The MCP tool is `instance-complete`. Conn's Retry calls the same endpoint with an `Idempotency-Key` ([Retry a completion](/reference/conn#retry-a-completion)).
 
 A destroy from the CLI while the completion runs refuses with `operation.target_busy` and names the completion. A removal from Conn cancels the completion and starts after it ([Remove a clone whose completion runs](/reference/conn#remove-a-clone-whose-completion-runs)).
 

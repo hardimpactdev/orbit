@@ -1,0 +1,30 @@
+id: 3137d31f-2e38-41cb-be10-a2d548590674
+name: core-cancel-pair
+version: 1
+description: Compare core cancellation with PHP and Rust serving the same public route.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^/home/orbit/core-cancel\.[a-zA-Z0-9]{8}$'}
+  required: [fixture]
+  additionalProperties: false
+jobs:
+  - name: cancel
+    steps:
+      - name: compare
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: compare-core-cancel
+          methodName: execute
+          inputs:
+            env: {FIXTURE: '${{ inputs.fixture }}'}
+            run: '"$FIXTURE/compare" "$FIXTURE" 2>"$FIXTURE/diagnostic"'
+            timeout: 90000
+      - name: verify
+        dependsOn: [{step: compare, condition: {type: succeeded}}]
+        task:
+          type: assert
+          expr: steps.compare.outputs.stdout.contains("core cancel parity passed")
+          message: Both Gateways returned the same receipts, recorded one Activity per request and emitted matching record changes.
+          severity: high

@@ -6,7 +6,8 @@
 //! 2. RequireActiveWireGuardPeer (403), then binding: Operation::resolveRouteBinding with `publiclyVisible()` (private
 //!    Conn kinds are a 404) and `caller_node_name` from the Node named by `input.caller_node_id`.
 //! 3. RequireNodeAccess with ServingNode::OperationOwning: the Operation's Node (whatever its status) or, without one,
-//!    the single active Gateway; NodeAccessAuthorizer::allows() against it (crate::activity_http::allows_serving).
+//!    the single active Gateway; NodeAccessAuthorizer::allows() against it (crate::activity_http::allows_serving). A
+//!    caller refused there still reads an Operation it requested (OperationRequester::follows) with an edge to any Node.
 //! 4. ShowOperationRequest: `after_sequence` (integer ≥ 0) is validated, then unused.
 //! 5. OperationData::summary(): `input` kept to scalars and strings of at most 512 bytes, `steps` from
 //!    `state.native_progress.steps`, the last `native_progress.active` entry for the current step's times, the failure
@@ -21,7 +22,7 @@ use laravel::axum::response::Response;
 use serde_json::{Map, Value, json};
 
 use crate::activity_http::{
-    Answer, NodeRow, active_peer, allows_serving, error, gateway_db, gateway_nodes_access,
+    Answer, NodeRow, One, active_peer, allows_serving, error, gateway_db, gateway_nodes_access,
     request_id, respond,
 };
 use crate::sanitizer::{php_filter, php_value};
@@ -164,36 +165,8 @@ async fn show_inner(
     };
     let target: Target = Some((SUBJECT, row.id, row.node_id));
 
-    // ServingNode::OperationOwning: the Operation's Node, found whatever its status, else the Gateway.
-    let owner = match row.node_id {
-        Some(node) => {
-            gateway_db()?
-                .query("select id, name from nodes where id = ? limit 1")
-                .bind(node)
-                .select_one_as::<NodeRow>()
-                .await?
-        }
-        None => None,
-    };
-    match owner {
-        Some(serving) => {
-            if !allows_serving(consumer.id, serving.id).await? {
-                return Ok((
-                    error(
-                        StatusCode::FORBIDDEN,
-                        "node_access.required",
-                        "Node access is required.",
-                        json!({"consumer_node": {"id": consumer.id, "name": consumer.name}, "serving_node": {"id": serving.id, "name": serving.name}}),
-                    ),
-                    target,
-                ));
-            }
-        }
-        None => {
-            if let Some(denied) = gateway_nodes_access(&consumer).await? {
-                return Ok((denied, target));
-            }
-        }
+    if let Some(denied) = owning_access(&consumer, row.node_id, &row.requester(), false).await? {
+        return Ok((denied, target));
     }
 
     let query = match query {
@@ -229,6 +202,146 @@ async fn show_inner(
         ),
         target,
     ))
+}
+
+/// What the requester rule reads of an Operation, so the read and the cancel share it.
+pub(crate) struct Requester<'a> {
+    pub(crate) kind: &'a str,
+    pub(crate) target_type: &'a str,
+    pub(crate) target_id: i64,
+    pub(crate) triggered_by: Option<&'a str>,
+    pub(crate) input: &'a str,
+    pub(crate) state: Option<&'a str>,
+}
+
+impl OperationRow {
+    fn requester(&self) -> Requester<'_> {
+        Requester {
+            kind: &self.kind,
+            target_type: &self.target_type,
+            target_id: self.target_id,
+            triggered_by: self.triggered_by.as_deref(),
+            input: &self.input,
+            state: self.state.as_deref(),
+        }
+    }
+}
+
+/// RequireNodeAccess with ServingNode::OperationOwning for `operation:show` (`cancel` false) and `operation:cancel`: None when
+/// allowed, else the access refusal. The Operation's Node is found whatever its status, else the single active Gateway. A consumer
+/// refused there still follows an Operation it requested with an edge to any Node while Conn is enabled (OperationRequester).
+pub(crate) async fn owning_access(
+    consumer: &NodeRow,
+    node_id: Option<i64>,
+    requester: &Requester<'_>,
+    cancel: bool,
+) -> laravel::Result<Option<Answer>> {
+    let owner = match node_id {
+        Some(node) => {
+            gateway_db()?
+                .query("select id, name from nodes where id = ? limit 1")
+                .bind(node)
+                .select_one_as::<NodeRow>()
+                .await?
+        }
+        None => None,
+    };
+    let denied = match owner {
+        Some(serving) => {
+            if allows_serving(consumer.id, serving.id).await? {
+                return Ok(None);
+            }
+            error(
+                StatusCode::FORBIDDEN,
+                "node_access.required",
+                "Node access is required.",
+                json!({"consumer_node": {"id": consumer.id, "name": consumer.name}, "serving_node": {"id": serving.id, "name": serving.name}}),
+            )
+        }
+        None => match gateway_nodes_access(consumer).await? {
+            // The PHP resolver refuses before the requester check unless it found exactly one Gateway.
+            Some(denied) if !denied.1["error"]["details"]["serving_node"].is_null() => denied,
+            answer => return Ok(answer),
+        },
+    };
+    if !requested_with_access(requester, consumer.id, cancel).await? {
+        return Ok(Some(denied));
+    }
+    if crate::families::conn_tasks::conn_enabled().await? {
+        return Ok(None);
+    }
+    let mut disabled = error(
+        StatusCode::CONFLICT,
+        "extension.disabled",
+        "The conn extension is disabled.",
+        json!({}),
+    );
+    disabled.1["status"] = json!(409);
+    Ok(Some(disabled))
+}
+
+/// RequireNodeAccess's fallback after a refusal: the Node that requested the Operation reads it with an edge to any Node
+/// (NodeAccessAuthorizer::hasAnyAccess). A refused consumer is neither a Gateway node nor the serving host, and has no edge
+/// to the Gateway, so what is left of hasAnyAccess is an edge to some Node.
+async fn requested_with_access(
+    requester: &Requester<'_>,
+    consumer: i64,
+    cancel: bool,
+) -> laravel::Result<bool> {
+    if !requested(requester, consumer, cancel).await? {
+        return Ok(false);
+    }
+    Ok(gateway_db()?
+        .query("select null as value from node_access where consumer_node_id = ? limit 1")
+        .bind(consumer)
+        .select_one_as::<One>()
+        .await?
+        .is_some())
+}
+
+/// OperationRequester::follows() and, for a cancel, cancels(): the kinds a requester follows, each with the target type it
+/// records, and a removal and a finalize never cancelled. Instance lifecycle admission records its caller as `node:<id>`; a
+/// clone's completion is also read by the Node that created the clone.
+async fn requested(
+    requester: &Requester<'_>,
+    consumer: i64,
+    cancel: bool,
+) -> laravel::Result<bool> {
+    let target = match requester.kind {
+        "conn.pairing_create" | "conn.session_hold" => "conn_pairing",
+        "conn.pairing_revoke" => "conn_pairing_node",
+        "conn.gateway_sessions_revoke" | "conn.environment_renew" => "conn_environment",
+        "instance.create" | "instance.finalize" | "instance.complete" | "instance.destroy" => {
+            "instance"
+        }
+        _ => return Ok(false),
+    };
+    if requester.target_type != target
+        || (cancel && matches!(requester.kind, "instance.destroy" | "instance.finalize"))
+    {
+        return Ok(false);
+    }
+    let node = format!("node:{consumer}");
+    let by_node = requester.triggered_by == Some(node.as_str());
+    match requester.kind {
+        "instance.create" | "instance.finalize" => Ok(by_node),
+        "instance.destroy" => Ok(by_node
+            && decoded(requester.state)["conn_destroy_caller_node_id"].as_i64() == Some(consumer)),
+        "instance.complete" => {
+            if by_node {
+                return Ok(true);
+            }
+            Ok(gateway_db()?
+                .query("select null as value from operations where kind = 'instance.create' and target_type = 'instance'
+                    and target_id = ? and triggered_by = ? limit 1")
+                .bind(requester.target_id)
+                .bind(node)
+                .select_one_as::<One>()
+                .await?
+                .is_some())
+        }
+        _ => Ok(decoded(Some(requester.input))["caller_node_id"].as_i64() == Some(consumer)),
+    }
 }
 
 /// ShowOperationRequest: `['sometimes', 'integer', 'min:0']` with Laravel's messages (numeric form).
@@ -280,7 +393,7 @@ fn after_sequence_error(query: Option<&str>) -> Option<Vec<String>> {
 
 /// OperationData::summary($operation, $operation->caller_node_name)->toArray().
 pub(crate) fn summary(row: &OperationRow) -> Value {
-    let input = decoded(Some(&row.input));
+    let input = decoded(Some(row.input.as_str()));
     let state = decoded(row.state.as_deref());
     let result = decoded(row.result.as_deref());
     let caller_node_id = input.get("caller_node_id").filter(|v| v.is_i64()).cloned();
@@ -386,4 +499,118 @@ pub(crate) fn summary(row: &OperationRow) -> Value {
         "hold_wait_reason": hold_wait_reason,
         "ready_at": result.get("ready_at").filter(|v| v.is_string()).cloned().unwrap_or(Value::Null),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(kind: &str, target_type: &str, triggered_by: Option<&str>, input: &str) -> OperationRow {
+        OperationRow {
+            id: 1,
+            kind: kind.into(),
+            target_type: target_type.into(),
+            target_id: 9,
+            node_id: Some(5),
+            input: input.into(),
+            state: None,
+            result: None,
+            status: "running".into(),
+            sequence: 1,
+            current_step: None,
+            failed_step: None,
+            error_code: None,
+            attempts: 1,
+            triggered_by: triggered_by.map(Into::into),
+            cancel_requested_at: None,
+            started_at: None,
+            finished_at: None,
+            created_at: None,
+            caller_node_name: None,
+        }
+    }
+
+    async fn read(row: &OperationRow, consumer: i64) -> laravel::Result<bool> {
+        requested_with_access(&row.requester(), consumer, false).await
+    }
+
+    async fn cancel(row: &OperationRow, consumer: i64) -> laravel::Result<bool> {
+        requested_with_access(&row.requester(), consumer, true).await
+    }
+
+    /// OperationRequester::follows() and the any-access edge of RequireNodeAccess, as the PHP access tests pin them.
+    #[tokio::test]
+    async fn the_requester_reads_with_an_edge_to_any_node() -> laravel::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let url = format!("sqlite://{}", file.path().display());
+        let application = laravel::Application::configure()
+            .replace_env(laravel::config::Env::default())
+            .with_config(move |config, _| {
+                config.database.add_connection(
+                    "gateway",
+                    laravel::config::database::ConnectionConfig::new(url),
+                );
+            })
+            .create();
+        application
+            .scope(async || {
+                let db = gateway_db()?;
+                db.query("create table node_access (consumer_node_id integer, serving_node_id integer)")
+                    .statement()
+                    .await?;
+                db.query("create table operations (id integer primary key, kind text, target_type text, target_id integer, triggered_by text)")
+                    .statement()
+                    .await?;
+                db.query("insert into node_access values (21, 9)").statement().await?;
+                db.query("insert into operations values (2, 'instance.create', 'instance', 9, 'node:21')")
+                    .statement()
+                    .await?;
+
+                let pairing = row("conn.pairing_create", "conn_pairing", None, r#"{"caller_node_id":21}"#);
+                assert!(read(&pairing, 21).await?);
+                // Not its requester, or the requester without an edge, or a target type of another kind.
+                assert!(!read(&pairing, 22).await?);
+                assert!(!read(&row("conn.pairing_create", "conn_pairing", None, r#"{"caller_node_id":23}"#), 23).await?);
+                assert!(!read(&row("conn.pairing_create", "instance", None, r#"{"caller_node_id":21}"#), 21).await?);
+                assert!(!read(&row("database.create", "database", Some("node:21"), r#"{"caller_node_id":21}"#), 21).await?);
+
+                let create = row("instance.create", "instance", Some("node:21"), "{}");
+                assert!(read(&create, 21).await?);
+                assert!(!read(&create, 22).await?);
+
+                // A completion is read by the Node that started it and by the Node whose create admitted the clone.
+                let complete = row("instance.complete", "instance", Some("node:30"), "{}");
+                assert!(read(&complete, 21).await?);
+                assert!(!read(&complete, 22).await?);
+
+                // A removal only for the Node that started it through Conn.
+                let mut destroy = row("instance.destroy", "instance", Some("node:21"), "{}");
+                assert!(!read(&destroy, 21).await?);
+                destroy.state = Some(r#"{"conn_destroy_caller_node_id":21}"#.into());
+                assert!(read(&destroy, 21).await?);
+                // A removal and a finalize are followed and never cancelled by their requester.
+                assert!(!cancel(&destroy, 21).await?);
+                assert!(!cancel(&row("instance.finalize", "instance", Some("node:21"), "{}"), 21).await?);
+                assert!(read(&row("instance.finalize", "instance", Some("node:21"), "{}"), 21).await?);
+                assert!(cancel(&create, 21).await?);
+                assert!(cancel(&pairing, 21).await?);
+                db.query("create table nodes (id integer primary key, name text, status text)").statement().await?;
+                db.query("create table node_roles (node_id integer, role text, status text)").statement().await?;
+                db.query("create table settings (scope_type text, scope_id integer, key text, value text, is_secret integer)").statement().await?;
+                db.query("insert into nodes values (5, 'serving', 'active')").statement().await?;
+                let caller = NodeRow { id: 21, name: "device".into() };
+                for cancel in [false, true] {
+                    let denied = owning_access(&caller, Some(5), &create.requester(), cancel).await?.expect("Conn is disabled");
+                    assert_eq!(denied.0, StatusCode::CONFLICT);
+                    assert_eq!(denied.1["error"]["code"], "extension.disabled");
+                }
+                db.query("insert into settings values ('gateway', 0, 'extension.conn.enabled', '1', 0)").statement().await?;
+                assert!(owning_access(&caller, Some(5), &create.requester(), false).await?.is_none());
+                db.query("delete from settings").statement().await?;
+                db.query("insert into node_access values (21, 5)").statement().await?;
+                assert!(owning_access(&caller, Some(5), &create.requester(), true).await?.is_none());
+                Ok(())
+            })
+            .await
+    }
 }

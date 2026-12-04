@@ -4,12 +4,15 @@ declare(strict_types=1);
 
 namespace App\Http\Middleware;
 
+use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Nodes\NodeAccessAuthorizer;
+use App\Domain\Operations\OperationRequester;
 use App\Http\Authorization\ActiveGatewayMissing;
 use App\Http\Authorization\RequiresNodeAccess;
 use App\Http\Authorization\ServingNode;
 use App\Http\Authorization\ServingNodeResolver;
 use App\Models\Node;
+use App\Models\Operation;
 use Closure;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -23,6 +26,7 @@ final readonly class RequireNodeAccess
     public function __construct(
         private NodeAccessAuthorizer $authorizer,
         private ServingNodeResolver $resolver,
+        private ExtensionStore $extensions,
     ) {}
 
     /**
@@ -101,9 +105,34 @@ final readonly class RequireNodeAccess
             }
         }
 
+        if ($this->requestsOperation($request, $scope, $consumer) && $this->authorizer->hasAnyAccess($consumer)) {
+            if (! $this->extensions->enabled('conn')) {
+                $request->attributes->set('orbit.error_code', RequireEnabledExtension::ErrorCode);
+
+                return RequireEnabledExtension::disabled('conn');
+            }
+
+            return $next($request);
+        }
+
         $request->attributes->set('orbit.error_code', 'node_access.required');
 
         return $this->required($consumer, $servingNodes[0]);
+    }
+
+    /** The Node that requested an Operation follows and cancels it with access to any Node, without access to the Node that serves it. */
+    private function requestsOperation(Request $request, ServingNode $scope, Node $consumer): bool
+    {
+        $operation = $request->route('operation');
+        if ($scope !== ServingNode::OperationOwning || ! $operation instanceof Operation) {
+            return false;
+        }
+
+        return match (true) {
+            $request->routeIs('operation:show') => OperationRequester::follows($consumer, $operation),
+            $request->routeIs('operation:cancel') => OperationRequester::cancels($consumer, $operation),
+            default => false,
+        };
     }
 
     private function isPublicProcessRoute(Request $request): bool

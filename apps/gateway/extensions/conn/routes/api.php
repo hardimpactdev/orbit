@@ -14,7 +14,6 @@ use Orbit\Extensions\Conn\Http\Controllers\ConnInstancesController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnLaunchesController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnManagedTargetsController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnNodesController;
-use Orbit\Extensions\Conn\Http\Controllers\ConnOperationsController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnPairingsController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnProfilesController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnProjectBranchesController;
@@ -41,8 +40,6 @@ Route::middleware([
 
     Route::middleware(RequireNodeAccess::class)->group(function (): void {
         Route::get('me', [ConnNodesController::class, 'show'])->name('conn:me');
-        Route::get('operations/{operation}', [ConnOperationsController::class, 'show'])->whereNumber('operation')->name('conn:operation:show');
-        Route::post('operations/{operation}/cancel', [ConnOperationsController::class, 'cancel'])->whereNumber('operation')->name('conn:operation:cancel');
         Route::withoutMiddleware(RecordCommandActivity::class)->group(function (): void {
             Route::get('launches', [ConnLaunchesController::class, 'index'])->name('conn:launch:list');
             Route::post('launches', [ConnLaunchesController::class, 'store'])->withoutMiddleware(RequireNodeAccess::class)->name('conn:launch:create');
@@ -89,7 +86,6 @@ Route::middleware([
         Route::get('instances/{instance_id}/work', [ConnInstancesController::class, 'work'])
             ->withoutMiddleware(RecordCommandActivity::class)->whereNumber('instance_id')->name('conn:instance:work');
         Route::post('instances/{instance_id}/destroy', [ConnInstancesController::class, 'destroy'])->whereNumber('instance_id')->name('conn:instance:destroy');
-        Route::post('instances/{instance_id}/complete', [ConnInstancesController::class, 'complete'])->whereNumber('instance_id')->name('conn:instance:complete');
         Route::get('environments', [ConnEnvironmentsController::class, 'index'])->name('conn:environment:list');
         // Operator commands: restart idle container T3 servers for their machine name (/reference/conn#restart-for-the-machine-name).
         Route::post('instances/{instance}/t3-restart', [ConnEnvironmentRestartController::class, 'instance'])->whereNumber('instance')->name('conn:environment:restart');
