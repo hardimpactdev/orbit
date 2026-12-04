@@ -164,7 +164,7 @@ fn registration(fields: &Map<String, Value>) -> Result<(&str, Map<String, Value>
             continue;
         }
         if field == "slug" {
-            let messages = registration_slug_errors(value);
+            let messages = create::slug_errors(value);
             if !messages.is_empty() {
                 errors.insert(field.clone(), json!(messages));
             }
@@ -184,7 +184,13 @@ fn registration(fields: &Map<String, Value>) -> Result<(&str, Map<String, Value>
         .and_then(Value::as_str)
         .filter(|_| errors.is_empty())
     else {
-        return Err(invalid_fields(Value::Object(errors)));
+        // PHP renders the message bag in the order of the registration rules.
+        let mut ordered: Map<_, _> = FIELDS
+            .iter()
+            .filter_map(|&name| errors.remove_entry(name))
+            .collect();
+        ordered.extend(errors);
+        return Err(invalid_fields(Value::Object(ordered)));
     };
     if matches!(
         supplied.get("driver").and_then(Value::as_str),
@@ -202,39 +208,6 @@ fn registration(fields: &Map<String, Value>) -> Result<(&str, Map<String, Value>
         .map(|name| ((*name).to_owned(), Value::Null))
         .collect();
     Ok((slug, public_update::normalized(&defaults, &supplied)?))
-}
-
-fn registration_slug_errors(value: &Value) -> Vec<&'static str> {
-    let mut messages = Vec::new();
-    if !value.is_string() {
-        messages.push("The slug field must be a string.");
-    }
-    if value.as_str().is_some_and(|text| text.chars().count() > 63) {
-        messages.push("The slug field must not be greater than 63 characters.");
-    }
-    if value.as_array().is_some_and(|items| items.len() > 63)
-        || value.as_object().is_some_and(|items| items.len() > 63)
-    {
-        messages.push("The slug field must not have more than 63 items.");
-    }
-    // Laravel also evaluates its regex rule for a numeric value after the string rule fails.
-    let valid_format = match value {
-        Value::String(text) => create::slug_format(text),
-        Value::Number(number) => match number.as_i64() {
-            Some(integer) => integer >= 0,
-            // PHP stringifies a float with 14 significant digits. A sign, decimal point
-            // or exponent makes the resulting text fail the slug regex.
-            None => number
-                .as_f64()
-                .and_then(|n| format!("{n:.13e}").parse::<f64>().ok())
-                .is_some_and(|n| !n.is_sign_negative() && n < 1e14 && n.fract() == 0.0),
-        },
-        _ => false,
-    };
-    if !valid_format {
-        messages.push("The slug field format is invalid.");
-    }
-    messages
 }
 
 #[derive(laravel::db::FromRow)]

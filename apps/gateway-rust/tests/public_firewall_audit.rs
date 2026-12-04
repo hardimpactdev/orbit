@@ -137,8 +137,18 @@ async fn database_validation(method: &str, path: &str, body: &[u8], details: ser
         .unwrap();
     let (headers, body) = response.split_once("\r\n\r\n").unwrap();
     assert!(headers.starts_with("HTTP/1.1 422 "), "{response}");
+    let response: serde_json::Value = serde_json::from_str(body).unwrap();
+    let names = |fields: &serde_json::Value| {
+        fields
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&response["error"]["details"]), names(&details));
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(body).unwrap(),
+        response,
         serde_json::json!({"error":{
             "code":"validation.failed", "message":"The request data is invalid.", "details":details
         }})
@@ -163,7 +173,7 @@ async fn database_registration_collects_malformed_fields() {
     database_validation(
         "POST",
         "/api/v1/database-connections",
-        br#"{"slug":"NOT A SLUG","driver":"bad","port":0}"#,
+        br#"{"port":0,"driver":"bad","slug":"INVALID"}"#,
         serde_json::json!({
             "slug":["The slug field format is invalid."],
             "driver":["The selected driver is invalid."],
@@ -184,6 +194,13 @@ async fn empty_database_server_create_reports_slug_and_node() {
         }),
     )
     .await;
+}
+
+#[tokio::test]
+async fn database_server_create_reports_invalid_slug_before_missing_node() {
+    database_validation("POST", "/api/v1/database-servers", br#"{"slug":"BAD"}"#, serde_json::json!({
+        "slug":["The slug field format is invalid."], "node_id":["The node id field is required."]
+    })).await;
 }
 
 #[tokio::test]
@@ -353,7 +370,7 @@ async fn assert_internal_failure(path: &str, route: &str, expected_input: &str) 
         serde_json::json!({"error": {
             "code": "gateway.unhandled",
             "message": "The gateway could not complete the request.",
-            "details": if path == ALLOW { serde_json::json!({}) } else { serde_json::json!([]) }
+            "details": {}
         }})
     );
     let rows: Vec<(String, String, String, String)> =

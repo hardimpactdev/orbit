@@ -481,13 +481,54 @@ pub(super) fn valid_slug(value: &str) -> bool {
     value.len() <= 63 && slug_format(value)
 }
 
-pub(super) fn slug_format(value: &str) -> bool {
+fn slug_format(value: &str) -> bool {
     value.split('-').all(|part| {
         !part.is_empty()
             && part
                 .bytes()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
     })
+}
+
+// Laravel's max rule counts characters in strings and elements in JSON collections.
+pub(super) fn string_rule_length(value: &Value) -> usize {
+    match value {
+        Value::String(text) => text.chars().count(),
+        Value::Array(values) => values.len(),
+        Value::Object(values) => values.len(),
+        _ => 0,
+    }
+}
+
+pub(super) fn slug_errors(value: &Value) -> Vec<&'static str> {
+    if super::server_create::required_value_missing(value) {
+        return vec!["The slug field is required."];
+    }
+    let mut messages = Vec::new();
+    if !value.is_string() {
+        messages.push("The slug field must be a string.");
+    }
+    if string_rule_length(value) > 63 {
+        messages.push("The slug field must not be greater than 63 characters.");
+    }
+    // Laravel also evaluates its regex rule for a numeric value after the string rule fails.
+    let valid_format = match value {
+        Value::String(text) => slug_format(text),
+        Value::Number(number) => match number.as_i64() {
+            Some(integer) => integer >= 0,
+            // PHP stringifies a float with 14 significant digits. A sign, decimal point
+            // or exponent makes the resulting text fail the slug regex.
+            None => number
+                .as_f64()
+                .and_then(|n| format!("{n:.13e}").parse::<f64>().ok())
+                .is_some_and(|n| !n.is_sign_negative() && n < 1e14 && n.fract() == 0.0),
+        },
+        _ => false,
+    };
+    if !valid_format {
+        messages.push("The slug field format is invalid.");
+    }
+    messages
 }
 
 fn valid_key(value: &str) -> bool {

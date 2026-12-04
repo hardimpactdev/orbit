@@ -50,7 +50,7 @@ async fn refusal(operation: Value, status: u16, code: &str, message: &str) {
         let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!((actual_status, body), (status, json!({"error": {
-            "code": code, "message": message, "details": []
+            "code": code, "message": message, "details": {}
         }})));
     }).await;
 }

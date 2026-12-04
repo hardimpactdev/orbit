@@ -102,7 +102,7 @@ async fn prepare(
         Ok(input) => input,
         Err(answer) => return Ok(answer),
     };
-    if let Err(answer) = input.validate() {
+    if let Err(answer) = input.validate_at_ingress().await? {
         return Ok(answer);
     }
     Ok(credential_admission::send(&Request {
@@ -417,7 +417,7 @@ pub(crate) async fn commit(
     replay: Option<Replay>,
     input: &Input,
 ) -> laravel::Result<Answer> {
-    let input = match input.validate() {
+    let input = match input.validate(true) {
         Ok(input) => input,
         Err(answer) => return Ok(answer),
     };
