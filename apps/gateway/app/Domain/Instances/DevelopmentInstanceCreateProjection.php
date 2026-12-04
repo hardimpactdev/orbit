@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Domain\Instances;
 
 use App\Actions\Instances\StartInstanceCompleteAction;
+use App\Domain\Instances\Environment\EnvironmentFingerprints;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
 use App\Domain\Operations\OperationIdempotency;
@@ -88,6 +89,31 @@ final readonly class DevelopmentInstanceCreateProjection implements DirectOperat
     }
 
     /**
+     * The keys whose lines the create's render wrote into a container's `.env`, whose values a later `env:sync` may remove after a
+     * detach. A container
+     * without a seed copy gets the render as its file. A clone keeps its default's file from the seed and merges the render in
+     * (instance_clone_guest.py, apps/agent env.rs): a line it `copied` from the seed stays the default's, though the key is stored, so
+     * only the other keys of the render are Orbit's. A clone whose run names no `copied` list proves no write.
+     *
+     * @param  list<string>  $keys  The render's keys, the admitted `environment_keys`.
+     * @param  array<string, mixed>  $container
+     * @param  array<string, mixed>  $result
+     * @return list<string>
+     */
+    public static function writtenKeys(array $keys, array $container, array $result): array
+    {
+        if (($container['clone'] ?? null) === null) {
+            return $keys;
+        }
+        $environment = is_array($result['environment'] ?? null) ? $result['environment'] : [];
+        if (! is_array($environment['copied'] ?? null)) {
+            return [];
+        }
+
+        return array_values(array_diff($keys, ValidatedData::stringList($environment['copied'])));
+    }
+
+    /**
      * The end's records, inside the caller's transaction.
      *
      * @param  array<string, mixed>  $data
@@ -155,7 +181,12 @@ final readonly class DevelopmentInstanceCreateProjection implements DirectOperat
                     ...(($input['seed_commit'] ?? null) !== null ? ['source_layout' => InstanceSourceLayout::Worktree] : [])]);
             }
             if ($data['status'] === 'succeeded' || in_array($result['failed_step'] ?? null, ['setup', 'processes', 'route', 'deploy', 'seed'], true)) {
-                $instance->forceFill(['environment_owned_keys' => ValidatedData::stringList($input['environment_keys'] ?? [])])->save();
+                $keys = ValidatedData::stringList($input['environment_keys'] ?? []);
+                // The fingerprints of the render this run wrote, on a container only for the lines it wrote (`writtenKeys`).
+                $staged = app(EnvironmentFingerprints::class)->staged($operation, $instance);
+                $written = is_array($container) ? array_intersect_key($staged, array_flip(self::writtenKeys(array_keys($staged), ValidatedData::object($container), $result))) : [];
+                $instance->forceFill(['environment_owned_keys' => $keys, 'environment_written_fingerprints' => $written === [] ? null : $written,
+                    'environment_staged_fingerprints' => null])->save();
             }
             $route = ($input['route_id'] ?? null) === null ? null : Route::query()->findOrFail(ValidatedData::integer($input['route_id']));
             // A clone's address never decides its create. A published one is active whatever the create's end, also when the progress

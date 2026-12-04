@@ -41,8 +41,10 @@ final readonly class NativeInstanceEnvironmentProjection implements DirectOperat
                 $instance = Instance::query()->findOrFail($operation->target_id);
                 $keys = ValidatedData::stringList(ValidatedData::object($operation->input['direct_environment'])['keys']);
                 sort($keys, SORT_STRING);
+                // The file is the render this run was handed: its values' fingerprints are the ones Orbit wrote, and no older one holds.
                 $instance->forceFill(['environment_owned_keys' => array_values(array_unique($keys)),
-                    'environment_runtime_pending_at' => null])->saveOrFail();
+                    'environment_written_fingerprints' => app(EnvironmentFingerprints::class)->staged($operation, $instance) ?: null,
+                    'environment_staged_fingerprints' => null, 'environment_runtime_pending_at' => null])->saveOrFail();
             }
 
             return $projected;

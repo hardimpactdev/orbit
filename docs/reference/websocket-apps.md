@@ -92,7 +92,7 @@ The websocket Node serves `reverb.orbit` on two listeners:
 
 Private attachments write `REVERB_PORT=8443` for both checkout and container Instances. An existing checkout still using `443` keeps working, and reattaching the same app switches it to `8443`.
 
-The container's [access plan](/reference/development-containers#private-names-of-the-access-plan) adds the NIC ACL rule, firewall rule, and hosts entry for `reverb.orbit:8443` and keeps Orbit CA verification enabled. Containers on the websocket Node itself cannot use this path because the listener refuses traffic from the local bridge address. Running `env:sync` reconciles the path; after removing the app, the next `env:sync` withdraws the ACL, firewall rule, and hosts line.
+The container's [access plan](/reference/development-containers#private-names-of-the-access-plan) adds the NIC ACL rule, firewall rule, and hosts entry for `reverb.orbit:8443` and keeps Orbit CA verification enabled. Containers on the websocket Node itself cannot use this path because the listener refuses traffic from the local bridge address. Running `env:sync` reconciles the path; after removing the app, the next `env:sync` withdraws the ACL, firewall rule, and hosts line, and removes the seven keys from the container's `.env`.
 
 ## Publish on the existing public app Route
 

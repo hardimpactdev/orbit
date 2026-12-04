@@ -479,6 +479,8 @@ final readonly class InstanceMigrateProjection implements DirectOperationProject
         DatabaseConnectionTarget::query()->where('instance_id', $instance->id)->whereIn('database_connection_id', $sqlite)->delete();
         DatabaseConnection::query()->whereIn('id', $sqlite)->where('owner_instance_id', $instance->id)
             ->whereNotIn('id', DatabaseConnectionTarget::query()->select('database_connection_id'))->delete();
+        // `.env` came as it was. The fingerprints the host sync recorded of the values it wrote stay the container's: only a line that
+        // still holds such a value is Orbit's. A key the host only owned through a detach has none, so its line stays.
         $instance->update(['checkout_path' => InstanceContainer::workspaceOnNode($instance), 'source_layout' => InstanceSourceLayout::Checkout,
             'registration_common_repository_path' => null, 'seed_repository' => null, 'seed_commit' => null, 'seed_path' => null,
             'failed_step' => null, 'error_code' => null]);

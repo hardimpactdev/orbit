@@ -1,6 +1,6 @@
 ---
 # env:sync on a container Instance (docs/cli/env/sync.mdx): add the attached connections' network paths, write only their keys
-# into the container's .env in place, then restart what runs. Database paths are only added. The path to an attached websocket app's
+# into the container's .env in place, remove the keys Orbit wrote and no longer stores (`plan.remove`), then restart what runs. Database paths are only added. The path to an attached websocket app's
 # private endpoint, with its private name, is reconciled: a removed app's rule, firewall rule and hosts line go. So are a clone's own-site
 # rules: the plan's `reconciled` names the descriptions it owns and the rules it keeps. The values come only from
 # ORBIT_CONNECTION_ENVIRONMENT.
@@ -148,9 +148,10 @@
           register: connection_proxy_write
           changed_when: connection_proxy_write.rc == 0 and (connection_proxy_write.stdout | from_json).changed
 
-        # A run with no key to write, such as the sync after a websocket app's remove, only reconciles the path.
+        # A run with no key to write or remove only reconciles the path. After a websocket app's remove, its keys are in
+        # `plan.remove`: their lines go, so a deleted app's secret does not stay in the file.
         - name: Write the connection keys
-          when: plan['keys'] | length > 0
+          when: (plan['keys'] + plan.remove | default([])) | length > 0
           ansible.builtin.command:
             argv: [python3, -c, "{{ lookup('ansible.builtin.file', playbook_dir ~ '/instance_env_keys.py') }}",
                    "{{ container.project }}", "{{ container.name }}", "{{ container.environment_file }}"]
@@ -162,7 +163,7 @@
           changed_when: connection_keys.rc == 0 and (connection_keys.stdout | from_json).status == 'changed'
 
         - name: Require a safe key result
-          when: plan['keys'] | length > 0
+          when: (plan['keys'] + plan.remove | default([])) | length > 0
           ansible.builtin.assert:
             that: connection_keys.rc == 0
             fail_msg: >-
@@ -174,8 +175,8 @@
         - name: Keep only the public key result
           ansible.builtin.set_fact:
             connection_result: >-
-              {{ connection_keys.stdout | from_json if plan['keys'] | length > 0
-                 else {'status': 'unchanged', 'written': [], 'added': [], 'kept': [], 'unchanged': []} }}
+              {{ connection_keys.stdout | from_json if (plan['keys'] + plan.remove | default([])) | length > 0
+                 else {'status': 'unchanged', 'written': [], 'added': [], 'kept': [], 'unchanged': [], 'removed': []} }}
 
         - name: Refresh what runs only after the file changed
           when: connection_result.status == 'changed'
@@ -224,6 +225,13 @@
             ansible_connection: local
             ansible_python_interpreter: "{{ ansible_playbook_python }}"
       rescue:
+        # The writer's key-only receipt, when it changed the file before a later step failed (a unit's restart): the Gateway records
+        # those keys as Orbit's writes, so a later detach still removes them.
+        - name: Keep the writer's receipt
+          ansible.builtin.set_fact:
+            connection_keys_receipt: >-
+              {{ connection_keys is defined and connection_keys.rc | default(1) == 0 and connection_keys.stdout | default('') | length > 0
+                 and (connection_keys.stdout | from_json).status | default('') == 'changed' }}
         - name: Write the failure result
           ansible.builtin.copy:
             content: >-
@@ -232,7 +240,9 @@
                   ['instance.bridge_busy', 'instance.container_endpoint_unresolved'] else 'instance.connection_environment_failed'}
                  | combine({'error_detail': (connection_keys.stdout | from_json).error_detail}
                    if connection_keys is defined and connection_keys.rc | default(0) != 0 and connection_keys.stdout | default('') | length > 0
-                   and (connection_keys.stdout | from_json).error_detail is defined else {}) | to_json }}
+                   and (connection_keys.stdout | from_json).error_detail is defined else {})
+                 | combine({'environment': connection_keys.stdout | from_json}
+                   if connection_keys_receipt | default(false) | bool else {}) | to_json }}
             dest: "{{ lookup('ansible.builtin.env', 'ORBIT_RUN') }}/result.json"
             mode: '0600'
           delegate_to: localhost
