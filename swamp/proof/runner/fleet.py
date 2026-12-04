@@ -301,6 +301,14 @@ class Fleet:
         return {'rc': completed.returncode, 'json': parsed, 'stdout': completed.stdout, 'stderr': completed.stderr,
                 'secs': round(time.time() - started, 2), 'args': ['orbit', *words]}
 
+    def doctor_healthy(self, timeout=40):
+        """Doctor of the nested Gateway, read over its own API as the operator (as the fleet reset's readiness reads it), never through the
+        orbit CLI: True when its body says healthy."""
+        done = subprocess.run(['curl', '--silent', '--show-error', '--noproxy', '*', '--max-time', str(max(1, timeout - 5)), '--cacert', outer_ca(),
+                               '-X', 'POST', '-H', 'Content-Type: application/json', '-d', '{}', f'https://{NESTED_GATEWAY}/api/v1/doctor'],
+                              capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        return done.returncode == 0 and done.stdout.startswith('{"data":{"healthy":true')
+
     def operations(self, kind=None, target_type=None, target_id=None):
         """The operation:list API applies these filters before selecting the newest page. The CLI has no generic target filters."""
         query = urlencode({key: value for key, value in {'kind': kind, 'target_type': target_type, 'target_id': target_id}.items() if value is not None})
@@ -405,12 +413,12 @@ FINGERPRINT_SECONDS = 60
 
 
 def fingerprint(fleet, seconds=FINGERPRINT_SECONDS):
-    """Doctor through the candidate CLI (exit 0 only when healthy) and the nested Gateway's counts, within `seconds` in total. Evidence,
+    """Doctor over the nested Gateway's API (`Fleet.doctor_healthy`) and the nested Gateway's counts, within `seconds` in total. Evidence,
     never a verdict: any read that fails or times out is named in `error`, and the batch goes on."""
     deadline = time.monotonic() + seconds
     found, errors = {}, []
     try:
-        found['doctor_healthy'] = fleet.cli(['doctor'], timeout=max(1, int(seconds * 2 / 3)))['rc'] == 0
+        found['doctor_healthy'] = fleet.doctor_healthy(timeout=max(1, int(seconds * 2 / 3)))
     except Exception as error:  # evidence only: nothing here may stop the batch
         errors.append(f'doctor: {type(error).__name__}')
     try:
@@ -486,11 +494,23 @@ def discover(guests=None, node_ids=None):
     return Fleet(nodes)
 
 
+NODE_IDS_PHP = 'echo json_encode(App\\Models\\Node::query()->pluck("id", "name")), PHP_EOL;'
+
+
 def listed_node_ids():
-    listed = Fleet({}).cli(['node:list'])
-    if listed['rc'] or not listed['json']:
-        raise FleetError('node:list failed: ' + str(listed['rc']))
-    return {node['name']: node['id'] for node in listed['json']['nodes']}
+    """The Node IDs by name, read from the nested Gateway's own database as its managed user: one read-only Laravel call, as the
+    fingerprint's counts are read. Never the orbit CLI: the proof's own mechanics do not run through the command line under test."""
+    done = subprocess.run(['incus', 'exec', GUEST_PREFIX + 'gateway', '--cwd', NODE_HOME, '--env', 'HOME=' + NODE_HOME, '--', 'runuser', '-u', 'orbit', '--',
+                           'php', NODE_CHECKOUT + '/apps/gateway/artisan', 'tinker', '--execute', NODE_IDS_PHP],
+                          capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    lines = [line for line in done.stdout.splitlines() if line.startswith('{')]
+    try:
+        ids = json.loads(lines[-1]) if done.returncode == 0 and lines else None
+    except ValueError:
+        ids = None
+    if not isinstance(ids, dict) or not all(isinstance(value, int) for value in ids.values()):
+        raise FleetError(f'cannot read the Node IDs of the nested Gateway: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-200:]}')
+    return ids
 
 
 def proof_controller():
@@ -515,8 +535,8 @@ def prepare_observers():
     built, folder, source = candidate_delivery()
     candidate, changed = place_delivery(built, folder, [GUEST_PREFIX + role for role in ROLES])
     # The guest's prerequisites are restored from base, but the checkout owns the callbacks, vault key patterns and proof release. Prepare through that
-    # checkout's Ansible play before even the discovery CLI runs. A failed reload must stop the proof, including on a later retry
-    # whose grant files already match the checkout.
+    # checkout's Ansible play before the discovery runs (`discover` reads Incus and the nested Gateway's database). A failed reload must stop
+    # the proof, including on a later retry whose grant files already match the checkout.
     Fleet.must(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'timeout', '180', 'env',
                 'ANSIBLE_CONFIG=' + NODE_CHECKOUT + '/swamp/ansible/ansible.cfg',
                 '/opt/orbit/ansible/venv/bin/ansible-playbook', '-i', 'localhost,', '-e', '@/opt/orbit/bootstrap/control.yml',

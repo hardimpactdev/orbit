@@ -234,7 +234,7 @@ class CopyCallerMountTest(unittest.TestCase):
     def test_fingerprint_artisan_runs_as_orbit_with_its_groups_not_uid_alone(self):
         fleet = fleet_module.Fleet(NODES)
         counts = dict.fromkeys(fleet_module.FINGERPRINT_KEYS, 0)
-        with patch.object(fleet, 'cli', return_value={'rc': 0}), \
+        with patch.object(fleet, 'doctor_healthy', return_value=True), \
                 patch.object(fleet_module.subprocess, 'run', return_value=completed(out=json.dumps(counts))) as run:
             result = fleet_module.fingerprint(fleet)
         argv = run.call_args.args[0]

@@ -4,6 +4,7 @@ description: "How Orbit command verification cases are structured, scheduled, an
 covers:
   - swamp/proof/runner/**
   - tools/swamp-proof-guest/**
+  - swamp/ansible/instance_fleet_reset.py
 ---
 
 # Verification cases
@@ -12,7 +13,7 @@ A verification case proves one command behavior on the nested test fleet ([stage
 
 ## Trust boundary and preparation
 
-The proof copy is the trust boundary: candidate code runs inside its disposable, credential-free, egress-restricted nested fleet. Every `runner.py batch`, `runner.py case`, and `runner.py setup` prepares the fleet before running cases, with no preparation caching between commands:
+The proof copy is the trust boundary: candidate code runs inside its disposable, credential-free, egress-restricted nested fleet. Every `runner.py batch`, `runner.py case`, and `runner.py setup` prepares the fleet before running cases, with no preparation caching between commands. `runner.py job` prepares it once for each batch, after the batch's reset:
 
 - Reads `apps/gateway/resources/agent/frozen-manifest.json` from the candidate checkout and installs the pinned observer with checksum verification on all three nested Nodes (`proof-gateway.yml`, `proof-observers.yml`).
 - Restarts observers, discards stale receipts, and waits up to 18 checks (every 5 seconds) for the nested Gateway to record matching versions, digests, and fresh host facts.
@@ -145,7 +146,56 @@ Each case emits one JSON verdict line (at most 1 KB, including up to 3 failed `c
 | `unrun` | `precondition` | A `setup` step failed. |
 | `unrun` | `infrastructure` | A restore failure or shard budget stopped the batch before the case ran. |
 
-`runner.py` subcommands are `plan` (`--json`, `--steps`, `--lines`, `--budgets`), `batch`, `case` (`--negative` to verify `must_fail` assertions detect broken effects), `setup`, and `replay`. Exit codes are `0` (passed), `1` (failed), `2` (unrun), and `3` (spec error). Guest helpers live in `tools/swamp-proof-guest/`.
+`runner.py` subcommands are `plan` (`--json`, `--steps`, `--lines`, `--budgets`), `batch`, `case` (`--negative` to verify `must_fail` assertions detect broken effects), `setup`, `replay`, `build`, and `job` ([the proof job](#the-proof-job)). Exit codes are `0` (passed), `1` (failed), `2` (unrun), and `3` (spec error); `job` exits `0` only when every case passed, `3` when its cases file is refused (it then writes no verdict), and `1` otherwise. Guest helpers live in `tools/swamp-proof-guest/`.
+
+## The proof job
+
+`runner.py job <family>:<command>` is the standalone proof of one command. It runs inside a copy that holds the nested fleet: a migration clone now, and later the copy that a CI job on a self-hosted runner makes from the base snapshot. Both run the same command:
+
+```sh
+python3 swamp/proof/runner/runner.py job firewall:allow
+```
+
+It never orchestrates through the orbit CLI or a Gateway Operation: no `proof.run`, `proof.verify`, `proof.command`, proof pool or seed through the Gateway. The Gateway under test does not run its own proof. The CLI calls inside the cases are the command under test. The job reads the Node IDs from the nested Gateway's database and reads Doctor over the nested Gateway's API.
+
+The job does these steps:
+
+1. **Build.** It prepares the agent delivery of the checkout once (`runner.py build`).
+2. **Plan.** It finds the cases file whose `command:` is the command, first `swamp/proof/<family>/<rest>.cases.yaml` (`node:role:add` is `node/role-add.cases.yaml`), and plans its batches as `runner.py plan` does. Cases that wait for a reason of the file's `waits` map do not run. The verdict lists them under `waiting`.
+3. **Reset.** Before each batch it resets the fleet to its snapshot with Incus, through the shared fleet-reset callable `swamp/ansible/instance_fleet_reset.py`. The reset puts the Club key in place, stops the running nested containers in one call, restores the snapshot on each, clears their stale network pid files, starts them together, waits for the state mounts, migrates the nested Gateway forward and waits for readiness (Doctor healthy, three agents online, the operator known). A failure after the stop starts the containers that ran again. The Ansible reset of a copy (`instance-fleet-reset.yml`) calls the same file for its stop, restore and recovery. It runs on the copy's Node, so it reads the file and `instance_fleet_runtime.py` on the controller and runs them with `python3 -I -c`. Swamp code does not poll, so the job's waits for the mounts and readiness live in `tools/swamp-proof-guest/fleet_reset.py`.
+4. **Set up and run.** It prepares the fleet, records the fingerprint, runs the batch's setup steps and runs the cases, several at a time.
+5. **Verdict.** It writes one verdict JSON and prints one summary line.
+
+A failed reset or setup leaves the cases of that batch `unrun` with cause `infrastructure` and the reason, and the next batch still runs. A failed build leaves every case `unrun`.
+
+| Option | Environment | Default |
+| --- | --- | --- |
+| `--snapshot` | `ORBIT_PROOF_SNAPSHOT` | `base` |
+| `--incus-project` | `ORBIT_PROOF_INCUS_PROJECT` | the Incus client's current project. The job sets `INCUS_PROJECT` for the steps' Incus calls. The reset passes `--project` to each of its own calls, because `sudo -n` drops `INCUS_PROJECT`, and clears the pid files under `containers/<project>_<name>`. |
+| `--club-key-file` | `ORBIT_PROOF_CLUB_KEY_FILE`, or the key itself in `ORBIT_PROOF_CLUB_KEY` (the job removes it from its environment, so no child process inherits it) | none: the copy must already hold the key |
+| `--club-key-path` | `ORBIT_PROOF_CLUB_KEY_PATH` | `/run/orbit-club/swamp-club-api-key` |
+| `--evidence` | `PROOF_EVIDENCE` | `./proof-evidence`. The job writes into a new folder `job-<family>-<command>-<time>` in it. |
+| `--verdict` | `ORBIT_PROOF_VERDICT` | `verdict.json` in the job's evidence folder |
+| `--batch` (repeatable), `--parallel`, `--ready-seconds`, `--file`, `--batches` | | every batch, the file's `parallel`, 300 s, the file found from the command, `swamp/proof/batches.yaml` |
+
+The nested Gateway's Swamp needs the Swamp Club key. The reset writes a given key the way Orbit delivers it: owner `1000:1000`, mode `0600`, through a `.next` file and a rename, into the copy's `/run` (a tmpfs). The key goes only on standard input. It is never an argument, a log line or part of the verdict. Without a given key, the file must already be there. A missing key fails the reset with a message that says how to give it.
+
+The job runs as a user of `incus-admin` with passwordless `sudo` (`agent` in an Instance container) or as root. It uses `sudo -n` only for the pid-file clear and the Club key.
+
+The verdict JSON holds:
+
+| Key | Value |
+| --- | --- |
+| `job`, `file` | the command and its cases file |
+| `orbit` | `commit`, `branch` and `dirty` of the checkout |
+| `agent` | the agent delivery the Nodes ran |
+| `snapshot`, `incus_project`, `evidence` | the settings of the run |
+| `started_at`, `ended_at`, `secs` | the times, with `build` and `total` seconds |
+| `batches` | each batch with its reset result, fingerprint and `reset`, `setup` and `cases` seconds |
+| `cases` | each case's verdict line, with its `batch` and `evidence` folder |
+| `waiting` | the cases that wait, with their reason |
+| `scope` | `partial` (`true` when `--batch` chose some batches), the `batches` that ran, the `batch_filter`, and `planned_cases` and `selected_cases`: the full plan's count and the count chosen |
+| `summary`, `ok` | the counts, and `true` only when every case chosen passed. With `partial`, `ok` covers only the chosen batches, and the summary line says `partial` too. |
 
 ### Opt into merge-base replay
 

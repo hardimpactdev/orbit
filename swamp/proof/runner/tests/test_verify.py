@@ -169,8 +169,8 @@ class SetupTest(unittest.TestCase):
     def test_the_fingerprint_reads_take_60_seconds_at_most_in_total(self):
         fake = FakeFleet()
         given = []
-        real_cli = fake.cli
-        fake.cli = lambda args, timeout=240, **rest: given.append(('doctor', timeout)) or real_cli(args, timeout, **rest)
+        real_doctor = fake.doctor_healthy
+        fake.doctor_healthy = lambda timeout=40: given.append(('doctor', timeout)) or real_doctor(timeout)
         real_exec = fake.incus_exec
         fake.incus_exec = lambda node, argv, timeout=60: given.append(('counts', timeout)) or real_exec(node, argv, timeout)
         clock = [0.0]
@@ -181,7 +181,7 @@ class SetupTest(unittest.TestCase):
         self.assertNotIn('error', mark)
         # A Doctor call that used the whole budget leaves no time for the counts: they are named, not read.
         given.clear()
-        fake.cli = lambda args, timeout=240, **rest: (clock.__setitem__(0, 60.0), real_cli(args, timeout, **rest))[1]
+        fake.doctor_healthy = lambda timeout=40: (clock.__setitem__(0, 60.0), real_doctor(timeout))[1]
         clock[0] = 0.0
         with patch.object(fleet_module.time, 'monotonic', side_effect=lambda: clock[0]):
             mark = fleet_module.fingerprint(fake)

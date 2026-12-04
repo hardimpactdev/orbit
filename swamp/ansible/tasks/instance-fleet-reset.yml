@@ -16,43 +16,45 @@
     that: intent.container.clone is defined and intent.container.clone is not none
     fail_msg: instance.fleet_reset_not_clone
     quiet: true
-- name: Read the state of the nested containers
-  ansible.builtin.command: { argv: "{{ ['timeout', '30'] + fleet_incus + ['list', '--format', 'csv', '--columns', 'ns'] }}" }
-  register: fleet_reset_list
-  changed_when: false
-- name: Name the running nested containers
+- name: Read the fleet-reset program on the controller
   ansible.builtin.set_fact:
-    fleet_reset_running: >-
-      {{ fleet_names | select('in', fleet_reset_list.stdout_lines | select('match', '^[^,]+,RUNNING$') | map('regex_replace', ',.*$', '') | list) | list }}
-- name: Stop the nested containers
-  when: fleet_reset_running | length > 0
-  ansible.builtin.command: { argv: "{{ ['timeout', '60'] + fleet_incus + ['stop', '--force'] + fleet_reset_running }}" }
+    fleet_reset_program:
+      - python3
+      - -I
+      - -c
+      - "{{ lookup('ansible.builtin.file', playbook_dir ~ '/instance_fleet_reset.py') }}"
+      - --runtime-source
+      - "{{ lookup('ansible.builtin.file', playbook_dir ~ '/instance_fleet_runtime.py') }}"
+# The stop, the restore of `base` and the clearing of the network pid files are the shared fleet-reset callable
+# (instance_fleet_reset.py `restore`), the same code that the standalone proof job runs inside a copy
+# (docs/reference/verification-cases.mdx#the-proof-job). It stops the running nested containers in one call, restores each, clears the
+# pid files of the restored disks (a `base` taken before the Node's heal holds neither the heal nor a clean disk) and leaves them
+# stopped; a failure after its stop starts the ones that ran again before it fails. Its one JSON line names the ones that ran.
+# The play runs on the copy's Node, where neither file exists: like every fleet helper it reads the sources on the controller (`lookup`)
+# and runs them with the Node's python3; the pid clear gets instance_fleet_runtime.py's source as an argument (`fleet_reset_program`).
+- name: Restore base
+  ansible.builtin.command:
+    argv: "{{ fleet_reset_program + ['restore', '--outer-json', fleet_outer | to_json, '--snapshot', 'base', '--'] + fleet_names }}"
+  register: fleet_reset_restore
   changed_when: true
-# A failure after the stop must not leave the fleet down: the rescue starts each nested container that ran before the reset again, one
-# by one and best effort (one that already runs makes its start fail, which counts for nothing), then fails with the first reason. The
-# author keeps a running fleet, and the next proof resets again. A fleet that was stopped before stays stopped.
-- name: Reset the stopped fleet
+  failed_when: false
+- name: Check the restore
+  vars:
+    fleet_reset_line: "{{ (fleet_reset_restore.stdout_lines | default([]) | last | default('{}')) }}"
+  ansible.builtin.assert:
+    that: fleet_reset_restore.rc == 0
+    fail_msg: >-
+      {{ (fleet_reset_line | from_json).error | default('The restore of base failed.', true) if fleet_reset_line.startswith('{')
+         else ('The restore of base failed: ' ~ (fleet_reset_restore.stderr | default('') | trim)[-400:]) }}
+    quiet: true
+- name: Name the nested containers that ran before the reset
+  ansible.builtin.set_fact:
+    fleet_reset_running: "{{ (fleet_reset_restore.stdout_lines | last | from_json).running }}"
+# A failure after the restore must not leave the fleet down: the rescue starts each nested container that ran before the reset again
+# (instance_fleet_reset.py `recover`: their pid files first, then one by one, best effort), then fails with the first reason. The author
+# keeps a running fleet, and the next proof resets again. A fleet that was stopped before stays stopped.
+- name: Start the restored fleet
   block:
-    - name: Restore base
-      ansible.builtin.command: { argv: "{{ ['timeout', '45'] + fleet_incus + ['snapshot', 'restore', item, 'base'] }}" }
-      loop: "{{ fleet_names }}"
-      register: fleet_restore
-      changed_when: true
-      failed_when: false
-    - name: Check the restores
-      vars:
-        fleet_restore_failed: "{{ fleet_restore.results | rejectattr('rc', 'eq', 0) | list }}"
-      ansible.builtin.assert:
-        that: fleet_restore_failed | length == 0
-        fail_msg: >-
-          {{ fleet_restore_failed | map(attribute='item') | join(', ') }} did not restore base:
-          {{ fleet_restore_failed | map(attribute='stderr') | map('trim') | join('; ') | truncate(400) }}
-        quiet: true
-    # A `base` taken before the Node's heal holds neither the heal nor a clean disk: the restored, stopped disks lose their network pid
-    # files before they boot (instance-fleet-runtime.yml).
-    - name: Clear the network pid files of the restored fleet
-      ansible.builtin.include_tasks: instance-fleet-runtime.yml
-      vars: { fleet_runtime_names: "{{ fleet_names }}" }
     - name: Start the fleet
       ansible.builtin.include_tasks: instance-fleet-start.yml
       vars: { fleet_ready_delay: 1, fleet_start_together: true }
@@ -81,14 +83,10 @@
              ~ ((': ' ~ (ansible_failed_result.stderr | string | trim)[-400:])
                 if (ansible_failed_result.msg | default('')) == 'non-zero return code' and (ansible_failed_result.stderr | default('') | string | trim) != ''
                 else '') }}
-    # A restore that ran before the failure may have put an older `base` back: its stopped disks lose their pid files first, best effort.
-    - name: Clear the network pid files before the start again
-      when: fleet_reset_running | length > 0
-      ansible.builtin.include_tasks: instance-fleet-runtime.yml
-      vars: { fleet_runtime_names: "{{ fleet_reset_running }}", fleet_runtime_best_effort: true }
     - name: Start the nested containers again
-      ansible.builtin.command: { argv: "{{ ['timeout', '60'] + fleet_incus + ['start', item] }}" }
-      loop: "{{ fleet_reset_running }}"
+      when: fleet_reset_running | length > 0
+      ansible.builtin.command:
+        argv: "{{ fleet_reset_program + ['recover', '--outer-json', fleet_outer | to_json, '--'] + fleet_reset_running }}"
       changed_when: false
       failed_when: false
     - name: "{{ fleet_reset_failed_task }}"

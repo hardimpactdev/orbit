@@ -15,9 +15,10 @@ cases = [
   "test_a_linked_networks_folder_is_left_alone",
   "test_no_networks_folder_changes_nothing",
   "test_the_fleet_start_sends_the_heal_to_each_nested_instance_host",
+  "test_a_project_is_queried_and_its_containers_are_cleared_under_project_underscore_name",
 ]
 file = "swamp/tests/instance_fleet_runtime_test.py"
-cost = 15
+cost = 16
 # The files it reads: the host clear, the fleet Node's heal and the start that sends it, run as shipped.
 inputs = [
   "swamp/ansible/instance_fleet_runtime.py",
@@ -40,3 +41,4 @@ inputs = [
 "test_a_linked_networks_folder_is_left_alone" = 1
 "test_no_networks_folder_changes_nothing" = 1
 "test_the_fleet_start_sends_the_heal_to_each_nested_instance_host" = 1
+"test_a_project_is_queried_and_its_containers_are_cleared_under_project_underscore_name" = 1
