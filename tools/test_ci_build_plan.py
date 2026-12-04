@@ -554,12 +554,13 @@ class RegistryFastSelectionTest(unittest.TestCase):
         self.commit(self.initial)
         self.assertEqual(selected(), {'demo:run', 'demo:extra'})
 
-    def mid_pr_rule_edit(self, before, after, revert=False):
+    def mid_pr_rule_edit(self, before, after, revert=False, command='demo:run'):
         """Commit 1 changes mapped code; commit 2 changes only selection.txt; a target sync merges in between."""
         fixture = json.loads((Path(loader.path).resolve().parents[1] / 'tools/fixtures/proof-case-selection.json').read_text())['tests'][0]
         proof = self.root / 'swamp/proof'
-        (proof / 'demo').mkdir(parents=True)
-        (proof / 'demo/run.cases.yaml').write_text(fixture['after'])
+        family, name = command.split(':', 1)
+        (proof / family).mkdir(parents=True)
+        (proof / family / f"{name.replace(':', '-')}.cases.yaml").write_text(fixture['after'].replace('demo:run', command))
         (proof / 'batches.yaml').write_text(fixture['after_batches'])
         rules = proof / 'selection.txt'
         rules.write_text(before)
@@ -589,6 +590,14 @@ class RegistryFastSelectionTest(unittest.TestCase):
         self.assertTrue(result['proof_run'])
         self.assertEqual([(entry['command'], entry['only']) for entry in result['proof_cases']],
                          [('demo:run', ['a', 'b', 'c', 'v[x]', 'v[y]'])])
+
+    def test_proof_ignores_a_historical_command_corrected_at_head(self):
+        result = self.mid_pr_rule_edit('** skip\napps/gateway/demo/** demo:release-deploy\n',
+                                       '** skip\napps/gateway/demo/** demo:release:deploy\n',
+                                       command='demo:release:deploy')
+        self.assertTrue(result['proof_run'])
+        self.assertEqual([(entry['command'], entry['only']) for entry in result['proof_cases']],
+                         [('demo:release:deploy', ['a', 'b', 'c', 'v[x]', 'v[y]'])])
 
     def test_proof_adds_a_mapping_that_a_later_commit_gives_earlier_code(self):
         result = self.mid_pr_rule_edit('** skip\n', '** skip\napps/gateway/demo/** demo:run\n')

@@ -186,7 +186,7 @@ def proof_cases(paths, selection, read, files, coverage=(), *, capped=False, his
     """Use the runner to plan every candidate, retaining verified empty selections. None means Gateway must refuse an unmapped path.
 
     `history` holds each non-merge PR commit's own (selection list, changed paths). A path that still differs at head
-    keeps what that commit's rules selected, so a later `skip` cannot drop its proof. Unmapped, skip and none add nothing.
+    keeps a historical command if its cases file at head still declares it, even after a later `skip`.
     """
     import sys
     sys.path.insert(0, str(ROOT / 'swamp/proof/runner'))
@@ -213,6 +213,7 @@ def proof_cases(paths, selection, read, files, coverage=(), *, capped=False, his
         if matched is None and selection is not None:
             return None
         take(path, matched)
+    head_commands = set(commands)
     present = set(paths)
     for earlier, earlier_paths in history:
         try:
@@ -222,11 +223,21 @@ def proof_cases(paths, selection, read, files, coverage=(), *, capped=False, his
         for path in earlier_paths:
             if path in present:
                 take(path, next((value for regex, value in earlier_lines if regex.fullmatch(path)), None))
+
+    @lru_cache(maxsize=None)
+    def head_cases(file):
+        text = read('head', file)
+        return text, yaml.load(text, Loader=Loader)
+
     candidates = {}
     for command in sorted(commands):
         family, name = command.split(':', 1)
         file = f"swamp/proof/{family}/{name.replace(':', '-')}.cases.yaml"
         if file in files:
+            if command not in head_commands:
+                _, definition = head_cases(file)
+                if not isinstance(definition, dict) or definition.get('command') != command:
+                    continue
             if file in candidates:
                 raise ValueError(f'proof.selection_invalid: {file} is mapped to both {candidates[file]} and {command}')
             candidates[file] = command
@@ -238,8 +249,7 @@ def proof_cases(paths, selection, read, files, coverage=(), *, capped=False, his
     result = [{'command': item['command'], 'file': item['file'], 'only': [], 'reasons': {}}
               for item in coverage if not item['enforced'] and item['file'] in files and item['file'] not in candidates]
     for file, mapped in candidates.items():
-        head_text = read('head', file)
-        definition = yaml.load(head_text, Loader=Loader)
+        head_text, definition = head_cases(file)
         command = definition.get('command') if isinstance(definition, dict) else None
         if not isinstance(command, str) or (mapped is not None and command != mapped):
             raise ValueError(f'proof.selection_invalid: {file} must declare {mapped or "a command"}')

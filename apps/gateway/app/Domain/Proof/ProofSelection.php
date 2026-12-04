@@ -73,12 +73,20 @@ final readonly class ProofSelection
                     details: ['path' => $unmapped[0], 'paths' => array_slice($unmapped, 0, 20)]);
             }
         }
+        $specs = [];
         if ($earlier !== null) {
             if ($earlier['everything']) {
                 $everything ??= 'wildcard';
             }
-            foreach ($earlier['commands'] as $command => $earlierPaths) {
-                $commands[$command] ??= $earlierPaths[0];
+            foreach (array_diff_key($earlier['commands'], $commands) as $command => $earlierPaths) {
+                $file = self::fileOf($command);
+                if (in_array($file, $casesFiles, true)) {
+                    $specs[$file] ??= $readSpec($file);
+                    if (($specs[$file]['command'] ?? null) !== $command) {
+                        continue;
+                    }
+                }
+                $commands[$command] = $earlierPaths[0];
             }
         }
 
@@ -99,7 +107,7 @@ final readonly class ProofSelection
         }
         $selected = [];
         foreach ($cases as $case) {
-            $spec = $readSpec($case['file']);
+            $spec = $specs[$case['file']] ?? $readSpec($case['file']);
             $command = self::declaredCommand($spec, $case['command'] ?? null);
             if (($spec['cases'] ?? null) === []) {
                 $uncovered[] = ['path' => $case['file'], 'reason' => self::NoCaseYet];

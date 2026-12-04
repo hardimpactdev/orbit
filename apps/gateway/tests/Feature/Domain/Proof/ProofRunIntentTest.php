@@ -818,6 +818,28 @@ it('keeps an earlier mapping when a later commit changes it to skip, but not for
     }
 })->with(['still changed' => false, 'reverted at head' => true]);
 
+it('ignores a historical command corrected at head', function (): void {
+    config(['proof.execution' => false]);
+    $source = proofSource();
+    $base = str_repeat('a', 40);
+    $middle = str_repeat('c', 40);
+    $code = new ProofChangedFile('apps/gateway-rust/swamp/service-packaging/install.sh', 'modified');
+    $list = new ProofChangedFile('swamp/proof/selection.txt', 'modified');
+    $source->history = [$middle => new ProofChangedFiles($base, [$code], true), PROOF_SHA => new ProofChangedFiles($middle, [$list], true)];
+    $source->ranges[$base] = new ProofCommitRange(GitHubComparisonStatus::Ahead, new ProofChangedFiles($base, [$code, $list], true));
+    $source->documents[$middle.':swamp/proof/selection.txt'] = "apps/gateway-rust/swamp/service-packaging/**  gateway:release-deploy\n";
+    $source->list = "apps/gateway-rust/swamp/service-packaging/**  gateway:release:deploy\nswamp/proof/selection.txt  skip\n";
+    $file = 'swamp/proof/gateway/release-deploy.cases.yaml';
+    $source->paths = [$file];
+    $source->documents[PROOF_SHA.':'.$file] = "command: gateway:release:deploy\ncases:\n  - {id: deploy, batch: fresh-fleet}\n";
+    proofWorld($source);
+
+    $proof = proofAdmitted(base: $base);
+
+    expect($proof->error_code)->toBe('proof.execution_disabled')
+        ->and($proof->input['cases'])->toBe([['command' => 'gateway:release:deploy', 'file' => $file, 'reasons' => ['*' => 'command code changed']]]);
+});
+
 it('selects with the head rules over the whole range when a later commit maps an earlier commit path', function (): void {
     config(['proof.execution' => false]);
     $source = proofSource();
