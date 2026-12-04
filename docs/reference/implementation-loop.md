@@ -92,6 +92,10 @@ When a task for container hosts changes persistent fixture state, regenerate sav
 
 When `ORBIT_PROOF_ENABLED=true`, `proof-eligibility` and `proof-run` (plus `proof-outside.yml` for forks and `ci-proof-manual.yml` for manual runs) execute `bin/ci-proof-run` against the PR head (`timeout-minutes: 275`, `WAIT=270m`). Same-repository PRs pass the merge base of the target and head. The planner checks every path in the local diff against the head’s selection list. An unmapped path fails planning with `proof.path_unmapped`, even if GitHub omits it from the comparison. For paths still changed, the planner and Gateway retain every valid earlier proof under its current command name. At the 300-file limit they select every cases file. See [The proof CI](/reference/feature-flow#the-proof-ci).
 
+When a blocking proof is selected on a same-repository pull request, `Required checks` waits for it through the jobs API (`bin/ci-delivery`). On a fork pull request it reads the `Orbit outside proof` commit status once instead and fails unless it passed.
+
+With a selected proof, the `timeout-minutes` of `Required checks` is 360, the GitHub-hosted maximum. Without a selected proof it is 2, and no polling happens. A jobs-API error during the wait, such as an HTTP 502, is logged and retried. The proof's 275-minute budget, plus 5 minutes for reporting, starts when `Required checks` first sees `CI proof` as `in_progress`. While the proof is queued for an `orbit-proof` runner, `Required checks` waits up to 70 minutes. After that it fails and names the proof's state.
+
 ## Local checks and gates
 
 ### The scoped task check

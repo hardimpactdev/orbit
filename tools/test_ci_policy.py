@@ -279,7 +279,7 @@ class RequiredGateTest(unittest.TestCase):
         expression = caller.split('  required:\n', 1)[1].split(key + '${{ ', 1)[1].split(' }}', 1)[0]
         terms = [re.fullmatch(r"([a-z_.-]+(?:\.[A-Za-z_]+)*) == '([^']*)'", term.strip()) for term in expression.split('&&')]
         if key != 'PROOF_REQUIRED: ':
-            terms = terms[:-1]  # the timeout's `275 || 2` tail
+            terms = terms[:-1]  # the timeout's `360 || 2` tail
         self.assertTrue(all(terms), expression)
         return all(context[term[1]] == term[2] for term in terms)
 
