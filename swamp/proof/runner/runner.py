@@ -24,6 +24,7 @@ BATCHES = Path(__file__).resolve().parents[1] / 'batches.yaml'
 LINE_LIMIT = 1000
 # A failure message's head, which holds its cause (fleet.failure_output puts an Ansible task failure first).
 MESSAGE_LIMIT = 800
+SHORT_MESSAGE_LIMIT = 200   # the cut a verdict line falls back to before it drops a message
 CALL_LIMIT = 3   # the failed CLI calls a verdict keeps, the first ones
 
 
@@ -201,15 +202,18 @@ def execute(case, fleet, spec, evidence, negative=False):
 def verdict_line(result):
     """One JSON line of at most 1 KB: long failure messages are cut and the failures that do not fit are counted. The failed CLI calls
     are kept before the messages: their exit code, error code and stderr name a cause that no message does."""
-    failed = [message[:MESSAGE_LIMIT] for message in result.get('failed', [])]
+    messages = result.get('failed', [])
     calls = result.get('calls', [])
+    # A message is cut shorter (SHORT_MESSAGE_LIMIT) before any message is dropped, so a failure keeps its text next to its calls.
     for kept in range(len(calls), -1, -1):
-        for shown in range(len(failed), -1, -1):
-            trimmed = failed[:shown] + ([f'+{len(failed) - shown} more'] if shown < len(failed) else [])
-            line = json.dumps({**result, **({'failed': trimmed} if failed else {}), **({'calls': calls[:kept]} if calls else {})},
-                              separators=(', ', ': '))
-            if len(line) <= LINE_LIMIT:
-                return line
+        for shown in range(len(messages), -1, -1):
+            for limit in (MESSAGE_LIMIT, SHORT_MESSAGE_LIMIT):
+                failed = [message[:limit] for message in messages]
+                trimmed = failed[:shown] + ([f'+{len(failed) - shown} more'] if shown < len(failed) else [])
+                line = json.dumps({**result, **({'failed': trimmed} if failed else {}), **({'calls': calls[:kept]} if calls else {})},
+                                  separators=(', ', ': '))
+                if len(line) <= LINE_LIMIT:
+                    return line
     return line[:LINE_LIMIT]
 
 

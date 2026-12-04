@@ -117,3 +117,22 @@ class FleetErrorTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class VerdictLineKeepsMessagesNextToCalls(unittest.TestCase):
+    def test_messages_are_cut_shorter_before_they_are_dropped(self):
+        verdict_line = runner.verdict_line
+        calls = [{'argv': ['orbit', 'node:converge', str(n)], 'exit': 1, 'error_code': 'x.y', 'stderr': 'e' * 160} for n in range(2)]
+        for count, first in ((1, 800), (2, 500)):
+            line = verdict_line({'id': 'case', 'verdict': 'failed', 'failed': ['a' * first, 'short second message here', ], 'calls': calls[:count]})
+            self.assertLessEqual(len(line), 1000)
+            self.assertIn('short second message here', line, line)
+            self.assertIn('a' * 150, line)
+
+
+class RedactSeedsAndUrlCredentials(unittest.TestCase):
+    def test_nats_seed_and_url_userinfo_are_masked(self):
+        seed = 'SUA' + 'B' * 55
+        text = fleet_module.redact(f'nats_seed={seed} url https://user:hunter2@example.test/x and bare {seed}')
+        self.assertNotIn(seed, text)
+        self.assertNotIn('hunter2', text)

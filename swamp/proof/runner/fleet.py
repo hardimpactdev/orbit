@@ -66,6 +66,8 @@ SECRET_PATTERNS = (
     (re.compile(r'(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}'), r'\1 [redacted]'),
     (re.compile(r'(?i)(["\']?' + SECRET_NAME + r'["\']?\s*[=:]\s*)("[^"]*"|\'[^\']*\'|[^\s,}\]]+)'), r'\1[redacted]'),
     (re.compile(r'\b(?:gh[pousr]|github_pat|sk|xox[abp])_[A-Za-z0-9_]{16,}'), '[redacted]'),
+    (re.compile(r'\bS[UOANC][A-Z2-7]{50,}'), '[redacted seed]'),   # NATS nkey seeds
+    (re.compile(r'(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@:]+:[^/\s@]+@'), r'\1[redacted]@'),   # URL user:password@
 )
 ENVIRONMENT_LINE = re.compile(r'(?m)^\s*(?:export\s+)?[A-Z][A-Z0-9_]*=')
 
@@ -113,7 +115,7 @@ def ansible_failure(output):
                 error = next((str(result[key]) for key in ('msg', 'module_stderr', 'stderr', 'reason') if result.get(key)), error)
                 if 'rc' in result:
                     error = f'rc {result["rc"]}, {error}'
-        parts = [clip(task or 'TASK [unknown]', TASK_LIMIT), clip(head.strip() + ' ' + redact(error), ERROR_LIMIT)]
+        parts = [clip(task or 'TASK [unknown]', TASK_LIMIT), clip(redact(head.strip()) + ' ' + redact(error), ERROR_LIMIT)]
         recap = next((later.strip() for later in lines[index:] if host and later.strip().startswith(host.group(1) + ' ') and 'ok=' in later), None)
         if recap:
             parts.append('recap: ' + clip(recap, OUTPUT_LIMIT - TASK_LIMIT - ERROR_LIMIT - 20))
