@@ -287,7 +287,8 @@ class BuildPlanTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual({'agent'}, self.selected([path]))
         for path in ('apps/gateway/extensions/documents/agent/src/lib.rs',
-                     'apps/gateway/extensions/ai-router/agent/Cargo.toml'):
+                     'apps/gateway/extensions/ai-router/agent/Cargo.toml',
+                     'apps/gateway/extensions/ai-router/agent/src/collector.rs'):
             self.assertIn('agent', self.selected([path]))
         for path in ('apps/web/src/main.ts', 'apps/agent/AGENTS.md'):
             self.assertNotIn('agent', self.selected([path]), path)

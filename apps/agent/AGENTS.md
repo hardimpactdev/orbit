@@ -17,4 +17,6 @@ scripts/check-crates test --locked
 cargo build --release --locked
 ```
 
+Each Gateway extension's agent crate (`apps/gateway/extensions/*/agent`) is a member of this workspace: list it in `members` and set `workspace = "../../../../agent"` in its `[package]`, or `cargo clippy --workspace` never lints it (`tools/test_ci_extension_agents.py`).
+
 Run `cargo test` as a normal user, not as root. The agent refuses to tail a log file that root owns, and one log stream test fails when root creates its fixture. CI additionally builds the static `x86_64-unknown-linux-musl` release target with `scripts/build-delivery`, which needs `musl-tools`. Orbit builds no Linux ARM agent. Commit `Cargo.lock` with dependency changes.
