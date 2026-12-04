@@ -29,7 +29,8 @@ class DocsTestsPolicyTest(unittest.TestCase):
         self.assertLess(install, prepare)
         self.assertLess(prepare, build)
         self.assertLess(build, test)
-        self.assertEqual('composer test -- --fail-on-empty-test-suite', steps[test]['run'])
+        self.assertEqual(['unset GITHUB_TOKEN GH_TOKEN COMPOSER_AUTH',
+                          'COMPOSER_HOME="$(mktemp -d)" composer test -- --fail-on-empty-test-suite'], steps[test]['run'].splitlines())
         # The suite takes every worker the runner has (bin/check-processes): two of four doubled its 40 seconds on the longest step.
         self.assertNotIn('env', steps[test])
         self.assertNotIn('if', steps[test])
