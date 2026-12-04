@@ -1,0 +1,60 @@
+#!/bin/bash
+# Called by the case runner on the task copy, after it installs the signed executor.
+set -euo pipefail
+umask 077
+root=$(cd "$(dirname "$0")/../../../.." && pwd)
+cd "$root"
+work=$(mktemp -d)
+gateway=(incus exec nested-gateway --)
+app=(incus exec nested-app-dev --)
+managed=("${gateway[@]}" runuser -u orbit -- env HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key)
+stage=/run/orbit-rust-packaging
+bus=/etc/orbit/executor/nats.json
+staged=0
+bus_added=0
+cleanup() {
+    local rc=$?
+    if ((bus_added)); then
+        "${app[@]}" rm -f "$bus" && "${app[@]}" systemctl restart orbit-executor || rc=1
+    fi
+    if ((staged)); then "${gateway[@]}" rm -rf "$stage" || rc=1; fi
+    rm -rf "$work"
+    exit "$rc"
+}
+trap cleanup EXIT
+
+# Build from the selected checkout. A stale release archive could prove another commit.
+export PATH="$HOME/.cargo/bin:$PATH"
+export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
+version=$(bin/orbit-cli-release-version HEAD)
+bin/build-rust-gateway "$version" "$work/release"
+cp "$work/release/orbit-gateway-$version-linux-x86_64" "$work/.orbit-gateway-rust"
+echo '<html></html>' > "$work/index.html"
+(cd "$work" && zip -q release.zip index.html .orbit-gateway-rust)
+
+artifact=$(/opt/orbit-runtime/current/php/8.5/bin/php -r '
+    require "apps/gateway/app/Infrastructure/Engine/GatewayBus.php";
+    echo json_encode(App\Infrastructure\Engine\GatewayBus::artifact(), JSON_THROW_ON_ERROR);')
+curl --fail --location --silent --show-error "$(jq -er '.urls[0]' <<<"$artifact")" -o "$work/nats.tgz"
+echo "$(jq -er '.sha256' <<<"$artifact")  $work/nats.tgz" | sha256sum --check --status
+tar -xzf "$work/nats.tgz" -C "$work" --strip-components=1 --wildcards '*/nats-server'
+
+"${gateway[@]}" mkdir -m 0700 "$stage"
+staged=1
+incus file push --mode=0600 "$work/release.zip" "nested-gateway$stage/release.zip"
+incus file push --mode=0700 "$work/nats-server" "nested-gateway$stage/nats-server"
+# Batch setup pinned the public half on app-dev. Keep the private half on the nested Gateway.
+"${gateway[@]}" install -m 0600 /home/orbit/orbit/apps/gateway/storage/app/private/executor-proof.key "$stage/executor-signing-key"
+"${app[@]}" grep -Fxq firewall /etc/orbit/executor/enabled
+"${app[@]}" bash -Ce 'echo "{\"url\":\"nats://10.45.0.1:4222\"}" > "$1"' _ "$bus"
+bus_added=1
+"${app[@]}" systemctl restart orbit-executor
+
+repo=$("${managed[@]}" mktemp -d /home/orbit/broadcast-parity.XXXXXXXX)
+"${managed[@]}" swamp repo init "$repo" --tool none --no-vault --json >/dev/null
+"${managed[@]}" cp /home/orbit/orbit/apps/gateway-rust/swamp/broadcast-parity/workflow-broadcast-parity.yaml "$repo/workflows/"
+"${managed[@]}" swamp workflow run gateway-broadcast-parity --repo-dir "$repo" --json > "$work/run.json" || {
+    jq -c '{id, status, path}' "$work/run.json" >&2
+    exit 1
+}
+jq -ec '{id, status, path} | select(.id and .status == "succeeded")' "$work/run.json"

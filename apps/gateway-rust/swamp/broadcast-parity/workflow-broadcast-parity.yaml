@@ -1,7 +1,7 @@
 id: 482f09bc-0f47-4531-8c11-05a70f90e4dc
 name: gateway-broadcast-parity
 version: 1
-description: Compare firewall and Project maintenance admission events from PHP and the Rust Gateway on the nested Gateway's Reverb.
+description: Compare PHP and Rust broadcasts for firewall allow, deny and remove and Project maintenance admissions on the nested Gateway's Reverb.
 jobs:
   - name: compare
     steps:
@@ -12,7 +12,7 @@ jobs:
           behaviorName: gateway-broadcast-parity
           methodName: execute
           inputs:
-            timeout: 175000
+            timeout: 900000
             run: sudo -n /bin/bash /home/orbit/orbit/apps/gateway-rust/swamp/service-packaging/probe broadcast-parity
       - name: verdict
         dependsOn: [{ step: capture, condition: { type: succeeded } }]

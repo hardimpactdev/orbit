@@ -18,6 +18,8 @@ batches:
     budget_seconds: 3000
   fleet-deferred:
     summary: Declared cases whose step is not built yet (instance:fleet's clone_fleet). No run selects them until the step is built.
+  firewall-broadcast:
+    summary: The paired Reverb proof temporarily runs both Gateway publishers and connects the app-dev executor to its proof bus.
   dual-stack:
     summary: As fresh-fleet, and every Node also has an IPv6 address on the proof bridge.
     setup:
