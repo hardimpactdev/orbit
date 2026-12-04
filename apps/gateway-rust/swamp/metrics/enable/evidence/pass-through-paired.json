@@ -102,5 +102,45 @@
     "extension_site_sha256": "8cac895054dd0314c3b0886a48b82a1ed6367670b18384a0426ab2aa1ba0d131",
     "dns_publishers": 0,
     "leftovers": 0
+  },
+  "review_fixes": {
+    "run_id": "4994a302-ec7e-4a5f-b33c-1860d56ab24f",
+    "status": "failed",
+    "stock_commit": "6a8b9ef96aab3be401497b5e47b2b84b687d4b7a",
+    "candidate_commit": "6bf91d3dbe5bd6300763276394188a56cd5c3a72",
+    "rust_binary_sha256": "2e3fd33547c6bd34146d69fee7d43f8f4b4714729de3def4be3a4be2f3bc990d",
+    "stage": "Stock PHP failed the ordinary-terminal assertion after admission.",
+    "earlier_success_after_review": {
+      "run_id": "026e2646-386e-4852-b996-98fb3718d946",
+      "status": "succeeded",
+      "stock-php": {
+        "run_id": "14aa6afd-176e-48ec-b9a6-aac1f1f32a44",
+        "terminal_ms": 66711,
+        "host_engine_steps": 0,
+        "reverb_operation": [
+          "queued",
+          "running",
+          "succeeded"
+        ]
+      },
+      "rust": {
+        "run_id": "engine-1",
+        "terminal_ms": 42476,
+        "host_engine_steps": 64,
+        "reverb_operation": [
+          "queued",
+          "running",
+          "succeeded"
+        ]
+      },
+      "result": {
+        "node_id": 1,
+        "ready": true,
+        "status": "active",
+        "publication_cleanup": null
+      },
+      "leftovers": 0,
+      "candidate_commit": "1f79ced3a38b19b52199f5368456ea2ab7eea502"
+    }
   }
 }

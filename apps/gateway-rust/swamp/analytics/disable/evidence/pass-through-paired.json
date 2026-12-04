@@ -60,5 +60,50 @@
   },
   "extension_site_sha256": "8cac895054dd0314c3b0886a48b82a1ed6367670b18384a0426ab2aa1ba0d131",
   "credential_redaction": true,
-  "fixtures_left": 0
+  "fixtures_left": 0,
+  "review_fixes": {
+    "run_id": "8eb5d97a-54ec-4b51-912b-85ed5318ba2f",
+    "status": "succeeded",
+    "stock-php": {
+      "run_id": "21102689-e3b6-4055-980c-6ebb0d1c2eab",
+      "terminal_ms": 86107,
+      "engine_steps": 0,
+      "reverb_operation": [
+        "queued",
+        "running",
+        "succeeded"
+      ]
+    },
+    "rust": {
+      "run_id": "9d0ee74c-e188-4aa1-9071-b540aede0049",
+      "terminal_ms": 40382,
+      "engine_steps": 0,
+      "reverb_operation": [
+        "queued",
+        "running",
+        "succeeded"
+      ]
+    },
+    "result": {
+      "ready": true,
+      "enabled": false,
+      "detached": true,
+      "domain": "shop.fixture.test",
+      "timezone": "Europe/Amsterdam"
+    },
+    "dns_record_and_catalog_sha256_before_after": [
+      [
+        "7882dc6ee75029983090c0697b55b5e84015abcde1c4fde712e87739ba06322d",
+        "e1e2de7ef21647b78a3fad1da525458ef08738b6f9b9d1607edb046826f09722"
+      ],
+      [
+        "02024407aeaeb71820602d61c5cd4d9931ebe80bd9d7616f79abf4699ab202a6",
+        "113e71ba3c85f52757bdc593c5b8ad394dfe7cd1a2a14be9d4c15d008f2b5eac"
+      ]
+    ],
+    "leftovers": 0,
+    "stock_commit": "6a8b9ef96aab3be401497b5e47b2b84b687d4b7a",
+    "candidate_commit": "6bf91d3dbe5bd6300763276394188a56cd5c3a72",
+    "rust_binary_sha256": "2e3fd33547c6bd34146d69fee7d43f8f4b4714729de3def4be3a4be2f3bc990d"
+  }
 }

@@ -47,5 +47,37 @@
     "php_switchback_replay": true,
     "terminal_ms": 1608
   },
-  "leftovers": 0
+  "leftovers": 0,
+  "review_fixes": {
+    "run_id": "4d26d67b-76de-4d51-9694-693e20e20e0e",
+    "status": "succeeded",
+    "stock-php": {
+      "run_id": "a2f288f4-5e90-4d0a-81b2-4903a54e82ae",
+      "terminal_ms": 4427,
+      "host_engine_steps": 0,
+      "reverb_operation": [
+        "queued",
+        "running",
+        "succeeded"
+      ]
+    },
+    "rust": {
+      "run_id": "engine-1",
+      "terminal_ms": 2784,
+      "host_engine_steps": 0,
+      "reverb_operation": [
+        "queued",
+        "succeeded"
+      ]
+    },
+    "result": {
+      "node_id": 2,
+      "status": "disabled",
+      "preference_only": true
+    },
+    "leftovers": 0,
+    "stock_commit": "6a8b9ef96aab3be401497b5e47b2b84b687d4b7a",
+    "candidate_commit": "6bf91d3dbe5bd6300763276394188a56cd5c3a72",
+    "rust_binary_sha256": "2e3fd33547c6bd34146d69fee7d43f8f4b4714729de3def4be3a4be2f3bc990d"
+  }
 }

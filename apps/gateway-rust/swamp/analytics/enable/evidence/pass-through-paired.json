@@ -88,5 +88,56 @@
     "tracking_script_sha256": "a34d5ce3e989b828c42fe4994c8c1e21693c311db3b076fcbf5202cdc505e5ac",
     "extension_site_sha256": "8cac895054dd0314c3b0886a48b82a1ed6367670b18384a0426ab2aa1ba0d131",
     "leftovers": 0
+  },
+  "review_fixes": {
+    "run_id": "5bc52261-0853-4399-bf08-e7c76e3000fb",
+    "status": "failed",
+    "stock_commit": "6a8b9ef96aab3be401497b5e47b2b84b687d4b7a",
+    "candidate_commit": "6bf91d3dbe5bd6300763276394188a56cd5c3a72",
+    "rust_binary_sha256": "2e3fd33547c6bd34146d69fee7d43f8f4b4714729de3def4be3a4be2f3bc990d",
+    "stage": "The stock Analytics workflow timed out before it settled.",
+    "earlier_success_after_review": {
+      "run_id": "8509fc27-35de-4e3a-b138-538f93bab4da",
+      "status": "succeeded",
+      "stock-php": {
+        "run_id": "e7f76383-3864-450b-9002-45f7e1eb21f1",
+        "terminal_ms": 11880,
+        "engine_steps": 0,
+        "reverb_operation": [
+          "queued",
+          "running",
+          "succeeded"
+        ]
+      },
+      "rust": {
+        "run_id": "35596f27-35a8-4d01-bd27-df81429a6f8c",
+        "terminal_ms": 25867,
+        "engine_steps": 0,
+        "reverb_operation": [
+          "queued",
+          "running",
+          "succeeded"
+        ]
+      },
+      "result": {
+        "ready": true,
+        "enabled": true,
+        "readable": true,
+        "domain": "shop.fixture.test",
+        "timezone": "Europe/Amsterdam"
+      },
+      "dns_record_and_catalog_sha256_before_after": [
+        [
+          "9df20147a83926c670e703a26f55cc07c287a386d364e2ed51dd8de637048017",
+          "e81179d005672ee9bf558d9bdcefea49956a8b293241ab2a28b2dd0a855f1948"
+        ],
+        [
+          "011f6dfe55e39521edb8e0720f23eac8ae9bd26fa09553538a3a332072afd227",
+          "6f9b58b41d9137e65e5f1883cfcbeacc9f037308c92fdce62f1c03b554ab8c44"
+        ]
+      ],
+      "leftovers": 0,
+      "router_ingress_and_pending_replacement": true
+    }
   }
 }
