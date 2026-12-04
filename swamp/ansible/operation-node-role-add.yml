@@ -168,7 +168,9 @@
       changed_when: true
     - { name: Reload Prometheus before checking, ansible.builtin.meta: flush_handlers }
     - name: Check Prometheus and every exporter endpoint
-      ansible.builtin.uri: { url: "{{ item }}" }
+      ansible.builtin.uri:
+        url: "{{ item }}"
+        use_proxy: "{{ (item | urlsplit('hostname')) not in ['127.0.0.1', 'localhost', '::1'] }}"
       loop: "{{ ['http://127.0.0.1:9090/-/ready'] + prom.checks | map(attribute='url') | list }}"
       register: endpoint
       until: endpoint is succeeded
@@ -211,7 +213,10 @@
       loop: "{{ intent.packages }}"
     - { name: Check role files and folders, ansible.builtin.import_tasks: tasks/check-files.yml }
     - name: Check runtime endpoints
-      ansible.builtin.uri: { url: "{{ item.url }}", status_code: "{{ [200] if item.require_success else range(100, 600) | list }}" }
+      ansible.builtin.uri:
+        url: "{{ item.url }}"
+        use_proxy: "{{ (item.url | urlsplit('hostname')) not in ['127.0.0.1', 'localhost', '::1'] }}"
+        status_code: "{{ [200] if item.require_success else range(100, 600) | list }}"
       loop: "{{ rt.probes }}"
     - name: Check Metrics containers and volumes
       when: rt.metrics is not none

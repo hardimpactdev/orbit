@@ -22,7 +22,10 @@ use Throwable;
  */
 final readonly class ProofRunWatch
 {
-    /** Without a run: the job may wait in the queue, then admits in about a minute. Later, it is lost. */
+    /**
+     * The longest life of a proof without runs: the two-hour admission budget plus margin. A proof whose admission missed its deadline
+     * (ProofRunIntent::deadlineMissed) ends sooner, but only once the queue shows that no admission job of it is left (ProofAdmissionJobs).
+     */
     public const int AdmissionSeconds = 7500;
 
     /** What the Operation says when the admission was lost. */
@@ -40,7 +43,7 @@ final readonly class ProofRunWatch
     /** A run in a copy that ended this many hours ago is no longer asked to remove its copy. */
     public const int CopyGiveUpHours = 24;
 
-    public function __construct(private OperationStore $store, private ProofRunSettlement $settlement) {}
+    public function __construct(private OperationStore $store, private ProofRunSettlement $settlement, private ProofAdmissionJobs $jobs) {}
 
     /** @return int how many proofs it ended or settled */
     public function sweep(): int
@@ -51,9 +54,10 @@ final readonly class ProofRunWatch
             $open = Operation::query()->where(fn ($query) => $query->where(fn ($query) => $query->where('kind', OperationKinds::ProofRun)
                 ->whereIn('status', [OperationStatus::Queued, OperationStatus::Running, OperationStatus::Waiting])
                 ->where(fn ($query) => $query->where('created_at', '<', now()->subSeconds(self::AdmissionSeconds))
+                    ->orWhere('state->'.ProofRunIntent::DeadlineKey, '<', now()->getTimestamp())
                     ->orWhereIn('id', ProofChildStarts::heldProofs())))
                 ->orWhereIn('id', ProofChildStarts::endedHeldChildren()->select('id')))
-                ->get(['id', 'kind', 'created_at', 'input->proof_operation_id as proof_id']);
+                ->get(['id', 'kind', 'created_at', 'state', 'input->proof_operation_id as proof_id']);
             foreach ($open->where('kind', ProofGroup::OwnerKind)->pluck('proof_id')->unique() as $proofId) {
                 app(ProofChildStarts::class)->resume(ValidatedData::integer($proofId));
             }
@@ -64,7 +68,7 @@ final readonly class ProofRunWatch
                     $children = ProofRunSettlement::children($proof->id);
                 }
                 // Reads first: a healthy proof takes the write lock for nothing on every pass.
-                if ($proof->created_at?->lt(now()->subSeconds(self::AdmissionSeconds)) && $this->needsAction($children)) {
+                if (self::overdue($proof, $children) && $this->needsAction($children)) {
                     $ended += DB::transaction(fn (): int => $this->watch($proof->id));
                 }
             }
@@ -97,6 +101,17 @@ final readonly class ProofRunWatch
         }
     }
 
+    /**
+     * Whether the watch may act on the proof: past the admission budget, or without runs and past the deadline of its admission.
+     *
+     * @param  Collection<int, Operation>  $children
+     */
+    private static function overdue(Operation $proof, Collection $children): bool
+    {
+        return $proof->created_at?->lt(now()->subSeconds(self::AdmissionSeconds)) === true
+            || ($children->isEmpty() && ProofRunIntent::deadlineMissed($proof));
+    }
+
     /** @param Collection<int, Operation> $children */
     private function needsAction(Collection $children): bool
     {
@@ -121,6 +136,17 @@ final readonly class ProofRunWatch
             return 0;
         }
         $children = ProofRunSettlement::children($proof->id);
+        // Read again under the lock: an admission that wrote since the sweep's read keeps its proof.
+        if (! self::overdue($proof, $children)) {
+            return 0;
+        }
+        // Before the budget ends, a missed deadline is no proof of a lost job: it may wait in the queue, for example during a release
+        // drain. The proof ends only when the queue its job went to holds no admission job of it; another queue, a queue that cannot
+        // be read or an entry that cannot be read proves nothing, and is asked again next pass.
+        // A running job keeps its reserved entry, and it writes under this lock before it is removed, so it is never missed.
+        if ($proof->created_at?->lt(now()->subSeconds(self::AdmissionSeconds)) !== true && $this->jobs->held($proof) !== false) {
+            return 0;
+        }
         if ($children->isEmpty()) {
             $input = ValidatedData::object($proof->input);
             $this->store->change($proof, ['status' => OperationStatus::Failed, 'finished_at' => now(), 'current_step' => null, 'failed_step' => null,

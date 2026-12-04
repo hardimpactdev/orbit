@@ -101,7 +101,7 @@ final readonly class InstanceImage
             // Cloud-init also made the group `lxd` for that user, and it took gid 1000, which no group of a container holds.
             'prepare' => self::prepare($nested).($nested ? "usermod --append --groups incus-admin agent\n" : ''),
             'files' => [
-                ['path' => '/etc/nftables.conf', 'content' => self::firewall($gateway, $nested), 'uid' => 0, 'gid' => 0, 'mode' => '0640'],
+                self::firewallFile($gateway, $nested),
                 ['path' => '/etc/systemd/system/t3.service', 'content' => self::t3Unit(), 'uid' => 0, 'gid' => 0, 'mode' => '0640'],
                 ...($nested ? self::nestedFiles() : [
                     ['path' => '/etc/sysctl.d/90-orbit-no-userns.conf', 'content' => "# Managed by Orbit.\nuser.max_user_namespaces = 0\n", 'uid' => 0, 'gid' => 0, 'mode' => '0644'],
@@ -110,9 +110,8 @@ final readonly class InstanceImage
                 ...self::shared(),
                 // The container environment for units (T3, its agents and every Orbit Process) and login shells; the Instance profile
                 // gives it to `incus exec` sessions.
-                ['path' => '/etc/systemd/system.conf.d/90-orbit-runtime.conf', 'content' => "# Managed by Orbit.\n[Manager]\nDefaultEnvironment=".self::assignments(self::Path, $gateway)."\n", 'uid' => 0, 'gid' => 0, 'mode' => '0644'],
                 // A login shell keeps the PATH it inherits, such as the agent folder that T3's unit gives `agent`.
-                ['path' => '/etc/profile.d/90-orbit-runtime.sh', 'content' => "# Managed by Orbit.\nexport ".self::assignments(self::ShellPath, $gateway)."\n", 'uid' => 0, 'gid' => 0, 'mode' => '0644'],
+                ...self::runtimeFiles($gateway),
                 // Codex reads its update check only from its own configuration; the create flow adds the model provider.
                 ['path' => '/home/agent/.codex/config.toml', 'content' => "check_for_update_on_startup = false\n",
                     'uid' => InstanceHostIntent::AgentUid, 'gid' => InstanceHostIntent::AgentUid, 'mode' => '0600'],
@@ -142,6 +141,33 @@ final readonly class InstanceImage
         $named = $nested ? [...$image, 'incus' => array_map(static fn (array $package): array => ['name' => $package['name'], 'sha256' => $package['sha256']], $image['incus'] ?? [])] : $image;
 
         return ['alias' => ($nested ? self::NestedAlias : self::StableAlias).'-'.substr(hash('sha256', json_encode($named, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR)), 0, 12), ...$image];
+    }
+
+    /**
+     * The image's files that name the Node's Instance bridge address: the firewall, apt's egress proxy and the runtime environment.
+     * A copy on another Node than its seed's, such as a proof copy on a CI Node, gets them for its own Node before its first start
+     * (InstanceContainer::clone): the seed holds the address of the Node it was taken on (docs/reference/development-containers.md#the-seed-on-each-ci-node).
+     *
+     * @return list<array{path: string, content: string, uid: int, gid: int, mode: string}>
+     */
+    public static function nodeFiles(string $gateway, bool $nested): array
+    {
+        return [self::firewallFile($gateway, $nested), ...self::egress($gateway), ...self::runtimeFiles($gateway)];
+    }
+
+    /** @return array{path: string, content: string, uid: int, gid: int, mode: string} */
+    private static function firewallFile(string $gateway, bool $nested): array
+    {
+        return ['path' => '/etc/nftables.conf', 'content' => self::firewall($gateway, $nested), 'uid' => 0, 'gid' => 0, 'mode' => '0640'];
+    }
+
+    /** @return list<array{path: string, content: string, uid: int, gid: int, mode: string}> */
+    private static function runtimeFiles(string $gateway): array
+    {
+        return [
+            ['path' => '/etc/systemd/system.conf.d/90-orbit-runtime.conf', 'content' => "# Managed by Orbit.\n[Manager]\nDefaultEnvironment=".self::assignments(self::Path, $gateway)."\n", 'uid' => 0, 'gid' => 0, 'mode' => '0644'],
+            ['path' => '/etc/profile.d/90-orbit-runtime.sh', 'content' => "# Managed by Orbit.\nexport ".self::assignments(self::ShellPath, $gateway)."\n", 'uid' => 0, 'gid' => 0, 'mode' => '0644'],
+        ];
     }
 
     /**
