@@ -104,7 +104,7 @@ def read_reverb(fixture):
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
-def wait_activity_frames(fixture, before_requests, observation):
+def wait_request_frames(fixture, before_requests, observation, operations=()):
     owner = os.environ["PROOF_OWNER"]
     expected = {(event, row["request_id"]) for row in observation["activities"] if row["id"] not in before_requests
                 for event in ("activity.created", "activity.updated")}
@@ -113,7 +113,10 @@ def wait_activity_frames(fixture, before_requests, observation):
         frames = read_reverb(fixture)
         received = {(frame.get("type"), frame.get("data", {}).get("request_id")) for frame in frames}
         missing = expected - received
-        if not missing:
+        observed_operations = {(frame["type"], frame["data"]["id"], frame["data"]["sequence"])
+                               for frame in frames if frame["type"].startswith("operation.")}
+        missing_operations = set(operations) - observed_operations
+        if not missing and not missing_operations:
             return frames
         if time.monotonic() >= deadline:
             worker_log = fixture / "worker.log"
@@ -121,7 +124,7 @@ def wait_activity_frames(fixture, before_requests, observation):
                         and " broadcast_failures=" in line] if worker_log.exists() else []
             commands = {row["request_id"]: row["command"] for row in observation["activities"]}
             absent = sorted((event, commands[request_id]) for event, request_id in missing)
-            raise RuntimeError(f"Reverb subscriber missed {absent} from {owner}. "
+            raise RuntimeError(f"Reverb subscriber missed activities {absent} and operations {sorted(missing_operations)} from {owner}. "
                                f"Worker broadcast failures: {failures}")
         time.sleep(0.1)
 
@@ -514,7 +517,7 @@ def run_cluster_router(bundle, fixture):
         {"command": a["command"], "status": a["status"], "error_code": a["error_code"], "caller_node_id": a["caller_node_id"], "target_node_id": a["target_node_id"]}
         for a in pre_outage_obs["activities"]
     ]
-    results["reverb_frames"] = wait_activity_frames(fixture, before_requests, pre_outage_obs)
+    results["reverb_frames"] = wait_request_frames(fixture, before_requests, pre_outage_obs)
 
     # 5. Rust-down 503 + 1 Activity, and switchback to PHP
     if owner == "rust":
@@ -655,7 +658,7 @@ def run_fleet(bundle, fixture):
         {"command": a["command"], "status": a["status"], "error_code": a["error_code"], "caller_node_id": a["caller_node_id"], "target_node_id": a["target_node_id"]}
         for a in pre_outage_obs["activities"]
     ]
-    results["reverb_frames"] = wait_activity_frames(fixture, before_requests, pre_outage_obs)
+    results["reverb_frames"] = wait_request_frames(fixture, before_requests, pre_outage_obs)
 
     # 7. Rust-down 503 + 1 Activity, and switchback to PHP
     if owner == "rust":
@@ -749,7 +752,7 @@ def run_fleet_peer_dns(bundle, fixture):
         {"command": a["command"], "status": a["status"], "error_code": a["error_code"], "caller_node_id": a["caller_node_id"], "target_node_id": a["target_node_id"]}
         for a in pre_outage_obs["activities"]
     ]
-    results["reverb_frames"] = wait_activity_frames(fixture, before_requests, pre_outage_obs)
+    results["reverb_frames"] = wait_request_frames(fixture, before_requests, pre_outage_obs)
 
     # 4. Rust-down 503 + 1 Activity, and switchback to PHP
     if owner == "rust":
@@ -788,6 +791,7 @@ def run_tool(bundle, fixture):
     owner = os.environ["PROOF_OWNER"]
     results = {"owner": owner, "probes": {}, "caddies": {}}
     obs = lambda: observe(bundle, "tool", fixture)
+    before_requests = {a["id"] for a in obs()["activities"]}
 
     def settle_op(op_id):
         subprocess.check_call(["php", str(bundle / "public-seed.php"), "settle-op", "tool", str(op_id)])
@@ -981,7 +985,9 @@ def run_tool(bundle, fixture):
         {"command": a["command"], "status": a["status"], "error_code": a["error_code"], "caller_node_id": a["caller_node_id"], "target_node_id": a["target_node_id"]}
         for a in pre_outage_obs["activities"]
     ]
-    results["reverb_frames"] = read_reverb(fixture)
+    expected_operations = [("operation.created", op["id"], 1) for op in pre_outage_obs["operations"]]
+    expected_operations.append(("operation.updated", op_rel["id"], 2))
+    results["reverb_frames"] = wait_request_frames(fixture, before_requests, pre_outage_obs, expected_operations)
 
     # 9. Rust-down 503 + 1 Activity, and switchback to PHP
     if owner == "rust":
