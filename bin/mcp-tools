@@ -39,7 +39,6 @@ EXCLUDED = {
     'realtime-auth',
     'agent-realtime',
     'agent-realtime-auth',
-    'agent-workspaces',
     'agent-log-streams',
     'websocket-registry-snapshot',
     'websocket-runtime-boot',

@@ -3199,7 +3199,7 @@ Deno.test("gate preserves ratchet and metrics when run from Swamp subtree", asyn
         );
         assertEquals((await gate(swamp, "HEAD", ["--write-baseline"])).code, 0);
         const native =
-            "python3 - <<'PY'\nimport fcntl\nimport os\n\nfd = os.open('/run/lock/orbit-firewall.lock', os.O_RDWR)\nfcntl.flock(fd, fcntl.LOCK_EX)\nPY\n";
+            "python3 - <<'PY'\nimport fcntl\nimport os\n\nfd = os.open('/run/orbit-firewall/lock', os.O_RDWR)\nfcntl.flock(fd, fcntl.LOCK_EX)\nPY\n";
         await write(
             workflow,
             "name: clean\njobs:\n- steps:\n  - task: {type: behavior, behaviorType: command/shell, inputs: {run: " +
@@ -3218,8 +3218,8 @@ Deno.test("gate preserves ratchet and metrics when run from Swamp subtree", asyn
         await write(
             workflow,
             (await Deno.readTextFile(workflow)).replaceAll(
-                "workflow.lock",
-                "orbit-firewall.lock",
+                "/run/workflow/lock",
+                "/run/orbit-firewall/lock",
             ),
         );
         await git(root, "add", ".");

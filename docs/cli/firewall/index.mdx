@@ -12,7 +12,7 @@ covers:
 
 Every managed Node runs Uncomplicated Firewall (UFW). Orbit owns the rules it needs for public SSH recovery, WireGuard member trust, and each role. Those rules carry an `orbit:` prefix. The rule `orbit:wireguard-members` admits every WireGuard member on the Node's WireGuard address, as [private network trust](/reference/routes#private-network-trust) describes. The `firewall` family adds operator rules beside them, each identified by its port, protocol, and source on one Node.
 
-Orbit validates and records rule intent, then returns an Operation with `202 Accepted`. It applies the rule on the target Node over SSH; the Node needs no worker. The CLI follows the Operation until it ends. The managed row follows the Operation's result.
+Orbit validates and records rule intent, then returns an Operation with `202 Accepted`. The target Node applies the rule through its executor for a [signed plan](/reference/gateway-engine#which-kinds-run-on-the-engine), or over SSH. The CLI follows the Operation until it ends. The managed row follows the Operation's result.
 
 orbit-agent will be the only collector of live UFW facts, with `observed_at`, and the Gateway will read its latest observation. Until the agent reports UFW, the Gateway has no live firewall observation. [Doctor](/cli/doctor) still reports firewall drift from its own read; it compares exact tuples for operator rules, including numeric contributions to a range, and keeps comment ownership for role and Router rules.
 

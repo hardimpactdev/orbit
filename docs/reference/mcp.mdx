@@ -23,7 +23,7 @@ Both endpoints speak streamable HTTP and expose the same operator catalogue, pro
 
 JSON-RPC request envelopes are limited to 15 MiB (`15,728,640` bytes), checked after active-peer authorization (HTTP 413 on overflow) so full 10 MiB [Project Document uploads](/reference/project-documents#content-and-versions) fit.
 
-`search_tools` returns matching tool names and input schemas (an empty query browses the catalogue). `execute_tools` runs up to 25 calls in order (`{"calls": [{"name": "...", "arguments": {...}}]}`), preserves empty JSON objects (`{}`), stops on the first error, and caps combined output at 65,536 bytes.
+`search_tools` returns matching tool names and input schemas (an empty query browses the catalogue). `execute_tools` runs up to 25 calls in order (`{"calls": [{"name": "...", "arguments": {...}}]}`), stops on the first error, and caps combined output at 65,536 bytes.
 
 Each MCP HTTP request shares one 570-second command deadline (under the 600-second PHP-FPM limit) with a 20-second cleanup reserve. Any `execute_tools` call starting after the forward deadline expires returns `command.deadline_exceeded` (status 504) and stops the batch.
 
@@ -49,6 +49,8 @@ The server declares `tools.listChanged: false` and never pushes list-change noti
 ## Tools
 
 Tool names match the [API reference](/api/overview) operation IDs (`<family>-<verb>`, such as `node-list`, `instance-show`, `process-restart`). Path, query, header (including `Idempotency-Key`), and JSON body parameters flatten into one input object. For example, `instance-rename` maps `POST /api/v1/instances/{instance}/rename`: Send `instance` and at least one of `branch` or `domain`. `GET` tools are marked read-only, and `x-orbit-destructive` operations (`DELETE` routes plus `instance-unregister`) are marked destructive. The dispatcher sets `Content-Type: application/json` when it sends a JSON body. A bodyless call, such as `metrics-exporter-disable` with only its Node argument, omits the header.
+
+Tool arguments and results preserve empty objects and objects with numeric property names. For example, a [Conn profile panel](/reference/conn#panels) can store both `{}` and `{"0":""}` in its extension fields.
 
 Successful calls return the API JSON as text. API errors return a normal MCP response with `isError: true` and the error envelope plus HTTP status:
 

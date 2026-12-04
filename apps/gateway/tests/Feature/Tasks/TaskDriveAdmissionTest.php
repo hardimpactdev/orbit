@@ -2,15 +2,18 @@
 
 declare(strict_types=1);
 
+use App\Actions\Tasks\ClaimTaskDriveAction;
 use App\Actions\Tasks\StartTaskProvisionAction;
 use App\Actions\Tasks\StartTaskTurnAction;
 use App\Data\Tasks\TaskTurnData;
 use App\Domain\Instances\DefaultInstanceName;
 use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\InstanceState;
+use App\Domain\Instances\IsolatedIdRanges;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationStatus;
+use App\Domain\Projects\ProjectType;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\AssistanceKind;
 use App\Domain\Tasks\TaskAssistance;
@@ -22,6 +25,7 @@ use App\Domain\Tasks\TaskProvisionIntent;
 use App\Domain\Tasks\TaskResume;
 use App\Domain\Tasks\TaskStart;
 use App\Domain\Tasks\TaskStatus;
+use App\Jobs\Instances\RefreshDefaultAgentInstructions;
 use App\Jobs\Tasks\RetryTaskCopyCreate;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
@@ -32,6 +36,12 @@ use App\Models\ProofWarmCopy;
 use App\Models\Task;
 use App\Models\TaskDriveClaim;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Config;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\File;
+use Illuminate\Support\Facades\Queue;
+use Tests\Support\MigratedDatabaseCopy;
 
 uses(LazilyRefreshDatabase::class);
 
@@ -787,6 +797,118 @@ it('resolves drive:<TASK_ID> to its own Node across two Nodes and prevents proje
         ->assertJsonPath('data.node_id', $node2->id)
         ->assertJsonPath('data.task.id', $taskOnNode2['id']);
 });
+
+it('serializes overlapping two-process 1-slot admissions without SQLITE_BUSY', function (bool $manual): void {
+    $tmpDir = sys_get_temp_dir().'/orbit-drive-race-'.bin2hex(random_bytes(6));
+    mkdir($tmpDir);
+    $database = $tmpDir.'/gateway.sqlite';
+    $original = DB::getDefaultConnection();
+
+    try {
+        MigratedDatabaseCopy::write($database);
+        config([
+            'database.connections.race' => array_merge(Config::array('database.connections.sqlite'), ['database' => $database]),
+            'cache.default' => 'file',
+            'cache.stores.file.path' => $tmpDir.'/cache',
+            'cache.stores.file.lock_path' => $tmpDir.'/cache',
+        ]);
+        Cache::forgetDriver('file');
+        DB::setDefaultConnection('race');
+        $node = Node::withoutEvents(fn (): Node => Node::query()->forceCreate([
+            'name' => 'race-node', 'status' => 'active', 'platform' => 'linux', 'architecture' => 'x86_64',
+            'public_ssh_host' => '10.44.0.2', 'wireguard_ip' => '10.44.0.2', 'user' => 'orbit', 'tasks_max' => 1,
+            'instance_bridge' => '10.210.0.0/24', 'ssh_host_fingerprint' => 'SHA256:race',
+            'ssh_host_key_type' => 'ssh-ed25519', 'ssh_host_key' => 'race-key',
+        ]));
+        $node->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
+        $node->roles()->create(['role' => RoleName::AppDev, 'status' => 'active']);
+        $node->roles()->create(['role' => RoleName::Swamp, 'status' => 'active']);
+        app(TaskExtensionState::class)->enable();
+        $project = Project::query()->create([
+            'name' => 'race', 'slug' => 'race', 'type' => ProjectType::LaravelPackage,
+            'repository_url' => 'https://github.com/example/race.git',
+            'default_branch' => 'main', 'root' => '.', 'source_facts_captured_at' => now(),
+        ]);
+        $default = Instance::query()->create([
+            'project_id' => $project->id, 'node_id' => $node->id, 'name' => DefaultInstanceName::Name,
+            'status' => InstanceState::Active, 'branch' => 'main', 'checkout_path' => '/srv/workspace',
+        ]);
+        InstanceRuntime::query()->create([
+            'instance_id' => $default->id, 'node_id' => $node->id, 'incus_project' => 'default',
+            'container_name' => 'race-default', 'bridge_address' => '10.210.0.10',
+            'power_state' => InstanceRuntimePowerState::Running,
+            'runtime_version' => 'v1', 'agent_version' => 'v1', 'seed_commit' => str_repeat('a', 40), 'seed_taken_at' => now(),
+            'seed_agent_digest' => RefreshDefaultAgentInstructions::wanted($project),
+        ]);
+        $task = ['project_id' => $project->id, 'brief' => driveBrief(), 'status' => TaskGroupStatus::Todo];
+        Task::topLevel()->create($task + ['title' => 'First', 'mode' => TaskMode::Automatic]);
+        $second = Task::topLevel()->create($task + ['title' => 'Second', 'mode' => $manual ? TaskMode::Manual : TaskMode::Automatic]);
+
+        // Each contender opens its own SQLite connection after the fork.
+        DB::purge('race');
+        $sockets = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+        if ($sockets === false) {
+            throw new RuntimeException('Could not create the admission barrier.');
+        }
+        $pid = pcntl_fork();
+        if ($pid === -1) {
+            throw new RuntimeException('Could not start the admission worker.');
+        }
+        [$parent, $child] = $sockets;
+        if ($pid === 0) {
+            fclose($parent);
+            try {
+                $read = [
+                    'asleep' => false,
+                    'hosts' => [$node->id => ['ranges' => new IsolatedIdRanges([100000, 100000000], []), 'containers' => []]],
+                    'agent' => ['digest' => RefreshDefaultAgentInstructions::wanted($project)],
+                ];
+                Queue::fake();
+                fwrite($child, 'R');
+                if (fread($child, 1) !== 'G') {
+                    throw new RuntimeException('Admission worker did not receive the start signal.');
+                }
+                if ($manual) {
+                    try {
+                        TaskNodeCapacity::lock($node->id, static fn () => app(TaskStart::class)->admitRead($second, 'operator', null, $read));
+                        $status = 'reserved';
+                    } catch (ResourceOperationException $e) {
+                        $status = $e->errorCode === 'tasks.node_full' ? 'node_full' : $e->errorCode;
+                    }
+                } else {
+                    $status = app(ClaimTaskDriveAction::class)->execute('drive:conc-2', $node->id)['status'];
+                }
+                fwrite($child, $status);
+                exit(0);
+            } catch (Throwable $e) {
+                fwrite($child, $e->getMessage());
+                exit(1);
+            }
+        }
+
+        fclose($child);
+        try {
+            expect(fread($parent, 1))->toBe('R');
+            fwrite($parent, 'G');
+            $claim = app(ClaimTaskDriveAction::class)->execute('drive:conc-1', $node->id);
+            $other = stream_get_contents($parent);
+        } finally {
+            fclose($parent);
+            pcntl_waitpid($pid, $exit);
+        }
+        expect(pcntl_wifexited($exit) && pcntl_wexitstatus($exit) === 0)->toBeTrue((string) $other);
+        if ($claim['claimed']) {
+            expect($claim['status'])->toBe('claimed')->and($other)->toBe('node_full');
+        } else {
+            expect($claim['status'])->toBe('node_full')->and($other)->toBe($manual ? 'reserved' : 'claimed');
+        }
+        expect(TaskNodeCapacity::inMotion($node->id))->toBe(1);
+    } finally {
+        DB::setDefaultConnection($original);
+        DB::purge('race');
+        File::deleteDirectory($tmpDir);
+    }
+})->with(['claim vs claim' => false, 'claim vs manual start' => true]);
 
 it('keeps a group with an open tasks.copy_turn Operation counted in-motion when moved to settling or waiting_for_review', function (): void {
     $node = Node::withoutEvents(fn (): Node => Node::query()->create([

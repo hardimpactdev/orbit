@@ -101,7 +101,7 @@ final readonly class ProjectPullRequestMergeProjection implements DirectOperatio
             return null;
         }
         $result = ValidatedData::object($data['result'] ?? []);
-        if (Arr::get($result, 'steps.Squash on expected head.exit_code') !== 124
+        if (Arr::get($result, 'steps.Enqueue or squash on expected head.exit_code') !== 124
             || NativeRunResult::stepStatus($result, 'Clean up the token') !== 'succeeded') {
             return null;
         }

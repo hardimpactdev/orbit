@@ -51,6 +51,8 @@ pub(in crate::families::conn_tasks) struct PairingRequest<'a> {
     pub label: &'a str,
     pub scopes: &'a [&'a str],
     pub session_ttl: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orbit_held: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -81,12 +83,18 @@ impl HeldSession {
 #[serde(rename_all = "camelCase")]
 struct ClientSession {
     session_id: String,
-    #[serde(default)]
-    current: bool,
-    #[serde(default)]
-    subject: String,
+    #[serde(default, deserialize_with = "present")]
+    current: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    subject: Option<String>,
     issued_at: Option<String>,
     client: Option<ClientIdentity>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -97,7 +105,10 @@ struct ClientIdentity {
 }
 
 impl ClientSession {
-    fn view(&self) -> Result<Session<'_>, RevocationError> {
+    fn view(&self, held: bool) -> Result<Session<'_>, RevocationError> {
+        if held && (self.current.is_none() || self.subject.is_none() || self.client.is_none()) {
+            return Err(RevocationError::Failed);
+        }
         let issued_at_ms = self
             .issued_at
             .as_deref()
@@ -113,8 +124,8 @@ impl ClientSession {
             .transpose()?;
         Ok(Session {
             id: &self.session_id,
-            current: self.current,
-            subject: &self.subject,
+            current: self.current.unwrap_or_default(),
+            subject: self.subject.as_deref().unwrap_or_default(),
             label: self
                 .client
                 .as_ref()
@@ -373,9 +384,10 @@ impl<'a> Conn<'a> {
             return Err(RevocationError::Failed);
         }
         let inventory = self.inventory().await?;
+        let held = pairings.iter().any(|pairing| pairing.held);
         let rows = inventory
             .iter()
-            .map(ClientSession::view)
+            .map(|session| session.view(held))
             .collect::<Result<Vec<_>, _>>()?;
         let selection = select(&rows, labels, pairings)?;
         let sessions = self.revocations(
@@ -416,6 +428,21 @@ mod tests {
 
     const PROVIDER: &str = include_str!("../../../../swamp/conn/paired/provider.ts");
 
+    #[test]
+    fn held_revocation_requires_complete_client_rows() {
+        let complete = serde_json::json!({
+            "sessionId": "held", "current": false, "subject": "orbit-held-session",
+            "client": {"label": "Held"}
+        });
+        for field in ["current", "subject", "client"] {
+            let mut row = complete.clone();
+            row.as_object_mut().unwrap().remove(field);
+            let client: ClientSession = serde_json::from_value(row).unwrap();
+            assert!(client.view(false).is_ok());
+            assert!(matches!(client.view(true), Err(RevocationError::Failed)));
+        }
+    }
+
     #[tokio::test]
     async fn conn_provider_boundary() {
         let app = laravel::Application::configure()
@@ -442,33 +469,38 @@ mod tests {
             .unwrap();
         let url = format!("http://127.0.0.1:{port}");
         let conn = Conn::from_registration(&url, "fixture-admin-token").unwrap();
-        let intent = |label| PairingRequest {
+        let intent = |label, orbit_held| PairingRequest {
             label,
             scopes: &["orchestration:read"],
             session_ttl: "until-revoked",
+            orbit_held,
         };
-        let link = conn.pairing_create(&intent("Phone")).await.unwrap();
+        let link = conn.pairing_create(&intent("Phone", None)).await.unwrap();
         assert_eq!(link.id, "fixture-pairing");
         assert!(link.credential == "fixture-link-credential");
         assert_eq!(
-            conn.pairing_create(&intent("Malformed")).await.err(),
+            conn.pairing_create(&intent("Malformed", None)).await.err(),
             Some(Failure::ResponseInvalid)
         );
         assert_eq!(
-            conn.pairing_create(&intent("Redirect")).await.err(),
+            conn.pairing_create(&intent("Redirect", None)).await.err(),
             Some(Failure::RequestRefused)
         );
         assert_eq!(
-            conn.pairing_create(&intent("Ambiguous")).await.err(),
+            conn.pairing_create(&intent("Ambiguous", None)).await.err(),
             Some(Failure::PairingUnknown)
         );
         let bad_admin = Conn::from_registration(&url, "wrong-token").unwrap();
         assert_eq!(
-            bad_admin.pairing_create(&intent("Phone")).await.err(),
+            bad_admin.pairing_create(&intent("Phone", None)).await.err(),
             Some(Failure::SessionRejected)
         );
 
-        let held = conn.session_hold(&link.credential).await.unwrap();
+        let hold_link = conn
+            .pairing_create(&intent("Held", Some(true)))
+            .await
+            .unwrap();
+        let held = conn.session_hold(&hold_link.credential).await.unwrap();
         assert!(held.access_token == "fixture-held-session");
         let now: Timestamp = "2030-01-01T00:00:00Z".parse().unwrap();
         assert_eq!(
@@ -476,7 +508,7 @@ mod tests {
             3600
         );
         assert_eq!(
-            conn.session_hold(&link.credential).await.err(),
+            conn.session_hold(&hold_link.credential).await.err(),
             Some(Failure::SessionUnknown)
         );
         let (sessions, links) = conn
@@ -495,6 +527,21 @@ mod tests {
             .unwrap();
         assert_eq!((sessions.revoked, sessions.error), (1, None));
         assert_eq!((links.revoked, links.error), (1, None));
+        let (sessions, _) = conn
+            .pairing_revoke(
+                &[Pairing {
+                    label: "Held",
+                    ip_address: "192.0.2.1",
+                    issued_after_ms: 0,
+                    expires_at_ms: 1,
+                    delivered: true,
+                    held: true,
+                }],
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!((sessions.revoked, sessions.error), (1, None));
         let cleanup = conn.gateway_sessions_revoke(&["Gateway"]).await.unwrap();
         assert_eq!(
             cleanup,
@@ -511,9 +558,9 @@ mod tests {
             .unwrap()
             .json::<serde_json::Value>()
             .unwrap();
-        assert_eq!(counts["/api/auth/pairing-token"], 5);
+        assert_eq!(counts["/api/auth/pairing-token"], 6);
         assert_eq!(counts["/oauth/token"], 2);
-        assert_eq!(counts["/api/auth/clients/revoke"], 2);
+        assert_eq!(counts["/api/auth/clients/revoke"], 3);
         assert_eq!(counts["/api/auth/pairing-links/revoke"], 1);
         assert!(counts.get("/unexpected").is_none());
         provider.kill().await.unwrap();

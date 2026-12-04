@@ -416,19 +416,20 @@ describe('the container branch of the app-dev converge', function (): void {
         $prod = instanceHostNode('prod-dev-only', '10.44.0.14', appDev: false);
         $assignment = $prod->roles()->create(['role' => RoleName::AppProd, 'status' => 'active']);
         app(InstanceHostIntent::class)->prepare($prod, [RoleName::AppProd->value]);
-        $devOnly = ['laravel-lsp', 'phpactor'];
+        $devOnly = ['laravel-lsp', 'phpactor', 'rust', 'cargo-nextest'];
+        $devOnlyPrograms = ['laravel-lsp', 'phpactor', 'cargo', 'rustc', 'rustdoc', 'rustfmt', 'cargo-fmt', 'cargo-clippy', 'clippy-driver', 'cargo-nextest'];
 
         $production = app(NativeNodeRoleRuntimeInput::class)->capture($prod->refresh(), $assignment, [], new Operation)['intent']['production_releases']['folder'];
         $programs = static fn (array $folder): array => array_merge(...array_map(static fn (array $part): array => $part['bin'], $folder['parts']));
         expect(array_intersect(array_column($production['parts'], 'name'), $devOnly))->toBe([])
-            ->and(array_intersect(array_keys($programs($production)), $devOnly))->toBe([])
+            ->and(array_intersect(array_keys($programs($production)), $devOnlyPrograms))->toBe([])
             ->and($production['scripts'])->not->toHaveKey('laravel-lsp-root')
             // The production folder keeps every other part, such as headless Chrome and Composer.
             ->and(array_column($production['parts'], 'name'))->toContain('chrome-headless-shell', 'composer');
 
         $development = InstanceFolderPlan::for(app(CurrentRecipe::class)->currentRecipe()->instances)['runtime'];
         expect(array_column($development['parts'], 'name'))->toContain(...$devOnly)
-            ->and($programs($development))->toMatchArray(['laravel-lsp' => 'laravel-lsp', 'phpactor' => 'phpactor.phar'])
+            ->and($programs($development))->toMatchArray(['laravel-lsp' => 'laravel-lsp', 'phpactor' => 'phpactor.phar', 'cargo' => 'rust/bin/cargo', 'clippy-driver' => 'rust/bin/clippy-driver', 'cargo-nextest' => 'cargo-nextest'])
             ->and($development['scripts'])->toHaveKey('laravel-lsp-root')
             ->and($production['version'])->not->toBe($development['version']);
     });
@@ -544,7 +545,7 @@ describe('the Instance image', function (): void {
         )
             // ADR 0268, second amendment: the app account is the stock `www-data`; the normal image makes no `orbit`, `work` or gid 1000.
             ->and($image['prepare'])->not->toMatch('/(?:\s|g:)(?:orbit|work)(?::|\s|$)|--gid 1000\b/m')
-            ->and($image['packages'])->toBe(['acl', 'git', 'nftables', 'sudo', 'bind9-dnsutils'])
+            ->and($image['packages'])->toBe(['acl', 'git', 'nftables', 'sudo', 'bind9-dnsutils', 'gcc', 'libc6-dev', 'binutils'])
             // ADR 0268, amendment: the stock grants go, and `agent`'s one grant is the only sudo path; `www-data` has none.
             ->and($files[InstanceImage::SudoGrant])->toBe(['path' => '/etc/sudoers.d/orbit-agent', 'content' => "agent ALL=(ALL:ALL) NOPASSWD: ALL\n", 'uid' => 0, 'gid' => 0, 'mode' => '0440', 'existing' => true])
             ->and(array_values(array_filter(array_keys($files), static fn (string $path): bool => str_starts_with($path, '/etc/sudoers'))))->toBe([InstanceImage::SudoGrant])
@@ -671,10 +672,11 @@ describe('the shared folders', function (): void {
 
         // `vp` is no program of its part: the folder links it from the Vite+ home. PHP Data Bridge has no program: PHP reads its files.
         // `bunx` is Bun itself, which acts as `bunx` by the name it runs under. The browser's Debian packages give no program either.
-        expect(array_keys($programs($plan['runtime'])))->toBe(['node', 'npm', 'npx', 'bun', 'bunx', 'deno', 'composer', 'rg', 'laravel-lsp', 'phpactor', 'chrome-headless-shell'])
+        expect(array_keys($programs($plan['runtime'])))->toBe(['node', 'npm', 'npx', 'bun', 'bunx', 'deno', 'composer', 'rg', 'laravel-lsp', 'phpactor',
+            'cargo', 'rustc', 'rustdoc', 'rustfmt', 'cargo-fmt', 'cargo-clippy', 'clippy-driver', 'cargo-nextest', 'chrome-headless-shell'])
             ->and($programs($plan['runtime'])['bunx'])->toBe($programs($plan['runtime'])['bun'])
             ->and(array_keys($programs($plan['agent'])))->toBe(['t3', 'claude', 'codex', 'agy', 'conn-server', 'chrome-headless-shell', 'agent-browser'])
-            ->and(array_diff_key($archives, $browser))->toBe(['node' => 'tar', 'bun' => 'zip', 'deno' => 'zip', 'composer' => 'file', 'ripgrep' => 'tar', 'laravel-lsp' => 'file', 'phpactor' => 'file', 'php-data-bridge' => 'tar', 'vite-plus' => 'tar', 'chrome-headless-shell' => 'zip', 'php/8.5' => 'tar'])
+            ->and(array_diff_key($archives, $browser))->toBe(['node' => 'tar', 'bun' => 'zip', 'deno' => 'zip', 'composer' => 'file', 'ripgrep' => 'tar', 'laravel-lsp' => 'file', 'phpactor' => 'file', 'rust' => 'tar', 'cargo-nextest' => 'tar', 'php-data-bridge' => 'tar', 'vite-plus' => 'tar', 'chrome-headless-shell' => 'zip', 'php/8.5' => 'tar'])
             ->and(array_unique(array_values($browser)))->toBe(['deb'])
             ->and(array_column($plan['agent']['parts'], 'archive', 'name'))->toBe(['t3' => 'tar', 'claude-code' => 'tar', 'codex' => 'tar', 'antigravity' => 'tar', 'conn-server' => 'tar', 'chrome-headless-shell' => 'zip', 'agent-browser' => 'file'])
             ->and(array_column($plan['runtime']['parts'], 'bin', 'name')['php-data-bridge'])->toBe([]);

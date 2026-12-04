@@ -1284,6 +1284,27 @@ class PopulationTest(unittest.TestCase):
             self.assertEqual(result['cases'][0]['status'], 'passed')
 
     @unittest.skipUnless(shutil.which('deno'), 'needs Deno')
+    def test_task_copy_skips_all_ignored_units_but_a_real_failure_still_gates(self):
+        ignored, failing = 'swamp/optional_test.ts', 'swamp/failing_test.ts'
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            optional = folder / 'optional_test.ts'
+            optional.write_text('Deno.test({name: "one", ignore: true, fn() {}}); Deno.test.ignore("two", () => {});'
+                                'Deno.test("three", {ignore: true}, () => {}); Deno.test({ignore: true}, function four() {});')
+            failure = folder / 'failing_test.ts'
+            failure.write_text('Deno.test("broken", () => { throw new Error("assertion failed"); });')
+            fixtures = {ignored: fixture(ignored, cases=['one', 'two', 'three', 'four']), failing: fixture(failing, cases=['broken'])}
+            steps = {unit: units.gate.Step('shape', unit, ['deno', 'test', '--no-check', '-A', str(file)])
+                     for unit, file in [(ignored, optional), (failing, failure)]}
+            times = folder / 'times.json'
+            with patch.object(units, 'prepare', return_value=(os.environ.copy(), folder)), \
+                    patch.object(units, 'fixture_steps', return_value=steps), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(units.run([ignored], BUDGET, fixtures, times, allow_all_ignored=True), 0)
+                self.assertEqual(json.loads(times.read_text())[0]['status'], 'skipped')
+                self.assertEqual(units.run([ignored, failing], BUDGET, fixtures, times, allow_all_ignored=True), 1)
+                self.assertEqual([row['status'] for row in json.loads(times.read_text())], ['skipped', 'FAILED'])
+
+    @unittest.skipUnless(shutil.which('deno'), 'needs Deno')
     def test_process_success_requires_every_selected_deno_case_to_complete(self):
         for source, expected in [
             ('Deno.exit(0);', 'FAILED'),
@@ -1417,7 +1438,8 @@ class PopulationTest(unittest.TestCase):
         step = units.gate.Step('shape', 'setup stand-in', [sys.executable, '-c', 'import signal; signal.pause()'])
         with patch.object(units.gate, 'Step', return_value=step), contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(RuntimeError, 'OVER BUDGET'):
-                units.prepare(time.monotonic() + .3)
+                # Leave time for the supervisor to start on a loaded runner.
+                units.prepare(time.monotonic() + 2)
         with tempfile.TemporaryDirectory() as scratch, contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(units.run([], BUDGET, {}, Path(scratch) / 'times.json'), 1)
 

@@ -2191,7 +2191,8 @@
           ansible.builtin.command:
             argv: >-
               {{ ['timeout', '30', 'incus', 'exec', '--project', container.project, container.name, '--', 'python3', '-I', '-c',
-                  'import json; print(json.dumps(json.load(open("/etc/orbit/seed-manifest.json")).get("agent_digest")))'] }}
+                  'import json, sys; print(json.dumps(json.load(open(sys.argv[1])).get("agent_digest")))',
+                  '/etc/orbit/seed-manifest.json'] }}
           register: seed_agent_read
           changed_when: false
           failed_when: false

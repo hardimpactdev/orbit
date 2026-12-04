@@ -433,9 +433,12 @@ fn owned(input: Input) -> Result<(Tuple, bool), Refusal> {
     Ok((tuple, input.ensure == "absent"))
 }
 
-/// The words that delete the rule's record of one family. The specification names that rule, not its index.
+/// The words that delete the rule's record of one family. The stored tuple establishes ownership before deletion.
 fn delete_args(tuple: &Tuple, family: IpFamily) -> Vec<String> {
-    let words = spec(tuple, family);
+    let mut words = spec(tuple, family);
+    if tuple.port != "any" && !tuple.comment.is_empty() {
+        words.extend(["comment".to_owned(), tuple.comment.clone()]);
+    }
     let (scope, rule) = words
         .split_first()
         .filter(|(first, _)| *first == "route")

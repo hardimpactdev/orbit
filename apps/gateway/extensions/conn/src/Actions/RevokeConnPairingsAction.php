@@ -30,13 +30,15 @@ final readonly class RevokeConnPairingsAction
         $gateway = $this->nodes->activeGatewayId() ?? throw new ResourceOperationException('conn.gateway_missing', 'Pairing needs one active Gateway Node.', 409);
 
         return DB::transaction(function () use ($node, $environment, $caller, $gateway, $pairingId): Operation {
-            $environment = ConnEnvironment::query()->lockForUpdate()->findOrFail($environment->id);
+            // A server or pairing removed since the caller read it, as an unregister removes them, is not found.
+            $environment = ConnEnvironment::query()->lockForUpdate()->find($environment->id)
+                ?? throw new ResourceOperationException('http.404', 'Resource not found.', 404);
             if (! $environment->admin_session_expires_at->isFuture()) {
                 throw new ResourceOperationException('conn.session_expired', 'The Gateway admin session has expired.', 409);
             }
             $all = ConnPairing::query()->where('node_id', $node->id)->where('conn_environment_id', $environment->id)->orderBy('id')->lockForUpdate()->get();
             if ($pairingId !== null && ! $all->contains('id', $pairingId)) {
-                abort(404);
+                throw new ResourceOperationException('http.404', 'Resource not found.', 404);
             }
             // Without an id, the Node's own open pairings, as before held sessions; a held one is revoked by its id
             // ([Held sessions](/reference/conn#held-sessions)).

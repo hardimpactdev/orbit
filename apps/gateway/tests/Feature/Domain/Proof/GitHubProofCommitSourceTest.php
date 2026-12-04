@@ -71,6 +71,15 @@ it('says how one commit stands to another and which files differ between them', 
     expect(fn () => $source->range($from, SOURCE_SHA))->toThrow(GitHubApiException::class);
 });
 
+it('refuses a comparison with no files field', function (): void {
+    $base = str_repeat('a', 40);
+    Http::fake(['api.github.com/repos/hardimpactdev/orbit/compare/*' => Http::response([
+        'status' => 'ahead', 'merge_base_commit' => ['sha' => $base],
+    ])]);
+
+    expect(fn () => githubSource()->range($base, SOURCE_SHA))->toThrow(GitHubApiException::class);
+});
+
 it('finds the commit and tells an unknown one apart from a GitHub outage', function (): void {
     Http::fake(['api.github.com/repos/hardimpactdev/orbit/commits/'.SOURCE_SHA => Http::sequence()
         ->push(['sha' => SOURCE_SHA])->push(['message' => 'No commit found'], 422)->push(['message' => 'Not Found'], 404)->push([], 500)]);
@@ -236,19 +245,25 @@ it('reads only an intact runner artifact for the exact CI head and comparison', 
     Http::assertSent(static fn (Request $request): bool => ! str_contains($request->url(), 'blob.core.windows.net') || ! $request->hasHeader('Authorization'));
 })->with(['none', 'base', 'head', 'digest', 'workflow', 'expired', 'missing']);
 
-it('reads all history pages and compares every commit to its own first parent', function (): void {
+it('reads all history pages and compares every non-merge commit to its parent', function (): void {
     $base = str_repeat('a', 40);
     $head = str_repeat('b', 40);
+    $merge = str_repeat('e', 40);
     $rows = [];
     $parents = [];
     $parent = $base;
     for ($i = 1; $i <= 101; $i++) {
-        $sha = $i === 101 ? $head : str_pad(dechex($i), 40, '0', STR_PAD_LEFT);
-        $rows[] = ['sha' => $sha, 'parents' => [['sha' => $parent]]];
+        $sha = match ($i) {
+            101 => $head,
+            50 => $merge,
+            default => str_pad(dechex($i), 40, '0', STR_PAD_LEFT),
+        };
+        // Commit 50 merges the target branch: its diff holds the target's changes.
+        $rows[] = ['sha' => $sha, 'parents' => $i === 50 ? [['sha' => $parent], ['sha' => $base]] : [['sha' => $parent]]];
         $parents[$sha] = $parent;
         $parent = $sha;
     }
-    Http::fake(['api.github.com/repos/hardimpactdev/orbit/compare/*' => function (Request $request) use ($base, $head, $rows, $parents) {
+    Http::fake(['api.github.com/repos/hardimpactdev/orbit/compare/*' => function (Request $request) use ($base, $head, $merge, $rows, $parents) {
         if ($request['per_page'] === 100) {
             expect($request->url())->toContain($base.'...'.$head);
 
@@ -256,20 +271,20 @@ it('reads all history pages and compares every commit to its own first parent', 
                 'commits' => array_slice($rows, ($request['page'] - 1) * 100, 100), 'files' => []]);
         }
         $sha = explode('?', explode('...', $request->url())[1])[0];
-        expect($request->url())->toContain($parents[$sha].'...'.$sha);
+        expect($sha)->not->toBe($merge)->and($request->url())->toContain($parents[$sha].'...'.$sha);
 
         return Http::response(['status' => 'ahead', 'merge_base_commit' => ['sha' => $parents[$sha]], 'files' => [['filename' => 'changed-and-reverted.py', 'status' => 'modified']]]);
     }]);
 
     $history = githubSource()->history($base, $head);
 
-    expect($history)->toHaveCount(101);
+    expect($history)->toHaveCount(100)->not->toHaveKey($merge);
     expect($history[$head]->mergeBase)->toBe($parents[$head]);
     expect($history[$head]->paths())->toBe(['changed-and-reverted.py']);
-    Http::assertSentCount(103);
+    Http::assertSentCount(102);
 });
 
-it('refuses incomplete or malformed history rather than dropping a merged commit', function (string $fault): void {
+it('refuses incomplete or malformed history rather than dropping a commit', function (string $fault): void {
     $base = str_repeat('a', 40);
     $head = SOURCE_SHA;
     $body = ['status' => 'ahead', 'merge_base_commit' => ['sha' => $base], 'total_commits' => 2,
@@ -278,13 +293,14 @@ it('refuses incomplete or malformed history rather than dropping a merged commit
         'truncated' => array_pop($body['commits']),
         'duplicate' => $body['commits'][1] = $body['commits'][0],
         'no parent' => $body['commits'][1]['parents'] = [],
+        'malformed parent' => $body['commits'][1]['parents'] = [['sha' => str_repeat('c', 40)], ['sha' => 'main']],
         'missing head' => $body['commits'][1]['sha'] = str_repeat('d', 40),
         'missing count' => $body['total_commits'] = null,
     };
     Http::fake(['api.github.com/repos/hardimpactdev/orbit/compare/'.$base.'...'.$head.'*' => Http::response($body)]);
 
     expect(fn () => githubSource()->history($base, $head))->toThrow(GitHubApiException::class);
-})->with(['truncated', 'duplicate', 'no parent', 'missing head', 'missing count']);
+})->with(['truncated', 'duplicate', 'no parent', 'malformed parent', 'missing head', 'missing count']);
 
 it('distinguishes an empty range from a nonancestor or missing base', function (string $status, int $http, ?array $expected): void {
     $base = str_repeat('a', 40);

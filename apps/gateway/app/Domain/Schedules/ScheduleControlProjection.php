@@ -62,7 +62,7 @@ final readonly class ScheduleControlProjection implements DirectOperationProject
                 $schedule = Schedule::query()->whereIn('target_type', Instance::morphTypes())->where('target_id', $instance->id)
                     ->whereKey($id)->firstOrFail();
                 $action = substr($operation->kind, strlen('schedule.'));
-                $units = $action === 'create' ? array_values(array_filter(app(ProductionContainerUnits::class)->forInstance($instance)['units'],
+                $units = $action === 'create' ? array_values(array_filter(app(ProductionContainerUnits::class)->forInstance($instance, routed: false)['units'],
                     fn (array $u): bool => in_array($u['name'], ['orbit-schedule-'.$id.'.service', 'orbit-schedule-'.$id.'.timer'], true))) : [];
                 $plan = ['instance_id' => $instance->id, 'release' => $target['release'], 'id' => $schedule->id, 'action' => $action, 'units' => $units];
 

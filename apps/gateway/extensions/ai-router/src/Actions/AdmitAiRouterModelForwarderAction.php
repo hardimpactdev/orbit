@@ -32,6 +32,49 @@ final readonly class AdmitAiRouterModelForwarderAction
 
     public function execute(Node $node, ?string $bridge, ?string $address, bool $remove = false, ?string $triggeredBy = null, ?string $requestId = null): Operation
     {
+        return $this->apply($node, $bridge, $address, $remove, $triggeredBy, $requestId);
+    }
+
+    /**
+     * Reapply one installed forwarder whose Gateway routes changed.
+     *
+     * @param  list<int>  $failedNodeIds
+     */
+    public function ifChanged(Node $router, string $triggeredBy, array $failedNodeIds): ?Operation
+    {
+        if ($this->changed($router, $failedNodeIds) === null) {
+            return null;
+        }
+        $secrets = $this->guard->executionSecrets($router);
+
+        // Recheck the applied state in the writer that takes the guard's lock, after the vault copies are ready.
+        return DB::transaction(function () use ($router, $triggeredBy, $failedNodeIds, $secrets): ?Operation {
+            $changed = $this->changed($router, $failedNodeIds);
+
+            return $changed === null ? null : $this->apply($changed['node'], $changed['bridge'], $changed['address'], false, $triggeredBy, null, $secrets);
+        });
+    }
+
+    /**
+     * @param  list<int>  $failedNodeIds
+     * @return array{node: Node, bridge: string, address: string, caddyfile: string}|null
+     */
+    private function changed(Node $router, array $failedNodeIds): ?array
+    {
+        $present = $this->guard->applied($router)
+            ? array_diff_key($this->forwarder->present($router), array_fill_keys($failedNodeIds, true)) : [];
+        if ($present === []) {
+            return null;
+        }
+        $gateway = $this->gatewayAddress();
+        $guard = $this->guard->origin($router);
+
+        return array_find($present, fn (array $forwarder): bool => $forwarder['caddyfile'] !== $this->forwarder->caddyfile($forwarder['address'], $guard, $gateway));
+    }
+
+    /** @param array<string, mixed>|null $secrets */
+    private function apply(Node $node, ?string $bridge, ?string $address, bool $remove, ?string $triggeredBy, ?string $requestId, ?array $secrets = null): Operation
+    {
         $this->state->assertEnabled();
         $router = $this->guard->node() ?? throw new ResourceOperationException('ai_router.disabled', 'The ai-router has no Node.', 409);
         if ($node->status !== LifecycleStatus::Active || $node->platform !== 'linux') {
@@ -57,11 +100,7 @@ final readonly class AdmitAiRouterModelForwarderAction
             || ! is_string($address) || filter_var($address, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false) {
             throw new ResourceOperationException('validation.failed', 'The forwarder needs the bridge name and its IPv4 address.', 422);
         }
-        // The forwarder's Orbit routes go to the active Gateway's WireGuard address (/reference/ai-router#orbit-routes-for-task-copies).
-        $gateway = Node::query()->whereKey($this->access->activeGatewayId())->value('wireguard_ip');
-        if (! is_string($gateway) || filter_var($gateway, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false) {
-            throw new ResourceOperationException('ai_router.gateway_unaddressed', 'The active Gateway has no WireGuard address for the forwarder\'s Orbit routes.', 409);
-        }
+        $gateway = $this->gatewayAddress();
         $others = array_values(array_filter($this->guard->forwarders($router), static fn (Node $other): bool => $other->id !== $node->id));
         $rule = $this->forwarder->rule($bridge, $address);
         $applied = [...$this->guard->intent($router, $remove ? $others : $this->byId([...$others, $node]), false), 'state' => $guard ? 'present' : 'absent'];
@@ -91,7 +130,7 @@ final readonly class AdmitAiRouterModelForwarderAction
         $digest = $this->guard->digest($applied);
         if (in_array(AiRouterModelForwarder::Kind, config()->array('orbit.rust_receipt_plans'), true)) {
             $candidate = match (true) {
-                ! $remove => $this->apply($router, $node, $intent, $digest, $triggeredBy, $requestId),
+                ! $remove => $this->applyRust($router, $node, $intent, $digest, $triggeredBy, $requestId),
                 ! $guard => $this->retire($router, $node, $intent, $digest, $triggeredBy, $requestId),
                 default => null,
             };
@@ -102,13 +141,13 @@ final readonly class AdmitAiRouterModelForwarderAction
 
         return $this->start->execute(AiRouterModelForwarder::Kind, 'node', $node->id, $router->id, [
             'intent' => $intent,
-            'execution_secrets' => $this->guard->executionSecrets($router),
+            'execution_secrets' => $secrets ?? $this->guard->executionSecrets($router),
             'guard_digest' => $digest,
         ], $triggeredBy, $requestId, lockKey: $this->guard->lock($router));
     }
 
     /** @param array<string,mixed> $intent */
-    private function apply(Node $router, Node $node, array $intent, string $digest, ?string $triggeredBy, ?string $requestId): ?Operation
+    private function applyRust(Node $router, Node $node, array $intent, string $digest, ?string $triggeredBy, ?string $requestId): ?Operation
     {
         return DB::transaction(function () use ($router, $node, $intent, $digest, $triggeredBy, $requestId): ?Operation {
             if ($this->guard->node()?->id !== $router->id || ! $this->guard->applied($router)
@@ -147,6 +186,17 @@ final readonly class AdmitAiRouterModelForwarderAction
 
             return $operation;
         });
+    }
+
+    /** The forwarder's Orbit routes go to the active Gateway's WireGuard address (/reference/ai-router#orbit-routes-for-task-copies). */
+    private function gatewayAddress(): string
+    {
+        $gateway = Node::query()->whereKey($this->access->activeGatewayId())->value('wireguard_ip');
+        if (! is_string($gateway) || filter_var($gateway, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false) {
+            throw new ResourceOperationException('ai_router.gateway_unaddressed', 'The active Gateway has no WireGuard address for the forwarder\'s Orbit routes.', 409);
+        }
+
+        return $gateway;
     }
 
     /**

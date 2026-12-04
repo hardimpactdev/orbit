@@ -115,7 +115,7 @@ it('pins the authenticated native result before waking the Project worker', func
     };
     if ($timeout) {
         $capture = ['steps' => [
-            'Squash on expected head' => ['status' => 'failed', 'exit_code' => 124],
+            'Enqueue or squash on expected head' => ['status' => 'failed', 'exit_code' => 124],
             'Clean up the token' => ['status' => $cleanup ? 'succeeded' : 'failed'],
         ]];
     }
@@ -123,7 +123,7 @@ it('pins the authenticated native result before waking the Project worker', func
         $operation->update(['state' => [...$operation->state, 'swamp_run_id' => 'fixture-'.$operation->id]]);
         $result = ['run_id' => 'fixture-'.$operation->id, 'status' => $timeout || $refused ? 'failed' : 'succeeded', 'result' => $capture,
             'error_code' => $timeout || $refused ? 'operation.native_failed' : null,
-            'failure' => ['failed_step' => 'Squash on expected head', 'detail' => 'tasks_pr.merge_refused'],
+            'failure' => ['failed_step' => 'Enqueue or squash on expected head', 'detail' => 'tasks_pr.merge_refused'],
             'started_at' => now()->toIso8601String(), 'finished_at' => now()->toIso8601String(),
         ];
 

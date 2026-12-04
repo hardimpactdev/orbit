@@ -9,13 +9,20 @@ use App\Infrastructure\Engine\RustEngineWorker;
 use App\Jobs\Operations\StartAdmittedSwampRun;
 use App\Models\Node;
 use App\Models\Operation;
-use Illuminate\Support\Facades\Artisan;
+use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
+use Tests\Support\MigratedDatabaseCopy;
+
+uses(LazilyRefreshDatabase::class);
 
 it('admits explicit held Nodes through PHP and projects the ordered Rust result', function (): void {
     $database = tempnam(sys_get_temp_dir(), 'orbit-held-reboot-test-');
+    if ($database === false) {
+        throw new RuntimeException('Could not create the SQLite fixture database.');
+    }
+    MigratedDatabaseCopy::write($database);
     config([
         'database.connections.sqlite.database' => $database,
         'fleet.reboot' => true,
@@ -28,7 +35,6 @@ it('admits explicit held Nodes through PHP and projects the ordered Rust result'
         DB::purge('sqlite');
         unlink($database);
     });
-    expect(Artisan::call('migrate', ['--force' => true]))->toBe(0);
     $node = static fn (string $name, string $address): Node => Node::withoutEvents(static fn (): Node => Node::query()->create([
         'name' => $name, 'platform' => 'linux', 'status' => 'active', 'wireguard_ip' => $address,
         'public_ssh_host' => $address, 'user' => 'orbit', 'reboot_hold' => true,

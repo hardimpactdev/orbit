@@ -8,10 +8,14 @@ use App\Domain\Shared\ResourceOperationException;
 
 /**
  * Chooses the cases of a commit from its changed paths and its selection list
- * ([Choose the cases](/reference/feature-flow#choose-the-cases)). Pure: it reads nothing.
+ * ([Choose the cases](/reference/feature-flow#choose-the-cases)). Reads only the selected case definitions.
  */
 final readonly class ProofSelection
 {
+    public const string NoCaseYet = 'none: no case yet';
+
+    public const string BatchesFile = 'swamp/proof/batches.yaml';
+
     private const string CasesFilePattern = '~\Aswamp/proof/([a-z][a-z0-9_]*)/([a-z][a-z0-9_-]*)\.cases\.yaml\z~D';
 
     /**
@@ -29,10 +33,12 @@ final readonly class ProofSelection
     /**
      * @param  string|null  $list  the selection list of the commit, null when the commit has none
      * @param  list<string>  $casesFiles  every cases file of the commit
+     * @param  callable(string):array<string,mixed>  $readSpec
+     * @param  array{commands:array<string,list<string>>,everything:bool}|null  $earlier  what earlier commits' own rules select, from {@see self::earlier()}
      *
      * @throws ResourceOperationException proof.selection_invalid, proof.path_unmapped
      */
-    public static function select(?string $list, ProofChangedFiles $changes, bool $all, array $casesFiles): ProofSelectionResult
+    public static function select(?string $list, ProofChangedFiles $changes, bool $all, array $casesFiles, callable $readSpec, ?array $earlier = null): ProofSelectionResult
     {
         $paths = $changes->paths();
         $everything = match (true) {
@@ -67,29 +73,17 @@ final readonly class ProofSelection
                     details: ['path' => $unmapped[0], 'paths' => array_slice($unmapped, 0, 20)]);
             }
         }
+        if ($earlier !== null) {
+            if ($earlier['everything']) {
+                $everything ??= 'wildcard';
+            }
+            foreach ($earlier['commands'] as $command => $earlierPaths) {
+                $commands[$command] ??= $earlierPaths[0];
+            }
+        }
 
-        return $everything !== null
-            ? new ProofSelectionResult(array_map(static fn (string $file): array => ['command' => self::labelOf($file), 'file' => $file], $casesFiles), $uncovered, $everything, $changes->mergeBase)
-            : self::byCommand($commands, $uncovered, $casesFiles, $changes->mergeBase);
-    }
-
-    /** The cases file of `family:a:b` is `swamp/proof/family/a-b.cases.yaml`: further colons of the name become `-`. */
-    public static function fileOf(string $command): string
-    {
-        [$family, $name] = explode(':', $command, 2);
-
-        return 'swamp/proof/'.$family.'/'.str_replace(':', '-', $name).'.cases.yaml';
-    }
-
-    /**
-     * @param  array<string,string>  $commands  each selected command with the first path that selected it
-     * @param  list<array{path:string,reason:string}>  $uncovered
-     * @param  list<string>  $casesFiles
-     */
-    private static function byCommand(array $commands, array $uncovered, array $casesFiles, string $mergeBase): ProofSelectionResult
-    {
-        ksort($commands);
         $cases = [];
+        ksort($commands);
         foreach ($commands as $command => $path) {
             $file = self::fileOf($command);
             if (in_array($file, $casesFiles, true)) {
@@ -98,15 +92,81 @@ final readonly class ProofSelection
                 $uncovered[] = ['path' => $path, 'reason' => 'no cases file for '.$command];
             }
         }
+        if ($everything !== null || in_array(self::BatchesFile, $paths, true)) {
+            foreach (array_diff($casesFiles, array_column($cases, 'file')) as $file) {
+                $cases[] = ['file' => $file];
+            }
+        }
+        $selected = [];
+        foreach ($cases as $case) {
+            $spec = $readSpec($case['file']);
+            $command = self::declaredCommand($spec, $case['command'] ?? null);
+            if (($spec['cases'] ?? null) === []) {
+                $uncovered[] = ['path' => $case['file'], 'reason' => self::NoCaseYet];
 
-        return new ProofSelectionResult($cases, $uncovered, null, $mergeBase);
+                continue;
+            }
+            $selected[] = ['command' => $command, 'file' => $case['file']];
+        }
+
+        return new ProofSelectionResult($selected, $uncovered, $everything, $changes->mergeBase);
     }
 
-    /** The label of a file that a wildcard selected: its family and its name. A file name cannot tell a `-` from a `:`, so the name keeps its dashes. */
-    private static function labelOf(string $file): string
+    /**
+     * What earlier commits' own selection lists select for their changes that still differ at the head.
+     * A later rule, such as a change to `skip`, cannot drop proof for code the PR still changes. Skip, `none:` and
+     * unmapped paths add nothing: the head's list governs them. A malformed earlier list adds nothing; the head's list is checked.
+     *
+     * @param  iterable<array{list:?string,paths:list<string>}>  $commits  each earlier commit's list and its changed paths
+     * @param  list<string>  $present  the paths that differ between the base and the head
+     * @return array{commands:array<string,list<string>>,everything:bool} command => the paths that selected it
+     */
+    public static function earlier(iterable $commits, array $present): array
     {
-        [$family, $name] = explode('/', substr($file, strlen('swamp/proof/')), 2);
+        $commands = [];
+        $everything = false;
+        foreach ($commits as $commit) {
+            if ($commit['list'] === null) {
+                continue;
+            }
+            try {
+                $parsed = ProofSelectionList::parse($commit['list']);
+            } catch (ResourceOperationException) {
+                continue;
+            }
+            foreach (array_intersect($commit['paths'], $present) as $path) {
+                $rule = $parsed->match($path);
+                if ($rule?->kind === ProofRuleKind::Everything) {
+                    $everything = true;
+                } elseif ($rule?->kind === ProofRuleKind::Commands) {
+                    foreach ($rule->commands as $command) {
+                        $commands[$command][] = $path;
+                    }
+                }
+            }
+        }
+        ksort($commands);
 
-        return $family.':'.substr($name, 0, -strlen('.cases.yaml'));
+        return ['commands' => array_map(static fn (array $paths): array => array_values(array_unique($paths)), $commands), 'everything' => $everything];
+    }
+
+    /** @param  array<string,mixed>  $spec */
+    public static function declaredCommand(array $spec, ?string $expected): string
+    {
+        $command = $spec['command'] ?? null;
+        if ($expected !== null && $command !== $expected) {
+            throw new ResourceOperationException('proof.selection_invalid', 'Selected command '.$expected.' has no valid cases.', 409);
+        }
+
+        return is_string($command) ? $command
+            : throw new ResourceOperationException('proof.selection_invalid', 'Selected cases file has no command.', 409);
+    }
+
+    /** The cases file of `family:a:b` is `swamp/proof/family/a-b.cases.yaml`: further colons of the name become `-`. */
+    public static function fileOf(string $command): string
+    {
+        [$family, $name] = explode(':', $command, 2);
+
+        return 'swamp/proof/'.$family.'/'.str_replace(':', '-', $name).'.cases.yaml';
     }
 }

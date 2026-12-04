@@ -133,6 +133,8 @@ If any refresh step fails, the Operation fails with `env.runtime_refresh_failed`
 
 Synchronization preserves each attached database's explicit network choice (WireGuard by default, or [LAN](/reference/database-connections#choose-lan-for-an-instance) when configured). Transfer and clone reattachment reset the choice to WireGuard, while a container clone's copy of a shared attachment keeps its default's choice.
 
+On a production release container, `env:sync` writes Valkey connection keys only for the attachments the serving release already routes. Deploy to make a new route available. See [production container database and storage](/reference/production-containers#database-and-storage).
+
 [Node service target records](/reference/processes-and-schedules#node-service-target-records) reserve explicit host and port key names per Instance without modifying stored values or `.env`. During container create and migration, attached local Node services are reached at their `.env` host and port via a `127.0.0.1:<port>` proxy. Remote Docker Node Process targets use their private WireGuard address and published TCP port, adding only that host to the container's managed `NO_PROXY`/`no_proxy` (removed on detach). [Migration](/cli/instance/migrate) preflight admits a selected Node service on loopback (`127.0.0.1` or `localhost`) or a Node address only when its endpoint matches an attached target (including the exact recorded host key, port key, and published port for loopback).
 
 ## Laravel mode

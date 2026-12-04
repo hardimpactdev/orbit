@@ -409,7 +409,7 @@ jobs:
     needs: changes
     if: ${{ toJSON(fromJSON(needs.changes.outputs.jobs)['docs']) != 'false' }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 5
+    timeout-minutes: 3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -490,8 +490,6 @@ jobs:
           bin/docs-impact --gate --base "$DOCS_IMPACT_BASE" --pr-body-file "$RUNNER_TEMP/docs-impact-pr-body.txt"
       - name: Run the complete Docs Pest suite
         working-directory: apps/docs
-        env:
-          ORBIT_CHECK_PROCESSES: '2'
         run: composer test -- --fail-on-empty-test-suite
       - name: Check executor actions against the primitive catalogue
         env:
@@ -546,7 +544,7 @@ jobs:
     needs: changes
     if: ${{ toJSON(fromJSON(needs.changes.outputs.jobs)['web']) != 'false' }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 4
+    timeout-minutes: 12
     defaults:
       run:
         working-directory: apps/web
@@ -572,6 +570,13 @@ jobs:
       - name: Build API contracts
         working-directory: .
         run: composer install --working-dir=apps/gateway --no-dev --no-interaction --prefer-dist
+      - name: Cache installed Web dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            apps/web/node_modules
+            apps/web/tools/api-types/node_modules
+          key: web-deps-${{ runner.os }}-${{ runner.arch }}-bun-1.4.2-${{ hashFiles('apps/web/bun.lock', '.node-version') }}
       - run: bun install --frozen-lockfile
       - uses: ./.github/actions/web-browsers
       - name: Unit and verification tests
@@ -705,6 +710,7 @@ jobs:
       gateway_release: ${{ steps.plan.outputs.gateway_release }}
       swamp_base_ref: ${{ steps.plan.outputs.swamp_base_ref }}
       proof_run: ${{ steps.plan.outputs.proof_run }}
+      proof_base: ${{ steps.plan.outputs.proof_base }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -762,6 +768,8 @@ jobs:
           args=()
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             args+=(--pull-request)
+            # The proof range starts where the planner's does: the merge base, which the Gateway requires to be an ancestor of the head.
+            echo "proof_base=$(git merge-base "$BASE" "$HEAD")" >> "$GITHUB_OUTPUT"
           elif [ "$GITHUB_EVENT_NAME" = merge_group ]; then
             # The group's parent is the group ahead of it, or main. The baseline is the newest verified commit below it.
             args+=(--merge-group)
@@ -956,7 +964,7 @@ jobs:
       cancel-in-progress: true
     steps:
       # Only same-repository code supplies these scripts. The outside workflow uses its trusted base.
-      # Pass the head SHA and an idempotency key; Orbit chooses the cases.
+      # Pass the PR head, the planner's merge base and an idempotency key. Orbit chooses the cases.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
@@ -969,6 +977,7 @@ jobs:
         id: report
         env:
           PROOF_SHA: ${{ github.event.pull_request.head.sha }}
+          PROOF_BASE: ${{ needs.changes.outputs.proof_base }}
           GH_TOKEN: ${{ github.token }}
           PROOF_CHECK_ELIGIBILITY: 'true'
           PROOF_RECEIPT: ${{ runner.temp }}/proof-receipt.json

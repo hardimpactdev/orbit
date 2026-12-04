@@ -23,7 +23,7 @@ class DocsImpactPolicyTest(unittest.TestCase):
         self.assertIn('args+=(--pull-request)', selection['run'])
         self.assertIn('"${args[@]}"', selection['run'])
         self.assertIn('docs', jobs['required']['needs'])
-        self.assertEqual(jobs['docs']['timeout-minutes'], 5)
+        self.assertEqual(jobs['docs']['timeout-minutes'], 3)
         checkout = jobs['docs']['steps'][0]['with']
         self.assertEqual(checkout['ref'], '${{ github.sha }}')
         self.assertEqual(checkout['fetch-depth'], 0)

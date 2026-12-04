@@ -22,6 +22,8 @@ Standalone `node.converge`, `node.ssh_access_converge`, `node.agent_rekey`, `nod
 
 Workflows for enrolling or rotating per-Node Swamp workers have been removed. All migrated Node and fleet operations run on the Swamp Node's workers over pinned SSH using `labels: {role: swamp}`.
 
+An `app-dev` Node hosting a task copy transfers the [bounded publish bundle and check inputs](/reference/task-instance-workspace#contract) to the Swamp worker. The worker fetches prerequisite commits from the Project repository with its read credential.
+
 ## Add a Node
 
 Enrolling a new Node requires a public SSH host and an approved host key fingerprint (`--host-key-fingerprint`); omitting it returns `node.ssh_host_fingerprint_required`. An `app-dev` Node requires a TLD or an active Cluster TLD.
@@ -385,6 +387,8 @@ A qualified dedicated Ingress move can use [the Rust receipt worker](/reference/
 The Gateway multiplexes remote commands over one shared OpenSSH connection per Node (`ORBIT_HOME/ssh/mux`, mode `0700`, 60-second idle close, 10-second dead-peer detection via `ServerAliveInterval=5` and `ServerAliveCountMax=2`). Only PHP-FPM workers open shared masters; Horizon jobs, oneshot timers, reachability probes, and `scp` transfers open direct connections so systemd cgroup cleanup never severs shared masters.
 
 ## Public SSH
+
+Linux enrollment and Node converge install the UFW frontend at `/usr/sbin/ufw` using a local dpkg diversion. Each privileged invocation takes `/run/orbit-firewall/lock` before the packaged frontend reads its rules. The first call after boot creates the root-owned directory with mode `0700` and the lock file with mode `0600`. An add verifies its exact saved rule in each applicable address family before releasing the lock. Instance removal matches both the forwarding rule and its ownership comment.
 
 Bootstrap opens `orbit:public-ssh-recovery` and enables UFW, then adds `orbit:wireguard-members` once the tunnel answers. Adding the first active role removes `orbit:public-ssh-recovery` so the Node is reachable only over WireGuard. Removing the last role restores `orbit:public-ssh-recovery` before deleting the assignment. A record-only role such as `agent` neither closes nor keeps public SSH closed, so removing the last other role restores it while `agent` stays (`node.firewall_recovery_failed` if restoration fails).
 

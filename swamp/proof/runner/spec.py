@@ -23,7 +23,7 @@ STEPS = {
     'firewall_broadcast_parity': (('act',), set(), set()),
     'listener': (('setup',), {'on'}, {'proto', 'family', 'ports', 'block'}),
     'ufw_rule': (('setup',), {'on', 'action', 'proto', 'port'}, {'as', 'from', 'above', 'below', 'family', 'comment'}),
-    'fault': (('setup', 'act'), set(), {'on', 'command', 'fail_after', 'clear'}),
+    'fault': (('setup', 'act'), set(), {'on', 'command', 'fail_after', 'phase', 'clear'}),
     'busy_node': (('setup',), {'on'}, {'command', 'seconds'}),
     'ipv6_addresses': (('setup',), {'nodes'}, set()),
     'cli': (('setup', 'act'), {'run'}, {'forms', 'tty', 'expect', 'as', 'save'}),
@@ -35,6 +35,7 @@ STEPS = {
     'ansible_changes': (('expect',), {'operation', 'phases', 'changed'}, set()),
     'doctor': (('expect',), {'node', 'drift'}, set()),
     'unchanged': (('expect',), {'since'}, {'except', 'what', 'request'}),
+    'ufw_concurrency': (('expect',), {'on'}, set()),
     'ufw_delete': (('setup', 'negative'), {'on', 'to'}, {'from'}),
     'agent_report': (('setup',), {'node'}, set()),
     'node_down': (('setup',), {'node'}, set()),
@@ -115,7 +116,7 @@ STEPS = {
 FILE_KEYS = {'command', 'chart', 'target', 'sources', 'baseline', 'vars', 'fixtures', 'uncovered', 'waits', 'cases', 'spread', 'parallel'}
 CASE_KEYS = {'id', 'batch', 'covers', 'summary', 'setup', 'act', 'expect', 'stages', 'variants', 'fails_today', 'fails_on_base', 'negative', 'timeout', 'node', 'exclusive', 'read_only', 'waits'}
 DEFAULT_PARALLEL = 4
-GLOBAL_STEPS = {'node_down', 'agent_report', 'node_access_remove', 'ipv6_addresses', 'node_fixture', 'recorded_request', 'executor_key', 'clone_fixture', 'route_fixture', 'access_fixture', 'sync_fixture', 'process_fixture', 'cancel_fixture', 'stale_fixture', 'restart_fixture', 'production_fixture'}
+GLOBAL_STEPS = {'ufw_concurrency', 'node_down', 'agent_report', 'node_access_remove', 'ipv6_addresses', 'node_fixture', 'recorded_request', 'executor_key', 'clone_fixture', 'route_fixture', 'access_fixture', 'sync_fixture', 'process_fixture', 'cancel_fixture', 'stale_fixture', 'restart_fixture', 'production_fixture'}
 READ_STEPS = {'probe', 'ufw', 'record', 'doctor', 'unchanged', 'package'}
 # Only commands with a known write target can use a scoped no-Operation audit. A read such as firewall:list has no
 # Operation kind of its own: audit it without filters so an unexpected write is still seen.

@@ -20,7 +20,7 @@ use Orbit\Extensions\Conn\Models\ConnEnvironment;
 use Orbit\Extensions\Conn\Models\ConnPairing;
 
 /**
- * The calling Node's held session on a container T3 server ([Held sessions](/reference/conn#held-sessions)). A held session answers at
+ * The calling Node's held session on a registered host or container T3 server ([Held sessions](/reference/conn#held-sessions)). A held session answers at
  * once; without one, the read starts the one Operation that makes it and answers 202, and the next read after it returns the session.
  */
 #[RequiresNodeAccess(ServingNode::Collection)]

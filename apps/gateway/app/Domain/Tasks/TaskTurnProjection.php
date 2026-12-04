@@ -74,11 +74,18 @@ final readonly class TaskTurnProjection implements DirectOperationProjection, Di
             $operation = Operation::query()->lockForUpdate()->findOrFail($operation->id);
             $terminal = $operation->status->terminal();
             $captured = ValidatedData::object($data['result'] ?? [])['turn'] ?? null;
+            $rawTurn = is_string($captured) ? json_decode($captured, false, flags: JSON_THROW_ON_ERROR) : null;
             $result = is_string($captured) ? json_decode($captured, true, flags: JSON_THROW_ON_ERROR) : $captured;
             $result = is_array($result) ? ValidatedData::object($result) : [];
+            if ($rawTurn instanceof \stdClass && isset($rawTurn->usage) && $rawTurn->usage instanceof \stdClass
+                && property_exists($rawTurn->usage, 'by_model') && is_array($result['usage'] ?? null)) {
+                $result['usage']['by_model'] = $rawTurn->usage->by_model;
+            }
             $effective = null;
+            $reportedModel = null;
             if ($result !== []) {
                 $rawObservedModel = is_string($result['model'] ?? null) && $result['model'] !== '' ? $result['model'] : null;
+                $reportedModel = $rawObservedModel;
                 $observedThoughtLevel = is_string($result['thought_level'] ?? null) && $result['thought_level'] !== '' ? $result['thought_level'] : null;
                 $turnInput = is_array($operation->input['turn'] ?? null) ? $operation->input['turn'] : [];
                 $launchedOptions = ($result['launched'] ?? null) === true
@@ -125,7 +132,7 @@ final readonly class TaskTurnProjection implements DirectOperationProjection, Di
             }
             $projected = app(DirectOperation::class)->project($operation, $data, array_diff_key($result, ['transcript' => true]));
             if (! $terminal && $projected->status->terminal() && ($data['status'] ?? null) !== 'cancelled') {
-                self::record($projected, $result, $effective);
+                self::record($projected, $result, $effective, $reportedModel);
             }
 
             return $projected;
@@ -163,7 +170,7 @@ final readonly class TaskTurnProjection implements DirectOperationProjection, Di
      * @param  array<string,mixed>  $result
      * @param  array{provider_instance: string, model: string, effort: string|null}|null  $observed
      */
-    private static function record(Operation $operation, array $result, ?array $observed = null): void
+    private static function record(Operation $operation, array $result, ?array $observed = null, ?string $reportedModel = null): void
     {
         $thread = ValidatedData::integer($operation->input['thread_id']);
         $state = AgentThreadState::tryFrom(is_string($result['state'] ?? null) ? $result['state'] : '');
@@ -213,8 +220,13 @@ final readonly class TaskTurnProjection implements DirectOperationProjection, Di
             // Only the admitted ID that T3 reported back is confirmed; a reported ID that replaced it, or a report on a row from before the
             // mark, leaves an ID of no proven provenance (docs/reference/development-containers.md#admission).
             $record = AgentThread::query()->where('task_group_id', $operation->target_id)->findOrFail($thread);
-            $record->update(['external_id' => $result['t3_thread_id'], 'external_id_admission' => $record->external_id === $result['t3_thread_id']
-                && in_array($record->external_id_admission, [TaskTurn::Admitted, TaskTurn::Confirmed], true) ? TaskTurn::Confirmed : TaskTurn::Overwritten]);
+            $sameExternalId = $record->external_id === $result['t3_thread_id'];
+            $record->update([
+                'external_id' => $result['t3_thread_id'],
+                'external_id_admission' => $sameExternalId
+                    && in_array($record->external_id_admission, [TaskTurn::Admitted, TaskTurn::Confirmed], true) ? TaskTurn::Confirmed : TaskTurn::Overwritten,
+                ...($sameExternalId ? [] : ThreadUsage::emptyColumns()),
+            ]);
             // The extensions record the copy's new thread under the title the turn gave it (docs/reference/extensions.md#plug-in-points).
             $instance = Instance::query()->find(ValidatedData::integer($operation->input['instance_id']));
             $title = ValidatedData::object($operation->input['turn'])['title'];
@@ -223,7 +235,7 @@ final readonly class TaskTurnProjection implements DirectOperationProjection, Di
                 DB::afterCommit(static fn () => app(InstanceThreadContributions::class)->recordThread($instance, $threadId, $title));
             }
         }
-        self::recordThread($operation->target_id, $thread, $result, $observed);
+        self::recordThread($operation->target_id, $thread, $result, $observed, $reportedModel);
         // An earlier answer turn's confirmed run used its answer: a thread whose stored request IDs are exactly the spent ones asks nothing
         // any more (docs/reference/development-containers.md#earlier-turns).
         $spent = self::requestSet(array_map(ValidatedData::string(...), is_array($result['spent'] ?? null) ? array_values($result['spent']) : []));
@@ -277,14 +289,14 @@ final readonly class TaskTurnProjection implements DirectOperationProjection, Di
 
     /**
      * Records the thread's final state and error, and archives its transcript. A result's `usage` is the T3 thread's whole token use, so
-     * it replaces the thread's metrics; a result without it, unknown or from an older worker, leaves them as they are. When the copy
-     * readback reports a different provider instance or model than the thread recorded (e.g. a thread switched in place in Conn),
-     * syncs the thread row so the next turn compares against the thread's actual settings.
+     * it replaces the thread's metrics through ThreadUsage: a family snapshot older than the stored revision, a result without usage,
+     * or an unknown one leaves them as they are. When the copy readback reports a different provider instance or model than the thread
+     * recorded (e.g. a thread switched in place in Conn), syncs the thread row so the next turn compares against the thread's actual settings.
      *
      * @param  array<string,mixed>  $result
      * @param  array{provider_instance: string, model: string, effort: string|null}|null  $observed
      */
-    private static function recordThread(int $group, int $thread, array $result, ?array $observed = null): void
+    private static function recordThread(int $group, int $thread, array $result, ?array $observed = null, ?string $reportedModel = null): void
     {
         $record = AgentThread::query()->where('task_group_id', $group)->lockForUpdate()->findOrFail($thread);
         $actual = [];
@@ -296,9 +308,18 @@ final readonly class TaskTurnProjection implements DirectOperationProjection, Di
             $actual = ['provider_instance' => $observed['provider_instance'], 'model' => $observed['model'],
                 ...($observed['effort'] !== null ? ['effort' => $observed['effort']] : [])];
         }
-        $record->update(['state' => $result['state'] ?? 'failed', 'error' => $result['error'] ?? null, 'observed_at' => now(), 'observation_error' => null,
+        $observedAt = now()->utc()->startOfSecond();
+        $pricingModel = $observed['model'] ?? $reportedModel ?? $record->model;
+        $record->update(['state' => $result['state'] ?? 'failed', 'error' => $result['error'] ?? null, 'observed_at' => $observedAt, 'observation_error' => null,
             ...$actual,
-            ...self::usage($result['usage'] ?? null)]);
+            ...ThreadUsage::turn(
+                $result['usage'] ?? null,
+                $record->usage_revision,
+                $record->usage_root_thread_id,
+                $pricingModel,
+                app(ModelCostEstimators::class),
+                $observedAt,
+            )]);
         if (isset($result['transcript'])) {
             // A user message keeps only its ID, author and time, also from a worker that still sends its text: the prompt stays out of the archive.
             app(ArchiveAgentTranscriptsAction::class)->record($record, array_map(static function (mixed $entry): array {
@@ -307,24 +328,5 @@ final readonly class TaskTurnProjection implements DirectOperationProjection, Di
                 return ($entry['label'] ?? null) === 'user' ? [...$entry, 'text' => ''] : $entry;
             }, is_array($result['transcript']) ? array_values($result['transcript']) : []));
         }
-    }
-
-    /**
-     * The thread's metrics from a result's usage, or none when it is absent or not a set of non-negative counts.
-     *
-     * @return array<string, int>
-     */
-    private static function usage(mixed $usage): array
-    {
-        $metrics = [];
-        foreach (['tokens', 'input_tokens', 'cached_input_tokens', 'output_tokens', 'model_calls'] as $column) {
-            $count = is_array($usage) ? ($usage[$column] ?? null) : null;
-            if (! is_int($count) || $count < 0) {
-                return [];
-            }
-            $metrics[$column] = $count;
-        }
-
-        return $metrics;
     }
 }

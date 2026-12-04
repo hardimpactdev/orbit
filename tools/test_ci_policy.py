@@ -265,7 +265,7 @@ class RequiredGateTest(unittest.TestCase):
         import yaml
         workflow = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
         job = workflow['jobs']['web']
-        self.assertEqual(('ubuntu-26.04', 4), (job['runs-on'], job['timeout-minutes']))
+        self.assertEqual(('ubuntu-26.04', 12), (job['runs-on'], job['timeout-minutes']))
         steps = job['steps']
         commands = [step.get('run', '') for step in steps]
         required = [
@@ -404,6 +404,17 @@ class RequiredGateTest(unittest.TestCase):
         self.assertNotIn('PROOF_CHECK_ELIGIBILITY', outside)
         self.assertIn('ref: ${{ github.sha }}', outside)
         self.assertIn('pull_request_target:', outside)
+
+    def test_pr_proof_runs_from_the_merge_base_to_its_head(self):
+        import yaml
+        workflow = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
+        step, = [step for step in workflow['jobs']['proof-run']['steps'] if step.get('run') == 'python3 -I bin/ci-proof-run']
+        self.assertEqual(step['env']['PROOF_BASE'], '${{ needs.changes.outputs.proof_base }}')
+        self.assertEqual(step['env']['PROOF_SHA'], '${{ github.event.pull_request.head.sha }}')
+        changes = workflow['jobs']['changes']
+        self.assertEqual(changes['outputs']['proof_base'], '${{ steps.plan.outputs.proof_base }}')
+        plan, = [step for step in changes['steps'] if step.get('id') == 'plan']
+        self.assertIn('echo "proof_base=$(git merge-base "$BASE" "$HEAD")" >> "$GITHUB_OUTPUT"', plan['run'])
 
     def test_proof_admission_requires_explicit_enablement(self):
         import yaml

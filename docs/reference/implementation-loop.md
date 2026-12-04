@@ -41,7 +41,7 @@ Address every blocking finding and repeat affected checks before merging.
 | `gateway-real-clients` | Gateway tests requiring real MySQL/PostgreSQL clients (`ORBIT_REAL_DATABASE_CLIENTS=1`) |
 | `cli-tests` | CLI static checks and Pest suite |
 | `sdk-tests` | PHP SDK static checks and Pest suite |
-| `docs` | Generated contracts (`bin/build-api`, web API types), `composer docs-build`, `composer docs-lint`, `bin/docs-impact --gate` and the CLI dev dependencies for the contract replay (PRs and `merge_group`), Docs Pest suite, `bin/check-executor-actions`, and `bin/check-flows` (2 min timeout) |
+| `docs` | Generated contracts (`bin/build-api`, web API types), `composer docs-build`, `composer docs-lint`, `bin/docs-impact --gate` and the CLI dev dependencies for the contract replay (PRs and `merge_group`), Docs Pest suite, `bin/check-executor-actions`, and `bin/check-flows` (3 min timeout) |
 | `web` | `bun run check`, `bun run test:unit`, `bun run test:browser`, and `bun run build` (PRs and `merge_group`) |
 | `agent` | `cargo check --locked --all-targets` and `cargo clippy --locked --workspace --all-targets -- -D warnings` run in parallel with `scripts/check-crates test --locked` for the agent and its composed extensions. Each job has a four-minute limit, and both gate `Required checks`. |
 | `agent-release` | The agent selector also starts a 30-minute job that runs `scripts/build-delivery` for `x86_64-unknown-linux-musl`. Both the agent and executor must compile for `Required checks` to pass. |
@@ -52,6 +52,8 @@ Address every blocking finding and repeat affected checks before merging.
 Pull requests and merge queue runs restore caches saved on `main`. The `gateway-test-caches`, `web-test-caches`, `agent-test-caches` and `agent-release-cache` jobs warm those caches on pushes to `main` and gate no checks.
 
 The two Rust agent caches hold the registry, Git dependencies and compiled dependencies in `apps/agent/target`. The musl release build uses a separate key from lint and tests. Both warm jobs use the same pinned compiler as the checks and clear workspace outputs before saving. After a lockfile change, each build can restore its latest dependencies for the same compiler, OS and architecture.
+
+The agent jobs, the agent release builds and the development containers build with one Rust version, the pin of the shared runtime folder, which the cache action and the release workflow read with `bin/rust-pin rust` ([The Rust toolchain](/reference/development-containers#the-rust-toolchain)). The CI policy tests fail when a CI file selects another, and a change of the recipe, `bin/rust-pin` or its reader selects the agent jobs.
 
 Local `bin/ci-units run` timing files (`ci-unit-times.json`) are ignored by Git and rejected by `Required checks` if force-added.
 
@@ -95,13 +97,17 @@ When a task for container hosts changes persistent fixture state, regenerate sav
 
 ### The proof run job
 
-When `ORBIT_PROOF_ENABLED=true`, `proof-eligibility` and `proof-run` (plus `proof-outside.yml` for forks and `ci-proof-manual.yml` for manual runs) execute `bin/ci-proof-run` against the PR head (`timeout-minutes: 275`, `WAIT=270m`). See [The proof CI](/reference/feature-flow#the-proof-ci).
+When `ORBIT_PROOF_ENABLED=true`, `proof-eligibility` and `proof-run` (plus `proof-outside.yml` for forks and `ci-proof-manual.yml` for manual runs) execute `bin/ci-proof-run` against the PR head (`timeout-minutes: 275`, `WAIT=270m`). Same-repository PRs pass the merge base of the target and head. The planner and Gateway use the head’s rules for that diff, keep each earlier PR commit’s own selection for paths still changed, and select every cases file at the 300-file comparison limit. See [The proof CI](/reference/feature-flow#the-proof-ci).
 
 ## Local checks and gates
 
 ### The scoped task check
 
-In a task copy, `bin/task-check` runs the fast scoped gate for changed files (`--base`, `--budget` default `420`, `--only`, `--ci-time-limit`, `PIN_TESTS`) and writes `orbit-handoff/delivery.json`. It runs changed, pin, and Tasks-domain-mapped PHP tests before `bin/swamp-shape-gate`, `fixture-population`, and CI policy, alongside Pint, PHPStan, `bin/docs-impact`, flow chart and [executor action](/reference/executor#add-a-primitive) checks (also when only executor Rust changes, for its [Orbit literals](/reference/executor#no-orbit-literal)), and API fixtures. When web or API files change, `web-check` ensures `docs/openapi.json` is fresh, runs `bun run types` and `tsc --noEmit` in `apps/web`, and fails if `bun` or `apps/web/node_modules` is missing. Any core part cut or skipped by the budget fails with exit `1`; only deferred fixture units exit `0`.
+In a task copy, `bin/task-check` runs the fast scoped gate for changed files (`--base`, `--budget` default `420`, `--only`, `--ci-time-limit`, `PIN_TESTS`) and writes `orbit-handoff/delivery.json`. It runs changed, pin, and Tasks-domain-mapped PHP tests before `bin/swamp-shape-gate`, `fixture-population`, and CI policy, alongside Pint, PHPStan, `bin/docs-impact`, flow chart and [executor action](/reference/executor#add-a-primitive) checks (also when only executor Rust changes, for its [Orbit literals](/reference/executor#no-orbit-literal)), and API fixtures.
+
+The fixtures part lists a Deno unit as skipped when Deno exits successfully and its receipt marks every selected case as ignored. This lets a task copy run without the native Swamp proof binary. A failed case, an incomplete receipt, or a mix of passed and ignored cases still fails the unit. CI requires every selected case to pass.
+
+When Gateway Pest workers prepare their in-memory test database, the summary preserves each worker's preparation time on both passing and failing runs. When web or API files change, `web-check` ensures `docs/openapi.json` is fresh, runs `bun run types` and `tsc --noEmit` in `apps/web`, and fails if `bun` or `apps/web/node_modules` is missing. Any core part cut or skipped by the budget fails with exit `1`; only deferred fixture units exit `0`.
 
 ### The candidate gate
 
@@ -130,6 +136,10 @@ PHPStan runs at level 9 across all four PHP projects. Fix root causes instead of
 ### Gateway test time limits
 
 `apps/gateway/phpunit.xml` enforces a 5-second default per-test limit, with explicit `#[Large]` attributes for slow tests. `apps/docs/phpunit.xml` sets `enforceTimeLimit="false"`.
+
+The limit counts the whole test: its setup, its body and its teardown. A migration inside it costs 1.4 to 3.3 s, so a test copies a migrated database instead of running `migrate` or `migrate:fresh`. `TestCase` migrates the in-memory database once per process, before any test's limit starts. A test that runs the Gateway in another process on a SQLite file of its own copies that database with `Tests\Support\MigratedDatabaseCopy::write($path)`.
+
+A size attribute belongs on a class, which a Pest file cannot give its generated class, and PHPUnit refuses the group names `medium` and `large` on a test. A test whose cost is its subject, such as a 5,001-commit Git fixture, names its budget with `Tests\Support\TimeBudget::seconds(N)` and the measured cost beside it. A budget never stands in for removing a migration or a booted process.
 
 ### Gateway tests and privilege
 

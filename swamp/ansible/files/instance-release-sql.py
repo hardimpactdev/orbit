@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Project admitted SQL listeners into one unprivileged release guest, then authenticate from that guest."""
+"""Project admitted SQL and Valkey listeners into one unprivileged release guest, then authenticate from that guest."""
 import ipaddress
 import json
 import re
@@ -12,6 +12,21 @@ NETWORKS = tuple(map(ipaddress.IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192
 PROBE = """
 try {
     $c = json_decode(stream_get_contents(STDIN), true, flags: JSON_THROW_ON_ERROR);
+    if ($c['driver'] === 'redis') {
+        $s = stream_socket_client('tcp://'.$c['listen'].':'.$c['port'], $code, $error, 4);
+        stream_set_timeout($s, 4);
+        $call = function (string ...$words) use ($s): string {
+            fwrite($s, '*'.count($words)."\r\n".implode('', array_map(fn ($w) => '$'.strlen($w)."\r\n".$w."\r\n", $words)));
+            return rtrim((string) fgets($s), "\r\n");
+        };
+        // AUTH proves the login; SELECT runs only for an index the application itself must select.
+        $auth = $c['password'] === null ? [] : [$c['username'] === null ? ['AUTH', $c['password']] : ['AUTH', $c['username'], $c['password']]];
+        $select = (int) $c['database'] === 0 ? [] : [['SELECT', (string) (int) $c['database']]];
+        foreach ([...$auth, ...$select] as $words) if ($call(...$words) !== '+OK') exit(1);
+        // A user whose ACL omits PING still answers NOPERM; only an unauthenticated or closed session fails.
+        $reply = $call('PING');
+        exit($reply === '+PONG' || str_starts_with($reply, '-NOPERM') ? 0 : 1);
+    }
     $dsn = $c['driver'].':host='.$c['listen'].';port='.$c['port'].';dbname='.$c['database'];
     if ($c['driver'] === 'pgsql') $dsn .= ';connect_timeout=4';
     $options = [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_TIMEOUT => 4];
@@ -32,6 +47,17 @@ def incus(*args, data=None, timeout=30):
     return result.stdout
 
 
+def login(row):
+    """SQL needs a named database and a full login; a Valkey user may omit its decimal index and credentials."""
+    database, username, password = row["database"], row["username"], row["password"]
+    if row["driver"] == "redis":
+        return ((database is None or isinstance(database, str) and re.fullmatch(r"[0-9]{0,3}", database) is not None)
+                and all(value is None or isinstance(value, str) and value for value in (username, password)))
+    return (row["driver"] in ("pgsql", "mysql") and isinstance(database, str)
+            and re.fullmatch(r"[A-Za-z0-9_.$-]{1,128}", database) is not None
+            and all(isinstance(value, str) and value for value in (username, password)))
+
+
 def grants(rows):
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
         raise ValueError("invalid production Database grants")
@@ -44,9 +70,7 @@ def grants(rows):
         expected = ipaddress.IPv4Address(0x7f000000 | ((0x400000 + target) & 0xffffff))
         if not any(host in network for network in NETWORKS) or listen != expected:
             raise ValueError("invalid private SQL endpoint")
-        if (row["driver"] not in ("pgsql", "mysql") or not re.fullmatch(r"[A-Za-z0-9_.$-]{1,128}", row["database"])
-                or not isinstance(row["username"], str) or not row["username"]
-                or not isinstance(row["password"], str) or not row["password"]):
+        if not login(row):
             raise ValueError("invalid SQL login")
         key = PREFIX + str(target)
         spec = {"type": "proxy", "bind": "instance", "listen": f"tcp:{listen}:{port}", "connect": f"tcp:{host}:{port}"}

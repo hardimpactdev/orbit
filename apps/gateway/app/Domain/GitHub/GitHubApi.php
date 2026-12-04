@@ -40,6 +40,21 @@ interface GitHubApi
 
     public function rulesRequireUpToDate(#[SensitiveParameter] string $token, GitHubRepository $repository, string $branch): bool;
 
+    /**
+     * The merge method required by an active `merge_queue` ruleset on the branch (for example `SQUASH`),
+     * or null when the effective branch rulesets were read cleanly and contain no `merge_queue` rule.
+     *
+     * @throws GitHubApiException
+     */
+    public function branchMergeQueueMethod(#[SensitiveParameter] string $token, GitHubRepository $repository, string $branch): ?string;
+
+    /**
+     * The pull request's current merge queue entry, or null when GitHub confirms it is not queued.
+     *
+     * @throws GitHubApiException
+     */
+    public function pullRequestMergeQueueEntry(#[SensitiveParameter] string $token, GitHubRepository $repository, int $number): ?GitHubMergeQueueEntry;
+
     public function protectionRequiresUpToDate(#[SensitiveParameter] string $token, GitHubRepository $repository, string $branch): bool;
 
     public function repositorySquashToken(GitHubAppCredentials $credentials, int $installationId, GitHubRepository $repository): string;

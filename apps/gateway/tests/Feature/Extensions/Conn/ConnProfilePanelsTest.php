@@ -2,17 +2,17 @@
 
 declare(strict_types=1);
 
-use App\Domain\Broadcasting\NamedBroadcast;
 use App\Domain\Extensions\ExtensionStore;
 use App\Http\Mcp\ToolManifest;
 use App\Models\Node;
+use App\Models\Project;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
-use Illuminate\Support\Facades\Event;
 use Illuminate\Testing\TestResponse;
 use Orbit\Extensions\Conn\Domain\ConnProfileEvents;
 use Orbit\Extensions\Conn\Domain\ConnProfileSections;
 use Orbit\Extensions\Conn\Models\ConnProfile;
 use Orbit\Extensions\Conn\Models\ConnProfileBinding;
+use Tests\Support\NatsTestClient;
 
 uses(LazilyRefreshDatabase::class);
 
@@ -40,7 +40,7 @@ function panel_call(Node $caller, string $method, string $path, array $body = []
  */
 function panels_value(array $items): array
 {
-    return ['schema' => 1, 'items' => $items];
+    return ['schema' => 2, 'items' => $items];
 }
 
 /** @param array<string, array{version: int, value: mixed}> $sections */
@@ -80,6 +80,7 @@ describe('ConnProfile panels section', function (): void {
         $this->phone->accessibleNodes()->attach($this->beast->id);
         $this->desktop->accessibleNodes()->attach($this->beast->id);
 
+        Project::query()->create(['name' => 'Radar', 'slug' => 'radar']);
         $this->profile = ConnProfile::query()->create([
             'name' => 'conn-panels-test',
             'settings' => ['workspaces' => []],
@@ -96,15 +97,17 @@ describe('ConnProfile panels section', function (): void {
         expect($desktopChannel)->toStartWith(ConnProfileEvents::ChannelPrefix)
             ->and($phoneChannel)->toStartWith(ConnProfileEvents::ChannelPrefix);
 
-        Event::fake([NamedBroadcast::class]);
+        $client = NatsTestClient::install();
 
         $panels = panels_value([
             [
+                'driver' => 'orbit',
                 'id' => 'orbit',
                 'name' => 'Orbit',
-                'url' => 'https://orbit-panel.orbit',
-                'previewUrl' => 'https://feat-metrics.orbit-panel.test',
-                'orbitProject' => 'orbit-panel',
+                'url' => 'https://default.radar.test',
+                'previewUrl' => 'https://feature.radar.test',
+                'dev' => ['node' => 'desktop', 'path' => '/Users/dev/Radar Panel', 'url' => 'http://localhost:5173'],
+                'orbitProject' => 'radar',
                 'icon' => 'orbit',
                 'needsProject' => false,
                 'platforms' => ['desktop', 'mobile'],
@@ -121,9 +124,11 @@ describe('ConnProfile panels section', function (): void {
                 ],
             ],
             [
+                'driver' => 'orbit',
+                'orbitProject' => 'radar',
                 'id' => 'metrics',
                 'name' => 'Metrics',
-                'url' => 'https://metrics.orbit',
+                'url' => 'https://feature.radar.test',
                 'icon' => 'activity',
                 'platforms' => ['desktop', 'mobile'],
                 'tools' => [
@@ -147,16 +152,16 @@ describe('ConnProfile panels section', function (): void {
             ->and(panels_read($this->phone)['settings']['panels'])->toBe($panels)
             ->and(panels_read($this->phone)['sections']['panels']['updated_by'])->toBe('beast');
 
-        // Both desktop and phone bindings received `conn.profile.updated` with version 2.
-        $delivered = Event::dispatched(NamedBroadcast::class)->map(static fn (array $call): array => [
-            'channel' => $call[0]->broadcastOn()[0]->name,
-            'event' => $call[0]->broadcastAs(),
-            'payload' => $call[0]->broadcastWith(),
-        ])->values()->all();
-        $channels = array_column($delivered, 'channel');
-        expect($channels)->toContain($desktopChannel, $phoneChannel)
-            ->and($delivered[0]['event'])->toBe(ConnProfileEvents::Event)
-            ->and($delivered[0]['payload'])->toBe(['profile_id' => $this->profile->id, 'version' => 2]);
+        // Both desktop and phone bindings received `conn.profile.updated` over NATS PROFILE_NOTICES with version 2.
+        $desktopKey = substr((string) $desktopChannel, strlen(ConnProfileEvents::ChannelPrefix));
+        $phoneKey = substr((string) $phoneChannel, strlen(ConnProfileEvents::ChannelPrefix));
+        $desktopSubject = "orbit.conn.profile.{$desktopKey}.updated";
+        $phoneSubject = "orbit.conn.profile.{$phoneKey}.updated";
+        expect(array_keys($client->requests))->toContain($desktopSubject, $phoneSubject)
+            ->and(json_decode((string) $client->requests[$desktopSubject], true, flags: JSON_THROW_ON_ERROR))
+            ->toBe(['profile_id' => $this->profile->id, 'version' => 2])
+            ->and(json_decode((string) $client->requests[$phoneSubject], true, flags: JSON_THROW_ON_ERROR))
+            ->toBe(['profile_id' => $this->profile->id, 'version' => 2]);
     });
 
     it('versions panels independently from appearance, refuses stale versions, and removes on null', function (): void {
@@ -170,7 +175,7 @@ describe('ConnProfile panels section', function (): void {
         ])->assertOk();
 
         $v1 = panels_value([
-            ['id' => 'orbit', 'name' => 'Orbit', 'url' => 'https://orbit-panel.orbit'],
+            ['id' => 'orbit', 'driver' => 'builtin'],
         ]);
         panels_patch($this->desktop, 0, $v1)->assertOk()
             ->assertJsonPath('data.sections.panels.version', 1)
@@ -192,7 +197,7 @@ describe('ConnProfile panels section', function (): void {
 
     it('refuses panels in PUT replace while preserving existing panels', function (): void {
         $panels = panels_value([
-            ['id' => 'orbit', 'name' => 'Orbit', 'url' => 'http://127.0.0.1:5183'],
+            ['id' => 'orbit', 'driver' => 'builtin'],
         ]);
         panels_patch($this->desktop, 0, $panels)->assertOk();
 
@@ -218,132 +223,113 @@ describe('ConnProfile panels section', function (): void {
             ->and($read['sections']['panels']['version'])->toBe(1);
     });
 
-    it('rejects invalid panel definitions, URLs, empty strings, object items, and oversized payloads', function (): void {
-        // Invalid URLs
-        foreach ([
-            'javascript:alert(1)',
-            'file:///etc/passwd',
-            'data:text/html,hi',
-            'http://example.com',
-            'https://user:pass@orbit-panel.orbit',
-            'https://orbit panel.orbit',
-        ] as $badUrl) {
-            panels_patch($this->desktop, 0, panels_value([
-                ['id' => 'bad', 'name' => 'Bad', 'url' => $badUrl],
-            ]))->assertStatus(422)
-                ->assertJsonStructure(['error' => ['details' => ['sections.panels.value.items.0.url']]]);
+    it('upserts an Orbit panel before the Project has an Instance', function (array $urls): void {
+        $item = ['id' => 'radar', 'driver' => 'orbit', 'name' => 'Radar', 'orbitProject' => 'radar', ...$urls];
+        $panels = "profiles/{$this->profile->name}/panels";
+        panel_call($this->beast, 'PUT', $panels, ['item' => $item])->assertOk();
+        panel_call($this->phone, 'GET', $panels)->assertOk()->assertJsonPath('data.items.0', $item);
+    })->with([
+        'loopback URL' => [['url' => 'http://127.0.0.1:5201']],
+        'development service URL' => [['url' => 'http://radar_dev:5201/panel?mode=dev']],
+        'preview only' => [['previewUrl' => 'https://preview.example.com']],
+        'dev only' => [['dev' => ['node' => 'desktop', 'path' => '/Users/dev/Radar Panel', 'url' => 'http://[::1]:65535/panel']]],
+        'dev and preview' => [[
+            'dev' => ['node' => 'desktop', 'path' => '/Users/dev/Radar Panel', 'url' => 'http://localhost:80'],
+            'previewUrl' => 'http://preview.example.com:8080/preview',
+        ]],
+    ]);
 
-            panels_patch($this->desktop, 0, panels_value([
-                ['id' => 'bad', 'name' => 'Bad', 'url' => 'https://orbit-panel.orbit', 'previewUrl' => $badUrl],
-            ]))->assertStatus(422)
-                ->assertJsonStructure(['error' => ['details' => ['sections.panels.value.items.0.previewUrl']]]);
-        }
-
-        // Invalid orbitProject slugs
-        foreach (['OrbitPanel', '-leading', 'has space', 'a/b'] as $badSlug) {
-            panels_patch($this->desktop, 0, panels_value([
-                ['id' => 'orbit', 'name' => 'Orbit', 'url' => 'https://orbit-panel.orbit', 'orbitProject' => $badSlug],
-            ]))->assertStatus(422)
-                ->assertJsonStructure(['error' => ['details' => ['sections.panels.value.items.0.orbitProject']]]);
-        }
-
-        // Duplicate panel ids
-        panels_patch($this->desktop, 0, panels_value([
-            ['id' => 'orbit', 'name' => 'Orbit 1', 'url' => 'https://a.orbit'],
-            ['id' => 'orbit', 'name' => 'Orbit 2', 'url' => 'https://b.orbit'],
-        ]))->assertStatus(422);
-
-        // Duplicate platform inside one panel
-        panels_patch($this->desktop, 0, panels_value([
-            ['id' => 'orbit', 'name' => 'Orbit', 'url' => 'https://a.orbit', 'platforms' => ['desktop', 'desktop']],
-        ]))->assertStatus(422);
-
-        // Unsupported or duplicate capabilities inside one panel
-        panels_patch($this->desktop, 0, panels_value([
-            ['id' => 'orbit', 'name' => 'Orbit', 'url' => 'https://a.orbit', 'capabilities' => ['api.send']],
-        ]))->assertStatus(422);
-        panels_patch($this->desktop, 0, panels_value([
-            ['id' => 'orbit', 'name' => 'Orbit', 'url' => 'https://a.orbit', 'capabilities' => ['orbit.gateway', 'orbit.gateway']],
-        ]))->assertStatus(422);
-
-        // Duplicate tool name inside one panel
-        panels_patch($this->desktop, 0, panels_value([
-            [
-                'id' => 'orbit',
-                'name' => 'Orbit',
-                'url' => 'https://a.orbit',
-                'tools' => [['name' => 'refresh'], ['name' => 'refresh']],
-            ],
-        ]))->assertStatus(422);
-
-        // Empty string and object `items: {}` refused
-        panels_patch_raw($this->desktop, '{"sections":{"panels":{"version":0,"value":""}}}')->assertStatus(422);
-        panels_patch_raw($this->desktop, '{"sections":{"panels":{"version":0,"value":{"schema":1,"items":{}}}}}')->assertStatus(422);
-
-        // Over 32 panels refused
-        $tooMany = array_map(
-            static fn (int $i): array => ['id' => "panel-{$i}", 'name' => "Panel {$i}", 'url' => "https://panel-{$i}.orbit"],
-            range(1, ConnProfileSections::MaxPanels + 1),
-        );
-        panels_patch($this->desktop, 0, panels_value($tooMany))->assertStatus(422);
-
-        // Over 128 KB refused
-        $hugeTools = array_map(
-            static fn (int $i): array => ['name' => "tool_{$i}", 'description' => str_repeat('a', 500)],
-            range(1, 32),
-        );
-        $hugeItems = array_map(
-            static fn (int $i): array => [
-                'id' => "big-{$i}",
-                'name' => "Big {$i}",
-                'url' => "https://big-{$i}.orbit",
-                'tools' => $hugeTools,
-            ],
-            range(1, 10),
-        );
-        expect(ConnProfileSections::encodedSize(panels_value($hugeItems)))->toBeGreaterThan(ConnProfileSections::MaxPanelsBytes);
-        panels_patch($this->desktop, 0, panels_value($hugeItems))->assertStatus(422)
-            ->assertJsonPath('error.details', ['sections.panels.value' => ['The section is larger than 128 KB.']]);
+    it('rejects a non-URL in a panel upsert', function (): void {
+        $item = ['id' => 'radar', 'driver' => 'orbit', 'name' => 'Radar', 'orbitProject' => 'radar', 'url' => 'not a URL'];
+        panel_call($this->beast, 'PUT', "profiles/{$this->profile->name}/panels", ['item' => $item])
+            ->assertUnprocessable()->assertJsonStructure(['error' => ['details' => ['item.url']]]);
     });
 
-    it('lets an agent switch previewUrl to a feature instance and reset it to null while preserving url and orbitProject', function (): void {
-        $initial = panels_value([
-            [
-                'id' => 'orbit',
-                'name' => 'Orbit',
-                'url' => 'https://orbit-panel.orbit',
-                'orbitProject' => 'orbit-panel',
-            ],
-        ]);
-        panels_patch($this->desktop, 0, $initial)->assertOk();
+    it('refuses invalid panel fields without changing the section', function (array $item, string $field): void {
+        panels_patch($this->desktop, 0, panels_value([$item]))->assertUnprocessable()
+            ->assertJsonStructure(['error' => ['details' => ["sections.panels.value.items.0.{$field}"]]]);
+        expect(panels_read($this->phone)['version'])->toBe(1);
+    })->with(function (): array {
+        $builtin = ['id' => 'a', 'driver' => 'builtin'];
+        $orbit = ['id' => 'a', 'driver' => 'orbit', 'name' => 'Radar', 'orbitProject' => 'radar', 'url' => 'https://default.radar.test'];
+        $dev = ['node' => 'desktop', 'path' => '/Users/dev/radar', 'url' => 'http://localhost:5173'];
+        $cases = [
+            'unknown driver' => [['id' => 'a', 'driver' => 'oribt'], 'driver'],
+            'missing driver' => [['id' => 'a'], 'driver'],
+            'blank driver' => [['id' => 'a', 'driver' => ''], 'driver'],
+            'missing id' => [['driver' => 'builtin'], 'id'],
+            'invalid id' => [[...$builtin, 'id' => 'A'], 'id'],
+            'overlong id' => [[...$builtin, 'id' => str_repeat('a', 65)], 'id'],
+            'missing orbit name' => [array_diff_key($orbit, ['name' => true]), 'name'],
+            'missing project' => [array_diff_key($orbit, ['orbitProject' => true]), 'orbitProject'],
+            'missing URL' => [array_diff_key($orbit, ['url' => true]), 'url'],
+            'unknown project' => [[...$orbit, 'orbitProject' => 'absent'], 'orbitProject'],
+            'dev null' => [[...$orbit, 'dev' => null], 'dev'],
+            'dev list' => [[...$orbit, 'dev' => []], 'dev'],
+            'unknown dev node' => [[...$orbit, 'dev' => [...$dev, 'node' => 'absent']], 'dev.node'],
+            'dev node ID' => [[...$orbit, 'dev' => [...$dev, 'node' => 1]], 'dev.node'],
+            'relative dev path' => [[...$orbit, 'dev' => [...$dev, 'path' => 'radar/app']], 'dev.path'],
+            'dev path with NUL' => [[...$orbit, 'dev' => [...$dev, 'path' => "/tmp/\0"]], 'dev.path'],
+            'dev URL without port' => [[...$orbit, 'dev' => [...$dev, 'url' => 'http://localhost/app']], 'dev.url'],
+            'HTTPS dev URL' => [[...$orbit, 'dev' => [...$dev, 'url' => 'https://default.radar.test:5173']], 'dev.url'],
+            'blank URL alongside dev' => [[...$orbit, 'url' => '', 'dev' => $dev], 'url'],
+            'name type' => [[...$builtin, 'name' => 7], 'name'],
+            'icon type' => [[...$builtin, 'icon' => false], 'icon'],
+            'enabled type' => [[...$builtin, 'enabled' => 1], 'enabled'],
+            'needsProject type' => [[...$orbit, 'needsProject' => '1'], 'needsProject'],
+            'order type' => [[...$builtin, 'order' => '1'], 'order'],
+            'settings list' => [[...$builtin, 'settings' => []], 'settings'],
+            'duplicate tools' => [[...$orbit, 'tools' => [['name' => 'a'], ['name' => 'a']]], 'tools.0.name'],
+            'tool missing name' => [[...$orbit, 'tools' => [['description' => 'hi']]], 'tools.0.name'],
+            'unknown tool field' => [[...$orbit, 'tools' => [['name' => 'a', 'other' => 1]]], 'tools.0'],
+            'blank tool schema' => [[...$orbit, 'tools' => [['name' => 'a', 'inputSchema' => '']]], 'tools.0.inputSchema'],
+            'invalid tool name' => [[...$orbit, 'tools' => [['name' => 'a/b']]], 'tools.0.name'],
+            'overlong tool description' => [[...$orbit, 'tools' => [['name' => 'a', 'description' => str_repeat('x', 501)]]], 'tools.0.description'],
+            'tool schema type' => [[...$orbit, 'tools' => [['name' => 'a', 'inputSchema' => false]]], 'tools.0.inputSchema'],
+            'tool overflow' => [[...$orbit, 'tools' => array_fill(0, 33, ['name' => 'x'])], 'tools'],
+            'tools object' => [[...$orbit, 'tools' => (object) []], 'tools'],
+        ];
+        foreach (array_keys($dev) as $field) {
+            $cases["missing dev.{$field}"] = [[...$orbit, 'dev' => array_diff_key($dev, [$field => true])], "dev.{$field}"];
+        }
+        foreach (['http://default.radar.test:5173', 'http://127.0.0.2:5173', 'http://[::2]:5173', 'http://localhost.example:5173', 'http://user:pass@localhost:5173', 'http://localhost:5173@other.test', 'http://localhost:0', 'http://localhost:65536', 'http://localhost:1.5', 'http://localhost:'] as $invalidUrl) {
+            $cases["dev.url {$invalidUrl}"] = [[...$orbit, 'dev' => [...$dev, 'url' => $invalidUrl]], 'dev.url'];
+        }
+        foreach (['url', 'previewUrl', 'orbitProject', 'tools', 'dev'] as $field) {
+            $cases["builtin {$field}"] = [[...$builtin, $field => null], $field];
+        }
+        foreach (['url', 'previewUrl'] as $field) {
+            foreach (['not a URL', '/relative', '//host/path', 'ftp://host', 'https://', "http://host/path\0", 'https://user@default.radar.test', 'http://localhost:65536'] as $url) {
+                $cases["{$field} {$url}"] = [[...$orbit, $field => $url], $field];
+            }
+        }
 
-        $switched = panels_value([
-            [
-                'id' => 'orbit',
-                'name' => 'Orbit',
-                'url' => 'https://orbit-panel.orbit',
-                'previewUrl' => 'https://feat-metrics.orbit-panel.test',
-                'orbitProject' => 'orbit-panel',
-            ],
-        ]);
-        panels_patch($this->beast, 1, $switched)->assertOk()
-            ->assertJsonPath('data.settings.panels.items.0.url', 'https://orbit-panel.orbit')
-            ->assertJsonPath('data.settings.panels.items.0.previewUrl', 'https://feat-metrics.orbit-panel.test')
-            ->assertJsonPath('data.settings.panels.items.0.orbitProject', 'orbit-panel');
+        return $cases;
+    });
 
-        $reset = panels_value([
-            [
-                'id' => 'orbit',
-                'name' => 'Orbit',
-                'url' => 'https://orbit-panel.orbit',
-                'previewUrl' => null,
-                'orbitProject' => 'orbit-panel',
-            ],
-        ]);
-        panels_patch($this->beast, 2, $reset)->assertOk()
-            ->assertJsonPath('data.settings.panels.items.0.url', 'https://orbit-panel.orbit')
-            ->assertJsonPath('data.settings.panels.items.0.previewUrl', null)
-            ->assertJsonPath('data.settings.panels.items.0.orbitProject', 'orbit-panel');
+    it('checks schema, JSON list shape, distinct ids, item count and section size', function (): void {
+        $item = ['id' => 'same', 'driver' => 'builtin'];
+        foreach ([['schema' => 1, 'items' => []], panels_value([$item, $item]), panels_value([['id' => 'big', 'driver' => 'builtin', 'extension' => str_repeat('x', 131072)]])] as $invalid) {
+            panels_patch($this->desktop, 0, $invalid)->assertUnprocessable();
+        }
+        panels_patch_raw($this->desktop, '{"sections":{"panels":{"version":0,"value":{"schema":2,"items":{}}}}}')->assertUnprocessable();
+        panels_patch_raw($this->desktop, '{"sections":{"panels":{"version":0,"value":""}}}')->assertUnprocessable();
+
+        $items = array_map(fn (int $id): array => ['id' => (string) $id, 'driver' => 'builtin'], range(1, 64));
+        panels_patch($this->desktop, 0, panels_value($items))->assertOk()->assertJsonCount(64, 'data.settings.panels.items');
+        panels_patch($this->desktop, 1, panels_value([...$items, $item]))->assertUnprocessable();
+    });
+
+    it('round-trips extension fields across patch, settings replace and a fresh list', function (): void {
+        $items = [
+            ['id' => str_repeat('-', 64), 'driver' => 'builtin', 'settings' => (object) [], 'enabled' => true, 'order' => 0, 'needsProject' => false, 'icon' => 'star', 'extension' => ['empty' => '', 'object' => (object) [], 'list' => []]],
+            ['id' => 'tasks', 'driver' => 'builtin', 'extra' => (object) ['0' => '  ']],
+        ];
+        panels_patch($this->desktop, 0, panels_value($items))->assertOk();
+        panel_call($this->phone, 'PUT', "profiles/{$this->profile->name}/settings", ['version' => 2, 'settings' => ['workspaces' => []]])->assertOk();
+        $response = panel_call($this->phone, 'GET', "profiles/{$this->profile->name}/panels")->assertOk();
+        expect(json_decode($response->getContent())->data->items)->toEqual(json_decode(json_encode($items)));
+        expect($response->json('data.version'))->toBe(1);
     });
 
     it('publishes panels in the OpenAPI schema and conn-profile-settings-patch MCP tool', function (): void {
@@ -357,10 +343,19 @@ describe('ConnProfile panels section', function (): void {
         ] as $source => $sections) {
             expect(array_keys($sections['properties']))->toContain(ConnProfileSections::Panels);
             [$value, $null] = $sections['properties'][ConnProfileSections::Panels]['properties']['value']['oneOf'];
+            [$builtin, $orbit] = $value['properties']['items']['items']['oneOf'];
             expect($null)->toBe(['type' => 'null'], $source)
+                ->and($builtin['properties']['dev'])->toBeFalse()
+                ->and($orbit['properties']['dev']['required'])->toBe(['node', 'path', 'url'])
+                ->and($orbit['required'])->toBe(['name', 'orbitProject'])
+                ->and($orbit['anyOf'])->toBe([['required' => ['url']], ['required' => ['previewUrl']], ['required' => ['dev']]])
+                ->and($orbit['properties']['previewUrl'])->toBe($orbit['properties']['url'])
+                ->and('http://127.0.0.1:5201')->toMatch('~'.$orbit['properties']['url']['pattern'].'~')
                 ->and($value['required'])->toBe(['schema', 'items'], $source)
                 ->and($value['properties']['items']['maxItems'])->toBe(ConnProfileSections::MaxPanels, $source)
-                ->and(array_keys($value['properties']['items']['items']['properties']))->toContain('previewUrl', 'orbitProject');
+                ->and($value['properties']['schema']['const'])->toBe(2)
+                ->and($value['properties']['items']['items']['required'])->toBe(['id', 'driver'])
+                ->and($value['properties']['items']['items']['properties']['driver']['enum'])->toBe(['builtin', 'orbit'], $source);
         }
     });
 });

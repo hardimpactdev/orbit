@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+"""Print the version that the recipe's runtime folder pins for a Rust tool: `bin/rust-pin rust` or `bin/rust-pin cargo-nextest`.
+
+The shared exact pin of CI and the development containers (tools/check_rust_pins.py holds CI to it). A CI step reads the version here
+instead of naming one, so the recipe is the one place that changes."""
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / 'tools'))
+import check_rust_pins  # noqa: E402
+
+if __name__ == '__main__':
+    pins = check_rust_pins.recipe_pins(ROOT)
+    if len(sys.argv) != 2 or sys.argv[1] not in pins:
+        sys.exit(f'Usage: bin/rust-pin {{{"|".join(pins)}}}')
+    print(pins[sys.argv[1]])

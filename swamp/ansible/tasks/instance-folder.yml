@@ -25,6 +25,12 @@
     - name: Create the staging folders
       ansible.builtin.file: { path: "{{ folder_parts }}/{{ item }}", state: directory, owner: root, group: root, mode: "0755" }
       loop: "{{ ['bin'] + folder.parts | map(attribute='name') | list }}"
+    # A part with an `install` command unpacks into a scratch folder, not into its part folder: the command fills the part folder
+    # and the scratch goes before the version is made whole, so an installer's unused components never reach the shared volume.
+    - name: Create the scratch folders of the parts that ship an installer
+      ansible.builtin.file: { path: "{{ folder_stage }}/.install/{{ item.name }}", state: directory, owner: root, group: root, mode: "0755" }
+      loop: "{{ folder.parts | selectattr('install', 'defined') | list }}"
+      loop_control: { label: "{{ item.name }}" }
     - name: Fetch the pinned artifacts
       orbit_artifact:
         urls: ["{{ item.url }}"]
@@ -43,10 +49,85 @@
               else ['install', '-m', '0755', cached, target ~ '/' ~ (item.url | urlsplit('path') | basename)]) }}
       vars:
         cached: "/var/cache/orbit/instance-folders/{{ item.sha256 | default(item.sha512) }}"
-        target: "{{ folder_parts }}/{{ item.name }}"
+        target: "{{ folder_stage ~ '/.install/' ~ item.name if item.install is defined else folder_parts ~ '/' ~ item.name }}"
       loop: "{{ folder.parts }}"
       loop_control: { label: "{{ item.name }}" }
       changed_when: true
+    # The installer runs in its unpacked archive, with `{part}` as the part's folder, and with an environment of its own, not the
+    # host's (RecipeLoader::install holds its arguments to the scratch folder and `{part}`).
+    - name: Run the installers of the parts that ship one
+      ansible.builtin.command:
+        argv: >-
+          {{ ['env', '-i', 'PATH=/usr/sbin:/usr/bin:/sbin:/bin', 'HOME=' ~ folder_stage ~ '/.install/' ~ item.name, 'LC_ALL=C']
+             + (item.install.argv | map('replace', '{part}', folder_parts ~ '/' ~ item.name) | list) }}
+        chdir: "{{ folder_stage }}/.install/{{ item.name }}"
+      loop: "{{ folder.parts | selectattr('install', 'defined') | list }}"
+      loop_control: { label: "{{ item.name }}" }
+      changed_when: true
+    - name: Remove the unpacked installers
+      ansible.builtin.file: { path: "{{ folder_stage }}/.install", state: absent }
+    # An installer records where it installed. Those records hold the staging path, which differs in every version, so each version
+    # of the same pin would differ byte for byte and restart what runs from the folder. Each listed record must exist, goes, and no
+    # file of the part may still hold the staging path, and no link may point into it.
+    - name: Find the records of the installers
+      ansible.builtin.find:
+        paths: "{{ folder_parts }}/{{ item.part }}/{{ item.path | dirname }}"
+        patterns: "{{ item.path | basename }}"
+        file_type: any
+        hidden: true
+      loop: >-
+        {%- set records = [] -%}
+        {%- for part in folder.parts | selectattr('install', 'defined') -%}
+          {%- for path in part.install.remove -%}
+            {%- set _ = records.append({'part': part.name, 'path': path}) -%}
+          {%- endfor -%}
+        {%- endfor -%}
+        {{ records }}
+      loop_control: { label: "{{ item.part }}/{{ item.path }}" }
+      register: folder_records
+    - name: Require that each record exists
+      ansible.builtin.assert:
+        that: item.matched > 0
+        fail_msg: "instance.host_unavailable: the installer of {{ item.item.part }} wrote no {{ item.item.path }}"
+        quiet: true
+      loop: "{{ folder_records.results }}"
+      loop_control: { label: "{{ item.item.part }}/{{ item.item.path }}" }
+    - name: Remove the records
+      ansible.builtin.file: { path: "{{ item }}", state: absent }
+      loop: "{{ folder_records.results | map(attribute='files') | flatten | map(attribute='path') | list }}"
+    - name: Look for the staging path in the installed parts
+      ansible.builtin.command:
+        argv: [grep, -rlF, --binary-files=text, -e, "{{ folder_stage }}", --, "{{ folder_parts }}/{{ item.name }}"]
+      loop: "{{ folder.parts | selectattr('install', 'defined') | list }}"
+      loop_control: { label: "{{ item.name }}" }
+      register: folder_staged
+      changed_when: false
+      failed_when: folder_staged.rc not in [0, 1]
+    - name: Require that no installed file holds the staging path
+      ansible.builtin.assert:
+        that: item.rc == 1
+        fail_msg: "instance.host_unavailable: the installer of {{ item.item.name }} left the staging path in {{ item.stdout_lines | first | default('') }}"
+        quiet: true
+      loop: "{{ folder_staged.results }}"
+      loop_control: { label: "{{ item.item.name }}" }
+    # `grep -r` never reads a link's target, so a link that points into the staging folder needs its own look: it would dangle once the
+    # version is renamed, and its target differs in every version.
+    - name: Look for links into the staging folder in the installed parts
+      ansible.builtin.command:
+        argv: [find, "{{ folder_parts }}/{{ item.name }}", -type, l, -lname, "*{{ folder_stage }}*"]
+      loop: "{{ folder.parts | selectattr('install', 'defined') | list }}"
+      loop_control: { label: "{{ item.name }}" }
+      register: folder_staged_links
+      changed_when: false
+    - name: Require that no installed link points into the staging folder
+      ansible.builtin.assert:
+        that: item.stdout == ''
+        fail_msg: >-
+          instance.host_unavailable: the installer of {{ item.item.name }} left the staging path
+          in the link {{ item.stdout_lines | first | default('') }}
+        quiet: true
+      loop: "{{ folder_staged_links.results }}"
+      loop_control: { label: "{{ item.item.name }}" }
     # A Debian package part gives no program: its libraries go into `lib`, which each container's `ld.so` reads through
     # `/etc/ld.so.conf.d/zz-orbit-browser.conf`, and its fonts into `fonts`, which `/etc/fonts/fonts.conf` names. The trust module's
     # package gives only its module, at its own path outside `lib` (docs/reference/development-containers.md#trust).

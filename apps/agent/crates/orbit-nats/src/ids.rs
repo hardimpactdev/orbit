@@ -27,6 +27,9 @@ pub enum ParseIdError {
     /// The nonce is not 32 lowercase hex digits.
     #[error("nonce is not 32 lowercase hex digits")]
     BadNonce,
+    /// The profile event key is not 32 lowercase hex digits.
+    #[error("profile event key is not 32 lowercase hex digits")]
+    BadProfileEventKey,
 }
 
 fn check_id(raw: &str) -> Result<(), ParseIdError> {
@@ -52,6 +55,13 @@ fn check_environment(raw: &str) -> Result<(), ParseIdError> {
         || raw.bytes().any(|b| matches!(b, b' ' | b'\t'..=b'\r'))
     {
         return Err(ParseIdError::BadEnvironment);
+    }
+    Ok(())
+}
+
+fn check_profile_event_key(raw: &str) -> Result<(), ParseIdError> {
+    if raw.len() != 32 || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(ParseIdError::BadProfileEventKey);
     }
     Ok(())
 }
@@ -122,6 +132,12 @@ id_type!(
     /// A Conn environment.
     EnvironmentId,
     check_environment
+);
+
+id_type!(
+    /// 32-character lowercase hex event key for a Conn profile binding.
+    ProfileEventKey,
+    check_profile_event_key
 );
 
 /// 128 random bits that make each signed order unique.
@@ -215,5 +231,29 @@ mod tests {
             Err(ParseIdError::BadNonce)
         );
         assert_eq!("0011".parse::<Nonce>(), Err(ParseIdError::BadNonce));
+    }
+
+    #[test]
+    fn profile_event_key_validates_lowercase_hex_32() {
+        let valid = "0123456789abcdef0123456789abcdef";
+        let key: ProfileEventKey = valid.parse().expect("valid key");
+        assert_eq!(key.as_str(), valid);
+        assert_eq!(key.to_string(), valid);
+        assert_eq!(
+            "0123456789ABCDEF0123456789abcdef".parse::<ProfileEventKey>(),
+            Err(ParseIdError::BadProfileEventKey)
+        );
+        assert_eq!(
+            "0123456789abcdef".parse::<ProfileEventKey>(),
+            Err(ParseIdError::BadProfileEventKey)
+        );
+        assert_eq!(
+            "0123456789abcdef0123456789abcdeg".parse::<ProfileEventKey>(),
+            Err(ParseIdError::BadProfileEventKey)
+        );
+        assert_eq!(
+            "".parse::<ProfileEventKey>(),
+            Err(ParseIdError::BadProfileEventKey)
+        );
     }
 }

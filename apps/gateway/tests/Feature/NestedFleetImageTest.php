@@ -39,10 +39,11 @@ it('pins the normal image definition and its complete digest', function (): void
     // The release must announce both new aliases; only an approved Node converge builds them. `bind9-dnsutils` (dig) changed them
     // again from orbit-instance-0139a556d054 and orbit-instance-nested-0ef94d86a37f. The GitHub read token's refresher changed them from
     // orbit-instance-eb38ba07f824 and orbit-instance-nested-44da5f4b694f, and its stand-down on a linked auth.json changed them from
-    // orbit-instance-e5c0db9c1824 and orbit-instance-nested-365c1d35964a.
-    expect($normal['alias'])->toBe('orbit-instance-34a3c96b20c6')
+    // orbit-instance-e5c0db9c1824 and orbit-instance-nested-365c1d35964a. The C toolchain that the pinned Rust links with
+    // (`gcc`, `libc6-dev`, `binutils`) and the network-wait mask both change the image definitions.
+    expect($normal['alias'])->toBe('orbit-instance-37a933e1350b')
         ->and(hash('sha256', json_encode($normal, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR)))
-        ->toBe('451b6be5e82b26fde997fa21d673eec6ac2467ad7a1f13a78effb0c8287ccca5');
+        ->toBe('237c9a156bb6187cc57008ff2a52dca160a33edddf492481707c8dc1f56c167d');
 });
 
 it('names the runtime folder\'s trust module in agent\'s NSS store of both images, so Chromium trusts the Orbit root CA', function (): void {
@@ -77,7 +78,7 @@ it('masks the network wait in both Instance images', function (): void {
 
 it('pins the nested image definition for a planned Node converge', function (): void {
     // The script repair is also in the nested image. This pins the definition a later approved Node converge must build.
-    expect(InstanceImage::for('10.253.0.1', nestedImageIncus())['alias'])->toBe('orbit-instance-nested-1424d197864b');
+    expect(InstanceImage::for('10.253.0.1', nestedImageIncus())['alias'])->toBe('orbit-instance-nested-1f7aa87be43d');
 });
 
 it('gives a Node without the switch the same host intent members as before, and a switched-on Node only the nested image more', function (): void {
@@ -109,7 +110,7 @@ it('builds the nested-fleet variant with the pinned inner Incus, agent authority
     $files = array_column($nested['files'], null, 'path');
 
     expect($nested['alias'])->toStartWith('orbit-instance-nested-')->toHaveLength(strlen('orbit-instance-nested-') + 12)
-        ->and($nested['packages'])->toBe(['acl', 'git', 'nftables', 'sudo', 'bind9-dnsutils', 'wireguard-tools', 'sqlite3', 'zstd', 'btrfs-progs'])
+        ->and($nested['packages'])->toBe(['acl', 'git', 'nftables', 'sudo', 'bind9-dnsutils', 'gcc', 'libc6-dev', 'binutils', 'wireguard-tools', 'sqlite3', 'zstd', 'btrfs-progs'])
         ->and(array_column($nested['incus'], 'name'))->toBe(['incus-base', 'incus-client'])
         ->and($nested['incus'])->toBe(array_values(array_filter($incus['packages'], fn (array $package): bool => $package['name'] !== 'incus')))
         // The inner fleet keeps `orbit` (1000) and `work` (2760), which the ID map gives its guests' `orbit`; `agent` is in both groups.

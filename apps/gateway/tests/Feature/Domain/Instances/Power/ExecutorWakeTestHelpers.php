@@ -27,10 +27,34 @@ use Psr\Log\NullLogger;
 
 require_once dirname(__DIR__).'/ContainerInstanceHelpers.php';
 
+/**
+ * Loads the classes that a wake's visit uses before the visit starts. A visit holds its budget from its first line
+ * (ORBIT_VISIT_WAKE_WAIT_SECONDS=0.3 in phpunit.xml), a real clock, and the first visit of a process spent 0.06 to 0.12 s of it loading
+ * classes, with no opcache in the CLI: a host that stalled for the rest of the 0.3 s skipped the publish with no warning, and the test
+ * then lacked `wake_executor_published_at`. The loaded classes cost 0.03 s of it.
+ */
+function executorWakeLoadClasses(): void
+{
+    static $loaded = false;
+    if ($loaded) {
+        return;
+    }
+    $loaded = true;
+    foreach (['Domain/Instances', 'Domain/Operations', 'Domain/Executor', 'Infrastructure/Executor', 'Models'] as $folder) {
+        foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator(app_path($folder), FilesystemIterator::SKIP_DOTS)) as $file) {
+            if ($file->getExtension() === 'php') {
+                $class = 'App\\'.str_replace('/', '\\', substr($file->getPathname(), strlen(app_path()) + 1, -4));
+                class_exists($class) || interface_exists($class) || trait_exists($class) || enum_exists($class);
+            }
+        }
+    }
+}
+
 /** Real admission/signing/listener, fake publish at the event boundary and a clocked in-memory result queue. */
 function executorWakeInstance(): Instance
 {
     $test = test();
+    executorWakeLoadClasses();
     Queue::fake();
     Http::preventStrayRequests();
     config(['orbit.executor.wake_enabled' => true, 'orbit.executor.wait_ms' => 500,

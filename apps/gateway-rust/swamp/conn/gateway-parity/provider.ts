@@ -42,8 +42,10 @@ const server = Deno.serve({
     }
     if (request.method !== "POST") return json({}, 405);
     const body = await request.json();
+    // Both proof drivers issue the device pairing before acquiring the held session.
     if (url.pathname === "/api/auth/pairing-token" && body.sessionTtl === "until-revoked" &&
-        body.scopes.includes("orchestration:read")) {
+        body.scopes.includes("orchestration:read") &&
+        body.orbitHeld === (counts.issue === 0 ? undefined : true)) {
         labels.push(body.label);
         const id = "fixture-link-" + ++counts.issue;
         return json({ id, credential, label: body.label, expiresAt: new Date(Date.now() + 300_000).toISOString() });

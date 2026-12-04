@@ -33,7 +33,7 @@ final readonly class NativeRouteCreatePlan
     }
 
     /**
-     * A waiting create now owns its Nodes. Render whole Caddyfiles from the committed catalog and its admitted Route;
+     * The publisher now holds its Nodes. Render whole Caddyfiles from the committed catalog and its admitted Route;
      * keep the original certificates, participant Nodes, workloads and all other captured intent.
      *
      * @param  array<string,mixed>  $plan

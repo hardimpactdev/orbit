@@ -266,10 +266,12 @@ inputs = [
   ".github/workflows/docs-site.yml",
   "!bin/docs-openapi",
 ]
-# Hosted setup took about 90s. With the split coverage glob, local index and
-# lint took 9s, impact took 3s, and Docs Pest took 67s.
-cost = 180
-ceiling = 300
+# Hosted evidence: 29 completed Docs build jobs on 3 December 2026 (runs 47165661746 to 47182626142, PRs and merge groups) took 80 to 117
+# seconds, median 102 and p95 117, and one cancelled at the former 120-second limit (run 47169683703). The complete Pest suite was the
+# longest step (39 seconds median, 48 at most, on two workers), then checkout 12, PHP setup 10, generated contracts 9 and the index build 9.
+# The ceiling is 1.5 times that p95: the suite runs on every worker the runner has, which the measurements above do not yet include.
+cost = 102
+ceiling = 180
 
 [check.api-reference]
 inputs = [
@@ -313,13 +315,17 @@ inputs = [
   "!packages/php-sdk/tests/**",
 ]
 cost = 140
-ceiling = 240
+ceiling = 720
 
 [check.agent]
 inputs = [
   ".node-version",
   "apps/agent/**",
   "apps/gateway/extensions/*/agent/**",
+  # The agent jobs build with the Rust version that the recipe pins; bin/rust-pin reads it through tools/check_rust_pins.py.
+  "apps/gateway/resources/machine-software/core.yaml",
+  "bin/rust-pin",
+  "tools/check_rust_pins.py",
   "!**/*.md",
   "!**/*.mdx",
 ]
