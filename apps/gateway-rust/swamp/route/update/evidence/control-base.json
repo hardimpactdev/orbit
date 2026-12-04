@@ -1,0 +1,45 @@
+{
+  "run_id": "d722219a-cf8d-4af6-a55c-445675849ce4",
+  "workflow": "core-route-update-paired",
+  "gateway_revision": "8da9f09ec1b070ee8d68a9f78b008416788beeaf",
+  "rust_binary_sha256": "25b9b8793d3e514c0c1ceec138ce1555c19f4f34eaeaea5ec8f03a150f4934e4",
+  "executor_sha256": "de04dee08a8243ddb9bddef596d7d7fb168effd24820a88a6715f4df7f2f2274",
+  "nats_server_sha256": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66",
+  "ingress": "Ordinary PHP Gateway using the existing PHP-built Route plan adapter on the Rust leg",
+  "status": "succeeded",
+  "duration_ms": 93044,
+  "completed_at": "2026-12-03T23:59:14.467Z",
+  "observations_match": true,
+  "observation": {
+    "admission": [
+      202,
+      "queued",
+      "route.update"
+    ],
+    "after": "primary fixture bytes",
+    "before": "unserved",
+    "catalog": [
+      {
+        "domain": "new.parity.test",
+        "publication": "private",
+        "status": "active"
+      }
+    ],
+    "sibling_after": "unserved",
+    "sibling_before": "primary fixture bytes",
+    "signed_receipts": true,
+    "terminal": {
+      "error_code": null,
+      "kind": "route.update",
+      "result": {
+        "ready": true,
+        "route_id": 2
+      },
+      "status": "succeeded"
+    }
+  },
+  "fixtures_left": {
+    "php": 0,
+    "rust": 0
+  }
+}

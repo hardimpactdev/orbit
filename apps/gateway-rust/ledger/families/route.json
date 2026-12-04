@@ -97,6 +97,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-03T02:17:24.331Z",
           "workflow_path": "apps/gateway-rust/swamp/route/create/proof.yaml"
+        },
+        {
+          "case_id": "control-base-private-development-create",
+          "evidence_path": "apps/gateway-rust/swamp/route/create/evidence/control-base.json",
+          "notes": "The existing PHP-built adapter and narrow private Route fixture matched stock PHP. The public capability map was not selected.",
+          "php_vs_rust_parity": true,
+          "run_id": "950b3cfd-de20-4218-980d-f0446f125cc5",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T23:57:01.115Z",
+          "workflow_path": "apps/gateway-rust/swamp/route/create/proof.yaml"
         }
       ]
     },
@@ -131,6 +141,16 @@
           "run_id": "3bd8b4ad-96b9-4a0b-9184-f790f8944dd1",
           "verdict": "passed",
           "verified_at": "2026-12-03T02:18:26.813Z",
+          "workflow_path": "apps/gateway-rust/swamp/route/destroy/proof.yaml"
+        },
+        {
+          "case_id": "control-base-private-development-destroy",
+          "evidence_path": "apps/gateway-rust/swamp/route/destroy/evidence/control-base.json",
+          "notes": "The existing PHP-built adapter and narrow private Route fixture matched stock PHP. The public capability map was not selected.",
+          "php_vs_rust_parity": true,
+          "run_id": "c698162b-d370-4ab5-b1d1-f612e4c4259e",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T23:58:42.474Z",
           "workflow_path": "apps/gateway-rust/swamp/route/destroy/proof.yaml"
         }
       ]
@@ -195,6 +215,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T17:46:28.411Z",
           "workflow_path": "apps/gateway-rust/swamp/route/target_set/proof.yaml"
+        },
+        {
+          "case_id": "control-base-private-development-target-set",
+          "evidence_path": "apps/gateway-rust/swamp/route/target_set/evidence/control-base.json",
+          "notes": "The PHP leg passed. The fixture executor did not report config.caddy_staged_publication, so Rust refused admission. Both fixtures were removed.",
+          "php_vs_rust_parity": false,
+          "run_id": "db7ee304-cac8-4a42-ba97-c33b527df83f",
+          "verdict": "failed",
+          "verified_at": "2026-12-03T23:59:47.681Z",
+          "workflow_path": "apps/gateway-rust/swamp/route/target_set/proof.yaml"
         }
       ]
     },
@@ -230,11 +260,21 @@
           "verdict": "passed",
           "verified_at": "2026-12-03T02:34:25.838Z",
           "workflow_path": "apps/gateway-rust/swamp/route/update/proof.yaml"
+        },
+        {
+          "case_id": "control-base-private-development-update",
+          "evidence_path": "apps/gateway-rust/swamp/route/update/evidence/control-base.json",
+          "notes": "The existing PHP-built adapter and narrow private Route fixture matched stock PHP. The public capability map was not selected.",
+          "php_vs_rust_parity": true,
+          "run_id": "d722219a-cf8d-4af6-a55c-445675849ce4",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T23:59:14.467Z",
+          "workflow_path": "apps/gateway-rust/swamp/route/update/proof.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-core-ops",
   "schema_version": 1,
-  "updated_at": "2026-12-03T02:34:25.838Z"
+  "updated_at": "2026-12-03T23:59:47.681Z"
 }
