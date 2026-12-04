@@ -355,7 +355,11 @@ Each role assignment tracks `node_roles.node_untouched`: if an initial `node:rol
 
 ### Role release folders
 
-A role that installs releases keeps them beside its install path: the path is the `current` link into `<path>.releases`, and `<path>.install.lock` serializes its converges. Today only `websocket` does this (`/opt/orbit/websocket`). These folders hold the role's code and its `.env`, not role data. So when a Node loses the role, through `node:role:remove` or as the source of `node:role:relocate`, the removal deletes the link, the releases folder and the lock with the unit and the site, with or without `--purge-data`. A Node that still holds the role keeps them. The install path must name a folder directly under `/opt/orbit`, such as `/opt/orbit/websocket`, or the removal is refused with `operation.execution_forbidden` before any step runs. On the Node, the install path is removed as a link when it is one, live or dangling, and as a directory only when it is the Reverb checkout of an earlier install, which has an `artisan` file. Any other file or directory there fails the step and stays. Each part is skipped once it is gone, so a rerun finishes the removal.
+A role that installs releases keeps them beside its install path: the path is the `current` link into `<path>.releases`, and `<path>.install.lock` serializes its converges. Today only `websocket` does this (`/opt/orbit/websocket`). These folders hold the role's code and its `.env`, not role data.
+
+So when a Node loses the role, through `node:role:remove` or as the source of `node:role:relocate`, the removal deletes the link, the releases folder and the lock with the unit and the site, with or without `--purge-data`. A Node that still holds the role keeps them.
+
+The install path must name a folder directly under `/opt/orbit`, such as `/opt/orbit/websocket`, or the removal is refused with `operation.execution_forbidden` before any step runs. On the Node, the install path is removed as a link when it is one, live or dangling, and as a directory only when it is the Reverb checkout of an earlier install, which has an `artisan` file. Any other file or directory there fails the step and stays. Each part is skipped once it is gone, so a rerun finishes the removal.
 
 ### Role Ansible phases
 
