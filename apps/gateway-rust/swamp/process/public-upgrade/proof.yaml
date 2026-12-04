@@ -1,0 +1,54 @@
+id: 4d1e9b72-3c56-4a81-9f24-6b8e2c1a5d04
+name: process-upgrade-paired
+description: Prove public Rust Process upgrade against PHP with HTTP, MCP, artifact/version refusals, R1 unchanged admission, replay, 503 and switchback.
+version: 1
+tags: {proof: process.upgrade}
+inputs:
+  type: object
+  properties:
+    base: {type: string}
+  required: [base]
+  additionalProperties: false
+jobs:
+- name: pair
+  steps:
+  - name: run
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: process-upgrade-pair
+      methodName: execute
+      inputs:
+        env: &environment
+          BASE: '${{ inputs.base }}'
+        run: |
+          set -euo pipefail
+          "$BASE/run-pair"
+  - name: parity
+    dependsOn: [{step: run, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.run.outputs.stdout.trim().contains("parity=ok")'
+      message: Public Process upgrade paired proof did not report parity=ok.
+      severity: high
+- name: cleanup
+  dependsOn: [{job: pair, condition: {type: always}}]
+  steps:
+  - name: check
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: process-upgrade-cleanup
+      methodName: execute
+      inputs:
+        env: *environment
+        run: |
+          set -euo pipefail
+          "$BASE/run-pair" cleanup
+  - name: zero leftovers
+    dependsOn: [{step: check, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.check.outputs.stdout.trim() == "leftovers=0"'
+      message: Process upgrade fixture left processes or files behind.
+      severity: high

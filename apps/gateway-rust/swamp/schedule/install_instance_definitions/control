@@ -100,7 +100,11 @@ if [[ $owner == rust ]]; then
     if [[ $FIXTURE_KIND == schedule.create ]]; then
         export ORBIT_RUST_SCHEDULE_DUE=1 ORBIT_RUST_RECEIPT_PLANS=schedule.create,schedule.run
         export ORBIT_SCHEDULE_MATERIAL_KEY_FILE="$D/keys/schedule-material"
+        export ORBIT_HOME="$D/orbit-home"
+        mkdir -p "$ORBIT_HOME"
         openssl rand -base64 32 >"$ORBIT_SCHEDULE_MATERIAL_KEY_FILE"
+        export ORBIT_RUST_FAMILIES=schedule ORBIT_RUST_SOCKET="$D/private/gateway.sock"
+        export ORBIT_RUST_PROVIDER_PHP="$(command -v php)"
     fi
     if [[ $FIXTURE_KIND == schedule.run || $FIXTURE_KIND == schedule.create ]]; then
         export ORBIT_SCHEDULE_TRANSIENT_RECIPIENTS
@@ -108,6 +112,12 @@ if [[ $owner == rust ]]; then
     fi
     launch rust-worker "$base/artifacts/worker" engine:worker
     timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
+    if [[ $FIXTURE_KIND == schedule.create ]]; then
+        launch rust-family env -u APP_KEY -u APP_PREVIOUS_KEYS -u ORBIT_RUST_PROVIDER_PHP \
+            ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" SPIKE_NATIVE_DB="$D/private/listener.sqlite" \
+            SPIKE_TRACE_FAMILY_INGRESS=1 "$base/artifacts/worker" serve
+        timeout 10 bash -c 'until [[ -S $ORBIT_RUST_SOCKET ]]; do sleep .1; done'
+    fi
 fi
 if [[ $owner == php ]]; then
     phase=swamp-tls

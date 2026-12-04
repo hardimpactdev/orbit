@@ -1,0 +1,54 @@
+id: 9b3e7c10-4a82-4d61-8f25-3c9e1a4b6d01
+name: schedule-destroy-paired
+description: Prove public Rust Schedule destroy against PHP with HTTP, MCP, post-deletion replay, refusals, 503, switchback and Swamp removal verification.
+version: 1
+tags: {proof: schedule.destroy}
+inputs:
+  type: object
+  properties:
+    base: {type: string}
+  required: [base]
+  additionalProperties: false
+jobs:
+- name: pair
+  steps:
+  - name: run
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: schedule-destroy-pair
+      methodName: execute
+      inputs:
+        env: &environment
+          BASE: '${{ inputs.base }}'
+        run: |
+          set -euo pipefail
+          "$BASE/run-pair"
+  - name: parity
+    dependsOn: [{step: run, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.run.outputs.stdout.trim().contains("parity=ok")'
+      message: Public Schedule destroy paired proof did not report parity=ok.
+      severity: high
+- name: cleanup
+  dependsOn: [{job: pair, condition: {type: always}}]
+  steps:
+  - name: check
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: schedule-destroy-cleanup
+      methodName: execute
+      inputs:
+        env: *environment
+        run: |
+          set -euo pipefail
+          "$BASE/run-pair" cleanup
+  - name: zero leftovers
+    dependsOn: [{step: check, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.check.outputs.stdout.trim() == "leftovers=0"'
+      message: Schedule destroy fixture left processes or files behind.
+      severity: high

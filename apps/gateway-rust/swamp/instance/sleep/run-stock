@@ -14,7 +14,7 @@ fi
 case "$case_name" in
     sleep) workflow=instance-sleep-php-signed-routed ;;
     wake) workflow=instance-wake-php-frozen-web ;;
-    container-schedule) [[ $owner == rust ]]; workflow=schedule-container-controls ;;
+    container-schedule|container-disable) [[ $owner == rust ]]; workflow=schedule-container-controls ;;
     container-native) [[ $owner == rust ]]; workflow=schedule-container-controls ;;
     wake-stopped) workflow=instance-wake-stopped-web ;;
     *) exit 2 ;;

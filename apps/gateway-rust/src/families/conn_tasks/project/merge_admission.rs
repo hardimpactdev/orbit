@@ -1,6 +1,6 @@
 //! Public Project merge admission. GitHub evidence is read on the key-holding worker.
 use std::net::SocketAddr;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use laravel::axum::{
     body::Bytes,
@@ -24,23 +24,6 @@ use crate::public_http::{
 const KIND: &str = "project.pr_merge";
 const COMMAND: &str = "project:pr-merge";
 
-// PHP supplies its absolute cutoff, including time spent waiting on the socket.
-fn admission_deadline(headers: &HeaderMap) -> Instant {
-    let now = Instant::now();
-    let limit = Duration::from_secs(15);
-    let Some(header) = headers.get("x-orbit-merge-deadline-ms") else {
-        return now + limit;
-    };
-    let remaining = header
-        .to_str()
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .and_then(|millis| UNIX_EPOCH.checked_add(Duration::from_millis(millis)))
-        .and_then(|end| end.duration_since(SystemTime::now()).ok())
-        .unwrap_or_default();
-    now + remaining.min(limit)
-}
-
 #[derive(laravel::db::FromRow)]
 struct Project {
     repository_url: Option<String>,
@@ -59,7 +42,11 @@ pub(super) async fn merge(
 ) -> Response {
     let request_id = request_id(&headers);
     let response_id = request_id.clone();
-    let deadline = admission_deadline(&headers);
+    let deadline = crate::public_http::admission_deadline(
+        &headers,
+        "x-orbit-merge-deadline-ms",
+        Duration::from_secs(15),
+    );
     laravel::task::spawn(async move {
         let input = PublicInput::from_http(&headers, &uri, bytes);
         let audit = CommandAudit::start(COMMAND, &request_id, peer, &uri, &input.fields).await;

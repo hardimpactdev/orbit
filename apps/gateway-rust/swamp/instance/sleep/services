@@ -124,9 +124,17 @@ if [[ $owner == rust ]]; then
     launch nats "$base/nats-server" -c "$base/nats.conf"
     wait_for grep -F 'Server is ready' "$base/nats.log"
     export TOKIO_WORKER_THREADS=2
+    if [[ $case_name == container-disable ]]; then
+        export ORBIT_RUST_FAMILIES=instance,schedule ORBIT_RUST_PROVIDER_PHP="$(command -v php)"
+    fi
     launch rust-worker "$base/rust-gateway" engine:worker
     wait_for test -S "$ORBIT_RUST_ENGINE_SOCKET"
-    launch rust-family env SPIKE_INSTANCE_SOCKET="$ORBIT_RUST_SOCKET" "$base/rust-gateway" serve
+    if [[ $case_name == container-disable ]]; then
+        launch rust-family env -u APP_KEY -u APP_PREVIOUS_KEYS ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" \
+            SPIKE_TRACE_FAMILY_INGRESS=1 "$base/rust-gateway" serve
+    else
+        launch rust-family env SPIKE_INSTANCE_SOCKET="$ORBIT_RUST_SOCKET" "$base/rust-gateway" serve
+    fi
     wait_for test -S "$ORBIT_RUST_SOCKET"
     launch bus-php php artisan orbit:engine-consume
     wait_for grep -F 'consuming receipts and engine events' "$base/bus-php.log"
@@ -136,6 +144,7 @@ if [[ $owner == rust ]]; then
         wait_for grep -Fx ready "$base/native-reads.log"
     fi
     launch node-bus python3 "$base/node-bus.py"
+    wait_for bash -c 'exec 3<>/dev/tcp/127.0.0.2/4222'
     printf '{"url":"nats://127.0.0.2:4222"}
 ' >/etc/orbit/executor/nats.json
 fi
@@ -270,6 +279,10 @@ if [[ $owner == php || $case_name == container-native ]]; then
     wait_for test -f "$base/stock-peer.ready"
 fi
 wait_for grep -qi 'connected to Reverb' "$base/subscriber.log"
+if [[ $case_name == container-disable ]]; then
+    wait_for php "$base/seed.php" schedule-ready "$base" "$id" ||
+        php "$base/seed.php" schedule-ready "$base" "$id"
+fi
 touch "$base/ready"
 wait -n -p ended || true
 printf "Fixture service exited: %s\n" "${service_names[${ended:-0}]:-unknown}" >&2

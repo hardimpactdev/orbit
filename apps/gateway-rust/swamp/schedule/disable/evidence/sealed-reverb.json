@@ -1,0 +1,18 @@
+{
+  "run_id": "aeb79ed5-daab-4af4-aae6-7aa3880df218",
+  "status": "succeeded",
+  "workflow": "schedule-disable-record-paired",
+  "gateway_revision": "9d3120a059",
+  "rust_admission": "existing private adapter",
+  "php_admission": "ordinary Gateway HTTP",
+  "definition_owner": "rust_schedule_v1",
+  "observation": {
+    "record": "schedule.updated",
+    "channel": "private-orbit",
+    "command_parity": true
+  },
+  "php_identical_dto": true,
+  "stored_command_empty": true,
+  "native_trigger_removed": true,
+  "cleanup": "zero leftovers"
+}

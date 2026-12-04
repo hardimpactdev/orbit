@@ -164,6 +164,33 @@ async fn checkout(
     row.map(material).transpose()
 }
 
+/// Project the site for an ordinary private checkout before its Route is reserved.
+pub async fn prospective(
+    tx: &mut AnyTransaction<'_>,
+    instance: i64,
+    domain: &str,
+) -> laravel::Result<Option<RouteSite>> {
+    let row = tx
+        .query(
+            "select 0 as route, i.id as instance, i.node_id as node, ? as domain,
+                    i.checkout_path as path, coalesce(i.root,p.root) as root,
+                    null as web_root, i.selected_php_version as php_version,
+                    i.development_release_layout as release_layout, i.vite_port,
+                    null as production_socket
+             from instances i join projects p on p.id=i.project_id
+             join nodes n on n.id=i.node_id
+             where i.id=? and n.cluster_id is null
+               and exists (select 1 from node_roles a where a.node_id=n.id and a.role='app-dev')
+               and not exists (select 1 from node_roles a where a.node_id=n.id and a.role='app-prod')
+               and not exists (select 1 from instance_runtimes runtime where runtime.instance_id=i.id)",
+        )
+        .bind(domain)
+        .bind(instance)
+        .select_one_as::<Checkout>()
+        .await?;
+    row.map(material).transpose()
+}
+
 fn material(row: Checkout) -> laravel::Result<RouteSite> {
     if !valid_domain(&row.domain)
         || !row.path.starts_with('/')

@@ -23,6 +23,29 @@ pub struct NodeReceipt {
     message_id: Option<String>,
 }
 
+pub(crate) const PUBLISH_START: &str = "/engine/publish-start";
+
+/// Publish the committed intent using the worker's authenticated bus connection.
+/// Recovery republishes the same message ID if this acknowledgement is lost.
+pub(crate) async fn request_start(operation: i64) {
+    let reply = crate::credential_admission::post(
+        PUBLISH_START,
+        &operation,
+        std::time::Duration::from_secs(2),
+    )
+    .await;
+    if reply.is_none_or(|response| response.status() != StatusCode::NO_CONTENT) {
+        tracing::warn!(operation, "Engine start publication is pending");
+    }
+}
+
+pub(crate) async fn publish_start(Json(operation): Json<i64>) -> StatusCode {
+    if operation <= 0 {
+        return StatusCode::BAD_REQUEST;
+    }
+    settled(super::engine::publish_start(operation).await)
+}
+
 pub async fn event(Json(event): Json<Event>) -> StatusCode {
     if event.operation <= 0
         || !matches!(

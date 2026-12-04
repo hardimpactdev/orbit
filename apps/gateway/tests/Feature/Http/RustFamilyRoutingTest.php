@@ -18,6 +18,7 @@ use App\Models\DatabaseServer;
 use App\Models\FirewallRule;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Models\Process;
 use GuzzleHttp\Promise\PromiseInterface;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Http\Client\ConnectionException;
@@ -48,6 +49,155 @@ it('serves Process reads in PHP with the Process family enabled', function (): v
     $this->getJson('/api/v1/processes')->assertOk()->assertJsonPath('data', []);
 
     Http::assertNothingSent();
+});
+
+it('forwards public Process create unchanged while keeping Process start and restart on PHP', function (): void {
+    config(['orbit.rust_families' => 'process', 'orbit.rust_socket' => '/test/process.sock']);
+    Http::fake(fn () => Http::response(['data' => ['id' => 95, 'kind' => 'process.create']], 202));
+    $body = json_encode([
+        'target_type' => 'node',
+        'target_id' => $this->target->id,
+        'name' => 'worker',
+        'runtime' => 'systemd',
+        'command' => ['/bin/true'],
+    ], JSON_THROW_ON_ERROR);
+
+    $started = (int) (microtime(true) * 1000);
+    $this->call('POST', '/api/v1/processes', server: [
+        'REMOTE_ADDR' => $this->caller->wireguard_ip,
+        'HTTP_ACCEPT' => 'application/json',
+        'CONTENT_TYPE' => 'application/json',
+        'HTTP_IDEMPOTENCY_KEY' => 'process-create-1',
+        'HTTP_X_ORBIT_ADMISSION_DEADLINE_MS' => '1',
+    ], content: $body)->assertAccepted()->assertJsonPath('data.id', 95);
+
+    Http::assertSent(fn (Request $request): bool => $request->method() === 'POST'
+        && $request->url() === 'http://127.0.0.1/api/v1/processes'
+        && $request->body() === $body
+        && $request->hasHeader('Idempotency-Key', 'process-create-1')
+        && (int) ($request->header('X-Orbit-Admission-Deadline-Ms')[0] ?? 0) >= $started + 14000
+        && (int) $request->header('X-Orbit-Admission-Deadline-Ms')[0] < (int) (microtime(true) * 1000) + 15000
+        && ! $request->hasHeader('X-Orbit-Ingress-Fingerprint')
+        && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
+    expect(Activity::query()->where('command', 'process:create')->count())->toBe(0);
+
+    // Start and restart stay on PHP in phase 1 (404 from Laravel model binding, zero HTTP calls).
+    $this->postJson('/api/v1/processes/999999/start')->assertNotFound();
+    $this->postJson('/api/v1/processes/999999/restart')->assertNotFound();
+    Http::assertSentCount(1);
+});
+
+it('relays the original multipart type after PHP has consumed the Process create body', function (): void {
+    config(['orbit.rust_families' => 'process', 'orbit.rust_socket' => '/test/process.sock']);
+    Http::fake(fn () => Http::response(['error' => ['code' => 'validation.failed']], 422));
+
+    $this->call('POST', '/api/v1/processes', parameters: ['name' => 'worker', 'user' => ''], server: [
+        'REMOTE_ADDR' => $this->caller->wireguard_ip,
+        'HTTP_ACCEPT' => 'application/json',
+        'CONTENT_TYPE' => 'multipart/form-data; boundary=orbit-fields',
+    ])->assertUnprocessable()->assertJsonPath('error.code', 'validation.failed');
+
+    Http::assertSent(fn (Request $request): bool => $request->hasHeader('Content-Type', 'multipart/form-data; boundary=orbit-fields')
+        && $request->body() === '');
+});
+
+it('forwards public Process update unchanged while leaving Process start and restart on PHP', function (): void {
+    config(['orbit.rust_families' => 'process', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(['http://127.0.0.1/api/v1/processes/7' => Http::response(['data' => ['id' => 96]], 202)]);
+
+    $body = json_encode(['command' => ['/bin/sleep', '30']], JSON_THROW_ON_ERROR);
+    $started = (int) (microtime(true) * 1000);
+    $this->call('PATCH', '/api/v1/processes/7', server: [
+        'REMOTE_ADDR' => $this->caller->wireguard_ip,
+        'HTTP_ACCEPT' => 'application/json',
+        'CONTENT_TYPE' => 'application/json',
+        'HTTP_IDEMPOTENCY_KEY' => 'process-update-1',
+        'HTTP_X_ORBIT_ADMISSION_DEADLINE_MS' => '1',
+    ], content: $body)->assertAccepted()->assertJsonPath('data.id', 96);
+
+    Http::assertSent(fn (Request $request): bool => $request->method() === 'PATCH'
+        && $request->url() === 'http://127.0.0.1/api/v1/processes/7'
+        && $request->body() === $body
+        && $request->hasHeader('Idempotency-Key', 'process-update-1')
+        && (int) ($request->header('X-Orbit-Admission-Deadline-Ms')[0] ?? 0) >= $started + 14000
+        && (int) $request->header('X-Orbit-Admission-Deadline-Ms')[0] < (int) (microtime(true) * 1000) + 15000
+        && ! $request->hasHeader('X-Orbit-Ingress-Fingerprint')
+        && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
+    expect(Activity::query()->where('command', 'process:update')->count())->toBe(0);
+});
+
+it('refuses stop while PHP holds the Process runtime lease with Process routing enabled', function (): void {
+    config(['orbit.rust_families' => 'process', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake();
+    $process = Process::query()->create([
+        'owner_type' => Node::class, 'owner_id' => $this->target->id, 'name' => 'worker',
+        'runtime' => 'systemd', 'runtime_config' => ['command' => ['/bin/true']],
+        'restart_policy' => 'never', 'desired_state' => 'running', 'status' => 'active',
+    ]);
+    $lock = Cache::lock("orbit:process-runtime:{$this->target->id}:{$process->id}", 3600);
+    expect($lock->get())->toBeTrue();
+    try {
+        $this->postJson("/api/v1/processes/{$process->id}/stop")->assertStatus(502)
+            ->assertJsonPath('error.code', 'process.runtime_lock_failed')
+            ->assertJsonPath('error.details.step', 'lock-runtime');
+    } finally {
+        $lock->release();
+    }
+    Http::assertNothingSent();
+    $this->assertDatabaseCount('operations', 0);
+});
+
+it('forwards public Process upgrade unchanged with zero PHP Activities', function (): void {
+    config(['orbit.rust_families' => 'process', 'orbit.rust_socket' => '/test/backend.sock']);
+    $timeouts = [];
+    Http::fake(function (Request $request, array $options) use (&$timeouts): PromiseInterface {
+        $timeouts[] = $options['timeout'] ?? null;
+
+        return Http::response(['data' => ['id' => 98]], 202);
+    });
+
+    $started = (int) (microtime(true) * 1000);
+    $body = json_encode(['version' => 'v1.2.3'], JSON_THROW_ON_ERROR);
+    $this->call('POST', '/api/v1/processes/7/upgrade', server: [
+        'REMOTE_ADDR' => $this->caller->wireguard_ip,
+        'HTTP_ACCEPT' => 'application/json',
+        'CONTENT_TYPE' => 'application/json',
+        'HTTP_X_ORBIT_UPGRADE_DEADLINE_MS' => '1',
+        'HTTP_IDEMPOTENCY_KEY' => 'process-upgrade-1',
+    ], content: $body)->assertAccepted()->assertJsonPath('data.id', 98);
+
+    Http::assertSent(fn (Request $request): bool => $request->method() === 'POST'
+        && $request->url() === 'http://127.0.0.1/api/v1/processes/7/upgrade'
+        && (int) ($request->header('X-Orbit-Upgrade-Deadline-Ms')[0] ?? 0) >= $started + 45000
+        && (int) ($request->header('X-Orbit-Upgrade-Deadline-Ms')[0] ?? 0) < (int) (microtime(true) * 1000) + 46000
+        && $request->body() === $body
+        && $request->hasHeader('Idempotency-Key', 'process-upgrade-1')
+        && ! $request->hasHeader('X-Orbit-Ingress-Fingerprint')
+        && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
+    expect($timeouts)->toBe([46.0])
+        ->and(Activity::query()->where('command', 'process:upgrade')->count())->toBe(0);
+});
+
+it('forwards public Process destroy unchanged with zero PHP Activities', function (): void {
+    config(['orbit.rust_families' => 'process', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(['http://127.0.0.1/api/v1/processes/7' => Http::response(['data' => ['id' => 99]], 202)]);
+
+    $started = (int) (microtime(true) * 1000);
+    $this->call('DELETE', '/api/v1/processes/7', server: [
+        'REMOTE_ADDR' => $this->caller->wireguard_ip,
+        'HTTP_ACCEPT' => 'application/json',
+        'HTTP_IDEMPOTENCY_KEY' => 'process-destroy-1',
+        'HTTP_X_ORBIT_DESTROY_DEADLINE_MS' => '1',
+    ])->assertAccepted()->assertJsonPath('data.id', 99);
+
+    Http::assertSent(fn (Request $request): bool => $request->method() === 'DELETE'
+        && $request->url() === 'http://127.0.0.1/api/v1/processes/7'
+        && (int) ($request->header('X-Orbit-Destroy-Deadline-Ms')[0] ?? 0) >= $started + 14000
+        && (int) $request->header('X-Orbit-Destroy-Deadline-Ms')[0] < (int) (microtime(true) * 1000) + 15000
+        && $request->hasHeader('Idempotency-Key', 'process-destroy-1')
+        && ! $request->hasHeader('X-Orbit-Ingress-Fingerprint')
+        && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
+    expect(Activity::query()->where('command', 'process:destroy')->count())->toBe(0);
 });
 
 it('holds the broadcast drain until the forwarded response completes', function (): void {
@@ -315,6 +465,102 @@ it('preserves backend error codes without a second Activity', function (): void 
     $this->postJson($this->allow, ['port' => '9001'])->assertUnprocessable()
         ->assertJsonPath('error.code', 'firewall.platform_unsupported');
     expect(Activity::query()->where('command', 'firewall:allow')->count())->toBe(0);
+});
+
+it('renders a selected Schedule listener timeout as an Orbit API error', function (): void {
+    config(['orbit.rust_families' => 'schedule', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(fn () => Http::response(['message' => 'Server Error'], 503));
+    $requestId = '11111111-2222-4333-8444-555555555555';
+
+    $this->postJson('/api/v1/schedules/55ef0acc-8d20-416f-9080-473422752da6/disable', [], ['X-Orbit-Request-Id' => $requestId])
+        ->assertServiceUnavailable()
+        ->assertHeader('X-Orbit-Request-Id', $requestId)
+        ->assertExactJson(['error' => [
+            'code' => 'schedule.gateway_unavailable',
+            'message' => 'The Gateway could not reach the handler for this family.',
+            'details' => [],
+        ]]);
+
+    expect(Activity::query()->where('request_id', $requestId)->count())->toBe(0);
+});
+
+it('passes Schedule creation through unchanged and leaves Activity to Rust', function (): void {
+    config(['orbit.rust_families' => 'schedule', 'orbit.rust_socket' => '/test/backend.sock']);
+    $body = '{"target_type":"node","target_id":'.$this->target->id.',"name":"nightly","calendar":"0 0 * * *","command":"echo hi"}';
+    Http::fake(fn () => Http::response(['data' => ['id' => 91]], 202));
+
+    $this->call('POST', '/api/v1/schedules', server: [
+        'CONTENT_TYPE' => 'application/json',
+        'HTTP_IDEMPOTENCY_KEY' => 'schedule-create-1',
+    ], content: $body)->assertAccepted()->assertJsonPath('data.id', 91);
+
+    Http::assertSent(fn (Request $request): bool => $request->method() === 'POST'
+        && $request->url() === 'http://127.0.0.1/api/v1/schedules'
+        && $request->body() === $body
+        && $request->hasHeader('Idempotency-Key', 'schedule-create-1')
+        && ! $request->hasHeader('X-Orbit-Ingress-Fingerprint')
+        && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
+    expect(Activity::query()->where('command', 'schedule:create')->count())->toBe(0);
+});
+
+it('forwards public Schedule activate unchanged and lets Rust own the Activity', function (): void {
+    config(['orbit.rust_families' => 'schedule', 'orbit.rust_socket' => '/test/schedule.sock']);
+    Http::fake(fn () => Http::response(['data' => ['id' => 92, 'kind' => 'schedule.enable']], 202));
+    $id = '11111111-1111-4111-8111-111111111111';
+
+    $this->call('POST', "/api/v1/schedules/{$id}/activate", server: [
+        'REMOTE_ADDR' => $this->caller->wireguard_ip,
+        'HTTP_ACCEPT' => 'application/json',
+        'HTTP_IDEMPOTENCY_KEY' => 'schedule-enable-1',
+    ])->assertAccepted()->assertJsonPath('data.id', 92);
+
+    Http::assertSent(fn (Request $request): bool => $request->method() === 'POST'
+        && $request->url() === "http://127.0.0.1/api/v1/schedules/{$id}/activate"
+        && $request->body() === ''
+        && $request->hasHeader('Idempotency-Key', 'schedule-enable-1')
+        && ! $request->hasHeader('X-Orbit-Ingress-Fingerprint')
+        && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
+    expect(Activity::query()->where('command', 'schedule:enable')->count())->toBe(0);
+});
+
+it('forwards public Schedule run unchanged and lets Rust own the Activity', function (): void {
+    config(['orbit.rust_families' => 'schedule', 'orbit.rust_socket' => '/test/schedule.sock']);
+    Http::fake(fn () => Http::response(['data' => ['id' => 93, 'kind' => 'schedule.run']], 202));
+    $id = '11111111-1111-4111-8111-111111111111';
+
+    $this->call('POST', "/api/v1/schedules/{$id}/run", server: [
+        'REMOTE_ADDR' => $this->caller->wireguard_ip,
+        'HTTP_ACCEPT' => 'application/json',
+        'HTTP_IDEMPOTENCY_KEY' => 'schedule-run-1',
+    ])->assertAccepted()->assertJsonPath('data.id', 93);
+
+    Http::assertSent(fn (Request $request): bool => $request->method() === 'POST'
+        && $request->url() === "http://127.0.0.1/api/v1/schedules/{$id}/run"
+        && $request->body() === ''
+        && $request->hasHeader('Idempotency-Key', 'schedule-run-1')
+        && ! $request->hasHeader('X-Orbit-Ingress-Fingerprint')
+        && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
+    expect(Activity::query()->where('command', 'schedule:run')->count())->toBe(0);
+});
+
+it('forwards public Schedule destroy unchanged and lets Rust own the Activity', function (): void {
+    config(['orbit.rust_families' => 'schedule', 'orbit.rust_socket' => '/test/schedule.sock']);
+    Http::fake(fn () => Http::response(['data' => ['id' => 94, 'kind' => 'schedule.destroy']], 202));
+    $id = '11111111-1111-4111-8111-111111111111';
+
+    $this->call('DELETE', "/api/v1/schedules/{$id}", server: [
+        'REMOTE_ADDR' => $this->caller->wireguard_ip,
+        'HTTP_ACCEPT' => 'application/json',
+        'HTTP_IDEMPOTENCY_KEY' => 'schedule-destroy-1',
+    ])->assertAccepted()->assertJsonPath('data.id', 94);
+
+    Http::assertSent(fn (Request $request): bool => $request->method() === 'DELETE'
+        && $request->url() === "http://127.0.0.1/api/v1/schedules/{$id}"
+        && $request->body() === ''
+        && $request->hasHeader('Idempotency-Key', 'schedule-destroy-1')
+        && ! $request->hasHeader('X-Orbit-Ingress-Fingerprint')
+        && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
+    expect(Activity::query()->where('command', 'schedule:destroy')->count())->toBe(0);
 });
 
 it('announces the cached desired CLI version on PHP firewall reads', function (): void {

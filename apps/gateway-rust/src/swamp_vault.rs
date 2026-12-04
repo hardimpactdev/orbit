@@ -2,7 +2,7 @@
 
 use std::{
     fs::File,
-    io::Read,
+    io::{Read, Write},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -89,6 +89,20 @@ impl VaultTransport {
         .map_err(|_| CopyUnavailable::Reply)?
     }
 
+    /// Project the current run credential for a single Swamp CLI invocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a redacted error if the credential cannot be read or projected.
+    pub fn cli_token_file(&self) -> Result<tempfile::NamedTempFile, CopyUnavailable> {
+        let token = read_credential(&self.environment)?;
+        let mut file =
+            tempfile::NamedTempFile::new().map_err(|_| CopyUnavailable::Configuration)?;
+        file.write_all(token.as_bytes())
+            .map_err(|_| CopyUnavailable::Configuration)?;
+        Ok(file)
+    }
+
     async fn connect(
         &self,
     ) -> Result<WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>, CopyUnavailable> {
@@ -136,6 +150,14 @@ impl VaultTransport {
 }
 
 fn read_token(path: &Path) -> Result<HeaderValue, CopyUnavailable> {
+    let credential = read_credential(path)?;
+    let mut header = HeaderValue::from_str(&format!("Bearer {}", credential.as_str()))
+        .map_err(|_| CopyUnavailable::Configuration)?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+fn read_credential(path: &Path) -> Result<zeroize::Zeroizing<String>, CopyUnavailable> {
     let source = File::open(path).map_err(|_| CopyUnavailable::Configuration)?;
     let metadata = source
         .metadata()
@@ -156,11 +178,9 @@ fn read_token(path: &Path) -> Result<HeaderValue, CopyUnavailable> {
             return Err(CopyUnavailable::Configuration);
         }
     }
-    let credential = credential.ok_or(CopyUnavailable::Configuration)?;
-    let mut header = HeaderValue::from_str(&format!("Bearer {credential}"))
-        .map_err(|_| CopyUnavailable::Configuration)?;
-    header.set_sensitive(true);
-    Ok(header)
+    credential
+        .map(zeroize::Zeroizing::new)
+        .ok_or(CopyUnavailable::Configuration)
 }
 
 fn valid_vault(vault: &str) -> bool {

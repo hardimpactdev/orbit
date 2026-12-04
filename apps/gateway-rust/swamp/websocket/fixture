@@ -18,7 +18,7 @@ case $action in
             unshare --net --mount --pid --fork --mount-proc bash "$bundle/network" "$dir" </dev/null >"$dir/network.log" 2>&1 &
         timeout 12 bash -c 'until [[ -f $1/network-ready ]]; do sleep .1; done' _ "$dir" || { cat "$dir/network.log"; exit 1; }
         test "$(readlink /proc/self/ns/net)" != "$(enter readlink /proc/self/ns/net)"
-        gateway setup
+        gateway setup "${4:-websocket}"
         peer reverb
         peer ready
         ;;

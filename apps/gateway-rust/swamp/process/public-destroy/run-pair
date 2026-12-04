@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+export HOME=/home/orbit
+base=$(cd -- "$(dirname -- "$0")" && pwd)
+[[ $base =~ ^/home/orbit/process-destroy-[a-zA-Z0-9]{8}$ ]]
+cd "$base"
+cleanup() {
+  local pid file cwd
+  shopt -s nullglob
+  for file in "$base"/legs/*/*.pid; do
+    read -r pid <"$file"
+    cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null || true)
+    if [[ -d /proc/$pid && ($cwd == "${file%/*}" || $cwd == "$base/rust/apps/gateway") ]]; then
+      kill "$pid" 2>/dev/null || true
+      for _ in {1..50}; do
+        [[ -d /proc/$pid ]] || break
+        sleep 0.1
+      done
+      [[ ! -d /proc/$pid ]] || return 1
+    fi
+  done
+  rm -rf -- "$base/legs"
+  test ! -e "$base/legs"
+}
+if [[ ${1:-} == cleanup ]]; then
+  cleanup
+  echo leftovers=0
+  exit
+fi
+trap cleanup EXIT
+trap 'printf "fixture step failed at line %s\n" "$LINENO" >&2' ERR
+set -E
+mkdir legs
+exec 9</home/orbit
+flock -w 20 9
+for owner in php rust; do
+  mkdir "$base/legs/$owner"
+  (
+    cd "$base/legs/$owner"
+    printf 'leg=%s\n' "$owner" >&2
+    export APP_ENV=testing APP_KEY="base64:$(openssl rand -base64 32)" DB_DATABASE="$PWD/gateway.sqlite"
+    export DB_CONNECTION=sqlite CACHE_STORE=array QUEUE_CONNECTION=sync ORBIT_GATEWAY_QUEUE_DRIVER=database SESSION_DRIVER=array LOG_CHANNEL=stderr
+    export ORBIT_HOME="$PWD/orbit-home"
+    unset ORBIT_RUST_SOCKET ORBIT_RUST_FAMILIES ORBIT_RUST_ENGINE_SOCKET
+    mkdir "$ORBIT_HOME"
+    touch "$DB_DATABASE"
+    checkout="$base/$owner/apps/gateway"
+    (
+      cd "$checkout"
+      php artisan migrate --force --no-interaction
+    ) >migration.log 2>&1 || { tail -20 migration.log >&2; exit 1; }
+    php "$base/gateway.php" "$checkout" seed
+
+    if [[ $owner == rust ]]; then
+      export ORBIT_RUST_FAMILIES=process ORBIT_RUST_SOCKET="$PWD/gateway.sock"
+      export ORBIT_RUST_ENGINE_SOCKET="$PWD/engine.sock"
+      export NATS_FIXTURE_PORT
+      NATS_FIXTURE_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+      php "$base/gateway.php" "$checkout" worker
+      "$base/nats-server" -c "$PWD/nats.conf" 9<&- >nats.log 2>&1 &
+      echo $! >nats.pid
+      for _ in {1..40}; do
+        python3 -c 'import os,socket; socket.create_connection(("127.0.0.1",int(os.environ["NATS_FIXTURE_PORT"])),0.2).close()' 2>/dev/null && break
+        sleep 0.1
+      done
+      cat >admission-php <<'SH'
+#!/bin/bash
+set -eu
+if [[ $2 == node-work-waits && -e $ORBIT_HOME/delay-admission ]]; then
+  touch "$ORBIT_HOME/admission-waiting"
+  sleep 2.1
+fi
+exec php "$@"
+SH
+      chmod 700 admission-php
+      (
+        cd "$checkout"
+        exec env -u ORBIT_RUST_LISTEN_SOCKET \
+          ORBIT_RUST_PROVIDER_PHP="$(command -v php)" \
+          ORBIT_RUST_CADDY_PROVIDER="$base/provider.php" \
+          ORBIT_RUST_CADDY_PHP="$base/legs/$owner/admission-php" \
+          SPIKE_NATIVE_DB="$PWD/native.sqlite" \
+          SPIKE_NATS_URL="nats://127.0.0.1:$NATS_FIXTURE_PORT" \
+          SPIKE_NATS_SEED_FILE="$base/legs/$owner/worker.seed" \
+          "$base/orbit-gateway" engine:worker
+      ) 9<&- >worker.log 2>&1 &
+      echo $! >worker.pid
+      for _ in {1..50}; do [[ -S $ORBIT_RUST_ENGINE_SOCKET ]] && break; sleep 0.1; done
+      [[ -S $ORBIT_RUST_ENGINE_SOCKET ]] || { tail -20 worker.log >&2; exit 1; }
+      env -u APP_KEY -u APP_PREVIOUS_KEYS -u SWAMP_SERVE_URL -u SWAMP_SERVER_TOKEN_FILE -u ORBIT_SWAMP_RUN_TOKEN -u ORBIT_RUST_PROVIDER_PHP -u ORBIT_RUST_CADDY_PROVIDER -u ORBIT_RUST_CADDY_PHP \
+        ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" \
+        SPIKE_TRACE_FAMILY_INGRESS=1 \
+        "$base/orbit-gateway" serve 9<&- >gateway.log 2>&1 &
+      echo $! >gateway.pid
+      for _ in {1..50}; do [[ -S $ORBIT_RUST_SOCKET ]] && break; sleep 0.1; done
+      [[ -S $ORBIT_RUST_SOCKET ]] || { tail -20 gateway.log >&2; exit 1; }
+      env_names=$(tr '\0' '\n' <"/proc/$(cat gateway.pid)/environ" | cut -d= -f1 | sort)
+      ! grep -Eq '^(APP_KEY|APP_PREVIOUS_KEYS|SWAMP_SERVE_URL|SWAMP_SERVER_TOKEN_FILE|ORBIT_SWAMP_RUN_TOKEN|ORBIT_RUST_PROVIDER_PHP|ORBIT_RUST_CADDY_PROVIDER)$' <<<"$env_names"
+    fi
+
+    php "$base/gateway.php" "$checkout" run >result.json
+    grep -q '"post_delete_mcp_replay": true' result.json
+
+    if [[ $owner == rust ]]; then
+      grep -q 'family-ingress \["DELETE","/api/v1/processes/1","127.0.0.1",202\]' gateway.log
+      kill "$(cat gateway.pid)" && wait "$(cat gateway.pid)" || true
+      php "$base/gateway.php" "$checkout" down
+      unset ORBIT_RUST_FAMILIES ORBIT_RUST_SOCKET
+      php "$base/gateway.php" "$checkout" rollback
+      kill "$(cat worker.pid)" "$(cat nats.pid)" || true
+      wait "$(cat worker.pid)" "$(cat nats.pid)" || true
+    fi
+  )
+done
+diff -u legs/php/result.json legs/rust/result.json
+echo "parity=ok"

@@ -10,7 +10,7 @@ use laravel::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::schedule_cron_calendar::CronCalendar;
+use crate::schedule_admission::trigger::{CronCalendar, plan_calendar};
 use crate::{activity_http::gateway_db, engine};
 
 const LEASE_SECONDS: i64 = 10;
@@ -84,11 +84,8 @@ struct Calendar {
 async fn plan(Json(input): Json<Calendar>) -> Result<Json<Value>, StatusCode> {
     let time = now();
     let lease = lease(time).await?;
-    let calendar =
-        CronCalendar::parse(&input.expression).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
-    let next_due = calendar
-        .next_after(time)
-        .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+    let next_due =
+        plan_calendar(&input.expression, time).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
     Ok(Json(
         json!({"lease_epoch": lease.epoch, "enabled_after": time, "next_due": next_due}),
     ))

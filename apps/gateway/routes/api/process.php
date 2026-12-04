@@ -7,13 +7,11 @@ use App\Http\Controllers\Api\ProcessLogStreamsController;
 use App\Http\Middleware\RecordCommandActivity;
 use App\Http\Middleware\RequireActiveWireGuardPeer;
 use App\Http\Middleware\RequireNodeAccess;
-use App\Http\Middleware\RouteRustFamily;
 use Illuminate\Support\Facades\Route;
 
 Route::middleware([
     RequireActiveWireGuardPeer::class,
     RequireNodeAccess::class,
-    RouteRustFamily::class.':process',
 ])->group(function (): void {
     Route::get('processes', [ProcessesController::class, 'index'])
         ->name('process:list');

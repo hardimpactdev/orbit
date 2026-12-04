@@ -294,6 +294,36 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
             path,
             "/api/v1/metrics/credentials/reset" | "/api/v1/analytics/update"
         );
+    let public_process = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
+        && ((request.method() == laravel::axum::http::Method::POST
+            && (path == "/api/v1/processes"
+                || path
+                    .strip_prefix("/api/v1/processes/")
+                    .and_then(|path| path.split_once('/'))
+                    .is_some_and(|(id, action)| {
+                        !id.is_empty() && !id.contains('/') && matches!(action, "stop" | "upgrade")
+                    })))
+            || (matches!(
+                *request.method(),
+                laravel::axum::http::Method::PATCH | laravel::axum::http::Method::DELETE
+            ) && path
+                .strip_prefix("/api/v1/processes/")
+                .is_some_and(|id| !id.is_empty() && !id.contains('/'))));
+    let public_schedule = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
+        && ((request.method() == laravel::axum::http::Method::POST
+            && (path == "/api/v1/schedules"
+                || path
+                    .strip_prefix("/api/v1/schedules/")
+                    .and_then(|path| path.split_once('/'))
+                    .is_some_and(|(id, action)| {
+                        !id.is_empty()
+                            && !id.contains('/')
+                            && matches!(action, "activate" | "disable" | "run")
+                    })))
+            || (request.method() == laravel::axum::http::Method::DELETE
+                && path
+                    .strip_prefix("/api/v1/schedules/")
+                    .is_some_and(|id| !id.is_empty() && !id.contains('/'))));
     let public_conn_held_session = matches!(
         *request.method(),
         laravel::axum::http::Method::GET | laravel::axum::http::Method::HEAD
@@ -358,6 +388,8 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
         && !public_database_server
         && !public_vault
         && !public_database_connection
+        && !public_process
+        && !public_schedule
     {
         let ingress = PhpIngress::from_headers(request.headers())?;
         request.extensions_mut().insert(ingress);

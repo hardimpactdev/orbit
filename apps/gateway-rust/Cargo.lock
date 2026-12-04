@@ -2812,6 +2812,7 @@ dependencies = [
  "bigdecimal",
  "curve25519-dalek",
  "dotenvy",
+ "crypto_secretbox",
  "ed25519-dalek",
  "futures-util",
  "getrandom 0.4.3",
@@ -2837,6 +2838,7 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

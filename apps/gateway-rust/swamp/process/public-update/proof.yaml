@@ -1,0 +1,54 @@
+id: 6e4a1f92-8c23-4b71-9d40-2a7e5c3b8f02
+name: process-update-paired
+description: Prove public Rust Process update against PHP with HTTP, MCP, refusals, secret redaction, replay, 503 and switchback.
+version: 1
+tags: {proof: process.update}
+inputs:
+  type: object
+  properties:
+    base: {type: string}
+  required: [base]
+  additionalProperties: false
+jobs:
+- name: pair
+  steps:
+  - name: run
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: process-update-pair
+      methodName: execute
+      inputs:
+        env: &environment
+          BASE: '${{ inputs.base }}'
+        run: |
+          set -euo pipefail
+          "$BASE/run-pair"
+  - name: parity
+    dependsOn: [{step: run, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.run.outputs.stdout.trim().contains("parity=ok")'
+      message: Public Process update paired proof did not report parity=ok.
+      severity: high
+- name: cleanup
+  dependsOn: [{job: pair, condition: {type: always}}]
+  steps:
+  - name: check
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: process-update-cleanup
+      methodName: execute
+      inputs:
+        env: *environment
+        run: |
+          set -euo pipefail
+          "$BASE/run-pair" cleanup
+  - name: zero leftovers
+    dependsOn: [{step: check, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.check.outputs.stdout.trim() == "leftovers=0"'
+      message: Process update fixture left processes or files behind.
+      severity: high

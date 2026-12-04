@@ -13,6 +13,10 @@ Both durables use explicit acknowledgements. In the shared deployment, PHP also 
 
 PHP schedules `ReconcileSwampOperations` every minute. It follows native Swamp runs, enforces Operation budgets, and wakes eligible engine plans. `ReconcileExecutorWakes` handles wake journal recovery. The PHP consumer also dispatches staged Rust firewall starts that use native Swamp. The private Rust worker recovers its owned firewall and Route engine graphs and host-control plans, including promotion of Rust Route target waiters. Its periodic pass publishes wakeups to the same engine stream. PHP leaves those recovery wakeups to Rust. The standalone consumer uses the same recovery pass, and `engine:reconcile` runs one explicit pass.
 
+## Phase 1 request bodies
+
+Process create accepts JSON and URL-encoded POST fields, including bracketed array fields. PHP-FPM consumes multipart POST bodies before the relay can read their original bytes. For phase 1 the relay forwards the original content type, and the Rust front door refuses multipart Control writes with HTTP 422 (`validation.failed`) before admitting an Operation. This also applies when the forwarded body is empty.
+
 ## Rollout
 
 Keep PHP as the single authenticated subscriber and acknowledger. The owner recorded at admission governs delivery and recovery until settlement. Draining preserves each Operation ID, idempotency record, lock and execution state across the switch. Native Swamp runs continue through their PHP recovery path.

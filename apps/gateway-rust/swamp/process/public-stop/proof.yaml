@@ -1,0 +1,54 @@
+id: 2f8b4c93-6d15-4a72-8e41-5c9d2f1a7b03
+name: process-stop-paired
+description: Compare PHP stop with Process routing enabled and disabled, including restart lease contention, dependent guard JSON, HTTP and MCP replay, and Rust downtime.
+version: 1
+tags: {proof: process.stop}
+inputs:
+  type: object
+  properties:
+    base: {type: string}
+  required: [base]
+  additionalProperties: false
+jobs:
+- name: pair
+  steps:
+  - name: run
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: process-stop-pair
+      methodName: execute
+      inputs:
+        env: &environment
+          BASE: '${{ inputs.base }}'
+        run: |
+          set -euo pipefail
+          "$BASE/run-pair"
+  - name: parity
+    dependsOn: [{step: run, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.run.outputs.stdout.trim().contains("parity=ok")'
+      message: Public Process stop paired proof did not report parity=ok.
+      severity: high
+- name: cleanup
+  dependsOn: [{job: pair, condition: {type: always}}]
+  steps:
+  - name: check
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: process-stop-cleanup
+      methodName: execute
+      inputs:
+        env: *environment
+        run: |
+          set -euo pipefail
+          "$BASE/run-pair" cleanup
+  - name: zero leftovers
+    dependsOn: [{step: check, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.check.outputs.stdout.trim() == "leftovers=0"'
+      message: Process stop fixture left processes or files behind.
+      severity: high

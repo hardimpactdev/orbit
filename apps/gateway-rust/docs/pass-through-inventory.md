@@ -184,13 +184,15 @@ Rust's `gateway_config::enabled_families` parses the switch. The managed router 
 
 ### Process worker-backed endpoints
 
+Phase 1 includes Process create, update, stop, upgrade, and destroy. The [phase 1 request body contract](cutover.md#phase-1-request-bodies) covers URL-encoded fields and the multipart refusal at the Rust front door. A public endpoint moves as a whole. Start and restart stay on PHP because non-container Processes on Swamp Services and worker Nodes use synchronous control to let an executor recover without waiting on itself. This path requires a separate proof before either endpoint switches.
+
 | Public endpoint | Family | Current mechanism | PHP work for Rust to take over | Existing Rust and remaining work | Size |
 | --- | --- | --- | --- | --- | --- |
 | `POST /api/v1/processes` | process | Forward configured; scoped PHP worker path | Bound Process/owner and serving Node, runtime spec, target-safe plans and holds | Rust supported systemd/container lifecycle, host-control or upgrade plan | L |
 | `PATCH /api/v1/processes/{process}` | process | Forward configured; scoped PHP worker path | Bound Process/owner and serving Node, runtime spec, target-safe plans and holds | Rust supported systemd/container lifecycle, host-control or upgrade plan | L |
-| `POST /api/v1/processes/{process}/start` | process | Forward configured; scoped PHP worker path | Bound Process/owner and serving Node, runtime spec, target-safe plans and holds | Rust supported systemd/container lifecycle, host-control or upgrade plan | L |
+| `POST /api/v1/processes/{process}/start` | process | PHP admission or synchronous recovery | Process placement determines whether the request starts an Operation or directly controls the runtime | Deferred from phase 1 pending a separate proof of synchronous Swamp executor self-recovery | L |
 | `POST /api/v1/processes/{process}/stop` | process | Forward configured; scoped PHP worker path | Bound Process/owner and serving Node, runtime spec, target-safe plans and holds | Rust supported systemd/container lifecycle, host-control or upgrade plan | L |
-| `POST /api/v1/processes/{process}/restart` | process | Forward configured; scoped PHP worker path | Bound Process/owner and serving Node, runtime spec, target-safe plans and holds | Rust supported systemd/container lifecycle, host-control or upgrade plan | L |
+| `POST /api/v1/processes/{process}/restart` | process | PHP admission or synchronous recovery | Process placement determines whether the request starts an Operation or directly controls the runtime | Deferred from phase 1 pending a separate proof of synchronous Swamp executor self-recovery | L |
 | `POST /api/v1/processes/{process}/upgrade` | process | Forward configured; scoped PHP worker path | Bound Process/owner and serving Node, runtime spec, target-safe plans and holds | Rust supported systemd/container lifecycle, host-control or upgrade plan | L |
 | `DELETE /api/v1/processes/{process}` | process | Forward configured; scoped PHP worker path | Bound Process/owner and serving Node, runtime spec, target-safe plans and holds | Rust supported systemd/container lifecycle, host-control or upgrade plan | L |
 

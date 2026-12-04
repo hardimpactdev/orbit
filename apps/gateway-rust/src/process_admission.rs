@@ -1,7 +1,17 @@
 //! Process placement, unit projection and Instance registration admission.
 
+pub mod create_target;
+pub mod destroy_target;
 pub mod instance_layout;
 pub mod node;
+pub mod owner;
+pub mod removal_guard;
+pub mod request;
+pub mod stage;
+pub mod stop;
+pub mod stop_target;
+pub mod update_target;
+pub mod upgrade_target;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use laravel::db::AnyTransaction;
 use serde_json::{Value, json};
@@ -10,6 +20,15 @@ use crate::{
     engine,
     route_engine::{self, Step},
 };
+
+pub(crate) fn target_unavailable() -> crate::activity_http::Answer {
+    crate::activity_http::error(
+        laravel::axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "process.target_unavailable",
+        "The Process target is unavailable.",
+        json!({}),
+    )
+}
 
 #[derive(laravel::db::FromRow)]
 struct Registration {

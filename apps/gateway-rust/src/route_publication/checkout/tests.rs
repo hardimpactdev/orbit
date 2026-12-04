@@ -92,6 +92,10 @@ async fn stored_secondary_checkout_uses_shared_caddy_renderer() -> laravel::Resu
         let [site] = sites.as_slice() else { panic!("expected one checkout site") };
         let socket = site.php_socket.as_ref().unwrap();
         assert!(socket.starts_with("/run/php/orbit-app-instance-4-"));
+        let prospective = super::prospective(tx, 4, "new.test").await?.expect("prospective checkout");
+        assert_eq!(prospective.domain, "new.test");
+        assert_eq!(prospective.document_root, "public");
+        assert!(prospective.certificate_scope.is_none());
         let bytes = render(tx, 2, &sites).await?;
         assert!(bytes.contains("/etc/caddy/orbit-certificates/route-6/current/cert.pem"));
         assert!(bytes.contains("root * /srv/checkout/current/docs/public"));
@@ -163,6 +167,24 @@ async fn whole_node_keeps_checkout_and_container_sites() -> laravel::Result<()> 
         let sites = capture(tx, 2).await?;
         assert_eq!(sites[1].checkout_path, "/srv/old");
         assert!(sites[1].local_http_upstream.is_none());
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn only_a_valid_vp_dev_preset_adds_the_vite_proxy() -> laravel::Result<()> {
+    with_catalog(async |tx| {
+        tx.query("insert into instance_runtimes values (4,null,'10.150.1.5',3773)").statement().await?;
+        tx.query("insert into processes values (1,'instance',4,'active',json_object('preset','vite'))").statement().await?;
+        assert!(capture(tx, 2).await?[0].vite_upstream.is_none());
+
+        tx.query("update processes set runtime_config=json_object('preset','vp-dev') where id=1").statement().await?;
+        tx.query("update instances set vite_port=8080 where id=4").statement().await?;
+        assert!(capture(tx, 2).await.is_err());
+        tx.query("update instances set vite_port=5174 where id=4").statement().await?;
+        assert_eq!(capture(tx, 2).await?[0].vite_upstream.as_deref(), Some("10.150.1.5:5174"));
+        tx.query("insert into processes values (2,'instance',4,'active',json_object('command',json_array('npm','--port','5174')))").statement().await?;
+        assert!(capture(tx, 2).await.is_err());
         Ok(())
     }).await
 }

@@ -90,12 +90,45 @@ pub struct Files {
     pub environment: Option<(String, String)>,
 }
 
+pub struct InstanceUnit<'a> {
+    pub layout: &'a super::instance_layout::Layout<'a>,
+    pub route_domain: Option<&'a str>,
+    pub vite_port: Option<u16>,
+    pub ssr_port: Option<u16>,
+    /// Account home from the matching managed account record.
+    pub account_home: Option<&'a str>,
+    /// The project runtime PATH, required for units inside an Instance container.
+    pub container_path: Option<&'a str>,
+}
+
 pub fn render(unit: &Unit<'_>, placement: &Placement) -> laravel::Result<Files> {
+    render_unit(unit, &placement.user, &placement.directory, None)
+}
+
+/// Render an ordinary Instance systemd Process after its command has been
+/// resolved for the target runtime.
+pub fn render_instance(unit: &Unit<'_>, placement: &InstanceUnit<'_>) -> laravel::Result<Files> {
+    render_unit(
+        unit,
+        placement.layout.user,
+        &placement.layout.directory,
+        Some(placement),
+    )
+}
+
+fn render_unit(
+    unit: &Unit<'_>,
+    default_user: &str,
+    default_directory: &str,
+    instance: Option<&InstanceUnit<'_>>,
+) -> laravel::Result<Files> {
     let invalid = || laravel::abort_with(422, "process.installation_input_invalid");
     let service = super::service_name(unit.id, unit.name).ok_or_else(invalid)?;
-    let user = unit.user.unwrap_or(&placement.user);
+    let user = unit.user.unwrap_or(default_user);
+    let container = instance.is_some_and(|instance| instance.layout.container.is_some());
     if !valid_user(user)
         || unit.user == Some("root")
+        || (instance.is_some() && unit.user.is_some())
         || unit
             .command
             .first()
@@ -141,7 +174,9 @@ pub fn render(unit: &Unit<'_>, placement: &Placement) -> laravel::Result<Files> 
                 | "ORBIT_DEV_SERVER_PATH"
                 | "ORBIT_DEV_SERVER_PORT"
                 | "__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS"
-        ) {
+        ) || (instance.is_some_and(|instance| instance.ssr_port.is_some())
+            && matches!(name.as_str(), "ORBIT_SSR_PORT" | "INERTIA_SSR_URL"))
+        {
             continue;
         }
         has_environment = true;
@@ -159,9 +194,14 @@ pub fn render(unit: &Unit<'_>, placement: &Placement) -> laravel::Result<Files> 
     });
 
     let mut content = format!(
-        "[Unit]\nDescription=Orbit process {}\nX-Orbit-Process-ID={}\nAfter=network-online.target\nWants=network-online.target\n",
+        "[Unit]\nDescription=Orbit process {}\nX-Orbit-Process-ID={}\n",
         unit.name, unit.id
     );
+    content.push_str(if container {
+        "After=network.target\n"
+    } else {
+        "After=network-online.target\nWants=network-online.target\n"
+    });
     if !unit.required_mount_paths.is_empty() {
         let mounts = unit
             .required_mount_paths
@@ -171,24 +211,65 @@ pub fn render(unit: &Unit<'_>, placement: &Placement) -> laravel::Result<Files> 
             .join(" ");
         content.push_str(&format!("RequiresMountsFor={mounts}\n"));
     }
-    let directory = directive_path(unit.working_directory.unwrap_or(&placement.directory));
-    content.push_str(&format!(
-        "\n[Service]\nType=simple\nUser={user}\nWorkingDirectory={directory}\n"
-    ));
-    content.push_str("Environment=PATH=/usr/local/bin:/opt/orbit/composer/vendor/bin:/usr/bin:/bin\nEnvironment=NODE_USE_SYSTEM_CA=1\n");
+    let directory = directive_path(unit.working_directory.unwrap_or(default_directory));
+    content.push_str(&format!("\n[Service]\nType=simple\nUser={user}\n"));
+    if container {
+        content.push_str(&format!("Group={user}\nUMask=0007\n"));
+    }
+    content.push_str(&format!("WorkingDirectory={directory}\n"));
+    if let Some(instance) = instance.filter(|_| container) {
+        let home = if user == "orbit" {
+            "/home/orbit"
+        } else {
+            "/var/www"
+        };
+        let path = instance
+            .container_path
+            .filter(|value| !value.contains(['\0', '\r', '\n']))
+            .ok_or_else(invalid)?;
+        content.push_str(&format!(
+            "Environment=HOME={home}\nEnvironment=PATH={path}\n"
+        ));
+    } else {
+        content.push_str(
+            "Environment=PATH=/usr/local/bin:/opt/orbit/composer/vendor/bin:/usr/bin:/bin\n",
+        );
+    }
+    content.push_str("Environment=NODE_USE_SYSTEM_CA=1\n");
+    if let Some(instance) = instance {
+        content.push_str(&format!(
+            "EnvironmentFile=-{}\n",
+            directive_path(&instance.layout.environment_file)
+        ));
+    }
     if let Some((path, _)) = &environment {
         content.push_str(&format!("EnvironmentFile={path}\n"));
     }
-    let command = unit
-        .command
-        .iter()
-        .map(|arg| quote_argument(arg))
+    let projected = instance
+        .map(project_environment)
+        .transpose()?
+        .unwrap_or_default();
+    for (name, value) in &projected {
+        content.push_str(&format!("Environment={name}={}\n", directive_path(value)));
+    }
+    let prefix = (!projected.is_empty())
+        .then_some("/usr/bin/env".to_owned())
+        .into_iter()
+        .chain(
+            projected
+                .iter()
+                .map(|(name, value)| format!("{name}={value}")),
+        );
+    let command = prefix
+        .chain(unit.command.iter().cloned())
+        .map(|arg| quote_argument(&arg))
         .collect::<Vec<_>>()
         .join(" ");
     content.push_str(&format!(
         "ExecStart={command}\nRestart={restart}\nRestartSec=2\n"
     ));
     if let [_, artisan, horizon, ..] = unit.command
+        && instance.is_none()
         && artisan == "artisan"
         && horizon == "horizon"
     {
@@ -204,6 +285,50 @@ pub fn render(unit: &Unit<'_>, placement: &Placement) -> laravel::Result<Files> 
         content,
         environment,
     })
+}
+
+fn project_environment(
+    instance: &InstanceUnit<'_>,
+) -> laravel::Result<Vec<(&'static str, String)>> {
+    let invalid = || laravel::abort_with(422, "process.installation_input_invalid");
+    let mut values = Vec::new();
+    if let Some(domain) = instance.route_domain {
+        if !crate::route_engine::valid_domain(domain) {
+            return Err(invalid());
+        }
+        values.extend([
+            (
+                "ORBIT_DEV_SERVER_ORIGIN",
+                format!("https://{domain}/__orbit/vite"),
+            ),
+            ("ORBIT_DEV_SERVER_HOST", domain.to_owned()),
+            ("ORBIT_DEV_SERVER_PATH", "/__orbit/vite".to_owned()),
+        ]);
+        if let Some(port) = instance.vite_port {
+            values.push(("ORBIT_DEV_SERVER_PORT", port.to_string()));
+        }
+    }
+    if let Some(port) = instance.ssr_port {
+        values.extend([
+            ("ORBIT_SSR_PORT", port.to_string()),
+            ("INERTIA_SSR_URL", format!("http://127.0.0.1:{port}")),
+        ]);
+    }
+    if let Some(scope) = &instance.layout.certificate_scope {
+        let home = instance
+            .account_home
+            .filter(|path| path.starts_with('/') && !path.contains(['\0', '\r', '\n']))
+            .ok_or_else(invalid)?;
+        let base = format!(
+            "{}/.orbit/certificates/{scope}/current",
+            home.trim_end_matches('/')
+        );
+        values.extend([
+            ("VITE_DEV_SERVER_CERT", format!("{base}/cert.pem")),
+            ("VITE_DEV_SERVER_KEY", format!("{base}/key.pem")),
+        ]);
+    }
+    Ok(values)
 }
 
 pub(super) fn valid_user(name: &str) -> bool {
@@ -305,6 +430,53 @@ mod tests {
             Ok(())
         })
         .await
+    }
+
+    #[test]
+    fn renders_ordinary_instance_with_the_php_environment_projection() -> laravel::Result<()> {
+        use crate::process_admission::instance_layout::{Placement as InstancePlacement, project};
+        let layout = project(
+            7,
+            InstancePlacement::DevelopmentCheckout {
+                checkout: "/srv/checkout",
+                user: "orbit",
+                laravel: true,
+            },
+            Some("app/public"),
+        )?;
+        let instance = InstanceUnit {
+            layout: &layout,
+            route_domain: Some("app.example.test"),
+            vite_port: Some(5173),
+            ssr_port: Some(10100),
+            account_home: Some("/home/orbit"),
+            container_path: None,
+        };
+        let unit = Unit {
+            id: 8,
+            name: "instance-worker",
+            working_directory: None,
+            user: None,
+            command: &["/bin/echo".into(), "$literal".into()],
+            environment: &BTreeMap::from([
+                ("ORBIT_SSR_PORT".into(), "111".into()),
+                ("FIXTURE".into(), "value".into()),
+            ]),
+            required_mount_paths: &[],
+            restart_policy: "always",
+            horizon_drain_seconds: 1730,
+        };
+        let files = render_instance(&unit, &instance)?;
+        assert_eq!(
+            hex::encode(Sha256::digest(files.content.as_bytes())),
+            "c2f017f0b75e8a51a68c8d17fcc94d7d85958d1b71f64f6c35f0b5e5b846173d"
+        );
+        let (_, environment) = files.environment.expect("managed variables");
+        assert_eq!(
+            hex::encode(Sha256::digest(environment.as_bytes())),
+            "1752641490aae78404999c765ec5a1231e2179b6a3a8da9e74c4e67f8ec73905"
+        );
+        Ok(())
     }
 
     #[test]

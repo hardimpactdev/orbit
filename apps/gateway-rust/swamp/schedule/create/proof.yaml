@@ -1,0 +1,49 @@
+id: 7a34d92b-c2e1-4c9b-9b70-0b36a8b7c401
+name: schedule-create-paired
+version: 1
+description: Compare stock PHP and Rust public Schedule create against separate migrated Gateways and Swamp serve instances.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^schedule-create-[a-zA-Z0-9]{8}$'}
+    scenario: {type: string, enum: [all, race, calendar, rotation], default: all}
+  required: [fixture]
+jobs:
+- name: paired
+  steps:
+  - name: compare-gateways
+    task:
+      <<: &cmd {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: compare-gateways
+      inputs:
+        env: &env {FIXTURE: '${{ inputs.fixture }}', SCENARIO: '${{ inputs.scenario }}'}
+        run: '/home/orbit/"$FIXTURE"/run-pair "$SCENARIO"'
+        timeout: 140000
+  - name: parity
+    dependsOn: [{step: compare-gateways, condition: &ok {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["compare-gateways"].outputs.stdout.contains("parity=passed")
+        && steps["compare-gateways"].outputs.stdout.contains("rollback=passed")
+      message: Both owners published the Swamp workflow and trigger and recorded the same Operation and Schedule state.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - job: paired
+    condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}
+  steps:
+  - name: remove-legs
+    task:
+      <<: *cmd
+      behaviorName: remove-legs
+      inputs:
+        env: *env
+        run: '/home/orbit/"$FIXTURE"/run-pair cleanup'
+  - name: no-leg-state
+    dependsOn: [{step: remove-legs, condition: *ok}]
+    task:
+      type: assert
+      expr: steps["remove-legs"].outputs.stdout.trim() == "leftovers=0"
+      message: Each serve, Rust listener and isolated Gateway database must be gone.
+      severity: high

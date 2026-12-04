@@ -188,7 +188,7 @@ struct Schedule {
     target_id: i64,
     name: String,
     calendar: String,
-    command: String,
+    command: crate::schedule_material::Command,
     timeout_seconds: i64,
     desired_timer_state: String,
     status: String,
@@ -196,6 +196,12 @@ struct Schedule {
     error_code: Option<String>,
     last_run_at: Option<String>,
     last_run_status: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ScheduleDeleted {
+    id: String,
+    name: String,
 }
 
 #[derive(Serialize)]
@@ -263,8 +269,12 @@ impl Row {
             "task_group.updated" => payload!(TaskGroupUpdated),
             "route.created" | "route.updated" => payload!(Route),
             "route.deleted" => payload!(RouteDeleted),
-            "schedule.updated" => {
+            "schedule.created" | "schedule.updated" => {
                 let data: Schedule = serde_json::from_str(&self.snapshot)?;
+                encode(self, &data.id, &data).map(Some)
+            }
+            "schedule.deleted" => {
+                let data: ScheduleDeleted = serde_json::from_str(&self.snapshot)?;
                 encode(self, &data.id, &data).map(Some)
             }
             "database.created" | "database.updated" => {

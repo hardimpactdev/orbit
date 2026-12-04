@@ -50,6 +50,12 @@ final readonly class RouteRustFamily
             'conn:environment:session' => ['conn', 'conn.session_hold'],
         ],
         'POST' => [
+            'schedule:create' => ['schedule', 'schedule.create'],
+            'schedule:enable' => ['schedule', 'schedule.enable'],
+            'schedule:disable' => ['schedule', 'schedule.disable'],
+            'schedule:run' => ['schedule', 'schedule.run'],
+            'process:create' => ['process', 'process.create'],
+            'process:upgrade' => ['process', 'process.upgrade'],
             'firewall:allow' => ['firewall', 'firewall.allow'],
             'firewall:deny' => ['firewall', 'firewall.deny'],
             'firewall:remove' => ['firewall', 'firewall.remove'],
@@ -76,10 +82,13 @@ final readonly class RouteRustFamily
             'project:pr-merge' => ['project', 'project.pr_merge'],
         ],
         'PATCH' => [
+            'process:update' => ['process', 'process.update'],
             'database:update' => ['database', 'database.update'],
             'database:server:update' => ['database_server', 'database_server.close'],
         ],
         'DELETE' => [
+            'schedule:destroy' => ['schedule', 'schedule.destroy'],
+            'process:destroy' => ['process', 'process.destroy'],
             'database:destroy' => ['database', 'database.destroy'],
             'database:server:destroy' => ['database_server', 'database_server.destroy'],
             'vault:destroy' => ['vault', 'vault.teardown'],
@@ -141,6 +150,18 @@ final readonly class RouteRustFamily
         return $socket === '' ? null : ['family' => $family, 'socket' => $socket];
     }
 
+    private function forwardTimeout(Request $request): float
+    {
+        // Each Swamp CLI call can spend 15 seconds connecting and 30 waiting for a response.
+        return $this->deadline->cap(match ($request->route()?->getName()) {
+            'schedule:create', 'schedule:enable', 'schedule:run' => 230,
+            'schedule:destroy' => 185,
+            'process:upgrade' => 46,
+            'schedule:disable' => 100,
+            default => 15,
+        });
+    }
+
     public function passThrough(Request $request, string $family, string $socket): Response
     {
         RustRecordOutbox::deferUntilResponse();
@@ -155,13 +176,18 @@ final readonly class RouteRustFamily
         $connectionError = null;
         $target = $request->getRequestUri();
         try {
-            $timeout = $this->deadline->cap(15);
-            if ($request->routeIs('project:pr-merge')) {
+            $timeout = $this->forwardTimeout($request);
+            $header = match ($request->route()?->getName()) {
+                'project:pr-merge' => 'X-Orbit-Merge-Deadline-Ms',
+                'process:upgrade' => 'X-Orbit-Upgrade-Deadline-Ms',
+                'process:destroy' => 'X-Orbit-Destroy-Deadline-Ms',
+                'process:create', 'process:update',
+                'conn:instance:create', 'conn:instance:destroy', 'conn:environment:renew' => 'X-Orbit-Admission-Deadline-Ms',
+                default => null,
+            };
+            if ($header !== null) {
                 // Both listeners run on the Gateway. Leave time to finish the Activity and return the response.
-                $headers['X-Orbit-Merge-Deadline-Ms'] = (string) (int) ((microtime(true) + $timeout - 0.25) * 1000);
-            }
-            if ($request->routeIs('conn:instance:create', 'conn:instance:destroy', 'conn:environment:renew')) {
-                $headers['X-Orbit-Admission-Deadline-Ms'] = (string) (int) ((microtime(true) + $timeout - 0.25) * 1000);
+                $headers[$header] = (string) (int) ((microtime(true) + $timeout - 0.25) * 1000);
             }
             $upstream = Http::withoutRedirecting()->connectTimeout(1)->timeout($timeout)
                 ->setHandler(new CurlHandler(['handle_factory' => new PassThroughCurlFactory($target)]))
@@ -178,6 +204,13 @@ final readonly class RouteRustFamily
             // These failures occur before the request can reach Rust.
             $request->attributes->set('orbit.audit_relay_failure', $connectionError === 7
                 || $exception->getPrevious() instanceof ConnectTimeoutException);
+            $code = $family.'.gateway_unavailable';
+            $request->attributes->set('orbit.error_code', $code);
+
+            return ApiErrorResponse::make($request, $code, 'The Gateway could not reach the handler for this family.', [], 503);
+        }
+
+        if ($upstream->status() === 503 && ! is_string($upstream->json('error.code'))) {
             $code = $family.'.gateway_unavailable';
             $request->attributes->set('orbit.error_code', $code);
 
@@ -309,7 +342,7 @@ final readonly class RouteRustFamily
         }
 
         try {
-            $upstream = Http::withoutRedirecting()->connectTimeout(1)->timeout($this->deadline->cap(15))
+            $upstream = Http::withoutRedirecting()->connectTimeout(1)->timeout($this->forwardTimeout($request))
                 ->withOptions(['proxy' => '', 'curl' => [CURLOPT_UNIX_SOCKET_PATH => $socket]])
                 ->withHeaders($headers)->acceptJson()->withBody($body, $contentType)->send($request->method(), $url);
         } catch (ConnectionException) {

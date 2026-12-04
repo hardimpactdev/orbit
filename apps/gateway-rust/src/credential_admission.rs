@@ -16,8 +16,10 @@ use serde_json::{Value, json};
 
 use crate::activity_http::{self, Answer};
 use crate::families::conn_tasks::conn::public::relay::Deadline;
-use crate::families::core_ops::vault_public;
-use crate::families::core_ops::{analytics_http, analytics_update, metrics_credential_admission};
+use crate::families::core_ops::{
+    analytics_http, analytics_update, metrics_credential_admission, schedule_create,
+    schedule_run_public, vault_public,
+};
 use crate::families::database::{
     public_create, public_destroy, public_server_create, public_sql, public_update, server_close,
     server_create, user_create,
@@ -124,35 +126,46 @@ pub(crate) enum Operation {
     Vault {
         input: vault_public::Admission,
     },
+    ScheduleCronCreate {
+        input: schedule_create::CronCreateInput,
+    },
+    ScheduleTransientRun {
+        input: schedule_run_public::TransientRunInput,
+    },
 }
 
-async fn request_worker(request: &Request) -> Option<reqwest::Response> {
+pub(crate) async fn post(
+    path: &str,
+    body: &impl Serialize,
+    timeout: Duration,
+) -> Option<reqwest::Response> {
     let socket = std::env::var_os("ORBIT_RUST_ENGINE_SOCKET").filter(|p| !p.is_empty())?;
     let client = reqwest::Client::builder()
         .unix_socket(std::path::PathBuf::from(socket))
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(match &request.operation {
-            Operation::ProjectMergeEvidence { .. } => Duration::from_secs(120),
-            Operation::ConnAliasCreate { deadline, .. }
-            | Operation::ConnAliasDestroy { deadline, .. }
-            | Operation::ConnEnvironmentRenew { deadline, .. } => deadline.remaining(),
-            _ => Duration::from_secs(8),
-        })
+        .timeout(timeout)
         .build()
         .ok()?;
     client
-        .post(format!("http://127.0.0.1{PATH}"))
-        .json(request)
+        .post(format!("http://127.0.0.1{path}"))
+        .json(body)
         .send()
         .await
         .ok()
 }
 
-#[allow(
-    dead_code,
-    reason = "Shared worker client for Caddy admission families"
-)]
+async fn request_worker(request: &Request) -> Option<reqwest::Response> {
+    let timeout = match &request.operation {
+        Operation::ProjectMergeEvidence { .. } => Duration::from_secs(120),
+        Operation::ConnAliasCreate { deadline, .. }
+        | Operation::ConnAliasDestroy { deadline, .. }
+        | Operation::ConnEnvironmentRenew { deadline, .. } => deadline.remaining(),
+        _ => Duration::from_secs(8),
+    };
+    post(PATH, request, timeout).await
+}
+
 pub(crate) async fn caddy_contributions(
     request_id: &str,
     caller: i64,
@@ -416,6 +429,19 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
             }
             Operation::Vault { input } => {
                 vault_public::commit(&request.request_id, request.caller, request.replay, input)
+                    .await
+            }
+            Operation::ScheduleCronCreate { input } => {
+                schedule_create::commit_cron(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    input,
+                )
+                .await
+            }
+            Operation::ScheduleTransientRun { input } => {
+                schedule_run_public::commit_transient(&request.request_id, request.replay, input)
                     .await
             }
             Operation::ServerDestroy { slug, server } => {

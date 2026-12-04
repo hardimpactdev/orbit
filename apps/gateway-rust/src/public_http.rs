@@ -68,6 +68,27 @@ fn diagnostic_cause(cause: &(dyn StdError + 'static)) -> Value {
     json!({"type": "redacted"})
 }
 
+// PHP supplies its absolute cutoff, including time spent waiting on the socket.
+pub(crate) fn admission_deadline(
+    headers: &HeaderMap,
+    header: &str,
+    limit: std::time::Duration,
+) -> tokio::time::Instant {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    let now = tokio::time::Instant::now();
+    let Some(header) = headers.get(header) else {
+        return now + limit;
+    };
+    let remaining = header
+        .to_str()
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .and_then(|millis| UNIX_EPOCH.checked_add(Duration::from_millis(millis)))
+        .and_then(|end| end.duration_since(SystemTime::now()).ok())
+        .unwrap_or_default();
+    now + remaining.min(limit)
+}
+
 pub struct PublicInput {
     pub bytes: Bytes,
     pub fields: Value,
@@ -96,6 +117,40 @@ impl PublicInput {
         let mut fields = Value::Object(fields);
         clean(&mut fields);
         Self { bytes, fields }
+    }
+}
+
+/// Laravel's non-strict Request::integer casts a leading PHP numeric string.
+pub(crate) fn request_integer(value: &Value) -> i64 {
+    match value {
+        Value::String(text) => {
+            static NUMBER: std::sync::LazyLock<pcre2::bytes::Regex> =
+                std::sync::LazyLock::new(|| {
+                    pcre2::bytes::Regex::new(
+                        r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?",
+                    )
+                    .unwrap()
+                });
+            let text = text.trim_start();
+            let Some(number) = NUMBER.find(text.as_bytes()).ok().flatten() else {
+                return 0;
+            };
+            let prefix = &text[..number.end()];
+            prefix.parse::<i64>().unwrap_or_else(|_| {
+                prefix
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite())
+                    .unwrap_or_default() as i64
+            })
+        }
+        Value::Number(n) => n
+            .as_i64()
+            .unwrap_or_else(|| n.as_f64().unwrap_or_default() as i64),
+        Value::Bool(v) => i64::from(*v),
+        Value::Array(values) => i64::from(!values.is_empty()),
+        Value::Object(values) => i64::from(!values.is_empty()),
+        Value::Null => 0,
     }
 }
 
@@ -393,7 +448,11 @@ pub fn operation_identity(
     Ok(
         idempotency_key(headers)?.map(|key| crate::credential_admission::Replay {
             key: key.to_owned(),
-            fingerprint: operation_fingerprint(None, &crate::php_json::encode(target), bytes),
+            fingerprint: operation_fingerprint_preserving_fractions(
+                None,
+                &crate::php_json::encode(target),
+                bytes,
+            ),
         }),
     )
 }
@@ -488,13 +547,18 @@ impl CommandAudit {
         self.properties["input"] = audit_input(fields);
     }
 
+    pub(crate) fn record_schedule(&mut self, id: String, target_type: &str, target_id: i64) {
+        self.properties["schedule"] =
+            json!({"id":id,"target_type":target_type,"target_id":target_id});
+    }
+
     pub async fn finish(self, node: Option<i64>, status: u16, body: &Value) -> laravel::Result<()> {
         self.finish_subject(node.map(|id| ("App\\Models\\Node", id, node)), status, body)
             .await
     }
 
     pub async fn finish_subject(
-        self,
+        mut self,
         subject: Option<(&str, i64, Option<i64>)>,
         status: u16,
         body: &Value,
@@ -508,7 +572,18 @@ impl CommandAudit {
         } else {
             None
         };
-        gateway_db()?
+        let db = gateway_db()?;
+        if let Some(("instance", id, _)) = subject
+            && let Some((layout, branch)) = db
+                .query("select source_layout,branch_override from instances where id=?")
+                .bind(id)
+                .select_one_as::<(String, Option<String>)>()
+                .await?
+        {
+            self.properties["source_layout"] = json!(layout);
+            self.properties["branch_override"] = json!(branch);
+        }
+        db
             .query(
                 "update activity_log set status = ?, duration_ms = ?, error_code = ?, properties = ?,
                 subject_type = ?,

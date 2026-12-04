@@ -22,7 +22,9 @@ jobs:
     dependsOn: [{step: compare-gateways, condition: &ok {type: succeeded}}]
     task:
       type: assert
-      expr: steps["compare-gateways"].outputs.stdout.contains("parity=passed")
+      expr: >-
+        steps["compare-gateways"].outputs.stdout.contains("parity=passed")
+        && steps["compare-gateways"].outputs.stdout.contains("rollback=passed")
       message: Both owners removed their live Swamp override and recorded the same terminal Operation and Schedule state.
       severity: high
 - name: cleanup

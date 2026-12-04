@@ -45,7 +45,7 @@ pub mod process_admission;
 mod public_http;
 mod read_audit;
 mod record_broadcast;
-mod route_admission;
+pub mod route_admission;
 mod route_create;
 mod route_destroy;
 mod route_engine;
@@ -58,7 +58,10 @@ mod route_plan;
 pub mod route_publication;
 mod route_update;
 mod sanitizer;
+pub mod schedule_admission;
+mod schedule_material;
 mod swamp_execution_copies;
+mod swamp_schedule;
 mod task_cancel;
 mod unix_descriptor;
 mod writable_gateway;
@@ -694,6 +697,9 @@ fn main() -> ExitCode {
             config.server.port = http_port;
         })
         .with_services(move |services| {
+            if worker {
+                services.singleton(|_| async { Ok::<_, laravel::Error>(swamp_schedule::Worker) });
+            }
             if worker
                 && let (Some(environment), Ok(address), Some(ca)) = (
                     std::env::var_os("ORBIT_RUST_SWAMP_ENVIRONMENT"),
@@ -751,7 +757,105 @@ fn main() -> ExitCode {
             if worker {
                 routing.routes(|route| {
                     route.post("/engine/event", engine_worker::event);
+                    route.post(engine_worker::PUBLISH_START, engine_worker::publish_start);
                     route.post(credential_admission::PATH, credential_admission::admit);
+                    route
+                        .post(swamp_schedule::CONTROL, swamp_schedule::control)
+                        .middleware(laravel::http::middleware::Timeout::after(
+                            std::time::Duration::from_secs(182),
+                        ));
+                    route
+                        .post(
+                            process_admission::create_target::PATH,
+                            process_admission::create_target::qualify,
+                        )
+                        .middleware(laravel::http::middleware::Timeout::after(
+                            std::time::Duration::from_secs(16),
+                        ));
+                    route
+                        .post(
+                            process_admission::update_target::PATH,
+                            process_admission::update_target::qualify,
+                        )
+                        .middleware(laravel::http::middleware::Timeout::after(
+                            std::time::Duration::from_secs(16),
+                        ));
+                    route
+                        .post(
+                            process_admission::stop_target::PATH,
+                            process_admission::stop_target::qualify,
+                        )
+                        .middleware(laravel::http::middleware::Timeout::after(
+                            std::time::Duration::from_secs(16),
+                        ));
+                    route
+                        .post(
+                            process_admission::upgrade_target::PATH,
+                            process_admission::upgrade_target::qualify,
+                        )
+                        .middleware(laravel::http::middleware::Timeout::after(
+                            std::time::Duration::from_secs(36),
+                        ));
+                    route
+                        .post(
+                            process_admission::removal_guard::PATH,
+                            process_admission::removal_guard::handle,
+                        )
+                        .middleware(laravel::http::middleware::Timeout::after(
+                            std::time::Duration::from_secs(8),
+                        ));
+                    route
+                        .post(
+                            process_admission::destroy_target::PATH,
+                            process_admission::destroy_target::qualify,
+                        )
+                        .middleware(laravel::http::middleware::Timeout::after(
+                            std::time::Duration::from_secs(16),
+                        ));
+                    route
+                        .post(
+                            schedule_admission::create_target::PATH,
+                            schedule_admission::create_target::qualify,
+                        )
+                        .middleware(laravel::http::middleware::Timeout::after(
+                            std::time::Duration::from_secs(16),
+                        ));
+                    route
+                        .post(
+                            schedule_admission::enable_target::PATH,
+                            schedule_admission::enable_target::qualify,
+                        )
+                        .middleware(laravel::http::middleware::Timeout::after(
+                            std::time::Duration::from_secs(16),
+                        ));
+                    route
+                        .post(
+                            schedule_admission::destroy_target::PATH,
+                            schedule_admission::destroy_target::qualify,
+                        )
+                        .middleware(laravel::http::middleware::Timeout::after(
+                            std::time::Duration::from_secs(16),
+                        ));
+                    route
+                        .post(
+                            schedule_admission::run_target::PATH,
+                            schedule_admission::run_target::qualify,
+                        )
+                        .middleware(laravel::http::middleware::Timeout::after(
+                            std::time::Duration::from_secs(20),
+                        ));
+                    route.post(
+                        schedule_admission::disable_target::PATH,
+                        schedule_admission::disable_target::qualify,
+                    );
+                    route
+                        .post(
+                            swamp_schedule::REMOVE_TRIGGER,
+                            swamp_schedule::remove_trigger,
+                        )
+                        .middleware(laravel::http::middleware::Timeout::after(
+                            std::time::Duration::from_secs(46),
+                        ));
                     route.post(
                         "/engine/metrics/packages",
                         families::core_ops::metrics_packages::qualify,
@@ -794,7 +898,7 @@ fn main() -> ExitCode {
                     route.get("/v1/activities/{activity}", activity_http::from_gateway);
                 });
                 families::register(routing);
-                families::core_ops::register_private_routes(routing);
+                families::core_ops::register_private_routes(routing, false);
                 families::core_ops::register_analytics_disable(routing);
                 families::core_ops::register_vault(routing);
                 families::node_tool::register(routing);
@@ -860,7 +964,7 @@ fn main() -> ExitCode {
                 return;
             }
             if private_route {
-                families::core_ops::register_private_routes(routing);
+                families::core_ops::register_private_routes(routing, true);
                 return;
             }
             if private_activity {

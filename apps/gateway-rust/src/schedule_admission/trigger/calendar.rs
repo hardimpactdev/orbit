@@ -71,7 +71,7 @@ fn number(text: &str) -> Option<u8> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct CronCalendar {
+pub(crate) struct CronCalendar {
     second: Field,
     minute: Field,
     hour: Field,
@@ -82,7 +82,7 @@ pub(super) struct CronCalendar {
 
 impl CronCalendar {
     /// Select only the qualified numeric subset. Five fields use second zero.
-    pub(super) fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         let shorthand = text.trim().to_ascii_lowercase();
         let text = match shorthand.as_str() {
             "@yearly" | "@annually" => "0 0 1 1 *",
@@ -137,7 +137,7 @@ impl CronCalendar {
             }
     }
 
-    pub(super) fn next_after(self, unix_second: i64) -> Option<i64> {
+    pub(crate) fn next_after(self, unix_second: i64) -> Option<i64> {
         let after = unix_second.checked_add(1)?;
         let mut date = TimeZone::UTC
             .to_datetime(Timestamp::from_second(after).ok()?)
@@ -160,7 +160,7 @@ impl CronCalendar {
         None
     }
 
-    pub(super) fn previous_at_or_before(self, unix_second: i64) -> Option<i64> {
+    pub(crate) fn previous_at_or_before(self, unix_second: i64) -> Option<i64> {
         let mut date = TimeZone::UTC
             .to_datetime(Timestamp::from_second(unix_second).ok()?)
             .date();

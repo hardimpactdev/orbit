@@ -1,3 +1,4 @@
+mod activity_target;
 pub(crate) mod analytics_http;
 pub(crate) mod analytics_update;
 pub(crate) mod metrics_credential_admission;
@@ -9,14 +10,21 @@ mod metrics_enable;
 pub(crate) mod metrics_exporter;
 pub(crate) mod metrics_packages;
 pub(crate) mod process_control;
+mod process_create_public;
+mod process_destroy_public;
 mod process_lifecycle;
+mod process_stop_public;
+mod process_update_public;
+mod process_upgrade_public;
 pub(crate) mod route_caddy;
 pub(crate) mod route_target_set;
+pub(crate) mod schedule_create;
 pub(crate) mod schedule_cron;
-mod schedule_cron_calendar;
 pub(crate) mod schedule_enable;
+mod schedule_enable_public;
 pub(crate) mod schedule_install;
 pub(crate) mod schedule_run;
+pub(crate) mod schedule_run_public;
 mod vault_catalog;
 pub(crate) mod vault_public;
 mod vault_retention;
@@ -24,17 +32,87 @@ pub(crate) mod websocket_admission;
 
 #[cfg(test)]
 mod ai_router_result;
+mod schedule_destroy_public;
 mod schedule_disable;
 mod vault_result;
 mod vault_session;
 mod vault_worker;
 
-use laravel::routing::Routing;
+use std::time::Duration;
+
+use laravel::{http::middleware::Timeout, routing::Routing};
 
 use crate::{firewall, firewall_deny, firewall_list, firewall_remove, route_create, route_ingress};
 
+/// PHP may already have consumed a multipart body before the raw-byte relay runs.
+fn reject_multipart(
+    headers: &laravel::axum::http::HeaderMap,
+) -> Result<(), crate::activity_http::Answer> {
+    if headers.get_all("content-type").iter().any(|value| {
+        value
+            .to_str()
+            .ok()
+            .and_then(|media| media.split(';').next())
+            .is_some_and(|media| media.trim().eq_ignore_ascii_case("multipart/form-data"))
+    }) {
+        return Err(crate::activity_http::error(
+            laravel::axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+            "The request data is invalid.",
+            serde_json::json!({"body": ["Multipart form data is not supported on this route."]}),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn register(routing: &mut Routing) {
     routing.api(|route| {
+        route.post("/v1/processes", process_create_public::public_create);
+        route.patch(
+            "/v1/processes/{process}",
+            process_update_public::public_update,
+        );
+        route.post(
+            "/v1/processes/{process}/stop",
+            process_stop_public::public_stop,
+        );
+        route
+            .post(
+                "/v1/processes/{process}/upgrade",
+                process_upgrade_public::public_upgrade,
+            )
+            .middleware(Timeout::after(Duration::from_secs(45)));
+        route.delete(
+            "/v1/processes/{process}",
+            process_destroy_public::public_destroy,
+        );
+        route
+            .post("/v1/schedules", schedule_create::public_create)
+            .middleware(Timeout::after(Duration::from_secs(229)));
+        route
+            .post(
+                "/v1/schedules/{schedule}/activate",
+                schedule_enable_public::public_enable,
+            )
+            .middleware(Timeout::after(Duration::from_secs(229)));
+        route
+            .post(
+                "/v1/schedules/{schedule}/disable",
+                schedule_disable::public_disable,
+            )
+            .middleware(Timeout::after(Duration::from_secs(99)));
+        route
+            .post(
+                "/v1/schedules/{schedule}/run",
+                schedule_run_public::public_run,
+            )
+            .middleware(Timeout::after(Duration::from_secs(229)));
+        route
+            .delete(
+                "/v1/schedules/{schedule}",
+                schedule_destroy_public::public_destroy,
+            )
+            .middleware(Timeout::after(Duration::from_secs(184)));
         route.post("/v1/analytics/update", analytics_http::update);
         route.post("/v1/nodes/{node}/firewall-rules/allow", firewall::allow);
         route.post("/v1/nodes/{node}/firewall-rules/deny", firewall_deny::deny);
@@ -60,19 +138,23 @@ pub(crate) fn register(routing: &mut Routing) {
     });
 }
 
-pub(crate) fn register_private_routes(routing: &mut Routing) {
+pub(crate) fn register_private_routes(routing: &mut Routing, legacy_schedule: bool) {
     routing.routes(|route| {
         route.post("/internal/caddy-build", route_caddy::admit);
     });
-    routing.api(|route| {
+    routing.api(move |route| {
         route.post("/v1/routes", route_create::admit);
         route.delete("/v1/routes/{route}", route_ingress::destroy);
         route.patch("/v1/routes/{route}", route_ingress::update);
         route.put("/v1/routes/{route}/target", route_target_set::admit);
-        route.post(
-            "/v1/schedules/{schedule}/disable",
-            schedule_disable::disable,
-        );
+        if legacy_schedule {
+            route
+                .post(
+                    "/v1/schedules/{schedule}/disable",
+                    schedule_disable::disable,
+                )
+                .middleware(Timeout::after(Duration::from_secs(99)));
+        }
     });
 }
 

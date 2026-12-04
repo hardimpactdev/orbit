@@ -25,6 +25,17 @@ $app = require 'bootstrap/app.php';
 $app->make(Kernel::class)->bootstrap();
 
 [$script, $mode, $dir, $id] = $argv;
+if ($mode === 'schedule-ready') {
+    if (! app(App\Infrastructure\Engine\RustEngineWorker::class)->supportsLocalPlan('schedule.container.r1')) {
+        fwrite(STDERR, "Schedule fixture worker plan unavailable\n");
+        exit(1);
+    }
+    if (! app(App\Infrastructure\Engine\EngineBus::class)->supportsNodePlan(2, ['incus.instance.read', 'file.ensure', 'systemd.unit.ensure'], ['systemd.unit.ensure_at'])) {
+        fwrite(STDERR, "Schedule fixture executor report unavailable\n");
+        exit(1);
+    }
+    exit;
+}
 if ($mode === 'reconcile-native') {
     $app->call([new ReconcileSwampOperations, 'handle']);
     exit;
