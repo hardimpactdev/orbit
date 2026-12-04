@@ -56,6 +56,14 @@ class ProofCaseSelectionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'proof.selection_invalid.*demo:run'):
             plan.proof_cases(*args, capped=True)
 
+    def test_two_explicit_commands_cannot_claim_the_same_cases_file_at_the_cap(self):
+        file = 'swamp/proof/demo/release-deploy.cases.yaml'
+        rules = 'apps/demo/** demo:release-deploy demo:release:deploy'
+        def read(ref, path):
+            return 'command: demo:release:deploy\ncases: []\n'
+        with self.assertRaisesRegex(ValueError, 'proof.selection_invalid'):
+            plan.proof_cases(['apps/demo/run.py'], rules, read, [file], capped=True)
+
     def test_tooling_changes_widen_selected_commands_but_select_nothing_alone(self):
         fixture = json.loads((ROOT / 'tools/fixtures/proof-case-selection.json').read_text())['tests'][0]
         file = 'swamp/proof/demo/run.cases.yaml'

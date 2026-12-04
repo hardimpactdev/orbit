@@ -198,7 +198,14 @@ def proof_cases(paths, selection, read, files, coverage=(), *, capped=False):
                 if not capped and any(item['command'] == command and not item['enforced'] and path in item['paths'] for item in coverage):
                     continue  # A refusal-only file cannot prove Node execution; report the gap without allocating a fleet.
                 commands.setdefault(command, []).append(path)
-    candidates = {f"swamp/proof/{c.split(':', 1)[0]}/{c.split(':', 1)[1].replace(':', '-')}.cases.yaml": c for c in sorted(commands)}
+    candidates = {}
+    for command in sorted(commands):
+        family, name = command.split(':', 1)
+        file = f"swamp/proof/{family}/{name.replace(':', '-')}.cases.yaml"
+        if file in files:
+            if file in candidates:
+                raise ValueError(f'proof.selection_invalid: {file} is mapped to both {candidates[file]} and {command}')
+            candidates[file] = command
     if everything or batch_path in paths:
         for file in files:
             candidates.setdefault(file, None)
@@ -207,8 +214,6 @@ def proof_cases(paths, selection, read, files, coverage=(), *, capped=False):
     result = [{'command': item['command'], 'file': item['file'], 'only': [], 'reasons': {}}
               for item in coverage if not item['enforced'] and item['file'] in files and item['file'] not in candidates]
     for file, mapped in candidates.items():
-        if file not in files:
-            continue
         head_text = read('head', file)
         definition = yaml.load(head_text, Loader=Loader)
         command = definition.get('command') if isinstance(definition, dict) else None
