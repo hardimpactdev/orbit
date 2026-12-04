@@ -99,6 +99,15 @@ case "$phase" in
     exit 0
     ;;
 esac
+# Main's dispatcher ignores the optional run ID and performs its target check.
+# An updated dispatcher makes the same workflow call acquire the lease.
+if [[ $# == 1 ]]; then
+  case "$phase" in
+    check-load) phase=begin-load; set -- "$1" false ;;
+    reconcile-verify) phase=begin-load; set -- "$1" true ;;
+  esac
+fi
+
 # Hold publication across the remote checkout, grants and reload. The
 # workflow run ID prevents a second run of the same Operation releasing it.
 if [[ $phase == begin-load || $phase == end-load ]]; then

@@ -62,9 +62,14 @@ jobs:
               - '150'
               - /bin/sh
               - -c
-              - 'if test "$4" = true || test -f /home/orbit/.orbit/gateway-containers.json || test -e /var/lib/orbit/gateway-release-switch/operation; then exec /usr/local/libexec/orbit-gateway-release-phase "$1" "$2" "$3" "$5" "$4"; fi'
+              - |
+                if test "$3" = true; then
+                  exec /usr/local/libexec/orbit-gateway-release-phase reconcile-verify "$1" "$2" "$4"
+                fi
+                if test -f /home/orbit/.orbit/gateway-containers.json || test -e /var/lib/orbit/gateway-release-switch/operation; then
+                  exec /usr/local/libexec/orbit-gateway-release-phase check-load "$1" "$2" "$4"
+                fi
               - sh
-              - begin-load
               - '${{ inputs.intent.sha }}'
               - '${{ string(inputs.operation_id) }}'
               - '${{ string(has(inputs.intent.serving) && inputs.intent.serving) }}'
@@ -245,7 +250,11 @@ jobs:
               - '150'
               - /bin/sh
               - -c
-              - 'if test "$4" = true || test -f /home/orbit/.orbit/gateway-containers.json || test -e /var/lib/orbit/gateway-release-switch/publication; then exec /usr/local/libexec/orbit-gateway-release-phase "$1" "$2" "$3" "$5" "$4"; fi'
+              - |
+                lease=/var/lib/orbit/gateway-release-switch/publication
+                if test -e "$lease" || test -L "$lease"; then
+                  exec /usr/local/libexec/orbit-gateway-release-phase "$1" "$2" "$3" "$5" "$4"
+                fi
               - sh
               - end-load
               - '${{ inputs.intent.sha }}'
