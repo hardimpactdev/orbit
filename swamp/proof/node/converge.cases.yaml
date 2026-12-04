@@ -9,6 +9,7 @@ parallel: 1
 
 waits:
   executor-visitor-runner: "The fleet-reset runner needs a real T3/Vite clone with swap, a pinned power executor and observer, and steps to sample the TLS Route and its poll after each signed sleep. The live manual proof below ran on copy 3602."
+  executor-sleep-clone-fixture: "The fresh CI fleet has no executor-sleep-clone: a real T3/Vite clone with swap that the signed power order can sleep. Without it the executor_power signer returns no JSON and the case fails as infrastructure. The live manual proof below ran in subtask 5768."
 
 uncovered:
   "cli:caller-only": "Need CLI release publication fault control and managed-file fixtures to prove no-caller convergence succeeds with release_missing, removes the managed link, versioned binaries and root profile, and changes nothing on repeat; a ci-runner Node still requires its pin. Gateway admission tests and swamp/tests/node_converge_cli_test.ts cover these boundaries locally. Task VM proof retains the checkout source CLI."
@@ -219,7 +220,8 @@ cases:
     # exactly one journal completion each, all outcomes done, matching action/target/outcome, zero mismatches.
     # journal-audit.json holds each completion and counts; compaction removed expired open/seen records.
     # Manual existing-helper proof; shared fleet-reset runner, converge and production flows not rerun.
-    fails_today: CI proof remains disabled; its fresh fleet does not create the real T3/Vite clone fixture. Live swap-backed manual proof returned done for all single, burst and recovered wakes.
+    # Live swap-backed manual proof returned done for all single, burst and recovered wakes.
+    waits: executor-sleep-clone-fixture
     setup:
       - executor_key: {}
     act:

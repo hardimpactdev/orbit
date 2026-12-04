@@ -993,9 +993,14 @@ def take_baseline(run, steps):
 
 
 def ufw_concurrency(run, args):
-    root = Path(__file__).resolve().parents[3]
-    guest = root / 'tools/swamp-proof-guest/ufw_concurrency.py'
-    manifest = json.loads((root / 'apps/gateway/resources/agent/frozen-manifest.json').read_text())
+    """Run the UFW concurrency guest script on a Node, with the digest of the agent the Node runs: the proof's own delivery
+    (fleet.candidate_delivery), which is the pin only when the agent source commit is the pinned one, else a build of that source.
+    The agent refuses an envelope whose agent_sha256 is not its own digest."""
+    guest = Path(__file__).resolve().parents[3] / 'tools/swamp-proof-guest/ufw_concurrency.py'
+    try:
+        manifest = fleet_module.candidate_delivery()[0]
+    except fleet_module.FleetError as error:
+        raise Infra(f'ufw_concurrency: {error}') from error
     digest = manifest['artifacts']['linux-x86_64']['sha256']
     done = run.fleet.sh(args['on'], f'python3 - {shlex.quote(digest)}', timeout=175, stdin_text=guest.read_text())
     run.evidence_text('ufw-concurrency.txt', done.stdout + done.stderr)
