@@ -43,7 +43,7 @@ it('keeps the explicit migrate budget above the lower bound of explicitly declar
         return $seconds;
     };
     $workflow = app(DirectOperation::class)->definition('instance.migrate')['workflow'];
-    $budget = OperationRunBudgets::seconds((new Operation)->forceFill(['kind' => 'instance.migrate', 'attempts' => 1]));
+    $budget = OperationRunBudgets::seconds((new Operation)->forceFill(['kind' => 'instance.migrate', 'input' => [], 'attempts' => 1]));
 
     expect($budget)->toBe(OperationBudgetTable::SecondsByKind['instance.migrate'])
         ->and($budget)->toBeGreaterThanOrEqual($declared($workflow) + 600);
