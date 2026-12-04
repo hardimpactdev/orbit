@@ -34,10 +34,11 @@ final readonly class ProofSelection
      * @param  string|null  $list  the selection list of the commit, null when the commit has none
      * @param  list<string>  $casesFiles  every cases file of the commit
      * @param  callable(string):array<string,mixed>  $readSpec
+     * @param  array{commands:array<string,list<string>>,everything:bool,checked?:list<string>}|null  $earlier  what earlier commits' own rules select, from {@see self::earlier()}
      *
      * @throws ResourceOperationException proof.selection_invalid, proof.path_unmapped
      */
-    public static function select(?string $list, ProofChangedFiles $changes, bool $all, array $casesFiles, callable $readSpec): ProofSelectionResult
+    public static function select(?string $list, ProofChangedFiles $changes, bool $all, array $casesFiles, callable $readSpec, ?array $earlier = null): ProofSelectionResult
     {
         $paths = $changes->paths();
         $everything = match (true) {
@@ -72,47 +73,121 @@ final readonly class ProofSelection
                     details: ['path' => $unmapped[0], 'paths' => array_slice($unmapped, 0, 20)]);
             }
         }
+        $checked = [];
+        if ($earlier !== null) {
+            if ($earlier['everything']) {
+                $everything ??= 'wildcard';
+            }
+            foreach ($earlier['commands'] as $command => $earlierPaths) {
+                if (! isset($commands[$command]) && in_array($command, $earlier['checked'] ?? [], true)) {
+                    $checked[$command] = true;
+                }
+                $commands[$command] ??= $earlierPaths[0];
+            }
+        }
 
-        // Every explicit mapping keeps its name, also when every cases file is selected, so a file that declares another one is refused below.
+        // An earlier commit's name was already checked against its own cases file, so a renamed command plans its file under the head's name.
         $cases = [];
         ksort($commands);
         foreach ($commands as $command => $path) {
             $file = self::fileOf($command);
             if (in_array($file, $casesFiles, true)) {
-                $cases[] = ['command' => $command, 'file' => $file];
-            } elseif ($everything === null) {
+                $cases[] = isset($checked[$command]) ? ['file' => $file] : ['command' => $command, 'file' => $file];
+            } else {
                 $uncovered[] = ['path' => $path, 'reason' => 'no cases file for '.$command];
             }
         }
-        $discovered = $everything !== null || in_array(self::BatchesFile, $paths, true) ? array_diff($casesFiles, array_column($cases, 'file')) : [];
-        foreach ($discovered as $file) {
-            $cases[] = ['file' => $file];
-        }
-        if ($everything !== null) {
-            usort($cases, static fn (array $a, array $b): int => $a['file'] <=> $b['file']);
+        $named = array_column(array_filter($cases, static fn (array $case): bool => isset($case['command'])), 'file');
+        $seen = [];
+        $cases = array_values(array_filter($cases, static function (array $case) use ($named, &$seen): bool {
+            if (isset($case['command'])) {
+                return true;
+            }
+            if (in_array($case['file'], $named, true) || isset($seen[$case['file']])) {
+                return false;
+            }
+
+            return $seen[$case['file']] = true;
+        }));
+        if ($everything !== null || in_array(self::BatchesFile, $paths, true)) {
+            foreach (array_diff($casesFiles, array_column($cases, 'file')) as $file) {
+                $cases[] = ['file' => $file];
+            }
         }
         $selected = [];
         foreach ($cases as $case) {
             $spec = $readSpec($case['file']);
-            // An explicit name must be the command its cases file declares at this commit, also when the file holds no case yet.
-            if (isset($case['command']) && ($spec['command'] ?? null) !== $case['command']) {
-                throw new ResourceOperationException('proof.selection_invalid', 'Selected command '.$case['command'].' has no valid cases.', 409);
-            }
+            $command = self::declaredCommand($spec, $case['command'] ?? null);
             if (($spec['cases'] ?? null) === []) {
                 $uncovered[] = ['path' => $case['file'], 'reason' => self::NoCaseYet];
 
                 continue;
             }
-            $selected[] = ['command' => $case['command'] ?? self::declaredCommand($spec), 'file' => $case['file']];
+            $selected[] = ['command' => $command, 'file' => $case['file']];
         }
 
         return new ProofSelectionResult($selected, $uncovered, $everything, $changes->mergeBase);
     }
 
-    /** @param  array<string,mixed>  $spec */
-    public static function declaredCommand(array $spec): string
+    /**
+     * What earlier commits' own selection lists select for their changes that still differ at the head.
+     * A later rule, such as a change to `skip`, cannot drop proof for code the PR still changes. Skip, `none:` and
+     * unmapped paths add nothing: the head's list governs them. A malformed earlier list adds nothing; the head's list is checked.
+     * With `readSpec`, each name is checked against the cases file at the commit that named it. A name every naming commit
+     * checked is listed in `checked`; the head then plans its file under the command it declares, so a rename still runs.
+     *
+     * @param  iterable<array{list:?string,paths:list<string>,readSpec?:callable(string):?array<string,mixed>}>  $commits  each earlier commit's list, its changed paths and its cases file reader (null when the file is absent)
+     * @param  list<string>  $present  the paths that differ between the base and the head
+     * @return array{commands:array<string,list<string>>,everything:bool,checked:list<string>} command => the paths that selected it
+     *
+     * @throws ResourceOperationException proof.selection_invalid when a commit names a command its own cases file does not declare
+     */
+    public static function earlier(iterable $commits, array $present): array
     {
-        return is_string($spec['command'] ?? null) ? $spec['command']
+        $commands = [];
+        $everything = false;
+        $unchecked = [];
+        foreach ($commits as $commit) {
+            if ($commit['list'] === null) {
+                continue;
+            }
+            try {
+                $parsed = ProofSelectionList::parse($commit['list']);
+            } catch (ResourceOperationException) {
+                continue;
+            }
+            foreach (array_intersect($commit['paths'], $present) as $path) {
+                $rule = $parsed->match($path);
+                if ($rule?->kind === ProofRuleKind::Everything) {
+                    $everything = true;
+                } elseif ($rule?->kind === ProofRuleKind::Commands) {
+                    foreach ($rule->commands as $command) {
+                        $commands[$command][] = $path;
+                        $spec = isset($commit['readSpec']) ? $commit['readSpec'](self::fileOf($command)) : null;
+                        if ($spec === null) {
+                            $unchecked[$command] = true;
+                        } else {
+                            self::declaredCommand($spec, $command);
+                        }
+                    }
+                }
+            }
+        }
+        ksort($commands);
+
+        return ['commands' => array_map(static fn (array $paths): array => array_values(array_unique($paths)), $commands), 'everything' => $everything,
+            'checked' => array_values(array_diff(array_keys($commands), array_keys($unchecked)))];
+    }
+
+    /** @param  array<string,mixed>  $spec */
+    public static function declaredCommand(array $spec, ?string $expected): string
+    {
+        $command = $spec['command'] ?? null;
+        if ($expected !== null && $command !== $expected) {
+            throw new ResourceOperationException('proof.selection_invalid', 'Selected command '.$expected.' has no valid cases.', 409);
+        }
+
+        return is_string($command) ? $command
             : throw new ResourceOperationException('proof.selection_invalid', 'Selected cases file has no command.', 409);
     }
 

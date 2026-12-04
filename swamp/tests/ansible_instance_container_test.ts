@@ -238,12 +238,16 @@ Deno.test({
     const f = fixture();
     try {
       const head = git(f.source, "rev-parse", "HEAD");
+      const agentDigest = "ab".repeat(32);
       for (const phase of ["container", "workspace", "processes", "seed"]) {
+        if (phase === "seed") {
+          Deno.writeTextFileSync(`${f.folder}/containers/instance-7/etc/orbit/seed-manifest.json`, JSON.stringify({ agent_digest: agentDigest }));
+        }
         const result = f.run(phase);
         assert(result.ok, `${phase}: ${result.output}`);
         assertEquals(f.result(), {
           commit: phase === "workspace" || phase === "seed" ? head : null,
-          ...(phase === "seed" ? { seed_agent_digest: null, seed_promoted: true } : {}),
+          ...(phase === "seed" ? { seed_agent_digest: agentDigest, seed_promoted: true } : {}),
         });
       }
       const state = f.state();

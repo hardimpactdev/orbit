@@ -44,7 +44,8 @@ final readonly class ProofBatchPlan
         $batches = [];
         foreach ($commands as $command) {
             $spec = $this->definition($commit, $command['file']);
-            if (($spec['command'] ?? null) !== $command['command'] || ! is_array($spec['cases'] ?? null) || $spec['cases'] === []) {
+            ProofSelection::declaredCommand($spec, $command['command']);
+            if (! is_array($spec['cases'] ?? null) || $spec['cases'] === []) {
                 throw $this->invalid('Selected command '.$command['command'].' has no valid cases.');
             }
             $grouped = [];
@@ -82,12 +83,10 @@ final readonly class ProofBatchPlan
     }
 
     /**
-     * The same expanded IDs serve range projection and batch admission.
-     *
      * @param  array<string,mixed>  $spec
      * @return array<string,string> case ID => batch
      */
-    public static function population(array $spec): array
+    private static function population(array $spec): array
     {
         if (! is_array($spec['cases'] ?? null) || ! array_is_list($spec['cases'])) {
             throw new ResourceOperationException('proof.selection_invalid', 'Selected command has no valid cases.', 409);
