@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The proof runner: `runner plan --file F` prints the batches and cases; `runner case ID --file F` runs one case;
-`runner batch BATCH --file F` runs every case of a batch, several at a time.
+`runner batch BATCH --file F` runs every case of a batch, several at a time; `runner job <family>:<command>` is the standalone proof
+job of one command: build, plan, and for each batch reset the fleet to `base`, set up and run the batch, then write one verdict JSON.
 
 Format and verdicts: docs/reference/verification-cases. A case ends with one JSON line of at most 1 KB; the receipt goes to
 the evidence directory ($PROOF_EVIDENCE). Exit 0 passed, 1 failed, 2 unrun.
@@ -9,13 +10,17 @@ import argparse
 import concurrent.futures
 import datetime
 import json
+import os
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+# The one fleet-reset callable, shared with the Ansible reset of a copy (swamp/ansible/tasks/instance-fleet-reset.yml).
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'ansible'))
 import fleet as fleet_module
+import instance_fleet_reset as fleet_reset
 import selection
 import spec as spec_module
 import steps
@@ -336,30 +341,22 @@ def verdict_lines(results):
     return [verdict_line(result) for result in sorted(results, key=lambda result: result['verdict'] == 'passed')]
 
 
-def command_batch(args):
-    """Run the cases of one batch with the fleet (guests, addresses, Node IDs) read once. One verdict line a case, those that did not pass first.
-    The exit status is the worst verdict. `--only` names the cases to run, in one argument."""
-    spec = spec_module.load(args.file, args.batches)
-    if args.batch not in spec.batches:
-        raise spec_module.SpecError('unknown batch: ' + args.batch)
-    cases = [case for case in spec.cases if case.batch == args.batch]
-    if args.only is not None:
-        wanted = args.only.split()
+def batch_cases(spec, batch, only=None):
+    """The cases of one batch, or only those `only` names (their IDs in one string, separated by spaces)."""
+    if batch not in spec.batches:
+        raise spec_module.SpecError('unknown batch: ' + batch)
+    cases = [case for case in spec.cases if case.batch == batch]
+    if only is not None:
+        wanted = only.split()
         unknown = [name for name in wanted if name not in {case.id for case in cases}]
         if unknown:
-            raise spec_module.SpecError(f'unknown case in batch {args.batch}: {unknown[0]}')
+            raise spec_module.SpecError(f'unknown case in batch {batch}: {unknown[0]}')
         cases = [case for case in cases if case.id in wanted]
-    root = Path(args.evidence or fleet_module.evidence_root())
-    limit = args.parallel or spec.parallel
-    discovered = time.time()
-    try:
-        fleet = fleet_module.from_environment()
-        fleet.prepare_cli_callers([step for case in cases for step in spec_module.case_steps(case)])
-    except fleet_module.FleetError as error:
-        print('\n'.join(verdict_lines([{'id': case.id, 'verdict': 'failed', 'cause': 'infrastructure', 'secs': 0, 'failed': [str(error)]} for case in cases])))
-        return 1
-    discovery = round(time.time() - discovered, 2)
+    return cases
 
+
+def run_batch(cases, fleet, spec, root, limit, discovery):
+    """Run the cases on a prepared fleet, at most `limit` at a time; one result a case."""
     def work(case):
         try:
             return run_case(case, fleet, spec, root, False, discovery)
@@ -374,6 +371,24 @@ def command_batch(args):
             except OSError as error:
                 result['failed'].append(f'receipt: {error}')
         results.append(result)
+    return results
+
+
+def command_batch(args):
+    """Run the cases of one batch with the fleet (guests, addresses, Node IDs) read once. One verdict line a case, those that did not pass first.
+    The exit status is the worst verdict. `--only` names the cases to run, in one argument."""
+    spec = spec_module.load(args.file, args.batches)
+    cases = batch_cases(spec, args.batch, args.only)
+    root = Path(args.evidence or fleet_module.evidence_root())
+    limit = args.parallel or spec.parallel
+    discovered = time.time()
+    try:
+        fleet = fleet_module.from_environment()
+        fleet.prepare_cli_callers([step for case in cases for step in spec_module.case_steps(case)])
+    except fleet_module.FleetError as error:
+        print('\n'.join(verdict_lines([{'id': case.id, 'verdict': 'failed', 'cause': 'infrastructure', 'secs': 0, 'failed': [str(error)]} for case in cases])))
+        return 1
+    results = run_batch(cases, fleet, spec, root, limit, round(time.time() - discovered, 2))
     print('\n'.join(verdict_lines(results)), flush=True)
     verdicts = {result['verdict'] for result in results}
     return 1 if 'failed' in verdicts else 2 if 'unrun' in verdicts else 0
@@ -394,33 +409,38 @@ def record_fingerprint(fleet, directory, batch):
     return mark
 
 
-def command_setup(args):
-    """Run the setup steps a batch declares, on the fleet. One JSON line; exit 1 when a step fails or is not built."""
-    spec = spec_module.load(args.file, args.batches)
-    if args.batch not in spec.batches:
-        raise spec_module.SpecError('unknown batch: ' + args.batch)
+def setup_batch(spec, batch, root):
+    """Prepare the fleet and run the setup steps a batch declares. `{failed, secs, fingerprint, agent, fleet}`: `fleet` is the prepared
+    fleet, None when the preparation failed."""
+    if batch not in spec.batches:
+        raise spec_module.SpecError('unknown batch: ' + batch)
     started = time.time()
-    failures = []
-    mark = None
-    agent = None
-    root = Path(args.evidence or fleet_module.evidence_root())
+    failures, mark, fleet = [], None, None
     try:
-        items = spec_module.expand_steps(spec.batches[args.batch].get('setup') or [], 'setup', f'batch {args.batch} setup', {}, {}, {})
+        items = spec_module.expand_steps(spec.batches[batch].get('setup') or [], 'setup', f'batch {batch} setup', {}, {}, {})
         fleet = fleet_module.prepare()
-        agent = fleet.agent
-        mark = record_fingerprint(fleet, root / ('batch-' + args.batch), args.batch)
+        mark = record_fingerprint(fleet, root / ('batch-' + batch), batch)
         fleet.prepare_cli_callers(items)
-        run = Run(fleet, spec, root / ('batch-' + args.batch))
+        run = Run(fleet, spec, root / ('batch-' + batch))
         run_steps(run, items, 'setup', failures, time.time() + 120)
     except steps.Unrun as error:
         failures.append(str(error))
     except Exception as error:
         failures.append(f'{type(error).__name__}: {error}')
-    print(json.dumps({'batch': args.batch, 'setup': 'failed' if failures else 'ok', 'secs': round(time.time() - started, 1), 'failed': [message[:200] for message in failures][:3]}))
-    if mark is not None:
-        print(json.dumps({'batch': args.batch, 'fingerprint': mark}))
-    if agent is not None:
-        print(json.dumps({'batch': args.batch, 'agent': agent}))
+    return {'failed': failures, 'secs': round(time.time() - started, 1), 'fingerprint': mark,
+            'agent': fleet.agent if fleet is not None else None, 'fleet': fleet}
+
+
+def command_setup(args):
+    """Run the setup steps a batch declares, on the fleet. One JSON line; exit 1 when a step fails or is not built."""
+    spec = spec_module.load(args.file, args.batches)
+    done = setup_batch(spec, args.batch, Path(args.evidence or fleet_module.evidence_root()))
+    failures = done['failed']
+    print(json.dumps({'batch': args.batch, 'setup': 'failed' if failures else 'ok', 'secs': done['secs'], 'failed': [message[:200] for message in failures][:3]}))
+    if done['fingerprint'] is not None:
+        print(json.dumps({'batch': args.batch, 'fingerprint': done['fingerprint']}))
+    if done['agent'] is not None:
+        print(json.dumps({'batch': args.batch, 'agent': done['agent']}))
     return 1 if failures else 0
 
 
@@ -435,6 +455,168 @@ def command_build(args):
     print(json.dumps({'build': 'ok', 'agent': {'commit': manifest['commit'], 'version': manifest['version'], 'source': source,
                                                 'executor_sha256': manifest['artifacts'][fleet_module.EXECUTOR_KEY]['sha256']}}))
     return 0
+
+
+# The standalone proof job of one command (docs/reference/verification-cases.mdx#the-proof-job). It runs inside a copy that holds the
+# nested fleet, a migration clone or a CI runner's copy alike, and never through the orbit CLI or a Gateway Operation: the CLI calls of
+# the cases are the command under test, not the proof's orchestration.
+PROOF_ROOT = Path(__file__).resolve().parents[1]
+JOB_EXIT = {'passed': 0, 'failed': 1}
+
+
+def cases_file_of(command, root=PROOF_ROOT):
+    """The cases file whose `command:` is `command`: first `<root>/<family>/<rest>.cases.yaml` (`node:role:add` is
+    `node/role-add.cases.yaml`), then any other `<root>/*/*.cases.yaml`."""
+    family, _, rest = command.partition(':')
+    if not family or not rest or '/' in command:
+        raise spec_module.SpecError(f'{command}: name a command as <family>:<command>, for example firewall:allow')
+    direct = root / family / (rest.replace(':', '-') + '.cases.yaml')
+    for path in [direct, *sorted(path for path in root.glob('*/*.cases.yaml') if path != direct)]:
+        if path.is_file() and declared_command(path) == command:
+            return path
+    raise spec_module.SpecError(f'no cases file under {root} declares command: {command}')
+
+
+def declared_command(path):
+    for line in path.read_text().splitlines():
+        if line.startswith('command:'):
+            return line.split(':', 1)[1].split('#', 1)[0].strip().strip('\'"')
+    return None
+
+
+def checkout_identity(checkout=fleet_module.CHECKOUT):
+    """The Orbit commit the job proves: HEAD, its branch, and whether tracked files differ from it."""
+    def git(*args):
+        done = subprocess.run(['git', '-C', str(checkout), *args], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+        return done.stdout.strip() if done.returncode == 0 else None
+    status = git('status', '--porcelain', '--untracked-files=no')
+    return {'commit': git('rev-parse', 'HEAD'), 'branch': git('rev-parse', '--abbrev-ref', 'HEAD'),
+            'dirty': None if status is None else bool(status)}
+
+
+def unrun(cases, batch, reason):
+    return [{'id': case.id, 'batch': batch, 'verdict': 'unrun', 'cause': 'infrastructure', 'secs': 0, 'failed': [reason[:400]]} for case in cases]
+
+
+def summarize(results):
+    counts = {verdict: sum(1 for result in results if result['verdict'] == verdict) for verdict in ('passed', 'failed', 'unrun')}
+    return {'total': len(results), **counts}
+
+
+def job_passed(results):
+    """Only when every planned case ran and passed."""
+    return bool(results) and all(result['verdict'] == 'passed' for result in results)
+
+
+def write_verdict(path, verdict):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    staged = path.with_name(f'.{path.name}.{os.getpid()}')
+    staged.write_text(json.dumps(verdict, indent=2, default=str) + '\n')
+    staged.replace(path)
+
+
+def job_settings(args, env=os.environ):
+    """Every place and name the job uses, from its arguments, else the environment, else the defaults of a copy."""
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    root = Path(args.evidence or env.get('PROOF_EVIDENCE') or Path.cwd() / 'proof-evidence') / f"job-{args.operation.replace(':', '-')}-{stamp}"
+    return {
+        'snapshot': args.snapshot or env.get('ORBIT_PROOF_SNAPSHOT') or fleet_reset.SNAPSHOT,
+        'incus_project': args.incus_project or env.get('ORBIT_PROOF_INCUS_PROJECT') or None,
+        'club_key_file': args.club_key_file or env.get('ORBIT_PROOF_CLUB_KEY_FILE') or None,
+        'club_key_path': args.club_key_path or env.get('ORBIT_PROOF_CLUB_KEY_PATH') or fleet_reset.CLUB_KEY,
+        'evidence': root,
+        'verdict': Path(args.verdict or env.get('ORBIT_PROOF_VERDICT') or root / 'verdict.json'),
+    }
+
+
+def command_job(args, env=os.environ):
+    """Build, plan the command's cases, and for each batch reset the fleet, set up and run it. One verdict JSON; exit 0 only when every
+    case passed, 1 otherwise, 3 when the cases file is refused."""
+    began, started_at = time.monotonic(), datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
+    settings = job_settings(args, env)
+    if settings['incus_project']:
+        os.environ['INCUS_PROJECT'] = settings['incus_project']   # every Incus call of the job, the reset's and the steps', in that project
+    cases_file = Path(args.file) if args.file else cases_file_of(args.operation)
+    spec = spec_module.load(cases_file, args.batches)
+    if spec.command != args.operation:
+        raise spec_module.SpecError(f'{cases_file}: declares command {spec.command}, not {args.operation}')
+    planned = spec_module.plan(spec)
+    if args.batch:
+        unknown = sorted(set(args.batch) - {batch['batch'] for batch in planned})
+        if unknown:
+            raise spec_module.SpecError(f'no case of {args.operation} is in batch {unknown[0]}')
+        planned = [batch for batch in planned if batch['batch'] in args.batch]
+    root, verdict_path = settings['evidence'], settings['verdict']
+    root.mkdir(parents=True, exist_ok=True)
+    verdict = {'job': args.operation, 'file': str(cases_file.relative_to(fleet_module.CHECKOUT) if cases_file.is_relative_to(fleet_module.CHECKOUT) else cases_file),
+               'orbit': checkout_identity(), 'snapshot': settings['snapshot'], 'incus_project': settings['incus_project'],
+               'evidence': str(root), 'started_at': started_at, 'agent': None, 'secs': {}, 'batches': [], 'cases': [],
+               'waiting': [{'id': case.id, 'reason': case.waits} for case in spec.waiting.values()]}
+    results = []
+    print(f'job {args.operation}: {sum(len(batch["cases"]) for batch in planned)} cases in {len(planned)} batches, evidence {root}', file=sys.stderr, flush=True)
+
+    at = time.monotonic()
+    try:
+        manifest, _folder, source = fleet_module.candidate_delivery(build=True)
+        verdict['agent'] = {'commit': manifest['commit'], 'version': manifest['version'], 'source': source,
+                            'executor_sha256': manifest['artifacts'][fleet_module.EXECUTOR_KEY]['sha256']}
+        built = None
+    except fleet_module.FleetError as error:
+        built = f'build: {error}'
+    verdict['secs']['build'] = round(time.monotonic() - at, 1)
+
+    host = fleet_reset.Host.local()
+    club_text = env.get('ORBIT_PROOF_CLUB_KEY') or None
+    for batch in planned:
+        name = batch['batch']
+        cases = batch_cases(spec, name)
+        entry = {'batch': name, 'cases': batch['cases'], 'secs': {}}
+        verdict['batches'].append(entry)
+        if built:
+            results += unrun(cases, name, built)
+            continue
+        print(f'batch {name}: reset to {settings["snapshot"]}', file=sys.stderr, flush=True)
+        at = time.monotonic()
+        try:
+            entry['reset'] = fleet_reset.reset(host, settings['snapshot'], club_key_file=settings['club_key_file'], club_key_text=club_text,
+                                               club_key_path=settings['club_key_path'], ready_seconds=args.ready_seconds)
+        except fleet_reset.ResetError as error:
+            entry['reset'] = {'error': str(error)[:400]}
+            results += unrun(cases, name, f'fleet reset: {error}')
+            continue
+        finally:
+            entry['secs']['reset'] = round(time.monotonic() - at, 1)
+        print(f'batch {name}: setup', file=sys.stderr, flush=True)
+        setup = setup_batch(spec, name, root)
+        entry['secs']['setup'] = setup['secs']
+        entry['fingerprint'] = setup['fingerprint']
+        if setup['failed'] or setup['fleet'] is None:
+            entry['setup'] = {'failed': [message[:200] for message in setup['failed']][:3]}
+            results += unrun(cases, name, 'batch setup: ' + '; '.join(setup['failed'][:3]))
+            continue
+        fleet = setup['fleet']
+        try:
+            fleet.prepare_cli_callers([step for case in cases for step in spec_module.case_steps(case)])
+        except fleet_module.FleetError as error:
+            results += unrun(cases, name, f'batch setup: {error}')
+            continue
+        print(f'batch {name}: {len(cases)} cases', file=sys.stderr, flush=True)
+        at = time.monotonic()
+        ran = run_batch(cases, fleet, spec, root, args.parallel or spec.parallel, setup['secs'])
+        entry['secs']['cases'] = round(time.monotonic() - at, 1)
+        results += [{**result, 'batch': name, 'evidence': str(root / result['id'])} for result in ran]
+
+    verdict['cases'] = results
+    verdict['summary'] = summarize(results)
+    verdict['ok'] = job_passed(results)
+    verdict['ended_at'] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
+    verdict['secs']['total'] = round(time.monotonic() - began, 1)
+    write_verdict(verdict_path, verdict)
+    summary = verdict['summary']
+    print(json.dumps({'job': args.operation, 'ok': verdict['ok'], **summary, 'commit': verdict['orbit']['commit'],
+                      'secs': verdict['secs']['total'], 'verdict': str(verdict_path)}))
+    return JOB_EXIT['passed' if verdict['ok'] else 'failed']
+
 
 
 def main(argv=None):
@@ -461,6 +643,21 @@ def main(argv=None):
     batch.add_argument('--parallel', type=int, help='cases at a time; the cases file sets the default')
     batch.add_argument('--only', help='run only these cases of the batch: their IDs in one argument, separated by spaces')
     commands.add_parser('build', help='build the agent source of the checkout for the nested Nodes, once a commit; no fleet')
+    job = commands.add_parser('job', help='the standalone proof job of one command, inside a copy with the nested fleet: build, plan, '
+                                          'reset each batch to the snapshot, set up and run it, write the verdict; exit 0 only when every case passed')
+    job.add_argument('operation', metavar='FAMILY:COMMAND', help='the command to prove, for example firewall:allow')
+    job.add_argument('--file', help='the cases file; default: the swamp/proof/<family>/*.cases.yaml that declares the command')
+    job.add_argument('--batch', action='append', help='run only this batch; repeat for more')
+    job.add_argument('--snapshot', help=f'the snapshot the reset restores (env ORBIT_PROOF_SNAPSHOT; default {fleet_reset.SNAPSHOT})')
+    job.add_argument('--incus-project', help='the inner Incus project of the nested fleet (env ORBIT_PROOF_INCUS_PROJECT; default the client\'s current one)')
+    job.add_argument('--club-key-file', help='a file that holds the Swamp Club key, written into the copy before each reset (env ORBIT_PROOF_CLUB_KEY_FILE, '
+                                             'or the key itself in ORBIT_PROOF_CLUB_KEY); default: the copy must already hold it')
+    job.add_argument('--club-key-path', help=f'where the copy keeps the Club key (env ORBIT_PROOF_CLUB_KEY_PATH; default {fleet_reset.CLUB_KEY})')
+    job.add_argument('--evidence', help='the evidence folder; the job writes into a new folder in it (env PROOF_EVIDENCE; default ./proof-evidence)')
+    job.add_argument('--verdict', help='where to write the verdict JSON (env ORBIT_PROOF_VERDICT; default verdict.json in the job\'s evidence folder)')
+    job.add_argument('--parallel', type=int, help='cases at a time; the cases file sets the default')
+    job.add_argument('--ready-seconds', type=int, default=fleet_reset.READY_SECONDS, help='the bound of the readiness wait after each reset')
+    job.add_argument('--batches', default=str(BATCHES))
     for command in (plan, replay, case, setup, batch):
         command.add_argument('--file', required=True)
         command.add_argument('--batches', default=str(BATCHES))
@@ -468,6 +665,8 @@ def main(argv=None):
     try:
         if args.command == 'build':
             return command_build(args)
+        if args.command == 'job':
+            return command_job(args)
         return {'plan': command_plan, 'replay': command_replay, 'case': command_case, 'setup': command_setup, 'batch': command_batch}[args.command](args)
     except spec_module.SpecError as error:
         print(f'cases file refused: {error}', file=sys.stderr)

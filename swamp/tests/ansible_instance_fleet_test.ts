@@ -129,6 +129,8 @@ function fixture(containers: Record<string, Record<string, unknown>>, options: {
   Deno.copyFileSync(new URL("instance_shape_tools.py", root), `${folder}/instance_shape_tools.py`);
   Deno.copyFileSync(new URL("instance_fleet_shrink.py", root), `${folder}/instance_fleet_shrink.py`);
   Deno.copyFileSync(new URL("instance_fleet_runtime.py", root), `${folder}/instance_fleet_runtime.py`);
+  // The reset's stop, restore and pid clear are the shared fleet-reset callable, which reads instance_fleet_runtime.py beside it.
+  Deno.copyFileSync(new URL("instance_fleet_reset.py", root), `${folder}/instance_fleet_reset.py`);
   Deno.copyFileSync(new URL("instance_fleet_tunnel.py", root), `${folder}/instance_fleet_tunnel.py`);
   Deno.mkdirSync(`${folder}/files`);
   Deno.copyFileSync(new URL("files/incus-network-pid-heal.py", root), `${folder}/files/incus-network-pid-heal.py`);
@@ -998,11 +1000,13 @@ Deno.test({
       assertEquals(f.state().runningRestores ?? 0, 0, "a restore of a running container boots it on its own");
       // The waits poll every second within the 300 s bound: 300 retries, where the refresh's 5 s give 60.
       assertStringIncludes(reset.output, "FAILED - RETRYING: [localhost]: Wait for Doctor of the nested Gateway (300 retries left)");
-      // A restored disk that cannot be checked without following a link fails the reset at the clear, and the rescue names it.
+      // A restored disk that cannot be checked without following a link fails the reset at the clear (instance_fleet_reset.py), which
+      // names it and starts the containers that ran again.
       f.change((state) => state.runtimeUnsafe = ["nested-app-dev"]);
       const unsafe = f.run("reset");
       assert(!unsafe.ok, unsafe.output);
-      assertEquals(unsafe.output.match(/TASK \[Clear the network pid files of the stopped nested containers\]/g)?.length, 3, unsafe.output);
+      assertStringIncludes(unsafe.output, '"msg": "cannot clear the network pid files of nested-app-dev: not stopped, or a link on the way"');
+      assertEquals(names.map((name) => f.state().containers[name].status), ["Running", "Running", "Running"]);
       f.change((state) => delete state.runtimeUnsafe);
       const g = fixture(structuredClone(shapes), { base: true });
       try {
@@ -1043,7 +1047,7 @@ Deno.test({
       assert(!failed.ok, failed.output);
       assertStringIncludes(failed.output, '"msg": "nested-app-prod did not restore base: Error: Snapshot not found"');
       // The failure keeps the name of the task that failed, which the container play writes into its `detail`.
-      assertEquals(failed.output.match(/TASK \[Check the restores\]/g)?.length, 2);
+      assertEquals(failed.output.match(/TASK \[Check the restore\]/g)?.length, 1);
       const calls = f.calls();
       const stop = calls.indexOf(`incus stop --force ${names.join(" ")}`);
       assert(stop >= 0, calls.join("\n"));

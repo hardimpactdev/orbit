@@ -1,0 +1,43 @@
+order = 1555
+cases = [
+  "test_a_reset_stops_in_one_call_restores_each_clears_pids_starts_together_migrates_and_waits_for_readiness",
+  "test_the_snapshot_name_is_the_callers",
+  "test_a_stopped_fleet_is_restored_without_a_stop_and_started",
+  "test_a_missing_club_key_fails_before_any_change_and_says_how_to_give_it",
+  "test_a_given_key_goes_only_on_stdin_owned_as_orbit_delivers_it_and_never_in_an_argument_or_error",
+  "test_an_empty_or_unreadable_key_is_refused",
+  "test_a_restore_that_fails_after_the_stop_starts_the_ones_that_ran_and_names_the_first_reason",
+  "test_a_readiness_that_never_comes_fails_with_what_the_last_read_got_and_the_fleet_runs_again",
+  "test_an_offline_agent_or_an_unknown_operator_fails_readiness",
+  "test_an_applied_migration_restarts_the_gateway_services_and_none_restarts_nothing",
+  "test_a_failed_migration_fails_the_reset_and_the_fleet_runs_again",
+  "test_a_missing_nested_container_is_refused_before_the_stop",
+  "test_the_reset_never_runs_the_orbit_cli_or_a_proof_operation",
+  "test_restore_runs_every_command_through_the_outer_prefix_and_prints_the_ones_that_ran",
+  "test_a_failed_restore_prints_the_error_and_exits_1",
+  "test_recover_starts_each_named_container_one_by_one",
+]
+file = "swamp/tests/instance_fleet_reset_test.py"
+cost = 16
+# The files it reads: the shared fleet-reset callable and the pid clear it sends into the copy.
+inputs = [
+  "swamp/ansible/instance_fleet_reset.py",
+  "swamp/ansible/instance_fleet_runtime.py",
+]
+[case_costs]
+"test_a_reset_stops_in_one_call_restores_each_clears_pids_starts_together_migrates_and_waits_for_readiness" = 1
+"test_the_snapshot_name_is_the_callers" = 1
+"test_a_stopped_fleet_is_restored_without_a_stop_and_started" = 1
+"test_a_missing_club_key_fails_before_any_change_and_says_how_to_give_it" = 1
+"test_a_given_key_goes_only_on_stdin_owned_as_orbit_delivers_it_and_never_in_an_argument_or_error" = 1
+"test_an_empty_or_unreadable_key_is_refused" = 1
+"test_a_restore_that_fails_after_the_stop_starts_the_ones_that_ran_and_names_the_first_reason" = 1
+"test_a_readiness_that_never_comes_fails_with_what_the_last_read_got_and_the_fleet_runs_again" = 1
+"test_an_offline_agent_or_an_unknown_operator_fails_readiness" = 1
+"test_an_applied_migration_restarts_the_gateway_services_and_none_restarts_nothing" = 1
+"test_a_failed_migration_fails_the_reset_and_the_fleet_runs_again" = 1
+"test_a_missing_nested_container_is_refused_before_the_stop" = 1
+"test_the_reset_never_runs_the_orbit_cli_or_a_proof_operation" = 1
+"test_restore_runs_every_command_through_the_outer_prefix_and_prints_the_ones_that_ran" = 1
+"test_a_failed_restore_prints_the_error_and_exits_1" = 1
+"test_recover_starts_each_named_container_one_by_one" = 1

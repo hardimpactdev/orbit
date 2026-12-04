@@ -64,6 +64,7 @@ class FakeFleet:
         self.list_nodes = None          # the Nodes of a `firewall:list` answer, when a test sets them
         self.callers, self.access_removed, self.down = [], [], set()   # the Node a CLI call ran as, `node:access:remove` calls, stopped Nodes
         # The nested Gateway's counts that the fleet fingerprint reads; None: the read fails.
+        self.doctor_reads = []          # the timeout of each Doctor read of the fingerprint
         self.counts = {'pending_migrations': 0, 'nodes': 4, 'access_grants': 3, 'firewall_rules': 6, 'instances': 0, 'unended_operations': 0}
 
     # ---- shell
@@ -181,6 +182,15 @@ class FakeFleet:
         return 124
 
     # ---- The nested Gateway's own reads (the fleet fingerprint)
+    def drift(self, name):
+        return sum(1 for record in self.records if record.get('node', 'app-dev') == name
+                   and not any(row[:3] == (f"{record['port']}/{record['protocol']}", 'ALLOW', record['source']) for row in self.ufw[name]))
+
+    def doctor_healthy(self, timeout=40):
+        """Doctor of the nested Gateway over its API, never the CLI: healthy when no record drifts."""
+        self.doctor_reads.append(timeout)
+        return not any(self.drift(name) for name in BRIDGE)
+
     def incus_exec(self, node, argv, timeout=60):
         self.commands.append((node, argv))
         if argv[2:4] == ['tinker', '--execute']:
@@ -215,8 +225,7 @@ class FakeFleet:
         elif args[0] == 'firewall:allow':
             document, code = self.allow(args)
         elif args[0] == 'doctor':
-            name = next((role for role, number in NODE_IDS.items() if f'--node={number}' in args), 'app-dev')
-            drift = sum(1 for record in self.records if record.get('node', 'app-dev') == name and not any(row[:3] == (f"{record['port']}/{record['protocol']}", 'ALLOW', record['source']) for row in self.ufw[name]))
+            drift = self.drift(next((role for role, number in NODE_IDS.items() if f'--node={number}' in args), 'app-dev'))
             document, code = {'summary': {'drift': drift}}, 1 if drift else 0
         else:
             raise AssertionError('the fake fleet does not know: ' + ' '.join(args))
