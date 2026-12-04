@@ -4,8 +4,8 @@ declare(strict_types=1);
 
 use App\Domain\Engine\Engine;
 use App\Domain\Engine\MachineBus;
+use App\Domain\Engine\NodeReadBus;
 use App\Domain\Executor\SignedExecutorOrder;
-use App\Domain\Firewall\FirewallIntentProjection;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Shared\LifecycleStatus;
@@ -13,8 +13,9 @@ use App\Infrastructure\AgentView\WebSocketClient;
 use App\Infrastructure\Firewall\ContributedNodeFirewallRules;
 use App\Infrastructure\Firewall\UfwManagedRule;
 use App\Infrastructure\Firewall\UfwRuleShape;
-use App\Infrastructure\Swamp\StartSwampRun;
 use App\Infrastructure\Swamp\SwampConnection;
+use App\Jobs\Operations\ReconcileSwampOperations;
+use App\Jobs\Operations\StartAdmittedSwampRun;
 use App\Models\FirewallRule;
 use App\Models\Node;
 use App\Models\Operation;
@@ -110,23 +111,13 @@ afterEach(fn () => app(SwampConnection::class)->release());
 beforeEach(function (): void {
     Queue::fake();
     $pair = sodium_crypto_sign_keypair();
-    config(['orbit.executor.signing_key' => base64_encode(sodium_crypto_sign_secretkey($pair)), 'orbit.engine.kinds' => ['firewall.allow', 'firewall.remove'],
+    config(['orbit.executor.signing_key' => base64_encode(sodium_crypto_sign_secretkey($pair)), 'orbit.engine.kinds' => [],
         'swamp.run_token' => 'test-token', 'swamp.read_token' => 'read-token', 'swamp.address' => 'swamp.test', 'swamp.ca_path' => '/test/ca.pem']);
     $this->bus = new FakeMachineBus;
     $this->app->instance(MachineBus::class, $this->bus);
-    $this->swampStarts = 0;
-    $socket = Mockery::mock(WebSocketClient::class);
-    $socket->shouldReceive('connect', 'close')->andReturnNull();
-    $socket->shouldReceive('isConnected')->andReturnTrue();
-    $socket->shouldReceive('send')->andReturnUsing(function (array $message): void {
-        $this->swampStarts++;
-        $this->lastRequest = $message;
-    });
-    $socket->shouldReceive('receive')->andReturnUsing(fn (): array => [[
-        'type' => 'event', 'id' => $this->lastRequest['id'],
-        'event' => ['kind' => 'started', 'workflowName' => 'operation-firewall-direct', 'runId' => '0198e15c-bf97-7c23-8f1f-61b8fe67a844'],
-    ]]);
-    $this->app->instance(WebSocketClient::class, $socket);
+    $this->report = ['actions' => ['ufw.ensure_rule'], 'features' => []];
+    $this->mock(NodeReadBus::class)->shouldReceive('capabilities')->andReturnUsing(fn () => $this->report);
+    $this->mock(WebSocketClient::class)->shouldNotReceive('send');
     $this->caller = Node::withoutEvents(fn (): Node => Node::query()->create([
         'name' => 'operator', 'status' => 'active', 'platform' => 'linux', 'wireguard_ip' => '10.44.0.9', 'public_ssh_host' => '10.44.0.9', 'user' => 'orbit',
     ]));
@@ -141,7 +132,6 @@ beforeEach(function (): void {
         $response = $this->postJson('/api/v1/nodes/'.$this->node->id.'/firewall-rules/allow', ['port' => '443', 'protocol' => 'tcp', 'source' => '192.0.2.1']);
         $response->assertStatus(202);
         $operation = Operation::query()->findOrFail($response->json('data.id'));
-        app(StartSwampRun::class)->start($operation);
 
         return $operation->refresh();
     };
@@ -155,7 +145,6 @@ it('starts a firewall allow on the state machine, signs one ufw.ensure_rule step
 
     expect($operation->state['swamp_run_id'])->toBe('engine-'.$operation->id)
         ->and($this->bus->starts)->toBe([$operation->id])
-        ->and($this->swampStarts)->toBe(0)
         ->and(OperationEngineStep::query()->where('operation_id', $operation->id)->pluck('name')->all())->toBe(['ensure-0']);
 
     app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $operation->id]);
@@ -238,15 +227,22 @@ it('re-sends an overdue step at its deadline and fails it when its budget ends',
         ->and($operation->error_code)->toBe('engine.step_budget_exceeded');
 });
 
-it('keeps a kind on Swamp while its Node has not reported the primitive', function (): void {
-    $this->bus->actions = [];
-    $operation = ($this->allow)();
+it('refuses an unavailable executor before changing intent', function (string $action, string $reason): void {
+    $this->report = $reason === 'no_report' ? null : ['actions' => [], 'features' => []];
+    $rule = $action === 'remove' ? $this->node->firewallRules()->create([
+        'port' => '8443', 'source' => 'any', 'protocol' => 'tcp', 'action' => 'allow', 'status' => 'active',
+    ]) : null;
 
-    expect($operation->state['swamp_run_id'])->toBe('0198e15c-bf97-7c23-8f1f-61b8fe67a844')
-        ->and($this->swampStarts)->toBeGreaterThan(0)
-        ->and($this->bus->starts)->toBe([])
-        ->and(OperationEngineStep::query()->count())->toBe(0);
-});
+    $this->postJson('/api/v1/nodes/'.$this->node->id.'/firewall-rules/'.$action, ['port' => '8443', 'protocol' => 'tcp'])
+        ->assertConflict()->assertJsonPath('error.code', 'firewall.executor_unavailable')->assertJsonPath('error.details.reason', $reason);
+
+    expect(Operation::query()->count())->toBe(0)->and(OperationEngineStep::query()->count())->toBe(0)
+        ->and(FirewallRule::query()->count())->toBe($rule ? 1 : 0)->and($this->bus->starts)->toBe([]);
+    if ($rule) {
+        expect($rule->refresh()->status)->toBe(LifecycleStatus::Active);
+    }
+    Queue::assertNotPushed(StartAdmittedSwampRun::class);
+})->with(['allow', 'deny', 'remove'])->with(['no_report', 'unsupported']);
 
 it('ends a cancelled engine Operation at its next transition without sending more', function (): void {
     $operation = ($this->allow)();
@@ -262,7 +258,6 @@ it('signs the input the executor\'s ufw.ensure_rule reads, as the shared contrac
     $response = $this->postJson('/api/v1/nodes/'.$this->node->id.'/firewall-rules/allow', $fixture['intent']);
     $response->assertStatus(202);
     $operation = Operation::query()->findOrFail($response->json('data.id'));
-    app(StartSwampRun::class)->start($operation);
     app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $operation->id]);
 
     expect($this->bus->payload(0)['input'])->toBe($fixture['input']);
@@ -276,7 +271,6 @@ it('records a remove that found no line as already removed', function (): void {
     $response = $this->postJson('/api/v1/nodes/'.$this->node->id.'/firewall-rules/remove', ['port' => '443', 'protocol' => 'tcp', 'source' => '192.0.2.1']);
     $response->assertStatus(202);
     $remove = Operation::query()->findOrFail($response->json('data.id'));
-    app(StartSwampRun::class)->start($remove);
     app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $remove->id]);
     expect($this->bus->payload(1)['input']['ensure'])->toBe('absent');
     ($this->receipt)($remove, ['status' => 'applied', 'changes' => 0]);
@@ -285,7 +279,7 @@ it('records a remove that found no line as already removed', function (): void {
         ->and($remove->result)->toBe(['backend' => 'absent', 'skipped' => 'firewall.rule_absent']);
 });
 
-it('removes only unowned protocols and deletes the PHP rule record', function (string $ownership, bool $engine): void {
+it('removes only unowned protocols and deletes the PHP rule record', function (string $ownership): void {
     $cases = json_decode((string) file_get_contents(base_path('../gateway-rust/tests/fixtures/firewall-remove-rollback.json')), true, flags: JSON_THROW_ON_ERROR);
     $case = $cases[$ownership];
     $intent = $case['intent'];
@@ -298,7 +292,6 @@ it('removes only unowned protocols and deletes the PHP rule record', function (s
     app()->instance($contribution::class, $contribution);
     app()->tag([$contribution::class], ContributedNodeFirewallRules::class);
 
-    $this->bus->actions = $engine ? ['ufw.ensure_rule'] : [];
     $rule = FirewallRule::query()->create([
         'node_id' => $this->node->id, 'action' => 'allow', 'port' => '443', 'protocol' => 'any',
         'source' => 'any', 'status' => LifecycleStatus::Active,
@@ -311,30 +304,19 @@ it('removes only unowned protocols and deletes the PHP rule record', function (s
         ->and($remove->input['protocol'])->toBe('any')
         ->and($remove->input['firewall']['rule'])->toBe(['node_id' => $this->node->id, ...$intent['rule']]);
 
-    app(StartSwampRun::class)->start($remove);
     $changes = 2 - count($case['owned']);
-    $result = ['backend' => 'absent', ...($engine && $changes === 0 ? ['skipped' => 'firewall.rule_absent'] : [])];
-    if ($engine) {
-        app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $remove->id]);
-        expect($this->bus->orders)->toHaveCount(1)
-            ->and($this->bus->payload(0)['input'])->toMatchArray([...$intent['rule'], 'ensure' => 'absent'])
-            ->and($this->bus->payload(0)['input']['retain'])->toBe($intent['rule']['retain']);
-        ($this->receipt)($remove, ['status' => 'applied', 'changes' => $changes]);
-    } else {
-        expect($this->bus->orders)->toBeEmpty()
-            ->and($this->lastRequest['payload']['inputs']['intent']['rule'])->toBe(['node_id' => $this->node->id, ...$intent['rule']])
-            ->and($this->lastRequest['payload']['inputs']['intent']['ensure'])->toBe('absent');
-        app(FirewallIntentProjection::class)->apply($remove->refresh(), [
-            'run_id' => $remove->state['swamp_run_id'], 'status' => 'succeeded', 'error_code' => null,
-            'started_at' => now()->toIso8601String(), 'finished_at' => now()->toIso8601String(), 'result' => $result,
-        ]);
-    }
+    $result = ['backend' => 'absent', ...($changes === 0 ? ['skipped' => 'firewall.rule_absent'] : [])];
+    app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $remove->id]);
+    expect($this->bus->orders)->toHaveCount(1)
+        ->and($this->bus->payload(0)['input'])->toMatchArray([...$intent['rule'], 'ensure' => 'absent'])
+        ->and($this->bus->payload(0)['input']['retain'])->toBe($intent['rule']['retain']);
+    ($this->receipt)($remove, ['status' => 'applied', 'changes' => $changes]);
 
     expect($remove->refresh()->status)->toBe(OperationStatus::Succeeded)
         ->and($remove->result)->toBe($result)
         ->and($remove->lock_key)->toBeNull();
     $this->assertModelMissing($rule);
-})->with(['tcp', 'udp', 'both', 'neither'])->with(['executor' => [true], 'Swamp' => [false]]);
+})->with(['tcp', 'udp', 'both', 'neither']);
 
 it('keeps what happened on the Node when a cancel came after the step ended', function (): void {
     $operation = ($this->allow)();
@@ -386,7 +368,7 @@ it('fails a step whose order cannot be made instead of trying it again', functio
 
 it('nudges an Operation whose start was lost, and leaves one that waits on its own deadline', function (): void {
     $operation = ($this->allow)();
-    app(Engine::class)->nudgeIfStalled($operation);
+    app()->call([new ReconcileSwampOperations, 'handle']);
     expect($this->bus->nudges)->toHaveCount(1);
 
     app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $operation->id]);

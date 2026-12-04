@@ -347,7 +347,7 @@ pub(crate) async fn admit(
     }
     if plan.is_none() {
         intent.public["ssh_execution"] =
-            match crate::firewall_swamp::ssh_input(&mut tx, initial.node_id).await? {
+            match crate::swamp_start::ssh_input(&mut tx, initial.node_id).await? {
                 Ok(ssh) => ssh,
                 Err(answer) => return Ok(answer),
             };

@@ -18,7 +18,7 @@ use crate::{
     credential_admission::{self, Operation, Replay, Request},
     engine, firewall,
     firewall_ingress::PhpIngress,
-    firewall_notices, firewall_swamp,
+    firewall_notices, swamp_start,
     public_http::{CommandAudit, PublicInput},
 };
 
@@ -652,7 +652,7 @@ async fn drain_one(transport: &VaultTransport) -> laravel::Result<()> {
                 .bind(format!("vault.operation.{}", pending.id)).statement().await?;
             firewall_notices::committed_operation(&mut tx, pending.id, false, true).await?;
         } else {
-            firewall_swamp::start(&mut tx, pending.id, pending.node, Some(&pending.workflow)).await?;
+            swamp_start::start(&mut tx, pending.id, pending.node, Some(&pending.workflow)).await?;
         }
     }
     tx.commit().await

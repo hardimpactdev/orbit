@@ -166,17 +166,17 @@ it('fails a run whose end check failed although the run succeeded', function ():
 
 it('fails a kind that reads its result as JSON when its result step was skipped, and reads again when it succeeded without output', function (): void {
     $operation = unreadablePublish(startedMinutesAgo: 2);
-    $operation->update(['kind' => 'firewall.allow']);
-    unreadableSocket($operation, 'succeeded', 'succeeded', completedMinutesAgo: 1, workflow: 'operation-firewall-direct', job: 'firewall', step: 'Check the rules');
+    $operation->update(['kind' => 'analytics.update']);
+    unreadableSocket($operation, 'succeeded', 'succeeded', completedMinutesAgo: 1, workflow: 'operation-analytics-update-direct', job: 'update', step: 'result');
 
     unreadablePass();
     expect($operation->refresh()->status)->toBe(OperationStatus::Running);
 
-    unreadableSocket($operation, 'succeeded', 'skipped', completedMinutesAgo: 1, workflow: 'operation-firewall-direct', job: 'firewall', step: 'Check the rules');
+    unreadableSocket($operation, 'succeeded', 'skipped', completedMinutesAgo: 1, workflow: 'operation-analytics-update-direct', job: 'update', step: 'result');
     unreadablePass();
 
     expect($operation->refresh()->error_code)->toBe('operation.result_unreadable')
-        ->and($operation->failed_step)->toBe('Check the rules')
+        ->and($operation->failed_step)->toBe('result')
         ->and($operation->lock_key)->toBeNull();
 });
 

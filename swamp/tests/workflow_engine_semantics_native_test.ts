@@ -170,15 +170,6 @@ Deno.test({ name: "seed copy: the copies of two targets overlap; they run after 
     before(run.calls, "Copy the seed", "Check the holder");
 } });
 
-Deno.test({ name: "firewall: one planned change runs, the others are skipped by their guard, then the result is read and checked", ignore: !binary, async fn() {
-    await pinned();
-    const run = await renderedRun("workflow-operation-firewall-direct.yaml", { operation_id: 1, node_id: 3, kind: "firewall.allow", intent: {}, execution_secrets: {} },
-        { outputs: () => ({ commands: [["ufw", "allow", "22"]], ok: true, stdout: "" }) });
-    assertEquals(run.status, "succeeded", run.stderr);
-    assertEquals(ran(run.calls), ["Read the rules", "Plan the changes", "Change the rules", "Read the result", "Check the rules", "accepted"]);
-    assertEquals(of(run.calls, "Change the rules").length, 1);
-} });
-
 Deno.test({ name: "task-check-ci: a tick without a pending check runs only its collect step", ignore: !binary, async fn() {
     await pinned();
     const run = await renderedRun("workflow-task-check-ci.yaml", {});

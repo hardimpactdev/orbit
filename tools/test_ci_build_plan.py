@@ -104,7 +104,7 @@ class BuildPlanTest(unittest.TestCase):
                      'apps/gateway/tests/Feature/Http/NodeMetricsTest.php',
                      'apps/cli/tests/Fixtures/Console/command-consent.php', 'apps/cli/app/Commands/Nodes/MetricsNodeCommand.php',
                      'apps/cli/composer.lock', 'packages/php-sdk/fixtures/node.json', 'packages/php-sdk/composer.json',
-                     'swamp/workflows/workflow-operation-firewall-direct.yaml',
+                     'swamp/workflows/workflow-route-remove-firewall.yaml',
                      'swamp/extensions/behaviors/operations/firewall/firewall.ts',
                      'swamp/extensions/behaviors/_lib/operation.ts', 'swamp/deno.lock',
                      'swamp/proof/firewall/allow.cases.yaml', 'swamp/proof/selection.txt',
@@ -202,7 +202,7 @@ class BuildPlanTest(unittest.TestCase):
 
     def test_flow_charts_run_the_kind_coverage_and_step_name_checks(self):
         self.assertEqual({'docs', 'gateway-tests', 'api-reference'}, self.selected(['docs/cli/firewall/allow.mmd']))
-        self.assertEqual({'swamp', 'gateway-tests', 'docs'}, self.selected(['swamp/workflows/workflow-operation-firewall-direct.yaml']))
+        self.assertEqual({'swamp', 'gateway-tests', 'docs'}, self.selected(['swamp/workflows/workflow-route-remove-firewall.yaml']))
 
     def test_docs_only_skips_code_builds(self):
         self.assertEqual({'docs'}, self.selected(['docs/reference/ci.md']))
@@ -254,7 +254,7 @@ class BuildPlanTest(unittest.TestCase):
             'swamp/bin/workflow-placement.ts': {'shape', 'tests'},
             'swamp/bin/swamp-shape-relocations.ts': {'shape', 'tests'},
             'swamp/ansible/task-vm-runtime.yml': {'shape', 'tests'},
-            'swamp/workflows/workflow-operation-firewall-direct.yaml': {'shape', 'validate', 'tests'},
+            'swamp/workflows/workflow-route-remove-firewall.yaml': {'shape', 'validate', 'tests'},
             'swamp/workflows/workflow-operation-instance-mail-update.yaml': {'shape', 'validate', 'tests'},
             'swamp/models/@nckrtl/orbit-gateway/orbit-gateway.yaml': {'shape', 'validate', 'tests'},
             'swamp/tests/writes-reviewed.json': {'shape', 'tests'},
@@ -417,7 +417,7 @@ class BuildPlanTest(unittest.TestCase):
 
     def test_proof_run_follows_the_selection_list_the_gateway_reads(self):
         selection = SELECTION
-        for path in ('swamp/extensions/behaviors/operations/firewall/x.ts', 'apps/gateway/app/Actions/Firewall/A.php',
+        for path in ('apps/gateway-rust/swamp/firewall/executor-roles/run', 'apps/gateway/app/Actions/Firewall/A.php',
                      'tools/swamp-proof-guest/terminal.py'):
             with self.subTest(path=path):
                 self.assertTrue(self.proof_run([path], selection))
@@ -754,7 +754,7 @@ apps/**                            skip
 bin/**                             skip
 swamp/**                           none: no case yet
 **/*.md                            skip
-swamp/extensions/behaviors/operations/firewall/**   firewall:allow firewall:deny
+apps/gateway-rust/swamp/firewall/executor-roles/**   firewall:allow firewall:deny firewall:remove
 swamp/proof/firewall/**            firewall:allow
 swamp/proof/firewall/*.md          skip
 apps/gateway/app/Actions/Firewall/**   firewall:allow

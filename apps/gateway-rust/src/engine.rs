@@ -42,7 +42,7 @@ use crate::activity_http::gateway_db;
 pub static WRITER: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 const STEP: &str = "ensure-0";
-const ACTION: &str = "ufw.ensure_rule";
+pub(crate) const ACTION: &str = "ufw.ensure_rule";
 const BUDGET_MS: i64 = 120_000;
 const RESEND_MS: i64 = 10_000;
 /// ExecutorOrderSigner::StepExpiresAfterMs; the executor refuses more than MAX_EXPIRY_AHEAD_MS.
@@ -419,24 +419,6 @@ pub fn crash(point: &str) {
         eprintln!("fault: abort at {point}");
         std::process::abort();
     }
-}
-
-/// EngineKinds::routes: the kind is on the engine and the Node's executor reported the primitive.
-pub async fn routed(node: i64, kind: &str) -> bool {
-    let listed = std::env::var("ORBIT_ENGINE_KINDS")
-        .unwrap_or_default()
-        .split(',')
-        .any(|k| k.trim() == kind);
-    if !listed {
-        return false;
-    }
-    // PHP's EngineBus treats a failed lookup as an empty capability report.
-    let Ok(report) = node_report(node).await else {
-        return false;
-    };
-    report["actions"]
-        .as_array()
-        .is_some_and(|actions| actions.iter().any(|a| a.as_str() == Some(ACTION)))
 }
 
 /// Engine::start inside the admission transaction (chart step "Record step, start event"): the bound run and its one step

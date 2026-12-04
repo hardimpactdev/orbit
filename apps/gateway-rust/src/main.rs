@@ -33,7 +33,7 @@ mod firewall_ingress;
 mod firewall_list;
 mod firewall_notices;
 mod firewall_remove;
-mod firewall_swamp;
+mod swamp_start;
 pub mod gateway_config;
 mod gateway_sqlite_file;
 mod gateway_sqlite_write;

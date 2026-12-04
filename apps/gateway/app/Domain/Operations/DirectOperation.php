@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Domain\Operations;
 
 use App\Domain\Engine\RustLocalOperation;
+use App\Domain\Firewall\FirewallEngineFlow;
 use App\Domain\GitHub\NativeGitHubTokenIssuer;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskRustPublish;
@@ -458,7 +459,7 @@ final readonly class DirectOperation
     private function record(Operation $operation, array $data, array $result): Operation
     {
         $operation->refresh();
-        if (! self::owns($operation)) {
+        if (! self::owns($operation) && ! FirewallEngineFlow::owns($operation)) {
             throw new ResourceOperationException('operation.direct_invalid', 'A declared direct Swamp intent is required.', 422);
         }
         $this->assertRun($operation, ValidatedData::string($data['run_id']));

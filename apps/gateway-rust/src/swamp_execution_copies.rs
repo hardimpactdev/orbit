@@ -4,7 +4,7 @@ use orbit_gateway::swamp_vault::VaultTransport;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::{activity_http::gateway_db, engine, firewall_swamp};
+use crate::{activity_http::gateway_db, engine, swamp_start};
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Copy {
@@ -109,7 +109,7 @@ pub(crate) async fn drain(transport: &VaultTransport) -> laravel::Result<()> {
             .scalar::<i64>()
             .await?;
         if matches.is_some() {
-            firewall_swamp::start(&mut tx, row.id, row.node_id, Some(&handoff.workflow)).await?;
+            swamp_start::start(&mut tx, row.id, row.node_id, Some(&handoff.workflow)).await?;
             tx.query("update operations set state=json_set(state,'$.swamp_start.broadcast','rust') where id=?")
                 .bind(row.id)
                 .statement()

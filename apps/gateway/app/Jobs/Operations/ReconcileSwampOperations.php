@@ -7,6 +7,7 @@ namespace App\Jobs\Operations;
 use App\Actions\Operations\ExpireOperationAction;
 use App\Domain\Engine\Engine;
 use App\Domain\Engine\RustLocalOperation;
+use App\Domain\Firewall\FirewallEngineFlow;
 use App\Domain\Gateway\GatewayQueue;
 use App\Domain\InstanceMigration\InstanceMigrateProjection;
 use App\Domain\Instances\RustInstanceAdmission;
@@ -75,10 +76,7 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
 
     private function pass(SwampCommandStep $step, ExpireOperationAction $expire, OperationReconcileHealth $health): int
     {
-        $kinds = array_keys(app(DirectOperation::class)->definitions());
-        if ($kinds === []) {
-            return 0;
-        }
+        $kinds = array_keys(app(DirectOperation::class)->definitions() + FirewallEngineFlow::Binding);
         $operations = 0;
         $started = microtime(true);
         $cancellation = app(NativeRunCancellation::class);
@@ -152,8 +150,8 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
      */
     public function settleOne(int $operationId, SwampCommandStep $step, ExpireOperationAction $expire): void
     {
-        $kinds = array_keys(app(DirectOperation::class)->definitions());
-        $operation = $kinds === [] ? null : self::open($kinds, includeReleasedTimeouts: true)->whereKey($operationId)->first();
+        $kinds = array_keys(app(DirectOperation::class)->definitions() + FirewallEngineFlow::Binding);
+        $operation = self::open($kinds, includeReleasedTimeouts: true)->whereKey($operationId)->first();
         if (! $operation instanceof Operation || RustLocalOperation::owns($operation)) {
             return;
         }
@@ -176,7 +174,7 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
      */
     private function settle(Operation $operation, SwampCommandStep $step, ExpireOperationAction $expire, OperationReconcileHealth $health): Operation
     {
-        if (app(DirectOperation::class)->definition($operation) === null) {
+        if (! FirewallEngineFlow::owns($operation) && app(DirectOperation::class)->definition($operation) === null) {
             return $operation;
         }
         $completedAt = null;
@@ -253,6 +251,9 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
     /** @param Closure(CarbonImmutable):void $onTerminal */
     private function reconcile(Operation $operation, SwampCommandStep $step, ExpireOperationAction $expire, Closure $onTerminal): Operation
     {
+        if (FirewallEngineFlow::owns($operation)) {
+            return $this->reconcileEngine($operation, $expire);
+        }
         $direct = app(DirectOperation::class);
         $definition = $direct->definition($operation);
         $alternates = $definition['alternate_results'] ?? [];
@@ -265,22 +266,8 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
 
             return $operation->refresh();
         }
-        // An engine Operation has no Swamp run to read (ADR 0271): the engine ends it. Here its run budget is enforced, and an
-        // Operation whose start or order was lost before its publish gets a nudge.
         if (Engine::owns($operation)) {
-            if (ExpireOperationAction::awaitsSettlement($operation) && RustInstanceAdmission::completeUnclaimed($operation)) {
-                $expire->releaseUnclaimedComplete($operation->id);
-
-                return $operation->refresh();
-            }
-            $deadline = OperationRunBudgets::deadline($operation);
-            $expired = $deadline !== null && ! $deadline->isFuture();
-            $this->expireAtDeadline($operation, $expired, $expire);
-            if (! $expired || Engine::requiresReceipt($operation) || ProjectRustSettlement::hasCompletedProvider($operation)) {
-                app(Engine::class)->nudgeIfStalled($operation);
-            }
-
-            return $operation->refresh();
+            return $this->reconcileEngine($operation, $expire);
         }
         // Once a tasks.pr_merge Operation is waiting with a durable pending merge-queue record (adopted, receipt-confirmed,
         // or recovered from GitHub), GitHub owns its lifecycle until task:pr-merge-queue-poll reconciles a terminal outcome.
@@ -334,6 +321,24 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
             $this->expireAtDeadline($operation, $atDeadline, $expire);
             throw $exception;
         }
+    }
+
+    /** Enforce the engine run budget and recover a lost start or order. */
+    private function reconcileEngine(Operation $operation, ExpireOperationAction $expire): Operation
+    {
+        if (ExpireOperationAction::awaitsSettlement($operation) && RustInstanceAdmission::completeUnclaimed($operation)) {
+            $expire->releaseUnclaimedComplete($operation->id);
+
+            return $operation->refresh();
+        }
+        $deadline = OperationRunBudgets::deadline($operation);
+        $expired = $deadline !== null && ! $deadline->isFuture();
+        $this->expireAtDeadline($operation, $expired, $expire);
+        if (! $expired || Engine::requiresReceipt($operation) || ProjectRustSettlement::hasCompletedProvider($operation)) {
+            app(Engine::class)->nudgeIfStalled($operation);
+        }
+
+        return $operation->refresh();
     }
 
     /** A run that cannot be read at its budget must not hold its Operation open. */

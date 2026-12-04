@@ -5,7 +5,8 @@
 //! 2. The `{node}` binding (404 `http.404`), then RequireNodeAccess with ServingNode::Target (403 `node_access.required`).
 //! 3. StoreFirewallRuleRequest after TrimStrings and ConvertEmptyStringsToNull: the rules, then the source and port
 //!    normalizers' messages (422 `validation.failed`).
-//! 4. StoreFirewallRuleAction in one transaction: the Linux check (422 `firewall.platform_unsupported`), the
+//! 4. StoreFirewallRuleAction in one transaction: the Linux check (422 `firewall.platform_unsupported`), the Node's
+//!    executor (409 `firewall.executor_unavailable`, `details.reason` `no_report` or `unsupported`, nothing recorded), the
 //!    protected-access skip (a succeeded Operation with `skipped: firewall.rule_exists`, no rule and no order), the rule
 //!    identity (409 `firewall.rule_conflict`, 409 `firewall.rule_overlap`, a repeat reuses the row), the rule saved as
 //!    `provisioning`, and the queued Operation under the Node's firewall lock (409 `operation.target_busy`).
@@ -17,8 +18,8 @@
 //! fingerprint matches, else 409 `operation.idempotency_conflict`; a new key is stored on the Operation it admits.
 //!
 //! The protected entries are 22, the Node's public SSH port, the VPN port and the role and managed rules
-//! (crate::firewall_desired::protected_entries). A Node off the engine path keeps the Swamp fallback (crate::firewall_swamp)
-//! until plan item p1-firewall-fallback-removal-after-soak removes it. Every request writes one Activity row
+//! (crate::firewall_desired::protected_entries). There is no Swamp path: a Node whose executor has no current report listing
+//! `ufw.ensure_rule` is refused before any rule is read (executor_refusal). Every request writes one Activity row
 //! (crate::public_http::CommandAudit). Not reproduced: key aliases (no firewall path makes one) and the top-level JSON
 //! inspector.
 
@@ -683,6 +684,30 @@ pub fn now() -> String {
         .to_string()
 }
 
+/// The refusal for a Node whose executor cannot take a firewall order: 409 `firewall.executor_unavailable` with
+/// `details.reason` `no_report` (no current capability report: the executor is down, stale or was never started; the
+/// capability bucket forgets a report after five minutes) or `unsupported` (a current report without `ufw.ensure_rule`).
+/// A failed read authorizes nothing: it counts as no report. Read outside the admission transaction, after the Linux check.
+pub(crate) async fn executor_refusal(node: i64) -> Option<Answer> {
+    let report = engine::node_report(node).await.unwrap_or(Value::Null);
+    let reason = refusal_reason(&report)?;
+    Some(error(
+        StatusCode::CONFLICT,
+        "firewall.executor_unavailable",
+        "The Node's executor cannot apply firewall rules.",
+        json!({"reason": reason}),
+    ))
+}
+
+/// The refusal reason for a capability report, or none when it lists `ufw.ensure_rule`.
+fn refusal_reason(report: &Value) -> Option<&'static str> {
+    match report["actions"].as_array() {
+        Some(actions) if actions.iter().any(|action| action.as_str() == Some(engine::ACTION)) => None,
+        Some(_) => Some("unsupported"),
+        None => Some("no_report"),
+    }
+}
+
 /// Reserve SQLite's writer before reading role and rule state. A deferred read
 /// snapshot cannot be promoted if a separate Gateway process commits meanwhile.
 pub(super) async fn admission_transaction() -> laravel::Result<laravel::db::AnyTransaction<'static>>
@@ -694,8 +719,9 @@ pub(super) async fn admission_transaction() -> laravel::Result<laravel::db::AnyT
     Ok(tx)
 }
 
-/// StoreFirewallRuleAction::execute for allow and deny, in one transaction under the process's writer: the Linux check, deny's protected-port refusal,
-/// allow's protected-access skip, the rule identity, the rule saved as `provisioning`, the Operation with its bound run and step.
+/// StoreFirewallRuleAction::execute for allow and deny, in one transaction under the process's writer: the Linux check, the executor
+/// refusal, deny's protected-port refusal, allow's protected-access skip, the rule identity, the rule saved as `provisioning`, the
+/// Operation with its bound run and step.
 pub async fn store_rule(
     prelude: &Prelude,
     data: &Allow,
@@ -706,8 +732,12 @@ pub async fn store_rule(
     let caller = prelude.consumer;
     let keyed = prelude.keyed.as_ref();
     let action = kind.action();
-    // The route is a Node read outside the transaction (EngineKinds::routes); the run is recorded only on the engine path.
-    let routed = node.platform != "linux" || engine::routed(node.id, kind.name()).await;
+    // The executor's report is a bus read, kept outside the transaction; it answers only after the Linux check.
+    let refusal = if node.platform == "linux" {
+        executor_refusal(node.id).await
+    } else {
+        None
+    };
     let _writer = WRITER.lock().await;
     let mut tx = admission_transaction().await?;
     if node.platform != "linux" {
@@ -721,6 +751,10 @@ pub async fn store_rule(
             ),
             None,
         ));
+    }
+    if let Some(answer) = refusal {
+        tx.rollback().await?;
+        return Ok((answer, None));
     }
     let lock_key = format!("node_firewall:{}", node.id);
     let busy = || {
@@ -883,17 +917,10 @@ pub async fn store_rule(
             .await?
             .ok_or_else(|| laravel::abort_with(500, "firewall rule insert returned no id"))?,
     };
-    let mut input = json!({"rule_id": rule_id, "label": label, "action": action, "source": data.source, "protocol": data.protocol,
+    let input = json!({"rule_id": rule_id, "label": label, "action": action, "source": data.source, "protocol": data.protocol,
         "port": data.port, "node_id": node.id, "caller_node_id": caller,
         "firewall": {"rule": {"node_id": node.id, "action": action, "port": data.port, "protocol": data.protocol, "source": data.source,
             "comment": comment(label.as_deref()), "retain": false}, "ensure": "present"}});
-    let workflow = match crate::firewall_swamp::plan(&mut tx, routed, node.id, &mut input).await? {
-        Ok(workflow) => workflow,
-        Err(answer) => {
-            tx.rollback().await?;
-            return Ok((answer, None));
-        }
-    };
     let id = match create_operation(&mut tx, kind, node.id, &lock_key, &input, keyed, request_id)
         .await?
     {
@@ -907,7 +934,7 @@ pub async fn store_rule(
             return Ok((answer, None));
         }
     };
-    crate::firewall_swamp::start(&mut tx, id, node.id, workflow).await?;
+    engine::record_start(&mut tx, id, node.id).await?;
     let body = operation_data(&mut tx, id, false).await?;
     tx.commit().await?;
     Ok((
@@ -916,7 +943,7 @@ pub async fn store_rule(
             json!({"data": body, "meta": {"request_id": request_id}}),
             None,
         ),
-        routed.then_some(id),
+        Some(id),
     ))
 }
 
@@ -1147,5 +1174,19 @@ mod fingerprint_tests {
             super::fingerprint(2, b"not json"),
             "84cc7e1f084ceecfb6592109566282edc14fc45ecd762b2099364aa9aba0a348"
         );
+    }
+
+    #[test]
+    fn the_executor_refusal_names_its_reason() {
+        for (report, reason) in [
+            (json!(null), Some("no_report")),
+            (json!({}), Some("no_report")),
+            (json!({"actions": "ufw.ensure_rule"}), Some("no_report")),
+            (json!({"actions": []}), Some("unsupported")),
+            (json!({"actions": ["proof.noop", "ufw.rule.list"]}), Some("unsupported")),
+            (json!({"actions": [7, "ufw.ensure_rule"]}), None),
+        ] {
+            assert_eq!(super::refusal_reason(&report), reason, "{report}");
+        }
     }
 }

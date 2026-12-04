@@ -14,7 +14,7 @@ use crate::{
             native_destroy,
         },
     },
-    firewall_swamp,
+    swamp_start,
     public_http::{
         accepted_operation, operation_fingerprint_preserving_fractions, replay_operation_answer,
         required_idempotency_key,
@@ -823,7 +823,7 @@ async fn build_fresh_destroy(
     }]);
 
     let withdrawal = route::capture_withdrawal(tx, &all_route_ids, prepared).await?;
-    let ssh_execution = match firewall_swamp::ssh_input(tx, row.node_id).await? {
+    let ssh_execution = match swamp_start::ssh_input(tx, row.node_id).await? {
         Ok(ssh) => ssh,
         Err(answer) => return Ok(Err(answer)),
     };

@@ -28,8 +28,6 @@ spikes/**                                        skip
 # Standalone proof prerequisites are listed in apps/gateway-rust/swamp/README.md.
 apps/gateway-rust/**                              skip
 apps/gateway-rust/src/**                          none: no fleet command case mapped; Rust tests still run
-# firewall:deny runs the paired PHP/Rust Reverb proof.
-apps/gateway-rust/swamp/broadcast-parity/**        firewall:deny
 apps/gateway-rust/src/firewall*.rs                firewall:allow firewall:deny firewall:list firewall:remove
 apps/gateway-rust/src/route*.rs                   route:create route:update route:destroy
 apps/gateway-rust/src/families/core_ops/route*.rs   route:create route:update route:destroy
@@ -53,12 +51,12 @@ apps/gateway-rust/swamp/release/**                 skip
 swamp/**                                         none: no case yet
 
 # The firewall commands. Shared code lists every command that uses it.
-swamp/workflows/workflow-operation-firewall-direct.yaml    firewall:allow firewall:deny firewall:remove
 swamp/extensions/behaviors/operations/firewall/**          firewall:allow firewall:deny firewall:remove
 swamp/ansible/tasks/firewall*.yml                          firewall:allow firewall:deny firewall:remove
 swamp/proof/firewall/allow.cases.yaml                      firewall:allow
 swamp/proof/firewall/deny.cases.yaml                       firewall:deny
 swamp/proof/firewall/list.cases.yaml                       firewall:list
+swamp/proof/firewall/remove.cases.yaml                     firewall:remove
 # The Gateway and CLI code of the firewall commands. The cases of the other commands read firewall:list (`record`).
 apps/cli/app/Commands/Firewall/**                          firewall:allow firewall:deny firewall:list firewall:remove
 apps/cli/app/Support/CommandVocabulary/firewall.php        firewall:allow firewall:deny firewall:list firewall:remove
@@ -404,9 +402,8 @@ swamp/proof/runner/**                            none: shared code; a proof runs
 swamp/proof/runner/tests/**                      skip
 tools/swamp-proof-guest/**                       none: shared code; a proof runs only when a command's own code or cases change
 
-# The firewall extension's tests and fixture prove nothing by themselves.
+# The firewall extension's tests prove nothing by themselves.
 swamp/extensions/behaviors/operations/firewall/*_test.ts   skip
-swamp/extensions/behaviors/operations/firewall/native_fixture.ts  skip
 
 # Documentation, charts and case descriptions need no proof, also inside the directories above. This block comes last so that it wins.
 **/*.md                                          skip

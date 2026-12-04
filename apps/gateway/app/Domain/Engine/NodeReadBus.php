@@ -16,12 +16,12 @@ use RuntimeException;
 interface NodeReadBus
 {
     /**
-     * The actions and features the Node's executor last reported; both empty when none is fresh or the bus does not answer by
+     * The actions and features the Node's executor last reported; null when none is fresh or the bus does not answer by
      * `$deadline`.
      *
-     * @return array{actions: list<string>, features: list<string>}
+     * @return array{actions: list<string>, features: list<string>}|null
      */
-    public function capabilities(int $node, float $deadline): array;
+    public function capabilities(int $node, float $deadline): ?array;
 
     /**
      * The optional inputs the Node's executor last reported (its `features`); null when no report is readable by `$deadline`: the

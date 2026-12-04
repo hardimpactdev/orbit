@@ -453,7 +453,7 @@ pub(crate) async fn commit(
         .bind(replay.as_ref().map(|value| value.fingerprint.as_str()))
         .bind(&now).bind(&now).insert_returning_id().await?
         .ok_or_else(|| std::io::Error::other("no database operation id"))?;
-    crate::firewall_swamp::start(&mut tx, operation, node, Some(input.workflow())).await?;
+    crate::swamp_start::start(&mut tx, operation, node, Some(input.workflow())).await?;
     if crate::broadcast_stage::enabled() {
         tx.query("update operations set state=json_set(state,'$.swamp_start.broadcast','rust') where id=?")
             .bind(operation).statement().await?;
@@ -543,7 +543,7 @@ async fn query_intent(
                 json!({"container":container,"user":user,"database":database}),
             )
         } else {
-            if !crate::firewall_swamp::valid_identity(
+            if !crate::swamp_start::valid_identity(
                 std::env::var("ORBIT_SWAMP_SSH_PUBLIC_KEY")
                     .unwrap_or_default()
                     .trim(),

@@ -5,13 +5,15 @@
 //!    whose replay answers the original Operation even after its rule record is gone.
 //! 2. RemoveFirewallRuleRequest after TrimStrings and ConvertEmptyStringsToNull: `port` required, `source` and `protocol`
 //!    (`tcp`, `udp` or `any`) optional, then StoreFirewallRuleRequest's source and port normalizers (422 `validation.failed`).
-//! 3. FirewallRulesController::destroy: the Node's recorded rules on the port, narrowed by source and protocol when given,
+//! 3. The Linux check (422 `firewall.platform_unsupported`), then the Node's executor (409 `firewall.executor_unavailable`,
+//!    `details.reason` `no_report` or `unsupported`; crate::firewall::executor_refusal), before any rule is read: a Node
+//!    that cannot take the order refuses every removal alike, records nothing and leaves its rules active.
+//! 4. FirewallRulesController::destroy: the Node's recorded rules on the port, narrowed by source and protocol when given,
 //!    ordered by protocol then source; none is 404 `firewall.rule_not_found`, several is 409 `firewall.rule_ambiguous` with
 //!    `details.matches`.
-//! 4. RemoveFirewallRuleAction: the Linux check (422 `firewall.platform_unsupported`), then in one transaction the queued
-//!    Operation under the Node's firewall lock (409 `operation.target_busy`) with the full intent (`ensure: absent`,
-//!    FirewallMutationInput's `retain`), the rule marked `removing`, and the bound run with step `ensure-0`; after the
-//!    commit the start event, then the 202.
+//! 5. RemoveFirewallRuleAction in one transaction: the queued Operation under the Node's firewall lock (409
+//!    `operation.target_busy`) with the full intent (`ensure: absent`, the per-protocol `retain`), the rule marked
+//!    `removing`, and the bound run with step `ensure-0`; after the commit the start event, then the 202.
 //!
 //! The engine's terminal projection for this kind (crate::engine) deletes the record on success.
 
@@ -97,8 +99,21 @@ async fn admit(
         }
     };
     let target = &prelude.target;
-    // The route is a Node read outside the transaction (EngineKinds::routes); the run is recorded only on the engine path.
-    let routed = target.platform == "linux" && engine::routed(target.id, Kind::Remove.name()).await;
+    if target.platform != "linux" {
+        return Ok((
+            error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "firewall.platform_unsupported",
+                "Firewall rules require a Linux node.",
+                json!({"step": "platform"}),
+            ),
+            None,
+        ));
+    }
+    // The executor's report is a bus read, kept outside the transaction and before the Node's rules are read.
+    if let Some(answer) = firewall::executor_refusal(target.id).await {
+        return Ok((answer, None));
+    }
     let _writer = WRITER.lock().await;
     let mut tx = firewall::admission_transaction().await?;
     let rows = tx
@@ -122,18 +137,6 @@ async fn admit(
             return Ok((answer, None));
         }
     };
-    if target.platform != "linux" {
-        tx.rollback().await?;
-        return Ok((
-            error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "firewall.platform_unsupported",
-                "Firewall rules require a Linux node.",
-                json!({"step": "platform"}),
-            ),
-            None,
-        ));
-    }
     let retain = match retained(&mut tx, target.id, &rule).await {
         Ok(retain) => retain,
         Err(answer) => {
@@ -141,15 +144,7 @@ async fn admit(
             return Ok((answer, None));
         }
     };
-    let mut input = intent(&rule, target.id, prelude.consumer, retain);
-    let workflow = match crate::firewall_swamp::plan(&mut tx, routed, target.id, &mut input).await?
-    {
-        Ok(workflow) => workflow,
-        Err(answer) => {
-            tx.rollback().await?;
-            return Ok((answer, None));
-        }
-    };
+    let input = intent(&rule, target.id, prelude.consumer, retain);
     let lock_key = format!("node_firewall:{}", target.id);
     let id = match firewall::create_operation(
         &mut tx,
@@ -185,7 +180,7 @@ async fn admit(
         .bind(rule.id)
         .statement()
         .await?;
-    crate::firewall_swamp::start(&mut tx, id, target.id, workflow).await?;
+    engine::record_start(&mut tx, id, target.id).await?;
     let body = firewall::operation_data(&mut tx, id, false).await?;
     tx.commit().await?;
     Ok((
@@ -194,7 +189,7 @@ async fn admit(
             json!({"data": body, "meta": {"request_id": request_id}}),
             None,
         ),
-        routed.then_some(id),
+        Some(id),
     ))
 }
 
@@ -246,8 +241,7 @@ fn retains(rule: &RuleRow, desired: &[crate::firewall_desired::DesiredRule]) -> 
     }
 }
 
-/// The Operation's input as RemoveFirewallRuleAction records it (without PHP's Swamp `firewall.ssh`, which the engine
-/// does not read).
+/// The Operation's input as RemoveFirewallRuleAction records it.
 fn intent(rule: &RuleRow, node: i64, caller: i64, retained: RetainedProtocols) -> Value {
     let (protocol, retain) = retained.removal(&rule.protocol);
     json!({"rule_id": rule.id, "node_id": node, "label": rule.label, "action": rule.action, "source": rule.source,

@@ -12,7 +12,7 @@ use crate::{
     credential_admission::{self, Operation, Replay, Request},
     engine, firewall,
     firewall_ingress::PhpIngress,
-    firewall_notices, firewall_swamp,
+    firewall_notices, swamp_start,
     public_http::{CommandAudit, PublicInput},
 };
 use laravel::axum::{
@@ -515,8 +515,7 @@ pub(crate) async fn commit(
         if !super::create::valid_slug(&name) {
             return Ok(unavailable());
         }
-        let mut ssh = json!({});
-        if let Err(answer) = firewall_swamp::plan(&mut tx, false, node, &mut ssh).await? {
+        if let Err(answer) = swamp_start::ssh_input(&mut tx, node).await? {
             return Ok(answer);
         }
         public = json!({"server_id":target.server,"container":format!("orbit-process-{process}-{name}"),"index":index});
@@ -548,7 +547,7 @@ pub(crate) async fn commit(
         .ok_or_else(|| std::io::Error::other("no database update Operation"))?;
     firewall_notices::operation(&mut tx, operation, true, true).await?;
     if index.is_some() {
-        firewall_swamp::start(
+        swamp_start::start(
             &mut tx,
             operation,
             node,

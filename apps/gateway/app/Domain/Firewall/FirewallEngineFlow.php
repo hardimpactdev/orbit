@@ -4,9 +4,13 @@ declare(strict_types=1);
 
 namespace App\Domain\Firewall;
 
+use App\Domain\Engine\Engine;
 use App\Domain\Engine\EngineDefinition;
 use App\Domain\Engine\EngineRun;
+use App\Domain\Engine\NodeReadBus;
 use App\Domain\Engine\StepSpec;
+use App\Domain\Operations\OperationStore;
+use App\Domain\Shared\ResourceOperationException;
 use App\Models\Operation;
 use App\Support\ValidatedData;
 use LogicException;
@@ -27,6 +31,35 @@ final readonly class FirewallEngineFlow implements EngineDefinition
     ];
 
     public function __construct(private FirewallIntentProjection $projection) {}
+
+    public static function owns(Operation $operation): bool
+    {
+        return isset(self::Binding[$operation->kind]) && Engine::owns($operation);
+    }
+
+    public function requireExecutor(int $node): void
+    {
+        $report = app(NodeReadBus::class)->capabilities($node, hrtime(true) / 1e9 + 2);
+        if (! in_array('ufw.ensure_rule', $report['actions'] ?? [], true)) {
+            throw new ResourceOperationException('firewall.executor_unavailable', 'The Node\'s executor cannot apply firewall rules.',
+                409, details: ['reason' => $report === null ? 'no_report' : 'unsupported']);
+        }
+    }
+
+    /** @param array<string, mixed> $input */
+    public function start(string $kind, int $node, array $input, ?string $requestId): Operation
+    {
+        $store = app(OperationStore::class);
+        $operation = $store->create($kind, 'node_firewall', $node, $node, $input, 'operator', $requestId,
+            lockKey: OperationStore::lockKey('node_firewall', $node));
+        if ($operation->wasRecentlyCreated) {
+            app(Engine::class)->start($operation, static fn () => $store->change($operation, [
+                'dispatched_at' => now(), 'state' => [...($operation->state ?? []), 'swamp_run_id' => EngineRun::runIdOf($operation->id)],
+            ]));
+        }
+
+        return $operation;
+    }
 
     public function steps(Operation $operation): array
     {

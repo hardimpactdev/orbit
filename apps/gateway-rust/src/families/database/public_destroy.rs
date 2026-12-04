@@ -24,7 +24,7 @@ use crate::{
     credential_admission::{self, Operation, Replay, Request},
     engine, firewall,
     firewall_ingress::PhpIngress,
-    firewall_notices, firewall_swamp,
+    firewall_notices, swamp_start,
     public_http::{CommandAudit, PublicInput},
 };
 
@@ -246,8 +246,7 @@ async fn managed_plan(
         .select_one_as::<Host>()
         .await?
         .ok_or_else(|| std::io::Error::other("database server disappeared during removal"))?;
-    let mut ssh = json!({});
-    if let Err(answer) = firewall_swamp::plan(tx, false, host.node, &mut ssh).await? {
+    if let Err(answer) = swamp_start::ssh_input(tx, host.node).await? {
         return Ok(Err(answer));
     }
     let databases = match database_names(
@@ -388,7 +387,7 @@ async fn native_operation(
         .insert_returning_id()
         .await?
         .ok_or_else(|| std::io::Error::other("no database removal Operation"))?;
-    firewall_swamp::start(tx, operation, node, Some("operation-database-destroy")).await?;
+    swamp_start::start(tx, operation, node, Some("operation-database-destroy")).await?;
     firewall_notices::operation(tx, operation, true, true).await?;
     Ok(operation)
 }

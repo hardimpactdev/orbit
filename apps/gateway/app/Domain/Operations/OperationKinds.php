@@ -25,6 +25,9 @@ final readonly class OperationKinds
         self::ConnLaunch => ['executor' => 'gateway'],
         'executor.proof' => ['executor' => 'gateway'],
         'executor.power_proof' => ['executor' => 'gateway'],
+        'firewall.allow' => ['executor' => 'gateway'],
+        'firewall.deny' => ['executor' => 'gateway'],
+        'firewall.remove' => ['executor' => 'gateway'],
         'instance.fleet' => ['executor' => 'gateway'],
         'instance.finalize' => ['executor' => 'gateway'],
     ];

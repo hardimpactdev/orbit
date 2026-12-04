@@ -480,7 +480,7 @@ pub(crate) async fn commit(
         .bind(identity.as_ref().map(|v| v.key.as_str())).bind(identity.as_ref().map(|v| v.fingerprint.as_str()))
         .bind(lock).bind(&now).bind(&now).insert_returning_id().await?
         .ok_or_else(|| std::io::Error::other("no operation id"))?;
-    crate::firewall_swamp::start(
+    crate::swamp_start::start(
         &mut tx,
         operation,
         node,

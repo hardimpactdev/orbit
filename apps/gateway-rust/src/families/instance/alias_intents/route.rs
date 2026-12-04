@@ -965,7 +965,7 @@ async fn load_node_meta(tx: &mut AnyTransaction<'_>, node_id: i64) -> laravel::R
 }
 
 async fn node_ssh(tx: &mut AnyTransaction<'_>, node_id: i64) -> laravel::Result<Ssh> {
-    let raw = crate::firewall_swamp::ssh_input(tx, node_id)
+    let raw = crate::swamp_start::ssh_input(tx, node_id)
         .await?
         .map_err(|_| crate::route_engine::invalid("swamp.ssh_target_unavailable"))?;
     Ok(serde_json::from_value(raw)?)

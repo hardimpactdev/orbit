@@ -88,7 +88,7 @@ class GatewayTestsPolicyTest(unittest.TestCase):
             self.assertLess(JOB.index(f'composer install --working-dir=apps/{project} '), build)
         self.assertLess(build, JOB.index('vendor/bin/pest '))
 
-    def test_worker_memory_is_inherited_and_firewall_imports_are_warm_before_pest(self):
+    def test_worker_memory_is_inherited_and_route_imports_are_warm_before_pest(self):
         self.assertIn('echo \'memory_limit=1G\' > "$RUNNER_TEMP/gateway-tests-php/memory.ini"', JOB)
         self.assertIn('PHP_INI_SCAN_DIR=${PHP_INI_SCAN_DIR:-}:$RUNNER_TEMP/gateway-tests-php', JOB)
         self.assertIn('>> "$GITHUB_ENV"', JOB)
@@ -96,7 +96,7 @@ class GatewayTestsPolicyTest(unittest.TestCase):
         self.assertNotIn('denoland/setup-deno@', JOB)
         self.assertIn('echo "DENO_DIR=$RUNNER_TEMP/gateway-tests-deno" >> "$GITHUB_ENV"', JOB)
         self.assertIn('path: ${{ env.DENO_DIR }}', JOB)
-        warm = 'deno cache --no-lock extensions/behaviors/operations/firewall/firewall_test.ts'
+        warm = 'deno cache --no-lock apps/gateway/tests/Support/RouteDestroyExpressions.ts'
         self.assertLess(JOB.index(warm), JOB.index('vendor/bin/pest '))
         # Keep the CLI fixture and default suite present; the job must not replace them with mocks.
         self.assertTrue((ROOT / 'apps/cli/tests/Fixtures/Console/command-consent.php').is_file())

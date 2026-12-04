@@ -531,13 +531,13 @@ async fn firewall_activity_stages_both_snapshots_for_php_without_direct_broadcas
 }
 
 #[tokio::test]
-async fn firewall_capability_lookup_timeout_admits_swamp_work() {
-    assert_firewall_capability_failure_admits_swamp(true).await;
+async fn firewall_capability_lookup_timeout_refuses_without_recording() {
+    assert_firewall_capability_failure_refuses(true).await;
 }
 
 #[tokio::test]
-async fn firewall_capability_lookup_disconnect_admits_swamp_work() {
-    assert_firewall_capability_failure_admits_swamp(false).await;
+async fn firewall_capability_lookup_disconnect_refuses_without_recording() {
+    assert_firewall_capability_failure_refuses(false).await;
 }
 
 async fn prepare_firewall_admission(gateway: &mut Gateway) {
@@ -583,8 +583,10 @@ async fn prepare_firewall_admission(gateway: &mut Gateway) {
     .unwrap();
 }
 
-async fn assert_firewall_capability_failure_admits_swamp(timeout: bool) {
-    let mut gateway = Gateway::start_configured(false, "firewall.allow").await;
+/// A capability lookup that times out or fails authorizes nothing: 409 `firewall.executor_unavailable` with reason `no_report`,
+/// no rule, no Operation, no start, and one failed Activity row.
+async fn assert_firewall_capability_failure_refuses(timeout: bool) {
+    let mut gateway = Gateway::start_configured(false, "").await;
     prepare_firewall_admission(&mut gateway).await;
 
     // The public listener looks up NATS capabilities through its private worker.
@@ -616,20 +618,22 @@ async fn assert_firewall_capability_failure_admits_swamp(timeout: bool) {
     .unwrap();
     report.await.unwrap();
     worker.abort();
-    assert!(response.starts_with("HTTP/1.1 202 "), "{response}");
+    assert!(response.starts_with("HTTP/1.1 409 "), "{response}");
+    let body: Value = serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(body["error"]["code"], "firewall.executor_unavailable");
+    assert_eq!(body["error"]["details"], json!({"reason": "no_report"}));
 
-    let (kind, workflow, target): (String, String, String) = sqlx::query_as(
-        "SELECT kind, json_extract(state, '$.swamp_start.workflow'), json_extract(input, '$.firewall.ssh.target.host')
-         FROM operations JOIN rust_firewall_starts ON operations.id = rust_firewall_starts.operation_id",
+    let recorded: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM operations), (SELECT count(*) FROM firewall_rules),
+                (SELECT count(*) FROM rust_firewall_starts), (SELECT count(*) FROM operation_engine_steps)",
     )
     .fetch_one(&mut gateway.db)
     .await
     .unwrap();
-    assert_eq!(kind, "firewall.allow");
-    assert_eq!(workflow, "operation-firewall-direct");
-    assert_eq!(target, "127.0.0.1");
-    let activity: Vec<(String, String)> = sqlx::query_as(
-        "SELECT type, json_extract(notice, '$.status') FROM rust_firewall_notices WHERE type LIKE 'activity.%' ORDER BY id",
+    assert_eq!(recorded, (0, 0, 0, 0));
+    let activity: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT type, json_extract(notice, '$.status'), json_extract(notice, '$.error_code')
+         FROM rust_firewall_notices WHERE type LIKE 'activity.%' ORDER BY id",
     )
     .fetch_all(&mut gateway.db)
     .await
@@ -637,32 +641,46 @@ async fn assert_firewall_capability_failure_admits_swamp(timeout: bool) {
     assert_eq!(
         activity,
         [
-            ("activity.created".into(), "running".into()),
-            ("activity.updated".into(), "succeeded".into())
+            ("activity.created".into(), "running".into(), None),
+            (
+                "activity.updated".into(),
+                "failed".into(),
+                Some("firewall.executor_unavailable".into())
+            )
         ],
     );
 }
 
 #[tokio::test]
 async fn firewall_remove_targets_unowned_udp_when_executor_reports_capability() {
-    assert_firewall_remove_admission(true, "tcp").await;
+    assert_firewall_remove_admission(Report::Capable, "tcp").await;
 }
 
 #[tokio::test]
-async fn firewall_remove_targets_unowned_udp_on_swamp_after_capability_timeout() {
-    assert_firewall_remove_admission(false, "tcp").await;
+async fn firewall_remove_targets_both_unowned_protocols() {
+    assert_firewall_remove_admission(Report::Capable, "neither").await;
 }
 
 #[tokio::test]
-async fn firewall_remove_targets_both_unowned_protocols_on_executor_and_swamp() {
-    tokio::join!(
-        assert_firewall_remove_admission(true, "neither"),
-        assert_firewall_remove_admission(false, "neither"),
-    );
+async fn firewall_remove_refuses_after_capability_timeout_and_keeps_the_rule() {
+    assert_firewall_remove_admission(Report::Silent, "tcp").await;
 }
 
-async fn assert_firewall_remove_admission(executor: bool, ownership: &str) {
-    let mut gateway = Gateway::start_configured(false, "firewall.remove").await;
+#[tokio::test]
+async fn firewall_remove_refuses_a_report_without_the_primitive_and_keeps_the_rule() {
+    assert_firewall_remove_admission(Report::Unsupported, "neither").await;
+}
+
+/// What the Node's executor answers to the capability lookup.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Report {
+    Capable,
+    Unsupported,
+    Silent,
+}
+
+async fn assert_firewall_remove_admission(report: Report, ownership: &str) {
+    let mut gateway = Gateway::start_configured(false, "").await;
     prepare_firewall_admission(&mut gateway).await;
     sqlx::raw_sql(
         "INSERT INTO firewall_rules (id, node_id, action, source, protocol, port, status)
@@ -684,7 +702,7 @@ async fn assert_firewall_remove_admission(executor: bool, ownership: &str) {
     }
 
     let worker = UnixListener::bind(gateway.dir.path().join("evidence.sock")).unwrap();
-    let (observed, report) = tokio::sync::oneshot::channel();
+    let (observed, reported) = tokio::sync::oneshot::channel();
     let worker = tokio::spawn(async move {
         let (mut stream, _) = worker.accept().await.unwrap();
         let mut bytes = vec![];
@@ -692,8 +710,13 @@ async fn assert_firewall_remove_admission(executor: bool, ownership: &str) {
             assert_ne!(stream.read_buf(&mut bytes).await.unwrap(), 0);
         }
         observed.send(()).unwrap();
-        if !executor {
-            std::future::pending::<()>().await;
+        match report {
+            Report::Silent => std::future::pending::<()>().await,
+            Report::Unsupported => {
+                respond_to_firewall_engine(&mut stream, br#"{"actions":["proof.noop"]}"#).await;
+                return;
+            }
+            Report::Capable => {}
         }
         respond_to_firewall_engine(&mut stream, br#"{"actions":["ufw.ensure_rule"]}"#).await;
         let (mut stream, _) = worker.accept().await.unwrap();
@@ -714,16 +737,32 @@ async fn assert_firewall_remove_admission(executor: bool, ownership: &str) {
     .await
     .unwrap()
     .unwrap();
-    assert!(response.starts_with("HTTP/1.1 202 "), "{response}");
-    report.await.unwrap();
-    if executor {
+    reported.await.unwrap();
+    if report == Report::Silent {
+        worker.abort();
+    } else {
         tokio::time::timeout(Duration::from_secs(3), worker)
             .await
             .unwrap()
             .unwrap();
-    } else {
-        worker.abort();
     }
+
+    if report != Report::Capable {
+        assert!(response.starts_with("HTTP/1.1 409 "), "{response}");
+        let body: Value = serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["error"]["code"], "firewall.executor_unavailable");
+        let reason = if report == Report::Silent { "no_report" } else { "unsupported" };
+        assert_eq!(body["error"]["details"], json!({"reason": reason}));
+        let (operations, status): (i64, String) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM operations), (SELECT status FROM firewall_rules WHERE id = 9)",
+        )
+        .fetch_one(&mut gateway.db)
+        .await
+        .unwrap();
+        assert_eq!((operations, status.as_str()), (0, "active"));
+        return;
+    }
+    assert!(response.starts_with("HTTP/1.1 202 "), "{response}");
 
     let (input, state, status, rule_protocol): (String, String, String, String) = sqlx::query_as(
         "SELECT input, state, firewall_rules.status, firewall_rules.protocol
@@ -739,35 +778,24 @@ async fn assert_firewall_remove_admission(executor: bool, ownership: &str) {
         serde_json::from_str(include_str!("fixtures/firewall-remove-rollback.json")).unwrap();
     let mut expected = fixture[ownership]["intent"].clone();
     expected["rule"]["node_id"] = json!(1);
-    let mut firewall = input["firewall"].clone();
-    let ssh = firewall.as_object_mut().unwrap().remove("ssh");
-    assert_eq!(firewall, expected);
+    assert_eq!(input["firewall"], expected);
     assert_eq!(input["protocol"], "any");
     assert_eq!(status, "removing");
     assert_eq!(rule_protocol, "any");
-    if executor {
-        assert!(ssh.is_none());
-        assert_eq!(state["engine"]["owner"], "rust");
-        let (action, status): (String, String) = sqlx::query_as(
-            "SELECT action, status FROM operation_engine_steps WHERE operation_id = 1 AND name = 'ensure-0'",
-        )
+    assert_eq!(state["engine"]["owner"], "rust");
+    let (action, status): (String, String) = sqlx::query_as(
+        "SELECT action, status FROM operation_engine_steps WHERE operation_id = 1 AND name = 'ensure-0'",
+    )
+    .fetch_one(&mut gateway.db)
+    .await
+    .unwrap();
+    assert_eq!(action, "ufw.ensure_rule");
+    assert_eq!(status, "pending");
+    let starts: i64 = sqlx::query_scalar("SELECT count(*) FROM rust_firewall_starts")
         .fetch_one(&mut gateway.db)
         .await
         .unwrap();
-        assert_eq!(action, "ufw.ensure_rule");
-        assert_eq!(status, "pending");
-    } else {
-        assert_eq!(ssh.unwrap()["target"]["host"], "127.0.0.1");
-        assert_eq!(
-            state["swamp_start"]["workflow"],
-            "operation-firewall-direct"
-        );
-        let operation: i64 = sqlx::query_scalar("SELECT operation_id FROM rust_firewall_starts")
-            .fetch_one(&mut gateway.db)
-            .await
-            .unwrap();
-        assert_eq!(operation, 1);
-    }
+    assert_eq!(starts, 0);
 }
 
 async fn respond_to_firewall_engine(stream: &mut UnixStream, body: &[u8]) {
