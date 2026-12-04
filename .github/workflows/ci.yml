@@ -957,7 +957,7 @@ jobs:
     if: always() && github.ref != 'refs/heads/main'
     needs: [ci-policy, php, gateway-static, gateway-tests, gateway-real-clients, cli, cli-static, cli-tests, sdk-static, sdk-tests, docs, api-reference, web, agent, proof, gateway-release, changes, swamp, fixtures, self-hosted-fixtures]
     runs-on: ubuntu-26.04
-    # A selected proof may queue for its runner before its own 275 minutes start: wait up to the GitHub-hosted maximum.
+    # A selected proof may queue 70 minutes for its runner, then gets its own 275 minutes: within the hosted 360 maximum.
     timeout-minutes: ${{ vars.ORBIT_PROOF_ENABLED == 'true' && github.event_name == 'pull_request' && needs.changes.outputs.proof_run == 'true' && 360 || 2 }}
     permissions:
       contents: read

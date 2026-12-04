@@ -41,11 +41,22 @@ def validate(needs):
     if selected['proof-run'] and os.environ['FORK_PROOF'] != 'true':
         pending['CI proof'] = 'proof-run'
     needs['proof-run'] = {'result': 'skipped'}
-    # A proof may queue for an orbit-proof runner before its own 275-minute budget starts. Wait for it while it is
-    # queued, up to this job's limit (360 minutes, the GitHub-hosted maximum), and give it its full budget once it runs.
-    deadline = time.monotonic() + 355 * 60
+    # A proof may queue for an orbit-proof runner before its own 275-minute budget starts. Required may run for
+    # 360 minutes (the GitHub-hosted maximum), so a proof may queue for up to 70 minutes: 70 + 275 + 5 minutes of
+    # reporting, plus polling lag, fits that limit. Once it runs it always gets its full budget.
+    queue_deadline = time.monotonic() + 70 * 60
     proof_deadline = None
+    proof_state = 'not listed'
     eligibility_deadline = time.monotonic() + 60
+
+    def timed_out(now):
+        if proof_deadline is not None:
+            return 'CI proof exceeded its 275-minute budget' if now >= proof_deadline else None
+        if now >= queue_deadline:
+            state = proof_state if 'CI proof' in pending else 'not listed'
+            return f'Timed out waiting for required jobs: {list(pending)} (CI proof: {state})'
+        return None
+
     while pending:
         try:
             pages = json.loads(subprocess.check_output([
@@ -53,9 +64,10 @@ def validate(needs):
                 f"repos/{os.environ['GH_REPO']}/actions/runs/{os.environ['CI_RUN_ID']}/jobs?filter=all&per_page=100",
             ], timeout=65))
         except (subprocess.SubprocessError, ValueError) as error:
-            # A GitHub 502 or a slow page says nothing about the proof. Ask again within the same deadline.
-            if time.monotonic() >= deadline:
-                sys.exit(f'Timed out waiting for required jobs: {list(pending)}; last API error: {error}')
+            # A GitHub 502 or a slow page says nothing about the proof. Ask again within the same active deadline.
+            failure = timed_out(time.monotonic())
+            if failure:
+                sys.exit(f'{failure}; last API error: {error}')
             print(f'GitHub API error, retrying: {error}', flush=True)
             time.sleep(15)
             continue
@@ -68,6 +80,8 @@ def validate(needs):
                 latest[name] = job
         eligibility = latest.get('CI proof eligibility')
         proof = latest.get('CI proof')
+        if proof:
+            proof_state = proof['status']
         if eligibility and eligibility['status'] == 'completed' and eligibility['conclusion'] != 'success':
             sys.exit(f"Proof eligibility failed: {eligibility['conclusion']}")
         if proof and proof['status'] == 'completed' and proof['conclusion'] == 'skipped':
@@ -99,11 +113,9 @@ def validate(needs):
             if 'CI proof' in pending and proof and proof['status'] == 'in_progress' and proof_deadline is None:
                 # The proof's own budget (275 minutes) runs from its start on a runner, plus reporting margin.
                 proof_deadline = now + 280 * 60
-            if proof_deadline is not None and now >= proof_deadline:
-                sys.exit('CI proof exceeded its 275-minute budget')
-            if now >= deadline:
-                state = proof['status'] if 'CI proof' in pending and proof else 'not listed'
-                sys.exit(f'Timed out waiting for required jobs: {list(pending)} (CI proof: {state})')
+            failure = timed_out(now)
+            if failure:
+                sys.exit(failure)
             print(f'Waiting for required jobs: {list(pending)}', flush=True)
             time.sleep(15)
     if selected['proof-run'] and os.environ['FORK_PROOF'] == 'true':

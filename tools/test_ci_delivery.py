@@ -315,8 +315,8 @@ class ProofGateTest(unittest.TestCase):
         self.assertEqual(github.call_count, 4)
 
     def test_required_waits_while_the_proof_is_queued_for_a_runner(self):
-        # Queued for 120 minutes, then a 200-minute run: past 275 minutes of Required, within the proof's own budget.
-        clock = iter([0, 0, 120 * 60, 121 * 60, 320 * 60])
+        # Queued for 69 minutes, then a 250-minute run: past 275 minutes of Required, within the proof's own budget.
+        clock = iter([0, 0, 69 * 60, 70 * 60, 320 * 60])
         with patch.object(delivery.time, 'monotonic', side_effect=lambda: next(clock)):
             error, github, _ = self.run_required(proof_required=True, snapshots=[
                 [self.proof_row('queued')], [self.proof_row('in_progress')],
@@ -330,10 +330,46 @@ class ProofGateTest(unittest.TestCase):
             error, _, _ = self.run_required(proof_required=True, snapshots=[
                 [self.proof_row('in_progress')], [self.proof_row('in_progress')]])
         self.assertEqual(error, 'CI proof exceeded its 275-minute budget')
-        clock = iter([0, 0, 355 * 60])
+        clock = iter([0, 0, 70 * 60])
         with patch.object(delivery.time, 'monotonic', side_effect=lambda: next(clock)):
             error, _, _ = self.run_required(proof_required=True, snapshots=[[self.proof_row('queued')]])
         self.assertEqual(error, "Timed out waiting for required jobs: ['CI proof'] (CI proof: queued)")
+
+    def test_a_proof_that_starts_within_the_queue_wait_always_gets_its_full_budget(self):
+        # Required may run 360 minutes. A proof still queued after 70 minutes fails then, with its state named,
+        # instead of starting late and being cut off by Required's own job limit (e.g. started at 85, done at 356).
+        clock = iter([0, 0, 1 * 60, 70 * 60])
+        with patch.object(delivery.time, 'monotonic', side_effect=lambda: next(clock)):
+            error, github, _ = self.run_required(proof_required=True, snapshots=[
+                [self.proof_row('queued')], [self.proof_row('queued')]])
+        self.assertEqual(error, "Timed out waiting for required jobs: ['CI proof'] (CI proof: queued)")
+        self.assertEqual(github.call_count, 2)
+        # Seen running at the first poll past the queue wait: it keeps all 275 minutes, and Required still ends
+        # before 360 minutes.
+        clock = iter([0, 0, 69 * 60, 70.5 * 60, 350 * 60])
+        with patch.object(delivery.time, 'monotonic', side_effect=lambda: next(clock)):
+            error, github, _ = self.run_required(proof_required=True, snapshots=[
+                [self.proof_row('queued')], [self.proof_row('in_progress')],
+                [self.proof_row('in_progress')], [self.proof_row('completed')]])
+        self.assertIsNone(error)
+        self.assertEqual(github.call_count, 4)
+
+    def test_api_retries_honour_the_active_deadline_and_report_the_last_error(self):
+        # A proof first seen running at minute 1 has its deadline at minute 281, also when the poll there fails.
+        bad_gateway = subprocess.CalledProcessError(1, ['gh', 'api'], b'gh: Server Error (HTTP 502)')
+        clock = iter([0, 0, 1 * 60, 281 * 60])
+        with patch.object(delivery.time, 'monotonic', side_effect=lambda: next(clock)):
+            error, github, _ = self.run_required(proof_required=True, snapshots=[
+                [self.proof_row('in_progress')], bad_gateway])
+        self.assertEqual(error, f'CI proof exceeded its 275-minute budget; last API error: {bad_gateway}')
+        self.assertEqual(github.call_count, 2)
+        # A queued proof: failed polls end at the queue wait, with the last known state and API error.
+        clock = iter([0, 0, 1 * 60, 70 * 60])
+        with patch.object(delivery.time, 'monotonic', side_effect=lambda: next(clock)):
+            error, _, _ = self.run_required(proof_required=True, snapshots=[
+                [self.proof_row('queued')], bad_gateway])
+        self.assertEqual(error, "Timed out waiting for required jobs: ['CI proof'] (CI proof: queued); "
+                                f'last API error: {bad_gateway}')
 
 
 class EvidenceTest(unittest.TestCase):
