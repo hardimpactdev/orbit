@@ -1,6 +1,7 @@
 //! Public Gateway release request validation and retained revision selection.
 
 use laravel::axum::http::StatusCode;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::release_layout::{Inventory, RollbackError, is_sha};
@@ -9,17 +10,20 @@ use crate::{
     public_http::strict_body,
 };
 
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum ReleaseRequest<'a> {
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum ReleaseRequest {
     Deploy { commit: String, reconcile: bool },
-    Rollback { release: &'a str },
+    Rollback { release: String },
 }
 
-impl<'a> ReleaseRequest<'a> {
-    pub(super) fn parse(release: Option<&'a str>, body: &[u8]) -> Result<Self, Answer> {
+impl ReleaseRequest {
+    pub(super) fn parse(release: Option<&str>, body: &[u8]) -> Result<Self, Answer> {
         if let Some(release) = release {
             strict_body(body, &[], true)?;
-            return Ok(Self::Rollback { release });
+            return Ok(Self::Rollback {
+                release: release.into(),
+            });
         }
 
         let fields = strict_body(body, &["commit", "reconcile"], false)?;
@@ -72,6 +76,20 @@ impl<'a> ReleaseRequest<'a> {
             commit: commit.unwrap_or_default().into(),
             reconcile: fields.get("reconcile").and_then(Value::as_bool) == Some(true),
         })
+    }
+
+    pub(crate) fn command(&self) -> &'static str {
+        match self {
+            Self::Deploy { .. } => "gateway:release:deploy",
+            Self::Rollback { .. } => "gateway:release:rollback",
+        }
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        match self {
+            Self::Deploy { commit, .. } => is_sha(commit),
+            Self::Rollback { release } => super::release_layout::is_id(release),
+        }
     }
 
     pub(super) fn revision<'b>(&'b self, inventory: &'b Inventory) -> Result<&'b str, Answer> {
@@ -224,7 +242,7 @@ mod tests {
         let refusal = request.previous(&inventory, &old).unwrap_err().1;
         assert_eq!(refusal["error"]["code"], "gateway.release_downgrade");
         let request = ReleaseRequest::Rollback {
-            release: &old[..12],
+            release: old[..12].into(),
         };
         let commit = request.revision(&inventory).unwrap();
         assert_eq!(request.previous(&inventory, commit).unwrap(), &live[..12]);

@@ -1,21 +1,21 @@
 use std::process::Stdio;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 use tokio::io::AsyncWriteExt as _;
 
 use super::release_layout::is_sha;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum ReleaseFact {
+pub(super) enum ReleaseFact {
     Delivery { commit: String, gateway: i64 },
     Listing { commit: String },
     Run { id: i64 },
 }
 
 impl ReleaseFact {
-    pub(crate) fn valid(&self) -> bool {
+    fn valid(&self) -> bool {
         match self {
             Self::Delivery { commit, gateway } => is_sha(commit) && *gateway > 0,
             Self::Listing { commit } => is_sha(commit),
@@ -23,7 +23,10 @@ impl ReleaseFact {
         }
     }
 
-    pub(crate) async fn read(self) -> Option<Value> {
+    pub(super) async fn read(self) -> Option<Value> {
+        if !self.valid() {
+            return None;
+        }
         let input = serde_json::to_string(&self).ok()?;
 
         let php = std::env::var_os("ORBIT_RUST_RELEASE_FACTS_PHP")?;
@@ -38,7 +41,11 @@ impl ReleaseFact {
             .spawn()
             .ok()?;
         child.stdin.take()?.write_all(input.as_bytes()).await.ok()?;
-        let output = child.wait_with_output().await.ok()?;
+        let output =
+            tokio::time::timeout(std::time::Duration::from_secs(8), child.wait_with_output())
+                .await
+                .ok()?
+                .ok()?;
         if !output.status.success() {
             return None;
         }

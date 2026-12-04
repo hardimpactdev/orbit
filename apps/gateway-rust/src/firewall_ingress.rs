@@ -87,7 +87,10 @@ fn configured_uid(variable: &str) -> io::Result<Option<u32>> {
 fn listener_rpc(request: &Request) -> bool {
     use axum::http::Method;
     match *request.method() {
-        Method::GET => request.uri().path() == "/engine/local-plans",
+        Method::GET => matches!(
+            request.uri().path(),
+            "/engine/local-plans" | "/engine/signer-fingerprint"
+        ),
         Method::POST => matches!(
             request.uri().path(),
             "/engine/bus" | "/engine/analytics-disable" | crate::credential_admission::PATH
@@ -531,6 +534,18 @@ mod tests {
         assert!(bind_private(&path).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn listener_may_read_the_workers_public_signer_fingerprint() {
+        let request = Request::get("/engine/signer-fingerprint")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(listener_rpc(&request));
+        let event = Request::post("/engine/event")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(!listener_rpc(&event));
     }
 
     #[test]

@@ -24,7 +24,7 @@ use crate::families::database::{
     server_create, user_create,
 };
 use crate::families::fleet::worker as fleet_worker;
-use crate::families::gateway::release_facts::ReleaseFact;
+use crate::families::gateway::{self, ReleaseRequest};
 use crate::families::node_tool::role_worker;
 use crate::families::tool::worker as tool_worker;
 use crate::route_publication::{
@@ -63,8 +63,11 @@ pub(crate) enum Operation {
     CaddyContributions {
         node: i64,
     },
-    GatewayReleaseFacts {
-        fact: ReleaseFact,
+    GatewayRelease {
+        input: ReleaseRequest,
+    },
+    FleetPeerDns {
+        node: i64,
     },
     NodeWorkWaits {
         nodes: Vec<i64>,
@@ -163,6 +166,8 @@ async fn request_worker(request: &Request) -> Option<reqwest::Response> {
             Operation::NodeRole { .. }
             | Operation::ClusterRouter { .. }
             | Operation::ExecutorProof { .. }
+            | Operation::FleetPeerDns { .. }
+            | Operation::GatewayRelease { .. }
             | Operation::Fleet { .. }
             | Operation::Tool { .. } => Duration::from_secs(20),
             _ => Duration::from_secs(8),
@@ -288,16 +293,31 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                         .map(|body| (StatusCode::OK, body, None))
                 }
             }
-            Operation::GatewayReleaseFacts { fact } => {
-                if request.replay.is_some() || !fact.valid() {
-                    Ok(invalid())
-                } else {
-                    Ok(fact
-                        .read()
-                        .await
-                        .map_or_else(unavailable, |body| (StatusCode::OK, body, None)))
-                }
+            Operation::GatewayRelease { input } if input.valid() && request.replay.is_none() => {
+                let command = input.command();
+                let result =
+                    gateway::commit_release(input, request.caller, &request.request_id).await;
+                Ok(crate::public_http::command_answer(
+                    &request.request_id,
+                    command,
+                    result,
+                ))
             }
+            Operation::FleetPeerDns { node } if node > 0 => {
+                let result = crate::families::fleet::commit_peer_dns(
+                    node,
+                    request.caller,
+                    request.replay.as_ref(),
+                    &request.request_id,
+                )
+                .await;
+                Ok(crate::public_http::command_answer(
+                    &request.request_id,
+                    "fleet:peer-dns:reconcile",
+                    result,
+                ))
+            }
+            Operation::GatewayRelease { .. } | Operation::FleetPeerDns { .. } => Ok(invalid()),
             Operation::NodeWorkWaits { nodes } => {
                 if nodes.is_empty()
                     || nodes.iter().any(|&node| node < 1)
@@ -517,7 +537,7 @@ fn invalid() -> Answer {
     )
 }
 
-fn unavailable() -> Answer {
+pub(crate) fn unavailable() -> Answer {
     activity_http::error(
         StatusCode::SERVICE_UNAVAILABLE,
         "operation.admission_unavailable",
@@ -622,22 +642,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn release_facts_reject_invalid_inputs_before_running_php() {
-        for fact in [
-            ReleaseFact::Delivery {
-                commit: "a".repeat(40),
-                gateway: 0,
-            },
-            ReleaseFact::Listing {
+    async fn release_admission_rejects_malformed_identifiers_before_reading_inventory() {
+        for input in [
+            ReleaseRequest::Deploy {
                 commit: "not-a-sha".into(),
+                reconcile: false,
             },
-            ReleaseFact::Run { id: 0 },
+            ReleaseRequest::Rollback {
+                release: "invalid".into(),
+            },
         ] {
             let request = Request {
                 request_id: uuid::Uuid::new_v4().to_string(),
                 caller: 1,
                 replay: None,
-                operation: Operation::GatewayReleaseFacts { fact },
+                operation: Operation::GatewayRelease { input },
             };
             assert_eq!(
                 admit(Ok(Json(request))).await.status(),

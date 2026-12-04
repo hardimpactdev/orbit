@@ -208,14 +208,25 @@ pub async fn active_peer(peer: SocketAddr) -> laravel::Result<Result<NodeRow, An
         .bind(peer.ip().to_canonical().to_string())
         .select_one_as::<NodeRow>()
         .await?;
-    Ok(consumer.ok_or_else(|| {
-        error(
-            StatusCode::FORBIDDEN,
-            "peer.identity_unknown",
-            "Active WireGuard peer identity required.",
-            json!({}),
-        )
-    }))
+    Ok(consumer.ok_or_else(unknown_peer))
+}
+
+pub(crate) async fn active_caller(id: i64) -> laravel::Result<Result<NodeRow, Answer>> {
+    let caller = gateway_db()?
+        .query("select id, name from nodes where id = ? and status = 'active'")
+        .bind(id)
+        .select_one_as::<NodeRow>()
+        .await?;
+    Ok(caller.ok_or_else(unknown_peer))
+}
+
+fn unknown_peer() -> Answer {
+    error(
+        StatusCode::FORBIDDEN,
+        "peer.identity_unknown",
+        "Active WireGuard peer identity required.",
+        json!({}),
+    )
 }
 
 /// RequireNodeAccess with ServingNode::Gateway: None when allowed, else the 403 answer.

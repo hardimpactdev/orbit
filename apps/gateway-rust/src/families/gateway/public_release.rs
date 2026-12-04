@@ -86,24 +86,7 @@ async fn handle(
         };
         let audit = CommandAudit::start(command, &id, peer, &uri, &input.fields).await?;
         let result = admit(peer, release.as_deref(), &input.bytes, &id).await;
-        let (status, body, _) = match result {
-            Ok(answer) => answer,
-            Err(error) => {
-                crate::public_http::report_failure(
-                    &id,
-                    command,
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Some("gateway.unhandled"),
-                    Some(&error),
-                );
-                crate::activity_http::error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "gateway.unhandled",
-                    "The gateway could not complete the request.",
-                    json!({}),
-                )
-            }
-        };
+        let (status, body, _) = crate::public_http::command_answer(&id, command, result);
         audit.finish(None, status.as_u16(), &body).await?;
         Ok(crate::activity_http::respond(status, &id, body))
     });
@@ -130,7 +113,30 @@ async fn admit(
         Ok(request) => request,
         Err(answer) => return Ok(answer),
     };
-    if release.is_none()
+    Ok(credential_admission::send(&Request {
+        request_id: request_id.to_owned(),
+        caller: caller.id,
+        replay: None,
+        operation: Operation::GatewayRelease { input: request },
+    })
+    .await
+    .unwrap_or_else(credential_admission::unavailable))
+}
+
+pub(crate) async fn commit(
+    request: ReleaseRequest,
+    caller: i64,
+    request_id: &str,
+) -> laravel::Result<Answer> {
+    let caller = match crate::activity_http::active_caller(caller).await? {
+        Ok(caller) => caller,
+        Err(answer) => return Ok(answer),
+    };
+    if let Some(answer) = gateway_access(&caller).await? {
+        return Ok(answer);
+    }
+    let rollback = matches!(request, ReleaseRequest::Rollback { .. });
+    if !rollback
         && let Some(answer) = release_records::reboot(&mut gateway_db()?.begin().await?).await?
     {
         return Ok(answer);
@@ -147,7 +153,7 @@ async fn admit(
         Ok(commit) => commit,
         Err(answer) => return Ok(answer),
     };
-    if release.is_some()
+    if rollback
         && let Some(answer) = release_records::reboot(&mut gateway_db()?.begin().await?).await?
     {
         return Ok(answer);
@@ -165,7 +171,6 @@ async fn admit(
         .await?
         .ok_or_else(|| engine::fail("Serving Gateway Node disappeared"))?
         .0;
-    let rollback = release.is_some();
     let retained = rollback && inventory.containers;
     let reconcile = matches!(
         request,
@@ -196,7 +201,7 @@ async fn admit(
         }
         json!({"reconcile": true, "grants": super::release_grants::capture(root).await?})
     } else {
-        match artifacts(commit, gateway, caller.id, request_id).await {
+        match artifacts(commit, gateway).await {
             Ok(publication) => publication,
             Err(answer) => return Ok(answer),
         }
@@ -320,22 +325,7 @@ async fn admit(
     ))
 }
 
-async fn artifacts(
-    commit: &str,
-    gateway: i64,
-    caller: i64,
-    request_id: &str,
-) -> Result<Value, Answer> {
-    let facts = |fact| async move {
-        let request = Request {
-            request_id: request_id.to_owned(),
-            caller,
-            replay: None,
-            operation: Operation::GatewayReleaseFacts { fact },
-        };
-        let (status, body, _) = credential_admission::send(&request).await?;
-        (status == StatusCode::OK).then_some(body)
-    };
+async fn artifacts(commit: &str, gateway: i64) -> Result<Value, Answer> {
     let unavailable = || {
         error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -344,10 +334,11 @@ async fn artifacts(
             json!({}),
         )
     };
-    let delivery = facts(ReleaseFact::Delivery {
+    let delivery = ReleaseFact::Delivery {
         commit: commit.to_owned(),
         gateway,
-    })
+    }
+    .read()
     .await
     .ok_or_else(unavailable)?;
     let Some(manifest) = delivery["data"]["manifest"].as_str() else {
@@ -368,9 +359,10 @@ async fn artifacts(
         }
         return Err(unavailable());
     };
-    let listed = facts(ReleaseFact::Listing {
+    let listed = ReleaseFact::Listing {
         commit: commit.to_owned(),
-    })
+    }
+    .read()
     .await
     .ok_or_else(unavailable)?;
     let repository = listed["data"]["repository"]
@@ -378,7 +370,7 @@ async fn artifacts(
         .ok_or_else(unavailable)?;
     let web = release_artifact::select(commit, &listed["data"]["listing"], |id| async move {
         let id = i64::try_from(id).map_err(|_| SelectionError::Unavailable)?;
-        facts(ReleaseFact::Run { id })
+        ReleaseFact::Run { id }.read()
             .await
             .and_then(|mut response| response.as_object_mut()?.remove("data"))
             .ok_or(SelectionError::Unavailable)

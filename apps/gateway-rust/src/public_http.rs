@@ -36,6 +36,28 @@ pub(crate) fn report_failure(
     let _ = writeln!(std::io::stderr().lock(), "<3>{record}");
 }
 
+pub(crate) fn command_answer(
+    request_id: &str,
+    command: &str,
+    result: laravel::Result<Answer>,
+) -> Answer {
+    result.unwrap_or_else(|cause| {
+        report_failure(
+            request_id,
+            command,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Some("gateway.unhandled"),
+            Some(&cause),
+        );
+        crate::activity_http::error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "gateway.unhandled",
+            "The gateway could not complete the request.",
+            json!({}),
+        )
+    })
+}
+
 fn diagnostic_cause(cause: &(dyn StdError + 'static)) -> Value {
     if let Some(error) = cause.downcast_ref::<sqlx::Error>() {
         if let Some(database) = error.as_database_error() {

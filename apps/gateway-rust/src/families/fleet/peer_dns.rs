@@ -20,6 +20,7 @@ use crate::{
         Answer, NodeRow, active_peer, error, gateway_db, gateway_response, request_id,
         target_access,
     },
+    credential_admission::{self, Replay},
     engine,
     firewall::{now, operation_data},
     public_http::{
@@ -56,25 +57,8 @@ pub(super) async fn start(
         };
         let audit = CommandAudit::start(COMMAND, &id, peer, &uri, &input.fields).await?;
         let mut subject = None;
-        let (status, body, _) =
-            match admit(peer, &node, &headers, &input.bytes, &id, &mut subject).await {
-                Ok(answer) => answer,
-                Err(error) => {
-                    crate::public_http::report_failure(
-                        &id,
-                        COMMAND,
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Some("gateway.unhandled"),
-                        Some(&error),
-                    );
-                    crate::activity_http::error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "gateway.unhandled",
-                        "The gateway could not complete the request.",
-                        json!({}),
-                    )
-                }
-            };
+        let result = admit(peer, &node, &headers, &input.bytes, &id, &mut subject).await;
+        let (status, body, _) = crate::public_http::command_answer(&id, COMMAND, result);
         audit.finish(subject, status.as_u16(), &body).await?;
         Ok(crate::activity_http::respond(status, &id, body))
     });
@@ -97,18 +81,9 @@ async fn admit(
         Err(answer) => return Ok(answer),
     };
     let db = gateway_db()?;
-    let Some(node) = db
-        .query("select id, name from nodes where id = ?")
-        .bind(selector)
-        .select_one_as::<NodeRow>()
-        .await?
-    else {
-        return Ok(error(
-            StatusCode::NOT_FOUND,
-            "http.404",
-            "Resource not found.",
-            json!({}),
-        ));
+    let node = match find_node(selector).await? {
+        Ok(node) => node,
+        Err(answer) => return Ok(answer),
     };
     *subject = Some(node.id);
     if let Some(answer) = target_access(&caller, node.id, &node.name).await? {
@@ -127,6 +102,40 @@ async fn admit(
     }
     tx.commit().await?;
 
+    Ok(credential_admission::send(&credential_admission::Request {
+        request_id: id.to_owned(),
+        caller: caller.id,
+        replay: key.zip(fingerprint).map(|(key, fingerprint)| Replay {
+            key: key.to_owned(),
+            fingerprint,
+        }),
+        operation: credential_admission::Operation::FleetPeerDns { node: node.id },
+    })
+    .await
+    .unwrap_or_else(credential_admission::unavailable))
+}
+
+pub(crate) async fn commit(
+    node: i64,
+    caller: i64,
+    retry: Option<&Replay>,
+    id: &str,
+) -> laravel::Result<Answer> {
+    let db = gateway_db()?;
+    let caller = match crate::activity_http::active_caller(caller).await? {
+        Ok(caller) => caller,
+        Err(answer) => return Ok(answer),
+    };
+    let node = match find_node(&node.to_string()).await? {
+        Ok(node) => node,
+        Err(answer) => return Ok(answer),
+    };
+    if let Some(answer) = target_access(&caller, node.id, &node.name).await? {
+        return Ok(answer);
+    }
+    let (key, fingerprint) = retry
+        .map(|value| (value.key.as_str(), value.fingerprint.as_str()))
+        .unzip();
     let home = std::env::var_os("ORBIT_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/var/lib/orbit"));
@@ -150,7 +159,7 @@ async fn admit(
         .bind(node.id)
         .statement()
         .await?;
-    if let Some(answer) = replay(&mut tx, identity, id).await? {
+    if let Some(answer) = replay(&mut tx, key.zip(fingerprint), id).await? {
         return Ok(answer);
     }
     let held = tx.query("select 1 from operations o where o.kind in ('fleet.peer_dns','node.converge','node.remove')
@@ -207,6 +216,22 @@ async fn admit(
         );
     }
     Ok(reply)
+}
+
+async fn find_node(selector: &str) -> laravel::Result<Result<NodeRow, Answer>> {
+    let node = gateway_db()?
+        .query("select id, name from nodes where id = ?")
+        .bind(selector)
+        .select_one_as::<NodeRow>()
+        .await?;
+    Ok(node.ok_or_else(|| {
+        error(
+            StatusCode::NOT_FOUND,
+            "http.404",
+            "Resource not found.",
+            json!({}),
+        )
+    }))
 }
 
 async fn replay(

@@ -1,3 +1,4 @@
+pub(crate) use peer_dns::commit as commit_peer_dns;
 pub(crate) mod cli_converge;
 pub(crate) mod conn_server_rollout;
 mod peer_dns;

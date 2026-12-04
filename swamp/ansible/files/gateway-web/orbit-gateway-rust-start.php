@@ -22,9 +22,9 @@ use App\Domain\Tools\RustToolCapture;
 use App\Infrastructure\Caddy\Build\CaddyContributions;
 use App\Infrastructure\Engine\GatewayBus;
 use App\Infrastructure\Engine\RustFirewallNotices;
-use App\Infrastructure\GatewayReleases\RustReleaseFacts;
 use App\Infrastructure\Gateway\GatewayHorizon;
 use App\Infrastructure\Gateway\GatewayQueueRedis;
+use App\Infrastructure\GatewayReleases\RustReleaseFacts;
 use App\Infrastructure\GitHub\GitHubActionsUnavailable;
 use App\Infrastructure\MachineSoftware\CurrentRecipe;
 use App\Jobs\Fleet\AdmitFleetRollout;
@@ -393,10 +393,6 @@ try {
         $environment['ORBIT_RUST_ENGINE_SOCKET'] = $runtime.'/public-engine.sock';
         $environment['ORBIT_RUST_LISTEN_SOCKET'] = config()->string('orbit.rust_socket');
         $environment['SPIKE_NATIVE_DB'] = dirname($environment['ORBIT_RUST_LISTEN_SOCKET']).'/native.sqlite';
-        $environment['ORBIT_GATEWAY_RELEASE_CHECKOUT'] = config()->string('orbit.gateway_checkout');
-        $environment['ORBIT_GATEWAY_RELEASE_KEEP'] = (string) config()->integer('orbit.gateway_releases.keep');
-        $environment['ORBIT_GATEWAY_HORIZON_DRAIN'] = (string) GatewayHorizon::drainSeconds();
-        $environment['ORBIT_GATEWAY_HORIZON_CONFIGURED'] = GatewayQueueRedis::configured() ? '1' : '0';
         $manifest = $runtime.'/listener.json';
         if (file_put_contents($manifest, json_encode($environment, JSON_THROW_ON_ERROR)) === false
             || ! chmod($manifest, 0644)) {
@@ -411,6 +407,10 @@ try {
         $environment['ORBIT_RUST_EXECUTOR_PROOF_PROVIDER'] = __FILE__;
         $environment['ORBIT_RUST_EXECUTOR_PROOF_PHP'] = PHP_BINARY;
     }
+    $environment['ORBIT_GATEWAY_RELEASE_CHECKOUT'] = config()->string('orbit.gateway_checkout');
+    $environment['ORBIT_GATEWAY_RELEASE_KEEP'] = (string) config()->integer('orbit.gateway_releases.keep');
+    $environment['ORBIT_GATEWAY_HORIZON_DRAIN'] = (string) GatewayHorizon::drainSeconds();
+    $environment['ORBIT_GATEWAY_HORIZON_CONFIGURED'] = GatewayQueueRedis::configured() ? '1' : '0';
     $environment['ORBIT_RUST_RELEASE_FACTS_SCRIPT'] = __FILE__;
     $environment['ORBIT_RUST_RELEASE_FACTS_PHP'] = PHP_BINARY;
     $seedFile = tempnam($runtime, 'nats-');

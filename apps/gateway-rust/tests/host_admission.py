@@ -1,11 +1,13 @@
 """Run with GATEWAY_BINARY and NATS_BINARY pointing at the built fixture executables."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+import fcntl
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import unittest
 import uuid
 
@@ -20,9 +22,12 @@ class HostAdmission(unittest.TestCase):
             $pair = sodium_crypto_sign_keypair();
             echo base64_encode(sodium_crypto_sign_secretkey($pair)), " ", hash("sha256", sodium_crypto_sign_publickey($pair));
         """], text=True).split()
+        self.worker_home = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         self.db, self.root, _, _ = stack.enter_context(gateway_fixture(
             Path(os.environ["GATEWAY_BINARY"]).resolve(), os.environ["NATS_BINARY"],
-            {"ORBIT_EXECUTOR_SIGNING_KEY": key, "ORBIT_RUST_CADDY_PHP": shutil.which("php"), "ORBIT_RUST_CADDY_PROVIDER": str(Path(__file__).with_name("host-capture.php").resolve())},
+            {"ORBIT_HOME": str(self.worker_home),
+             "ORBIT_GATEWAY_RELEASE_CHECKOUT": str(self.worker_home / "current/apps/gateway"),
+             "ORBIT_EXECUTOR_SIGNING_KEY": key, "ORBIT_RUST_CADDY_PHP": shutil.which("php"), "ORBIT_RUST_CADDY_PROVIDER": str(Path(__file__).with_name("host-capture.php").resolve())},
         ))
         # Give the private provider one read-only capture per action.
         self.worker = self.root / "worker.sock"
@@ -32,7 +37,7 @@ class HostAdmission(unittest.TestCase):
         capture = dict(ok=True, kind=kind, target_type="fleet", target_id=1, node_id=1,
                        lock_key=kind.replace(".", "_") + ":1", input={})
         capture.update(fields)
-        (self.root / (action + ".json")).write_text(json.dumps(capture))
+        (self.worker_home / (action + ".json")).write_text(json.dumps(capture))
 
     def admit(self, action, replay=None):
         operation = {"kind": "fleet", "input": {"action": action, "node_ids": [2]}}
@@ -67,6 +72,25 @@ class HostAdmission(unittest.TestCase):
         self.assertEqual(engine["deadline_ms"] - engine["admitted_ms"], 300_000)
         self.assertEqual(engine["receipt_plan"], {"kind": reply["data"]["kind"], "fence": fence,
                                                  "steps": {s["name"]: s["spec"] for s in plan}})
+
+    def test_rollback_reads_the_private_workers_release_inventory(self):
+        live = "a" * 40
+        inventory = self.worker_home / ".orbit/gateway-containers.json"
+        inventory.parent.mkdir()
+        inventory.write_text(json.dumps({"version": 2, "live": live, "old": None}))
+        status, reply, _ = exchange(self.root / "http.sock", "POST",
+                                    f"/api/v1/gateway/releases/{live[:12]}/rollback", {})
+        self.assertEqual((status, reply["error"]["code"]), (422, "gateway.release_already_current"))
+        self.assertEqual(self.rows("select count(*) from operations"), [(0,)])
+
+    def test_peer_dns_honours_the_private_workers_peer_lock(self):
+        lock = self.worker_home / "peer-configuration-locks/2.lock"
+        lock.parent.mkdir()
+        with lock.open("w") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            status, reply, _ = exchange(self.root / "http.sock", "POST", "/api/v1/fleet/nodes/2/peer-dns", {})
+        self.assertEqual((status, reply["error"]["code"]), (409, "vpn.peer_dns_busy"))
+        self.assertEqual(self.rows("select count(*) from operations"), [(0,)])
 
     def test_ssh_signer_fingerprint_is_private(self):
         status, reply, _ = exchange(self.worker, "GET", "/engine/signer-fingerprint", None)
