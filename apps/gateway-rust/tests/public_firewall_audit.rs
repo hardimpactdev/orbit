@@ -407,7 +407,7 @@ async fn listener_finishes_the_same_activity_with_sanitized_input_and_an_ordered
     );
 }
 
-async fn assert_refused_input(path: &str, media: &str, input: &[u8]) {
+async fn assert_refused_input(path: &str, command: &str, media: &str, input: &[u8], status: u16) {
     let mut gateway = Gateway::start().await;
     sqlx::raw_sql(
         "CREATE TABLE node_roles (node_id INTEGER, role TEXT, status TEXT);
@@ -418,19 +418,29 @@ async fn assert_refused_input(path: &str, media: &str, input: &[u8]) {
     .unwrap();
     let mut stream = gateway.connect().await;
     stream.write_all(format!(
-        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Orbit-Ingress-Peer: 127.0.0.1\r\nX-Orbit-Request-Id: {REQUEST_ID}\r\nContent-Type: {media}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Orbit-Ingress-Peer: 127.0.0.1\r\nX-Orbit-Ingress-Command: {command}\r\nX-Orbit-Request-Id: {REQUEST_ID}\r\nContent-Type: {media}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         input.len()).as_bytes()).await.unwrap();
     stream.write_all(input).await.unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).await.unwrap();
-    assert!(response.starts_with("HTTP/1.1 422"), "{path}: {response}");
-    assert!(response.contains("validation.failed"));
+    assert!(
+        response.starts_with(&format!("HTTP/1.1 {status} ")),
+        "{path}: {response}"
+    );
     let (_, body) = response.split_once("\r\n\r\n").unwrap();
     let body: serde_json::Value = serde_json::from_str(body).unwrap();
-    assert!(
-        body["error"]["details"]["body"].is_array(),
-        "{path}: {body}"
-    );
+    let code = match status {
+        422 => {
+            assert!(
+                body["error"]["details"]["body"].is_array(),
+                "{path}: {body}"
+            );
+            "validation.failed"
+        }
+        413 => "gateway.unhandled",
+        _ => panic!("unexpected refusal status {status}"),
+    };
+    assert_eq!(body["error"]["code"], code);
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM operations")
             .fetch_one(&mut gateway.db)
@@ -439,13 +449,13 @@ async fn assert_refused_input(path: &str, media: &str, input: &[u8]) {
         0
     );
     assert_eq!(
-        sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM activity_log WHERE error_code='validation.failed'"
+        sqlx::query_as::<_, (String, String, String)>(
+            "SELECT request_id, command, error_code FROM activity_log"
         )
-        .fetch_one(&mut gateway.db)
+        .fetch_all(&mut gateway.db)
         .await
         .unwrap(),
-        1
+        vec![(REQUEST_ID.to_owned(), command.to_owned(), code.to_owned())]
     );
 }
 
@@ -459,7 +469,7 @@ async fn public_listener_refuses_unparseable_input_before_admission() {
         ("application/x-www-form-urlencoded", &[0xff]),
         ("application/x-www-form-urlencoded", b"port=%ff"),
     ] {
-        assert_refused_input(ALLOW, media, body).await;
+        assert_refused_input(ALLOW, "firewall:allow", media, body, 422).await;
     }
 }
 
@@ -501,29 +511,55 @@ async fn analytics_disable_asks_the_worker_without_spawning_php_from_serve() {
     assert!(!marker.exists());
 }
 
-async fn assert_refused_fleet_multipart(path: &str) {
-    assert_refused_input(path, "multipart/form-data; boundary=example",
-        b"--example\r\nContent-Disposition: form-data; name=\"node_ids[]\"\r\n\r\n2\r\n--example--\r\n").await;
+async fn assert_refused_fleet_multipart(path: &str, command: &str) {
+    assert_refused_input(path, command, "multipart/form-data; boundary=example",
+        b"--example\r\nContent-Disposition: form-data; name=\"node_ids[]\"\r\n\r\n2\r\n--example--\r\n", 422).await;
 }
 
 #[tokio::test]
 async fn fleet_reboot_refuses_multipart_targets() {
-    assert_refused_fleet_multipart("/api/v1/fleet/reboot").await;
+    assert_refused_fleet_multipart("/api/v1/fleet/reboot", "fleet:reboot").await;
+}
+
+#[tokio::test]
+async fn fleet_reboot_refuses_unreadable_targets_before_admission() {
+    let path = "/api/v1/fleet/reboot";
+    assert_refused_input(
+        path,
+        "fleet:reboot",
+        "application/json",
+        br#"{"node_ids":[2"#,
+        422,
+    )
+    .await;
+    let oversized_form = vec!["node_ids[]=2"; 1001].join("&");
+    assert_refused_input(
+        path,
+        "fleet:reboot",
+        "application/x-www-form-urlencoded",
+        oversized_form.as_bytes(),
+        413,
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn fleet_rollout_refuses_multipart_targets() {
-    assert_refused_fleet_multipart("/api/v1/fleet/rollout").await;
+    assert_refused_fleet_multipart("/api/v1/fleet/rollout", "fleet:rollout").await;
 }
 
 #[tokio::test]
 async fn fleet_cli_converge_refuses_multipart_targets() {
-    assert_refused_fleet_multipart("/api/v1/fleet/cli/converge").await;
+    assert_refused_fleet_multipart("/api/v1/fleet/cli/converge", "fleet:cli:converge").await;
 }
 
 #[tokio::test]
 async fn fleet_conn_server_refuses_multipart_targets() {
-    assert_refused_fleet_multipart("/api/v1/fleet/conn-server/rollout").await;
+    assert_refused_fleet_multipart(
+        "/api/v1/fleet/conn-server/rollout",
+        "fleet:conn-server:rollout",
+    )
+    .await;
 }
 
 #[tokio::test]
