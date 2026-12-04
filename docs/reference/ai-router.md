@@ -61,6 +61,14 @@ Every minute, the collector takes Valkey lock `orbit:ai-router:lock` (120-second
 
 Each account's schedule persists in Valkey across restarts. The collector reports Claude, Codex, Grok, Kimi, and Antigravity windows by duration label (`d`/`w`, then `h`/`m`/`s`, then other labels), omitting absent windows rather than reporting zero.
 
+### A cooldown that outlives its limit
+
+CLIProxyAPI keeps an account in status `error` after a provider limit until its own cooldown ends, and a cooldown it never clears keeps the account out of the pool for hours. CLIProxyAPI has no call that clears a cooldown alone: only enabling a disabled account drops it.
+
+When an enabled account is in status `error`, the collector therefore disables and enables it through `PATCH /v0/management/auth-files/status` as soon as the quota check of that round shows every window with headroom, or the `next_retry_after` of the error has passed. It logs `Cleared the stale cooldown of account <id>` and leaves the account alone for 15 minutes after it, so a limit the provider really enforces is not cleared at every round.
+
+An error whose status message names a failed credential (`unauthorized`, `forbidden`, `payment`, `token expired`, `refresh token`, `invalid`, `revoked`, `sign in`) stays as it is, and so does an account an operator disabled. The collector marks an account before it disables it, and a collector that stops between the two calls enables it again at its next round. A failed clear is logged and tried again at the next round, and it does not end the round for the other accounts.
+
 ### Model aliases
 
 Before each collection round, the collector checks `~/.config/cliproxyapi/config.yaml` and converges the `antigravity` list under `oauth.model-alias` (or root `oauth-model-alias`) with `fork: true`:

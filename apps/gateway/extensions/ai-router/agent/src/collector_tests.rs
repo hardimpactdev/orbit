@@ -378,6 +378,8 @@ async fn cached_successful_poll_while_live_error_recovers_to_live_active() {
             ("GET", "/auth-files") => {
                 let mut f = file("codex");
                 f["status"] = json!(*api_status.lock().unwrap());
+                // A failed credential is no cooldown: the collector leaves it as CLIProxyAPI reports it.
+                f["status_message"] = json!("unauthorized");
                 Ok(json!({"files": [f]}))
             }
             ("GET", "/auth-files/models?name=account.json") => Ok(json!({"models": []})),
@@ -666,4 +668,202 @@ async fn published_snapshot_keeps_pool_membership_apart_from_model_ownership() {
     assert_eq!(stored["providers"][0]["provider"], "claude");
     assert_eq!(stored["models"], pool_left["models"]);
     assert_eq!(stored["collected_at"], "2026-11-27T18:00:00Z");
+}
+
+/// One CLIProxyAPI account file, as the real one behaves: it drops its error only when a disabled account is enabled again.
+struct Live {
+    file: Value,
+    quota: Value,
+    patches: Vec<bool>,
+    fail_disable: bool,
+    fail_enable: usize,
+}
+fn live(fields: Value) -> Arc<Mutex<Live>> {
+    let mut file = file("codex");
+    file["status"] = json!("error");
+    for (key, value) in fields.as_object().unwrap() {
+        file[key] = value.clone();
+    }
+    Arc::new(Mutex::new(Live {
+        file,
+        quota: quota(),
+        patches: vec![],
+        fail_disable: false,
+        fail_enable: 0,
+    }))
+}
+fn proxy(live: &Arc<Mutex<Live>>) -> MockApi {
+    let live = live.clone();
+    api(move |method, path, body| {
+        let mut live = live.lock().unwrap();
+        match (method, path) {
+            ("GET", "/auth-files") => Ok(json!({"files": [live.file.clone()]})),
+            ("GET", "/auth-files/models?name=account.json") => Ok(json!({"models": []})),
+            ("POST", "/api-call") => Ok(live.quota.clone()),
+            ("PATCH", "/auth-files/status") => {
+                let body = body.unwrap();
+                assert_eq!(body["name"], "account.json");
+                let disabled = body["disabled"].as_bool().unwrap();
+                live.patches.push(disabled);
+                if disabled {
+                    if live.fail_disable {
+                        return Err(Error::Request);
+                    }
+                    live.file["disabled"] = json!(true);
+                    live.file["status"] = json!("disabled");
+                } else {
+                    if live.fail_enable > 0 {
+                        live.fail_enable -= 1;
+                        return Err(Error::Request);
+                    }
+                    if live.file["disabled"] == true {
+                        live.file["status"] = json!("active");
+                        live.file["status_message"] = json!("");
+                        live.file["next_retry_after"] = Value::Null;
+                    }
+                    live.file["disabled"] = json!(false);
+                }
+                Ok(json!({"status": "ok"}))
+            }
+            _ => panic!("unexpected request: {method} {path}"),
+        }
+    })
+}
+fn exhausted() -> Value {
+    json!({"status_code": 200, "body": {"rate_limit": {"primary_window": {"used_percent": 100, "limit_window_seconds": 18000, "reset_at": 2000000000}}}})
+}
+
+#[tokio::test]
+async fn a_quota_cooldown_that_the_fresh_quota_shows_is_over_is_cleared_once() {
+    let cache = Memory::default();
+    let live = live(json!({"status_message": "quota exhausted", "unavailable": true}));
+    let collector = Collector::new(cache.clone(), proxy(&live));
+    collector.collect(1000.).await.unwrap();
+    // Disabled and enabled again, in that order: the only way CLIProxyAPI drops a cooldown.
+    assert_eq!(live.lock().unwrap().patches, [true, false]);
+    let account = cache.value("orbit:ai-router:account:account");
+    assert_eq!(account["status"], "active");
+    assert_eq!(account["disabled"], false);
+    assert_eq!(account["cooldown_reset_at"], 1000.);
+    assert_eq!(account["cooldown_reset_pending"], Value::Null);
+    assert_eq!(account["windows"][0]["remaining_percent"], 79.);
+    let snapshot = collector.snapshot(1000.).await.unwrap();
+    assert_eq!(snapshot["accounts"][0]["status"], "active");
+    assert_eq!(
+        snapshot::codexbar(&snapshot)["providers"][0]["accounts"][0]["unavailable"],
+        false
+    );
+    // The account is active now: later rounds change nothing.
+    collector.collect(1400.).await.unwrap();
+    assert_eq!(live.lock().unwrap().patches, [true, false]);
+}
+#[tokio::test]
+async fn a_credential_failure_and_a_quota_that_is_used_up_stay_as_they_are() {
+    for (message, quota_body) in [
+        ("unauthorized", quota()),
+        ("token expired", quota()),
+        ("quota exhausted", exhausted()),
+    ] {
+        let live = live(json!({"status_message": message}));
+        live.lock().unwrap().quota = quota_body;
+        let cache = Memory::default();
+        let collector = Collector::new(cache.clone(), proxy(&live));
+        collector.collect(1000.).await.unwrap();
+        assert_eq!(
+            live.lock().unwrap().patches,
+            Vec::<bool>::new(),
+            "{message}"
+        );
+        assert_eq!(
+            cache.value("orbit:ai-router:account:account")["status"],
+            "error",
+            "{message}"
+        );
+    }
+}
+#[tokio::test]
+async fn a_cooldown_whose_retry_time_has_passed_is_cleared_without_a_quota_check() {
+    let cache = Memory::default();
+    let live = live(
+        json!({"status_message": "quota exhausted", "next_retry_after": "2026-12-03T10:00:00Z"}),
+    );
+    live.lock().unwrap().quota = exhausted();
+    let collector = Collector::new(cache.clone(), proxy(&live));
+    // Two minutes before the retry time, with the quota used up: nothing says the cooldown is over.
+    collector.collect(1796291880.).await.unwrap();
+    assert_eq!(live.lock().unwrap().patches, Vec::<bool>::new());
+    // A minute after it, before the next quota check is due (300 seconds): only the retry time says so.
+    collector.collect(1796292060.).await.unwrap();
+    assert_eq!(live.lock().unwrap().patches, [true, false]);
+    assert_eq!(
+        cache.value("orbit:ai-router:account:account")["status"],
+        "active"
+    );
+}
+#[tokio::test]
+async fn a_cooldown_that_returns_is_not_cleared_again_within_the_spacing() {
+    let cache = Memory::default();
+    let live = live(json!({"status_message": "quota exhausted"}));
+    let collector = Collector::new(cache.clone(), proxy(&live));
+    collector.collect(1000.).await.unwrap();
+    assert_eq!(live.lock().unwrap().patches, [true, false]);
+    // The provider enforces a limit the quota windows do not show.
+    {
+        let mut live = live.lock().unwrap();
+        live.file["status"] = json!("error");
+        live.file["status_message"] = json!("quota exhausted");
+    }
+    collector.collect(1400.).await.unwrap();
+    assert_eq!(live.lock().unwrap().patches, [true, false]);
+    collector.collect(2000.).await.unwrap();
+    assert_eq!(live.lock().unwrap().patches, [true, false, true, false]);
+}
+#[tokio::test]
+async fn a_failed_clear_does_not_end_the_round_and_an_interrupted_one_is_finished() {
+    let cache = Memory::default();
+    let live = live(json!({"status_message": "quota exhausted"}));
+    live.lock().unwrap().fail_disable = true;
+    let collector = Collector::new(cache.clone(), proxy(&live));
+    collector.collect(1000.).await.unwrap();
+    assert_eq!(live.lock().unwrap().patches, [true]);
+    let account = cache.value("orbit:ai-router:account:account");
+    assert_eq!(account["status"], "error");
+    assert_eq!(account["cooldown_reset_pending"], Value::Null);
+    assert_eq!(
+        collector.snapshot(1000.).await.unwrap()["accounts"][0]["id"],
+        "account"
+    );
+
+    // The disable went through and the enable failed twice: the account stays marked, and the next round enables it.
+    let live = live_with_enable_failing();
+    let cache = Memory::default();
+    let collector = Collector::new(cache.clone(), proxy(&live));
+    collector.collect(1000.).await.unwrap();
+    assert_eq!(live.lock().unwrap().patches, [true, false, false]);
+    let account = cache.value("orbit:ai-router:account:account");
+    assert_eq!(account["cooldown_reset_pending"], true);
+    assert_eq!(live.lock().unwrap().file["disabled"], true);
+    collector.collect(1100.).await.unwrap();
+    assert_eq!(live.lock().unwrap().file["disabled"], false);
+    let account = cache.value("orbit:ai-router:account:account");
+    assert_eq!(account["status"], "active");
+    assert_eq!(account["cooldown_reset_pending"], Value::Null);
+}
+fn live_with_enable_failing() -> Arc<Mutex<Live>> {
+    let live = live(json!({"status_message": "quota exhausted"}));
+    live.lock().unwrap().fail_enable = 2;
+    live
+}
+#[tokio::test]
+async fn an_operator_who_disables_an_account_is_not_overridden() {
+    let cache = Memory::default();
+    let live =
+        live(json!({"status_message": "quota exhausted", "disabled": true, "status": "disabled"}));
+    let collector = Collector::new(cache.clone(), proxy(&live));
+    collector.collect(1000.).await.unwrap();
+    assert_eq!(live.lock().unwrap().patches, Vec::<bool>::new());
+    assert_eq!(
+        collector.snapshot(1000.).await.unwrap()["accounts"][0]["status"],
+        "disabled"
+    );
 }
