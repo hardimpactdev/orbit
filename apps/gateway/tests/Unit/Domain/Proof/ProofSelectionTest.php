@@ -303,10 +303,9 @@ function firewallSelectionList(): ?ProofSelectionList
         ? ProofSelectionList::parse((string) file_get_contents($root.'/swamp/proof/selection.txt')) : null;
 }
 
-it('selects the firewall writes for the executor role proof', function (): void {
+it('selects firewall:remove for its own cases file', function (): void {
     $list = firewallSelectionList() ?? $this->markTestSkipped('Needs the repository checkout.');
-    expect($list->match('apps/gateway-rust/swamp/firewall/executor-roles/run')?->commands)
-        ->toBe(['firewall:allow', 'firewall:deny', 'firewall:remove']);
+    expect($list->match('swamp/proof/firewall/remove.cases.yaml')?->commands)->toBe(['firewall:remove']);
 });
 
 it('maps the code of the firewall commands to them in the checked-in selection list', function (string $path): void {
