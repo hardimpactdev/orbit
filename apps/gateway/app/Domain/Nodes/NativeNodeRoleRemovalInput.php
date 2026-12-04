@@ -27,6 +27,9 @@ use App\Support\ValidatedData;
 /** Reusable public contract for node-role-remove; role policy stays in the canonical capture. */
 final readonly class NativeNodeRoleRemovalInput
 {
+    /** The only folder a role release layout may live in. */
+    public const string ReleaseRoot = '/opt/orbit';
+
     /** A source names a relocation: its target publishes the role and the source withdraws it.
      * @return list<array<string,mixed>>
      */
@@ -216,6 +219,9 @@ final readonly class NativeNodeRoleRemovalInput
         foreach ($releases['directories'] as $path) {
             $directories[] = ['ssh' => $ssh, 'path' => $path];
         }
+        foreach ($releases['commands'] as $command) {
+            $commands[] = ['ssh' => $ssh, ...$command];
+        }
         $listener = [];
         if ($assignment->role === RoleName::CiRunner) {
             // The seed listener (docs/reference/node-provisioning.md#the-seed-listener): the Node finds its trust entry by name, so the
@@ -275,19 +281,36 @@ final readonly class NativeNodeRoleRemovalInput
      * secrets, not role data, so the Node loses them with the role, on every removal and on the source of a relocation,
      * as it loses the unit and the site. A Node that still holds the role in another assignment keeps them.
      *
-     * @return array{files:list<string>,directories:list<string>}
+     * The install path comes from the Gateway's current setting, not from the Node, so it must name a role folder directly
+     * under /opt/orbit; anything else is refused before any step runs. The path itself goes through a command, not the file
+     * step: it is the `current` link (live or dangling once `.releases` is gone), or the checkout directory of an earlier
+     * layout, verified by its `artisan` file. The command refuses any other file or directory there and deletes nothing.
+     *
+     * @return array{files:list<string>,directories:list<string>,commands:list<array{command:string,only_if:string}>}
      */
     private function releaseLayout(Node $node, NodeRole $assignment, mixed $runtime): array
     {
         if (! is_array($runtime) || ! array_key_exists('install_path', $runtime)
             || $node->roles()->where('role', $assignment->role)->whereKeyNot($assignment->id)->exists()) {
-            return ['files' => [], 'directories' => []];
+            return ['files' => [], 'directories' => [], 'commands' => []];
         }
         $path = $runtime['install_path'];
-        if (! is_string($path) || preg_match('#\A(/[A-Za-z0-9_-][A-Za-z0-9._-]*){2,}\z#', $path) !== 1) {
-            throw new ResourceOperationException('operation.execution_forbidden', 'The role install path must be absolute and at least two folders deep.', 422);
+        if (! is_string($path) || preg_match('#\A'.preg_quote(self::ReleaseRoot, '#').'/[A-Za-z0-9_-][A-Za-z0-9._-]*\z#', $path) !== 1
+            || str_contains($path, '..')) {
+            throw new ResourceOperationException('operation.execution_forbidden', 'The role install path must be a role folder directly under '.self::ReleaseRoot.'.', 422);
         }
+        $quoted = escapeshellarg($path);
 
-        return ['files' => [$path, $path.'.install.lock'], 'directories' => [$path.'.releases']];
+        return ['files' => [$path.'.install.lock'], 'directories' => [$path.'.releases'],
+            'commands' => [['command' => 'timeout 60 sh -c '.escapeshellarg(self::installRemoval($path)), 'only_if' => 'test -L '.$quoted.' || test -e '.$quoted]]];
+    }
+
+    /** The host script that removes a role install path: a link (live or dangling) as a link, an earlier layout's checkout
+     * directory, verified by its `artisan` file, as a directory. Anything else stays and the script fails. */
+    public static function installRemoval(string $path): string
+    {
+        return 'p='.escapeshellarg($path).'; if [ -L "$p" ]; then rm -f -- "$p"; '
+            .'elif [ -d "$p" ] && [ -f "$p/artisan" ] && [ ! -L "$p/artisan" ]; then rm -rf -- "$p"; '
+            .'else echo "refusing to remove $p: not a role release link or checkout" >&2; exit 1; fi';
     }
 }
