@@ -185,8 +185,8 @@ def selection_values(selection):
 def proof_cases(paths, selection, read, files, coverage=(), *, capped=False, history=()):
     """Use the runner to plan every candidate, retaining verified empty selections.
 
-    `history` holds each non-merge PR commit's own (selection list, changed paths). A path that still differs at head
-    keeps a historical command if its cases file at head still declares it, even after a later `skip`.
+    Each historical mapping is checked against its own commit. Valid mappings select the same
+    cases file at head, even if its command was renamed and the head rule now skips the path.
     """
     import sys
     sys.path.insert(0, str(ROOT / 'swamp/proof/runner'))
@@ -198,49 +198,82 @@ def proof_cases(paths, selection, read, files, coverage=(), *, capped=False, his
     commands, everything = {}, capped or selection is None
     batch_path = 'swamp/proof/batches.yaml'
 
-    def take(path, matched):
+    def cases_file(command):
+        family, name = command.split(':', 1)
+        return f"swamp/proof/{family}/{name.replace(':', '-')}.cases.yaml"
+
+    @lru_cache(maxsize=None)
+    def cases(ref, file):
+        text = read(ref, file)
+        if text is None:
+            return None, None
+        try:
+            definition = yaml.load(text, Loader=Loader)
+        except yaml.YAMLError as error:
+            raise ValueError(f'proof.selection_invalid: malformed proof YAML in {file}') from error
+        if not isinstance(definition, dict) or not isinstance(definition.get('command'), str):
+            raise ValueError(f'proof.selection_invalid: {file} must declare a command')
+        return text, definition
+
+    head_mappings = {}
+    historical_paths = {}
+
+    def keep_historical(ref, path, command, file):
+        _, earlier = cases(ref, file)
+        if earlier is not None and earlier['command'] == command:
+            return True
+        _, head = cases('head', file) if file in files else (None, None)
+        if earlier is None:
+            # With no declaration at the earlier commit, check the mapping at head.
+            if head is None or head['command'] == command:
+                return True
+        elif head and head['command'] in head_mappings.get(path, ()) and cases_file(head['command']) == file:
+            return False
+        raise ValueError(f'proof.selection_invalid: {file} must declare {command} at {ref if earlier else "head"}')
+
+    def take(path, matched, ref=None):
         nonlocal everything
         if matched == '*':
             everything = True
         elif matched and matched != 'skip' and not matched.startswith('none:'):
-            for command in matched.split():
+            names = matched.split()
+            if ref is None:
+                head_mappings[path] = names
+            for command in names:
+                file = cases_file(command)
+                if ref is not None and not keep_historical(ref, path, command, file):
+                    continue
                 if not capped and any(item['command'] == command and not item['enforced'] and path in item['paths'] for item in coverage):
                     continue  # A refusal-only file cannot prove Node execution; report the gap without allocating a fleet.
-                commands.setdefault(command, []).append(path)
+                if ref is None:
+                    commands.setdefault(command, []).append(path)
+                elif file in files:
+                    historical_paths.setdefault(file, set()).add(path)
 
     for path in paths:
         matched = next((value for regex, value in lines if regex.fullmatch(path)), None)
         if matched is None and selection is not None:
             raise ValueError(f'proof.path_unmapped: The path [{path}] matches no line of {SELECTION}.')
         take(path, matched)
-    head_commands = set(commands)
     present = set(paths)
-    for earlier, earlier_paths in history:
+    for ref, earlier, earlier_paths in history:
         try:
             earlier_lines = selection_values(earlier) if earlier is not None else []
         except ValueError:
             continue  # The head's list is checked; a list fixed later selects nothing more.
         for path in earlier_paths:
             if path in present:
-                take(path, next((value for regex, value in earlier_lines if regex.fullmatch(path)), None))
-
-    @lru_cache(maxsize=None)
-    def head_cases(file):
-        text = read('head', file)
-        return text, yaml.load(text, Loader=Loader)
+                take(path, next((value for regex, value in earlier_lines if regex.fullmatch(path)), None), ref)
 
     candidates = {}
     for command in sorted(commands):
-        family, name = command.split(':', 1)
-        file = f"swamp/proof/{family}/{name.replace(':', '-')}.cases.yaml"
+        file = cases_file(command)
         if file in files:
-            if command not in head_commands:
-                _, definition = head_cases(file)
-                if not isinstance(definition, dict) or definition.get('command') != command:
-                    continue
             if file in candidates:
                 raise ValueError(f'proof.selection_invalid: {file} is mapped to both {candidates[file]} and {command}')
             candidates[file] = command
+    for file in historical_paths:
+        candidates.setdefault(file, None)
     if everything or batch_path in paths:
         for file in files:
             candidates.setdefault(file, None)
@@ -249,14 +282,15 @@ def proof_cases(paths, selection, read, files, coverage=(), *, capped=False, his
     result = [{'command': item['command'], 'file': item['file'], 'only': [], 'reasons': {}}
               for item in coverage if not item['enforced'] and item['file'] in files and item['file'] not in candidates]
     for file, mapped in candidates.items():
-        head_text, definition = head_cases(file)
+        head_text, definition = cases('head', file)
         command = definition.get('command') if isinstance(definition, dict) else None
         if not isinstance(command, str) or (mapped is not None and command != mapped):
             raise ValueError(f'proof.selection_invalid: {file} must declare {mapped or "a command"}')
         if definition.get('cases') == []:
             chosen = {'only': [], 'reasons': {}}
         else:
-            code_changed = everything or any(path not in (file, batch_path) for path in commands.get(command, []))
+            owners = set(commands.get(command, ())).union(historical_paths.get(file, ()))
+            code_changed = everything or bool(owners.difference((file, batch_path)))
             chosen = select_cases(read('base', file), head_text, code_changed,
                                   read('base', batch_path), read('head', batch_path), changed_paths=paths)
         # Keep empty entries in the artifact: the Gateway must distinguish verified zero from missing data.
@@ -399,12 +433,12 @@ def proof_diff(ancestor, head):
 
 
 def proof_history(ancestor, head):
-    """Each non-merge commit after the merge base as (its selection list, its changed paths). A merge, such as a target sync, adds nothing."""
+    """Each non-merge commit after the merge base with its SHA, selection list and changed paths. A merge, such as a target sync, adds nothing."""
     commits = subprocess.check_output(['timeout', '60', 'git', 'rev-list', '--no-merges', f'{ancestor}..{head}'], text=True).split()
     history = []
     for commit in commits:
         process = subprocess.run(['timeout', '60', 'git', 'show', f'{commit}:{SELECTION}'], capture_output=True, text=True)
-        history.append((process.stdout if process.returncode == 0 else None, proof_diff(f'{commit}^', commit)[0]))
+        history.append((commit, process.stdout if process.returncode == 0 else None, proof_diff(f'{commit}^', commit)[0]))
     return history
 
 
@@ -454,9 +488,10 @@ def main():
     # The full-history plan job supplies one comparison for builds, fixtures and proof.
     if a.proof_cases:
         def read(ref, path):
-            process = subprocess.run(['timeout', '60', 'git', 'show', f'{base if ref == "base" else a.head}:{path}'], capture_output=True, text=True)
+            commit = {'base': base, 'head': a.head}.get(ref, ref)
+            process = subprocess.run(['timeout', '60', 'git', 'show', f'{commit}:{path}'], capture_output=True, text=True)
             if process.returncode:
-                exists = subprocess.run(['timeout', '60', 'git', 'cat-file', '-e', f'{base if ref == "base" else a.head}:{path}'], capture_output=True)
+                exists = subprocess.run(['timeout', '60', 'git', 'cat-file', '-e', f'{commit}:{path}'], capture_output=True)
                 if exists.returncode == 1 or exists.returncode == 128:
                     return None
                 raise ValueError(process.stderr)
