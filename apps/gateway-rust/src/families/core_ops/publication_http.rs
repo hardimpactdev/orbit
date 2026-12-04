@@ -11,11 +11,11 @@ use laravel::{
     db::AnyTransaction,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::{analytics_http, metrics_http};
 use crate::{
-    activity_http::{self, Answer, error},
+    activity_http::{self, error},
     engine,
     public_http::{self, CommandAudit, PublicInput},
 };
@@ -108,23 +108,32 @@ impl Action {
                 headers.remove("x-orbit-ingress-peer");
                 let bytes = match Bytes::from_request(request, &()).await {
                     Ok(bytes) => bytes,
+                    Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+                        return Ok(public_http::payload_too_large());
+                    }
                     Err(rejection) => {
                         return Ok(error(
                             rejection.status(),
-                            if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
-                                "http.413"
-                            } else {
-                                "http.400"
-                            },
+                            "http.400",
                             "The Gateway could not read the request body.",
                             json!({}),
                         ));
                     }
                 };
-                if let Err(answer) = validate_encoding(&headers, &bytes) {
-                    return Ok(answer);
+                let input = match PublicInput::from_http(&headers, &uri, bytes) {
+                    Ok(input) => input,
+                    Err(answer) => return Ok(answer),
+                };
+                if input.bytes.is_empty()
+                    && headers
+                        .get("content-type")
+                        .is_some_and(|value| !value.as_bytes().iter().all(u8::is_ascii_whitespace))
+                {
+                    return Ok(public_http::validation_error(
+                        "body",
+                        "The request body must be a valid JSON object.",
+                    ));
                 }
-                let input = PublicInput::from_http(&headers, &uri, bytes);
                 audit.record_input(&input.fields);
                 let admission = Admission {
                     peer,
@@ -211,48 +220,4 @@ pub(super) struct Admission<'a> {
     pub headers: &'a HeaderMap,
     pub id: &'a str,
     pub deadline: Deadline,
-}
-
-fn validate_encoding(headers: &HeaderMap, bytes: &[u8]) -> Result<(), Answer> {
-    if headers.get_all("content-type").iter().any(|value| {
-        let media = value
-            .as_bytes()
-            .split(|&b| b == b';')
-            .next()
-            .unwrap_or_default()
-            .trim_ascii();
-        media
-            .get(..10)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"multipart/"))
-    }) {
-        return Err(public_http::validation_error(
-            "body",
-            "Multipart form data is not supported on this route.",
-        ));
-    }
-    let Some(value) = headers.get("content-type") else {
-        return Ok(());
-    };
-    // PHP-FPM can supply an empty CONTENT_TYPE parameter for an untyped DELETE.
-    if value.as_bytes().iter().all(u8::is_ascii_whitespace) {
-        return Ok(());
-    }
-    let media = value
-        .to_str()
-        .unwrap_or_default()
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    if bytes.is_empty()
-        || ((media.ends_with("/json") || media.ends_with("+json"))
-            && serde_json::from_slice::<Value>(bytes).is_err())
-    {
-        return Err(public_http::validation_error(
-            "body",
-            "The request body must be a valid JSON object.",
-        ));
-    }
-    Ok(())
 }

@@ -41,7 +41,20 @@ async fn run_update(
     bytes: Bytes,
     id: String,
 ) -> Response {
-    let input = PublicInput::from_http(&headers, &uri, bytes);
+    let input = match PublicInput::from_http(&headers, &uri, bytes) {
+        Ok(input) => input,
+        Err(answer) => {
+            return CommandAudit::refuse_unparsed(
+                UPDATE,
+                &id,
+                peer,
+                &laravel::axum::http::Method::POST,
+                &uri,
+                answer,
+            )
+            .await;
+        }
+    };
     let audit = match CommandAudit::start(UPDATE, &id, peer, &uri, &input.fields).await {
         Ok(audit) => audit,
         Err(error) => return activity_http::gateway_response(UPDATE, &id, Err(error)),

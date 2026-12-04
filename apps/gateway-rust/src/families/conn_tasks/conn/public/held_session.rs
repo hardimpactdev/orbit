@@ -2,6 +2,7 @@
 use std::net::SocketAddr;
 
 use laravel::axum::{
+    body::Bytes,
     extract::{ConnectInfo, Path, RawQuery},
     http::{HeaderMap, StatusCode},
     response::Response,
@@ -69,6 +70,7 @@ pub(super) async fn show(
     Path(environment): Path<String>,
     RawQuery(query): RawQuery,
     headers: HeaderMap,
+    body: Bytes,
 ) -> Response {
     let request_id = request_id(&headers);
     let audit = Read::start(
@@ -78,17 +80,19 @@ pub(super) async fn show(
         format!("api/v1/conn/environments/{environment}/session"),
         query.as_deref(),
     );
-    let answer = match session(peer, &environment, &request_id).await {
-        Ok(answer) => answer,
-        Err(_) => {
-            tracing::error!(%request_id, "Held session request failed");
-            error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "gateway.unhandled",
-                "The gateway could not complete the request.",
-                json!({}),
-            )
-        }
+    let answer = match crate::public_http::parse_body(&headers, &body) {
+        Err(refusal) => refusal,
+        Ok(_) => session(peer, &environment, &request_id)
+            .await
+            .unwrap_or_else(|_| {
+                tracing::error!(%request_id, "Held session request failed");
+                error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "gateway.unhandled",
+                    "The gateway could not complete the request.",
+                    json!({}),
+                )
+            }),
     };
     let status = answer.0;
     audit

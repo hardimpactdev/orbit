@@ -123,10 +123,7 @@ pub(super) async fn admit_http(
         env.id,
         env.node_id,
     ));
-    let body = match request.body() {
-        Ok(body) => body,
-        Err(answer) => return Ok(answer),
-    };
+    let body = &request.body[..];
     let key = match idempotency_key(headers) {
         Ok(key) => key,
         Err(answer) => return Ok(answer),
