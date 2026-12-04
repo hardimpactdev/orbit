@@ -144,11 +144,12 @@ class MandatoryRegistryTest(unittest.TestCase):
         # Saturate all lanes with earlier direct matches. Reservation must win
         # independently of metadata order and specificity of ordinary fixtures.
         pressure = {f'swamp/pressure{i}.py': fixture(f'swamp/pressure{i}.py', budget['shard_seconds'], [HOST])
-                    for i in range(budget['pr_shards'] * budget['shard_workers'])}
+                    for i in range(budget['max_runner_shards'] * budget['shard_workers'])}
         for paths, entries in [([HOST], fixtures), ([HOST], pressure | fixtures)]:
             with self.subTest(paths=paths, pressure=len(entries) != len(fixtures)):
                 result = units.plan(paths, budget, entries, defaults)
                 # Pressure beyond the shards is named and fails Required; the reserved proofs still run.
+                self.assertEqual(len(entries) != len(fixtures), bool(units.unplaced_units(result)))
                 self.assertEqual([row for row in result.get('capacity', []) if 'unplaced' not in row], [])
                 self.assertEqual(result['mandatory'][0]['cases'], BOUNDARIES)
                 reserved = result['mandatory'][0]['units']

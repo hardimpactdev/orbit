@@ -15,7 +15,7 @@ class FleetSeedAdmissionTest(unittest.TestCase):
         for path in INPUTS:
             pressure = {f'swamp/pressure{i}.ts': fixture(f'swamp/pressure{i}.ts', 140, [path], self_hosted=True,
                                                        cases=['slow'], slices=False)
-                        for i in range(20)}
+                        for i in range(budget['max_runner_shards'] * budget['self_hosted_workers'])}
             result = units.plan([path], budget, pressure | {FILE: contract}, [])
             required = result['mandatory'][0]
             self.assertIn(SEED, required['cases'])

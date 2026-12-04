@@ -28,7 +28,8 @@ class RegistryTest(unittest.TestCase):
         self.records = [dict(file=file, cost=100, inputs=['swamp/shared.yml'], slices=2,
                              case_costs={'later': 60, 'first': 40}) for file in self.files]
         self.population = {file: dict(cases=['later', 'first']) for file in self.files}
-        self.shared = '[budget]\n' + ''.join(f'{k} = {json.dumps(v)}\n' for k, v in {**BUDGET, 'machinery_canary': ['swamp/z.ts']}.items()) + '\n[fixtures]\ndefault = []\n'
+        budget = {**BUDGET, 'max_runner_shards': BUDGET['runner_shards'], 'machinery_canary': ['swamp/z.ts']}
+        self.shared = '[budget]\n' + ''.join(f'{k} = {json.dumps(v)}\n' for k, v in budget.items()) + '\n[fixtures]\ndefault = []\n'
         legacy = self.shared + ''.join('\n[[fixture]]\n' + self.record_text(row, 'fixture.') for row in self.records)
         self.write(registry.TABLE, legacy)
         self.write(registry.LEGACY_INVENTORY, json.dumps(self.population))
