@@ -122,5 +122,29 @@
       },
       "leftovers": 0
     }
+  },
+  "migration_base_retry": {
+    "stock_commit": "a7091e6ab556a7713e589434308111990e34fe98",
+    "candidate_commit": "c4ef964f0f849872447385497651b5055e4731ac",
+    "rust_binary_sha256": "7530b9fa3a8d02b1d9e4f9b5a9ec41852335578b470665bbc4d313f9410f1625",
+    "run_id": "76599736-cf65-4186-9f92-5c530059e5ae",
+    "status": "succeeded",
+    "result": {
+      "node_id": 1,
+      "ready": true,
+      "status": "removed",
+      "publication_cleanup": "cleaned"
+    },
+    "stock-php": {
+      "run_id": "089d324e-5fdb-46fc-83ba-309bfc07f912",
+      "terminal_ms": 63375,
+      "host_engine_steps": 0
+    },
+    "rust": {
+      "run_id": "engine-2",
+      "terminal_ms": 16821,
+      "host_engine_steps": 55
+    },
+    "leftovers": 0
   }
 }

@@ -90,5 +90,28 @@
       "leftovers": 0,
       "candidate_commit": "935035e0ca26b2ebff05b1466de1717b3e5951b8"
     }
+  },
+  "migration_base_retry": {
+    "stock_commit": "a7091e6ab556a7713e589434308111990e34fe98",
+    "candidate_commit": "c4ef964f0f849872447385497651b5055e4731ac",
+    "rust_binary_sha256": "7530b9fa3a8d02b1d9e4f9b5a9ec41852335578b470665bbc4d313f9410f1625",
+    "run_id": "e5897d48-d049-4590-a94d-d04cea19cbd9",
+    "status": "succeeded",
+    "result": {
+      "node_id": 2,
+      "status": "enabled",
+      "preference_only": true
+    },
+    "stock-php": {
+      "run_id": "45cae163-960c-4179-ad3a-59c5788d76ae",
+      "terminal_ms": 2172,
+      "host_engine_steps": 0
+    },
+    "rust": {
+      "run_id": "engine-1",
+      "terminal_ms": 2368,
+      "host_engine_steps": 0
+    },
+    "leftovers": 0
   }
 }

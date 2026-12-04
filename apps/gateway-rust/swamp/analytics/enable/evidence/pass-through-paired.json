@@ -139,5 +139,13 @@
       "leftovers": 0,
       "router_ingress_and_pending_replacement": true
     }
+  },
+  "migration_base_retry": {
+    "stock_commit": "a7091e6ab556a7713e589434308111990e34fe98",
+    "candidate_commit": "c4ef964f0f849872447385497651b5055e4731ac",
+    "rust_binary_sha256": "7530b9fa3a8d02b1d9e4f9b5a9ec41852335578b470665bbc4d313f9410f1625",
+    "run_id": null,
+    "status": "staging_failed",
+    "failure": "Incus lost its event connection while staging (i/o timeout, then unexpected EOF). No Swamp run ID was issued. The fixture directory was removed."
   }
 }
