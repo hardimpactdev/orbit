@@ -81,13 +81,14 @@ sequenceDiagram
       %%> What it does:
       %%> - on app-dev, withdraws its managed tmpfiles rule so later boots do not recreate the wake marker directory
       %%> - stops the role's services and removes its files, configuration, containers, firewall rules and certificates
+      %%> - for a role that installs releases (`websocket`), its `current` link, its releases folder and its install lock, with or without `--purge-data`
       %%> - for a stale `router`: the Router LAN rules and the Router certificate folders of the Cluster's Routes; Caddy is rebuilt and reloaded, never stopped
       %%> Retained:
-      %%> - role data, CI resources, release data and container volumes, unless `--purge-data`
+      %%> - role data, CI resources and container volumes, unless `--purge-data`
       opt --purge-data
         SW->>N: Remove role data<br/>Ansible phase: purge
         %%> What it does:
-        %%> - for `metrics`, the Prometheus and Grafana volumes and the stored credentials; for `websocket`, the Reverb checkout; for `ci-runner`, the Incus project, network and ACL
+        %%> - for `metrics`, the Prometheus and Grafana volumes and the stored credentials; for `ci-runner`, the Incus project, network and ACL
       end
       SW->>N: Check the removal<br/>Ansible phase: check
       %%> Why:

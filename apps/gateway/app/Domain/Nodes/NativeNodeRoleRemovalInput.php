@@ -209,10 +209,12 @@ final readonly class NativeNodeRoleRemovalInput
                 }
             }
         }
-        if ($assignment->role === RoleName::WebSocket && $purgeData && is_array($runtime)) {
-            $path = ValidatedData::string($runtime['install_path']);
+        $releases = $this->releaseLayout($node, $assignment, $runtime);
+        foreach ($releases['files'] as $path) {
             $files[] = ['ssh' => $ssh, 'path' => $path];
-            $directories[] = ['ssh' => $ssh, 'path' => $path.'.releases'];
+        }
+        foreach ($releases['directories'] as $path) {
+            $directories[] = ['ssh' => $ssh, 'path' => $path];
         }
         $listener = [];
         if ($assignment->role === RoleName::CiRunner) {
@@ -266,5 +268,26 @@ final readonly class NativeNodeRoleRemovalInput
         }
 
         return $input;
+    }
+
+    /** A role whose removal runtime names an `install_path` installs releases beside it: the path is the `current` link
+     * into `<path>.releases`, and `<path>.install.lock` serializes its converges. They hold the role's code and its
+     * secrets, not role data, so the Node loses them with the role, on every removal and on the source of a relocation,
+     * as it loses the unit and the site. A Node that still holds the role in another assignment keeps them.
+     *
+     * @return array{files:list<string>,directories:list<string>}
+     */
+    private function releaseLayout(Node $node, NodeRole $assignment, mixed $runtime): array
+    {
+        if (! is_array($runtime) || ! array_key_exists('install_path', $runtime)
+            || $node->roles()->where('role', $assignment->role)->whereKeyNot($assignment->id)->exists()) {
+            return ['files' => [], 'directories' => []];
+        }
+        $path = $runtime['install_path'];
+        if (! is_string($path) || preg_match('#\A(/[A-Za-z0-9_-][A-Za-z0-9._-]*){2,}\z#', $path) !== 1) {
+            throw new ResourceOperationException('operation.execution_forbidden', 'The role install path must be absolute and at least two folders deep.', 422);
+        }
+
+        return ['files' => [$path, $path.'.install.lock'], 'directories' => [$path.'.releases']];
     }
 }
