@@ -50,13 +50,22 @@ final readonly class ProofRunIntent
     public const int RetrySeconds = 20;
 
     /**
-     * How long a queued admission job may wait for a worker. The tasks queue alerts on a 60 s wait (config/horizon.php), so a job that
-     * no worker took in five minutes was lost, for example with a worker that a Gateway release or restart stopped.
+     * How long a queued admission job usually waits for a worker. The tasks queue alerts on a 60 s wait (config/horizon.php). A job may
+     * wait longer, for example while a release drains the workers, so a missed deadline only makes the watchdog look for the job.
      */
     public const int PickupSeconds = 300;
 
-    /** The state key that holds the Unix time by which the admission writes again; the watchdog ends a proof that missed it. */
+    /**
+     * The state key that holds the Unix time by which the admission writes again. Past it, the watchdog ends the proof only when the
+     * queue holds no admission job of it ({@see ProofAdmissionJobs}).
+     */
     public const string DeadlineKey = 'admission_deadline';
+
+    /**
+     * The state flag of a proof recorded under the deadline rule. Only such a proof gets a deadline; a proof that an older Gateway
+     * recorded keeps the two-hour rule of ProofRunWatch::AdmissionSeconds for its whole life, whichever worker takes it.
+     */
+    public const string DeadlinePolicyKey = 'admission_deadline_policy';
 
     public function __construct(private ProofCommitTrust $trust, private ProofCommitSource $source, private ProofSettings $settings,
         private OperationIdempotency $idempotency, private OperationStore $store, private ProofGroup $groups, private ProofBatchPlan $plan) {}
@@ -81,7 +90,8 @@ final readonly class ProofRunIntent
                 'ci_pool' => $authenticatedCaller?->status === LifecycleStatus::Active && $authenticatedCaller->roles()
                     ->where('role', RoleName::CiRunner)->where('status', LifecycleStatus::Active)->exists(),
                 'runs' => []], $caller, $requestId);
-        $this->store->change($proof, ['status' => OperationStatus::Running, 'state' => self::withDeadline($proof->state, self::PickupSeconds)]);
+        $this->store->change($proof, ['status' => OperationStatus::Running,
+            'state' => self::withDeadline([...($proof->state ?? []), self::DeadlinePolicyKey => true], self::PickupSeconds)]);
         try {
             app(Dispatcher::class)->dispatch(new AdmitProofRun($proof->id));
         } catch (Throwable $exception) {
@@ -102,7 +112,7 @@ final readonly class ProofRunIntent
         }
         // A worker took the job: the pass writes again (a wait, its runs or its end) within the job's timeout, or the worker stopped.
         if (! $this->whileOpen($proof->id, fn (Operation $current) => $current->input['runs'] !== [] ? null
-            : $this->store->change($current, ['state' => self::withDeadline($current->state, AdmitProofRun::TimeoutSeconds + 60)]))) {
+            : (self::enrolled($current) ? $this->store->change($current, ['state' => self::withDeadline($current->state, AdmitProofRun::TimeoutSeconds + 60)]) : null))) {
             return;
         }
         $proof->refresh();
@@ -352,7 +362,7 @@ final readonly class ProofRunIntent
                 return false;
             }
             $this->whileOpen($proof->id, fn (Operation $current) => $this->store->change($current, ['status' => OperationStatus::Waiting, 'current_step' => $step,
-                'state' => [...self::withDeadline($current->state, self::RetrySeconds + self::PickupSeconds), 'capacity_wait_reason' => $reason]]));
+                'state' => [...(self::enrolled($current) ? self::withDeadline($current->state, self::RetrySeconds + self::PickupSeconds) : ($current->state ?? [])), 'capacity_wait_reason' => $reason]]));
             app(Dispatcher::class)->dispatch(new AdmitProofRun($proof->id)->delay(self::RetrySeconds));
         } catch (Throwable $exception) {
             report($exception);
@@ -364,14 +374,20 @@ final readonly class ProofRunIntent
     }
 
     /**
-     * Whether the admission of an open proof without runs missed the time by which it promised to write again: its job was never taken
-     * by a worker, or the worker stopped during the pass. A proof recorded before the deadline existed has none.
+     * Whether the admission of an open proof without runs missed the time by which it promised to write again. Its job may still wait
+     * in the queue, so the watchdog then looks for it. A proof recorded before the deadline rule has no deadline.
      */
     public static function deadlineMissed(Operation $proof): bool
     {
         $deadline = $proof->state[self::DeadlineKey] ?? null;
 
-        return is_int($deadline) && $deadline < now()->getTimestamp();
+        return self::enrolled($proof) && is_int($deadline) && $deadline < now()->getTimestamp();
+    }
+
+    /** Whether the proof was recorded under the deadline rule. */
+    private static function enrolled(Operation $proof): bool
+    {
+        return ($proof->state[self::DeadlinePolicyKey] ?? null) === true;
     }
 
     /**

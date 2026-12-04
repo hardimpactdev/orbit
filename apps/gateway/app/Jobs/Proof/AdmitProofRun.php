@@ -13,8 +13,7 @@ use Illuminate\Foundation\Queue\Queueable;
  * Admits one `proof.run`: the checks of the commit, the reads of GitHub, the groups and VMs, and the hand-over of each run to Swamp.
  * The request of `proof:run` only records the proof and queues this job, so a release that reloads PHP-FPM never ends a half-done
  * admission; the release drains the queue workers (docs/cli/proof/run.mmd). It runs once: a failure is on the proof Operation, and
- * the watchdog ends a proof whose job was lost
- * once the job misses its deadline (ProofRunIntent::deadlineMissed).
+ * the watchdog ends a proof whose job was lost: past its deadline (ProofRunIntent::deadlineMissed), once the queue holds the job no more.
  */
 final class AdmitProofRun implements ShouldQueue
 {

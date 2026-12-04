@@ -23,8 +23,8 @@ use Throwable;
 final readonly class ProofRunWatch
 {
     /**
-     * The longest life of a proof whose admission records no deadline: the two-hour admission budget plus margin. A proof without runs
-     * whose admission missed its deadline (ProofRunIntent::deadlineMissed) is lost sooner: its job was never taken, or its worker stopped.
+     * The longest life of a proof without runs: the two-hour admission budget plus margin. A proof whose admission missed its deadline
+     * (ProofRunIntent::deadlineMissed) ends sooner, but only once the queue shows that no admission job of it is left (ProofAdmissionJobs).
      */
     public const int AdmissionSeconds = 7500;
 
@@ -43,7 +43,7 @@ final readonly class ProofRunWatch
     /** A run in a copy that ended this many hours ago is no longer asked to remove its copy. */
     public const int CopyGiveUpHours = 24;
 
-    public function __construct(private OperationStore $store, private ProofRunSettlement $settlement) {}
+    public function __construct(private OperationStore $store, private ProofRunSettlement $settlement, private ProofAdmissionJobs $jobs) {}
 
     /** @return int how many proofs it ended or settled */
     public function sweep(): int
@@ -138,6 +138,12 @@ final readonly class ProofRunWatch
         $children = ProofRunSettlement::children($proof->id);
         // Read again under the lock: an admission that wrote since the sweep's read keeps its proof.
         if (! self::overdue($proof, $children)) {
+            return 0;
+        }
+        // Before the budget ends, a missed deadline is no proof of a lost job: it may wait in the queue, for example during a release
+        // drain. The proof ends only when the queue holds no admission job of it; a queue that cannot be read is asked again next pass.
+        // A running job keeps its reserved entry, and it writes under this lock before it is removed, so it is never missed.
+        if ($proof->created_at?->lt(now()->subSeconds(self::AdmissionSeconds)) !== true && $this->jobs->held($proof->id) !== false) {
             return 0;
         }
         if ($children->isEmpty()) {

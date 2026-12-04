@@ -138,14 +138,14 @@ def run(sha, key, orbit, diagnostic=None, base=None):
     for name in (signal.SIGINT, signal.SIGTERM):
         signal.signal(name, lambda number, frame: child.send_signal(number))
     # The CLI's progress, such as the ID of the Operation it follows, reaches the job log while the proof runs, not after it ends.
-    tail, chunks = [], []
+    # The receipt keeps the exact last 4 KiB of stderr, across line boundaries.
+    tail, chunks = bytearray(), []
 
     def forward():
         for line in child.stderr:
             print(line, file=sys.stderr, end='', flush=True)
-            tail.append(line)
-            while len(tail) > 1 and sum(map(len, tail)) > 4096:
-                tail.pop(0)
+            tail.extend(line.encode())
+            del tail[:-4096]
 
     readers = [threading.Thread(target=forward, daemon=True), threading.Thread(target=lambda: chunks.append(child.stdout.read()), daemon=True)]
     for reader in readers:
@@ -158,9 +158,9 @@ def run(sha, key, orbit, diagnostic=None, base=None):
         code = 124
     for reader in readers:
         reader.join()
-    output, stderr = ''.join(chunks), ''.join(tail)
-    if stderr and diagnostic is not None:
-        diagnostic['cli_stderr'] = stderr[-4096:]
+    output = ''.join(chunks)
+    if tail and diagnostic is not None:
+        diagnostic['cli_stderr'] = bytes(tail).decode(errors='replace')
     return code, output
 
 

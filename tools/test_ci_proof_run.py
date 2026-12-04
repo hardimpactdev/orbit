@@ -250,6 +250,17 @@ class RunTest(unittest.TestCase):
             self.assertIn('Following operation 51637', line)
             self.assertEqual(0, script.returncode)
 
+    def test_the_receipt_keeps_the_exact_last_4_kib_of_stderr_when_the_boundary_falls_inside_a_line(self):
+        # 1 MiB on stdout, then a long stderr line and a short one: the receipt keeps the end of the long line, not only the short one.
+        long_line = ''.join(chr(ord('a') + index % 26) for index in range(6000))
+        done, _ = self.run_script(f"head -c 1048576 /dev/zero | tr '\\0' x\nprintf '%s\\n' '{long_line}' >&2\nprintf 'last error\\n' >&2\nexit 17\n")
+        self.assertEqual(17, done.returncode)
+        expected = (long_line + '\nlast error\n')[-4096:]
+        self.assertEqual(expected, self.receipt['caller']['cli_stderr'])
+        self.assertEqual(4096, len(self.receipt['caller']['cli_stderr'].encode()))
+        self.assertEqual(17, self.receipt['caller']['exit_status'])
+        self.assertIn(long_line + '\nlast error\n', done.stderr)
+
     def test_passes_only_the_sha_and_the_run_key_and_writes_the_summary(self):
         done, summary = self.run_script('printf "%s\\n" "$*" >&2\ncat <<\'JSON\'\n' + document('passed') + '\nJSON\n')
         self.assertEqual(0, done.returncode, done.stderr)

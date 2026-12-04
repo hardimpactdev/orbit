@@ -36,6 +36,8 @@ use App\Models\Task;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Http\Request;
 use Illuminate\Support\Env;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
 
 uses(LazilyRefreshDatabase::class);
@@ -318,6 +320,41 @@ describe('proof:run admission', function (): void {
         expect($proof->status)->toBe(OperationStatus::Failed)->and($proof->error_code)->toBe('proof.admission_interrupted')
             ->and(proofFailureDetail($proof))->toBe(ProofRunWatch::Lost)
             ->and($proof->result)->toMatchArray(['commit' => PROOF_SHA, 'outcome' => 'failed', 'cases' => [], 'receipt_url' => null]);
+    });
+
+    it('keeps a proof whose admission job still waits in the queue past the pickup time, and ends it once the job is gone', function (): void {
+        // A release drain or busy workers can hold a healthy job longer than five minutes: only a job the queue no longer holds was lost.
+        proofWorld(proofSource());
+        $proof = app(ProofRunIntent::class)->start(PROOF_SHA, false, 'tester', null);
+        expect(DB::table('jobs')->where('queue', 'tasks')->count())->toBe(1);
+
+        $this->travel(ProofRunIntent::PickupSeconds + 1500)->seconds();
+        expect(app(ProofRunWatch::class)->sweep())->toBe(0)->and($proof->refresh()->status)->toBe(OperationStatus::Running);
+
+        // A worker took the job and holds it: the job stays in the queue's store until it ends.
+        DB::table('jobs')->where('queue', 'tasks')->update(['reserved_at' => now()->getTimestamp(), 'attempts' => 1]);
+        expect(app(ProofRunWatch::class)->sweep())->toBe(0)->and($proof->refresh()->status)->toBe(OperationStatus::Running);
+
+        DB::table('jobs')->where('queue', 'tasks')->delete();
+        expect(app(ProofRunWatch::class)->sweep())->toBe(1);
+        expect($proof->refresh()->status)->toBe(OperationStatus::Failed)->and($proof->error_code)->toBe('proof.admission_interrupted');
+    });
+
+    it('keeps a proof past its admission deadline while the queue cannot be read, and checks again on the next pass', function (): void {
+        Queue::fake();
+        proofWorld(proofSource());
+        $proof = app(ProofRunIntent::class)->start(PROOF_SHA, false, 'tester', null);
+        $this->travel(ProofRunIntent::PickupSeconds + 60)->seconds();
+        // A Redis server that refuses the connection.
+        config(['queue.connections.gateway' => ['driver' => 'redis', 'connection' => 'proof-unreachable', 'queue' => 'tasks'],
+            'database.redis.proof-unreachable' => ['host' => '127.0.0.1', 'port' => 1, 'database' => 0, 'timeout' => 1]]);
+        Log::spy();
+
+        expect(app(ProofRunWatch::class)->sweep())->toBe(0)->and($proof->refresh()->status)->toBe(OperationStatus::Running);
+        Log::shouldHaveReceived('warning')->withArgs(static fn (string $message): bool => str_contains($message, 'could not read the queue'));
+
+        config(['queue.connections.gateway' => ['driver' => 'database', 'connection' => null, 'table' => 'jobs', 'queue' => 'tasks']]);
+        expect(app(ProofRunWatch::class)->sweep())->toBe(1)->and($proof->refresh()->error_code)->toBe('proof.admission_interrupted');
     });
 
     it('lets a worker finish a slow pass within the job timeout, and ends the proof once that worker stopped', function (): void {
