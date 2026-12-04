@@ -505,6 +505,25 @@ describe('proof:run in copies: the wait for a free CI place', function (): void 
         Queue::assertPushed(AdmitProofRun::class, static fn (AdmitProofRun $job): bool => $job->operationId === $proof->id);
     });
 
+    it('keeps waiting for a place while its retries come, and ends within minutes once they stop', function (): void {
+        // The capacity wait keeps its two-hour budget; only a lost retry ends the proof early.
+        copyProofCiNode(Node::query()->where('name', 'beast')->firstOrFail(), 2, busy: 2);
+        $proof = copyProofAdmitted();
+        foreach (range(1, 3) as $retry) {
+            $this->travel(ProofRunIntent::PickupSeconds - 60)->seconds();
+            app(ProofRunIntent::class)->admit($proof->id);
+            expect(app(ProofRunWatch::class)->sweep())->toBe(0)->and($proof->refresh()->status)->toBe(OperationStatus::Waiting);
+        }
+
+        // The retry job is lost: nothing renews the admission.
+        $this->travel(ProofRunIntent::RetrySeconds + ProofRunIntent::PickupSeconds + 60)->seconds();
+        expect(app(ProofRunWatch::class)->sweep())->toBe(1);
+
+        $proof->refresh();
+        expect($proof->status)->toBe(OperationStatus::Failed)->and($proof->error_code)->toBe('proof.admission_interrupted')
+            ->and(copyProofRuns())->toHaveCount(0);
+    });
+
     it('keeps the selection and the batch plan of its first pass on each retry, and reads GitHub no more', function (): void {
         // docs/cli/proof/run.mmd: a retry after a wait for a place does not check the commit, select the cases or plan the batches again.
         copyProofCiNode(Node::query()->where('name', 'beast')->firstOrFail(), 2, busy: 2);

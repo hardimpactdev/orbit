@@ -49,6 +49,15 @@ final readonly class ProofRunIntent
 
     public const int RetrySeconds = 20;
 
+    /**
+     * How long a queued admission job may wait for a worker. The tasks queue alerts on a 60 s wait (config/horizon.php), so a job that
+     * no worker took in five minutes was lost, for example with a worker that a Gateway release or restart stopped.
+     */
+    public const int PickupSeconds = 300;
+
+    /** The state key that holds the Unix time by which the admission writes again; the watchdog ends a proof that missed it. */
+    public const string DeadlineKey = 'admission_deadline';
+
     public function __construct(private ProofCommitTrust $trust, private ProofCommitSource $source, private ProofSettings $settings,
         private OperationIdempotency $idempotency, private OperationStore $store, private ProofGroup $groups, private ProofBatchPlan $plan) {}
 
@@ -72,7 +81,7 @@ final readonly class ProofRunIntent
                 'ci_pool' => $authenticatedCaller?->status === LifecycleStatus::Active && $authenticatedCaller->roles()
                     ->where('role', RoleName::CiRunner)->where('status', LifecycleStatus::Active)->exists(),
                 'runs' => []], $caller, $requestId);
-        $this->store->change($proof, ['status' => OperationStatus::Running]);
+        $this->store->change($proof, ['status' => OperationStatus::Running, 'state' => self::withDeadline($proof->state, self::PickupSeconds)]);
         try {
             app(Dispatcher::class)->dispatch(new AdmitProofRun($proof->id));
         } catch (Throwable $exception) {
@@ -91,6 +100,12 @@ final readonly class ProofRunIntent
         if (! $proof instanceof Operation || $proof->kind !== OperationKinds::ProofRun || ! in_array($proof->status, [OperationStatus::Running, OperationStatus::Waiting], true) || $proof->input['runs'] !== []) {
             return;
         }
+        // A worker took the job: the pass writes again (a wait, its runs or its end) within the job's timeout, or the worker stopped.
+        if (! $this->whileOpen($proof->id, fn (Operation $current) => $current->input['runs'] !== [] ? null
+            : $this->store->change($current, ['state' => self::withDeadline($current->state, AdmitProofRun::TimeoutSeconds + 60)]))) {
+            return;
+        }
+        $proof->refresh();
         $input = ValidatedData::object($proof->input);
         $commit = ValidatedData::string($input['commit']);
         $uncovered = [];
@@ -201,7 +216,7 @@ final readonly class ProofRunIntent
     private function recordRuns(Operation $proof, Operation $current, array $intent, array $runs, array $batches): void
     {
         $state = $current->state ?? [];
-        unset($state['capacity_wait_reason']);
+        unset($state['capacity_wait_reason'], $state[self::DeadlineKey]);
         $this->store->change($proof, ['status' => OperationStatus::Running, 'input' => [...$intent, 'runs' => $runs, 'batches' => $batches], 'started_at' => now(), 'current_step' => null, 'state' => $state]);
     }
 
@@ -336,7 +351,8 @@ final readonly class ProofRunIntent
             if (! $this->whileOpen($proof->id, static fn () => null)) {
                 return false;
             }
-            $this->whileOpen($proof->id, fn (Operation $current) => $this->store->change($current, ['status' => OperationStatus::Waiting, 'current_step' => $step, 'state' => [...($current->state ?? []), 'capacity_wait_reason' => $reason]]));
+            $this->whileOpen($proof->id, fn (Operation $current) => $this->store->change($current, ['status' => OperationStatus::Waiting, 'current_step' => $step,
+                'state' => [...self::withDeadline($current->state, self::RetrySeconds + self::PickupSeconds), 'capacity_wait_reason' => $reason]]));
             app(Dispatcher::class)->dispatch(new AdmitProofRun($proof->id)->delay(self::RetrySeconds));
         } catch (Throwable $exception) {
             report($exception);
@@ -345,6 +361,26 @@ final readonly class ProofRunIntent
         }
 
         return true;
+    }
+
+    /**
+     * Whether the admission of an open proof without runs missed the time by which it promised to write again: its job was never taken
+     * by a worker, or the worker stopped during the pass. A proof recorded before the deadline existed has none.
+     */
+    public static function deadlineMissed(Operation $proof): bool
+    {
+        $deadline = $proof->state[self::DeadlineKey] ?? null;
+
+        return is_int($deadline) && $deadline < now()->getTimestamp();
+    }
+
+    /**
+     * @param  array<string,mixed>|null  $state
+     * @return array<string,mixed>
+     */
+    private static function withDeadline(?array $state, int $seconds): array
+    {
+        return [...($state ?? []), self::DeadlineKey => now()->addSeconds($seconds)->getTimestamp()];
     }
 
     /**

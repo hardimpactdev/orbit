@@ -21,6 +21,7 @@ use App\Domain\Proof\ProofCopies;
 use App\Domain\Proof\ProofMergeBaseReplay;
 use App\Domain\Proof\ProofPullRequest;
 use App\Domain\Proof\ProofRunIntent;
+use App\Domain\Proof\ProofRunWatch;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskExtensionState;
 use App\Domain\Tasks\TaskVmRemoved;
@@ -81,10 +82,16 @@ function proofSource(): object
 
         public array $checkedCommits = [];
 
+        /** Runs at the first read of the admission, while a worker holds its job. */
+        public ?Closure $onExists = null;
+
         public function commitExists(string $sha): bool
         {
             $this->reads++;
             $this->checkedCommits[] = $sha;
+            if ($this->onExists !== null) {
+                ($this->onExists)();
+            }
 
             return $this->down ? throw $this->failure ?? GitHubApiException::unavailable() : $this->exists;
         }
@@ -293,6 +300,49 @@ describe('proof:run admission', function (): void {
             ->and($seconds)->toBeLessThan(1.0)
             ->and(Task::query()->count())->toBe(0)->and(Operation::query()->where('kind', 'proof.command')->count())->toBe(0);
         Queue::assertPushed(AdmitProofRun::class, static fn (AdmitProofRun $job): bool => $job->operationId === $proof->id);
+    });
+
+    it('ends a proof whose admission job no worker took within minutes, not after the two-hour budget', function (): void {
+        // CI run 47270753367: the job of proof 51637 was never taken, and the proof read `running` for 2 h 05 min before it failed.
+        Queue::fake();
+        proofWorld(proofSource());
+        $proof = app(ProofRunIntent::class)->start(PROOF_SHA, false, 'tester', null);
+
+        $this->travel(ProofRunIntent::PickupSeconds - 30)->seconds();
+        expect(app(ProofRunWatch::class)->sweep())->toBe(0)->and($proof->refresh()->status)->toBe(OperationStatus::Running);
+
+        $this->travel(60)->seconds();
+        expect(app(ProofRunWatch::class)->sweep())->toBe(1);
+
+        $proof->refresh();
+        expect($proof->status)->toBe(OperationStatus::Failed)->and($proof->error_code)->toBe('proof.admission_interrupted')
+            ->and(proofFailureDetail($proof))->toBe(ProofRunWatch::Lost)
+            ->and($proof->result)->toMatchArray(['commit' => PROOF_SHA, 'outcome' => 'failed', 'cases' => [], 'receipt_url' => null]);
+    });
+
+    it('lets a worker finish a slow pass within the job timeout, and ends the proof once that worker stopped', function (): void {
+        Queue::fake();
+        $source = proofSource();
+        proofWorld($source);
+        $proof = app(ProofRunIntent::class)->start(PROOF_SHA, false, 'tester', null);
+        $kept = null;
+        $ended = null;
+        $source->onExists = function () use ($proof, &$kept, &$ended): void {
+            // Past the pickup time, but the worker took the job: its pass may run as long as the job's timeout.
+            $this->travel(ProofRunIntent::PickupSeconds + 300)->seconds();
+            $kept = app(ProofRunWatch::class)->sweep() === 0 && ! $proof->refresh()->status->terminal();
+            // A pass past the job's timeout has no worker left: the queue stopped it.
+            $this->travel(AdmitProofRun::TimeoutSeconds)->seconds();
+            $ended = app(ProofRunWatch::class)->sweep();
+        };
+
+        app(ProofRunIntent::class)->admit($proof->id);
+
+        $proof->refresh();
+        expect($kept)->toBeTrue()->and($ended)->toBe(1)
+            ->and($proof->status)->toBe(OperationStatus::Failed)->and($proof->error_code)->toBe('proof.admission_interrupted')
+            ->and($proof->input['runs'])->toBe([])
+            ->and(Operation::query()->where('kind', 'proof.command')->count())->toBe(0);
     });
 
     it('refuses the request itself only for what the database shows: no Swamp Node', function (): void {
