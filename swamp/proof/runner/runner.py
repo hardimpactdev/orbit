@@ -531,16 +531,23 @@ def job_settings(args, env=os.environ):
 
 def command_job(args, env=os.environ):
     """Build, plan the command's cases, and for each batch reset the fleet, set up and run it. One verdict JSON; exit 0 only when every
-    case passed, 1 otherwise, 3 when the cases file is refused."""
+    case passed, 3 when the cases file is refused (no verdict), 1 otherwise."""
     began, started_at = time.monotonic(), datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
+    # The Club key given as text: read once and taken out of the environment, so no child process (the build, a step) inherits it.
+    club_text = env.get('ORBIT_PROOF_CLUB_KEY') or None
+    env.pop('ORBIT_PROOF_CLUB_KEY', None)
+    os.environ.pop('ORBIT_PROOF_CLUB_KEY', None)
     settings = job_settings(args, env)
     if settings['incus_project']:
-        os.environ['INCUS_PROJECT'] = settings['incus_project']   # every Incus call of the job, the reset's and the steps', in that project
+        # The steps' Incus calls run as this user and read INCUS_PROJECT; the reset's go through `sudo -n`, which drops it, so the reset's
+        # Host passes the project to each call itself.
+        os.environ['INCUS_PROJECT'] = settings['incus_project']
     cases_file = Path(args.file) if args.file else cases_file_of(args.operation)
     spec = spec_module.load(cases_file, args.batches)
     if spec.command != args.operation:
         raise spec_module.SpecError(f'{cases_file}: declares command {spec.command}, not {args.operation}')
     planned = spec_module.plan(spec)
+    planned_cases = sum(len(batch['cases']) for batch in planned)
     if args.batch:
         unknown = sorted(set(args.batch) - {batch['batch'] for batch in planned})
         if unknown:
@@ -551,7 +558,10 @@ def command_job(args, env=os.environ):
     verdict = {'job': args.operation, 'file': str(cases_file.relative_to(fleet_module.CHECKOUT) if cases_file.is_relative_to(fleet_module.CHECKOUT) else cases_file),
                'orbit': checkout_identity(), 'snapshot': settings['snapshot'], 'incus_project': settings['incus_project'],
                'evidence': str(root), 'started_at': started_at, 'agent': None, 'secs': {}, 'batches': [], 'cases': [],
-               'waiting': [{'id': case.id, 'reason': case.waits} for case in spec.waiting.values()]}
+               'waiting': [{'id': case.id, 'reason': case.waits} for case in spec.waiting.values()],
+               # A run of some batches (--batch) proves only those: `partial` and the full plan's count keep a partial pass from reading as a full one.
+               'scope': {'partial': bool(args.batch), 'batches': [batch['batch'] for batch in planned], 'batch_filter': args.batch or None,
+                         'planned_cases': planned_cases, 'selected_cases': sum(len(batch['cases']) for batch in planned)}}
     results = []
     print(f'job {args.operation}: {sum(len(batch["cases"]) for batch in planned)} cases in {len(planned)} batches, evidence {root}', file=sys.stderr, flush=True)
 
@@ -565,8 +575,7 @@ def command_job(args, env=os.environ):
         built = f'build: {error}'
     verdict['secs']['build'] = round(time.monotonic() - at, 1)
 
-    host = fleet_reset.Host.local()
-    club_text = env.get('ORBIT_PROOF_CLUB_KEY') or None
+    host = fleet_reset.Host.local(project=settings['incus_project'])
     for batch in planned:
         name = batch['batch']
         cases = batch_cases(spec, name)
@@ -613,7 +622,9 @@ def command_job(args, env=os.environ):
     verdict['secs']['total'] = round(time.monotonic() - began, 1)
     write_verdict(verdict_path, verdict)
     summary = verdict['summary']
+    scope = verdict['scope']
     print(json.dumps({'job': args.operation, 'ok': verdict['ok'], **summary, 'commit': verdict['orbit']['commit'],
+                      **({'partial': True, 'batches': scope['batches'], 'planned_cases': scope['planned_cases']} if scope['partial'] else {}),
                       'secs': verdict['secs']['total'], 'verdict': str(verdict_path)}))
     return JOB_EXIT['passed' if verdict['ok'] else 'failed']
 
@@ -644,12 +655,15 @@ def main(argv=None):
     batch.add_argument('--only', help='run only these cases of the batch: their IDs in one argument, separated by spaces')
     commands.add_parser('build', help='build the agent source of the checkout for the nested Nodes, once a commit; no fleet')
     job = commands.add_parser('job', help='the standalone proof job of one command, inside a copy with the nested fleet: build, plan, '
-                                          'reset each batch to the snapshot, set up and run it, write the verdict; exit 0 only when every case passed')
+                                          'reset each batch to the snapshot, set up and run it, write the verdict; exit 0 only when every case passed, '
+                                          '3 when the cases file is refused, 1 otherwise')
     job.add_argument('operation', metavar='FAMILY:COMMAND', help='the command to prove, for example firewall:allow')
     job.add_argument('--file', help='the cases file; default: the swamp/proof/<family>/*.cases.yaml that declares the command')
-    job.add_argument('--batch', action='append', help='run only this batch; repeat for more')
+    job.add_argument('--batch', action='append', help='run only this batch; repeat for more. The verdict then says `partial` and names the '
+                                                      'full plan\'s case count')
     job.add_argument('--snapshot', help=f'the snapshot the reset restores (env ORBIT_PROOF_SNAPSHOT; default {fleet_reset.SNAPSHOT})')
-    job.add_argument('--incus-project', help='the inner Incus project of the nested fleet (env ORBIT_PROOF_INCUS_PROJECT; default the client\'s current one)')
+    job.add_argument('--incus-project', help='the inner Incus project of the nested fleet (env ORBIT_PROOF_INCUS_PROJECT; default the client\'s '
+                                             'current one); the reset passes it to each of its Incus calls')
     job.add_argument('--club-key-file', help='a file that holds the Swamp Club key, written into the copy before each reset (env ORBIT_PROOF_CLUB_KEY_FILE, '
                                              'or the key itself in ORBIT_PROOF_CLUB_KEY); default: the copy must already hold it')
     job.add_argument('--club-key-path', help=f'where the copy keeps the Club key (env ORBIT_PROOF_CLUB_KEY_PATH; default {fleet_reset.CLUB_KEY})')

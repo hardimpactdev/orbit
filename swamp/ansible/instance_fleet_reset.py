@@ -9,7 +9,8 @@ Two callers share this code:
   CI and a migration clone run that same job.
 - the `fleet_reset` phase of instance-container.yml (tasks/instance-fleet-reset.yml), which runs on the copy's Node and reaches the inner
   Incus through `incus exec` into the copy: it calls `restore` and `recover` as a program and keeps its own start, which checks the
-  fleet rules of the intent.
+  fleet rules of the intent. This file and instance_fleet_runtime.py exist only on the controller, so the play reads both there
+  (`lookup`) and runs this one as `python3 -I -c <source>` on the Node, with the runtime's source in `--runtime-source`.
 
 `restore` stops the running nested containers in one call, restores the snapshot on each and clears their stale network pid files
 (instance_fleet_runtime.py); a failure after its stop starts each container that ran before again, best effort, and raises `ResetError`
@@ -20,7 +21,8 @@ a file or as text is written there the way Orbit delivers it (owner 1000:1000, m
 goes only on standard input, never in an argument, a log line or an error. Without a key given, the file must already be there. A missing
 key is an error, never a skip: without it the nested Swamp stays down.
 
-As a program (the Ansible reset): `python3 -I instance_fleet_reset.py restore|recover --outer-json '<argv>' [--snapshot base] -- <name>...`.
+As a program (the Ansible reset): `python3 -I -c <this file> restore|recover --runtime-source <instance_fleet_runtime.py's source>
+--outer-json '<argv>' [--snapshot base] -- <name>...`. Run as a file, `--runtime-source` may be left out: the runtime is read beside it.
 `--outer-json` is the argv prefix that runs a command as root in the copy (`incus --project P exec C --`); empty runs it here. One JSON
 line on standard output: `restore` prints `{"running": [...], "restored": [...], "pids_removed": [...]}`, a failure
 `{"error": "..."}` with exit 1.
@@ -34,7 +36,8 @@ from pathlib import Path
 GUESTS = ('nested-gateway', 'nested-app-dev', 'nested-app-prod')
 SNAPSHOT = 'base'
 POOLS = '/var/lib/incus/storage-pools'
-RUNTIME_SCRIPT = Path(__file__).resolve().parent / 'instance_fleet_runtime.py'
+# Beside this file; None when it runs as `python3 -c <source>`, where the caller gives the runtime's source (Host.runtime_source).
+RUNTIME_SCRIPT = Path(__file__).resolve().parent / 'instance_fleet_runtime.py' if '__file__' in globals() else None
 CLUB_FOLDER = '/run/orbit-club'
 CLUB_KEY = CLUB_FOLDER + '/swamp-club-api-key'
 CLUB_OWNER = '1000:1000'
@@ -49,14 +52,17 @@ class ResetError(Exception):
 
 class Host:
     """How the reset reaches the copy. `root` is the argv prefix that runs a command as root in the copy, `incus` the one that runs its
-    inner Incus. Tests replace `run`."""
+    inner Incus, `project` the inner Incus project of the nested fleet (None: the default one), `runtime_source` the source of
+    instance_fleet_runtime.py (None: the file beside this one). Tests replace `run`."""
 
-    def __init__(self, root, incus, run=subprocess.run):
-        self.root, self.incus, self.run = list(root), list(incus), run
+    def __init__(self, root, incus, run=subprocess.run, project=None, runtime_source=None):
+        self.root, self.run, self.project, self.runtime_source = list(root), run, project, runtime_source
+        self.incus = [*incus, '--project', project] if project else list(incus)
 
     @classmethod
     def local(cls, **kwargs):
-        """Inside the copy, as a user of `incus-admin` with passwordless sudo (`agent` of an Instance container), or as root."""
+        """Inside the copy, as a user of `incus-admin` with passwordless sudo (`agent` of an Instance container), or as root. `sudo -n`
+        drops `INCUS_PROJECT`, so a project goes to every Incus call as `--project`."""
         return cls(['sudo', '-n'], ['incus'], **kwargs)
 
     @classmethod
@@ -132,8 +138,14 @@ def states(host):
 
 def clear_pid_files(host, names, best_effort=False):
     """instance_fleet_runtime.py, as root in the copy: the stale network pid files of the stopped, restored containers."""
-    source = RUNTIME_SCRIPT.read_text()
-    done = host.call(['timeout', '60', *host.root, 'python3', '-I', '-c', source, POOLS, *names], 65)
+    try:
+        source = host.runtime_source if host.runtime_source is not None else runtime_source()
+    except ResetError:
+        if best_effort:
+            return []
+        raise
+    project = ['--project', host.project] if host.project else []
+    done = host.call(['timeout', '60', *host.root, 'python3', '-I', '-c', source, *project, POOLS, *names], 65)
     try:
         result = json.loads(done.stdout.strip().splitlines()[-1]) if done.returncode == 0 else None
     except (ValueError, IndexError):
@@ -146,6 +158,12 @@ def clear_pid_files(host, names, best_effort=False):
     if bad and not best_effort:
         raise ResetError(f'cannot clear the network pid files of {", ".join(bad)}: not stopped, or a link on the way')
     return result.get('removed', [])
+
+
+def runtime_source():
+    if RUNTIME_SCRIPT is None:
+        raise ResetError('cannot clear the network pid files: run as `python3 -c`, the reset needs --runtime-source')
+    return RUNTIME_SCRIPT.read_text()
 
 
 def recover(host, names):
@@ -217,10 +235,15 @@ def main(argv=None):
     parser.add_argument('action', choices=['restore', 'recover'])
     parser.add_argument('--outer-json', default='[]', help='argv prefix that runs a command as root in the copy, as JSON')
     parser.add_argument('--snapshot', default=SNAPSHOT)
+    parser.add_argument('--runtime-source', help="instance_fleet_runtime.py's source; needed when this runs as `python3 -c`")
     parser.add_argument('names', nargs='+')
     args = parser.parse_args(argv)
+    if args.runtime_source is None and RUNTIME_SCRIPT is None:
+        # Refused before the stop: run as `python3 -c`, no runtime is beside this source.
+        print(json.dumps({'error': 'run as `python3 -c`, the reset needs --runtime-source'}))
+        return 1
     prefix = json.loads(args.outer_json)
-    host = Host.outer(prefix) if prefix else Host([], ['incus'])
+    host = Host.outer(prefix, runtime_source=args.runtime_source) if prefix else Host([], ['incus'], runtime_source=args.runtime_source)
     try:
         if args.action == 'restore':
             print(json.dumps(restore(host, args.names, args.snapshot)))

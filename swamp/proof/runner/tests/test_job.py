@@ -36,6 +36,7 @@ class JobTest(unittest.TestCase):
     def reset(self, host, snapshot, **options):
         self.events.append(('reset', snapshot))
         self.project = runner.os.environ.get('INCUS_PROJECT')
+        self.host_project = host.project
         if self.batch in self.reset_error:
             raise runner.fleet_reset.ResetError(self.reset_error[self.batch])
         return {**RESET, 'snapshot': snapshot}
@@ -55,6 +56,7 @@ class JobTest(unittest.TestCase):
     def job(self, *extra, env=None, build=None):
         def delivery(build=False):
             self.events.append(('build',))
+            self.build_env_key = runner.os.environ.get('ORBIT_PROOF_CLUB_KEY')
             if isinstance(build_result, Exception):
                 raise build_result
             return MANIFEST, Path('/cache'), 'build'
@@ -153,8 +155,19 @@ class JobTest(unittest.TestCase):
         self.assertTrue(all(case['failed'][0].startswith('batch setup: FleetError: cannot prepare') for case in verdict['cases']))
 
     def test_one_batch_only_and_an_unknown_batch_is_refused(self):
-        code, _, verdict = self.job('--batch', 'dual-stack')
+        code, line, verdict = self.job('--batch', 'dual-stack')
         self.assertEqual((code, [batch['batch'] for batch in verdict['batches']]), (0, ['dual-stack']))
+        # A partial pass says so, with the full plan's count, in the verdict and in the summary line.
+        plan = spec.plan(spec.load(CASES, runner.BATCHES))
+        chosen = next(len(batch['cases']) for batch in plan if batch['batch'] == 'dual-stack')
+        self.assertEqual(verdict['scope'], {'partial': True, 'batches': ['dual-stack'], 'batch_filter': ['dual-stack'],
+                                            'planned_cases': sum(len(batch['cases']) for batch in plan), 'selected_cases': chosen})
+        self.assertLess(chosen, verdict['scope']['planned_cases'])
+        self.assertEqual((line['partial'], line['batches'], line['planned_cases']), (True, ['dual-stack'], verdict['scope']['planned_cases']))
+        _, line, verdict = self.job()
+        self.assertFalse(verdict['scope']['partial'])
+        self.assertEqual(verdict['scope']['selected_cases'], verdict['scope']['planned_cases'])
+        self.assertNotIn('partial', line)
         code, _, _ = self.job('--batch', 'nope')
         self.assertEqual(code, 3)
 
@@ -162,7 +175,8 @@ class JobTest(unittest.TestCase):
         target = Path(self.directory.name) / 'out' / 'v.json'
         env = {'ORBIT_PROOF_SNAPSHOT': 'base-env', 'ORBIT_PROOF_INCUS_PROJECT': 'proofs', 'ORBIT_PROOF_VERDICT': str(target)}
         code, line, verdict = self.job(env=env)
-        self.assertEqual(self.project, 'proofs')   # every Incus call of the job runs in that project
+        self.assertEqual(self.project, 'proofs')   # the steps' Incus calls run in that project
+        self.assertEqual(self.host_project, 'proofs')   # and the reset names it on each call, since `sudo -n` drops INCUS_PROJECT
         self.assertEqual(code, 0)
         self.assertEqual(line['verdict'], str(target))
         self.assertEqual((verdict['snapshot'], verdict['incus_project']), ('base-env', 'proofs'))
@@ -180,6 +194,8 @@ class JobTest(unittest.TestCase):
             _, _, verdict = self.job('--club-key-file', '/run/beast/club-key', env={'ORBIT_PROOF_CLUB_KEY': 'secret-text'})
         self.assertEqual((given['club_key_file'], given['club_key_text']), ('/run/beast/club-key', 'secret-text'))
         self.assertNotIn('secret-text', json.dumps(verdict))
+        # Read once, then gone from the environment: the build and every later child process start without it.
+        self.assertIsNone(self.build_env_key)
 
     def test_the_job_mechanics_never_call_the_orbit_cli(self):
         # The fake fleet records every CLI call; with no case CLI steps run, the build, reset, setup and fingerprint make none.

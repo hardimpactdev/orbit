@@ -3,14 +3,20 @@ the restore, the start, the recovery, the migrate and the program the Ansible re
 is tested in swamp/proof/runner/tests/test_fleet_reset.py.
 """
 import json
+import os
+import re
+import subprocess
 import sys
 import tempfile
+import types
 import unittest
 import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / '_support'))
 from fleet_copy import GUESTS, KEY, FakeCopy, reset_module  # noqa: E402
+
+ANSIBLE = Path(__file__).resolve().parents[1] / 'ansible'
 
 
 class RestoreTest(unittest.TestCase):
@@ -69,6 +75,21 @@ class RestoreTest(unittest.TestCase):
         copy.fail['start'] = 'Error: nested-app-dev: Failed to start device'
         with self.assertRaisesRegex(reset_module.ResetError, f'{", ".join(GUESTS)} did not start: exit 1, Error: nested-app-dev'):
             reset_module.start(copy.host())
+
+
+    def test_a_project_goes_to_every_inner_incus_call_and_to_the_pid_clear_since_sudo_drops_incus_project(self):
+        copy = FakeCopy()
+        reset_module.restore(copy.host(project='proofs'))
+        reset_module.start(copy.host(project='proofs'))
+        inner = [call for call in copy.calls if 'incus' in call]
+        self.assertTrue(inner)
+        self.assertTrue(all(call[call.index('incus') + 1:call.index('incus') + 3] == ['--project', 'proofs'] for call in inner), inner)
+        clear = next(call for call in copy.calls if 'python3' in call)
+        self.assertEqual(clear[clear.index('-c') + 2:clear.index(reset_module.POOLS)], ['--project', 'proofs'])
+        # Without a project nothing names one: the client's current project.
+        copy = FakeCopy()
+        reset_module.restore(copy.host())
+        self.assertFalse(any('--project' in call for call in copy.calls))
 
 
 class ClubKeyTest(unittest.TestCase):
@@ -152,8 +173,8 @@ class ProgramTest(unittest.TestCase):
         out = []
         original = reset_module.Host.__init__
 
-        def init(host, root, incus, run=None):
-            original(host, root, incus, run=copy.run)
+        def init(host, root, incus, run=None, **kwargs):
+            original(host, root, incus, run=copy.run, **kwargs)
         with unittest.mock.patch.object(reset_module.Host, '__init__', init), \
                 unittest.mock.patch('builtins.print', side_effect=out.append):
             code = reset_module.main(argv)
@@ -193,6 +214,78 @@ class ProgramTest(unittest.TestCase):
             self.assertNotIn('apps/cli/orbit', ' '.join(call))
             self.assertNotIn('proof', ' '.join(call))
             self.assertNotEqual(call[0], 'curl')
+
+
+    def test_run_as_python3_c_the_program_needs_no_file_beside_it_and_clears_with_the_given_runtime_source(self):
+        """The Ansible reset runs on the copy's Node, where neither file exists: it sends this file's source with `python3 -I -c` and the
+        runtime's in --runtime-source."""
+        module = types.ModuleType('instance_fleet_reset_c')   # as `python3 -c` loads it: no __file__
+        exec(compile((ANSIBLE / 'instance_fleet_reset.py').read_text(), '<string>', 'exec'), module.__dict__)  # noqa: S102
+        self.assertIsNone(module.RUNTIME_SCRIPT)
+        copy = FakeCopy()
+        out = []
+        original = module.Host.__init__
+
+        def init(host, root, incus, run=None, **kwargs):
+            original(host, root, incus, run=copy.run, **kwargs)
+        with unittest.mock.patch.object(module.Host, '__init__', init), unittest.mock.patch('builtins.print', side_effect=out.append):
+            self.assertEqual(module.main(['restore', '--runtime-source', 'RUNTIME SOURCE', '--', *GUESTS]), 0)
+            clear = next(call for call in copy.calls if 'python3' in call)
+            self.assertEqual(clear[clear.index('-c') + 1], 'RUNTIME SOURCE')
+            # Without it the program is refused before any command, so the fleet keeps running.
+            copy = FakeCopy()
+            self.assertEqual(module.main(['restore', '--', *GUESTS]), 1)
+            self.assertEqual(module.main(['recover', '--', *GUESTS]), 1)
+        self.assertIn('needs --runtime-source', json.loads(out[-1])['error'])
+        self.assertEqual(copy.calls, [])
+        # A recovery never fails on it: its clear is best effort.
+        host = module.Host.local(run=FakeCopy(running=[]).run)
+        self.assertEqual(module.clear_pid_files(host, GUESTS, best_effort=True), [])
+        with self.assertRaisesRegex(module.ResetError, 'needs --runtime-source'):
+            module.clear_pid_files(host, GUESTS)
+
+    def test_the_program_runs_from_its_source_in_a_folder_without_the_files_through_a_real_python3(self):
+        with tempfile.TemporaryDirectory() as folder:
+            outer = Path(folder) / 'outer.py'
+            # A copy reached through the outer prefix: it answers the inner Incus and the pid clear, and logs every command.
+            outer.write_text(
+                'import json, sys\n'
+                'words = sys.argv[1:]\n'
+                'open(sys.argv[0] + ".log", "a").write(json.dumps(words) + "\\n")\n'
+                'while words[0] in ("timeout",) or words[0].isdigit():\n'
+                '    words = words[1:]\n'
+                'if words[0] == "python3":\n'
+                '    names = words[words.index("/var/lib/incus/storage-pools") + 1:]\n'
+                '    print(json.dumps({"removed": [n + "/orbitinst0" for n in names], "skipped": [], "unsafe": []}))\n'
+                'elif words[1] == "list":\n'
+                '    print("nested-gateway,RUNNING\\nnested-app-dev,RUNNING\\nnested-app-prod,STOPPED")\n')
+            prefix = [sys.executable, str(outer)]
+            log = Path(str(outer) + '.log')
+            work = Path(folder) / 'elsewhere'
+            work.mkdir()
+            done = subprocess.run([sys.executable, '-I', '-c', (ANSIBLE / 'instance_fleet_reset.py').read_text(), 'restore',
+                                   '--runtime-source', 'RUNTIME SOURCE', '--outer-json', json.dumps(prefix), '--snapshot', 'base', '--',
+                                   *GUESTS], check=False, capture_output=True, text=True, cwd=work, env={'PATH': os.environ.get('PATH', '')}, timeout=60)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertEqual(json.loads(done.stdout.strip().splitlines()[-1]),
+                             {'running': ['nested-gateway', 'nested-app-dev'], 'restored': GUESTS,
+                              'pids_removed': [f'{name}/orbitinst0' for name in GUESTS]})
+            calls = [json.loads(line) for line in log.read_text().splitlines()]
+            clear = next(call for call in calls if 'python3' in call)
+            self.assertEqual(clear[clear.index('-c') + 1], 'RUNTIME SOURCE')
+
+    def test_the_ansible_reset_reads_its_programs_on_the_controller_and_never_runs_a_controller_path_on_the_node(self):
+        """The fleet_reset phase runs on the copy's Node over SSH: a `playbook_dir` path is a controller path there. Every helper of the fleet
+        tasks is read with `lookup` and sent as source."""
+        for tasks in sorted((ANSIBLE / 'tasks').glob('instance-fleet*.yml')):
+            for number, line in enumerate(tasks.read_text().splitlines(), 1):
+                for found in re.finditer(r'playbook_dir', line):
+                    with self.subTest(file=tasks.name, line=number):
+                        self.assertRegex(line[:found.start()], r"lookup\('ansible\.builtin\.file',\s*$", line)
+        reset = (ANSIBLE / 'tasks/instance-fleet-reset.yml').read_text()
+        self.assertIn("lookup('ansible.builtin.file', playbook_dir ~ '/instance_fleet_reset.py')", reset)
+        self.assertIn("lookup('ansible.builtin.file', playbook_dir ~ '/instance_fleet_runtime.py')", reset)
+        self.assertNotIn('ansible_playbook_python', reset)
 
 
 if __name__ == '__main__':

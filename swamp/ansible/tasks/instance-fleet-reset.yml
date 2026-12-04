@@ -16,16 +16,25 @@
     that: intent.container.clone is defined and intent.container.clone is not none
     fail_msg: instance.fleet_reset_not_clone
     quiet: true
+- name: Read the fleet-reset program on the controller
+  ansible.builtin.set_fact:
+    fleet_reset_program:
+      - python3
+      - -I
+      - -c
+      - "{{ lookup('ansible.builtin.file', playbook_dir ~ '/instance_fleet_reset.py') }}"
+      - --runtime-source
+      - "{{ lookup('ansible.builtin.file', playbook_dir ~ '/instance_fleet_runtime.py') }}"
 # The stop, the restore of `base` and the clearing of the network pid files are the shared fleet-reset callable
 # (instance_fleet_reset.py `restore`), the same code that the standalone proof job runs inside a copy
 # (docs/reference/verification-cases.mdx#the-proof-job). It stops the running nested containers in one call, restores each, clears the
 # pid files of the restored disks (a `base` taken before the Node's heal holds neither the heal nor a clean disk) and leaves them
 # stopped; a failure after its stop starts the ones that ran again before it fails. Its one JSON line names the ones that ran.
+# The play runs on the copy's Node, where neither file exists: like every fleet helper it reads the sources on the controller (`lookup`)
+# and runs them with the Node's python3; the pid clear gets instance_fleet_runtime.py's source as an argument (`fleet_reset_program`).
 - name: Restore base
   ansible.builtin.command:
-    argv: >-
-      {{ [ansible_playbook_python, '-I', playbook_dir ~ '/instance_fleet_reset.py', 'restore', '--outer-json', fleet_outer | to_json,
-          '--snapshot', 'base', '--'] + fleet_names }}
+    argv: "{{ fleet_reset_program + ['restore', '--outer-json', fleet_outer | to_json, '--snapshot', 'base', '--'] + fleet_names }}"
   register: fleet_reset_restore
   changed_when: true
   failed_when: false
@@ -77,9 +86,7 @@
     - name: Start the nested containers again
       when: fleet_reset_running | length > 0
       ansible.builtin.command:
-        argv: >-
-          {{ [ansible_playbook_python, '-I', playbook_dir ~ '/instance_fleet_reset.py', 'recover', '--outer-json', fleet_outer | to_json, '--']
-             + fleet_reset_running }}
+        argv: "{{ fleet_reset_program + ['recover', '--outer-json', fleet_outer | to_json, '--'] + fleet_reset_running }}"
       changed_when: false
       failed_when: false
     - name: "{{ fleet_reset_failed_task }}"

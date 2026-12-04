@@ -35,6 +35,7 @@ class FakeCopy:
             {'name': 'operator', 'wireguard_public_key': 'k' * 43 + '='}]
         self.clock = 0.0
         self.prefix = []   # the outer prefix the program gets, stripped before the fake reads a command
+        self.projects = []   # the `--project` of each inner Incus call that names one
 
     def run(self, argv, capture_output=True, text=True, timeout=None, input=None, stdin=None):
         self.calls.append(list(argv))
@@ -66,6 +67,9 @@ class FakeCopy:
             return done(argv, 0, json.dumps({'removed': [f'{name}/orbitinst0' for name in names if name not in skipped],
                                               'skipped': skipped, 'unsafe': []}))
         assert words[0] == 'incus', argv
+        if words[1:2] == ['--project']:
+            self.projects.append(words[2])
+            words = [words[0], *words[3:]]
         verb = words[1]
         if verb == 'list':
             return done(argv, 0, ''.join(f'{name},{state}\n' for name, state in self.state.items()))
@@ -96,8 +100,8 @@ class FakeCopy:
                 return done(argv)
         raise AssertionError(f'the fake copy does not know {argv}')
 
-    def host(self):
-        return reset_module.Host.local(run=self.run)
+    def host(self, **kwargs):
+        return reset_module.Host.local(run=self.run, **kwargs)
 
     def now(self):
         return self.clock

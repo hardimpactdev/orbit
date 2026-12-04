@@ -413,7 +413,7 @@ FINGERPRINT_SECONDS = 60
 
 
 def fingerprint(fleet, seconds=FINGERPRINT_SECONDS):
-    """Doctor through the candidate CLI (exit 0 only when healthy) and the nested Gateway's counts, within `seconds` in total. Evidence,
+    """Doctor over the nested Gateway's API (`Fleet.doctor_healthy`) and the nested Gateway's counts, within `seconds` in total. Evidence,
     never a verdict: any read that fails or times out is named in `error`, and the batch goes on."""
     deadline = time.monotonic() + seconds
     found, errors = {}, []
@@ -535,8 +535,8 @@ def prepare_observers():
     built, folder, source = candidate_delivery()
     candidate, changed = place_delivery(built, folder, [GUEST_PREFIX + role for role in ROLES])
     # The guest's prerequisites are restored from base, but the checkout owns the callbacks, vault key patterns and proof release. Prepare through that
-    # checkout's Ansible play before even the discovery CLI runs. A failed reload must stop the proof, including on a later retry
-    # whose grant files already match the checkout.
+    # checkout's Ansible play before the discovery runs (`discover` reads Incus and the nested Gateway's database). A failed reload must stop
+    # the proof, including on a later retry whose grant files already match the checkout.
     Fleet.must(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'timeout', '180', 'env',
                 'ANSIBLE_CONFIG=' + NODE_CHECKOUT + '/swamp/ansible/ansible.cfg',
                 '/opt/orbit/ansible/venv/bin/ansible-playbook', '-i', 'localhost,', '-e', '@/opt/orbit/bootstrap/control.yml',

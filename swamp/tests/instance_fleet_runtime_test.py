@@ -38,7 +38,9 @@ class FleetRuntimeTest(unittest.TestCase):
         self.bin = self.folder / 'bin'
         self.bin.mkdir()
         stub = self.bin / 'incus'
-        stub.write_text('#!/bin/sh\nname=${2#/1.0/instances/}\nkey=$(echo "$name" | tr - _)\n'
+        # A `?project=P` on the query is logged to `projects` and stripped.
+        stub.write_text('#!/bin/sh\nname=${2#/1.0/instances/}\ncase "$name" in *\\?*) echo "${name#*\\?}" >> "$0.projects";; esac\n'
+                        'name=${name%%\\?*}\nkey=$(echo "$name" | tr - _)\n'
                         'eval status=\\${STATUS_$key:-Stopped} pool=\\${POOL_$key:-inner}\n'
                         'echo "{\\"status\\": \\"$status\\", \\"expanded_devices\\": {\\"root\\": {\\"pool\\": \\"$pool\\"}}}"\n')
         stub.chmod(0o755)
@@ -47,8 +49,8 @@ class FleetRuntimeTest(unittest.TestCase):
     def disk(self, name, pool='inner'):
         return self.pools / pool / 'containers' / name / 'rootfs'
 
-    def run_script(self, *names, **env):
-        done = subprocess.run([sys.executable, '-I', '-c', SCRIPT.read_text(), str(self.pools), *names],
+    def run_script(self, *names, project=None, **env):
+        done = subprocess.run([sys.executable, '-I', '-c', SCRIPT.read_text(), *(['--project', project] if project else []), str(self.pools), *names],
                               capture_output=True, text=True, check=True, env={**self.env, **env})
         return json.loads(done.stdout.strip().splitlines()[-1])
 
@@ -83,6 +85,18 @@ class FleetRuntimeTest(unittest.TestCase):
         self.assertEqual(result, {'removed': [], 'skipped': ['nested-app-dev', 'nested-app-prod'], 'unsafe': []})
         self.assertTrue(frozen.exists())
         self.assertTrue(running.exists())
+
+    def test_a_project_is_queried_and_its_containers_are_cleared_under_project_underscore_name(self):
+        # The proof job's --incus-project: Incus keeps a container of project P in `containers/P_<name>`, and the query names P.
+        mine = write(self.pools / 'inner' / 'containers' / 'proofs_nested-app-dev' / 'rootfs' / NETWORKS / 'orbitinst0/dnsmasq.pid')
+        other = write(self.disk('nested-app-dev') / NETWORKS / 'orbitinst0/dnsmasq.pid')
+        self.assertEqual(self.run_script('nested-app-dev', project='proofs'), {'removed': ['nested-app-dev/orbitinst0'], 'skipped': [], 'unsafe': []})
+        self.assertFalse(mine.exists())
+        self.assertTrue(other.exists())
+        self.assertEqual((self.bin / 'incus.projects').read_text().split(), ['project=proofs'])
+        # The default project keeps the plain name.
+        self.assertEqual(self.run_script('nested-app-dev', project='default')['removed'], ['nested-app-dev/orbitinst0'])
+        self.assertFalse(other.exists())
 
     def test_only_the_root_pool_of_the_container_is_cleared(self):
         other_pool = write(self.disk('nested-app-dev', 'old') / NETWORKS / 'orbitinst0/dnsmasq.pid')
