@@ -367,7 +367,7 @@ impl std::fmt::Debug for Command {
 #[non_exhaustive]
 pub enum JournalError {
     /// A file operation failed.
-    #[error("journal {action} {path}")]
+    #[error("journal {action} {path}: {source}")]
     Io {
         /// What was being done.
         action: &'static str,
@@ -378,7 +378,7 @@ pub enum JournalError {
         source: io::Error,
     },
     /// A record could not be encoded.
-    #[error("journal record does not encode")]
+    #[error("journal record does not encode: {0}")]
     Encode(#[source] serde_json::Error),
     /// The writer thread is gone, so nothing more is written.
     #[error("journal writer stopped")]
@@ -1043,5 +1043,13 @@ mod tests {
             live.unfinished(),
             vec![Unfinished { nonce: nonce(2), key: key("op-2"), power_check: PowerCheck::NoWeb, input: serde_json::Value::Null, note: None }]
         );
+    }
+
+    #[test]
+    fn a_journal_io_error_names_its_os_error() {
+        let path = Path::new("/var/lib/orbit/journal");
+        let error = io_error("open", path)(io::Error::from_raw_os_error(13));
+        let os = io::Error::from_raw_os_error(13).to_string();
+        assert_eq!(error.to_string(), format!("journal open {}: {os}", path.display()));
     }
 }
