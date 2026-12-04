@@ -329,7 +329,7 @@ class RequiredGateTest(unittest.TestCase):
     def test_pr_proof_runs_from_the_merge_base_to_its_head(self):
         import yaml
         workflow = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
-        step, = [step for step in workflow['jobs']['proof-run']['steps'] if step.get('run') == 'python3 -I bin/ci-proof-run']
+        step, = [step for step in workflow['jobs']['proof-run']['steps'] if step.get('run') == 'exec python3 -I bin/ci-proof-run']
         self.assertEqual(step['env']['PROOF_BASE'], '${{ needs.changes.outputs.proof_base }}')
         self.assertEqual(step['env']['PROOF_SHA'], '${{ github.event.pull_request.head.sha }}')
         changes = workflow['jobs']['changes']

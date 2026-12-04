@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Domain\Proof;
 
+use App\Actions\Operations\CancelOperationAction;
 use App\Actions\Operations\StartOperationAction;
 use App\Actions\Tasks\CreateTaskGroupAction;
 use App\Data\Tasks\CreateTaskGroupData;
@@ -33,6 +34,7 @@ use App\Support\ValidatedData;
 use Closure;
 use Illuminate\Contracts\Bus\Dispatcher;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Throwable;
 
 /**
@@ -66,6 +68,15 @@ final readonly class ProofRunIntent
      * recorded keeps the two-hour rule of ProofRunWatch::AdmissionSeconds for its whole life, whichever worker takes it.
      */
     public const string DeadlinePolicyKey = 'admission_deadline_policy';
+
+    /**
+     * The idempotency key of a pull request's CI proof, as bin/ci-proof-run sends it: `ci-proof.pr-<number>.<run>.<attempt>`. Group 1 is
+     * the pull request. A manual proof, a manual CI dispatch and a proof of any other ref have no such key.
+     */
+    public const string PullRequestKey = '/\Aci-proof\.pr-([1-9][0-9]{0,9})\./D';
+
+    /** The state key that names the newer proof of the same pull request that cancelled this one. */
+    public const string SupersededByKey = 'superseded_by';
 
     public function __construct(private ProofCommitTrust $trust, private ProofCommitSource $source, private ProofSettings $settings,
         private OperationIdempotency $idempotency, private OperationStore $store, private ProofGroup $groups, private ProofBatchPlan $plan) {}
@@ -130,6 +141,7 @@ final readonly class ProofRunIntent
                 $this->assertExecutionEnabled();
             } else {
                 $this->trust->assert($commit);
+                $this->supersedeOlder($proof);
                 $selection = $this->select($commit, ($input['all'] ?? false) === true, isset($input['base']) ? ValidatedData::string($input['base']) : null);
                 $uncovered = $selection->uncovered;
                 $intent = [...$input, 'everything_because' => $selection->everythingBecause, 'cases' => $selection->cases, 'selected_commands' => array_values(array_unique(array_column($selection->cases, 'command'))), 'uncovered' => $selection->uncovered];
@@ -172,6 +184,47 @@ final readonly class ProofRunIntent
                 report($exception);
             }
         }
+    }
+
+    /**
+     * Cancels the older open CI proofs of the same pull request once this one passed its trust check: their commits are no longer the
+     * head, and GitHub cancelled their jobs, but a job that dies without telling the Gateway leaves its proof holding or queueing for
+     * the proof place. Only a CI pool proof keyed for a pull request supersedes, and only another such proof of that pull request at
+     * another commit; a manual proof, a merge queue proof and a proof of another pull request stay as they are. The cancel is the one of
+     * `operation:cancel`: it ends the proof at once and cancels the groups of its runs, which frees their places.
+     */
+    private function supersedeOlder(Operation $proof): void
+    {
+        $pullRequest = self::pullRequest($proof);
+        if ($pullRequest === null) {
+            return;
+        }
+        $older = Operation::query()->where('kind', OperationKinds::ProofRun)->where('id', '<', $proof->id)
+            ->whereNotIn('status', OperationStatus::terminalValues())->where('idempotency_key', 'like', 'ci-proof.pr-'.$pullRequest.'.%')->orderBy('id')->get();
+        foreach ($older as $candidate) {
+            if (self::pullRequest($candidate) !== $pullRequest || ($candidate->input['commit'] ?? null) === ($proof->input['commit'] ?? null)) {
+                continue;
+            }
+            try {
+                if ($this->whileOpen($candidate->id, fn (Operation $current) => $this->store->change($current, ['state' => [...($current->state ?? []), self::SupersededByKey => $proof->id]]))) {
+                    app(CancelOperationAction::class)->execute($candidate);
+                    Log::info('proof.superseded', ['operation_id' => $candidate->id, 'superseded_by' => $proof->id, 'pull_request' => $pullRequest]);
+                }
+            } catch (Throwable $exception) {
+                // The newer proof goes on either way: an older one it could not cancel still ends by its own budget.
+                report($exception);
+            }
+        }
+    }
+
+    /** The pull request of a CI pool proof keyed for one, else null. */
+    private static function pullRequest(Operation $proof): ?int
+    {
+        if (($proof->input['ci_pool'] ?? false) !== true || ! is_string($proof->idempotency_key) || preg_match(self::PullRequestKey, $proof->idempotency_key, $match) !== 1) {
+            return null;
+        }
+
+        return (int) $match[1];
     }
 
     /**

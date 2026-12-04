@@ -361,5 +361,73 @@ JSON
         self.assertIn('orbit CLI', done.stderr)
 
 
+class CancelTest(unittest.TestCase):
+    """A cancelled job must cancel its proof. CI runs 47301293958 and 47345588679 were cancelled, but their proofs 52333 and 52474 kept
+    the only proof place: the runner signals only the step's shell, which never passed the signal on, and then killed the orphans."""
+
+    def test_a_cancelled_step_reaches_the_cli_through_the_runner_shell(self):
+        for file in ('ci.yml', 'proof-outside.yml'):
+            workflow = yaml.safe_load((SCRIPT.parent.parent / '.github/workflows' / file).read_text())
+            command, = [step['run'] for step in workflow['jobs']['proof-run']['steps'] if 'bin/ci-proof-run' in step.get('run', '')]
+            with self.subTest(workflow=file), tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                (work / 'bin').mkdir()
+                (work / 'bin/ci-proof-run').write_text(SCRIPT.read_text())
+                orbit = work / 'orbit'
+                orbit.write_text(f"""#!/bin/sh
+trap 'echo INT > {work}/signal; echo "{{}}"; exit 130' INT
+trap 'echo TERM > {work}/signal; exit 143' TERM
+touch {work}/started
+while :; do sleep 0.1; done
+""")
+                orbit.chmod(orbit.stat().st_mode | stat.S_IXUSR)
+                step = work / 'step.sh'
+                step.write_text(command + '\n')
+                environment = {'PATH': tmp + os.pathsep + '/usr/bin:/bin', 'PROOF_SHA': SHA, 'GITHUB_RUN_ID': '7', 'GITHUB_RUN_ATTEMPT': '2'}
+                # The runner's default step shell; on cancel it sends SIGINT to that shell's process only.
+                shell = subprocess.Popen(['bash', '--noprofile', '--norc', '-eo', 'pipefail', str(step)], cwd=tmp, env=environment,
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                try:
+                    for _ in range(200):
+                        if (work / 'started').exists():
+                            break
+                        subprocess.run(['sleep', '0.05'])
+                    self.assertTrue((work / 'started').exists())
+                    shell.send_signal(proof.signal.SIGINT)
+                    shell.wait(timeout=7.5)
+                    self.assertEqual('INT\n', (work / 'signal').read_text() if (work / 'signal').exists() else '')
+                finally:
+                    try:
+                        os.killpg(shell.pid, proof.signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+    def test_only_the_first_signal_reaches_the_cli_so_a_later_one_cannot_kill_its_cancel(self):
+        handlers = {}
+
+        def wait(timeout=None):
+            handlers[proof.signal.SIGINT](proof.signal.SIGINT, None)
+            handlers[proof.signal.SIGTERM](proof.signal.SIGTERM, None)
+            return 130
+
+        child = child_of('{}', wait=wait)
+        with patch.object(proof.subprocess, 'Popen', return_value=child), \
+                patch.object(proof.signal, 'signal', side_effect=lambda number, handler: handlers.__setitem__(number, handler)):
+            proof.run(SHA, 'key', 'orbit')
+        child.send_signal.assert_called_once_with(proof.signal.SIGINT)
+
+    def test_a_pull_request_proof_names_its_pull_request_in_the_key(self):
+        run = RunTest()
+        done, _ = run.run_script('printf "%s\\n" "$*" >&2\ncat <<\'JSON\'\n' + document('passed') + '\nJSON\n', {'PROOF_PULL_REQUEST': '4610'})
+        self.assertEqual(0, done.returncode, done.stderr)
+        self.assertIn(f'proof:run {SHA} --json --idempotency-key ci-proof.pr-4610.7.2', done.stderr)
+        for value in ('0', '46a', '-1', '1' * 11):
+            with self.subTest(value=value):
+                self.assertNotEqual(0, run.run_script('exit 0\n', {'PROOF_PULL_REQUEST': value})[0].returncode)
+        for file in ('ci.yml', 'proof-outside.yml'):
+            text = (SCRIPT.parent.parent / '.github/workflows' / file).read_text()
+            self.assertIn('PROOF_PULL_REQUEST: ${{ github.event.pull_request.number }}', text)
+
+
 if __name__ == '__main__':
     unittest.main()

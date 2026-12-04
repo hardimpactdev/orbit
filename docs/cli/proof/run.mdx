@@ -156,7 +156,11 @@ The result names the commit, each case with its command, selection reason, verdi
 | You pressed Ctrl-C. | `130`. |
 | The process received SIGTERM. | `143`. |
 
+### Cancel a proof
+
 A child whose turn has not come is cancelled without submission if its proof was cancelled or ended. Ctrl-C, or `operation:cancel` on the proof, closes the parent at once and requests cancellation of its runs and groups. Children can continue until cancellation and the copy's destroy finish. Each group ends when its run ends.
+
+A newer push supersedes a pull request's CI proof. CI keys each pull request proof `ci-proof.pr-<number>.<run>.<attempt>`. Once the newer proof passes its trust check, Orbit cancels every older open CI pool proof with the same pull request key at another commit, queued or running, as `operation:cancel` does. The cancelled proof records `superseded_by` with the newer proof's ID. A manual `proof:run`, a manual CI dispatch, a merge queue proof and another pull request's proof are never cancelled. This frees the proof place when a cancelled CI job could not cancel its own proof.
 
 ### Warm copies
 
