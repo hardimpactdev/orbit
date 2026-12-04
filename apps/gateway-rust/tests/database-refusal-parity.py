@@ -14,7 +14,8 @@ def seed(db):
           (2,'mac','10.232.0.2','10.232.0.2','active','macos');
         insert into node_roles (node_id,role,status) values (1,'gateway','active');
         insert into database_servers (id,slug,node_id,tag,port,root_password,status,driver)
-          values (3,'sql',1,'8.4',3306,'','active','mysql');
+          values (3,'sql',1,'8.4',3306,'','active','mysql'),
+                 (6,'cache',1,'8.1',6379,'','active','redis'), (7,'pg',1,'18',5432,'','active','pgsql');
         insert into database_connections (id,slug,driver,database_server_id,"database",host,port,username)
           values (4,'shop','mysql',3,'shop','db.internal',3306,'owner'), (5,'local','sqlite',null,null,null,null,null);
         insert into projects (id,name,slug,repository_url,repository_identity,code) values (1,'shop','shop','fixture','fixture','SHP');
@@ -66,6 +67,29 @@ def verify(binary, nats):
         ("POST", srv, {"port": 0, "tag": "!", "driver": "bad", "slug": "BAD"}, 422, "validation.failed"),
         ("POST", srv, {"port": "bad", "driver": None, "node_id": "999", "slug": "BAD"}, 422, "validation.failed"),
         ("PATCH", srv + "/missing", {"require_password": False}, 422, "validation.failed"),
+        ("POST", con, {"slug": "BAD", "driver": "redis", "node_id": 999, "port": -0.5}, 422, "validation.failed"),
+        ("POST", srv, {"slug": "new", "node_id": 2, "port": ""}, 422, "process.platform_unsupported"),
+        ("PATCH", con + "/shop", {"port": 0, "driver": "bad"}, 422, "validation.failed"),
+        ("PATCH", con + "/shop", {"node_id": "999", "host": "@" * 260, "port": "-2"}, 422, "validation.failed"),
+        ("POST", con, {"driver": "redis", "host": "", "port": " ", "slug": "shop"}, 409, "database.slug_conflict"),
+        ("PATCH", con + "/shop", {"port": "", "password": "fixture"}, 409, "database.server_connection_managed"),
+        ("POST", srv, {"driver": " ", "port": " ", "tag": "", "slug": "new", "node_id": 2}, 422, "process.platform_unsupported"),
+        ("POST", srv, {"tag": None, "driver": None, "port": None, "slug": "new", "node_id": 2}, 422, "validation.failed"),
+        ("POST", con, {"server": "sql", "slug": "BAD", "driver": "", "test_processes": -0.5,
+                       "instance_id": "999"}, 422, "validation.failed"),
+        ("POST", con, {"allow": ["@all", False], "patterns": ["*bad", ""], "database": -0.5,
+                       "server": "cache", "slug": "default"}, 422, "validation.failed"),
+        ("POST", con, {"server": "pg", "locale": False, "patterns": "", "allow": None,
+                       "test_processes": 2}, 422, "validation.failed"),
+        ("POST", con + "/shop/users", {"replication": None, "read_only": " ", "username": "!" * 40,
+                                       "password": False}, 422, "validation.failed"),
+        ("POST", con + "/shop/users", user | {"read_only": "", "replication": " "}, 409, "database.server_in_use"),
+        ("POST", con + "/shop/query", {"write": " ", "sql": False}, 422, "validation.failed"),
+        ("POST", con + "/local/import", {"file": [0] * 1025}, 422, "validation.failed"),
+        ("PATCH", con + "/shop", {"port": "65535.000000000001"}, 422, "validation.failed"),
+        ("POST", con, {"slug": "bad", "server": "cache", "patterns": {"x_Y": False},
+                       "allow": ["@list"]}, 422, "validation.failed"),
+        ("POST", srv, {"node_id": 2, "slug": "new", "driver": " pgsql ", "tag": "latest"}, 422, "validation.failed"),
     ]
     with credential_gateway(binary, nats) as (db, env, listener, _):
         seed(db)

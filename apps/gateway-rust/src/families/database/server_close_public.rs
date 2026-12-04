@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::{
     server_close,
-    server_create::{accepted, invalid, invalid_fields, missing, reject, required_fields, server},
+    server_create::{accepted, invalid, missing, reject, server},
     server_destroy,
     user_public::{fingerprint_for, replay_kind},
 };
@@ -174,9 +174,14 @@ async fn prepare(
             Ok(fields) => fields,
             Err(error) => return Ok(invalid("body", error)),
         };
-        let errors = required_fields(&fields, &["require_password"]);
-        if !errors.is_empty() {
-            return Ok(invalid_fields(Value::Object(errors)));
+        if fields
+            .get("require_password")
+            .is_none_or(super::validation::required_value_missing)
+        {
+            return Ok(invalid(
+                "require_password",
+                "The require password field is required.",
+            ));
         }
         if fields.get("require_password") != Some(&Value::Bool(true)) {
             return Ok(invalid(

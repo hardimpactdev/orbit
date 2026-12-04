@@ -5,6 +5,16 @@ use crate::{activity_http::gateway_db, credential_admission};
 
 // Exercise the real credential admission used by the public routes against an isolated Gateway.
 async fn refusal(operation: Value, status: u16, code: &str, message: &str) {
+    refusal_with_details(operation, status, code, message, json!({})).await;
+}
+
+async fn refusal_with_details(
+    operation: Value,
+    status: u16,
+    code: &str,
+    message: &str,
+    details: Value,
+) {
     let file = tempfile::NamedTempFile::new().unwrap();
     let uri = format!("sqlite://{}", file.path().display());
     let app = laravel::Application::configure()
@@ -48,10 +58,10 @@ async fn refusal(operation: Value, status: u16, code: &str, message: &str) {
         let response = credential_admission::admit(Ok(Json(request))).await;
         let actual_status = response.status().as_u16();
         let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
-        let body: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!((actual_status, body), (status, json!({"error": {
-            "code": code, "message": message, "details": {}
-        }})));
+        let expected = json!({"error": {"code": code, "message": message, "details": details}});
+        assert_eq!(actual_status, status);
+        // Map equality ignores insertion order. Compare the serialized error bag.
+        assert_eq!(std::str::from_utf8(&bytes).unwrap(), expected.to_string());
     }).await;
 }
 
@@ -146,4 +156,34 @@ async fn create_user_during_unfinished_removal() {
         "Database removal is unfinished on this server.",
     )
     .await;
+}
+
+#[tokio::test]
+async fn registration_reports_missing_node_and_both_port_rules() {
+    refusal_with_details(
+        json!({"kind":"database_create","fields":{"slug":"BAD","driver":"redis","node_id":999,"port":-0.5}}),
+        422, "validation.failed", "The request data is invalid.",
+        json!({"slug":["The slug field format is invalid."], "node_id":["The selected node id is invalid."],
+            "port":["The port field must be an integer.", "The port field must be at least 1."]})
+    ).await;
+}
+
+#[tokio::test]
+async fn server_create_accepts_blank_port_before_checking_platform() {
+    refusal(
+        json!({"kind":"database_server_create","input":{"slug":"new","node_id":2,"port":""}}),
+        422,
+        "process.platform_unsupported",
+        "Processes are not supported on [macos] nodes yet.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn connection_update_lists_driver_before_port() {
+    refusal_with_details(
+        json!({"kind":"database_update","connection":4,"slug":"shop","fields":{"port":0,"driver":"bad"}}),
+        422, "validation.failed", "The request data is invalid.",
+        json!({"driver":["The selected driver is invalid."], "port":["The port field must be at least 1."]}),
+    ).await;
 }

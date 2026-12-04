@@ -23,6 +23,7 @@ mod sql_validation;
 mod update;
 pub(crate) mod user_create;
 mod user_public;
+mod validation;
 mod write;
 
 pub(super) fn register(routing: &mut Routing) {

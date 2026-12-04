@@ -16,8 +16,9 @@ use serde_json::{Map, Value, json};
 use super::{
     create::{self, managed_name, system_database, system_database_error, valid_slug},
     notices, public_update,
-    server_create::{accepted, invalid, invalid_fields, reject, required_fields},
+    server_create::{accepted, invalid, invalid_fields, reject},
     user_public::replay_kind,
+    validation,
 };
 use crate::{
     activity_http::{self, Answer, gateway_db},
@@ -46,9 +47,6 @@ const FIELDS: &[&str] = &[
     "allow",
     "locale",
     "test_processes",
-];
-const REGISTER: &[&str] = &[
-    "driver", "node_id", "host", "port", "database", "path", "username", "password",
 ];
 
 pub(super) async fn dispatch(
@@ -119,24 +117,24 @@ async fn prepare(
         Ok(fields) => fields,
         Err(message) => return Ok(invalid("body", message)),
     };
-    if fields.contains_key("server") {
-        if let Err(answer) = slug(&fields, "slug") {
-            return Ok(answer);
+    {
+        let mut tx = gateway_db()?.begin().await?;
+        if let Some(selector) = fields.get("server") {
+            let driver = tx
+                .query("select driver from database_servers where slug=?")
+                .bind(selector.as_str())
+                .scalar::<String>()
+                .await?;
+            let exists = validation::reference_exists(&mut tx, &fields, "instance_id").await?;
+            if let Err(answer) = managed(&fields, driver.as_deref(), exists) {
+                return Ok(answer);
+            }
+        } else {
+            let exists = validation::reference_exists(&mut tx, &fields, "node_id").await?;
+            if let Err(answer) = registration(&fields, exists) {
+                return Ok(answer);
+            }
         }
-        let selector = match slug(&fields, "server") {
-            Ok(selector) => selector,
-            Err(answer) => return Ok(answer),
-        };
-        let driver = gateway_db()?
-            .query("select driver from database_servers where slug=?")
-            .bind(selector)
-            .scalar::<String>()
-            .await?;
-        if let Err(answer) = managed(&fields, driver.as_deref()) {
-            return Ok(answer);
-        }
-    } else if let Err(answer) = registration(&fields) {
-        return Ok(answer);
     }
     Ok(credential_admission::send(&Request {
         request_id: id.to_owned(),
@@ -148,54 +146,47 @@ async fn prepare(
     .unwrap_or_else(unavailable))
 }
 
-fn slug<'a>(fields: &'a Map<String, Value>, field: &str) -> Result<&'a str, Answer> {
-    fields
-        .get(field)
-        .and_then(Value::as_str)
-        .filter(|value| valid_slug(value))
-        .ok_or_else(|| invalid(field, "Provide a valid slug."))
-}
-
-fn registration(fields: &Map<String, Value>) -> Result<(&str, Map<String, Value>), Answer> {
-    let mut errors = required_fields(fields, &["slug", "driver"]);
-    let mut supplied = Map::new();
-    for (field, value) in fields {
-        if errors.contains_key(field) {
-            continue;
-        }
-        if field == "slug" {
-            let messages = create::slug_errors(value);
-            if !messages.is_empty() {
-                errors.insert(field.clone(), json!(messages));
-            }
-        } else if REGISTER.contains(&field.as_str()) {
-            supplied.insert(field.clone(), value.clone());
-        } else {
-            let label = field.replace('_', " ");
-            errors.insert(
-                field.clone(),
-                json!([format!("The {label} field must be missing.")]),
-            );
+fn registration(
+    fields: &Map<String, Value>,
+    node_exists: bool,
+) -> Result<(&str, Map<String, Value>), Answer> {
+    let mut errors = Map::new();
+    validation::slug(
+        &mut errors,
+        "slug",
+        fields.get("slug").unwrap_or(&Value::Null),
+    );
+    validation::required(
+        &mut errors,
+        "driver",
+        fields.get("driver").unwrap_or(&Value::Null),
+    );
+    public_update::validate_fields(fields, &mut errors, node_exists);
+    for &field in &[
+        "server",
+        "instance_id",
+        "patterns",
+        "allow",
+        "locale",
+        "test_processes",
+    ] {
+        if fields.contains_key(field) {
+            validation::missing(&mut errors, field);
         }
     }
-    public_update::validate_fields(&supplied, &mut errors)?;
-    let Some(slug) = fields
-        .get("slug")
-        .and_then(Value::as_str)
-        .filter(|_| errors.is_empty())
-    else {
-        // PHP renders the message bag in the order of the registration rules.
-        let mut ordered: Map<_, _> = FIELDS
-            .iter()
-            .filter_map(|&name| errors.remove_entry(name))
-            .collect();
-        ordered.extend(errors);
-        return Err(invalid_fields(Value::Object(ordered)));
-    };
-    if matches!(
-        supplied.get("driver").and_then(Value::as_str),
-        Some("mysql" | "pgsql")
-    ) && supplied.get("password").and_then(Value::as_str).is_none()
+    if !errors.is_empty() {
+        return Err(invalid_fields(Value::Object(errors)));
+    }
+    let defaults = public_update::FIELDS
+        .iter()
+        .map(|name| ((*name).to_owned(), Value::Null))
+        .collect();
+    let mut supplied = fields.clone();
+    let slug = fields["slug"].as_str().expect("validated slug");
+    supplied.remove("slug");
+    let profile = public_update::normalized(&defaults, &supplied)?;
+    if matches!(profile["driver"].as_str(), Some("mysql" | "pgsql"))
+        && profile["password"].is_null()
     {
         return Err(reject(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -203,11 +194,7 @@ fn registration(fields: &Map<String, Value>) -> Result<(&str, Map<String, Value>
             "A mysql or pgsql connection requires a password.",
         ));
     }
-    let defaults = REGISTER
-        .iter()
-        .map(|name| ((*name).to_owned(), Value::Null))
-        .collect();
-    Ok((slug, public_update::normalized(&defaults, &supplied)?))
+    Ok((slug, profile))
 }
 
 #[derive(laravel::db::FromRow)]
@@ -235,128 +222,196 @@ struct Managed<'a> {
     test_processes: Option<i64>,
 }
 
-fn integer(
-    fields: &Map<String, Value>,
+fn acl_list<'a>(
+    errors: &mut Map<String, Value>,
     field: &str,
-    min: i64,
-    max: i64,
-) -> Result<Option<i64>, Answer> {
-    fields
-        .get(field)
-        .map(|value| {
-            value
-                .as_i64()
-                .filter(|n| (min..=max).contains(n))
-                .ok_or_else(|| invalid(field, "Provide an integer in the supported range."))
-        })
-        .transpose()
+    value: &'a Value,
+    limit: usize,
+) -> Vec<(String, &'a Value)> {
+    if !validation::required(errors, field, value) {
+        return Vec::new();
+    }
+    let entries: Vec<_> = match value {
+        Value::Array(values) => values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (i.to_string(), v))
+            .collect(),
+        Value::Object(values) => values.iter().map(|(k, v)| (k.clone(), v)).collect(),
+        _ => {
+            validation::add(
+                errors,
+                field,
+                format!("The {field} field must be an array."),
+            );
+            Vec::new()
+        }
+    };
+    if !value.is_array()
+        && !(value.is_object()
+            && entries
+                .iter()
+                .enumerate()
+                .all(|(i, (k, _))| *k == i.to_string()))
+    {
+        validation::add(errors, field, format!("The {field} field must be a list."));
+    }
+    let size = validation::size(value);
+    if size < 1 {
+        validation::add(
+            errors,
+            field,
+            format!("The {field} field must have at least 1 items."),
+        );
+    }
+    if size > limit {
+        validation::add(
+            errors,
+            field,
+            format!("The {field} field must not have more than {limit} items."),
+        );
+    }
+    entries
 }
 
-fn list<'a>(
-    fields: &'a Map<String, Value>,
+fn acl_entries<'a>(
+    errors: &mut Map<String, Value>,
     field: &str,
-    limit: usize,
-    pattern: &str,
-) -> Result<Vec<&'a str>, Answer> {
-    let invalid_list = || invalid(field, "Provide a list of valid Valkey ACL rules.");
-    let array = fields
-        .get(field)
-        .and_then(Value::as_array)
-        .filter(|values| (1..=limit).contains(&values.len()))
-        .ok_or_else(invalid_list)?;
-    let regex = pcre2::bytes::Regex::new(pattern).expect("constant Valkey validation expression");
-    array
-        .iter()
-        .map(|value| {
-            value
-                .as_str()
-                .filter(|text| {
-                    regex.is_match(text.as_bytes()).unwrap_or(false)
-                        && (field != "allow" || !matches!(*text, "@all" | "@scripting"))
-                })
-                .ok_or_else(invalid_list)
-        })
-        .collect()
+    entries: Vec<(String, &'a Value)>,
+) -> Vec<&'a str> {
+    let (limit, pattern) = if field == "patterns" {
+        (255, r"\A(?![~%&*?\[\\])[\x21-\x7e]+\z")
+    } else {
+        (
+            128,
+            r"\A(?:@[a-z]+|[a-z][a-z0-9_.-]*(?:\|[a-z][a-z0-9_.-]*)?)\z",
+        )
+    };
+    let regex = pcre2::bytes::Regex::new(pattern).expect("constant Valkey ACL expression");
+    let mut list = Vec::new();
+    for (key, value) in entries {
+        let name = format!("{field}.{key}");
+        if validation::required(errors, &name, value) {
+            validation::string(errors, &name, value, 0, limit);
+            validation::format(errors, &name, value, |s| {
+                regex.is_match(s.as_bytes()).unwrap_or(false)
+            });
+            if field == "allow" && refused_value(value, &["@all", "@scripting"]) {
+                validation::add(errors, &name, format!("The selected {name} is invalid."));
+            }
+            if let Some(s) = value.as_str() {
+                list.push(s);
+            }
+        }
+    }
+    list
+}
+
+fn refused_value(value: &Value, refused: &[&str]) -> bool {
+    let refused = |v: &Value| v.as_str().is_some_and(|s| refused.contains(&s));
+    match value {
+        Value::Array(values) => values.iter().any(refused),
+        Value::Object(values) => values.values().any(refused),
+        _ => refused(value),
+    }
 }
 
 fn managed<'a>(
     fields: &'a Map<String, Value>,
     driver: Option<&str>,
+    instance_exists: bool,
 ) -> Result<Managed<'a>, Answer> {
-    let slug = slug(fields, "slug")?;
-    let server = fields
-        .get("server")
-        .and_then(Value::as_str)
-        .filter(|value| valid_slug(value))
-        .ok_or_else(|| invalid("server", "Provide a valid server slug."))?;
-    let mut permitted = vec!["slug", "server", "instance_id"];
-    match driver {
-        Some("redis") => permitted.extend(["patterns", "allow", "database"]),
-        Some("pgsql") => permitted.extend(["test_processes", "locale"]),
-        Some("mysql") => permitted.push("test_processes"),
-        _ => permitted.extend(["database", "locale", "patterns", "allow"]),
+    let mut errors = Map::new();
+    let value = |key: &str| fields.get(key).unwrap_or(&Value::Null);
+    let redis = driver == Some("redis");
+    let sql = matches!(driver, Some("mysql" | "pgsql"));
+    validation::slug(&mut errors, "slug", value("slug"));
+    if redis && refused_value(value("slug"), &["default"]) {
+        validation::add(&mut errors, "slug", "The selected slug is invalid.".into());
     }
-    if let Some(field) = fields
-        .keys()
-        .find(|field| !permitted.contains(&field.as_str()))
-    {
-        return Err(invalid(
-            field,
-            "This field is not allowed for the selected Database server.",
-        ));
-    }
-    let instance_id = integer(fields, "instance_id", 1, i64::MAX)?;
-    let test_processes = integer(fields, "test_processes", 1, 32)?;
-    if test_processes.is_some() && instance_id.is_none() {
-        return Err(invalid(
-            "instance_id",
-            "An Instance is required for test processes.",
-        ));
-    }
-    let locale = if driver == Some("pgsql") {
-        fields
-            .get("locale")
-            .map(|value| {
-                value
-                    .as_str()
-                    .filter(|text| matches!(*text, "C" | "C.UTF-8"))
-                    .ok_or_else(|| invalid("locale", "The selected locale is invalid."))
-            })
-            .transpose()?
-    } else {
-        None
-    };
-    let (patterns, allow, database) = if driver == Some("redis") {
-        if slug == "default" {
-            return Err(invalid("slug", "The selected slug is invalid."));
+    validation::slug(&mut errors, "server", value("server"));
+    if let Some(count) = fields.get("test_processes") {
+        if !sql {
+            validation::missing(&mut errors, "test_processes");
+        } else if validation::required(&mut errors, "test_processes", count) {
+            validation::integer(&mut errors, "test_processes", count, true);
         }
-        (
-            list(
-                fields,
-                "patterns",
-                32,
-                r"\A(?![~%&*?\[\\])[\x21-\x7e]{1,255}\z",
-            )?,
-            list(
-                fields,
-                "allow",
-                64,
-                r"\A(?=[\x21-\x7e]{1,128}\z)(?:@[a-z]+|[a-z][a-z0-9_.-]*(?:\|[a-z][a-z0-9_.-]*)?)\z",
-            )?,
-            integer(fields, "database", 0, 999)?,
-        )
-    } else {
-        (vec![], vec![], None)
-    };
+    }
+    if !validation::required_value_missing(value("test_processes"))
+        && validation::required_value_missing(value("instance_id"))
+    {
+        validation::add(
+            &mut errors,
+            "instance_id",
+            "The instance id field is required when test processes is present.".into(),
+        );
+    } else if let Some(instance) = fields.get("instance_id").filter(|v| !validation::blank(v)) {
+        validation::integer(&mut errors, "instance_id", instance, instance_exists);
+    }
+    for &name in public_update::FIELDS {
+        if let Some(v) = fields.get(name) {
+            if name == "database" && redis {
+                if !validation::blank(v) {
+                    validation::integer(&mut errors, name, v, true);
+                }
+            } else if name != "database" || driver.is_some() {
+                validation::missing(&mut errors, name);
+            }
+        }
+    }
+    let mut patterns = Vec::new();
+    let mut allow = Vec::new();
+    if redis {
+        if fields.contains_key("locale") {
+            validation::missing(&mut errors, "locale");
+        }
+        let pattern_values = acl_list(&mut errors, "patterns", value("patterns"), 32);
+        let allow_values = acl_list(&mut errors, "allow", value("allow"), 64);
+        patterns = acl_entries(&mut errors, "patterns", pattern_values);
+        allow = acl_entries(&mut errors, "allow", allow_values);
+    } else if sql {
+        let extras = if driver == Some("pgsql") {
+            ["patterns", "allow", "locale"]
+        } else {
+            ["locale", "patterns", "allow"]
+        };
+        for name in extras {
+            if let Some(v) = fields.get(name) {
+                if name == "locale" && driver == Some("pgsql") {
+                    if validation::required(&mut errors, name, v) {
+                        if !v.is_string() {
+                            validation::add(
+                                &mut errors,
+                                name,
+                                "The locale field must be a string.".into(),
+                            );
+                        }
+                        if !matches!(v.as_str(), Some("C" | "C.UTF-8")) {
+                            validation::add(
+                                &mut errors,
+                                name,
+                                "The selected locale is invalid.".into(),
+                            );
+                        }
+                    }
+                } else {
+                    validation::missing(&mut errors, name);
+                }
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(invalid_fields(Value::Object(errors)));
+    }
     Ok(Managed {
-        slug,
-        server,
-        instance_id,
+        slug: value("slug").as_str().expect("validated slug"),
+        server: value("server").as_str().expect("validated server"),
+        instance_id: value("instance_id").as_i64(),
+        test_processes: value("test_processes").as_i64(),
+        locale: value("locale").as_str(),
         patterns,
         allow,
-        database,
-        locale,
-        test_processes,
+        database: value("database").as_i64(),
     })
 }
 
@@ -366,6 +421,12 @@ pub(crate) async fn commit(
     replay: Option<Replay>,
     fields: Map<String, Value>,
 ) -> laravel::Result<Answer> {
+    if fields.keys().any(|k| !FIELDS.contains(&k.as_str())) {
+        return Ok(invalid(
+            "body",
+            "The request body contains unsupported top-level keys.",
+        ));
+    }
     let _writer = engine::WRITER.lock().await;
     let mut tx = gateway_db()?.begin().await?;
     tx.query("update database_connections set id=id where 0")
@@ -395,9 +456,11 @@ pub(crate) async fn commit(
         let server = tx.query("select s.id,s.node_id as node,s.driver,s.status,s.port,n.wireguard_ip as host,p.id as process,p.name as process_name
             from database_servers s join nodes n on n.id=s.node_id left join processes p on p.id=s.process_id where s.slug=?")
             .bind(selector.as_str()).select_one_as::<Server>().await?;
+        let exists = validation::reference_exists(&mut tx, &fields, "instance_id").await?;
         let input = match managed(
             &fields,
             server.as_ref().map(|server| server.driver.as_str()),
+            exists,
         ) {
             Ok(input) => input,
             Err(answer) => return Ok(answer),
@@ -414,7 +477,8 @@ pub(crate) async fn commit(
             Err(answer) => return Ok(answer),
         }
     } else {
-        let (slug, profile) = match registration(&fields) {
+        let exists = validation::reference_exists(&mut tx, &fields, "node_id").await?;
+        let (slug, profile) = match registration(&fields, exists) {
             Ok(profile) => profile,
             Err(answer) => return Ok(answer),
         };
@@ -436,16 +500,6 @@ async fn register(
     slug: &str,
     fields: Map<String, Value>,
 ) -> laravel::Result<Result<Value, Answer>> {
-    if let Some(node) = fields["node_id"].as_i64()
-        && tx
-            .query("select id from nodes where id=?")
-            .bind(node)
-            .scalar::<i64>()
-            .await?
-            .is_none()
-    {
-        return Ok(Err(invalid("node_id", "The selected node id is invalid.")));
-    }
     if tx
         .query("select id from database_connections where slug=?")
         .bind(slug)

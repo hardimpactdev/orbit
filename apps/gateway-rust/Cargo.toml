@@ -20,6 +20,7 @@ orbit-executor-core = { path = "../../apps/agent/crates/executor-core" }
 orbit-nats = { path = "../../apps/agent/crates/orbit-nats", default-features = false, features = ["crypto", "nats"] }
 async-nats = { git = "https://github.com/nats-io/nats.rs", rev = "5e7011dcf1afc1062b19fa4e0495506a00eb3eea", default-features = false, features = ["ring", "jetstream", "nkeys", "nuid", "server_2_10", "server_2_11", "server_2_12", "server_2_14"] }
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
+bigdecimal = "0.4"
 curve25519-dalek = { version = "4", default-features = false }
 ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
 futures-util = "0.3"

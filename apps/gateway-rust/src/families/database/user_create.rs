@@ -54,7 +54,7 @@ impl Input {
         if !valid_username(&self.username) {
             return Err(invalid("username", "The username format is invalid."));
         }
-        if self.password.trim().is_empty()
+        if super::sql_validation::trim(&self.password).is_empty()
             || self.password.chars().count() > 1024
             || self
                 .password

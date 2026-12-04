@@ -1,3 +1,4 @@
+use super::validation;
 use std::{
     net::{Ipv4Addr, SocketAddr},
     time::Duration,
@@ -60,7 +61,7 @@ pub(super) async fn admit(
             Ok(input) => input,
             Err(answer) => return Ok(answer),
         };
-        let input = match input.validate_at_ingress().await? {
+        let input = match input.validated(&mut tx).await? {
             Ok(input) => input,
             Err(answer) => return Ok(answer),
         };
@@ -189,26 +190,12 @@ impl Input {
             .map_err(|message| invalid("body", message))
     }
 
-    pub(super) async fn validate_at_ingress(&self) -> laravel::Result<Result<Create, Answer>> {
-        let local = self.validate(true);
-        // Valid requests look up the node during admission. For rejected requests PHP
-        // still checks exists:nodes,id before returning the other fields' errors.
-        if local.is_err()
-            && let Some(id) = self
-                .0
-                .get("node_id")
-                .and_then(laravel_integer)
-                .filter(|id| *id > 0)
-            && gateway_db()?
-                .query("select id from nodes where id=?")
-                .bind(id)
-                .scalar::<i64>()
-                .await?
-                .is_none()
-        {
-            return Ok(self.validate(false));
-        }
-        Ok(local)
+    pub(super) async fn validated(
+        &self,
+        tx: &mut AnyTransaction<'_>,
+    ) -> laravel::Result<Result<Create, Answer>> {
+        let exists = validation::reference_exists(tx, &self.0, "node_id").await?;
+        Ok(self.validate(exists))
     }
 
     pub(super) fn validate(&self, node_exists: bool) -> Result<Create, Answer> {
@@ -225,16 +212,11 @@ impl Input {
         let slug = self.0.get("slug").unwrap_or(&Value::Null);
         let node_id = self.0.get("node_id").unwrap_or(&Value::Null);
         let mut errors = Map::new();
-        let messages = super::create::slug_errors(slug);
-        if !messages.is_empty() {
-            errors.insert("slug".into(), json!(messages));
+        validation::slug(&mut errors, "slug", slug);
+        if validation::required(&mut errors, "node_id", node_id) {
+            validation::integer(&mut errors, "node_id", node_id, node_exists);
         }
-        if required_value_missing(node_id) {
-            errors.insert("node_id".into(), json!(["The node id field is required."]));
-        } else {
-            integer_errors(&mut errors, "node_id", node_id, node_exists);
-        }
-        let driver_value = self.0.get("driver");
+        let driver_value = self.0.get("driver").filter(|v| !validation::blank(v));
         let driver = driver_value.map_or("mysql", |value| value.as_str().unwrap_or_default());
         let (default_tag, default_port) = match driver {
             "mysql" => ("8.4", 3306),
@@ -250,28 +232,12 @@ impl Input {
                 ("", 0)
             }
         };
-        if let Some(value) = self.0.get("tag") {
-            let mut messages = vec![];
-            if !value.is_string() {
-                messages.push("The tag field must be a string.");
-            }
-            if super::create::string_rule_length(value) > 128 {
-                messages.push("The tag field must not be greater than 128 characters.");
-            }
-            let valid = match value {
-                Value::String(tag) => valid_tag(tag, driver),
-                Value::Number(n) => valid_tag(&n.to_string(), driver),
-                _ => false,
-            };
-            if !valid {
-                messages.push("The tag field format is invalid.");
-            }
-            if !messages.is_empty() {
-                errors.insert("tag".into(), json!(messages));
-            }
+        if let Some(value) = self.0.get("tag").filter(|v| !validation::blank(v)) {
+            validation::string(&mut errors, "tag", value, 0, 128);
+            validation::format(&mut errors, "tag", value, |s| valid_tag(s, driver.trim()));
         }
-        if let Some(port) = self.0.get("port") {
-            integer_errors(&mut errors, "port", port, true);
+        if let Some(port) = self.0.get("port").filter(|v| !validation::blank(v)) {
+            validation::integer(&mut errors, "port", port, true);
         }
         if !errors.is_empty() {
             return Err(invalid_fields(Value::Object(errors)));
@@ -292,57 +258,6 @@ impl Input {
                 .and_then(Value::as_u64)
                 .map_or(default_port, |port| port as u16),
         })
-    }
-}
-
-// Laravel applies FILTER_VALIDATE_INT before the form's strict JSON integer rule.
-fn laravel_integer(value: &Value) -> Option<i64> {
-    match value {
-        Value::String(text) => {
-            let text = text.trim();
-            let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
-            if digits.len() > 1 && digits.starts_with('0') {
-                return None;
-            }
-            text.parse().ok()
-        }
-        Value::Number(number) => number.as_i64().or_else(|| {
-            let n = number.as_f64()?;
-            (n.fract() == 0.0 && n >= i64::MIN as f64 && n < i64::MAX as f64).then_some(n as i64)
-        }),
-        Value::Bool(true) => Some(1),
-        _ => None,
-    }
-}
-
-fn integer_errors(errors: &mut Map<String, Value>, field: &str, value: &Value, node_exists: bool) {
-    let label = field.replace('_', " ");
-    let mut messages = Vec::new();
-    if laravel_integer(value).is_none() {
-        messages.push(format!("The {label} field must be an integer."));
-    }
-    let numeric = value
-        .as_f64()
-        .or_else(|| value.as_str()?.trim().parse::<f64>().ok());
-    let size = numeric.unwrap_or_else(|| match value {
-        Value::Bool(true) => 1.0,
-        _ => super::create::string_rule_length(value) as f64,
-    });
-    if size < 1.0 {
-        messages.push(format!("The {label} field must be at least 1."));
-    }
-    if field == "port" && size > 65535.0 {
-        messages.push("The port field must not be greater than 65535.".to_owned());
-    }
-    if !node_exists {
-        messages.push("The selected node id is invalid.".to_owned());
-    }
-    let strict = format!("The {field} field must be an integer.");
-    if value.as_i64().is_none() && !messages.contains(&strict) {
-        messages.push(strict);
-    }
-    if !messages.is_empty() {
-        errors.insert(field.to_owned(), json!(messages));
     }
 }
 
@@ -496,30 +411,6 @@ pub(super) fn invalid(field: &str, message: &str) -> Answer {
     invalid_fields(json!({(field): [message]}))
 }
 
-pub(super) fn required_value_missing(value: &Value) -> bool {
-    match value {
-        Value::Null => true,
-        Value::String(text) => super::sql_validation::trim(text).is_empty(),
-        Value::Array(values) => values.is_empty(),
-        Value::Object(values) => values.is_empty(),
-        _ => false,
-    }
-}
-
-pub(super) fn required_fields(fields: &Map<String, Value>, names: &[&str]) -> Map<String, Value> {
-    let mut errors = Map::new();
-    for &name in names {
-        if fields.get(name).is_none_or(required_value_missing) {
-            let label = name.replace('_', " ");
-            errors.insert(
-                name.to_owned(),
-                json!([format!("The {label} field is required.")]),
-            );
-        }
-    }
-    errors
-}
-
 pub(super) fn invalid_fields(details: Value) -> Answer {
     error(
         StatusCode::UNPROCESSABLE_ENTITY,
@@ -659,6 +550,22 @@ pub(super) async fn server(
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blank_port_uses_each_drivers_default() {
+        for (driver, expected_driver, port) in [
+            ("", "mysql", 3306),
+            ("pgsql", "pgsql", 5432),
+            ("redis", "redis", 6379),
+        ] {
+            let body = json!({"slug":"new","node_id":2,"driver":driver,"port":""});
+            let input = Input::parse(body.to_string().as_bytes())
+                .unwrap()
+                .validate(true)
+                .unwrap();
+            assert_eq!((input.driver.as_str(), input.port), (expected_driver, port));
+        }
+    }
 
     #[test]
     fn validates_create_shape_and_valkey_defaults() {

@@ -14,6 +14,7 @@ use sha2::{Digest as _, Sha256};
 use super::{
     server_create::{accepted, invalid, missing, reject, replay},
     user_create::{self, Input, KIND, reserved, valid_identifier, valid_username},
+    validation,
 };
 use crate::{
     activity_http::{self, Answer, gateway_db},
@@ -174,55 +175,45 @@ fn parse(body: &[u8]) -> Result<Input, Answer> {
         .map_err(|message| invalid("body", message))?;
     let mut errors = serde_json::Map::new();
     for field in ["username", "password"] {
-        let message = match object.get(field) {
-            None | Some(Value::Null) => Some(format!("The {field} field is required.")),
-            Some(Value::String(value)) if value.trim().is_empty() => {
-                Some(format!("The {field} field is required."))
-            }
-            Some(Value::String(value))
-                if value.chars().count() > if field == "username" { 32 } else { 1024 } =>
-            {
-                let max = if field == "username" { 32 } else { 1024 };
-                Some(format!(
-                    "The {field} field must not be greater than {max} characters."
-                ))
-            }
-            Some(Value::String(value)) if field == "username" && !valid_username(value) => {
-                Some("The username field format is invalid.".to_owned())
-            }
-            Some(Value::String(value))
-                if field == "password" && value.contains(['\0', '\r', '\n']) =>
-            {
-                Some("The password field format is invalid.".to_owned())
-            }
-            Some(Value::String(_)) => None,
-            Some(_) => Some(format!("The {field} field must be a string.")),
-        };
-        if let Some(message) = message {
-            errors.insert(field.to_owned(), json!([message]));
+        let value = object.get(field).unwrap_or(&Value::Null);
+        if validation::required(&mut errors, field, value) {
+            let max = if field == "username" { 32 } else { 1024 };
+            validation::string(&mut errors, field, value, 0, max);
+            validation::format(&mut errors, field, value, |s| {
+                if field == "username" {
+                    valid_username(s)
+                } else {
+                    !s.contains(['\0', '\r', '\n'])
+                }
+            });
         }
     }
     for (field, label) in [("read_only", "read only"), ("replication", "replication")] {
-        if object.get(field).is_some_and(|value| !value.is_boolean()) {
-            errors.insert(
-                field.to_owned(),
-                json!([format!("The {label} field must be true or false.")]),
+        if object
+            .get(field)
+            .is_some_and(|v| !validation::blank(v) && !v.is_boolean())
+        {
+            validation::add(
+                &mut errors,
+                field,
+                format!("The {label} field must be true or false."),
             );
         }
     }
     if !errors.is_empty() {
-        return Err(activity_http::error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "validation.failed",
-            "The request data is invalid.",
-            Value::Object(errors),
-        ));
+        return Err(super::server_create::invalid_fields(Value::Object(errors)));
     }
-    serde_json::from_value(Value::Object(object)).map_err(|_| {
-        invalid(
-            "body",
-            "The request body contains missing or invalid fields.",
-        )
+    Ok(Input {
+        username: object["username"]
+            .as_str()
+            .expect("validated username")
+            .to_owned(),
+        password: object["password"]
+            .as_str()
+            .expect("validated password")
+            .to_owned(),
+        read_only: object.get("read_only") == Some(&Value::Bool(true)),
+        replication: object.get("replication") == Some(&Value::Bool(true)),
     })
 }
 
