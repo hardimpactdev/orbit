@@ -96,6 +96,31 @@ impl PublicInput {
     }
 }
 
+/// Whether any Content-Type names a multipart body, as the PHP relay decides before it forwards.
+pub(crate) fn multipart(headers: &HeaderMap) -> bool {
+    headers.get_all("content-type").iter().any(|value| {
+        value.to_str().is_ok_and(|value| {
+            value
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .starts_with("multipart/")
+        })
+    })
+}
+
+/// The 422 for a multipart body, which PHP may already have consumed.
+pub(crate) fn unsupported_content_type() -> Answer {
+    error(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "validation.failed",
+        "The request data is invalid.",
+        json!({"body": ["The request content type is unsupported."]}),
+    )
+}
+
 /// Parse the formats the public Gateway can forward losslessly. PHP may consume
 /// multipart bytes before forwarding, so even an empty multipart body is refused.
 pub(crate) fn parse_body(headers: &HeaderMap, bytes: &[u8]) -> Result<Map<String, Value>, Answer> {

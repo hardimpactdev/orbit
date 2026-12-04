@@ -699,6 +699,42 @@ it('answers the access denial before refusing the body of a Rust-owned cancel', 
     ];
 });
 
+it('refuses a multipart Rust-owned cancel before any body limit, as the standalone Rust listener does', function (array $server, string $body, array $files, ?int $status, ?string $code): void {
+    config(['orbit.rust_families' => 'conn', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(fn () => Http::response(['data' => ['id' => 77]], 200));
+    $operation = Operation::query()->forceCreate(['kind' => 'conn.pairing_create', 'target_type' => 'conn_pairing', 'target_id' => 7,
+        'node_id' => $this->target->id, 'input' => [], 'state' => [], 'status' => 'running', 'sequence' => 1, 'attempts' => 1]);
+
+    $response = $this->call('POST', '/api/v1/operations/'.$operation->id.'/cancel', files: $files,
+        server: [...$server, 'HTTP_ACCEPT' => 'application/json'], content: $body);
+
+    if ($status === null) {
+        // Rust applies its own 2 MiB limit to the forwarded bytes (cancel.rs `bounded_body`).
+        $response->assertOk();
+        Http::assertSent(fn (Request $request): bool => $request->body() === $body);
+
+        return;
+    }
+    $response->assertStatus($status)->assertJsonPath('error.code', $code);
+    Http::assertNothingSent();
+    $activity = Activity::query()->sole();
+    expect($activity->command)->toBe('operation:cancel')->and($activity->status)->toBe('failed')
+        ->and($activity->error_code)->toBe($code)->and($operation->refresh()->cancel_requested_at)->toBeNull();
+})->with(function (): Generator {
+    $limit = ini_parse_quantity((string) ini_get('post_max_size'));
+    $multipart = ['CONTENT_TYPE' => 'multipart/form-data; boundary=example'];
+    $over = 3 * 1024 * 1024;
+    yield 'multipart under 2 MiB' => [$multipart, "--example\r\nmalformed", [], 422, 'validation.failed'];
+    yield 'multipart over 2 MiB' => [$multipart, str_repeat('x', $over), [], 422, 'validation.failed'];
+    yield 'multipart over the pool limit' => [[...$multipart, 'CONTENT_LENGTH' => (string) ($limit + 1)], '', [], 422, 'validation.failed'];
+    yield 'consumed multipart over the pool limit' => [$multipart, '',
+        ['attachments' => [new UploadedFile('', 'upload.bin', error: UPLOAD_ERR_INI_SIZE)]], 422, 'validation.failed'];
+    yield 'JSON over the pool limit' => [['CONTENT_TYPE' => 'application/json', 'CONTENT_LENGTH' => (string) ($limit + 1)], '', [], 413, 'gateway.unhandled'];
+    if ($limit > $over) {
+        yield 'JSON over 2 MiB' => [['CONTENT_TYPE' => 'application/json'], '{"padding":"'.str_repeat('x', $over).'"}', [], null, null];
+    }
+});
+
 it('refuses multipart at the relay even after PHP consumes the bytes', function (string $body): void {
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
     Http::fake();

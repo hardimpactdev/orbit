@@ -16,7 +16,9 @@ use crate::families::instance::admission::{
     CancellationOutcome, CompleteCancellation, cancel_complete,
 };
 use crate::operation_show::{Requester, owning_access};
-use crate::public_http::{CommandAudit, PublicInput, payload_too_large, unique_json};
+use crate::public_http::{
+    CommandAudit, PublicInput, multipart, payload_too_large, unique_json, unsupported_content_type,
+};
 
 const COMMAND: &str = "operation:cancel";
 
@@ -154,14 +156,19 @@ pub(super) async fn cancel(
         let mut subject = None;
         let mut wake = None;
         // RequireActiveWireGuardPeer and RequireNodeAccess answer before the body is read or parsed (#4583), so an
-        // unknown peer or a Node without access never learns about a body error. Multipart and the size limit still
-        // apply to the callers that pass.
+        // unknown peer or a Node without access never learns about a body error. For the callers that pass, multipart
+        // is refused before the size limit, as the PHP relay does whatever its pool limit.
         let denied = authorized(peer, &selector, &mut subject)
             .await
             .unwrap_or_else(|_| Some(unhandled()));
         let answer = match denied {
             Some(answer) => answer,
             None => {
+                if multipart(&headers) {
+                    return audit
+                        .refuse_input(&request_id, unsupported_content_type())
+                        .await;
+                }
                 let content = match bounded_body(request).await {
                     Ok(content) => content,
                     Err(answer) => return audit.refuse_input(&request_id, answer).await,
@@ -750,6 +757,75 @@ mod tests {
             assert_eq!(db.query("select count(*) from activity_log").scalar::<i64>().await?, Some(4));
             assert_eq!(db.query("select count(*) from operations where id = 8 and status = 'queued'
                 and sequence = 1 and cancel_requested_at is null").scalar::<i64>().await?, Some(1));
+            Ok(())
+        }).await
+    }
+
+    /// PHP refuses multipart before its pool limit (RustFamilyRoutingTest "refuses a multipart Rust-owned cancel before
+    /// any body limit"), so this listener refuses it before MAX_BODY.
+    #[tokio::test]
+    async fn multipart_is_refused_before_the_body_limit() -> laravel::Result<()> {
+        use laravel::testing::MakesHttpRequests;
+
+        let file = tempfile::NamedTempFile::new()?;
+        let app = application(&file);
+        app.scope(async || {
+            let db = gateway_db()?;
+            for statement in [
+                "create table nodes (id integer primary key, name text, wireguard_ip text, status text)",
+                "insert into nodes values (1,'caller','127.0.0.1','active'), (2,'gateway','10.6.0.1','active')",
+                "create table node_roles (node_id integer, role text, status text)",
+                "insert into node_roles values (2,'gateway','active')",
+                "create table node_access (consumer_node_id integer, serving_node_id integer)",
+                "insert into node_access values (1,2)",
+                "create table settings (scope_type text, scope_id integer, key text, value text, is_secret integer)",
+                "create table activity_log (id integer primary key, log_name text, description text, event text,
+                    properties text, request_id text, command text, caller_node_id integer, caller_ip text, status text,
+                    created_at text, updated_at text, duration_ms integer, error_code text, subject_type text,
+                    subject_id integer, target_node_id integer)",
+                "create table instances (id integer primary key, task_workspace_owner_id integer)",
+                "insert into instances values (10,null)",
+                "create table operations (id integer primary key, kind text, target_type text, target_id integer,
+                    node_id integer, operation_version integer, parent_operation_id integer, triggered_by text,
+                    input text, state text, status text, sequence integer, attempts integer, started_at text,
+                    cancel_requested_at text, error_code text, executor_result text, result text, finished_at text,
+                    current_step text, failed_step text, lock_key text, created_at text, updated_at text)",
+                "insert into operations (id,kind,target_type,target_id,node_id,operation_version,input,status,sequence,attempts)
+                    values (8,'instance.create','instance',10,2,1,'{}','queued',1,0)",
+                "create table route_publication_holds (operation_id integer)",
+                "create table route_withdrawal_holds (operation_id integer)",
+                "create table rust_firewall_starts (operation_id integer)",
+            ] {
+                db.query(statement).statement().await?;
+            }
+            let over = 3 * 1024 * 1024;
+            let multipart = "multipart/form-data; boundary=x";
+            let cases = [
+                ("multipart under 2 MiB", multipart, None, "--x--\r\n".to_owned(), 422, "validation.failed"),
+                ("multipart over 2 MiB", multipart, None, "x".repeat(over), 422, "validation.failed"),
+                ("declared multipart over 2 MiB", multipart, Some(over), "--x--\r\n".to_owned(), 422, "validation.failed"),
+                ("JSON over 2 MiB", "application/json", None, format!(r#"{{"padding":"{}"}}"#, "x".repeat(over)), 413, "gateway.unhandled"),
+            ];
+            for (index, (case, content_type, declared, body, status, code)) in cases.into_iter().enumerate() {
+                let mut request = app.post("/api/v1/operations/8/cancel").header("content-type", content_type);
+                if let Some(length) = declared {
+                    request = request.header("content-length", length.to_string());
+                }
+                request
+                    .body(body)
+                    .await
+                    .assert_status(status)
+                    .assert_json_path("error.code", code);
+                assert_eq!(
+                    db.query("select count(*) from activity_log where command = 'operation:cancel' and status = 'failed'
+                        and error_code = ?").bind(code).scalar::<i64>().await?,
+                    Some(if code == "validation.failed" { index as i64 + 1 } else { 1 }),
+                    "{case}",
+                );
+            }
+            assert_eq!(db.query("select count(*) from activity_log").scalar::<i64>().await?, Some(4));
+            assert_eq!(db.query("select count(*) from operations where id = 8 and status = 'queued'
+                and cancel_requested_at is null").scalar::<i64>().await?, Some(1));
             Ok(())
         }).await
     }

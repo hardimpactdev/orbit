@@ -176,8 +176,31 @@ final readonly class RouteRustFamily
 
     public static function payloadTooLarge(Request $request): Response
     {
+        // The standalone Rust listener refuses a multipart cancel before its 2 MiB limit; match it whatever the pool limit.
+        $route = $request->route();
+        if ($route instanceof Route && $route->named('operation:cancel') && self::multipart($request)) {
+            return self::unsupportedMultipart($request);
+        }
+
         return self::cancelAccessDenial($request) ?? app(RecordCommandActivity::class)->refuseBody($request, 'gateway.unhandled',
             'The gateway could not complete the request.', [], 413);
+    }
+
+    private static function multipart(Request $request): bool
+    {
+        foreach ($request->headers->all('Content-Type') as $type) {
+            if ($type !== null && str_starts_with(strtolower(trim(explode(';', $type, 2)[0])), 'multipart/')) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static function unsupportedMultipart(Request $request): Response
+    {
+        return self::cancelAccessDenial($request) ?? app(RecordCommandActivity::class)->refuseBody($request, 'validation.failed',
+            'The request data is invalid.', ['body' => ['The request content type is unsupported.']], 422);
     }
 
     /**
@@ -215,18 +238,15 @@ final readonly class RouteRustFamily
         if (app(ValidateRequestBodySize::class)->exceedsLimit(strlen($body))) {
             return self::payloadTooLarge($request);
         }
-        foreach ($request->headers->all('Content-Type') as $type) {
-            if ($type !== null && str_starts_with(strtolower(trim(explode(';', $type, 2)[0])), 'multipart/')) {
-                // PHP can consume the raw POST and leave only an error on the parsed upload.
-                foreach (Arr::flatten($request->files->all()) as $file) {
-                    if ($file instanceof UploadedFile && $file->getError() === UPLOAD_ERR_INI_SIZE) {
-                        return self::payloadTooLarge($request);
-                    }
+        if (self::multipart($request)) {
+            // PHP can consume the raw POST and leave only an error on the parsed upload.
+            foreach (Arr::flatten($request->files->all()) as $file) {
+                if ($file instanceof UploadedFile && $file->getError() === UPLOAD_ERR_INI_SIZE) {
+                    return self::payloadTooLarge($request);
                 }
-
-                return self::cancelAccessDenial($request) ?? app(RecordCommandActivity::class)->refuseBody($request, 'validation.failed',
-                    'The request data is invalid.', ['body' => ['The request content type is unsupported.']], 422);
             }
+
+            return self::unsupportedMultipart($request);
         }
 
         RustRecordOutbox::deferUntilResponse();
