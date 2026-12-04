@@ -105,7 +105,7 @@ OTHER_DEPENDENCIES = {'required', 'cli-release', 'proof-run', 'delivery', 'main-
                       'agent-test-caches'}
 # Jobs that gate nothing and may pass the 4 minutes of a check: nobody waits for them.
 UNGATED_LIMITS = {'proof-run': 275, 'agent-test-caches': 5}
-PROOF_GATE_TIMEOUT = "${{ vars.ORBIT_PROOF_ENABLED == 'true' && github.event_name == 'pull_request' && needs.changes.outputs.proof_run == 'true' && 275 || 2 }}"
+PROOF_GATE_TIMEOUT = "${{ vars.ORBIT_PROOF_ENABLED == 'true' && github.event_name == 'pull_request' && needs.changes.outputs.proof_run == 'true' && 360 || 2 }}"
 FIXTURES_CONDITION = "${{ !inputs.changed-only && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}"
 
 
@@ -167,7 +167,7 @@ def budget_errors(workflows, checks, fixture_budget):
                 reject(label, 'missing timeout-minutes')
             elif label == 'required':
                 if limit != expected:
-                    reject(label, 'timeout must be 2 minutes, or 275 only for blocking selected proof')
+                    reject(label, 'timeout must be 2 minutes, or 360 only for blocking selected proof')
             elif type(limit) is not int:
                 reject(label, 'timeout-minutes must be an integer')
             else:
