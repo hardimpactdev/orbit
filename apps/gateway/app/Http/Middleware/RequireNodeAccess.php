@@ -9,10 +9,8 @@ use App\Http\Authorization\ActiveGatewayMissing;
 use App\Http\Authorization\RequiresNodeAccess;
 use App\Http\Authorization\ServingNode;
 use App\Http\Authorization\ServingNodeResolver;
-use App\Http\Authorization\UnreadBodyRequest;
 use App\Models\Node;
 use Closure;
-use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Route;
@@ -31,40 +29,6 @@ final readonly class RequireNodeAccess
      * @param  Closure(Request): Response  $next
      */
     public function handle(Request $request, Closure $next): Response
-    {
-        $decision = $this->decide($request);
-
-        return $decision instanceof JsonResponse ? $decision : $next($request);
-    }
-
-    /**
-     * The access decision for a request whose body the Gateway refused unread, from the method, path and query alone:
-     * true when the caller passes the route's check, false when the check denies it, and null when the check read an
-     * input field the query lacks, so the body could change the answer, or the check cannot run.
-     */
-    public function admitsUnreadBody(Request $request): ?bool
-    {
-        $probe = UnreadBodyRequest::of($request);
-        try {
-            $decision = $this->decide($probe);
-        } catch (ModelNotFoundException $exception) {
-            // A missing record the path names fails a normal request the same way, unless a body field came first.
-            return $probe->bodyFields() === [] ? throw $exception : null;
-        }
-
-        // A body field could add or change a serving Node, or fail its lookup first, as a missing Node does.
-        if ($probe->bodyFields() !== []) {
-            return null;
-        }
-
-        return match (true) {
-            $decision === true => true,
-            $decision->getStatusCode() === 403 => false,
-            default => null,
-        };
-    }
-
-    private function decide(Request $request): true|JsonResponse
     {
         $scope = $this->scope($request);
 
@@ -90,7 +54,7 @@ final readonly class RequireNodeAccess
 
         if ($scope === ServingNode::Collection) {
             if ($this->authorizer->hasAnyAccess($consumer)) {
-                return true;
+                return $next($request);
             }
 
             $request->attributes->set('orbit.error_code', 'node_access.required');
@@ -107,7 +71,7 @@ final readonly class RequireNodeAccess
         }
 
         if ($servingNodes === []) {
-            return true;
+            return $next($request);
         }
 
         if (
@@ -115,7 +79,7 @@ final readonly class RequireNodeAccess
             && count($servingNodes) === 1
             && $this->sameNode($consumer, $servingNodes[0])
         ) {
-            return true;
+            return $next($request);
         }
 
         if (in_array($scope, [ServingNode::CandidateClone, ServingNode::InstanceTransfer, ServingNode::InstanceCreation], true)
@@ -128,12 +92,12 @@ final readonly class RequireNodeAccess
                 }
             }
 
-            return true;
+            return $next($request);
         }
 
         foreach ($servingNodes as $servingNode) {
             if ($this->authorizer->allows($consumer, $servingNode)) {
-                return true;
+                return $next($request);
             }
         }
 

@@ -157,40 +157,6 @@ final readonly class RecordCommandActivity
 
     private function start(Request $request): Activity
     {
-        $attributes = [...$this->attributes($request), 'status' => 'running'];
-
-        // A read is written once, when it ends, and only if it fails or is the sampled one.
-        if ($this->isRead($request)) {
-            return new Activity([...$attributes, 'created_at' => Carbon::now()]);
-        }
-
-        return Activity::query()->create($attributes);
-    }
-
-    /**
-     * Records an active peer's command refused at the body limit, with `http.413` or the failure it met first. The
-     * subject and target Node come from the path and query, as on a normal request; a target only the body names stays unset.
-     */
-    public function recordOversized(Request $request, string $errorCode = 'http.413'): void
-    {
-        $startedAt = microtime(true);
-        $attributes = $this->attributes($request, oversized: true);
-        if ($attributes['caller_node_id'] === null) {
-            return;
-        }
-
-        $attributes = [...$attributes, 'status' => 'failed', 'error_code' => $errorCode, 'duration_ms' => $this->duration($startedAt)];
-        try {
-            $attributes = $this->withTarget(new Activity($attributes), $request, $attributes);
-        } catch (Throwable) {
-            // A failing lookup leaves the target unset; the refusal is still recorded.
-        }
-        Activity::query()->create($attributes);
-    }
-
-    /** @return array<string, mixed> */
-    private function attributes(Request $request, bool $oversized = false): array
-    {
         $requestId = $request->attributes->get('orbit.request_id');
         $route = $request->route();
         if (! $route instanceof Route) {
@@ -201,19 +167,27 @@ final readonly class RecordCommandActivity
 
         $toolCommand = str_starts_with((string) $command, 'tool:');
 
-        return [
+        $attributes = [
             'log_name' => 'commands',
             'description' => is_string($command) ? $command : 'unknown',
             'event' => 'command',
             'properties' => [
                 ...($toolCommand ? [] : ['method' => $request->method(), 'path' => $request->path()]),
-                'input' => $toolCommand || $oversized ? [] : $this->activityInput($request),
+                'input' => $toolCommand ? [] : $this->activityInput($request),
             ],
             'request_id' => is_string($requestId) ? $requestId : '',
             'command' => is_string($command) ? $command : 'unknown',
             'caller_node_id' => $this->callerNodeId($callerIp),
             'caller_ip' => $callerIp,
+            'status' => 'running',
         ];
+
+        // A read is written once, when it ends, and only if it fails or is the sampled one.
+        if ($this->isRead($request)) {
+            return new Activity([...$attributes, 'created_at' => Carbon::now()]);
+        }
+
+        return Activity::query()->create($attributes);
     }
 
     private function isRead(Request $request): bool

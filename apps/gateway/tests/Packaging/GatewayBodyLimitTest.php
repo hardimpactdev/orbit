@@ -58,10 +58,8 @@ it('serves declared and chunked 65 MiB refusals through the packaged FrankenPHP 
             $response = (new Process([...$curl, ...$args]))->mustRun()->getOutput();
             expect($response)->toBe("{\"error\":{\"code\":\"http.413\",\"message\":\"The request body is too large.\",\"details\":{}}}\n413");
         }
-        // The granted peer passes doctor's access check; Project 1 does not exist, so its update records the 404 binding failure.
-        expect($db->query("SELECT command || ' ' || error_code FROM activity_log WHERE status = 'failed' ORDER BY id")->fetchAll(PDO::FETCH_COLUMN))
-            ->toBe(['doctor http.413', 'project:update http.404', 'doctor http.413'])
-            ->and($db->query('SELECT COUNT(*) FROM activity_log')->fetchColumn())->toBe(3);
+        // An oversized request records no command Activity, even for a granted peer.
+        expect($db->query('SELECT COUNT(*) FROM activity_log')->fetchColumn())->toBe(0);
 
         // The same worker must still expose the JSON of the next, admitted chunked request.
         (new Process([...$curl, '-H', 'Transfer-Encoding: chunked', '-d', '{"families":["role"]}', "http://$address/api/v1/doctor"]))->mustRun();

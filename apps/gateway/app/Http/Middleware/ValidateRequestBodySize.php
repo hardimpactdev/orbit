@@ -6,17 +6,10 @@ namespace App\Http\Middleware;
 
 use App\Domain\Gateway\ExactRequestBody;
 use App\Http\Responses\ApiErrorResponse;
-use App\Models\Node;
 use Closure;
 use Illuminate\Container\Attributes\Tag;
-use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\Request;
-use Illuminate\Routing\Route;
-use Illuminate\Routing\Router;
-use Symfony\Component\HttpFoundation\InputBag;
 use Symfony\Component\HttpFoundation\Response;
-use Symfony\Component\HttpKernel\Exception\MethodNotAllowedHttpException;
-use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
 
 /** MCP envelopes and contributed exact bodies ({@see ExactRequestBody}) enforce their own bounded limits after authorization. */
 final class ValidateRequestBodySize
@@ -68,60 +61,10 @@ final class ValidateRequestBodySize
         }
     }
 
+    /** An oversized request records no command Activity: its access and target cannot be known without the body. */
     private function reject(Request $request): Response
     {
-        $router = app(Router::class);
-        try {
-            $route = $router->getRoutes()->match($request);
-            $middleware = $router->gatherRouteMiddleware($route);
-            if (in_array(RecordCommandActivity::class, $middleware, true)) {
-                $request->setRouteResolver(static fn () => $route);
-                $errorCode = $this->oversizedErrorCode($request, $router, $route, in_array(RequireNodeAccess::class, $middleware, true));
-                if ($errorCode !== null) {
-                    app(RecordCommandActivity::class)->recordOversized($request, $errorCode);
-                }
-            }
-        } catch (MethodNotAllowedHttpException|NotFoundHttpException) {
-            // An unmatched request has no command to record.
-        }
-
         return ApiErrorResponse::make($request, 'http.413', 'The request body is too large.', new \stdClass, 413);
-    }
-
-    /**
-     * The error the command Activity records for an active peer, from the method, path and query alone, as a normal
-     * request records it: `http.404` when a record the path binds is missing, `node_access.required` when the route's
-     * node-access check denies the caller, `http.413` when it admits the caller, and null (no Activity) when the body
-     * could change the answer or the check cannot run. Path bindings stay on the route, so the Activity names its subject.
-     */
-    private function oversizedErrorCode(Request $request, Router $router, Route $route, bool $checksAccess): ?string
-    {
-        $peer = RequireActiveWireGuardPeer::activePeer($request);
-        if (! $peer instanceof Node) {
-            return 'http.413';
-        }
-
-        // The body stays unread: input comes from the query string only.
-        $request->setJson(new InputBag);
-        $request->request->replace();
-        $request->setUserResolver(static fn (): Node => $peer);
-
-        try {
-            $router->substituteImplicitBindings($router->substituteBindings($route));
-            $admitted = $checksAccess ? app(RequireNodeAccess::class)->admitsUnreadBody($request) : true;
-        } catch (ModelNotFoundException) {
-            // A normal request fails route binding before the access check, and records `http.404`.
-            return 'http.404';
-        } catch (\Throwable) {
-            // A failing lookup leaves access unproven.
-            return null;
-        }
-
-        return match ($admitted) {
-            true => 'http.413',
-            false => 'node_access.required',
-            null => null,
-        };
     }
 
     public static function exceedsLimit(mixed $length): bool
