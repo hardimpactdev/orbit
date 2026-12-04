@@ -104,6 +104,15 @@ class InstanceExecutionProofTest(unittest.TestCase):
         # No execution changed and the real case still exists: do not force a rerun for comments.
         self.assertEqual(coverage, [])
 
+    def test_an_edit_the_planner_reads_as_unchanged_is_guarded_and_selects_the_file(self):
+        """`"False"` to `False`: Symfony reads a boolean, the planner the same string. The file runs whole."""
+        before = REAL.replace('summary: Create a clone through its real Operation.', 'summary: "False"')
+        coverage, selected = self.assess(before, before.replace('"False"', 'False'), paths=(FILE,))
+        self.assertEqual([(item['command'], item['real_cases'], item['enforced']) for item in coverage],
+                         [(COMMAND, ['clone-runtime'], True)])
+        self.assertEqual([(entry['command'], entry['only']) for entry in selected], [(COMMAND, ['clone-runtime'])])
+        plan.report_instance_execution_coverage(coverage, selected)
+
     def test_real_case_missing_from_selected_ids_is_an_error(self):
         coverage, _ = self.assess(after=REAL)
         for selected in ([], None, [{'file': FILE, 'only': ['invalid-id']}], [{'file': FILE, 'only': []}]):

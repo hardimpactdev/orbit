@@ -53,3 +53,21 @@ it('reads every proof YAML file of the shared corpus as the planner must', funct
             ->and(($spec['cases'] ?? null) === [])->toBe($entry['empty_cases'], $entry['name']);
     }
 });
+
+it('reads every edit of the shared corpus as the planner expects', function (): void {
+    foreach (proofParserCorpus('edits') as $entry) {
+        $read = function (string $text): array {
+            $source = Mockery::mock(ProofCommitSource::class);
+            $source->shouldReceive('file')->with('head', 'cases.yaml')->andReturn($text);
+
+            return (new ProofBatchPlan($source))->definition('head', 'cases.yaml');
+        };
+        $before = $read($entry['before']);
+        if ($entry['gateway'] === 'error') {
+            expect(fn () => $read($entry['after']))->toThrow(ResourceOperationException::class, null, $entry['name']);
+
+            continue;
+        }
+        expect($read($entry['after']) === $before)->toBe($entry['gateway'] === 'same', $entry['name']);
+    }
+});

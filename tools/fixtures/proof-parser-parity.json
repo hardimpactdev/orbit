@@ -1,5 +1,5 @@
 {
- "about": "Proof inputs the CI planner (bin/ci-build-plan) and the Gateway (ProofSelectionList, ProofBatchPlan::definition) must read the same way. tools/test_ci_proof_parser_parity.py and the Gateway test ProofParserParityTest run every entry. The Gateway is the reference.",
+ "about": "Proof inputs the CI planner (bin/ci-build-plan) and the Gateway (ProofSelectionList, ProofBatchPlan::definition) must read the same way. tools/test_ci_proof_parser_parity.py and the Gateway test ProofParserParityTest run every entry. The Gateway is the reference. `edits` holds edits from a base text to a head text: `gateway` is what Symfony reads at the head (the same value, a changed one, or an error) and `planner` what the planner concludes: `seen` (its reading changes), `unseen` (its reading does not, so it selects the whole file) or `ignored` (comment, blank-line or trailing-space edits both parsers skip) or `refused` (the planner refuses the head and fails closed).",
  "selection": [
   {
    "name": "comments, blank lines and indentation are ignored",
@@ -609,6 +609,134 @@
    "name": "an empty file",
    "text": "",
    "error": true
+  }
+ ],
+ "edits": [
+  {
+   "name": "a quoted string becomes a plain boolean",
+   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: \"False\", instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "after": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: False, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "gateway": "changed",
+   "planner": "unseen"
+  },
+  {
+   "name": "a flow mapping wraps under the step's dash",
+   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "after": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true,\n      instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "gateway": "error",
+   "planner": "unseen"
+  },
+  {
+   "name": "a flow mapping wraps under its key",
+   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "after": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true,\n        instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "gateway": "same",
+   "planner": "unseen"
+  },
+  {
+   "name": "a comment line in a block sequence",
+   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "after": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      # first\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "gateway": "same",
+   "planner": "ignored"
+  },
+  {
+   "name": "a comment line at column 0",
+   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "after": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n# first\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "gateway": "same",
+   "planner": "ignored"
+  },
+  {
+   "name": "a comment line indented deeper",
+   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "after": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n                # first\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "gateway": "same",
+   "planner": "ignored"
+  },
+  {
+   "name": "a changed comment",
+   "before": "# one\ncommand: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "after": "# two\ncommand: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "gateway": "same",
+   "planner": "ignored"
+  },
+  {
+   "name": "a blank line",
+   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "after": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "gateway": "same",
+   "planner": "ignored"
+  },
+  {
+   "name": "a line of spaces",
+   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "after": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n     \n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "gateway": "same",
+   "planner": "ignored"
+  },
+  {
+   "name": "trailing spaces",
+   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "after": "command: demo:run   \ncases:   \n  - id: a   \n    batch: fresh   \n    timeout: 1500   \n    act:   \n      - process_create: {name: peerunit, start: true, instance: peer}   \n      - process_create: {name: sibling, start: true}   \n",
+   "gateway": "same",
+   "planner": "ignored"
+  },
+  {
+   "name": "trailing blank lines",
+   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "after": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n\n\n",
+   "gateway": "same",
+   "planner": "ignored"
+  },
+  {
+   "name": "a trailing comment",
+   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "after": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500  # long\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "gateway": "same",
+   "planner": "unseen"
+  },
+  {
+   "name": "a trailing tab",
+   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "after": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\t\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "gateway": "same",
+   "planner": "refused"
+  },
+  {
+   "name": "a comment line inside a flow mapping on two lines",
+   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true,\n          instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "after": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true,\n          # peer\n          instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "gateway": "same",
+   "planner": "unseen"
+  },
+  {
+   "name": "a quoted plain string",
+   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "after": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: \"sibling\", start: true}\n",
+   "gateway": "same",
+   "planner": "unseen"
+  },
+  {
+   "name": "a changed value",
+   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "after": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1600\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "gateway": "changed",
+   "planner": "seen"
+  },
+  {
+   "name": "trailing spaces in a block scalar",
+   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    summary: |\n      text\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "after": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    summary: |\n      text  \n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "gateway": "changed",
+   "planner": "seen"
+  },
+  {
+   "name": "CRLF line ends",
+   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "after": "command: demo:run\r\ncases:\r\n  - id: a\r\n    batch: fresh\r\n    timeout: 1500\r\n    act:\r\n      - process_create: {name: peerunit, start: true, instance: peer}\r\n      - process_create: {name: sibling, start: true}\r\n",
+   "gateway": "same",
+   "planner": "unseen"
   }
  ]
 }

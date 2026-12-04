@@ -1,6 +1,7 @@
 """Fast CI scope selection protects downstream consumers and explicit skips."""
 import contextlib
 import json
+import re
 import subprocess
 import tempfile
 import importlib.machinery
@@ -575,6 +576,99 @@ class RegistryFastSelectionTest(unittest.TestCase):
         self.assertTrue(result['proof_run'])
         self.assertEqual([(entry['command'], entry['only'], entry['reasons']) for entry in result['proof_cases']],
                          [('process:start', ['new-id'], {'new-id': 'added'})])
+
+    def real_start_edit(self, edit, base_edit=lambda text: text, batches_edit=None):
+        """Plan proof for one edit of the real process:start cases file (or of batches.yaml) between two commits."""
+        source = Path(loader.path).resolve().parents[1] / 'swamp/proof'
+        proof = self.root / 'swamp/proof'
+        (proof / 'process').mkdir(parents=True)
+        for name in ('selection.txt', 'batches.yaml'):
+            (proof / name).write_text((source / name).read_text())
+        cases = proof / 'process/start.cases.yaml'
+        original = base_edit((source / 'process/start.cases.yaml').read_text())
+        cases.write_text(original)
+        base = self.commit(self.initial)
+        edited = edit(original)
+        self.assertNotEqual(edited, original)
+        cases.write_text(edited)
+        if batches_edit:
+            batches = (source / 'batches.yaml').read_text()
+            self.assertNotEqual(batches_edit(batches), batches)
+            (proof / 'batches.yaml').write_text(batches_edit(batches))
+        self.commit(self.initial)
+        args = ['python3', loader.path, '--base', base, '--head', 'HEAD', '--proof-cases']
+        result = json.loads(subprocess.check_output(args, cwd=self.root, text=True, timeout=120))
+        return result['proof_run'], {entry['command']: entry['only'] for entry in result['proof_cases']}
+
+    ALL_START = ['signed-and-swamp-process-control', 'production-process-stays-on-swamp']
+    PEERUNIT = '      - process_create: {name: peerunit, start: true, instance: peer}\n'
+
+    def test_proof_runs_the_file_when_symfony_reads_a_value_the_planner_reads_as_unchanged(self):
+        """`start: "False"` to `start: False`: Symfony reads boolean false, the planner the same string as before."""
+        quoted = lambda text: text.replace(self.PEERUNIT, self.PEERUNIT.replace('start: true', 'start: "False"'))
+        self.assertEqual(self.real_start_edit(lambda text: text.replace('start: "False"', 'start: False'), quoted),
+                         (True, {'process:start': self.ALL_START}))
+
+    def test_proof_runs_the_file_when_symfony_refuses_an_edit_the_planner_reads_as_unchanged(self):
+        """A flow mapping wrapped with `instance: peer}` under the step's `-`: Symfony refuses line 19."""
+        wrapped = self.PEERUNIT.replace(' instance: peer}', '\n      instance: peer}')
+        self.assertEqual(self.real_start_edit(lambda text: text.replace(self.PEERUNIT, wrapped)),
+                         (True, {'process:start': self.ALL_START}))
+
+    def test_proof_runs_every_file_when_batches_yaml_changes_where_the_planner_reads_no_change(self):
+        batches = (Path(loader.path).resolve().parents[1] / 'swamp/proof/batches.yaml').read_text()
+        line = next(line for line in batches.split('\n') if re.fullmatch(r' +summary: [A-Za-z].*', line))
+        quoted = line.replace('summary: ', 'summary: "', 1) + '"'
+        proof_run, selected = self.real_start_edit(lambda text: text + '\n', batches_edit=lambda text: text.replace(line, quoted, 1))
+        self.assertTrue(proof_run)
+        self.assertEqual(selected['process:start'], self.ALL_START)
+
+    def test_comment_blank_line_and_trailing_space_edits_select_no_case(self):
+        """Symfony and the planner both skip these lines, so they change no case."""
+        edits = {
+            'comment line': lambda text: text.replace(self.PEERUNIT, '      # peer first\n' + self.PEERUNIT),
+            'changed comment': lambda text: text.replace(self.PEERUNIT, '# one\n' + self.PEERUNIT).replace('# one', '# two'),
+            'blank line': lambda text: text.replace(self.PEERUNIT, '\n' + self.PEERUNIT),
+            'trailing spaces': lambda text: text.replace('\n', '  \n'),
+        }
+        for name, edit in edits.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as root:
+                self.root = Path(root)
+                self.git('init', '-q')
+                self.git('config', 'user.name', 'CI test')
+                self.git('config', 'user.email', 'ci@example.test')
+                self.table = self.root / plan.TABLE
+                self.table.parent.mkdir(parents=True)
+                self.assertEqual(self.real_start_edit(edit), (False, {'process:start': []}))
+
+    def test_case_edits_on_the_real_file_still_select_only_the_changed_cases(self):
+        second = '  - id: production-process-stays-on-swamp\n'
+        copy = lambda text: text[text.index(second):text.index('uncovered:')].replace(second, '  - id: added-case\n')
+        edits = {
+            'add a case': (lambda text: text.replace('uncovered:', copy(text) + 'uncovered:'), ['added-case']),
+            'remove a case': (lambda text: text[:text.index(second)] + text[text.index('uncovered:'):], []),
+            'change a field': (lambda text: text.replace('timeout: 1500', 'timeout: 1600'), ['production-process-stays-on-swamp']),
+            'rename a step command': (lambda text: text.replace('      - prod_refused: {name: prod}\n', '      - process_refused: {name: prod, kind: process.stop}\n'),
+                                      ['production-process-stays-on-swamp']),
+            'rename a case': (lambda text: text.replace(second, '  - id: renamed-case\n'), ['renamed-case']),
+            'edit and comment': (lambda text: text.replace('timeout: 1500', 'timeout: 1600  # longer').replace(self.PEERUNIT, '\n# note\n' + self.PEERUNIT),
+                                 ['production-process-stays-on-swamp']),
+        }
+        for name, (edit, expected) in edits.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as root:
+                self.root = Path(root)
+                self.git('init', '-q')
+                self.git('config', 'user.name', 'CI test')
+                self.git('config', 'user.email', 'ci@example.test')
+                self.table = self.root / plan.TABLE
+                self.table.parent.mkdir(parents=True)
+                self.assertEqual(self.real_start_edit(edit), (bool(expected), {'process:start': expected}))
+
+    def test_an_unseen_edit_next_to_a_real_one_still_selects_its_case(self):
+        """Each changed region must change the planner's reading on its own; a real edit elsewhere does not hide it."""
+        quoted = lambda text: text.replace(self.PEERUNIT, self.PEERUNIT.replace('start: true', 'start: "False"'))
+        edit = lambda text: text.replace('start: "False"', 'start: False').replace('timeout: 1500', 'timeout: 1600')
+        self.assertEqual(self.real_start_edit(edit, quoted), (True, {'process:start': self.ALL_START}))
 
     def mid_pr_rule_edit(self, before, after, revert=False):
         """Commit 1 changes mapped code; commit 2 changes only selection.txt; a target sync merges in between."""

@@ -42,6 +42,20 @@ class ProofParserParityTest(unittest.TestCase):
                 self.assertEqual(value.get('command'), entry['command'])
                 self.assertEqual(plan.empty_cases(value), entry['empty_cases'])
 
+    def test_edits(self):
+        """An edit the planner cannot read never ends as "nothing changed"; it ignores only what Symfony ignores too."""
+        for entry in CORPUS['edits']:
+            with self.subTest(entry['name']):
+                try:
+                    seen = plan.gateway_yaml(entry['before'], 'cases.yaml') != plan.gateway_yaml(entry['after'], 'cases.yaml')
+                except ValueError:
+                    self.assertEqual(entry['planner'], 'refused')  # Fails closed, as every refused file does.
+                    continue
+                unseen = plan.unseen_edit(entry['before'], entry['after'], 'cases.yaml')
+                self.assertEqual('seen' if seen else 'unseen' if unseen else 'ignored', entry['planner'])
+                if entry['planner'] == 'ignored':
+                    self.assertEqual(entry['gateway'], 'same')
+
     def test_a_refused_cases_file_never_skips_proof(self):
         file = 'swamp/proof/demo/run.cases.yaml'
         for entry in CORPUS['yaml']:

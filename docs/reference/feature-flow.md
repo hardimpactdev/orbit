@@ -113,6 +113,8 @@ CI also refuses some input that Orbit accepts, so it fails closed where it canno
 
 CI reads every revision of these files with this grammar: the head, the merge base, and both sides of the case comparison.
 
+CI cannot copy Symfony exactly, so it does not trust its own reading to say that nothing changed. When the text of a cases file or `batches.yaml` changes, CI tests each changed region on its own: applied to the merge base alone, or undone at the head alone, it must change CI's reading. If a region changes neither, CI selects every case of the file, or of every file for `batches.yaml`, with the reason `selection uncertain`, and Orbit reads the file itself and reports any parse error. Instance execution coverage treats such an edit as a coverage change. Two kinds of region select nothing, because Symfony and CI both skip them: lines that are blank or only a `#` comment, and trailing spaces, outside a flow collection or a scalar that spans lines. The corpus's `edits` section proves each claim against Symfony. The selection list needs no such check: CI reads it with a byte-for-byte copy of Orbit's reader.
+
 ### Case-level narrowing
 
 After selecting commands, the runner narrows to affected cases:
@@ -121,6 +123,6 @@ After selecting commands, the runner narrows to affected cases:
 2. Publish `proof-selection.json` bound to the exact head and merge base.
 3. The Gateway validates the artifact and runs only the selected case IDs in their required batches.
 
-Expired, mismatched, or uncertain results fall back to whole files. Command code changes, tooling/runner changes, or parse errors disable narrowing and run the whole file. Valid selection reasons are `changed`, `added`, `uses changed fixture`, `uses changed var`, `batch setup changed`, `file settings changed`, `command code changed`, `proof tooling changed`, and `selection uncertain`. Comments and formatting select nothing, and a verified zero-case selection succeeds without allocating a copy.
+Expired, mismatched, or uncertain results fall back to whole files. Command code changes, tooling/runner changes, or parse errors disable narrowing and run the whole file. Valid selection reasons are `changed`, `added`, `uses changed fixture`, `uses changed var`, `batch setup changed`, `file settings changed`, `command code changed`, `proof tooling changed`, and `selection uncertain`. Comment, blank-line and trailing-space edits select nothing; other formatting selects the whole file ([One grammar in CI and Orbit](#one-grammar-in-ci-and-orbit)), and a verified zero-case selection succeeds without allocating a copy.
 
 `fails_on_base: true` stays in case files as metadata for merge-base replay ([Opt into merge-base replay](/reference/verification-cases#opt-into-merge-base-replay)), which is currently unexecuted in container copies.

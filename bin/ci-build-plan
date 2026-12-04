@@ -238,6 +238,81 @@ def gateway_yaml(text, where):
 PHP_INTEGER = re.compile(r'0|-?[1-9][0-9]*')
 
 
+def multiline_lines(text):
+    """The 0-based lines that hold part of a construct spanning lines: a flow collection or a scalar (block or not).
+
+    There a comment, blank line or trailing space can be content or syntax, and the two parsers may disagree.
+    """
+    import yaml
+    sys.path.insert(0, str(ROOT / 'swamp/proof/runner'))
+    from spec import Loader
+
+    lines, depth, opened = set(), 0, 0
+    for token in yaml.scan(text, Loader=Loader):
+        if isinstance(token, (yaml.FlowMappingStartToken, yaml.FlowSequenceStartToken)):
+            if not depth:
+                opened = token.start_mark.line
+            depth += 1
+        elif isinstance(token, (yaml.FlowMappingEndToken, yaml.FlowSequenceEndToken)):
+            depth -= 1
+            if not depth and token.end_mark.line != opened:
+                lines.update(range(opened, token.end_mark.line + 1))
+        elif isinstance(token, yaml.ScalarToken) and token.end_mark.line != token.start_mark.line:
+            lines.update(range(token.start_mark.line, token.end_mark.line + 1))
+    return lines
+
+
+def unseen_edit(before, after, where):
+    """Whether a proof input's text changed in a way the planner's reading does not show.
+
+    The Gateway reads proof YAML with Symfony and the planner with PyYAML. Where they disagree, an edit can change the
+    Gateway's value or make Symfony refuse the file while the planner reads the same value as before (`start: "False"`
+    to `start: False`, a flow mapping wrapped onto a line Symfony cannot join). So the planner tests each changed
+    region of the text on its own: applied to the base alone, or undone at the head alone, it must change the planner's
+    reading. A region that does neither is unseen, and the caller selects the whole file.
+
+    One kind of region stays ignored, because both parsers skip it (checked against Symfony): lines that are blank or
+    only a `#` comment (leading spaces only), and trailing spaces, outside any flow collection or scalar spanning lines.
+    """
+    if before is None or after is None or before == after:
+        return False
+    import difflib
+    if re.search('[\r\x85\u2028\u2029]', before + after):
+        return True  # PyYAML breaks lines there too; the line numbers below would not match.
+    try:
+        spans = multiline_lines(before), multiline_lines(after)
+        readings = json.dumps(gateway_yaml(before, where), default=repr), json.dumps(gateway_yaml(after, where), default=repr)
+    except Exception:
+        return True
+    old, new = before.split('\n'), after.split('\n')
+
+    def changes(text, reading):
+        try:
+            return json.dumps(gateway_yaml(text, where), default=repr) != reading
+        except ValueError:
+            return False
+
+    def skipped(line):
+        return re.fullmatch(r' *(?:#.*)?', line) is not None
+
+    def ignorable(tag, i1, i2, j1, j2):
+        if any(index in spans[0] for index in range(i1, i2)) or any(index in spans[1] for index in range(j1, j2)):
+            return False
+        return tag == 'equal' or all(map(skipped, trimmed[0][i1:i2] + trimmed[1][j1:j2]))
+
+    # Lines compare without trailing spaces. An ignored region holds only trailing spaces, or comment and blank lines.
+    trimmed = [line.rstrip(' ') for line in old], [line.rstrip(' ') for line in new]
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, *trimmed, autojunk=False).get_opcodes():
+        if tag == 'equal' and old[i1:i2] == new[j1:j2] or ignorable(tag, i1, i2, j1, j2):
+            continue
+        # Applied to the base, or undone at the head: one of them must read differently. Two tries let dependent
+        # regions (a key moved within its mapping) each read on their own.
+        if not any(changes(text, reading) for text, reading in (('\n'.join(old[:i1] + new[j1:j2] + old[i2:]), readings[0]),
+                                                                 ('\n'.join(new[:j1] + old[i1:i2] + new[j2:]), readings[1]))):
+            return True
+    return False
+
+
 def empty_cases(definition):
     """The Gateway's `$spec['cases'] === []`: PHP reads an empty mapping as an empty array too."""
     return definition.get('cases') in ([], {})
@@ -338,7 +413,9 @@ def instance_execution_coverage(paths, selection, read, tracked_paths=()):
         if command not in owners and file not in paths:
             continue
         before, after = real_cases('base', file, command), real_cases('head', file, command)
-        if command in owners or bool(before) != bool(after):
+        # An edit the planner cannot read may change a real case for the Gateway: then check that proof covers it.
+        unseen = file in paths and bool(before or after) and unseen_edit(read('base', file), read('head', file), file)
+        if command in owners or bool(before) != bool(after) or unseen:
             coverage.append({'command': command, 'file': file, 'paths': sorted(owners.get(command, {file})),
                              'real_cases': after, 'enforced': bool(before or after),
                              'missing_mappings': sorted(mapping_gaps.get(command, []))})
@@ -383,7 +460,7 @@ def proof_cases(paths, selection, read, files, coverage=(), *, capped=False, his
     """
     import sys
     sys.path.insert(0, str(ROOT / 'swamp/proof/runner'))
-    from selection import select as select_cases
+    from selection import definitions, select as select_cases
 
     lines = selection_values(selection) if selection is not None else []
     commands, everything = {}, capped or selection is None
@@ -430,6 +507,8 @@ def proof_cases(paths, selection, read, files, coverage=(), *, capped=False, his
               for item in coverage if not item['enforced'] and item['file'] in files and item['file'] not in candidates]
     if candidates:
         gateway_yaml(read('head', batch_path), batch_path)  # The Gateway plans batches from it.
+    # Text the planner reads as unchanged is not "nothing changed": the Gateway may read it differently or refuse it.
+    batches_unseen = batch_path in paths and unseen_edit(read('base', batch_path), read('head', batch_path), batch_path)
     for file, mapped in candidates.items():
         head_text = read('head', file)
         definition = gateway_yaml(head_text, file)
@@ -440,8 +519,12 @@ def proof_cases(paths, selection, read, files, coverage=(), *, capped=False, his
             chosen = {'only': [], 'reasons': {}}
         else:
             code_changed = everything or any(path not in (file, batch_path) for path in commands.get(command, []))
-            chosen = select_cases(read('base', file), head_text, code_changed,
+            base_text = read('base', file)
+            chosen = select_cases(base_text, head_text, code_changed,
                                   read('base', batch_path), read('head', batch_path), changed_paths=paths, parse=gateway_yaml)
+            if chosen['only'] is not None and (batches_unseen or file in paths and unseen_edit(base_text, head_text, file)):
+                names = list(definitions(head_text, read('head', batch_path), gateway_yaml)[0])
+                chosen = {'only': names, 'reasons': {name: chosen['reasons'].get(name, 'selection uncertain') for name in names}}
         # Keep empty entries in the artifact: the Gateway must distinguish verified zero from missing data.
         result.append({'command': command, 'file': file, **chosen})
     return sorted(result, key=lambda entry: entry['command'])
