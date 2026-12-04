@@ -54,7 +54,7 @@ it('waits then refuses each protected kind family and active status after ten mi
 
     Sleep::assertSlept(fn (CarbonInterval $duration): bool => $duration->totalSeconds === 5.0, 120);
     expect($blocker->refresh()->status->value)->toBe($status);
-})->with(['instance.create', 'instance.deploy', 'instance.deploy_production', 'instance.deploy.preview', 'instance.migrate', 'instance.clone', 'instance.destroy', 'instance.restore', 'conn.setup', 'process.restart'])
+})->with(['instance.create', 'instance.deploy', 'instance.deploy_production', 'instance.deploy.preview', 'instance.migrate', 'instance.clone', 'instance.destroy', 'instance.restore', 'conn.setup', 'process.restart', 'firewall.remove'])
     ->with(['queued', 'running', 'waiting']);
 
 it('proceeds on the next poll after each added lifecycle kind settles', function (string $kind, string $status): void {
@@ -70,6 +70,19 @@ it('proceeds on the next poll after each added lifecycle kind settles', function
 
     Sleep::assertSequence([Sleep::for(5)->seconds()]);
 })->with(['instance.migrate', 'instance.clone', 'instance.destroy', 'instance.restore'])->with(['queued', 'running', 'waiting']);
+
+it('drains Operations with changed input before a container cutover and lets other work continue', function (string $kind): void {
+    $this->freezeTime();
+    Sleep::fake(syncWithCarbon: true);
+    $blocker = releaseBlocker($kind, 'queued');
+    $process = releaseBlocker('process.restart');
+    Sleep::whenFakingSleep(fn () => $blocker->update(['status' => 'succeeded']));
+
+    $this->artisan('gateway:release:wait-idle', ['--input-compatibility' => true])->assertSuccessful()->run();
+
+    Sleep::assertSequence([Sleep::for(5)->seconds()]);
+    expect($process->refresh()->status->value)->toBe('running');
+})->with(['firewall.remove', 'metrics.enable', 'metrics.exporter_enable', 'metrics.exporter_disable', 'node.remove']);
 
 it('reports the remaining blocker IDs from the final poll', function (): void {
     /** @var TestCase $this */

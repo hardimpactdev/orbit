@@ -190,6 +190,7 @@ The CLI validates the port, source, and protocol before it sends a request. Orbi
 | `firewall.rule_absent` | Successful skip reason for a removal whose lines are already gone. |
 | `firewall.rule_not_found` | No rule matches the removal. |
 | `firewall.rule_ambiguous` | More than one rule matches the removal; `details.matches` lists them. |
+| `gateway.release_in_progress` | A Gateway release is draining removals. Retry the Rust removal requiring different TCP and UDP handling after the release finishes. |
 | `firewall.protected_port` | A deny, with any source, would cover SSH, recovery SSH, WireGuard, or a managed role port. |
 | `firewall.backend_inactive` | UFW is inactive on the Node. |
 | `firewall.platform_unsupported` | The Node is not a Linux Node. macOS is refused before SSH and before a rule is stored. |

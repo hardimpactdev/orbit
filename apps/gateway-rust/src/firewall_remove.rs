@@ -143,6 +143,22 @@ async fn admit(
             return Ok((answer, None));
         }
     };
+    let retain = retain.wire_value(&rule.protocol, routed);
+    if retain.is_object()
+        && tx.query("select id from operations where kind = 'gateway.release' and status in ('queued','running','waiting') limit 1")
+            .scalar::<i64>().await?.is_some()
+    {
+        tx.rollback().await?;
+        return Ok((
+            error(
+                StatusCode::CONFLICT,
+                "gateway.release_in_progress",
+                "The Gateway release must finish before this firewall rule can be removed.",
+                json!({}),
+            ),
+            None,
+        ));
+    }
     let mut input = intent(&rule, target.id, prelude.consumer, retain);
     let workflow = match crate::firewall_swamp::plan(&mut tx, routed, target.id, &mut input).await?
     {
@@ -206,6 +222,17 @@ struct RetainedProtocols {
     udp: bool,
 }
 
+impl RetainedProtocols {
+    fn wire_value(self, protocol: &str, routed: bool) -> Value {
+        match protocol {
+            "tcp" => json!(self.tcp),
+            "udp" => json!(self.udp),
+            "any" if routed && self.tcp != self.udp => json!(self),
+            _ => json!(self.tcp || self.udp),
+        }
+    }
+}
+
 /// Record the desired rules that share each ufw line. Read Node and role state while the writer holds the rule lock.
 async fn retained(
     tx: &mut laravel::db::AnyTransaction<'_>,
@@ -239,7 +266,7 @@ fn retains(rule: &RuleRow, desired: &[crate::firewall_desired::DesiredRule]) -> 
 
 /// The Operation's input as RemoveFirewallRuleAction records it (without PHP's Swamp `firewall.ssh`, which the engine
 /// does not read).
-fn intent(rule: &RuleRow, node: i64, caller: i64, retain: RetainedProtocols) -> Value {
+fn intent(rule: &RuleRow, node: i64, caller: i64, retain: Value) -> Value {
     json!({"rule_id": rule.id, "node_id": node, "label": rule.label, "action": rule.action, "source": rule.source,
         "protocol": rule.protocol, "port": rule.port, "caller_node_id": caller,
         "firewall": {"rule": {"node_id": node, "action": rule.action, "port": rule.port, "protocol": rule.protocol,
@@ -513,11 +540,22 @@ mod tests {
                 .filter(|&(_, owned)| owned)
                 .map(|(protocol, _)| desired(protocol, None, "any"))
                 .collect::<Vec<_>>();
-            let input = intent(&rule, 2, 1, retains(&rule, &desired));
+            let retain = || retains(&rule, &desired);
+            let input = intent(&rule, 2, 1, retain().wire_value(&rule.protocol, true));
             assert_eq!(
                 input["firewall"]["rule"]["retain"],
-                json!({"tcp": tcp, "udp": udp})
+                if tcp == udp {
+                    json!(tcp)
+                } else {
+                    json!({"tcp": tcp, "udp": udp})
+                }
             );
+            assert_eq!(
+                retain().wire_value(&rule.protocol, false),
+                json!(tcp || udp)
+            );
+            assert_eq!(retain().wire_value("tcp", true), json!(tcp));
+            assert_eq!(retain().wire_value("udp", true), json!(udp));
         }
     }
 
@@ -530,12 +568,13 @@ mod tests {
             RetainedProtocols {
                 tcp: false,
                 udp: false,
-            },
+            }
+            .wire_value("any", true),
         );
         assert_eq!(
             input["firewall"],
             json!({"rule": {"node_id": 2, "action": "allow", "port": "8447", "protocol": "any",
-            "source": "10.231.0.1", "comment": "orbit proof", "retain": {"tcp": false, "udp": false}}, "ensure": "absent"})
+            "source": "10.231.0.1", "comment": "orbit proof", "retain": false}, "ensure": "absent"})
         );
         assert_eq!(
             (input["rule_id"].clone(), input["caller_node_id"].clone()),

@@ -274,13 +274,16 @@ Read releases with `orbit gateway:release:list` and `orbit gateway:release:show 
 
 ### Release idle guard
 
-Host PHP-FPM releases wait up to 600 seconds (polling every 5 seconds) for active Operations whose execution input is built after admission. Container Gateway releases allow Operations to continue across cutover.
+Host PHP-FPM releases wait up to 600 seconds (polling every 5 seconds) for active Operations whose execution input is built after admission. Container Gateway releases use the same wait for Operations with inputs that an earlier release cannot safely resume. The candidate runs the check on a forward deploy. The serving release runs it before a rollback changes the Swamp workflows.
 
 | Covered kind | Reason |
 | --- | --- |
 | `instance.create`, `instance.clone`, `instance.deploy*`, `instance.migrate`, `instance.destroy`, `instance.unregister`, `instance.restore` | Build container, environment, teardown, or Process input from serving Gateway code |
 | `instance.mail:update`, `instance.sleep`, `instance.wake`, `instance.complete`, `instance.connection_environment`, `instance.node_service_detach` | Hold active Instance lifecycle or proxy state across cutover |
 | `conn.*`, `process.*` | Build checkout, session, or Process unit state from serving code |
+| `firewall.remove` | Drain removals before any earlier worker can read an incompatible retain value |
+| `metrics.enable`, `metrics.exporter_enable`, `metrics.exporter_disable` | Validate Prometheus input that includes the ZFS rule file |
+| `node.remove` | Stop the exporter units listed in the admitted footprint |
 
 Kinds with plans fully captured at admission (`route.create`, `route.update`, `route.target_set`, `route.destroy`, `schedule.*`, `instance.env_import`, `proof.*`, `vault.sync`) are excluded. On timeout, stderr lists the blocking Operation IDs with `gateway.release_busy`, the old release stays live, and automatic releases pause.
 

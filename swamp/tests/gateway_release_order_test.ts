@@ -69,8 +69,14 @@ Deno.test("every release renews Swamp tokens before the load and revokes replace
   assertEquals(containerRenew.dependsOn, [{ step: "Check the candidate", condition: { type: "succeeded" } }]);
   assertEquals(containerRenew.task.inputs?.argv?.[4], "swamp-credentials");
   assert(containerRenew.guard?.includes('inputs.kind != "gateway.release"'));
+  const containerWait = production.find((step) => step.name === "Wait for active Operations");
+  assert(containerWait, "container rollback must drain incompatible Operations before changing served workflows");
+  assertEquals(containerWait.dependsOn, [{ step: "Renew Swamp tokens", condition: { type: "succeeded" } }]);
+  assertEquals(containerWait.allowFailure, undefined);
+  assertEquals(containerWait.task.inputs?.argv?.slice(0, 4), ["/usr/bin/timeout", "630", "/bin/sh", "-c"]);
+  assert(containerWait.task.inputs?.argv?.[4].includes("wait-idle"));
   assertEquals(production.find((step) => step.name === "Load Swamp on Node 209")?.dependsOn,
-    [{ step: "Renew Swamp tokens", condition: { type: "succeeded" } }]);
+    [{ step: "Wait for active Operations", condition: { type: "succeeded" } }]);
   const containerRevoke = production.find((step) => step.name === "Revoke replaced tokens")!;
   assertEquals(containerRevoke.dependsOn, [{ step: "Hand over the release", condition: { type: "succeeded" } }]);
   assertEquals(containerRevoke.task.inputs?.argv?.[4], "swamp-credentials-revoke");
@@ -338,7 +344,7 @@ Deno.test("Gateway and AppProd share the clone, handover, compensation and readb
   const verify = find(handover, "Verify the serving release");
   assertEquals(find(handover, "Switch back").dependsOn, [{ step: verify.name, condition: { type: "failed" } }]);
   assertEquals(find(handover, "Switch back").guard, '${{ inputs.kind == "gateway.release" }}');
-  assertEquals(release.some((step) => step.name === "Wait for active Operations"), false);
+  assert(find(release, "Wait for active Operations").guard?.includes('inputs.kind != "gateway.release"'));
   assertEquals(find(handover, "Start Horizon").dependsOn, [
     { step: "Switch the release", condition: { type: "succeeded" } },
   ]);

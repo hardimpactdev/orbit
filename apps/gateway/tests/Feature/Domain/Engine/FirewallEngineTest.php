@@ -284,7 +284,7 @@ it('records a remove that found no line as already removed', function (): void {
         ->and($remove->result)->toBe(['backend' => 'absent', 'skipped' => 'firewall.rule_absent']);
 });
 
-it('targets only the unowned protocols when removing a rule for any protocol', function (bool $tcp, bool $udp, string $protocol, bool $retain): void {
+it('keeps PHP firewall removal compatible with a retained release', function (bool $tcp, bool $udp, bool $retain): void {
     $rules = [];
     foreach (['tcp' => $tcp, 'udp' => $udp] as $ownedProtocol => $owned) {
         if ($owned) {
@@ -303,17 +303,17 @@ it('targets only the unowned protocols when removing a rule for any protocol', f
     $response = $this->postJson('/api/v1/nodes/'.$this->node->id.'/firewall-rules/remove', ['port' => '8447', 'protocol' => 'any', 'source' => '192.0.2.1']);
     $response->assertStatus(202);
     $remove = Operation::query()->findOrFail($response->json('data.id'));
-    expect($remove->input['firewall']['rule'])->toMatchArray(['protocol' => 'any', 'retain' => ['tcp' => $tcp, 'udp' => $udp]]);
+    expect($remove->input['firewall']['rule'])->toMatchArray(['protocol' => 'any', 'retain' => $retain]);
 
     app(StartSwampRun::class)->start($remove);
     app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $remove->id]);
     expect($this->bus->orders)->toHaveCount(1)
-        ->and($this->bus->payload(0)['input'])->toMatchArray(['protocol' => $protocol, 'ensure' => 'absent', 'retain' => $retain]);
+        ->and($this->bus->payload(0)['input'])->toMatchArray(['protocol' => 'any', 'ensure' => 'absent', 'retain' => $retain]);
 })->with([
-    'only tcp owned' => [true, false, 'udp', false],
-    'only udp owned' => [false, true, 'tcp', false],
-    'both owned' => [true, true, 'any', true],
-    'neither owned' => [false, false, 'any', false],
+    'only tcp owned' => [true, false, true],
+    'only udp owned' => [false, true, true],
+    'both owned' => [true, true, true],
+    'neither owned' => [false, false, false],
 ]);
 
 it('keeps what happened on the Node when a cancel came after the step ended', function (): void {
