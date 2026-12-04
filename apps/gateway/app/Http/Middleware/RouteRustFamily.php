@@ -63,8 +63,11 @@ final readonly class RouteRustFamily
             'conn:launch:create' => ['conn', 'conn.launch'],
             'conn:launch:cancel' => ['conn', 'conn.launch'],
             'conn:launch:retry' => ['conn', 'conn.launch'],
+            'conn:instance:create' => ['conn', 'instance.create'],
+            'conn:instance:destroy' => ['conn', 'instance.destroy'],
             'conn:operation:cancel' => ['conn', 'conn.operation_cancel'],
             'conn:environment:cleanup' => ['conn', 'conn.gateway_sessions_revoke'],
+            'conn:environment:renew' => ['conn', 'conn.environment_renew'],
             'conn:pairing:create' => ['conn', 'conn.pairing_create'],
             'conn:pairing:revoke' => ['conn', 'conn.pairing_revoke'],
 
@@ -181,6 +184,9 @@ final readonly class RouteRustFamily
                 // Both listeners run on the Gateway. Leave time to finish the Activity and return the response.
                 $headers['X-Orbit-Merge-Deadline-Ms'] = (string) (int) ((microtime(true) + $timeout - 0.25) * 1000);
             }
+            if ($request->routeIs('conn:instance:create', 'conn:instance:destroy', 'conn:environment:renew')) {
+                $headers['X-Orbit-Admission-Deadline-Ms'] = (string) (int) ((microtime(true) + $timeout - 0.25) * 1000);
+            }
             $upstream = Http::withoutRedirecting()->connectTimeout(1)->timeout($timeout)
                 ->setHandler(new CurlHandler(['handle_factory' => new PassThroughCurlFactory($target)]))
                 ->withOptions([
@@ -194,12 +200,19 @@ final readonly class RouteRustFamily
                 ])->withHeaders($headers)->send($request->method(), 'http://127.0.0.1'.$target);
         } catch (ConnectionException|RequestException $exception) {
             // These failures occur before the request can reach Rust.
-            $request->attributes->set('orbit.audit_connect_failure', $connectionError === 7
+            $request->attributes->set('orbit.audit_relay_failure', $connectionError === 7
                 || $exception->getPrevious() instanceof ConnectTimeoutException);
             $code = $family.'.gateway_unavailable';
             $request->attributes->set('orbit.error_code', $code);
 
             return ApiErrorResponse::make($request, $code, 'The Gateway could not reach the handler for this family.', [], 503);
+        }
+
+        // A declared oversized body is refused by the Rust kernel before the Conn handler can audit it.
+        if ($upstream->status() === 413 && $upstream->header('X-Orbit-Request-Id') === ''
+            && $request->routeIs('conn:instance:create', 'conn:instance:destroy', 'conn:environment:renew')) {
+            $request->attributes->set('orbit.audit_relay_failure', true);
+            $request->attributes->set('orbit.error_code', 'http.413');
         }
 
         $response = response($upstream->body(), $upstream->status(), array_intersect_key(

@@ -5,17 +5,27 @@ declare(strict_types=1);
 use App\Domain\Broadcasting\RealtimeConnection;
 use App\Domain\Broadcasting\RealtimeConnectionData;
 use App\Domain\GatewayReleases\GatewayReleaseLayout;
+use App\Domain\GitHub\RepositoryReadAccess;
+use App\Domain\Instances\InstanceDestroyReplicationSlots;
+use App\Domain\Instances\InstanceFolderPlan;
 use App\Domain\Operations\NodeWorkAdmission;
 use App\Domain\Operations\RustGatewayRouting;
+use App\Domain\Routes\ContributedPrivateHostnames;
+use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Caddy\Build\CaddyContributions;
 use App\Infrastructure\Engine\GatewayBus;
+use App\Infrastructure\MachineSoftware\CurrentRecipe;
+use App\Jobs\Instances\RefreshDefaultAgentInstructions;
+use App\Models\Instance;
 use App\Models\Node;
+use App\Models\Project;
 use Illuminate\Contracts\Console\Kernel;
+use Orbit\Extensions\Conn\Domain\ConnInstanceWorkState;
 use Symfony\Component\Process\Process;
 
 try {
     $command = $argv[1] ?? '';
-    if (! in_array($command, ['serve', 'listener-config', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions', 'node-work-waits'], true)) {
+    if (! in_array($command, ['serve', 'listener-config', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions', 'dns-contributions', 'node-work-waits', 'agent-instructions-digest', 'refresh-agent-instructions', 'conn-work-state', 'check-replication-slots', 'repository-read', 'conn-renewal-binary'], true)) {
         throw new RuntimeException('Invalid Rust Gateway service command.');
     }
 
@@ -31,6 +41,89 @@ try {
     require 'vendor/autoload.php';
     $app = require 'bootstrap/app.php';
     $app->make(Kernel::class)->bootstrap();
+
+    if ($command === 'conn-renewal-binary') {
+        $nodeId = filter_var($argv[2] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        $agentVersion = $argv[3] ?? '';
+        $serverBin = $argv[4] ?? '';
+        if (count($argv) !== 5 || $nodeId === false || ! in_array($serverBin, ['t3', 'conn-server'], true)) {
+            throw new RuntimeException('Node ID, agent version and server binary are required.');
+        }
+
+        $node = Node::query()->findOrFail($nodeId);
+        $folders = $app->make(CurrentRecipe::class)->currentRecipe()->instances;
+        $binary = null;
+        if ($folders !== null) {
+            $agent = InstanceFolderPlan::for($folders, InstanceFolderPlan::shift($node))['agent'];
+            if ($agent['version'] === $agentVersion) {
+                foreach ($folders->agent as $part => $pin) {
+                    if (! $pin->nodeOnly && isset($pin->bin[$serverBin])) {
+                        $binary = $agent['path'].'/'.$agent['version'].'/agent/'.$part.'/'.$pin->bin[$serverBin];
+                        break;
+                    }
+                }
+            }
+        }
+        echo json_encode(['binary' => $binary], JSON_THROW_ON_ERROR);
+        exit(0);
+    }
+
+    if ($command === 'conn-work-state') {
+        $id = filter_var($argv[2] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if (count($argv) !== 3 || $id === false) {
+            throw new RuntimeException('An admitted Instance ID is required.');
+        }
+
+        $instance = Instance::query()->findOrFail($id);
+        echo json_encode($app->make(ConnInstanceWorkState::class)->read($instance), JSON_THROW_ON_ERROR);
+        exit(0);
+    }
+
+    if ($command === 'check-replication-slots') {
+        $payload = json_decode($argv[2] ?? '', true, flags: JSON_THROW_ON_ERROR);
+        if (count($argv) !== 3 || ! is_array($payload)) {
+            throw new RuntimeException('A prepared removal database payload is required.');
+        }
+        try {
+            $app->make(InstanceDestroyReplicationSlots::class)->assertNone($payload);
+            echo json_encode(['ok' => true], JSON_THROW_ON_ERROR);
+        } catch (ResourceOperationException $exception) {
+            echo json_encode([
+                'ok' => false,
+                'status' => $exception->status,
+                'error_code' => $exception->errorCode,
+                'message' => $exception->getMessage(),
+                'details' => $exception->details,
+            ], JSON_THROW_ON_ERROR);
+        }
+        exit(0);
+    }
+
+    if ($command === 'repository-read') {
+        $project = Project::query()->findOrFail((int) ($argv[2] ?? 0));
+        $origin = $project->repositoryUrl();
+        $read = $app->make(RepositoryReadAccess::class)->for($origin, $project->source_access);
+        echo json_encode(['origin' => $origin, 'source_access' => $project->source_access->value,
+            'token' => $read->githubToken()], JSON_THROW_ON_ERROR);
+        exit(0);
+    }
+
+    if ($command === 'agent-instructions-digest' || $command === 'refresh-agent-instructions') {
+        $id = filter_var($argv[2] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if (count($argv) !== 3 || $id === false) {
+            throw new RuntimeException('An admitted Project ID is required.');
+        }
+
+        $project = Project::query()->findOrFail($id);
+        if ($command === 'refresh-agent-instructions') {
+            RefreshDefaultAgentInstructions::dispatch($project->id)->beforeCommit();
+            echo json_encode(['dispatched' => true], JSON_THROW_ON_ERROR);
+            exit(0);
+        }
+
+        echo json_encode(['digest' => RefreshDefaultAgentInstructions::wanted($project)], JSON_THROW_ON_ERROR);
+        exit(0);
+    }
 
     if ($command === 'node-work-waits') {
         $nodes = json_decode($argv[2] ?? '', true, flags: JSON_THROW_ON_ERROR);
@@ -55,6 +148,20 @@ try {
 
         $sites = $app->make(CaddyContributions::class)->sites(Node::query()->findOrFail($id));
         echo json_encode(['node_id' => $id, 'sites' => $sites], JSON_THROW_ON_ERROR);
+        exit(0);
+    }
+
+    if ($command === 'dns-contributions') {
+        $records = [];
+        /** @var ContributedPrivateHostnames $source */
+        foreach ($app->tagged(ContributedPrivateHostnames::class) as $source) {
+            foreach ($source->hostnames() as $name => $address) {
+                if ($address !== null) {
+                    $records[] = ['name' => (string) $name, 'address' => $address];
+                }
+            }
+        }
+        echo json_encode($records, JSON_THROW_ON_ERROR);
         exit(0);
     }
 
@@ -212,6 +319,22 @@ try {
     $environment['ORBIT_SWAMP_CA_PATH'] = config()->string('swamp.ca_path');
     $environment['ORBIT_ANALYTICS_PLAUSIBLE_VERSION'] = config()->string('orbit.analytics.plausible_version');
     $environment['ORBIT_RUST_RECEIPT_PLANS'] = implode(',', config()->array('orbit.rust_receipt_plans'));
+    $environment['ORBIT_AGENT_DELIVERY'] = config()->string('orbit.agent.delivery');
+    $environment['ORBIT_GATEWAY_CHECKOUT'] = config()->string('orbit.gateway_checkout');
+    $environment['ORBIT_GATEWAY_WEB'] = config()->string('orbit.gateway_web');
+    $environment['ORBIT_WEBSOCKET_PORT'] = (string) config()->integer('orbit.websocket.port', 8081);
+    $environment['ORBIT_INSTANCES_MAILPIT_PROCESS'] = (string) config('instances.mailpit.process', '');
+    $environment['ORBIT_INSTANCES_MAILPIT_PORT'] = (string) config('instances.mailpit.port', '');
+    $environment['ORBIT_GIT_CHECKOUT_PROTOCOLS'] = implode(',', config()->array('orbit.git.checkout_protocols', ['https']));
+    $folders = $app->make(CurrentRecipe::class)->currentRecipe()->instances;
+    if ($folders !== null) {
+        $shifted = InstanceFolderPlan::for($folders, true);
+        $unshifted = InstanceFolderPlan::for($folders, false);
+        $environment['ORBIT_INSTANCE_RUNTIME_VERSION_SHIFTED'] = $shifted['runtime']['version'];
+        $environment['ORBIT_INSTANCE_AGENT_VERSION_SHIFTED'] = $shifted['agent']['version'];
+        $environment['ORBIT_INSTANCE_RUNTIME_VERSION_UNSHIFTED'] = $unshifted['runtime']['version'];
+        $environment['ORBIT_INSTANCE_AGENT_VERSION_UNSHIFTED'] = $unshifted['agent']['version'];
+    }
     $environment['APP_KEY'] = config()->string('app.key');
     $environment['APP_PREVIOUS_KEYS'] = implode(',', config()->array('app.previous_keys'));
 

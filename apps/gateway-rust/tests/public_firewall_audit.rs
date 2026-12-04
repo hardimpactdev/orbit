@@ -630,3 +630,14 @@ async fn held_session_refuses_unreadable_body_and_records_one_failure() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn conn_instance_aliases_and_renew_refuse_unreadable_bodies() {
+    for path in [
+        "/api/v1/conn/projects/1/instances",
+        "/api/v1/conn/instances/1/destroy",
+        "/api/v1/conn/environments/sample/renew",
+    ] {
+        assert_refused_input("POST", path, "text/plain", b"x").await;
+    }
+}

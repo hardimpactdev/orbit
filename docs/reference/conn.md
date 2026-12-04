@@ -103,6 +103,8 @@ The Gateway stores each server's encrypted admin session to mint and revoke pair
 
 The hourly `conn:environments:renew` command renews expiring admin sessions on container Instance T3 servers within a 7-day margin (up to 5 renewals per tick, at most 1 per Node) using `conn/environment-renew.mmd`.
 
+A manual `POST /api/v1/conn/environments/{environment}/renew` accepts an empty body. Malformed JSON returns HTTP 422 with `validation.failed` before an Operation is created.
+
 The Gateway verifies the replacement session against the registered environment before storing it. A failed or cancelled renewal keeps the previous credential. A successful renewal records a new cleanup revision, then admits revocation of the older Gateway sessions.
 
 With [signed renewal](/reference/gateway-engine#receipt-bound-tool-and-router-plans) enabled, the server can report that it already issued a session for this revision. The Gateway keeps the previous credential while it lacks a verified replacement.
@@ -204,7 +206,7 @@ If `instance.complete` fails after clone creation, `POST /api/v1/conn/instances/
 
 ### Remove an Instance
 
-`POST /api/v1/conn/instances/{instance}/destroy` destroys a user's development clone after verifying no unpushed work would be lost unless forced.
+`POST /api/v1/conn/instances/{instance}/destroy` destroys a user's development clone after verifying no unpushed work would be lost unless forced. The accepted Operation stops the clone’s native Schedules before teardown. If Schedule cleanup fails, the Operation records the error. Retrying its idempotency key returns that same Operation.
 
 ### Remove a clone whose create runs
 

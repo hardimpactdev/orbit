@@ -181,9 +181,81 @@ pub(crate) enum PreparedPlan<'a> {
     Destroy {
         steps: &'a [crate::route_engine::Step],
     },
+    NativeDestroy,
     Complete,
     Sleep,
     Wake,
+}
+
+/// Record the destroy child with the stock Instance fence and no request
+/// idempotency key. The enclosing Task Operation owns replay for the pair.
+#[allow(
+    dead_code,
+    reason = "The Task lifecycle admission calls this with its prepared intent"
+)]
+pub(crate) async fn record_native_destroy(
+    tx: &mut AnyTransaction<'_>,
+    input: &Value,
+    caller: &str,
+    request_id: Option<&str>,
+) -> laravel::Result<i64> {
+    record_destroy(tx, input, caller, request_id, None).await
+}
+
+pub(super) struct ConnDestroyKey<'a> {
+    pub caller_node: i64,
+    pub key: &'a str,
+    pub fingerprint: &'a str,
+}
+
+pub(super) async fn record_destroy(
+    tx: &mut AnyTransaction<'_>,
+    input: &Value,
+    caller: &str,
+    request_id: Option<&str>,
+    conn: Option<ConnDestroyKey<'_>>,
+) -> laravel::Result<i64> {
+    let invalid = || crate::engine::fail("engine.instance_plan_mismatch");
+    let instance = input["instance_id"].as_i64().ok_or_else(invalid)?;
+    let node = input["node_id"].as_i64().ok_or_else(invalid)?;
+    let budget = input["run_budget_seconds"].as_i64().ok_or_else(invalid)?;
+    let write_nodes =
+        serde_json::to_string(&super::alias_intents::write_nodes(input)).map_err(|_| invalid())?;
+    let now = crate::engine::now();
+    let mut child = tx.begin().await?;
+    let operation = child
+        .query("insert into operations
+            (kind,operation_version,child_versions,target_type,target_id,node_id,lock_key,input,write_nodes,state,
+             status,sequence,attempts,triggered_by,request_id,created_at,updated_at)
+            values ('instance.destroy',1,'[]','instance',?,?,null,?,?,'[]','queued',1,0,?,?,?,?) returning id")
+        .bind(instance)
+        .bind(node)
+        .bind(input.to_string())
+        .bind(write_nodes)
+        .bind(caller)
+        .bind(request_id)
+        .bind(&now)
+        .bind(&now)
+        .insert_returning_id()
+        .await?
+        .ok_or_else(invalid)?;
+    bind_prepared(&mut child, operation, PreparedPlan::NativeDestroy, budget).await?;
+    if let Some(conn) = conn {
+        child
+            .query(
+                "update operations set idempotency_key=?,idempotency_fingerprint=?,
+                state=json_set(state,'$.conn_destroy_caller_node_id',?,'$.remove_native_schedules_at_start',json('true')) where id=?",
+            )
+            .bind(conn.key)
+            .bind(conn.fingerprint)
+            .bind(conn.caller_node)
+            .bind(operation)
+            .statement()
+            .await?;
+    }
+    crate::firewall_notices::operation(&mut child, operation, true, true).await?;
+    child.commit().await?;
+    Ok(operation)
 }
 
 /// Bind a prepared plan to an existing queued, fenced Instance Operation in the writer
@@ -213,21 +285,29 @@ pub(crate) async fn bind_prepared(
 
     let kind = match plan {
         PreparedPlan::Create { .. } => "instance.create",
-        PreparedPlan::Destroy { .. } => "instance.destroy",
+        PreparedPlan::Destroy { .. } | PreparedPlan::NativeDestroy => "instance.destroy",
         PreparedPlan::Complete => "instance.complete",
         PreparedPlan::Sleep => "instance.sleep",
         PreparedPlan::Wake => "instance.wake",
     };
     let invalid = || engine::fail("engine.instance_plan_mismatch");
-    let row = tx
-        .query(
-            "select target_id, node_id, input, triggered_by, state from operations
+    let sql = if matches!(plan, PreparedPlan::NativeDestroy) {
+        "select target_id, node_id, input, triggered_by, state from operations
+         where id=? and kind=? and operation_version=1 and target_type='instance'
+           and status='queued' and started_at is null and cancel_requested_at is null
+           and (lock_key is null or lock_key='instance:' || target_id)
+           and (kind='instance.create' or parent_operation_id is null)
+           and not exists(select 1 from operation_engine_steps where operation_id=?)"
+    } else {
+        "select target_id, node_id, input, triggered_by, state from operations
          where id=? and kind=? and operation_version=1 and target_type='instance'
            and status='queued' and started_at is null and cancel_requested_at is null
            and lock_key='instance:' || target_id
            and (kind='instance.create' or parent_operation_id is null)
-           and not exists(select 1 from operation_engine_steps where operation_id=?)",
-        )
+           and not exists(select 1 from operation_engine_steps where operation_id=?)"
+    };
+    let row = tx
+        .query(sql)
         .bind(operation)
         .bind(kind)
         .bind(operation)
@@ -254,6 +334,25 @@ pub(crate) async fn bind_prepared(
         "budget_seconds":budget_seconds, "deadline_ms":deadline,
     });
     match plan {
+        PreparedPlan::NativeDestroy => {
+            if !metadata.is_empty()
+                || input["instance_id"] != row.target_id
+                || input["node_id"] != row.node_id
+                || !input["rust_destroy"].is_null()
+                || !(input["route_engine"].is_null()
+                    || input["route_engine"].as_array().is_some_and(Vec::is_empty))
+                || !input["native_destroy"]["ssh_execution"].is_object()
+                || !input["direct_destroy"]["database"]["intent_id"].is_i64()
+                || input["run_budget_seconds"] != budget_seconds
+            {
+                return Err(invalid());
+            }
+            // Inventory and the durable start commit with the Task Operation.
+            // The native binder takes shared publication holds or records the wait.
+            let mut start = tx.begin().await?;
+            super::native_destroy::bind(&mut start, operation, row.node_id, &input).await?;
+            return start.commit().await;
+        }
         PreparedPlan::Create { steps } => {
             let rows = steps
                 .as_array()
