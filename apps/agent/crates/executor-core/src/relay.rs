@@ -33,7 +33,7 @@ pub enum RelayError {
     #[error("order is larger than {MAX_ORDER_BYTES} bytes")]
     OrderTooLarge,
     /// Reading, connecting, writing or copying failed.
-    #[error("relay i/o")]
+    #[error("relay i/o: {0}")]
     Io(#[from] io::Error),
 }
 
@@ -75,5 +75,25 @@ mod tests {
         let capture = Duration::from_secs(30);
         let stop_wait = Duration::from_secs(40);
         assert!(REPLY_TIMEOUT > reader_drain + capture + stop_wait);
+    }
+
+    #[test]
+    fn a_refused_connect_names_its_os_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("missing.sock");
+        let error =
+            relay(&missing, &b"order"[..], Vec::new()).expect_err("no socket listens there");
+        let os = io::Error::from_raw_os_error(2).to_string();
+        assert_eq!(error.to_string(), format!("relay i/o: {os}"));
+    }
+
+    #[test]
+    fn a_denied_connect_reads_as_the_proof_expects() {
+        let denied = RelayError::from(io::Error::from_raw_os_error(13));
+        let message = denied.to_string();
+        assert!(
+            message.starts_with("relay i/o: Permission denied"),
+            "{message}"
+        );
     }
 }
