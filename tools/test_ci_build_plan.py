@@ -703,17 +703,24 @@ class RegistryFastSelectionTest(unittest.TestCase):
         self.assertNotEqual(process.returncode, 0, process.stdout)
         self.assertIn(f'cannot read {deploy}', process.stderr)
 
-    def test_proof_selects_every_case_when_an_earlier_commit_reached_the_compare_limit(self):
+    def test_proof_keeps_only_surviving_paths_after_an_earlier_commit_reached_the_compare_limit(self):
+        # Only the final diff decides the cap (#4594). The code sorts after the 300 docs, so GitHub omits it from the earlier
+        # commit's list; it survives at head and keeps that commit's proof. The cleaned-up docs select nothing.
+        added = {f'docs/bulk-{index}.md': '' for index in range(300)}
+        target, _, _ = self.proof_commits(
+            ('** skip\nswamp/zzz/** demo:a-b\n', {**added, 'swamp/zzz/code.py': 'pass\n'}),
+            ('** skip\n', {path: None for path in added}),
+            cases={'swamp/proof/demo/a-b.cases.yaml': 'demo:a-b', 'swamp/proof/demo/run.cases.yaml': 'demo:run'})
+        self.assertEqual(self.selected_commands(self.plan_process(target)), {'demo:a-b'})
+
+    def test_proof_after_a_cleanup_selects_nothing_for_reverted_earlier_paths(self):
         added = {f'docs/bulk-{index}.md': '' for index in range(300)}
         target, _, _ = self.proof_commits(
             ('** skip\n', added), ('** skip\n', {path: None for path in list(added)[1:]}),
             cases={'swamp/proof/demo/run.cases.yaml': 'demo:run', 'swamp/proof/demo/extra.cases.yaml': 'demo:extra'})
         process = self.plan_process(target)
         self.assertEqual(process.returncode, 0, process.stderr)
-        result = json.loads(process.stdout)
-        self.assertTrue(result['proof_run'])
-        self.assertEqual({entry['command'] for entry in result['proof_cases'] if entry['only'] is None or entry['only']},
-                         {'demo:run', 'demo:extra'})
+        self.assertFalse(json.loads(process.stdout)['proof_run'])
 
     def test_proof_refuses_two_names_for_a_cases_file_the_head_deleted(self):
         target, _, _ = self.proof_commits(
@@ -761,9 +768,9 @@ class RegistryFastSelectionTest(unittest.TestCase):
             cases={file: 'demo:a-b'})
         self.assertEqual(self.selected_commands(self.plan_process(target)), {'demo:a-b'})
 
-    def test_proof_checks_a_truncated_earlier_commit_only_over_the_files_github_lists(self):
-        # The code sorts after the 300 docs, so GitHub never lists it and the Gateway cannot check its mapping; the truncated
-        # commit still selects every case (file_list_incomplete).
+    def test_proof_checks_an_earlier_name_past_the_compare_limit_against_its_own_cases_file(self):
+        # GitHub omits the code from the earlier commit's list, but it survives at head, so the Gateway reads both trees and
+        # checks the earlier mapping (#4594). The earlier cases file declares another command, so both refuse.
         file = 'swamp/proof/demo/a-b.cases.yaml'
         fixture = json.loads((Path(loader.path).resolve().parents[1] / 'tools/fixtures/proof-case-selection.json').read_text())['tests'][0]
         added = {f'docs/bulk-{index}.md': '' for index in range(300)}
@@ -771,7 +778,10 @@ class RegistryFastSelectionTest(unittest.TestCase):
             ('** skip\nswamp/zzz/** demo:a-b\n', {**added, 'swamp/zzz/code.py': 'pass\n', file: fixture['after'].replace('demo:run', 'demo:other')}),
             ('** skip\nswamp/zzz/** demo:a-b\n', {**{path: None for path in added}, file: fixture['after'].replace('demo:run', 'demo:a-b')}),
             cases={file: 'demo:a-b', 'swamp/proof/demo/run.cases.yaml': 'demo:run'})
-        self.assertEqual(self.selected_commands(self.plan_process(target)), {'demo:a-b', 'demo:run'})
+        process = self.plan_process(target)
+        self.assertNotEqual(process.returncode, 0, process.stdout)
+        self.assertIn('must declare demo:a-b', process.stderr)
+
     def test_proof_planner_rejects_an_unmapped_path_even_after_300_mapped_files(self):
         rules = self.root / plan.SELECTION
         rules.parent.mkdir(parents=True)

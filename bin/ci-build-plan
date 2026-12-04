@@ -19,7 +19,7 @@ SELECTION = 'swamp/proof/selection.txt'
 SELECTION_COMMAND = re.compile(r'[a-z][a-z0-9_-]*(?::[a-z][a-z0-9_-]*)+')
 # ProofSelectionList::parse: a glob holds no whitespace, backslash, brackets, braces or `!`, and does not start with `/`.
 SELECTION_GLOB = re.compile(r'[^\s\\\[\]{}!/][^\s\\\[\]{}!]*')
-# GitHub lists at most 300 files of a comparison; the Gateway sees only those (GitHubProofCommitSource::COMPARE_FILES).
+# GitHub lists at most 300 files of a comparison; a final base-to-head diff that reaches it selects every case.
 COMPARE_FILES = 300
 
 
@@ -441,17 +441,16 @@ def changed_paths(ancestor, head):
     return listed_paths('diff', '--name-only', '--no-renames', '-z', ancestor, head)
 
 
-def proof_diff(ancestor, head, listed_only=False):
-    """Match the GitHub comparison: a rename is one file, and both names select proof. With `listed_only`, keep only the paths of the
-    first COMPARE_FILES files, the ones GitHub lists (git and GitHub both order them by path)."""
+def proof_diff(ancestor, head):
+    """Match the GitHub comparison: a rename is one file, and both names select proof."""
     fields = iter(listed_paths('diff', '--name-status', '--find-renames', '-z', ancestor, head))
     paths = []
     count = 0
     for status in fields:
         count += 1
-        names = [next(fields)] + ([next(fields)] if status.startswith('R') else [])
-        if not listed_only or count <= COMPARE_FILES:
-            paths.extend(names)
+        paths.append(next(fields))
+        if status.startswith('R'):
+            paths.append(next(fields))
     return paths, count >= COMPARE_FILES
 
 
@@ -468,17 +467,16 @@ def git_file(rev, path):
 
 
 def proof_history(ancestor, head):
-    """Each non-merge commit after the merge base as (its selection list, its changed paths, its cases file reader), and whether
-    any commit's own comparison reached the 300-file cap: then, as in the Gateway, the plan selects every case. A merge, such as a
-    target sync, adds nothing."""
+    """Each non-merge commit after the merge base as (its selection list, its changed paths, its cases file reader).
+
+    Only the final base-to-head diff decides the 300-file cap. An earlier commit's paths are all kept; proof_cases uses those that
+    still differ at head, as GitHubProofCommitSource::history does for a commit GitHub lists only in part. A merge adds nothing."""
     commits = subprocess.check_output(['timeout', '60', 'git', 'rev-list', '--no-merges', f'{ancestor}..{head}'], text=True).split()
-    history, truncated = [], False
+    history = []
     for commit in commits:
-        # As the Gateway, check a truncated commit's mappings over the files GitHub lists; the plan still selects every case.
-        paths, capped = proof_diff(f'{commit}^', commit, listed_only=True)
-        truncated |= capped
+        paths = proof_diff(f'{commit}^', commit)[0]
         history.append((git_file(commit, SELECTION), paths, lambda path, commit=commit: git_file(commit, path)))
-    return history, truncated
+    return history
 
 
 def changed_inputs(base, head):
@@ -534,8 +532,7 @@ def main():
         selection = read('head', SELECTION)
         tracked_paths = subprocess.check_output(['timeout', '60', 'git', 'ls-tree', '-r', '--name-only', a.head, '--', 'swamp'], text=True).splitlines() if SELECTION in paths else []
         coverage = instance_execution_coverage(paths, selection, read, tracked_paths)
-        history, truncated = proof_history(base, a.head)
-        result['proof_cases'] = proof_cases(paths, selection, read, files, coverage, capped=capped or truncated, history=history)
+        result['proof_cases'] = proof_cases(paths, selection, read, files, coverage, capped=capped, history=proof_history(base, a.head))
         result['instance_execution_coverage'] = coverage
         report_instance_execution_coverage(coverage, result['proof_cases'])
         result['proof_run'] = any(entry['only'] is None or entry['only'] for entry in result['proof_cases'])
