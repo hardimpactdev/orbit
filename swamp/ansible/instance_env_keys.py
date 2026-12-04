@@ -3,7 +3,8 @@
 Runs on the Node (Ansible already needs its Python). argv: Incus project, container, .env path in the container.
 stdin: {"lines": {"KEY": "KEY=\"value\""}, "remove": ["KEY"]}, the rendered lines from the Gateway's vault copy and the names
 of the keys Orbit wrote before and no longer stores, such as a detached websocket app's. Values never reach argv, stdout or
-stderr: the result names keys only. A key whose value holds an unescaped `${` stays as the Project wrote it.
+stderr: the result names keys only. A key whose value holds a `${...}` reference, as phpdotenv reads the value, stays as the Project
+wrote it: a `${` in an inline comment, in single quotes or escaped in double quotes is no reference.
 """
 import hashlib
 import io
@@ -32,14 +33,66 @@ BOM = b'\xef\xbb\xbf'
 # phpdotenv's trim set for names and comment lines.
 TRIM = b' \n\r\t\x00\x0b'
 KEY = re.compile(r'[A-Z][A-Z0-9_]*')
-# An unescaped `${`: Orbit's own quoting writes `$` as `\\$`, so a written value is never read as a reference.
-REFERENCE = re.compile(rb'(?<!\\)\$\{')
 
 
 class Refused(Exception):
     def __init__(self, detail):
         super().__init__(detail)
         self.detail = detail
+
+
+def references(entry):
+    """Whether phpdotenv resolves a `${...}` in the entry's value: vlucas/phpdotenv 5 EntryParser::parseValue's states over the value
+    after the first `=`, trimmed. A `$` in an unquoted or double-quoted value marks a variable; one followed by `{` is a reference.
+    Single quotes, an escaped `\\$` in double quotes (Orbit's own quoting) and a `#` comment hold none. A value phpdotenv refuses
+    (a missing closing quote, an unknown escape, text after a closing quote) holds none: only a reference keeps a line."""
+    if b'=' not in entry:
+        return False
+    value = entry.split(b'=', 1)[1].strip(TRIM)
+    state, chars, variables, index = 'initial', bytearray(), [], 0
+    while index < len(value):
+        char = value[index:index + 1]
+        if state in ('initial', 'unquoted'):
+            if state == 'initial' and char == b"'":
+                state = 'single'
+            elif state == 'initial' and char == b'"':
+                state = 'double'
+            elif char == b'#':
+                break
+            elif state == 'unquoted' and char.isspace():
+                state = 'whitespace'
+            else:
+                if char == b'$':
+                    variables.append(len(chars))
+                chars += char
+                state = 'unquoted'
+        elif state == 'single':
+            if char == b"'":
+                state = 'whitespace'
+            else:
+                chars += char
+        elif state == 'double':
+            if char == b'"':
+                state = 'whitespace'
+            elif char == b'\\':
+                escaped = value[index + 1:index + 2]
+                if escaped == b'' or escaped not in (b'"', b'\\', b'$', b'f', b'n', b'r', b't', b'v'):
+                    return False
+                chars += escaped
+                index += 1
+            else:
+                if char == b'$':
+                    variables.append(len(chars))
+                chars += char
+        elif state == 'whitespace':
+            if char == b'#':
+                break
+            if not char.isspace():
+                return False
+        index += 1
+    if state in ('single', 'double'):
+        return False
+    return any(chars[at + 1:at + 2] == b'{' for at in variables)
 
 
 def multiline_stop(line, started):
@@ -113,7 +166,7 @@ def edit(data, wanted, remove=()):
         # Each assignment on its own: a literal line goes, so no old secret stays beside the Project's `${...}` line, which stays.
         literal = False
         for start, end in found.get(key, []):
-            if REFERENCE.search(b'\n'.join(lines[start:end + 1])):
+            if references(b'\n'.join(lines[start:end + 1])):
                 if key not in result['kept']:
                     result['kept'].append(key)
                 continue
@@ -128,7 +181,7 @@ def edit(data, wanted, remove=()):
             appended.append(line)
             result['added'].append(key)
             continue
-        if any(REFERENCE.search(b'\n'.join(lines[start:end + 1])) for start, end in spans):
+        if any(references(b'\n'.join(lines[start:end + 1])) for start, end in spans):
             result['kept'].append(key)
             continue
         if any(start != end for start, end in spans):

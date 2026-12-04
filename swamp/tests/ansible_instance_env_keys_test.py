@@ -161,6 +161,19 @@ sys.exit(subprocess.run(args).returncode)
         self.assertEqual((result['removed'], result['kept']), (['REVERB_APP_SECRET'], ['REVERB_APP_SECRET']))
         self.assertEqual(self.envfile.read_bytes(), b'APP_NAME=x\nREVERB_APP_SECRET=${OWN_SECRET}\n')
 
+    def test_a_reference_only_in_a_comment_or_single_quotes_does_not_keep_a_secret(self):
+        before = (b'REVERB_APP_SECRET="dummy" # formerly ${SHARED_SECRET}\nREVERB_APP_KEY=\'${OWN_KEY}\'\n'
+                  b'REVERB_HOST=reverb.orbit #${OLD_HOST}\nAPP_NAME=x\n')
+        result = self.run_rule(before, lines={}, remove=['REVERB_APP_KEY', 'REVERB_APP_SECRET', 'REVERB_HOST'])
+        self.assertEqual((result['removed'], result['kept']), (['REVERB_APP_KEY', 'REVERB_APP_SECRET', 'REVERB_HOST'], []))
+        self.assertEqual(self.envfile.read_bytes(), b'APP_NAME=x\n')
+
+    def test_a_quoted_value_that_holds_a_reference_stays(self):
+        before = b'REVERB_APP_SECRET="prefix-${SHARED_SECRET}" # shared\nREVERB_HOST=${HOST}\nAPP_NAME=x\n'
+        result = self.run_rule(before, lines={}, remove=['REVERB_APP_SECRET', 'REVERB_HOST'])
+        self.assertEqual((result['removed'], result['kept']), ([], ['REVERB_APP_SECRET', 'REVERB_HOST']))
+        self.assertEqual(self.envfile.read_bytes(), before)
+
     def test_removing_the_only_line_without_a_final_newline_while_writing_another(self):
         result = self.run_rule(b'REVERB_HOST=old', {'DB_HOST': LINES['DB_HOST']}, remove=['REVERB_HOST'])
         self.assertEqual((result['removed'], result['added']), (['REVERB_HOST'], ['DB_HOST']))

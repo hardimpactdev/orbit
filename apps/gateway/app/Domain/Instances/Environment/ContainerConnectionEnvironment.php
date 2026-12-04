@@ -122,9 +122,9 @@ final readonly class ContainerConnectionEnvironment implements DirectOperationPr
     }
 
     /**
-     * The keys Orbit wrote into the file and no longer stores or renders, such as a detached websocket app's. On a container only a
-     * write proves ownership (create, clone, a passed sync): InstanceEnvironmentStore::forget adds none, so a line someone wrote by
-     * hand before an attach and a detach with no sync between stays.
+     * The keys Orbit wrote into the file and no longer stores or renders, such as a detached websocket app's. Only a write proves
+     * ownership (ContainerEnvironmentOwnership: a create, a clone, a passed sync). InstanceEnvironmentStore::forget adds none on a
+     * container, and an owned key that an older detach recorded without a write stays: a line someone wrote by hand is never removed.
      *
      * @param  list<string>  $keys  The keys this sync writes.
      * @return list<string>
@@ -132,7 +132,8 @@ final readonly class ContainerConnectionEnvironment implements DirectOperationPr
     public function withdrawn(Instance $instance, array $keys): array
     {
         $stored = array_keys(app(InstanceEnvironmentStore::class)->values($instance));
-        $remove = array_values(array_diff($instance->environment_owned_keys ?? [], $stored, $keys));
+        $owned = array_intersect($instance->environment_owned_keys ?? [], app(ContainerEnvironmentOwnership::class)->proven($instance->id));
+        $remove = array_values(array_diff($owned, $stored, $keys));
         sort($remove, SORT_STRING);
 
         return $remove;
@@ -182,8 +183,11 @@ final readonly class ContainerConnectionEnvironment implements DirectOperationPr
             if (! $wasTerminal && $projected->status === OperationStatus::Succeeded) {
                 // The keys Orbit now holds in the file; a `${...}` value the Project wrote stays the Project's.
                 $instance = Instance::query()->lockForUpdate()->findOrFail($operation->target_id);
-                $keys = [...($instance->environment_owned_keys ?? []), ...ValidatedData::stringList($environment['written'] ?? []),
-                    ...ValidatedData::stringList($environment['added'] ?? []), ...ValidatedData::stringList($environment['unchanged'] ?? [])];
+                $wrote = [...ValidatedData::stringList($environment['written'] ?? []), ...ValidatedData::stringList($environment['added'] ?? []),
+                    ...ValidatedData::stringList($environment['unchanged'] ?? [])];
+                // An owned key no write proves (an older detach recorded it) leaves the list: it stays in the file as the owner's.
+                $proven = [...app(ContainerEnvironmentOwnership::class)->proven($instance->id), ...$wrote];
+                $keys = [...array_intersect($instance->environment_owned_keys ?? [], $proven), ...$wrote];
                 // A withdrawn key is no longer Orbit's: its line is gone, or it holds the Project's reference and stays the Project's.
                 $plan = ValidatedData::object($operation->input['connection_environment']);
                 $keys = array_values(array_diff(array_unique($keys), ValidatedData::stringList($plan['remove'] ?? [])));

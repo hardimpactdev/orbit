@@ -25,6 +25,8 @@ use App\Models\Operation;
 use App\Models\Route;
 use App\Models\WebSocketApp;
 use App\Models\WebSocketAppTarget;
+use Dotenv\Exception\InvalidFileException;
+use Dotenv\Parser\Parser;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
@@ -233,7 +235,7 @@ it('projects the key names of the result and records the written keys as Orbit-o
     $instance = connectionEnvFixture();
     // An owned key that is still stored stays Orbit's; only a key no longer stored is removed.
     app(InstanceEnvironmentStore::class)->seedForCreate($instance, ['APP_KEY' => 'base64:fixture']);
-    $instance->forceFill(['environment_owned_keys' => ['APP_KEY']])->save();
+    connectionEnvCreated($instance, ['APP_KEY']);
     $operation = app(ContainerConnectionEnvironment::class)->start($instance, null, null);
     expect($operation->input['connection_environment']['remove'])->toBe([]);
     $operation->forceFill(['status' => 'running', 'state' => ['swamp_run_id' => 'connection-env-proof']])->save();
@@ -361,7 +363,8 @@ it('removes a detached websocket app\'s keys at the next sync, so its secret doe
     // Instance 4321, 2026-12-04: attach, sync, detach, sync. The second sync reported `unchanged` and all seven keys stayed in `.env`.
     $instance = connectionEnvFixture(false);
     app(InstanceEnvironmentStore::class)->seedForCreate($instance, ['APP_NAME' => 'Tool']);
-    $instance->forceFill(['environment_owned_keys' => ['APP_NAME'], 'provisioning_step' => 'active'])->save();
+    connectionEnvCreated($instance, ['APP_NAME']);
+    $instance->forceFill(['provisioning_step' => 'active'])->save();
     $services = containerDefaultNode('Services', '10.44.0.3', false);
     $services->roles()->create(['role' => RoleName::WebSocket, 'status' => 'active']);
     $app = WebSocketApp::query()->create(['name' => 'omega-migration', 'app_id' => '1001', 'key' => 'reverb-key', 'secret' => CONNECTION_ENV_SECRET, 'credential_generation' => 1]);
@@ -398,7 +401,7 @@ it('removes a detached websocket app\'s keys at the next sync, so its secret doe
 
 it('refuses a changed set of keys to remove at the run start', function (): void {
     $instance = connectionEnvFixture();
-    $instance->forceFill(['environment_owned_keys' => ['REVERB_APP_SECRET']])->save();
+    connectionEnvCreated($instance, ['REVERB_APP_SECRET']);
     connectionEnvVault();
     $operation = app(ContainerConnectionEnvironment::class)->start($instance, null, null);
     expect($operation->input['connection_environment']['remove'])->toBe(['REVERB_APP_SECRET']);
@@ -484,7 +487,7 @@ it('removes no line on a container after an attach and a detach with no sync bet
 
 it('runs a plan admitted before removal existed as admitted, write-only, and checks a plan that admitted no removal', function (): void {
     $instance = connectionEnvFixture();
-    $instance->forceFill(['environment_owned_keys' => ['REVERB_APP_SECRET']])->save();
+    connectionEnvCreated($instance, ['REVERB_APP_SECRET']);
     $vault = connectionEnvVault();
     containerDefaultNode('control', '10.44.0.209', false)->roles()->create(['role' => RoleName::Swamp, 'status' => 'active']);
     $operation = app(ContainerConnectionEnvironment::class)->start($instance, null, null);
@@ -501,3 +504,96 @@ it('runs a plan admitted before removal existed as admitted, write-only, and che
     expect(fn () => app(ContainerConnectionEnvironment::class)->input($operation->refresh()))->toThrow(
         fn (ResourceOperationException $error) => expect($error->errorCode)->toBe('env.connection_changed'));
 });
+
+/**
+ * A passed create of the Instance that wrote these keys into its file, as DevelopmentInstanceCreateProjection records them owned: the
+ * write that makes them Orbit's (ContainerEnvironmentOwnership).
+ *
+ * @param  list<string>  $keys
+ */
+function connectionEnvCreated(Instance $instance, array $keys): void
+{
+    Operation::query()->create(['kind' => 'instance.create', 'target_type' => 'instance', 'target_id' => $instance->id,
+        'node_id' => $instance->node_id, 'status' => 'succeeded', 'input' => ['environment_keys' => $keys]]);
+    $instance->forceFill(['environment_owned_keys' => $keys])->save();
+}
+
+it('keeps a hand-written line that an older detach recorded as owned without a write, and drops it from the owned keys', function (): void {
+    // Before this change, a detach recorded every forgotten key as owned: REVERB_HOST, written by hand, then an attach and a detach with
+    // no sync between, sits in the owned keys of an upgraded container though Orbit never wrote it.
+    $instance = connectionEnvFixture(false);
+    app(InstanceEnvironmentStore::class)->seedForCreate($instance, ['APP_NAME' => 'Tool']);
+    connectionEnvCreated($instance, ['APP_NAME']);
+    $instance->forceFill(['environment_owned_keys' => ['APP_NAME', 'REVERB_HOST']])->save();
+    $vault = connectionEnvVault();
+    containerDefaultNode('control', '10.44.0.209', false)->roles()->create(['role' => RoleName::Swamp, 'status' => 'active']);
+
+    $operation = app(ContainerConnectionEnvironment::class)->start($instance->refresh(), null, null);
+    app(ContainerConnectionEnvironment::class)->input($operation);
+    $copy = collect($vault->puts)->firstWhere('key', 'instance-environment-'.$operation->id)['value'];
+    expect($operation->input['connection_environment']['remove'])->toBe([])
+        ->and($copy)->toBe('{"lines":{},"remove":[]}');
+
+    $operation->forceFill(['status' => 'running', 'state' => ['swamp_run_id' => 'upgrade-'.$operation->id]])->save();
+    app(ContainerConnectionEnvironment::class)->apply($operation, ['status' => 'succeeded', 'run_id' => 'upgrade-'.$operation->id,
+        'started_at' => now()->toIso8601String(), 'finished_at' => now()->toIso8601String(),
+        'result' => ['environment' => ['status' => 'unchanged', 'written' => [], 'added' => [], 'kept' => [], 'unchanged' => [], 'removed' => []]]]);
+
+    expect($instance->refresh()->environment_owned_keys)->toBe(['APP_NAME']);
+});
+
+it('removes the keys a sync before this change wrote and an older detach left, as on Instance 4321', function (): void {
+    $instance = connectionEnvFixture(false);
+    app(InstanceEnvironmentStore::class)->seedForCreate($instance, ['APP_NAME' => 'Tool']);
+    connectionEnvCreated($instance, ['APP_NAME']);
+    // The sync before this change wrote the seven keys (its plan had no `remove`); the older detach forgot them and kept them owned.
+    Operation::query()->create(['kind' => ContainerConnectionEnvironment::Kind, 'target_type' => 'instance', 'target_id' => $instance->id,
+        'node_id' => $instance->node_id, 'status' => 'succeeded', 'input' => ['connection_environment' => ['keys' => WebSocketAppEnvProjection::Keys]],
+        'result' => ['environment' => ['status' => 'changed', 'written' => [], 'added' => WebSocketAppEnvProjection::Keys, 'kept' => [], 'unchanged' => []]]]);
+    $instance->forceFill(['environment_owned_keys' => ['APP_NAME', ...WebSocketAppEnvProjection::Keys]])->save();
+    $vault = connectionEnvVault();
+    containerDefaultNode('control', '10.44.0.209', false)->roles()->create(['role' => RoleName::Swamp, 'status' => 'active']);
+
+    $operation = app(ContainerConnectionEnvironment::class)->start($instance->refresh(), null, null);
+    app(ContainerConnectionEnvironment::class)->input($operation);
+    $copy = collect($vault->puts)->firstWhere('key', 'instance-environment-'.$operation->id)['value'];
+    $ran = connectionEnvWriter($copy, "APP_NAME=Tool\nBROADCAST_CONNECTION=\"reverb\"\nREVERB_APP_SECRET=\"".CONNECTION_ENV_SECRET."\"\nREVERB_HOST=\"reverb.orbit\"\n");
+
+    expect($operation->input['connection_environment']['remove'])->toBe(WebSocketAppEnvProjection::Keys)
+        ->and($ran['result']['removed'])->toBe(['BROADCAST_CONNECTION', 'REVERB_APP_SECRET', 'REVERB_HOST'])
+        ->and($ran['file'])->toBe("APP_NAME=Tool\n");
+});
+
+it('reads a `${...}` reference in a value as phpdotenv does, not in a comment, single quotes or an escape', function (string $value, bool $reference): void {
+    try {
+        $parsed = (new Parser)->parse('K='.$value)[0]->getValue()->get();
+        $php = collect($parsed->getVars())->contains(fn (int $at): bool => mb_substr($parsed->getChars(), $at + 1, 1) === '{');
+    } catch (InvalidFileException) {
+        $php = false;
+    }
+    $python = new Process(['timeout', '20', 'python3', '-I', '-c', 'import importlib.util, sys; spec = importlib.util.spec_from_file_location("writer", sys.argv[1]); '
+        .'writer = importlib.util.module_from_spec(spec); spec.loader.exec_module(writer); print(writer.references(sys.stdin.buffer.read()))',
+        base_path('../../swamp/ansible/instance_env_keys.py')]);
+    $python->setInput('K='.$value);
+    $python->mustRun();
+
+    expect($php)->toBe($reference)->and(trim($python->getOutput()))->toBe($reference ? 'True' : 'False');
+})->with([
+    'secret with a reference in its comment' => ['"dummy" # formerly ${SHARED_SECRET}', false],
+    'quoted reference' => ['"${SHARED_SECRET}"', true],
+    'quoted reference with spaces and a comment' => ['  "${A}"  # c', true],
+    'unquoted reference' => ['${A}', true],
+    'single quotes' => ["'\${A}'", false],
+    'escaped in double quotes, as Orbit writes' => ['"a\${b}"', false],
+    'a backslash before it, unquoted' => ['a\${b}', true],
+    'an escaped backslash before it' => ['"\\\\${A}"', true],
+    'unquoted comment after a space' => ['dummy #${A}', false],
+    'unquoted comment without a space' => ['dummy#${A}', false],
+    'unquoted text after a space' => ['x ${A}', false],
+    'text after a closing quote' => ['"x" ${A}', false],
+    'a dollar without a brace' => ['"pa$$word"', false],
+    'a dollar before a reference' => ['"$${A}"', true],
+    'a missing closing quote' => ['"open ${A}', false],
+    'an unknown escape' => ['"a\q${A}"', false],
+    'a multi-line value' => ["\"a\n\${B}\"", true],
+]);
