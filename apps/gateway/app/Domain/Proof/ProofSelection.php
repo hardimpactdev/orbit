@@ -72,6 +72,8 @@ final readonly class ProofSelection
                 throw new ResourceOperationException('proof.path_unmapped', 'The path ['.$unmapped[0].'] matches no line of '.ProofSelectionList::Path.'.', 422,
                     details: ['path' => $unmapped[0], 'paths' => array_slice($unmapped, 0, 20)]);
             }
+            // As bin/ci-build-plan: an unmapped path is refused first, then two names for one cases file, even a deleted one.
+            self::oneNamePerFile(array_keys($commands));
         }
         $checked = [];
         if ($earlier !== null) {
@@ -157,7 +159,6 @@ final readonly class ProofSelection
                 continue;
             }
             // Many paths can name one command: read each cases file of this commit once. Read errors propagate.
-            $specs = [];
             $named = [];
             foreach (array_intersect($commit['paths'], $present) as $path) {
                 $rule = $parsed->match($path);
@@ -166,20 +167,18 @@ final readonly class ProofSelection
                 } elseif ($rule?->kind === ProofRuleKind::Commands) {
                     foreach ($rule->commands as $command) {
                         $commands[$command][] = $path;
-                        if (isset($named[$command])) {
-                            continue;
-                        }
                         $named[$command] = true;
-                        $file = self::fileOf($command);
-                        if (! array_key_exists($file, $specs)) {
-                            $specs[$file] = isset($commit['readSpec']) ? $commit['readSpec']($file) : null;
-                        }
-                        if ($specs[$file] === null) {
-                            $unchecked[$command] = true;
-                        } else {
-                            self::declaredCommand($specs[$file], $command);
-                        }
                     }
+                }
+            }
+            // Two names for one cases file are refused before any read, as bin/ci-build-plan does, also when the file is absent.
+            self::oneNamePerFile(array_keys($named));
+            foreach (array_keys($named) as $command) {
+                $spec = isset($commit['readSpec']) ? $commit['readSpec'](self::fileOf($command)) : null;
+                if ($spec === null) {
+                    $unchecked[$command] = true;
+                } else {
+                    self::declaredCommand($spec, $command);
                 }
             }
         }
@@ -187,6 +186,27 @@ final readonly class ProofSelection
 
         return ['commands' => array_map(static fn (array $paths): array => array_values(array_unique($paths)), $commands), 'everything' => $everything,
             'checked' => array_values(array_diff(array_keys($commands), array_keys($unchecked)))];
+    }
+
+    /**
+     * One commit's selection list may give a cases file only one name, whether or not the file exists, as bin/ci-build-plan checks.
+     *
+     * @param  list<string>  $commands
+     *
+     * @throws ResourceOperationException proof.selection_invalid
+     */
+    private static function oneNamePerFile(array $commands): void
+    {
+        sort($commands);
+        $owners = [];
+        foreach ($commands as $command) {
+            $file = self::fileOf($command);
+            if (isset($owners[$file])) {
+                throw new ResourceOperationException('proof.selection_invalid', $file.' is mapped to both '.$owners[$file].' and '.$command.'.', 409,
+                    details: ['file' => $file, 'commands' => [$owners[$file], $command]]);
+            }
+            $owners[$file] = $command;
+        }
     }
 
     /** @param  array<string,mixed>  $spec */

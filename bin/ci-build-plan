@@ -422,25 +422,28 @@ def proof_diff(ancestor, head):
 
 
 def git_file(rev, path):
-    """A file's text at a revision, or None when the revision has no such file."""
+    """A file's text at a revision, or None only when the revision's tree has no such path. Any other read failure raises."""
     process = subprocess.run(['timeout', '60', 'git', 'show', f'{rev}:{path}'], capture_output=True, text=True)
-    if process.returncode:
-        exists = subprocess.run(['timeout', '60', 'git', 'cat-file', '-e', f'{rev}:{path}'], capture_output=True)
-        if exists.returncode == 1 or exists.returncode == 128:
-            return None
-        raise ValueError(process.stderr)
-    return process.stdout
+    if process.returncode == 0:
+        return process.stdout
+    # `cat-file -e` exits 1 for a missing blob too, so only an empty tree listing proves the path is absent.
+    listing = subprocess.run(['timeout', '60', 'git', 'ls-tree', '-z', rev, '--', path], capture_output=True)
+    if listing.returncode == 0 and not listing.stdout:
+        return None
+    raise ValueError(f'cannot read {path} at {rev}: ' + (process.stderr.strip() or os.fsdecode(listing.stderr).strip()))
 
 
 def proof_history(ancestor, head):
-    """Each non-merge commit after the merge base as (its selection list, its changed paths). A merge, such as a target sync, adds nothing."""
+    """Each non-merge commit after the merge base as (its selection list, its changed paths, its cases file reader), and whether
+    any commit's own comparison reached the 300-file cap: then, as in the Gateway, the plan selects every case. A merge, such as a
+    target sync, adds nothing."""
     commits = subprocess.check_output(['timeout', '60', 'git', 'rev-list', '--no-merges', f'{ancestor}..{head}'], text=True).split()
-    history = []
+    history, truncated = [], False
     for commit in commits:
-        process = subprocess.run(['timeout', '60', 'git', 'show', f'{commit}:{SELECTION}'], capture_output=True, text=True)
-        history.append((process.stdout if process.returncode == 0 else None, proof_diff(f'{commit}^', commit)[0],
-                        lambda path, commit=commit: git_file(commit, path)))
-    return history
+        paths, capped = proof_diff(f'{commit}^', commit)
+        truncated |= capped
+        history.append((git_file(commit, SELECTION), paths, lambda path, commit=commit: git_file(commit, path)))
+    return history, truncated
 
 
 def changed_inputs(base, head):
@@ -496,7 +499,8 @@ def main():
         selection = read('head', SELECTION)
         tracked_paths = subprocess.check_output(['timeout', '60', 'git', 'ls-tree', '-r', '--name-only', a.head, '--', 'swamp'], text=True).splitlines() if SELECTION in paths else []
         coverage = instance_execution_coverage(paths, selection, read, tracked_paths)
-        result['proof_cases'] = proof_cases(paths, selection, read, files, coverage, capped=capped, history=proof_history(base, a.head))
+        history, truncated = proof_history(base, a.head)
+        result['proof_cases'] = proof_cases(paths, selection, read, files, coverage, capped=capped or truncated, history=history)
         result['instance_execution_coverage'] = coverage
         report_instance_execution_coverage(coverage, result['proof_cases'])
         result['proof_run'] = result['proof_cases'] is None or any(entry['only'] is None or entry['only'] for entry in result['proof_cases'])
