@@ -459,7 +459,7 @@ An executor with the `route` family reports these features (`orbit_executor_rout
 
 ### The firewall family
 
-[`node:add`](/reference/node-provisioning) installs and enables ufw on every managed Linux Node. Enabling the `firewall` family makes the actions shipped in that delivery available. Before admitting work that lists rules, the Gateway checks that the target executor reports `ufw.rule.list`.
+[`node:add`](/reference/node-provisioning) installs and enables ufw on every managed Linux Node. Enabling the `firewall` family makes the actions shipped in that delivery available. Before admitting work that lists rules, the Gateway checks that the target executor reports `ufw.rule.list`. Before admitting a firewall write (`firewall:allow`, `firewall:deny`, `firewall:remove`), it requires a current report that lists `ufw.ensure_rule` and otherwise answers `409 firewall.executor_unavailable` with `details.reason` `no_report` or `unsupported`; there is no Swamp fallback ([firewall errors](/cli/firewall#error-codes)).
 
 | Action | Minimum agent |
 | --- | --- |

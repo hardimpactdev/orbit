@@ -39,7 +39,7 @@ Task VM ingress rules apply to the Incus guest Nodes. Provider-side cloud firewa
 | [`firewall:list`](/cli/firewall/list) | List the rules of one Node or every Node, with Orbit's own rules and the live comparison on request. |
 | [`firewall:remove`](/cli/firewall/remove) | Remove the one rule that matches a port. |
 
-`firewall:allow`, `firewall:deny` and `firewall:remove` run on the [Gateway engine](/reference/gateway-engine) when the Gateway lists them in `ORBIT_ENGINE_KINDS` and the rule's Node executor supports `ufw.ensure_rule`. Otherwise they run their Swamp workflow. Either path uses the same protocol selection when removing a rule that Orbit also needs.
+Firewall writes run only on the [Gateway engine](/reference/gateway-engine); there is no Swamp path. Every managed Linux Node can apply them, including a Node without a role. Admission requires a current executor report that lists `ufw.ensure_rule`: when the report is missing or lacks the action, Orbit answers `409 firewall.executor_unavailable` before it reads or changes a rule or records an Operation. A removal keeps the lines of a protocol that one of Orbit's own rules still needs.
 
 The `ci-runner` role owns the routed allowance on `orbitci0`, with the comment `orbit-ci-runners`. This is the same comment used by the former host setup step, so adding the role adopts that rule through the managed catalog. Role removal closes it with `ufw route delete`; direct host rules use `ufw delete`. The Incus ACL enforces the runner egress boundary.
 
@@ -175,11 +175,12 @@ Every command accepts `--json` and requires `--node` with a numeric Node ID. In 
 
 ## Error codes
 
-The CLI validates the port, source, and protocol before it sends a request. Orbit returns admission errors. A failure while applying appears in the Operation's history. If execution stops before the final check, the final Operation reports `operation.native_failed`. The rule stays visible as `failed`; [`firewall:list --json`](/cli/firewall/list) shows its recorded failed step and error code.
+The CLI validates the port, source, and protocol before it sends a request. Orbit returns admission errors. A failure while applying appears in the Operation's history. The Operation records a failed executor step and its error code. The rule stays visible as `failed`; [`firewall:list --json`](/cli/firewall/list) shows its recorded failed step and error code.
 
 | Error code | Meaning |
 | --- | --- |
 | `input.cancelled` | Ctrl-C or end of input at a prompt. The command exits 1 and sends no request. |
+| `firewall.executor_unavailable` | HTTP 409. `details.reason` is `no_report` for a missing or expired report, or `unsupported` when the report lacks `ufw.ensure_rule`. |
 | `firewall.node_id_invalid` | `--node` is not a positive integer. |
 | `firewall.source_invalid` | The source is not `any`, an IP address, or a valid CIDR. |
 | `firewall.protocol_invalid` | The protocol is not `tcp` or `udp`. |
@@ -193,10 +194,9 @@ The CLI validates the port, source, and protocol before it sends a request. Orbi
 | `gateway.release_in_progress` | A Gateway release is draining removals. Retry the Rust removal requiring different TCP and UDP handling after the release finishes. |
 | `firewall.protected_port` | A deny, with any source, would cover SSH, recovery SSH, WireGuard, or a managed role port. |
 | `firewall.backend_inactive` | UFW is inactive on the Node. |
-| `firewall.platform_unsupported` | The Node is not a Linux Node. macOS is refused before SSH and before a rule is stored. |
+| `firewall.platform_unsupported` | The Node is not a Linux Node. Orbit refuses macOS before recording a rule. |
 | `firewall.apply_failed`, `firewall.verify_failed` | UFW did not accept the rule, or the check did not find its lines in the required order. |
 | `firewall.remove_failed`, `firewall.remove_verify_failed` | UFW did not remove the rule or the verification still found it. |
-| `firewall.node_unreachable` | The Gateway could not reach the Node over SSH. |
 
 ## Why it works this way
 

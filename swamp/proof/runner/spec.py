@@ -20,7 +20,6 @@ NODE_KEYS = {'on', 'from', 'to', 'node', 'nodes', 'consumer', 'serving', 'choose
 NODE_PLACEHOLDER = re.compile(r'\$\{(%s)\.(id|src|src6)\}' % '|'.join(NODES))
 # step -> (sections it may stand in, required keys, optional keys)
 STEPS = {
-    'firewall_broadcast_parity': (('act',), set(), set()),
     'listener': (('setup',), {'on'}, {'proto', 'family', 'ports', 'block'}),
     'ufw_rule': (('setup',), {'on', 'action', 'proto', 'port'}, {'as', 'from', 'above', 'below', 'family', 'comment'}),
     'fault': (('setup', 'act'), set(), {'on', 'command', 'fail_after', 'phase', 'clear'}),

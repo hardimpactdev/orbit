@@ -16,7 +16,6 @@ Each row names a retained path, its replacement, and the evidence required befor
 | Retained path | Replacement | Evidence needed before removal |
 | --- | --- | --- |
 | `instance-create-stage-`, `instance-create-redact-token-`, `instance-create-redact-model-` prefixes in destroy and grants | One-line `instance-create-launch-<operation>` copy | No live Instance still owns those execution copies |
-| Swamp workflow `operation-firewall-direct` (`firewall.allow`, `deny`, `remove`) | [Gateway engine](/reference/gateway-engine) step `ufw.ensure_rule` | Live Gateway enables all three in `ORBIT_ENGINE_KINDS` and every Linux Node reports `ufw.ensure_rule` |
 | [Merge-base proof replay](#the-task-vm-proof-run) and restore children | Replay inside [`proof:run` copies](/cli/proof/run#the-run) | Flagged cases replay on merge base through copies |
 | `ORBIT_TASK_VMS_*`, `ORBIT_PI_PORT`, `ORBIT_SWAMP_PROOF_CLUB_API_KEY`, `ORBIT_SWAMP_DIRECT_WRITERS` scrubbers | Gateway-role convergence strips them from `shared/gateway.env` | Key-name inventory confirms none remain on any Gateway |
 | `swamp/ansible/tasks/node-converge-hub-filter-absent.yml` | Hub convergence removes the task VM filter | No `vpn` Node carries `orbit-task-vms-hub.service`, `/etc/orbit/task-vms/hub.nft`, `inet orbit_task_vms`, or `orbit:task-vm-` UFW comments |

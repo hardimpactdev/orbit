@@ -278,7 +278,9 @@ The synthetic dev-worker runs `2ebfa2a6-bb7e-4ad2-8a5b-867095984e93` and `249120
 
 ## Kinds on the Gateway engine
 
-`StartSwampRun` admits every Operation the same way. It then starts a kind listed in `ORBIT_ENGINE_KINDS` on the [Gateway engine](/reference/gateway-engine) instead of Swamp, when every Node the kind touches supports its primitives. Such an Operation has no Swamp run.
+Firewall allow, deny and remove require a current executor report listing `ufw.ensure_rule`. Admission binds the engine step regardless of `ORBIT_ENGINE_KINDS`. A missing report or action returns `409 firewall.executor_unavailable` before the Gateway records an Operation or changes a rule.
+
+For opt-in kinds, `StartSwampRun` starts the [Gateway engine](/reference/gateway-engine) when the kind is listed in `ORBIT_ENGINE_KINDS` and every Node it touches supports its primitives.
 
 The reconciler nudges an engine Operation each minute while a start or an order may have been lost. For the Rust zero-step completion retry, the Operation row also recovers a checked outcome awaiting PHP projection. A [signed clone removal](/reference/gateway-engine#instancedestroy), a [task copy's sync](/reference/gateway-engine#taskssync), a [Process start or stop or a Node-timer enable](/reference/gateway-engine#processstart-and-processstop) an engine-run [Route update](/reference/gateway-engine#routeupdate) and an engine-run [Route removal](/reference/gateway-engine#routedestroy) keep nudging past their budget until their Node returns each step's result. `StartSwampRun` takes their target's Operation lock in the transaction that binds their steps.
 

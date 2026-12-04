@@ -16,6 +16,7 @@ A verification case proves one command behavior on the nested test fleet ([stage
 The proof copy is the trust boundary: candidate code runs inside its disposable, credential-free, egress-restricted nested fleet. Every `runner.py batch`, `runner.py case`, and `runner.py setup` prepares the fleet before running cases, with no preparation caching between commands. `runner.py job` prepares it once for each batch, after the batch's reset:
 
 - Reads `apps/gateway/resources/agent/frozen-manifest.json` from the candidate checkout and installs the pinned observer with checksum verification on all three nested Nodes (`proof-gateway.yml`, `proof-observers.yml`).
+- Installs the pinned executor on every nested Node with the same tasks used by Node converge. Every managed Linux Node enables the firewall family, including a Node with no role. Setup verifies the installed and running executor against the pinned digest.
 - Restarts observers, discards stale receipts, and waits up to 18 checks (every 5 seconds) for the nested Gateway to record matching versions, digests, and fresh host facts.
 - Enforces a 330-second hard preparation deadline (`timeout 330`) and a separate 120-second setup budget; failures stop cases as `infrastructure`.
 
@@ -69,7 +70,7 @@ Each entry in `cases` defines one independent test (no cleanup needed because ba
 
 ## Steps
 
-The runner supports a closed set of steps (`swamp/proof/runner/spec.py`):
+The runner supports a closed set of steps (`swamp/proof/runner/spec.py`). JSON assertions (`json`, `operation`, `where`) take a `path` and one of `equals`, `absent: true`, `present: true` or `at_most`. The waits of `api`, `mcp`, `events` and `executor_families` run in the guest helpers under `tools/swamp-proof-guest`, never in step code.
 
 | Step | Phase | Purpose |
 | --- | --- | --- |
@@ -80,10 +81,14 @@ The runner supports a closed set of steps (`swamp/proof/runner/spec.py`):
 | `fault`, `busy_node` | `setup`, `act` | Inject `ufw` command failures or hold a firewall write lock (cleaned up on case exit). A `fault` with `phase: role-firewall` appends an invalid port to the database role add’s firewall input on the disposable Gateway. Clearing it restores normal inputs. |
 | `agent_report`, `node_down` | `setup` | Wait for fresh agent facts, or stop agent + SSH until offline. |
 | `node_access_remove`, `ipv6_addresses` | Batch setup | Remove a Node access grant, or assign IPv6 addresses on the proof bridge. |
-| `node_fixture`, `recorded_request` | `setup`, `act` | Seed a recorded Node fixture or send a request through the candidate Gateway HTTP kernel. Runs alone. |
+| `node_fixture`, `recorded_request` | `setup`, `act` | Seed a recorded Node fixture or send a request through the candidate Gateway HTTP kernel. Runs alone. A `managed` fixture runs no executor, so it has no capability report; `consumer` grants that Node access to it, and `rule` records one active firewall rule on it. |
 | `executor_key`, `executor_order`, `executor_publish`, `executor_round_trip`, `executor_power`, `executor_lost_result` | `setup`, `act`, `expect` | Provision the proof-only executor key (`executor_key`, runs alone) and exercise signed orders, WebSocket delivery, power ops, and lost-result recovery. |
 | `cli` | `setup`, `act` | Run candidate `orbit` (`run`, `forms: [json, human]`, `tty`, `save`, `as`, and `expect`: `exit`, `status`, `code`, `skipped`, `steps`, `request: none`, `human`, `json`). |
-| `probe`, `ufw`, `record`, `doctor`, `unchanged` | `expect` (or any for `probe`) | Check TCP/UDP reachability, numbered UFW rows, CLI list counts, Doctor drift, and baseline stability. |
+| `api` | `setup`, `act` | Send one public HTTP request as the fleet operator, without the CLI (`method`, `path` under `/api/v1/`, `body`, `key` for `Idempotency-Key`, `save`). `expect` checks `status`, `code` (`error.code`), `json` assertions on the body, `operation` assertions on the Operation the reply names, followed to its end, and `request: none` (no new Operation). |
+| `mcp` | `act` | Call one MCP tool (`tool`, `arguments`) through `/mcp`. `is_error` checks the tool's `isError`; `expect` reads the API document the tool answered with, as `api` does. |
+| `events_listen`, `events` | `setup`, `expect` | Join the nested fleet's Reverb as the Gateway's Node and keep every `private-orbit` event from setup on (`tools/swamp-proof-guest/reverb-capture.php`). `events` requires each `has` entry (an `event` name and `where` assertions on the frame's `data`) to match at least one kept event within `seconds` (default 20), and each `none` entry to match none. Match the case's own ids: cases run side by side. |
+| `executor_families` | `setup` | Restart a Node's executor without some of its families (`on`, `without`) and wait until the Gateway reads its report without `ufw.ensure_rule` when `firewall` is among them. The case's cleanup puts the families back and waits for the action again. |
+| `probe`, `ufw`, `record`, `doctor`, `unchanged` | `expect` (or any for `probe`) | Check TCP/UDP reachability, numbered UFW rows, list counts (`record`, through the CLI or with `via: api` through the public API), Doctor drift, and baseline stability. |
 | `service`, `package`, `ansible_changes` | `setup`, `act`, `expect` | Check or stop a systemd unit (`service`), verify an installed package (`package`), or assert zero Ansible changes from saved Operation step artifacts (`ansible_changes`). |
 
 A leased Executor parity fixture can select Rust for one `executor_round_trip` no-op or one `executor_power` sleep. Both legs still need a signed order and an independently observed executor receipt. [The proof Operation](/reference/executor#the-proof-operation)

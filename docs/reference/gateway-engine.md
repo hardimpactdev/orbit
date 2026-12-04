@@ -187,6 +187,8 @@ The `database_user` entry in `ORBIT_RUST_FAMILIES` selects the public Database U
 
 ## Which kinds run on the engine
 
+Firewall writes require a current report listing `ufw.ensure_rule` on their target Node, regardless of `ORBIT_ENGINE_KINDS`. Admission refuses an unavailable executor before saving intent. See [firewall errors](/cli/firewall#error-codes).
+
 For Operations started through `StartSwampRun`, `EngineKinds::routes()` chooses the engine when all of these hold:
 
 - The engine defines a flow for the kind (`EngineKinds`).

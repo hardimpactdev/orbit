@@ -64,7 +64,7 @@ CI checks **Instance execution proof coverage** for files executed by Nodes duri
 docs/**                                               skip
 **/*.md                                               skip
 apps/web/**                                           skip
-swamp/workflows/workflow-operation-firewall-direct.yaml firewall:allow firewall:deny firewall:remove
+swamp/proof/firewall/remove.cases.yaml                firewall:remove
 swamp/proof/firewall/allow.cases.yaml                 firewall:allow
 swamp/workflows/workflow-vault-sync.yaml              none: no case yet
 ```
