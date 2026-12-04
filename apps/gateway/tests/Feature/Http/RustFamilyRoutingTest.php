@@ -27,6 +27,7 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Route;
+use Symfony\Component\HttpFoundation\File\UploadedFile;
 
 uses(LazilyRefreshDatabase::class);
 
@@ -246,6 +247,32 @@ it('sets the Project merge admission cutoff from the remaining relay budget', fu
         return $cutoff > $before * 1000 && $cutoff <= (microtime(true) + 2.75) * 1000;
     });
 });
+
+it('records Conn body rejections that happen before the Rust route runs', function (string $path): void {
+    config(['orbit.rust_families' => 'conn', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fakeSequence()->push([], 413)->push([], 413, ['X-Orbit-Request-Id' => 'handled']);
+    $this->postJson($path)->assertStatus(413);
+    $this->postJson($path)->assertStatus(413);
+
+    $activity = Activity::query()->sole();
+    expect($activity->status)->toBe('failed')->and($activity->error_code)->toBe('http.413');
+})->with(['/api/v1/conn/projects/901/instances', '/api/v1/conn/instances/12/destroy', '/api/v1/conn/environments/dev/renew']);
+
+it('preserves Conn query and body and caps the private worker deadline', function (string $path): void {
+    config(['orbit.rust_families' => 'conn', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(fn () => Http::response([], 202));
+    $before = microtime(true);
+    app(CommandDeadline::class)->within(3, fn () => $this->postJson($path.'?name=query', ['name' => 'body'], [
+        'X-Orbit-Admission-Deadline-Ms' => '1',
+    ])->assertAccepted());
+
+    Http::assertSent(function (Request $request) use ($before, $path): bool {
+        $cutoff = (int) ($request->header('X-Orbit-Admission-Deadline-Ms')[0] ?? 0);
+
+        return $cutoff > $before * 1000 && $cutoff <= (microtime(true) + 2.75) * 1000
+            && str_ends_with($request->url(), $path.'?name=query') && $request->body() === '{"name":"body"}';
+    });
+})->with(['/api/v1/conn/projects/901/instances', '/api/v1/conn/instances/12/destroy', '/api/v1/conn/environments/dev/renew']);
 
 it('forwards held-session acquisition without PHP reading the credentials', function (): void {
     config(['orbit.rust_families' => 'conn', 'orbit.rust_socket' => '/test/backend.sock']);
@@ -609,3 +636,75 @@ it('preserves Rust errors for database server writes', function (string $code, i
     ['operation.target_busy', 409],
     ['database.executor_unavailable', 503],
 ]);
+
+it('refuses multipart at the relay even after PHP consumes the bytes', function (string $body): void {
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake();
+    $this->call('POST', $this->allow, server: [
+        'CONTENT_TYPE' => 'multipart/form-data; boundary=example', 'CONTENT_LENGTH' => '74',
+    ], content: $body)->assertUnprocessable()->assertJsonPath('error.code', 'validation.failed')
+        ->assertJsonPath('error.details.body.0', 'The request content type is unsupported.');
+    Http::assertNothingSent();
+    $activity = Activity::query()->sole();
+    expect($activity->command)->toBe('firewall:allow')->and($activity->error_code)->toBe('validation.failed')
+        ->and($activity->properties['input'])->toBe([])->and(Operation::query()->exists())->toBeFalse();
+})->with(['', "--example\r\nmalformed"]);
+
+it('records a single failed Activity before rejecting a Rust request above the PHP size limit', function (array $server, string $body, array $files): void {
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake();
+    $this->call('POST', $this->allow, files: $files, server: $server, content: $body)
+        ->assertStatus(413)->assertJsonPath('error.code', 'gateway.unhandled');
+    Http::assertNothingSent();
+    $activity = Activity::query()->sole();
+    expect($activity->command)->toBe('firewall:allow')->and($activity->status)->toBe('failed')
+        ->and($activity->error_code)->toBe('gateway.unhandled')->and($activity->properties['input'])->toBe([])
+        ->and(Operation::query()->exists())->toBeFalse();
+})->with(function (): Generator {
+    $oversize = ini_parse_quantity((string) ini_get('post_max_size')) + 1;
+    yield 'declared length' => [['CONTENT_TYPE' => 'application/json', 'CONTENT_LENGTH' => (string) $oversize], '', []];
+    yield 'raw body' => [['CONTENT_TYPE' => 'application/json'], str_repeat(' ', $oversize), []];
+    yield 'consumed multipart POST without a length' => [
+        ['CONTENT_TYPE' => 'multipart/form-data; boundary=example'], '',
+        ['attachments' => [new UploadedFile('', 'upload.bin', error: UPLOAD_ERR_INI_SIZE)]],
+    ];
+});
+
+it('relays a body above two MiB with the active PHP limit and matched command', function (): void {
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(fn () => Http::response([], 202));
+    $body = '{"padding":"'.str_repeat('x', 2 * 1024 * 1024).'"}';
+    $this->call('POST', $this->allow, server: [
+        'CONTENT_TYPE' => 'application/json',
+        'HTTP_X_ORBIT_INGRESS_COMMAND' => 'other',
+        'HTTP_X_ORBIT_INGRESS_BODY_LIMIT' => '0',
+    ], content: $body)->assertAccepted();
+    Http::assertSent(fn (Request $request): bool => $request->body() === $body
+        && $request->hasHeader('X-Orbit-Ingress-Command', 'firewall:allow')
+        && $request->hasHeader('X-Orbit-Ingress-Body-Limit', (string) ini_parse_quantity((string) ini_get('post_max_size'))));
+    expect(Activity::query()->count())->toBe(0);
+});
+
+it('checks available PATCH bytes before refusing multipart', function (): void {
+    config(['orbit.rust_families' => 'database', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake();
+    $size = ini_parse_quantity((string) ini_get('post_max_size')) + 1;
+    $this->call('PATCH', '/api/v1/database-connections/sample', server: [
+        'CONTENT_TYPE' => 'multipart/form-data; boundary=example',
+    ], content: str_repeat('x', $size))->assertStatus(413)->assertJsonPath('error.code', 'gateway.unhandled');
+    Http::assertNothingSent();
+    $activity = Activity::query()->sole();
+    expect($activity->command)->toBe('database:update')->and($activity->status)->toBe('failed')
+        ->and($activity->error_code)->toBe('gateway.unhandled')->and(Operation::query()->count())->toBe(0);
+});
+
+it('preserves the PHP activity exclusion for oversized Conn launches', function (string $suffix, bool $switched): void {
+    config(['orbit.rust_families' => $switched ? 'conn' : '', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake();
+    $this->call('POST', '/api/v1/conn/launches'.$suffix, server: [
+        'CONTENT_TYPE' => 'application/json',
+        'CONTENT_LENGTH' => (string) (ini_parse_quantity((string) ini_get('post_max_size')) + 1),
+    ])->assertStatus(413);
+    Http::assertNothingSent();
+    expect(Activity::query()->count())->toBe(0)->and(Operation::query()->count())->toBe(0);
+})->with(['', '/1/cancel', '/1/retry'])->with([false, true]);

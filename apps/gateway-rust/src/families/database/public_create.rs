@@ -16,8 +16,9 @@ use serde_json::{Map, Value, json};
 use super::{
     create::{self, managed_name, system_database, system_database_error, valid_slug},
     notices, public_update,
-    server_create::{accepted, invalid, reject},
+    server_create::{accepted, invalid, invalid_fields, reject},
     user_public::replay_kind,
+    validation,
 };
 use crate::{
     activity_http::{self, Answer, gateway_db},
@@ -47,9 +48,6 @@ const FIELDS: &[&str] = &[
     "locale",
     "test_processes",
 ];
-const REGISTER: &[&str] = &[
-    "driver", "node_id", "host", "port", "database", "path", "username", "password",
-];
 
 pub(super) async fn dispatch(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -64,7 +62,20 @@ pub(super) async fn dispatch(
     let id = activity_http::request_id(&headers);
     let response_id = id.clone();
     laravel::task::spawn(async move {
-        let input = PublicInput::from_http(&headers, &uri, body);
+        let input = match PublicInput::from_http(&headers, &uri, body) {
+            Ok(input) => input,
+            Err(answer) => {
+                return CommandAudit::refuse_unparsed(
+                    COMMAND,
+                    &id,
+                    peer,
+                    &laravel::axum::http::Method::POST,
+                    &uri,
+                    answer,
+                )
+                .await;
+            }
+        };
         let audit = match CommandAudit::start(COMMAND, &id, peer, &uri, &input.fields).await {
             Ok(audit) => audit,
             Err(error) => return activity_http::gateway_response(COMMAND, &id, Err(error)),
@@ -119,24 +130,24 @@ async fn prepare(
         Ok(fields) => fields,
         Err(message) => return Ok(invalid("body", message)),
     };
-    if let Err(answer) = slug(&fields, "slug") {
-        return Ok(answer);
-    }
-    if fields.contains_key("server") {
-        let selector = match slug(&fields, "server") {
-            Ok(selector) => selector,
-            Err(answer) => return Ok(answer),
-        };
-        let driver = gateway_db()?
-            .query("select driver from database_servers where slug=?")
-            .bind(selector)
-            .scalar::<String>()
-            .await?;
-        if let Err(answer) = managed(&fields, driver.as_deref()) {
-            return Ok(answer);
+    {
+        let mut tx = gateway_db()?.begin().await?;
+        if let Some(selector) = fields.get("server") {
+            let driver = tx
+                .query("select driver from database_servers where slug=?")
+                .bind(selector.as_str())
+                .scalar::<String>()
+                .await?;
+            let exists = validation::reference_exists(&mut tx, &fields, "instance_id").await?;
+            if let Err(answer) = managed(&fields, driver.as_deref(), exists) {
+                return Ok(answer);
+            }
+        } else {
+            let exists = validation::reference_exists(&mut tx, &fields, "node_id").await?;
+            if let Err(answer) = registration(&fields, exists) {
+                return Ok(answer);
+            }
         }
-    } else if let Err(answer) = profile(&fields) {
-        return Ok(answer);
     }
     Ok(credential_admission::send(&Request {
         request_id: id.to_owned(),
@@ -148,34 +159,47 @@ async fn prepare(
     .unwrap_or_else(unavailable))
 }
 
-fn slug<'a>(fields: &'a Map<String, Value>, field: &str) -> Result<&'a str, Answer> {
-    fields
-        .get(field)
-        .and_then(Value::as_str)
-        .filter(|value| valid_slug(value))
-        .ok_or_else(|| invalid(field, "Provide a valid slug."))
-}
-
-fn profile(fields: &Map<String, Value>) -> Result<Map<String, Value>, Answer> {
+fn registration(
+    fields: &Map<String, Value>,
+    node_exists: bool,
+) -> Result<(&str, Map<String, Value>), Answer> {
+    let mut errors = Map::new();
+    validation::slug(
+        &mut errors,
+        "slug",
+        fields.get("slug").unwrap_or(&Value::Null),
+    );
+    validation::required(
+        &mut errors,
+        "driver",
+        fields.get("driver").unwrap_or(&Value::Null),
+    );
+    public_update::validate_fields(fields, &mut errors, node_exists);
+    for &field in &[
+        "server",
+        "instance_id",
+        "patterns",
+        "allow",
+        "locale",
+        "test_processes",
+    ] {
+        if fields.contains_key(field) {
+            validation::missing(&mut errors, field);
+        }
+    }
+    if !errors.is_empty() {
+        return Err(invalid_fields(Value::Object(errors)));
+    }
+    let defaults = public_update::FIELDS
+        .iter()
+        .map(|name| ((*name).to_owned(), Value::Null))
+        .collect();
     let mut supplied = fields.clone();
+    let slug = fields["slug"].as_str().expect("validated slug");
     supplied.remove("slug");
-    if let Some(field) = supplied
-        .keys()
-        .find(|field| !REGISTER.contains(&field.as_str()))
-    {
-        return Err(invalid(
-            field,
-            "This field is not allowed when registering a connection.",
-        ));
-    }
-    if !supplied.contains_key("driver") {
-        return Err(invalid("driver", "The driver field is required."));
-    }
-    public_update::validate(&supplied)?;
-    if matches!(
-        supplied.get("driver").and_then(Value::as_str),
-        Some("mysql" | "pgsql")
-    ) && supplied.get("password").and_then(Value::as_str).is_none()
+    let profile = public_update::normalized(&defaults, &supplied)?;
+    if matches!(profile["driver"].as_str(), Some("mysql" | "pgsql"))
+        && profile["password"].is_null()
     {
         return Err(reject(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -183,11 +207,7 @@ fn profile(fields: &Map<String, Value>) -> Result<Map<String, Value>, Answer> {
             "A mysql or pgsql connection requires a password.",
         ));
     }
-    let defaults = REGISTER
-        .iter()
-        .map(|name| ((*name).to_owned(), Value::Null))
-        .collect();
-    public_update::normalized(&defaults, &supplied)
+    Ok((slug, profile))
 }
 
 #[derive(laravel::db::FromRow)]
@@ -215,128 +235,196 @@ struct Managed<'a> {
     test_processes: Option<i64>,
 }
 
-fn integer(
-    fields: &Map<String, Value>,
+fn acl_list<'a>(
+    errors: &mut Map<String, Value>,
     field: &str,
-    min: i64,
-    max: i64,
-) -> Result<Option<i64>, Answer> {
-    fields
-        .get(field)
-        .map(|value| {
-            value
-                .as_i64()
-                .filter(|n| (min..=max).contains(n))
-                .ok_or_else(|| invalid(field, "Provide an integer in the supported range."))
-        })
-        .transpose()
+    value: &'a Value,
+    limit: usize,
+) -> Vec<(String, &'a Value)> {
+    if !validation::required(errors, field, value) {
+        return Vec::new();
+    }
+    let entries: Vec<_> = match value {
+        Value::Array(values) => values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (i.to_string(), v))
+            .collect(),
+        Value::Object(values) => values.iter().map(|(k, v)| (k.clone(), v)).collect(),
+        _ => {
+            validation::add(
+                errors,
+                field,
+                format!("The {field} field must be an array."),
+            );
+            Vec::new()
+        }
+    };
+    if !value.is_array()
+        && !(value.is_object()
+            && entries
+                .iter()
+                .enumerate()
+                .all(|(i, (k, _))| *k == i.to_string()))
+    {
+        validation::add(errors, field, format!("The {field} field must be a list."));
+    }
+    let size = validation::size(value);
+    if size < 1 {
+        validation::add(
+            errors,
+            field,
+            format!("The {field} field must have at least 1 items."),
+        );
+    }
+    if size > limit {
+        validation::add(
+            errors,
+            field,
+            format!("The {field} field must not have more than {limit} items."),
+        );
+    }
+    entries
 }
 
-fn list<'a>(
-    fields: &'a Map<String, Value>,
+fn acl_entries<'a>(
+    errors: &mut Map<String, Value>,
     field: &str,
-    limit: usize,
-    pattern: &str,
-) -> Result<Vec<&'a str>, Answer> {
-    let invalid_list = || invalid(field, "Provide a list of valid Valkey ACL rules.");
-    let array = fields
-        .get(field)
-        .and_then(Value::as_array)
-        .filter(|values| (1..=limit).contains(&values.len()))
-        .ok_or_else(invalid_list)?;
-    let regex = pcre2::bytes::Regex::new(pattern).expect("constant Valkey validation expression");
-    array
-        .iter()
-        .map(|value| {
-            value
-                .as_str()
-                .filter(|text| {
-                    regex.is_match(text.as_bytes()).unwrap_or(false)
-                        && (field != "allow" || !matches!(*text, "@all" | "@scripting"))
-                })
-                .ok_or_else(invalid_list)
-        })
-        .collect()
+    entries: Vec<(String, &'a Value)>,
+) -> Vec<&'a str> {
+    let (limit, pattern) = if field == "patterns" {
+        (255, r"\A(?![~%&*?\[\\])[\x21-\x7e]+\z")
+    } else {
+        (
+            128,
+            r"\A(?:@[a-z]+|[a-z][a-z0-9_.-]*(?:\|[a-z][a-z0-9_.-]*)?)\z",
+        )
+    };
+    let regex = pcre2::bytes::Regex::new(pattern).expect("constant Valkey ACL expression");
+    let mut list = Vec::new();
+    for (key, value) in entries {
+        let name = format!("{field}.{key}");
+        if validation::required(errors, &name, value) {
+            validation::string(errors, &name, value, 0, limit);
+            validation::format(errors, &name, value, |s| {
+                regex.is_match(s.as_bytes()).unwrap_or(false)
+            });
+            if field == "allow" && refused_value(value, &["@all", "@scripting"]) {
+                validation::add(errors, &name, format!("The selected {name} is invalid."));
+            }
+            if let Some(s) = value.as_str() {
+                list.push(s);
+            }
+        }
+    }
+    list
+}
+
+fn refused_value(value: &Value, refused: &[&str]) -> bool {
+    let refused = |v: &Value| v.as_str().is_some_and(|s| refused.contains(&s));
+    match value {
+        Value::Array(values) => values.iter().any(refused),
+        Value::Object(values) => values.values().any(refused),
+        _ => refused(value),
+    }
 }
 
 fn managed<'a>(
     fields: &'a Map<String, Value>,
     driver: Option<&str>,
+    instance_exists: bool,
 ) -> Result<Managed<'a>, Answer> {
-    let slug = slug(fields, "slug")?;
-    let server = fields
-        .get("server")
-        .and_then(Value::as_str)
-        .filter(|value| valid_slug(value))
-        .ok_or_else(|| invalid("server", "Provide a valid server slug."))?;
-    let mut permitted = vec!["slug", "server", "instance_id"];
-    match driver {
-        Some("redis") => permitted.extend(["patterns", "allow", "database"]),
-        Some("pgsql") => permitted.extend(["test_processes", "locale"]),
-        Some("mysql") => permitted.push("test_processes"),
-        _ => permitted.extend(["database", "locale", "patterns", "allow"]),
+    let mut errors = Map::new();
+    let value = |key: &str| fields.get(key).unwrap_or(&Value::Null);
+    let redis = driver == Some("redis");
+    let sql = matches!(driver, Some("mysql" | "pgsql"));
+    validation::slug(&mut errors, "slug", value("slug"));
+    if redis && refused_value(value("slug"), &["default"]) {
+        validation::add(&mut errors, "slug", "The selected slug is invalid.".into());
     }
-    if let Some(field) = fields
-        .keys()
-        .find(|field| !permitted.contains(&field.as_str()))
-    {
-        return Err(invalid(
-            field,
-            "This field is not allowed for the selected Database server.",
-        ));
-    }
-    let instance_id = integer(fields, "instance_id", 1, i64::MAX)?;
-    let test_processes = integer(fields, "test_processes", 1, 32)?;
-    if test_processes.is_some() && instance_id.is_none() {
-        return Err(invalid(
-            "instance_id",
-            "An Instance is required for test processes.",
-        ));
-    }
-    let locale = if driver == Some("pgsql") {
-        fields
-            .get("locale")
-            .map(|value| {
-                value
-                    .as_str()
-                    .filter(|text| matches!(*text, "C" | "C.UTF-8"))
-                    .ok_or_else(|| invalid("locale", "The selected locale is invalid."))
-            })
-            .transpose()?
-    } else {
-        None
-    };
-    let (patterns, allow, database) = if driver == Some("redis") {
-        if slug == "default" {
-            return Err(invalid("slug", "The selected slug is invalid."));
+    validation::slug(&mut errors, "server", value("server"));
+    if let Some(count) = fields.get("test_processes") {
+        if !sql {
+            validation::missing(&mut errors, "test_processes");
+        } else if validation::required(&mut errors, "test_processes", count) {
+            validation::integer(&mut errors, "test_processes", count, true);
         }
-        (
-            list(
-                fields,
-                "patterns",
-                32,
-                r"\A(?![~%&*?\[\\])[\x21-\x7e]{1,255}\z",
-            )?,
-            list(
-                fields,
-                "allow",
-                64,
-                r"\A(?=[\x21-\x7e]{1,128}\z)(?:@[a-z]+|[a-z][a-z0-9_.-]*(?:\|[a-z][a-z0-9_.-]*)?)\z",
-            )?,
-            integer(fields, "database", 0, 999)?,
-        )
-    } else {
-        (vec![], vec![], None)
-    };
+    }
+    if !validation::required_value_missing(value("test_processes"))
+        && validation::required_value_missing(value("instance_id"))
+    {
+        validation::add(
+            &mut errors,
+            "instance_id",
+            "The instance id field is required when test processes is present.".into(),
+        );
+    } else if let Some(instance) = fields.get("instance_id").filter(|v| !validation::blank(v)) {
+        validation::integer(&mut errors, "instance_id", instance, instance_exists);
+    }
+    for &name in public_update::FIELDS {
+        if let Some(v) = fields.get(name) {
+            if name == "database" && redis {
+                if !validation::blank(v) {
+                    validation::integer(&mut errors, name, v, true);
+                }
+            } else if name != "database" || driver.is_some() {
+                validation::missing(&mut errors, name);
+            }
+        }
+    }
+    let mut patterns = Vec::new();
+    let mut allow = Vec::new();
+    if redis {
+        if fields.contains_key("locale") {
+            validation::missing(&mut errors, "locale");
+        }
+        let pattern_values = acl_list(&mut errors, "patterns", value("patterns"), 32);
+        let allow_values = acl_list(&mut errors, "allow", value("allow"), 64);
+        patterns = acl_entries(&mut errors, "patterns", pattern_values);
+        allow = acl_entries(&mut errors, "allow", allow_values);
+    } else if sql {
+        let extras = if driver == Some("pgsql") {
+            ["patterns", "allow", "locale"]
+        } else {
+            ["locale", "patterns", "allow"]
+        };
+        for name in extras {
+            if let Some(v) = fields.get(name) {
+                if name == "locale" && driver == Some("pgsql") {
+                    if validation::required(&mut errors, name, v) {
+                        if !v.is_string() {
+                            validation::add(
+                                &mut errors,
+                                name,
+                                "The locale field must be a string.".into(),
+                            );
+                        }
+                        if !matches!(v.as_str(), Some("C" | "C.UTF-8")) {
+                            validation::add(
+                                &mut errors,
+                                name,
+                                "The selected locale is invalid.".into(),
+                            );
+                        }
+                    }
+                } else {
+                    validation::missing(&mut errors, name);
+                }
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(invalid_fields(Value::Object(errors)));
+    }
     Ok(Managed {
-        slug,
-        server,
-        instance_id,
+        slug: value("slug").as_str().expect("validated slug"),
+        server: value("server").as_str().expect("validated server"),
+        instance_id: value("instance_id").as_i64(),
+        test_processes: value("test_processes").as_i64(),
+        locale: value("locale").as_str(),
         patterns,
         allow,
-        database,
-        locale,
-        test_processes,
+        database: value("database").as_i64(),
     })
 }
 
@@ -346,6 +434,12 @@ pub(crate) async fn commit(
     replay: Option<Replay>,
     fields: Map<String, Value>,
 ) -> laravel::Result<Answer> {
+    if fields.keys().any(|k| !FIELDS.contains(&k.as_str())) {
+        return Ok(invalid(
+            "body",
+            "The request body contains unsupported top-level keys.",
+        ));
+    }
     let _writer = engine::WRITER.lock().await;
     let mut tx = gateway_db()?.begin().await?;
     tx.query("update database_connections set id=id where 0")
@@ -371,17 +465,15 @@ pub(crate) async fn commit(
     {
         return Ok(answer);
     }
-    let slug = match slug(&fields, "slug") {
-        Ok(value) => value,
-        Err(answer) => return Ok(answer),
-    };
     let answer = if let Some(selector) = fields.get("server") {
         let server = tx.query("select s.id,s.node_id as node,s.driver,s.status,s.port,n.wireguard_ip as host,p.id as process,p.name as process_name
             from database_servers s join nodes n on n.id=s.node_id left join processes p on p.id=s.process_id where s.slug=?")
             .bind(selector.as_str()).select_one_as::<Server>().await?;
+        let exists = validation::reference_exists(&mut tx, &fields, "instance_id").await?;
         let input = match managed(
             &fields,
             server.as_ref().map(|server| server.driver.as_str()),
+            exists,
         ) {
             Ok(input) => input,
             Err(answer) => return Ok(answer),
@@ -398,7 +490,8 @@ pub(crate) async fn commit(
             Err(answer) => return Ok(answer),
         }
     } else {
-        let profile = match profile(&fields) {
+        let exists = validation::reference_exists(&mut tx, &fields, "node_id").await?;
+        let (slug, profile) = match registration(&fields, exists) {
             Ok(profile) => profile,
             Err(answer) => return Ok(answer),
         };
@@ -420,16 +513,6 @@ async fn register(
     slug: &str,
     fields: Map<String, Value>,
 ) -> laravel::Result<Result<Value, Answer>> {
-    if let Some(node) = fields["node_id"].as_i64()
-        && tx
-            .query("select id from nodes where id=?")
-            .bind(node)
-            .scalar::<i64>()
-            .await?
-            .is_none()
-    {
-        return Ok(Err(invalid("node_id", "The selected node id is invalid.")));
-    }
     if tx
         .query("select id from database_connections where slug=?")
         .bind(slug)
@@ -644,7 +727,10 @@ async fn admit_managed(
         .map(Ok)
 }
 
-async fn server_guard(tx: &mut AnyTransaction<'_>, server: i64) -> laravel::Result<Option<Answer>> {
+pub(super) async fn server_guard(
+    tx: &mut AnyTransaction<'_>,
+    server: i64,
+) -> laravel::Result<Option<Answer>> {
     if tx.query("select id from operations where kind in ('database.create','database.destroy','database.import')
         and lock_key=? and json_extract(state,'$.engine.owner')='rust'
         and (status in ('queued','running','waiting') or json_extract(state,'$.engine.hold_resource')=1)")
@@ -898,6 +984,540 @@ async fn retry(
     Ok((payload["request"] == serde_json::to_value(input)?
         && payload["record"] == unsealed(connection)?)
     .then_some(public))
+}
+
+pub(crate) struct PreparedInstanceDatabase {
+    pub(crate) intent_id: i64,
+    pub(crate) connection_id: i64,
+    pub(crate) server_id: i64,
+    pub(crate) node_id: i64,
+    pub(crate) driver: String,
+    pub(crate) database: Option<String>,
+    pub(crate) host: Option<String>,
+    pub(crate) port: Option<i64>,
+    pub(crate) username: Option<String>,
+    pub(crate) password: Option<String>,
+}
+
+pub(crate) fn owned_slug(project_slug: &str, instance_name: &str, suffix: Option<&str>) -> String {
+    let raw = match suffix {
+        Some(suffix) => format!("{project_slug}-{instance_name}-{suffix}"),
+        None => format!("{project_slug}-{instance_name}"),
+    };
+    if raw.len() <= 63 {
+        return raw;
+    }
+    let digest = hex::encode(crate::firewall_list::sha1(raw.as_bytes()));
+    let mut end = 54;
+    while !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}-{}", raw[..end].trim_end_matches('-'), &digest[..8])
+}
+
+async fn load_server_by_slug(
+    tx: &mut AnyTransaction<'_>,
+    slug: &str,
+) -> laravel::Result<Option<Server>> {
+    tx.query(
+        "select s.id,s.node_id as node,s.driver,s.status,s.port,n.wireguard_ip as host,p.id as process,p.name as process_name
+         from database_servers s join nodes n on n.id=s.node_id left join processes p on p.id=s.process_id where s.slug=?",
+    )
+    .bind(slug)
+    .select_one_as::<Server>()
+    .await
+}
+
+async fn load_server_by_id(
+    tx: &mut AnyTransaction<'_>,
+    id: i64,
+) -> laravel::Result<Option<Server>> {
+    tx.query(
+        "select s.id,s.node_id as node,s.driver,s.status,s.port,n.wireguard_ip as host,p.id as process,p.name as process_name
+         from database_servers s join nodes n on n.id=s.node_id left join processes p on p.id=s.process_id where s.id=?",
+    )
+    .bind(id)
+    .select_one_as::<Server>()
+    .await
+}
+
+async fn seal_instance_intent(
+    tx: &mut AnyTransaction<'_>,
+    server: &Server,
+    connection: &Stored,
+    repair: bool,
+    instance_id: i64,
+    redis: Option<(Option<i64>, &[&str], &[&str])>,
+    request: Option<&Managed<'_>>,
+) -> laravel::Result<Result<PreparedInstanceDatabase, Answer>> {
+    let Some((process, name)) = server
+        .process
+        .zip(server.process_name.as_deref())
+        .filter(|(_, name)| valid_slug(name))
+    else {
+        return Ok(Err(reject(
+            StatusCode::BAD_GATEWAY,
+            "database.server_command_failed",
+            "The server has no Process.",
+        )));
+    };
+    let mut record = unsealed(connection)?;
+    let password = record["password"]
+        .as_str()
+        .ok_or_else(|| std::io::Error::other("managed database credential missing"))?
+        .to_owned();
+    let username = record["username"].as_str().map(str::to_owned);
+    let database = record["database"].as_str().map(str::to_owned);
+    let test = record["test_database"].as_str();
+    let count = record["test_processes"].as_i64();
+    let locale = record["locale"].as_str();
+    let mut salt = [0; 16];
+    getrandom::fill(&mut salt)
+        .map_err(|_| std::io::Error::other("database salt generation failed"))?;
+    use base64::Engine as _;
+    let mut databases: Vec<String> = if redis.is_some() {
+        vec![]
+    } else {
+        database.clone().into_iter().collect()
+    };
+    databases.extend(pool(test, count));
+    let (index, patterns, allow) = redis.unwrap_or((None, &[], &[]));
+    let safe = json!({
+        "repair": repair,
+        "driver": server.driver,
+        "username": username,
+        "databases": databases,
+        "test_prefix": test.filter(|_| server.driver == "mysql"),
+        "locale": locale,
+        "host": server.host,
+        "port": server.port,
+        "container": format!("orbit-process-{process}-{name}"),
+        "index": index,
+        "patterns": patterns,
+        "allow": allow,
+        "payload": {
+            "password": password,
+            "salt": base64::engine::general_purpose::STANDARD.encode(salt),
+        }
+    });
+    let now = engine::now();
+    let public = json!({
+        "connection_id": connection.id,
+        "server_id": server.id,
+        "driver": server.driver,
+    });
+    let mut payload = json!({
+        "commands": {
+            "database-apply": {
+                "name": KIND,
+                "input": safe,
+                "protected": ["payload"],
+                "redactions": [password],
+            }
+        },
+        "projection": {
+            "created_connection": connection.id,
+            "attach_instance": instance_id,
+        },
+        "admission": {
+            "kind": KIND,
+            "input": public,
+        }
+    });
+    if let Some(request) = request {
+        payload["request"] = serde_json::to_value(request)?;
+        payload["record"] = record.take();
+    }
+    let sealed = laravel::crypt::encrypt_string(&payload.to_string())?;
+    let intent_id = tx
+        .query(
+            "insert into database_execution_intents(target_type,target_id,node_id,payload,created_at,updated_at)
+             values ('database_server',?,?,?,?,?) returning id",
+        )
+        .bind(server.id)
+        .bind(server.node)
+        .bind(sealed)
+        .bind(&now)
+        .bind(&now)
+        .insert_returning_id()
+        .await?
+        .ok_or_else(|| std::io::Error::other("no database create intent id"))?;
+    Ok(Ok(PreparedInstanceDatabase {
+        intent_id,
+        connection_id: connection.id,
+        server_id: server.id,
+        node_id: server.node,
+        driver: server.driver.clone(),
+        database,
+        host: server.host.clone(),
+        port: Some(server.port),
+        username,
+        password: Some(password),
+    }))
+}
+
+/// Mirror `CreateServerDatabaseAction::prepareForInstance` inside the caller's writer transaction.
+pub(crate) async fn prepare_for_instance(
+    tx: &mut AnyTransaction<'_>,
+    server_slug: &str,
+    instance_id: i64,
+) -> laravel::Result<Result<PreparedInstanceDatabase, Answer>> {
+    let instance = tx
+        .query("select p.slug as project,i.name from instances i join projects p on p.id=i.project_id where i.id=?")
+        .bind(instance_id)
+        .select_one_as::<Instance>()
+        .await?
+        .ok_or_else(|| crate::engine::fail("engine.instance_plan_mismatch"))?;
+    let slug = owned_slug(&instance.project, &instance.name, None);
+    let Some(server) = load_server_by_slug(tx, server_slug).await? else {
+        return Ok(Err(reject(
+            StatusCode::NOT_FOUND,
+            "database.server_missing",
+            &format!("Database server [{server_slug}] does not exist."),
+        )));
+    };
+    if let Some(existing) = stored(tx, &slug).await? {
+        let data: Value = serde_json::from_str(&existing.attributes)?;
+        if data["owner_instance_id"].as_i64() != Some(instance_id)
+            || data["database_server_id"].as_i64() != Some(server.id)
+        {
+            return Ok(Err(slug_conflict(&slug)));
+        }
+        if server.status != "active" {
+            return Ok(Err(reject(
+                StatusCode::CONFLICT,
+                "database.server_inactive",
+                &format!(
+                    "Database server [{server_slug}] is not active. Run database:server:create again to finish it."
+                ),
+            )));
+        }
+        return seal_instance_intent(tx, &server, &existing, true, instance_id, None, None).await;
+    }
+
+    if server.status != "active" {
+        return Ok(Err(reject(
+            StatusCode::CONFLICT,
+            "database.server_inactive",
+            &format!(
+                "Database server [{server_slug}] is not active. Run database:server:create again to finish it."
+            ),
+        )));
+    }
+    if let Some(answer) = server_guard(tx, server.id).await? {
+        return Ok(Err(answer));
+    }
+    let mut ssh = json!({});
+    if let Err(answer) = firewall_swamp::plan(tx, false, server.node, &mut ssh).await? {
+        return Ok(Err(answer));
+    }
+    if server.driver == "redis" {
+        return Ok(Err(reject(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "database.driver_unsupported",
+            &format!(
+                "Database server [{server_slug}] is a Valkey server, which holds no Instance databases."
+            ),
+        )));
+    }
+    let input = Managed {
+        slug: &slug,
+        server: server_slug,
+        instance_id: Some(instance_id),
+        patterns: vec![],
+        allow: vec![],
+        database: None,
+        locale: None,
+        test_processes: None,
+    };
+    let DatabaseNames {
+        database,
+        test,
+        count,
+    } = match names(&input, &server, true) {
+        Ok(names) => names,
+        Err(answer) => return Ok(Err(answer)),
+    };
+    let (user, password, new) =
+        credentials(tx, &input, &server, Some(&instance), database.as_deref()).await?;
+    if let Some(answer) = names_guard(
+        tx,
+        &input,
+        &server,
+        database.as_deref(),
+        test.as_deref(),
+        count,
+        &user,
+        new,
+    )
+    .await?
+    {
+        return Ok(Err(answer));
+    }
+    let now = engine::now();
+    let encrypted = laravel::crypt::encrypt_string(&password)?;
+    let connection_id = tx
+        .query(
+            r#"insert into database_connections
+                (slug,driver,node_id,database_server_id,owner_instance_id,host,port,"database",locale,test_processes,test_database,
+                 username,password,created_at,updated_at)
+               values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) returning id"#,
+        )
+        .bind(&slug)
+        .bind(&server.driver)
+        .bind(server.node)
+        .bind(server.id)
+        .bind(instance_id)
+        .bind(server.host.as_deref())
+        .bind(server.port)
+        .bind(database.as_deref())
+        .bind(Option::<&str>::None)
+        .bind(count)
+        .bind(test.as_deref())
+        .bind(&user)
+        .bind(encrypted)
+        .bind(&now)
+        .bind(&now)
+        .insert_returning_id()
+        .await?
+        .ok_or_else(|| std::io::Error::other("no managed database connection id"))?;
+    let privs = privileges(
+        &input,
+        &server.driver,
+        database.as_deref().unwrap_or_default(),
+        test.as_deref(),
+    );
+    tx.query(
+        "insert into database_users (database_connection_id,username,privileges,created_by,created_at,updated_at)
+         values (?,?,?,null,?,?)",
+    )
+    .bind(connection_id)
+    .bind(user)
+    .bind(privs)
+    .bind(&now)
+    .bind(&now)
+    .statement()
+    .await?;
+    let connection = stored(tx, &slug)
+        .await?
+        .ok_or_else(|| std::io::Error::other("reserved database connection disappeared"))?;
+    seal_instance_intent(
+        tx,
+        &server,
+        &connection,
+        false,
+        instance_id,
+        None,
+        Some(&input),
+    )
+    .await
+}
+
+/// Mirror `CreateServerDatabaseAction::prepareValkeyForInstance` inside the caller's writer transaction.
+pub(crate) async fn prepare_valkey_for_instance(
+    tx: &mut AnyTransaction<'_>,
+    instance_id: i64,
+    source_connection_id: i64,
+) -> laravel::Result<Result<PreparedInstanceDatabase, Answer>> {
+    #[derive(laravel::db::FromRow)]
+    struct SourceValkey {
+        slug: String,
+        database_server_id: Option<i64>,
+        database: Option<String>,
+        username: Option<String>,
+    }
+    let source = tx
+        .query(r#"select slug,database_server_id,"database",username from database_connections where id=?"#)
+        .bind(source_connection_id)
+        .select_one_as::<SourceValkey>()
+        .await?
+        .ok_or_else(|| crate::engine::fail("engine.instance_plan_mismatch"))?;
+    let server = match source.database_server_id {
+        Some(server_id) => load_server_by_id(tx, server_id).await?,
+        None => None,
+    };
+    let source_privileges = tx
+        .query("select privileges from database_users where database_connection_id=? and username=? order by id limit 1")
+        .bind(source_connection_id)
+        .bind(source.username.as_deref().unwrap_or_default())
+        .scalar::<String>()
+        .await?;
+    let (Some(server), Some(source_privileges)) =
+        (server.filter(|s| s.driver == "redis"), source_privileges)
+    else {
+        return Ok(Err(reject(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "instance.database_clone_unsupported",
+            &format!(
+                "The default Instance's Valkey connection [{}] has no Orbit-made user on a Valkey server.",
+                source.slug
+            ),
+        )));
+    };
+    let server_slug = tx
+        .query("select slug from database_servers where id=?")
+        .bind(server.id)
+        .scalar::<String>()
+        .await?
+        .ok_or_else(|| crate::engine::fail("engine.instance_plan_mismatch"))?;
+    if server.status != "active" {
+        return Ok(Err(reject(
+            StatusCode::CONFLICT,
+            "database.server_inactive",
+            &format!(
+                "Database server [{server_slug}] is not active. Run database:server:create again to finish it."
+            ),
+        )));
+    }
+    if let Some(answer) = server_guard(tx, server.id).await? {
+        return Ok(Err(answer));
+    }
+    let mut ssh = json!({});
+    if let Err(answer) = firewall_swamp::plan(tx, false, server.node, &mut ssh).await? {
+        return Ok(Err(answer));
+    }
+    let instance = tx
+        .query("select p.slug as project,i.name from instances i join projects p on p.id=i.project_id where i.id=?")
+        .bind(instance_id)
+        .select_one_as::<Instance>()
+        .await?
+        .ok_or_else(|| crate::engine::fail("engine.instance_plan_mismatch"))?;
+    let slug = owned_slug(&instance.project, &instance.name, Some("valkey"));
+    let pattern = format!("orbit_instance_{instance_id}_*");
+    let allow_owned = match clone_valkey_allow(&source_privileges) {
+        Ok(allow) => allow,
+        Err(answer) => return Ok(Err(answer)),
+    };
+    let patterns_ref = [pattern.as_str()];
+    let allow_ref: Vec<&str> = allow_owned.iter().map(String::as_str).collect();
+    let db_index = source
+        .database
+        .as_deref()
+        .map(|value| value.parse::<i64>().unwrap_or(0));
+
+    if let Some(existing) = stored(tx, &slug).await? {
+        let data: Value = serde_json::from_str(&existing.attributes)?;
+        if data["owner_instance_id"].as_i64() != Some(instance_id)
+            || data["database_server_id"].as_i64() != Some(server.id)
+        {
+            return Ok(Err(slug_conflict(&slug)));
+        }
+        return seal_instance_intent(
+            tx,
+            &server,
+            &existing,
+            true,
+            instance_id,
+            Some((db_index, &patterns_ref, &allow_ref)),
+            None,
+        )
+        .await;
+    }
+
+    let input = Managed {
+        slug: &slug,
+        server: &server_slug,
+        instance_id: None,
+        patterns: patterns_ref.to_vec(),
+        allow: allow_ref.clone(),
+        database: db_index,
+        locale: None,
+        test_processes: None,
+    };
+    if let Some(answer) =
+        names_guard(tx, &input, &server, Some(""), None, None, &slug, true).await?
+    {
+        return Ok(Err(answer));
+    }
+    let mut random = [0; 20];
+    getrandom::fill(&mut random)
+        .map_err(|_| std::io::Error::other("database credential generation failed"))?;
+    let password = hex::encode(random);
+    let encrypted = laravel::crypt::encrypt_string(&password)?;
+    let now = engine::now();
+    let connection_id = tx
+        .query(
+            r#"insert into database_connections
+                (slug,driver,node_id,database_server_id,owner_instance_id,host,port,"database",username,password,created_at,updated_at)
+               values (?,'redis',?,?,?,?,?,?,?,?,?,?) returning id"#,
+        )
+        .bind(&slug)
+        .bind(server.node)
+        .bind(server.id)
+        .bind(instance_id)
+        .bind(server.host.as_deref())
+        .bind(server.port)
+        .bind(source.database.as_deref())
+        .bind(&slug)
+        .bind(encrypted)
+        .bind(&now)
+        .bind(&now)
+        .insert_returning_id()
+        .await?
+        .ok_or_else(|| std::io::Error::other("no managed valkey connection id"))?;
+    let privs = privileges(&input, "redis", "", None);
+    tx.query(
+        "insert into database_users (database_connection_id,username,privileges,created_by,created_at,updated_at)
+         values (?,?,?,null,?,?)",
+    )
+    .bind(connection_id)
+    .bind(&slug)
+    .bind(privs)
+    .bind(&now)
+    .bind(&now)
+    .statement()
+    .await?;
+    let connection = stored(tx, &slug)
+        .await?
+        .ok_or_else(|| std::io::Error::other("reserved valkey connection disappeared"))?;
+    seal_instance_intent(
+        tx,
+        &server,
+        &connection,
+        false,
+        instance_id,
+        Some((db_index, &patterns_ref, &allow_ref)),
+        None,
+    )
+    .await
+}
+
+fn clone_valkey_allow(privileges: &str) -> Result<Vec<String>, Answer> {
+    const PUBSUB: [&str; 6] = [
+        "@pubsub",
+        "publish",
+        "spublish",
+        "subscribe",
+        "ssubscribe",
+        "psubscribe",
+    ];
+    let mut raw = Vec::new();
+    for token in privileges.split_whitespace() {
+        if let Some(rule) = token.strip_prefix('+') {
+            raw.push(rule);
+        }
+    }
+    if raw.is_empty()
+        || raw
+            .iter()
+            .any(|rule| PUBSUB.contains(&rule.to_ascii_lowercase().as_str()))
+    {
+        return Err(reject(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "instance.database_clone_unsupported",
+            "The default Instance's Valkey user grants no commands or grants pub/sub; a clone's own user gets no channels.",
+        ));
+    }
+    let mut deduped = Vec::new();
+    for rule in raw {
+        if rule.eq_ignore_ascii_case("flushdb") {
+            continue;
+        }
+        if !deduped.iter().any(|existing: &String| existing == rule) {
+            deduped.push(rule.to_owned());
+        }
+    }
+    Ok(deduped)
 }
 
 async fn native_operation(

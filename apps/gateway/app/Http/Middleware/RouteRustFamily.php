@@ -36,8 +36,10 @@ use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\RequestException;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Route;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Http;
 use LogicException;
+use Symfony\Component\HttpFoundation\File\UploadedFile;
 use Symfony\Component\HttpFoundation\Response;
 
 /** HTTP and MCP enter the same API route after access checks. Only the selected backend may admit a write. */
@@ -63,8 +65,11 @@ final readonly class RouteRustFamily
             'conn:launch:create' => ['conn', 'conn.launch'],
             'conn:launch:cancel' => ['conn', 'conn.launch'],
             'conn:launch:retry' => ['conn', 'conn.launch'],
+            'conn:instance:create' => ['conn', 'instance.create'],
+            'conn:instance:destroy' => ['conn', 'instance.destroy'],
             'conn:operation:cancel' => ['conn', 'conn.operation_cancel'],
             'conn:environment:cleanup' => ['conn', 'conn.gateway_sessions_revoke'],
+            'conn:environment:renew' => ['conn', 'conn.environment_renew'],
             'conn:pairing:create' => ['conn', 'conn.pairing_create'],
             'conn:pairing:revoke' => ['conn', 'conn.pairing_revoke'],
 
@@ -138,11 +143,42 @@ final readonly class RouteRustFamily
         return $socket === '' ? null : ['family' => $family, 'socket' => $socket];
     }
 
+    public static function payloadTooLarge(Request $request): Response
+    {
+        return app(RecordCommandActivity::class)->refuseBody($request, 'gateway.unhandled',
+            'The gateway could not complete the request.', [], 413);
+    }
+
     public function passThrough(Request $request, string $family, string $socket): Response
     {
+        $body = $request->getContent();
+        if (app(ValidateRequestBodySize::class)->exceedsLimit(strlen($body))) {
+            return self::payloadTooLarge($request);
+        }
+        foreach ($request->headers->all('Content-Type') as $type) {
+            if ($type !== null && str_starts_with(strtolower(trim(explode(';', $type, 2)[0])), 'multipart/')) {
+                // PHP can consume the raw POST and leave only an error on the parsed upload.
+                foreach (Arr::flatten($request->files->all()) as $file) {
+                    if ($file instanceof UploadedFile && $file->getError() === UPLOAD_ERR_INI_SIZE) {
+                        return self::payloadTooLarge($request);
+                    }
+                }
+
+                return app(RecordCommandActivity::class)->refuseBody($request, 'validation.failed',
+                    'The request data is invalid.', ['body' => ['The request content type is unsupported.']], 422);
+            }
+        }
+
         RustRecordOutbox::deferUntilResponse();
         $request->attributes->set('orbit.public_passthrough', true);
-        $headers = ['X-Orbit-Ingress-Peer' => $request->server->getString('REMOTE_ADDR')];
+        $headers = [
+            'X-Orbit-Ingress-Peer' => $request->server->getString('REMOTE_ADDR'),
+            'X-Orbit-Ingress-Body-Limit' => (string) max(0, app(ValidateRequestBodySize::class)->limitBytes()),
+        ];
+        $route = $request->route();
+        if ($route instanceof Route && ! in_array(RecordCommandActivity::class, $route->excludedMiddleware(), true)) {
+            $headers['X-Orbit-Ingress-Command'] = $route->getName();
+        }
         foreach (['Accept', 'Content-Type', 'Idempotency-Key', 'X-Orbit-Request-Id', 'X-Orbit-Client', 'X-Orbit-Client-Version'] as $name) {
             if ($request->headers->has($name)) {
                 $headers[$name] = $request->headers->all($name);
@@ -157,6 +193,9 @@ final readonly class RouteRustFamily
                 // Both listeners run on the Gateway. Leave time to finish the Activity and return the response.
                 $headers['X-Orbit-Merge-Deadline-Ms'] = (string) (int) ((microtime(true) + $timeout - 0.25) * 1000);
             }
+            if ($request->routeIs('conn:instance:create', 'conn:instance:destroy', 'conn:environment:renew')) {
+                $headers['X-Orbit-Admission-Deadline-Ms'] = (string) (int) ((microtime(true) + $timeout - 0.25) * 1000);
+            }
             $upstream = Http::withoutRedirecting()->connectTimeout(1)->timeout($timeout)
                 ->setHandler(new CurlHandler(['handle_factory' => new PassThroughCurlFactory($target)]))
                 ->withOptions([
@@ -166,16 +205,23 @@ final readonly class RouteRustFamily
                         $connectionError = $stats->getHandlerErrorData();
                     },
                     'curl' => [CURLOPT_UNIX_SOCKET_PATH => $socket],
-                    'body' => $request->getContent(),
+                    'body' => $body,
                 ])->withHeaders($headers)->send($request->method(), 'http://127.0.0.1'.$target);
         } catch (ConnectionException|RequestException $exception) {
             // These failures occur before the request can reach Rust.
-            $request->attributes->set('orbit.audit_connect_failure', $connectionError === 7
+            $request->attributes->set('orbit.audit_relay_failure', $connectionError === 7
                 || $exception->getPrevious() instanceof ConnectTimeoutException);
             $code = $family.'.gateway_unavailable';
             $request->attributes->set('orbit.error_code', $code);
 
             return ApiErrorResponse::make($request, $code, 'The Gateway could not reach the handler for this family.', [], 503);
+        }
+
+        // A declared oversized body is refused by the Rust kernel before the Conn handler can audit it.
+        if ($upstream->status() === 413 && $upstream->header('X-Orbit-Request-Id') === ''
+            && $request->routeIs('conn:instance:create', 'conn:instance:destroy', 'conn:environment:renew')) {
+            $request->attributes->set('orbit.audit_relay_failure', true);
+            $request->attributes->set('orbit.error_code', 'http.413');
         }
 
         $response = response($upstream->body(), $upstream->status(), array_intersect_key(

@@ -34,6 +34,8 @@ orbit database:server:create beast-valkey --node=beast --driver=redis
 | `--tag=TAG` | `8.4` (`mysql`), `18` (`pgsql`), `8.1` (`redis`) | Image tag: `mysql:<tag>`, `postgres:<tag>`, or `valkey/valkey:<tag>`. |
 | `--port=PORT` | `3306` (`mysql`), `5432` (`pgsql`), `6379` (`redis`) | Port published on the Node's WireGuard address and its LAN address when present. |
 
+In a JSON request to `POST /api/v1/database-servers`, omitting `port` or sending an empty string uses the driver's default port.
+
 Every server creation follows the [create flow](https://github.com/hardimpactdev/orbit/blob/main/docs/cli/database/server-create.mmd). Orbit pulls the image, writes the ACL file (Valkey only), starts the container, and waits up to 60 seconds for Docker's TCP health check. It then verifies the admin login over TCP and recreates MySQL or PostgreSQL containers without the first-start password variable. The stock workflow passes passwords over standard input. The [fresh Valkey development spike](/reference/gateway-engine#fresh-valkey-provisioning-in-the-development-spike) sends its admin credential in sealed executor orders. Plaintext passwords stay out of command arguments, workflow inputs and files on disk.
 
 ### A MySQL server
@@ -186,7 +188,9 @@ Validation refuses the slug `default`, key patterns starting with `*`, `?`, `[`,
 
 ## Add a user
 
-`database:user:create` adds or updates an additional user on a managed MySQL or PostgreSQL connection (for example a read-only reporting login). `database:user:list` lists users created for a connection. Orbit checks the target Node’s stored SSH address, user and host key before it checks the worker’s public key. An incomplete target returns HTTP 503 with `swamp.ssh_target_unavailable`. A missing or invalid worker public key returns HTTP 503 with `swamp.ssh_identity_unavailable`. Both refusals leave the Operation and credential intent counts unchanged.
+`database:user:create` adds or updates an additional user on a managed MySQL or PostgreSQL connection (for example a read-only reporting login). `database:user:list` lists users created for a connection.
+
+Invalid request fields return HTTP 422. For a valid request, an unfinished Database removal on the server returns HTTP 409 with `database.server_in_use` before Orbit checks SSH. Orbit checks the target Node’s stored SSH address, user and host key before it checks the worker’s public key. An incomplete target returns HTTP 503 with `swamp.ssh_target_unavailable`. A missing or invalid worker public key returns HTTP 503 with `swamp.ssh_identity_unavailable`. Both refusals leave the Operation and credential intent counts unchanged.
 
 ```bash
 orbit database:user:create dlf-leden --username=reporting --read-only

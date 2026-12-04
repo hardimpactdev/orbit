@@ -56,19 +56,41 @@ pub(super) async fn capture(
     route: i64,
     node: i64,
 ) -> laravel::Result<Vec<RouteSite>> {
-    let stored = tx
-        .query(
-            "select r.id,r.domain,r.status,r.publication,r.replacement_step,r.node_id,r.cluster_id,
-            r.transition_node_id,r.transition_cluster_id,r.replaces_route_id,r.replaced_by_route_id,
-            coalesce(c.state='active',0) as cluster_active,
-            exists(select 1 from instance_removal_members m where m.route_id=r.id
-                and m.row_deleted_at is null and m.abandoned_at is null) as has_live_removal
-         from routes r left join clusters c on c.id=r.cluster_id where r.id=?",
-        )
-        .bind(route)
-        .select_one_as::<StoredRoute>()
-        .await?
-        .ok_or_else(unsupported)?;
+    capture_state(tx, route, node, false).await
+}
+
+/// Render the prospective private Route while its clone and publication are reserved.
+#[allow(
+    dead_code,
+    reason = "The Conn cluster publication capture consumes this projection"
+)]
+pub(crate) async fn capture_prospective(
+    tx: &mut AnyTransaction<'_>,
+    route: i64,
+    node: i64,
+) -> laravel::Result<Vec<RouteSite>> {
+    let mut sites = capture_state(tx, route, node, true).await?;
+    if !sites.is_empty() {
+        super::catalog_routes::attach_websocket(tx, route, &mut sites).await?;
+    }
+    Ok(sites)
+}
+
+async fn capture_state(
+    tx: &mut AnyTransaction<'_>,
+    route: i64,
+    node: i64,
+    prospective: bool,
+) -> laravel::Result<Vec<RouteSite>> {
+    let mut stored = stored_route(tx, route).await?;
+    if prospective
+        && stored.status == "pending"
+        && stored.publication == "private"
+        && stored.cluster_id.is_some()
+        && stored.node_id.is_none()
+    {
+        stored.status = "active".into();
+    }
     let handover = stored.transition_node_id.is_some()
         || stored.transition_cluster_id.is_some()
         || stored.replaces_route_id.is_some()
@@ -78,14 +100,22 @@ pub(super) async fn capture(
     if handover {
         return Err(unsupported());
     }
-    let topology_change = tx.query(
-        "select id from node_roles where role='router' and cluster_id=?
-         and (status='removing' or (status in ('provisioning','failed') and failed_step is not null)) limit 1",
-    ).bind(stored.cluster_id).scalar::<i64>().await?;
-    if topology_change.is_some() {
-        return Err(unsupported());
-    }
     project(tx, stored, node).await
+}
+
+async fn stored_route(tx: &mut AnyTransaction<'_>, route: i64) -> laravel::Result<StoredRoute> {
+    tx.query(
+        "select r.id,r.domain,r.status,r.publication,r.replacement_step,r.node_id,r.cluster_id,
+            r.transition_node_id,r.transition_cluster_id,r.replaces_route_id,r.replaced_by_route_id,
+            coalesce(c.state='active',0) as cluster_active,
+            exists(select 1 from instance_removal_members m where m.route_id=r.id
+                and m.row_deleted_at is null and m.abandoned_at is null) as has_live_removal
+         from routes r left join clusters c on c.id=r.cluster_id where r.id=?",
+    )
+    .bind(route)
+    .select_one_as::<StoredRoute>()
+    .await?
+    .ok_or_else(unsupported)
 }
 
 async fn project(
@@ -159,6 +189,36 @@ async fn project(
             sites.push(site);
         }
     }
+    if !sites.iter().any(|site| !site.public_listener) {
+        for secondary in super::catalog_router::secondary(tx, route.cluster_id)
+            .await?
+            .into_iter()
+            .filter(|secondary| secondary.node == node)
+        {
+            let alternative = AppRoute {
+                router: Some(Router {
+                    node,
+                    wireguard: Some(secondary.wireguard),
+                }),
+                ..placement
+            };
+            for site in topology::project(&alternative) {
+                if !matches!(site,
+                    Site::Router { node: host, public: false, .. }
+                    | Site::Pool { node: host, .. }
+                    | Site::Unavailable { node: host } if host == node)
+                {
+                    continue;
+                }
+                if let Some(site) = materialize(tx, &route, &targets, None, node, site).await? {
+                    sites.push(site);
+                }
+            }
+            if sites.iter().any(|site| !site.public_listener) {
+                break;
+            }
+        }
+    }
     Ok(sites)
 }
 
@@ -197,6 +257,10 @@ async fn materialize(
                     return Err(unsupported());
                 }
                 site.vite_port = None;
+                site.local_http_upstream = None;
+                site.dev_upstream = None;
+                site.vite_upstream = None;
+                site.asleep_marker = None;
             }
             site
         }

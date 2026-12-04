@@ -9,7 +9,6 @@ use laravel::axum::{
     response::Response,
 };
 use laravel::db::AnyTransaction;
-use orbit_nats::subjects;
 use serde_json::{Value, json};
 
 use crate::activity_http::{
@@ -58,6 +57,9 @@ async fn handle(
     body: Bytes,
 ) -> Response {
     let request_id = request_id(&headers);
+    if let Err((status, body, _)) = crate::public_http::parse_body(&headers, &body) {
+        return respond(status, &request_id, body);
+    }
     let response_id = request_id.clone();
     laravel::task::spawn(async move {
         let answer = match record(control, peer, &selector, &body, &request_id).await {
@@ -350,14 +352,7 @@ async fn cancel_queued_wake(
 }
 
 async fn wake(operation: i64) {
-    let publish = crate::engine::publish(
-        subjects::ENGINE_START.into(),
-        crate::engine::headers(&[(
-            "Nats-Msg-Id",
-            format!("conn-launch-control-{operation}-{}", uuid::Uuid::new_v4()),
-        )]),
-        json!({"operation": operation}).to_string().into_bytes(),
-    );
+    let publish = crate::worker_rpc::BusRequest::LaunchControl { operation }.execute();
     if !tokio::time::timeout(Duration::from_secs(2), publish)
         .await
         .is_ok_and(|result| result.is_ok())

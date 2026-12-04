@@ -25,9 +25,12 @@ done
 test ! -e /etc/orbit/gateway-web
 test ! -e /home/orbit/web
 test ! -e /usr/local/libexec/orbit-gateway-rust
+test ! -e /usr/local/libexec/orbit-gateway-rust-start.php
 test ! -e /usr/local/bin/nats-server
 test ! -e /etc/nats/nats.conf
 
+listener_created=0
+getent passwd orbit-gateway-listener >/dev/null || listener_created=1
 proof=$(mktemp -d /run/orbit-rust-proof.XXXXXXXX)
 chown orbit:orbit "$proof"
 chmod 0700 "$proof"
@@ -37,6 +40,9 @@ cleanup() {
     if declare -F cleanup_project >/dev/null; then cleanup_project; fi
     if declare -F cleanup_project_merge_forge >/dev/null; then cleanup_project_merge_forge; fi
     if declare -F cleanup_held_session >/dev/null; then cleanup_held_session; fi
+    if declare -F cleanup_conn_instance_aliases >/dev/null; then cleanup_conn_instance_aliases; fi
+    if declare -F cleanup_conn_instance_destroy >/dev/null; then cleanup_conn_instance_destroy; fi
+    if declare -F cleanup_conn_environment_renew >/dev/null; then cleanup_conn_environment_renew; fi
     if [[ ${schedule_paused:-0} == 1 ]]; then systemctl kill --kill-whom=all --signal=CONT orbit-gateway-schedule.service || true; fi
     if [[ ${horizon_paused:-0} == 1 ]]; then systemctl kill --kill-whom=all --signal=CONT orbit-gateway-horizon.service || true; fi
     if [[ ${engine_paused:-0} == 1 ]]; then systemctl kill --kill-whom=all --signal=CONT "$engine" || true; fi
@@ -55,8 +61,14 @@ cleanup() {
         rmdir -- "/run/systemd/system/$unit.d" 2>/dev/null || true
     done
     systemctl daemon-reload
+    if [[ $listener_created == 1 ]] && id orbit-gateway-listener >/dev/null 2>&1; then
+        for file in /home/orbit/.orbit/gateway.sqlite{,-wal,-shm}; do
+            [[ ! -e $file ]] || setfacl -x u:orbit-gateway-listener -- "$file"
+        done
+        userdel orbit-gateway-listener
+    fi
     rm -rf -- "$proof" /home/orbit/web /etc/orbit/gateway-web
-    rm -f -- /usr/local/libexec/orbit-gateway-rust /usr/local/bin/nats-server /etc/nats/nats.conf
+    rm -f -- /usr/local/libexec/orbit-gateway-rust /usr/local/libexec/orbit-gateway-rust-start.php /usr/local/bin/nats-server /etc/nats/nats.conf
 }
 trap cleanup EXIT
 trap 'printf "proof failed at line %s\n" "$LINENO" >&2' ERR
@@ -73,7 +85,7 @@ cache_config() {
             export ORBIT_RUST_CONN_OPERATIONS_SOCKET="$1/stock-provider.sock"
         fi
         if [[ "$5" == broadcast-parity ]]; then
-            export ORBIT_ENGINE_KINDS=firewall.allow,firewall.remove
+            export ORBIT_ENGINE_KINDS=firewall.allow,firewall.deny,firewall.remove
         fi
         "$3" artisan config:cache --no-interaction --quiet
         chmod 0600 "$APP_CONFIG_CACHE"
@@ -95,6 +107,10 @@ if [[ $mode == broadcast-parity ]]; then
 fi
 chown orbit:orbit "$proof/credentials"
 chmod 0600 "$proof/credentials"
+# Render a non-default worker and check which account will be admitted by the listener.
+bash "$assets/orbit-gateway-rust-install" "$assets" daemon
+test "$(systemctl show -p User --value "$worker")" = daemon
+grep -Fxq "Environment=ORBIT_RUST_PHP_USER=$(sed -n 's/^User=//p' "$assets/$web")" "/etc/systemd/system/$worker"
 bash "$assets/orbit-gateway-rust-install" "$assets" orbit
 direct_broadcast=false
 if [[ ${1:-} == broadcast-* || ${1:-} == database-query-import ]]; then direct_broadcast=true; fi
@@ -137,7 +153,7 @@ for unit in "$web" "$api" "$worker" "$engine"; do
     dir=/run/systemd/system/$unit.d
     install -d "$dir"
     printf '[Service]\nEnvironment=APP_CONFIG_CACHE=%s/config.php APP_PACKAGES_CACHE=%s/packages.php APP_SERVICES_CACHE=%s/services.php\n' "$proof" "$proof" "$proof" >"$dir/90-orbit-proof.conf"
-    if [[ $mode == broadcast-parity || $mode == broadcast-project || $mode == broadcast-conn-held || $mode == broadcast-project-merge || $mode == broadcast-conn-cleanup || $mode == broadcast-conn-pairing-create || $mode == broadcast-conn-pairing-revoke || $mode == database-query-import ]]; then
+    if [[ $mode == broadcast-parity || $mode == broadcast-project || $mode == broadcast-conn-held || $mode == broadcast-conn-instance-aliases || $mode == broadcast-conn-instance-destroy || $mode == broadcast-conn-environment-renew || $mode == broadcast-project-merge || $mode == broadcast-conn-cleanup || $mode == broadcast-conn-pairing-create || $mode == broadcast-conn-pairing-revoke || $mode == database-query-import ]]; then
         printf 'Environment=ORBIT_TRACE_RECORD_BROADCAST=1\n' >>"$dir/90-orbit-proof.conf"
     fi
     if [[ $mode == broadcast-project-merge && ( $unit == "$web" || $unit == "$worker" ) ]]; then
@@ -146,6 +162,14 @@ for unit in "$web" "$api" "$worker" "$engine"; do
     fi
 done
 printf 'Environment=SPIKE_TRACE_FAMILY_INGRESS=1\nRestartSec=8s\n' >>"/run/systemd/system/$api.d/90-orbit-proof.conf"
+# Exercise the three Conn admissions with just the public socket, database and
+# transactional outbox. PHP, bus credentials and Swamp access belong to the worker.
+case "$mode" in
+    broadcast-conn-instance-aliases|broadcast-conn-instance-destroy|broadcast-conn-environment-renew)
+        cache_config conn
+        printf 'Environment=PATH=/nonexistent\n' >>"/run/systemd/system/$api.d/90-orbit-proof.conf"
+        ;;
+esac
 systemctl daemon-reload
 systemctl start nats-server.service
 proof_started=$(date --iso-8601=seconds)
@@ -191,11 +215,21 @@ wait_web() {
 wait_web
 systemctl is-active --quiet "$api"
 systemctl is-active --quiet "$worker"
+"$root/apps/gateway-rust/swamp/service-packaging/check-listener"
 if [[ $mode == broadcast-parity || $mode == broadcast-project || $mode == broadcast-project-merge || $mode == broadcast-conn-cleanup || $mode == broadcast-conn-pairing-create || $mode == broadcast-conn-pairing-revoke ]]; then
     source "$root/apps/gateway-rust/swamp/broadcast-parity/pair"
     exit
 elif [[ ${1:-} == broadcast-conn-held ]]; then
     source "$root/apps/gateway-rust/swamp/conn/session_hold/paired"
+    exit
+elif [[ ${1:-} == broadcast-conn-instance-aliases ]]; then
+    source "$root/apps/gateway-rust/swamp/conn/instance_aliases/paired"
+    exit
+elif [[ ${1:-} == broadcast-conn-instance-destroy ]]; then
+    source "$root/apps/gateway-rust/swamp/conn/instance_destroy/paired"
+    exit
+elif [[ ${1:-} == broadcast-conn-environment-renew ]]; then
+    source "$root/apps/gateway-rust/swamp/conn/environment_renew/paired"
     exit
 elif [[ ${1:-} == broadcast-recovery ]]; then
     source "$root/apps/gateway-rust/swamp/broadcast-parity/recovery"
@@ -208,8 +242,6 @@ if [[ ${1:-} == database-query-import ]]; then
     exit
 fi
 socket=/run/orbit-gateway-rust/http.sock
-test "$(stat -c '%a:%U' "${socket%/*}")" = 700:orbit
-test "$(stat -c '%a:%U' "$socket")" = 600:orbit
 if runuser -u nobody -- curl --max-time 2 --silent --unix-socket "$socket" http://localhost/; then
     echo 'unauthorized local account reached the listener' >&2
     exit 1
@@ -235,7 +267,6 @@ for ((attempt=0; attempt<30; attempt++)); do
     if ! kill -0 "$old_pid" 2>/dev/null; then break; fi
     sleep 0.1
 done
-test -S "$socket"
 expect_status 503 '/api/v1/firewall-rules'
 test "$(field error code)" = firewall.gateway_unavailable
 for ((attempt=0; attempt<100; attempt++)); do

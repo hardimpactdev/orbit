@@ -94,10 +94,23 @@ async fn public(
     body: Bytes,
     id: String,
 ) -> Response {
-    let input = PublicInput::from_http(&headers, &uri, body);
     let method = match command {
         ServerCommand::Close => laravel::axum::http::Method::PATCH,
         ServerCommand::Destroy => laravel::axum::http::Method::DELETE,
+    };
+    let input = match PublicInput::from_http(&headers, &uri, body) {
+        Ok(input) => input,
+        Err(answer) => {
+            return CommandAudit::refuse_unparsed(
+                command.command(),
+                &id,
+                peer,
+                &method,
+                &uri,
+                answer,
+            )
+            .await;
+        }
     };
     let audit =
         match CommandAudit::start_for(command.command(), &id, peer, &method, &uri, &input.fields)
@@ -169,6 +182,27 @@ async fn prepare(
     } else {
         None
     };
+    if matches!(command, ServerCommand::Close) {
+        let fields = match super::create::object(body, &["require_password"]) {
+            Ok(fields) => fields,
+            Err(error) => return Ok(invalid("body", error)),
+        };
+        if fields
+            .get("require_password")
+            .is_none_or(super::validation::required_value_missing)
+        {
+            return Ok(invalid(
+                "require_password",
+                "The require password field is required.",
+            ));
+        }
+        if fields.get("require_password") != Some(&Value::Bool(true)) {
+            return Ok(invalid(
+                "require_password",
+                "The require_password field must be true.",
+            ));
+        }
+    }
     let target = gateway_db()?
         .query("select id from database_servers where slug=?")
         .bind(&slug)
@@ -182,33 +216,10 @@ async fn prepare(
             slug,
             server: target,
         },
-        ServerCommand::Close => {
-            let fields = match super::create::object(body, &["require_password"]) {
-                Ok(fields) => fields,
-                Err(error) => return Ok(invalid("body", error)),
-            };
-            let field = fields.get("require_password");
-            if field.is_none_or(|value| {
-                value.is_null()
-                    || value.as_str().is_some_and(|text| text.trim().is_empty())
-                    || value.as_array().is_some_and(Vec::is_empty)
-            }) {
-                return Ok(invalid(
-                    "require_password",
-                    "The require password field is required.",
-                ));
-            }
-            if field != Some(&Value::Bool(true)) {
-                return Ok(invalid(
-                    "require_password",
-                    "The require_password field must be true.",
-                ));
-            }
-            Operation::ServerClose {
-                slug,
-                server: target,
-            }
-        }
+        ServerCommand::Close => Operation::ServerClose {
+            slug,
+            server: target,
+        },
     };
     Ok(credential_admission::send(&Request {
         request_id: id.to_owned(),

@@ -152,6 +152,27 @@ it('captures base from recorded state, redacts its verifier and dispatches copie
     Process::assertNothingRan();
 });
 
+it('carries the pinned proof executor through a base converge of an agent-only Node', function (): void {
+    ftruncate($this->manifest, 0);
+    rewind($this->manifest);
+    fwrite($this->manifest, json_encode(['commit' => str_repeat('a', 40), 'version' => '0.56.0', 'artifacts' => [
+        'linux-x86_64' => ['sha256' => str_repeat('b', 64), 'url' => 'https://artifacts.example/agent'],
+        'executor-linux-x86_64' => ['sha256' => str_repeat('c', 64), 'url' => 'https://artifacts.example/executor'],
+    ]], JSON_THROW_ON_ERROR));
+    config(['orbit.executor.public_keys' => [base64_encode(str_repeat('k', 32))]]);
+    $this->node->roles()->create(['role' => RoleName::Agent, 'status' => 'active']);
+
+    $this->postJson($this->url, ['base' => true, 'full' => true])->assertAccepted();
+
+    $intent = Operation::query()->sole()->input['_converge']['intent'];
+    expect($intent['executor'])->toMatchArray([
+        'skip' => null,
+        'sha256' => str_repeat('c', 64),
+        'node' => $this->node->id."\n",
+        'enabled' => "firewall\nproof\n",
+    ])->and($intent['roles'])->toBe([])->and($intent['network'])->toBeNull();
+});
+
 it('captures no CLI plan or release dependency for a Node without a CI caller', function (?RoleName $role): void {
     if ($role !== null) {
         $this->node->roles()->create(['role' => $role, 'status' => 'active']);

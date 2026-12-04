@@ -74,7 +74,6 @@ PY
 )
 export SPIKE_NATS_URL="nats://127.0.0.1:$nats_port" SPIKE_NATIVE_DB="$dir/native.sqlite"
 export ORBIT_RUST_ENGINE_SOCKET="$dir/worker.sock" ORBIT_RUST_SOCKET="$dir/listener.sock"
-export SPIKE_NATS_SEED_FILE="$dir/nats.seed"
 php -r '
 require $argv[1]."/vendor/autoload.php";
 $class = \App\Infrastructure\Engine\NatsCredentials::class;
@@ -98,9 +97,10 @@ else:
     raise SystemExit("Disposable bus did not start")
 PY
 cd "$gateway"
-"$proof/orbit-gateway" engine:worker >"$dir/worker.log" 2>&1 &
+SPIKE_NATS_SEED_FILE="$dir/nats.seed" "$proof/orbit-gateway" engine:worker >"$dir/worker.log" 2>&1 &
 pids+=("$!")
-env -u APP_KEY -u APP_PREVIOUS_KEYS ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" \
+env -u APP_KEY -u APP_PREVIOUS_KEYS -u ORBIT_EXECUTOR_SIGNING_KEY -u SPIKE_NATS_SEED_FILE -u ORBIT_NATS_SEED \
+    ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" \
     "$proof/orbit-gateway" serve >"$dir/listener.log" 2>&1 &
 pids+=("$!")
 listener_pid=$!

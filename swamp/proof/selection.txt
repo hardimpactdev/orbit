@@ -28,6 +28,8 @@ spikes/**                                        skip
 # Standalone proof prerequisites are listed in apps/gateway-rust/swamp/README.md.
 apps/gateway-rust/**                              skip
 apps/gateway-rust/src/**                          none: no fleet command case mapped; Rust tests still run
+# firewall:deny runs the paired PHP/Rust Reverb proof.
+apps/gateway-rust/swamp/broadcast-parity/**        firewall:deny
 apps/gateway-rust/src/firewall*.rs                firewall:allow firewall:deny firewall:list firewall:remove
 apps/gateway-rust/src/route*.rs                   route:create route:update route:destroy
 apps/gateway-rust/src/families/core_ops/route*.rs   route:create route:update route:destroy
@@ -55,6 +57,7 @@ swamp/workflows/workflow-operation-firewall-direct.yaml    firewall:allow firewa
 swamp/extensions/behaviors/operations/firewall/**          firewall:allow firewall:deny firewall:remove
 swamp/ansible/tasks/firewall*.yml                          firewall:allow firewall:deny firewall:remove
 swamp/proof/firewall/allow.cases.yaml                      firewall:allow
+swamp/proof/firewall/deny.cases.yaml                       firewall:deny
 swamp/proof/firewall/list.cases.yaml                       firewall:list
 # The Gateway and CLI code of the firewall commands. The cases of the other commands read firewall:list (`record`).
 apps/cli/app/Commands/Firewall/**                          firewall:allow firewall:deny firewall:list firewall:remove

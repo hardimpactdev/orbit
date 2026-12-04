@@ -23,7 +23,7 @@ use std::net::SocketAddr;
 
 use laravel::axum::body::Bytes;
 use laravel::axum::extract::{ConnectInfo, FromRequest, Path, Request};
-use laravel::axum::http::{HeaderMap, HeaderValue, StatusCode};
+use laravel::axum::http::{HeaderMap, StatusCode};
 use laravel::axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 
@@ -202,21 +202,12 @@ async fn http_command(
     let uri = request.uri().clone();
     let bytes = match Bytes::from_request(request, &()).await {
         Ok(bytes) => bytes,
-        Err(error) => {
-            let mut response = error.into_response();
-            if let Err(error) = audit
-                .finish(None, response.status().as_u16(), &Value::Null)
-                .await
-            {
-                tracing::error!(%error, "Activity completion failed");
-            }
-            if let Ok(value) = HeaderValue::from_str(&request_id) {
-                response.headers_mut().insert("x-orbit-request-id", value);
-            }
-            return response;
-        }
+        Err(error) => return audit.refuse_extraction(&request_id, error).await,
     };
-    let input = PublicInput::from_http(&headers, &uri, bytes);
+    let input = match PublicInput::from_http(&headers, &uri, bytes) {
+        Ok(input) => input,
+        Err(answer) => return audit.refuse_input(&request_id, answer).await,
+    };
     audit.record_input(&input.fields);
     let key = IdempotencyKey::from_http(&headers, input.fields);
     let (status, body) = match kind {
@@ -677,6 +668,17 @@ pub fn now() -> String {
         .to_string()
 }
 
+/// Reserve SQLite's writer before reading role and rule state. A deferred read
+/// snapshot cannot be promoted if a separate Gateway process commits meanwhile.
+pub(super) async fn admission_transaction() -> laravel::Result<laravel::db::AnyTransaction<'static>>
+{
+    let mut tx = gateway_db()?.begin().await?;
+    tx.query("update operations set sequence = sequence where 0")
+        .statement()
+        .await?;
+    Ok(tx)
+}
+
 /// StoreFirewallRuleAction::execute for allow and deny, in one transaction under the process's writer: the Linux check, deny's protected-port refusal,
 /// allow's protected-access skip, the rule identity, the rule saved as `provisioning`, the Operation with its bound run and step.
 pub async fn store_rule(
@@ -692,8 +694,7 @@ pub async fn store_rule(
     // The route is a Node read outside the transaction (EngineKinds::routes); the run is recorded only on the engine path.
     let routed = node.platform != "linux" || engine::routed(node.id, kind.name()).await?;
     let _writer = WRITER.lock().await;
-    let db = gateway_db()?;
-    let mut tx = db.begin().await?;
+    let mut tx = admission_transaction().await?;
     if node.platform != "linux" {
         tx.rollback().await?;
         return Ok((
@@ -997,6 +998,53 @@ pub async fn operation_data(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn admission_reserves_the_writer_before_reading_firewall_state() -> laravel::Result<()> {
+        use laravel::db::sqlx::{self, Connection, sqlite::SqliteConnection};
+
+        let file = tempfile::NamedTempFile::new()?;
+        let url = format!("sqlite://{}", file.path().display());
+        let mut other = SqliteConnection::connect(&url).await?;
+        sqlx::query("pragma journal_mode=wal")
+            .execute(&mut other)
+            .await?;
+        sqlx::query("pragma busy_timeout=0")
+            .execute(&mut other)
+            .await?;
+        sqlx::query("create table operations (sequence integer)")
+            .execute(&mut other)
+            .await?;
+        let app = laravel::Application::configure()
+            .replace_env(laravel::config::Env::default())
+            .with_config(move |config, _| {
+                config.database.add_connection(
+                    "gateway",
+                    laravel::config::database::ConnectionConfig::new(url),
+                );
+            })
+            .create();
+        app.scope(async || {
+            let tx = admission_transaction().await?;
+            let concurrent = sqlx::query("insert into operations values (1)")
+                .execute(&mut other)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                concurrent
+                    .as_database_error()
+                    .and_then(|e| e.code())
+                    .as_deref(),
+                Some("5")
+            );
+            tx.rollback().await?;
+            sqlx::query("insert into operations values (1)")
+                .execute(&mut other)
+                .await?;
+            Ok(())
+        })
+        .await
+    }
 
     #[test]
     fn ports_and_sources_normalize_as_php() {

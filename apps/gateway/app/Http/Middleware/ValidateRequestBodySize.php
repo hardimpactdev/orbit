@@ -9,7 +9,10 @@ use Closure;
 use Illuminate\Container\Attributes\Tag;
 use Illuminate\Http\Middleware\ValidatePostSize;
 use Illuminate\Http\Request;
+use Illuminate\Routing\Route;
+use Illuminate\Routing\Router;
 use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 
 /** MCP envelopes and contributed exact bodies ({@see ExactRequestBody}) enforce their own bounded limits after authorization. */
 final class ValidateRequestBodySize extends ValidatePostSize
@@ -30,12 +33,38 @@ final class ValidateRequestBodySize extends ValidatePostSize
         if (self::keepsExactBody($request)) {
             return $next($request);
         }
+        // Laravel checks Content-Length before route middleware can start an Activity.
+        if ($this->exceedsLimit((int) $request->server('CONTENT_LENGTH')) && $request->is('api/*')) {
+            try {
+                $route = app(Router::class)->getRoutes()->match($request);
+            } catch (HttpExceptionInterface) {
+                $route = null;
+            }
+            if ($route instanceof Route) {
+                $request->setRouteResolver(static fn (): Route => $route);
+                if (RouteRustFamily::publicBackend($request) !== null) {
+                    return RouteRustFamily::payloadTooLarge($request);
+                }
+            }
+        }
         $response = parent::handle($request, $next);
         if (! $response instanceof Response) {
             throw new \LogicException('HTTP middleware must return a response.');
         }
 
         return $response;
+    }
+
+    public function limitBytes(): int
+    {
+        return $this->getPostMaxSize();
+    }
+
+    public function exceedsLimit(int $bytes): bool
+    {
+        $limit = $this->limitBytes();
+
+        return $limit > 0 && $bytes > $limit;
     }
 
     /**

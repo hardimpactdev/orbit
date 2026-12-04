@@ -36,12 +36,12 @@ pub async fn project(
 }
 
 // A composed Router pool uses the local checkout as its Unix upstream.
-pub(super) enum WorkloadSite {
+pub(crate) enum WorkloadSite {
     Instance,
     RouterPool,
 }
 
-pub(super) async fn placed(
+pub(crate) async fn placed(
     tx: &mut AnyTransaction<'_>,
     route: i64,
     instance: i64,
@@ -55,17 +55,19 @@ pub(super) async fn placed(
         .bind(instance)
         .select_as::<AppRole>()
         .await?;
-    match role.as_slice() {
-        [role] if role.role == "app-prod" => production(tx, route, instance).await,
-        [role] if role.role == "app-dev" => {
-            if matches!(site, WorkloadSite::Instance)
-                && let Some(site) = super::container_site::placed(tx, route, instance).await?
-            {
-                return Ok(Some(site));
-            }
-            checkout(tx, route, instance, false).await
-        }
-        _ => Ok(None),
+    let [role] = role.as_slice() else {
+        return Ok(None);
+    };
+    let development = role.role == "app-dev";
+    if matches!(site, WorkloadSite::Instance)
+        && let Some(site) = super::container_site::placed(tx, route, instance, development).await?
+    {
+        return Ok(Some(site));
+    }
+    if development {
+        checkout(tx, route, instance, false).await
+    } else {
+        production(tx, route, instance).await
     }
 }
 
