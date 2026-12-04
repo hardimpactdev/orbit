@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import pwd
+import re
 import runpy
 import select
 import shutil
@@ -49,6 +50,88 @@ def node_operation(args):
 
 class FleetError(Exception):
     pass
+
+
+# A failed command's output, as a FleetError keeps it: bounded for receipts, Activity and the 1 KB verdict line, with the cause first.
+# For `ansible-playbook` that is the failing task, its host and its error, ahead of the recap; other output keeps its last OUTPUT_LIMIT
+# characters. prepare() runs this module in a subprocess whose stderr is the inner FleetError: it keeps that message's head, up to
+# WRAPPED_LIMIT, which holds an inner `what` and OUTPUT_LIMIT. The runner's MESSAGE_LIMIT (800) holds the outer message in turn.
+OUTPUT_LIMIT = 600
+WRAPPED_LIMIT = 740
+TASK_LIMIT = 120
+ERROR_LIMIT = 300
+SECRET_NAME = r'[A-Za-z0-9_.-]*(?:token|secret|passw(?:or)?d|pass|key|credential|auth|cookie|session)[A-Za-z0-9_.-]*'
+SECRET_PATTERNS = (
+    (re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)', re.S), '[redacted key]'),
+    (re.compile(r'(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}'), r'\1 [redacted]'),
+    (re.compile(r'(?i)(["\']?' + SECRET_NAME + r'["\']?\s*[=:]\s*)("[^"]*"|\'[^\']*\'|[^\s,}\]]+)'), r'\1[redacted]'),
+    (re.compile(r'\b(?:gh[pousr]|github_pat|sk|xox[abp])_[A-Za-z0-9_]{16,}'), '[redacted]'),
+)
+ENVIRONMENT_LINE = re.compile(r'(?m)^\s*(?:export\s+)?[A-Z][A-Z0-9_]*=')
+
+
+def redact(text):
+    """Ansible output can carry environments and vars. Drop a message that looks like an environment (three or more `NAME=` lines),
+    and mask values whose name says secret, private keys, bearer tokens and token-shaped strings."""
+    if len(ENVIRONMENT_LINE.findall(text)) >= 3:
+        return '[dropped: looks like an environment]'
+    for pattern, replacement in SECRET_PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def clip(text, limit):
+    text = ' '.join(text.split())
+    return text if len(text) <= limit else text[:limit - 1] + '…'
+
+
+def ansible_failure(output):
+    """The first task failure in `ansible-playbook` output, as `TASK [...]: fatal: [host]: FAILED! => msg; recap: host ...`, or None.
+    Failures that Ansible ignores (`...ignoring`) are skipped. The error is the result's `msg` (or stderr, then the raw text) when it is JSON."""
+    lines = output.splitlines()
+    task = None
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith('TASK ['):
+            task = stripped.rstrip('*').strip()
+            continue
+        if not stripped.startswith(('fatal:', 'failed:')):
+            continue
+        following = next((later.strip() for later in lines[index + 1:] if later.strip()), '')
+        if following == '...ignoring':
+            continue
+        head, _, body = stripped.partition('=>')
+        host = re.search(r'\[([^\]]+)\]', head)
+        error = body.strip()
+        if error.startswith('{'):
+            # Multi-line results (ANSIBLE_STDOUT_CALLBACK=yaml or -v) continue on the next lines; one JSON line is the default.
+            try:
+                result = json.loads(error)
+            except ValueError:
+                result = None
+            if isinstance(result, dict):
+                error = next((str(result[key]) for key in ('msg', 'module_stderr', 'stderr', 'reason') if result.get(key)), error)
+                if 'rc' in result:
+                    error = f'rc {result["rc"]}, {error}'
+        parts = [clip(task or 'TASK [unknown]', TASK_LIMIT), clip(head.strip() + ' ' + redact(error), ERROR_LIMIT)]
+        recap = next((later.strip() for later in lines[index:] if host and later.strip().startswith(host.group(1) + ' ') and 'ok=' in later), None)
+        if recap:
+            parts.append('recap: ' + clip(recap, OUTPUT_LIMIT - TASK_LIMIT - ERROR_LIMIT - 20))
+        return '; '.join(parts)
+    return None
+
+
+def failure_output(done, wrapped=False):
+    """What a failed command said, bounded: an Ansible task failure first when there is one (from stdout or stderr, since warnings
+    on stderr must not hide the play on stdout), else the end of stderr, or of stdout, redacted. `wrapped` output is another FleetError's
+    message, whose head names the cause: it keeps that head."""
+    text = (done.stderr or done.stdout or '').strip()
+    if wrapped:
+        return clip(redact(text), WRAPPED_LIMIT)
+    found = ansible_failure((done.stdout or '') + '\n' + (done.stderr or ''))
+    if found:
+        return found[:OUTPUT_LIMIT]
+    return redact(text)[-OUTPUT_LIMIT:]
 
 
 # The agent the nested Nodes run, executor included (docs/cli/proof/proof.mdx#the-agent-under-test). The nested Gateway gives its Nodes
@@ -367,13 +450,13 @@ class Fleet:
             raise FleetError(f'{node}: the tested CLI cannot add the profile {PROFILE}: exit {added.returncode}, {(added.stderr or added.stdout).strip()[-200:]}')
 
     @staticmethod
-    def must(argv, what, timeout=120):
+    def must(argv, what, timeout=120, wrapped=False):
         try:
             done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired as error:
             raise FleetError(f'{what}: timed out after {timeout} seconds') from error
         if done.returncode != 0:
-            raise FleetError(f'{what}: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-200:]}')
+            raise FleetError(f'{what}: exit {done.returncode}, {failure_output(done, wrapped)}')
         return done
 
     def cli_background(self, args):
@@ -546,7 +629,7 @@ def prepare_observers():
 def prepare():
     # One subprocess gives controller bootstrap, downloads and report readiness a single hard deadline.
     done = Fleet.must(['timeout', '330', sys.executable, str(Path(__file__).resolve())],
-                      'cannot prepare the proof fleet', timeout=340)
+                      'cannot prepare the proof fleet', timeout=340, wrapped=True)
     try:
         prepared = json.loads(done.stdout)
         fleet = Fleet(prepared['nodes'])
@@ -555,7 +638,7 @@ def prepare():
         return fleet
     except (ValueError, TypeError, KeyError) as error:
         # Stray text comes before the fleet's line, so the start of the output names it.
-        raise FleetError('cannot prepare the proof fleet: its output is not the fleet: ' + done.stdout.strip()[:200]) from error
+        raise FleetError('cannot prepare the proof fleet: its output is not the fleet: ' + redact(done.stdout.strip())[:OUTPUT_LIMIT]) from error
 
 
 def from_environment():

@@ -22,6 +22,8 @@ import steps
 
 BATCHES = Path(__file__).resolve().parents[1] / 'batches.yaml'
 LINE_LIMIT = 1000
+# A failure message's head, which holds its cause (fleet.failure_output puts an Ansible task failure first).
+MESSAGE_LIMIT = 800
 CALL_LIMIT = 3   # the failed CLI calls a verdict keeps, the first ones
 
 
@@ -199,7 +201,7 @@ def execute(case, fleet, spec, evidence, negative=False):
 def verdict_line(result):
     """One JSON line of at most 1 KB: long failure messages are cut and the failures that do not fit are counted. The failed CLI calls
     are kept before the messages: their exit code, error code and stderr name a cause that no message does."""
-    failed = [message[:200] for message in result.get('failed', [])]
+    failed = [message[:MESSAGE_LIMIT] for message in result.get('failed', [])]
     calls = result.get('calls', [])
     for kept in range(len(calls), -1, -1):
         for shown in range(len(failed), -1, -1):
@@ -416,7 +418,7 @@ def command_setup(args):
         failures.append(str(error))
     except Exception as error:
         failures.append(f'{type(error).__name__}: {error}')
-    print(json.dumps({'batch': args.batch, 'setup': 'failed' if failures else 'ok', 'secs': round(time.time() - started, 1), 'failed': [message[:200] for message in failures][:3]}))
+    print(json.dumps({'batch': args.batch, 'setup': 'failed' if failures else 'ok', 'secs': round(time.time() - started, 1), 'failed': [message[:MESSAGE_LIMIT] for message in failures][:3]}))
     if mark is not None:
         print(json.dumps({'batch': args.batch, 'fingerprint': mark}))
     if agent is not None:
