@@ -11,6 +11,7 @@ use App\Infrastructure\Executor\ExecutorWaitResult;
 use App\Domain\Engine\NodeBusAccess;
 use App\Domain\Engine\NodeReadBus;
 use App\Domain\Nodes\NodeExecutorInput;
+use App\Domain\Nodes\RoleName;
 use App\Infrastructure\AgentCommands\AgentDelivery;
 use App\Models\Instance;
 use App\Models\Node;
@@ -71,7 +72,9 @@ function proofKey(string $secretPath, string $envPath): array
 }
 
 /**
- * Plan the pinned executor for each named nested Linux Node (`{role: node id}`) without a machine bus.
+ * Plan the pinned executor for each named nested Linux Node (`{role: node id}`) as the converge plans it (NodeExecutorInput::for): the
+ * Gateway's pinned keys and the proof key, and the machine bus with its guard when the Gateway runs the engine. Without the bus a Node
+ * could not take an engine order: the engine's firewall writes would wait out their step budget on a report the bus forgets later.
  *
  * @return array{nodes: array<string, array<string, mixed>>}
  */
@@ -79,15 +82,18 @@ function proofInstall(string $secretPath, array $input): array
 {
     proofSecret($secretPath);
     $public = base64_encode(sodium_crypto_sign_publickey_from_secretkey(secret($secretPath)));
+    $pinned = config('orbit.executor.public_keys');
+    $keys = array_values(array_unique([...(is_array($pinned) ? array_filter($pinned, is_string(...)) : []), $public]));
     $delivery = app(AgentDelivery::class);
     $nodes = [];
     foreach ((array) ($input['nodes'] ?? []) as $role => $id) {
         $node = Node::query()->findOrFail((int) $id);
         $roles = array_values($node->roles()->get()->map(static fn (NodeRole $assignment) => $assignment->role)->all());
         $intent = NodeExecutorInput::intent((string) $node->id, $node->user, 'executor-'.AgentDelivery::key($node), $roles,
-            $delivery->artifacts(), [$public], $delivery->version());
-        $nodes[(string) $role] = [...$intent, 'bus_url' => null, 'bus_path' => NodeBusAccess::Path,
-            'bus_guard' => null, 'bus_guard_path' => NodeBusAccess::GuardPath];
+            $delivery->artifacts(), $keys, $delivery->version());
+        $guard = NodeBusAccess::guard(in_array(RoleName::Gateway, $roles, true) ? $node->user : null);
+        $nodes[(string) $role] = [...$intent, 'unit' => NodeExecutorInput::unit($guard !== null),
+            'bus_url' => NodeBusAccess::url(), 'bus_path' => NodeBusAccess::Path, 'bus_guard' => $guard, 'bus_guard_path' => NodeBusAccess::GuardPath];
     }
 
     return ['nodes' => $nodes];

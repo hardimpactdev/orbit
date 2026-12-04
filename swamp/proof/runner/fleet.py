@@ -192,8 +192,8 @@ def place_delivery(manifest, folder, guests):
 
 
 def executor_intents(node_ids):
-    """The executor install of each Node as the nested Gateway's converge plans it (NodeExecutorInput), keyed by the proof key's public
-    half: null for a Node whose roles enable no family."""
+    """The executor install of each Node as the nested Gateway's converge plans it (NodeExecutorInput): its keys plus the proof key's
+    public half, and the machine bus, so engine orders reach the Node."""
     command = ['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'runuser', '-u', 'orbit', '--', 'env', 'HOME=' + NODE_HOME,
                'ORBIT_HOME=' + NODE_HOME + '/.orbit', 'php', NODE_CHECKOUT + '/tools/swamp-proof-guest/executor-order.php']
     try:
