@@ -36,12 +36,12 @@ pub async fn project(
 }
 
 // A composed Router pool uses the local checkout as its Unix upstream.
-pub(super) enum WorkloadSite {
+pub(crate) enum WorkloadSite {
     Instance,
     RouterPool,
 }
 
-pub(super) async fn placed(
+pub(crate) async fn placed(
     tx: &mut AnyTransaction<'_>,
     route: i64,
     instance: i64,

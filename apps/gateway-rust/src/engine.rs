@@ -341,6 +341,13 @@ pub(crate) fn check_signer(expected: &str) -> laravel::Result<()> {
     Ok(())
 }
 
+pub(crate) fn seal_recipient() -> laravel::Result<String> {
+    use base64::Engine as _;
+    let key = signing_key()?;
+    let x25519 = key.verifying_key().to_montgomery();
+    Ok(base64::engine::general_purpose::STANDARD.encode(x25519.as_bytes()))
+}
+
 pub(crate) fn node_id(node: i64) -> laravel::Result<NodeId> {
     node.to_string().parse().map_err(fail)
 }

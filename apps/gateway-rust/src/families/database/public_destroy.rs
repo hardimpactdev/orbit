@@ -250,7 +250,12 @@ async fn managed_plan(
     if let Err(answer) = firewall_swamp::plan(tx, false, host.node, &mut ssh).await? {
         return Ok(Err(answer));
     }
-    let databases = match database_names(target, &host.driver) {
+    let databases = match database_names(
+        target.database.as_deref(),
+        target.test_database.as_deref(),
+        target.test_processes,
+        &host.driver,
+    ) {
         Ok(names) => names,
         Err(answer) => return Ok(Err(answer)),
     };
@@ -292,12 +297,17 @@ async fn managed_plan(
     }))
 }
 
-fn database_names(target: &Connection, driver: &str) -> Result<Vec<String>, Answer> {
+fn database_names(
+    database: Option<&str>,
+    test_database: Option<&str>,
+    test_processes: Option<i64>,
+    driver: &str,
+) -> Result<Vec<String>, Answer> {
     if driver == "redis" {
         return Ok(Vec::new());
     }
-    let mut names: Vec<_> = target.database.iter().cloned().collect();
-    if let Some(prefix) = &target.test_database {
+    let mut names: Vec<_> = database.map(str::to_owned).into_iter().collect();
+    if let Some(prefix) = test_database {
         let lower = prefix.to_ascii_lowercase();
         if lower.starts_with("template")
             || [
@@ -313,10 +323,10 @@ fn database_names(target: &Connection, driver: &str) -> Result<Vec<String>, Answ
         {
             return Err(system_database_error());
         }
-        if !names.contains(prefix) {
-            names.push(prefix.clone());
+        if !names.iter().any(|name| name == prefix) {
+            names.push(prefix.to_owned());
         }
-        if let Some(count) = target.test_processes {
+        if let Some(count) = test_processes {
             if !(1..=32).contains(&count) {
                 return Err(reject(
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -436,4 +446,305 @@ pub(super) async fn dependency_guard(
         )));
     }
     Ok(None)
+}
+
+/// Mirror `PrepareOwnedDatabaseDestructionAction::snapshot` + `DropOwnedDatabasesAction::snapshot`
+/// for a single container Instance removal.
+pub(crate) async fn snapshot_owned(
+    tx: &mut AnyTransaction<'_>,
+    instance_id: i64,
+    node_id: i64,
+    checkout_path: &str,
+) -> laravel::Result<Result<Value, Answer>> {
+    #[derive(laravel::db::FromRow)]
+    struct OwnedConn {
+        id: i64,
+        driver: String,
+        node_id: Option<i64>,
+        database_server_id: Option<i64>,
+        database: Option<String>,
+        path: Option<String>,
+        username: Option<String>,
+        test_database: Option<String>,
+        test_processes: Option<i64>,
+    }
+
+    let connections = tx
+        .query(
+            "select id,driver,node_id,database_server_id,\"database\",path,username,test_database,test_processes
+             from database_connections where owner_instance_id=? order by id",
+        )
+        .bind(instance_id)
+        .select_as::<OwnedConn>()
+        .await?;
+    if connections.len() > 1000 {
+        return Ok(Err(reject(
+            StatusCode::CONFLICT,
+            "database.removal_conflict",
+            "The owned database set exceeds the native bound.",
+        )));
+    }
+
+    struct ServerGroup {
+        server_id: i64,
+        host: Host,
+        names: Vec<String>,
+        users: Vec<String>,
+        owners: Map<String, Value>,
+    }
+
+    let conn_ids: Vec<i64> = connections.iter().map(|c| c.id).collect();
+    let conn_ids_json = serde_json::to_string(&conn_ids)?;
+    let mut groups: Vec<ServerGroup> = Vec::new();
+    let mut sqlite: Vec<Value> = Vec::new();
+
+    for conn in &connections {
+        let attached_outside = tx
+            .query(
+                "select 1 from database_connection_targets where database_connection_id=? and instance_id<>? limit 1",
+            )
+            .bind(conn.id)
+            .bind(instance_id)
+            .scalar::<i64>()
+            .await?
+            .is_some();
+        if attached_outside {
+            return Ok(Err(reject(
+                StatusCode::CONFLICT,
+                "database.connection_attached",
+                "Detach the connection before removal.",
+            )));
+        }
+
+        if let Some(server_id) = conn.database_server_id {
+            if tx
+                .query(
+                    "select id from operations where kind in ('database.create','database.destroy','database.import')
+                     and lock_key=? and json_extract(state,'$.engine.owner')='rust'
+                     and (status in ('queued','running','waiting') or json_extract(state,'$.engine.hold_resource')=1) limit 1",
+                )
+                .bind(format!("database_server:{server_id}"))
+                .scalar::<i64>()
+                .await?
+                .is_some()
+            {
+                return Ok(Err(reject(
+                    StatusCode::CONFLICT,
+                    "operation.target_busy",
+                    "Another Operation owns this target.",
+                )));
+            }
+            if tx
+                .query(
+                    "select id from operations where target_type='database_server' and target_id=?
+                     and kind in ('database.create','database_user.create')
+                     and status not in ('succeeded','failed','cancelled','interrupted') limit 1",
+                )
+                .bind(server_id)
+                .scalar::<i64>()
+                .await?
+                .is_some()
+            {
+                return Ok(Err(reject(
+                    StatusCode::CONFLICT,
+                    "database.server_in_use",
+                    "Database creation is unfinished on this server.",
+                )));
+            }
+            if tx
+                .query(
+                    "select id from operations where kind='database.create' and target_type='database_server' and target_id=?
+                     and status='failed' and error_code='database.name_conflict' and json_extract(state,'$.engine.owner')='rust'
+                     and json_extract(input,'$.connection_id')=? limit 1",
+                )
+                .bind(server_id)
+                .bind(conn.id)
+                .scalar::<i64>()
+                .await?
+                .is_some()
+            {
+                return Ok(Err(reject(
+                    StatusCode::CONFLICT,
+                    "database.ownership_unproven",
+                    "The Database connection has no exclusive recorded owner.",
+                )));
+            }
+
+            let group_idx = if let Some(idx) = groups.iter().position(|g| g.server_id == server_id)
+            {
+                idx
+            } else {
+                let host = tx
+                    .query(
+                        "select s.node_id as node,s.driver,s.port,n.wireguard_ip as address,
+                                p.id as process,p.name,s.default_open
+                         from database_servers s join nodes n on n.id=s.node_id
+                         left join processes p on p.id=s.process_id where s.id=?",
+                    )
+                    .bind(server_id)
+                    .select_one_as::<Host>()
+                    .await?
+                    .ok_or_else(|| {
+                        std::io::Error::other("database server disappeared during removal")
+                    })?;
+                groups.push(ServerGroup {
+                    server_id,
+                    host,
+                    names: Vec::new(),
+                    users: Vec::new(),
+                    owners: Map::new(),
+                });
+                groups.len() - 1
+            };
+
+            let driver = groups[group_idx].host.driver.clone();
+            let names = match database_names(
+                conn.database.as_deref(),
+                conn.test_database.as_deref(),
+                conn.test_processes,
+                &driver,
+            ) {
+                Ok(names) => names,
+                Err(answer) => return Ok(Err(answer)),
+            };
+            let mut users = tx
+                .query(
+                    "select username from database_connections where id=? and username is not null
+                     union select username from database_users where database_connection_id=?
+                     except select username from database_connections
+                         where database_server_id=? and id not in (select value from json_each(?)) and username is not null
+                     except select u.username from database_users u
+                         join database_connections c on c.id=u.database_connection_id
+                         where c.database_server_id=? and c.id not in (select value from json_each(?))",
+                )
+                .bind(conn.id)
+                .bind(conn.id)
+                .bind(server_id)
+                .bind(&conn_ids_json)
+                .bind(server_id)
+                .bind(&conn_ids_json)
+                .select_as::<(String,)>()
+                .await?;
+            users.retain(|(u,)| !u.is_empty() && u != "default" && !reserved(&driver, u));
+
+            let group = &mut groups[group_idx];
+            let owner = conn.username.as_deref().unwrap_or_default();
+            for name in names {
+                if let Some(existing) = group.owners.get(&name).and_then(Value::as_str)
+                    && existing != owner
+                {
+                    return Ok(Err(reject(
+                        StatusCode::CONFLICT,
+                        "database.ownership_unproven",
+                        "The database has conflicting recorded owners.",
+                    )));
+                }
+                group.owners.insert(name.clone(), json!(owner));
+                if !group.names.contains(&name) {
+                    group.names.push(name);
+                }
+            }
+            for (u,) in users {
+                if !group.users.contains(&u) {
+                    group.users.push(u);
+                }
+            }
+        } else if conn.driver == "sqlite" {
+            let Some(path) = conn.path.as_deref() else {
+                return Ok(Err(reject(
+                    StatusCode::CONFLICT,
+                    "database.removal_conflict",
+                    "Owned SQLite must stay inside its recorded checkout and Node.",
+                )));
+            };
+            let prefix = format!("{checkout_path}/");
+            let unsafe_path = conn.node_id != Some(node_id)
+                || !path.starts_with(&prefix)
+                || path.bytes().any(|b| b < 0x20 || b == 0x7f)
+                || path.contains("//")
+                || path.split('/').any(|part| matches!(part, "." | ".."));
+            if unsafe_path {
+                return Ok(Err(reject(
+                    StatusCode::CONFLICT,
+                    "database.removal_conflict",
+                    "Owned SQLite must stay inside its recorded checkout and Node.",
+                )));
+            }
+            sqlite.push(json!({
+                "connection_id": conn.id,
+                "node_id": node_id,
+                "checkout": checkout_path,
+                "path": path,
+            }));
+        }
+    }
+
+    let servers: Vec<Value> = groups
+        .into_iter()
+        .map(|g| {
+            let container = g
+                .host
+                .process
+                .zip(g.host.name)
+                .filter(|(_, name)| valid_slug(name))
+                .map(|(process, name)| format!("orbit-process-{process}-{name}"));
+            json!({
+                "server_id": g.server_id,
+                "node_id": g.host.node,
+                "intent": {
+                    "driver": g.host.driver,
+                    "container": container,
+                    "host": g.host.address,
+                    "port": g.host.port,
+                    "default_open": g.host.default_open != 0,
+                    "databases": g.names,
+                    "users": g.users,
+                    "owners": Value::Object(g.owners),
+                }
+            })
+        })
+        .collect();
+
+    Ok(Ok(json!({
+        "connection_ids": conn_ids,
+        "servers": servers,
+        "sqlite": sqlite,
+    })))
+}
+
+/// Insert the encrypted `database_execution_intents` row for an `instance.destroy` operation
+/// and return the `direct_destroy.database` object.
+pub(crate) async fn seal_owned_destroy(
+    tx: &mut AnyTransaction<'_>,
+    instance_id: i64,
+    node_id: i64,
+    snapshot: &Value,
+) -> laravel::Result<Value> {
+    let now = engine::now();
+    let payload = json!({
+        "commands": [],
+        "projection": [],
+        "admission": {"kind": "instance.destroy", "input": snapshot},
+    });
+    let sealed = laravel::crypt::encrypt_string(&payload.to_string())?;
+    let intent_id = tx
+        .query(
+            "insert into database_execution_intents(target_type,target_id,node_id,payload,created_at,updated_at)
+             values ('instance',?,?,?,?,?) returning id",
+        )
+        .bind(instance_id)
+        .bind(node_id)
+        .bind(sealed)
+        .bind(&now)
+        .bind(&now)
+        .insert_returning_id()
+        .await?
+        .ok_or_else(|| std::io::Error::other("no owned database removal intent id"))?;
+    Ok(json!({
+        "owner_instance_id": instance_id,
+        "intent_id": intent_id,
+        "connection_ids": snapshot["connection_ids"],
+        "servers": snapshot["servers"],
+        "sqlite": snapshot["sqlite"],
+    }))
 }

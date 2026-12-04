@@ -1,15 +1,16 @@
 //! Shared Route publication checks for Gateway admissions.
 pub mod caddy;
 pub mod catalog;
-mod catalog_app;
+pub(crate) mod catalog_app;
 mod catalog_proxy;
 mod catalog_router;
-mod catalog_routes;
+pub(crate) mod catalog_routes;
 mod catalog_tracking;
 pub mod certificates;
 pub mod checkout;
 mod container_site;
 pub mod contributions;
+pub mod dns;
 #[allow(
     dead_code,
     reason = "publication identity is staged ahead of Router and role admission"

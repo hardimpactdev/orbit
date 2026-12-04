@@ -41,7 +41,6 @@ final readonly class NodeExecutorInput
     public const array RoleFamilies = [
         RoleName::AppDev->value => [
             'docker',
-            'firewall',
             'git',
             'host',
             'incus',
@@ -55,6 +54,15 @@ final readonly class NodeExecutorInput
             'host',
         ],
     ];
+
+    /**
+     * The families every managed Linux Node enables, whatever its roles. `firewall` holds the ufw primitives (`ufw.ensure_rule`,
+     * `ufw.rule.list`): `node:add` installs and enables ufw on every Linux Node (`NodeBootstrapPackageCatalog::forNode`), and a
+     * firewall rule can name any Node, so the family does not depend on a role. `proof` lets every managed Node run signed proof orders.
+     *
+     * @var list<string>
+     */
+    public const array LinuxFamilies = ['firewall', 'proof'];
 
     /**
      * The first agent delivery whose executor knows each newer family. An older executor refuses to start on an unknown family,
@@ -107,7 +115,7 @@ final readonly class NodeExecutorInput
      */
     public static function intent(string $nodeId, string $user, string $artifactKey, array $roles, array $artifacts, array $keys, string $version): array
     {
-        $families = ['proof'];
+        $families = self::LinuxFamilies;
         foreach ($roles as $role) {
             array_push($families, ...(self::RoleFamilies[$role->value] ?? []));
         }

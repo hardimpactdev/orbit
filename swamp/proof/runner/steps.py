@@ -1154,8 +1154,16 @@ def unbuilt(name):
     return step
 
 
+def firewall_broadcast_parity(run, args):
+    fleet_module.rust_toolchain()
+    script = fleet_module.CHECKOUT / 'apps/gateway-rust/swamp/broadcast-parity/fleet-case'
+    result = run.fleet.must([str(script)], 'paired firewall broadcast proof', timeout=2400)
+    run.evidence_text('broadcast-parity.json', result.stdout)
+    return []
+
+
 FUNCTIONS = {name: unbuilt(name) for name in spec.STEPS}
-FUNCTIONS.update({'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6_addresses, 'listener': listener, 'ufw_rule': ufw_rule, 'probe': probe, 'cli': cli, 'ufw': ufw, 'record': record, 'doctor': doctor,
+FUNCTIONS.update({'firewall_broadcast_parity': firewall_broadcast_parity, 'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6_addresses, 'listener': listener, 'ufw_rule': ufw_rule, 'probe': probe, 'cli': cli, 'ufw': ufw, 'record': record, 'doctor': doctor,
                   'service': service, 'package': package, 'ansible_changes': ansible_changes, 'unchanged': unchanged, 'ufw_delete': ufw_delete, 'agent_report': agent_report, 'node_down': node_down,
                   'node_access_remove': node_access_remove, 'node_fixture': node_fixture, 'recorded_request': recorded_request,
                   'executor_key': executor_key, 'executor_order': executor_order,

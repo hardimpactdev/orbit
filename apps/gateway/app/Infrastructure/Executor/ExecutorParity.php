@@ -21,8 +21,8 @@ use Throwable;
 
 /**
  * Executor build parity (ADR 0266, "Must clear before the signed power flags go on"; docs/reference/executor.md#build-parity).
- * Every Node whose roles enable an executor family must run the build that this Gateway pins: the converge intent's SHA-256 of
- * artifact `executor-linux-x86_64`. Each Node reports, over its pinned SSH account with one fixed read-only argv, the SHA-256 of its
+ * Every managed Linux Node with an enabled executor family must run the build that this Gateway pins: the converge intent's SHA-256 of
+ * artifact `executor-linux-x86_64`. Each Node reports, over its pinned SSH account with one read-only SSH command, the SHA-256 of its
  * installed binary, the SHA-256 of the service's running executable and the service state. The running executable needs root, so
  * it is read with `sudo -n`; a binary replaced without a restart shows as `executor.running_build_differs`.
  *
@@ -30,7 +30,7 @@ use Throwable;
  * Python sleep that left it frozen while the Gateway records it running, has no owner that R3 could route its wake to: the Node
  * fails with `instance.frozen_unrecorded` until a wake with the flags off resumes it (docs/reference/executor.md#switching-engines).
  *
- * The same read also returns each Instance's activation proxy in the Node's loaded Caddy config, from the admin API: the handler
+ * On app-dev the same read also returns each Instance's activation proxy in the Node's loaded Caddy config, from the admin API: the handler
  * that a visit matched by the asleep marker reaches, with every address its upstream resolves to on the Node. Each must be what the
  * route renderer draws for its Instance (URI, upstream, GET, Host, TLS name) and reach only this Gateway's WireGuard address; else
  * the Node fails with `caddy.activation_proxy_wrong` and names each Instance (docs/reference/executor.md#activation-proxy).
@@ -39,14 +39,15 @@ final readonly class ExecutorParity
 {
     /**
      * Prints the installed binary's SHA-256 (empty when none is installed, so each part keeps its line), the running executable's SHA-256 (empty when none runs), the service state, then
-     * the frozen containers (see Frozen), then `caddy:` and one line per activation proxy when the admin API answered.
+     * the frozen containers (see Frozen).
      */
     private const string Read = 'echo "$(sha256sum '.NodeExecutorInput::Binary.' 2>/dev/null | cut -d " " -f 1)"; '
         .'pid=$(systemctl show -p MainPID --value orbit-executor.service 2>/dev/null); '
         .'if [ "${pid:-0}" != 0 ]; then sudo -n sha256sum "/proc/$pid/exe" 2>/dev/null | cut -d " " -f 1; else echo; fi; '
         .'systemctl is-active orbit-executor.service 2>/dev/null; '
-        .self::Frozen
-        .'if config=$(curl -fsS -m 5 http://127.0.0.1:2019/config/ 2>/dev/null) '
+        .self::Frozen;
+
+    private const string ReadCaddy = 'if config=$(curl -fsS -m 5 http://127.0.0.1:2019/config/ 2>/dev/null) '
         .'&& proxies=$(printf "%s" "$config" | python3 -I -c \''.self::Proxies.'\'); then echo caddy:; printf "%s\n" "$proxies"; fi; true';
 
     /**
@@ -159,7 +160,7 @@ final readonly class ExecutorParity
                 $state !== 'active' => 'executor.inactive',
                 $running !== $expected => 'executor.running_build_differs',
                 $unrecorded !== [] => 'instance.frozen_unrecorded',
-                $proxies === null && $this->caddy->applies($node) => 'caddy.config_unreadable',
+                $proxies === null => 'caddy.config_unreadable',
                 $wrong !== [] => 'caddy.activation_proxy_wrong',
                 default => null,
             };
@@ -231,12 +232,14 @@ final readonly class ExecutorParity
     private function read(Node $node): array
     {
         $unreachable = [null, null, null, [], null, 'executor.node_unreachable'];
-        if (! is_string($node->wireguard_ip) || $node->wireguard_ip === '') {
+        $host = $node->wireguard_ip;
+        if (! is_string($host) || $host === '') {
             return $unreachable;
         }
+        $checkCaddy = $this->caddy->applies($node);
         try {
-            $result = $this->ssh->execute(new SshConnection($node->wireguard_ip, $node->user, 22, $this->keys->privateKeyPath(), $this->knownHosts->path()),
-                new RemoteCommand(['sh', '-c', self::Read], maxOutputBytes: 1048576, timeout: 15.0));
+            $result = $this->ssh->execute(new SshConnection($host, $node->user, 22, $this->keys->privateKeyPath(), $this->knownHosts->path()),
+                new RemoteCommand(['sh', '-c', self::Read.($checkCaddy ? self::ReadCaddy : '')], maxOutputBytes: 1048576, timeout: 15.0));
         } catch (Throwable) {
             return $unreachable;
         }
@@ -252,7 +255,7 @@ final readonly class ExecutorParity
         $caddy = array_search('caddy:', $lines, true);
         $tail = array_slice($lines, 4, $caddy === false ? null : $caddy - 4);
         $frozen = array_values(array_filter(array_map(trim(...), $tail), static fn (string $name): bool => $name !== ''));
-        $proxies = null;
+        $proxies = $checkCaddy ? null : [];
         if ($caddy !== false) {
             $proxies = [];
             foreach (array_slice($lines, $caddy + 1) as $line) {

@@ -206,6 +206,8 @@ async fn bound_route_renders_reverb_on_separate_router_and_ingress() -> laravel:
             assert_eq!(sites[0].scope, scope);
             assert_eq!(sites[0].upstreams, [upstream]);
             let bytes = render(tx, node_id, &sites).await?;
+            let prospective = crate::route_publication::catalog_app::capture_prospective(tx, 6, node_id).await?;
+            assert_eq!(render(tx, node_id, &prospective).await?, bytes);
             for fragment in ["/app/app-key","^/apps/app42/","reverse_proxy https://reverb.orbit:443"] {
                 assert!(bytes.contains(fragment), "missing {fragment} on {scope}");
             }

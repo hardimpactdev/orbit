@@ -226,6 +226,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-03T03:23:20Z",
           "workflow_path": "apps/gateway-rust/swamp/instance/create/proof.yaml"
+        },
+        {
+          "case_id": "gateway-conn-instance-aliases-broadcast-parity",
+          "evidence_path": "apps/gateway-rust/swamp/conn/paired/evidence/alias-admission-review.json",
+          "notes": "Conn clone admission over HTTP and MCP, keyed retry, malformed input, Route capture and Reverb.",
+          "php_vs_rust_parity": true,
+          "run_id": "31bdfcd7-c1ef-4821-bcea-cade7c9ea79e",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T23:27:22.712Z",
+          "workflow_path": "apps/gateway-rust/swamp/conn/instance_aliases/workflow-broadcast-pair.yaml"
         }
       ]
     },
@@ -318,6 +328,16 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T23:18:40Z",
           "workflow_path": "apps/gateway-rust/swamp/instance/destroy/proof.yaml"
+        },
+        {
+          "case_id": "gateway-conn-instance-destroy-broadcast-parity",
+          "evidence_path": "apps/gateway-rust/swamp/conn/paired/evidence/alias-admission-review.json",
+          "notes": "Conn destroy admission with a sync-fenced Schedule, queued and starting predecessors, Reverb updates and authorized replay after terminal projection deleted the Instance.",
+          "php_vs_rust_parity": true,
+          "run_id": "35e28ced-0708-4d62-9615-20343729347d",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T23:31:41.917Z",
+          "workflow_path": "apps/gateway-rust/swamp/conn/instance_destroy/workflow-broadcast-pair.yaml"
         }
       ]
     },

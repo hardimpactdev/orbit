@@ -5,6 +5,7 @@ use super::{
     server_create::{accepted, invalid, missing, reject},
     update,
     user_public::{replay_kind, request_fingerprint},
+    validation,
 };
 use crate::{
     activity_http::{self, Answer, gateway_db},
@@ -26,7 +27,7 @@ use serde_json::{Map, Value, json};
 
 const KIND: &str = "database.update";
 const COMMAND: &str = "database:update";
-const FIELDS: &[&str] = &[
+pub(super) const FIELDS: &[&str] = &[
     "driver", "node_id", "host", "port", "database", "path", "username", "password",
 ];
 
@@ -146,7 +147,9 @@ async fn prepare(
         Ok(fields) => fields,
         Err(message) => return Ok(invalid("body", message)),
     };
-    if let Err(answer) = validate(&fields) {
+    let exists =
+        validation::reference_exists(&mut gateway_db()?.begin().await?, &fields, "node_id").await?;
+    if let Err(answer) = validate(&fields, exists) {
         return Ok(answer);
     }
     Ok(credential_admission::send(&Request {
@@ -163,75 +166,69 @@ async fn prepare(
     .unwrap_or_else(unavailable))
 }
 
-pub(super) fn validate(fields: &Map<String, Value>) -> Result<(), Answer> {
+fn validate(fields: &Map<String, Value>, node_exists: bool) -> Result<(), Answer> {
     if fields.is_empty() {
         return Err(invalid(
             "body",
             "Provide at least one database connection field.",
         ));
     }
+    if fields.keys().any(|key| !FIELDS.contains(&key.as_str())) {
+        return Err(invalid(
+            "body",
+            "The request body contains unsupported top-level keys.",
+        ));
+    }
     let mut errors = Map::new();
-    for (field, value) in fields {
-        let label = field.replace('_', " ");
-        let message = match field.as_str() {
-            "driver" if !matches!(value.as_str(), Some("mysql" | "pgsql" | "redis" | "sqlite")) => {
-                Some("The selected driver is invalid.".to_owned())
-            }
-            "driver" => None,
-            "node_id" | "port" if value.is_null() => None,
-            "node_id" | "port" => match value.as_i64() {
-                None => Some(format!("The {label} field must be an integer.")),
-                Some(n) if n < 1 => Some(format!("The {label} field must be at least 1.")),
-                Some(n) if field == "port" && n > 65_535 => {
-                    Some("The port field must not be greater than 65535.".to_owned())
+    validate_fields(fields, &mut errors, node_exists);
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(super::server_create::invalid_fields(Value::Object(errors)))
+    }
+}
+
+pub(super) fn validate_fields(
+    fields: &Map<String, Value>,
+    errors: &mut Map<String, Value>,
+    node_exists: bool,
+) {
+    for &field in FIELDS {
+        let Some(value) = fields.get(field) else {
+            continue;
+        };
+        if errors.contains_key(field)
+            || validation::blank(value)
+            || (field != "driver" && value.is_null())
+        {
+            continue;
+        }
+        match field {
+            "driver" => {
+                if !matches!(value.as_str(), Some("mysql" | "pgsql" | "redis" | "sqlite")) {
+                    validation::add(errors, field, "The selected driver is invalid.".into());
                 }
-                _ => None,
-            },
-            _ if value.is_null() => None,
+            }
+            "node_id" => validation::integer(errors, field, value, node_exists),
+            "port" => validation::integer(errors, field, value, true),
             _ => {
-                let (pattern, limit) = match field.as_str() {
+                let (pattern, max) = match field {
                     "host" => (r"\A[A-Za-z0-9](?:[A-Za-z0-9.-]{0,253}[A-Za-z0-9])?\z", 255),
                     "database" => (r"\A(?:[A-Za-z_][A-Za-z0-9_$]{0,63}|[0-9]{1,3})\z", 64),
                     "path" => (r"\A/[^\x00]{1,1023}\z", 1024),
                     "username" => (r"\A[\x21-\x7e]{1,128}\z", 128),
                     "password" => (r"\A[^\x00]*\z", 1024),
-                    _ => {
-                        return Err(invalid(
-                            "body",
-                            "The request body contains an unknown field.",
-                        ));
-                    }
+                    _ => unreachable!("declared connection field"),
                 };
-                match value.as_str() {
-                    None => Some(format!("The {label} field must be a string.")),
-                    Some(text) if text.chars().count() > limit => Some(format!(
-                        "The {label} field must not be greater than {limit} characters."
-                    )),
-                    Some(text)
-                        if !pcre2::bytes::Regex::new(pattern)
-                            .expect("constant pattern")
-                            .is_match(text.as_bytes())
-                            .unwrap_or(false) =>
-                    {
-                        Some(format!("The {label} field format is invalid."))
-                    }
-                    _ => None,
-                }
+                validation::string(errors, field, value, 0, max);
+                validation::format(errors, field, value, |s| {
+                    pcre2::bytes::Regex::new(pattern)
+                        .expect("constant pattern")
+                        .is_match(s.as_bytes())
+                        .unwrap_or(false)
+                });
             }
-        };
-        if let Some(message) = message {
-            errors.insert(field.clone(), json!([message]));
         }
-    }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(activity_http::error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "validation.failed",
-            "The request data is invalid.",
-            Value::Object(errors),
-        ))
     }
 }
 
@@ -251,8 +248,14 @@ pub(super) fn normalized(
 ) -> Result<Map<String, Value>, Answer> {
     let mut profile = old.clone();
     profile.extend(fields.clone());
+    // The PHP payload keeps nullable integer keys but converts non-integers to null.
+    for field in ["node_id", "port"] {
+        if fields.get(field).is_some_and(validation::blank) {
+            profile.insert(field.into(), Value::Null);
+        }
+    }
     let driver = profile["driver"].as_str().unwrap_or_default();
-    let present = |name| fields.get(name).is_some_and(|value| !value.is_null());
+    let present = |name: &str| fields.contains_key(name) && !profile[name].is_null();
     let refusal = |message| {
         reject(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -308,7 +311,13 @@ pub(super) fn normalized(
             }
             profile.insert("path".into(), Value::Null);
         }
-        _ => return Err(invalid("driver", "The selected driver is invalid.")),
+        _ => {
+            return Err(reject(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "gateway.unhandled",
+                "The gateway could not complete the request.",
+            ));
+        }
     }
     Ok(profile)
 }
@@ -371,9 +380,6 @@ pub(crate) async fn commit(
     connection: i64,
     fields: Map<String, Value>,
 ) -> laravel::Result<Answer> {
-    if let Err(answer) = validate(&fields) {
-        return Ok(answer);
-    }
     let _writer = engine::WRITER.lock().await;
     let mut tx = gateway_db()?.begin().await?;
     tx.query("update database_connections set id=id where 0")
@@ -406,15 +412,9 @@ pub(crate) async fn commit(
     {
         return Ok(answer);
     }
-    if let Some(node) = fields.get("node_id").and_then(Value::as_i64)
-        && tx
-            .query("select id from nodes where id=?")
-            .bind(node)
-            .scalar::<i64>()
-            .await?
-            .is_none()
-    {
-        return Ok(invalid("node_id", "The selected node id is invalid."));
+    let exists = validation::reference_exists(&mut tx, &fields, "node_id").await?;
+    if let Err(answer) = validate(&fields, exists) {
+        return Ok(answer);
     }
     let mut old: Map<String, Value> = serde_json::from_str(&target.attributes)?;
     if let Some(password) = old["password"].as_str() {

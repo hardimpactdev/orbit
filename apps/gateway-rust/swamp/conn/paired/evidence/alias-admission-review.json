@@ -1,0 +1,47 @@
+{
+  "candidate_binary_sha256": "894d546223da9340d65159007f098ff4904cc46c07f7bc5b4a78075ef82fcce5",
+  "runner": "nested-gateway",
+  "runs": [
+    {
+      "kind": "instance.create",
+      "workflow": "gateway-conn-instance-aliases-broadcast-parity",
+      "run_id": "b7c98703-e3dd-409e-9384-25ff41d93d96",
+      "started_at": "2026-12-04T00:04:49.360Z",
+      "finished_at": "2026-12-04T00:05:36.140Z",
+      "job": "compare",
+      "assertion": "verdict",
+      "expected": "succeeded",
+      "observed": "succeeded",
+      "scope": "PHP and Rust return the same visible branch-holder envelope and reject a missing name on a keyed retry. The fixture maps one repository URL to a local Git remote."
+    },
+    {
+      "kind": "instance.destroy",
+      "workflow": "gateway-conn-instance-destroy-broadcast-parity",
+      "run_id": "14071e2d-a0de-4c81-9785-97173a99a5a4",
+      "started_at": "2026-12-04T00:06:02.982Z",
+      "finished_at": "2026-12-04T00:06:49.949Z",
+      "job": "compare",
+      "assertion": "verdict",
+      "expected": "succeeded",
+      "observed": "succeeded",
+      "scope": "PHP and Rust admit a scheduled destroy before cleanup. A test WebSocket acknowledges trigger removal and times out on workflow deletion. Each leg records a failed Operation before submitting teardown and replays its ID. Missing consent on a changed retry returns the stock conflict envelope."
+    },
+    {
+      "kind": "conn.environment_renew",
+      "workflow": "gateway-conn-environment-renew-broadcast-parity",
+      "run_id": "d8059c58-7fe3-4b99-b9df-c955780b7722",
+      "started_at": "2026-12-04T00:05:37.884Z",
+      "finished_at": "2026-12-04T00:06:00.918Z",
+      "job": "compare",
+      "assertion": "verdict",
+      "expected": "succeeded",
+      "observed": "succeeded",
+      "scope": "PHP and Rust reject changed malformed JSON on a keyed renewal retry before validating the body. The workflow also covers fresh validation, both container servers, outage and switchback."
+    }
+  ],
+  "cleanup": {
+    "fixture_projects_remaining": 0
+  },
+  "projection": "The replay fixture applies ProjectDirectInstanceDestroyAction and marks the admitted Operation succeeded before retrying HTTP with its original key.",
+  "candidate_commit": "df0a074d79283a4dbec9fc1142e346729cd9a8a4"
+}

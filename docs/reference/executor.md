@@ -17,7 +17,7 @@ covers:
 
 ## Where it runs
 
-Node convergence installs the executor with the `proof` family on every managed Linux Node. The `app-dev` role adds `docker`, `firewall`, `git`, `host`, `incus`, `instance`, `power`, `process`, and `route`. The `vpn` role adds `dns` and `host`.
+Convergence installs the executor on active Linux Nodes with a WireGuard address and a pinned SSH host fingerprint. Every such Node enables `proof` for signed proof orders, including Nodes with no role. Agent `0.16.0` adds the [firewall family](#the-firewall-family) to this baseline. Roles add their own families. `app-dev` adds `docker`, `git`, `host`, `incus`, `instance`, `power`, `process` and `route`. `vpn` adds `dns` and `host`. A Node whose only role is `app-prod` uses the baseline.
 
 | Path | Content |
 | --- | --- |
@@ -59,7 +59,7 @@ Before enabling `ORBIT_EXECUTOR_WAKE_ENABLED` or `ORBIT_EXECUTOR_POWER_ENABLED`,
 php artisan orbit:executor-parity [--json]
 ```
 
-The command inspects each executor Node over pinned SSH. It checks the binary on disk and in memory, the service state, and unrecorded frozen containers (`instance.frozen_unrecorded`). Nodes that serve Caddy sites must also pass the [activation proxy](#activation-proxy) check.
+The command inspects each executor Node over pinned SSH and exits `0` only when every Node runs the pinned binary on disk and in memory, has an active `orbit-executor.service`, and has no unrecorded frozen containers (`instance.frozen_unrecorded`). If an active or provisioning role installs Caddy (including `app-dev` and `app-prod`), or the Node has a configured Caddy site, parity also requires a readable Caddy configuration and checks each loaded [activation proxy](#activation-proxy).
 
 | Problem | Fix |
 | --- | --- |
@@ -368,7 +368,7 @@ Each list of actions holds one entry per line in wire-name order, ending in its 
 | The dispatch in `apps/agent/crates/executor/src/lib.rs` | `Action::Variant => family(order, crate::primitive, answer),` in `Families::run`, which names each action's own primitive |
 | `ExecutorOrderSigner::Actions` in the Gateway | `'wire.name',` |
 | The catalogue above | Its own row, marked Built |
-| `NodeExecutorInput::RoleFamilies` and `FamilySince` | Only for a new family: `'family',` under each role that enables it, and `'family' => 'x.y.z',` |
+| `NodeExecutorInput::RoleFamilies` (or `LinuxFamilies` for a family every managed Linux Node needs) and `FamilySince` | Only for a new family: `'family',` under each role that enables it, and `'family' => 'x.y.z',` |
 
 A new primitive ships in an agent release and reaches a Node through the pin. A flow that uses only existing primitives ships in a Gateway release alone.
 
@@ -458,6 +458,13 @@ An executor with the `route` family reports these features (`orbit_executor_rout
 | `tls.csr_input` | `tls.ensure_csr` | The folder, owner, modes and subject in the input |
 
 ### The firewall family
+
+[`node:add`](/reference/node-provisioning) installs and enables ufw on every managed Linux Node. Enabling the `firewall` family makes the actions shipped in that delivery available. Before admitting work that lists rules, the Gateway checks that the target executor reports `ufw.rule.list`.
+
+| Action | Minimum agent |
+| --- | --- |
+| `ufw.ensure_rule` | `0.16.0` |
+| `ufw.rule.list` | `0.53.0` |
 
 `ufw.ensure_rule` has two forms. An input that names any tuple field (`route`, `interface_in`, `interface_out`, `destination` or `position`) takes the exact form.
 
@@ -893,7 +900,7 @@ With `file.stat.guest_permissions`, send `at`, `revision: true`, and `permission
 
 With `file.stat.guest_metadata`, send `at`, `revision: true`, and `metadata: true` to read the final guest entry without following a symlink. The result adds `metadata` with the guest UID, GID, mode, link count, and a `revision` containing the device, inode, and change time.
 
-With `file.ensure.guest_metadata`, send `at`, `state: "metadata"`, `path`, and `from_revision` from that read, with a desired `uid`, `mode`, or both. The executor preserves the entry's group and contents. A mode change requires a regular file or directory. An owner change requires a directory or a link count of one. A replaced or changed entry returns `owned_revision_conflict`.
+With `file.ensure.guest_metadata`, send `at`, `state: "metadata"`, `path`, and `from_revision` from that read, with a desired `uid`, `mode`, or both. The executor preserves the entry's group and contents. A mode change requires a regular file or directory. An owner change requires a directory or a link count of one. A difference in device, inode or change time returns `owned_revision_conflict`. Two changes to the same inode can share a filesystem clock tick and report the same revision.
 
 With `file.ensure.guest_directory_copy`, send `at`, `state: "copy_directory"`, and `copy: {source, path, uid, gid}`. The source must be a real canonical directory and the destination must be absent in a directory owned by the guest account. The copy preserves interior symlinks. The caller owns cleanup of incomplete staging.
 
@@ -3418,7 +3425,7 @@ Build a temporary network path with a namespace pin, a veth pair and a route. Ea
 
 `netns.ensure` takes an absolute pin `path`, a 64-digit lowercase hexadecimal `owner` and `state` (`present` or `absent`). The pin's parent directory must be protected and root-owned. The action returns `state` and, for a present pin, the namespace's `device` and `inode`.
 
-Supply those fields in `from` to require the same namespace on a later order. A foreign owner or a changed pin returns `netns.conflict`. Removal unmounts the pin and removes its private directory.
+Supply those fields in `from` to require the same namespace on a later order. A foreign owner or a changed pin returns `netns.conflict`. Removal unmounts the pin and removes its private directory. Orders sharing a protected parent run one at a time. An overlapping writer receives `netns.busy`, and the lock is released when the active order returns.
 
 ### Veth pair
 
