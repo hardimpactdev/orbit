@@ -61,6 +61,7 @@ mod sanitizer;
 mod swamp_execution_copies;
 mod task_cancel;
 mod unix_descriptor;
+mod worker_rpc;
 mod writable_gateway;
 
 use std::io::Read as _;
@@ -602,6 +603,18 @@ fn main() -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
+    if managed_gateway
+        && [
+            "ORBIT_EXECUTOR_SIGNING_KEY",
+            "SPIKE_NATS_SEED_FILE",
+            "ORBIT_NATS_SEED",
+        ]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some())
+    {
+        eprintln!("Public Gateway admission requires a keyless process environment");
+        return ExitCode::FAILURE;
+    }
     let private_node_roles = serving && node_roles_socket.is_some();
     let private_doctor = serving && doctor_socket.is_some();
     let private_ci = serving && ci_socket.is_some();
@@ -750,6 +763,8 @@ fn main() -> ExitCode {
         .with_routing(move |routing, _| {
             if worker {
                 routing.routes(|route| {
+                    route.post("/engine/bus", worker_rpc::bus);
+                    route.post("/engine/analytics-disable", analytics_disable_r2::worker);
                     route.post("/engine/event", engine_worker::event);
                     route.post(credential_admission::PATH, credential_admission::admit);
                     route.post(

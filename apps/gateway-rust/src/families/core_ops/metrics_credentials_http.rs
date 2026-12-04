@@ -36,7 +36,20 @@ pub(super) async fn reset(
 }
 
 async fn run(peer: SocketAddr, uri: Uri, headers: HeaderMap, bytes: Bytes, id: String) -> Response {
-    let input = PublicInput::from_http(&headers, &uri, bytes);
+    let input = match PublicInput::from_http(&headers, &uri, bytes) {
+        Ok(input) => input,
+        Err(answer) => {
+            return CommandAudit::refuse_unparsed(
+                COMMAND,
+                &id,
+                peer,
+                &laravel::axum::http::Method::POST,
+                &uri,
+                answer,
+            )
+            .await;
+        }
+    };
     let audit = match CommandAudit::start(COMMAND, &id, peer, &uri, &input.fields).await {
         Ok(audit) => audit,
         Err(error) => return activity_http::gateway_response(COMMAND, &id, Err(error)),

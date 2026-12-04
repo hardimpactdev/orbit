@@ -25,9 +25,12 @@ done
 test ! -e /etc/orbit/gateway-web
 test ! -e /home/orbit/web
 test ! -e /usr/local/libexec/orbit-gateway-rust
+test ! -e /usr/local/libexec/orbit-gateway-rust-start.php
 test ! -e /usr/local/bin/nats-server
 test ! -e /etc/nats/nats.conf
 
+listener_created=0
+getent passwd orbit-gateway-listener >/dev/null || listener_created=1
 proof=$(mktemp -d /run/orbit-rust-proof.XXXXXXXX)
 chown orbit:orbit "$proof"
 chmod 0700 "$proof"
@@ -58,8 +61,14 @@ cleanup() {
         rmdir -- "/run/systemd/system/$unit.d" 2>/dev/null || true
     done
     systemctl daemon-reload
+    if [[ $listener_created == 1 ]] && id orbit-gateway-listener >/dev/null 2>&1; then
+        for file in /home/orbit/.orbit/gateway.sqlite{,-wal,-shm}; do
+            [[ ! -e $file ]] || setfacl -x u:orbit-gateway-listener -- "$file"
+        done
+        userdel orbit-gateway-listener
+    fi
     rm -rf -- "$proof" /home/orbit/web /etc/orbit/gateway-web
-    rm -f -- /usr/local/libexec/orbit-gateway-rust /usr/local/bin/nats-server /etc/nats/nats.conf
+    rm -f -- /usr/local/libexec/orbit-gateway-rust /usr/local/libexec/orbit-gateway-rust-start.php /usr/local/bin/nats-server /etc/nats/nats.conf
 }
 trap cleanup EXIT
 trap 'printf "proof failed at line %s\n" "$LINENO" >&2' ERR
@@ -98,6 +107,10 @@ if [[ $mode == broadcast-parity ]]; then
 fi
 chown orbit:orbit "$proof/credentials"
 chmod 0600 "$proof/credentials"
+# Render a non-default worker and check which account will be admitted by the listener.
+bash "$assets/orbit-gateway-rust-install" "$assets" daemon
+test "$(systemctl show -p User --value "$worker")" = daemon
+grep -Fxq "Environment=ORBIT_RUST_PHP_USER=$(sed -n 's/^User=//p' "$assets/$web")" "/etc/systemd/system/$worker"
 bash "$assets/orbit-gateway-rust-install" "$assets" orbit
 direct_broadcast=false
 if [[ ${1:-} == broadcast-* || ${1:-} == database-query-import ]]; then direct_broadcast=true; fi
@@ -153,10 +166,8 @@ printf 'Environment=SPIKE_TRACE_FAMILY_INGRESS=1\nRestartSec=8s\n' >>"/run/syste
 # transactional outbox. PHP, bus credentials and Swamp access belong to the worker.
 case "$mode" in
     broadcast-conn-instance-aliases|broadcast-conn-instance-destroy|broadcast-conn-environment-renew)
-        cat >>"/run/systemd/system/$api.d/90-orbit-proof.conf" <<'UNIT'
-ExecStart=
-ExecStart=/usr/bin/env -i NOTIFY_SOCKET=${NOTIFY_SOCKET} PATH=/nonexistent DB_DATABASE=/home/orbit/.orbit/gateway.sqlite SPIKE_NATIVE_DB=/run/orbit-gateway-rust/native.sqlite ORBIT_RUST_DIRECT_BROADCAST=1 ORBIT_RUST_FAMILIES=conn ORBIT_RUST_LISTEN_SOCKET=/run/orbit-gateway-rust/http.sock ORBIT_RUST_ENGINE_SOCKET=/run/orbit-gateway-rust-worker/engine.sock /usr/local/libexec/orbit-gateway-rust serve
-UNIT
+        cache_config conn
+        printf 'Environment=PATH=/nonexistent\n' >>"/run/systemd/system/$api.d/90-orbit-proof.conf"
         ;;
 esac
 systemctl daemon-reload
@@ -204,6 +215,7 @@ wait_web() {
 wait_web
 systemctl is-active --quiet "$api"
 systemctl is-active --quiet "$worker"
+"$root/apps/gateway-rust/swamp/service-packaging/check-listener"
 if [[ $mode == broadcast-parity || $mode == broadcast-project || $mode == broadcast-project-merge || $mode == broadcast-conn-cleanup || $mode == broadcast-conn-pairing-create || $mode == broadcast-conn-pairing-revoke ]]; then
     source "$root/apps/gateway-rust/swamp/broadcast-parity/pair"
     exit
@@ -230,8 +242,6 @@ if [[ ${1:-} == database-query-import ]]; then
     exit
 fi
 socket=/run/orbit-gateway-rust/http.sock
-test "$(stat -c '%a:%U' "${socket%/*}")" = 700:orbit
-test "$(stat -c '%a:%U' "$socket")" = 600:orbit
 if runuser -u nobody -- curl --max-time 2 --silent --unix-socket "$socket" http://localhost/; then
     echo 'unauthorized local account reached the listener' >&2
     exit 1
@@ -257,7 +267,6 @@ for ((attempt=0; attempt<30; attempt++)); do
     if ! kill -0 "$old_pid" 2>/dev/null; then break; fi
     sleep 0.1
 done
-test -S "$socket"
 expect_status 503 '/api/v1/firewall-rules'
 test "$(field error code)" = firewall.gateway_unavailable
 for ((attempt=0; attempt<100; attempt++)); do

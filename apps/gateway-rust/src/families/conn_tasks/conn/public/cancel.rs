@@ -8,7 +8,6 @@ use laravel::axum::{
     response::Response,
 };
 use laravel::db::AnyTransaction;
-use orbit_nats::subjects;
 use serde_json::{Value, json};
 
 use crate::activity_http::{Answer, active_peer, error, gateway_db, request_id, respond};
@@ -134,7 +133,20 @@ pub(super) async fn cancel(
     let request_id = request_id(&headers);
     let response_id = request_id.clone();
     laravel::task::spawn(async move {
-        let input = PublicInput::from_http(&headers, &uri, content.clone());
+        let input = match PublicInput::from_http(&headers, &uri, content.clone()) {
+            Ok(input) => input,
+            Err(answer) => {
+                return CommandAudit::refuse_unparsed(
+                    COMMAND,
+                    &request_id,
+                    peer,
+                    &laravel::axum::http::Method::POST,
+                    &uri,
+                    answer,
+                )
+                .await;
+            }
+        };
         let mut subject = None;
         let mut wake = None;
         let answer = match CommandAudit::start(COMMAND, &request_id, peer, &uri, &input.fields)
@@ -405,21 +417,14 @@ async fn finish_unstarted(
 }
 
 pub(super) async fn publish_wake(id: i64, kind: Wake) {
-    let subject = match kind {
-        Wake::Engine => subjects::ENGINE_DEADLINE,
-        Wake::Native | Wake::RoutePromotion => subjects::ENGINE_START,
-    };
-    let headers = crate::engine::headers(&[(
-        "Nats-Msg-Id",
-        format!("conn-cancel-{}-{id}", uuid::Uuid::new_v4()),
-    )]);
-    let event = json!({"operation": id,
-        "conn_native_cancel": matches!(kind, Wake::Native),
-        "conn_cancel_promote_routes": matches!(kind, Wake::RoutePromotion)
-    });
-    if crate::engine::publish(subject.into(), headers, event.to_string().into_bytes())
-        .await
-        .is_err()
+    if (crate::worker_rpc::BusRequest::Cancel {
+        operation: id,
+        native: matches!(kind, Wake::Native),
+        promotion: matches!(kind, Wake::RoutePromotion),
+    })
+    .execute()
+    .await
+    .is_err()
     {
         tracing::warn!(operation = id, "Conn cancellation wake failed");
     }

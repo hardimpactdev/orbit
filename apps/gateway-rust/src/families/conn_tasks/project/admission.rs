@@ -92,7 +92,10 @@ async fn maintenance(
 
     let response_id = request_id.clone();
     laravel::task::spawn(async move {
-        let input = PublicInput::from_http(&headers, &uri, content);
+        let input = match PublicInput::from_http(&headers, &uri, content) {
+            Ok(input) => input,
+            Err(answer) => return CommandAudit::refuse_unparsed(mode.command(), &request_id, peer, &laravel::axum::http::Method::POST, &uri, answer).await,
+        };
         let audit = CommandAudit::start(mode.command(), &request_id, peer, &uri, &input.fields)
         .await;
         let mut subject = None;

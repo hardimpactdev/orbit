@@ -1438,7 +1438,8 @@ class PopulationTest(unittest.TestCase):
         step = units.gate.Step('shape', 'setup stand-in', [sys.executable, '-c', 'import signal; signal.pause()'])
         with patch.object(units.gate, 'Step', return_value=step), contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(RuntimeError, 'OVER BUDGET'):
-                units.prepare(time.monotonic() + .3)
+                # Leave time for the supervisor to start on a loaded runner.
+                units.prepare(time.monotonic() + 2)
         with tempfile.TemporaryDirectory() as scratch, contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(units.run([], BUDGET, {}, Path(scratch) / 'times.json'), 1)
 

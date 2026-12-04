@@ -64,10 +64,7 @@ pub(super) async fn admit_http(
     if !allows_serving(caller.id, serving.id).await? {
         return Ok(super::denied(&caller, Some(&serving)));
     }
-    let body = match request.body() {
-        Ok(body) => body,
-        Err(answer) => return Ok(answer),
-    };
+    let body = &request.body[..];
     let key = match required_idempotency_key(headers) {
         Ok(key) => key.to_owned(),
         Err(answer) => return Ok(answer),

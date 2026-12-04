@@ -7,7 +7,7 @@ use laravel::axum::extract::Extension;
 use laravel::axum::http::{HeaderMap, StatusCode};
 use laravel::axum::response::{IntoResponse, Response};
 use laravel::db::AnyTransaction;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -19,7 +19,8 @@ use crate::firewall_notices;
 const KIND: &str = "analytics.disable";
 const VERSION_DEPRECATED: &str = "operation.version_deprecated";
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Scope {
     instance_id: i64,
     instance_node_id: i64,
@@ -75,12 +76,56 @@ pub(crate) async fn admit(
     headers: HeaderMap,
     laravel::axum::Json(scope): laravel::axum::Json<Scope>,
 ) -> Response {
+    let request_id = request_id(&headers);
+    let request = WorkerRequest {
+        scope,
+        request_id: request_id.clone(),
+        key: headers
+            .get("idempotency-key")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned),
+        fingerprint: ingress.fingerprint,
+    };
+    let relay = async {
+        let reply = crate::worker_rpc::client(Duration::from_secs(12))?
+            .post("http://127.0.0.1/engine/analytics-disable")
+            .json(&request)
+            .send()
+            .await
+            .map_err(crate::engine::fail)?;
+        let status = reply.status();
+        if status == StatusCode::NO_CONTENT {
+            return Ok(status.into_response());
+        }
+        let body = reply.json().await.map_err(crate::engine::fail)?;
+        Ok::<_, laravel::Error>(respond(status, &request_id, body))
+    };
+    relay.await.unwrap_or_else(|_| respond(StatusCode::SERVICE_UNAVAILABLE, &request_id,
+        json!({"error":{"code":"analytics.gateway_unavailable","message":"The Gateway could not confirm Analytics Disable admission."}})))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorkerRequest {
+    scope: Scope,
+    request_id: String,
+    key: Option<String>,
+    fingerprint: Option<String>,
+}
+
+pub(crate) async fn worker(
+    laravel::axum::Json(WorkerRequest {
+        scope,
+        request_id,
+        key,
+        fingerprint,
+    }): laravel::axum::Json<WorkerRequest>,
+) -> Response {
     let Some(planner) = scope.planner() else {
         return StatusCode::NO_CONTENT.into_response();
     };
-    let request_id = request_id(&headers);
-    let key = headers.get("idempotency-key").and_then(|v| v.to_str().ok());
-    let fingerprint = ingress.fingerprint.as_deref();
+    let key = key.as_deref();
+    let fingerprint = fingerprint.as_deref();
     match detach(&scope, planner, key, fingerprint, &request_id).await {
         Ok(Some((status, body))) => respond(status, &request_id, body),
         Ok(None) => StatusCode::NO_CONTENT.into_response(),
