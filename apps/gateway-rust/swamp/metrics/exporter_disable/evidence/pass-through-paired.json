@@ -79,5 +79,38 @@
     "stock_commit": "6a8b9ef96aab3be401497b5e47b2b84b687d4b7a",
     "candidate_commit": "6bf91d3dbe5bd6300763276394188a56cd5c3a72",
     "rust_binary_sha256": "2e3fd33547c6bd34146d69fee7d43f8f4b4714729de3def4be3a4be2f3bc990d"
+  },
+  "final_review": {
+    "stock_commit": "5b831221aaa06199f30e987db601970675cd6e03",
+    "candidate_commit": "544d5c6fb9f9b387b42281fe130af5ddd35a003c",
+    "rust_binary_sha256": "b4e07c814cf69ac1743b388437ba2c5eb701f50be84b4d6153cd649e1e78bd02",
+    "run_id": "7393d586-4a89-4645-9298-526f8cb723d6",
+    "status": "succeeded",
+    "result": {
+      "node_id": 2,
+      "status": "disabled",
+      "preference_only": true
+    },
+    "stock-php": {
+      "run_id": "8a3ea712-8478-4e80-b51b-655db3317c6e",
+      "terminal_ms": 1414,
+      "host_engine_steps": 0,
+      "reverb_operation": [
+        "queued",
+        "running",
+        "succeeded"
+      ]
+    },
+    "rust": {
+      "run_id": "engine-1",
+      "terminal_ms": 1673,
+      "host_engine_steps": 0,
+      "reverb_operation": [
+        "queued",
+        "running",
+        "succeeded"
+      ]
+    },
+    "leftovers": 0
   }
 }

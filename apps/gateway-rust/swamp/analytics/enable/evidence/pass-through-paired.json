@@ -172,5 +172,42 @@
       "engine_steps": 0
     },
     "leftovers": 0
+  },
+  "final_review": {
+    "stock_commit": "5b831221aaa06199f30e987db601970675cd6e03",
+    "candidate_commit": "544d5c6fb9f9b387b42281fe130af5ddd35a003c",
+    "rust_binary_sha256": "b4e07c814cf69ac1743b388437ba2c5eb701f50be84b4d6153cd649e1e78bd02",
+    "run_id": "e7f8e330-43e2-4f2b-9175-f606898aa0ef",
+    "status": "succeeded",
+    "result": {
+      "ready": true,
+      "enabled": true,
+      "readable": true,
+      "domain": "shop.fixture.test",
+      "timezone": "Europe/Amsterdam"
+    },
+    "stock-php": {
+      "run_id": "9eb3233e-e242-45ac-a629-e2147a7e2b1d",
+      "terminal_ms": 24975,
+      "engine_steps": 0,
+      "reverb_operation": [
+        "queued",
+        "running",
+        "succeeded"
+      ],
+      "empty_json_http_status": 202
+    },
+    "rust": {
+      "run_id": "049b11c8-6767-4d7e-ae7f-1beb406a006d",
+      "terminal_ms": 25271,
+      "engine_steps": 0,
+      "reverb_operation": [
+        "queued",
+        "running",
+        "succeeded"
+      ],
+      "empty_json_http_status": 202
+    },
+    "leftovers": 0
   }
 }

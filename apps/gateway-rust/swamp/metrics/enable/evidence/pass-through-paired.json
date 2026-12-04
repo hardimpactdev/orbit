@@ -175,5 +175,41 @@
       "host_engine_steps": 64
     },
     "leftovers": 0
+  },
+  "final_review": {
+    "stock_commit": "5b831221aaa06199f30e987db601970675cd6e03",
+    "candidate_commit": "544d5c6fb9f9b387b42281fe130af5ddd35a003c",
+    "rust_binary_sha256": "b4e07c814cf69ac1743b388437ba2c5eb701f50be84b4d6153cd649e1e78bd02",
+    "run_id": "84d28930-7257-4309-b0d2-d8d1da66a056",
+    "status": "succeeded",
+    "result": {
+      "node_id": 1,
+      "ready": true,
+      "status": "active",
+      "publication_cleanup": null
+    },
+    "stock-php": {
+      "run_id": "1844a531-23a0-41a4-9eb5-8489d60acd4b",
+      "terminal_ms": 76637,
+      "host_engine_steps": 0,
+      "reverb_operation": [
+        "queued",
+        "running",
+        "succeeded"
+      ],
+      "invalid_retry_http_status": 409
+    },
+    "rust": {
+      "run_id": "engine-1",
+      "terminal_ms": 52489,
+      "host_engine_steps": 64,
+      "reverb_operation": [
+        "queued",
+        "running",
+        "succeeded"
+      ],
+      "invalid_retry_http_status": 409
+    },
+    "leftovers": 0
   }
 }

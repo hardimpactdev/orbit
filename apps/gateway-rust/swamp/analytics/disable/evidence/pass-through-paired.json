@@ -105,5 +105,40 @@
     "stock_commit": "6a8b9ef96aab3be401497b5e47b2b84b687d4b7a",
     "candidate_commit": "6bf91d3dbe5bd6300763276394188a56cd5c3a72",
     "rust_binary_sha256": "2e3fd33547c6bd34146d69fee7d43f8f4b4714729de3def4be3a4be2f3bc990d"
+  },
+  "final_review": {
+    "stock_commit": "5b831221aaa06199f30e987db601970675cd6e03",
+    "candidate_commit": "544d5c6fb9f9b387b42281fe130af5ddd35a003c",
+    "rust_binary_sha256": "b4e07c814cf69ac1743b388437ba2c5eb701f50be84b4d6153cd649e1e78bd02",
+    "run_id": "2104bcca-4f5f-4422-bae2-91afc97a71e1",
+    "status": "succeeded",
+    "result": {
+      "ready": true,
+      "enabled": false,
+      "detached": true,
+      "domain": "shop.fixture.test",
+      "timezone": "Europe/Amsterdam"
+    },
+    "stock-php": {
+      "run_id": "bcc9c8ab-7d36-4486-894f-6bcecbac8829",
+      "terminal_ms": 12243,
+      "engine_steps": 0,
+      "reverb_operation": [
+        "queued",
+        "running",
+        "succeeded"
+      ]
+    },
+    "rust": {
+      "run_id": "1bebff87-a33f-4819-bb83-e05d0a73159a",
+      "terminal_ms": 16376,
+      "engine_steps": 0,
+      "reverb_operation": [
+        "queued",
+        "running",
+        "succeeded"
+      ]
+    },
+    "leftovers": 0
   }
 }
