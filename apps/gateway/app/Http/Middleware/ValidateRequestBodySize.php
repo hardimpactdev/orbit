@@ -5,14 +5,17 @@ declare(strict_types=1);
 namespace App\Http\Middleware;
 
 use App\Domain\Gateway\ExactRequestBody;
+use App\Http\Responses\ApiErrorResponse;
 use Closure;
 use Illuminate\Container\Attributes\Tag;
-use Illuminate\Http\Middleware\ValidatePostSize;
 use Illuminate\Http\Request;
+use Illuminate\Routing\Router;
 use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\HttpKernel\Exception\MethodNotAllowedHttpException;
+use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
 
 /** MCP envelopes and contributed exact bodies ({@see ExactRequestBody}) enforce their own bounded limits after authorization. */
-final class ValidateRequestBodySize extends ValidatePostSize
+final class ValidateRequestBodySize
 {
     /** The MCP envelopes, which the MCP server bounds after active-peer authorization. */
     private const array MCP_PATHS = ['mcp', 'mcp/search'];
@@ -25,17 +28,63 @@ final class ValidateRequestBodySize extends ValidatePostSize
     ) {}
 
     /** @param Closure(Request): Response $next */
-    public function handle($request, Closure $next): Response
+    public function handle(Request $request, Closure $next): Response
     {
-        if (self::keepsExactBody($request)) {
-            return $next($request);
-        }
-        $response = parent::handle($request, $next);
-        if (! $response instanceof Response) {
-            throw new \LogicException('HTTP middleware must return a response.');
+        if ($request->server->get('ORBIT_BODY_TOO_LARGE') === '1'
+            || (self::exceedsLimit($request->server->get('CONTENT_LENGTH')) && ! self::keepsExactBody($request))) {
+            return $this->reject($request);
         }
 
-        return $response;
+        if ($request->server->has('ORBIT_STREAMED_JSON_TYPE') && $request->server->get('CONTENT_LENGTH') === '') {
+            $this->readStreamedBody($request);
+        }
+
+        return $next($request);
+    }
+
+    private function readStreamedBody(Request $request): void
+    {
+        // php://input can be reopened. Read in blocks so the web limit also
+        // applies to methods and content types whose bodies PHP ignores.
+        $stream = $request->getContent(true);
+        while (! feof($stream)) {
+            if (fread($stream, 8192) === false) {
+                throw new \RuntimeException('Could not read the request body.');
+            }
+        }
+        fclose($stream);
+
+        $type = $request->server->get('ORBIT_STREAMED_JSON_TYPE');
+        if (is_string($type) && $type !== '') {
+            $request->headers->set('Content-Type', $type);
+            $request->server->set('CONTENT_TYPE', $type);
+            $request->request->replace($request->json()->all());
+            $request->setJson($request->request);
+            $request->setMethod($request->getRealMethod());
+        }
+    }
+
+    private function reject(Request $request): Response
+    {
+        $router = app(Router::class);
+        try {
+            $route = $router->getRoutes()->match($request);
+            if (in_array(RecordCommandActivity::class, $router->gatherRouteMiddleware($route), true)) {
+                $request->setRouteResolver(static fn () => $route);
+                app(RecordCommandActivity::class)->recordOversized($request);
+            }
+        } catch (MethodNotAllowedHttpException|NotFoundHttpException) {
+            // An unmatched request has no command to record.
+        }
+
+        return ApiErrorResponse::make($request, 'http.413', 'The request body is too large.', new \stdClass, 413);
+    }
+
+    public static function exceedsLimit(mixed $length): bool
+    {
+        $limit = ini_parse_quantity((string) ini_get('post_max_size'));
+
+        return $limit > 0 && is_numeric($length) && $length > $limit;
     }
 
     /**
