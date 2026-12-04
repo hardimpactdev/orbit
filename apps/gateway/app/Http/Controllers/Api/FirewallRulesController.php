@@ -86,6 +86,7 @@ final class FirewallRulesController extends Controller
     public function destroy(RemoveFirewallRuleRequest $request, Node $node, RemoveFirewallRuleAction $action): JsonResponse
     {
         $filters = $request->filters();
+        $action->admit($node);
         $matches = $node->firewallRules()->where('port', $filters['port'])
             ->when($filters['source'] !== null, static fn ($query) => $query->where('source', $filters['source']))
             ->when($filters['protocol'] !== null, static fn ($query) => $query->where('protocol', $filters['protocol']))

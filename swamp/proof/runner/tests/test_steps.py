@@ -592,7 +592,7 @@ class StepTest(unittest.TestCase):
                                   'port': port, 'from': BRIDGE['gateway'], 'above': 'deny'})
         case = spec.load(Path(__file__).resolve().parents[2] / 'firewall/allow.cases.yaml',
                          Path(__file__).resolve().parents[2] / 'batches.yaml').case('partial-application')
-        self.assertEqual(case.stages[0].act[0].args['expect']['steps'], {'name': 'Change the rules', 'count': 1})
+        self.assertEqual(case.stages[0].act[0].args['expect']['steps'], {'name': 'ensure-0', 'count': 1})
         # The file may place the case on another Node; the rows below are those of app-dev.
         checks = [self.run.resolve(spec.swap_roles(step.args, 'app-dev', case.node)) for step in case.stages[0].expect if step.name == 'ufw']
         self.assertEqual(len(checks), 2)
@@ -701,7 +701,7 @@ class StepTest(unittest.TestCase):
         good = {'on': 'app-dev', 'command': 'ufw', 'fail_after': {'match': 'delete', 'count': 1}}
         with self.assertRaises(steps.NotBuilt):
             steps.fault(self.run, {**good, 'command': 'iptables'})
-        for args in ({'on': 'app-dev'}, {**good, 'fail_after': {'match': 'delete; rm', 'count': 1}}, {**good, 'fail_after': {'match': 'delete', 'count': 0}}, {'clear': True, 'on': 'x'}):
+        for args in ({'on': 'app-dev'}, {**good, 'fail_after': {'match': 'delete; rm', 'count': 1}}, {**good, 'fail_after': {'match': 'delete', 'count': -1}}, {'clear': True, 'on': 'x'}):
             with self.assertRaises(steps.Infra):
                 steps.fault(self.run, args)
 

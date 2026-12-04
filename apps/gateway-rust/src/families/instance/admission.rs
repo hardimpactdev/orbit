@@ -452,7 +452,7 @@ pub(crate) async fn bind_prepared(
                     .bind(operation)
                     .statement()
                     .await?;
-                return crate::firewall_swamp::enqueue_start(tx, operation).await;
+                return crate::swamp_start::enqueue_start(tx, operation).await;
             }
         }
         PreparedPlan::Sleep | PreparedPlan::Wake => {

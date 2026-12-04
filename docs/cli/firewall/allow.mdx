@@ -50,4 +50,4 @@ See the [firewall error codes](/cli/firewall#error-codes) for input, access, con
 | --- | --- |
 | `firewall.backend_inactive` | UFW is inactive; no rule is applied on the Node. |
 | `firewall.verify_failed` | The final check does not find every expected line in the required order. |
-| `operation.native_failed` | An execution step fails before returning a public check result; partial changes may remain. |
+| `firewall.executor_unavailable` | HTTP 409. The Node has no current executor report (`details.reason: no_report`) or its report lacks `ufw.ensure_rule` (`unsupported`). Orbit records no rule or Operation and leaves the Node's rules as they are. |

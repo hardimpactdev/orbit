@@ -18,12 +18,12 @@ use crate::{
             clone_environment, container, create_request, placement, route,
         },
     },
-    firewall_swamp,
     node_work_admission::{self, Work},
     public_http::{
         accepted_operation, idempotency_key, operation_fingerprint_preserving_fractions,
         replay_operation_answer,
     },
+    swamp_start,
 };
 
 use super::{development_unit, readiness};
@@ -468,7 +468,7 @@ async fn admit_in_tx(
 
     let (setup_digest, setup_steps) = container::lifecycle_digest(tx, project.id, "setup").await?;
     let (teardown_digest, _) = container::lifecycle_digest(tx, project.id, "teardown").await?;
-    let ssh_execution = match firewall_swamp::ssh_input(tx, node_id).await? {
+    let ssh_execution = match swamp_start::ssh_input(tx, node_id).await? {
         Ok(ssh) => ssh,
         Err(answer) => return Ok(Err(answer)),
     };
@@ -746,7 +746,7 @@ async fn admit_in_tx(
             .statement()
             .await?;
     }
-    firewall_swamp::enqueue_start(tx, id).await?;
+    swamp_start::enqueue_start(tx, id).await?;
     crate::firewall_notices::operation(tx, id, true, true).await?;
     let answer = accepted_operation(tx, id, false, request_id).await?;
     Ok(Ok(answer))

@@ -303,6 +303,11 @@ function firewallSelectionList(): ?ProofSelectionList
         ? ProofSelectionList::parse((string) file_get_contents($root.'/swamp/proof/selection.txt')) : null;
 }
 
+it('selects firewall:remove for its own cases file', function (): void {
+    $list = firewallSelectionList() ?? $this->markTestSkipped('Needs the repository checkout.');
+    expect($list->match('swamp/proof/firewall/remove.cases.yaml')?->commands)->toBe(['firewall:remove']);
+});
+
 it('maps the code of the firewall commands to them in the checked-in selection list', function (string $path): void {
     $list = firewallSelectionList() ?? $this->markTestSkipped('Needs the repository checkout.');
 
@@ -415,7 +420,7 @@ it('keeps documentation and the unit tests of the proof tooling out of the share
 })->with([
     'a README in a shared directory' => ['apps/cli/app/Support/Console/README.md'],
     'a proof runner test' => ['swamp/proof/runner/tests/test_runner.py'],
-    'a firewall extension test' => ['swamp/extensions/behaviors/operations/firewall/firewall_test.ts'],
+    'a firewall extension test' => ['swamp/extensions/behaviors/operations/firewall/inspection_test.ts'],
 ]);
 
 it('runs no proof when only a shared file changes', function (): void {

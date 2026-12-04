@@ -5,14 +5,11 @@ declare(strict_types=1);
 namespace App\Domain\Firewall;
 
 use App\Infrastructure\Firewall\NodeFirewallDesiredRules;
-use App\Infrastructure\Swamp\SwampSshExecutionInput;
 use App\Models\FirewallRule;
 
 /** Capture complete public intent before the native run starts. */
 final readonly class FirewallMutationInput
 {
-    public function __construct(private SwampSshExecutionInput $ssh) {}
-
     /** @return array<string,mixed> */
     public function capture(FirewallRule $rule, bool $removing = false): array
     {
@@ -36,6 +33,6 @@ final readonly class FirewallMutationInput
             $intent['retain'] = $unowned === [];
         }
 
-        return ['ssh' => $this->ssh->forNode($rule->node), 'rule' => $intent, 'ensure' => $removing ? 'absent' : 'present'];
+        return ['rule' => $intent, 'ensure' => $removing ? 'absent' : 'present'];
     }
 }

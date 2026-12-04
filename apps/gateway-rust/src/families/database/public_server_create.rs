@@ -23,8 +23,9 @@ use crate::{
     credential_admission::{self, Operation, Replay, Request},
     engine, firewall,
     firewall_ingress::PhpIngress,
-    firewall_notices, firewall_swamp,
+    firewall_notices,
     public_http::{CommandAudit, PublicInput},
+    swamp_start,
 };
 
 const KIND: &str = "database_server.create";
@@ -466,8 +467,7 @@ pub(crate) async fn commit(
         Ok(ips) => ips,
         Err(answer) => return Ok(answer),
     };
-    let mut ssh = json!({});
-    if let Err(answer) = firewall_swamp::plan(&mut tx, false, input.node_id, &mut ssh).await? {
+    if let Err(answer) = swamp_start::ssh_input(&mut tx, input.node_id).await? {
         return Ok(answer);
     }
     let now = engine::now();
@@ -567,7 +567,7 @@ pub(crate) async fn commit(
         .insert_returning_id()
         .await?
         .ok_or_else(|| std::io::Error::other("no database server create Operation"))?;
-    firewall_swamp::start(
+    swamp_start::start(
         &mut tx,
         operation,
         input.node_id,

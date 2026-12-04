@@ -459,7 +459,7 @@ An executor with the `route` family reports these features (`orbit_executor_rout
 
 ### The firewall family
 
-[`node:add`](/reference/node-provisioning) installs and enables ufw on every managed Linux Node. Enabling the `firewall` family makes the actions shipped in that delivery available. Before admitting work that lists rules, the Gateway checks that the target executor reports `ufw.rule.list`.
+[`node:add`](/reference/node-provisioning) installs and enables ufw on every managed Linux Node. Enabling the `firewall` family makes the actions shipped in that delivery available. Before admitting work that lists rules, the Gateway checks that the target executor reports `ufw.rule.list`. Before admitting a firewall write (`firewall:allow`, `firewall:deny`, `firewall:remove`), it requires a current report that lists `ufw.ensure_rule` and otherwise answers `409 firewall.executor_unavailable` with `details.reason` `no_report` or `unsupported`; there is no Swamp fallback ([firewall errors](/cli/firewall#error-codes)).
 
 | Action | Minimum agent |
 | --- | --- |
@@ -3522,7 +3522,9 @@ A leased proof fixture can select the private Rust worker for one no-op or one s
 
 ## Proof key
 
-Nested proof runs (`swamp/proof/node/converge.cases.yaml`) generate a throwaway Ed25519 key pair on the nested Gateway via `tools/swamp-proof-guest/executor-order.php` (`storage/app/private/executor-proof.key`, mode `0600`). The suite tests relay execution, order tampering, replay rejection, round-trip latency, and lost-result recovery. Its `install` mode plans each proof batch's executor install. For each nested Node it answers what the nested Gateway's converge would install from its delivery (`NodeExecutorInput::intent`). The install is keyed by the proof key's public half and has no machine bus. The batch setup applies it with the converge's own `swamp/ansible/tasks/node-executor.yml` through `swamp/ansible/proof-executors.yml` ([the agent under test](/cli/proof/proof#the-agent-under-test)).
+Nested proof runs (`swamp/proof/node/converge.cases.yaml`) generate a throwaway Ed25519 key pair on the nested Gateway via `tools/swamp-proof-guest/executor-order.php` (`storage/app/private/executor-proof.key`, mode `0600`). The suite tests relay execution, order tampering, replay rejection, round-trip latency, and lost-result recovery.
+
+Its `install` mode plans each proof batch's executor install. For each nested Node it answers what the nested Gateway's converge would install from its delivery (`NodeExecutorInput::intent`). The install pins the Gateway's own keys and the proof key's public half, and joins the machine bus with its guard as the converge does, so an engine order reaches the Node during a proof. The batch setup applies it with the converge's own `swamp/ansible/tasks/node-executor.yml` through `swamp/ansible/proof-executors.yml` ([the agent under test](/cli/proof/proof#the-agent-under-test)).
 
 ## Rust sleep and discard
 

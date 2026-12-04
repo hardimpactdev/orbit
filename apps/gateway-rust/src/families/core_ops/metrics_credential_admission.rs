@@ -154,7 +154,7 @@ pub(crate) async fn commit(request_id: &str, identity: Option<Replay>) -> larave
         ));
     }
     let ssh = if local_source.is_none() {
-        match crate::firewall_swamp::ssh_input(&mut tx, node).await? {
+        match crate::swamp_start::ssh_input(&mut tx, node).await? {
             Ok(ssh) => Some(ssh),
             Err(answer) => return Ok(answer),
         }
@@ -199,7 +199,7 @@ pub(crate) async fn commit(request_id: &str, identity: Option<Replay>) -> larave
             .statement()
             .await?;
     } else {
-        crate::firewall_swamp::start(
+        crate::swamp_start::start(
             &mut tx,
             id,
             node,

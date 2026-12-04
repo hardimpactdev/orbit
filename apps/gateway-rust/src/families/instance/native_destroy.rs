@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use laravel::db::AnyTransaction;
 use serde_json::{Value, json};
 
-use crate::{engine, firewall_swamp};
+use crate::{engine, swamp_start};
 
 use super::{alias_intents::publishing_nodes, removal_inventory};
 
@@ -119,7 +119,7 @@ pub(super) async fn bind(
     .bind(&nodes)
     .statement()
     .await?;
-    firewall_swamp::start(tx, id, node, Some("operation-instance-destroy")).await?;
+    swamp_start::start(tx, id, node, Some("operation-instance-destroy")).await?;
     if crate::broadcast_stage::enabled() {
         tx.query("update operations set state=json_set(state,'$.swamp_start.broadcast','rust') where id=?")
             .bind(id).statement().await?;

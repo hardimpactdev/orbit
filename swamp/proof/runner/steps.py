@@ -225,6 +225,13 @@ def probe(run, args):
 def operation_ids(run, cli_args=None):
     """Audit the calls' actual write scopes. Unknown or cross-Node calls are exclusive and use an unfiltered audit."""
     calls = [cli_args] if cli_args is not None else [step.args for step in run.cli_steps]
+    if not calls:
+        # A case without CLI calls writes through `api` or `mcp` on its target Node: audit that Node's firewall Operations.
+        result = run.keep(run.fleet.operations(None, 'node_firewall', run.fleet.nodes[run.target]['node_id']), 'json')
+        rows = result['json'].get('data') if isinstance(result['json'], dict) else None
+        if result['rc'] or not isinstance(rows, list):
+            raise Infra('operation:list failed or returned no Operations list')
+        return {row['id'] for row in rows if isinstance(row, dict) and type(row.get('id')) is int}
     scopes = [spec.cli_scope(args, run.fleet.nodes) for args in calls]
     queries = {(kind, target_type, run.fleet.nodes[node]['node_id']) for kind, target_type, node in scopes} if all(scopes) else set()
     case_scopes = [spec.cli_scope(step.args) for step in run.cli_steps]
@@ -394,10 +401,11 @@ def json_value(document, path):
 
 def check_json(document, assertions):
     if not isinstance(assertions, list) or any(not isinstance(item, dict) or not isinstance(item.get('path'), str)
-                                               or set(item) not in ({'path', 'equals'}, {'path', 'absent'}, {'path', 'at_most'})
+                                               or set(item) not in ({'path', 'equals'}, {'path', 'absent'}, {'path', 'present'}, {'path', 'at_most'})
                                                or ('absent' in item and item['absent'] is not True)
+                                               or ('present' in item and item['present'] is not True)
                                                or ('at_most' in item and not finite_number(item['at_most'])) for item in assertions):
-        raise Infra('JSON assertions need path and equals, absent: true, or a finite numeric at_most')
+        raise Infra('JSON assertions need path and equals, absent: true, present: true, or a finite numeric at_most')
     failures = []
     for assertion in assertions:
         try:
@@ -408,6 +416,8 @@ def check_json(document, assertions):
             continue
         if assertion.get('absent'):
             failures.append(f"JSON path {assertion['path']}: expected absent")
+        elif assertion.get('present'):
+            continue
         elif 'at_most' in assertion:
             if not finite_number(actual) or actual > assertion['at_most']:
                 failures.append(f"JSON path {assertion['path']}: {actual!r}, expected a number at most {assertion['at_most']!r}")
@@ -479,20 +489,38 @@ def ufw(run, args):
     return failures
 
 
-def record_rows(run, command, node=None, options=(), section='rules'):
-    """The rows of one part of the answer of a list command, each with the name of its Node. Without `node` the list covers every Node."""
+LIST_PATHS = {'firewall:list': 'firewall-rules'}
+
+
+def record_rows(run, command, node=None, options=(), section='rules', via='cli'):
+    """The rows of one part of the answer of a list command, each with the name of its Node. Without `node` the list covers every Node.
+    `via: api` reads the same answer from the public API (GET /api/v1/firewall-rules), with no CLI in between; it takes no `args`."""
     key = LIST_ROWS.get(command)
     if key is None:
         raise NotBuilt(f'record of {command} is not built')
     if section not in RECORD_SECTIONS:
         raise Infra(f'record section is one of {RECORD_SECTIONS}, not {section}')
-    words = [command, *map(str, options)] + (['--node=' + str(run.fleet.nodes[node]['node_id'])] if node else [])
-    result = run.cli(words)
-    if result['rc'] or not isinstance(result['json'], dict):
-        raise Infra(f"{command} failed: exit {result['rc']}")
-    # `firewall:list` answers per Node: {"nodes": [{"node_id": 1, "node": "app-dev", "rules": [...], "live": {..., "unmatched": [...]}}]}.
+    if via == 'api':
+        if options:
+            raise Infra('record via api takes no args')
+        path = f'/api/v1/{LIST_PATHS[command]}' + (f"?node={run.fleet.nodes[node]['node_id']}" if node else '')
+        try:
+            answer = run.fleet.api({'method': 'GET', 'path': path, 'body': None, 'headers': {}})
+        except fleet_module.FleetError as error:
+            raise Infra(str(error)) from error
+        if answer['status'] != 200 or not isinstance(answer.get('body'), dict):
+            raise Infra(f"{command} via api: HTTP {answer['status']}")
+        items = answer['body'].get('data') or []
+    else:
+        words = [command, *map(str, options)] + (['--node=' + str(run.fleet.nodes[node]['node_id'])] if node else [])
+        result = run.cli(words)
+        if result['rc'] or not isinstance(result['json'], dict):
+            raise Infra(f"{command} failed: exit {result['rc']}")
+        items = result['json'].get('nodes') or []
+    # `firewall:list` answers per Node: {"nodes": [{"node_id": 1, "node": "app-dev", "rules": [...], "live": {..., "unmatched": [...]}}]};
+    # the API's `data` holds the same entries.
     rows = []
-    for item in result['json'].get('nodes') or []:
+    for item in items:
         live = item.get('live') or {}
         part = {'rules': item.get(key), 'managed': item.get('managed'), 'unmatched': live.get('unmatched'), 'live': [live] if live else []}[section]
         rows.extend({'node': item.get('node'), **row} for row in part or [])
@@ -517,7 +545,7 @@ def record(run, args):
     if not {'count', 'min', 'order'} & set(args):
         raise Infra('record needs count, min or order')
     node, section, where = args.get('node'), args.get('section', 'rules'), args.get('where') or {}
-    found = [row for row in record_rows(run, args['list'], node, args.get('args') or [], section) if matches(row, where)]
+    found = [row for row in record_rows(run, args['list'], node, args.get('args') or [], section, args.get('via', 'cli')) if matches(row, where)]
     label = f"record {args['list']} {node or 'all Nodes'} {section}"
     failures = []
     if 'count' in args and len(found) != args['count']:
@@ -914,6 +942,8 @@ def executor_order(run, args):
 def node_fixture(run, args):
     if args['kind'] == 'retained' and not all(key in args for key in ('consumer', 'serving')):
         raise Infra('a retained Node fixture needs consumer and serving Nodes')
+    if 'rule' in args and (args['kind'] != 'managed' or not isinstance(args['rule'], dict)):
+        raise Infra('a Node fixture rule needs the managed kind and the rule\'s port, protocol, source and action')
     payload = {'mode': 'fixture', **{key: value for key, value in args.items() if key != 'as'}}
     for key in ('consumer', 'serving'):
         if key in payload:
@@ -1111,8 +1141,8 @@ def fault(run, args):
         raise NotBuilt(f"fault of {args['command']} is not built: only ufw")
     after = args['fail_after']
     word, count = str(after.get('match', '')), int(after.get('count', 0))
-    if not re.fullmatch(r'[a-z-]+', word) or count < 1:
-        raise Infra('fault fail_after needs a match of lower-case letters and a count of 1 or more')
+    if not re.fullmatch(r'[a-z-]+', word) or count < 0:
+        raise Infra('fault fail_after needs a match of lower-case letters and a count of 0 or more (0: every write fails)')
     install_shim(run, args['on'])
     run.fleet.sh(args['on'], f"printf 'WORD=%s\\nAFTER=%s\\nSEEN=0\\n' {word} {count} > {SHIM_DIR}/fault")
     return []
@@ -1182,6 +1212,7 @@ def cleanup(run):
     wait for the CLI of the held write to end, then put the real ufw back. A failed case also gets a restore of `base`."""
     for node in sorted(run.role_firewall_faults):
         role_firewall_fault(run, node, clear=True)
+    restore_executor_families(run)
     for node in sorted(run.shimmed):
         release_lock(run, node)
     for process in run.background:
@@ -1193,22 +1224,195 @@ def cleanup(run):
         lane.cleanup()
 
 
+API_EXPECT = {'status', 'code', 'json', 'operation', 'request'}
+# The bound of an Operation an `api` or `mcp` step follows to its end: an executor order's budget (120 s) and the start around it.
+API_OPERATION_SECONDS = 150
+EVENT_SECONDS = 20
+EXECUTOR_REPORT_SECONDS = 60
+CAPTURE = '/run/orbit-proof-events'
+
+
+FIREWALL_PATH = re.compile(r'^/api/v1/nodes/(\d+)/firewall-rules/')
+
+
+def newest_operation(run, node_id=None):
+    """The newest Operation id on the nested Gateway, read over its API: a request that must start none leaves it unchanged. With `node_id`
+    only that Node's firewall Operations count, so cases that run at the same time on other Nodes do not count."""
+    result = run.fleet.operations(None, 'node_firewall', node_id) if node_id is not None else run.fleet.operations()
+    document = result['json']
+    if result['rc'] or not isinstance(document, dict) or not isinstance(document.get('data'), list):
+        raise Infra('operation:list failed or returned no Operations list')
+    return max((row['id'] for row in document['data'] if isinstance(row, dict) and type(row.get('id')) is int), default=0)
+
+
+def check_reply(run, label, args, answer, document):
+    """The assertions of `api` and `mcp` on the reply `document` (the API's JSON body), and on the Operation it started."""
+    expect = args.get('expect') or {}
+    failures = []
+    if 'status' in expect and answer['status'] != expect['status']:
+        failures.append(f"{label}: HTTP {answer['status']}, expected {expect['status']}")
+    if 'code' in expect:
+        error = document.get('error') if isinstance(document, dict) else None
+        code = error.get('code') if isinstance(error, dict) else None
+        if code != expect['code']:
+            failures.append(f"{label}: code {code}, expected {expect['code']}")
+    failures += [f'{label}: {failure}' for failure in check_json(document if isinstance(document, dict) else {}, expect.get('json') or [])]
+    if 'operation' in expect:
+        if answer.get('operation_error'):
+            failures.append(f"{label}: {answer['operation_error']}")
+        else:
+            failures += [f'{label} Operation: {failure}' for failure in check_json(answer.get('operation') or {}, expect['operation'])]
+    for path, name in (args.get('save') or {}).items():
+        run.names[name] = json_value(document if isinstance(document, dict) else {}, path)
+    return operation_failures(failures, answer.get('operation') or {})
+
+
+def reply_call(run, label, args, request, node_id=None, follow='data.id'):
+    expect = args.get('expect') or {}
+    unknown = set(expect) - API_EXPECT
+    if unknown:
+        raise Infra(f'{label} expect {sorted(unknown)} is unknown')
+    if expect.get('request', 'none') != 'none':
+        raise Infra(f'{label} expect request is none')
+    before = newest_operation(run, node_id) if 'request' in expect else None
+    request = {**request, 'follow': follow if 'operation' in expect else None, 'seconds': API_OPERATION_SECONDS}
+    try:
+        answer = run.fleet.api(request)
+    except fleet_module.FleetError as error:
+        raise Infra(str(error)) from error
+    run.calls += 1
+    run.evidence_text(f'api-{run.calls}.json', json.dumps({'request': request, 'answer': answer}, indent=2))
+    return answer, before
+
+
+def api(run, args):
+    """One public HTTP request as the operator: its status, error code and body, and with `operation` the Operation it started, followed
+    to its end. `save` binds values of the body. `request: none` requires that it started no Operation."""
+    method = str(args['method']).upper()
+    path = '/api/v1/' + str(args['path']).lstrip('/')
+    label = f'api {method} {path}'
+    headers = {'Idempotency-Key': str(args['key'])} if args.get('key') is not None else {}
+    found = FIREWALL_PATH.match(path)
+    node_id = int(found[1]) if found else None
+    answer, before = reply_call(run, label, args, {'method': method, 'path': path, 'body': args.get('body'), 'headers': headers}, node_id)
+    failures = check_reply(run, label, args, answer, answer.get('body'))
+    if before is not None and newest_operation(run, node_id) > before:
+        failures.append(f'{label}: started an Operation, expected no request')
+    return failures
+
+
+def mcp(run, args):
+    """One MCP tools/call as the operator. The assertions read the document the tool answered with (an Operation start answers
+    {operation, poll}); `is_error` checks the tool's isError."""
+    label = f"mcp {args['tool']}"
+    node = (args.get('arguments') or {}).get('node')
+    node_id = node if type(node) is int else None
+    body = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': str(args['tool']), 'arguments': args.get('arguments') or {}}}
+    answer, before = reply_call(run, label, args, {'method': 'POST', 'path': '/mcp', 'body': body, 'headers': {}}, node_id, 'operation.id')
+    reply = answer.get('body') if isinstance(answer.get('body'), dict) else {}
+    failures = []
+    if answer['status'] != 200 or 'result' not in reply:
+        failures.append(f"{label}: HTTP {answer['status']}, expected a JSON-RPC result")
+    if 'is_error' in args and bool((reply.get('result') or {}).get('isError')) != bool(args['is_error']):
+        failures.append(f"{label}: isError {(reply.get('result') or {}).get('isError')!r}, expected {args['is_error']!r}")
+    # The tool's reply carries the API's HTTP status only in its document: `status` is checked against the JSON-RPC reply's 200 above.
+    tool_args = {**args, 'expect': {key: value for key, value in (args.get('expect') or {}).items() if key != 'status'}}
+    failures += check_reply(run, label, tool_args, answer, answer.get('tool'))
+    if before is not None and newest_operation(run, node_id) > before:
+        failures.append(f'{label}: started an Operation, expected no request')
+    return failures
+
+
+def events_listen(run, args):
+    """Join the nested fleet's Reverb as the Gateway's own Node and keep every private-orbit event from here to the case's `events` steps
+    (tools/swamp-proof-guest/reverb-capture.php, in the background on the nested Gateway until the case ends)."""
+    capture = f'{CAPTURE}/{run.evidence.name}-{int(time.time() * 1000)}.jsonl'
+    peer = fleet_module.NESTED_GATEWAY
+    command = (f'mkdir -p {CAPTURE} && chown orbit {CAPTURE} && cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
+               + shlex.join(['php', fleet_module.NODE_CHECKOUT + '/tools/swamp-proof-guest/reverb-capture.php', capture, f'https://{peer}', peer, peer,
+                             fleet_module.NODE_HOME + '/.orbit/ca/root.pem']))
+    run.background.append(run.fleet.background('gateway', command, f'pkill -f {shlex.quote(capture)}; rm -f {shlex.quote(capture)}.ready'))
+    ready = run.fleet.sh('gateway', f'timeout {EVENT_SECONDS} sh -c "until [ -e {capture}.ready ]; do sleep 0.2; done"', timeout=EVENT_SECONDS + 10)
+    if ready.returncode:
+        raise Infra('events_listen: the Reverb subscription did not hold')
+    run.event_capture = capture
+    return []
+
+
+def event_matches(frame, wanted):
+    if frame.get('event') != wanted['event']:
+        return False
+    return not check_json({'data': frame.get('data'), 'channel': frame.get('channel')}, wanted.get('where') or [])
+
+
+def events(run, args):
+    """The events `events_listen` kept: each `has` entry must match at least one event (its name, and `where` on `data`), within `seconds`;
+    each `none` entry must match none. Matching the case's own ids keeps cases that run at the same time apart."""
+    capture = getattr(run, 'event_capture', None)
+    if capture is None:
+        raise Infra('events needs events_listen in the setup')
+    seconds = int(args.get('seconds', EVENT_SECONDS))
+    wanted = args['has']
+    names = ' '.join(shlex.quote(item['event']) for item in wanted)
+    # Wait on the Node until every wanted event name was seen once; the matching itself happens below.
+    script = f'for e in {names}; do until grep -q "\\"event\\":\\"$e\\"" {capture} 2>/dev/null; do sleep 0.5; done; done'
+    run.fleet.sh('gateway', f'timeout {seconds} sh -c {shlex.quote(script)}', timeout=seconds + 10)
+    text = run.fleet.sh('gateway', f'cat {capture}').stdout
+    run.evidence_text(f'events-{run.calls}.jsonl', text)
+    frames = [json_line(line) for line in text.splitlines() if line.strip()]
+    failures = [f"events: no {item['event']} matching {item.get('where') or []}" for item in wanted if not any(event_matches(frame, item) for frame in frames)]
+    failures += [f"events: an unexpected {item['event']} matching {item.get('where') or []}" for item in args.get('none') or []
+                 if any(event_matches(frame, item) for frame in frames)]
+    return failures
+
+
+def capabilities_wait(run, node, has):
+    found = executor_guest(run, {'mode': 'capabilities', 'node': run.fleet.nodes[node]['node_id'], 'action': ACTION, 'has': has,
+                                 'seconds': EXECUTOR_REPORT_SECONDS})
+    return found['matched']
+
+
+ACTION = 'ufw.ensure_rule'
+
+
+def executor_families(run, args):
+    """Restart a Node's executor without some of its families, and wait until the Gateway reads its report without ufw.ensure_rule
+    (`firewall`). The case's cleanup puts the families back and waits for the report with it again."""
+    node = nodes_of(run, 'executor_families', args['on'])[0]
+    path = '/etc/orbit/executor/enabled'
+    current = run.fleet.sh(node, f'cat {path}')
+    if current.returncode:
+        raise Infra(f'executor_families {node}: no executor families file')
+    run.executor_families.setdefault(node, current.stdout)
+    kept = [line for line in current.stdout.splitlines() if line.strip() and line.strip() not in set(args['without'])]
+    if not kept:
+        raise Infra(f'executor_families {node}: the executor needs at least one family')
+    body = ''.join(f'{line}\n' for line in kept)
+    done = run.fleet.sh(node, f'cat > {path} && systemctl restart orbit-executor', stdin_text=body)
+    if done.returncode:
+        raise Infra(f'executor_families {node}: {done.stderr.strip()[-200:]}')
+    if 'firewall' in args['without'] and not capabilities_wait(run, node, has=False):
+        raise Infra(f'executor_families {node}: the Gateway still reads ufw.ensure_rule')
+    return []
+
+
+def restore_executor_families(run):
+    for node, body in sorted(run.executor_families.items()):
+        done = run.fleet.sh(node, 'cat > /etc/orbit/executor/enabled && systemctl restart orbit-executor', stdin_text=body)
+        if done.returncode or not capabilities_wait(run, node, has=True):
+            raise Infra(f'executor_families cleanup {node}: the executor did not report ufw.ensure_rule again')
+    run.executor_families.clear()
+
+
 def unbuilt(name):
     def step(run, args):
         raise NotBuilt(f'step {name} is not built')
     return step
 
 
-def firewall_broadcast_parity(run, args):
-    fleet_module.rust_toolchain()
-    script = fleet_module.CHECKOUT / 'apps/gateway-rust/swamp/broadcast-parity/fleet-case'
-    result = run.fleet.must([str(script)], 'paired firewall broadcast proof', timeout=2400)
-    run.evidence_text('broadcast-parity.json', result.stdout)
-    return []
-
-
 FUNCTIONS = {name: unbuilt(name) for name in spec.STEPS}
-FUNCTIONS.update({'ufw_concurrency': ufw_concurrency, 'firewall_broadcast_parity': firewall_broadcast_parity, 'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6_addresses, 'listener': listener, 'ufw_rule': ufw_rule, 'probe': probe, 'cli': cli, 'ufw': ufw, 'record': record, 'doctor': doctor,
+FUNCTIONS.update({'api': api, 'mcp': mcp, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
+                  'ufw_concurrency': ufw_concurrency, 'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6_addresses, 'listener': listener, 'ufw_rule': ufw_rule, 'probe': probe, 'cli': cli, 'ufw': ufw, 'record': record, 'doctor': doctor,
                   'service': service, 'package': package, 'ansible_changes': ansible_changes, 'unchanged': unchanged, 'ufw_delete': ufw_delete, 'agent_report': agent_report, 'node_down': node_down,
                   'node_access_remove': node_access_remove, 'node_fixture': node_fixture, 'recorded_request': recorded_request,
                   'executor_key': executor_key, 'executor_order': executor_order,

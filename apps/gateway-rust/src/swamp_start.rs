@@ -1,4 +1,5 @@
-//! Admission for the existing PHP start queue when the Node cannot execute a firewall order.
+//! The SSH admission and the Swamp start queue that native Swamp workflows share. Firewall writes never use it: they run
+//! only on the Gateway engine (crate::firewall::executor_refusal).
 use laravel::axum::http::StatusCode;
 use laravel::db::AnyTransaction;
 use serde_json::{Value, json};
@@ -11,24 +12,6 @@ struct SshTarget {
     user: String,
     ssh_host_key_type: Option<String>,
     ssh_host_key: Option<String>,
-}
-
-pub async fn plan(
-    tx: &mut AnyTransaction<'_>,
-    routed: bool,
-    node: i64,
-    input: &mut Value,
-) -> laravel::Result<Result<Option<&'static str>, Answer>> {
-    if routed {
-        return Ok(Ok(None));
-    }
-    match ssh_input(tx, node).await? {
-        Ok(ssh) => {
-            input["firewall"]["ssh"] = ssh;
-            Ok(Ok(Some("operation-firewall-direct")))
-        }
-        Err(answer) => Ok(Err(answer)),
-    }
 }
 
 pub(crate) async fn ssh_input(

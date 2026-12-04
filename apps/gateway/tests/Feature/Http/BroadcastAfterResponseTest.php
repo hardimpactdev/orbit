@@ -5,15 +5,14 @@ declare(strict_types=1);
 use App\Domain\Broadcasting\RecordBroadcast;
 use App\Domain\Broadcasting\RecordEventBroadcaster;
 use App\Domain\Broadcasting\RecordEventType;
+use App\Domain\Engine\MachineBus;
+use App\Domain\Engine\NodeReadBus;
 use App\Domain\Operations\OperationBroadcaster;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\WebSocket\WebSocketCredentialManager;
 use App\Domain\WebSocket\WebSocketCredentials;
 use App\Infrastructure\Activity\ActivityShutdownFinalizer;
-use App\Infrastructure\AgentView\WebSocketClient;
-use App\Infrastructure\AgentView\WebSocketEndpoint;
 use App\Infrastructure\Engine\RustFirewallNotices;
-use App\Infrastructure\Swamp\SwampConnection;
 use App\Jobs\Operations\StartAdmittedSwampRun;
 use App\Models\Activity;
 use App\Models\Node;
@@ -29,11 +28,8 @@ use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Testing\TestResponse;
 use Tests\Support\NatsTestClient;
-use Tests\Support\SwampNodeFixture;
 
 uses(LazilyRefreshDatabase::class);
-
-afterEach(fn () => app(SwampConnection::class)->release());
 
 /** Stands in for Reverb: every event it is asked to send lands in `$sent`, in order. */
 function reverb_recorder(bool $failing = false): object
@@ -88,50 +84,6 @@ function reverb_recorder(bool $failing = false): object
     return $reverb;
 }
 
-/** Swamp confirms every workflow start at once. */
-function swamp_accepting_starts(): void
-{
-    $socket = new class implements WebSocketClient
-    {
-        private ?array $frame = null;
-
-        private bool $open = false;
-
-        public function connect(WebSocketEndpoint $endpoint, float $timeoutSeconds): void
-        {
-            $this->open = true;
-        }
-
-        public function send(array $message): void
-        {
-            $this->frame = $message;
-        }
-
-        public function receive(float $timeoutSeconds): array
-        {
-            $frame = $this->frame;
-            $this->frame = null;
-
-            return $frame === null ? [] : [['id' => $frame['id'], 'type' => 'event', 'event' => [
-                'workflowName' => $frame['payload']['workflowIdOrName'], 'runId' => '986bc349-54dc-4dea-9f22-76e3353d1ca0', 'kind' => 'started',
-            ]]];
-        }
-
-        public function close(): void
-        {
-            $this->open = false;
-        }
-
-        public function isConnected(): bool
-        {
-            return $this->open;
-        }
-    };
-    app()->instance(WebSocketClient::class, $socket);
-    app(SwampConnection::class)->release();
-    config(['swamp.address' => 'swamp.test', 'swamp.ca_path' => '/tmp/ca.pem', 'swamp.run_token' => 'run-token']);
-}
-
 function broadcast_node(string $name, string $ip): Node
 {
     return Node::withoutEvents(fn (): Node => Node::query()->create([
@@ -143,7 +95,9 @@ function broadcast_node(string $name, string $ip): Node
 /** @return array{0: TestResponse, 1: int} The response of a firewall:allow, and how many events had gone out when the kernel finished handling it. */
 function allow_port_counting_sent(object $reverb): array
 {
-    SwampNodeFixture::ensure();
+    test()->mock(NodeReadBus::class)->shouldReceive('capabilities')
+        ->andReturn(['actions' => ['ufw.ensure_rule'], 'features' => []]);
+    test()->mock(MachineBus::class)->shouldReceive('publishStart')->andReturnNull();
     $caller = broadcast_node('operator', '10.44.0.9');
     $target = broadcast_node('app-dev', '10.44.0.2');
     $caller->accessibleNodes()->attach($target->id);
@@ -162,14 +116,11 @@ describe('record events of a request', function (): void {
     it('go out after the response of a command admission, not inside it', function (): void {
         Queue::fake([StartAdmittedSwampRun::class]);
         $reverb = reverb_recorder();
-        swamp_accepting_starts();
 
         [$response, $sentBeforeResponse] = allow_port_counting_sent($reverb);
 
         $response->assertStatus(202);
-        Queue::assertPushed(StartAdmittedSwampRun::class, 1);
-        app('request')->setRouteResolver(static fn () => null);
-        app()->call([Queue::pushed(StartAdmittedSwampRun::class)->sole(), 'handle']);
+        Queue::assertNotPushed(StartAdmittedSwampRun::class);
 
         expect($sentBeforeResponse)->toBe(0)
             ->and(array_column($reverb->sent, 'type'))->toContain('activity.created', 'operation.created', 'operation.updated', 'activity.updated');
@@ -178,14 +129,11 @@ describe('record events of a request', function (): void {
     it('keep the order of one record, so the sequence of an operation never goes down', function (): void {
         Queue::fake([StartAdmittedSwampRun::class]);
         $reverb = reverb_recorder();
-        swamp_accepting_starts();
 
         [$response, $sentBeforeResponse] = allow_port_counting_sent($reverb);
         $response->assertStatus(202);
         expect($sentBeforeResponse)->toBe(0);
-        Queue::assertPushed(StartAdmittedSwampRun::class, 1);
-        app('request')->setRouteResolver(static fn () => null);
-        app()->call([Queue::pushed(StartAdmittedSwampRun::class)->sole(), 'handle']);
+        Queue::assertNotPushed(StartAdmittedSwampRun::class);
 
         $types = array_column($reverb->sent, 'type');
         $operationId = Operation::query()->value('id');
@@ -199,7 +147,6 @@ describe('record events of a request', function (): void {
 
     it('are not lost when a terminating callback changes a record after the response', function (): void {
         $reverb = reverb_recorder();
-        swamp_accepting_starts();
         $late = Operation::query()->create(['kind' => 'firewall.allow', 'target_type' => 'node_firewall', 'target_id' => 1, 'node_id' => null,
             'status' => OperationStatus::Queued, 'state' => [], 'input' => [], 'sequence' => 1]);
         app()->terminating(fn () => app(OperationBroadcaster::class)->created($late));
@@ -212,7 +159,6 @@ describe('record events of a request', function (): void {
 
     it('never fail the request when Reverb is unreachable', function (): void {
         $reverb = reverb_recorder(failing: true);
-        swamp_accepting_starts();
 
         [$response] = allow_port_counting_sent($reverb);
 

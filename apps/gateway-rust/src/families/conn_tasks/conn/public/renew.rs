@@ -349,8 +349,7 @@ pub(crate) async fn commit(
         });
         (runtime.node_id, input, Some(step.step_spec))
     } else {
-        let ssh_execution = match crate::firewall_swamp::ssh_input(&mut tx, runtime.node_id).await?
-        {
+        let ssh_execution = match crate::swamp_start::ssh_input(&mut tx, runtime.node_id).await? {
             Ok(ssh) => ssh,
             Err(answer) => return Ok(answer),
         };
@@ -418,7 +417,7 @@ pub(crate) async fn commit(
     if let Some(step_spec) = engine_step {
         bind_receipt_plan(&mut tx, op_id, runtime.node_id, &lock_key, step_spec).await?;
     } else {
-        crate::firewall_swamp::start(&mut tx, op_id, gateway_id, Some(WORKFLOW)).await?;
+        crate::swamp_start::start(&mut tx, op_id, gateway_id, Some(WORKFLOW)).await?;
     }
 
     crate::firewall_notices::operation(&mut tx, op_id, true, true).await?;

@@ -9,7 +9,9 @@ use App\Infrastructure\Executor\ExecutorResults;
 use App\Infrastructure\Executor\ExecutorResultWait;
 use App\Infrastructure\Executor\ExecutorWaitResult;
 use App\Domain\Engine\NodeBusAccess;
+use App\Domain\Engine\NodeReadBus;
 use App\Domain\Nodes\NodeExecutorInput;
+use App\Domain\Nodes\RoleName;
 use App\Infrastructure\AgentCommands\AgentDelivery;
 use App\Models\Instance;
 use App\Models\Node;
@@ -27,7 +29,8 @@ use Illuminate\Contracts\Console\Kernel;
 // `executor.proof` Operation on the Node (docs/reference/executor.md#the-proof-operation): this script is the only caller of
 // ExecutorProofOperation. No key is ever committed, printed or leaves this Gateway. `install` plans the executor install of the batch
 // setup (docs/cli/proof/proof.mdx#the-agent-under-test): for each Node, what this Gateway's converge would install from its delivery,
-// keyed by the proof key's public half, which `key` pins in the Gateway when a case signs orders.
+// keyed by the proof key's public half, which `key` pins in the Gateway when a case signs orders. `capabilities` waits until the
+// Gateway reads a report of a Node with or without one action, as firewall admission reads it.
 
 /** An action no executor knows: no row of the order table (docs/reference/executor.md), so `unknown_action` can never run. */
 const PROOF_UNKNOWN_ACTION = 'proof.unknown';
@@ -69,7 +72,9 @@ function proofKey(string $secretPath, string $envPath): array
 }
 
 /**
- * Plan the pinned executor for each named nested Linux Node (`{role: node id}`) without a machine bus.
+ * Plan the pinned executor for each named nested Linux Node (`{role: node id}`) as the converge plans it (NodeExecutorInput::for): the
+ * Gateway's pinned keys and the proof key, and the machine bus with its guard when the Gateway runs the engine. Without the bus a Node
+ * could not take an engine order: the engine's firewall writes would wait out their step budget on a report the bus forgets later.
  *
  * @return array{nodes: array<string, array<string, mixed>>}
  */
@@ -77,15 +82,18 @@ function proofInstall(string $secretPath, array $input): array
 {
     proofSecret($secretPath);
     $public = base64_encode(sodium_crypto_sign_publickey_from_secretkey(secret($secretPath)));
+    $pinned = config('orbit.executor.public_keys');
+    $keys = array_values(array_unique([...(is_array($pinned) ? array_filter($pinned, is_string(...)) : []), $public]));
     $delivery = app(AgentDelivery::class);
     $nodes = [];
     foreach ((array) ($input['nodes'] ?? []) as $role => $id) {
         $node = Node::query()->findOrFail((int) $id);
         $roles = array_values($node->roles()->get()->map(static fn (NodeRole $assignment) => $assignment->role)->all());
         $intent = NodeExecutorInput::intent((string) $node->id, $node->user, 'executor-'.AgentDelivery::key($node), $roles,
-            $delivery->artifacts(), [$public], $delivery->version());
-        $nodes[(string) $role] = [...$intent, 'bus_url' => null, 'bus_path' => NodeBusAccess::Path,
-            'bus_guard' => null, 'bus_guard_path' => NodeBusAccess::GuardPath];
+            $delivery->artifacts(), $keys, $delivery->version());
+        $guard = NodeBusAccess::guard(in_array(RoleName::Gateway, $roles, true) ? $node->user : null);
+        $nodes[(string) $role] = [...$intent, 'unit' => NodeExecutorInput::unit($guard !== null),
+            'bus_url' => NodeBusAccess::url(), 'bus_path' => NodeBusAccess::Path, 'bus_guard' => $guard, 'bus_guard_path' => NodeBusAccess::GuardPath];
     }
 
     return ['nodes' => $nodes];
@@ -312,6 +320,27 @@ function proofPower(array $input): array
     }, $instance, $action, managedProofSocket('ORBIT_FIXTURE_EXECUTOR_POWER_PROOF_OWNER'));
 }
 
+/**
+ * Wait until the Gateway reads a capability report of the Node that does (`has: true`) or does not (`has: false`) list `action`, or `seconds`
+ * pass. The read is the one firewall admission makes (NodeReadBus::capabilities). Returns the last report, null when there is none.
+ *
+ * @return array{matched: bool, report: array<string, mixed>|null}
+ */
+function proofCapabilities(array $input): array
+{
+    $deadline = microtime(true) + (int) ($input['seconds'] ?? 60);
+    do {
+        $report = app(NodeReadBus::class)->capabilities((int) $input['node'], hrtime(true) / 1e9 + 2);
+        $listed = in_array((string) $input['action'], $report['actions'] ?? [], true);
+        if ($listed === (bool) $input['has']) {
+            return ['matched' => true, 'report' => $report];
+        }
+        usleep(500_000);
+    } while (microtime(true) < $deadline);
+
+    return ['matched' => false, 'report' => $report];
+}
+
 if (realpath($_SERVER['SCRIPT_FILENAME']) === __FILE__) {
     require __DIR__.'/../../apps/gateway/vendor/autoload.php';
     $app = require __DIR__.'/../../apps/gateway/bootstrap/app.php';
@@ -328,6 +357,7 @@ if (realpath($_SERVER['SCRIPT_FILENAME']) === __FILE__) {
         'round_trip' => proofRoundTrip($input),
         'power' => proofPower($input),
         'lost_result' => proofLostResult($input),
+        'capabilities' => proofCapabilities($input),
         default => throw new InvalidArgumentException('Unknown executor proof mode.'),
     };
     echo json_encode($result, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES)."\n";

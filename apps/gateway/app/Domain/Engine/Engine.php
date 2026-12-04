@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Domain\Engine;
 
 use App\Domain\Executor\ExecutorOrderSigner;
+use App\Domain\Firewall\FirewallEngineFlow;
 use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Instances\RustInstanceDestroy;
 use App\Domain\Instances\RustInstanceFleet;
@@ -97,13 +98,13 @@ final readonly class Engine
             try {
                 $this->bus->publishStart($operation->id);
             } catch (Throwable $exception) {
-                if (! self::requiresReceipt($operation)) {
+                if (! self::requiresReceipt($operation) && ! isset(FirewallEngineFlow::Binding[$operation->kind])) {
                     throw $exception;
                 }
                 report($exception);
             }
         };
-        if (RustHostControl::owns($operation)) {
+        if (RustHostControl::owns($operation) || isset(FirewallEngineFlow::Binding[$operation->kind])) {
             DB::afterCommit($publish);
 
             return;
@@ -508,6 +509,9 @@ final readonly class Engine
                 $end = 'recorded';
 
                 return $operation;
+            }
+            if ($operation->status === OperationStatus::Queued && isset(FirewallEngineFlow::Binding[$operation->kind])) {
+                $this->operations->change($operation, ['status' => OperationStatus::Running, 'started_at' => now()]);
             }
             $now = self::nowMs();
             $steps = self::steps($operationId, lock: true);

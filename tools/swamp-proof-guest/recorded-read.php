@@ -44,6 +44,13 @@ function fixture(array $input): array
     ]));
     if ($kind === 'managed') {
         $node->updateQuietly(['wireguard_ip' => long2ip(ip2long('10.254.0.0') + $node->id)]);
+        // A managed Linux Node that runs no executor, so it has no capability report: firewall writes on it are refused with no_report.
+        if (isset($input['consumer'])) {
+            Node::query()->findOrFail($input['consumer'])->accessibleNodes()->attach($node);
+        }
+        if (isset($input['rule'])) {
+            $node->firewallRules()->create([...$input['rule'], 'status' => 'active']);
+        }
     }
     if ($kind === 'retained') {
         $cluster = Cluster::query()->create(['name' => 'proof-'.Str::uuid()]);

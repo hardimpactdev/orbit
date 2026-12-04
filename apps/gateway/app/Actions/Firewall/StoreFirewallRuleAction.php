@@ -7,10 +7,10 @@ namespace App\Actions\Firewall;
 use App\Actions\Operations\StartOperationAction;
 use App\Data\Firewall\StoreFirewallRuleData;
 use App\Domain\Firewall\FirewallAction;
+use App\Domain\Firewall\FirewallEngineFlow;
 use App\Domain\Firewall\FirewallMutationInput;
 use App\Domain\Firewall\FirewallOperationException;
 use App\Domain\Firewall\FirewallProtectedPorts;
-use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
@@ -29,10 +29,11 @@ final readonly class StoreFirewallRuleAction
     {
         return DB::transaction(function () use ($node, $data, $caller, $requestId): Operation {
             $this->guardLinuxPlatform($node);
+            // Before the Node's rules: a Node whose executor cannot take the order refuses every write alike.
+            app(FirewallEngineFlow::class)->requireExecutor($node->id);
             if ($data->action === FirewallAction::Deny) {
                 app(FirewallProtectedPorts::class)->guard($node, $data->port);
             }
-            app(DirectOperation::class)->writer('firewall.'.$data->action->value, [], $node->id);
             // R1: an allow that only repeats the access Orbit gives already needs no record and no Node work.
             if ($data->action === FirewallAction::Allow && app(FirewallProtectedPorts::class)->repeats($node, $data->port, $data->source)) {
                 return $this->operations->record('firewall.allow', 'node_firewall', $node->id, $node->id, [
@@ -48,12 +49,12 @@ final readonly class StoreFirewallRuleAction
             ])->save();
             $rule->setRelation('node', $node);
 
-            return $this->operations->execute('firewall.'.$data->action->value, 'node_firewall', $node->id, $node->id, [
+            return app(FirewallEngineFlow::class)->start('firewall.'.$data->action->value, $node->id, [
                 'rule_id' => $rule->id, 'label' => $rule->label, 'action' => $rule->action->value,
                 'source' => $rule->source, 'protocol' => $rule->protocol, 'port' => $rule->port,
                 'node_id' => $node->id, 'caller_node_id' => $caller?->id,
                 'firewall' => app(FirewallMutationInput::class)->capture($rule),
-            ], 'operator', $requestId, lockKey: OperationStore::lockKey('node_firewall', $node->id));
+            ], $requestId);
         });
     }
 

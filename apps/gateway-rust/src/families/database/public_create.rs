@@ -25,8 +25,9 @@ use crate::{
     credential_admission::{self, Operation, Replay, Request},
     engine, firewall,
     firewall_ingress::PhpIngress,
-    firewall_notices, firewall_swamp,
+    firewall_notices,
     public_http::{CommandAudit, PublicInput},
+    swamp_start,
 };
 
 const KIND: &str = "database.create";
@@ -596,8 +597,7 @@ async fn admit_managed(
     if let Some(answer) = server_guard(tx, server.id).await? {
         return Ok(Err(answer));
     }
-    let mut ssh = json!({});
-    if let Err(answer) = firewall_swamp::plan(tx, false, server.node, &mut ssh).await? {
+    if let Err(answer) = swamp_start::ssh_input(tx, server.node).await? {
         return Ok(Err(answer));
     }
     let existing = stored(tx, input.slug).await?;
@@ -1208,8 +1208,7 @@ pub(crate) async fn prepare_for_instance(
     if let Some(answer) = server_guard(tx, server.id).await? {
         return Ok(Err(answer));
     }
-    let mut ssh = json!({});
-    if let Err(answer) = firewall_swamp::plan(tx, false, server.node, &mut ssh).await? {
+    if let Err(answer) = swamp_start::ssh_input(tx, server.node).await? {
         return Ok(Err(answer));
     }
     if server.driver == "redis" {
@@ -1373,8 +1372,7 @@ pub(crate) async fn prepare_valkey_for_instance(
     if let Some(answer) = server_guard(tx, server.id).await? {
         return Ok(Err(answer));
     }
-    let mut ssh = json!({});
-    if let Err(answer) = firewall_swamp::plan(tx, false, server.node, &mut ssh).await? {
+    if let Err(answer) = swamp_start::ssh_input(tx, server.node).await? {
         return Ok(Err(answer));
     }
     let instance = tx
@@ -1548,7 +1546,7 @@ async fn native_operation(
         .insert_returning_id()
         .await?
         .ok_or_else(|| std::io::Error::other("no database create Operation"))?;
-    firewall_swamp::start(
+    swamp_start::start(
         tx,
         operation,
         server.node,

@@ -13,7 +13,6 @@ const COMMAND_PATTERN = /^[a-z][a-z0-9_-]*(?::[a-z][a-z0-9_-]*)+$/;
  * `ProofSelection::byCommand` records these as uncovered rather than failing; once a cases file is added, remove it here.
  */
 const UNCOVERED_COMMANDS = new Set<string>([
-    "firewall:remove",
     "node:access:add",
     "node:access:remove",
     "node:add",
@@ -194,15 +193,17 @@ Deno.test("every Rust Gateway proof mapping in swamp/proof/selection.txt matches
         }
     }
 
-    for (const file of ["apps/gateway-rust/src/firewall_deny.rs", "apps/gateway-rust/src/firewall_notices.rs",
-        "apps/gateway-rust/swamp/broadcast-parity/compare.py"]) {
+    for (const file of ["apps/gateway-rust/src/firewall_deny.rs", "apps/gateway-rust/src/firewall_notices.rs"]) {
         const rule = matchRule(rules, file);
         assert(rule?.kind === "commands" && rule.commands.includes("firewall:deny"), file);
     }
-    const deny = readCasesSpec("firewall:deny");
-    assert(Array.isArray(deny?.cases) && deny.cases.some((item) =>
-        item.act?.some((step: Record<string, unknown>) => "firewall_broadcast_parity" in step)
-    ), "firewall:deny must run the paired broadcast proof");
+    // The firewall commands prove their events in their own cases (`events`), not with a paired PHP and Rust proof.
+    for (const command of ["firewall:allow", "firewall:deny", "firewall:remove"]) {
+        const spec = readCasesSpec(command);
+        assert(Array.isArray(spec?.cases) && spec.cases.every((item) =>
+            !item.act?.some((step: Record<string, unknown>) => "firewall_broadcast_parity" in step)
+        ), `${command} runs no paired broadcast proof`);
+    }
 
     const packaging = matchRule(rules, "apps/gateway-rust/swamp/service-packaging/probe");
     assert(packaging !== null && packaging.kind === "commands");

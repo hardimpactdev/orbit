@@ -8,7 +8,6 @@ use App\Data\Firewall\FirewallRuleData;
 use App\Domain\Broadcasting\RecordEventBroadcaster;
 use App\Domain\Broadcasting\RecordEventType;
 use App\Domain\Operations\DirectOperation;
-use App\Domain\Operations\DirectOperationProjection;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Shared\LifecycleStatus;
 use App\Models\FirewallRule;
@@ -16,15 +15,10 @@ use App\Models\Operation;
 use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
 
-/** Bounded intent and domain projection only. Swamp executes the Node action. */
-final readonly class FirewallIntentProjection implements DirectOperationProjection
+/** Project the engine result onto the operator rule. */
+final readonly class FirewallIntentProjection
 {
     public function __construct(private DirectOperation $direct, private RecordEventBroadcaster $broadcaster) {}
-
-    public function input(Operation $operation): array
-    {
-        return ['intent' => $operation->input['firewall'], 'execution_secrets' => []];
-    }
 
     /** @param array<string, mixed> $data */
     public function apply(Operation $operation, array $data): Operation

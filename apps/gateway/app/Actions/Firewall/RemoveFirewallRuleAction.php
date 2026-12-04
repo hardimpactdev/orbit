@@ -4,11 +4,9 @@ declare(strict_types=1);
 
 namespace App\Actions\Firewall;
 
-use App\Actions\Operations\StartOperationAction;
+use App\Domain\Firewall\FirewallEngineFlow;
 use App\Domain\Firewall\FirewallMutationInput;
 use App\Domain\Firewall\FirewallOperationException;
-use App\Domain\Operations\DirectOperation;
-use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\LifecycleStatus;
 use App\Models\FirewallRule;
 use App\Models\Node;
@@ -17,23 +15,28 @@ use Illuminate\Support\Facades\DB;
 
 final readonly class RemoveFirewallRuleAction
 {
-    public function __construct(private StartOperationAction $operations) {}
-
-    public function execute(FirewallRule $rule, ?Node $caller = null, ?string $requestId = null): Operation
+    /**
+     * The refusals that come before the Node's rules are read: a Node that is not Linux, then a Node whose executor cannot take
+     * the order (409 firewall.executor_unavailable). A Node that cannot run the removal refuses every removal alike.
+     */
+    public function admit(Node $node): void
     {
-        $rule->loadMissing('node');
-        if ($rule->node->platform !== 'linux') {
+        if ($node->platform !== 'linux') {
             throw new FirewallOperationException('platform', 'firewall.platform_unsupported', 'Firewall rules require a Linux node.', status: 422);
         }
+        app(FirewallEngineFlow::class)->requireExecutor($node->id);
+    }
 
+    /** Start the removal of a rule that admit() let through. */
+    public function execute(FirewallRule $rule, ?Node $caller = null, ?string $requestId = null): Operation
+    {
         return DB::transaction(function () use ($rule, $caller, $requestId): Operation {
-            app(DirectOperation::class)->writer('firewall.remove', [], $rule->node_id);
-            $operation = $this->operations->execute('firewall.remove', 'node_firewall', $rule->node_id, $rule->node_id, [
+            $operation = app(FirewallEngineFlow::class)->start('firewall.remove', $rule->node_id, [
                 'rule_id' => $rule->id, 'node_id' => $rule->node_id, 'label' => $rule->label,
                 'action' => $rule->action->value, 'source' => $rule->source, 'protocol' => $rule->protocol,
                 'port' => $rule->port, 'caller_node_id' => $caller?->id,
                 'firewall' => app(FirewallMutationInput::class)->capture($rule, true),
-            ], 'operator', $requestId, lockKey: OperationStore::lockKey('node_firewall', $rule->node_id));
+            ], $requestId);
             $rule->update(['status' => LifecycleStatus::Removing, 'failed_step' => null, 'error_code' => null]);
 
             return $operation;
