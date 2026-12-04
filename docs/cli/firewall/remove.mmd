@@ -29,7 +29,7 @@ sequenceDiagram
   %%> - exactly one rule on the target matches the port, source and protocol: none is `firewall.rule_not_found`, several is `firewall.rule_ambiguous` and lists each match
   %%> - no other firewall change runs on the target; the Gateway holds one lock per Node
   %%> Works out what to keep:
-  %%> - a ufw line that another rule, or a rule Orbit itself needs, also uses stays on the Node (`retain`)
+  %%> - a ufw line that another rule, or a rule Orbit itself needs, also uses stays on the Node (`retain` records TCP and UDP ownership separately)
   %%> - only lines that belong to this rule alone are removed
   Note over GW: Record step, start event<br/>ensure-0 · orbit.engine.start
   %%> Result:
@@ -47,6 +47,7 @@ sequenceDiagram
   %%> - publishes it to the Node's durable consumer on the ORDERS stream, over NATS on WireGuard
   %%> Inputs:
   %%> - `action`, `port`, `protocol`, `source`, `comment`, `ensure: absent`, `retain`
+  %%> - if only one protocol needs removal, the order targets that protocol
   %%> Deadline:
   %%> - a JetStream schedule wakes the step after 10 s; with no receipt by then, a new order goes out; after 120 s the step fails with `engine.step_budget_exceeded`
   %%> - an order older than its 8 s expiry is refused as `expired`, and the Gateway sends a new one
@@ -78,7 +79,7 @@ sequenceDiagram
   end
   Note over N: Check the rules
   %%> What it does:
-  %%> - checks every removed line is gone, and retained lines are still there
+  %%> - checks every line targeted for removal is gone
   %%> - after changes, a line that ufw changed in between fails the check, and a rerun repairs it
   alt end state is right
     N-->>GW: Receipt: applied<br/>changes N

@@ -256,7 +256,7 @@ it('pins the production Gateway runtime and Ansible input digests', function (Li
     });
     app()->instance(WebSocketClient::class, $socket);
     $node = Node::withoutEvents(static fn (): Node => Node::query()->create(['id' => 14, 'name' => 'gateway', 'public_ssh_host' => '94.237.46.255', 'wireguard_ip' => '10.44.0.2',
-        'ssh_host_key_type' => 'ssh-ed25519', 'ssh_host_key' => 'gateway-fixture', 'agent_secret_hash' => str_repeat('a', 64),
+        'ssh_host_key_type' => 'ssh-ed25519', 'ssh_host_key' => 'gateway-fixture', 'ssh_host_fingerprint' => 'SHA256:fixture', 'agent_secret_hash' => str_repeat('a', 64),
         'user' => 'orbit', 'status' => LifecycleStatus::Active, 'platform' => 'linux', 'architecture' => 'x86_64']));
     $node->roles()->create(['id' => 1, 'role' => RoleName::Gateway, 'status' => LifecycleStatus::Active]);
     $vpn = Node::withoutEvents(static fn (): Node => Node::query()->create(['id' => 1, 'name' => 'vpn', 'public_ssh_host' => '94.237.124.160', 'wireguard_ip' => '10.44.0.1',

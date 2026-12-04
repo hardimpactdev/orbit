@@ -262,6 +262,60 @@ Deno.test("a retained removal leaves the managed line", () => {
     assert(ufw.tuples().some((row) => row.join() === "25/tcp,deny,192.0.2.1"));
 });
 
+for (
+    const { name, retain, removed, remaining } of [
+        {
+            name: "only tcp",
+            retain: { tcp: true, udp: false },
+            removed: ["udp"],
+            remaining: ["tcp"],
+        },
+        {
+            name: "only udp",
+            retain: { tcp: false, udp: true },
+            removed: ["tcp"],
+            remaining: ["udp"],
+        },
+        {
+            name: "both",
+            retain: { tcp: true, udp: true },
+            removed: [],
+            remaining: ["tcp", "udp"],
+        },
+        {
+            name: "neither",
+            retain: { tcp: false, udp: false },
+            removed: ["tcp", "udp"],
+            remaining: [],
+        },
+    ]
+) {
+    Deno.test(`removing any only deletes unowned lines with ${name} owned`, () => {
+        const ufw = new UfwDouble();
+        converge(ufw, { protocol: "any" });
+        const rule = { protocol: "any", retain };
+        if (removed.length > 0) {
+            assertEquals(
+                refusal(() => check(intent("absent", rule), ufw.status())),
+                "firewall.remove_verify_failed",
+            );
+        }
+        const { commands, result } = converge(ufw, rule, "absent");
+        assertEquals(
+            commands.map((argv) => argv[argv.indexOf("proto") + 1]),
+            removed,
+        );
+        assertEquals(result, { backend: "absent" });
+        assertEquals(
+            ufw.tuples().filter(([to]) => to.startsWith("443/")).map(([to]) =>
+                to
+            ),
+            remaining.map((protocol) => `443/${protocol}`),
+        );
+        assertEquals(converge(ufw, rule, "absent").commands, []);
+    });
+}
+
 Deno.test("an inactive firewall, a lost removal and invalid input refuse", () => {
     const ufw = new UfwDouble();
     ufw.active = false;
