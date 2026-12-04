@@ -214,6 +214,22 @@ pub(super) struct Admission<'a> {
 }
 
 fn validate_encoding(headers: &HeaderMap, bytes: &[u8]) -> Result<(), Answer> {
+    if headers.get_all("content-type").iter().any(|value| {
+        let media = value
+            .as_bytes()
+            .split(|&b| b == b';')
+            .next()
+            .unwrap_or_default()
+            .trim_ascii();
+        media
+            .get(..10)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"multipart/"))
+    }) {
+        return Err(public_http::validation_error(
+            "body",
+            "Multipart form data is not supported on this route.",
+        ));
+    }
     let Some(value) = headers.get("content-type") else {
         return Ok(());
     };
@@ -229,14 +245,6 @@ fn validate_encoding(headers: &HeaderMap, bytes: &[u8]) -> Result<(), Answer> {
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    if media.starts_with("multipart/") {
-        return Err(error(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "http.415",
-            "Multipart request bodies are unsupported.",
-            json!({}),
-        ));
-    }
     if bytes.is_empty()
         || ((media.ends_with("/json") || media.ends_with("+json"))
             && serde_json::from_slice::<Value>(bytes).is_err())

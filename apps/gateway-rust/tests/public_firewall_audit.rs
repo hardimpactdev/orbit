@@ -149,12 +149,12 @@ async fn analytics_and_metrics_refuse_multipart_before_admission() {
         ("DELETE", "/api/v1/metrics/exporters/1"),
     ] {
         for (media, body, length, expected) in [
-            ("multipart/form-data; boundary=fixture", "", 0, 415),
+            ("multipart/form-data; boundary=fixture", "", 0, 422),
             (
                 "multipart/form-data; boundary=fixture",
                 "--fixture--",
                 11,
-                415,
+                422,
             ),
             ("application/json", "", 0, 422),
             ("application/json", "{", 1, 422),
@@ -204,6 +204,28 @@ async fn analytics_and_metrics_refuse_multipart_before_admission() {
             requests += 1;
         }
     }
+    // Also refuse a keyed non-empty multipart body (e.g. caller-submitted goals) before replay or admission.
+    let body = "--fixture\r\nContent-Disposition: form-data; name=\"goals[0][goal_type]\"\r\n\r\nGoal.Pageview\r\n--fixture--\r\n";
+    let mut client = gateway.connect().await;
+    let request = format!(
+        "POST /api/v1/instances/1/analytics HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Orbit-Ingress-Peer: 127.0.0.1\r\n\
+         Idempotency-Key: multipart-goals\r\nContent-Type: MULTIPART/FORM-DATA; boundary=fixture\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(3), client.read_to_string(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(response.starts_with("HTTP/1.1 422 "));
+    let (_, body) = response.split_once("\r\n\r\n").unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(body).unwrap(),
+        serde_json::json!({"error": {"code": "validation.failed", "message": "The request data is invalid.", "details": {"body": ["Multipart form data is not supported on this route."]}}})
+    );
+    requests += 1;
     let counts: (i64,i64,i64) = sqlx::query_as("SELECT (SELECT count(*) FROM operations), count(*), count(CASE WHEN status='failed' THEN 1 END) FROM activity_log")
         .fetch_one(&mut gateway.db).await.unwrap();
     assert_eq!(counts, (0, requests, requests));
