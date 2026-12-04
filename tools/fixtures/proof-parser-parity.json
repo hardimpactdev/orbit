@@ -1,5 +1,5 @@
 {
- "about": "Proof inputs the CI planner (bin/ci-build-plan) and the Gateway (ProofSelectionList, ProofBatchPlan::definition) must read the same way. tools/test_ci_proof_parser_parity.py and the Gateway test ProofParserParityTest run every entry. The Gateway is the reference. `edits` holds edits from a base text to a head text: `gateway` is what Symfony reads at the head (the same value, a changed one, or an error) and `planner` what the planner concludes: `seen` (its reading changes), `unseen` (its reading does not, so it selects the whole file) or `ignored` (comment, blank-line or trailing-space edits both parsers skip) or `refused` (the planner refuses the head and fails closed).",
+ "about": "Proof inputs the CI planner (bin/ci-build-plan) and the Gateway must read the same way, with the Gateway as the reference. tools/test_ci_proof_parser_parity.py runs every entry against the planner and the Gateway test ProofParserParityTest against ProofSelectionList and ProofBatchPlan::definition. `selection` holds selection lists and what each path matches. `edits` holds edits of a cases file from a base text to a head text: `gateway` is what Symfony reads at the head (the same value, a changed one, or an error) and `planner` what the planner selects from the changed lines: the ids of the cases it touches, `file` for the whole file, or nothing for edits both parsers skip (blank lines, comment lines and trailing spaces outside values spanning lines).",
  "selection": [
   {
    "name": "comments, blank lines and indentation are ignored",
@@ -88,7 +88,7 @@
    "list": "docs/?.md skip",
    "paths": {
     "docs/a.md": "skip",
-    "docs/\u00e9.md": null
+    "docs/é.md": null
    }
   },
   {
@@ -177,17 +177,17 @@
   },
   {
    "name": "a no-break space is not a separator",
-   "list": "docs/**\u00a0skip",
+   "list": "docs/** skip",
    "error": true
   },
   {
    "name": "an em space between commands is not a separator",
-   "list": "apps/** demo:run\u2003demo:other",
+   "list": "apps/** demo:run demo:other",
    "error": true
   },
   {
    "name": "a Unicode line separator does not end a line",
-   "list": "docs/** skip\u2028apps/** demo:run",
+   "list": "docs/** skip apps/** demo:run",
    "error": true
   },
   {
@@ -201,542 +201,321 @@
    "error": true
   }
  ],
- "yaml": [
-  {
-   "name": "a plain definition",
-   "text": "command: demo:run\ncases: []\n",
-   "command": "demo:run",
-   "empty_cases": true
-  },
-  {
-   "name": "comments, a document start and end",
-   "text": "# proof\n---\ncommand: demo:run # the command\ncases:\n  - {id: a, batch: fresh}\n...\n",
-   "command": "demo:run",
-   "empty_cases": false
-  },
-  {
-   "name": "a flow mapping",
-   "text": "{command: demo:run, cases: []}\n",
-   "command": "demo:run",
-   "empty_cases": true
-  },
-  {
-   "name": "a merge key supplies the command",
-   "text": "defaults: &defaults\n  command: demo:run\n<<: *defaults\ncases: []\n",
-   "command": "demo:run",
-   "empty_cases": true
-  },
-  {
-   "name": "a merge key inside a case",
-   "text": "command: demo:run\nbase: &base {batch: fresh}\ncases:\n  - <<: *base\n    id: a\n",
-   "command": "demo:run",
-   "empty_cases": false
-  },
-  {
-   "name": "an explicit key wins over a merged one, before or after it",
-   "text": "d: &d {command: demo:other}\ncommand: demo:run\n<<: *d\ncases: []\n",
-   "command": "demo:run",
-   "empty_cases": true
-  },
-  {
-   "name": "the first mapping of a merge list wins",
-   "text": "a: &a {command: demo:a}\nb: &b {command: demo:b}\n<<: [*a, *b]\n",
-   "command": "demo:a",
-   "empty_cases": false
-  },
-  {
-   "name": "the first of two merge keys wins",
-   "text": "a: &a {command: demo:a}\nb: &b {command: demo:b}\n<<: *a\n<<: *b\n",
-   "command": "demo:a",
-   "empty_cases": false
-  },
-  {
-   "name": "merged mappings merge their own merges",
-   "text": "a: &a {command: demo:a}\nb: &b {<<: *a, other: x}\n<<: *b\n",
-   "command": "demo:a",
-   "empty_cases": false
-  },
-  {
-   "name": "a quoted << is an ordinary key",
-   "text": "'<<': {command: demo:other}\ncommand: demo:run\n",
-   "command": "demo:run",
-   "empty_cases": false
-  },
-  {
-   "name": "integer and string keys that differ",
-   "text": "vars:\n  80: a\n  '81': b\ncommand: demo:run\n",
-   "command": "demo:run",
-   "empty_cases": false
-  },
-  {
-   "name": "a leading-zero key stays a string",
-   "text": "vars:\n  010: a\n  '10': b\n010: c\ncommand: demo:run\n",
-   "command": "demo:run",
-   "empty_cases": false
-  },
-  {
-   "name": "an integer key at the top",
-   "text": "80: a\ncommand: demo:run\n",
-   "error": true
-  },
-  {
-   "name": "a quoted integer key at the top",
-   "text": "'80': a\ncommand: demo:run\n",
-   "error": true
-  },
-  {
-   "name": "a merged integer key at the top",
-   "text": "<<: {80: a}\ncommand: demo:run\n",
-   "error": true
-  },
-  {
-   "name": "yes and on are strings",
-   "text": "yes: a\non: b\ncommand: demo:run\n",
-   "command": "demo:run",
-   "empty_cases": false
-  },
-  {
-   "name": "a scalar alias",
-   "text": "name: &c demo:run\ncommand: *c\n",
-   "command": "demo:run",
-   "empty_cases": false
-  },
-  {
-   "name": "a definition without a command",
-   "text": "cases: []\n",
-   "command": null,
-   "empty_cases": true
-  },
-  {
-   "name": "duplicate keys",
-   "text": "command: demo:a\ncommand: demo:b\n",
-   "error": true
-  },
-  {
-   "name": "duplicate keys in a case",
-   "text": "command: demo:run\ncases:\n  - id: a\n    id: b\n",
-   "error": true
-  },
-  {
-   "name": "duplicate keys in a flow mapping",
-   "text": "command: demo:run\ncases: [{id: a, id: b}]\n",
-   "error": true
-  },
-  {
-   "name": "an integer key and its quoted form",
-   "text": "vars:\n  80: a\n  \"80\": b\ncommand: demo:run\n",
-   "error": true
-  },
-  {
-   "name": "a quoted key and its integer form",
-   "text": "vars:\n  '1': a\n  1: b\ncommand: demo:run\n",
-   "error": true
-  },
-  {
-   "name": "a negative integer key and its quoted form",
-   "text": "vars:\n  -1: a\n  '-1': b\ncommand: demo:run\n",
-   "error": true
-  },
-  {
-   "name": "two empty keys",
-   "text": "'': a\n'': b\ncommand: demo:run\n",
-   "error": true
-  },
-  {
-   "name": "the same key quoted two ways",
-   "text": "command: demo:a\n'command': demo:b\n",
-   "error": true
-  },
-  {
-   "name": "a complex key",
-   "text": "? command\n: demo:run\n",
-   "error": true
-  },
-  {
-   "name": "a complex key in a flow mapping",
-   "text": "{? command: demo:run}\n",
-   "error": true
-  },
-  {
-   "name": "a boolean key",
-   "text": "true: a\ncommand: demo:run\n",
-   "error": true
-  },
-  {
-   "name": "an upper case boolean key",
-   "text": "TRUE: a\ncommand: demo:run\n",
-   "error": true
-  },
-  {
-   "name": "a null key",
-   "text": "null: a\ncommand: demo:run\n",
-   "error": true
-  },
-  {
-   "name": "a tilde key",
-   "text": "~: a\ncommand: demo:run\n",
-   "error": true
-  },
-  {
-   "name": "a float key",
-   "text": "1.5: a\ncommand: demo:run\n",
-   "error": true
-  },
-  {
-   "name": "an exponent key",
-   "text": "1e2: a\ncommand: demo:run\n",
-   "error": true
-  },
-  {
-   "name": "an infinity key",
-   "text": ".inf: a\ncommand: demo:run\n",
-   "error": true
-  },
-  {
-   "name": "a merge key with a scalar",
-   "text": "command: demo:run\n<<: 5\n",
-   "error": true
-  },
-  {
-   "name": "two documents",
-   "text": "command: demo:run\n---\ncommand: demo:other\n",
-   "error": true
-  },
-  {
-   "name": "a custom tag",
-   "text": "command: !demo demo:run\n",
-   "error": true
-  },
-  {
-   "name": "a map tag",
-   "text": "command: demo:run\ncases: !!map {}\n",
-   "error": true
-  },
-  {
-   "name": "a timestamp tag",
-   "text": "command: demo:run\nat: !!timestamp 2001-01-01\n",
-   "error": true
-  },
-  {
-   "name": "a str tag",
-   "text": "command: !!str demo:run\n",
-   "command": "demo:run",
-   "empty_cases": false,
-   "planner_refuses": "explicit tags"
-  },
-  {
-   "name": "an undefined alias",
-   "text": "command: *missing\n",
-   "error": true
-  },
-  {
-   "name": "tab indentation",
-   "text": "command: demo:run\ncases:\n\t- id: a\n",
-   "error": true
-  },
-  {
-   "name": "a colon in a plain value",
-   "text": "command: demo: run\n",
-   "error": true
-  },
-  {
-   "name": "an unclosed flow sequence",
-   "text": "command: demo:run\ncases: [\n",
-   "error": true
-  },
-  {
-   "name": "a flow mapping entry without a space after the colon",
-   "text": "command: demo:run\nvars: {branch:main}\n",
-   "error": true
-  },
-  {
-   "name": "a later flow mapping entry without a space after the colon",
-   "text": "command: demo:run\nvars: {a: b, c:d}\n",
-   "error": true
-  },
-  {
-   "name": "a flow mapping entry with a space before the colon only",
-   "text": "command: demo:run\nvars: {a :b}\n",
-   "error": true
-  },
-  {
-   "name": "a flow mapping entry without a value",
-   "text": "command: demo:run\nvars: {a}\n",
-   "error": true
-  },
-  {
-   "name": "a flow mapping entry without a value before a pair",
-   "text": "command: demo:run\nvars: {a, b: c}\n",
-   "error": true
-  },
-  {
-   "name": "a flow mapping entry without a value after a comma without a space",
-   "text": "command: demo:run\nvars: {a: b,c}\n",
-   "error": true
-  },
-  {
-   "name": "a nested flow mapping entry without a value",
-   "text": "command: demo:run\ncases: [{id: a, batch}]\n",
-   "error": true
-  },
-  {
-   "name": "a quoted key of a pair in a flow sequence",
-   "text": "command: demo:run\nvars: [\"a\": b]\n",
-   "error": true
-  },
-  {
-   "name": "a trailing comma in a flow mapping and a flow sequence",
-   "text": "command: demo:run\nvars: {a: [b, c,], d: e,}\ncases: []\n",
-   "command": "demo:run",
-   "empty_cases": true
-  },
-  {
-   "name": "a colon without a space inside a flow value",
-   "text": "command: demo:run\nvars: {a: b:c, d: [e:f]}\ncases: []\n",
-   "command": "demo:run",
-   "empty_cases": true
-  },
-  {
-   "name": "a flow mapping entry with an empty value",
-   "text": "command: demo:run\nvars: {a: , b:}\ncases: []\n",
-   "command": "demo:run",
-   "empty_cases": true
-  },
-  {
-   "name": "an empty flow mapping of cases",
-   "text": "command: demo:run\ncases: {}\n",
-   "command": "demo:run",
-   "empty_cases": true
-  },
-  {
-   "name": "a pair without a value in a flow sequence",
-   "text": "command: demo:run\nvars: [a:]\n",
-   "command": "demo:run",
-   "empty_cases": false,
-   "planner_refuses": "Symfony reads [a:] as a string, PyYAML as a pair"
-  },
-  {
-   "name": "a question mark in a flow sequence",
-   "text": "command: demo:run\nvars: [?a]\n",
-   "command": "demo:run",
-   "empty_cases": false,
-   "planner_refuses": "PyYAML reads ? as an explicit key in a flow"
-  },
-  {
-   "name": "a question mark starting a flow value",
-   "text": "command: demo:run\nvars: {a: ?b}\n",
-   "command": "demo:run",
-   "empty_cases": false,
-   "planner_refuses": "PyYAML refuses it"
-  },
-  {
-   "name": "an empty flow sequence entry",
-   "text": "command: demo:run\nvars: [a, , b]\n",
-   "command": "demo:run",
-   "empty_cases": false,
-   "planner_refuses": "PyYAML refuses an empty entry"
-  },
-  {
-   "name": "a sexagesimal plain value",
-   "text": "command: demo:run\nvars: {at: 1:30}\n",
-   "command": "demo:run",
-   "empty_cases": false,
-   "planner_refuses": "PyYAML reads 1:30 as 90"
-  },
-  {
-   "name": "a leading-zero plain value",
-   "text": "command: demo:run\nvars: [017]\n",
-   "command": "demo:run",
-   "empty_cases": false,
-   "planner_refuses": "PyYAML reads 017 as 15"
-  },
-  {
-   "name": "a binary plain value",
-   "text": "command: demo:run\nvars: {mask: 0b101}\n",
-   "command": "demo:run",
-   "empty_cases": false,
-   "planner_refuses": "PyYAML reads 0b101 as 5"
-  },
-  {
-   "name": "an octal plain value",
-   "text": "command: demo:run\nvars: {mode: 0o17}\n",
-   "command": "demo:run",
-   "empty_cases": false
-  },
-  {
-   "name": "an exponent plain value",
-   "text": "command: demo:run\nvars: {n: 1e3}\n",
-   "command": "demo:run",
-   "empty_cases": false
-  },
-  {
-   "name": "a capitalized boolean value",
-   "text": "command: demo:run\nvars: {on: True}\n",
-   "command": "demo:run",
-   "empty_cases": false
-  },
-  {
-   "name": "a date value",
-   "text": "command: demo:run\nvars: {at: 2026-12-04}\n",
-   "command": "demo:run",
-   "empty_cases": false,
-   "planner_refuses": "Symfony reads a date as a timestamp"
-  },
-  {
-   "name": "a digit list with a comma and no space",
-   "text": "command: demo:run\nvars: [1,000]\n",
-   "command": "demo:run",
-   "empty_cases": false,
-   "planner_refuses": "PyYAML reads 000 as 0"
-  },
-  {
-   "name": "an integer past 64 bits",
-   "text": "command: demo:run\nvars: {max: 18446744073709551615}\ncases: []\n",
-   "command": "demo:run",
-   "empty_cases": true
-  },
-  {
-   "name": "a list",
-   "text": "- command: demo:run\n",
-   "error": true
-  },
-  {
-   "name": "a scalar",
-   "text": "demo:run\n",
-   "error": true
-  },
-  {
-   "name": "an empty file",
-   "text": "",
-   "error": true
-  }
- ],
  "edits": [
   {
-   "name": "a quoted string becomes a plain boolean",
-   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: \"False\", instance: peer}\n      - process_create: {name: sibling, start: true}\n",
-   "after": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: False, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
-   "gateway": "changed",
-   "planner": "unseen"
-  },
-  {
-   "name": "a flow mapping wraps under the step's dash",
-   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
-   "after": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true,\n      instance: peer}\n      - process_create: {name: sibling, start: true}\n",
-   "gateway": "error",
-   "planner": "unseen"
-  },
-  {
-   "name": "a flow mapping wraps under its key",
-   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
-   "after": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true,\n        instance: peer}\n      - process_create: {name: sibling, start: true}\n",
-   "gateway": "same",
-   "planner": "unseen"
-  },
-  {
    "name": "a comment line in a block sequence",
-   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
-   "after": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      # first\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      # peer first\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
    "gateway": "same",
-   "planner": "ignored"
+   "planner": []
   },
   {
-   "name": "a comment line at column 0",
-   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
-   "after": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n# first\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "name": "a comment line at column 0 between cases",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n# next\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
    "gateway": "same",
-   "planner": "ignored"
+   "planner": []
   },
   {
    "name": "a comment line indented deeper",
-   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
-   "after": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n                # first\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n                # first\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
    "gateway": "same",
-   "planner": "ignored"
+   "planner": []
   },
   {
    "name": "a changed comment",
-   "before": "# one\ncommand: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
-   "after": "# two\ncommand: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# the demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
    "gateway": "same",
-   "planner": "ignored"
+   "planner": []
   },
   {
    "name": "a blank line",
-   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
-   "after": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
    "gateway": "same",
-   "planner": "ignored"
+   "planner": []
   },
   {
    "name": "a line of spaces",
-   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
-   "after": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n     \n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n        \n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
    "gateway": "same",
-   "planner": "ignored"
+   "planner": []
   },
   {
-   "name": "trailing spaces",
-   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
-   "after": "command: demo:run   \ncases:   \n  - id: a   \n    batch: fresh   \n    timeout: 1500   \n    act:   \n      - process_create: {name: peerunit, start: true, instance: peer}   \n      - process_create: {name: sibling, start: true}   \n",
+   "name": "trailing spaces outside multi-line values",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev   \nvars:\n  port: 8080\ncases:\n  - id: a  \n    batch: fresh  \n    timeout: 1500  \n    act:  \n      - process_create: {name: peerunit, start: true, instance: peer}  \n      - process_create: {name: sibling, start: true}  \n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
    "gateway": "same",
-   "planner": "ignored"
+   "planner": []
   },
   {
    "name": "trailing blank lines",
-   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
-   "after": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n\n\n",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n\n\n",
    "gateway": "same",
-   "planner": "ignored"
+   "planner": []
+  },
+  {
+   "name": "a comment after the list",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n# end\n",
+   "gateway": "same",
+   "planner": []
+  },
+  {
+   "name": "a quoted string becomes a plain boolean",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: \"False\", instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: False, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "gateway": "changed",
+   "planner": [
+    "a"
+   ]
+  },
+  {
+   "name": "a flow mapping wraps under the step's dash",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true,\n      instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "gateway": "error",
+   "planner": [
+    "a"
+   ]
+  },
+  {
+   "name": "a flow mapping wraps under its key",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true,\n        instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "gateway": "same",
+   "planner": [
+    "a"
+   ]
   },
   {
    "name": "a trailing comment",
-   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
-   "after": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500  # long\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500 # long\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
    "gateway": "same",
-   "planner": "unseen"
+   "planner": [
+    "a"
+   ]
   },
   {
    "name": "a trailing tab",
-   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
-   "after": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\t\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\t\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
    "gateway": "same",
-   "planner": "refused"
+   "planner": "file"
   },
   {
    "name": "a comment line inside a flow mapping on two lines",
-   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true,\n          instance: peer}\n      - process_create: {name: sibling, start: true}\n",
-   "after": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true,\n          # peer\n          instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit,\n          start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit,\n      # inside\n          start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
    "gateway": "same",
-   "planner": "unseen"
+   "planner": [
+    "a"
+   ]
   },
   {
    "name": "a quoted plain string",
-   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
-   "after": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: \"sibling\", start: true}\n",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: \"fresh\"\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
    "gateway": "same",
-   "planner": "unseen"
+   "planner": [
+    "a"
+   ]
   },
   {
    "name": "a changed value",
-   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
-   "after": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1600\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1600\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
    "gateway": "changed",
-   "planner": "seen"
+   "planner": [
+    "a"
+   ]
   },
   {
    "name": "trailing spaces in a block scalar",
-   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    summary: |\n      text\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
-   "after": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    summary: |\n      text  \n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded  \n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
    "gateway": "changed",
-   "planner": "seen"
+   "planner": [
+    "b"
+   ]
+  },
+  {
+   "name": "a comment-like line in a block scalar",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      # not a comment\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "gateway": "changed",
+   "planner": [
+    "b"
+   ]
+  },
+  {
+   "name": "a blank line in a block scalar",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "gateway": "changed",
+   "planner": [
+    "b"
+   ]
+  },
+  {
+   "name": "a key reorder hides a value change",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    timeout: 1600\n    batch: fresh\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "gateway": "changed",
+   "planner": [
+    "a"
+   ]
+  },
+  {
+   "name": "a duplicate key",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    timeout: 1600\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "gateway": "error",
+   "planner": [
+    "a"
+   ]
+  },
+  {
+   "name": "a merge key under a key of the case",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    <<: {timeout: 1}\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "gateway": "same",
+   "planner": [
+    "a"
+   ]
+  },
+  {
+   "name": "two merge keys",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    <<: {timeout: 1}\n    <<: {timeout: 2}\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "gateway": "changed",
+   "planner": [
+    "a"
+   ]
+  },
+  {
+   "name": "a moved case",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "gateway": "changed",
+   "planner": [
+    "a"
+   ]
+  },
+  {
+   "name": "a moved case hides a malformed line",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other,\n      start: true}\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "gateway": "error",
+   "planner": [
+    "b"
+   ]
+  },
+  {
+   "name": "an added case",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\n  - id: c\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "gateway": "changed",
+   "planner": [
+    "c"
+   ]
+  },
+  {
+   "name": "a removed case",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "gateway": "changed",
+   "planner": [
+    "b"
+   ]
+  },
+  {
+   "name": "a deleted item line merges two cases",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "gateway": "error",
+   "planner": [
+    "a",
+    "b"
+   ]
+  },
+  {
+   "name": "a renamed case",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: renamed\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "gateway": "changed",
+   "planner": [
+    "b",
+    "renamed"
+   ]
+  },
+  {
+   "name": "a header value",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-prod\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "gateway": "changed",
+   "planner": "file"
+  },
+  {
+   "name": "the command",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:other\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "gateway": "changed",
+   "planner": "file"
+  },
+  {
+   "name": "a shared value before the cases",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8081\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "gateway": "changed",
+   "planner": "file"
+  },
+  {
+   "name": "a value after the list",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": another reason\n",
+   "gateway": "changed",
+   "planner": "file"
+  },
+  {
+   "name": "an anchor another case uses",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: &limit 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    timeout: *limit\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: &limit 1600\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    timeout: *limit\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "gateway": "changed",
+   "planner": "file"
+  },
+  {
+   "name": "a case id from a merge key",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - <<: {id: a}\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "gateway": "same",
+   "planner": "file"
+  },
+  {
+   "name": "a flow continuation at the list column",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit,\n  start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "gateway": "error",
+   "planner": "file"
+  },
+  {
+   "name": "a tab as indentation",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n\ttimeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "gateway": "error",
+   "planner": "file"
   },
   {
    "name": "CRLF line ends",
-   "before": "command: demo:run\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n",
-   "after": "command: demo:run\r\ncases:\r\n  - id: a\r\n    batch: fresh\r\n    timeout: 1500\r\n    act:\r\n      - process_create: {name: peerunit, start: true, instance: peer}\r\n      - process_create: {name: sibling, start: true}\r\n",
+   "before": "# demo proof\ncommand: demo:run\ntarget: app-dev\nvars:\n  port: 8080\ncases:\n  - id: a\n    batch: fresh\n    timeout: 1500\n    act:\n      - process_create: {name: peerunit, start: true, instance: peer}\n      - process_create: {name: sibling, start: true}\n  - id: b\n    batch: fresh\n    summary: >\n      folded\n      text\n    act:\n      - process_create: {name: other, start: true}\nuncovered:\n  \"path:x\": reason\n",
+   "after": "# demo proof\r\ncommand: demo:run\r\ntarget: app-dev\r\nvars:\r\n  port: 8080\r\ncases:\r\n  - id: a\r\n    batch: fresh\r\n    timeout: 1500\r\n    act:\r\n      - process_create: {name: peerunit, start: true, instance: peer}\r\n      - process_create: {name: sibling, start: true}\r\n  - id: b\r\n    batch: fresh\r\n    summary: >\r\n      folded\r\n      text\r\n    act:\r\n      - process_create: {name: other, start: true}\r\nuncovered:\r\n  \"path:x\": reason\r\n",
    "gateway": "same",
-   "planner": "unseen"
+   "planner": "file"
   }
  ]
 }

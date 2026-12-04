@@ -38,23 +38,7 @@ it('reads every selection list of the shared corpus as the planner must', functi
     }
 });
 
-it('reads every proof YAML file of the shared corpus as the planner must', function (): void {
-    foreach (proofParserCorpus('yaml') as $entry) {
-        $source = Mockery::mock(ProofCommitSource::class);
-        $source->shouldReceive('file')->with('head', 'cases.yaml')->andReturn($entry['text']);
-        $read = fn (): array => (new ProofBatchPlan($source))->definition('head', 'cases.yaml');
-        if ($entry['error'] ?? false) {
-            expect($read)->toThrow(ResourceOperationException::class, null, $entry['name']);
-
-            continue;
-        }
-        $spec = $read();
-        expect($spec['command'] ?? null)->toBe($entry['command'], $entry['name'])
-            ->and(($spec['cases'] ?? null) === [])->toBe($entry['empty_cases'], $entry['name']);
-    }
-});
-
-it('reads every edit of the shared corpus as the planner expects', function (): void {
+it('reads every cases-file edit of the shared corpus as the corpus records, so edits the planner skips are no change', function (): void {
     foreach (proofParserCorpus('edits') as $entry) {
         $read = function (string $text): array {
             $source = Mockery::mock(ProofCommitSource::class);
@@ -69,5 +53,16 @@ it('reads every edit of the shared corpus as the planner expects', function (): 
             continue;
         }
         expect($read($entry['after']) === $before)->toBe($entry['gateway'] === 'same', $entry['name']);
+        if ($entry['planner'] === []) {
+            expect($entry['gateway'])->toBe('same', $entry['name']);
+        }
     }
+});
+
+it('refuses an integer top-level key as invalid proof YAML', function (): void {
+    $source = Mockery::mock(ProofCommitSource::class);
+    $source->shouldReceive('file')->with('head', 'cases.yaml')->andReturn("command: demo:run\n80: x\ncases: []\n");
+
+    expect(fn () => (new ProofBatchPlan($source))->definition('head', 'cases.yaml'))
+        ->toThrow(ResourceOperationException::class, 'Missing or malformed proof YAML: cases.yaml.');
 });

@@ -99,240 +99,325 @@ def selection_rules(text):
     return [(glob, value != 'skip' and not value.startswith('none:')) for glob, value in selection_lines(text)]
 
 
-def gateway_yaml(text, where):
-    """A proof YAML file read as the Gateway's Symfony parser reads it (`ProofBatchPlan::definition`), or ValueError.
+# Which cases an edit of a cases file touches comes from its changed lines, not from a parse: the planner's PyYAML and
+# the Gateway's Symfony disagree on enough YAML that comparing their readings cannot tell what changed for the Gateway.
+# A changed line selects the case whose text holds it; once one case of a file runs, the Gateway parses the whole file
+# and reports any error. The parse only expands variants and checks that the text shows the cases as the parse does.
+PROOF_TOOLING = ('swamp/proof/runner/', 'apps/gateway/app/Domain/Proof/', 'apps/gateway/app/Infrastructure/Proof/')
+PROOF_TOOLING_FILES = ('swamp/proof/selection.txt', 'bin/ci-build-plan', 'bin/ci-proof-run', '.github/workflows/ci.yml')
+CASE_ID_LINE = re.compile(r'''id: +(?:([a-zA-Z0-9_-]+)|"([a-zA-Z0-9_-]+)"|'([a-zA-Z0-9_-]+)')(?: +#.*)? *''')
+COMMENT_OR_BLANK = re.compile(r' *(?:#.*)?')
 
-    PyYAML builds the value; this refuses what Symfony or the Gateway refuses: duplicate keys after PHP's key
-    normalization (`80` and `"80"` are one key), explicit `?` keys, keys that are not strings or integers, integer keys
-    at the top, and a document that is not a mapping. Merge keys (`<<`) resolve as in Symfony: keys of the mapping win,
-    then the first merged mapping. Explicit tags are refused too, which Symfony accepts for a few scalars: fail closed. So are flow entries the two read differently (`{a:b}` and `{a}`
-    have no value indicator, `[a:]` is a string in Symfony, `?` starts a key in a PyYAML flow) and plain numbers and
-    dates PyYAML reads as the value of other spellings (`1:2`, `017`, `0b1`): fail closed.
 
-    An empty mapping stays a dict: the runner needs `{}` step arguments. Symfony reads it as `[]`, so `cases: {}` is
-    an empty case list (`empty_cases`). Every proof YAML the planner reads goes through here: the runner's selection
-    takes it as `parse`.
+class Unmapped(Exception):
+    """The plain text does not show which case a changed line belongs to: the whole file is selected."""
+
+
+def yaml_layout(text):
+    """What PyYAML's scanner shows of a text, by 0-based line: lines of a value spanning lines (a scalar or a flow
+    collection, its first and last line included), continuation lines of such a value, and anchors and aliases.
+
+    Inside a value spanning lines, a comment, blank line or trailing space can be content, and the parsers may disagree.
+    Raises Unmapped when PyYAML cannot scan the text, or when it breaks lines where the Gateway does not.
     """
     sys.path.insert(0, str(ROOT / 'swamp/proof/runner'))
     import yaml
     from spec import Loader
 
-    def refuse(why):
-        return ValueError(f'proof.selection_invalid: {where}: {why}')
+    if re.search('[\r\x85\u2028\u2029]', text):
+        raise Unmapped('a line break only one parser sees')
+    spanned, continued, anchors, aliases = set(), set(), {}, {}
 
-    def merged(node):
-        """The mappings merged into a mapping, the first one first."""
-        sources = []
-        for key, value in node.value:
-            if key.tag == 'tag:yaml.org,2002:merge':
-                for source in value.value if isinstance(value, yaml.SequenceNode) else [value]:
-                    if not isinstance(source, yaml.MappingNode):
-                        raise refuse('a merge key takes a mapping or a list of mappings')
-                    sources.append(source)
-        return sources
+    def span(first, end):
+        spanned.update(range(first, end.line + 1))
+        # A block scalar ends at the start of the next line: that line is not part of it.
+        continued.update(range(first + 1, end.line + (1 if end.column else 0)))
 
-    class GatewayLoader(Loader):
-        def flatten_mapping(self, node):
-            sources = merged(node)
-            for source in sources:
-                self.flatten_mapping(source)
-            # Later pairs win in PyYAML, so the first merged mapping goes last and the mapping's own keys after it.
-            node.value = [pair for source in reversed(sources) for pair in source.value] \
-                + [(key, value) for key, value in node.value if key.tag != 'tag:yaml.org,2002:merge']
-
-    def check_flow(token, flows):
-        """Refuse a flow entry Symfony reads differently. `flows` holds one frame per open flow collection."""
-        def close(frame):
-            if frame['map'] and frame['content'] and not frame['value']:
-                raise refuse('a flow mapping entry needs ": " between its key and value')
-            if not frame['map'] and frame['open_value']:
-                raise refuse('a pair in a flow sequence needs a value')
-            frame.update(content=False, value=False, open_value=False, last=None)
-
-        if isinstance(token, (yaml.FlowMappingStartToken, yaml.FlowSequenceStartToken)):
-            if flows:
-                flows[-1].update(content=True, open_value=False, last=token)
-            flows.append({'map': isinstance(token, yaml.FlowMappingStartToken), 'content': False, 'value': False,
-                          'open_value': False, 'last': None})
-        elif isinstance(token, (yaml.FlowMappingEndToken, yaml.FlowSequenceEndToken)):
-            close(flows.pop())
-        elif isinstance(token, yaml.FlowEntryToken):
-            close(flows[-1])
-        elif flows and isinstance(token, yaml.ValueToken):
-            last = flows[-1]['last']
-            if not flows[-1]['map'] and not (isinstance(last, yaml.ScalarToken) and last.plain):
-                raise refuse('a pair in a flow sequence takes a plain key')
-            flows[-1].update(value=True, open_value=True)
-        elif flows and not isinstance(token, yaml.KeyToken):
-            flows[-1].update(content=True, open_value=False, last=token)
-
-    def check_scalar(node):
-        """Refuse a plain number or date whose PyYAML value other spellings share, but Symfony's does not.
-
-        Then an edit could change the case for the Gateway but not for the planner (`1:2` and `62`, `017` and `15`).
-        A value PyYAML keeps as a string (`1e3`, `True`) can only show the planner more change: the runner compares
-        with those types.
-        """
-        text, tag = node.value, node.tag
-        if tag == 'tag:yaml.org,2002:int':
-            same = PHP_INTEGER.fullmatch(text)  # Past 64 bits Symfony keeps the digits as a string: still one value per text.
-        elif tag == 'tag:yaml.org,2002:float':
-            same = re.fullmatch(r'-?(?:0|[1-9][0-9]*)\.[0-9]+', text)
-        else:
-            same = tag != 'tag:yaml.org,2002:timestamp'
-        if not same:
-            raise refuse(f'the value [{text}] reads differently in the Gateway; quote it')
-
-    if text is None:
-        raise refuse('missing')
+    depth, opened = 0, 0
     try:
-        flows = []
         for token in yaml.scan(text, Loader=Loader):
-            if isinstance(token, yaml.TagToken):
-                raise refuse('tags are not supported')
-            if isinstance(token, yaml.KeyToken) and text[token.start_mark.index:token.start_mark.index + 1] == '?' \
-                    and (flows or text[token.start_mark.index + 1:token.start_mark.index + 2] in ('', ' ', '\t', '\r', '\n')):
-                raise refuse('complex mapping keys are not supported')
-            check_flow(token, flows)
-        root = yaml.compose(text, Loader=Loader)
-        if not isinstance(root, yaml.MappingNode):
-            raise refuse('not a mapping')
-        keys_of, stack = {}, [root]
-        while stack:
-            node = stack.pop()
-            if id(node) in keys_of:
-                continue
-            keys_of[id(node)] = set()
-            if isinstance(node, yaml.SequenceNode):
-                stack.extend(node.value)
-            if isinstance(node, yaml.ScalarNode) and node.style is None:
-                check_scalar(node)
-            if not isinstance(node, yaml.MappingNode):
-                continue
-            for key, value in node.value:
-                stack.append(value)
-                if key.tag == 'tag:yaml.org,2002:merge':
-                    continue
-                if not isinstance(key, yaml.ScalarNode):
-                    raise refuse('complex mapping keys are not supported')
-                normalized = php_key(key.value, key.style is None)
-                if normalized is None:
-                    raise refuse(f'the key [{key.value}] is not a string or an integer')
-                if normalized in keys_of[id(node)]:
-                    raise refuse(f'duplicate key [{key.value}]')
-                keys_of[id(node)].add(normalized)
-        # The Gateway takes the document as an object: every top key, merged ones too, is a string.
-        top, sources = set(keys_of[id(root)]), merged(root)
-        while sources:
-            source = sources.pop()
-            top |= keys_of.get(id(source), set())
-            sources.extend(merged(source))
-        if any(isinstance(key, int) for key in top):
-            raise refuse('a top-level key is an integer')
-        value = yaml.load(text, Loader=GatewayLoader)
+            if isinstance(token, (yaml.FlowMappingStartToken, yaml.FlowSequenceStartToken)):
+                if not depth:
+                    opened = token.start_mark.line
+                depth += 1
+            elif isinstance(token, (yaml.FlowMappingEndToken, yaml.FlowSequenceEndToken)):
+                depth -= 1
+                if not depth and token.end_mark.line != opened:
+                    span(opened, token.end_mark)
+            elif isinstance(token, yaml.ScalarToken) and token.end_mark.line != token.start_mark.line:
+                span(token.start_mark.line, token.end_mark)
+            elif isinstance(token, yaml.AnchorToken):
+                anchors.setdefault(token.value, set()).add(token.start_mark.line)
+            elif isinstance(token, yaml.AliasToken):
+                aliases.setdefault(token.value, set()).add(token.start_mark.line)
     except yaml.YAMLError as error:
-        raise refuse(str(error).replace('\n', ' ')) from error
-    return value
+        raise Unmapped(str(error)) from error
+    return SimpleNamespace(spanned=spanned, continued=continued, anchors=anchors, aliases=aliases)
 
 
-PHP_INTEGER = re.compile(r'0|-?[1-9][0-9]*')
+def case_spans(text, layout):
+    """The cases of a cases file as (first line, end line, id), 0-based and end-exclusive, read from the plain text.
 
-
-def multiline_lines(text):
-    """The 0-based lines that hold part of a construct spanning lines: a flow collection or a scalar (block or not).
-
-    There a comment, blank line or trailing space can be content or syntax, and the two parsers may disagree.
+    A case runs from its item in the block list of the top-level `cases:` key to the next item; comments after a case
+    belong to it. Its id is the plain or quoted `id:` key at the item's mapping column. Raises Unmapped when the text
+    does not show this plainly: no single `cases:` line, a flow list, a line under-indented in the list (a wrapped flow
+    continuation, too), an item without exactly one such id line, a tab as indentation or a repeated id. PyYAML must
+    then read the same ids in the same order.
     """
-    import yaml
     sys.path.insert(0, str(ROOT / 'swamp/proof/runner'))
+    import yaml
     from spec import Loader
 
-    lines, depth, opened = set(), 0, 0
-    for token in yaml.scan(text, Loader=Loader):
-        if isinstance(token, (yaml.FlowMappingStartToken, yaml.FlowSequenceStartToken)):
-            if not depth:
-                opened = token.start_mark.line
-            depth += 1
-        elif isinstance(token, (yaml.FlowMappingEndToken, yaml.FlowSequenceEndToken)):
-            depth -= 1
-            if not depth and token.end_mark.line != opened:
-                lines.update(range(opened, token.end_mark.line + 1))
-        elif isinstance(token, yaml.ScalarToken) and token.end_mark.line != token.start_mark.line:
-            lines.update(range(token.start_mark.line, token.end_mark.line + 1))
-    return lines
+    lines = text.split('\n')
 
+    def blank(k):
+        return k not in layout.spanned and COMMENT_OR_BLANK.fullmatch(lines[k]) is not None
 
-def unseen_edit(before, after, where):
-    """Whether a proof input's text changed in a way the planner's reading does not show.
+    def indent(k):
+        return len(lines[k]) - len(lines[k].lstrip(' '))
 
-    The Gateway reads proof YAML with Symfony and the planner with PyYAML. Where they disagree, an edit can change the
-    Gateway's value or make Symfony refuse the file while the planner reads the same value as before (`start: "False"`
-    to `start: False`, a flow mapping wrapped onto a line Symfony cannot join). So the planner tests each changed
-    region of the text on its own: applied to the base alone, or undone at the head alone, it must change the planner's
-    reading. A region that does neither is unseen, and the caller selects the whole file.
+    structural = [k for k in range(len(lines)) if not blank(k) and k not in layout.continued]
+    tops = [k for k in structural if indent(k) == 0]
+    headers = [k for k in tops if re.match(r'''["']?cases["']? *:|\?''', lines[k])]
+    if len(headers) != 1 or not re.fullmatch(r'cases:(?: +(?:#.*)?)?', lines[headers[0]]):
+        raise Unmapped('no single block `cases:` line')
+    header = headers[0]
+    body = [k for k in structural if k > header]
+    if not body or not re.match(r' *-(?: |$)', lines[body[0]]):
+        raise Unmapped('`cases:` holds no block list')
+    item_indent = indent(body[0])
+    starts, end = [], len(lines)
+    for k in body:
+        if lines[k][indent(k):indent(k) + 1] == '\t':
+            raise Unmapped(f'line {k + 1}: a tab as indentation')
+        if indent(k) == item_indent and re.match(r' *-(?: |$)', lines[k]):
+            starts.append(k)
+        elif indent(k) == 0:
+            end = k  # The next top-level key ends the list.
+            break
+        elif indent(k) <= item_indent:
+            raise Unmapped(f'line {k + 1}: under-indented in the case list')
+    # A continuation line of a value spanning lines must sit inside its case too.
+    if any(header < k < end and lines[k].strip(' ') and indent(k) <= item_indent for k in layout.continued):
+        raise Unmapped('a value spanning lines is under-indented in the case list')
 
-    One kind of region stays ignored, because both parsers skip it (checked against Symfony): lines that are blank or
-    only a `#` comment (leading spaces only), and trailing spaces, outside any flow collection or scalar spanning lines.
-    """
-    if before is None or after is None or before == after:
-        return False
-    import difflib
-    if re.search('[\r\x85\u2028\u2029]', before + after):
-        return True  # PyYAML breaks lines there too; the line numbers below would not match.
+    spans, ids = [], []
+    for first, last in zip(starts, starts[1:] + [end]):
+        item = re.match(r' *-( +)(.*)', lines[first])
+        if item and item.group(2) and not item.group(2).startswith('#'):
+            if item.group(2)[0] in '-[{&*!|>?%@`':
+                raise Unmapped(f'line {first + 1}: a case is not a plain block mapping')
+            column = item.start(2)
+        else:
+            inner = [k for k in structural if first < k < last]
+            if not inner:
+                raise Unmapped(f'line {first + 1}: an empty case')
+            column = indent(inner[0])
+        found = []
+        for k in (k for k in structural if first <= k < last):
+            if k == first:
+                content = lines[k][column:] if column < len(lines[k]) and item and item.group(2) else ''
+            elif indent(k) == column:
+                content = lines[k][column:]
+            elif indent(k) < column:
+                raise Unmapped(f'line {k + 1}: under-indented in its case')
+            else:
+                continue
+            if re.match(r'''["']?id["']? *:''', content):
+                found.append(CASE_ID_LINE.fullmatch(content))
+        if len(found) != 1 or found[0] is None:
+            raise Unmapped(f'line {first + 1}: a case without exactly one plain `id:` line')
+        ids.append(next(group for group in found[0].groups() if group))
+        spans.append((first, last, ids[-1]))
+    if len(set(ids)) != len(ids):
+        raise Unmapped('a repeated case id')
     try:
-        spans = multiline_lines(before), multiline_lines(after)
-        readings = json.dumps(gateway_yaml(before, where), default=repr), json.dumps(gateway_yaml(after, where), default=repr)
-    except Exception:
-        return True
+        parsed = yaml.load(text, Loader=Loader)
+    except yaml.YAMLError as error:
+        raise Unmapped(str(error)) from error
+    cases = parsed.get('cases') if isinstance(parsed, dict) else None
+    if not isinstance(cases, list) or [case.get('id') if isinstance(case, dict) else None for case in cases] != ids:
+        raise Unmapped('the text and the parse show different cases')
+    return spans
+
+
+def changed_lines(before, after, layouts, place=None):
+    """The 0-based lines that changed at the base and at the head, without edits both parsers skip.
+
+    Skipped, as checked against Symfony in tools/fixtures/proof-parser-parity.json: lines that are blank or only a `#`
+    comment (leading spaces only), and trailing spaces. Never inside a value spanning lines, or next to one on the other
+    side, where such a line can be content. `place(side, line)` names the part of the file a line belongs to: an
+    added or removed block that can slide over equal lines (a removed case whose last lines repeat the case before it)
+    takes the position that touches the fewest parts. Also returns the equal lines that carry content as (base line, head line) pairs.
+    """
+    import difflib
+
     old, new = before.split('\n'), after.split('\n')
-
-    def changes(text, reading):
-        try:
-            return json.dumps(gateway_yaml(text, where), default=repr) != reading
-        except ValueError:
-            return False
-
-    def skipped(line):
-        return re.fullmatch(r' *(?:#.*)?', line) is not None
-
-    def ignorable(tag, i1, i2, j1, j2):
-        if any(index in spans[0] for index in range(i1, i2)) or any(index in spans[1] for index in range(j1, j2)):
-            return False
-        return tag == 'equal' or all(map(skipped, trimmed[0][i1:i2] + trimmed[1][j1:j2]))
-
-    # Lines compare without trailing spaces. An ignored region holds only trailing spaces, or comment and blank lines.
     trimmed = [line.rstrip(' ') for line in old], [line.rstrip(' ') for line in new]
-    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, *trimmed, autojunk=False).get_opcodes():
-        if tag == 'equal' and old[i1:i2] == new[j1:j2] or ignorable(tag, i1, i2, j1, j2):
+
+    def significant(side, lines, inside):
+        return {k for k in lines if inside or k in layouts[side].spanned or not COMMENT_OR_BLANK.fullmatch(trimmed[side][k])}
+
+    def cost(side, lines):
+        parts = {place(side, k) for k in significant(side, lines, False)}
+        # Then prefer a block that also keeps its blank and comment lines in one part.
+        return len(parts) + 1000 * (None in parts), len({place(side, k) for k in lines})
+
+    opcodes = difflib.SequenceMatcher(None, *trimmed, autojunk=False).get_opcodes()
+    hunks = []
+    for n, (tag, i1, i2, j1, j2) in enumerate(opcodes):
+        if tag == 'equal':
             continue
-        # Applied to the base, or undone at the head: one of them must read differently. Two tries let dependent
-        # regions (a key moved within its mapping) each read on their own.
-        if not any(changes(text, reading) for text, reading in (('\n'.join(old[:i1] + new[j1:j2] + old[i2:]), readings[0]),
-                                                                 ('\n'.join(new[:j1] + old[i1:i2] + new[j2:]), readings[1]))):
-            return True
-    return False
+        if place and tag in ('delete', 'insert'):
+            side, first, last = (0, i1, i2) if tag == 'delete' else (1, j1, j2)
+            lines = trimmed[side]
+            # Up to the end of the previous block, which may itself have slid down.
+            above = i1 - hunks[-1][1] if hunks else i1
+            below = opcodes[n + 1][2] - opcodes[n + 1][1] if n + 1 < len(opcodes) else 0
+            shifts = [0]
+            shift = 1
+            while shift <= above and lines[first - shift] == lines[last - shift]:
+                shifts.append(-shift)
+                shift += 1
+            shift = 1
+            while shift <= below and lines[first + shift - 1] == lines[last + shift - 1]:
+                shifts.append(shift)
+                shift += 1
+            shift = min(shifts, key=lambda shift: (cost(side, range(first + shift, last + shift)), abs(shift)))
+            i1, i2, j1, j2 = i1 + shift, i2 + shift, j1 + shift, j2 + shift
+        hunks.append((i1, i2, j1, j2))
+    changed, pairs = (set(), set()), []
+    i = j = 0
+    for i1, i2, j1, j2 in hunks + [(len(old), len(old), len(new), len(new))]:
+        # Equal lines differ at most by trailing spaces: content only inside a value spanning lines.
+        for a, b in zip(range(i, i1), range(j, j1)):
+            if significant(0, [a], False):
+                pairs.append((a, b))
+            if old[a] != new[b] and (a in layouts[0].spanned or b in layouts[1].spanned):
+                changed[0].add(a)
+                changed[1].add(b)
+        inside = (i1 - 1 in layouts[0].spanned and i2 in layouts[0].spanned) or (j1 - 1 in layouts[1].spanned and j2 in layouts[1].spanned)
+        changed[0].update(significant(0, range(i1, i2), inside))
+        changed[1].update(significant(1, range(j1, j2), inside))
+        i, j = i2, j2
+    return changed, pairs
+
+
+def edited_cases(before, after):
+    """The ids of the cases whose text an edit touches, at the base or at the head, and the base's ids.
+
+    Raises Unmapped with the reason the whole file is selected: a change outside every case (the file header,
+    `command`, shared values, anything before the first case or after the list), an anchor in an edited case that
+    another part of the file uses, or text that does not show its cases plainly.
+    """
+    layouts = yaml_layout(before), yaml_layout(after)
+    spans = case_spans(before, layouts[0]), case_spans(after, layouts[1])
+
+    def place(side, line):
+        return next((case for case in spans[side] if case[0] <= line < case[1]), None)
+
+    changed, pairs = changed_lines(before, after, layouts, place)
+    touched = set()
+    for side, lines in enumerate(changed):
+        for k in lines:
+            case = place(side, k)
+            if case is None:
+                raise Unmapped('file settings changed')
+            touched.add((side, case))
+    # A touched case also touches the cases that hold its unchanged lines on the other side: deleting `- id: b` moves
+    # the rest of case b into case a at the head, though no line of a changes.
+    across = {}
+    for a, b in pairs:
+        across.setdefault((0, place(0, a)), set()).add((1, place(1, b)))
+        across.setdefault((1, place(1, b)), set()).add((0, place(0, a)))
+    pending = list(touched)
+    while pending:
+        for other in across.get(pending.pop(), ()):
+            if other not in touched:
+                if other[1] is None:
+                    raise Unmapped('file settings changed')
+                touched.add(other)
+                pending.append(other)
+    for side, (first, last, _) in touched:
+        layout = layouts[side]
+        for name, defined in layout.anchors.items():
+            if any(first <= k < last for k in defined) and any(not first <= k < last for k in layout.aliases.get(name, ())):
+                raise Unmapped('file settings changed')
+    return {case[2] for _, case in touched}, {case[2] for case in spans[0]}
+
+
+def batches_changed(before, after):
+    """Whether `batches.yaml` changed beyond edits both parsers skip; any other change selects every cases file."""
+    if before == after:
+        return False
+    if before is None or after is None:
+        return True
+    try:
+        return any(changed_lines(before, after, (yaml_layout(before), yaml_layout(after)))[0])
+    except Unmapped:
+        return True
+
+
+def changed_case_selection(before, after, before_batches, after_batches, code_changed, paths, file_changed):
+    """The cases of one cases file to prove, as the artifact entry {'only', 'reasons'}. `only` None is the whole file.
+
+    The file-level rules come first: changed command code or proof tooling, or a changed `batches.yaml`, selects every
+    case. Then each changed line selects its case: see edited_cases.
+    """
+    sys.path.insert(0, str(ROOT / 'swamp/proof/runner'))
+    from selection import definitions
+
+    try:
+        current, raw = definitions(after, after_batches)
+    except Exception:  # Invalid or unknown definitions must select work, never nothing_to_prove.
+        return {'only': None, 'reasons': {}}
+
+    def every(reason):
+        return {'only': list(current), 'reasons': dict.fromkeys(current, reason)}
+
+    if code_changed:
+        return every('command code changed')
+    # Tooling changes do not select commands, but must never narrow their own proof.
+    if any(path.startswith(PROOF_TOOLING) or path in PROOF_TOOLING_FILES for path in paths):
+        return every('proof tooling changed')
+    if batches_changed(before_batches, after_batches):
+        return every('batch setup changed')
+    if not file_changed or before == after:
+        return {'only': [], 'reasons': {}}
+    if before is None:
+        return every('added')
+    try:
+        touched, earlier = edited_cases(before, after)
+    except Unmapped as reason:
+        return every('file settings changed' if str(reason) == 'file settings changed' else 'selection uncertain')
+    reasons = {}
+    for case in raw['cases']:
+        if case['id'] in touched:
+            # A variant runs as `id[name]`: changing the case selects all its variants.
+            variants = [key for key in current if key == case['id'] or key.startswith(case['id'] + '[')]
+            if not variants and case.get('waits') is None:
+                return every('selection uncertain')
+            # A case that waits for a named reason never runs: its edit selects nothing, as the Gateway plans none.
+            reasons.update(dict.fromkeys(variants, 'changed' if case['id'] in earlier else 'added'))
+    # A removed case's lines select nothing: the head has no such case to run.
+    if raw.get('spread'):
+        # `spread` places cases on Nodes in turn, in file order: an added, removed, moved or relocked case can move the
+        # cases after it to another Node. The runner places them, so its reading decides which ones moved.
+        try:
+            previous, _ = definitions(before, before_batches)
+        except Exception:
+            return every('selection uncertain')
+        moved = {key.partition('[')[0] for key, definition in current.items()
+                 if key in previous and definition['case']['node'] != previous[key]['case']['node']}
+        for key in current:
+            if key.partition('[')[0] in moved:
+                reasons.setdefault(key, 'file settings changed')  # As for an edit, every variant of the case.
+    return {'only': [key for key in current if key in reasons], 'reasons': reasons}
 
 
 def empty_cases(definition):
     """The Gateway's `$spec['cases'] === []`: PHP reads an empty mapping as an empty array too."""
     return definition.get('cases') in ([], {})
-
-
-def php_key(text, plain):
-    """The PHP array key Symfony gives a mapping key, or None when Symfony refuses it.
-
-    PHP turns a canonical decimal string into an integer key. A plain key that Symfony reads as null, a boolean or a
-    number other than such an integer is refused; a plain key of only leading-zero digits stays a string.
-    """
-    if plain:
-        if text.lower() in ('', '~', 'null', 'true', 'false'):
-            return None
-        if re.match(r'[-+]?\.?[0-9]|[-+]?\.(?:inf|nan)\Z', text, re.IGNORECASE) and not re.fullmatch(r'0[0-9]+', text) \
-                and not (PHP_INTEGER.fullmatch(text) and -2 ** 63 <= int(text) < 2 ** 63):
-            return None
-    if PHP_INTEGER.fullmatch(text) and -2 ** 63 <= int(text) < 2 ** 63:
-        return int(text)
-    return text
 
 
 def proof_run(paths, selection):
@@ -362,6 +447,7 @@ def instance_execution_coverage(paths, selection, read, tracked_paths=()):
     import sys
     sys.path.insert(0, str(ROOT / 'swamp/proof/runner'))
     from selection import definitions
+    import yaml
 
     parsed = [selection_lines(text or '') for text in (read('base', SELECTION), selection)]
 
@@ -393,10 +479,10 @@ def instance_execution_coverage(paths, selection, read, tracked_paths=()):
         text = read(ref, file)
         if text is None:
             return []
-        raw = gateway_yaml(text, file)
-        if raw.get('command') == command and empty_cases(raw):
+        raw = yaml.safe_load(text)
+        if isinstance(raw, dict) and raw.get('command') == command and empty_cases(raw):
             return []
-        cases, _ = definitions(text, read(ref, 'swamp/proof/batches.yaml'), gateway_yaml)
+        cases, _ = definitions(text, read(ref, 'swamp/proof/batches.yaml'))
         return [name for name, definition in cases.items()
                 if definition['settings']['command'] == command
                 and not definition['case']['fails_today']
@@ -413,9 +499,7 @@ def instance_execution_coverage(paths, selection, read, tracked_paths=()):
         if command not in owners and file not in paths:
             continue
         before, after = real_cases('base', file, command), real_cases('head', file, command)
-        # An edit the planner cannot read may change a real case for the Gateway: then check that proof covers it.
-        unseen = file in paths and bool(before or after) and unseen_edit(read('base', file), read('head', file), file)
-        if command in owners or bool(before) != bool(after) or unseen:
+        if command in owners or bool(before) != bool(after):
             coverage.append({'command': command, 'file': file, 'paths': sorted(owners.get(command, {file})),
                              'real_cases': after, 'enforced': bool(before or after),
                              'missing_mappings': sorted(mapping_gaps.get(command, []))})
@@ -460,7 +544,6 @@ def proof_cases(paths, selection, read, files, coverage=(), *, capped=False, his
     """
     import sys
     sys.path.insert(0, str(ROOT / 'swamp/proof/runner'))
-    from selection import definitions, select as select_cases
     from spec import Loader
     import yaml
 
@@ -551,14 +634,9 @@ def proof_cases(paths, selection, read, files, coverage=(), *, capped=False, his
     # otherwise the Gateway treats a missing artifact entry as whole-file execution.
     result = [{'command': item['command'], 'file': item['file'], 'only': [], 'reasons': {}}
               for item in coverage if not item['enforced'] and item['file'] in files and item['file'] not in candidates]
-    if candidates:
-        gateway_yaml(read('head', batch_path), batch_path)  # The Gateway plans batches from it.
-    # Text the planner reads as unchanged is not "nothing changed": the Gateway may read it differently or refuse it.
-    batches_unseen = batch_path in paths and unseen_edit(read('base', batch_path), read('head', batch_path), batch_path)
     for file, mapped in candidates.items():
-        head_text, _ = cases('head', file)
-        definition = gateway_yaml(head_text, file)
-        command = definition.get('command')
+        head_text, definition = cases('head', file)
+        command = definition.get('command') if isinstance(definition, dict) else None
         if not isinstance(command, str) or (mapped is not None and command != mapped):
             raise ValueError(f'proof.selection_invalid: {file} must declare {mapped or "a command"}')
         if empty_cases(definition):
@@ -566,12 +644,8 @@ def proof_cases(paths, selection, read, files, coverage=(), *, capped=False, his
         else:
             owners = set(commands.get(command, ())).union(historical_paths.get(file, ()))
             code_changed = everything or bool(owners.difference((file, batch_path)))
-            base_text = read('base', file)
-            chosen = select_cases(base_text, head_text, code_changed,
-                                  read('base', batch_path), read('head', batch_path), changed_paths=paths, parse=gateway_yaml)
-            if chosen['only'] is not None and (batches_unseen or file in paths and unseen_edit(base_text, head_text, file)):
-                names = list(definitions(head_text, read('head', batch_path), gateway_yaml)[0])
-                chosen = {'only': names, 'reasons': {name: chosen['reasons'].get(name, 'selection uncertain') for name in names}}
+            chosen = changed_case_selection(read('base', file), head_text, read('base', batch_path), read('head', batch_path),
+                                            code_changed, paths, file in paths)
         # Keep empty entries in the artifact: the Gateway must distinguish verified zero from missing data.
         result.append({'command': command, 'file': file, **chosen})
     return sorted(result, key=lambda entry: entry['command'])

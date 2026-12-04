@@ -89,43 +89,45 @@ Matching rules:
 - The check also applies to a cases file with no case yet.
 - A read error fails the selection. Only a path absent from the commit's tree counts as missing.
 
-#### One grammar in CI and Orbit
+#### One selection-list grammar in CI and Orbit
 
-`bin/ci-build-plan` reads proof inputs exactly as Orbit does. `tools/fixtures/proof-parser-parity.json` holds the inputs both must agree on, and a Python test and a Pest test run it.
+`bin/ci-build-plan` reads the selection list with a byte-for-byte copy of Orbit's reader. A line holds a glob and its value, separated by ASCII whitespace. A line that starts with `#` is a comment. `**` crosses directories, `*` stays in one name, and `?` matches one byte. A glob that starts with `/` or holds any of `\ [ ] { } !` is malformed. The `selection` section of `tools/fixtures/proof-parser-parity.json` holds the lists both readers must agree on, and a Python test and a Pest test run it.
 
-In the selection list, a line holds a glob and its value, separated by ASCII whitespace. A line that starts with `#` is a comment. `**` crosses directories, `*` stays in one name, and `?` matches one byte. A glob that starts with `/` or holds any of `\ [ ] { } !` is malformed.
+#### How CI selects cases from changed lines
 
-Cases files and `batches.yaml` are YAML mappings. These fail with `proof.selection_invalid`:
+CI does not compare its own YAML reading of a cases file to decide which cases changed. CI reads YAML with PyYAML and Orbit with Symfony, and the two disagree on some input. Instead, CI maps each changed line of the diff to the case that holds it, on the merge-base side and on the head side. A case runs from its item in the top-level `cases:` list to the next item. Its id is the `id:` line at the item's mapping column.
 
-- duplicate keys, where `80` and `"80"` count as one key
-- `?` keys, and keys that are not strings or integers
-- integer keys at the top level
-- a second document
-- a flow mapping entry without `: ` after its key, such as `{branch:main}`, `{a :b}` or `{a}`
-- a pair in a flow sequence with a quoted key, such as `["a": b]`
+- A changed line inside a case selects that case and all its variants.
+- An added or renamed case gets the reason `added`. An edited or moved case gets `changed`.
+- A removed case selects nothing, because the head has no such case.
+- A changed line outside every case selects the whole file with `file settings changed`. Examples are the header, `command`, `vars`, `fixtures`, `waits` and `uncovered`.
+- An edited case that defines an anchor used elsewhere in the file also selects the whole file.
+- In a file with `spread`, the runner places cases on Nodes in file order. CI also selects every case whose Node changes.
+- An edit only to a case that waits for a named reason selects nothing, because Orbit never plans such a case.
 
-Merge keys (`<<`) work. The mapping's own keys win, then the first merged mapping.
+A touched case also selects the cases on the other side of the diff that hold its unchanged lines. For example, deleting the line `- id: b` moves the rest of case `b` into the case before it, so that case is selected too. When a selected case runs, Orbit parses the whole file and reports any parse error.
 
-CI also refuses some input that Orbit accepts, so it fails closed where it cannot copy Orbit:
+Some edits select nothing, because Symfony and PyYAML both skip them: lines that are blank or only a `#` comment, and trailing spaces. This holds only outside a flow collection or a scalar that spans lines. The `edits` section of the corpus records the selection for each sample edit, and the Pest test proves against Symfony that every skipped edit reads as no change.
 
-- explicit tags, such as `!!str`
-- `[a:]`, `[?a]` and an empty entry such as `[a, , b]`
-- plain numbers and dates that YAML 1.1 reads as the value of another spelling, such as `1:30`, `017`, `0b101`, `+1`, `3.` and `2026-12-04`. Quote them.
+CI fails closed and selects the whole file with `selection uncertain` when the text does not show the cases plainly:
 
-CI reads every revision of these files with this grammar: the head, the merge base, and both sides of the case comparison.
+- PyYAML cannot read either side.
+- There is not exactly one block `cases:` line, or the list is a flow list.
+- A line, or a line of a value that spans lines, is under-indented in the list.
+- A case has no plain `id:` line, for example an id from a merge key.
+- A tab is used as indentation, or a line break appears that only one parser sees.
+- The ids that the text shows differ from the ids PyYAML reads.
 
-CI cannot copy Symfony exactly, so it does not trust its own reading to say that nothing changed. When the text of a cases file or `batches.yaml` changes, CI tests each changed region on its own. Applied to the merge base alone, or undone at the head alone, the region must change CI's reading. If it changes neither, CI selects every case of the file, or of every file for `batches.yaml`, with the reason `selection uncertain`. Orbit then reads the file itself and reports any parse error. Instance execution coverage treats such an edit as a coverage change.
-
-Two kinds of region select nothing, because Symfony and CI both skip them: lines that are blank or only a `#` comment, and trailing spaces. This holds only outside a flow collection or a scalar that spans lines. The corpus's `edits` section proves each claim against Symfony. The selection list needs no such check: CI reads it with a byte-for-byte copy of Orbit's reader.
+In `batches.yaml`, any change except blank lines, comment lines and trailing spaces selects every case of every cases file, with `batch setup changed`.
 
 ### Case-level narrowing
 
-After selecting commands, the runner narrows to affected cases:
+After selecting commands, CI narrows each cases file to affected cases:
 
-1. Expand base and head case definitions (fixtures, vars, variants, fleet settings, batch setup).
+1. Map the changed lines of the cases file and `batches.yaml` to cases ([How CI selects cases from changed lines](#how-ci-selects-cases-from-changed-lines)), and expand the selected cases to their variants with the runner's definitions.
 2. Publish `proof-selection.json` bound to the exact head and merge base.
 3. The Gateway validates the artifact and runs only the selected case IDs in their required batches.
 
-Expired, mismatched, or uncertain results fall back to whole files. Command code changes, tooling/runner changes, or parse errors disable narrowing and run the whole file. Valid selection reasons are `changed`, `added`, `uses changed fixture`, `uses changed var`, `batch setup changed`, `file settings changed`, `command code changed`, `proof tooling changed`, and `selection uncertain`. An edit that only adds or changes comments, blank lines or trailing spaces selects nothing. Other formatting selects the whole file ([One grammar in CI and Orbit](#one-grammar-in-ci-and-orbit)), and a verified zero-case selection succeeds without allocating a copy.
+Expired, mismatched, or uncertain results fall back to whole files. Command code changes, tooling/runner changes, or parse errors disable narrowing and run the whole file. Valid selection reasons are `changed`, `added`, `uses changed fixture`, `uses changed var`, `batch setup changed`, `file settings changed`, `command code changed`, `proof tooling changed`, and `selection uncertain`. An edit that only adds or changes comments, blank lines or trailing spaces selects nothing. Other formatting selects the case that holds it, or the whole file outside every case. A verified zero-case selection succeeds without allocating a copy.
 
 `fails_on_base: true` stays in case files as metadata for merge-base replay ([Opt into merge-base replay](/reference/verification-cases#opt-into-merge-base-replay)), which is currently unexecuted in container copies.

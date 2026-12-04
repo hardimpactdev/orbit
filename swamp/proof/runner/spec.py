@@ -192,11 +192,9 @@ Loader.yaml_implicit_resolvers = {key: [(tag, regexp) for tag, regexp in resolve
 Loader.add_implicit_resolver('tag:yaml.org,2002:bool', re.compile(r'^(?:true|false)$'), list('tf'))
 
 
-def read_yaml(path, parse=None):
-    """`parse(text, where)` replaces this loader; the CI planner passes the Gateway's grammar (bin/ci-build-plan)."""
+def read_yaml(path):
     try:
-        text = Path(path).read_text()
-        data = parse(text, Path(path).name) if parse else yaml.load(text, Loader=Loader)
+        data = yaml.load(Path(path).read_text(), Loader=Loader)
     except (OSError, yaml.YAMLError) as error:
         raise SpecError(f'{path}: {error}') from error
     if not isinstance(data, dict):
@@ -517,15 +515,15 @@ def batch_budget(definition):
     return (definition or {}).get('budget_seconds', DEFAULT_BATCH_BUDGET)
 
 
-def load(cases_file, batches_file, parse=None):
-    batches = read_yaml(batches_file, parse).get('batches')
+def load(cases_file, batches_file):
+    batches = read_yaml(batches_file).get('batches')
     if not isinstance(batches, dict) or not batches:
         raise SpecError(f'{batches_file}: no batches')
     for name, definition in batches.items():
         budget = batch_budget(definition)
         if type(budget) is not int or budget <= BATCH_START_SECONDS:
             raise SpecError(f'{batches_file}: batch {name}: budget_seconds must be a whole number above {BATCH_START_SECONDS}')
-    data = read_yaml(cases_file, parse)
+    data = read_yaml(cases_file)
     unknown = set(data) - FILE_KEYS
     if unknown:
         raise SpecError(f'{cases_file}: unknown keys {sorted(unknown)}')
