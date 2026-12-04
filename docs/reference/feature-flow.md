@@ -91,14 +91,45 @@ Matching rules:
 - The check also applies to a cases file with no case yet.
 - A read error fails the selection. Only a path absent from the commit's tree counts as missing.
 
+#### One selection-list grammar in CI and Orbit
+
+`bin/ci-build-plan` reads the selection list with a byte-for-byte copy of Orbit's reader. A line holds a glob and its value, separated by ASCII whitespace. A line that starts with `#` is a comment. `**` crosses directories, `*` stays in one name, and `?` matches one byte. A glob that starts with `/` or holds any of `\ [ ] { } !` is malformed. The `selection` section of `tools/fixtures/proof-parser-parity.json` holds the lists both readers must agree on, and a Python test and a Pest test run it.
+
+#### How CI selects cases from changed lines
+
+CI does not compare its own YAML reading of a cases file to decide which cases changed. CI reads YAML with PyYAML and Orbit with Symfony, and the two disagree on some input. Instead, CI maps each changed line of the diff to the case that holds it, on the merge-base side and on the head side. A case runs from its item in the top-level `cases:` list to the next item. Its id is the `id:` line at the item's mapping column.
+
+- A changed line inside a case selects that case and all its variants.
+- An added or renamed case gets the reason `added`. An edited or moved case gets `changed`.
+- A removed case selects nothing, because the head has no such case.
+- A changed line outside every case selects the whole file with `file settings changed`. Examples are the header, `command`, `vars`, `fixtures`, `waits` and `uncovered`.
+- An edited case that defines an anchor used elsewhere in the file also selects the whole file.
+- In a file with `spread`, the runner places cases on Nodes in file order. CI also selects every case whose Node changes.
+- An edit only to a case that waits for a named reason selects nothing, because Orbit never plans such a case.
+
+A touched case also selects the cases on the other side of the diff that hold its unchanged lines. For example, deleting the line `- id: b` moves the rest of case `b` into the case before it, so that case is selected too. When a selected case runs, Orbit parses the whole file and reports any parse error.
+
+Some edits select nothing, because Symfony and PyYAML both skip them: lines that are blank or only a `#` comment, and trailing spaces. This holds only outside a flow collection or a scalar that spans lines. The `edits` section of the corpus records the selection for each sample edit, and the Pest test proves against Symfony that every skipped edit reads as no change.
+
+CI fails closed and selects the whole file with `selection uncertain` when the text does not show the cases plainly:
+
+- PyYAML cannot read either side.
+- There is not exactly one block `cases:` line, or the list is a flow list.
+- A line, or a line of a value that spans lines, is under-indented in the list.
+- A case has no plain `id:` line, for example an id from a merge key.
+- A tab is used as indentation, or a line break appears that only one parser sees.
+- The ids that the text shows differ from the ids PyYAML reads.
+
+In `batches.yaml`, any change except blank lines, comment lines and trailing spaces selects every case of every cases file, with `batch setup changed`.
+
 ### Case-level narrowing
 
-After selecting commands, the runner narrows to affected cases:
+After selecting commands, CI narrows each cases file to affected cases:
 
-1. Expand base and head case definitions (fixtures, vars, variants, fleet settings, batch setup).
+1. Map the changed lines of the cases file and `batches.yaml` to cases ([How CI selects cases from changed lines](#how-ci-selects-cases-from-changed-lines)), and expand the selected cases to their variants with the runner's definitions.
 2. Publish `proof-selection.json` bound to the exact head and merge base.
 3. The Gateway validates the artifact and runs only the selected case IDs in their required batches.
 
-Expired, mismatched, or uncertain results fall back to whole files. Command code changes, tooling/runner changes, or parse errors disable narrowing and run the whole file. Valid selection reasons are `changed`, `added`, `uses changed fixture`, `uses changed var`, `batch setup changed`, `file settings changed`, `command code changed`, `proof tooling changed`, and `selection uncertain`. Comments and formatting select nothing, and a verified zero-case selection succeeds without allocating a copy.
+Expired, mismatched, or uncertain results fall back to whole files. Command code changes, tooling/runner changes, or parse errors disable narrowing and run the whole file. Valid selection reasons are `changed`, `added`, `uses changed fixture`, `uses changed var`, `batch setup changed`, `file settings changed`, `command code changed`, `proof tooling changed`, and `selection uncertain`. An edit that only adds or changes comments, blank lines or trailing spaces selects nothing. Other formatting selects the case that holds it, or the whole file outside every case. A verified zero-case selection succeeds without allocating a copy.
 
 `fails_on_base: true` stays in case files as metadata for merge-base replay ([Opt into merge-base replay](/reference/verification-cases#opt-into-merge-base-replay)), which is currently unexecuted in container copies.

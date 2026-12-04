@@ -1,6 +1,7 @@
 """Fast CI scope selection protects downstream consumers and explicit skips."""
 import contextlib
 import json
+import re
 import subprocess
 import tempfile
 import importlib.machinery
@@ -555,6 +556,59 @@ class RegistryFastSelectionTest(unittest.TestCase):
         self.commit(self.initial)
         self.assertEqual(selected(), {'demo:run', 'demo:extra'})
 
+    def real_start_edit(self, edit, base_edit=lambda text: text, batches_edit=None):
+        """Plan proof for one edit of the real process:start cases file (or of batches.yaml) between two commits."""
+        source = Path(loader.path).resolve().parents[1] / 'swamp/proof'
+        proof = self.root / 'swamp/proof'
+        (proof / 'process').mkdir(parents=True)
+        for name in ('selection.txt', 'batches.yaml'):
+            (proof / name).write_text((source / name).read_text())
+        cases = proof / 'process/start.cases.yaml'
+        original = base_edit((source / 'process/start.cases.yaml').read_text())
+        cases.write_text(original)
+        base = self.commit(self.initial)
+        edited = edit(original)
+        self.assertNotEqual(edited, original)
+        cases.write_text(edited)
+        if batches_edit:
+            batches = (source / 'batches.yaml').read_text()
+            self.assertNotEqual(batches_edit(batches), batches)
+            (proof / 'batches.yaml').write_text(batches_edit(batches))
+        self.commit(self.initial)
+        args = ['python3', loader.path, '--base', base, '--head', 'HEAD', '--proof-cases']
+        result = json.loads(subprocess.check_output(args, cwd=self.root, text=True, timeout=120))
+        return result['proof_run'], {entry['command']: entry['only'] for entry in result['proof_cases']}
+
+    FIRST, SECOND = 'signed-and-swamp-process-control', 'production-process-stays-on-swamp'
+    ALL_START = [FIRST, SECOND]
+    PEERUNIT = '      - process_create: {name: peerunit, start: true, instance: peer}\n'
+
+    def test_proof_selects_the_case_whose_lines_change_where_symfony_and_pyyaml_disagree(self):
+        """`start: "False"` to `start: False`: Symfony reads boolean false, PyYAML the same string. The line selects its case."""
+        quoted = lambda text: text.replace(self.PEERUNIT, self.PEERUNIT.replace('start: true', 'start: "False"'))
+        self.assertEqual(self.real_start_edit(lambda text: text.replace('start: "False"', 'start: False'), quoted),
+                         (True, {'process:start': [self.FIRST]}))
+
+    def test_proof_selects_the_case_of_an_edit_symfony_refuses(self):
+        """A flow mapping wrapped under the step's `-`: Symfony refuses the file once the selected case runs."""
+        wrapped = self.PEERUNIT.replace(' instance: peer}', '\n      instance: peer}')
+        self.assertEqual(self.real_start_edit(lambda text: text.replace(self.PEERUNIT, wrapped)), (True, {'process:start': [self.FIRST]}))
+
+    def test_proof_runs_every_file_when_batches_yaml_changes_beyond_comments(self):
+        batches = (Path(loader.path).resolve().parents[1] / 'swamp/proof/batches.yaml').read_text()
+        line = next(line for line in batches.split('\n') if re.fullmatch(r' +summary: [A-Za-z].*', line))
+        quoted = line.replace('summary: ', 'summary: "', 1) + '"'
+        self.assertEqual(self.real_start_edit(lambda text: text + '\n', batches_edit=lambda text: text.replace(line, quoted, 1)),
+                         (True, {'process:start': self.ALL_START}))
+
+    def test_a_comment_in_batches_yaml_selects_nothing(self):
+        self.assertEqual(self.real_start_edit(lambda text: text + '\n', batches_edit=lambda text: '# batches\n' + text),
+                         (False, {'process:start': []}))
+
+    def test_a_header_edit_selects_the_whole_file(self):
+        self.assertEqual(self.real_start_edit(lambda text: text.replace('sources: [gateway]', 'sources: [ gateway ]')),
+                         (True, {'process:start': self.ALL_START}))
+
     def mid_pr_rule_edit(self, before, after, revert=False, command='demo:run', head_command=None):
         """A target sync separates the code change from the final rule and declaration."""
         fixture = json.loads((Path(loader.path).resolve().parents[1] / 'tools/fixtures/proof-case-selection.json').read_text())['tests'][0]
@@ -776,6 +830,152 @@ apps/gateway/app/Actions/Firewall/**   firewall:allow
 swamp/proof/selection.txt          skip
 tools/swamp-proof-guest/**         *
 """
+
+
+class LineCaseSelectionTest(unittest.TestCase):
+    """Changed lines select the cases that hold them, on the real cases files (changed_case_selection)."""
+    PROOF = Path(loader.path).resolve().parents[1] / 'swamp/proof'
+    START = 'process/start.cases.yaml'
+    FIRST, SECOND = 'signed-and-swamp-process-control', 'production-process-stays-on-swamp'
+    PEERUNIT = '      - process_create: {name: peerunit, start: true, instance: peer}\n'
+
+    def select(self, edit, file=START, base_edit=lambda text: text):
+        before = base_edit((self.PROOF / file).read_text())
+        after = edit(before)
+        self.assertNotEqual(after, before)
+        batches = (self.PROOF / 'batches.yaml').read_text()
+        return plan.changed_case_selection(before, after, batches, batches, False, ['swamp/proof/' + file], True)
+
+    def only(self, edit, **options):
+        return self.select(edit, **options)['only']
+
+    def case_text(self, text, case_id):
+        start = text.index(f'  - id: {case_id}\n')
+        ends = [index for index in (text.find('\n  - id: ', start + 1), text.find('\nuncovered:', start)) if index != -1]
+        return text[start:min(ends) + 1]
+
+    def test_adding_removing_or_editing_a_case_selects_exactly_that_case(self):
+        second = '  - id: production-process-stays-on-swamp\n'
+        copy = lambda text: self.case_text(text, self.SECOND).replace(second, '  - id: added-case\n')
+        edits = {
+            'add a case': (lambda text: text.replace('uncovered:', copy(text) + 'uncovered:'), ['added-case'], 'added'),
+            'remove a case': (lambda text: text.replace(self.case_text(text, self.SECOND), ''), [], None),
+            'change a field': (lambda text: text.replace('timeout: 1500', 'timeout: 1600'), [self.SECOND], 'changed'),
+            'rename a step command': (lambda text: text.replace('      - prod_refused: {name: prod}\n', '      - process_refused: {name: prod, kind: process.stop}\n'),
+                                      [self.SECOND], 'changed'),
+            'rename a case': (lambda text: text.replace(second, '  - id: renamed-case\n'), ['renamed-case'], 'added'),
+            'edit and comment': (lambda text: text.replace('timeout: 1500', 'timeout: 1600  # longer').replace(self.PEERUNIT, '\n# note\n' + self.PEERUNIT),
+                                 [self.SECOND], 'changed'),
+        }
+        for name, (edit, expected, reason) in edits.items():
+            with self.subTest(name):
+                chosen = self.select(edit)
+                self.assertEqual(chosen['only'], expected)
+                self.assertEqual(chosen['reasons'], dict.fromkeys(expected, reason))
+
+    def test_each_earlier_parser_finding_selects_at_least_the_edited_case(self):
+        quoted = lambda text: text.replace(self.PEERUNIT, self.PEERUNIT.replace('start: true', 'start: "False"'))
+        malformed = lambda text: text.replace(self.case_text(text, self.SECOND), '') \
+            .replace('  - id: ' + self.FIRST, self.case_text(text, self.SECOND).replace('{name: prod}', '{name:\n      prod}') + '  - id: ' + self.FIRST)
+        findings = {
+            'a quoted string becomes a plain boolean': (lambda text: text.replace('start: "False"', 'start: False'), quoted),
+            'an under-indented flow continuation': (lambda text: text.replace(self.PEERUNIT, self.PEERUNIT.replace(' instance: peer}', '\n      instance: peer}')), None),
+            'a key reorder hides a value change': (lambda text: text.replace('    exclusive: true\n    fails_on_base: true\n    timeout: 1500\n',
+                                                                             '    timeout: 1600\n    fails_on_base: true\n    exclusive: true\n'), None),
+            'a moved case hides a malformed line': (malformed, None),
+            'a duplicate key': (lambda text: text.replace('    timeout: 1500\n', '    timeout: 1500\n    timeout: 1600\n'), None),
+            'a merge key': (lambda text: text.replace('    timeout: 1500\n', '    timeout: 1500\n    <<: {timeout: 1}\n'), None),
+        }
+        edited = {'a quoted string becomes a plain boolean': self.FIRST, 'an under-indented flow continuation': self.FIRST}
+        for name, (edit, base_edit) in findings.items():
+            with self.subTest(name):
+                only = self.only(edit, base_edit=base_edit or (lambda text: text))
+                self.assertIn(edited.get(name, self.SECOND), only)
+
+    def test_a_header_command_or_trailing_section_edit_selects_the_whole_file(self):
+        everything = [self.FIRST, self.SECOND]
+        edits = {
+            'header': lambda text: text.replace('target: app-dev', 'target: app-prod'),
+            'chart': lambda text: text.replace('chart: process/engine/start', 'chart: process/engine/start2'),
+            'after the list': lambda text: text.replace('"path:engine": "Host', '"path:engine": "A host'),
+        }
+        for name, edit in edits.items():
+            with self.subTest(name):
+                chosen = self.select(edit)
+                self.assertEqual(chosen['only'], everything)
+                self.assertEqual(set(chosen['reasons'].values()), {'file settings changed'})
+
+    def test_a_command_edit_selects_the_whole_file(self):
+        """A changed `command` is outside every case; the planner then checks the mapping (proof_cases)."""
+        self.assertEqual(self.only(lambda text: text.replace('command: process:start', 'command: process:begin')),
+                         [self.FIRST, self.SECOND])
+
+    def test_comment_blank_line_and_trailing_space_edits_select_nothing(self):
+        edits = {
+            'comment line': lambda text: text.replace(self.PEERUNIT, '      # peer first\n' + self.PEERUNIT),
+            'changed comment': lambda text: text.replace(self.PEERUNIT, '# one\n' + self.PEERUNIT).replace('# one', '# two'),
+            'header comment': lambda text: '# process:start\n' + text,
+            'blank line': lambda text: text.replace(self.PEERUNIT, '\n' + self.PEERUNIT),
+            'trailing spaces': lambda text: text.replace('\n', '  \n'),
+        }
+        for name, edit in edits.items():
+            with self.subTest(name):
+                self.assertEqual(self.select(edit), {'only': [], 'reasons': {}})
+
+    def test_a_moved_case_selects_that_case(self):
+        moved = lambda text: text.replace(self.case_text(text, self.SECOND), '').replace('  - id: ' + self.FIRST, self.case_text(text, self.SECOND) + '  - id: ' + self.FIRST)
+        self.assertEqual(self.only(moved), [self.SECOND])
+
+    def test_a_deleted_item_line_selects_the_case_that_takes_its_lines(self):
+        """Without `- id: production-...`, the rest of that case joins the first case at the head."""
+        only = self.only(lambda text: text.replace(f'  - id: {self.SECOND}\n', ''))
+        self.assertEqual(only, [self.FIRST])
+
+    def test_a_case_id_the_text_does_not_show_selects_the_whole_file(self):
+        chosen = self.select(lambda text: text.replace(f'  - id: {self.FIRST}\n', f'  - <<: {{id: {self.FIRST}}}\n'))
+        self.assertEqual(set(chosen['reasons'].values()), {'selection uncertain'})
+        self.assertEqual(len(chosen['only']), 2)
+
+    def test_an_unparseable_head_selects_the_whole_file(self):
+        self.assertIsNone(self.only(lambda text: text.replace('cases:\n', 'cases: [\n')))
+
+    def test_an_anchor_another_case_uses_selects_the_whole_file(self):
+        text = (self.PROOF / 'node/metrics.cases.yaml').read_text()
+        line = next(line for line in text.split('\n') if '&capture-snapshot' in line)
+        chosen = self.select(lambda text: text.replace(line, line + '  # shared', 1).replace('    batch: fresh-fleet\n', '    batch: fresh-fleet\n    timeout: 900\n', 1),
+                             file='node/metrics.cases.yaml')
+        self.assertEqual(set(chosen['reasons'].values()), {'file settings changed'})
+
+    def test_spread_selects_the_cases_a_removed_case_moves_to_another_node(self):
+        text = (self.PROOF / 'firewall/allow.cases.yaml').read_text()
+        first = re.search(r'\n  - id: ([a-z-]+)\n', text).group(1)
+        chosen = self.select(lambda text: text.replace(self.case_text(text, first), ''), file='firewall/allow.cases.yaml')
+        self.assertNotIn(first, chosen['only'])
+        self.assertTrue(chosen['only'])
+        self.assertEqual(set(chosen['reasons'].values()), {'file settings changed'})
+
+    def test_a_case_edit_on_every_real_file_selects_only_that_case(self):
+        """Without shared anchors or `spread`, a value edit in one case selects that case and its variants alone."""
+        batches = (self.PROOF / 'batches.yaml').read_text()
+        for file in sorted(self.PROOF.glob('*/*.cases.yaml')):
+            text = file.read_text()
+            with self.subTest(file.name):
+                try:
+                    spans = plan.case_spans(text, plan.yaml_layout(text))
+                except plan.Unmapped:
+                    self.assertIn('cases: []', text)
+                    continue
+                lines = text.split('\n')
+                for first, last, case_id in spans:
+                    summary = next((k for k in range(first, last) if re.match(r' +summary: [A-Za-z]', lines[k])), None)
+                    if summary is None:
+                        continue
+                    edited = lines[:summary] + [lines[summary] + ' Edited.'] + lines[summary + 1:]
+                    chosen = plan.changed_case_selection(text, '\n'.join(edited), batches, batches, False, [str(file)], True)
+                    anchored = any('&' in line for line in lines[first:last])
+                    if chosen['only'] is None or anchored:
+                        continue
+                    self.assertEqual({key.partition('[')[0] for key in chosen['only']} - {case_id}, set(), f'{file.name} {case_id}')
 
 
 if __name__ == '__main__':

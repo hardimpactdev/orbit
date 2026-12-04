@@ -25,13 +25,13 @@ sequenceDiagram
     %%> Refuse a missing or non-ancestor base. Apply the head's selection list to paths in this comparison. For those paths, run each valid earlier mapping's cases file under its head name. Refuse an invalid earlier spelling unless head maps that path to the command the same cases file declares at head. An equal base selects nothing. Select every cases file if the final comparison reaches 300 files. Explicit head mappings must match the declared command.
   end
   CLI->>CLI: Expand base and head<br/>with the runner
-  %%> The runner validates and expands fixtures, list vars, variants and batch setup. Compare its canonical per-case definitions by id. Command code changes select the whole file. Runner, selection code or selection list changes disable narrowing for every selected command. Tooling alone selects no commands. Unknown fixture keys and any planning doubt select the whole file.
+  %%> Map each changed line of the cases file, at the base and at the head, to the case that holds it; the runner validates the file and expands the selected cases to their variants. A change outside every case, or to an anchor another part uses, selects the whole file, and any change to batches.yaml beyond comments, blank lines and trailing spaces selects every file. Command code changes select the whole file. Runner, selection code or selection list changes disable narrowing for every selected command. Tooling alone selects no commands. Text that does not show its cases plainly, and any planning doubt, select the whole file.
   CLI->>GH: Publish the selection<br/>for this base and head
   %%> CI consumes this same result and uploads proof-selection.json before proof admission. Include every considered file, even when it selects zero cases.
   GW->>GH: Read the runner selection<br/>for this base and head
   %%> Accept only the exact version, head, merge base and cases file. A missing, expired, malformed or mismatched result selects the whole file.
   GW->>GW: Record case ids<br/>and reasons
-  %%> Select added and changed cases and their variants, and users whose expanded dependencies changed. Deleted cases select nothing. Report changed, added, uses changed fixture, uses changed var, batch setup changed, command code changed or proof tooling changed. A verified zero-case selection succeeds without a copy.
+  %%> Select added, changed and moved cases and their variants, and in a file with spread the cases whose Node changes. Deleted cases select nothing. Report changed, added, batch setup changed, file settings changed, command code changed, proof tooling changed or selection uncertain. A verified zero-case selection succeeds without a copy.
   %%> A selected cases file with `cases: []`, by --all, by its command's code or by a range, selects nothing and is listed as uncovered (none: no case yet).
   GW->>GW: Plan selected cases<br/>in batches
   %%> Expand selected variant ids only. Sum measured case seconds from prior reports; unseen cases use the measured median, or one second with no history.
