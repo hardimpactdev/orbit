@@ -101,9 +101,16 @@ foreach ([
     }
 }
 
-[$admission, $body] = callApi($kernel, 'POST', "/api/v1/schedules/$id/run", 'schedule-run-proof');
+$targetId = Schedule::query()->findOrFail($id)->target_id;
+[$admission, $body, $admitRequest] = callApi($kernel, 'POST', "/api/v1/schedules/$id/run", 'schedule-run-proof');
 if ($admission !== 202) {
     throw new RuntimeException('Unexpected admission '.$admission.' '.($body['error']['code'] ?? '').' '.($body['error']['message'] ?? ''));
+}
+$activity = Activity::query()->where('request_id', $admitRequest)->sole();
+$scheduleIdentity = $activity->properties->get('schedule');
+if (($scheduleIdentity['id'] ?? null) !== $id || ($scheduleIdentity['target_type'] ?? null) !== 'node'
+    || ($scheduleIdentity['target_id'] ?? null) !== $targetId) {
+    throw new RuntimeException('Schedule run Activity lost its bound Schedule.');
 }
 $op = $body['data'];
 [$replay, $again] = callApi($kernel, 'POST', "/api/v1/schedules/$id/run", 'schedule-run-proof');

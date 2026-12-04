@@ -122,9 +122,16 @@ foreach ([
     }
 }
 
-[$admission, $body] = callApi($kernel, 'DELETE', "/api/v1/schedules/$id", 'schedule-destroy-proof');
+$targetId = Schedule::query()->findOrFail($id)->target_id;
+[$admission, $body, $admitRequest] = callApi($kernel, 'DELETE', "/api/v1/schedules/$id", 'schedule-destroy-proof');
 if ($admission !== 202) {
     throw new RuntimeException('Unexpected admission '.$admission.' '.($body['error']['code'] ?? '').' '.($body['error']['message'] ?? ''));
+}
+$activity = Activity::query()->where('request_id', $admitRequest)->sole();
+$scheduleIdentity = $activity->properties->get('schedule');
+if (($scheduleIdentity['id'] ?? null) !== $id || ($scheduleIdentity['target_type'] ?? null) !== 'node'
+    || ($scheduleIdentity['target_id'] ?? null) !== $targetId) {
+    throw new RuntimeException('Schedule destroy Activity lost its bound Schedule.');
 }
 $op = $body['data'];
 if (Schedule::query()->whereKey($id)->exists()) {

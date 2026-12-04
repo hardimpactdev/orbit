@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::activity_target::Target as ActivityTarget;
+use super::activity_target::ScheduleActivity;
 use crate::{
     activity_http::{Answer, active_peer, error, gateway_db, request_id, respond},
     credential_admission::{self, Operation, Replay, Request},
@@ -80,8 +80,7 @@ pub(super) async fn public_create(
     };
     let input = PublicInput::from_http(&headers, &uri, bytes);
     let activity_fields = activity_input(&input.bytes);
-    let mut audit = match CommandAudit::start(COMMAND, &request, peer, &uri, &activity_fields).await
-    {
+    let audit = match CommandAudit::start(COMMAND, &request, peer, &uri, &activity_fields).await {
         Ok(audit) => audit,
         Err(failure) => {
             public_http::report_failure(
@@ -94,9 +93,6 @@ pub(super) async fn public_create(
             return respond(status, &request, internal().1);
         }
     };
-    let subject = ActivityTarget::ScheduleCreate(&input.fields)
-        .subject()
-        .await;
     let (status, body, _) = match public_admit(peer, &headers, &input, &request).await {
         Ok(answer) => answer,
         Err(failure) => {
@@ -110,44 +106,14 @@ pub(super) async fn public_create(
             internal()
         }
     };
-    if record_schedule(&mut audit, &input.fields).await.is_err() {
-        tracing::error!("Schedule create Activity identity lookup failed");
-    }
-    if audit
-        .finish_subject(subject, status.as_u16(), &body)
-        .await
-        .is_err()
-    {
-        tracing::error!("Schedule create Activity completion failed");
-    }
+    audit
+        .finish_schedule(
+            ScheduleActivity::created(&input.fields).await,
+            status.as_u16(),
+            &body,
+        )
+        .await;
     respond(status, &request, body)
-}
-
-/// Resolve after admission so a newly created Schedule and a replay name the same row.
-async fn record_schedule(audit: &mut CommandAudit, fields: &Value) -> laravel::Result<()> {
-    let (Some(kind), Some(target), Some(name)) = (
-        fields["target_type"].as_str(),
-        fields["target_id"].as_i64(),
-        fields["name"].as_str(),
-    ) else {
-        return Ok(());
-    };
-    let stored = match kind {
-        "instance" => "instance",
-        "node" => r"App\Models\Node",
-        _ => return Ok(()),
-    };
-    if let Some(id) = gateway_db()?
-        .query("select id from schedules where target_type=? and target_id=? and name=? limit 1")
-        .bind(stored)
-        .bind(target)
-        .bind(name)
-        .scalar::<String>()
-        .await?
-    {
-        audit.record_schedule(id, kind, target);
-    }
-    Ok(())
 }
 
 /// Match RecordCommandActivity::scheduleInput: never retain command or calendar.

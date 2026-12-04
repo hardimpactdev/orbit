@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::activity_target::{Subject, Target as ActivityTarget};
+use super::activity_target::ScheduleActivity;
 use crate::{
     activity_http::{Answer, active_peer, error, gateway_db, request_id, respond},
     firewall::operation_data,
@@ -86,9 +86,9 @@ pub(super) async fn public_destroy(
             return respond(status, &request, internal().1);
         }
     };
-    let mut subject = None;
+    let mut schedule = None;
     let (status, body, _) =
-        match public_admit(peer, &id, &headers, &bytes, &request, &mut subject).await {
+        match public_admit(peer, &id, &headers, &bytes, &request, &mut schedule).await {
             Ok(answer) => answer,
             Err(failure) => {
                 public_http::report_failure(
@@ -101,13 +101,9 @@ pub(super) async fn public_destroy(
                 internal()
             }
         };
-    if audit
-        .finish_subject(subject, status.as_u16(), &body)
-        .await
-        .is_err()
-    {
-        tracing::error!("Schedule destroy Activity completion failed");
-    }
+    audit
+        .finish_schedule(schedule, status.as_u16(), &body)
+        .await;
     respond(status, &request, body)
 }
 
@@ -117,7 +113,7 @@ async fn public_admit(
     headers: &HeaderMap,
     bytes: &[u8],
     request: &str,
-    subject: &mut Option<Subject>,
+    schedule: &mut Option<ScheduleActivity>,
 ) -> laravel::Result<Answer> {
     let caller = match active_peer(peer).await? {
         Ok(caller) => caller,
@@ -162,9 +158,7 @@ async fn public_admit(
     }
     tx.commit().await?;
 
-    if let Some(bound) = ActivityTarget::Schedule(route_id).subject().await {
-        *subject = Some(bound);
-    }
+    *schedule = ScheduleActivity::bound(route_id).await;
     let target = match destroy_target::fetch(id, caller.id).await {
         Ok(target) => target,
         Err(answer) => return Ok(answer),

@@ -93,9 +93,16 @@ foreach ([
         throw new RuntimeException('Schedule refusal Activity count '.$activity);
     }
 }
-[$admission, $body] = callApi($kernel, 'POST', $path, 'schedule-disable-proof');
+$targetId = Schedule::query()->findOrFail($id)->target_id;
+[$admission, $body, $admitRequest] = callApi($kernel, 'POST', $path, 'schedule-disable-proof');
 if ($admission !== 202) {
     throw new RuntimeException('Unexpected admission '.$admission.' '.($body['error']['code'] ?? ''));
+}
+$activity = Activity::query()->where('request_id', $admitRequest)->sole();
+$scheduleIdentity = $activity->properties->get('schedule');
+if (($scheduleIdentity['id'] ?? null) !== $id || ($scheduleIdentity['target_type'] ?? null) !== 'node'
+    || ($scheduleIdentity['target_id'] ?? null) !== $targetId) {
+    throw new RuntimeException('Schedule disable Activity lost its bound Schedule.');
 }
 $op = $body['data'];
 [$replay, $again] = callApi($kernel, 'POST', $path, 'schedule-disable-proof');
