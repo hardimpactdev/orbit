@@ -151,5 +151,29 @@
     "status": "failed",
     "failure": "Stock PHP failed the reverb-operation-terminal assertion. Grafana and Prometheus were running.",
     "leftovers": 0
+  },
+  "shared_front_door_retry": {
+    "stock_commit": "6f75490c18944f8f81a71baa49409b85140e045c",
+    "candidate_commit": "903640a9cbe0c117c2a0b70a03155c3145a37c53",
+    "rust_binary_sha256": "bf0cac560685d38ab6c75baf80b48ff986a87ef69dd96d16d0cab24f694d6eda",
+    "run_id": "2459c1dd-f2de-4421-98a9-a7986805a0a1",
+    "status": "succeeded",
+    "result": {
+      "node_id": 1,
+      "ready": true,
+      "status": "active",
+      "publication_cleanup": null
+    },
+    "stock-php": {
+      "run_id": "f0a64ec4-409a-4f79-ba55-144e56622fa2",
+      "terminal_ms": 95091,
+      "host_engine_steps": 0
+    },
+    "rust": {
+      "run_id": "engine-1",
+      "terminal_ms": 47507,
+      "host_engine_steps": 64
+    },
+    "leftovers": 0
   }
 }

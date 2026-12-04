@@ -147,5 +147,30 @@
     "run_id": null,
     "status": "staging_failed",
     "failure": "Incus lost its event connection while staging (i/o timeout, then unexpected EOF). No Swamp run ID was issued. The fixture directory was removed."
+  },
+  "shared_front_door_retry": {
+    "stock_commit": "6f75490c18944f8f81a71baa49409b85140e045c",
+    "candidate_commit": "903640a9cbe0c117c2a0b70a03155c3145a37c53",
+    "rust_binary_sha256": "bf0cac560685d38ab6c75baf80b48ff986a87ef69dd96d16d0cab24f694d6eda",
+    "run_id": "148d479a-1c47-4e5c-85e2-8705a675be56",
+    "status": "succeeded",
+    "result": {
+      "ready": true,
+      "enabled": true,
+      "readable": true,
+      "domain": "shop.fixture.test",
+      "timezone": "Europe/Amsterdam"
+    },
+    "stock-php": {
+      "run_id": "e29dff74-5b95-4e17-b6d4-d970121083d8",
+      "terminal_ms": 15223,
+      "engine_steps": 0
+    },
+    "rust": {
+      "run_id": "5ef88700-6f21-4179-a2e9-b57f40ac3d6a",
+      "terminal_ms": 20641,
+      "engine_steps": 0
+    },
+    "leftovers": 0
   }
 }
