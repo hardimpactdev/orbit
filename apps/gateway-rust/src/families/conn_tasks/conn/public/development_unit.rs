@@ -24,21 +24,11 @@ struct Unit {
     preparing: bool,
 }
 
-pub(super) async fn render(
+async fn render(
     tx: &mut AnyTransaction<'_>,
     instance: i64,
     process: i64,
     definition: &str,
-) -> laravel::Result<Option<Value>> {
-    render_with_status(tx, instance, process, definition, false).await
-}
-
-async fn render_with_status(
-    tx: &mut AnyTransaction<'_>,
-    instance: i64,
-    process: i64,
-    definition: &str,
-    allow_reserved: bool,
 ) -> laravel::Result<Option<Value>> {
     let Some(row) = tx.query("select d.name, d.spec, i.checkout_path, coalesce(i.root, project.root) as root,
             project.php_version, i.vite_port, i.ssr_port,
@@ -64,8 +54,8 @@ async fn render_with_status(
             join instance_runtimes runtime on runtime.instance_id = i.id
             join process_definitions d on d.id = ? and d.project_id = i.project_id
             join processes p on p.id = ? and p.owner_type = 'instance' and p.owner_id = i.id and p.source_definition_id = d.id
-            where i.id = ? and (i.status = 'source_resolved' or (? and i.status = 'reserved'))")
-        .bind(definition).bind(process).bind(instance).bind(allow_reserved).select_one_as::<Unit>().await?
+            where i.id = ? and i.status in ('source_resolved','reserved')")
+        .bind(definition).bind(process).bind(instance).select_one_as::<Unit>().await?
     else {
         return Ok(None);
     };
@@ -207,7 +197,7 @@ pub(crate) async fn capture_for_development(
             .as_deref()
             .ok_or_else(mismatch)?;
         units.push(
-            render_with_status(tx, instance, record.id, definition, true)
+            render(tx, instance, record.id, definition)
                 .await?
                 .ok_or_else(mismatch)?,
         );
@@ -720,7 +710,9 @@ mod tests {
                 db.query(statement).statement().await?;
             }
             let mut tx = db.begin().await?;
-            let unit = render(&mut tx, 3, 5, "unit-uuid").await?.expect("the clone has a live Vite definition");
+            let refreshed = capture_for_development(&mut tx, 3).await?;
+            assert_eq!(refreshed.len(), 2);
+            let unit = &refreshed[0];
             assert_eq!(unit["desired"], "stopped");
             assert_eq!(unit["environment"], Value::Null);
             let content = unit["content"].as_str().unwrap();
@@ -729,9 +721,6 @@ mod tests {
             assert!(content.contains("UnsetEnvironment=VITE_DEV_SERVER_CERT VITE_DEV_SERVER_KEY\n"));
             assert!(!content.contains("Environment=ORBIT_DEV_SERVER_PORT"));
             assert!(content.contains("\"/srv/workspace/node_modules/.bin/vite\""));
-            let refreshed = capture_for_development(&mut tx, 3).await?;
-            assert_eq!(refreshed.len(), 2);
-            assert_eq!(refreshed[0], unit);
             assert_eq!(refreshed[1]["desired"], "running");
             assert_eq!(tx.query("select status from processes where id=5").scalar::<String>().await?.as_deref(), Some("provisioning"));
             assert!(tx.query("select id from processes where source_definition_id='retired-definition'").scalar::<i64>().await?.is_none());
