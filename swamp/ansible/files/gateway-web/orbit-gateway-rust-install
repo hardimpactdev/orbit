@@ -21,7 +21,7 @@ install -D -o root -g root -m 0644 "$assets/orbit-gateway-rust-start.php" /usr/l
 
 for unit in orbit-gateway-rust.service orbit-gateway-rust-worker.service; do
     rendered=$(mktemp)
-    sed "s/^User=orbit$/User=$service_account/; s/^Environment=ORBIT_RUST_PHP_USER=orbit$/Environment=ORBIT_RUST_PHP_USER=$service_account/" "$assets/$unit" >"$rendered"
+    sed "s/^User=orbit$/User=$service_account/" "$assets/$unit" >"$rendered"
     install -o root -g root -m 0644 "$rendered" "/etc/systemd/system/$unit"
     rm -f -- "$rendered"
 done

@@ -34,4 +34,4 @@ The `gateway` switch selects release rollback. Deploy remains on PHP pending a s
 
 The `executor` switch selects `POST /api/v1/nodes/{node}/executor/proof`. Rust validates the ordinary caller and input, admits the unkeyed Operation, and settles the result from the private signed-order provider. The provider receives only the admitted Operation ID and request ID over stdin.
 
-PHP rejects multipart requests on public Rust command routes with a 422 body validation error and records the failed Activity before forwarding any bytes. PHP can consume the multipart body before Laravel receives it.
+PHP can consume a multipart body before Laravel receives it. On public Rust command routes, PHP returns 413 when the body or a parsed upload exceeds the PHP limit. It returns 422 for other multipart requests. PHP records the failed Activity before forwarding any bytes.

@@ -36,8 +36,10 @@ use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\RequestException;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Route;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Http;
 use LogicException;
+use Symfony\Component\HttpFoundation\File\UploadedFile;
 use Symfony\Component\HttpFoundation\Response;
 
 /** HTTP and MCP enter the same API route after access checks. Only the selected backend may admit a write. */
@@ -178,6 +180,13 @@ final readonly class RouteRustFamily
         }
         foreach ($request->headers->all('Content-Type') as $type) {
             if ($type !== null && str_starts_with(strtolower(trim(explode(';', $type, 2)[0])), 'multipart/')) {
+                // PHP can consume the raw POST and leave only an error on the parsed upload.
+                foreach (Arr::flatten($request->files->all()) as $file) {
+                    if ($file instanceof UploadedFile && $file->getError() === UPLOAD_ERR_INI_SIZE) {
+                        return self::payloadTooLarge($request);
+                    }
+                }
+
                 return app(RecordCommandActivity::class)->refuseBody($request, 'validation.failed',
                     'The request data is invalid.', ['body' => ['The request content type is unsupported.']], 422);
             }
