@@ -23,7 +23,7 @@ use laravel::axum::response::Response;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::activity_http::{Answer, error};
+use crate::activity_http::{Answer, admission_transaction, error};
 use crate::engine::{self, WRITER};
 #[cfg(test)]
 use crate::firewall::fingerprint_for;
@@ -102,7 +102,7 @@ async fn admit(
     let routed =
         target.platform == "linux" && engine::routed(target.id, Kind::Remove.name()).await?;
     let _writer = WRITER.lock().await;
-    let mut tx = firewall::admission_transaction().await?;
+    let mut tx = admission_transaction().await?;
     let rows = tx
         .query(laravel::db::sqlx::AssertSqlSafe(format!(
             "select id, action, source, protocol, port, label from firewall_rules where node_id = ? and port = ?{}{} order by protocol, source",

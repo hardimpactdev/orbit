@@ -82,6 +82,17 @@ pub fn gateway_db() -> laravel::Result<laravel::db::AnyConnection> {
     laravel::db::connection("gateway")
 }
 
+/// Reserve SQLite's writer before admission reads mutable state. A deferred read
+/// snapshot cannot be promoted if a separate Gateway process commits meanwhile.
+pub(crate) async fn admission_transaction() -> laravel::Result<laravel::db::AnyTransaction<'static>>
+{
+    let mut tx = gateway_db()?.begin().await?;
+    tx.query("update operations set sequence = sequence where 0")
+        .statement()
+        .await?;
+    Ok(tx)
+}
+
 /// The HTTP route: the audited operation, answered with its request id header.
 pub async fn show(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,

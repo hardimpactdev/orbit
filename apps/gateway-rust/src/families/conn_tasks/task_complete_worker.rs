@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    activity_http::{self, Answer, NodeRow, error, gateway_db},
+    activity_http::{self, Answer, NodeRow, admission_transaction, error, gateway_db},
     credential_admission::{
         project_merge::{self, API, ReadRepository},
         task_final_review,
@@ -807,7 +807,7 @@ async fn remove_or_finish(
             return Ok(false);
         }
     };
-    let mut tx = store.begin().await?;
+    let mut tx = admission_transaction().await?;
     match live
         .record_standalone_destroy(&mut tx, prepared, "tasks", None)
         .await
@@ -847,7 +847,7 @@ async fn finish_removal(row: &GroupRow, request_id: &str) -> laravel::Result<()>
     if has_commit_check && !delete_handoff_branch(row).await? {
         return Ok(());
     }
-    let mut tx = store.begin().await?;
+    let mut tx = admission_transaction().await?;
     let Some(previous) = tx
         .query(
             "select assistance_requested as requested, assistance_kind as kind,
@@ -920,8 +920,7 @@ async fn record_removal_failure(
     message: &str,
     request_id: &str,
 ) -> laravel::Result<()> {
-    let store = gateway_db()?;
-    let mut tx = store.begin().await?;
+    let mut tx = admission_transaction().await?;
     let Some(previous) = tx
         .query(
             "select assistance_requested as requested, assistance_kind as kind,
@@ -1595,7 +1594,7 @@ mod tests {
         app.scope(async || {
             let db = gateway_db().unwrap();
             for sql in [
-                "create table nodes (id integer primary key, name text, status text, wireguard_ip text)",
+                "create table nodes (id integer primary key, name text, status text, wireguard_ip text, user text, ssh_host_key_type text, ssh_host_key text, ssh_host_fingerprint text)",
                 "create table node_roles (id integer primary key, node_id integer, role text, status text)",
                 "create table node_access (id integer primary key, consumer_node_id integer, serving_node_id integer)",
                 "create table settings (id integer primary key, scope_type text, scope_id integer, key text, value text, is_secret integer not null default 0, created_at text, updated_at text, unique(scope_type, scope_id, key))",
@@ -1604,11 +1603,11 @@ mod tests {
                 "create table task_checks (id integer primary key, task_id integer, kind text, status text, started_at text, finished_at text, updated_at text, exit_code integer, changed_paths text, failed_step text, output text, commit_sha text, pid integer, process_started text, approval_carried_from_check_id integer, merge_facts text, review_receipt_operation_id integer, review_receipt text, pr_text_operation_id integer)",
                 "create table task_comments (id integer primary key, task_group_id integer, type text, commit_sha text)",
                 "create table task_reviewed_commits (id integer primary key, task_id integer, sha text, source text, review_task_id integer, pushed_at text, github_review_id integer, created_at text)",
-                "create table instances (id integer primary key, project_id integer, node_id integer, name text, task_workspace_owner_id integer)",
-                "create table instance_runtimes (id integer primary key, instance_id integer, node_id integer, incus_project text)",
+                "create table instances (id integer primary key, project_id integer, node_id integer, name text, task_workspace_owner_id integer, checkout_path text, status text)",
+                "create table instance_runtimes (id integer primary key, instance_id integer, node_id integer, incus_project text, container_name text, inner_volume text, clone_source_instance_id integer, workspace_baseline text)",
                 "create table routes (id integer primary key, domain text, status text, web_root text)",
                 "create table route_targets (id integer primary key, route_id integer, instance_id integer)",
-                "create table operations (id integer primary key, kind text, target_type text, target_id integer, node_id integer, lock_key text, input text, state text, result text, status text, error_code text, created_at text, started_at text, finished_at text, updated_at text, cancel_requested_at text, swamp_run_id text)",
+                "create table operations (id integer primary key, kind text, target_type text, target_id integer, node_id integer, lock_key text, input text, state text, result text, status text, error_code text, created_at text, started_at text, finished_at text, updated_at text, cancel_requested_at text, swamp_run_id text, operation_version integer, child_versions text, sequence integer, attempts integer, triggered_by text, request_id text, parent_operation_id integer)",
                 "create table activity_log (id integer primary key, log_name text, description text, subject_type text, subject_id integer, properties text, request_id text, command text, status text, created_at text, updated_at text)",
                 "create table rust_broadcast_outbox (event text, channel text, snapshot text)",
                 "insert into nodes (id, name, status, wireguard_ip) values (1, 'gateway', 'active', '10.44.0.1'), (2, 'ungranted', 'active', '10.44.0.209')",
@@ -1621,6 +1620,89 @@ mod tests {
         })
         .await;
         (dir, app)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn copy_destroy_admission_keeps_its_wal_snapshot_writable() -> laravel::Result<()> {
+        use laravel::db::sqlx::{self, Connection, sqlite::SqliteConnection};
+        use std::{sync::Mutex, time::Duration};
+
+        let (dir, app) = setup_app().await;
+        let mut other = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new()
+                .filename(dir.path().join("gateway.sqlite"))
+                .busy_timeout(Duration::ZERO),
+        )
+        .await?;
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("pragma journal_mode=wal")
+                .fetch_one(&mut other)
+                .await?,
+            "wal"
+        );
+
+        app.scope(async || {
+            let db = gateway_db()?;
+            for sql in [
+                "create table proof_warm_copies (task_id integer)",
+                "create table processes (id integer, owner_type text, owner_id integer)",
+                "create table operation_engine_steps (operation_id integer)",
+                "create table route_withdrawal_holds (node_id integer, operation_id integer, created_at text)",
+                "create table route_publication_holds (node_id integer, operation_id integer, lease_until text)",
+                "create table rust_firewall_starts (operation_id integer)",
+                "create table instance_removals (id text, requested_instance_id integer, kind text, force integer,
+                    total integer, status text, native_intent text, route_withdrawn_at text, inventory_digest text,
+                    failed_step text, error_code text, created_at text, updated_at text)",
+                "create table instance_removal_members (instance_removal_id text, instance_id integer, node_id integer,
+                    project_id integer, row_deleted_at text)",
+                "insert into tasks (id, project_id, title, status, taskable_type, taskable_id)
+                    values (10,2,'Retry removal','completed','instance',41)",
+                "insert into instances (id, project_id, node_id, name, task_workspace_owner_id, status)
+                    values (41,2,3,'copy',10,'removing')",
+                "insert into instance_runtimes (instance_id, node_id, incus_project, container_name, clone_source_instance_id)
+                    values (41,3,'orbit-instances','instance-41',40)",
+                "insert into instance_removal_members values ('saved',41,3,2,null)",
+            ] {
+                db.query(sql).statement().await?;
+            }
+            let intent = json!({
+                "removal_id":"saved", "instance_id":41, "project_id":2, "node_id":3, "name":"copy",
+                "inventory_digest":"digest", "force":true, "additional_route_ids":[],
+                "members":[{"instance_id":41,"project_id":2,"node_id":3,"name":"copy","position":0,"environment":"development"}],
+                "native_destroy":{"ssh_execution":{}}, "direct_destroy":{"database":{"intent_id":15}}
+            });
+            db.query("insert into instance_removals (id, requested_instance_id, kind, force, total, status,
+                native_intent, route_withdrawn_at, inventory_digest) values ('saved',41,'destroy',1,1,'failed',?,'earlier','digest')")
+                .bind(intent.to_string()).statement().await?;
+
+            // Commit an unrelated write on another connection after admission has read the copy
+            // and just before it inserts the destroy. A deferred transaction loses its snapshot here.
+            let (send, received) = std::sync::mpsc::channel();
+            let other = Mutex::new(other);
+            db.before_executing(move |query| {
+                if query.sql.starts_with("insert into operations") {
+                    let mut other = other.lock().unwrap();
+                    let write = sqlx::query("insert into tasks (id) values (99)").execute(&mut *other);
+                    let result = tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(write));
+                    send.send(result).unwrap();
+                }
+                Ok(())
+            });
+
+            let mut tx = db.begin().await?;
+            let row = load_group_row(&mut tx, 10).await?.unwrap();
+            tx.commit().await?;
+            let caller = NodeRow { id: 1, name: "gateway".into() };
+            assert!(!remove_or_finish(&caller, &row, "complete").await?);
+            let assistance = db.query("select assistance_reason from tasks where id=10")
+                .scalar::<Option<String>>().await?;
+            assert_eq!(assistance, Some(None));
+            assert_eq!(db.query("select count(*) from operations where kind='instance.destroy'
+                and target_id=41 and status='queued'").scalar::<i64>().await?, Some(1));
+            let refused = received.try_recv().unwrap().unwrap_err();
+            assert_eq!(refused.as_database_error().and_then(|e| e.code()).as_deref(), Some("5"));
+            Ok(())
+        }).await
     }
 
     #[tokio::test]
