@@ -11,7 +11,6 @@ use App\Domain\Instances\InstanceFolderPlan;
 use App\Domain\Operations\NodeWorkAdmission;
 use App\Domain\Operations\RustGatewayRouting;
 use App\Domain\Routes\ContributedPrivateHostnames;
-use App\Domain\Schedules\NativeSchedules;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Caddy\Build\CaddyContributions;
 use App\Infrastructure\Engine\GatewayBus;
@@ -25,7 +24,7 @@ use Orbit\Extensions\Conn\Domain\ConnInstanceWorkState;
 
 try {
     $command = $argv[1] ?? '';
-    if (! in_array($command, ['serve', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions', 'dns-contributions', 'node-work-waits', 'agent-instructions-digest', 'refresh-agent-instructions', 'conn-work-state', 'check-replication-slots', 'remove-instance-schedules', 'repository-read', 'conn-renewal-binary'], true)) {
+    if (! in_array($command, ['serve', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions', 'dns-contributions', 'node-work-waits', 'agent-instructions-digest', 'refresh-agent-instructions', 'conn-work-state', 'check-replication-slots', 'repository-read', 'conn-renewal-binary'], true)) {
         throw new RuntimeException('Invalid Rust Gateway service command.');
     }
 
@@ -87,16 +86,6 @@ try {
                 'details' => $exception->details,
             ], JSON_THROW_ON_ERROR);
         }
-        exit(0);
-    }
-
-    if ($command === 'remove-instance-schedules') {
-        $id = filter_var($argv[2] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
-        if (count($argv) !== 3 || $id === false) {
-            throw new RuntimeException('An admitted Instance ID is required.');
-        }
-        $app->make(NativeSchedules::class)->removeForInstances([$id]);
-        echo json_encode(['removed' => true], JSON_THROW_ON_ERROR);
         exit(0);
     }
 

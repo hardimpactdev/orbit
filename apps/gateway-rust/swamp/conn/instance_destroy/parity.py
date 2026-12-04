@@ -11,7 +11,7 @@ import time
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from relay_cases import check_rejections
+from relay_cases import check_changed_retry, check_rejections
 
 mode, root_arg, host, owner = sys.argv[1:]
 root = Path(root_arg)
@@ -259,6 +259,15 @@ if mode == "busy":
     assert not db.execute("select 1 from operations where idempotency_key=?", (key,)).fetchone()
     print("conn-destroy-busy-sync=matched")
 
+elif mode == "schedule-timeout":
+    case = json.loads((capture / "cases.json").read_text())["sa_pred_destroy"]
+    target = case["instance_id"]
+    st, reply, _ = http_req("POST", f"/api/v1/conn/instances/{target}/destroy",
+                            {"acknowledge_unsaved": True}, {"Idempotency-Key": case["key"]})
+    assert st == 202 and reply["data"]["id"] == case["op"] and reply["data"]["status"] == "failed"
+    assert reply["data"]["error_code"] == "swamp.schedule_publish_unavailable", (owner, reply["data"]["error_code"])
+    print("conn-destroy-schedule-timeout=matched")
+
 elif mode == "deleted":
     case = json.loads((capture / "cases.json").read_text())["sa_destroy"]
     target = case["instance_id"]
@@ -302,6 +311,8 @@ elif mode == "capture":
     )
     assert st_r == 202 and rdata["data"]["id"] == sa_op, (owner, "sa-replay", st_r, rdata)
 
+    check_changed_retry(host, db, f"/api/v1/conn/instances/{sa_target}/destroy", sa_key, sa_op, b"{}")
+
     # Same-owner MCP replay
     mcp_res, _ = mcp_call(
         "conn-instance-destroy",
@@ -327,6 +338,14 @@ elif mode == "capture":
         {"Idempotency-Key": pred_key},
     )
     assert st == 202, (owner, "pred-destroy", st, pdata)
+    target = pred_info["instance_id"]
+    schedule_id, status = db.execute(
+        "select id, status from schedules where target_type='instance' and target_id=?", (target,)
+    ).fetchone()
+    assert status == "active", (owner, "Schedule changed before queued destroy started", status)
+    runtime = op_row(pdata["data"]["id"])[0]["direct_destroy"]["runtime"]
+    assert runtime["schedules"] == [{"id": schedule_id, "group": "orbit", "cascade": True}]
+
     pred_status = db.execute("select status from operations where id = ?", (pred_info["pred_id"],)).fetchone()[0]
     assert pred_status == "cancelled", (owner, "pred-cancelled", pred_status)
     cases["sa_pred_destroy"] = {

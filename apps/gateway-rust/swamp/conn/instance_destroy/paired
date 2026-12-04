@@ -77,6 +77,8 @@ python3 "$destroy_proof/parity.py" compare "$proof" "$address" php
 
 for leg in php rust; do
     select_owner "$leg"
+    as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" "$destroy_proof/fixture.php" schedule-timeout "$fixture" "$leg"
+    python3 "$destroy_proof/parity.py" schedule-timeout "$proof" "$address" "$leg"
     as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" "$destroy_proof/fixture.php" project "$fixture" "$leg"
     python3 "$destroy_proof/parity.py" deleted "$proof" "$address" "$leg"
 done

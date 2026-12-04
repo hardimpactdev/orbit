@@ -244,7 +244,7 @@ pub(super) async fn record_destroy(
         child
             .query(
                 "update operations set idempotency_key=?,idempotency_fingerprint=?,
-                state=json_set(state,'$.conn_destroy_caller_node_id',?) where id=?",
+                state=json_set(state,'$.conn_destroy_caller_node_id',?,'$.remove_native_schedules_at_start',json('true')) where id=?",
             )
             .bind(conn.key)
             .bind(conn.fingerprint)

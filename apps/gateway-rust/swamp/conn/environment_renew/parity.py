@@ -9,7 +9,7 @@ import sys
 import uuid
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from relay_cases import check_rejections
+from relay_cases import check_changed_retry, check_rejections
 
 mode, root_str, addr, owner = sys.argv[1:5]
 root = pathlib.Path(root_str)
@@ -149,6 +149,7 @@ if mode == "capture":
     op_http = data["data"]["id"]
     st2, data2, _ = http_req("POST", f"/api/v1/conn/environments/{hc['environment_id']}/renew", {}, {"Idempotency-Key": hkey})
     assert st2 == 202 and data2["data"]["id"] == op_http, (owner, "http-replay", st2, data2)
+    check_changed_retry(addr, db, f"/api/v1/conn/environments/{hc['environment_id']}/renew", hkey, op_http, b'{"value":')
     st_busy, busy_data, _ = http_req("POST", f"/api/v1/conn/environments/{hc['environment_id']}/renew", {}, {"Idempotency-Key": f"rn-busy-{owner}-{uuid.uuid4().hex[:8]}"})
     assert st_busy == 409 and busy_data["error"]["code"] == "operation.target_busy", (owner, "busy", st_busy, busy_data)
     cases["http"] = {"op": op_http, "key": hkey, "environment_id": hc["environment_id"], "env_db_id": hc["env_db_id"]}

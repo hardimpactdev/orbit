@@ -2,6 +2,15 @@
 alias_proof="$root/apps/gateway-rust/swamp/conn/instance_aliases"
 subscriber="$root/apps/gateway-rust/swamp/broadcast-parity/subscriber.php"
 fixture="$proof/alias-fixture.json"
+# Both handlers read the same local remote when resolving main.
+as_gateway git init -q --initial-branch=main "$proof/alias-repo"
+as_gateway git -C "$proof/alias-repo" -c user.name=proof -c user.email=proof@example.invalid commit -q --allow-empty -m main
+as_gateway git config --file "$proof/alias-gitconfig" "url.file://$proof/alias-repo.insteadOf" https://github.com/example/alias-sa
+for unit in "$web" "$worker"; do
+    printf 'Environment=GIT_CONFIG_GLOBAL=%s/alias-gitconfig\n' "$proof" >>"/run/systemd/system/$unit.d/90-orbit-proof.conf"
+done
+systemctl daemon-reload
+systemctl restart "$worker"
 as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" "$alias_proof/fixture.php" setup "$fixture" "$address" || exit 1
 
 ip addr add 10.45.0.241/32 dev orbit

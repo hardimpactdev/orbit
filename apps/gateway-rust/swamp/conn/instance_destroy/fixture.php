@@ -3,6 +3,11 @@
 declare(strict_types=1);
 
 use App\Actions\Instances\ProjectDirectInstanceDestroyAction;
+use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\AgentView\WebSocketClient;
+use App\Infrastructure\AgentView\WebSocketEndpoint;
+use App\Infrastructure\AgentView\WebSocketException;
+use App\Infrastructure\Swamp\StartSwampRun;
 use App\Models\Cluster;
 use App\Models\DatabaseConnection;
 use App\Models\DatabaseConnectionTarget;
@@ -48,12 +53,65 @@ if (in_array($mode, ['fence', 'unfence', 'project'], true)) {
             'operation_id' => $pred, 'created_at' => now(), 'lease_until' => null]);
     } elseif ($mode === 'unfence') {
         Operation::query()->where('kind', 'tasks.sync')->where('lock_key', 'instance:'.$instance->id)->delete();
-        Schedule::query()->where('target_type', 'instance')->where('target_id', $instance->id)->delete();
+        Schedule::query()->where('target_type', 'instance')->where('target_id', $instance->id)
+            ->update(['target_id' => $fixture['standalone']['pred_'.$leg]['instance_id']]);
     } else {
         $op = Operation::query()->where('kind', 'instance.destroy')->where('target_type', 'instance')
             ->where('target_id', $instance->id)->sole();
         app(ProjectDirectInstanceDestroyAction::class)->execute($op->input, []);
         $op->update(['status' => 'succeeded', 'finished_at' => now(), 'lock_key' => null]);
+    }
+
+    return;
+}
+
+if ($mode === 'schedule-timeout') {
+    $fixture = json_decode((string) file_get_contents($file), true, flags: JSON_THROW_ON_ERROR);
+    $target = $fixture['standalone']['pred_'.$argv[3]]['instance_id'];
+    $operation = Operation::query()->where('kind', 'instance.destroy')->where('target_id', $target)->sole();
+    // The test socket acknowledges trigger removal, then times out on the workflow deletion.
+    $socket = new class implements WebSocketClient
+    {
+        public array $calls = [];
+
+        private array $last = [];
+
+        public function connect(WebSocketEndpoint $endpoint, float $timeoutSeconds): void {}
+
+        public function send(array $message): void
+        {
+            $this->last = $message;
+            $this->calls[] = $message['type'];
+        }
+
+        public function receive(float $timeoutSeconds): array
+        {
+            if ($this->last['type'] === 'workflow.trigger.remove') {
+                return [['type' => $this->last['type'], 'id' => $this->last['id'], 'payload' => ['data' => []]]];
+            }
+            throw new WebSocketException('Schedule reply timed out.');
+        }
+
+        public function close(): void {}
+
+        public function isConnected(): bool
+        {
+            return true;
+        }
+    };
+    $app->instance(WebSocketClient::class, $socket);
+    try {
+        app(StartSwampRun::class)->start($operation);
+    } catch (ResourceOperationException $error) {
+        if ($error->errorCode !== 'swamp.schedule_publish_unavailable') {
+            throw $error;
+        }
+    }
+    if ($socket->calls !== ['workflow.trigger.remove', 'workflow.delete']
+        || $operation->refresh()->error_code !== 'swamp.schedule_publish_unavailable'
+        || $operation->status->value !== 'failed'
+        || Instance::query()->findOrFail($target)->status->value !== 'removing') {
+        throw new RuntimeException('Partial Schedule removal did not fail the committed destroy before workflow submission.');
     }
 
     return;

@@ -71,9 +71,11 @@ final readonly class StartInstanceDestroyAction
      * removal's transaction after every read of the admission, gets the closure that records the removal, and returns the Operation
      * that this call returns. A refusal it throws rolls the transaction back, so no removal is admitted.
      *
+     * Conn removes native Schedules at Operation start. Its $within callback records the Conn caller in the admission transaction.
+     *
      * @param  (Closure(Closure(): Operation): Operation)|null  $within
      */
-    public function execute(Instance $instance, bool $force, ?string $caller = null, ?string $requestId = null, bool $cancelCompletion = false, ?Closure $within = null): Operation
+    public function execute(Instance $instance, bool $force, ?string $caller = null, ?string $requestId = null, bool $cancelCompletion = false, ?Closure $within = null, bool $removeSchedulesAtStart = false): Operation
     {
         $kind = InstanceDestroyKind::forInstance($instance);
         if (($replay = $this->idempotency->replay($kind)) !== null) {
@@ -96,7 +98,7 @@ final readonly class StartInstanceDestroyAction
             $snapshot['after_operation_id'] = $completion;
         }
 
-        return $this->admit($instance, $snapshot, $kind, $caller, $requestId, $completion, $within);
+        return $this->admit($instance, $snapshot, $kind, $caller, $requestId, $completion, $within, $removeSchedulesAtStart);
     }
 
     /**
@@ -106,20 +108,22 @@ final readonly class StartInstanceDestroyAction
      * @param  array<string, mixed>  $snapshot
      * @param  (Closure(Closure(): Operation): Operation)|null  $within
      */
-    public function admit(Instance $instance, array $snapshot, string $kind, ?string $caller, ?string $requestId, ?int $completion = null, ?Closure $within = null): Operation
+    public function admit(Instance $instance, array $snapshot, string $kind, ?string $caller, ?string $requestId, ?int $completion = null, ?Closure $within = null, bool $removeSchedulesAtStart = false): Operation
     {
         [$prepared] = app(DirectInstanceDestroyIntent::class)->prepare($snapshot);
         // A replication slot makes the drop fail after the fence closed the database; refuse before any effect, also with --force.
         app(InstanceDestroyReplicationSlots::class)->assertNone($prepared);
         // A native Schedule fires from its own workflow on serve, not from the Node; it stops before the Instance goes.
-        $members = array_column(is_array($snapshot['members'] ?? null) ? $snapshot['members'] : [], 'instance_id');
-        app(NativeSchedules::class)->removeForInstances($members === [] ? [$instance->id] : ValidatedData::integerList($members));
+        if (! $removeSchedulesAtStart) {
+            $members = array_column(is_array($snapshot['members'] ?? null) ? $snapshot['members'] : [], 'instance_id');
+            app(NativeSchedules::class)->removeForInstances($members === [] ? [$instance->id] : ValidatedData::integerList($members));
+        }
 
-        return DB::transaction(function () use ($instance, $snapshot, $caller, $requestId, $kind, $completion, $within): Operation {
+        return DB::transaction(function () use ($instance, $snapshot, $caller, $requestId, $kind, $completion, $within, $removeSchedulesAtStart): Operation {
             if (($replay = $this->idempotency->replay($kind)) !== null) {
                 return $replay;
             }
-            $record = fn (): Operation => $this->record($instance, $snapshot, $caller, $requestId, $kind, $completion);
+            $record = fn (): Operation => $this->record($instance, $snapshot, $caller, $requestId, $kind, $completion, $removeSchedulesAtStart);
 
             return $within === null ? $record() : $within($record);
         });
@@ -132,7 +136,7 @@ final readonly class StartInstanceDestroyAction
     }
 
     /** @param array<string, mixed> $snapshot */
-    private function record(Instance $instance, array $snapshot, ?string $caller, ?string $requestId, string $kind, ?int $completion): Operation
+    private function record(Instance $instance, array $snapshot, ?string $caller, ?string $requestId, string $kind, ?int $completion, bool $removeSchedulesAtStart): Operation
     {
         // Again in the removal's transaction, so a sync admitted at the same time and this check never both pass.
         self::refuseWhileSyncHolds($instance);
@@ -164,7 +168,12 @@ final readonly class StartInstanceDestroyAction
             $input['rust_destroy'] = RustInstanceDestroy::Plan;
         }
 
-        return $this->operations->execute($kind, 'instance', $instance->id, $instance->node_id, $input, $caller, $requestId);
+        $operation = $this->operations->execute($kind, 'instance', $instance->id, $instance->node_id, $input, $caller, $requestId);
+        if ($removeSchedulesAtStart) {
+            $operation->update(['state' => [...($operation->state ?? []), 'remove_native_schedules_at_start' => true]]);
+        }
+
+        return $operation;
     }
 
     /** A copy's sync holds the Instance from its admission until it ends: no removal is admitted beside it, on either engine. */

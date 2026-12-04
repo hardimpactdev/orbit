@@ -206,7 +206,7 @@ If `instance.complete` fails after clone creation, `POST /api/v1/conn/instances/
 
 ### Remove an Instance
 
-`POST /api/v1/conn/instances/{instance}/destroy` destroys a user's development clone after verifying no unpushed work would be lost unless forced.
+`POST /api/v1/conn/instances/{instance}/destroy` destroys a user's development clone after verifying no unpushed work would be lost unless forced. The accepted Operation stops the clone’s native Schedules before teardown. If Schedule cleanup fails, the Operation records the error. Retrying its idempotency key returns that same Operation.
 
 ### Remove a clone whose create runs
 

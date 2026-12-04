@@ -80,6 +80,14 @@ pub(super) async fn admit_http(
         ),
         body,
     );
+    {
+        let mut tx = db.begin().await?;
+        if let Some(answer) =
+            replay_operation_answer(&mut tx, KIND, &key, &fingerprint, request_id).await?
+        {
+            return Ok(answer);
+        }
+    }
     let acknowledge_unsaved = match destruction::acknowledge_unsaved(body) {
         Ok(value) => value,
         Err(answer) => return Ok(answer),
@@ -256,7 +264,7 @@ pub(crate) async fn commit(
         }
     }
 
-    // Pre-transaction read-only checks: PgSQL replication slots + Swamp schedules + Caddy/DNS contributions.
+    // Pre-transaction read-only checks: PgSQL replication slots and Caddy/DNS contributions.
     let has_pgsql_owned = db
         .query(
             "select 1 from database_connections c
@@ -320,122 +328,96 @@ pub(crate) async fn commit(
 
     // Transactional admission
     let _writer = crate::engine::WRITER.lock().await;
-    // NativeSchedules updates the Schedule using a separate SQLite connection. Dry-run
-    // the admission under the writer reservation, release it for PHP, then recheck.
-    let mut schedules_removed = false;
-    loop {
-        let mut tx = db.begin().await?;
-        tx.query("update instances set id = id where 0")
-            .statement()
-            .await?;
-
-        if let Some(answer) =
-            replay_operation_answer(&mut tx, KIND, &replay.key, &replay.fingerprint, request_id)
-                .await?
-        {
-            tx.rollback().await?;
-            return Ok(answer);
-        }
-
-        let Some(row) = load_destroy_row_tx(&mut tx, instance_id).await? else {
-            tx.rollback().await?;
-            return Ok(super::missing());
-        };
-        let serving = NodeRow {
-            id: row.node_id,
-            name: row.node_name.clone(),
-        };
-        if !allows_serving(actor.id, serving.id).await? {
-            tx.rollback().await?;
-            return Ok(super::denied(&actor, Some(&serving)));
-        }
-        if row.name == "default" {
-            tx.rollback().await?;
-            return Ok(error(
-                StatusCode::CONFLICT,
-                "instance.default_protected",
-                "The default Instance cannot be removed from Conn.",
-                json!([]),
-            ));
-        }
-        if !row.has_runtime {
-            tx.rollback().await?;
-            return Ok(error(
-                StatusCode::CONFLICT,
-                "instance.not_container",
-                "Conn removes only container Instances.",
-                json!([]),
-            ));
-        }
-        if let Some(answer) = check_fences_and_availability(&mut tx, &row).await? {
-            tx.rollback().await?;
-            return Ok(answer);
-        }
-
-        let remove_schedules = !schedules_removed
-            && tx
-                .query(
-                    "select 1 from schedules
-             where target_type in ('instance','App\\Models\\Instance')
-               and target_id=? and trigger='swamp' limit 1",
-                )
-                .bind(instance_id)
-                .scalar::<i64>()
-                .await?
-                .is_some();
-        let after_op = destruction::predecessor(&mut tx, row.id).await?;
-
-        let intent = if row.status == "removing" {
-            match load_retained_intent(&mut tx, &row, after_op).await? {
-                Ok(intent) => intent,
-                Err(answer) => return Ok(answer),
-            }
-        } else {
-            match build_fresh_destroy(&mut tx, &row, after_op, &prepared).await? {
-                Ok((envelope, capture)) => native_destroy::intent(envelope, capture)?,
-                Err(answer) => return Ok(answer),
-            }
-        };
-        if let Some(answer) =
-            crate::families::instance::alias_intents::refuse_beside_engine_route_write(
-                &mut tx, &intent,
-            )
-            .await?
-        {
-            return Ok(answer);
-        }
-        let wake = if let Some(pred) = after_op {
-            match super::cancel::predecessor(&mut tx, pred, request_id).await? {
-                Ok(wake) => wake.map(|wake| (pred, wake)),
-                Err(answer) => return Ok(answer),
-            }
-        } else {
-            None
-        };
-        let op_id = destruction::record_prepared(
-            &mut tx,
-            &intent,
-            actor.id,
-            request_id,
-            &replay.key,
-            &replay.fingerprint,
-        )
+    let mut tx = db.begin().await?;
+    tx.query("update instances set id = id where 0")
+        .statement()
         .await?;
-        if remove_schedules {
-            tx.rollback().await?;
-            deadline.check()?;
-            super::worker_php_json("remove-instance-schedules", &[instance_id.to_string()]).await?;
-            schedules_removed = true;
-            continue;
-        }
-        let answer = accepted_operation(&mut tx, op_id, false, request_id).await?;
-        deadline.commit(tx).await?;
 
-        if let Some((id, wake)) = wake {
-            super::cancel::publish_wake(id, wake).await;
-        }
+    if let Some(answer) =
+        replay_operation_answer(&mut tx, KIND, &replay.key, &replay.fingerprint, request_id).await?
+    {
+        tx.rollback().await?;
         return Ok(answer);
     }
+
+    let Some(row) = load_destroy_row_tx(&mut tx, instance_id).await? else {
+        tx.rollback().await?;
+        return Ok(super::missing());
+    };
+    let serving = NodeRow {
+        id: row.node_id,
+        name: row.node_name.clone(),
+    };
+    if !allows_serving(actor.id, serving.id).await? {
+        tx.rollback().await?;
+        return Ok(super::denied(&actor, Some(&serving)));
+    }
+    if row.name == "default" {
+        tx.rollback().await?;
+        return Ok(error(
+            StatusCode::CONFLICT,
+            "instance.default_protected",
+            "The default Instance cannot be removed from Conn.",
+            json!([]),
+        ));
+    }
+    if !row.has_runtime {
+        tx.rollback().await?;
+        return Ok(error(
+            StatusCode::CONFLICT,
+            "instance.not_container",
+            "Conn removes only container Instances.",
+            json!([]),
+        ));
+    }
+    if let Some(answer) = check_fences_and_availability(&mut tx, &row).await? {
+        tx.rollback().await?;
+        return Ok(answer);
+    }
+
+    let after_op = destruction::predecessor(&mut tx, row.id).await?;
+
+    let intent = if row.status == "removing" {
+        match load_retained_intent(&mut tx, &row, after_op).await? {
+            Ok(intent) => intent,
+            Err(answer) => return Ok(answer),
+        }
+    } else {
+        match build_fresh_destroy(&mut tx, &row, after_op, &prepared).await? {
+            Ok((envelope, capture)) => native_destroy::intent(envelope, capture)?,
+            Err(answer) => return Ok(answer),
+        }
+    };
+    if let Some(answer) =
+        crate::families::instance::alias_intents::refuse_beside_engine_route_write(&mut tx, &intent)
+            .await?
+    {
+        return Ok(answer);
+    }
+    let wake = if let Some(pred) = after_op {
+        match super::cancel::predecessor(&mut tx, pred, request_id).await? {
+            Ok(wake) => wake.map(|wake| (pred, wake)),
+            Err(answer) => return Ok(answer),
+        }
+    } else {
+        None
+    };
+    let op_id = destruction::record_prepared(
+        &mut tx,
+        &intent,
+        actor.id,
+        request_id,
+        &replay.key,
+        &replay.fingerprint,
+    )
+    .await?;
+    let answer = accepted_operation(&mut tx, op_id, false, request_id).await?;
+    deadline.commit(tx).await?;
+
+    if let Some((id, wake)) = wake {
+        super::cancel::publish_wake(id, wake).await;
+    }
+    Ok(answer)
 }
 
 async fn serving_node(
@@ -810,19 +792,24 @@ async fn build_fresh_destroy(
     }
     let sched_rows = tx
         .query(
-            "select id from schedules
-             where target_type='instance' and target_id=?
+            "select id, trigger from schedules
+             where target_type in ('instance','App\\Models\\Instance') and target_id=?
              order by id",
         )
         .bind(row.id)
-        .select_as::<(String,)>()
+        .select_as::<(String, String)>()
         .await?;
     let runtime_schedules: Vec<Value> = sched_rows
         .into_iter()
-        .map(|(sid,)| {
+        .map(|(id, trigger)| {
+            let group = if trigger == "container" {
+                "www-data"
+            } else {
+                &row.node_user
+            };
             json!({
-                "id": sid,
-                "group": format!("instance-{}-schedule-{sid}", row.id),
+                "id": id,
+                "group": group,
                 "cascade": true,
             })
         })

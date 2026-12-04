@@ -4,6 +4,22 @@ import json
 from uuid import uuid4
 
 
+def check_changed_retry(host, db, path, key, op_id, body):
+    client = HTTPConnection(host, 18080, timeout=15)
+    client.request("POST", path, body, {
+        "Content-Type": "application/json", "Accept": "application/json", "Idempotency-Key": key,
+    })
+    response = client.getresponse()
+    reply = json.loads(response.read())
+    client.close()
+    assert response.status == 409 and reply == {"error": {
+        "code": "operation.idempotency_conflict",
+        "message": "This operation kind already has the Idempotency-Key with another target or input.",
+        "details": {},
+    }}, (path, response.status, reply)
+    assert db.execute("select id from operations where idempotency_key=?", (key,)).fetchall() == [(op_id,)]
+
+
 def check_rejections(host, db, path, subject, subject_id, node_id):
     form = b'--orbit\r\nContent-Disposition: form-data; name="name"\r\n\r\nclone\r\n--orbit--\r\n'
     for content_type, payload, expected in [

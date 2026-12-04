@@ -10,7 +10,7 @@ import sys
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from relay_cases import check_rejections
+from relay_cases import check_changed_retry, check_rejections
 
 mode, root_arg, host, owner = sys.argv[1:]
 root = Path(root_arg)
@@ -197,6 +197,13 @@ def verify_peer_and_validation(leg):
     st, create_val, _ = http_req("POST", path, {"name": "default"})
     assert st == 422 and create_val["error"]["code"] == "validation.failed", (leg, st, create_val)
 
+    holder, = db.execute("select id from instances where project_id=? and name='default'", (sa_pid,)).fetchone()
+    st, conflict, _ = http_req("POST", path, {"name": "another-clone", "branch": {"mode": "existing", "name": "main"}})
+    assert st == 409 and conflict == {"error": {
+        "code": "branch.in_use", "message": "Branch is held by an Instance.",
+        "details": {"instance": {"id": holder, "name": "default"}},
+    }}, (leg, "branch-holder", st, conflict)
+
     return {
         "create_default_details": create_val["error"]["details"],
     }
@@ -240,6 +247,8 @@ if mode == "capture-create":
         {"Idempotency-Key": sa_key},
     )
     assert st_r == 202 and data_r["data"]["id"] == sa_op, (owner, "sa-replay", st_r, data_r)
+
+    check_changed_retry(host, db, f"/api/v1/conn/projects/{sa['project_id']}/instances", sa_key, sa_op, b"{}")
 
     # 2. Standalone create (MCP)
     sa_mcp_key = f"sa-mcp-create-{owner}-{uuid.uuid4().hex[:8]}"
