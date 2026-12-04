@@ -13,6 +13,8 @@ pub(crate) mod public_server_create;
 pub(crate) mod public_sql;
 pub(crate) mod public_update;
 mod read;
+#[cfg(test)]
+mod refusal_tests;
 pub(crate) mod server_close;
 mod server_close_public;
 pub(crate) mod server_create;
@@ -21,6 +23,7 @@ mod sql_validation;
 mod update;
 pub(crate) mod user_create;
 mod user_public;
+mod validation;
 mod write;
 
 pub(super) fn register(routing: &mut Routing) {

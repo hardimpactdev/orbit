@@ -77,11 +77,22 @@ impl Gateway {
     }
 
     async fn request(&self, path: &str, peer: &str, content_length: usize) -> UnixStream {
+        self.request_method("POST", path, peer, content_length)
+            .await
+    }
+
+    async fn request_method(
+        &self,
+        method: &str,
+        path: &str,
+        peer: &str,
+        content_length: usize,
+    ) -> UnixStream {
         let mut stream = self.connect().await;
         stream
             .write_all(
                 format!(
-                    "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {content_length}\r\nX-Orbit-Ingress-Peer: {peer}\r\nX-Orbit-Request-Id: {REQUEST_ID}\r\nConnection: close\r\n\r\n"
+                    "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {content_length}\r\nX-Orbit-Ingress-Peer: {peer}\r\nX-Orbit-Request-Id: {REQUEST_ID}\r\nConnection: close\r\n\r\n"
                 )
                 .as_bytes(),
             )
@@ -103,6 +114,106 @@ impl Gateway {
         .await
         .unwrap()
     }
+}
+
+async fn database_validation(method: &str, path: &str, body: &[u8], details: serde_json::Value) {
+    let mut gateway = Gateway::start().await;
+    sqlx::raw_sql(
+        "CREATE TABLE node_roles (node_id INTEGER, role TEXT, status TEXT);
+         INSERT INTO node_roles VALUES (1,'gateway','active');
+         CREATE TABLE database_servers (id INTEGER PRIMARY KEY, slug TEXT);",
+    )
+    .execute(&mut gateway.db)
+    .await
+    .unwrap();
+    let mut stream = gateway
+        .request_method(method, path, "127.0.0.1", body.len())
+        .await;
+    stream.write_all(body).await.unwrap();
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(3), stream.read_to_string(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 422 "), "{response}");
+    let response: serde_json::Value = serde_json::from_str(body).unwrap();
+    let names = |fields: &serde_json::Value| {
+        fields
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&response["error"]["details"]), names(&details));
+    assert_eq!(
+        response,
+        serde_json::json!({"error":{
+            "code":"validation.failed", "message":"The request data is invalid.", "details":details
+        }})
+    );
+}
+
+#[tokio::test]
+async fn empty_database_registration_reports_slug_and_driver() {
+    database_validation(
+        "POST",
+        "/api/v1/database-connections",
+        b"{}",
+        serde_json::json!({
+            "slug":["The slug field is required."], "driver":["The driver field is required."]
+        }),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn database_registration_collects_malformed_fields() {
+    database_validation(
+        "POST",
+        "/api/v1/database-connections",
+        br#"{"port":0,"driver":"bad","slug":"INVALID"}"#,
+        serde_json::json!({
+            "slug":["The slug field format is invalid."],
+            "driver":["The selected driver is invalid."],
+            "port":["The port field must be at least 1."]
+        }),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn empty_database_server_create_reports_slug_and_node() {
+    database_validation(
+        "POST",
+        "/api/v1/database-servers",
+        b"{}",
+        serde_json::json!({
+            "slug":["The slug field is required."], "node_id":["The node id field is required."]
+        }),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn database_server_create_reports_invalid_slug_before_missing_node() {
+    database_validation("POST", "/api/v1/database-servers", br#"{"slug":"BAD"}"#, serde_json::json!({
+        "slug":["The slug field format is invalid."], "node_id":["The node id field is required."]
+    })).await;
+}
+
+#[tokio::test]
+async fn invalid_database_server_update_precedes_missing_server() {
+    database_validation(
+        "PATCH",
+        "/api/v1/database-servers/missing",
+        br#"{"require_password":false}"#,
+        serde_json::json!({
+            "require_password":["The require_password field must be true."]
+        }),
+    )
+    .await;
 }
 
 #[tokio::test]
