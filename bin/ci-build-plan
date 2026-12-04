@@ -222,7 +222,7 @@ def proof_file(command):
 
 
 def one_name_per_file(commands):
-    """One selection list may give a cases file only one explicit name."""
+    """One selection list may give a cases file only one explicit name, whether or not the file exists."""
     owners = {}
     for command in sorted(commands):
         file = proof_file(command)
@@ -233,10 +233,9 @@ def one_name_per_file(commands):
 def proof_cases(paths, selection, read, files, coverage=(), *, capped=False, history=()):
     """Use the runner to plan every candidate, retaining verified empty selections.
 
-    `history` holds each non-merge PR commit's own (selection list, changed paths[, cases file reader]). A path that still
-    differs at head keeps what that commit's rules selected, so a later `skip` cannot drop its proof. Unmapped, skip and none
-    add nothing. With a reader (path -> text, None when absent), each earlier name is checked against that commit's own cases
-    file, as ProofSelection::earlier does; the head then plans the file under the command it declares, so a rename still runs.
+    Each historical mapping is checked against its own commit. Valid mappings select the same
+    cases file at head, even if its command was renamed and the head rule now skips the path.
+    `read(ref, file)` returns None only when the file is absent; each (commit, cases file) is read once.
     """
     import sys
     sys.path.insert(0, str(ROOT / 'swamp/proof/runner'))
@@ -245,55 +244,92 @@ def proof_cases(paths, selection, read, files, coverage=(), *, capped=False, his
     import yaml
 
     lines = selection_values(selection) if selection is not None else []
-    everything = capped or selection is None
+    commands, everything = {}, capped or selection is None
     batch_path = 'swamp/proof/batches.yaml'
-    required, file_paths = {}, {}  # file -> names the head's file must declare; file -> paths that selected it
 
-    def take(path, matched, into):
+    cases_file = proof_file
+
+    @lru_cache(maxsize=None)
+    def cases(ref, file):
+        text = read(ref, file)
+        if text is None:
+            return None, None
+        if ref not in ('head', 'base'):
+            definition = strict_yaml(text, file)  # The Gateway reads earlier commits with Symfony YAML.
+        else:
+            try:
+                definition = yaml.load(text, Loader=Loader)
+            except yaml.YAMLError as error:
+                raise ValueError(f'proof.selection_invalid: malformed proof YAML in {file}') from error
+        if not isinstance(definition, dict) or not isinstance(definition.get('command'), str):
+            raise ValueError(f'proof.selection_invalid: {file} must declare a command')
+        return text, definition
+
+    head_mappings = {}
+    historical_paths = {}
+
+    def keep_historical(ref, path, command, file):
+        _, earlier = cases(ref, file)
+        if earlier is not None and earlier['command'] == command:
+            return True
+        _, head = cases('head', file) if file in files else (None, None)
+        if earlier is None:
+            # With no declaration at the earlier commit, check the mapping at head.
+            if head is None or head['command'] == command:
+                return True
+        elif head and head['command'] in head_mappings.get(path, ()) and cases_file(head['command']) == file:
+            return False
+        raise ValueError(f'proof.selection_invalid: {file} must declare {command} at {ref if earlier else "head"}')
+
+    def take(path, matched, ref=None):
         nonlocal everything
         if matched == '*':
             everything = True
         elif matched and matched != 'skip' and not matched.startswith('none:'):
-            for command in matched.split():
+            names = matched.split()
+            if ref is None:
+                head_mappings[path] = names
+            for command in names:
+                file = cases_file(command)
+                if ref is not None and not keep_historical(ref, path, command, file):
+                    continue
                 if not capped and any(item['command'] == command and not item['enforced'] and path in item['paths'] for item in coverage):
                     continue  # A refusal-only file cannot prove Node execution; report the gap without allocating a fleet.
-                into.setdefault(command, []).append(path)
+                if ref is None:
+                    commands.setdefault(command, []).append(path)
+                elif file in files:
+                    historical_paths.setdefault(file, set()).add(path)
 
-    def plan_file(command, command_paths, checked):
-        file = proof_file(command)
-        file_paths.setdefault(file, []).extend(command_paths)
-        names = required.setdefault(file, set())
-        if not checked:
-            names.add(command)
-
-    head_commands = {}
     for path in paths:
         matched = next((value for regex, value in lines if regex.fullmatch(path)), None)
         if matched is None and selection is not None:
             raise ValueError(f'proof.path_unmapped: The path [{path}] matches no line of {SELECTION}.')
-        take(path, matched, head_commands)
-    one_name_per_file(head_commands)
-    for command, command_paths in head_commands.items():
-        plan_file(command, command_paths, checked=False)
+        take(path, matched)
+    # As ProofSelection::select: an unmapped path is refused first, then two names for one cases file, even a deleted one.
+    one_name_per_file({command for names in head_mappings.values() for command in names})
     present = set(paths)
-    for earlier, earlier_paths, *reader in history:
+    for ref, earlier, earlier_paths in history:
         try:
             earlier_lines = selection_values(earlier, strict=True) if earlier is not None else []
         except ValueError:
             continue  # As ProofSelection::earlier: the head's list is checked; a list fixed later selects nothing more.
-        earlier_commands = {}
-        for path in earlier_paths:
-            if path in present:
-                take(path, next((value for regex, value in earlier_lines if regex.fullmatch(path)), None), earlier_commands)
-        one_name_per_file(earlier_commands)
-        for command, command_paths in earlier_commands.items():
-            text = reader[0](proof_file(command)) if reader else None
-            if text is not None:
-                definition = strict_yaml(text, proof_file(command))
-                if not isinstance(definition, dict) or definition.get('command') != command:
-                    raise ValueError(f'proof.selection_invalid: {proof_file(command)} must declare {command}')
-            plan_file(command, command_paths, checked=text is not None)
-    candidates = {file: names for file, names in sorted(required.items()) if file in files}
+        matches = [(path, next((value for regex, value in earlier_lines if regex.fullmatch(path)), None))
+                   for path in earlier_paths if path in present]
+        # Two names for one cases file in this commit's list are refused before any read, also when the file is absent.
+        one_name_per_file({command for _, value in matches if value and value != '*' and value != 'skip'
+                           and not value.startswith('none:') for command in value.split()})
+        for path, matched in matches:
+            take(path, matched, ref)
+
+    candidates = {}
+    for command in sorted(commands):
+        file = cases_file(command)
+        if file in files:
+            if file in candidates:
+                raise ValueError(f'proof.selection_invalid: {file} is mapped to both {candidates[file]} and {command}')
+            candidates[file] = command
+    for file in historical_paths:
+        candidates.setdefault(file, None)
     if everything or batch_path in paths:
         for file in files:
             candidates.setdefault(file, None)
@@ -301,18 +337,16 @@ def proof_cases(paths, selection, read, files, coverage=(), *, capped=False, his
     # otherwise the Gateway treats a missing artifact entry as whole-file execution.
     result = [{'command': item['command'], 'file': item['file'], 'only': [], 'reasons': {}}
               for item in coverage if not item['enforced'] and item['file'] in files and item['file'] not in candidates]
-    for file, names in candidates.items():
-        head_text = read('head', file)
-        definition = yaml.load(head_text, Loader=Loader)
+    for file, mapped in candidates.items():
+        head_text, definition = cases('head', file)
         command = definition.get('command') if isinstance(definition, dict) else None
-        if len(names or ()) > 1:
-            raise ValueError(f'proof.selection_invalid: {file} is mapped to both ' + ' and '.join(sorted(names)))
-        if not isinstance(command, str) or (names and command not in names):
-            raise ValueError(f'proof.selection_invalid: {file} must declare {next(iter(names)) if names else "a command"}')
+        if not isinstance(command, str) or (mapped is not None and command != mapped):
+            raise ValueError(f'proof.selection_invalid: {file} must declare {mapped or "a command"}')
         if definition.get('cases') == []:
             chosen = {'only': [], 'reasons': {}}
         else:
-            code_changed = everything or any(path not in (file, batch_path) for path in file_paths.get(file, []))
+            owners = set(commands.get(command, ())).union(historical_paths.get(file, ()))
+            code_changed = everything or bool(owners.difference((file, batch_path)))
             chosen = select_cases(read('base', file), head_text, code_changed,
                                   read('base', batch_path), read('head', batch_path), changed_paths=paths)
         # Keep empty entries in the artifact: the Gateway must distinguish verified zero from missing data.
@@ -467,15 +501,15 @@ def git_file(rev, path):
 
 
 def proof_history(ancestor, head):
-    """Each non-merge commit after the merge base as (its selection list, its changed paths, its cases file reader).
+    """Each non-merge commit after the merge base with its SHA, selection list and changed paths. A merge, such as a target sync, adds nothing.
 
     Only the final base-to-head diff decides the 300-file cap. An earlier commit's paths are all kept; proof_cases uses those that
-    still differ at head, as GitHubProofCommitSource::history does for a commit GitHub lists only in part. A merge adds nothing."""
+    still differ at head, as GitHubProofCommitSource::history does for a commit GitHub lists only in part.
+    """
     commits = subprocess.check_output(['timeout', '60', 'git', 'rev-list', '--no-merges', f'{ancestor}..{head}'], text=True).split()
     history = []
     for commit in commits:
-        paths = proof_diff(f'{commit}^', commit)[0]
-        history.append((git_file(commit, SELECTION), paths, lambda path, commit=commit: git_file(commit, path)))
+        history.append((commit, git_file(commit, SELECTION), proof_diff(f'{commit}^', commit)[0]))
     return history
 
 
@@ -525,7 +559,7 @@ def main():
     # The full-history plan job supplies one comparison for builds, fixtures and proof.
     if a.proof_cases:
         def read(ref, path):
-            return git_file(base if ref == 'base' else a.head, path)
+            return git_file({'base': base, 'head': a.head}.get(ref, ref), path)
         files = subprocess.check_output(['timeout', '60', 'git', 'ls-tree', '-r', '--name-only', a.head, '--', 'swamp/proof'], text=True).splitlines()
         files = [file for file in files if re.fullmatch(r'swamp/proof/[a-z][a-z0-9_]*/[a-z][a-z0-9_-]*\.cases\.yaml', file)]
         paths, capped = proof_diff(base, a.head)

@@ -406,7 +406,7 @@ final readonly class ProofRunIntent
     private function select(string $commit, bool $all, ?string $base): ProofSelectionResult
     {
         try {
-            $earlier = null;
+            $commits = [];
             if ($base === null) {
                 $changes = $this->source->changes($commit);
             } else {
@@ -418,27 +418,30 @@ final readonly class ProofRunIntent
                 }
                 $changes = $range->changes;
                 // Each PR commit keeps what its own rules selected for a change the head still holds. Merges, such as target syncs, add nothing.
-                $commits = [];
                 foreach ($history as $sha => $commitChanges) {
                     $commits[] = ['list' => $this->source->file($sha, ProofSelectionList::Path), 'paths' => $commitChanges->paths(), 'readSpec' => $this->specAt($sha)];
                 }
-                $earlier = ProofSelection::earlier($commits, $changes->paths());
             }
             $list = $this->source->file($commit, ProofSelectionList::Path);
             $casesFiles = ProofSelection::casesFiles($this->source->proofPaths($commit));
-            $selection = ProofSelection::select($list, $changes, $all, $casesFiles, fn (string $file): array => $this->plan->definition($commit, $file), $earlier);
+            $specs = [];
+            $readSpec = function (string $file) use ($commit, &$specs): array {
+                return $specs[$file] ??= $this->plan->definition($commit, $file);
+            };
+            $rules = $list === null ? null : ProofSelectionList::parse($list);
+            $earlier = ProofSelection::earlier($commits, $changes->paths(), $casesFiles, $readSpec, $rules);
+            $selection = ProofSelection::select($list, $changes, $all, $casesFiles, $readSpec, $earlier);
             if ($selection->cases === []) {
                 return $selection;
             }
             $result = $selection->everythingBecause === null ? $this->source->caseSelection($changes->mergeBase, $commit) : null;
-            $rules = $list === null ? null : ProofSelectionList::parse($list);
             $selected = [];
             foreach ($selection->cases as $candidate) {
                 $codeChanged = $selection->everythingBecause !== null || array_any($changes->paths(), static function (string $path) use ($rules, $candidate): bool {
                     $rule = $rules?->match($path);
 
                     return $path !== $candidate['file'] && $path !== ProofSelection::BatchesFile && $rule?->kind === ProofRuleKind::Commands && in_array($candidate['command'], $rule->commands, true);
-                }) || array_any($earlier === null ? [] : array_merge(...array_values(array_filter($earlier['commands'], static fn (string $command): bool => ProofSelection::fileOf($command) === $candidate['file'], ARRAY_FILTER_USE_KEY))),
+                }) || array_any($earlier['files'][$candidate['file']] ?? [],
                     static fn (string $path): bool => $path !== $candidate['file'] && $path !== ProofSelection::BatchesFile);
                 // The runner also decides code changes, including explicit execution-coverage gaps.
                 // Only an all-cases request or uncertain path inventory overrides its validated result.

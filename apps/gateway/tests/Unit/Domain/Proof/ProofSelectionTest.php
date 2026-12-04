@@ -523,18 +523,18 @@ it('reads each cases file of an earlier commit once, however many changed paths 
         return ['command' => 'gateway:release:deploy', 'cases' => [['id' => 'deploy']]];
     }];
 
-    $earlier = ProofSelection::earlier([$commit, $commit], $paths);
+    $file = 'swamp/proof/gateway/release-deploy.cases.yaml';
+    $earlier = ProofSelection::earlier([$commit, $commit], $paths, [$file], $commit['readSpec'], ProofSelectionList::parse($commit['list']));
 
-    expect($reads)->toBe(array_fill(0, 2, 'swamp/proof/gateway/release-deploy.cases.yaml'))
-        ->and($earlier['commands']['gateway:release:deploy'])->toHaveCount(100)
-        ->and($earlier['checked'])->toBe(['gateway:release:deploy']);
+    expect($reads)->toBe(array_fill(0, 2, $file))
+        ->and($earlier['files'][$file])->toHaveCount(100);
 });
 
 it('still fails closed when reading an earlier cases file fails', function (): void {
     $commit = ['list' => "apps/gateway/**  gateway:release:deploy\n", 'paths' => ['apps/gateway/a.php', 'apps/gateway/b.php'],
         'readSpec' => static fn (string $file): never => throw new RuntimeException('GitHub tree read failed')];
 
-    expect(fn () => ProofSelection::earlier([$commit], $commit['paths']))->toThrow(RuntimeException::class, 'GitHub tree read failed');
+    expect(fn () => ProofSelection::earlier([$commit], $commit['paths'], ['swamp/proof/gateway/release-deploy.cases.yaml'], proofFixtureSpec(...), null))->toThrow(RuntimeException::class, 'GitHub tree read failed');
 });
 
 it('refuses two names for one cases file in one list, also when the head deleted that file, as the CI planner does', function (): void {
@@ -550,7 +550,10 @@ it('refuses two names for one cases file in one list, also when the head deleted
 it('refuses two names for one cases file in one earlier commit, also when that commit has no such file', function (): void {
     $commit = ['list' => "apps/**  demo:a-b demo:a:b\n", 'paths' => ['apps/gateway/demo.php'], 'readSpec' => static fn (string $file): ?array => null];
 
-    expect(proofRefusal(fn () => ProofSelection::earlier([$commit], $commit['paths']))->errorCode)->toBe('proof.selection_invalid');
+    $refusal = proofRefusal(fn () => ProofSelection::earlier([$commit], $commit['paths'], [], proofFixtureSpec(...), null));
+
+    expect($refusal->errorCode)->toBe('proof.selection_invalid')
+        ->and($refusal->getMessage())->toContain('swamp/proof/demo/a-b.cases.yaml is mapped to both demo:a-b and demo:a:b');
 });
 
 it('keeps a deleted cases file selected under one name out of the run', function (): void {

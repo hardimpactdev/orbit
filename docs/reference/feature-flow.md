@@ -24,14 +24,14 @@ These two terms separate Orbit-owned files from user workloads on a Node:
 
 The job selects and runs cases against the PR head without checking out the PR code onto the runner:
 
-- `bin/ci-build-plan` reads `swamp/proof/selection.txt` and starts `proof-run` for any changed path that selects a command or matches no rule (docs-only changes skip it).
+- `bin/ci-build-plan` reads `swamp/proof/selection.txt` and fails planning with `proof.path_unmapped` for any unmatched path in the full local diff.
 - `proof-run` runs `orbit proof:run HEAD --base BASE` with a run/attempt idempotency key.
 - `BASE` is the merge base of the PR’s base and head, as `bin/ci-build-plan` computes it.
 - Orbit applies the head’s selection list to the full diff from that merge base.
-- Orbit also checks each earlier commit of the PR, skipping merges.
-- For a path that still differs at head, it keeps the cases that commit’s own selection list chose.
-- Merges, such as syncs with the target branch, add nothing.
-- Each commit’s explicit names must match its own cases files. A renamed command runs under the head’s name.
+- Each earlier non-merge commit can add commands for paths that still differ at head.
+- A valid earlier mapping selects its cases file under its head declaration, even after a later `skip`.
+
+An earlier spelling that disagreed with its cases file is ignored only when the head maps the same still-changed path to the command the same file declares at head. Otherwise both CI and the Gateway fail with `proof.selection_invalid`.
 
 The proof run itself:
 
@@ -84,7 +84,7 @@ Matching rules:
 - Unmapped paths fail with `proof.path_unmapped`; malformed lines fail with `proof.selection_invalid`.
 - Renames and deletes match both old and new paths; editing `selection.txt` alone selects nothing.
 - A final base-to-head comparison with 300 or more changed files, a missing selection list, or `--all` selects every cases file.
-- Each file supplies its `command`. An explicit mapping to a different command fails with `proof.selection_invalid`.
+- Each file supplies its `command`. An explicit head mapping to a different command fails with `proof.selection_invalid`.
 - One commit's list gives a cases file one name, even a deleted file. A second name fails with `proof.selection_invalid`.
 - The check also applies to a cases file with no case yet.
 - A read error fails the selection. Only a path absent from the commit's tree counts as missing.
