@@ -9,8 +9,10 @@ use App\Http\Authorization\ActiveGatewayMissing;
 use App\Http\Authorization\RequiresNodeAccess;
 use App\Http\Authorization\ServingNode;
 use App\Http\Authorization\ServingNodeResolver;
+use App\Http\Authorization\UnreadBodyRequest;
 use App\Models\Node;
 use Closure;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Route;
@@ -30,29 +32,39 @@ final readonly class RequireNodeAccess
      */
     public function handle(Request $request, Closure $next): Response
     {
-        $decision = $this->decide($request, bodyUnread: false);
+        $decision = $this->decide($request);
 
         return $decision instanceof JsonResponse ? $decision : $next($request);
     }
 
     /**
-     * The access decision for a request whose body the Gateway refused unread: true when the caller passes the route's
-     * check, false when the check denies it, and null when the answer needs the body (no serving Node follows from the
-     * path and query, and the caller has no access at all) or the check cannot run.
+     * The access decision for a request whose body the Gateway refused unread, from the method, path and query alone:
+     * true when the caller passes the route's check, false when the check denies it, and null when the check read an
+     * input field the query lacks, so the body could change the answer, or the check cannot run.
      */
     public function admitsUnreadBody(Request $request): ?bool
     {
-        $decision = $this->decide($request, bodyUnread: true);
+        $probe = UnreadBodyRequest::of($request);
+        try {
+            $decision = $this->decide($probe);
+        } catch (ModelNotFoundException $exception) {
+            // A missing record the path names fails a normal request the same way, unless a body field came first.
+            return $probe->bodyFields() === [] ? throw $exception : null;
+        }
+
+        // A body field could add or change a serving Node, or fail its lookup first, as a missing Node does.
+        if ($probe->bodyFields() !== []) {
+            return null;
+        }
 
         return match (true) {
             $decision === true => true,
-            $decision instanceof JsonResponse => $decision->getStatusCode() === 403 ? false : null,
+            $decision->getStatusCode() === 403 => false,
             default => null,
         };
     }
 
-    /** @return true|JsonResponse|null null only when $bodyUnread leaves the decision to the body */
-    private function decide(Request $request, bool $bodyUnread): true|JsonResponse|null
+    private function decide(Request $request): true|JsonResponse
     {
         $scope = $this->scope($request);
 
@@ -95,8 +107,7 @@ final readonly class RequireNodeAccess
         }
 
         if ($servingNodes === []) {
-            // Without the body, a Node it would name is unknown: only a caller with some access is admitted.
-            return $bodyUnread && ! $this->authorizer->hasAnyAccess($consumer) ? null : true;
+            return true;
         }
 
         if (

@@ -76,9 +76,7 @@ final class ValidateRequestBodySize
             $middleware = $router->gatherRouteMiddleware($route);
             if (in_array(RecordCommandActivity::class, $middleware, true)) {
                 $request->setRouteResolver(static fn () => $route);
-                $errorCode = in_array(RequireNodeAccess::class, $middleware, true)
-                    ? $this->accessErrorCode($request, $router, $route)
-                    : 'http.413';
+                $errorCode = $this->oversizedErrorCode($request, $router, $route, in_array(RequireNodeAccess::class, $middleware, true));
                 if ($errorCode !== null) {
                     app(RecordCommandActivity::class)->recordOversized($request, $errorCode);
                 }
@@ -91,11 +89,12 @@ final class ValidateRequestBodySize
     }
 
     /**
-     * The error the command Activity records for an active peer, from the route's own node-access check run on the
-     * method, path and query alone: `http.413` when the caller passes it, the check's `node_access.required` when it
-     * denies the caller, `http.404` when a bound record is missing, as a normal request records, and null (no Activity) when the answer needs the body.
+     * The error the command Activity records for an active peer, from the method, path and query alone, as a normal
+     * request records it: `http.404` when a record the path binds is missing, `node_access.required` when the route's
+     * node-access check denies the caller, `http.413` when it admits the caller, and null (no Activity) when the body
+     * could change the answer or the check cannot run. Path bindings stay on the route, so the Activity names its subject.
      */
-    private function accessErrorCode(Request $request, Router $router, Route $route): ?string
+    private function oversizedErrorCode(Request $request, Router $router, Route $route, bool $checksAccess): ?string
     {
         $peer = RequireActiveWireGuardPeer::activePeer($request);
         if (! $peer instanceof Node) {
@@ -109,7 +108,7 @@ final class ValidateRequestBodySize
 
         try {
             $router->substituteImplicitBindings($router->substituteBindings($route));
-            $admitted = app(RequireNodeAccess::class)->admitsUnreadBody($request);
+            $admitted = $checksAccess ? app(RequireNodeAccess::class)->admitsUnreadBody($request) : true;
         } catch (ModelNotFoundException) {
             // A normal request fails route binding before the access check, and records `http.404`.
             return 'http.404';

@@ -167,14 +167,25 @@ final readonly class RecordCommandActivity
         return Activity::query()->create($attributes);
     }
 
-    /** Records an active peer's command refused at the body limit, with `http.413` or the access denial it met first. */
+    /**
+     * Records an active peer's command refused at the body limit, with `http.413` or the failure it met first. The
+     * subject and target Node come from the path and query, as on a normal request; a target only the body names stays unset.
+     */
     public function recordOversized(Request $request, string $errorCode = 'http.413'): void
     {
         $startedAt = microtime(true);
         $attributes = $this->attributes($request, oversized: true);
-        if ($attributes['caller_node_id'] !== null) {
-            Activity::query()->create([...$attributes, 'status' => 'failed', 'error_code' => $errorCode, 'duration_ms' => $this->duration($startedAt)]);
+        if ($attributes['caller_node_id'] === null) {
+            return;
         }
+
+        $attributes = [...$attributes, 'status' => 'failed', 'error_code' => $errorCode, 'duration_ms' => $this->duration($startedAt)];
+        try {
+            $attributes = $this->withTarget(new Activity($attributes), $request, $attributes);
+        } catch (Throwable) {
+            // A failing lookup leaves the target unset; the refusal is still recorded.
+        }
+        Activity::query()->create($attributes);
     }
 
     /** @return array<string, mixed> */
