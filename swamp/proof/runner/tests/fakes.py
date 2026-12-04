@@ -46,6 +46,7 @@ class FakeFleet:
         self.tty_calls, self.allow_skipped = [], None
         self.agent = {'commit': 'a' * 40, 'version': '0.56.0', 'source': 'pin', 'executor_sha256': '4' * 64}
         self.executor = {'file': '/cache/' + 'a' * 40 + '/orbit-executor-linux-x86_64', 'sha256': '4' * 64}
+        self.setup = {'phases': {'gateway_play': 1.0}}
         self.shim, self.fault, self.stalled, self.background = set(), {}, set(), []   # the ufw shim, per Node
         self.ipv6 = {}                  # Node -> its IPv6 address, once ipv6_addresses ran
         self.ipv6_reaches = True

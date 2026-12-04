@@ -30,7 +30,8 @@ class FleetResetTest(unittest.TestCase):
         self.assertLess(order.index('artisan'), order.index('curl'))
         self.assertEqual([call[call.index('start'):] for call in copy.incus('start')], [['start', *GUESTS]])
         self.assertEqual((result['snapshot'], result['club_key'], result['migrated']), ('base', 'present', False))
-        self.assertEqual(set(result['secs']), {'club_key', 'restore', 'start', 'mounts', 'migrate', 'ready', 'total'})
+        self.assertEqual(set(result['secs']), {'club_key', 'restore', 'restore_split', 'start', 'mounts', 'migrate', 'ready', 'total'})
+        self.assertEqual(set(result['secs']['restore_split']), {'stop', 'restore', 'restore_each', 'pids'})
         # The nested Gateway's mounts include its Swamp state: the reset holds the Club key.
         gateway = next(call for call in copy.calls if 'is-active' in call and 'nested-gateway' in call)
         self.assertIn('home-orbit-orbit-swamp-.swamp.mount', gateway)
@@ -57,7 +58,7 @@ class FleetResetTest(unittest.TestCase):
             reset(copy, ready_seconds=10)
         self.assertEqual(str(raised.exception), 'readiness check \'doctor\' failed after 10 s: {"data":{"healthy":false}}')
         self.assertTrue(all(state == 'RUNNING' for state in copy.state.values()))
-        self.assertEqual(sum(1 for call in copy.calls if '/api/v1/doctor' in ' '.join(call)), 3)   # polled every 5 s within 10 s
+        self.assertEqual(sum(1 for call in copy.calls if '/api/v1/doctor' in ' '.join(call)), 11)   # polled every second within 10 s
 
     def test_an_offline_agent_or_an_unknown_operator_fails_readiness(self):
         copy = FakeCopy()

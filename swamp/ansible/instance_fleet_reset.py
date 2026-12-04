@@ -12,9 +12,11 @@ Two callers share this code:
   fleet rules of the intent. This file and instance_fleet_runtime.py exist only on the controller, so the play reads both there
   (`lookup`) and runs this one as `python3 -I -c <source>` on the Node, with the runtime's source in `--runtime-source`.
 
-`restore` stops the running nested containers in one call, restores the snapshot on each and clears their stale network pid files
-(instance_fleet_runtime.py); a failure after its stop starts each container that ran before again, best effort, and raises `ResetError`
-with the first reason. It never runs the orbit CLI or a Gateway Operation.
+`restore` stops the running nested containers in one call, restores the snapshot on all of them at once (one Incus call each, in
+parallel threads) and clears their stale network pid files (instance_fleet_runtime.py); a failure after its stop waits for every
+restore to end, starts each container that ran before again, best effort, and raises `ResetError` naming every container that did not
+restore, in the order of the names. It times the stop, each restore and the clear (`secs`). It never runs the orbit CLI or a Gateway
+Operation.
 
 The Club key: the nested Gateway's Swamp reads `/run/orbit-club/swamp-club-api-key` of the copy (Orbit's layout, a tmpfs). A key given as
 a file or as text is written there the way Orbit delivers it (owner 1000:1000, mode 0600, through a `.next` file and a rename); the key
@@ -24,13 +26,15 @@ key is an error, never a skip: without it the nested Swamp stays down.
 As a program (the Ansible reset): `python3 -I -c <this file> restore|recover --runtime-source <instance_fleet_runtime.py's source>
 --outer-json '<argv>' [--snapshot base] -- <name>...`. Run as a file, `--runtime-source` may be left out: the runtime is read beside it.
 `--outer-json` is the argv prefix that runs a command as root in the copy (`incus --project P exec C --`); empty runs it here. One JSON
-line on standard output: `restore` prints `{"running": [...], "restored": [...], "pids_removed": [...]}`, a failure
+line on standard output: `restore` prints `{"running": [...], "restored": [...], "pids_removed": [...], "secs": {...}}`, a failure
 `{"error": "..."}` with exit 1.
 """
 import argparse
+import concurrent.futures
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 GUESTS = ('nested-gateway', 'nested-app-dev', 'nested-app-prod')
@@ -176,31 +180,51 @@ def recover(host, names):
         host.inner(['start', name], 60)
 
 
+def restore_each(host, names, snapshot):
+    """Restore `snapshot` on every stopped container at once: each restore is its own Incus call, about 5-11 s on the inner volume, and
+    one does not wait for another. Every call runs to its end, a failed one included, so what is restored never depends on which ended
+    first. `(seconds by name, [(name, reason)])`, both in the order of `names`."""
+    def one(name):
+        began = time.monotonic()
+        done = host.inner(['snapshot', 'restore', name, snapshot], 45)
+        return round(time.monotonic() - began, 2), (None if done.returncode == 0 else tail(done, 150))
+
+    with concurrent.futures.ThreadPoolExecutor(max(1, len(names))) as pool:
+        ended = list(pool.map(one, names))
+    return ({name: secs for name, (secs, _) in zip(names, ended)},
+            [(name, why) for name, (_, why) in zip(names, ended) if why is not None])
+
+
 def restore(host, names=GUESTS, snapshot=SNAPSHOT):
-    """Stop the running containers in one call, restore `snapshot` on each and clear their pid files. Leaves the fleet stopped. On a
-    failure after the stop it recovers the ones that ran and raises."""
+    """Stop the running containers in one call, restore `snapshot` on each, all at once, and clear their pid files. Leaves the fleet
+    stopped. On a failure after the stop it recovers the ones that ran and raises with every container that did not restore, in the
+    order of `names`. `secs` times the stop, each restore and the pid-file clear."""
+    names = list(names)
     found = states(host)
     missing = [name for name in names if name not in found]
     if missing:
         raise ResetError(f'no nested container {", ".join(missing)} in the copy')
     running = [name for name in names if found[name] == 'RUNNING']
+    secs = {}
+    began = time.monotonic()
     if running:
         done = host.inner(['stop', '--force', *running], 60)
         if done.returncode != 0:
             raise ResetError(f'cannot stop {", ".join(running)}: exit {done.returncode}, {tail(done)}')
+    secs['stop'] = round(time.monotonic() - began, 2)
     try:
-        failed = []
-        for name in names:
-            done = host.inner(['snapshot', 'restore', name, snapshot], 45)
-            if done.returncode != 0:
-                failed.append((name, tail(done, 150)))
+        began = time.monotonic()
+        secs['restore_each'], failed = restore_each(host, names, snapshot)
+        secs['restore'] = round(time.monotonic() - began, 2)
         if failed:
             raise ResetError(f'{", ".join(name for name, _ in failed)} did not restore {snapshot}: ' + '; '.join(why for _, why in failed))
-        removed = clear_pid_files(host, list(names))
+        began = time.monotonic()
+        removed = clear_pid_files(host, names)
+        secs['pids'] = round(time.monotonic() - began, 2)
     except ResetError:
         recover(host, running)
         raise
-    return {'running': running, 'restored': list(names), 'pids_removed': removed}
+    return {'running': running, 'restored': names, 'pids_removed': removed, 'secs': secs}
 
 
 def start(host, names=GUESTS):

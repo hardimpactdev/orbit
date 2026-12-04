@@ -5,8 +5,8 @@ the Club key, the stop, the restore of the snapshot, the pid-file clear, the sta
 for, as instance-fleet-mounts.yml and instance-fleet-ready.yml do. Swamp code does not poll, so the waits live here, with the proof's
 other guest programs that loop by nature.
 
-`reset` puts the Club key in place (or checks that it is there), restores the snapshot, starts the fleet, waits for the state mounts,
-migrates the nested Gateway forward and waits for readiness: Doctor healthy, the three agents online and the operator known. Every
+`reset` puts the Club key in place (or checks that it is there), restores the snapshot (the three containers at once), starts the
+fleet, waits for the state mounts, migrates the nested Gateway forward and waits for readiness, read every second: Doctor healthy, the three agents online and the operator known. Every
 failure after the stop starts again each nested container that ran before, then raises `ResetError` with the first reason. The
 readiness read is the nested Gateway's own health over its API (`POST /doctor`, `GET /nodes`); nothing runs the orbit CLI or a
 Gateway Operation.
@@ -31,6 +31,8 @@ STATE_MOUNTS = ('home-orbit-orbit-apps-gateway-.env.mount', 'home-orbit-orbit-ap
 SWAMP_STATE_MOUNTS = ('home-orbit-orbit-swamp-.swamp.mount', 'home-orbit-orbit-swamp-vaults.mount', 'home-orbit-orbit-swamp-grants.mount')
 BOOT_SECONDS = 60
 READY_SECONDS = 300
+# Doctor is read every second, as the Ansible reset's waits do (`fleet_ready_delay: 1`): a 5 s poll gave away up to 5 s a reset.
+READY_POLL = 1
 
 
 class Clock:
@@ -77,7 +79,7 @@ def wait_ready(host, clock, seconds=READY_SECONDS):
         last['doctor'] = api(host, 'POST', '/doctor')
         return last['doctor'].stdout.startswith('{"data":{"healthy":true')
 
-    if not wait(clock, seconds, 5, healthy):
+    if not wait(clock, seconds, READY_POLL, healthy):
         done = last.get('doctor')
         got = (done.stdout.strip()[:300] or shared.tail(done) or f'exit {done.returncode}') if done else 'no read'
         raise ResetError(f"readiness check 'doctor' failed after {seconds} s: {got}")
@@ -109,6 +111,7 @@ def reset(host, snapshot=SNAPSHOT, guests=GUESTS, club_key_file=None, club_key_t
     at = lap('club_key', at)
     restored = shared.restore(host, guests, snapshot)
     at = lap('restore', at)
+    timings['restore_split'] = restored['secs']
     try:
         shared.start(host, guests)
         at = lap('start', at)

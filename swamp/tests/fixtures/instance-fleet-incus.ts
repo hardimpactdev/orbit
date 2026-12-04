@@ -7,6 +7,9 @@
  */
 const folder = Deno.env.get("HOST_FIXTURE")!;
 const file = `${folder}/state.json`;
+// One call at a time, as Incus serializes its own state: the reset restores the three containers at once (instance_fleet_reset.py), and
+// each call reads and rewrites the whole state. The lock is held until this process exits.
+Deno.openSync(`${folder}/state.lock`, { create: true, write: true }).lockSync(true);
 const state = JSON.parse(Deno.readTextFileSync(file));
 const args = [...Deno.args];
 // A script sent with `python3 -c` (instance_node_services.py) or `python3 -I -c` (instance_shape_tools.py, and instance_fleet_shrink.py,

@@ -126,7 +126,8 @@ class SetupTest(unittest.TestCase):
         expected = {'doctor_healthy': True, 'pending_migrations': 0, 'nodes': 4, 'access_grants': 3, 'firewall_rules': 6, 'instances': 0,
                     'unended_operations': 0}
         self.assertEqual([json.loads(line) for line in lines[1:]], [{'batch': 'fresh-fleet', 'fingerprint': expected},
-                                                                   {'batch': 'fresh-fleet', 'agent': FakeFleet().agent}])
+                                                                   {'batch': 'fresh-fleet', 'agent': FakeFleet().agent},
+                                                                   {'batch': 'fresh-fleet', 'prepare': FakeFleet().setup}])
         written = json.loads((Path(self.directory.name) / 'batch-fresh-fleet' / 'fingerprint.json').read_text())
         self.assertEqual({key: value for key, value in written.items() if key != 'at'}, {'batch': 'fresh-fleet', **expected})
         # The counts come from one read-only call in the nested Gateway, as its managed user.
@@ -276,6 +277,7 @@ class FleetPreparationTest(unittest.TestCase):
         with patch.object(fleet_module, 'candidate_delivery', return_value=(PIN_RELEASE, Path('/cache/pin'), 'pin')), \
                 patch.object(fleet_module, 'place_delivery', return_value=(PIN_RELEASE, False)), \
                 patch.object(fleet_module, 'install_executors', return_value={}), \
+                patch.object(fleet_module, 'bus_preflight', return_value={'engine': True, 'url': 'nats://10.45.0.1:4222'}), \
                 patch.object(fleet_module.Fleet, 'must', side_effect=lambda argv, why, **kwargs: calls.append(argv)), \
                 patch.object(fleet_module, 'discover', side_effect=lambda: calls.append('discover') or FakeFleet()):
             fleet_module.prepare_observers()
@@ -298,6 +300,7 @@ class FleetPreparationTest(unittest.TestCase):
         with patch.object(fleet_module, 'candidate_delivery', return_value=(PIN_RELEASE, Path('/cache/pin'), 'pin')), \
                 patch.object(fleet_module, 'place_delivery', return_value=(PIN_RELEASE, False)), \
                 patch.object(fleet_module, 'install_executors', return_value={}), \
+                patch.object(fleet_module, 'bus_preflight', return_value={'engine': True, 'url': 'nats://10.45.0.1:4222'}), \
                 patch.object(fleet_module.subprocess, 'run') as run, patch.object(fleet_module, 'discover'):
             run.return_value.returncode = 0
             fleet_module.prepare_observers()
@@ -332,6 +335,7 @@ class FleetPreparationTest(unittest.TestCase):
         with patch.object(fleet_module, 'candidate_delivery', return_value=(PIN_RELEASE, Path('/cache/pin'), 'pin')), \
                 patch.object(fleet_module, 'place_delivery', return_value=(PIN_RELEASE, False)), \
                 patch.object(fleet_module, 'install_executors', return_value={}), \
+                patch.object(fleet_module, 'bus_preflight', return_value={'engine': True, 'url': 'nats://10.45.0.1:4222'}), \
                 patch.object(fleet_module.Fleet, 'must', side_effect=[None, None, fleet_module.FleetError('observer checksum refused')]), \
                 patch.object(fleet_module, 'discover') as discover:
             with self.assertRaisesRegex(fleet_module.FleetError, 'observer checksum refused'):
@@ -339,7 +343,10 @@ class FleetPreparationTest(unittest.TestCase):
             discover.assert_not_called()
 
     def test_failed_grant_preparation_stops_before_any_discovery_or_case(self):
-        with patch.object(fleet_module.Fleet, 'must', side_effect=fleet_module.FleetError('grant reload refused')), \
+        with patch.object(fleet_module, 'candidate_delivery', return_value=(PIN_RELEASE, Path('/cache/pin'), 'pin')), \
+                patch.object(fleet_module, 'place_delivery', return_value=(PIN_RELEASE, False)), \
+                patch.object(fleet_module, 'bus_preflight', return_value={'engine': True, 'url': 'nats://10.45.0.1:4222'}), \
+                patch.object(fleet_module.Fleet, 'must', side_effect=fleet_module.FleetError('grant reload refused')), \
                 patch.object(fleet_module, 'discover') as discover:
             with self.assertRaisesRegex(fleet_module.FleetError, 'grant reload refused'):
                 fleet_module.prepare_observers()

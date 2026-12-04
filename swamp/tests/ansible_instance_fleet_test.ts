@@ -962,7 +962,12 @@ Deno.test({
       });
       const reset = f.run("reset", [], { ownDelay: true });
       assert(reset.ok, reset.output);
-      const calls = f.calls();
+      // The three restores run at once (instance_fleet_reset.py), so they are compared in name order.
+      const restored = (call: string) => call.startsWith("incus snapshot restore ");
+      const raw = f.calls(), first = raw.findIndex(restored);
+      const calls = [...raw.slice(0, first), ...raw.filter(restored).sort((a, b) => names.indexOf(a.split(" ")[3]) - names.indexOf(b.split(" ")[3])),
+        ...raw.slice(first).filter((call) => !restored(call))];
+      assertEquals(raw.filter(restored).length, names.length);
       assertEquals(calls, [
         // A restore of a running container stops and boots it again, one by one: the reset stops the three in one call first.
         "incus list --format csv --columns ns",

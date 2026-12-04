@@ -411,16 +411,17 @@ def record_fingerprint(fleet, directory, batch):
     return mark
 
 
-def setup_batch(spec, batch, root):
-    """Prepare the fleet and run the setup steps a batch declares. `{failed, secs, fingerprint, agent, fleet}`: `fleet` is the prepared
-    fleet, None when the preparation failed."""
+def setup_batch(spec, batch, root, mode='full'):
+    """Prepare the fleet and run the setup steps a batch declares. `{failed, secs, fingerprint, agent, setup, fleet}`: `fleet` is the
+    prepared fleet, None when the preparation failed. `mode` `base` verifies a proof-ready base first (fleet.prepare_fleet); only the
+    job asks for it, right after its reset to that base."""
     if batch not in spec.batches:
         raise spec_module.SpecError('unknown batch: ' + batch)
     started = time.time()
     failures, mark, fleet = [], None, None
     try:
         items = spec_module.expand_steps(spec.batches[batch].get('setup') or [], 'setup', f'batch {batch} setup', {}, {}, {})
-        fleet = fleet_module.prepare()
+        fleet = fleet_module.prepare(mode) if mode != 'full' else fleet_module.prepare()
         mark = record_fingerprint(fleet, root / ('batch-' + batch), batch)
         fleet.prepare_cli_callers(items)
         run = Run(fleet, spec, root / ('batch-' + batch))
@@ -430,7 +431,7 @@ def setup_batch(spec, batch, root):
     except Exception as error:
         failures.append(f'{type(error).__name__}: {error}')
     return {'failed': failures, 'secs': round(time.time() - started, 1), 'fingerprint': mark,
-            'agent': fleet.agent if fleet is not None else None, 'fleet': fleet}
+            'agent': fleet.agent if fleet is not None else None, 'setup': fleet.setup if fleet is not None else None, 'fleet': fleet}
 
 
 def command_setup(args):
@@ -443,6 +444,8 @@ def command_setup(args):
         print(json.dumps({'batch': args.batch, 'fingerprint': done['fingerprint']}))
     if done['agent'] is not None:
         print(json.dumps({'batch': args.batch, 'agent': done['agent']}))
+    if done['setup'] is not None:
+        print(json.dumps({'batch': args.batch, 'prepare': done['setup']}))
     return 1 if failures else 0
 
 
@@ -456,6 +459,35 @@ def command_build(args):
         return 1
     print(json.dumps({'build': 'ok', 'agent': {'commit': manifest['commit'], 'version': manifest['version'], 'source': source,
                                                 'executor_sha256': manifest['artifacts'][fleet_module.EXECUTOR_KEY]['sha256']}}))
+    return 0
+
+
+def command_prepare_base(args):
+    """Make the fleet a proof-ready base (docs/reference/verification-cases.mdx#the-proof-ready-base): the agent delivery of the checkout
+    (built or fetched once, cached by commit, `build`), then the whole batch setup, then a stamp on each nested guest that the job's
+    setup verifies after each reset. Run it on the fleet whose snapshot becomes `base`, as the last change before the snapshot. One
+    JSON line; exit 1 when a step fails, and then no guest holds a stamp that verifies. `--check` changes nothing: it verifies the
+    stamps of the running fleet for this checkout, as the job would, and exits 0 when they hold (`current`), 4 when not (`stale`)."""
+    began = time.monotonic()
+    if args.check:
+        try:
+            fleet_module.prepare('check')
+        except fleet_module.FleetError as error:
+            stale = str(error).startswith('cannot prepare the proof fleet: exit 4, stale: ')   # fleet.py exits 4 on a stamp that does not hold
+            print(json.dumps({'prepare_base': 'stale' if stale else 'failed', 'failed': [str(error)[:300]]}))
+            return 4 if stale else 1
+        print(json.dumps({'prepare_base': 'current', 'secs': {'total': round(time.monotonic() - began, 1)}}))
+        return 0
+    try:
+        manifest, _folder, source = fleet_module.candidate_delivery(build=True)
+        build = round(time.monotonic() - began, 1)
+        fleet = fleet_module.prepare('stamp')
+    except fleet_module.FleetError as error:
+        print(json.dumps({'prepare_base': 'failed', 'failed': [str(error)[:300]]}))
+        return 1
+    print(json.dumps({'prepare_base': 'ok', 'agent': {'commit': manifest['commit'], 'version': manifest['version'], 'source': source},
+                      'inputs': fleet.setup.get('inputs'), 'secs': {'build': build, 'total': round(time.monotonic() - began, 1)},
+                      'phases': fleet.setup.get('phases')}))
     return 0
 
 
@@ -598,9 +630,11 @@ def command_job(args, env=os.environ):
         finally:
             entry['secs']['reset'] = round(time.monotonic() - at, 1)
         print(f'batch {name}: setup', file=sys.stderr, flush=True)
-        setup = setup_batch(spec, name, root)
+        # Right after the reset the fleet is the snapshot as it was taken: a proof-ready base lets the setup skip its plays.
+        setup = setup_batch(spec, name, root, mode='base')
         entry['secs']['setup'] = setup['secs']
         entry['fingerprint'] = setup['fingerprint']
+        entry['prepare'] = setup['setup']
         if setup['failed'] or setup['fleet'] is None:
             entry['setup'] = {'failed': [message[:200] for message in setup['failed']][:3]}
             results += unrun(cases, name, 'batch setup: ' + '; '.join(setup['failed'][:3]))
@@ -656,6 +690,10 @@ def main(argv=None):
     batch.add_argument('--parallel', type=int, help='cases at a time; the cases file sets the default')
     batch.add_argument('--only', help='run only these cases of the batch: their IDs in one argument, separated by spaces')
     commands.add_parser('build', help='build the agent source of the checkout for the nested Nodes, once a commit; no fleet')
+    prepare_base = commands.add_parser('prepare-base', help='make the running fleet a proof-ready base: build, the whole batch setup, and a stamp '
+                                                            'on each nested guest that the job verifies after each reset; run it last before the snapshot `base`')
+    prepare_base.add_argument('--check', action='store_true', help='change nothing: exit 0 when the stamps of the running fleet hold for this '
+                                                                   'checkout, 4 when not')
     job = commands.add_parser('job', help='the standalone proof job of one command, inside a copy with the nested fleet: build, plan, '
                                           'reset each batch to the snapshot, set up and run it, write the verdict; exit 0 only when every case passed, '
                                           '3 when the cases file is refused, 1 otherwise')
@@ -681,6 +719,8 @@ def main(argv=None):
     try:
         if args.command == 'build':
             return command_build(args)
+        if args.command == 'prepare-base':
+            return command_prepare_base(args)
         if args.command == 'job':
             return command_job(args)
         return {'plan': command_plan, 'replay': command_replay, 'case': command_case, 'setup': command_setup, 'batch': command_batch}[args.command](args)
