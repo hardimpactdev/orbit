@@ -16,7 +16,6 @@ JOBS = ('php', 'gateway-static', 'gateway-tests', 'gateway-real-clients', 'cli',
 ROOT = Path(__file__).resolve().parent.parent
 registry = SimpleNamespace(**runpy.run_path(str(ROOT / 'bin/ci-registry')))
 SELECTION = 'swamp/proof/selection.txt'
-SELECTION_COMMAND = re.compile(r'[a-z][a-z0-9_-]*(?::[a-z][a-z0-9_-]*)+')
 
 
 @lru_cache(maxsize=4096)
@@ -37,25 +36,170 @@ def selection_regex(glob):
     return re.compile(pattern)
 
 
-def selection_rules(text):
-    """The lines of `swamp/proof/selection.txt` as (glob regex, selects a proof). The Gateway refuses a malformed line."""
-    rules = []
-    for number, line in enumerate(text.splitlines(), 1):
-        line = line.strip()
-        if not line or line.startswith('#'):
+# The Gateway's grammar for the list, byte for byte (`ProofSelectionList`, `ProofSelectionRule`): PHP strings are bytes,
+# `trim` strips only these characters, and PCRE's `\s` is ASCII whitespace. tools/fixtures/proof-parser-parity.json
+# holds the inputs both readers must agree on.
+PHP_TRIM = b' \t\n\r\0\x0b'
+SELECTION_GLOB = re.compile(rb'[^\s\\\[\]{}!/][^\s\\\[\]{}!]*')
+SELECTION_WORD = re.compile(rb'[a-z][a-z0-9_-]*(?::[a-z][a-z0-9_-]*)+')
+
+
+class SelectionGlob:
+    """One glob of the list, matched on the path's bytes as the Gateway does: `?` is one byte."""
+
+    def __init__(self, glob):
+        pattern, i = b'', 0
+        while i < len(glob):
+            if glob.startswith(b'**', i):
+                i += 2
+                if glob.startswith(b'/', i):
+                    i += 1
+                    pattern += b'(?:.*/)?'
+                else:
+                    pattern += b'.*'
+                continue
+            pattern += b'[^/]*' if glob[i:i + 1] == b'*' else b'[^/]' if glob[i:i + 1] == b'?' else re.escape(glob[i:i + 1])
+            i += 1
+        self.regex = re.compile(pattern)
+
+    def fullmatch(self, path):
+        return self.regex.fullmatch(os.fsencode(path))
+
+
+def selection_lines(text):
+    """The lines of `swamp/proof/selection.txt` in order, as (glob, value). The value is `skip`, `*`, `none: <reason>`
+    or the commands joined by one space. A malformed line refuses the whole list, as `proof:run` does."""
+    lines = []
+    for number, line in enumerate(re.split(rb'\r\n|\n|\r', text.encode('utf-8', 'surrogateescape')), 1):
+        line = line.strip(PHP_TRIM)
+        if not line or line.startswith(b'#'):
             continue
-        parts = line.split(None, 1)
-        if len(parts) != 2:
-            raise ValueError(f'{SELECTION} line {number}: a line holds a path glob and its value')
-        glob, value = parts[0], parts[1].strip()
-        if value == 'skip' or (value.startswith('none:') and value[5:].strip()):
-            selects = False
-        elif value == '*' or all(SELECTION_COMMAND.fullmatch(word) for word in value.split()):
-            selects = True
+        parts = re.split(rb'\s+', line, maxsplit=1)
+        if len(parts) != 2 or not SELECTION_GLOB.fullmatch(parts[0]):
+            raise ValueError(f'proof.selection_invalid: {SELECTION} line {number}: a line holds a path glob and its value')
+        value = parts[1].strip(PHP_TRIM)
+        if value in (b'skip', b'*'):
+            pass
+        elif value.startswith(b'none:'):
+            if not value[5:].strip(PHP_TRIM):
+                raise ValueError(f'proof.selection_invalid: {SELECTION} line {number}: `none:` needs a reason')
+            value = b'none: ' + value[5:].strip(PHP_TRIM)
         else:
-            raise ValueError(f'{SELECTION} line {number}: [{value}] is not skip, *, none: or a family:command')
-        rules.append((selection_regex(glob), selects))
-    return rules
+            words = re.split(rb'\s+', value)
+            for word in words:
+                if not SELECTION_WORD.fullmatch(word):
+                    raise ValueError(f'proof.selection_invalid: {SELECTION} line {number}: [{os.fsdecode(word)}] is not skip, *, none: or a family:command')
+            value = b' '.join(dict.fromkeys(words))
+        lines.append((SelectionGlob(parts[0]), value.decode('utf-8', 'surrogateescape')))
+    return lines
+
+
+def selection_rules(text):
+    """The lines of `swamp/proof/selection.txt` as (glob, selects a proof)."""
+    return [(glob, value != 'skip' and not value.startswith('none:')) for glob, value in selection_lines(text)]
+
+
+def gateway_yaml(text, where):
+    """A proof YAML file read as the Gateway's Symfony parser reads it (`ProofBatchPlan::definition`), or ValueError.
+
+    PyYAML builds the value; this refuses what Symfony or the Gateway refuses: duplicate keys after PHP's key
+    normalization (`80` and `"80"` are one key), explicit `?` keys, keys that are not strings or integers, integer keys
+    at the top, and a document that is not a mapping. Merge keys (`<<`) resolve as in Symfony: keys of the mapping win,
+    then the first merged mapping. Explicit tags are refused too, which Symfony accepts for a few scalars: fail closed.
+    """
+    sys.path.insert(0, str(ROOT / 'swamp/proof/runner'))
+    import yaml
+    from spec import Loader
+
+    def refuse(why):
+        return ValueError(f'proof.selection_invalid: {where}: {why}')
+
+    def merged(node):
+        """The mappings merged into a mapping, the first one first."""
+        sources = []
+        for key, value in node.value:
+            if key.tag == 'tag:yaml.org,2002:merge':
+                for source in value.value if isinstance(value, yaml.SequenceNode) else [value]:
+                    if not isinstance(source, yaml.MappingNode):
+                        raise refuse('a merge key takes a mapping or a list of mappings')
+                    sources.append(source)
+        return sources
+
+    class GatewayLoader(Loader):
+        def flatten_mapping(self, node):
+            sources = merged(node)
+            for source in sources:
+                self.flatten_mapping(source)
+            # Later pairs win in PyYAML, so the first merged mapping goes last and the mapping's own keys after it.
+            node.value = [pair for source in reversed(sources) for pair in source.value] \
+                + [(key, value) for key, value in node.value if key.tag != 'tag:yaml.org,2002:merge']
+
+    if text is None:
+        raise refuse('missing')
+    try:
+        for token in yaml.scan(text, Loader=Loader):
+            if isinstance(token, yaml.TagToken):
+                raise refuse('tags are not supported')
+            if isinstance(token, yaml.KeyToken) and text[token.start_mark.index:token.start_mark.index + 1] == '?' \
+                    and text[token.start_mark.index + 1:token.start_mark.index + 2] in ('', ' ', '\t', '\r', '\n'):
+                raise refuse('complex mapping keys are not supported')
+        root = yaml.compose(text, Loader=Loader)
+        if not isinstance(root, yaml.MappingNode):
+            raise refuse('not a mapping')
+        keys_of, stack = {}, [root]
+        while stack:
+            node = stack.pop()
+            if id(node) in keys_of:
+                continue
+            keys_of[id(node)] = set()
+            if isinstance(node, yaml.SequenceNode):
+                stack.extend(node.value)
+            if not isinstance(node, yaml.MappingNode):
+                continue
+            for key, value in node.value:
+                stack.append(value)
+                if key.tag == 'tag:yaml.org,2002:merge':
+                    continue
+                if not isinstance(key, yaml.ScalarNode):
+                    raise refuse('complex mapping keys are not supported')
+                normalized = php_key(key.value, key.style is None)
+                if normalized is None:
+                    raise refuse(f'the key [{key.value}] is not a string or an integer')
+                if normalized in keys_of[id(node)]:
+                    raise refuse(f'duplicate key [{key.value}]')
+                keys_of[id(node)].add(normalized)
+        # The Gateway takes the document as an object: every top key, merged ones too, is a string.
+        top, sources = set(keys_of[id(root)]), merged(root)
+        while sources:
+            source = sources.pop()
+            top |= keys_of.get(id(source), set())
+            sources.extend(merged(source))
+        if any(isinstance(key, int) for key in top):
+            raise refuse('a top-level key is an integer')
+        value = yaml.load(text, Loader=GatewayLoader)
+    except yaml.YAMLError as error:
+        raise refuse(str(error).replace('\n', ' ')) from error
+    return value
+
+
+PHP_INTEGER = re.compile(r'0|-?[1-9][0-9]*')
+
+
+def php_key(text, plain):
+    """The PHP array key Symfony gives a mapping key, or None when Symfony refuses it.
+
+    PHP turns a canonical decimal string into an integer key. A plain key that Symfony reads as null, a boolean or a
+    number other than such an integer is refused; a plain key of only leading-zero digits stays a string.
+    """
+    if plain:
+        if text.lower() in ('', '~', 'null', 'true', 'false'):
+            return None
+        if re.match(r'[-+]?\.?[0-9]|[-+]?\.(?:inf|nan)\Z', text, re.IGNORECASE) and not re.fullmatch(r'0[0-9]+', text) \
+                and not (PHP_INTEGER.fullmatch(text) and -2 ** 63 <= int(text) < 2 ** 63):
+            return None
+    if PHP_INTEGER.fullmatch(text) and -2 ** 63 <= int(text) < 2 ** 63:
+        return int(text)
+    return text
 
 
 def proof_run(paths, selection):
@@ -85,17 +229,11 @@ def instance_execution_coverage(paths, selection, read, tracked_paths=()):
     import sys
     sys.path.insert(0, str(ROOT / 'swamp/proof/runner'))
     from selection import definitions
-    import yaml
 
-    parsed = []
-    for text in (read('base', SELECTION), selection):
-        rules = selection_rules(text or '')
-        values = [line.strip().split(None, 1)[1].strip() for line in (text or '').splitlines()
-                  if line.strip() and not line.strip().startswith('#')]
-        parsed.append(list(zip(rules, values)))
+    parsed = [selection_lines(text or '') for text in (read('base', SELECTION), selection)]
 
     def commands(path, rules):
-        value = next((value for (regex, _), value in reversed(rules) if regex.fullmatch(path)), '')
+        value = next((value for regex, value in reversed(rules) if regex.fullmatch(path)), '')
         if value == '*':
             return set(INSTANCE_COMMANDS)
         return set() if value == 'skip' or value.startswith('none:') else set(value.split()) & set(INSTANCE_COMMANDS)
@@ -122,8 +260,8 @@ def instance_execution_coverage(paths, selection, read, tracked_paths=()):
         text = read(ref, file)
         if text is None:
             return []
-        raw = yaml.safe_load(text)
-        if isinstance(raw, dict) and raw.get('command') == command and raw.get('cases') == []:
+        raw = gateway_yaml(text, file)
+        if raw.get('command') == command and raw.get('cases') == []:
             return []
         cases, _ = definitions(text, read(ref, 'swamp/proof/batches.yaml'))
         return [name for name, definition in cases.items()
@@ -176,10 +314,7 @@ def report_instance_execution_coverage(coverage, selected):
 
 def selection_values(selection):
     """Each line of a selection list as (glob regex, value); the last matching line wins."""
-    rules = selection_rules(selection)
-    # Keep the parser's validation and glob semantics; retain each value for command ownership.
-    values = [line.strip().split(None, 1)[1].strip() for line in selection.splitlines() if line.strip() and not line.strip().startswith('#')]
-    return list(reversed([(regex, value) for (regex, _), value in zip(rules, values)]))
+    return list(reversed(selection_lines(selection)))
 
 
 def proof_cases(paths, selection, read, files, coverage=(), *, capped=False, history=()):
@@ -191,8 +326,6 @@ def proof_cases(paths, selection, read, files, coverage=(), *, capped=False, his
     import sys
     sys.path.insert(0, str(ROOT / 'swamp/proof/runner'))
     from selection import select as select_cases
-    from spec import Loader
-    import yaml
 
     lines = selection_values(selection) if selection is not None else []
     commands, everything = {}, capped or selection is None
@@ -237,10 +370,12 @@ def proof_cases(paths, selection, read, files, coverage=(), *, capped=False, his
     # otherwise the Gateway treats a missing artifact entry as whole-file execution.
     result = [{'command': item['command'], 'file': item['file'], 'only': [], 'reasons': {}}
               for item in coverage if not item['enforced'] and item['file'] in files and item['file'] not in candidates]
+    if candidates:
+        gateway_yaml(read('head', batch_path), batch_path)  # The Gateway plans batches from it.
     for file, mapped in candidates.items():
         head_text = read('head', file)
-        definition = yaml.load(head_text, Loader=Loader)
-        command = definition.get('command') if isinstance(definition, dict) else None
+        definition = gateway_yaml(head_text, file)
+        command = definition.get('command')
         if not isinstance(command, str) or (mapped is not None and command != mapped):
             raise ValueError(f'proof.selection_invalid: {file} must declare {mapped or "a command"}')
         if definition.get('cases') == []:

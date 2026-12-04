@@ -341,7 +341,7 @@ final readonly class ProofBatchPlan
         } catch (ParseException) {
             throw $this->invalid('Malformed proof YAML: '.$path.'.');
         }
-        if (! is_array($value) || array_is_list($value)) {
+        if (! is_array($value) || array_is_list($value) || array_filter(array_keys($value), is_int(...)) !== []) {
             throw $this->invalid('Missing or malformed proof YAML: '.$path.'.');
         }
 

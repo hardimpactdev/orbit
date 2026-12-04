@@ -88,6 +88,21 @@ Matching rules:
 - Two names that resolve to one cases file must both match it.
 - The check also applies to a cases file with no case yet.
 
+#### One grammar in CI and Orbit
+
+`bin/ci-build-plan` reads proof inputs exactly as Orbit does. `tools/fixtures/proof-parser-parity.json` holds the inputs both must agree on, and a Python test and a Pest test run it.
+
+In the selection list, a line holds a glob and its value, separated by ASCII whitespace. A line that starts with `#` is a comment. `**` crosses directories, `*` stays in one name, and `?` matches one byte. A glob that starts with `/` or holds any of `\ [ ] { } !` is malformed.
+
+Cases files and `batches.yaml` are YAML mappings. These fail with `proof.selection_invalid`:
+
+- duplicate keys, where `80` and `"80"` count as one key
+- `?` keys, and keys that are not strings or integers
+- integer keys at the top level
+- a second document
+
+Merge keys (`<<`) work. The mapping's own keys win, then the first merged mapping. CI also refuses explicit tags, such as `!!str`, so it fails closed where it cannot copy Orbit.
+
 ### Case-level narrowing
 
 After selecting commands, the runner narrows to affected cases:

@@ -1,0 +1,463 @@
+{
+ "about": "Proof inputs the CI planner (bin/ci-build-plan) and the Gateway (ProofSelectionList, ProofBatchPlan::definition) must read the same way. tools/test_ci_proof_parser_parity.py and the Gateway test ProofParserParityTest run every entry. The Gateway is the reference.",
+ "selection": [
+  {
+   "name": "comments, blank lines and indentation are ignored",
+   "list": "# heading\n\n   # indented comment\n\t\ndocs/** skip\n",
+   "paths": {
+    "docs/a.md": "skip",
+    "README.md": null
+   }
+  },
+  {
+   "name": "the last matching line wins",
+   "list": "** demo:run\ndocs/** skip\ndocs/keep.md demo:keep\n",
+   "paths": {
+    "docs/a.md": "skip",
+    "docs/keep.md": "demo:keep",
+    "apps/x.php": "demo:run"
+   }
+  },
+  {
+   "name": "tabs separate and CRLF ends lines",
+   "list": "docs/**\tskip\r\napps/**\t\tdemo:run\r\n",
+   "paths": {
+    "docs/a.md": "skip",
+    "apps/a.php": "demo:run"
+   }
+  },
+  {
+   "name": "a lone CR ends a line",
+   "list": "docs/** skip\rapps/** demo:run",
+   "paths": {
+    "docs/a.md": "skip",
+    "apps/a.php": "demo:run"
+   }
+  },
+  {
+   "name": "a vertical tab separates the glob and the value",
+   "list": "docs/**\u000bskip",
+   "paths": {
+    "docs/a.md": "skip"
+   }
+  },
+  {
+   "name": "repeated commands select each command once",
+   "list": "apps/** demo:run   demo:run demo:other:sub",
+   "paths": {
+    "apps/a.php": "demo:run demo:other:sub"
+   }
+  },
+  {
+   "name": "none keeps its trimmed reason",
+   "list": "apps/**  none:   no case yet  ",
+   "paths": {
+    "apps/a.php": "none: no case yet"
+   }
+  },
+  {
+   "name": "a wildcard value selects everything",
+   "list": "swamp/** *",
+   "paths": {
+    "swamp/a.yaml": "*"
+   }
+  },
+  {
+   "name": "** and a slash also match no directory",
+   "list": "**/*.md skip\nsrc/**/x.ts demo:run",
+   "paths": {
+    "README.md": "skip",
+    "a/b/c.md": "skip",
+    "src/x.ts": "demo:run",
+    "src/a/b/x.ts": "demo:run",
+    "src/x.tsx": null
+   }
+  },
+  {
+   "name": "* and ? stay inside one name",
+   "list": "a/*/c skip\nb/?.sh skip",
+   "paths": {
+    "a/b/c": "skip",
+    "a/b/b/c": null,
+    "b/x.sh": "skip",
+    "b/xy.sh": null
+   }
+  },
+  {
+   "name": "? matches one byte, not one character",
+   "list": "docs/?.md skip",
+   "paths": {
+    "docs/a.md": "skip",
+    "docs/\u00e9.md": null
+   }
+  },
+  {
+   "name": "** does not cross a newline in a path",
+   "list": "docs/** skip",
+   "paths": {
+    "docs/a\nb.md": null,
+    "docs/a b.md": "skip"
+   }
+  },
+  {
+   "name": "regular expression characters are literal",
+   "list": "a+b(c)|d.^$ skip\nx.md skip",
+   "paths": {
+    "a+b(c)|d.^$": "skip",
+    "aab(c)|d.^$": null,
+    "xamd": null
+   }
+  },
+  {
+   "name": "a hash inside a glob is literal",
+   "list": "a#b skip",
+   "paths": {
+    "a#b": "skip"
+   }
+  },
+  {
+   "name": "a glob without a value",
+   "list": "docs/**",
+   "error": true
+  },
+  {
+   "name": "none without a reason",
+   "list": "docs/** none:   ",
+   "error": true
+  },
+  {
+   "name": "a value that is not a command",
+   "list": "docs/** firewall",
+   "error": true
+  },
+  {
+   "name": "an upper case command",
+   "list": "docs/** Firewall:Allow",
+   "error": true
+  },
+  {
+   "name": "skip mixed with a command",
+   "list": "docs/** skip demo:run",
+   "error": true
+  },
+  {
+   "name": "a leading slash",
+   "list": "/docs/** skip",
+   "error": true
+  },
+  {
+   "name": "a character class",
+   "list": "docs/[ab].md skip",
+   "error": true
+  },
+  {
+   "name": "a brace",
+   "list": "do{cs,x}/** skip",
+   "error": true
+  },
+  {
+   "name": "a backslash",
+   "list": "docs\\a.md skip",
+   "error": true
+  },
+  {
+   "name": "an exclamation mark",
+   "list": "docs/!a.md skip",
+   "error": true
+  },
+  {
+   "name": "a closing bracket",
+   "list": "docs/a].md skip",
+   "error": true
+  },
+  {
+   "name": "a leading form feed, which PHP trim keeps",
+   "list": "\fdocs/** skip",
+   "error": true
+  },
+  {
+   "name": "a no-break space is not a separator",
+   "list": "docs/**\u00a0skip",
+   "error": true
+  },
+  {
+   "name": "an em space between commands is not a separator",
+   "list": "apps/** demo:run\u2003demo:other",
+   "error": true
+  },
+  {
+   "name": "a Unicode line separator does not end a line",
+   "list": "docs/** skip\u2028apps/** demo:run",
+   "error": true
+  },
+  {
+   "name": "an ASCII file separator does not end a line",
+   "list": "docs/** skip\u001capps/** demo:run",
+   "error": true
+  },
+  {
+   "name": "one malformed line refuses the whole list",
+   "list": "docs/** skip\napps/** demo\n",
+   "error": true
+  }
+ ],
+ "yaml": [
+  {
+   "name": "a plain definition",
+   "text": "command: demo:run\ncases: []\n",
+   "command": "demo:run",
+   "empty_cases": true
+  },
+  {
+   "name": "comments, a document start and end",
+   "text": "# proof\n---\ncommand: demo:run # the command\ncases:\n  - {id: a, batch: fresh}\n...\n",
+   "command": "demo:run",
+   "empty_cases": false
+  },
+  {
+   "name": "a flow mapping",
+   "text": "{command: demo:run, cases: []}\n",
+   "command": "demo:run",
+   "empty_cases": true
+  },
+  {
+   "name": "a merge key supplies the command",
+   "text": "defaults: &defaults\n  command: demo:run\n<<: *defaults\ncases: []\n",
+   "command": "demo:run",
+   "empty_cases": true
+  },
+  {
+   "name": "a merge key inside a case",
+   "text": "command: demo:run\nbase: &base {batch: fresh}\ncases:\n  - <<: *base\n    id: a\n",
+   "command": "demo:run",
+   "empty_cases": false
+  },
+  {
+   "name": "an explicit key wins over a merged one, before or after it",
+   "text": "d: &d {command: demo:other}\ncommand: demo:run\n<<: *d\ncases: []\n",
+   "command": "demo:run",
+   "empty_cases": true
+  },
+  {
+   "name": "the first mapping of a merge list wins",
+   "text": "a: &a {command: demo:a}\nb: &b {command: demo:b}\n<<: [*a, *b]\n",
+   "command": "demo:a",
+   "empty_cases": false
+  },
+  {
+   "name": "the first of two merge keys wins",
+   "text": "a: &a {command: demo:a}\nb: &b {command: demo:b}\n<<: *a\n<<: *b\n",
+   "command": "demo:a",
+   "empty_cases": false
+  },
+  {
+   "name": "merged mappings merge their own merges",
+   "text": "a: &a {command: demo:a}\nb: &b {<<: *a, other: x}\n<<: *b\n",
+   "command": "demo:a",
+   "empty_cases": false
+  },
+  {
+   "name": "a quoted << is an ordinary key",
+   "text": "'<<': {command: demo:other}\ncommand: demo:run\n",
+   "command": "demo:run",
+   "empty_cases": false
+  },
+  {
+   "name": "integer and string keys that differ",
+   "text": "vars:\n  80: a\n  '81': b\ncommand: demo:run\n",
+   "command": "demo:run",
+   "empty_cases": false
+  },
+  {
+   "name": "a leading-zero key stays a string",
+   "text": "vars:\n  010: a\n  '10': b\n010: c\ncommand: demo:run\n",
+   "command": "demo:run",
+   "empty_cases": false
+  },
+  {
+   "name": "an integer key at the top",
+   "text": "80: a\ncommand: demo:run\n",
+   "error": true
+  },
+  {
+   "name": "a quoted integer key at the top",
+   "text": "'80': a\ncommand: demo:run\n",
+   "error": true
+  },
+  {
+   "name": "a merged integer key at the top",
+   "text": "<<: {80: a}\ncommand: demo:run\n",
+   "error": true
+  },
+  {
+   "name": "yes and on are strings",
+   "text": "yes: a\non: b\ncommand: demo:run\n",
+   "command": "demo:run",
+   "empty_cases": false
+  },
+  {
+   "name": "a scalar alias",
+   "text": "name: &c demo:run\ncommand: *c\n",
+   "command": "demo:run",
+   "empty_cases": false
+  },
+  {
+   "name": "a definition without a command",
+   "text": "cases: []\n",
+   "command": null,
+   "empty_cases": true
+  },
+  {
+   "name": "duplicate keys",
+   "text": "command: demo:a\ncommand: demo:b\n",
+   "error": true
+  },
+  {
+   "name": "duplicate keys in a case",
+   "text": "command: demo:run\ncases:\n  - id: a\n    id: b\n",
+   "error": true
+  },
+  {
+   "name": "duplicate keys in a flow mapping",
+   "text": "command: demo:run\ncases: [{id: a, id: b}]\n",
+   "error": true
+  },
+  {
+   "name": "an integer key and its quoted form",
+   "text": "vars:\n  80: a\n  \"80\": b\ncommand: demo:run\n",
+   "error": true
+  },
+  {
+   "name": "a quoted key and its integer form",
+   "text": "vars:\n  '1': a\n  1: b\ncommand: demo:run\n",
+   "error": true
+  },
+  {
+   "name": "a negative integer key and its quoted form",
+   "text": "vars:\n  -1: a\n  '-1': b\ncommand: demo:run\n",
+   "error": true
+  },
+  {
+   "name": "two empty keys",
+   "text": "'': a\n'': b\ncommand: demo:run\n",
+   "error": true
+  },
+  {
+   "name": "the same key quoted two ways",
+   "text": "command: demo:a\n'command': demo:b\n",
+   "error": true
+  },
+  {
+   "name": "a complex key",
+   "text": "? command\n: demo:run\n",
+   "error": true
+  },
+  {
+   "name": "a complex key in a flow mapping",
+   "text": "{? command: demo:run}\n",
+   "error": true
+  },
+  {
+   "name": "a boolean key",
+   "text": "true: a\ncommand: demo:run\n",
+   "error": true
+  },
+  {
+   "name": "an upper case boolean key",
+   "text": "TRUE: a\ncommand: demo:run\n",
+   "error": true
+  },
+  {
+   "name": "a null key",
+   "text": "null: a\ncommand: demo:run\n",
+   "error": true
+  },
+  {
+   "name": "a tilde key",
+   "text": "~: a\ncommand: demo:run\n",
+   "error": true
+  },
+  {
+   "name": "a float key",
+   "text": "1.5: a\ncommand: demo:run\n",
+   "error": true
+  },
+  {
+   "name": "an exponent key",
+   "text": "1e2: a\ncommand: demo:run\n",
+   "error": true
+  },
+  {
+   "name": "an infinity key",
+   "text": ".inf: a\ncommand: demo:run\n",
+   "error": true
+  },
+  {
+   "name": "a merge key with a scalar",
+   "text": "command: demo:run\n<<: 5\n",
+   "error": true
+  },
+  {
+   "name": "two documents",
+   "text": "command: demo:run\n---\ncommand: demo:other\n",
+   "error": true
+  },
+  {
+   "name": "a custom tag",
+   "text": "command: !demo demo:run\n",
+   "error": true
+  },
+  {
+   "name": "a map tag",
+   "text": "command: demo:run\ncases: !!map {}\n",
+   "error": true
+  },
+  {
+   "name": "a timestamp tag",
+   "text": "command: demo:run\nat: !!timestamp 2001-01-01\n",
+   "error": true
+  },
+  {
+   "name": "a str tag",
+   "text": "command: !!str demo:run\n",
+   "command": "demo:run",
+   "empty_cases": false,
+   "planner_refuses": "explicit tags"
+  },
+  {
+   "name": "an undefined alias",
+   "text": "command: *missing\n",
+   "error": true
+  },
+  {
+   "name": "tab indentation",
+   "text": "command: demo:run\ncases:\n\t- id: a\n",
+   "error": true
+  },
+  {
+   "name": "a colon in a plain value",
+   "text": "command: demo: run\n",
+   "error": true
+  },
+  {
+   "name": "an unclosed flow sequence",
+   "text": "command: demo:run\ncases: [\n",
+   "error": true
+  },
+  {
+   "name": "a list",
+   "text": "- command: demo:run\n",
+   "error": true
+  },
+  {
+   "name": "a scalar",
+   "text": "demo:run\n",
+   "error": true
+  },
+  {
+   "name": "an empty file",
+   "text": "",
+   "error": true
+  }
+ ]
+}
