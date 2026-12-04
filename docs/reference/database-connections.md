@@ -45,6 +45,8 @@ Responses return `id`, `slug`, `driver`, `node_id`, `host`, `lan_host`, `port`, 
 
 Registry routes require an access grant to the Gateway Node. A duplicate slug returns `database.slug_conflict` (409), and an unknown slug returns 404.
 
+When registration or update fails field validation, HTTP 422 returns the fields in rule order under `error.details`. Each field lists every distinct validation message in rule order. For example, a port of `-0.5` fails both the integer rule and the minimum of 1.
+
 | Method | Path | Result |
 | --- | --- | --- |
 | `GET` | `/api/v1/database-connections` | List records, ordered by slug. |

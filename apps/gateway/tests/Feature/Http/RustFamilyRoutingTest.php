@@ -318,6 +318,32 @@ it('sets the Analytics and Metrics admission cutoff from the remaining relay bud
     });
 })->with('publication writes');
 
+it('records Conn body rejections that happen before the Rust route runs', function (string $path): void {
+    config(['orbit.rust_families' => 'conn', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fakeSequence()->push([], 413)->push([], 413, ['X-Orbit-Request-Id' => 'handled']);
+    $this->postJson($path)->assertStatus(413);
+    $this->postJson($path)->assertStatus(413);
+
+    $activity = Activity::query()->sole();
+    expect($activity->status)->toBe('failed')->and($activity->error_code)->toBe('http.413');
+})->with(['/api/v1/conn/projects/901/instances', '/api/v1/conn/instances/12/destroy', '/api/v1/conn/environments/dev/renew']);
+
+it('preserves Conn query and body and caps the private worker deadline', function (string $path): void {
+    config(['orbit.rust_families' => 'conn', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(fn () => Http::response([], 202));
+    $before = microtime(true);
+    app(CommandDeadline::class)->within(3, fn () => $this->postJson($path.'?name=query', ['name' => 'body'], [
+        'X-Orbit-Admission-Deadline-Ms' => '1',
+    ])->assertAccepted());
+
+    Http::assertSent(function (Request $request) use ($before, $path): bool {
+        $cutoff = (int) ($request->header('X-Orbit-Admission-Deadline-Ms')[0] ?? 0);
+
+        return $cutoff > $before * 1000 && $cutoff <= (microtime(true) + 2.75) * 1000
+            && str_ends_with($request->url(), $path.'?name=query') && $request->body() === '{"name":"body"}';
+    });
+})->with(['/api/v1/conn/projects/901/instances', '/api/v1/conn/instances/12/destroy', '/api/v1/conn/environments/dev/renew']);
+
 it('forwards held-session acquisition without PHP reading the credentials', function (): void {
     config(['orbit.rust_families' => 'conn', 'orbit.rust_socket' => '/test/backend.sock']);
     Http::fake(fn () => Http::response(['data' => ['pairing_id' => 77]], 200, ['Cache-Control' => 'no-store']));

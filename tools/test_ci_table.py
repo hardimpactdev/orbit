@@ -96,11 +96,11 @@ ROOT = plan.ROOT
 
 # Unconditional infrastructure and policy: explicit exceptions so new jobs cannot evade the table.
 NON_CHECKS = {'ci-policy', 'changes', 'gateway-release', 'required', 'cli-release', 'proof-run', 'proof-eligibility', 'delivery', 'main-required',
-              'main-release-inputs', 'gateway-test-caches', 'web-test-caches', 'agent-test-caches'}
+              'main-release-inputs', 'gateway-test-caches', 'web-test-caches', 'agent-test-caches', 'agent-release-cache'}
 OTHER_DEPENDENCIES = {'required', 'cli-release', 'proof-run', 'delivery', 'main-required', 'main-release-inputs', 'gateway-test-caches', 'web-test-caches',
-                      'agent-test-caches'}
+                      'agent-test-caches', 'agent-release-cache'}
 # Jobs that gate nothing and may pass the 4 minutes of a check: nobody waits for them.
-UNGATED_LIMITS = {'proof-run': 275, 'agent-test-caches': 5}
+UNGATED_LIMITS = {'proof-run': 275, 'agent-test-caches': 5, 'agent-release-cache': 30}
 PROOF_GATE_TIMEOUT = "${{ vars.ORBIT_PROOF_ENABLED == 'true' && github.event_name == 'pull_request' && needs.changes.outputs.proof_run == 'true' && 275 || 2 }}"
 RUST_GATEWAY_JOBS = {
     'rust-gateway', 'rust-gateway/fmt', 'rust-gateway/clippy', 'rust-gateway/archive',
@@ -132,7 +132,7 @@ def budget_errors(workflows, checks, fixture_budget):
                 if job.get('if') == FIXTURES_CONDITION and workflows['ci.yml']['jobs']['swamp'].get('with', {}).get('changed-only') is True:
                     continue
                 reject(label, 'full fixtures must be unreachable from CI on a pull request')
-            key = {'cli/build': 'cli', 'swamp/shape': 'swamp-shape', 'swamp/lint': 'swamp-shape',
+            key = {'agent-release': 'agent', 'cli/build': 'cli', 'swamp/shape': 'swamp-shape', 'swamp/lint': 'swamp-shape',
                    'swamp/validate': 'swamp-validate', 'swamp/tests': 'swamp-tests'}.get(label, name)
             if label in RUST_GATEWAY_JOBS:
                 key = 'rust-gateway'
@@ -176,7 +176,7 @@ def budget_errors(workflows, checks, fixture_budget):
             elif type(limit) is not int:
                 reject(label, 'timeout-minutes must be an integer')
             else:
-                cap = 30 if label in RUST_GATEWAY_JOBS else 5 if label == 'docs' else 4
+                cap = 30 if label in RUST_GATEWAY_JOBS or label == 'agent-release' else 5 if label == 'docs' else 4
                 if label not in UNGATED_LIMITS and limit > cap:
                     reject(label, f'timeout-minutes exceeds {cap} minutes')
                 if expected is not None and limit != expected:

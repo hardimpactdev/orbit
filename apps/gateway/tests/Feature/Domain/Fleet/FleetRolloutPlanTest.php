@@ -10,6 +10,7 @@ use App\Actions\Tools\ManageToolPolicyAction;
 use App\Actions\Tools\StartToolOperationAction;
 use App\Data\Fleet\DesiredCliReleaseData;
 use App\Domain\ConnServer\ConnServerRollout;
+use App\Domain\Engine\EngineRun;
 use App\Domain\Fleet\CliReleaseCatalog;
 use App\Domain\Fleet\CliReleaseUnavailableReason;
 use App\Domain\Fleet\DesiredFleetState;
@@ -47,6 +48,7 @@ use App\Domain\Shared\ResourceOperationException;
 use App\Domain\SourceControl\GitRepositoryIdentity;
 use App\Infrastructure\AgentCommands\AgentDelivery;
 use App\Infrastructure\AgentView\AgentReportedVersions;
+use App\Infrastructure\Engine\RustReceiptSettlement;
 use App\Infrastructure\Fleet\StaticCliRelease;
 use App\Infrastructure\GatewayReleases\GatewayReleaseLock;
 use App\Jobs\Fleet\AdmitFleetRollout;
@@ -1203,12 +1205,12 @@ it('projects an ordered CLI receipt result and settles its publication lease', f
             'cli_version' => null, 'agent_version' => null, 'error_code' => null],
     ];
     $now = now()->getTimestampMs();
-    $store->change($operation, ['status' => OperationStatus::Running, 'state' => ['swamp_run_id' => \App\Domain\Engine\EngineRun::runIdOf($operation->id), 'engine' => [
+    $store->change($operation, ['status' => OperationStatus::Running, 'state' => ['swamp_run_id' => EngineRun::runIdOf($operation->id), 'engine' => [
         'owner' => 'rust', 'started_ms' => $now - 1000, 'finished_ms' => $now, 'cli_nodes' => $rows,
         'receipt_plan' => ['kind' => 'fleet.cli_converge'],
         'receipt_outcome' => ['status' => 'failed', 'timed_out' => false, 'failed_step' => $first.'-profile'],
     ]]]);
-    app(\App\Infrastructure\Engine\RustReceiptSettlement::class)->apply($operation->id);
+    app(RustReceiptSettlement::class)->apply($operation->id);
 
     $operation->refresh();
     expect($operation->status)->toBe(OperationStatus::Failed)

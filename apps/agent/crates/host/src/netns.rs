@@ -130,9 +130,7 @@ pub fn netns_ensure(system: &impl System, input: &serde_json::Value) -> Result<N
 
     // Writers synchronize on the protected parent without leaving a lock file behind.
     let parent_fd = protected_parent(system, parent, uid)?;
-    parent_fd
-        .try_lock()
-        .map_err(|_| Failure::new("netns.busy", "namespace parent is locked"))?;
+    let _lock = ParentLock::acquire(&parent_fd)?;
 
     let existing = match directory(slot) {
         Ok(directory) => Some(directory),
@@ -198,6 +196,24 @@ pub fn netns_ensure(system: &impl System, input: &serde_json::Value) -> Result<N
             parent_fd.sync_all().map_err(|_| failed())?;
             Ok(Namespace::Absent)
         }
+    }
+}
+
+struct ParentLock<'a>(&'a File);
+
+impl<'a> ParentLock<'a> {
+    fn acquire(parent: &'a File) -> Result<Self, Failure> {
+        parent
+            .try_lock()
+            .map_err(|_| Failure::new("netns.busy", "namespace parent is locked"))?;
+        Ok(Self(parent))
+    }
+}
+
+impl Drop for ParentLock<'_> {
+    fn drop(&mut self) {
+        // A concurrent fork can keep this open file description alive after our close.
+        let _ = self.0.unlock();
     }
 }
 
@@ -350,4 +366,28 @@ fn conflict() -> Failure {
 
 fn failed() -> Failure {
     Failure::new("netns.ensure_failed", "cannot converge the namespace pin")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn releases_the_parent_lock_while_an_inherited_descriptor_is_open() {
+        let path = tempfile::tempdir().expect("private parent");
+        let contender = directory(path.path()).expect("independent descriptor");
+        let _inherited = {
+            let parent = directory(path.path()).expect("namespace parent");
+            let _lock = ParentLock::acquire(&parent).expect("parent lock");
+            assert!(matches!(
+                contender.try_lock(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
+            // A duplicate refers to the same open file description as a forked child's descriptor.
+            parent.try_clone().expect("duplicate descriptor")
+        };
+        contender
+            .try_lock()
+            .expect("the next namespace order can take the lock");
+    }
 }

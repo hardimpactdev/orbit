@@ -96,10 +96,32 @@ struct Operation {
 }
 
 #[derive(Clone, Copy)]
-enum Wake {
+pub(super) enum Wake {
     Engine,
     Native,
     RoutePromotion,
+}
+
+async fn load_operation(
+    tx: &mut AnyTransaction<'_>,
+    id: i64,
+) -> laravel::Result<Option<Operation>> {
+    tx
+        .query("select kind, target_type, target_id, node_id, operation_version, parent_operation_id,
+            triggered_by, input, state, status, attempts, started_at, cancel_requested_at, error_code, executor_result
+            from operations where id = ?")
+        .bind(id).select_one_as::<Operation>().await
+}
+
+pub(super) async fn predecessor(
+    tx: &mut AnyTransaction<'_>,
+    id: i64,
+    request_id: &str,
+) -> laravel::Result<Result<Option<Wake>, Answer>> {
+    let Some(row) = load_operation(tx, id).await? else {
+        return Ok(Ok(None));
+    };
+    transition(tx, id, &row, &SharedInstanceCancellation { request_id }).await
 }
 
 pub(super) async fn cancel(
@@ -176,12 +198,7 @@ async fn admit(
 
     let mut tx = gateway_db()?.begin().await?;
     crate::engine::claim(&mut tx, id).await?;
-    let Some(row) = tx
-        .query("select kind, target_type, target_id, node_id, operation_version, parent_operation_id,
-            triggered_by, input, state, status, attempts, started_at, cancel_requested_at, error_code, executor_result
-            from operations where id = ?")
-        .bind(id).select_one_as::<Operation>().await?
-    else {
+    let Some(row) = load_operation(&mut tx, id).await? else {
         return Ok(super::missing());
     };
     *subject = Some((id, row.node_id));
@@ -316,10 +333,15 @@ async fn transition(
     let now = crate::engine::now();
     if never_ran {
         if row.target_type == "instance" {
-            return Ok(instances
-                .settle_unstarted(tx, id)
-                .await?
-                .map(|()| Some(Wake::RoutePromotion)));
+            if let Err(answer) = instances.settle_unstarted(tx, id).await? {
+                return Ok(Err(answer));
+            }
+            tx.query("delete from rust_firewall_starts where operation_id=?")
+                .bind(id)
+                .statement()
+                .await?;
+            crate::firewall_notices::operation(tx, id, false, true).await?;
+            return Ok(Ok(Some(Wake::RoutePromotion)));
         }
         finish_unstarted(tx, id, &now, None).await?;
         return Ok(Ok(None));
@@ -328,6 +350,7 @@ async fn transition(
     if !terminal && !provider_done && row.cancel_requested_at.is_none() {
         tx.query("update operations set cancel_requested_at = ?, sequence = sequence + 1, updated_at = ? where id = ?")
             .bind(&now).bind(&now).bind(id).statement().await?;
+        crate::firewall_notices::operation(tx, id, false, true).await?;
     }
     if !terminal && engine {
         return Ok(Ok(Some(Wake::Engine)));
@@ -381,7 +404,7 @@ async fn finish_unstarted(
     Ok(())
 }
 
-async fn publish_wake(id: i64, kind: Wake) {
+pub(super) async fn publish_wake(id: i64, kind: Wake) {
     let subject = match kind {
         Wake::Engine => subjects::ENGINE_DEADLINE,
         Wake::Native | Wake::RoutePromotion => subjects::ENGINE_START,
@@ -451,6 +474,7 @@ mod tests {
             db.query("create table operations (id integer primary key, status text, cancel_requested_at text,
                 finished_at text, error_code text, current_step text, failed_step text,
                 lock_key text, result text, sequence integer, updated_at text)").statement().await?;
+            db.query("create table rust_firewall_starts (operation_id integer)").statement().await?;
             db.query("create table instance_projection (operation_id integer)").statement().await?;
             db.query("insert into operations (id, status, sequence) values (7,'queued',1)").statement().await?;
             let row = Operation {

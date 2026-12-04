@@ -49,10 +49,10 @@ final readonly class OperationBroadcaster
 
     public static function stagesProgressInTransaction(Operation $operation): bool
     {
-        return self::usesWakeOutbox($operation) || self::usesRustOutbox($operation);
+        return self::usesWakeOutbox($operation) || self::usesRustRecordOutbox($operation);
     }
 
-    private static function usesRustOutbox(Operation $operation): bool
+    private static function usesRustRecordOutbox(Operation $operation): bool
     {
         // A native Swamp or Rust-engine run admitted by Rust shares the admission publisher through settlement.
         if (in_array($operation->kind, [
@@ -79,7 +79,7 @@ final readonly class OperationBroadcaster
 
             return;
         }
-        if (self::usesRustOutbox($operation)) {
+        if (self::usesRustRecordOutbox($operation)) {
             RustRecordOutbox::stage($type, $channel, array_values($notice));
 
             return;

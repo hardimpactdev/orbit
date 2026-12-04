@@ -94,7 +94,7 @@ Agent 0.51.0 adds incus, git and discard inputs and removes the old Process and 
 
 Agent `0.52.0` adds `content` to `file.read`: a byte range of the file (1 to 32768 bytes) with the whole file's `sha256` and `size`. The agent reports `file.read_content` with the host family, so family gates are unchanged.
 
-Agent `0.53.0` gives `ufw.ensure_rule` a full tuple owned by its exact comment (feature `ufw.ensure_rule_tuple`) and a receipt fence (feature `ufw.ensure_rule_fenced`), and adds the read-only `ufw.rule.list`. Both are in the known firewall family, so family gates are unchanged.
+Agent `0.16.0` introduces `ufw.ensure_rule` in the [firewall family](/reference/executor#the-firewall-family). Agent `0.53.0` adds the read-only `ufw.rule.list` action and extends `ufw.ensure_rule` with a full tuple owned by its exact comment (feature `ufw.ensure_rule_tuple`) and a receipt fence (feature `ufw.ensure_rule_fenced`).
 
 Agent `0.54.0` gives `git.history.read`'s `reachable` query `not_remotes` (feature `git.history.reachable_not_remotes`), `skip` paging with `next_skip` (feature `git.history.reachable_skip`), and `tips_refs` with blob lists for `tips` and `not` (feature `git.history.reachable_sets`). All are in the known git family, so family gates are unchanged.
 
@@ -360,7 +360,7 @@ The systemd unit runs as `root` with `NoNewPrivileges=yes`, `ProtectSystem=stric
 
 Run the Rust workspace checks (`cargo test`, `cargo clippy`) as a normal user; see [Bun and Rust projects](/reference/bun-and-rust-projects#node-agent).
 
-GitHub Actions builds the test profile without debug information to leave room for tests, Clippy, and cache saving in the four-minute agent job. Debug assertions, local builds, and release profiles stay unchanged.
+Pull requests and merge queue runs that select the agent checks also build the static Linux agent and executor with the release workflow’s `scripts/build-delivery` command. The four-minute lint and test jobs run in parallel with this delivery build. CI omits debug information from the test profile and keeps debug assertions enabled.
 
 ## Releases
 

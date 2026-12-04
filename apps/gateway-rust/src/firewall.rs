@@ -575,15 +575,14 @@ pub fn normalize_source(source: &str) -> Result<String, ()> {
     let Some(prefix) = prefix else {
         return Ok(address.to_string());
     };
-    let canonical = prefix == "0"
-        || (prefix.len() <= 3
-            && prefix.as_bytes()[0] != b'0'
-            && prefix.bytes().all(|b| b.is_ascii_digit()));
-    let bits: u32 = if canonical && !prefix.is_empty() {
-        prefix.parse().map_err(|_| ())?
-    } else {
+    if prefix.is_empty()
+        || prefix.len() > 3
+        || (prefix.len() > 1 && prefix.starts_with('0'))
+        || !prefix.bytes().all(|b| b.is_ascii_digit())
+    {
         return Err(());
-    };
+    }
+    let bits: u32 = prefix.parse().map_err(|_| ())?;
     if bits > width {
         return Err(());
     }
@@ -678,6 +677,17 @@ pub fn now() -> String {
         .to_string()
 }
 
+/// Reserve SQLite's writer before reading role and rule state. A deferred read
+/// snapshot cannot be promoted if a separate Gateway process commits meanwhile.
+pub(super) async fn admission_transaction() -> laravel::Result<laravel::db::AnyTransaction<'static>>
+{
+    let mut tx = gateway_db()?.begin().await?;
+    tx.query("update operations set sequence = sequence where 0")
+        .statement()
+        .await?;
+    Ok(tx)
+}
+
 /// StoreFirewallRuleAction::execute for allow and deny, in one transaction under the process's writer: the Linux check, deny's protected-port refusal,
 /// allow's protected-access skip, the rule identity, the rule saved as `provisioning`, the Operation with its bound run and step.
 pub async fn store_rule(
@@ -693,8 +703,7 @@ pub async fn store_rule(
     // The route is a Node read outside the transaction (EngineKinds::routes); the run is recorded only on the engine path.
     let routed = node.platform != "linux" || engine::routed(node.id, kind.name()).await?;
     let _writer = WRITER.lock().await;
-    let db = gateway_db()?;
-    let mut tx = db.begin().await?;
+    let mut tx = admission_transaction().await?;
     if node.platform != "linux" {
         tx.rollback().await?;
         return Ok((
@@ -999,6 +1008,53 @@ pub async fn operation_data(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn admission_reserves_the_writer_before_reading_firewall_state() -> laravel::Result<()> {
+        use laravel::db::sqlx::{self, Connection, sqlite::SqliteConnection};
+
+        let file = tempfile::NamedTempFile::new()?;
+        let url = format!("sqlite://{}", file.path().display());
+        let mut other = SqliteConnection::connect(&url).await?;
+        sqlx::query("pragma journal_mode=wal")
+            .execute(&mut other)
+            .await?;
+        sqlx::query("pragma busy_timeout=0")
+            .execute(&mut other)
+            .await?;
+        sqlx::query("create table operations (sequence integer)")
+            .execute(&mut other)
+            .await?;
+        let app = laravel::Application::configure()
+            .replace_env(laravel::config::Env::default())
+            .with_config(move |config, _| {
+                config.database.add_connection(
+                    "gateway",
+                    laravel::config::database::ConnectionConfig::new(url),
+                );
+            })
+            .create();
+        app.scope(async || {
+            let tx = admission_transaction().await?;
+            let concurrent = sqlx::query("insert into operations values (1)")
+                .execute(&mut other)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                concurrent
+                    .as_database_error()
+                    .and_then(|e| e.code())
+                    .as_deref(),
+                Some("5")
+            );
+            tx.rollback().await?;
+            sqlx::query("insert into operations values (1)")
+                .execute(&mut other)
+                .await?;
+            Ok(())
+        })
+        .await
+    }
+
     #[test]
     fn ports_and_sources_normalize_as_php() {
         assert_eq!(normalize_port("08000:08100"), Ok("8000:8100".into()));
@@ -1009,17 +1065,6 @@ mod tests {
                 && normalize_port("10:9").is_err()
                 && normalize_port("1:").is_err()
         );
-        assert_eq!(normalize_source("192.0.2.99/24"), Ok("192.0.2.0/24".into()));
-        assert_eq!(
-            normalize_source("2001:0db8::1/128"),
-            Ok("2001:db8::1".into())
-        );
-        assert_eq!(normalize_source("10.0.0.1"), Ok("10.0.0.1".into()));
-        assert!(
-            normalize_source("10.0.0.1/33").is_err()
-                && normalize_source("10.0.0.1/08").is_err()
-                && normalize_source(" any").is_err()
-        );
         assert!(
             source_contains("any", "10.0.0.1")
                 && !source_contains("10.0.0.0/8", "any")
@@ -1028,6 +1073,34 @@ mod tests {
         assert!(within("22", "22") && within("100:200", "1:65535") && !within("21:22", "22"));
         assert_eq!(comment(Some("  web \"x\"  ")), "orbit web x");
         assert_eq!(comment(None), "orbit");
+    }
+
+    #[test]
+    fn source_prefixes_match_php() {
+        for (source, expected) in [
+            ("10.0.0.1/", None),
+            ("10.0.0.1/+8", None),
+            ("10.0.0.1/-8", None),
+            ("10.0.0.1/08", None),
+            ("10.0.0.1/33", None),
+            ("::1/129", None),
+            ("::1/0128", None),
+            (" any", None),
+            ("any", Some("any")),
+            ("10.0.0.1", Some("10.0.0.1")),
+            ("10.0.0.1/0", Some("0.0.0.0/0")),
+            ("10.0.0.1/32", Some("10.0.0.1")),
+            ("192.0.2.99/24", Some("192.0.2.0/24")),
+            ("::1/0", Some("::/0")),
+            ("2001:0db8::1/64", Some("2001:db8::/64")),
+            ("2001:0db8::1/128", Some("2001:db8::1")),
+        ] {
+            assert_eq!(
+                normalize_source(source),
+                expected.map(str::to_owned).ok_or(()),
+                "{source}"
+            );
+        }
     }
 
     #[test]

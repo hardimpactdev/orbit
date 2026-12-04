@@ -299,6 +299,13 @@ pub(crate) fn check_signer(expected: &str) -> laravel::Result<()> {
     Ok(())
 }
 
+pub(crate) fn seal_recipient() -> laravel::Result<String> {
+    use base64::Engine as _;
+    let key = signing_key()?;
+    let x25519 = key.verifying_key().to_montgomery();
+    Ok(base64::engine::general_purpose::STANDARD.encode(x25519.as_bytes()))
+}
+
 pub(crate) fn node_id(node: i64) -> laravel::Result<NodeId> {
     node.to_string().parse().map_err(fail)
 }
@@ -1133,7 +1140,28 @@ fn rule_input(input: &Value) -> laravel::Result<Value> {
         .as_str()
         .ok_or_else(|| fail("firewall intent incomplete"))?;
     fields.insert("ensure".into(), json!(ensure));
-    fields.insert("retain".into(), json!(rule["retain"] == json!(true)));
+    let retain = &rule["retain"];
+    let retain = if retain.is_object() {
+        let tcp = retain["tcp"].as_bool().unwrap_or(false);
+        let udp = retain["udp"].as_bool().unwrap_or(false);
+        // The executor's existing order can target just the unowned protocol.
+        match (rule["protocol"].as_str(), tcp, udp) {
+            (Some("any"), true, false) => {
+                fields.insert("protocol".into(), json!("udp"));
+                false
+            }
+            (Some("any"), false, true) => {
+                fields.insert("protocol".into(), json!("tcp"));
+                false
+            }
+            (Some("tcp"), _, _) => tcp,
+            (Some("udp"), _, _) => udp,
+            _ => tcp && udp,
+        }
+    } else {
+        retain.as_bool().unwrap_or(false)
+    };
+    fields.insert("retain".into(), json!(retain));
     Ok(Value::Object(fields))
 }
 
@@ -2052,6 +2080,27 @@ mod tests {
     use laravel::config::database::{ConnectionConfig, Database};
     use laravel::db::DatabaseManager;
     use serde_json::json;
+
+    #[test]
+    fn firewall_remove_orders_target_the_unowned_protocols() {
+        for (tcp, udp, protocol, retain) in [
+            (true, false, "udp", false),
+            (false, true, "tcp", false),
+            (true, true, "any", true),
+            (false, false, "any", false),
+        ] {
+            let input = json!({"firewall": {"ensure": "absent", "rule": {
+                "action": "allow", "port": "443", "protocol": "any", "source": "any",
+                "comment": "orbit", "retain": {"tcp": tcp, "udp": udp}
+            }}});
+            let order = super::rule_input(&input).expect("valid firewall input");
+            assert_eq!(
+                order,
+                json!({"action": "allow", "port": "443", "protocol": protocol,
+                "source": "any", "comment": "orbit", "ensure": "absent", "retain": retain})
+            );
+        }
+    }
 
     #[test]
     fn only_a_marked_core_operation_bound_to_its_own_run_can_advance() {

@@ -265,7 +265,7 @@ pub struct CertificateNode<'a> {
     pub agent_sha256: &'a str,
 }
 
-#[derive(Eq, PartialEq, Serialize)]
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
 pub struct RouteCertificateScope {
     pub node_id: i64,
     pub user: String,
@@ -273,7 +273,7 @@ pub struct RouteCertificateScope {
     pub agent_sha256: String,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 pub struct RouteLeaf {
     #[serde(flatten)]
     pub placement: RouteCertificateScope,
