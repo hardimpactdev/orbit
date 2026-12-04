@@ -12,6 +12,7 @@ use App\Domain\Nodes\ManagedNodeEligibility;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationVersions;
+use App\Domain\Operations\RustGatewayRouting;
 use App\Domain\Settings\SettingRepository;
 use App\Domain\Settings\SettingScope;
 use App\Domain\Settings\SettingScopeType;
@@ -35,7 +36,10 @@ final readonly class AdmitMetricsCredentialResetAction
         if (($existing = app(OperationIdempotency::class)->replay($kind)) !== null) {
             return $existing;
         }
-        $rust = request()->routeIs('metrics:credentials:reset') && app(RustEngineWorker::class)->supportsLocalPlan($kind);
+        $rust = request()->routeIs('metrics:credentials:reset')
+            && in_array('metrics', RustGatewayRouting::enabledFamilies(), true)
+            && ! RustGatewayRouting::excludes($kind)
+            && app(RustEngineWorker::class)->supportsLocalPlan($kind);
 
         return DB::transaction(function () use ($kind, $rust): Operation {
             if (($existing = app(OperationIdempotency::class)->replay($kind)) !== null) {

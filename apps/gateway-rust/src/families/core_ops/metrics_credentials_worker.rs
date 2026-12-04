@@ -103,10 +103,6 @@ pub(super) async fn advance(id: i64, deadline_event: bool) -> laravel::Result<()
         return Ok(());
     }
     let fingerprint = input["pending_fingerprint"].as_str().ok_or_else(invalid)?;
-    let source: IpAddr = state["engine"]["source"]
-        .as_str()
-        .and_then(|value| value.parse().ok())
-        .ok_or_else(invalid)?;
     let target: IpAddr = input["address"]
         .as_str()
         .and_then(|value| value.parse().ok())
@@ -134,7 +130,6 @@ pub(super) async fn advance(id: i64, deadline_event: bool) -> laravel::Result<()
         && hex::encode(Sha256::digest(pending.as_bytes())) == fingerprint
     {
         let mut grafana = GatewayGrafana {
-            source,
             target: SocketAddr::new(target, 3000),
             active,
             pending,

@@ -284,7 +284,9 @@ it('blocks generic Metrics role mutations during credential reset', function (st
     Bus::assertNotDispatched(StartAdmittedSwampRun::class);
 })->with(['add', 'converge', 'remove', 'relocate']);
 
-it('persists credential reset ownership only for the matching worker store', function (bool $matching): void {
+it('persists Rust credential reset ownership only for the selected family and matching worker store', function (string $families, bool $matching): void {
+    config(['orbit.rust_families' => $families, 'orbit.rust_socket' => '']);
+    $rust = $families === 'metrics' && $matching;
     $this->target->roles()->create(['role' => RoleName::Metrics, 'status' => 'active']);
     $scope = new SettingScope(SettingScopeType::Node, $this->target->id);
     $settings = app(SettingRepository::class);
@@ -299,21 +301,26 @@ it('persists credential reset ownership only for the matching worker store', fun
 
         return Http::response($worker);
     }]);
-    $this->mock(MachineBus::class)->shouldReceive('publishStart')->times($matching ? 1 : 0);
+    $this->mock(MachineBus::class)->shouldReceive('publishStart')->times($rust ? 1 : 0);
     $id = $this->call('POST', '/api/v1/metrics/credentials/reset', server: ['CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => 'application/json'], content: '{}')
         ->assertAccepted()->json('data.id');
     $operation = Operation::query()->findOrFail($id);
     $pending = $settings->get($scope, NativeMetricsCredentialManager::PendingPasswordKey);
 
-    expect(RustLocalOperation::owns($operation))->toBe($matching)
+    expect(RustLocalOperation::owns($operation))->toBe($rust)
         ->and($operation->lock_key)->toBe(MetricsMutationFence::LockKey)
         ->and($operation->input['pending_fingerprint'])->toBe(hash('sha256', $pending))
-        ->and($operation->state['engine']['source'] ?? null)->toBe($matching ? $this->gateway->wireguard_ip : null)
-        ->and($operation->state['swamp_start']['workflow'] ?? null)->toBe($matching ? null : 'operation-metrics-credentials-reset');
+        ->and($operation->state['engine']['source'] ?? null)->toBe($rust ? $this->gateway->wireguard_ip : null)
+        ->and($operation->state['swamp_start']['workflow'] ?? null)->toBe($rust ? null : 'operation-metrics-credentials-reset');
     $this->assertDatabaseCount('operation_engine_steps', 0);
-    if ($matching) {
+    if ($rust) {
         Bus::assertNotDispatched(StartAdmittedSwampRun::class);
     } else {
         Bus::assertDispatched(StartAdmittedSwampRun::class, fn ($job): bool => $job->operationId === $id);
     }
-})->with(['matching worker store' => true, 'different worker store' => false]);
+    Http::assertSentCount($families === 'metrics' ? 1 : 0);
+})->with([
+    'selected family and matching worker store' => ['metrics', true],
+    'selected family and different worker store' => ['metrics', false],
+    'all families off and matching worker store' => ['', true],
+]);

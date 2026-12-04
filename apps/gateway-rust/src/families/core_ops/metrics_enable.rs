@@ -253,7 +253,6 @@ async fn prepare_site(
         return Err(invalid());
     }
     let mut grafana = GatewayGrafana {
-        source: publication.address,
         target: SocketAddr::new(publication.address, 3000),
         active: secret,
         pending: secret,
