@@ -731,6 +731,48 @@ class RegistryFastSelectionTest(unittest.TestCase):
         self.assertEqual(process.returncode, 0, process.stderr)
         self.assertFalse(json.loads(process.stdout)['proof_run'])
 
+    def selected_commands(self, process):
+        self.assertEqual(process.returncode, 0, process.stderr)
+        result = json.loads(process.stdout)
+        return {entry['command'] for entry in result['proof_cases'] if entry['only'] is None or entry['only']}
+
+    def test_proof_refuses_an_earlier_cases_file_with_a_duplicate_key(self):
+        # Symfony YAML refuses a duplicate key, so the Gateway cannot check the earlier name against this file.
+        file = 'swamp/proof/demo/a-b.cases.yaml'
+        fixture = json.loads((Path(loader.path).resolve().parents[1] / 'tools/fixtures/proof-case-selection.json').read_text())['tests'][0]
+        duplicate = 'command: demo:other\n' + fixture['after'].replace('demo:run', 'demo:a-b')
+        self.assertIn('\ncommand: demo:a-b', duplicate)
+        target, _, _ = self.proof_commits(
+            ('** skip\napps/gateway/** demo:a-b\n', {'apps/gateway/demo.py': 'pass\n', file: duplicate}),
+            ('** skip\napps/gateway/** demo:a:b\n', {file: 'command: demo:a:b\ncases: []\n'}),
+            cases={file: 'demo:a-b'})
+        process = self.plan_process(target)
+        self.assertNotEqual(process.returncode, 0, process.stdout)
+        self.assertIn('proof.selection_invalid', process.stderr)
+
+    def test_proof_discards_an_earlier_selection_list_the_gateway_refuses(self):
+        # The Gateway refuses a glob that starts with `/`, so it discards that commit's list and runs the head's proof.
+        file = 'swamp/proof/demo/a-b.cases.yaml'
+        fixture = json.loads((Path(loader.path).resolve().parents[1] / 'tools/fixtures/proof-case-selection.json').read_text())['tests'][0]
+        target, _, _ = self.proof_commits(
+            ('** skip\n/apps/** skip\napps/gateway/** demo:a-b\n',
+             {'apps/gateway/demo.py': 'pass\n', file: fixture['after'].replace('demo:run', 'demo:other')}),
+            ('** skip\napps/gateway/** demo:a-b\n', {file: fixture['after'].replace('demo:run', 'demo:a-b')}),
+            cases={file: 'demo:a-b'})
+        self.assertEqual(self.selected_commands(self.plan_process(target)), {'demo:a-b'})
+
+    def test_proof_checks_a_truncated_earlier_commit_only_over_the_files_github_lists(self):
+        # The code sorts after the 300 docs, so GitHub never lists it and the Gateway cannot check its mapping; the truncated
+        # commit still selects every case (file_list_incomplete).
+        file = 'swamp/proof/demo/a-b.cases.yaml'
+        fixture = json.loads((Path(loader.path).resolve().parents[1] / 'tools/fixtures/proof-case-selection.json').read_text())['tests'][0]
+        added = {f'docs/bulk-{index}.md': '' for index in range(300)}
+        target, _, _ = self.proof_commits(
+            ('** skip\nswamp/zzz/** demo:a-b\n', {**added, 'swamp/zzz/code.py': 'pass\n', file: fixture['after'].replace('demo:run', 'demo:other')}),
+            ('** skip\nswamp/zzz/** demo:a-b\n', {**{path: None for path in added}, file: fixture['after'].replace('demo:run', 'demo:a-b')}),
+            cases={file: 'demo:a-b', 'swamp/proof/demo/run.cases.yaml': 'demo:run'})
+        self.assertEqual(self.selected_commands(self.plan_process(target)), {'demo:a-b', 'demo:run'})
+
     def test_merge_base_excludes_main_only_fast_check_and_shared_rule_edits(self):
         self.git('checkout', '-qb', 'topic')
         topic = self.commit(self.initial.replace('cost = 40', 'cost = 45'))
