@@ -637,23 +637,24 @@ it('refuses multipart at the relay even after PHP consumes the bytes', function 
         ->and($activity->properties['input'])->toBe([])->and(Operation::query()->exists())->toBeFalse();
 })->with(['', "--example\r\nmalformed"]);
 
-it('records a single failed Activity before rejecting a Rust request above the PHP size limit', function (array $server, string $body, array $files): void {
+it('records a single failed Activity before rejecting a Rust request above the PHP size limit', function (array $server, string $body, array $files, string $code): void {
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
     Http::fake();
     $this->call('POST', $this->allow, files: $files, server: $server, content: $body)
-        ->assertStatus(413)->assertJsonPath('error.code', 'gateway.unhandled');
+        ->assertStatus(413)->assertJsonPath('error.code', $code);
     Http::assertNothingSent();
     $activity = Activity::query()->sole();
     expect($activity->command)->toBe('firewall:allow')->and($activity->status)->toBe('failed')
-        ->and($activity->error_code)->toBe('gateway.unhandled')->and($activity->properties['input'])->toBe([])
+        ->and($activity->error_code)->toBe($code)->and($activity->properties['input'])->toBe([])
         ->and(Operation::query()->exists())->toBeFalse();
 })->with(function (): Generator {
     $oversize = ini_parse_quantity((string) ini_get('post_max_size')) + 1;
-    yield 'declared length' => [['CONTENT_TYPE' => 'application/json', 'CONTENT_LENGTH' => (string) $oversize], '', []];
-    yield 'raw body' => [['CONTENT_TYPE' => 'application/json'], str_repeat(' ', $oversize), []];
+    yield 'declared length' => [['CONTENT_TYPE' => 'application/json', 'CONTENT_LENGTH' => (string) $oversize], '', [], 'http.413'];
+    yield 'raw body' => [['CONTENT_TYPE' => 'application/json'], str_repeat(' ', $oversize), [], 'gateway.unhandled'];
     yield 'consumed multipart POST without a length' => [
         ['CONTENT_TYPE' => 'multipart/form-data; boundary=example'], '',
         ['attachments' => [new UploadedFile('', 'upload.bin', error: UPLOAD_ERR_INI_SIZE)]],
+        'gateway.unhandled',
     ];
 });
 

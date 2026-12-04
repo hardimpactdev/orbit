@@ -411,7 +411,7 @@ final readonly class ProofRunIntent
                 $changes = $this->source->changes($commit);
             } else {
                 $range = $this->source->range($base, $commit);
-                $history = $range === null ? null : $this->source->history($base, $commit);
+                $history = $range === null ? null : $this->source->history($base, $commit, $range->changes->complete ? $range->changes->paths() : []);
                 if ($range === null || $history === null || ! in_array($range->status, [GitHubComparisonStatus::Ahead, GitHubComparisonStatus::Identical], true)
                     || $range->changes->mergeBase !== $base) {
                     throw new ResourceOperationException('proof.base_not_ancestor', 'The proof base must be an ancestor of the tested commit.', 409);
@@ -420,12 +420,9 @@ final readonly class ProofRunIntent
                 // Each PR commit keeps what its own rules selected for a change the head still holds. Merges, such as target syncs, add nothing.
                 $commits = [];
                 foreach ($history as $sha => $commitChanges) {
-                    if (! $commitChanges->complete) {
-                        $changes = new ProofChangedFiles($changes->mergeBase, $changes->files, false);
-                    }
-                    $commits[] = ['list' => $this->source->file($sha, ProofSelectionList::Path), 'paths' => $commitChanges->paths()];
+                    $commits[] = ['list' => $this->source->file($sha, ProofSelectionList::Path), 'paths' => $commitChanges->paths(), 'readSpec' => $this->specAt($sha)];
                 }
-                $earlier = ProofSelection::earlier($commits, $range->changes->paths());
+                $earlier = ProofSelection::earlier($commits, $changes->paths());
             }
             $list = $this->source->file($commit, ProofSelectionList::Path);
             $casesFiles = ProofSelection::casesFiles($this->source->proofPaths($commit));
@@ -441,7 +438,8 @@ final readonly class ProofRunIntent
                     $rule = $rules?->match($path);
 
                     return $path !== $candidate['file'] && $path !== ProofSelection::BatchesFile && $rule?->kind === ProofRuleKind::Commands && in_array($candidate['command'], $rule->commands, true);
-                }) || array_any($earlier['commands'][$candidate['command']] ?? [], static fn (string $path): bool => $path !== $candidate['file'] && $path !== ProofSelection::BatchesFile);
+                }) || array_any($earlier === null ? [] : array_merge(...array_values(array_filter($earlier['commands'], static fn (string $command): bool => ProofSelection::fileOf($command) === $candidate['file'], ARRAY_FILTER_USE_KEY))),
+                    static fn (string $path): bool => $path !== $candidate['file'] && $path !== ProofSelection::BatchesFile);
                 // The runner also decides code changes, including explicit execution-coverage gaps.
                 // Only an all-cases request or uncertain path inventory overrides its validated result.
                 $ids = $selection->everythingBecause !== null ? null : ProofCaseSelection::select($result, $changes->mergeBase, $commit, $candidate);
@@ -456,5 +454,21 @@ final readonly class ProofRunIntent
         } catch (GitHubApiException $exception) {
             throw ProofGitHubRefusal::from($exception, 'the cases cannot be selected');
         }
+    }
+
+    /**
+     * Reads a cases file at one commit, listing the commit's cases files only when a name needs checking.
+     *
+     * @return callable(string):?array<string,mixed> null when the commit has no such cases file
+     */
+    private function specAt(string $commit): callable
+    {
+        $files = null;
+
+        return function (string $file) use ($commit, &$files): ?array {
+            $files ??= ProofSelection::casesFiles($this->source->proofPaths($commit));
+
+            return in_array($file, $files, true) ? $this->plan->definition($commit, $file) : null;
+        };
     }
 }

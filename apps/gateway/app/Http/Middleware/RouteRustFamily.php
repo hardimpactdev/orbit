@@ -152,7 +152,7 @@ final readonly class RouteRustFamily
     public function passThrough(Request $request, string $family, string $socket): Response
     {
         $body = $request->getContent();
-        if (app(ValidateRequestBodySize::class)->exceedsLimit(strlen($body))) {
+        if (ValidateRequestBodySize::exceedsLimit(strlen($body))) {
             return self::payloadTooLarge($request);
         }
         foreach ($request->headers->all('Content-Type') as $type) {
@@ -173,7 +173,7 @@ final readonly class RouteRustFamily
         $request->attributes->set('orbit.public_passthrough', true);
         $headers = [
             'X-Orbit-Ingress-Peer' => $request->server->getString('REMOTE_ADDR'),
-            'X-Orbit-Ingress-Body-Limit' => (string) max(0, app(ValidateRequestBodySize::class)->limitBytes()),
+            'X-Orbit-Ingress-Body-Limit' => (string) max(0, ValidateRequestBodySize::limitBytes()),
         ];
         $route = $request->route();
         if ($route instanceof Route && ! in_array(RecordCommandActivity::class, $route->excludedMiddleware(), true)) {

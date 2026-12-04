@@ -50,14 +50,16 @@ class DocsImpactPolicyTest(unittest.TestCase):
                               + ('sys.exit(1)\n' if api_failure else 'print(Path("live.json").read_text())\n'))
                 gh.chmod(0o755)
                 command = root / 'bin/docs-impact'
-                command.write_text('#!/usr/bin/env python3\nimport json,sys\nfrom pathlib import Path\n'
+                command.write_text('#!/usr/bin/env python3\nimport json,os,sys\nfrom pathlib import Path\n'
+                                   'assert not {"GH_TOKEN", "GITHUB_TOKEN", "COMPOSER_AUTH"}.intersection(os.environ)\n'
                                    'Path("args.json").write_text(json.dumps(sys.argv[1:]))\n'
                                    f'sys.exit({code})\n')
                 command.chmod(0o755)
                 result = subprocess.run(['bash', '-e', '-c', step['run']], cwd=root,
-                                        env=os.environ | {'GITHUB_EVENT_PATH': str(root / 'event.json'),
-                                                          'RUNNER_TEMP': directory, 'GITHUB_OUTPUT': str(root / 'output'), 'GH_REPO': 'owner/repo', 'PR_NUMBER': '123',
-                                                          'PR_HEAD': 'checked-head', 'DOCS_IMPACT_BASE': 'b' * 40, 'PATH': str(root / 'bin') + os.pathsep + os.environ['PATH']},
+                                        env={'GH_TOKEN': 'fixture', 'GITHUB_TOKEN': 'fixture', 'COMPOSER_AUTH': '{}',
+                                             'GITHUB_EVENT_PATH': str(root / 'event.json'),
+                                             'RUNNER_TEMP': directory, 'GITHUB_OUTPUT': str(root / 'output'), 'GH_REPO': 'owner/repo', 'PR_NUMBER': '123',
+                                             'PR_HEAD': 'checked-head', 'DOCS_IMPACT_BASE': 'b' * 40, 'PATH': str(root / 'bin') + os.pathsep + os.environ['PATH']},
                                         capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, code, result.stderr)
                 self.assertEqual(json.loads((root / 'api-args.json').read_text()), ['api', 'repos/owner/repo/pulls/123'])
@@ -93,9 +95,9 @@ class DocsImpactPolicyTest(unittest.TestCase):
                                    'sys.exit(0 if body else 1)\n')
                 command.chmod(0o755)
                 result = subprocess.run(['bash', '-e', '-c', step['run']], cwd=root,
-                                        env=os.environ | {'RUNNER_TEMP': directory, 'GH_REPO': 'owner/repo', 'PR_NUMBER': '', 'PR_HEAD': '',
-                                                          'QUEUE_REF': ref, 'DOCS_IMPACT_BASE': 'b' * 40,
-                                                          'PATH': str(root / 'bin') + os.pathsep + os.environ['PATH']},
+                                        env={'RUNNER_TEMP': directory, 'GH_REPO': 'owner/repo', 'PR_NUMBER': '', 'PR_HEAD': '',
+                                             'QUEUE_REF': ref, 'DOCS_IMPACT_BASE': 'b' * 40,
+                                             'PATH': str(root / 'bin') + os.pathsep + os.environ['PATH']},
                                         capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, code, result.stderr)
                 self.assertEqual((root / 'api-args.json').exists(), reads)
@@ -119,9 +121,10 @@ class HandoffBodyTest(unittest.TestCase):
     def test_fresh_process_uses_only_its_checkout_branch_body_without_exported_environment(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            subprocess.run(['git', 'init', '-q', '-b', 'task/123'], cwd=root, check=True)
+            env = {'PATH': os.environ['PATH']}
+            subprocess.run(['git', 'init', '-q', '-b', 'task/123'], cwd=root, env=env, check=True)
             subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.test',
-                            'commit', '--allow-empty', '-qm', 'base'], cwd=root, check=True)
+                            'commit', '--allow-empty', '-qm', 'base'], cwd=root, env=env, check=True)
             common = root / '.git'
             body = common / 'orbit/proposed-pr-bodies/task/123.md'
             body.parent.mkdir(parents=True)
@@ -129,7 +132,6 @@ class HandoffBodyTest(unittest.TestCase):
             program = ('import json,runpy,sys; from pathlib import Path; '
                        'f=runpy.run_path(sys.argv[1])["docs_impact_command"]; '
                        'print(json.dumps(f(Path(sys.argv[2]), "HEAD", Path(sys.argv[3]))))')
-            env = {name: value for name, value in os.environ.items() if name != 'ORBIT_DOCS_PR_BODY_FILE'}
 
             def command():
                 return json.loads(subprocess.check_output(
@@ -141,10 +143,10 @@ class HandoffBodyTest(unittest.TestCase):
             env['ORBIT_DOCS_PR_BODY_FILE'] = '/explicit/proposed-body.md'
             self.assertEqual(command(), expected)  # PHP reads the explicit input; no implicit file overrides it.
             env.pop('ORBIT_DOCS_PR_BODY_FILE')
-            subprocess.run(['git', 'switch', '-qc', 'other'], cwd=root, check=True)
+            subprocess.run(['git', 'switch', '-qc', 'other'], cwd=root, env=env, check=True)
             # The gate names the branch's waiver file even when it is absent.
             self.assertEqual(command(), expected + ['--waiver-file', str(common / 'orbit/proposed-pr-bodies/other.md')])
-            subprocess.run(['git', 'checkout', '-q', '--detach'], cwd=root, check=True)
+            subprocess.run(['git', 'checkout', '-q', '--detach'], cwd=root, env=env, check=True)
             self.assertEqual(command(), expected)
 
 
