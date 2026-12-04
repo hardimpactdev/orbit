@@ -46,6 +46,7 @@ Every command accepts `--json`. The list and show commands need Gateway access.
 | Request | Activity |
 | --- | --- |
 | Any method other than `GET` or `HEAD` | Always, except on the routes listed below. The record is `running` while the request is in flight. A request that ends without recording its outcome is marked interrupted, as [Interrupted requests](#interrupted-requests) explains. |
+| A command from an active peer rejected at the [Gateway body limit](/reference/gateway-recovery#move-the-gateway-to-release-containers) | One failed Activity with `http.413`, the request ID, and empty input. Routes excluded from Activity still skip recording. |
 | A `GET` or `HEAD` request that fails | Always, written when the request ends. |
 | A successful `GET` or `HEAD` request | Once per command, caller address, and target path in any 60 seconds. Other identical reads in that window write nothing. |
 | A `schedule:*` operation | Always. |
