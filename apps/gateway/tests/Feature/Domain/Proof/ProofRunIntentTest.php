@@ -11,6 +11,7 @@ use App\Domain\GitHub\GitHubReview;
 use App\Domain\GitHub\GitHubReviewState;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationStatus;
+use App\Domain\Proof\ProofBatchPlan;
 use App\Domain\Proof\ProofChangedFile;
 use App\Domain\Proof\ProofChangedFiles;
 use App\Domain\Proof\ProofCommitRange;
@@ -140,6 +141,14 @@ function proofSource(): object
 
         /** @var array<string,ProofCommitRange|null> base SHA => comparison with the tested head */
         public array $ranges = [];
+
+        /** @var array<string,ProofChangedFiles>|null non-merge commit => its own diff; null when the base is not an ancestor */
+        public ?array $history = [];
+
+        public function history(string $base, string $head): ?array
+        {
+            return $this->history;
+        }
 
         public function range(string $from, string $to): ?ProofCommitRange
         {
@@ -721,9 +730,10 @@ it('uses the head mapping for a new top-level path added before its rule', funct
     $first = str_repeat('c', 40);
     $code = new ProofChangedFile('newdir/allow.php', 'added');
     $list = new ProofChangedFile('swamp/proof/selection.txt', 'modified');
+    // The first commit's own list maps no line to the new path; that adds nothing and refuses nothing.
     $source->documents[$first.':swamp/proof/selection.txt'] = "swamp/proof/selection.txt  skip\n";
     $source->list = "newdir/**  firewall:allow\nswamp/proof/selection.txt  skip\n";
-    $source->ranges[$first] = new ProofCommitRange(GitHubComparisonStatus::Ahead, new ProofChangedFiles($first, [$list], true));
+    $source->history = [$first => new ProofChangedFiles($base, [$code], true), PROOF_SHA => new ProofChangedFiles($first, [$list], true)];
     $source->ranges[$base] = new ProofCommitRange(GitHubComparisonStatus::Ahead, new ProofChangedFiles($base, [$code, $list], true));
     proofWorld($source);
 
@@ -738,11 +748,12 @@ it('selects only the PR diff when the head merges a large target update', functi
     config(['proof.execution' => false]);
     $source = proofSource();
     $base = str_repeat('a', 40); // The target tip is the merge base after the sync.
-    $first = str_repeat('c', 40); // The PR tip before it merged the target.
+    $first = str_repeat('c', 40); // The PR commit before it merged the target.
     $workflow = new ProofChangedFile('swamp/workflows/workflow-firewall-direct.yaml', 'modified');
     $source->paths[] = 'swamp/proof/firewall/deny.cases.yaml';
     $source->documents[PROOF_SHA.':swamp/proof/firewall/deny.cases.yaml'] = "command: firewall:deny\ncases:\n  - {id: deny, batch: fresh-fleet}\n";
-    $source->ranges[$first] = new ProofCommitRange(GitHubComparisonStatus::Ahead, new ProofChangedFiles($first, [new ProofChangedFile('docs/target.md', 'added')], false));
+    // The history leaves the sync merge out, so the target's files select nothing.
+    $source->history = [$first => new ProofChangedFiles(str_repeat('d', 40), [$workflow], true)];
     $source->ranges[$base] = new ProofCommitRange(GitHubComparisonStatus::Ahead, new ProofChangedFiles($base, [$workflow], true));
     proofWorld($source);
 
@@ -752,12 +763,90 @@ it('selects only the PR diff when the head merges a large target update', functi
         ->and($proof->input['selected_commands'])->toBe(['firewall:allow']);
 });
 
+it('uses the historical selection list and current population for a whole-file selection', function (string $state): void {
+    config(['proof.execution' => false]);
+    $source = proofSource();
+    $source->branches = ['main'];
+    $base = str_repeat('a', 40);
+    $middle = str_repeat('c', 40);
+    $file = 'swamp/proof/firewall/allow.cases.yaml';
+    $code = new ProofChangedFile('old/input.py', 'modified');
+    $list = new ProofChangedFile('swamp/proof/selection.txt', 'modified');
+    // Commit 1 maps its code to firewall:allow; commit 2 changes only the list, so the same path now matches skip.
+    $source->history = [$middle => new ProofChangedFiles($base, [$code], true), PROOF_SHA => new ProofChangedFiles($middle, [$list], true)];
+    $source->ranges[$base] = new ProofCommitRange(GitHubComparisonStatus::Ahead, new ProofChangedFiles($base, [$code, $list], true));
+    $source->documents[$middle.':swamp/proof/selection.txt'] = "old/input.py  firewall:allow\n";
+    $source->list = "old/**  skip\nswamp/proof/selection.txt  skip\n";
+    $source->documents[PROOF_SHA.':'.$file] = $state === 'empty' ? "command: firewall:allow\ncases: []\n" : "command: firewall:allow\ncases:\n  - {id: newly-added, batch: fresh-fleet}\n";
+    if ($state === 'missing') {
+        $source->paths = [];
+    }
+    proofWorld($source);
+
+    $proof = proofAdmitted(base: $base);
+
+    if ($state !== 'current') {
+        expect($proof->result['outcome'])->toBe('nothing_to_prove');
+        // A file that is gone has no cases file; a file that is there with no case has no case yet.
+        expect($proof->input['uncovered'])->toBe([$state === 'empty' ? ['path' => $file, 'reason' => 'none: no case yet'] : ['path' => 'old/input.py', 'reason' => 'no cases file for firewall:allow']]);
+    } else {
+        expect($proof->input['cases'])->toBe([['command' => 'firewall:allow', 'file' => $file, 'reasons' => ['*' => 'command code changed']]]);
+        expect(app(ProofBatchPlan::class)->read(PROOF_SHA, $proof->input['cases'])[0]['cases'])->toBe(['newly-added']);
+    }
+})->with(['current', 'empty', 'missing']);
+
+it('keeps an earlier mapping when a later commit changes it to skip, but not for a change the head reverted', function (bool $reverted): void {
+    config(['proof.execution' => false]);
+    $source = proofSource();
+    $base = str_repeat('a', 40);
+    $middle = str_repeat('c', 40);
+    $code = new ProofChangedFile('apps/cli/app/Commands/Firewall/AllowCommand.php', 'modified');
+    $list = new ProofChangedFile('swamp/proof/selection.txt', 'modified');
+    $source->history = [$middle => new ProofChangedFiles($base, [$code], true), PROOF_SHA => new ProofChangedFiles($middle, $reverted ? [$code, $list] : [$list], true)];
+    $source->ranges[$base] = new ProofCommitRange(GitHubComparisonStatus::Ahead, new ProofChangedFiles($base, $reverted ? [$list] : [$code, $list], true));
+    $source->documents[$middle.':swamp/proof/selection.txt'] = "apps/cli/app/Commands/Firewall/**  firewall:allow\nswamp/proof/selection.txt  skip\n";
+    $source->list = "apps/**  skip\nswamp/proof/selection.txt  skip\n";
+    proofWorld($source);
+
+    $proof = proofAdmitted(base: $base);
+
+    if ($reverted) {
+        expect($proof->result['outcome'])->toBe('nothing_to_prove');
+    } else {
+        expect($proof->input['cases'])->toBe([['command' => 'firewall:allow', 'file' => 'swamp/proof/firewall/allow.cases.yaml', 'reasons' => ['*' => 'command code changed']]])
+            ->and($proof->error_code)->toBe('proof.execution_disabled');
+    }
+})->with(['still changed' => false, 'reverted at head' => true]);
+
+it('selects with the head rules over the whole range when a later commit maps an earlier commit path', function (): void {
+    config(['proof.execution' => false]);
+    $source = proofSource();
+    $source->branches = ['main'];
+    $base = str_repeat('a', 40);
+    $middle = str_repeat('c', 40);
+    $code = new ProofChangedFile('apps/cli/app/Commands/Firewall/AllowCommand.php', 'modified');
+    $list = new ProofChangedFile('swamp/proof/selection.txt', 'modified');
+    // Commit 1 changes code that its own rules skip; commit 2 maps that code to firewall:allow.
+    $source->history = [$middle => new ProofChangedFiles($base, [$code], true), PROOF_SHA => new ProofChangedFiles($middle, [$list], true)];
+    $source->ranges[$base] = new ProofCommitRange(GitHubComparisonStatus::Ahead, new ProofChangedFiles($base, [$code, $list], true));
+    $source->documents[$middle.':swamp/proof/selection.txt'] = "apps/**  skip\n";
+    $source->list = "apps/cli/app/Commands/Firewall/**  firewall:allow\nswamp/proof/selection.txt  skip\n";
+    proofWorld($source);
+
+    $proof = proofAdmitted(base: $base);
+
+    expect($proof->input['selected_commands'])->toBe(['firewall:allow'])
+        ->and($proof->input['cases'])->toBe([['command' => 'firewall:allow', 'file' => 'swamp/proof/firewall/allow.cases.yaml', 'reasons' => ['*' => 'command code changed']]])
+        ->and($proof->error_code)->toBe('proof.execution_disabled');
+});
+
 it('refuses a missing or nonancestor base without admitting copies', function (?GitHubComparisonStatus $status): void {
     $source = proofSource();
     $base = str_repeat('a', 40);
     if ($status !== null) {
         $source->ranges[$base] = new ProofCommitRange($status, new ProofChangedFiles(str_repeat('c', 40), [], true));
     }
+    $source->history = null;
     proofWorld($source);
 
     $proof = proofAdmitted(base: $base);

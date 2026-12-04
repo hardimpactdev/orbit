@@ -20,7 +20,7 @@ sequenceDiagram
   %%> - The refusal names the read, the HTTP status or the transport error class, and the reset of a rate limit: proof.github_unavailable (run again), proof.github_rate_limited (run after the reset), proof.github_refused (an operator checks the GitHub App), proof.github_not_found (do not retry).
   opt --base supplied
     GW->>GH: Compare the ancestor base<br/>with the tested head
-    %%> Refuse a missing or non-ancestor base. Apply the head's selection list to paths in this comparison. An equal base selects nothing. At the 300-file limit select every cases file. Explicit mappings must match the declared command.
+    %%> Refuse a missing or non-ancestor base. Apply the head's selection list to paths in this comparison. For each of those paths, also keep what each earlier non-merge commit's own list selected; merges add nothing. An equal base selects nothing. At the 300-file limit select every cases file. Explicit mappings must match the declared command.
   end
   CLI->>CLI: Expand base and head<br/>with the runner
   %%> The runner validates and expands fixtures, list vars, variants and batch setup. Compare its canonical per-case definitions by id. Command code changes select the whole file. Runner, selection code or selection list changes disable narrowing for every selected command. Tooling alone selects no commands. Unknown fixture keys and any planning doubt select the whole file.

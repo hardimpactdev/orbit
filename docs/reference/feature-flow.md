@@ -28,6 +28,7 @@ The job selects and runs cases against the PR head without checking out the PR c
 - `proof-run` runs `orbit proof:run HEAD --base BASE` with a run/attempt idempotency key.
 - `BASE` is the merge base of the PR’s base and head, as `bin/ci-build-plan` computes it.
 - Orbit applies the head’s selection list to the full diff from that merge base.
+- For a path that still differs, Orbit also keeps what each earlier non-merge PR commit’s own selection list selected. Merges, such as target syncs, add nothing.
 - The workflow timeout is `275` minutes (`WAIT=270m` in `bin/ci-proof-run`: admission wait plus execution budget). A new push or cancelled job cancels the active proof run.
 - The job summary lists cases, uncovered paths, and a private receipt link without command output or hostnames.
 - A run with uncovered paths and no cases passes and states that clearly; a capacity failure or any failed/unrun selected case fails the job.

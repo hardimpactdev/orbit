@@ -129,6 +129,69 @@ final class GitHubProofCommitSource implements ProofCommitSource
         return new ProofCommitRange($status, $this->comparisonFiles($response));
     }
 
+    public function history(string $base, string $head): ?array
+    {
+        $parents = [];
+        $total = null;
+        for ($page = 1; ; $page++) {
+            $response = $this->get($this->contentsToken(), 'comparison', $this->path('/compare/'.$base.'...'.$head), ['per_page' => self::PAGE_SIZE, 'page' => $page], [404, 422]);
+            if ($response->status() !== 200) {
+                return null;
+            }
+            $status = $response->json('status');
+            if (! in_array($status, ['ahead', 'identical', 'behind', 'diverged'], true)) {
+                throw GitHubApiException::unavailable();
+            }
+            if (! in_array($status, ['ahead', 'identical'], true) || $response->json('merge_base_commit.sha') !== $base) {
+                return null;
+            }
+            $count = $response->json('total_commits');
+            $rows = $response->json('commits');
+            if (! is_int($count) || $count < 0 || ($total !== null && $total !== $count) || ! is_array($rows) || ! array_is_list($rows)
+                || count($rows) !== min(self::PAGE_SIZE, $count - count($parents))) {
+                throw GitHubApiException::unavailable();
+            }
+            $total = $count;
+            foreach ($rows as $row) {
+                $sha = is_array($row) ? ($row['sha'] ?? null) : null;
+                $rowParents = is_array($row) ? ($row['parents'] ?? null) : null;
+                $shas = [];
+                foreach (is_array($rowParents) && array_is_list($rowParents) ? $rowParents : [] as $parent) {
+                    $parentSha = is_array($parent) ? ($parent['sha'] ?? null) : null;
+                    if (! is_string($parentSha) || preg_match('/\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z/D', $parentSha) !== 1) {
+                        throw GitHubApiException::unavailable();
+                    }
+                    $shas[] = $parentSha;
+                }
+                if (! is_string($sha) || preg_match('/\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z/D', $sha) !== 1 || $shas === []
+                    || $sha === $base || array_key_exists($sha, $parents)) {
+                    throw GitHubApiException::unavailable();
+                }
+                // A merge commit's own diff is left out: it holds the merged line's changes.
+                $parents[$sha] = count($shas) === 1 ? $shas[0] : null;
+            }
+            if (count($parents) === $total) {
+                break;
+            }
+        }
+        if (($base === $head && $parents !== []) || ($base !== $head && ! array_key_exists($head, $parents))) {
+            throw GitHubApiException::unavailable();
+        }
+        $history = [];
+        foreach ($parents as $sha => $parent) {
+            if ($parent === null) {
+                continue;
+            }
+            $range = $this->range($parent, $sha);
+            if ($range === null || $range->changes->mergeBase !== $parent) {
+                throw GitHubApiException::unavailable();
+            }
+            $history[$sha] = $range->changes;
+        }
+
+        return $history;
+    }
+
     private function comparisonFiles(Response $response): ProofChangedFiles
     {
         $mergeBase = $response->json('merge_base_commit.sha');

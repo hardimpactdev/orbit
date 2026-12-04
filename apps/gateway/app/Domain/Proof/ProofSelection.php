@@ -34,10 +34,11 @@ final readonly class ProofSelection
      * @param  string|null  $list  the selection list of the commit, null when the commit has none
      * @param  list<string>  $casesFiles  every cases file of the commit
      * @param  callable(string):array<string,mixed>  $readSpec
+     * @param  array{commands:array<string,list<string>>,everything:bool}|null  $earlier  what earlier commits' own rules select, from {@see self::earlier()}
      *
      * @throws ResourceOperationException proof.selection_invalid, proof.path_unmapped
      */
-    public static function select(?string $list, ProofChangedFiles $changes, bool $all, array $casesFiles, callable $readSpec): ProofSelectionResult
+    public static function select(?string $list, ProofChangedFiles $changes, bool $all, array $casesFiles, callable $readSpec, ?array $earlier = null): ProofSelectionResult
     {
         $paths = $changes->paths();
         $everything = match (true) {
@@ -72,6 +73,14 @@ final readonly class ProofSelection
                     details: ['path' => $unmapped[0], 'paths' => array_slice($unmapped, 0, 20)]);
             }
         }
+        if ($earlier !== null) {
+            if ($earlier['everything']) {
+                $everything ??= 'wildcard';
+            }
+            foreach ($earlier['commands'] as $command => $earlierPaths) {
+                $commands[$command] ??= $earlierPaths[0];
+            }
+        }
 
         $cases = [];
         ksort($commands);
@@ -101,6 +110,44 @@ final readonly class ProofSelection
         }
 
         return new ProofSelectionResult($selected, $uncovered, $everything, $changes->mergeBase);
+    }
+
+    /**
+     * What earlier commits' own selection lists select for their changes that still differ at the head.
+     * A later rule, such as a change to `skip`, cannot drop proof for code the PR still changes. Skip, `none:` and
+     * unmapped paths add nothing: the head's list governs them. A malformed earlier list adds nothing; the head's list is checked.
+     *
+     * @param  iterable<array{list:?string,paths:list<string>}>  $commits  each earlier commit's list and its changed paths
+     * @param  list<string>  $present  the paths that differ between the base and the head
+     * @return array{commands:array<string,list<string>>,everything:bool} command => the paths that selected it
+     */
+    public static function earlier(iterable $commits, array $present): array
+    {
+        $commands = [];
+        $everything = false;
+        foreach ($commits as $commit) {
+            if ($commit['list'] === null) {
+                continue;
+            }
+            try {
+                $parsed = ProofSelectionList::parse($commit['list']);
+            } catch (ResourceOperationException) {
+                continue;
+            }
+            foreach (array_intersect($commit['paths'], $present) as $path) {
+                $rule = $parsed->match($path);
+                if ($rule?->kind === ProofRuleKind::Everything) {
+                    $everything = true;
+                } elseif ($rule?->kind === ProofRuleKind::Commands) {
+                    foreach ($rule->commands as $command) {
+                        $commands[$command][] = $path;
+                    }
+                }
+            }
+        }
+        ksort($commands);
+
+        return ['commands' => array_map(static fn (array $paths): array => array_values(array_unique($paths)), $commands), 'everything' => $everything];
     }
 
     /** @param  array<string,mixed>  $spec */
