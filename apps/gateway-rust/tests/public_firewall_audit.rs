@@ -23,6 +23,10 @@ struct Gateway {
 
 impl Gateway {
     async fn start() -> Self {
+        Self::start_with_projector(true).await
+    }
+
+    async fn start_with_projector(projector: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
         let database = dir.path().join("gateway.sqlite");
@@ -43,6 +47,8 @@ impl Gateway {
                 properties TEXT, request_id TEXT, command TEXT, caller_node_id INTEGER, caller_ip TEXT, status TEXT,
                 created_at TEXT, updated_at TEXT, duration_ms INTEGER, error_code TEXT, subject_type TEXT,
                 subject_id INTEGER, target_node_id INTEGER);
+             CREATE TABLE rust_firewall_notices (id INTEGER PRIMARY KEY, type TEXT, fleet INTEGER, notice TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP);
              CREATE TABLE rust_broadcast_outbox (id INTEGER PRIMARY KEY, event TEXT, channel TEXT, snapshot TEXT);",
         )
         .execute(&mut db)
@@ -53,7 +59,8 @@ impl Gateway {
         // The listener sends READY=1 here once its socket is bound (firewall_ingress::notify_ready).
         let notify_path = dir.path().join("notify.sock");
         let notify = UnixDatagram::bind(&notify_path).unwrap();
-        let child = Command::new(executable)
+        let mut command = Command::new(executable);
+        command
             .arg("serve")
             .env_clear()
             .env("NOTIFY_SOCKET", &notify_path)
@@ -61,11 +68,12 @@ impl Gateway {
             .env("SPIKE_NATIVE_DB", dir.path().join("native.sqlite"))
             .env("ORBIT_RUST_LISTEN_SOCKET", dir.path().join("gateway.sock"))
             .env("ORBIT_RUST_ENGINE_SOCKET", dir.path().join("evidence.sock"))
-            .env("ORBIT_RUST_BROADCAST_PROJECTOR", "1")
             .stdout(Stdio::null())
-            .stderr(File::create(dir.path().join("gateway.stderr")).unwrap())
-            .spawn()
-            .unwrap();
+            .stderr(File::create(dir.path().join("gateway.stderr")).unwrap());
+        if projector {
+            command.env("ORBIT_RUST_BROADCAST_PROJECTOR", "1");
+        }
+        let child = command.spawn().unwrap();
         let mut gateway = Self { child, dir, db };
         gateway.wait_until_ready(notify).await;
         gateway
@@ -456,6 +464,59 @@ impl Drop for Gateway {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+#[tokio::test]
+async fn firewall_activity_stages_both_snapshots_for_php_without_direct_broadcast() {
+    let mut gateway = Gateway::start_with_projector(false).await;
+    let input = br#"{"port":"22","port":"443"}"#;
+    let mut request = gateway.request(ALLOW, "127.0.0.1", input.len()).await;
+    request.write_all(input).await.unwrap();
+    let mut response = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        request.read_to_string(&mut response),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(response.starts_with("HTTP/1.1 422 "), "{response}");
+
+    let rows: Vec<(String, bool, String)> =
+        sqlx::query_as("SELECT type, fleet, notice FROM rust_firewall_notices ORDER BY id")
+            .fetch_all(&mut gateway.db)
+            .await
+            .unwrap();
+    let snapshots: Vec<_> = rows
+        .iter()
+        .map(|(event, fleet, snapshot)| {
+            assert!(fleet);
+            let snapshot: serde_json::Value = serde_json::from_str(snapshot).unwrap();
+            assert_eq!(snapshot["id"], 1);
+            assert_eq!(snapshot["request_id"], REQUEST_ID);
+            assert_eq!(snapshot["command"], "firewall:allow");
+            assert_eq!(snapshot["caller_node_id"], 1);
+            assert_eq!(snapshot.as_object().unwrap().len(), 9);
+            assert!(
+                snapshot["occurred_at"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("+00:00")
+            );
+            (
+                event.as_str(),
+                snapshot["status"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        snapshots,
+        [
+            ("activity.created", "running".into()),
+            ("activity.updated", "failed".into())
+        ]
+    );
+    assert!(gateway.notices().await.is_empty());
 }
 
 #[tokio::test]

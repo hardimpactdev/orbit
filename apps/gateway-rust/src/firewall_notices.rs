@@ -1,13 +1,39 @@
 //! Committed snapshots for the ordinary PHP Gateway's private dashboard channels.
 //! The stand-alone fixture runs its own engine. Only the shared PHP-consumer topology has a relay.
-use laravel::db::AnyTransaction;
+use laravel::db::{
+    AnyTransaction,
+    sqlx::{AssertSqlSafe, SqlSafeStr, SqlStr},
+};
 
 pub(crate) const OPERATION_SNAPSHOT: &str = "insert into rust_firewall_notices (type, fleet, notice)
         select ?, ?, json_object('id',id,'kind',kind,'target_type',target_type,'target_id',target_id,
             'status',status,'sequence',sequence,'current_step',current_step) from operations where id = ?";
 
-fn shared_worker() -> bool {
+pub(crate) fn shared_worker() -> bool {
     std::env::var_os("ORBIT_RUST_ENGINE_SOCKET").is_some_and(|path| !path.is_empty())
+}
+
+/// Only the Rust ingress connection stages Activity here. PHP ingress
+/// publishes its own Activity through its observers.
+pub(crate) fn activity_hooks() -> [SqlStr; 2] {
+    [
+        ("created", "INSERT", ""),
+        ("updated", "UPDATE", "AND OLD.status = 'running' AND NEW.status != 'running'"),
+    ]
+    .map(|(event, operation, changed)| {
+        AssertSqlSafe(format!(
+            "CREATE TEMP TRIGGER orbit_firewall_activity_{event} AFTER {operation} ON main.activity_log
+             WHEN NEW.log_name = 'commands' AND NEW.command IN ('firewall:allow','firewall:deny','firewall:remove') {changed}
+             BEGIN
+                 INSERT INTO rust_firewall_notices(type, fleet, notice)
+                 VALUES ('activity.{event}', 1, json_object(
+                     'id', NEW.id, 'request_id', NEW.request_id, 'command', NEW.command, 'status', NEW.status,
+                     'caller_node_id', NEW.caller_node_id, 'target_node_id', NEW.target_node_id, 'error_code', NEW.error_code,
+                     'duration_ms', NEW.duration_ms,
+                     'occurred_at', coalesce(strftime('%Y-%m-%dT%H:%M:%S', NEW.created_at)||'+00:00', '')));
+             END"
+        )).into_sql_str()
+    })
 }
 
 pub async fn operation(
