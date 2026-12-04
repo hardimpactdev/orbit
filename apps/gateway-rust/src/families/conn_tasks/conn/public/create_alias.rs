@@ -108,10 +108,7 @@ pub(super) async fn admit_http(
     if !super::collection_access(caller.id, super::active_gateway().await?).await? {
         return Ok(super::denied(&caller, None));
     }
-    let body = match request.body() {
-        Ok(body) => body,
-        Err(answer) => return Ok(answer),
-    };
+    let body = &request.body[..];
     let key = match idempotency_key(headers) {
         Ok(key) => key.map(str::to_owned),
         Err(answer) => return Ok(answer),

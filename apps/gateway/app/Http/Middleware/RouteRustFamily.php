@@ -38,8 +38,10 @@ use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\RequestException;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Route;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Http;
 use LogicException;
+use Symfony\Component\HttpFoundation\File\UploadedFile;
 use Symfony\Component\HttpFoundation\Response;
 
 /** HTTP and MCP enter the same API route after access checks. Only the selected backend may admit a write. */
@@ -171,11 +173,42 @@ final readonly class RouteRustFamily
             || ! Instance::query()->whereKey($operation->target_id)->whereNotNull('task_workspace_owner_id')->exists();
     }
 
+    public static function payloadTooLarge(Request $request): Response
+    {
+        return app(RecordCommandActivity::class)->refuseBody($request, 'gateway.unhandled',
+            'The gateway could not complete the request.', [], 413);
+    }
+
     public function passThrough(Request $request, string $family, string $socket): Response
     {
+        $body = $request->getContent();
+        if (app(ValidateRequestBodySize::class)->exceedsLimit(strlen($body))) {
+            return self::payloadTooLarge($request);
+        }
+        foreach ($request->headers->all('Content-Type') as $type) {
+            if ($type !== null && str_starts_with(strtolower(trim(explode(';', $type, 2)[0])), 'multipart/')) {
+                // PHP can consume the raw POST and leave only an error on the parsed upload.
+                foreach (Arr::flatten($request->files->all()) as $file) {
+                    if ($file instanceof UploadedFile && $file->getError() === UPLOAD_ERR_INI_SIZE) {
+                        return self::payloadTooLarge($request);
+                    }
+                }
+
+                return app(RecordCommandActivity::class)->refuseBody($request, 'validation.failed',
+                    'The request data is invalid.', ['body' => ['The request content type is unsupported.']], 422);
+            }
+        }
+
         RustRecordOutbox::deferUntilResponse();
         $request->attributes->set('orbit.public_passthrough', true);
-        $headers = ['X-Orbit-Ingress-Peer' => $request->server->getString('REMOTE_ADDR')];
+        $headers = [
+            'X-Orbit-Ingress-Peer' => $request->server->getString('REMOTE_ADDR'),
+            'X-Orbit-Ingress-Body-Limit' => (string) max(0, app(ValidateRequestBodySize::class)->limitBytes()),
+        ];
+        $route = $request->route();
+        if ($route instanceof Route && ! in_array(RecordCommandActivity::class, $route->excludedMiddleware(), true)) {
+            $headers['X-Orbit-Ingress-Command'] = $route->getName();
+        }
         foreach (['Accept', 'Content-Type', 'Idempotency-Key', 'X-Orbit-Request-Id', 'X-Orbit-Client', 'X-Orbit-Client-Version'] as $name) {
             if ($request->headers->has($name)) {
                 $headers[$name] = $request->headers->all($name);
@@ -202,7 +235,7 @@ final readonly class RouteRustFamily
                         $connectionError = $stats->getHandlerErrorData();
                     },
                     'curl' => [CURLOPT_UNIX_SOCKET_PATH => $socket],
-                    'body' => $request->getContent(),
+                    'body' => $body,
                 ])->withHeaders($headers)->send($request->method(), 'http://127.0.0.1'.$target);
         } catch (ConnectionException|RequestException $exception) {
             // These failures occur before the request can reach Rust.

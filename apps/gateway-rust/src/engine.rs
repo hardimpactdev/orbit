@@ -239,6 +239,12 @@ pub(crate) async fn schedule_deadline(
 
 /// The Node's last report in KV `NODES`, or none.
 pub(crate) async fn node_report(node: i64) -> laravel::Result<Value> {
+    crate::worker_rpc::BusRequest::NodeReport { node }
+        .execute()
+        .await
+}
+
+pub(crate) async fn read_node_report(node: i64) -> laravel::Result<Value> {
     let (client, _) = bus().await?;
     let reply = client
         .request(
@@ -464,12 +470,9 @@ pub async fn publish_start(id: i64) -> laravel::Result<()> {
     if fault("start-publish-lost") {
         return Err(fail("fault: start event not published"));
     }
-    publish(
-        subjects::ENGINE_START.into(),
-        headers(&[("Nats-Msg-Id", format!("start-{id}"))]),
-        json!({"operation": id}).to_string().into_bytes(),
-    )
-    .await?;
+    crate::worker_rpc::BusRequest::Start { operation: id }
+        .execute()
+        .await?;
     if fault("start-ack-lost") {
         // Published and stored, but the caller cannot know it.
         return Err(fail("fault: start event acknowledgment lost"));

@@ -5,7 +5,7 @@ use laravel::{
         body::Bytes,
         extract::{ConnectInfo, FromRequest, Path, Request as HttpRequest},
         http::{HeaderMap, StatusCode},
-        response::{IntoResponse, Response},
+        response::Response,
     },
     db::AnyTransaction,
     routing::Routing,
@@ -18,6 +18,7 @@ use super::{
     server_create::{accepted, invalid, missing, reject},
     sql_validation,
     user_public::{replay_kind, request_fingerprint},
+    validation,
 };
 use crate::{
     activity_http::{self, Answer, gateway_db},
@@ -107,20 +108,13 @@ async fn dispatch(peer: SocketAddr, slug: String, request: HttpRequest, import: 
         let uri = request.uri().clone();
         let bytes = match Bytes::from_request(request, &()).await {
             Ok(bytes) => bytes,
-            Err(error) => {
-                let response = error.into_response();
-                if audit
-                    .finish(None, response.status().as_u16(), &Value::Null)
-                    .await
-                    .is_err()
-                {
-                    tracing::error!("Database SQL Activity completion failed");
-                }
-                return response;
-            }
+            Err(error) => return audit.refuse_extraction(&id, error).await,
+        };
+        let input = match PublicInput::from_http(&headers, &uri, bytes.clone()) {
+            Ok(input) => input,
+            Err(answer) => return audit.refuse_input(&id, answer).await,
         };
         if import {
-            let input = PublicInput::from_http(&headers, &uri, bytes.clone());
             audit.record_input(&input.fields);
         }
         let (status, body, _) = match prepare(peer, slug, &headers, &bytes, &id, import).await {
@@ -267,49 +261,18 @@ fn parse(body: &[u8], import: bool) -> Result<Sql, Answer> {
     } else {
         &["sql", "write"][..]
     };
-    let input = if body.iter().all(u8::is_ascii_whitespace) {
-        Map::new()
-    } else {
-        object(body, fields).map_err(|message| invalid("body", message))?
-    };
+    let input = object(body, fields).map_err(|message| invalid("body", message))?;
     let field = fields[0];
     let limit = if import { 1024 } else { 16384 };
     let mut errors = Map::new();
-    let value = match input.get(field) {
-        None | Some(Value::Null) => {
-            errors.insert(
-                field.into(),
-                json!([format!("The {field} field is required.")]),
-            );
-            ""
-        }
-        Some(Value::String(value)) => {
-            if sql_validation::trim(value).is_empty() {
-                errors.insert(
-                    field.into(),
-                    json!([format!("The {field} field is required.")]),
-                );
-            } else if value.chars().count() > limit {
-                errors.insert(
-                    field.into(),
-                    json!([format!(
-                        "The {field} field must not be greater than {limit} characters."
-                    )]),
-                );
-            }
-            value
-        }
-        Some(_) => {
-            errors.insert(
-                field.into(),
-                json!([format!("The {field} field must be a string.")]),
-            );
-            ""
-        }
-    };
+    let value = input.get(field).unwrap_or(&Value::Null);
+    if validation::required(&mut errors, field, value) {
+        validation::string(&mut errors, field, value, usize::from(!import), limit);
+    }
     let flag = input.get("write");
     if flag.is_some_and(|flag| {
-        !flag.is_boolean()
+        !validation::blank(flag)
+            && !flag.is_boolean()
             && !matches!(flag.as_i64(), Some(0 | 1))
             && !matches!(flag.as_str(), Some("0" | "1"))
     }) {
@@ -319,18 +282,18 @@ fn parse(body: &[u8], import: bool) -> Result<Sql, Answer> {
         );
     }
     if !errors.is_empty() {
-        return Err(activity_http::error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "validation.failed",
-            "The request data is invalid.",
-            Value::Object(errors),
-        ));
+        return Err(super::server_create::invalid_fields(Value::Object(errors)));
     }
+    let value = value.as_str().expect("validated SQL or import file");
     Ok(if import {
         Sql::Import {
             file: value.to_owned(),
         }
-    } else if flag.is_some_and(request_write) {
+    } else if flag.is_some_and(|v| match v.as_str() {
+        // QueryDatabaseConnectionRequest casts the validated value to a PHP boolean.
+        Some(text) => !text.is_empty() && text != "0",
+        None => request_write(v),
+    }) {
         Sql::Write {
             sql: value.to_owned(),
         }

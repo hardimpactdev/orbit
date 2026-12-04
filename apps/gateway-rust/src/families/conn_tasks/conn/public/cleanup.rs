@@ -39,7 +39,20 @@ pub(super) async fn cleanup(
     let request_id = request_id(&headers);
     let response_id = request_id.clone();
     laravel::task::spawn(async move {
-        let input = PublicInput::from_http(&headers, &uri, bytes);
+        let input = match PublicInput::from_http(&headers, &uri, bytes) {
+            Ok(input) => input,
+            Err(answer) => {
+                return CommandAudit::refuse_unparsed(
+                    COMMAND,
+                    &request_id,
+                    peer,
+                    &laravel::axum::http::Method::POST,
+                    &uri,
+                    answer,
+                )
+                .await;
+            }
+        };
         let audit = CommandAudit::start(COMMAND, &request_id, peer, &uri, &input.fields).await;
         let answer = match audit {
             Ok(audit) => {

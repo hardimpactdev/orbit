@@ -67,7 +67,7 @@ Pull requests run fast unit/static/control checks and selected proofs. The `merg
 
 Changes under `apps/gateway-rust`, to its local crates, or to the shared database import script select the Rust Gateway checks. Pull requests and branch pushes run the Linux release rehearsal alongside formatting, Clippy and test compilation. The merge queue runs formatting, Clippy and the tests. Main delivery builds the versioned artifact before the Gateway release commit becomes eligible.
 
-The test job uploads one nextest archive, and each shard downloads it and runs its partition. Rust jobs have a 30-minute cap. CI and the task check run `cargo fmt --check` on the whole crate.
+The test job uploads one nextest archive. Each shard installs PHP, the Gateway Composer dependencies and the ACL tools so the archived tests can run the managed launcher and worker. Rust jobs have a 30-minute cap. CI and the task check run `cargo fmt --check` on the whole crate.
 
 ### Merge queue
 

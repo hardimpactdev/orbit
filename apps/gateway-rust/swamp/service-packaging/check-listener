@@ -1,0 +1,30 @@
+#!/bin/bash
+# Verify the installed units with their actual Unix accounts and the listener's mount namespace.
+set -euo pipefail
+
+http=/run/orbit-gateway-rust/http.sock
+worker=/run/orbit-gateway-rust-worker
+listener=$(systemctl show -p User --value orbit-gateway-rust.service)
+php=$(systemctl show -p User --value orbit-gateway-web.service)
+pid=$(systemctl show -p MainPID --value orbit-gateway-rust.service)
+test -s "$worker/nats.seed"
+if runuser -u "$listener" -- test -r "$worker/nats.seed"; then
+    echo 'listener account can read the worker seed' >&2
+    exit 1
+fi
+test "$listener" = orbit-gateway-listener
+test "$(stat -c '%U' "/proc/$pid")" = "$listener"
+grep -zFxq 'DB_DATABASE=/run/orbit-gateway-db/gateway.sqlite' "/proc/$pid/environ"
+test ! -e "${http%/*}/nats.seed"
+test "$(stat -c '%a:%U' "${http%/*}")" = "710:$listener"
+test "$(stat -c '%a:%U' "$http")" = "660:$listener"
+
+inside=(nsenter --target "$pid" --mount -- setpriv --reuid "$listener" --regid "$listener" --clear-groups)
+"${inside[@]}" test ! -r "$worker/nats.seed"
+"${inside[@]}" test ! -r /home/orbit/shared/gateway.env
+"${inside[@]}" test ! -r /opt/orbit-gateway-environment/gateway.env
+"${inside[@]}" test ! -r /home/orbit/orbit/apps/gateway/bootstrap/cache/config.php
+"${inside[@]}" test ! -r /home/orbit/.orbit/ssh/id_ed25519
+test "$(runuser -u "$php" -- curl -sS --max-time 2 --unix-socket "$http" -o /dev/null -w '%{http_code}' http://127.0.0.1/)" = 400
+test "$("${inside[@]}" curl -sS --max-time 2 --unix-socket "$worker/public-engine.sock" -o /dev/null -w '%{http_code}' http://127.0.0.1/engine/local-plans)" = 200
+test "$("${inside[@]}" curl -sS --max-time 2 --unix-socket "$worker/public-engine.sock" -X POST -o /dev/null -w '%{http_code}' http://127.0.0.1/engine/event)" = 403

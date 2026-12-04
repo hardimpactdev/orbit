@@ -38,31 +38,26 @@ fn now() -> String {
         .to_string()
 }
 
-pub fn percent_decode(raw: &str) -> String {
+fn percent_decode(raw: &str) -> Result<String, String> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
             b'+' => out.push(b' '),
-            b'%' if i + 2 < bytes.len() => {
-                match raw
-                    .get(i + 1..i + 3)
-                    .map(|hex| u8::from_str_radix(hex, 16))
-                    .unwrap_or(Ok(b'%'))
-                {
-                    Ok(b) => {
-                        out.push(b);
-                        i += 2;
-                    }
-                    Err(_) => out.push(b'%'),
-                }
+            b'%' if bytes
+                .get(i + 1..i + 3)
+                .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit)) =>
+            {
+                let hex = &raw[i + 1..i + 3];
+                out.push(u8::from_str_radix(hex, 16).expect("two ASCII hex digits"));
+                i += 2;
             }
             b => out.push(b),
         }
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).map_err(|_| "The input contains invalid UTF-8.".to_owned())
 }
 
 /// PHP's `max_input_vars` and `max_input_nesting_level` in the reference runtime (FrankenPHP and CLI: 1000 and 64).
@@ -119,9 +114,9 @@ pub fn query_values(query: Option<&str>) -> Result<Value, String> {
             ));
         }
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-        let name = percent_decode(name);
+        let name = percent_decode(name)?;
         let name = name.trim_start_matches(' ');
-        let value = percent_decode(value);
+        let value = percent_decode(value)?;
         let trimmed = value.trim_matches(|c: char| c.is_whitespace() || c == '\0');
         let value = if trimmed.is_empty() {
             Value::Null

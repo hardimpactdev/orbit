@@ -1,16 +1,19 @@
 use std::fs::{File, Permissions, read_to_string, set_permissions};
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use laravel::db::sqlx::{self, Connection as _};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
+use tokio::net::{UnixDatagram, UnixStream};
 
 const REQUEST_ID: &str = "11111111-2222-4333-8444-555555555555";
 const ALLOW: &str = "/api/v1/nodes/1/firewall-rules/allow";
 const QUERY: &str = "/api/v1/database-connections/sample/query";
 const IMPORT: &str = "/api/v1/database-connections/sample/import";
+/// How long a child Gateway may take to boot and bind its listener. Loaded CI runners need
+/// well over a second; a healthy child reports ready in milliseconds.
+const STARTUP_BUDGET: Duration = Duration::from_secs(60);
 
 struct Gateway {
     child: Child,
@@ -47,9 +50,13 @@ impl Gateway {
         .unwrap();
         let executable = std::env::var_os("NEXTEST_BIN_EXE_orbit-gateway")
             .unwrap_or_else(|| env!("CARGO_BIN_EXE_orbit-gateway").into());
+        // The listener sends READY=1 here once its socket is bound (firewall_ingress::notify_ready).
+        let notify_path = dir.path().join("notify.sock");
+        let notify = UnixDatagram::bind(&notify_path).unwrap();
         let child = Command::new(executable)
             .arg("serve")
             .env_clear()
+            .env("NOTIFY_SOCKET", &notify_path)
             .env("DB_DATABASE", database)
             .env("SPIKE_NATIVE_DB", dir.path().join("native.sqlite"))
             .env("ORBIT_RUST_LISTEN_SOCKET", dir.path().join("gateway.sock"))
@@ -59,29 +66,69 @@ impl Gateway {
             .stderr(File::create(dir.path().join("gateway.stderr")).unwrap())
             .spawn()
             .unwrap();
-        Self { child, dir, db }
+        let mut gateway = Self { child, dir, db };
+        gateway.wait_until_ready(notify).await;
+        gateway
+    }
+
+    /// Waits for the child's readiness notice. Fails fast if the child exits, and reports
+    /// the child's stderr either way.
+    async fn wait_until_ready(&mut self, notify: UnixDatagram) {
+        let started = Instant::now();
+        let child = &mut self.child;
+        let outcome = tokio::time::timeout(STARTUP_BUDGET, async {
+            let mut message = [0; 64];
+            loop {
+                tokio::select! {
+                    received = notify.recv(&mut message) => {
+                        if message[..received.unwrap()] == *b"READY=1" {
+                            return Ok(());
+                        }
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(50)) => {
+                        if let Some(status) = child.try_wait().unwrap() {
+                            return Err(format!("exited with {status}"));
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        let failure = match outcome {
+            Ok(Ok(())) => return,
+            Ok(Err(exit)) => exit,
+            Err(_) => format!("did not report READY=1 within {STARTUP_BUDGET:?}"),
+        };
+        let stderr = read_to_string(self.dir.path().join("gateway.stderr")).unwrap_or_default();
+        panic!(
+            "test Gateway {failure} after {:?}; stderr:\n{stderr}",
+            started.elapsed()
+        );
     }
 
     async fn connect(&self) -> UnixStream {
-        let socket = self.dir.path().join("gateway.sock");
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                if let Ok(stream) = UnixStream::connect(&socket).await {
-                    break stream;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap()
+        UnixStream::connect(self.dir.path().join("gateway.sock"))
+            .await
+            .expect("a ready Gateway accepts connections")
     }
 
     async fn request(&self, path: &str, peer: &str, content_length: usize) -> UnixStream {
+        self.request_method("POST", path, peer, content_length)
+            .await
+    }
+
+    async fn request_method(
+        &self,
+        method: &str,
+        path: &str,
+        peer: &str,
+        content_length: usize,
+    ) -> UnixStream {
         let mut stream = self.connect().await;
         stream
             .write_all(
                 format!(
-                    "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {content_length}\r\nX-Orbit-Ingress-Peer: {peer}\r\nX-Orbit-Request-Id: {REQUEST_ID}\r\nConnection: close\r\n\r\n"
+                    "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {content_length}\r\nX-Orbit-Ingress-Peer: {peer}\r\nX-Orbit-Request-Id: {REQUEST_ID}\r\nConnection: close\r\n\r\n"
                 )
                 .as_bytes(),
             )
@@ -103,6 +150,106 @@ impl Gateway {
         .await
         .unwrap()
     }
+}
+
+async fn database_validation(method: &str, path: &str, body: &[u8], details: serde_json::Value) {
+    let mut gateway = Gateway::start().await;
+    sqlx::raw_sql(
+        "CREATE TABLE node_roles (node_id INTEGER, role TEXT, status TEXT);
+         INSERT INTO node_roles VALUES (1,'gateway','active');
+         CREATE TABLE database_servers (id INTEGER PRIMARY KEY, slug TEXT);",
+    )
+    .execute(&mut gateway.db)
+    .await
+    .unwrap();
+    let mut stream = gateway
+        .request_method(method, path, "127.0.0.1", body.len())
+        .await;
+    stream.write_all(body).await.unwrap();
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(3), stream.read_to_string(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 422 "), "{response}");
+    let response: serde_json::Value = serde_json::from_str(body).unwrap();
+    let names = |fields: &serde_json::Value| {
+        fields
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&response["error"]["details"]), names(&details));
+    assert_eq!(
+        response,
+        serde_json::json!({"error":{
+            "code":"validation.failed", "message":"The request data is invalid.", "details":details
+        }})
+    );
+}
+
+#[tokio::test]
+async fn empty_database_registration_reports_slug_and_driver() {
+    database_validation(
+        "POST",
+        "/api/v1/database-connections",
+        b"{}",
+        serde_json::json!({
+            "slug":["The slug field is required."], "driver":["The driver field is required."]
+        }),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn database_registration_collects_malformed_fields() {
+    database_validation(
+        "POST",
+        "/api/v1/database-connections",
+        br#"{"port":0,"driver":"bad","slug":"INVALID"}"#,
+        serde_json::json!({
+            "slug":["The slug field format is invalid."],
+            "driver":["The selected driver is invalid."],
+            "port":["The port field must be at least 1."]
+        }),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn empty_database_server_create_reports_slug_and_node() {
+    database_validation(
+        "POST",
+        "/api/v1/database-servers",
+        b"{}",
+        serde_json::json!({
+            "slug":["The slug field is required."], "node_id":["The node id field is required."]
+        }),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn database_server_create_reports_invalid_slug_before_missing_node() {
+    database_validation("POST", "/api/v1/database-servers", br#"{"slug":"BAD"}"#, serde_json::json!({
+        "slug":["The slug field format is invalid."], "node_id":["The node id field is required."]
+    })).await;
+}
+
+#[tokio::test]
+async fn invalid_database_server_update_precedes_missing_server() {
+    database_validation(
+        "PATCH",
+        "/api/v1/database-servers/missing",
+        br#"{"require_password":false}"#,
+        serde_json::json!({
+            "require_password":["The require_password field must be true."]
+        }),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -404,4 +551,239 @@ async fn listener_finishes_the_same_activity_with_sanitized_input_and_an_ordered
             ("activity.updated".into(), "failed".into()),
         ]
     );
+}
+
+async fn assert_refused_input(method: &str, path: &str, media: &str, input: &[u8]) {
+    let mut gateway = Gateway::start().await;
+    let mut stream = gateway.connect().await;
+    stream.write_all(format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Orbit-Ingress-Peer: 127.0.0.1\r\nX-Orbit-Request-Id: {REQUEST_ID}\r\nContent-Type: {media}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        input.len()).as_bytes()).await.unwrap();
+    stream.write_all(input).await.unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 422"), "{path}: {response}");
+    assert!(response.contains("validation.failed"));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM operations")
+            .fetch_one(&mut gateway.db)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM activity_log WHERE error_code='validation.failed'"
+        )
+        .fetch_one(&mut gateway.db)
+        .await
+        .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn public_listener_refuses_unparseable_input_before_admission() {
+    for (media, body) in [
+        ("multipart/form-data; boundary=example", &b""[..]),
+        ("application/octet-stream", b"x"),
+        ("application/json", br#"{"port":"#),
+        ("application/json", b"42"),
+        ("application/x-www-form-urlencoded", &[0xff]),
+        ("application/x-www-form-urlencoded", b"port=%ff"),
+    ] {
+        assert_refused_input("POST", ALLOW, media, body).await;
+    }
+}
+
+#[tokio::test]
+async fn analytics_disable_asks_the_worker_without_spawning_php_from_serve() {
+    let mut gateway = Gateway::start().await;
+    sqlx::query("create table operation_engine_steps (operation_id integer)")
+        .execute(&mut gateway.db)
+        .await
+        .unwrap();
+    let dir = gateway.dir.path();
+    std::fs::create_dir(dir.join("bin")).unwrap();
+    // Only the worker gets the planner configuration and can return this decision.
+    std::fs::write(dir.join("bin/analytics-disable-r2-plan.php"),
+        r#"<?php echo json_encode(['decision'=>'refuse','status'=>409,'error'=>['code'=>getenv('PLANNER_DECISION')]]);"#).unwrap();
+
+    let root = std::env::current_dir().unwrap();
+    assert!(
+        Command::new("php")
+            .current_dir(root.join("../gateway"))
+            .arg(root.join("swamp/project/routine/start-broker.php"))
+            .arg(dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    // The worker needs a bus connection at boot. This case only exercises its HTTP planner.
+    let broker = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("nats://{}", broker.local_addr().unwrap());
+    tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let (stream, _) = broker.accept().await.unwrap();
+        let (reader, mut writer) = stream.into_split();
+        writer
+            .write_all(b"INFO {\"version\":\"2.15.2\",\"nonce\":\"fixture\"}\r\n")
+            .await
+            .unwrap();
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line == "PING" && writer.write_all(b"PONG\r\n").await.is_err() {
+                break;
+            }
+        }
+    });
+    let socket = dir.join("evidence.sock");
+    let executable = std::env::var_os("NEXTEST_BIN_EXE_orbit-gateway")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_orbit-gateway").into());
+    let mut worker = tokio::process::Command::new(executable)
+        .arg("engine:worker")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("SPIKE_NATS_URL", url)
+        .env("SPIKE_NATS_SEED_FILE", dir.join("worker.seed"))
+        .env("DB_DATABASE", dir.join("gateway.sqlite"))
+        .env("SPIKE_NATIVE_DB", dir.join("worker.sqlite"))
+        .env("ORBIT_RUST_ENGINE_SOCKET", &socket)
+        .env("SPIKE_ANALYTICS_DISABLE_GATEWAY", dir)
+        .env("PLANNER_DECISION", "analytics.worker_decision")
+        .kill_on_drop(true)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !socket.exists() {
+            assert!(
+                worker.try_wait().unwrap().is_none(),
+                "worker exited before readiness"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let payload = serde_json::json!({"instance_id":1,"instance_node_id":1,
+        "database":dir.join("gateway.sqlite"),"gateway":dir})
+    .to_string();
+    let mut client = gateway
+        .request("/api/v1/analytics-disable-r2", "127.0.0.1", payload.len())
+        .await;
+    client.write_all(payload.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    client.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 409"), "{response}");
+    assert!(response.contains("analytics.worker_decision"));
+    worker.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn php_body_limit_controls_extraction_and_records_one_failure_per_refusal() {
+    const LIMIT: usize = 3 * 1024 * 1024;
+    let mut gateway = Gateway::start().await;
+    for (length, chunked, status) in [
+        (2 * 1024 * 1024 + 1, false, 422),
+        (LIMIT + 1, false, 413),
+        (LIMIT + 1, true, 413),
+    ] {
+        let mut client = gateway.connect().await;
+        let framing = if chunked {
+            "Transfer-Encoding: chunked".into()
+        } else {
+            format!("Content-Length: {length}")
+        };
+        client.write_all(format!(
+            "POST /api/v1/analytics/update HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Orbit-Ingress-Peer: 127.0.0.1\r\nX-Orbit-Ingress-Command: analytics:update\r\nX-Orbit-Ingress-Body-Limit: {LIMIT}\r\nX-Orbit-Request-Id: {REQUEST_ID}\r\nContent-Type: application/json\r\n{framing}\r\nConnection: close\r\n\r\n"
+        ).as_bytes()).await.unwrap();
+        if chunked {
+            client
+                .write_all(format!("{length:x}\r\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        // A declared oversized message can be refused from its headers alone.
+        if length <= LIMIT || chunked {
+            let _ = client.write_all(&vec![b'x'; length]).await;
+            if chunked {
+                let _ = client.write_all(b"\r\n0\r\n\r\n").await;
+            }
+        }
+        let mut reader = tokio::io::BufReader::new(client);
+        let mut line = String::new();
+        use tokio::io::AsyncBufReadExt as _;
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            line.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{framing}: {line}"
+        );
+        let mut body_length = None;
+        loop {
+            line.clear();
+            assert!(reader.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.strip_prefix("content-length: ") {
+                body_length = Some(value.trim().parse::<usize>().unwrap());
+            }
+        }
+        let mut body = vec![0; body_length.unwrap()];
+        reader.read_exact(&mut body).await.unwrap();
+        let code = if status == 413 {
+            "gateway.unhandled"
+        } else {
+            "validation.failed"
+        };
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error"]["code"],
+            code
+        );
+        let rows: Vec<(String, String, String, String)> =
+            sqlx::query_as("SELECT request_id, command, status, error_code FROM activity_log")
+                .fetch_all(&mut gateway.db)
+                .await
+                .unwrap();
+        assert_eq!(
+            rows,
+            vec![(
+                REQUEST_ID.into(),
+                "analytics:update".into(),
+                "failed".into(),
+                code.into()
+            )]
+        );
+        sqlx::query("DELETE FROM activity_log")
+            .execute(&mut gateway.db)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn held_session_refuses_unreadable_body_and_records_one_failure() {
+    assert_refused_input(
+        "GET",
+        "/api/v1/conn/environments/sample/session",
+        "text/plain",
+        b"x",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn conn_instance_aliases_and_renew_refuse_unreadable_bodies() {
+    for path in [
+        "/api/v1/conn/projects/1/instances",
+        "/api/v1/conn/instances/1/destroy",
+        "/api/v1/conn/environments/sample/renew",
+    ] {
+        assert_refused_input("POST", path, "text/plain", b"x").await;
+    }
 }
