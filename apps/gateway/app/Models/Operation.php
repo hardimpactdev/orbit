@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Models;
 
 use App\Domain\Operations\OperationStatus;
+use App\Domain\Operations\RetiredOperationSettlement;
 use App\Domain\Operations\RoutePublicationHolds;
 use App\Domain\Operations\RouteWriteNodes;
 use App\Infrastructure\Swamp\NativeRunStepTimes;
@@ -124,7 +125,12 @@ final class Operation extends Model
     #[\Override]
     public function resolveRouteBinding($value, $field = null): ?self
     {
-        return self::query()->withCallerNodeName()->where($field ?? $this->getRouteKeyName(), $value)->first();
+        $query = self::query()->withCallerNodeName()->where($field ?? $this->getRouteKeyName(), $value);
+        if (request()->routeIs('operation:cancel')) {
+            $query->whereNotIn('kind', RetiredOperationSettlement::PrivateLaunchKinds)->where('target_type', '!=', 'conn_profile');
+        }
+
+        return $query->first();
     }
 
     #[\Override]

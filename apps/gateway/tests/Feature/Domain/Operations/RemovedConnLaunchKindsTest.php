@@ -16,6 +16,7 @@ use App\Infrastructure\AgentView\WebSocketClient;
 use App\Jobs\Operations\BroadcastOperationNotice;
 use App\Jobs\Operations\ReconcileSwampOperations;
 use App\Models\Node;
+use App\Models\NodeAccess;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
 use Illuminate\Database\Schema\Blueprint;
@@ -100,14 +101,42 @@ it('ends an open Operation of a removed kind at its budget on a reconcile pass, 
         ->and($young->refresh()->status)->toBe(OperationStatus::Running);
 })->with(array_keys(REMOVED_CONN_KINDS));
 
-it('cancels an open Operation of a removed kind on a cancel request', function (string $kind): void {
-    $operation = removedConnOperation($kind, OperationStatus::Running, minutes: 5);
+it('cancels an open retired environment restart on a core cancel request', function (): void {
+    $operation = removedConnOperation('conn.environment_restart', OperationStatus::Running, minutes: 5);
 
     test()->withServerVariables(['REMOTE_ADDR' => '10.44.0.2'])->call('POST', '/api/v1/operations/'.$operation->id.'/cancel', [], [], [], ['CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => 'application/json'], '{}')
         ->assertJsonPath('data.status', 'cancelled');
 
     expect($operation->refresh()->lock_key)->toBeNull();
-})->with(array_keys(REMOVED_CONN_KINDS));
+});
+
+it('refuses core cancellation of private launch history before changing the Operation', function (string $kind, string $targetType): void {
+    $node = static fn (string $name, string $ip): Node => Node::withoutEvents(static fn (): Node => Node::query()->create([
+        'name' => $name, 'wireguard_ip' => $ip, 'public_ssh_host' => $ip, 'platform' => 'linux', 'user' => 'orbit', 'status' => 'active',
+    ]));
+    $host = $node('host', '10.44.0.3');
+    $caller = $node('caller', '10.44.0.4');
+    $sibling = $node('sibling', '10.44.0.5');
+    foreach ([$caller, $sibling] as $peer) {
+        NodeAccess::query()->create(['consumer_node_id' => $peer->id, 'serving_node_id' => $host->id]);
+    }
+
+    $operation = Operation::query()->create(['kind' => $kind, 'target_type' => $targetType, 'target_id' => 9, 'node_id' => $host->id,
+        'input' => ['caller_node_id' => $caller->id], 'triggered_by' => 'node:'.$caller->id, 'status' => OperationStatus::Running, 'lock_key' => $targetType.':9']);
+    $url = '/api/v1/operations/'.$operation->id;
+    test()->withServerVariables(['REMOTE_ADDR' => $caller->wireguard_ip])->getJson($url)->assertOk()->assertJsonPath('data.status', 'running');
+    $before = $operation->refresh()->getAttributes();
+
+    test()->withServerVariables(['REMOTE_ADDR' => $sibling->wireguard_ip])->call('POST', $url.'/cancel', [], [], [],
+        ['CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => 'application/json'], '{}')->assertNotFound();
+
+    expect($operation->refresh()->getAttributes())->toBe($before);
+})->with([
+    'launch by kind alone' => ['conn.launch', 'instance'],
+    'launch inspection' => ['conn.launch_inspect', 'instance'],
+    'launch dispatch' => ['conn.launch_dispatch', 'instance'],
+    'historical profile target alone' => ['instance.create', 'conn_profile'],
+]);
 
 it('keeps executor_wake_notices.reconcile_conn writable across rollout and rollback while defaulting to false for the new writer', function (): void {
     expect(Schema::hasColumn('executor_wake_notices', 'reconcile_conn'))->toBeTrue();

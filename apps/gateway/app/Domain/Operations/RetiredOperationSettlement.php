@@ -22,12 +22,14 @@ final readonly class RetiredOperationSettlement
 
     public const string RestartWorkflow = 'operation-conn-environment-restart';
 
+    public const array PrivateLaunchKinds = ['conn.launch', 'conn.launch_inspect', 'conn.launch_dispatch'];
+
     // These kinds left Orbit at version 1. Unknown names may belong to a newer Gateway.
     private const array HistoricalKinds = [
         'fleet.recipe_pr', 'task_vm.image_refresh', 'task_vm.hub_converge', 'task_vm.resume', 'task_vm.slot_release',
         'tasks.prep', 'tasks.prep_fix', 'tasks.build', 'tasks.review_round', 'tasks.maintenance', 'tasks.package',
         'tasks.script', 'tasks.idle_save', 'tasks.turn',
-        'conn.launch', 'conn.launch_inspect', 'conn.launch_dispatch', self::Restart,
+        ...self::PrivateLaunchKinds, self::Restart,
     ];
 
     public function __construct(private OperationStore $store) {}
