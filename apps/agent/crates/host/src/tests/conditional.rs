@@ -117,6 +117,27 @@ fn creates_a_complete_file_and_only_deletes_the_matching_revision() {
 }
 
 #[test]
+fn releases_the_directory_lock_even_if_a_child_inherited_the_descriptor() {
+    let system = Fake::new();
+    system.write("/entry", b"contents");
+    let digest = sha256(b"contents");
+    let mut entry = crate::conditional::Entry::open(&system, "/entry").expect("parent directory");
+    let _inherited = entry.folder.try_clone().expect("duplicate descriptor");
+    assert_eq!(
+        crate::conditional::delete_entry(&mut entry, &digest, None),
+        Ok(1)
+    );
+    let contender = fs::File::open(system.root()).expect("independent directory descriptor");
+    assert!(matches!(
+        contender.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(entry);
+    let delete = json!({"path": "/entry", "sha256": digest});
+    assert_eq!(file_delete_if_digest(&system, &delete), Ok(0));
+}
+
+#[test]
 fn conditional_file_actions_refuse_links_and_link_parents() {
     let mut system = Fake::new();
     let content = system.put(b"bytes");

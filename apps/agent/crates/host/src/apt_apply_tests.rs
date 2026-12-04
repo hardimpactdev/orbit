@@ -166,6 +166,21 @@ fn expected_absence_must_be_explicit() {
 }
 
 #[test]
+fn releases_the_database_lock_even_if_a_child_inherited_the_descriptor() {
+    let manager = Manager::new(None, "");
+    let path = "/var/lib/dpkg/lock";
+    let database = lock(&manager, path, Instant::now()).expect("database lock");
+    // dup and fork both retain the same open file description.
+    let _inherited = database.0.try_clone().expect("duplicate descriptor");
+    assert_eq!(
+        lock(&manager, path, Instant::now()).unwrap_err().code,
+        "apt.lock_unavailable"
+    );
+    drop(database);
+    lock(&manager, path, Instant::now()).expect("dpkg can immediately take the database lock");
+}
+
+#[test]
 fn lock_conflicts_with_a_package_manager_posix_lock() {
     let manager = Manager::new(None, "");
     let file = File::create(manager.root().join("var/lib/dpkg/lock-frontend")).unwrap();

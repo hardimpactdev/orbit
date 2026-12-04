@@ -69,10 +69,9 @@ function proofKey(string $secretPath, string $envPath): array
 }
 
 /**
- * The executor install of each named Node (`{role: node id}`), as NodeExecutorInput plans a converge's, with no machine bus: null only while
- * the delivery's executor knows no family the Node enables.
+ * Plan the pinned executor for each named nested Linux Node (`{role: node id}`) without a machine bus.
  *
- * @return array{nodes: array<string, array<string, mixed>|null>}
+ * @return array{nodes: array<string, array<string, mixed>>}
  */
 function proofInstall(string $secretPath, array $input): array
 {
@@ -85,7 +84,7 @@ function proofInstall(string $secretPath, array $input): array
         $roles = array_values($node->roles()->get()->map(static fn (NodeRole $assignment) => $assignment->role)->all());
         $intent = NodeExecutorInput::intent((string) $node->id, $node->user, 'executor-'.AgentDelivery::key($node), $roles,
             $delivery->artifacts(), [$public], $delivery->version());
-        $nodes[(string) $role] = $intent === null ? null : [...$intent, 'bus_url' => null, 'bus_path' => NodeBusAccess::Path,
+        $nodes[(string) $role] = [...$intent, 'bus_url' => null, 'bus_path' => NodeBusAccess::Path,
             'bus_guard' => null, 'bus_guard_path' => NodeBusAccess::GuardPath];
     }
 

@@ -17,7 +17,7 @@ covers:
 
 ## Where it runs
 
-Convergence installs the executor on active Linux Nodes with a WireGuard address and a pinned SSH host fingerprint. Every such Node enables the [firewall family](#the-firewall-family) from agent `0.16.0`, including Nodes with no role. Roles add their own families. `app-dev` adds `docker`, `git`, `host`, `incus`, `instance`, `power`, `process`, `proof` and `route`. `vpn` adds `dns` and `host`. `gateway` adds `proof`. A Node whose only role is `app-prod` enables `firewall` alone.
+Convergence installs the executor on active Linux Nodes with a WireGuard address and a pinned SSH host fingerprint. Every such Node enables `proof` for signed proof orders, including Nodes with no role. Agent `0.16.0` adds the [firewall family](#the-firewall-family) to this baseline. Roles add their own families. `app-dev` adds `docker`, `git`, `host`, `incus`, `instance`, `power`, `process` and `route`. `vpn` adds `dns` and `host`. A Node whose only role is `app-prod` uses the baseline.
 
 | Path | Content |
 | --- | --- |
@@ -36,7 +36,7 @@ Convergence installs the executor on active Linux Nodes with a WireGuard address
 
 ### Rollout
 
-Convergence skips executor installation until the pinned agent delivery includes `executor-linux-x86_64` (`executor.release_missing`) and `ORBIT_EXECUTOR_PUBLIC_KEYS` is non-empty (`executor.keys_missing`). Families newer than the pinned agent version stay disabled automatically (`NodeExecutorInput::FamilySince`).
+Convergence skips executor installation until the pinned agent delivery includes `executor-linux-x86_64` (`executor.release_missing`) and `ORBIT_EXECUTOR_PUBLIC_KEYS` is non-empty (`executor.keys_missing`). Families newer than the pinned agent version stay disabled automatically. Run `orbit node:converge <node> --base --full` to install or refresh the executor without applying roles.
 
 Configure the Gateway under `orbit.executor` in `config/orbit.php`:
 
@@ -59,7 +59,7 @@ Before enabling `ORBIT_EXECUTOR_WAKE_ENABLED` or `ORBIT_EXECUTOR_POWER_ENABLED`,
 php artisan orbit:executor-parity [--json]
 ```
 
-The command inspects each executor Node over pinned SSH and exits `0` only when every Node runs the pinned binary on disk and in memory, has an active `orbit-executor.service`, and has no unrecorded frozen containers (`instance.frozen_unrecorded`). On `app-dev` Nodes, parity also requires a readable Caddy configuration and checks each loaded [activation proxy](#activation-proxy).
+The command inspects each executor Node over pinned SSH and exits `0` only when every Node runs the pinned binary on disk and in memory, has an active `orbit-executor.service`, and has no unrecorded frozen containers (`instance.frozen_unrecorded`). On `app-dev` Nodes that run Caddy, including those whose failed role still serves a site, parity also requires a readable Caddy configuration and checks each loaded [activation proxy](#activation-proxy).
 
 | Problem | Fix |
 | --- | --- |
@@ -750,7 +750,7 @@ Pass `{"package":"curl","state":"present"}` to `apt.plan` to select the default 
 
 Refresh accepts `/etc/apt/sources.list` or a direct `.list` or `.sources` file in `/etc/apt/sources.list.d`. APT uses the host's configured trust and fails the refresh on any source error. With `require_package_index: true`, the source must also list at least one regular, nonempty Packages index in APT's lists directory. The executor advertises this input as `apt.index_refresh_require_packages`. The `apt.index_refresh_all_sources` feature supports `source_list: null`. Use a named source with `require_package_index`.
 
-Conditional file and symlink actions require canonical absolute paths and refuse symlink parents. Publication claims a vacant name atomically. A conflicting entry returns `owned_revision_conflict`. Deletion checks the inode and revision again before unlinking. Writers outside the executor must coordinate changes to that name because Linux performs the last check and unlink as separate operations.
+Conditional file and symlink actions require canonical absolute paths and refuse symlink parents. Publication claims a vacant name atomically. A conflicting entry returns `owned_revision_conflict`. Deletion holds the parent directory lock while it checks the inode and revision, unlinks the file and verifies absence. It releases the lock before returning. Writers outside the executor must coordinate changes to that name because Linux performs the last check and unlink as separate operations.
 
 The `file.ensure.path_guard` feature adds two guarded forms for a Node path. Both hold the parent directory lock and verify the resulting path state.
 
@@ -765,7 +765,7 @@ Both forms refuse a conflicting live entry with `owned_revision_conflict`. Combi
 
 `apt.apply` takes `package`, an `expected` object with `coordinate` (an exact installed version or null) and `held` (a boolean), and a `desired` object with `state` (`present` or `absent`). Supply an exact `version` for `present`.
 
-The executor takes the dpkg frontend and database locks before reading the installed coordinate and hold. It keeps the frontend lock through the final read. A changed prior state returns `apt.prior_changed`. A matching desired state returns zero changes, including for a held package. A held package that needs a change returns `package.held`.
+The executor takes the dpkg frontend and database locks before reading the installed coordinate and hold. It releases the database lock immediately before invoking dpkg and keeps the frontend lock through the final read. A changed prior state returns `apt.prior_changed`. A matching desired state returns zero changes, including for a held package. A held package that needs a change returns `package.held`.
 
 The live APT simulation must select one unqualified package at the requested version for installation, or just that package for removal. A wider transaction returns `apt.plan_changed`. For installation the executor downloads the exact archive through APT, checks its package and version, and gives that archive alone to dpkg with `--force-confold`. For removal it uses `dpkg --remove`, which retains conffiles. Both use the sources already on the host.
 
@@ -3522,9 +3522,7 @@ A leased proof fixture can select the private Rust worker for one no-op or one s
 
 ## Proof key
 
-Nested proof runs (`swamp/proof/node/converge.cases.yaml`) generate a throwaway Ed25519 key pair on the nested Gateway via `tools/swamp-proof-guest/executor-order.php` (`storage/app/private/executor-proof.key`, mode `0600`). The suite tests relay execution, order tampering, replay rejection, round-trip latency, and lost-result recovery. Its `install` mode plans each proof batch's executor install. For each nested Node it answers what the nested Gateway's converge would install from its delivery (`NodeExecutorInput::intent`).
-
-The install is keyed by the proof key's public half and has no machine bus. Every Linux Node gets an install, as a converge plans it, because each enables the `firewall` family; it is null only before the pinned delivery's executor knows a family the Node enables. The batch setup applies it with the converge's own `swamp/ansible/tasks/node-executor.yml` through `swamp/ansible/proof-executors.yml` ([the agent under test](/cli/proof/proof#the-agent-under-test)).
+Nested proof runs (`swamp/proof/node/converge.cases.yaml`) generate a throwaway Ed25519 key pair on the nested Gateway via `tools/swamp-proof-guest/executor-order.php` (`storage/app/private/executor-proof.key`, mode `0600`). The suite tests relay execution, order tampering, replay rejection, round-trip latency, and lost-result recovery. Its `install` mode plans each proof batch's executor install. For each nested Node it answers what the nested Gateway's converge would install from its delivery (`NodeExecutorInput::intent`). The install is keyed by the proof key's public half and has no machine bus. The batch setup applies it with the converge's own `swamp/ansible/tasks/node-executor.yml` through `swamp/ansible/proof-executors.yml` ([the agent under test](/cli/proof/proof#the-agent-under-test)).
 
 ## Rust sleep and discard
 

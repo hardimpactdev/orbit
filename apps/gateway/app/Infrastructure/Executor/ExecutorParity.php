@@ -9,6 +9,7 @@ use App\Domain\Nodes\NodeExecutorInput;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Shared\LifecycleStatus;
 use App\Infrastructure\AppDev\DevelopmentCaddyConfigRenderer;
+use App\Infrastructure\Fleet\Footprint\CaddyFootprintArtifact;
 use App\Infrastructure\Ssh\KnownHostsStore;
 use App\Infrastructure\Ssh\RemoteCommand;
 use App\Infrastructure\Ssh\SshConnection;
@@ -126,6 +127,7 @@ final readonly class ExecutorParity
         private SshKeyProvider $keys,
         private KnownHostsStore $knownHosts,
         private DevelopmentCaddyConfigRenderer $routes,
+        private CaddyFootprintArtifact $caddy,
     ) {}
 
     /**
@@ -230,12 +232,13 @@ final readonly class ExecutorParity
     private function read(Node $node): array
     {
         $unreachable = [null, null, null, [], null, 'executor.node_unreachable'];
-        if (! is_string($node->wireguard_ip) || $node->wireguard_ip === '') {
+        $host = $node->wireguard_ip;
+        if (! is_string($host) || $host === '') {
             return $unreachable;
         }
-        $checkCaddy = $node->roles->contains('role', RoleName::AppDev);
+        $checkCaddy = $node->roles->contains('role', RoleName::AppDev) && $this->caddy->applies($node);
         try {
-            $result = $this->ssh->execute(new SshConnection($node->wireguard_ip, $node->user, 22, $this->keys->privateKeyPath(), $this->knownHosts->path()),
+            $result = $this->ssh->execute(new SshConnection($host, $node->user, 22, $this->keys->privateKeyPath(), $this->knownHosts->path()),
                 new RemoteCommand(['sh', '-c', self::Read.($checkCaddy ? self::ReadCaddy : '')], maxOutputBytes: 1048576, timeout: 15.0));
         } catch (Throwable) {
             return $unreachable;
