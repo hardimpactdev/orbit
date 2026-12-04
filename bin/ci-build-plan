@@ -105,7 +105,13 @@ def gateway_yaml(text, where):
     PyYAML builds the value; this refuses what Symfony or the Gateway refuses: duplicate keys after PHP's key
     normalization (`80` and `"80"` are one key), explicit `?` keys, keys that are not strings or integers, integer keys
     at the top, and a document that is not a mapping. Merge keys (`<<`) resolve as in Symfony: keys of the mapping win,
-    then the first merged mapping. Explicit tags are refused too, which Symfony accepts for a few scalars: fail closed.
+    then the first merged mapping. Explicit tags are refused too, which Symfony accepts for a few scalars: fail closed. So are flow entries the two read differently (`{a:b}` and `{a}`
+    have no value indicator, `[a:]` is a string in Symfony, `?` starts a key in a PyYAML flow) and plain numbers and
+    dates PyYAML reads as the value of other spellings (`1:2`, `017`, `0b1`): fail closed.
+
+    An empty mapping stays a dict: the runner needs `{}` step arguments. Symfony reads it as `[]`, so `cases: {}` is
+    an empty case list (`empty_cases`). Every proof YAML the planner reads goes through here: the runner's selection
+    takes it as `parse`.
     """
     sys.path.insert(0, str(ROOT / 'swamp/proof/runner'))
     import yaml
@@ -134,15 +140,60 @@ def gateway_yaml(text, where):
             node.value = [pair for source in reversed(sources) for pair in source.value] \
                 + [(key, value) for key, value in node.value if key.tag != 'tag:yaml.org,2002:merge']
 
+    def check_flow(token, flows):
+        """Refuse a flow entry Symfony reads differently. `flows` holds one frame per open flow collection."""
+        def close(frame):
+            if frame['map'] and frame['content'] and not frame['value']:
+                raise refuse('a flow mapping entry needs ": " between its key and value')
+            if not frame['map'] and frame['open_value']:
+                raise refuse('a pair in a flow sequence needs a value')
+            frame.update(content=False, value=False, open_value=False, last=None)
+
+        if isinstance(token, (yaml.FlowMappingStartToken, yaml.FlowSequenceStartToken)):
+            if flows:
+                flows[-1].update(content=True, open_value=False, last=token)
+            flows.append({'map': isinstance(token, yaml.FlowMappingStartToken), 'content': False, 'value': False,
+                          'open_value': False, 'last': None})
+        elif isinstance(token, (yaml.FlowMappingEndToken, yaml.FlowSequenceEndToken)):
+            close(flows.pop())
+        elif isinstance(token, yaml.FlowEntryToken):
+            close(flows[-1])
+        elif flows and isinstance(token, yaml.ValueToken):
+            last = flows[-1]['last']
+            if not flows[-1]['map'] and not (isinstance(last, yaml.ScalarToken) and last.plain):
+                raise refuse('a pair in a flow sequence takes a plain key')
+            flows[-1].update(value=True, open_value=True)
+        elif flows and not isinstance(token, yaml.KeyToken):
+            flows[-1].update(content=True, open_value=False, last=token)
+
+    def check_scalar(node):
+        """Refuse a plain number or date whose PyYAML value other spellings share, but Symfony's does not.
+
+        Then an edit could change the case for the Gateway but not for the planner (`1:2` and `62`, `017` and `15`).
+        A value PyYAML keeps as a string (`1e3`, `True`) can only show the planner more change: the runner compares
+        with those types.
+        """
+        text, tag = node.value, node.tag
+        if tag == 'tag:yaml.org,2002:int':
+            same = PHP_INTEGER.fullmatch(text)  # Past 64 bits Symfony keeps the digits as a string: still one value per text.
+        elif tag == 'tag:yaml.org,2002:float':
+            same = re.fullmatch(r'-?(?:0|[1-9][0-9]*)\.[0-9]+', text)
+        else:
+            same = tag != 'tag:yaml.org,2002:timestamp'
+        if not same:
+            raise refuse(f'the value [{text}] reads differently in the Gateway; quote it')
+
     if text is None:
         raise refuse('missing')
     try:
+        flows = []
         for token in yaml.scan(text, Loader=Loader):
             if isinstance(token, yaml.TagToken):
                 raise refuse('tags are not supported')
             if isinstance(token, yaml.KeyToken) and text[token.start_mark.index:token.start_mark.index + 1] == '?' \
-                    and text[token.start_mark.index + 1:token.start_mark.index + 2] in ('', ' ', '\t', '\r', '\n'):
+                    and (flows or text[token.start_mark.index + 1:token.start_mark.index + 2] in ('', ' ', '\t', '\r', '\n')):
                 raise refuse('complex mapping keys are not supported')
+            check_flow(token, flows)
         root = yaml.compose(text, Loader=Loader)
         if not isinstance(root, yaml.MappingNode):
             raise refuse('not a mapping')
@@ -154,6 +205,8 @@ def gateway_yaml(text, where):
             keys_of[id(node)] = set()
             if isinstance(node, yaml.SequenceNode):
                 stack.extend(node.value)
+            if isinstance(node, yaml.ScalarNode) and node.style is None:
+                check_scalar(node)
             if not isinstance(node, yaml.MappingNode):
                 continue
             for key, value in node.value:
@@ -183,6 +236,11 @@ def gateway_yaml(text, where):
 
 
 PHP_INTEGER = re.compile(r'0|-?[1-9][0-9]*')
+
+
+def empty_cases(definition):
+    """The Gateway's `$spec['cases'] === []`: PHP reads an empty mapping as an empty array too."""
+    return definition.get('cases') in ([], {})
 
 
 def php_key(text, plain):
@@ -261,9 +319,9 @@ def instance_execution_coverage(paths, selection, read, tracked_paths=()):
         if text is None:
             return []
         raw = gateway_yaml(text, file)
-        if raw.get('command') == command and raw.get('cases') == []:
+        if raw.get('command') == command and empty_cases(raw):
             return []
-        cases, _ = definitions(text, read(ref, 'swamp/proof/batches.yaml'))
+        cases, _ = definitions(text, read(ref, 'swamp/proof/batches.yaml'), gateway_yaml)
         return [name for name, definition in cases.items()
                 if definition['settings']['command'] == command
                 and not definition['case']['fails_today']
@@ -378,12 +436,12 @@ def proof_cases(paths, selection, read, files, coverage=(), *, capped=False, his
         command = definition.get('command')
         if not isinstance(command, str) or (mapped is not None and command != mapped):
             raise ValueError(f'proof.selection_invalid: {file} must declare {mapped or "a command"}')
-        if definition.get('cases') == []:
+        if empty_cases(definition):
             chosen = {'only': [], 'reasons': {}}
         else:
             code_changed = everything or any(path not in (file, batch_path) for path in commands.get(command, []))
             chosen = select_cases(read('base', file), head_text, code_changed,
-                                  read('base', batch_path), read('head', batch_path), changed_paths=paths)
+                                  read('base', batch_path), read('head', batch_path), changed_paths=paths, parse=gateway_yaml)
         # Keep empty entries in the artifact: the Gateway must distinguish verified zero from missing data.
         result.append({'command': command, 'file': file, **chosen})
     return sorted(result, key=lambda entry: entry['command'])

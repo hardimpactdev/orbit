@@ -445,6 +445,157 @@
    "error": true
   },
   {
+   "name": "a flow mapping entry without a space after the colon",
+   "text": "command: demo:run\nvars: {branch:main}\n",
+   "error": true
+  },
+  {
+   "name": "a later flow mapping entry without a space after the colon",
+   "text": "command: demo:run\nvars: {a: b, c:d}\n",
+   "error": true
+  },
+  {
+   "name": "a flow mapping entry with a space before the colon only",
+   "text": "command: demo:run\nvars: {a :b}\n",
+   "error": true
+  },
+  {
+   "name": "a flow mapping entry without a value",
+   "text": "command: demo:run\nvars: {a}\n",
+   "error": true
+  },
+  {
+   "name": "a flow mapping entry without a value before a pair",
+   "text": "command: demo:run\nvars: {a, b: c}\n",
+   "error": true
+  },
+  {
+   "name": "a flow mapping entry without a value after a comma without a space",
+   "text": "command: demo:run\nvars: {a: b,c}\n",
+   "error": true
+  },
+  {
+   "name": "a nested flow mapping entry without a value",
+   "text": "command: demo:run\ncases: [{id: a, batch}]\n",
+   "error": true
+  },
+  {
+   "name": "a quoted key of a pair in a flow sequence",
+   "text": "command: demo:run\nvars: [\"a\": b]\n",
+   "error": true
+  },
+  {
+   "name": "a trailing comma in a flow mapping and a flow sequence",
+   "text": "command: demo:run\nvars: {a: [b, c,], d: e,}\ncases: []\n",
+   "command": "demo:run",
+   "empty_cases": true
+  },
+  {
+   "name": "a colon without a space inside a flow value",
+   "text": "command: demo:run\nvars: {a: b:c, d: [e:f]}\ncases: []\n",
+   "command": "demo:run",
+   "empty_cases": true
+  },
+  {
+   "name": "a flow mapping entry with an empty value",
+   "text": "command: demo:run\nvars: {a: , b:}\ncases: []\n",
+   "command": "demo:run",
+   "empty_cases": true
+  },
+  {
+   "name": "an empty flow mapping of cases",
+   "text": "command: demo:run\ncases: {}\n",
+   "command": "demo:run",
+   "empty_cases": true
+  },
+  {
+   "name": "a pair without a value in a flow sequence",
+   "text": "command: demo:run\nvars: [a:]\n",
+   "command": "demo:run",
+   "empty_cases": false,
+   "planner_refuses": "Symfony reads [a:] as a string, PyYAML as a pair"
+  },
+  {
+   "name": "a question mark in a flow sequence",
+   "text": "command: demo:run\nvars: [?a]\n",
+   "command": "demo:run",
+   "empty_cases": false,
+   "planner_refuses": "PyYAML reads ? as an explicit key in a flow"
+  },
+  {
+   "name": "a question mark starting a flow value",
+   "text": "command: demo:run\nvars: {a: ?b}\n",
+   "command": "demo:run",
+   "empty_cases": false,
+   "planner_refuses": "PyYAML refuses it"
+  },
+  {
+   "name": "an empty flow sequence entry",
+   "text": "command: demo:run\nvars: [a, , b]\n",
+   "command": "demo:run",
+   "empty_cases": false,
+   "planner_refuses": "PyYAML refuses an empty entry"
+  },
+  {
+   "name": "a sexagesimal plain value",
+   "text": "command: demo:run\nvars: {at: 1:30}\n",
+   "command": "demo:run",
+   "empty_cases": false,
+   "planner_refuses": "PyYAML reads 1:30 as 90"
+  },
+  {
+   "name": "a leading-zero plain value",
+   "text": "command: demo:run\nvars: [017]\n",
+   "command": "demo:run",
+   "empty_cases": false,
+   "planner_refuses": "PyYAML reads 017 as 15"
+  },
+  {
+   "name": "a binary plain value",
+   "text": "command: demo:run\nvars: {mask: 0b101}\n",
+   "command": "demo:run",
+   "empty_cases": false,
+   "planner_refuses": "PyYAML reads 0b101 as 5"
+  },
+  {
+   "name": "an octal plain value",
+   "text": "command: demo:run\nvars: {mode: 0o17}\n",
+   "command": "demo:run",
+   "empty_cases": false
+  },
+  {
+   "name": "an exponent plain value",
+   "text": "command: demo:run\nvars: {n: 1e3}\n",
+   "command": "demo:run",
+   "empty_cases": false
+  },
+  {
+   "name": "a capitalized boolean value",
+   "text": "command: demo:run\nvars: {on: True}\n",
+   "command": "demo:run",
+   "empty_cases": false
+  },
+  {
+   "name": "a date value",
+   "text": "command: demo:run\nvars: {at: 2026-12-04}\n",
+   "command": "demo:run",
+   "empty_cases": false,
+   "planner_refuses": "Symfony reads a date as a timestamp"
+  },
+  {
+   "name": "a digit list with a comma and no space",
+   "text": "command: demo:run\nvars: [1,000]\n",
+   "command": "demo:run",
+   "empty_cases": false,
+   "planner_refuses": "PyYAML reads 000 as 0"
+  },
+  {
+   "name": "an integer past 64 bits",
+   "text": "command: demo:run\nvars: {max: 18446744073709551615}\ncases: []\n",
+   "command": "demo:run",
+   "empty_cases": true
+  },
+  {
    "name": "a list",
    "text": "- command: demo:run\n",
    "error": true

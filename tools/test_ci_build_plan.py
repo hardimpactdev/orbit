@@ -554,6 +554,28 @@ class RegistryFastSelectionTest(unittest.TestCase):
         self.commit(self.initial)
         self.assertEqual(selected(), {'demo:run', 'demo:extra'})
 
+    def test_proof_selects_a_case_whose_first_merged_id_changes(self):
+        """The Gateway reads the first of two `<<` keys; so must the case comparison, at the base and at the head."""
+        source = Path(loader.path).resolve().parents[1] / 'swamp/proof'
+        proof = self.root / 'swamp/proof'
+        (proof / 'process').mkdir(parents=True)
+        for name in ('selection.txt', 'batches.yaml'):
+            (proof / name).write_text((source / name).read_text())
+        cases = proof / 'process/start.cases.yaml'
+        original = (source / 'process/start.cases.yaml').read_text()
+        first = '  - id: signed-and-swamp-process-control\n'
+        self.assertIn(first, original)
+        merged = '  - <<: {id: %s}\n    <<: {id: fallback-id}\n'
+        cases.write_text(original.replace(first, merged % 'old-id'))
+        base = self.commit(self.initial)
+        cases.write_text(original.replace(first, merged % 'new-id'))
+        self.commit(self.initial)
+        args = ['python3', loader.path, '--base', base, '--head', 'HEAD', '--proof-cases']
+        result = json.loads(subprocess.check_output(args, cwd=self.root, text=True, timeout=120))
+        self.assertTrue(result['proof_run'])
+        self.assertEqual([(entry['command'], entry['only'], entry['reasons']) for entry in result['proof_cases']],
+                         [('process:start', ['new-id'], {'new-id': 'added'})])
+
     def mid_pr_rule_edit(self, before, after, revert=False):
         """Commit 1 changes mapped code; commit 2 changes only selection.txt; a target sync merges in between."""
         fixture = json.loads((Path(loader.path).resolve().parents[1] / 'tools/fixtures/proof-case-selection.json').read_text())['tests'][0]

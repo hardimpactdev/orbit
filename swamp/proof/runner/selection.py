@@ -25,14 +25,14 @@ def encoded(value):
     return json.dumps(canonical(value), sort_keys=True, separators=(',', ':'), allow_nan=False)
 
 
-def definitions(cases_text, batches_text):
-    """The expanded runner definitions, with the setup that runs before each batch."""
+def definitions(cases_text, batches_text, parse=None):
+    """The expanded runner definitions, with the setup that runs before each batch. `parse` as in spec.read_yaml."""
     with tempfile.TemporaryDirectory() as directory:
         cases, batches = Path(directory) / 'cases.yaml', Path(directory) / 'batches.yaml'
         cases.write_text(cases_text)
         batches.write_text(batches_text)
-        loaded = spec.load(cases, batches)
-        raw = spec.read_yaml(cases)
+        loaded = spec.load(cases, batches, parse)
+        raw = spec.read_yaml(cases, parse)
     if not loaded.cases:
         raise spec.SpecError('Selected command has no cases')
     for fixture in (raw.get('fixtures') or {}).values():
@@ -49,11 +49,11 @@ def definitions(cases_text, batches_text):
     return result, raw
 
 
-def select(before, after, code_changed=False, before_batches=None, after_batches=None, changed_paths=()):
+def select(before, after, code_changed=False, before_batches=None, after_batches=None, changed_paths=(), parse=None):
     """None ids means whole file: uncertainty can never become a successful empty selection."""
     current = None
     try:
-        current, raw = definitions(after, after_batches)
+        current, raw = definitions(after, after_batches, parse)
         if code_changed:
             return {'only': list(current), 'reasons': dict.fromkeys(current, 'command code changed')}
         # Tooling changes do not select commands, but must never narrow their own proof.
@@ -62,17 +62,17 @@ def select(before, after, code_changed=False, before_batches=None, after_batches
                or path in ('swamp/proof/selection.txt', 'bin/ci-build-plan', 'bin/ci-proof-run', '.github/workflows/ci.yml')
                for path in changed_paths):
             return {'only': list(current), 'reasons': dict.fromkeys(current, 'proof tooling changed')}
-        reasons = changed_cases(before, after, before_batches, after_batches)
+        reasons = changed_cases(before, after, before_batches, after_batches, parse)
         return {'only': list(reasons), 'reasons': reasons}
     except Exception:  # Invalid/unknown definitions must select work, never nothing_to_prove.
         return {'only': list(current) if current else None,
                 'reasons': dict.fromkeys(current or [], 'selection uncertain')}
 
 
-def changed_cases(before, after, before_batches, after_batches):
+def changed_cases(before, after, before_batches, after_batches, parse=None):
     """Case-level changes, without whole-file execution overrides. Invalid definitions raise."""
-    current, raw = definitions(after, after_batches)
-    previous, old = definitions(before, before_batches) if before is not None else ({}, {'cases': []})
+    current, raw = definitions(after, after_batches, parse)
+    previous, old = definitions(before, before_batches, parse) if before is not None else ({}, {'cases': []})
     old_cases = {case['id']: case for case in old['cases']}
     raw_cases = {case['id']: case for case in raw['cases']}
     reasons = {}

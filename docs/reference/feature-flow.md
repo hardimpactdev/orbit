@@ -100,8 +100,18 @@ Cases files and `batches.yaml` are YAML mappings. These fail with `proof.selecti
 - `?` keys, and keys that are not strings or integers
 - integer keys at the top level
 - a second document
+- a flow mapping entry without `: ` after its key, such as `{branch:main}`, `{a :b}` or `{a}`
+- a pair in a flow sequence with a quoted key, such as `["a": b]`
 
-Merge keys (`<<`) work. The mapping's own keys win, then the first merged mapping. CI also refuses explicit tags, such as `!!str`, so it fails closed where it cannot copy Orbit.
+Merge keys (`<<`) work. The mapping's own keys win, then the first merged mapping.
+
+CI also refuses some input that Orbit accepts, so it fails closed where it cannot copy Orbit:
+
+- explicit tags, such as `!!str`
+- `[a:]`, `[?a]` and an empty entry such as `[a, , b]`
+- plain numbers and dates that YAML 1.1 reads as the value of another spelling, such as `1:30`, `017`, `0b101`, `+1`, `3.` and `2026-12-04`. Quote them.
+
+CI reads every revision of these files with this grammar: the head, the merge base, and both sides of the case comparison.
 
 ### Case-level narrowing
 

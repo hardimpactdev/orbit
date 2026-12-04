@@ -40,7 +40,7 @@ class ProofParserParityTest(unittest.TestCase):
                     continue
                 value = plan.gateway_yaml(entry['text'], 'cases.yaml')
                 self.assertEqual(value.get('command'), entry['command'])
-                self.assertEqual(value.get('cases') == [], entry['empty_cases'])
+                self.assertEqual(plan.empty_cases(value), entry['empty_cases'])
 
     def test_a_refused_cases_file_never_skips_proof(self):
         file = 'swamp/proof/demo/run.cases.yaml'
