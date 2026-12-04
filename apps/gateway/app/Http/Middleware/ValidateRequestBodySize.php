@@ -5,13 +5,16 @@ declare(strict_types=1);
 namespace App\Http\Middleware;
 
 use App\Domain\Gateway\ExactRequestBody;
-use App\Http\Responses\ApiErrorResponse;
 use Closure;
 use Illuminate\Container\Attributes\Tag;
 use Illuminate\Http\Request;
 use Symfony\Component\HttpFoundation\Response;
 
-/** MCP envelopes and contributed exact bodies ({@see ExactRequestBody}) enforce their own bounded limits after authorization. */
+/**
+ * Streams an unknown-length body through Caddy's cap. {@see RefuseOversizedRequestBody} refuses oversized requests
+ * earlier. MCP envelopes and contributed exact bodies ({@see ExactRequestBody}) enforce their own bounded limits after
+ * authorization.
+ */
 final class ValidateRequestBodySize
 {
     /** The MCP envelopes, which the MCP server bounds after active-peer authorization. */
@@ -27,11 +30,6 @@ final class ValidateRequestBodySize
     /** @param Closure(Request): Response $next */
     public function handle(Request $request, Closure $next): Response
     {
-        if ($request->server->get('ORBIT_BODY_TOO_LARGE') === '1'
-            || (self::exceedsLimit($request->server->get('CONTENT_LENGTH')) && ! self::keepsExactBody($request))) {
-            return $this->reject($request);
-        }
-
         if ($request->server->has('ORBIT_STREAMED_JSON_TYPE') && $request->server->get('CONTENT_LENGTH') === '') {
             $this->readStreamedBody($request);
         }
@@ -59,12 +57,6 @@ final class ValidateRequestBodySize
             $request->setJson($request->request);
             $request->setMethod($request->getRealMethod());
         }
-    }
-
-    /** An oversized request records no command Activity: its access and target cannot be known without the body. */
-    private function reject(Request $request): Response
-    {
-        return ApiErrorResponse::make($request, 'http.413', 'The request body is too large.', new \stdClass, 413);
     }
 
     public static function exceedsLimit(mixed $length): bool

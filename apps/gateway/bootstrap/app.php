@@ -16,6 +16,7 @@ use App\Http\Middleware\GuardBrowserOrigins;
 use App\Http\Middleware\HandleOperationIdempotency;
 use App\Http\Middleware\NormalizeErrorDetails;
 use App\Http\Middleware\RecordCommandActivity;
+use App\Http\Middleware\RefuseOversizedRequestBody;
 use App\Http\Middleware\RequireActiveWireGuardPeer;
 use App\Http\Middleware\RequireEnabledExtension;
 use App\Http\Middleware\RequireNodeAccess;
@@ -124,6 +125,8 @@ $app = Application::configure(basePath: dirname(__DIR__))
         $middleware->trimStrings(except: [ValidateRequestBodySize::keepsExactBody(...), $executorInput]);
         $middleware->convertEmptyStringsToNull(except: [ValidateRequestBodySize::keepsExactBody(...), $executorInput]);
         $middleware->prepend(GuardBrowserOrigins::class);
+        // An oversized body gets 413 for every caller, before the origin guard or anything else can answer.
+        $middleware->prepend(RefuseOversizedRequestBody::class);
         $middleware->prepend(EnsureRequestId::class);
         $middleware->api(prepend: [NormalizeErrorDetails::class, RecordCommandActivity::class], append: [AnnounceDesiredCliVersion::class, HandleOperationIdempotency::class]);
         $middleware->prependToPriorityList(SubstituteBindings::class, RequireActiveWireGuardPeer::class);
