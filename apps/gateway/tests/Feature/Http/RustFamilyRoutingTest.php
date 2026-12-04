@@ -326,6 +326,23 @@ it('passes Fleet maintenance routes through untouched when the fleet capability 
     }
 });
 
+it('refuses consumed Fleet multipart even when PHP retained a partial list of reboot targets', function (bool $truncated): void {
+    config(['orbit.rust_families' => 'fleet', 'orbit.rust_socket' => '/test/fleet.sock']);
+    Http::fake();
+    $count = $truncated ? max(1, (int) ini_get('max_input_vars')) : 1;
+    $this->call('POST', '/api/v1/fleet/reboot', parameters: ['node_ids' => array_fill(0, $count, (string) $this->target->id)], server: [
+        'REMOTE_ADDR' => '192.0.2.125',
+        'HTTP_ACCEPT' => 'application/json',
+        'CONTENT_TYPE' => 'multipart/form-data; boundary=orbit',
+        'CONTENT_LENGTH' => '65536',
+    ], content: '')->assertUnprocessable()
+        ->assertJsonPath('error.details.body.0', 'The request content type is unsupported.');
+
+    Http::assertNothingSent();
+    expect(Operation::query()->exists())->toBeFalse()
+        ->and(Activity::query()->sole()->command)->toBe('fleet:reboot');
+})->with([false, true]);
+
 it('keeps node add on PHP when the Node family is enabled', function (): void {
     $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
     config(['orbit.rust_families' => 'node', 'orbit.rust_socket' => '/test/node.sock']);

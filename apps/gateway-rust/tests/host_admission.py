@@ -90,6 +90,8 @@ class HostAdmission(unittest.TestCase):
         self.assertEqual(self.admit("conn_server", second)[0], 202)
         for replay in [first, second]:
             self.assertEqual(self.admit("conn_server", replay)[1]["data"]["id"], operation)
+            status, reply = self.admit("conn_server", {**replay, "fingerprint": "d" * 64})
+            self.assertEqual((status, reply["error"]["code"]), (409, "operation.idempotency_conflict"))
         self.assertEqual(self.rows("select key,operation_id from operation_idempotency_aliases order by key"),
                          [("first", operation), ("second", operation)])
 

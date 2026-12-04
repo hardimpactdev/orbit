@@ -256,7 +256,6 @@ async fn admit_apt_repository_add(
     let replay = match check_replay(
         &headers,
         "tool.apt_repository_add",
-        None,
         "[]",
         &input.bytes,
         &request_id,
@@ -332,19 +331,11 @@ async fn admit_install(
             return Ok((answer, None));
         }
     }
-    let replay = match check_replay(
-        &headers,
-        "tool.install",
-        Some("tool.release"),
-        "[]",
-        &input.bytes,
-        &request_id,
-    )
-    .await?
-    {
-        ReplayOutcome::Replayed(answer) => return Ok((answer, None)),
-        ReplayOutcome::Proceed(replay) => replay,
-    };
+    let replay =
+        match check_replay(&headers, "tool.install", "[]", &input.bytes, &request_id).await? {
+            ReplayOutcome::Replayed(answer) => return Ok((answer, None)),
+            ReplayOutcome::Proceed(replay) => replay,
+        };
 
     let fields = match strict_body(
         &input.bytes,
@@ -479,18 +470,31 @@ async fn admit_tool_mutation(
         .await?;
     let node_id = match &tool {
         Some(row) => Some(row.node_id),
-        None => {
-            gateway_db()?
-                .query(
-                    "select node_id from operations where kind in (?, 'tool.release') and idempotency_key = ?
-                     and json_extract(input, '$.tool_id') = ? limit 1",
-                )
-                .bind(kind)
-                .bind(headers.get("Idempotency-Key").and_then(|v| v.to_str().ok()))
-                .bind(tool_id)
-                .scalar::<i64>()
-                .await?
-        }
+        None => match headers.get("idempotency-key").and_then(|v| v.to_str().ok()) {
+            Some(key) => {
+                gateway_db()?
+                    .query(
+                        "select o.node_id from operations o
+                         where o.kind = ? and o.idempotency_key = ?
+                           and json_extract(o.input, '$.tool_id') = ?
+                         union all
+                         select o.node_id from operation_idempotency_aliases a
+                         join operations o on o.id = a.operation_id
+                         where a.kind = ? and a.key = ?
+                           and json_extract(o.input, '$.tool_id') = ?
+                         limit 1",
+                    )
+                    .bind(kind)
+                    .bind(key)
+                    .bind(tool_id)
+                    .bind(kind)
+                    .bind(key)
+                    .bind(tool_id)
+                    .scalar::<i64>()
+                    .await?
+            }
+            None => None,
+        },
     };
     let Some(node_id) = node_id else {
         return Ok((not_found(), None));
@@ -506,15 +510,7 @@ async fn admit_tool_mutation(
         r#"{{"tool":{}}}"#,
         crate::php_json::encode(&json!(selector))
     );
-    let replay = match check_replay(
-        &headers,
-        kind,
-        Some("tool.release"),
-        &target_json,
-        &input.bytes,
-        &request_id,
-    )
-    .await?
+    let replay = match check_replay(&headers, kind, &target_json, &input.bytes, &request_id).await?
     {
         ReplayOutcome::Replayed(answer) => return Ok((answer, None)),
         ReplayOutcome::Proceed(replay) => replay,
@@ -598,7 +594,6 @@ async fn admit_converge(
     let replay = match check_replay(
         &headers,
         "tool.converge",
-        None,
         &target_json,
         &input.bytes,
         &request_id,
@@ -631,7 +626,6 @@ enum ReplayOutcome {
 async fn check_replay(
     headers: &HeaderMap,
     kind: &str,
-    alt_kind: Option<&str>,
     target_json: &str,
     body: &[u8],
     request_id: &str,
@@ -645,19 +639,17 @@ async fn check_replay(
     };
     let fingerprint = operation_fingerprint(None, target_json, body);
     let mut tx = gateway_db()?.begin().await?;
-    for candidate in std::iter::once(kind).chain(alt_kind) {
-        match operation_replay(&mut tx, candidate, key, &fingerprint).await? {
-            Ok(Some(id)) => {
-                let data = operation_data(&mut tx, id, true).await?;
-                return Ok(ReplayOutcome::Replayed((
-                    StatusCode::ACCEPTED,
-                    json!({"data": data, "meta": {"request_id": request_id}}),
-                    None,
-                )));
-            }
-            Ok(None) => {}
-            Err(answer) => return Ok(ReplayOutcome::Replayed(answer)),
+    match operation_replay(&mut tx, kind, key, &fingerprint).await? {
+        Ok(Some(id)) => {
+            let data = operation_data(&mut tx, id, true).await?;
+            return Ok(ReplayOutcome::Replayed((
+                StatusCode::ACCEPTED,
+                json!({"data": data, "meta": {"request_id": request_id}}),
+                None,
+            )));
         }
+        Ok(None) => {}
+        Err(answer) => return Ok(ReplayOutcome::Replayed(answer)),
     }
     Ok(ReplayOutcome::Proceed(Some(Replay {
         key: key.to_owned(),
@@ -879,4 +871,298 @@ fn not_found() -> Answer {
         "Resource not found.",
         json!({}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::families::tool::worker::{CaptureMutations, CapturePlan, admit_captured};
+    use laravel::{
+        Application,
+        config::{Env, database::ConnectionConfig},
+        db::sqlx::{self, Connection as _, sqlite::SqliteConnectOptions},
+    };
+
+    async fn tool_test_app() -> (tempfile::TempDir, std::path::PathBuf, Application) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gateway.sqlite");
+        let opts = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let mut conn = sqlx::SqliteConnection::connect_with(&opts).await.unwrap();
+        sqlx::raw_sql(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE nodes (
+                 id INTEGER PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 wireguard_ip TEXT,
+                 status TEXT,
+                 user TEXT,
+                 ssh_host_key_type TEXT,
+                 ssh_host_key TEXT
+             );
+             CREATE TABLE node_roles (node_id INTEGER, role TEXT, status TEXT);
+             CREATE TABLE node_access (source_node_id INTEGER, target_node_id INTEGER);
+             CREATE TABLE tool_managers (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 node_id INTEGER NOT NULL,
+                 name TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 created_at TEXT,
+                 updated_at TEXT
+             );
+             CREATE TABLE tools (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 node_id INTEGER NOT NULL,
+                 tool_manager_id INTEGER NOT NULL,
+                 package TEXT NOT NULL,
+                 version_constraint TEXT,
+                 desired_version TEXT,
+                 apt_repository_id INTEGER,
+                 status TEXT NOT NULL,
+                 created_at TEXT,
+                 updated_at TEXT
+             );
+             CREATE TABLE deprecated_operation_versions (kind TEXT, version INTEGER);
+             CREATE TABLE operations (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 operation_version INTEGER NOT NULL,
+                 child_versions TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 target_type TEXT NOT NULL,
+                 target_id INTEGER NOT NULL,
+                 node_id INTEGER NOT NULL,
+                 lock_key TEXT,
+                 input TEXT NOT NULL,
+                 state TEXT NOT NULL,
+                 result TEXT,
+                 status TEXT NOT NULL,
+                 sequence INTEGER NOT NULL,
+                 current_step TEXT,
+                 failed_step TEXT,
+                 error_code TEXT,
+                 attempts INTEGER NOT NULL,
+                 triggered_by TEXT NOT NULL,
+                 request_id TEXT,
+                 idempotency_key TEXT,
+                 idempotency_fingerprint TEXT,
+                 cancel_requested_at TEXT,
+                 started_at TEXT,
+                 finished_at TEXT,
+                 created_at TEXT,
+                 updated_at TEXT
+             );
+             CREATE TABLE operation_idempotency_aliases (
+                 kind TEXT NOT NULL,
+                 key TEXT NOT NULL,
+                 fingerprint TEXT NOT NULL,
+                 operation_id INTEGER NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+                 PRIMARY KEY (kind, key)
+             );
+             CREATE TABLE rust_firewall_notices (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 type TEXT,
+                 fleet INTEGER,
+                 notice TEXT
+             );
+             CREATE TABLE rust_firewall_starts (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 operation_id INTEGER NOT NULL
+             );
+             INSERT INTO nodes VALUES (1, 'gateway', '10.44.0.1', 'active', 'orbit', 'ssh-ed25519', 'key');
+             INSERT INTO node_roles VALUES (1, 'gateway', 'active');
+             INSERT INTO node_roles VALUES (1, 'swamp', 'active');
+             INSERT INTO tool_managers VALUES (10, 1, 'release', 'active', '2026-12-03 00:00:00', '2026-12-03 00:00:00');
+             INSERT INTO tools VALUES (42, 1, 10, 'antigravity', NULL, NULL, NULL, 'installed', '2026-12-03 00:00:00', '2026-12-03 00:00:00');",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let db_path = path.clone();
+        let app = Application::configure()
+            .replace_env(Env::default())
+            .with_config(move |config, _| {
+                config.database.add_connection(
+                    "gateway",
+                    ConnectionConfig::sqlite(SqliteConnectOptions::new().filename(db_path)),
+                );
+                config.database.default = "gateway".into();
+            })
+            .create();
+        (dir, path, app)
+    }
+
+    fn release_plan(verb: &str) -> CapturePlan {
+        CapturePlan {
+            kind: "tool.release".to_owned(),
+            target_type: "node_tools".to_owned(),
+            target_id: 1,
+            node_id: 1,
+            lock_key: None,
+            triggered_by: "operator".to_owned(),
+            swamp_workflow: Some("operation-tool-release".to_owned()),
+            input: json!({
+                "tool_id": 42,
+                "manager": "release",
+                "package": "antigravity",
+                "verb": verb,
+            }),
+            rust_plan: None,
+            budget_seconds: 1500,
+            record_result: None,
+            mutations: CaptureMutations::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn removing_release_tool_with_same_key_and_empty_body_does_not_replay_update_receipt() {
+        let (_dir, path, app) = tool_test_app().await;
+        let (update_id, remove_id) = app
+            .scope(async || {
+                let mut headers = HeaderMap::new();
+                headers.insert("idempotency-key", "same-key-1".parse().unwrap());
+                let target_json = r#"{"tool":"42"}"#;
+
+                // 1. Update with empty body proceeds and admits a tool.release scoped under tool.update.
+                let update_replay = match check_replay(
+                    &headers,
+                    "tool.update",
+                    target_json,
+                    b"",
+                    "11111111-2222-4333-8444-555555555501",
+                )
+                .await
+                .unwrap()
+                {
+                    ReplayOutcome::Proceed(Some(replay)) => replay,
+                    _ => panic!("initial tool.update should proceed"),
+                };
+                let (status, body, _) = admit_captured(
+                    "tool.update",
+                    "11111111-2222-4333-8444-555555555501",
+                    Some(&update_replay),
+                    release_plan("update"),
+                )
+                .await
+                .unwrap();
+                assert_eq!(status, StatusCode::ACCEPTED);
+                let update_id = body["data"]["id"].as_i64().unwrap();
+                assert_eq!(body["data"]["kind"], "tool.release");
+
+                // 2. Repeating tool.update with the same key and empty body replays the update receipt.
+                match check_replay(
+                    &headers,
+                    "tool.update",
+                    target_json,
+                    b"",
+                    "11111111-2222-4333-8444-555555555502",
+                )
+                .await
+                .unwrap()
+                {
+                    ReplayOutcome::Replayed((status, body, _)) => {
+                        assert_eq!(status, StatusCode::ACCEPTED);
+                        assert_eq!(body["data"]["id"].as_i64(), Some(update_id));
+                    }
+                    ReplayOutcome::Proceed(_) => panic!("repeated tool.update must replay"),
+                }
+
+                // 3. Removing the same Tool with the SAME key and SAME empty body must NOT replay
+                //    the update receipt; it must proceed and admit a distinct removal Operation.
+                let remove_replay = match check_replay(
+                    &headers,
+                    "tool.remove",
+                    target_json,
+                    b"",
+                    "11111111-2222-4333-8444-555555555503",
+                )
+                .await
+                .unwrap()
+                {
+                    ReplayOutcome::Proceed(Some(replay)) => replay,
+                    ReplayOutcome::Replayed(_) => {
+                        panic!("tool.remove must never replay a previous tool.update receipt")
+                    }
+                    ReplayOutcome::Proceed(None) => panic!("expected replay identity"),
+                };
+                let (status, body, _) = admit_captured(
+                    "tool.remove",
+                    "11111111-2222-4333-8444-555555555503",
+                    Some(&remove_replay),
+                    release_plan("remove"),
+                )
+                .await
+                .unwrap();
+                assert_eq!(status, StatusCode::ACCEPTED);
+                let remove_id = body["data"]["id"].as_i64().unwrap();
+                assert_ne!(remove_id, update_id);
+                assert_eq!(body["data"]["kind"], "tool.release");
+                assert_eq!(body["data"]["input"]["verb"], "remove");
+
+                // 4. Repeating tool.remove replays the removal receipt, even after the tool row is deleted.
+                gateway_db()
+                    .unwrap()
+                    .query("delete from tools where id = 42")
+                    .statement()
+                    .await
+                    .unwrap();
+                let peer: SocketAddr = "10.44.0.1:4000".parse().unwrap();
+                let uri: Uri = "/api/v1/tools/42".parse().unwrap();
+                let input = PublicInput::from_http(&headers, &uri, Bytes::new()).unwrap();
+                let ((status, body, _), _) = admit_tool_mutation(
+                    peer,
+                    "42",
+                    false,
+                    &input,
+                    headers.clone(),
+                    "11111111-2222-4333-8444-555555555504".to_owned(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(status, StatusCode::ACCEPTED);
+                assert_eq!(body["data"]["id"].as_i64(), Some(remove_id));
+
+                (update_id, remove_id)
+            })
+            .await;
+
+        // Verify stored keys and aliases match PHP OperationIdempotency::as().
+        let mut conn =
+            sqlx::SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
+                .await
+                .unwrap();
+        let ops: Vec<(i64, String, String)> =
+            sqlx::query_as("SELECT id, kind, idempotency_key FROM operations ORDER BY id")
+                .fetch_all(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(
+            ops,
+            vec![
+                (
+                    update_id,
+                    "tool.release".to_owned(),
+                    "tool.update:same-key-1".to_owned(),
+                ),
+                (
+                    remove_id,
+                    "tool.release".to_owned(),
+                    "tool.remove:same-key-1".to_owned(),
+                ),
+            ]
+        );
+        let aliases: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT kind, key, operation_id FROM operation_idempotency_aliases ORDER BY kind",
+        )
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(
+            aliases,
+            vec![
+                ("tool.remove".to_owned(), "same-key-1".to_owned(), remove_id),
+                ("tool.update".to_owned(), "same-key-1".to_owned(), update_id),
+            ]
+        );
+    }
 }
