@@ -122,9 +122,9 @@ final readonly class ContainerConnectionEnvironment implements DirectOperationPr
     }
 
     /**
-     * The keys Orbit wrote into the file and no longer stores or renders, such as a detached websocket app's. Only a write proves
-     * ownership (ContainerEnvironmentOwnership: a create, a clone, a passed sync). InstanceEnvironmentStore::forget adds none on a
-     * container, and an owned key that an older detach recorded without a write stays: a line someone wrote by hand is never removed.
+     * The keys to remove: owned, no longer stored or rendered, and in `environment_written_keys`, the keys Orbit has proven written
+     * into the file (the create's render, a clone's, a migration's carried host keys, each sync's receipt). A line Orbit never wrote,
+     * such as one written by hand before an attach and a detach with no sync between, is in no write and is never removed.
      *
      * @param  list<string>  $keys  The keys this sync writes.
      * @return list<string>
@@ -132,7 +132,7 @@ final readonly class ContainerConnectionEnvironment implements DirectOperationPr
     public function withdrawn(Instance $instance, array $keys): array
     {
         $stored = array_keys(app(InstanceEnvironmentStore::class)->values($instance));
-        $owned = array_intersect($instance->environment_owned_keys ?? [], app(ContainerEnvironmentOwnership::class)->proven($instance->id));
+        $owned = array_intersect($instance->environment_owned_keys ?? [], $instance->environment_written_keys ?? []);
         $remove = array_values(array_diff($owned, $stored, $keys));
         sort($remove, SORT_STRING);
 
@@ -180,24 +180,38 @@ final readonly class ContainerConnectionEnvironment implements DirectOperationPr
             $environment = is_array($result['environment'] ?? null) ? $result['environment'] : [];
             $projected = app(DirectOperation::class)->project($operation,
                 [...$data, 'error_code' => $result['error_code'] ?? $data['error_code'] ?? null], $result);
-            if (! $wasTerminal && $projected->status === OperationStatus::Succeeded) {
-                // The keys Orbit now holds in the file; a `${...}` value the Project wrote stays the Project's.
+            $passed = $projected->status === OperationStatus::Succeeded;
+            // A failed run whose writer had already changed the file (a later restart failed) keeps the writer's receipt: those lines are
+            // Orbit's writes all the same.
+            if (! $wasTerminal && ($passed || ($projected->status->terminal() && ($environment['status'] ?? null) === 'changed'))) {
                 $instance = Instance::query()->lockForUpdate()->findOrFail($operation->target_id);
-                $wrote = [...ValidatedData::stringList($environment['written'] ?? []), ...ValidatedData::stringList($environment['added'] ?? []),
-                    ...ValidatedData::stringList($environment['unchanged'] ?? [])];
-                // An owned key no write proves (an older detach recorded it) leaves the list: it stays in the file as the owner's.
-                $proven = [...app(ContainerEnvironmentOwnership::class)->proven($instance->id), ...$wrote];
-                $keys = [...array_intersect($instance->environment_owned_keys ?? [], $proven), ...$wrote];
-                // A withdrawn key is no longer Orbit's: its line is gone, or it holds the Project's reference and stays the Project's.
                 $plan = ValidatedData::object($operation->input['connection_environment']);
-                $keys = array_values(array_diff(array_unique($keys), ValidatedData::stringList($plan['remove'] ?? [])));
-                sort($keys, SORT_STRING);
-                // The admitted keys of env:update are written (or kept as the Project's reference): later syncs leave their lines alone.
-                $admitted = ValidatedData::stringList($plan['keys']);
-                // A key whose stored value is gone leaves the list too: only a new env:update marks it again.
                 $stored = array_keys(app(InstanceEnvironmentStore::class)->values($instance));
-                $pending = array_values(array_intersect(array_diff($instance->environment_pending_keys ?? [], $admitted), $stored));
-                $instance->forceFill(['environment_owned_keys' => $keys, 'environment_pending_keys' => $pending === [] ? null : $pending])->saveOrFail();
+                // The lines the writer put into the file: proven Orbit's. A line found `unchanged` already held Orbit's value, so it counts
+                // as owned, but proves no write; a `${...}` value the Project wrote stays the Project's.
+                $wrote = [...ValidatedData::stringList($environment['written'] ?? []), ...ValidatedData::stringList($environment['added'] ?? [])];
+                // A key to remove is no longer Orbit's: its line is gone, or it holds the Project's reference. A passed run settled every
+                // admitted key; a failed one only those its receipt names.
+                $admittedRemove = ValidatedData::stringList($plan['remove'] ?? []);
+                $gone = $passed ? $admittedRemove : array_values(array_intersect($admittedRemove,
+                    [...ValidatedData::stringList($environment['removed'] ?? []), ...ValidatedData::stringList($environment['kept'] ?? [])]));
+                $owned = [...($instance->environment_owned_keys ?? []), ...$wrote, ...ValidatedData::stringList($environment['unchanged'] ?? [])];
+                if ($passed) {
+                    // An owned key that is no longer stored, rendered or proven written can never be removed: it is the owner's line.
+                    $owned = array_intersect($owned, [...$stored, ...ValidatedData::stringList($plan['keys']), ...($instance->environment_written_keys ?? []), ...$wrote]);
+                }
+                $owned = array_values(array_diff(array_unique($owned), $gone));
+                sort($owned, SORT_STRING);
+                $written = array_values(array_diff(array_unique([...($instance->environment_written_keys ?? []), ...$wrote]), $gone));
+                sort($written, SORT_STRING);
+                $instance->forceFill(['environment_owned_keys' => $owned, 'environment_written_keys' => $written])->saveOrFail();
+                if ($passed) {
+                    // The admitted keys of env:update are written (or kept as the Project's reference): later syncs leave their lines alone.
+                    // A key whose stored value is gone leaves the list too: only a new env:update marks it again. A failed run keeps the list.
+                    $admitted = ValidatedData::stringList($plan['keys']);
+                    $pending = array_values(array_intersect(array_diff($instance->environment_pending_keys ?? [], $admitted), $stored));
+                    $instance->forceFill(['environment_pending_keys' => $pending === [] ? null : $pending])->saveOrFail();
+                }
             }
 
             return $projected;

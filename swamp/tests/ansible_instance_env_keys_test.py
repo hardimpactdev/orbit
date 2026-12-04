@@ -236,6 +236,16 @@ sys.exit(subprocess.run(args).returncode)
         self.assertEqual(workflow.count('vault.get('), 1)
         self.assertIn('ORBIT_CONNECTION_ENVIRONMENT:', workflow)
 
+    def test_a_failed_run_keeps_the_writers_receipt(self):
+        # The writer changed the file, then a unit's restart failed: the failure result still names the keys the writer wrote, so the
+        # Gateway records them as Orbit's writes. The receipt holds key names only.
+        playbook = PLAYBOOK.read_text()
+        rescue = playbook[playbook.index('      rescue:'):playbook.index('- name: Fail the environment phase')]
+        self.assertIn("connection_keys.rc | default(1) == 0", rescue)
+        self.assertIn("(connection_keys.stdout | from_json).status | default('') == 'changed'", rescue)
+        self.assertIn("| combine({'environment': connection_keys.stdout | from_json}", rescue)
+        self.assertIn("if connection_keys_receipt | default(false) | bool else {})", rescue)
+
     def test_the_config_clear_runs_as_app_with_its_groups(self):
         import yaml
         play = next(play for play in yaml.safe_load((ROOT / 'swamp/ansible/instance-connection-environment.yml').read_text()) if 'as_app' in play.get('vars', {}))

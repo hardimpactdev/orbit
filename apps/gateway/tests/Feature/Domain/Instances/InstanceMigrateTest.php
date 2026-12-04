@@ -49,6 +49,7 @@ use App\Domain\Instances\DatabaseClone\InstanceDatabaseClonePlanner;
 use App\Domain\Instances\Deployment\InstanceDeploymentIntent;
 use App\Domain\Instances\DevelopmentInstanceDestroyProjection;
 use App\Domain\Instances\DirectInstanceDestroyIntent;
+use App\Domain\Instances\Environment\ContainerConnectionEnvironment;
 use App\Domain\Instances\Environment\InstanceEnvironmentStore;
 use App\Domain\Instances\InstanceAttachedTargets;
 use App\Domain\Instances\InstanceContainer;
@@ -78,6 +79,7 @@ use App\Domain\Schedules\ScheduleTargetResolver;
 use App\Domain\Schedules\ScheduleTargetType;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
+use App\Domain\WebSocket\WebSocketAppEnvProjection;
 use App\Http\Requests\ProjectDefinitions\ProcessDefinitionRequest;
 use App\Infrastructure\AgentView\WebSocketClient;
 use App\Infrastructure\AgentView\WebSocketEndpoint;
@@ -94,6 +96,7 @@ use App\Models\DatabaseConnection;
 use App\Models\DatabaseConnectionTarget;
 use App\Models\DatabaseServer;
 use App\Models\Instance;
+use App\Models\InstanceEnvironmentValue;
 use App\Models\InstanceRuntime;
 use App\Models\Node;
 use App\Models\NodeFact;
@@ -4762,3 +4765,19 @@ it('keeps verified native status and known failure facts when a captured migrate
     'native cancellation' => ['cancel', 'cancelled', 'Command exited with code -1'],
     'native phase timeout' => ['timeout', 'failed', 'Command exited with code 124'],
 ]);
+
+it('carries the keys the host sync owned into the moved container\'s written keys, so a later detach removes the Reverb secret', function (): void {
+    // The host sync wrote the websocket app's keys and owned them; the move carried `.env` over as it was.
+    $node = containerDefaultNode();
+    $default = migrateCheckout(containerDefaultProject(), $node);
+    app(InstanceEnvironmentStore::class)->seedForCreate($default, ['APP_NAME' => 'tool', ...array_fill_keys(WebSocketAppEnvProjection::Keys, 'value')]);
+    $default->forceFill(['environment_owned_keys' => ['APP_NAME', ...WebSocketAppEnvProjection::Keys]])->save();
+
+    migrateEnd(migrateStart($default), 'succeeded', ['ready' => true, 'moved' => true, 'restored' => false, 'commit' => str_repeat('d', 40)]);
+
+    expect($default->refresh()->runtime()->exists())->toBeTrue()
+        ->and($default->environment_written_keys)->toBe(['APP_NAME', ...WebSocketAppEnvProjection::Keys]);
+    // The detach on the container forgets the keys; the next sync removes the lines the host wrote.
+    InstanceEnvironmentValue::query()->where('instance_id', $default->id)->whereIn('env_key', WebSocketAppEnvProjection::Keys)->delete();
+    expect(app(ContainerConnectionEnvironment::class)->withdrawn($default->refresh(), []))->toBe(WebSocketAppEnvProjection::Keys);
+});

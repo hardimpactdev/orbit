@@ -6,6 +6,7 @@ use App\Actions\Instances\ProjectDirectInstanceDestroyAction;
 use App\Actions\Instances\StartInstanceDeployAction;
 use App\Actions\Instances\StartInstanceDestroyAction;
 use App\Actions\Operations\CancelOperationAction;
+use App\Actions\WebSocket\DetachWebSocketAppAction;
 use App\Domain\Certificates\LeafCertificateSigner;
 use App\Domain\DatabaseConnections\DatabaseConnectionEnvProjection;
 use App\Domain\DatabaseConnections\DatabaseDriver;
@@ -16,6 +17,7 @@ use App\Domain\Instances\ContainerInstanceDestroy;
 use App\Domain\Instances\ContainerModelRoute;
 use App\Domain\Instances\ContainerServer;
 use App\Domain\Instances\DevelopmentInstanceCreateProjection;
+use App\Domain\Instances\Environment\ContainerConnectionEnvironment;
 use App\Domain\Instances\Environment\DevelopmentCreateEnvironment;
 use App\Domain\Instances\Environment\InstanceEnvironmentRenderer;
 use App\Domain\Instances\Environment\InstanceEnvironmentStore;
@@ -2188,4 +2190,41 @@ describe('the agent instructions of a clone', function (): void {
             ->and(collect($seed)->pluck('link.path')->filter()->values()->all())->toContain(...array_column(InstanceAgentInstructions::links(), 'path'))
             ->and(containerIntentOf($default)['clone'] ?? [])->not->toHaveKey('agent_instructions');
     });
+});
+
+it('records as written only the render keys a clone did not copy from its default\'s file, so a detach keeps a copied line', function (): void {
+    // The Project's template names BROADCAST_CONNECTION; the default's file holds a hand-edited literal for it, which the clone copies
+    // from the seed. The key is stored and in the render, but the line is the default's: an attach and a detach with no sync between
+    // must not remove it.
+    $node = containerDefaultNode();
+    $default = seededDefault($node);
+    app(ProjectEnvironmentTemplateRefresh::class)->recordRead($default->project, str_repeat('a', 40), 'fixture', "BROADCAST_CONNECTION=log\n");
+    $operation = containerCreate($default->project, $node, 'feature');
+    $keys = $operation->input['environment_keys'];
+    expect($keys)->toContain('BROADCAST_CONNECTION')->and(containerIntentOf($operation)['clone'])->not->toBeNull();
+    $operation->forceFill(['status' => 'running', 'finished_at' => null, 'error_code' => null, 'result' => null, 'state' => ['swamp_run_id' => 'run-1']])->save();
+    vaultReadingSocket(['nckrtl-instance-t3-model-register-session-gateway-1-token' => 'gateway-session-value']);
+    $succeeded = cloneSucceeded($operation);
+    $succeeded['result']['environment'] = ['copied' => ['BROADCAST_CONNECTION', 'SEED_ONLY'], 'dropped' => []];
+
+    app(DevelopmentInstanceCreateProjection::class)->apply($operation->refresh(), $succeeded);
+
+    $clone = Instance::query()->findOrFail($operation->target_id);
+    expect($operation->refresh()->status)->toBe(OperationStatus::Succeeded)
+        ->and($clone->environment_owned_keys)->toBe($keys)
+        ->and($clone->environment_written_keys)->toBe(array_values(array_diff($keys, ['BROADCAST_CONNECTION'])))
+        // A clone's run that names no `copied` list proves no write.
+        ->and(DevelopmentInstanceCreateProjection::writtenKeys($keys, ['clone' => ['source' => 'instance-1']], []))->toBe([])
+        // A container without a seed copy gets the render as its file.
+        ->and(DevelopmentInstanceCreateProjection::writtenKeys($keys, ['clone' => null], []))->toBe($keys);
+
+    $app = WebSocketApp::query()->create(['name' => 'tool', 'app_id' => '1001', 'key' => 'reverb-key', 'secret' => 'clone-secret', 'credential_generation' => 1]);
+    $target = WebSocketAppTarget::query()->create(['websocket_app_id' => $app->id, 'instance_id' => $clone->id]);
+    app(InstanceEnvironmentStore::class)->seedForCreate($clone, app(WebSocketAppEnvProjection::class)->project($app, $target));
+    // The completion makes the clone active; the detach needs an active environment owner.
+    $clone->forceFill(['status' => InstanceState::Active, 'provisioning_step' => 'active'])->save();
+    app(DetachWebSocketAppAction::class)->execute($clone->refresh(), $app);
+
+    expect(app(InstanceEnvironmentStore::class)->values($clone))->not->toHaveKey('BROADCAST_CONNECTION')
+        ->and(app(ContainerConnectionEnvironment::class)->withdrawn($clone->refresh(), []))->toBe([]);
 });

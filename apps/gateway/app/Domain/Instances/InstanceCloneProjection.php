@@ -91,6 +91,8 @@ final readonly class InstanceCloneProjection implements DirectOperationProjectio
                         'branch' => $result['branch'], 'starting_commit' => $result['commit'],
                         'selected_php_version' => $result['php_version'], 'source_is_laravel' => $result['laravel'],
                         'clone_candidate_commit' => $result['candidate_commit'], 'environment_owned_keys' => $result['environment_keys'],
+                        // The clone wrote its whole render as the file (instance-clone-environment): each key is Orbit's write.
+                        'environment_written_keys' => $result['environment_keys'],
                         'vp_environment' => ($result['vp_environment'] ?? null) === null ? null : [...ValidatedData::object($result['vp_environment']), 'status' => 'active', 'checkout_path' => $instance->checkout_path, 'previous' => null],
                         'clone_completed_at' => now(), 'failed_step' => null, 'error_code' => null])->save();
                 } elseif ($projected->status->terminal()) {

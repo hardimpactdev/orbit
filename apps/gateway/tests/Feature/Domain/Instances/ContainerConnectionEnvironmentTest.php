@@ -10,6 +10,7 @@ use App\Domain\Instances\Environment\InstanceEnvironmentStore;
 use App\Domain\Instances\InstanceContainer;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\DirectOperation;
+use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\WebSocket\WebSocketAppEnvProjection;
@@ -506,16 +507,14 @@ it('runs a plan admitted before removal existed as admitted, write-only, and che
 });
 
 /**
- * A passed create of the Instance that wrote these keys into its file, as DevelopmentInstanceCreateProjection records them owned: the
- * write that makes them Orbit's (ContainerEnvironmentOwnership).
+ * A create of the Instance whose render wrote these keys into its file, as DevelopmentInstanceCreateProjection records them: owned,
+ * and proven written.
  *
  * @param  list<string>  $keys
  */
 function connectionEnvCreated(Instance $instance, array $keys): void
 {
-    Operation::query()->create(['kind' => 'instance.create', 'target_type' => 'instance', 'target_id' => $instance->id,
-        'node_id' => $instance->node_id, 'status' => 'succeeded', 'input' => ['environment_keys' => $keys]]);
-    $instance->forceFill(['environment_owned_keys' => $keys])->save();
+    $instance->forceFill(['environment_owned_keys' => $keys, 'environment_written_keys' => $keys])->save();
 }
 
 it('keeps a hand-written line that an older detach recorded as owned without a write, and drops it from the owned keys', function (): void {
@@ -542,15 +541,27 @@ it('keeps a hand-written line that an older detach recorded as owned without a w
     expect($instance->refresh()->environment_owned_keys)->toBe(['APP_NAME']);
 });
 
-it('removes the keys a sync before this change wrote and an older detach left, as on Instance 4321', function (): void {
+it('fills the written keys once from the syncs before the record, so the keys a sync wrote and an older detach left go, as on Instance 4321', function (): void {
     $instance = connectionEnvFixture(false);
     app(InstanceEnvironmentStore::class)->seedForCreate($instance, ['APP_NAME' => 'Tool']);
-    connectionEnvCreated($instance, ['APP_NAME']);
-    // The sync before this change wrote the seven keys (its plan had no `remove`); the older detach forgot them and kept them owned.
-    Operation::query()->create(['kind' => ContainerConnectionEnvironment::Kind, 'target_type' => 'instance', 'target_id' => $instance->id,
-        'node_id' => $instance->node_id, 'status' => 'succeeded', 'input' => ['connection_environment' => ['keys' => WebSocketAppEnvProjection::Keys]],
-        'result' => ['environment' => ['status' => 'changed', 'written' => [], 'added' => WebSocketAppEnvProjection::Keys, 'kept' => [], 'unchanged' => []]]]);
-    $instance->forceFill(['environment_owned_keys' => ['APP_NAME', ...WebSocketAppEnvProjection::Keys]])->save();
+    // The sync before the record added the seven keys (its plan had no `remove`) and found LEGACY_SAME already holding its value; the
+    // older detach forgot them all and kept them owned. A failed sync and another Instance's sync prove nothing here.
+    $sync = fn (string $status, int $target, array $environment) => Operation::query()->create(['kind' => ContainerConnectionEnvironment::Kind,
+        'target_type' => 'instance', 'target_id' => $target, 'node_id' => $instance->node_id, 'status' => $status,
+        'input' => ['connection_environment' => ['keys' => WebSocketAppEnvProjection::Keys]], 'result' => ['environment' => $environment]]);
+    $sync('succeeded', $instance->id, ['status' => 'changed', 'written' => [], 'added' => WebSocketAppEnvProjection::Keys, 'kept' => [], 'unchanged' => ['LEGACY_SAME']]);
+    $sync('failed', $instance->id, ['status' => 'changed', 'written' => ['FAILED_ONLY'], 'added' => [], 'kept' => [], 'unchanged' => []]);
+    $sync('succeeded', $instance->id + 1000, ['status' => 'changed', 'written' => ['OTHER_INSTANCE'], 'added' => [], 'kept' => [], 'unchanged' => []]);
+    $instance->forceFill(['environment_owned_keys' => ['APP_NAME', 'LEGACY_SAME', ...WebSocketAppEnvProjection::Keys], 'environment_written_keys' => null])->save();
+    // A host Instance has no runtime row: the backfill leaves it alone.
+    $host = Instance::query()->create(['node_id' => $instance->node_id, 'project_id' => $instance->project_id, 'name' => 'host',
+        'checkout_path' => '/workspace/host', 'root' => '.', 'status' => 'active', 'first_setup_pending' => false, 'source_is_laravel' => false]);
+    $sync('succeeded', $host->id, ['status' => 'changed', 'written' => ['HOST_KEY'], 'added' => [], 'kept' => [], 'unchanged' => []]);
+
+    (require database_path('migrations/2027_04_06_000001_backfill_instance_environment_written_keys.php'))->up();
+
+    expect($instance->refresh()->environment_written_keys)->toBe(WebSocketAppEnvProjection::Keys)
+        ->and($host->refresh()->environment_written_keys)->toBeNull();
     $vault = connectionEnvVault();
     containerDefaultNode('control', '10.44.0.209', false)->roles()->create(['role' => RoleName::Swamp, 'status' => 'active']);
 
@@ -559,9 +570,42 @@ it('removes the keys a sync before this change wrote and an older detach left, a
     $copy = collect($vault->puts)->firstWhere('key', 'instance-environment-'.$operation->id)['value'];
     $ran = connectionEnvWriter($copy, "APP_NAME=Tool\nBROADCAST_CONNECTION=\"reverb\"\nREVERB_APP_SECRET=\"".CONNECTION_ENV_SECRET."\"\nREVERB_HOST=\"reverb.orbit\"\n");
 
+    // LEGACY_SAME is owned and no longer stored, but no write proves it: its line stays.
     expect($operation->input['connection_environment']['remove'])->toBe(WebSocketAppEnvProjection::Keys)
         ->and($ran['result']['removed'])->toBe(['BROADCAST_CONNECTION', 'REVERB_APP_SECRET', 'REVERB_HOST'])
         ->and($ran['file'])->toBe("APP_NAME=Tool\n");
+});
+
+it('records the keys a sync wrote before a later step failed, so a detach still removes them, and drops the keys a failed run removed', function (): void {
+    // The writer added REVERB_APP_SECRET, then `systemctl try-restart` failed: the run failed, and its result kept the writer's receipt.
+    $instance = connectionEnvFixture(false);
+    app(InstanceEnvironmentStore::class)->seedForCreate($instance, ['APP_NAME' => 'Tool']);
+    connectionEnvCreated($instance, ['APP_NAME']);
+    $run = function (array $environment) use ($instance): Operation {
+        $operation = app(ContainerConnectionEnvironment::class)->start($instance->refresh(), null, null);
+        $operation->forceFill(['status' => 'running', 'state' => ['swamp_run_id' => 'restart-'.$operation->id]])->save();
+        $projected = app(ContainerConnectionEnvironment::class)->apply($operation, ['status' => 'failed', 'run_id' => 'restart-'.$operation->id,
+            'started_at' => now()->toIso8601String(), 'finished_at' => now()->toIso8601String(),
+            'result' => ['error_code' => 'instance.connection_environment_failed', 'environment' => $environment]]);
+        $projected->forceFill(['lock_key' => null])->save();
+
+        return $projected;
+    };
+
+    $failed = $run(['status' => 'changed', 'written' => [], 'added' => WebSocketAppEnvProjection::Keys, 'kept' => [], 'unchanged' => [], 'removed' => []]);
+
+    expect($failed->status)->toBe(OperationStatus::Failed)
+        ->and($instance->refresh()->environment_written_keys)->toBe(['APP_NAME', ...WebSocketAppEnvProjection::Keys])
+        ->and($instance->environment_owned_keys)->toBe(['APP_NAME', ...WebSocketAppEnvProjection::Keys])
+        // The detach: the keys are no longer stored, so the next sync removes them.
+        ->and(app(ContainerConnectionEnvironment::class)->withdrawn($instance, []))->toBe(WebSocketAppEnvProjection::Keys);
+
+    // That removal's restart fails too: the keys its receipt names as removed are Orbit's no more; the one it did not reach stays.
+    $removed = array_values(array_diff(WebSocketAppEnvProjection::Keys, ['REVERB_SCHEME']));
+    $run(['status' => 'changed', 'written' => [], 'added' => [], 'kept' => [], 'unchanged' => [], 'removed' => $removed]);
+
+    expect($instance->refresh()->environment_written_keys)->toBe(['APP_NAME', 'REVERB_SCHEME'])
+        ->and($instance->environment_owned_keys)->toBe(['APP_NAME', 'REVERB_SCHEME']);
 });
 
 it('reads a `${...}` reference in a value as phpdotenv does, not in a comment, single quotes or an escape', function (string $value, bool $reference): void {

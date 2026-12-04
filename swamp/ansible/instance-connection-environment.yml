@@ -225,6 +225,13 @@
             ansible_connection: local
             ansible_python_interpreter: "{{ ansible_playbook_python }}"
       rescue:
+        # The writer's key-only receipt, when it changed the file before a later step failed (a unit's restart): the Gateway records
+        # those keys as Orbit's writes, so a later detach still removes them.
+        - name: Keep the writer's receipt
+          ansible.builtin.set_fact:
+            connection_keys_receipt: >-
+              {{ connection_keys is defined and connection_keys.rc | default(1) == 0 and connection_keys.stdout | default('') | length > 0
+                 and (connection_keys.stdout | from_json).status | default('') == 'changed' }}
         - name: Write the failure result
           ansible.builtin.copy:
             content: >-
@@ -233,7 +240,9 @@
                   ['instance.bridge_busy', 'instance.container_endpoint_unresolved'] else 'instance.connection_environment_failed'}
                  | combine({'error_detail': (connection_keys.stdout | from_json).error_detail}
                    if connection_keys is defined and connection_keys.rc | default(0) != 0 and connection_keys.stdout | default('') | length > 0
-                   and (connection_keys.stdout | from_json).error_detail is defined else {}) | to_json }}
+                   and (connection_keys.stdout | from_json).error_detail is defined else {})
+                 | combine({'environment': connection_keys.stdout | from_json}
+                   if connection_keys_receipt | default(false) | bool else {}) | to_json }}
             dest: "{{ lookup('ansible.builtin.env', 'ORBIT_RUN') }}/result.json"
             mode: '0600'
           delegate_to: localhost
