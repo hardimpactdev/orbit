@@ -44,7 +44,7 @@ for package in ./*.deb; do dpkg -x "$package" pkg-root; done
 run mkdir -m700 "$bundle"
 created=true
 run mkdir -p "$bundle/artifacts/"{bin,lib,pkg-root,php}
-git -C "$checkout" archive HEAD apps/gateway packages/php-sdk | run tar -xf - -C "$bundle/artifacts/php" \
+git -C "$checkout" archive HEAD apps/gateway packages/php-sdk swamp/ansible/files/gateway-web/orbit-gateway-rust-start.php | run tar -xf - -C "$bundle/artifacts/php" \
     --exclude='*.env*' --exclude='apps/gateway/storage' --exclude='apps/gateway/bootstrap/cache/*.php'
 tar -C "$(dirname "$vendor")" -cf - "$(basename "$vendor")" | run tar -xf - -C "$bundle/artifacts/php/apps/gateway"
 tar -C pkg-root -cf - . | run tar -xf - -C "$bundle/artifacts/pkg-root"

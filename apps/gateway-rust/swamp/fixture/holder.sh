@@ -25,6 +25,12 @@ ip addr add 10.231.1.1/32 dev vh
 in_target ip route add 10.231.1.1/32 dev vt || fail "second source route"
 
 if [[ -n ${FX_FIREWALL_PARITY_BACKEND:-} ]]; then
+    if [[ $FX_FIREWALL_PARITY_BACKEND == rust ]]; then
+        # The release's Rust units: the listener waits for the manifest the worker stages (managed-rust.sh).
+        bash "$HERE/managed-rust.sh" prepare "$E" >>"$E/holder.log" 2>&1 || fail "managed Rust Gateway install"
+        setsid bash "$HERE/managed-rust.sh" listener "$E" </dev/null >"$E/rust-api.log" 2>&1 &
+        echo $! >"$E/pid/rust-api"
+    fi
     as_agent bash "$HERE/../firewall/parity-gateway" "$E" "$FX_FIREWALL_PARITY_BACKEND" || fail "parity Gateway not ready"
 else
     launch nats "$E/nats.log" "$SPIKE_NATS_BIN" -a 10.231.0.1 -p 14222 -js -sd "$E/nats"
