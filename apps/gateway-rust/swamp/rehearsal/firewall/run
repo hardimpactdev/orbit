@@ -169,7 +169,6 @@ def check_run(db, capture):
                                   cwd=APP, stderr=subprocess.DEVNULL)
     operations = []
     rule_ids = set()
-    own = {}
     try:
         wait_file(capture / "subscribed-private-orbit", subscriber)
 
@@ -185,8 +184,6 @@ def check_run(db, capture):
                                 "orbit-gateway-engine.service"], check=True)
             try:
                 op = admit(verb, fields, key, surface)
-                if verb != "remove":
-                    own[body["port"]] = body
                 if watch:
                     (capture / f"watch-{op['id']}").touch()
                     wait_file(capture / f"subscribed-private-operation.{op['id']}", subscriber)
@@ -207,7 +204,6 @@ def check_run(db, capture):
             rules = matching_rule(body, action)
             if verb == "remove":
                 require(not rules, f"firewall-list retained {body['port']}")
-                own.pop(body["port"], None)
             else:
                 require(len(rules) == 1 and rules[0]["status"] == "active" and rules[0]["label"] == name,
                         f"firewall-list missing active {action} {body['port']}")
@@ -264,16 +260,26 @@ def check_run(db, capture):
         passed("Reverb", f"private-operation.{op['id']} operation.updated; private-orbit "
                f"firewall.created/deleted rule_ids={sorted(rule_ids)}")
     finally:
-        subscriber.terminate()
-        subscriber.wait(timeout=10)
-        for body in own.values():
-            if any(r["label"] == name and r["port"] == body["port"] for r in listed()["rules"]):
-                follow(admit("remove", body, str(uuid.uuid4()), "http"))
-        # The role fixture is gone. Remove only the retained line this run created.
-        for proto in ("tcp", "udp"):
-            if any(re.match(rf"^80/{proto}\s", line) and line.endswith("# orbit " + name) for line in lines("80")):
-                ufw("--force", "delete", "allow", "80/" + proto)
-        require(not any(lines(p) for p in ("80", "49285", "49286")), "UFW cleanup incomplete")
+        original = sys.exc_info()[1]
+        try:
+            subscriber.terminate()
+            subscriber.wait(timeout=10)
+            # Recover a committed admission even if its HTTP response was lost.
+            for rule in listed()["rules"]:
+                if rule["label"] == name:
+                    body = {k: rule[k] for k in ("port", "protocol", "source")}
+                    follow(admit("remove", body, str(uuid.uuid4()), "http"))
+            # The role fixture is gone. Remove only the retained line this run created.
+            for proto in ("tcp", "udp"):
+                if any(re.match(rf"^80/{proto}\s", line) and line.endswith("# orbit " + name)
+                       for line in lines("80")):
+                    ufw("--force", "delete", "allow", "80/" + proto)
+            require(not any(lines(p) for p in ("80", "49285", "49286")), "UFW cleanup incomplete")
+        except Exception as cleanup_error:
+            if original is None:
+                raise
+            print(f"FAIL cleanup after {original}: {cleanup_error}", file=sys.stderr)
+
 
 
 def main():
