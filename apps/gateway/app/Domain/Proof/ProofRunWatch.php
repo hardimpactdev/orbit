@@ -141,9 +141,10 @@ final readonly class ProofRunWatch
             return 0;
         }
         // Before the budget ends, a missed deadline is no proof of a lost job: it may wait in the queue, for example during a release
-        // drain. The proof ends only when the queue holds no admission job of it; a queue that cannot be read is asked again next pass.
+        // drain. The proof ends only when the queue its job went to holds no admission job of it; another queue, a queue that cannot
+        // be read or an entry that cannot be read proves nothing, and is asked again next pass.
         // A running job keeps its reserved entry, and it writes under this lock before it is removed, so it is never missed.
-        if ($proof->created_at?->lt(now()->subSeconds(self::AdmissionSeconds)) !== true && $this->jobs->held($proof->id) !== false) {
+        if ($proof->created_at?->lt(now()->subSeconds(self::AdmissionSeconds)) !== true && $this->jobs->held($proof) !== false) {
             return 0;
         }
         if ($children->isEmpty()) {

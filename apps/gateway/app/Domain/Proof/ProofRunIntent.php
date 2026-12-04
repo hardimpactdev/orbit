@@ -91,7 +91,7 @@ final readonly class ProofRunIntent
                     ->where('role', RoleName::CiRunner)->where('status', LifecycleStatus::Active)->exists(),
                 'runs' => []], $caller, $requestId);
         $this->store->change($proof, ['status' => OperationStatus::Running,
-            'state' => self::withDeadline([...($proof->state ?? []), self::DeadlinePolicyKey => true], self::PickupSeconds)]);
+            'state' => [...self::withDeadline([...($proof->state ?? []), self::DeadlinePolicyKey => true], self::PickupSeconds), ProofAdmissionJobs::IdentityKey => ProofAdmissionJobs::identity()]]);
         try {
             app(Dispatcher::class)->dispatch(new AdmitProofRun($proof->id));
         } catch (Throwable $exception) {
@@ -362,7 +362,8 @@ final readonly class ProofRunIntent
                 return false;
             }
             $this->whileOpen($proof->id, fn (Operation $current) => $this->store->change($current, ['status' => OperationStatus::Waiting, 'current_step' => $step,
-                'state' => [...(self::enrolled($current) ? self::withDeadline($current->state, self::RetrySeconds + self::PickupSeconds) : ($current->state ?? [])), 'capacity_wait_reason' => $reason]]));
+                'state' => [...(self::enrolled($current) ? [...self::withDeadline($current->state, self::RetrySeconds + self::PickupSeconds), ProofAdmissionJobs::IdentityKey => ProofAdmissionJobs::identity()]
+                    : ($current->state ?? [])), 'capacity_wait_reason' => $reason]]));
             app(Dispatcher::class)->dispatch(new AdmitProofRun($proof->id)->delay(self::RetrySeconds));
         } catch (Throwable $exception) {
             report($exception);
