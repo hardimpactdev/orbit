@@ -87,7 +87,7 @@ if ($mode === 'route-domain') {
         'repository_url' => 'https://example.invalid/process-route.git', 'default_branch' => 'main',
     ]));
     $instance = Instance::withoutEvents(fn () => Instance::query()->forceCreate([
-        'project_id' => $project->id, 'node_id' => $node->id, 'name' => 'default', 'branch' => 'main',
+        'project_id' => $project->id, 'node_id' => $node->id, 'name' => 'default', 'branch' => 'main', 'branch_override' => 'feature/process-proof',
         'status' => 'active', 'provisioning_step' => 'active', 'checkout_path' => '/home/orbit/process-route',
     ]));
     $route = Route::query()->create([
@@ -101,6 +101,14 @@ if ($mode === 'route-domain') {
     if ($status !== 202 || Operation::query()->findOrFail($body['data']['id'])->node_id !== $node->id
         || Process::query()->where('name', 'by-domain')->sole()->owner_id !== $instance->id) {
         throw new RuntimeException('Development domain admission failed with HTTP '.$status.' '.($body['error']['code'] ?? ''));
+    }
+    $payload = [...$payload, 'name' => 'by-id', 'target_id' => $instance->id];
+    [$status, , $requestId] = callApi($kernel, 'POST', '/api/v1/processes', 'instance-create', json_encode($payload, JSON_THROW_ON_ERROR));
+    $activity = Activity::query()->where('request_id', $requestId)->sole();
+    if ($status !== 202 || $activity->subject_type !== $instance->getMorphClass() || $activity->subject_id !== $instance->id
+        || $activity->target_node_id !== $node->id || $activity->properties->get('source_layout') !== $instance->source_layout
+        || $activity->properties->get('branch_override') !== 'feature/process-proof') {
+        throw new RuntimeException('Process Activity lost its Instance source layout or branch override.');
     }
     echo "domain=passed\n";
     exit;

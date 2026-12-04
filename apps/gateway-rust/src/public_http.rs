@@ -558,7 +558,7 @@ impl CommandAudit {
     }
 
     pub async fn finish_subject(
-        self,
+        mut self,
         subject: Option<(&str, i64, Option<i64>)>,
         status: u16,
         body: &Value,
@@ -572,7 +572,18 @@ impl CommandAudit {
         } else {
             None
         };
-        gateway_db()?
+        let db = gateway_db()?;
+        if let Some(("instance", id, _)) = subject
+            && let Some((layout, branch)) = db
+                .query("select source_layout,branch_override from instances where id=?")
+                .bind(id)
+                .select_one_as::<(String, Option<String>)>()
+                .await?
+        {
+            self.properties["source_layout"] = json!(layout);
+            self.properties["branch_override"] = json!(branch);
+        }
+        db
             .query(
                 "update activity_log set status = ?, duration_ms = ?, error_code = ?, properties = ?,
                 subject_type = ?,

@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 use App\Infrastructure\Engine\NatsCredentials;
 use App\Models\Activity;
+use App\Models\Instance;
 use App\Models\Node;
 use App\Models\NodeRole;
 use App\Models\Operation;
+use App\Models\Project;
 use App\Models\Schedule;
 use Illuminate\Contracts\Console\Kernel as ConsoleKernel;
 use Illuminate\Contracts\Http\Kernel;
@@ -143,6 +145,24 @@ foreach ([
     if (Activity::query()->where('request_id', $requestId)->where('command', 'schedule:create')->count() !== 1) {
         throw new RuntimeException('Schedule create refusal Activity count differed.');
     }
+}
+
+$project = Project::withoutEvents(fn () => Project::query()->create([
+    'slug' => 'schedule-app', 'code' => 'SCH', 'name' => 'Schedule App',
+    'repository_url' => 'https://example.invalid/schedule.git', 'default_branch' => 'main',
+]));
+$instance = Instance::withoutEvents(fn () => Instance::query()->create([
+    'project_id' => $project->id, 'node_id' => $node->id, 'name' => 'default', 'branch' => 'main',
+    'status' => 'active', 'checkout_path' => '/home/orbit/schedule-app', 'branch_override' => null,
+]));
+[$status, , $requestId] = callApi($kernel, 'POST', '/api/v1/schedules', content: json_encode([
+    'target_type' => 'instance', 'target_id' => $instance->id,
+], JSON_THROW_ON_ERROR));
+$activity = Activity::query()->where('request_id', $requestId)->sole();
+if ($status !== 422 || $activity->subject_type !== $instance->getMorphClass() || $activity->subject_id !== $instance->id
+    || $activity->target_node_id !== $node->id || $activity->properties->get('source_layout') !== $instance->source_layout
+    || ! $activity->properties->has('branch_override') || $activity->properties->get('branch_override') !== null) {
+    throw new RuntimeException('Schedule Activity lost its Instance source layout or nullable branch override.');
 }
 
 [$admission, $body, $admitRequest] = callApi($kernel, 'POST', '/api/v1/schedules?timeout_seconds=60', 'schedule-create-proof', $json);

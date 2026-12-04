@@ -165,12 +165,12 @@ async fn keyless_control_listener_returns_php_receipts_and_records_the_owner() {
     let schedule = "55555555-5555-4555-8555-555555555555";
     sqlx::raw_sql(r"
         create table processes (id integer primary key,owner_type text,owner_id integer);
-        create table instances (id integer primary key,node_id integer);
+        create table instances (id integer primary key,node_id integer,source_layout text,branch_override text);
         create table schedules (id text primary key,target_type text,target_id integer,name text);
         create table node_roles (node_id integer, role text,status text);
         create table operation_idempotency_aliases (operation_id integer,kind text,key text,fingerprint text);
         insert into node_roles values (1,'gateway','active');
-        insert into instances values (9,1);
+        insert into instances values (9,1,'checkout','feature/override');
         insert into processes values (4,'instance',9);
         insert into schedules values ('55555555-5555-4555-8555-555555555555','instance',9,'daily');
         alter table operations add column idempotency_key text;
@@ -276,18 +276,28 @@ async fn keyless_control_listener_returns_php_receipts_and_records_the_owner() {
             (Some("instance".into()), Some(9), Some(1))
         };
         assert_eq!(subject, expected, "{kind}");
-        if kind == "schedule.create" {
-            let properties: String =
-                sqlx::query_scalar("select properties from activity_log where request_id=?")
-                    .bind(request_id.to_string())
-                    .fetch_one(&mut gateway.db)
-                    .await
-                    .unwrap();
-            let properties: serde_json::Value = serde_json::from_str(&properties).unwrap();
+        let properties: String =
+            sqlx::query_scalar("select properties from activity_log where request_id=?")
+                .bind(request_id.to_string())
+                .fetch_one(&mut gateway.db)
+                .await
+                .unwrap();
+        let properties: serde_json::Value = serde_json::from_str(&properties).unwrap();
+        if expected.0.is_some() {
+            assert_eq!(properties["source_layout"], "checkout", "{kind}");
+            assert_eq!(properties["branch_override"], "feature/override", "{kind}");
+        } else {
+            assert!(properties.get("source_layout").is_none(), "{kind}");
+            assert!(properties.get("branch_override").is_none(), "{kind}");
+        }
+        if kind.starts_with("schedule.") && expected.0.is_some() {
             assert_eq!(
                 properties["schedule"],
-                json!({"id":schedule,"target_type":"instance","target_id":9})
+                json!({"id":schedule,"target_type":"instance","target_id":9}),
+                "{kind}"
             );
+        } else {
+            assert!(properties.get("schedule").is_none(), "{kind}");
         }
     }
 }
@@ -336,8 +346,8 @@ async fn create_checks_the_node_returned_by_the_private_qualifier() {
 async fn refused_control_create_records_the_requested_instance_and_its_node() {
     let mut gateway = Gateway::start().await;
     sqlx::raw_sql(
-        "create table instances(id integer primary key,node_id integer);
-                   insert into instances values (9,1);",
+        "create table instances(id integer primary key,node_id integer,source_layout text,branch_override text);
+                   insert into instances values (9,1,'worktree',null);",
     )
     .execute(&mut gateway.db)
     .await
@@ -350,12 +360,19 @@ async fn refused_control_create_records_the_requested_instance_and_its_node() {
         let mut response = String::new();
         client.read_to_string(&mut response).await.unwrap();
         assert!(response.starts_with("HTTP/1.1 403"));
-        let target: (Option<String>,Option<i64>,Option<i64>) = sqlx::query_as(
-            "select subject_type, subject_id, target_node_id from activity_log where status='failed' order by id desc limit 1")
-            .fetch_one(&mut gateway.db).await.unwrap();
+        let (subject, id, node, properties): (String, i64, i64, String) = sqlx::query_as(
+            "select subject_type, subject_id, target_node_id, properties from activity_log
+             where status='failed' order by id desc limit 1",
+        )
+        .fetch_one(&mut gateway.db)
+        .await
+        .unwrap();
+        assert_eq!((subject.as_str(), id, node), ("instance", 9, 1), "{family}");
+        let properties: serde_json::Value = serde_json::from_str(&properties).unwrap();
+        assert_eq!(properties["source_layout"], "worktree", "{family}");
         assert_eq!(
-            target,
-            (Some("instance".into()), Some(9), Some(1)),
+            properties.get("branch_override"),
+            Some(&serde_json::Value::Null),
             "{family}"
         );
     }
