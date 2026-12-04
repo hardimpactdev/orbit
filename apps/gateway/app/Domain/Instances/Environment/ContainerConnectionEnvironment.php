@@ -122,9 +122,9 @@ final readonly class ContainerConnectionEnvironment implements DirectOperationPr
     }
 
     /**
-     * The keys to remove: owned, no longer stored or rendered, and in `environment_written_keys`, the keys Orbit has proven written
-     * into the file (the create's render, a clone's, a migration's carried host keys, each sync's receipt). A line Orbit never wrote,
-     * such as one written by hand before an attach and a detach with no sync between, is in no write and is never removed.
+     * The keys to remove: owned, no longer stored or rendered, and with a fingerprint of the value Orbit wrote for them
+     * (`environment_written_fingerprints`, EnvironmentFingerprints). The writer then removes only an assignment with that value, so
+     * a line Orbit never wrote, or one someone replaced or appended, stays.
      *
      * @param  list<string>  $keys  The keys this sync writes.
      * @return list<string>
@@ -132,7 +132,7 @@ final readonly class ContainerConnectionEnvironment implements DirectOperationPr
     public function withdrawn(Instance $instance, array $keys): array
     {
         $stored = array_keys(app(InstanceEnvironmentStore::class)->values($instance));
-        $owned = array_intersect($instance->environment_owned_keys ?? [], $instance->environment_written_keys ?? []);
+        $owned = array_intersect($instance->environment_owned_keys ?? [], array_keys($instance->environment_written_fingerprints ?? []));
         $remove = array_values(array_diff($owned, $stored, $keys));
         sort($remove, SORT_STRING);
 
@@ -152,8 +152,12 @@ final readonly class ContainerConnectionEnvironment implements DirectOperationPr
         }
         $secrets = ['connection_environment' => ['vault' => 'orbit-control-inputs', 'key' => 'instance-environment-'.$operation->id]];
         if (! $operation->status->terminal()) {
+            $fingerprints = app(EnvironmentFingerprints::class);
+            // The fingerprints of the exact lines this run writes; its projection keeps those of the keys its writer wrote.
+            $fingerprints->stage($operation, $fingerprints->ofContent($instance->id, implode("\n", $lines)));
+            $written = $instance->environment_written_fingerprints ?? [];
             $secrets['connection_environment'] = app(SwampCommandStep::class)->executionCopy('orbit-control-inputs', 'instance-environment-'.$operation->id,
-                self::copy($lines, $remove));
+                self::copy($lines, $remove === null ? null : array_intersect_key($written, array_flip($remove)), $fingerprints->key($instance->id)));
         }
 
         return ['intent' => [...$operation->input, 'ssh_execution' => app(SwampSshExecutionInput::class)->forNode($instance->node)],
@@ -162,14 +166,16 @@ final readonly class ContainerConnectionEnvironment implements DirectOperationPr
 
     /**
      * The vault copy the Node writer reads (swamp/ansible/instance_env_keys.py): `lines` is always a JSON object, also with no line,
-     * so a removal-only sync is valid input; `remove` is left out for a plan admitted without it.
+     * so a removal-only sync is valid input. `remove` maps each key to withdraw to the fingerprint of the value Orbit wrote for it, with
+     * the Instance's fingerprint key; both are left out for a plan admitted without `remove`.
      *
      * @param  array<string, string>  $lines
-     * @param  list<string>|null  $remove
+     * @param  array<string, string>|null  $remove
      */
-    public static function copy(#[\SensitiveParameter] array $lines, ?array $remove): string
+    public static function copy(#[\SensitiveParameter] array $lines, ?array $remove, #[\SensitiveParameter] string $fingerprintKey): string
     {
-        return json_encode(['lines' => (object) $lines, ...($remove === null ? [] : ['remove' => $remove])], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
+        return json_encode(['lines' => (object) $lines, ...($remove === null ? [] : ['remove' => (object) $remove, 'fingerprint_key' => $fingerprintKey])],
+            JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
     }
 
     public function apply(Operation $operation, array $data): Operation
@@ -195,16 +201,28 @@ final readonly class ContainerConnectionEnvironment implements DirectOperationPr
                 $admittedRemove = ValidatedData::stringList($plan['remove'] ?? []);
                 $gone = $passed ? $admittedRemove : array_values(array_intersect($admittedRemove,
                     [...ValidatedData::stringList($environment['removed'] ?? []), ...ValidatedData::stringList($environment['kept'] ?? [])]));
+                // Each written line's value is the one this run was handed: its staged fingerprint replaces the key's old one. A key without
+                // one (a run started before fingerprints) proves no value, so it loses the old one too.
+                $staged = app(EnvironmentFingerprints::class)->staged($operation, $instance);
+                $written = $instance->environment_written_fingerprints ?? [];
+                foreach ($wrote as $key) {
+                    if (isset($staged[$key])) {
+                        $written[$key] = $staged[$key];
+                    } else {
+                        unset($written[$key]);
+                    }
+                }
+                $written = array_diff_key($written, array_flip($gone));
+                ksort($written, SORT_STRING);
                 $owned = [...($instance->environment_owned_keys ?? []), ...$wrote, ...ValidatedData::stringList($environment['unchanged'] ?? [])];
                 if ($passed) {
-                    // An owned key that is no longer stored, rendered or proven written can never be removed: it is the owner's line.
-                    $owned = array_intersect($owned, [...$stored, ...ValidatedData::stringList($plan['keys']), ...($instance->environment_written_keys ?? []), ...$wrote]);
+                    // An owned key that is no longer stored, rendered or fingerprinted can never be removed: it is the owner's line.
+                    $owned = array_intersect($owned, [...$stored, ...ValidatedData::stringList($plan['keys']), ...array_keys($written)]);
                 }
                 $owned = array_values(array_diff(array_unique($owned), $gone));
                 sort($owned, SORT_STRING);
-                $written = array_values(array_diff(array_unique([...($instance->environment_written_keys ?? []), ...$wrote]), $gone));
-                sort($written, SORT_STRING);
-                $instance->forceFill(['environment_owned_keys' => $owned, 'environment_written_keys' => $written])->saveOrFail();
+                $instance->forceFill(['environment_owned_keys' => $owned, 'environment_written_fingerprints' => $written === [] ? null : $written,
+                    ...(($instance->environment_staged_fingerprints['operation'] ?? null) === $operation->id ? ['environment_staged_fingerprints' => null] : [])])->saveOrFail();
                 if ($passed) {
                     // The admitted keys of env:update are written (or kept as the Project's reference): later syncs leave their lines alone.
                     // A key whose stored value is gone leaves the list too: only a new env:update marks it again. A failed run keeps the list.

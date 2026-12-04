@@ -8,6 +8,7 @@ use App\Actions\Instances\InstantiateProjectRuntimeDefinitionsAction;
 use App\Actions\Instances\RenameInstanceAction;
 use App\Actions\Instances\StartInstanceDeployAction;
 use App\Actions\Instances\StartInstanceDestroyAction;
+use App\Actions\Instances\StartInstanceEnvironmentSyncAction;
 use App\Actions\Instances\StartInstanceMigrateAction;
 use App\Actions\Nodes\AdmitNodeRoleOperationAction;
 use App\Actions\Operations\CancelOperationAction;
@@ -50,7 +51,10 @@ use App\Domain\Instances\Deployment\InstanceDeploymentIntent;
 use App\Domain\Instances\DevelopmentInstanceDestroyProjection;
 use App\Domain\Instances\DirectInstanceDestroyIntent;
 use App\Domain\Instances\Environment\ContainerConnectionEnvironment;
+use App\Domain\Instances\Environment\EnvironmentFingerprints;
 use App\Domain\Instances\Environment\InstanceEnvironmentStore;
+use App\Domain\Instances\Environment\NativeInstanceEnvironmentProjection;
+use App\Domain\Instances\Environment\NativeInstanceEnvironmentSync;
 use App\Domain\Instances\InstanceAttachedTargets;
 use App\Domain\Instances\InstanceContainer;
 use App\Domain\Instances\InstanceEgress;
@@ -4766,18 +4770,59 @@ it('keeps verified native status and known failure facts when a captured migrate
     'native phase timeout' => ['timeout', 'failed', 'Command exited with code 124'],
 ]);
 
-it('carries the keys the host sync owned into the moved container\'s written keys, so a later detach removes the Reverb secret', function (): void {
-    // The host sync wrote the websocket app's keys and owned them; the move carried `.env` over as it was.
+/** A host checkout's `env:sync`, run to its end: admitted, its file handed to the run (which stages the fingerprints), projected. */
+function migrateHostSync(Instance $instance): void
+{
+    // The environment owner a host sync needs: an active Instance with a recorded source profile.
+    $instance->forceFill(['provisioning_step' => 'active', 'source_is_laravel' => false])->save();
+    try {
+        app(StartInstanceEnvironmentSyncAction::class)->execute($instance->refresh(), force: true);
+    } catch (ResourceOperationException $exception) {
+        // The test's Swamp answers the start with a reply the Gateway cannot read.
+        if (! str_starts_with($exception->errorCode, 'swamp.')) {
+            throw $exception;
+        }
+    }
+    $sync = Operation::query()->where('kind', 'instance.sync_environment')->where('target_id', $instance->id)->latest('id')->firstOrFail();
+    app(NativeInstanceEnvironmentSync::class)->inputs($sync);
+    $sync->forceFill(['status' => 'running', 'state' => ['swamp_run_id' => 'host-sync-'.$sync->id]])->save();
+    app(NativeInstanceEnvironmentProjection::class)->apply($sync->refresh(), ['status' => 'succeeded',
+        'run_id' => 'host-sync-'.$sync->id, 'started_at' => now()->toIso8601String(), 'finished_at' => now()->toIso8601String(),
+        'result' => ['environment_write' => 'changed']]);
+    $sync->refresh()->forceFill(['lock_key' => null])->save();
+}
+
+it('carries the fingerprints of the values a host sync wrote into the moved container, so a later detach removes the Reverb secret', function (): void {
     $node = containerDefaultNode();
     $default = migrateCheckout(containerDefaultProject(), $node);
-    app(InstanceEnvironmentStore::class)->seedForCreate($default, ['APP_NAME' => 'tool', ...array_fill_keys(WebSocketAppEnvProjection::Keys, 'value')]);
-    $default->forceFill(['environment_owned_keys' => ['APP_NAME', ...WebSocketAppEnvProjection::Keys]])->save();
+    $values = ['APP_NAME' => 'tool', ...array_combine(WebSocketAppEnvProjection::Keys, array_map(fn (string $key): string => strtolower($key).'-value', WebSocketAppEnvProjection::Keys))];
+    app(InstanceEnvironmentStore::class)->seedForCreate($default, $values);
+    migrateHostSync($default);
+    $host = $default->refresh()->environment_written_fingerprints;
+    $fingerprints = app(EnvironmentFingerprints::class);
+    expect(array_keys($host))->toBe(['APP_NAME', ...WebSocketAppEnvProjection::Keys])
+        ->and($host['REVERB_APP_SECRET'])->toBe($fingerprints->of($default->id, 'REVERB_APP_SECRET', 'reverb_app_secret-value'))
+        ->and($default->environment_staged_fingerprints)->toBeNull();
 
     migrateEnd(migrateStart($default), 'succeeded', ['ready' => true, 'moved' => true, 'restored' => false, 'commit' => str_repeat('d', 40)]);
 
     expect($default->refresh()->runtime()->exists())->toBeTrue()
-        ->and($default->environment_written_keys)->toBe(['APP_NAME', ...WebSocketAppEnvProjection::Keys]);
-    // The detach on the container forgets the keys; the next sync removes the lines the host wrote.
+        ->and($default->environment_written_fingerprints)->toBe($host);
+    // The detach on the container forgets the keys; the next sync removes the lines whose values the host sync wrote.
     InstanceEnvironmentValue::query()->where('instance_id', $default->id)->whereIn('env_key', WebSocketAppEnvProjection::Keys)->delete();
     expect(app(ContainerConnectionEnvironment::class)->withdrawn($default->refresh(), []))->toBe(WebSocketAppEnvProjection::Keys);
+});
+
+it('carries no fingerprint for a key a host detach alone made Orbit-owned, so the moved container keeps its hand-written line', function (): void {
+    // BROADCAST_CONNECTION=log was written by hand; an attach and a detach on the host, with no sync between, left the app's keys owned.
+    $node = containerDefaultNode();
+    $default = migrateCheckout(containerDefaultProject(), $node);
+    app(InstanceEnvironmentStore::class)->seedForCreate($default, ['APP_NAME' => 'tool']);
+    migrateHostSync($default);
+    $default->refresh()->forceFill(['environment_owned_keys' => ['APP_NAME', ...WebSocketAppEnvProjection::Keys]])->save();
+
+    migrateEnd(migrateStart($default), 'succeeded', ['ready' => true, 'moved' => true, 'restored' => false, 'commit' => str_repeat('d', 40)]);
+
+    expect(array_keys($default->refresh()->environment_written_fingerprints))->toBe(['APP_NAME'])
+        ->and(app(ContainerConnectionEnvironment::class)->withdrawn($default, []))->toBe([]);
 });

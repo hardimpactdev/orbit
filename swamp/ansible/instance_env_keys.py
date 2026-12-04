@@ -1,12 +1,17 @@
-"""Replace or add only the named keys in a container's .env, and remove the keys Orbit withdraws; every other byte stays.
+"""Replace or add only the named keys in a container's .env, and remove the lines Orbit wrote for the keys it withdraws; every other
+byte stays.
 
 Runs on the Node (Ansible already needs its Python). argv: Incus project, container, .env path in the container.
-stdin: {"lines": {"KEY": "KEY=\"value\""}, "remove": ["KEY"]}, the rendered lines from the Gateway's vault copy and the names
-of the keys Orbit wrote before and no longer stores, such as a detached websocket app's. Values never reach argv, stdout or
-stderr: the result names keys only. A key whose value holds a `${...}` reference, as phpdotenv reads the value, stays as the Project
-wrote it: a `${` in an inline comment, in single quotes or escaped in double quotes is no reference.
+stdin, the Gateway's vault copy: {"lines": {"KEY": "KEY=\"value\""}, "remove": {"KEY": "<fingerprint>"}, "fingerprint_key": "<hex>"}.
+`lines` are the rendered lines to write. `remove` names each key Orbit wrote before and no longer stores, such as a detached websocket
+app's, with the fingerprint of the value Orbit wrote: HMAC-SHA256 under `fingerprint_key` of the key, a NUL byte and the value as
+phpdotenv reads it. Only an assignment whose value has that fingerprint goes; a hand-written, replaced or appended one stays. Values,
+fingerprints and the key never reach argv, stdout or stderr: the result names keys only. A key whose value holds a `${...}`
+reference, as phpdotenv reads the value, stays as the Project wrote it: a `${` in an inline comment, in single quotes or escaped in
+double quotes is no reference.
 """
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -33,6 +38,8 @@ BOM = b'\xef\xbb\xbf'
 # phpdotenv's trim set for names and comment lines.
 TRIM = b' \n\r\t\x00\x0b'
 KEY = re.compile(r'[A-Z][A-Z0-9_]*')
+# A fingerprint and the fingerprint key: SHA-256 output as 64 lowercase hex digits.
+HEX = re.compile(r'[0-9a-f]{64}')
 
 
 class Refused(Exception):
@@ -41,13 +48,16 @@ class Refused(Exception):
         self.detail = detail
 
 
-def references(entry):
-    """Whether phpdotenv resolves a `${...}` in the entry's value: vlucas/phpdotenv 5 EntryParser::parseValue's states over the value
-    after the first `=`, trimmed. A `$` in an unquoted or double-quoted value marks a variable; one followed by `{` is a reference.
-    Single quotes, an escaped `\\$` in double quotes (Orbit's own quoting) and a `#` comment hold none. A value phpdotenv refuses
-    (a missing closing quote, an unknown escape, text after a closing quote) holds none: only a reference keeps a line."""
+# phpdotenv's escapes in a double-quoted value: EntryParser's escape state, with `stripcslashes` for the letters.
+ESCAPES = {b'"': b'"', b'\\': b'\\', b'$': b'$', b'f': b'\x0c', b'n': b'\n', b'r': b'\r', b't': b'\t', b'v': b'\x0b'}
+
+
+def dotenv_value(entry):
+    """The entry's value as vlucas/phpdotenv 5 EntryParser::parseValue reads it, over the text after the first `=`, trimmed: the
+    value's bytes and the offsets of its variable marks (a `$` in an unquoted or double-quoted value). None for a value phpdotenv
+    refuses: a missing closing quote, an unknown escape, text after a closing quote. A `#` after the value starts a comment."""
     if b'=' not in entry:
-        return False
+        return None
     value = entry.split(b'=', 1)[1].strip(TRIM)
     state, chars, variables, index = 'initial', bytearray(), [], 0
     while index < len(value):
@@ -76,9 +86,9 @@ def references(entry):
                 state = 'whitespace'
             elif char == b'\\':
                 escaped = value[index + 1:index + 2]
-                if escaped == b'' or escaped not in (b'"', b'\\', b'$', b'f', b'n', b'r', b't', b'v'):
-                    return False
-                chars += escaped
+                if escaped not in ESCAPES:
+                    return None
+                chars += ESCAPES[escaped]
                 index += 1
             else:
                 if char == b'$':
@@ -88,11 +98,26 @@ def references(entry):
             if char == b'#':
                 break
             if not char.isspace():
-                return False
+                return None
         index += 1
     if state in ('single', 'double'):
-        return False
-    return any(chars[at + 1:at + 2] == b'{' for at in variables)
+        return None
+    return bytes(chars), variables
+
+
+def references(entry):
+    """Whether phpdotenv resolves a `${...}` in the entry's value: a variable mark followed by `{`. Single quotes, an escaped `\\$` in
+    double quotes (Orbit's own quoting) and a `#` comment hold none, nor does a value phpdotenv refuses: only a reference keeps a line."""
+    parsed = dotenv_value(entry)
+    return parsed is not None and any(parsed[0][at + 1:at + 2] == b'{' for at in parsed[1])
+
+
+def fingerprint(fingerprint_key, key, entry):
+    """The fingerprint of the entry's value, as the Gateway records one for a value Orbit wrote; None for a value phpdotenv refuses."""
+    parsed = dotenv_value(entry)
+    if parsed is None:
+        return None
+    return hmac.new(fingerprint_key, key.encode('ascii') + b'\0' + parsed[0], hashlib.sha256).hexdigest()
 
 
 def multiline_stop(line, started):
@@ -152,8 +177,10 @@ def assignments(lines):
     return found
 
 
-def edit(data, wanted, remove=()):
-    """The new bytes and the public key lists. `wanted` maps key to its rendered line; `remove` names the keys whose lines go."""
+def edit(data, wanted, remove=None, fingerprint_key=b''):
+    """The new bytes and the public key lists. `wanted` maps key to its rendered line; `remove` maps each key to withdraw to the
+    fingerprint of the value Orbit wrote for it, under `fingerprint_key`."""
+    remove = remove or {}
     if re.search(rb'\r(?!\n)', data):
         # phpdotenv also splits on a bare CR; this rule edits LF and CRLF files only.
         raise Refused('line endings')
@@ -163,16 +190,23 @@ def edit(data, wanted, remove=()):
     appended = []
     dropped = set()
     for key in sorted(remove):
-        # Each assignment on its own: a literal line goes, so no old secret stays beside the Project's `${...}` line, which stays.
-        literal = False
+        # Each assignment on its own: only the value Orbit wrote goes. A `${...}` line, a hand-written or replaced value, and a second
+        # assignment someone appended stay, named under `kept`.
+        matched = False
         for start, end in found.get(key, []):
-            if references(b'\n'.join(lines[start:end + 1])):
+            entry = b'\n'.join(lines[start:end + 1])
+            if start == 0 and entry.startswith(BOM):
+                entry = entry[len(BOM):]
+            if entry.endswith(b'\r'):
+                entry = entry[:-1]
+            written = fingerprint(fingerprint_key, key, entry)
+            if references(entry) or written is None or not hmac.compare_digest(written, remove[key]):
                 if key not in result['kept']:
                     result['kept'].append(key)
                 continue
             dropped.update(range(start, end + 1))
-            literal = True
-        if literal:
+            matched = True
+        if matched:
             result['removed'].append(key)
     for key in sorted(wanted):
         line = wanted[key].encode()
@@ -210,7 +244,7 @@ def edit(data, wanted, remove=()):
     return b'\n'.join(lines), result
 
 
-def apply(prefix, path, temporary, remove, wanted, withdrawn=()):
+def apply(prefix, path, temporary, remove, wanted, withdrawn=None, fingerprint_key=b''):
     def command(argv, data=None):
         return subprocess.run(argv, input=data, capture_output=True, check=True).stdout
 
@@ -240,7 +274,7 @@ def apply(prefix, path, temporary, remove, wanted, withdrawn=()):
         if kind != b'file':
             raise Refused('file ' + kind.decode('ascii', 'replace'))
         data = command(prefix + ['cat', '--', path])
-        content, result = edit(data, wanted, withdrawn)
+        content, result = edit(data, wanted, withdrawn, fingerprint_key)
         if content == data:
             return {'status': 'unchanged', **result}
         command(prefix + ['sh', '-c', REPLACE, 'sh', path, temporary], content)
@@ -264,15 +298,18 @@ def main():
         project, container, path = sys.argv[1:]
         given = json.loads(sys.stdin.buffer.read())
         wanted = given['lines']
-        withdrawn = given.get('remove', [])
-        if not isinstance(wanted, dict) or not isinstance(withdrawn, list) or not (wanted or withdrawn) or not all(
+        withdrawn = given.get('remove', {})
+        fingerprint_key = given.get('fingerprint_key', '')
+        if not isinstance(wanted, dict) or not isinstance(withdrawn, dict) or not (wanted or withdrawn) or not all(
                 isinstance(key, str) and KEY.fullmatch(key) and isinstance(line, str)
                 and line.startswith(key + '=') and '\n' not in line and '\r' not in line for key, line in wanted.items()) or not all(
-                isinstance(key, str) and KEY.fullmatch(key) and key not in wanted for key in withdrawn):
+                isinstance(key, str) and KEY.fullmatch(key) and key not in wanted and isinstance(value, str) and HEX.fullmatch(value)
+                for key, value in withdrawn.items()) or (withdrawn and not (isinstance(fingerprint_key, str) and HEX.fullmatch(fingerprint_key))):
             raise Refused('input')
         temporary = os.path.join(os.path.dirname(path), '.env.orbit-keys')
         result = apply(['incus', '--project', project, 'exec', container, '--'], path, temporary,
-                       ['incus', '--project', project, 'file', 'delete', '--force', container + temporary], wanted, withdrawn)
+                       ['incus', '--project', project, 'file', 'delete', '--force', container + temporary], wanted, withdrawn,
+                       fingerprint_key.encode('ascii'))
     except Refused as refusal:
         print(json.dumps({'error_code': 'env.configuration_invalid', 'error_detail': refusal.detail}))
         return 1

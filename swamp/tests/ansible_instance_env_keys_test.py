@@ -1,4 +1,6 @@
 """Run the production connection-key rule against a fake `incus` under a temp directory, unprivileged."""
+import hashlib
+import hmac
 import json
 import os
 import subprocess
@@ -12,6 +14,13 @@ SOURCE = ROOT / 'swamp/ansible/instance_env_keys.py'
 PLAYBOOK = ROOT / 'swamp/ansible/instance-connection-environment.yml'
 WORKFLOW = ROOT / 'swamp/workflows/workflow-operation-instance-connection-environment.yaml'
 SECRET = 'pw-Secret$1"x'
+# The Gateway's per-Instance fingerprint key, as the vault copy carries it.
+FINGERPRINT_KEY = 'a' * 64
+
+
+def fingerprint(key, value, fingerprint_key=FINGERPRINT_KEY):
+    """The fingerprint the Gateway records for a value Orbit wrote: HMAC-SHA256 of the key, a NUL byte and the value."""
+    return hmac.new(fingerprint_key.encode(), key.encode() + b'\0' + value, hashlib.sha256).hexdigest()
 LINES = {
     'DB_CONNECTION': 'DB_CONNECTION="mysql"',
     'DB_HOST': 'DB_HOST="10.44.0.7"',
@@ -59,10 +68,13 @@ sys.exit(subprocess.run(args).returncode)
         fake.chmod(0o755)
         self.env = {**os.environ, 'PATH': str(self.bin) + ':' + os.environ['PATH'], 'KEYS_FIXTURE': str(self.root)}
 
-    def run_rule(self, data=None, lines=None, check=True, remove=None):
+    def run_rule(self, data=None, lines=None, check=True, remove=None, raw=None):
+        """`remove` maps each key to withdraw to the value Orbit wrote for it; `raw` is the vault copy's removal part as given."""
         if data is not None:
             self.envfile.write_bytes(data)
-        given = {'lines': LINES if lines is None else lines, **({} if remove is None else {'remove': remove})}
+        removal = raw if raw is not None else {} if remove is None else {
+            'remove': {key: fingerprint(key, value) for key, value in remove.items()}, 'fingerprint_key': FINGERPRINT_KEY}
+        given = {'lines': LINES if lines is None else lines, **removal}
         result = subprocess.run([sys.executable, '-c', SOURCE.read_text(), 'fixture', 'fixture', '/srv/workspace/app/.env'],
                                 input=json.dumps(given).encode(), env=self.env, capture_output=True, check=False)
         self.assertNotIn(SECRET.encode(), result.stdout + result.stderr)
@@ -135,13 +147,14 @@ sys.exit(subprocess.run(args).returncode)
 
     def test_a_detached_apps_keys_are_removed_and_keys_orbit_never_wrote_stay(self):
         # Instance 4321, 2026-12-04: after `instance:websocket:remove`, the sync left all seven keys, the deleted app's secret too.
-        reverb = ['BROADCAST_CONNECTION', 'REVERB_APP_ID', 'REVERB_APP_KEY', 'REVERB_APP_SECRET', 'REVERB_HOST', 'REVERB_PORT', 'REVERB_SCHEME']
+        # The values Orbit wrote, unchanged since: each line goes.
+        reverb = {'BROADCAST_CONNECTION': b'reverb', 'REVERB_APP_ID': b'1001', 'REVERB_APP_KEY': b'key', 'REVERB_APP_SECRET': b'gone-secret', 'REVERB_HOST': b'reverb.orbit', 'REVERB_PORT': b'8443', 'REVERB_SCHEME': b'https'}
         before = (b'\xef\xbb\xbfBROADCAST_CONNECTION="reverb"\nAPP_NAME="Omega"\nREVERB_APP_ID="1001"\nREVERB_APP_KEY="key"\r\n'
                   b'REVERB_APP_SECRET="gone-secret"\n# REVERB_HOST=commented\nREVERB_HOST="reverb.orbit"\nREVERB_PORT="8443"\n'
                   b'VITE_REVERB_APP_KEY="${REVERB_APP_KEY}"\nREVERB_SCHEME="https"\nCUSTOM=kept')
         result = self.run_rule(before, lines={}, remove=reverb)
         self.assertEqual(result['status'], 'changed')
-        self.assertEqual(result['removed'], reverb)
+        self.assertEqual(result['removed'], sorted(reverb))
         self.assertEqual(result['written'] + result['added'] + result['kept'] + result['unchanged'], [])
         self.assertEqual(self.envfile.read_bytes(),
                          b'\xef\xbb\xbfAPP_NAME="Omega"\n# REVERB_HOST=commented\nVITE_REVERB_APP_KEY="${REVERB_APP_KEY}"\nCUSTOM=kept')
@@ -149,46 +162,71 @@ sys.exit(subprocess.run(args).returncode)
         again = self.run_rule(lines={}, remove=reverb)
         self.assertEqual((again['status'], again['removed']), ('unchanged', []))
 
-    def test_removal_beside_writes_keeps_a_reference_and_every_duplicate_goes(self):
+    def test_removal_beside_writes_keeps_a_reference_and_an_appended_assignment(self):
+        # Orbit wrote REVERB_APP_SECRET=a; someone appended REVERB_APP_SECRET=b. Only Orbit's value goes.
         before = b'DB_HOST=old\nREVERB_APP_SECRET=a\nREVERB_APP_KEY="${OWN_KEY}"\nREVERB_APP_SECRET=b\n'
-        result = self.run_rule(before, {'DB_HOST': LINES['DB_HOST']}, remove=['REVERB_APP_KEY', 'REVERB_APP_SECRET', 'ABSENT_KEY'])
-        self.assertEqual((result['written'], result['removed'], result['kept']), (['DB_HOST'], ['REVERB_APP_SECRET'], ['REVERB_APP_KEY']))
-        self.assertEqual(self.envfile.read_bytes(), b'DB_HOST="10.44.0.7"\nREVERB_APP_KEY="${OWN_KEY}"\n')
+        result = self.run_rule(before, {'DB_HOST': LINES['DB_HOST']},
+                               remove={'REVERB_APP_KEY': b'${OWN_KEY}', 'REVERB_APP_SECRET': b'a', 'ABSENT_KEY': b'x'})
+        self.assertEqual((result['written'], result['removed'], result['kept']),
+                         (['DB_HOST'], ['REVERB_APP_SECRET'], ['REVERB_APP_KEY', 'REVERB_APP_SECRET']))
+        self.assertEqual(self.envfile.read_bytes(), b'DB_HOST="10.44.0.7"\nREVERB_APP_KEY="${OWN_KEY}"\nREVERB_APP_SECRET=b\n')
+
+    def test_a_value_someone_replaced_or_appended_stays(self):
+        # Orbit wrote BROADCAST_CONNECTION="reverb"; then someone replaced it by hand, or appended a second assignment.
+        replaced = b'APP_NAME=x\nBROADCAST_CONNECTION=log\n'
+        result = self.run_rule(replaced, lines={}, remove={'BROADCAST_CONNECTION': b'reverb'})
+        self.assertEqual((result['status'], result['removed'], result['kept']), ('unchanged', [], ['BROADCAST_CONNECTION']))
+        self.assertEqual(self.envfile.read_bytes(), replaced)
+        appended = b'BROADCAST_CONNECTION="reverb"\nAPP_NAME=x\nBROADCAST_CONNECTION=log\n'
+        result = self.run_rule(appended, lines={}, remove={'BROADCAST_CONNECTION': b'reverb'})
+        self.assertEqual((result['removed'], result['kept']), (['BROADCAST_CONNECTION'], ['BROADCAST_CONNECTION']))
+        self.assertEqual(self.envfile.read_bytes(), b'APP_NAME=x\nBROADCAST_CONNECTION=log\n')
+        # Another Instance's fingerprint key matches nothing.
+        result = self.run_rule(b'BROADCAST_CONNECTION="reverb"\n', lines={}, raw={
+            'remove': {'BROADCAST_CONNECTION': fingerprint('BROADCAST_CONNECTION', b'reverb', 'b' * 64)}, 'fingerprint_key': FINGERPRINT_KEY})
+        self.assertEqual((result['removed'], result['kept']), ([], ['BROADCAST_CONNECTION']))
+
+    def test_the_value_is_compared_as_phpdotenv_reads_it(self):
+        # The same value in another quoting is the value Orbit wrote; escapes read as phpdotenv reads them.
+        before = b'BROADCAST_CONNECTION=reverb # by Orbit\nREVERB_APP_SECRET="a\\"b\\n\\$c"\nREVERB_HOST=\'x y\'\nAPP_NAME=x\n'
+        result = self.run_rule(before, lines={}, remove={'BROADCAST_CONNECTION': b'reverb', 'REVERB_APP_SECRET': b'a"b\n$c', 'REVERB_HOST': b'x y'})
+        self.assertEqual((result['removed'], result['kept']), (['BROADCAST_CONNECTION', 'REVERB_APP_SECRET', 'REVERB_HOST'], []))
+        self.assertEqual(self.envfile.read_bytes(), b'APP_NAME=x\n')
 
     def test_a_literal_duplicate_goes_and_its_reference_twin_stays(self):
         before = b'REVERB_APP_SECRET=old\nAPP_NAME=x\nREVERB_APP_SECRET=${OWN_SECRET}\n'
-        result = self.run_rule(before, lines={}, remove=['REVERB_APP_SECRET'])
+        result = self.run_rule(before, lines={}, remove={'REVERB_APP_SECRET': b'old'})
         self.assertEqual((result['removed'], result['kept']), (['REVERB_APP_SECRET'], ['REVERB_APP_SECRET']))
         self.assertEqual(self.envfile.read_bytes(), b'APP_NAME=x\nREVERB_APP_SECRET=${OWN_SECRET}\n')
 
     def test_a_reference_only_in_a_comment_or_single_quotes_does_not_keep_a_secret(self):
         before = (b'REVERB_APP_SECRET="dummy" # formerly ${SHARED_SECRET}\nREVERB_APP_KEY=\'${OWN_KEY}\'\n'
                   b'REVERB_HOST=reverb.orbit #${OLD_HOST}\nAPP_NAME=x\n')
-        result = self.run_rule(before, lines={}, remove=['REVERB_APP_KEY', 'REVERB_APP_SECRET', 'REVERB_HOST'])
+        result = self.run_rule(before, lines={}, remove={'REVERB_APP_KEY': b'${OWN_KEY}', 'REVERB_APP_SECRET': b'dummy', 'REVERB_HOST': b'reverb.orbit'})
         self.assertEqual((result['removed'], result['kept']), (['REVERB_APP_KEY', 'REVERB_APP_SECRET', 'REVERB_HOST'], []))
         self.assertEqual(self.envfile.read_bytes(), b'APP_NAME=x\n')
 
     def test_a_quoted_value_that_holds_a_reference_stays(self):
         before = b'REVERB_APP_SECRET="prefix-${SHARED_SECRET}" # shared\nREVERB_HOST=${HOST}\nAPP_NAME=x\n'
-        result = self.run_rule(before, lines={}, remove=['REVERB_APP_SECRET', 'REVERB_HOST'])
+        result = self.run_rule(before, lines={}, remove={'REVERB_APP_SECRET': b'prefix-${SHARED_SECRET}', 'REVERB_HOST': b'${HOST}'})
         self.assertEqual((result['removed'], result['kept']), ([], ['REVERB_APP_SECRET', 'REVERB_HOST']))
         self.assertEqual(self.envfile.read_bytes(), before)
 
     def test_removing_the_only_line_without_a_final_newline_while_writing_another(self):
-        result = self.run_rule(b'REVERB_HOST=old', {'DB_HOST': LINES['DB_HOST']}, remove=['REVERB_HOST'])
+        result = self.run_rule(b'REVERB_HOST=old', {'DB_HOST': LINES['DB_HOST']}, remove={'REVERB_HOST': b'old'})
         self.assertEqual((result['removed'], result['added']), (['REVERB_HOST'], ['DB_HOST']))
         self.assertEqual(self.envfile.read_bytes(), b'DB_HOST="10.44.0.7"\n')
-        self.run_rule(b'REVERB_HOST=old', lines={}, remove=['REVERB_HOST'])
+        self.run_rule(b'REVERB_HOST=old', lines={}, remove={'REVERB_HOST': b'old'})
         self.assertEqual(self.envfile.read_bytes(), b'')
 
     def test_removing_the_only_line_after_a_bom_keeps_the_bom(self):
-        result = self.run_rule(b'\xef\xbb\xbfREVERB_HOST=old', {'DB_HOST': LINES['DB_HOST']}, remove=['REVERB_HOST'])
+        result = self.run_rule(b'\xef\xbb\xbfREVERB_HOST=old', {'DB_HOST': LINES['DB_HOST']}, remove={'REVERB_HOST': b'old'})
         self.assertEqual((result['removed'], result['added']), (['REVERB_HOST'], ['DB_HOST']))
         self.assertEqual(self.envfile.read_bytes(), b'\xef\xbb\xbfDB_HOST="10.44.0.7"\n')
-        self.run_rule(b'\xef\xbb\xbfREVERB_HOST=old\n', lines={}, remove=['REVERB_HOST'])
+        self.run_rule(b'\xef\xbb\xbfREVERB_HOST=old\n', lines={}, remove={'REVERB_HOST': b'old'})
         self.assertEqual(self.envfile.read_bytes(), b'\xef\xbb\xbf')
         # A BOM file whose first line stays keeps one BOM.
-        self.run_rule(b'\xef\xbb\xbfAPP=1\nREVERB_HOST=old\n', lines={}, remove=['REVERB_HOST'])
+        self.run_rule(b'\xef\xbb\xbfAPP=1\nREVERB_HOST=old\n', lines={}, remove={'REVERB_HOST': b'old'})
         self.assertEqual(self.envfile.read_bytes(), b'\xef\xbb\xbfAPP=1\n')
 
     def test_a_bare_carriage_return_file_is_refused(self):
@@ -220,8 +258,12 @@ sys.exit(subprocess.run(args).returncode)
         self.envfile.write_bytes(b'A=1\n')
         for lines in [{'DB_HOST': 'OTHER="x"'}, {'db_host': 'db_host=x'}, {'DB_HOST': 'DB_HOST="x"\nEVIL=1'}, {'DB_HOST': 'DB_HOST="x"\r'}, {}]:
             self.assertEqual(self.run_rule(lines=lines, check=False)['error_detail'], 'input')
-        for remove in [['a=1'], 'A', [1], ['DB_HOST']]:
-            self.assertEqual(self.run_rule(lines={'DB_HOST': LINES['DB_HOST']}, remove=remove, check=False)['error_detail'], 'input')
+        good = fingerprint('REVERB_HOST', b'x')
+        for raw in [{'remove': ['REVERB_HOST'], 'fingerprint_key': FINGERPRINT_KEY}, {'remove': 'A', 'fingerprint_key': FINGERPRINT_KEY},
+                    {'remove': {'a=1': good}, 'fingerprint_key': FINGERPRINT_KEY}, {'remove': {'DB_HOST': good}, 'fingerprint_key': FINGERPRINT_KEY},
+                    {'remove': {'REVERB_HOST': 'not-a-fingerprint'}, 'fingerprint_key': FINGERPRINT_KEY}, {'remove': {'REVERB_HOST': good}},
+                    {'remove': {'REVERB_HOST': good}, 'fingerprint_key': 'short'}]:
+            self.assertEqual(self.run_rule(lines={'DB_HOST': LINES['DB_HOST']}, raw=raw, check=False)['error_detail'], 'input')
         self.assertEqual(self.envfile.read_bytes(), b'A=1\n')
 
     def test_playbook_keeps_values_out_of_argv_and_logs(self):

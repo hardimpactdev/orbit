@@ -6,6 +6,8 @@ use App\Actions\Instances\StartInstanceEnvironmentSyncAction;
 use App\Actions\Instances\UpdateInstanceEnvironmentAction;
 use App\Actions\WebSocket\DetachWebSocketAppAction;
 use App\Domain\Instances\Environment\ContainerConnectionEnvironment;
+use App\Domain\Instances\Environment\EnvironmentFingerprints;
+use App\Domain\Instances\Environment\InstanceEnvironmentRenderer;
 use App\Domain\Instances\Environment\InstanceEnvironmentStore;
 use App\Domain\Instances\InstanceContainer;
 use App\Domain\Nodes\RoleName;
@@ -385,18 +387,30 @@ it('removes a detached websocket app\'s keys at the next sync, so its secret doe
         ->and($operation->input['connection_environment']['remove'])->toBe(WebSocketAppEnvProjection::Keys)
         ->and(json_encode($operation->input))->not->toContain(CONNECTION_ENV_SECRET);
     app(ContainerConnectionEnvironment::class)->input($operation);
-    $copy = json_decode(collect($vault->puts)->firstWhere('key', 'instance-environment-'.$operation->id)['value'], true, 512, JSON_THROW_ON_ERROR);
-    expect($copy)->toBe(['lines' => [], 'remove' => WebSocketAppEnvProjection::Keys]);
+    $raw = collect($vault->puts)->firstWhere('key', 'instance-environment-'.$operation->id)['value'];
+    $copy = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+    $written = $instance->refresh()->environment_written_fingerprints;
+    // The copy names each key with the fingerprint of the value the first sync wrote; the Operation input holds names only.
+    expect(array_keys($written))->toBe(['APP_NAME', ...WebSocketAppEnvProjection::Keys])
+        ->and($copy['lines'])->toBe([])
+        ->and($copy['remove'])->toBe(array_intersect_key($written, array_flip(WebSocketAppEnvProjection::Keys)))
+        ->and($copy['fingerprint_key'])->toBe(app(EnvironmentFingerprints::class)->key($instance->id))
+        ->and(json_encode($operation->input))->not->toContain($copy['fingerprint_key'])
+        ->and(json_encode($operation->input))->not->toContain($written['REVERB_APP_SECRET']);
+
+    // The file holds the lines the first sync wrote, untouched since, beside a line of the owner's: Orbit's go, the owner's stays.
+    $ran = connectionEnvWriter($raw, "APP_NAME=Tool\nCUSTOM=mine\n".implode("\n", $attached['lines'])."\n");
+    expect($ran['result']['removed'])->toBe(WebSocketAppEnvProjection::Keys)
+        ->and($ran['file'])->toBe("APP_NAME=Tool\nCUSTOM=mine\n");
 
     $operation->forceFill(['status' => 'running', 'state' => ['swamp_run_id' => 'detach-'.$operation->id]])->save();
     app(ContainerConnectionEnvironment::class)->apply($operation, ['status' => 'succeeded', 'run_id' => 'detach-'.$operation->id,
-        'started_at' => now()->toIso8601String(), 'finished_at' => now()->toIso8601String(),
-        'result' => ['environment' => ['status' => 'changed', 'written' => [], 'added' => [], 'kept' => [], 'unchanged' => [],
-            'removed' => WebSocketAppEnvProjection::Keys]]]);
+        'started_at' => now()->toIso8601String(), 'finished_at' => now()->toIso8601String(), 'result' => ['environment' => $ran['result']]]);
     $operation->forceFill(['lock_key' => null])->save();
 
     // The keys are Orbit's no more: the sync after that has nothing to remove, and a stored key Orbit wrote stays.
     expect($instance->refresh()->environment_owned_keys)->toBe(['APP_NAME'])
+        ->and(array_keys($instance->environment_written_fingerprints))->toBe(['APP_NAME'])
         ->and(app(ContainerConnectionEnvironment::class)->withdrawn($instance, []))->toBe([]);
 });
 
@@ -451,7 +465,9 @@ PY);
 }
 
 it('hands a removal-only copy the Node writer accepts: `lines` is an object, and the deleted app\'s secret leaves the file', function (): void {
-    $copy = ContainerConnectionEnvironment::copy([], WebSocketAppEnvProjection::Keys);
+    $fingerprints = app(EnvironmentFingerprints::class);
+    $copy = ContainerConnectionEnvironment::copy([], ['REVERB_APP_SECRET' => $fingerprints->of(7, 'REVERB_APP_SECRET', CONNECTION_ENV_SECRET),
+        'REVERB_HOST' => $fingerprints->of(7, 'REVERB_HOST', 'reverb.orbit')], $fingerprints->key(7));
     expect($copy)->toStartWith('{"lines":{},');
 
     $ran = connectionEnvWriter($copy, "APP_NAME=Omega\nREVERB_APP_SECRET=\"".CONNECTION_ENV_SECRET."\"\nREVERB_HOST=reverb.orbit\nCUSTOM=kept\n");
@@ -508,13 +524,15 @@ it('runs a plan admitted before removal existed as admitted, write-only, and che
 
 /**
  * A create of the Instance whose render wrote these keys into its file, as DevelopmentInstanceCreateProjection records them: owned,
- * and proven written.
+ * with the fingerprint of each stored value as Orbit wrote it.
  *
  * @param  list<string>  $keys
  */
 function connectionEnvCreated(Instance $instance, array $keys): void
 {
-    $instance->forceFill(['environment_owned_keys' => $keys, 'environment_written_keys' => $keys])->save();
+    $stored = app(InstanceEnvironmentStore::class)->values($instance);
+    $instance->forceFill(['environment_owned_keys' => $keys, 'environment_written_fingerprints' => collect($keys)
+        ->mapWithKeys(fn (string $key): array => [$key => app(EnvironmentFingerprints::class)->of($instance->id, $key, $stored[$key] ?? '')])->all()])->save();
 }
 
 it('keeps a hand-written line that an older detach recorded as owned without a write, and drops it from the owned keys', function (): void {
@@ -531,7 +549,8 @@ it('keeps a hand-written line that an older detach recorded as owned without a w
     app(ContainerConnectionEnvironment::class)->input($operation);
     $copy = collect($vault->puts)->firstWhere('key', 'instance-environment-'.$operation->id)['value'];
     expect($operation->input['connection_environment']['remove'])->toBe([])
-        ->and($copy)->toBe('{"lines":{},"remove":[]}');
+        ->and($copy)->toStartWith('{"lines":{},"remove":{},')
+        ->and(json_decode($copy, true, 512, JSON_THROW_ON_ERROR)['remove'])->toBe([]);
 
     $operation->forceFill(['status' => 'running', 'state' => ['swamp_run_id' => 'upgrade-'.$operation->id]])->save();
     app(ContainerConnectionEnvironment::class)->apply($operation, ['status' => 'succeeded', 'run_id' => 'upgrade-'.$operation->id,
@@ -541,71 +560,101 @@ it('keeps a hand-written line that an older detach recorded as owned without a w
     expect($instance->refresh()->environment_owned_keys)->toBe(['APP_NAME']);
 });
 
-it('fills the written keys once from the syncs before the record, so the keys a sync wrote and an older detach left go, as on Instance 4321', function (): void {
+it('removes nothing an Instance from before fingerprints wrote: no value Orbit wrote then can be proven', function (): void {
+    // Instance 4321 before this change: a sync added the seven keys, a detach forgot them and kept them owned. The Operations hold key
+    // names only, never a value, so no fingerprint can be recovered: the lines stay, the deleted app's secret too. Deleting a user's
+    // line would be worse.
     $instance = connectionEnvFixture(false);
     app(InstanceEnvironmentStore::class)->seedForCreate($instance, ['APP_NAME' => 'Tool']);
-    // The sync before the record added the seven keys (its plan had no `remove`) and found LEGACY_SAME already holding its value; the
-    // older detach forgot them all and kept them owned. A failed sync and another Instance's sync prove nothing here.
-    $sync = fn (string $status, int $target, array $environment) => Operation::query()->create(['kind' => ContainerConnectionEnvironment::Kind,
-        'target_type' => 'instance', 'target_id' => $target, 'node_id' => $instance->node_id, 'status' => $status,
-        'input' => ['connection_environment' => ['keys' => WebSocketAppEnvProjection::Keys]], 'result' => ['environment' => $environment]]);
-    $sync('succeeded', $instance->id, ['status' => 'changed', 'written' => [], 'added' => WebSocketAppEnvProjection::Keys, 'kept' => [], 'unchanged' => ['LEGACY_SAME']]);
-    $sync('failed', $instance->id, ['status' => 'changed', 'written' => ['FAILED_ONLY'], 'added' => [], 'kept' => [], 'unchanged' => []]);
-    $sync('succeeded', $instance->id + 1000, ['status' => 'changed', 'written' => ['OTHER_INSTANCE'], 'added' => [], 'kept' => [], 'unchanged' => []]);
-    $instance->forceFill(['environment_owned_keys' => ['APP_NAME', 'LEGACY_SAME', ...WebSocketAppEnvProjection::Keys], 'environment_written_keys' => null])->save();
-    // A host Instance has no runtime row: the backfill leaves it alone.
-    $host = Instance::query()->create(['node_id' => $instance->node_id, 'project_id' => $instance->project_id, 'name' => 'host',
-        'checkout_path' => '/workspace/host', 'root' => '.', 'status' => 'active', 'first_setup_pending' => false, 'source_is_laravel' => false]);
-    $sync('succeeded', $host->id, ['status' => 'changed', 'written' => ['HOST_KEY'], 'added' => [], 'kept' => [], 'unchanged' => []]);
-
-    (require database_path('migrations/2027_04_06_000001_backfill_instance_environment_written_keys.php'))->up();
-
-    expect($instance->refresh()->environment_written_keys)->toBe(WebSocketAppEnvProjection::Keys)
-        ->and($host->refresh()->environment_written_keys)->toBeNull();
-    $vault = connectionEnvVault();
-    containerDefaultNode('control', '10.44.0.209', false)->roles()->create(['role' => RoleName::Swamp, 'status' => 'active']);
+    Operation::query()->create(['kind' => ContainerConnectionEnvironment::Kind, 'target_type' => 'instance', 'target_id' => $instance->id,
+        'node_id' => $instance->node_id, 'status' => 'succeeded', 'input' => ['connection_environment' => ['keys' => WebSocketAppEnvProjection::Keys]],
+        'result' => ['environment' => ['status' => 'changed', 'written' => [], 'added' => WebSocketAppEnvProjection::Keys, 'kept' => [], 'unchanged' => []]]]);
+    $instance->forceFill(['environment_owned_keys' => ['APP_NAME', ...WebSocketAppEnvProjection::Keys]])->save();
+    connectionEnvVault();
 
     $operation = app(ContainerConnectionEnvironment::class)->start($instance->refresh(), null, null);
-    app(ContainerConnectionEnvironment::class)->input($operation);
-    $copy = collect($vault->puts)->firstWhere('key', 'instance-environment-'.$operation->id)['value'];
-    $ran = connectionEnvWriter($copy, "APP_NAME=Tool\nBROADCAST_CONNECTION=\"reverb\"\nREVERB_APP_SECRET=\"".CONNECTION_ENV_SECRET."\"\nREVERB_HOST=\"reverb.orbit\"\n");
 
-    // LEGACY_SAME is owned and no longer stored, but no write proves it: its line stays.
-    expect($operation->input['connection_environment']['remove'])->toBe(WebSocketAppEnvProjection::Keys)
-        ->and($ran['result']['removed'])->toBe(['BROADCAST_CONNECTION', 'REVERB_APP_SECRET', 'REVERB_HOST'])
-        ->and($ran['file'])->toBe("APP_NAME=Tool\n");
+    expect($instance->environment_written_fingerprints)->toBeNull()
+        ->and($operation->input['connection_environment']['remove'])->toBe([])
+        ->and(app(ContainerConnectionEnvironment::class)->withdrawn($instance, []))->toBe([]);
 });
 
-it('records the keys a sync wrote before a later step failed, so a detach still removes them, and drops the keys a failed run removed', function (): void {
-    // The writer added REVERB_APP_SECRET, then `systemctl try-restart` failed: the run failed, and its result kept the writer's receipt.
+it('records the values a sync wrote before a later step failed, so a detach removes them, and keeps a key a failed removal did not reach', function (): void {
+    // The writer added the websocket app's keys, then `systemctl try-restart` failed: the run failed, and its result kept the writer's receipt.
     $instance = connectionEnvFixture(false);
     app(InstanceEnvironmentStore::class)->seedForCreate($instance, ['APP_NAME' => 'Tool']);
     connectionEnvCreated($instance, ['APP_NAME']);
-    $run = function (array $environment) use ($instance): Operation {
+    $instance->forceFill(['provisioning_step' => 'active'])->save();
+    containerDefaultNode('Services', '10.44.0.3', false)->roles()->create(['role' => RoleName::WebSocket, 'status' => 'active']);
+    $app = WebSocketApp::query()->create(['name' => 'tool', 'app_id' => '1001', 'key' => 'reverb-key', 'secret' => CONNECTION_ENV_SECRET, 'credential_generation' => 1]);
+    $target = WebSocketAppTarget::query()->create(['websocket_app_id' => $app->id, 'instance_id' => $instance->id]);
+    app(InstanceEnvironmentStore::class)->seedForCreate($instance, app(WebSocketAppEnvProjection::class)->project($app, $target));
+    $vault = connectionEnvVault();
+    containerDefaultNode('control', '10.44.0.209', false)->roles()->create(['role' => RoleName::Swamp, 'status' => 'active']);
+    // One sync whose restart fails: the writer runs on `$file` with the vault copy, and its receipt is the failed run's.
+    $run = function (string $file) use ($instance, $vault): array {
         $operation = app(ContainerConnectionEnvironment::class)->start($instance->refresh(), null, null);
+        app(ContainerConnectionEnvironment::class)->input($operation);
+        $ran = connectionEnvWriter(collect($vault->puts)->firstWhere('key', 'instance-environment-'.$operation->id)['value'], $file);
         $operation->forceFill(['status' => 'running', 'state' => ['swamp_run_id' => 'restart-'.$operation->id]])->save();
         $projected = app(ContainerConnectionEnvironment::class)->apply($operation, ['status' => 'failed', 'run_id' => 'restart-'.$operation->id,
             'started_at' => now()->toIso8601String(), 'finished_at' => now()->toIso8601String(),
-            'result' => ['error_code' => 'instance.connection_environment_failed', 'environment' => $environment]]);
+            'result' => ['error_code' => 'instance.connection_environment_failed', 'environment' => $ran['result']]]);
         $projected->forceFill(['lock_key' => null])->save();
 
-        return $projected;
+        return [$projected, $ran];
     };
 
-    $failed = $run(['status' => 'changed', 'written' => [], 'added' => WebSocketAppEnvProjection::Keys, 'kept' => [], 'unchanged' => [], 'removed' => []]);
+    [$failed, $written] = $run("APP_NAME=Tool\n");
 
     expect($failed->status)->toBe(OperationStatus::Failed)
-        ->and($instance->refresh()->environment_written_keys)->toBe(['APP_NAME', ...WebSocketAppEnvProjection::Keys])
-        ->and($instance->environment_owned_keys)->toBe(['APP_NAME', ...WebSocketAppEnvProjection::Keys])
-        // The detach: the keys are no longer stored, so the next sync removes them.
-        ->and(app(ContainerConnectionEnvironment::class)->withdrawn($instance, []))->toBe(WebSocketAppEnvProjection::Keys);
+        ->and($written['result']['added'])->toBe(WebSocketAppEnvProjection::Keys)
+        ->and(array_keys($instance->refresh()->environment_written_fingerprints))->toBe(['APP_NAME', ...WebSocketAppEnvProjection::Keys])
+        ->and($instance->environment_owned_keys)->toBe(['APP_NAME', ...WebSocketAppEnvProjection::Keys]);
 
-    // That removal's restart fails too: the keys its receipt names as removed are Orbit's no more; the one it did not reach stays.
-    $removed = array_values(array_diff(WebSocketAppEnvProjection::Keys, ['REVERB_SCHEME']));
-    $run(['status' => 'changed', 'written' => [], 'added' => [], 'kept' => [], 'unchanged' => [], 'removed' => $removed]);
+    // The detach; that removal's restart fails too. REVERB_SCHEME's line is gone already, so the writer does not reach it: its
+    // fingerprint stays for a later sync. The lines Orbit wrote, untouched, go.
+    app(DetachWebSocketAppAction::class)->execute($instance->refresh(), $app);
+    $file = implode('', array_map(fn (string $line): string => $line."\n", array_filter(explode("\n", $written['file']), fn (string $line): bool => $line !== '' && ! str_starts_with($line, 'REVERB_SCHEME='))));
+    [, $removed] = $run($file);
 
-    expect($instance->refresh()->environment_written_keys)->toBe(['APP_NAME', 'REVERB_SCHEME'])
+    expect($removed['result']['removed'])->toBe(array_values(array_diff(WebSocketAppEnvProjection::Keys, ['REVERB_SCHEME'])))
+        ->and($removed['file'])->toBe("APP_NAME=Tool\n")
+        ->and(array_keys($instance->refresh()->environment_written_fingerprints))->toBe(['APP_NAME', 'REVERB_SCHEME'])
         ->and($instance->environment_owned_keys)->toBe(['APP_NAME', 'REVERB_SCHEME']);
+});
+
+it('removes only the line Orbit wrote: a value someone replaced, or an assignment someone appended, stays', function (): void {
+    $instance = connectionEnvFixture(false);
+    app(InstanceEnvironmentStore::class)->seedForCreate($instance, ['APP_NAME' => 'Tool']);
+    connectionEnvCreated($instance, ['APP_NAME']);
+    $instance->forceFill(['provisioning_step' => 'active'])->save();
+    containerDefaultNode('Services', '10.44.0.3', false)->roles()->create(['role' => RoleName::WebSocket, 'status' => 'active']);
+    $app = WebSocketApp::query()->create(['name' => 'tool', 'app_id' => '1001', 'key' => 'reverb-key', 'secret' => CONNECTION_ENV_SECRET, 'credential_generation' => 1]);
+    $target = WebSocketAppTarget::query()->create(['websocket_app_id' => $app->id, 'instance_id' => $instance->id]);
+    app(InstanceEnvironmentStore::class)->seedForCreate($instance, app(WebSocketAppEnvProjection::class)->project($app, $target));
+    $attached = pendingKeysSync($instance);
+    // After that sync someone replaced BROADCAST_CONNECTION by hand and appended a REVERB_APP_SECRET of their own.
+    $lines = [...$attached['lines'], 'BROADCAST_CONNECTION' => 'BROADCAST_CONNECTION=log'];
+    $file = "APP_NAME=Tool\n".implode("\n", $lines)."\nREVERB_APP_SECRET=mine\n";
+    app(DetachWebSocketAppAction::class)->execute($instance->refresh(), $app);
+    $vault = connectionEnvVault();
+
+    $operation = app(ContainerConnectionEnvironment::class)->start($instance->refresh(), null, null);
+    app(ContainerConnectionEnvironment::class)->input($operation);
+    $ran = connectionEnvWriter(collect($vault->puts)->firstWhere('key', 'instance-environment-'.$operation->id)['value'], $file);
+
+    expect($operation->input['connection_environment']['remove'])->toBe(WebSocketAppEnvProjection::Keys)
+        ->and($ran['result']['removed'])->toBe(array_values(array_diff(WebSocketAppEnvProjection::Keys, ['BROADCAST_CONNECTION'])))
+        ->and($ran['result']['kept'])->toBe(['BROADCAST_CONNECTION', 'REVERB_APP_SECRET'])
+        ->and($ran['file'])->toBe("APP_NAME=Tool\nBROADCAST_CONNECTION=log\nREVERB_APP_SECRET=mine\n");
+
+    // The kept lines are their owner's: Orbit no longer owns or fingerprints the key, so no later sync touches them.
+    $operation->forceFill(['status' => 'running', 'state' => ['swamp_run_id' => 'kept-'.$operation->id]])->save();
+    app(ContainerConnectionEnvironment::class)->apply($operation, ['status' => 'succeeded', 'run_id' => 'kept-'.$operation->id,
+        'started_at' => now()->toIso8601String(), 'finished_at' => now()->toIso8601String(), 'result' => ['environment' => $ran['result']]]);
+    expect($instance->refresh()->environment_owned_keys)->toBe(['APP_NAME'])
+        ->and(array_keys($instance->environment_written_fingerprints))->toBe(['APP_NAME']);
 });
 
 it('reads a `${...}` reference in a value as phpdotenv does, not in a comment, single quotes or an escape', function (string $value, bool $reference): void {
@@ -640,4 +689,33 @@ it('reads a `${...}` reference in a value as phpdotenv does, not in a comment, s
     'a missing closing quote' => ['"open ${A}', false],
     'an unknown escape' => ['"a\q${A}"', false],
     'a multi-line value' => ["\"a\n\${B}\"", true],
+]);
+
+it('fingerprints a value as the Node writer does, so a value Orbit wrote matches in any quoting and nothing else does', function (string $value, bool $valid = true): void {
+    // The Gateway reads the value with phpdotenv; the writer with its own reading of phpdotenv's states. Both must give the same bytes.
+    $fingerprints = app(EnvironmentFingerprints::class);
+    $php = $fingerprints->ofContent(5, 'K='.$value)['K'] ?? 'none';
+    $python = new Process(['timeout', '20', 'python3', '-I', '-c', 'import importlib.util, sys; spec = importlib.util.spec_from_file_location("writer", sys.argv[1]); '
+        .'writer = importlib.util.module_from_spec(spec); spec.loader.exec_module(writer); print(writer.fingerprint(sys.argv[2].encode(), "K", sys.stdin.buffer.read()) or "none")',
+        base_path('../../swamp/ansible/instance_env_keys.py'), $fingerprints->key(5)]);
+    $python->setInput('K='.$value);
+    $python->mustRun();
+
+    // A value phpdotenv refuses has no fingerprint on either side, so it never matches.
+    expect(trim($python->getOutput()))->toBe($php)->and($php !== 'none')->toBe($valid);
+})->with([
+    'unquoted' => ['reverb'],
+    'unquoted with a comment' => ['reverb # by Orbit'],
+    'double quotes' => ['"reverb"'],
+    'Orbit\'s own quoting of a hard secret' => [InstanceEnvironmentRenderer::quote("pw-Secret\$1\"x\\y\n\${z}")],
+    'every escape' => ['"q\" b\\\\ d\$ f\f n\n r\r t\t v\v"'],
+    'single quotes keep backslashes' => ["'a\\n\\\"b'"],
+    'spaces around' => ['   "x y"   '],
+    'multibyte' => ['"päss wörd ✓"'],
+    'empty' => [''],
+    'empty quotes' => ['""'],
+    'a reference' => ['"${A}-b"'],
+    'an unknown escape' => ['"a\q"', false],
+    'a missing closing quote' => ['"open', false],
+    'text after a closing quote' => ['"x" y', false],
 ]);

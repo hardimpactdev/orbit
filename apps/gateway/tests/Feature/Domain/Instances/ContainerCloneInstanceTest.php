@@ -11,6 +11,7 @@ use App\Domain\Certificates\LeafCertificateSigner;
 use App\Domain\DatabaseConnections\DatabaseConnectionEnvProjection;
 use App\Domain\DatabaseConnections\DatabaseDriver;
 use App\Domain\DatabaseServers\DatabaseStatements;
+use App\Domain\Engine\EngineRun;
 use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Instances\CloneStage;
 use App\Domain\Instances\ContainerInstanceDestroy;
@@ -19,11 +20,13 @@ use App\Domain\Instances\ContainerServer;
 use App\Domain\Instances\DevelopmentInstanceCreateProjection;
 use App\Domain\Instances\Environment\ContainerConnectionEnvironment;
 use App\Domain\Instances\Environment\DevelopmentCreateEnvironment;
+use App\Domain\Instances\Environment\EnvironmentFingerprints;
 use App\Domain\Instances\Environment\InstanceEnvironmentRenderer;
 use App\Domain\Instances\Environment\InstanceEnvironmentStore;
 use App\Domain\Instances\InstanceAgentInstructions;
 use App\Domain\Instances\InstanceCompleteProjection;
 use App\Domain\Instances\InstanceContainer;
+use App\Domain\Instances\InstanceCreateEngineFlow;
 use App\Domain\Instances\InstanceHostIntent;
 use App\Domain\Instances\InstanceImage;
 use App\Domain\Instances\InstanceLifecycleContributions;
@@ -2204,6 +2207,9 @@ it('records as written only the render keys a clone did not copy from its defaul
     expect($keys)->toContain('BROADCAST_CONNECTION')->and(containerIntentOf($operation)['clone'])->not->toBeNull();
     $operation->forceFill(['status' => 'running', 'finished_at' => null, 'error_code' => null, 'result' => null, 'state' => ['swamp_run_id' => 'run-1']])->save();
     vaultReadingSocket(['nckrtl-instance-t3-model-register-session-gateway-1-token' => 'gateway-session-value']);
+    // The run's checkout step is handed the render, and the run start stages its values' fingerprints.
+    $checkout = app(InstanceCreateEngineFlow::class)->input($operation->refresh(), 'checkout', new EngineRun($operation->id, [], 0, null));
+    expect($checkout['environment']['blob']['content'])->toContain('BROADCAST_CONNECTION=');
     $succeeded = cloneSucceeded($operation);
     $succeeded['result']['environment'] = ['copied' => ['BROADCAST_CONNECTION', 'SEED_ONLY'], 'dropped' => []];
 
@@ -2212,7 +2218,11 @@ it('records as written only the render keys a clone did not copy from its defaul
     $clone = Instance::query()->findOrFail($operation->target_id);
     expect($operation->refresh()->status)->toBe(OperationStatus::Succeeded)
         ->and($clone->environment_owned_keys)->toBe($keys)
-        ->and($clone->environment_written_keys)->toBe(array_values(array_diff($keys, ['BROADCAST_CONNECTION'])))
+        // The render's values the clone wrote are fingerprinted; the line it copied from the seed is not Orbit's.
+        ->and($clone->environment_written_fingerprints)->not->toHaveKey('BROADCAST_CONNECTION')
+        ->and($clone->environment_written_fingerprints['APP_NAME'] ?? null)->toBe(app(EnvironmentFingerprints::class)
+        ->of($clone->id, 'APP_NAME', app(InstanceEnvironmentStore::class)->values($clone)['APP_NAME']))
+        ->and($clone->environment_staged_fingerprints)->toBeNull()
         // A clone's run that names no `copied` list proves no write.
         ->and(DevelopmentInstanceCreateProjection::writtenKeys($keys, ['clone' => ['source' => 'instance-1']], []))->toBe([])
         // A container without a seed copy gets the render as its file.
