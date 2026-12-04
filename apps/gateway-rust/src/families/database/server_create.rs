@@ -1,3 +1,4 @@
+use super::validation;
 use std::{
     net::{Ipv4Addr, SocketAddr},
     time::Duration,
@@ -20,7 +21,7 @@ use sha2::{Digest, Sha256};
 
 use super::engine as worker;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::{
     activity_http::{self, Answer, error, gateway_db},
@@ -56,7 +57,11 @@ pub(super) async fn admit(
         if let Some(answer) = replay(&mut tx, KIND, &headers, &ingress, &request).await? {
             return Ok(answer);
         }
-        let input = match parse::<Input>(&raw).and_then(|input| input.validate()) {
+        let input = match Input::parse(&raw) {
+            Ok(input) => input,
+            Err(answer) => return Ok(answer),
+        };
+        let input = match input.validated(&mut tx).await? {
             Ok(input) => input,
             Err(answer) => return Ok(answer),
         };
@@ -164,34 +169,11 @@ pub(super) async fn admit(
     }.await)
 }
 
+const CREATE_FIELDS: &[&str] = &["slug", "node_id", "driver", "tag", "port"];
+
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Input {
-    slug: String,
-    node_id: i64,
-    #[serde(default = "mysql")]
-    driver: String,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    tag: Option<Value>,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    port: Option<Value>,
-}
-
-fn present<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Value>, D::Error> {
-    Value::deserialize(input).map(Some)
-}
-
-fn mysql() -> String {
-    "mysql".into()
-}
+#[serde(transparent)]
+pub(crate) struct Input(Map<String, Value>);
 
 pub(super) struct Create {
     pub(super) slug: String,
@@ -202,57 +184,85 @@ pub(super) struct Create {
 }
 
 impl Input {
-    pub(super) fn validate(&self) -> Result<Create, Answer> {
-        if self.slug.len() > 63
-            || !self.slug.split('-').all(|segment| {
-                !segment.is_empty()
-                    && segment
-                        .bytes()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-            })
+    pub(super) fn parse(body: &[u8]) -> Result<Self, Answer> {
+        super::create::object(body, CREATE_FIELDS)
+            .map(Self)
+            .map_err(|message| invalid("body", message))
+    }
+
+    pub(super) async fn validated(
+        &self,
+        tx: &mut AnyTransaction<'_>,
+    ) -> laravel::Result<Result<Create, Answer>> {
+        let exists = validation::reference_exists(tx, &self.0, "node_id").await?;
+        Ok(self.validate(exists))
+    }
+
+    pub(super) fn validate(&self, node_exists: bool) -> Result<Create, Answer> {
+        if self
+            .0
+            .keys()
+            .any(|key| !CREATE_FIELDS.contains(&key.as_str()))
         {
-            return Err(invalid("slug", "The slug format is invalid."));
+            return Err(invalid(
+                "body",
+                "The request body contains unsupported top-level keys.",
+            ));
         }
-        if self.node_id < 1 {
-            return Err(invalid("node_id", "The node id field must be at least 1."));
+        let slug = self.0.get("slug").unwrap_or(&Value::Null);
+        let node_id = self.0.get("node_id").unwrap_or(&Value::Null);
+        let mut errors = Map::new();
+        validation::slug(&mut errors, "slug", slug);
+        if validation::required(&mut errors, "node_id", node_id) {
+            validation::integer(&mut errors, "node_id", node_id, node_exists);
         }
-        let (tag, port) = match self.driver.as_str() {
+        let driver_value = self.0.get("driver").filter(|v| !validation::blank(v));
+        let driver = driver_value.map_or("mysql", |value| value.as_str().unwrap_or_default());
+        let (default_tag, default_port) = match driver {
             "mysql" => ("8.4", 3306),
             "pgsql" => ("18", 5432),
             "redis" => ("8.1", 6379),
-            _ => return Err(invalid("driver", "The selected driver is invalid.")),
+            _ => {
+                let mut messages = vec![];
+                if driver_value.is_some_and(|value| !value.is_string()) {
+                    messages.push("The driver field must be a string.");
+                }
+                messages.push("The selected driver is invalid.");
+                errors.insert("driver".into(), json!(messages));
+                ("", 0)
+            }
         };
-        let tag = match &self.tag {
-            None => tag.to_owned(),
-            Some(Value::String(tag)) if valid_tag(tag, &self.driver) => tag.clone(),
-            _ => return Err(invalid("tag", "The tag format is invalid.")),
-        };
-        let port = if let Some(value) = &self.port {
-            value
-                .as_u64()
-                .and_then(|n| u16::try_from(n).ok())
-                .filter(|n| *n > 0)
-                .ok_or_else(|| {
-                    invalid(
-                        "port",
-                        "The port field must be an integer between 1 and 65535.",
-                    )
-                })?
-        } else {
-            port
-        };
+        if let Some(value) = self.0.get("tag").filter(|v| !validation::blank(v)) {
+            validation::string(&mut errors, "tag", value, 0, 128);
+            validation::format(&mut errors, "tag", value, |s| valid_tag(s, driver.trim()));
+        }
+        if let Some(port) = self.0.get("port").filter(|v| !validation::blank(v)) {
+            validation::integer(&mut errors, "port", port, true);
+        }
+        if !errors.is_empty() {
+            return Err(invalid_fields(Value::Object(errors)));
+        }
         Ok(Create {
-            slug: self.slug.clone(),
-            node_id: self.node_id,
-            driver: self.driver.clone(),
-            tag,
-            port,
+            slug: slug.as_str().expect("validated slug").to_owned(),
+            node_id: node_id.as_i64().expect("validated node id"),
+            driver: driver.to_owned(),
+            tag: self
+                .0
+                .get("tag")
+                .and_then(Value::as_str)
+                .unwrap_or(default_tag)
+                .to_owned(),
+            port: self
+                .0
+                .get("port")
+                .and_then(Value::as_u64)
+                .map_or(default_port, |port| port as u16),
         })
     }
 }
 
 fn valid_tag(tag: &str, driver: &str) -> bool {
-    if tag.len() > 128
+    if (driver != "pgsql" && tag.len() > 128)
         || !tag
             .as_bytes()
             .first()
@@ -398,11 +408,15 @@ pub(super) fn reject(status: StatusCode, code: &'static str, message: &str) -> A
 }
 
 pub(super) fn invalid(field: &str, message: &str) -> Answer {
+    invalid_fields(json!({(field): [message]}))
+}
+
+pub(super) fn invalid_fields(details: Value) -> Answer {
     error(
         StatusCode::UNPROCESSABLE_ENTITY,
         "validation.failed",
         "The request data is invalid.",
-        json!({(field): [message]}),
+        details,
     )
 }
 
@@ -538,19 +552,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn blank_port_uses_each_drivers_default() {
+        for (driver, expected_driver, port) in [
+            ("", "mysql", 3306),
+            ("pgsql", "pgsql", 5432),
+            ("redis", "redis", 6379),
+        ] {
+            let body = json!({"slug":"new","node_id":2,"driver":driver,"port":""});
+            let input = Input::parse(body.to_string().as_bytes())
+                .unwrap()
+                .validate(true)
+                .unwrap();
+            assert_eq!((input.driver.as_str(), input.port), (expected_driver, port));
+        }
+    }
+
+    #[test]
     fn validates_create_shape_and_valkey_defaults() {
-        let input = parse::<Input>(br#"{"slug":"cache-1","node_id":1,"driver":"redis"}"#)
+        let input = Input::parse(br#"{"slug":"cache-1","node_id":1,"driver":"redis"}"#)
             .unwrap()
-            .validate()
+            .validate(true)
             .unwrap();
         assert_eq!((input.tag.as_str(), input.port), ("8.1", 6379));
-        assert!(parse::<Input>(br#"{"slug":"cache","node_id":1,"node_id":2}"#).is_err());
-        assert!(parse::<Input>(br#"["cache",1]"#).is_err());
-        assert!(parse::<Input>(br#"{"slug":"cache","node_id":"1"}"#).is_err());
+        assert!(Input::parse(br#"{"slug":"cache","node_id":1,"node_id":2}"#).is_err());
+        assert!(Input::parse(br#"["cache",1]"#).is_err());
         assert!(
-            parse::<Input>(br#"{"slug":"cache","node_id":1,"port":"6379"}"#)
+            Input::parse(br#"{"slug":"cache","node_id":"1"}"#)
                 .unwrap()
-                .validate()
+                .validate(true)
+                .is_err()
+        );
+        assert!(
+            Input::parse(br#"{"slug":"cache","node_id":1,"port":"6379"}"#)
+                .unwrap()
+                .validate(true)
                 .is_err()
         );
         assert!(valid_tag("18.2-alpine", "pgsql"));

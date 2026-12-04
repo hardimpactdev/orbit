@@ -2809,6 +2809,7 @@ version = "0.0.0"
 dependencies = [
  "async-nats",
  "base64 0.23.1",
+ "bigdecimal",
  "curve25519-dalek",
  "dotenvy",
  "crypto_secretbox",

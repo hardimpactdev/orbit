@@ -15,7 +15,7 @@ use serde::de::{MapAccess, Visitor};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    activity_http::{Answer, active_peer, error, gateway_access, gateway_db, request_id, respond},
+    activity_http::{Answer, active_peer, gateway_access, gateway_db, request_id, respond},
     engine as bus,
     firewall_ingress::PhpIngress,
 };
@@ -478,13 +478,16 @@ fn sha1(message: &[u8]) -> [u8; 20] {
 }
 
 pub(super) fn valid_slug(value: &str) -> bool {
-    value.len() <= 63
-        && value.split('-').all(|part| {
-            !part.is_empty()
-                && part
-                    .bytes()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-        })
+    value.len() <= 63 && slug_format(value)
+}
+
+pub(super) fn slug_format(value: &str) -> bool {
+    value.split('-').all(|part| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+    })
 }
 
 fn valid_key(value: &str) -> bool {
@@ -540,18 +543,7 @@ pub(super) fn outside_scope() -> Answer {
     )
 }
 
-pub(super) fn problem(status: StatusCode, code: &'static str, message: &str) -> Answer {
-    error(status, code, message, json!({}))
-}
-
-pub(super) fn invalid(field: &str, message: &str) -> Answer {
-    error(
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "validation.failed",
-        "The request data is invalid.",
-        json!({(field): [message]}),
-    )
-}
+pub(super) use super::server_create::{invalid, reject as problem};
 
 pub(super) fn finish(kind: &str, request: &str, result: laravel::Result<Answer>) -> Response {
     let (status, body, _) = result.unwrap_or_else(|_| {
