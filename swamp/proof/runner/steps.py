@@ -225,6 +225,13 @@ def probe(run, args):
 def operation_ids(run, cli_args=None):
     """Audit the calls' actual write scopes. Unknown or cross-Node calls are exclusive and use an unfiltered audit."""
     calls = [cli_args] if cli_args is not None else [step.args for step in run.cli_steps]
+    if not calls:
+        # A case without CLI calls writes through `api` or `mcp` on its target Node: audit that Node's firewall Operations.
+        result = run.keep(run.fleet.operations(None, 'node_firewall', run.fleet.nodes[run.target]['node_id']), 'json')
+        rows = result['json'].get('data') if isinstance(result['json'], dict) else None
+        if result['rc'] or not isinstance(rows, list):
+            raise Infra('operation:list failed or returned no Operations list')
+        return {row['id'] for row in rows if isinstance(row, dict) and type(row.get('id')) is int}
     scopes = [spec.cli_scope(args, run.fleet.nodes) for args in calls]
     queries = {(kind, target_type, run.fleet.nodes[node]['node_id']) for kind, target_type, node in scopes} if all(scopes) else set()
     case_scopes = [spec.cli_scope(step.args) for step in run.cli_steps]
@@ -1134,8 +1141,8 @@ def fault(run, args):
         raise NotBuilt(f"fault of {args['command']} is not built: only ufw")
     after = args['fail_after']
     word, count = str(after.get('match', '')), int(after.get('count', 0))
-    if not re.fullmatch(r'[a-z-]+', word) or count < 1:
-        raise Infra('fault fail_after needs a match of lower-case letters and a count of 1 or more')
+    if not re.fullmatch(r'[a-z-]+', word) or count < 0:
+        raise Infra('fault fail_after needs a match of lower-case letters and a count of 0 or more (0: every write fails)')
     install_shim(run, args['on'])
     run.fleet.sh(args['on'], f"printf 'WORD=%s\\nAFTER=%s\\nSEEN=0\\n' {word} {count} > {SHIM_DIR}/fault")
     return []
@@ -1225,9 +1232,13 @@ EXECUTOR_REPORT_SECONDS = 60
 CAPTURE = '/run/orbit-proof-events'
 
 
-def newest_operation(run):
-    """The newest Operation id on the nested Gateway, read over its API: a request that must start none leaves it unchanged."""
-    result = run.fleet.operations()
+FIREWALL_PATH = re.compile(r'^/api/v1/nodes/(\d+)/firewall-rules/')
+
+
+def newest_operation(run, node_id=None):
+    """The newest Operation id on the nested Gateway, read over its API: a request that must start none leaves it unchanged. With `node_id`
+    only that Node's firewall Operations count, so cases that run at the same time on other Nodes do not count."""
+    result = run.fleet.operations(None, 'node_firewall', node_id) if node_id is not None else run.fleet.operations()
     document = result['json']
     if result['rc'] or not isinstance(document, dict) or not isinstance(document.get('data'), list):
         raise Infra('operation:list failed or returned no Operations list')
@@ -1256,15 +1267,15 @@ def check_reply(run, label, args, answer, document):
     return operation_failures(failures, answer.get('operation') or {})
 
 
-def reply_call(run, label, args, request):
+def reply_call(run, label, args, request, node_id=None, follow='data.id'):
     expect = args.get('expect') or {}
     unknown = set(expect) - API_EXPECT
     if unknown:
         raise Infra(f'{label} expect {sorted(unknown)} is unknown')
     if expect.get('request', 'none') != 'none':
         raise Infra(f'{label} expect request is none')
-    before = newest_operation(run) if 'request' in expect else None
-    request = {**request, 'follow': 'data.id' if 'operation' in expect else None, 'seconds': API_OPERATION_SECONDS}
+    before = newest_operation(run, node_id) if 'request' in expect else None
+    request = {**request, 'follow': follow if 'operation' in expect else None, 'seconds': API_OPERATION_SECONDS}
     try:
         answer = run.fleet.api(request)
     except fleet_module.FleetError as error:
@@ -1281,18 +1292,23 @@ def api(run, args):
     path = '/api/v1/' + str(args['path']).lstrip('/')
     label = f'api {method} {path}'
     headers = {'Idempotency-Key': str(args['key'])} if args.get('key') is not None else {}
-    answer, before = reply_call(run, label, args, {'method': method, 'path': path, 'body': args.get('body'), 'headers': headers})
+    found = FIREWALL_PATH.match(path)
+    node_id = int(found[1]) if found else None
+    answer, before = reply_call(run, label, args, {'method': method, 'path': path, 'body': args.get('body'), 'headers': headers}, node_id)
     failures = check_reply(run, label, args, answer, answer.get('body'))
-    if before is not None and newest_operation(run) > before:
+    if before is not None and newest_operation(run, node_id) > before:
         failures.append(f'{label}: started an Operation, expected no request')
     return failures
 
 
 def mcp(run, args):
-    """One MCP tools/call as the operator. The assertions read the API document the tool answered with; `is_error` the tool's isError."""
+    """One MCP tools/call as the operator. The assertions read the document the tool answered with (an Operation start answers
+    {operation, poll}); `is_error` checks the tool's isError."""
     label = f"mcp {args['tool']}"
+    node = (args.get('arguments') or {}).get('node')
+    node_id = node if type(node) is int else None
     body = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': str(args['tool']), 'arguments': args.get('arguments') or {}}}
-    answer, before = reply_call(run, label, args, {'method': 'POST', 'path': '/mcp', 'body': body, 'headers': {}})
+    answer, before = reply_call(run, label, args, {'method': 'POST', 'path': '/mcp', 'body': body, 'headers': {}}, node_id, 'operation.id')
     reply = answer.get('body') if isinstance(answer.get('body'), dict) else {}
     failures = []
     if answer['status'] != 200 or 'result' not in reply:
@@ -1302,7 +1318,7 @@ def mcp(run, args):
     # The tool's reply carries the API's HTTP status only in its document: `status` is checked against the JSON-RPC reply's 200 above.
     tool_args = {**args, 'expect': {key: value for key, value in (args.get('expect') or {}).items() if key != 'status'}}
     failures += check_reply(run, label, tool_args, answer, answer.get('tool'))
-    if before is not None and newest_operation(run) > before:
+    if before is not None and newest_operation(run, node_id) > before:
         failures.append(f'{label}: started an Operation, expected no request')
     return failures
 

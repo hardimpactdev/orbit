@@ -701,7 +701,7 @@ class StepTest(unittest.TestCase):
         good = {'on': 'app-dev', 'command': 'ufw', 'fail_after': {'match': 'delete', 'count': 1}}
         with self.assertRaises(steps.NotBuilt):
             steps.fault(self.run, {**good, 'command': 'iptables'})
-        for args in ({'on': 'app-dev'}, {**good, 'fail_after': {'match': 'delete; rm', 'count': 1}}, {**good, 'fail_after': {'match': 'delete', 'count': 0}}, {'clear': True, 'on': 'x'}):
+        for args in ({'on': 'app-dev'}, {**good, 'fail_after': {'match': 'delete; rm', 'count': 1}}, {**good, 'fail_after': {'match': 'delete', 'count': -1}}, {'clear': True, 'on': 'x'}):
             with self.assertRaises(steps.Infra):
                 steps.fault(self.run, args)
 

@@ -244,7 +244,7 @@ cases:
           arguments: {node: "${app-dev.id}", port: "${port}", protocol: tcp, source: "${gateway.src}"}
           is_error: false
           expect:
-            json: [{path: data.kind, equals: firewall.deny}]
+            json: [{path: operation.kind, equals: firewall.deny}]
             operation: [{path: status, equals: succeeded}]
     expect:
       - probe: {from: gateway, to: app-dev, proto: tcp, port: "${port}", expect: blocked}
@@ -256,7 +256,7 @@ cases:
     summary: A ufw failure on the Node ends the Operation failed and the rule failed, broadcasts no firewall.created, and opens no line.
     setup:
       - use: reachable-port
-      - fault: {on: app-dev, command: ufw, fail_after: {match: deny, count: 1}}
+      - fault: {on: app-dev, command: ufw, fail_after: {match: deny, count: 0}}
       - events_listen: {}
     act:
       - api:

@@ -243,7 +243,7 @@ cases:
           arguments: {node: "${app-dev.id}", port: "${port}"}
           is_error: false
           expect:
-            json: [{path: data.kind, equals: firewall.remove}]
+            json: [{path: operation.kind, equals: firewall.remove}]
             operation: [{path: status, equals: succeeded}]
     expect:
       - record: {list: firewall:list, via: api, node: app-dev, where: {port: "${port}"}, count: 0}
@@ -255,7 +255,7 @@ cases:
     summary: A ufw failure on the Node ends the Operation failed and marks the rule failed; its line and its record stay.
     setup:
       - use: denied-port
-      - fault: {on: app-dev, command: ufw, fail_after: {match: delete, count: 1}}
+      - fault: {on: app-dev, command: ufw, fail_after: {match: delete, count: 0}}
       - events_listen: {}
     act:
       - api:
