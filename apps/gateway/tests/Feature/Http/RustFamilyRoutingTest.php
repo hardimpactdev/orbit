@@ -896,3 +896,27 @@ it('relays a body above two MiB with the active PHP limit and matched command', 
         && $request->hasHeader('X-Orbit-Ingress-Body-Limit', (string) ini_parse_quantity((string) ini_get('post_max_size'))));
     expect(Activity::query()->count())->toBe(0);
 });
+
+it('checks available PATCH bytes before refusing multipart', function (): void {
+    config(['orbit.rust_families' => 'database', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake();
+    $size = ini_parse_quantity((string) ini_get('post_max_size')) + 1;
+    $this->call('PATCH', '/api/v1/database-connections/sample', server: [
+        'CONTENT_TYPE' => 'multipart/form-data; boundary=example',
+    ], content: str_repeat('x', $size))->assertStatus(413)->assertJsonPath('error.code', 'gateway.unhandled');
+    Http::assertNothingSent();
+    $activity = Activity::query()->sole();
+    expect($activity->command)->toBe('database:update')->and($activity->status)->toBe('failed')
+        ->and($activity->error_code)->toBe('gateway.unhandled')->and(Operation::query()->count())->toBe(0);
+});
+
+it('preserves the PHP activity exclusion for oversized Conn launches', function (string $suffix, bool $switched): void {
+    config(['orbit.rust_families' => $switched ? 'conn' : '', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake();
+    $this->call('POST', '/api/v1/conn/launches'.$suffix, server: [
+        'CONTENT_TYPE' => 'application/json',
+        'CONTENT_LENGTH' => (string) (ini_parse_quantity((string) ini_get('post_max_size')) + 1),
+    ])->assertStatus(413);
+    Http::assertNothingSent();
+    expect(Activity::query()->count())->toBe(0)->and(Operation::query()->count())->toBe(0);
+})->with(['', '/1/cancel', '/1/retry'])->with([false, true]);

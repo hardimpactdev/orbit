@@ -58,7 +58,7 @@ fn managed_listener_launcher_executes_without_private_credentials_or_php_provide
     // Intercept only the final exec and service account lookup. Boot the real Gateway.
     let probe = dir.path().join("probe.php");
     std::fs::write(&probe, r#"<?php
-function posix_getpwnam($name) { return ['uid' => 1000]; }
+function posix_getpwnam($name) { return ['uid' => $name === 'listener' ? 65534 : 1000]; }
 function pcntl_exec($file, $argv, $env) {
     foreach (['ORBIT_EXECUTOR_SIGNING_KEY','APP_KEY','SPIKE_NATS_SEED_FILE','ORBIT_NATS_SEED',
         'ORBIT_RUST_CADDY_PROVIDER','ORBIT_RUST_BROADCAST_PROJECTOR','ORBIT_RUST_EXECUTOR_PROOF_PROVIDER'] as $name) {
@@ -66,20 +66,49 @@ function pcntl_exec($file, $argv, $env) {
     }
     exit($argv === ['serve'] && isset($env['ORBIT_RUST_LISTEN_SOCKET'], $env['ORBIT_RUST_ENGINE_SOCKET']) ? 0 : 6);
 }"#).unwrap();
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let status = Command::new("php")
-        .current_dir(root.join("../gateway"))
-        .args(["-d", "disable_functions=pcntl_exec,posix_getpwnam", "-d"])
-        .arg(format!("auto_prepend_file={}", probe.display()))
-        .arg(root.join("../../swamp/ansible/files/gateway-web/orbit-gateway-rust-start.php"))
-        .arg("serve")
-        .env("RUNTIME_DIRECTORY", dir.path())
-        .env("ORBIT_EXECUTOR_SIGNING_KEY", "fixture")
-        .env("ORBIT_NATS_SEED", "fixture")
-        .env("ORBIT_RUST_EXECUTOR_PROOF_PROVIDER", "fixture")
-        .env("ORBIT_RUST_DIRECT_BROADCAST", "true")
-        .status()
-        .unwrap();
-    assert!(status.success());
+    let root = std::env::current_dir().unwrap();
+    let launcher = root.join("../../swamp/ansible/files/gateway-web/orbit-gateway-rust-start.php");
+    let store = dir.path().join("gateway.sqlite");
+    for name in [
+        "gateway.sqlite",
+        "gateway.sqlite-wal",
+        "gateway.sqlite-shm",
+        "worker.sock",
+    ] {
+        std::fs::File::create(dir.path().join(name)).unwrap();
+    }
+    let php = || {
+        let mut php = Command::new("php");
+        php.args(["-d", "disable_functions=pcntl_exec,posix_getpwnam", "-d"])
+            .arg(format!("auto_prepend_file={}", probe.display()))
+            .arg(&launcher)
+            .env("RUNTIME_DIRECTORY", dir.path())
+            .env("DB_DATABASE", &store)
+            .env("ORBIT_RUST_ENGINE_SOCKET", dir.path().join("worker.sock"))
+            .env("ORBIT_RUST_LISTENER_USER", "listener")
+            .env("ORBIT_EXECUTOR_SIGNING_KEY", "fixture")
+            .env("ORBIT_NATS_SEED", "fixture")
+            .env("ORBIT_RUST_EXECUTOR_PROOF_PROVIDER", "fixture")
+            .env("ORBIT_RUST_DIRECT_BROADCAST", "true");
+        php
+    };
+    assert!(
+        php()
+            .current_dir(root.join("../gateway"))
+            .arg("listener-config")
+            .status()
+            .unwrap()
+            .success()
+    );
+    // The listener has no checkout or Laravel configuration in its namespace.
+    assert!(
+        php()
+            .current_dir(dir.path())
+            .arg("serve")
+            .arg(dir.path().join("listener.json"))
+            .status()
+            .unwrap()
+            .success()
+    );
     assert!(!dir.path().join("nats.seed").exists());
 }

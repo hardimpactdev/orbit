@@ -25,9 +25,12 @@ done
 test ! -e /etc/orbit/gateway-web
 test ! -e /home/orbit/web
 test ! -e /usr/local/libexec/orbit-gateway-rust
+test ! -e /usr/local/libexec/orbit-gateway-rust-start.php
 test ! -e /usr/local/bin/nats-server
 test ! -e /etc/nats/nats.conf
 
+listener_created=0
+getent passwd orbit-gateway-listener >/dev/null || listener_created=1
 proof=$(mktemp -d /run/orbit-rust-proof.XXXXXXXX)
 chown orbit:orbit "$proof"
 chmod 0700 "$proof"
@@ -58,8 +61,14 @@ cleanup() {
         rmdir -- "/run/systemd/system/$unit.d" 2>/dev/null || true
     done
     systemctl daemon-reload
+    if [[ $listener_created == 1 ]] && id orbit-gateway-listener >/dev/null 2>&1; then
+        for file in /home/orbit/.orbit/gateway.sqlite{,-wal,-shm}; do
+            [[ ! -e $file ]] || setfacl -x u:orbit-gateway-listener -- "$file"
+        done
+        userdel orbit-gateway-listener
+    fi
     rm -rf -- "$proof" /home/orbit/web /etc/orbit/gateway-web
-    rm -f -- /usr/local/libexec/orbit-gateway-rust /usr/local/bin/nats-server /etc/nats/nats.conf
+    rm -f -- /usr/local/libexec/orbit-gateway-rust /usr/local/libexec/orbit-gateway-rust-start.php /usr/local/bin/nats-server /etc/nats/nats.conf
 }
 trap cleanup EXIT
 trap 'printf "proof failed at line %s\n" "$LINENO" >&2' ERR
@@ -204,6 +213,7 @@ wait_web() {
 wait_web
 systemctl is-active --quiet "$api"
 systemctl is-active --quiet "$worker"
+"$root/apps/gateway-rust/swamp/service-packaging/check-listener"
 if [[ $mode == broadcast-parity || $mode == broadcast-project || $mode == broadcast-project-merge || $mode == broadcast-conn-cleanup || $mode == broadcast-conn-pairing-create || $mode == broadcast-conn-pairing-revoke ]]; then
     source "$root/apps/gateway-rust/swamp/broadcast-parity/pair"
     exit
@@ -230,8 +240,6 @@ if [[ ${1:-} == database-query-import ]]; then
     exit
 fi
 socket=/run/orbit-gateway-rust/http.sock
-test "$(stat -c '%a:%U' "${socket%/*}")" = 700:orbit
-test "$(stat -c '%a:%U' "$socket")" = 600:orbit
 if runuser -u nobody -- curl --max-time 2 --silent --unix-socket "$socket" http://localhost/; then
     echo 'unauthorized local account reached the listener' >&2
     exit 1
@@ -257,7 +265,6 @@ for ((attempt=0; attempt<30; attempt++)); do
     if ! kill -0 "$old_pid" 2>/dev/null; then break; fi
     sleep 0.1
 done
-test -S "$socket"
 expect_status 503 '/api/v1/firewall-rules'
 test "$(field error code)" = firewall.gateway_unavailable
 for ((attempt=0; attempt<100; attempt++)); do

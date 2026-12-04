@@ -1,20 +1,35 @@
 [Unit]
 Description=Orbit Gateway Rust family listener
-After=network-online.target
+BindsTo=orbit-gateway-rust-worker.service
+PartOf=orbit-gateway-rust-worker.service
+After=orbit-gateway-rust-worker.service
 Wants=network-online.target
 
 [Service]
 Type=notify
 TimeoutStartSec=60
-User=orbit
-WorkingDirectory=/home/orbit/orbit/apps/gateway
-Environment=ORBIT_HOME=/home/orbit/.orbit
+User=orbit-gateway-listener
 RuntimeDirectory=orbit-gateway-rust
 RuntimeDirectoryMode=0700
-RuntimeDirectoryPreserve=restart
+ProtectHome=tmpfs
+ProtectSystem=strict
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+TemporaryFileSystem=/run
+BindPaths=/run/orbit-gateway-rust
+BindReadOnlyPaths=/run/systemd/notify
+BindReadOnlyPaths=/run/orbit-gateway-rust-worker/listener.json
+BindReadOnlyPaths=/run/orbit-gateway-rust-worker/public-engine.sock
+BindPaths=/run/orbit-gateway-rust-worker/store:/run/orbit-gateway-db/gateway.sqlite
+BindPaths=/run/orbit-gateway-rust-worker/store-wal:/run/orbit-gateway-db/gateway.sqlite-wal
+BindPaths=/run/orbit-gateway-rust-worker/store-shm:/run/orbit-gateway-db/gateway.sqlite-shm
+InaccessiblePaths=-/etc/orbit -/etc/nats -/opt/orbit-gateway-environment
 UMask=0077
 NoNewPrivileges=yes
-ExecStart=/opt/orbit-runtime/current/php/8.5/bin/php /home/orbit/orbit/swamp/ansible/files/gateway-web/orbit-gateway-rust-start.php serve
+# Also discard files retained by the previous unit on the first upgrade restart.
+ExecStartPre=/usr/bin/find /run/orbit-gateway-rust -mindepth 1 -maxdepth 1 -type f -delete
+ExecStart=/opt/orbit-runtime/current/php/8.5/bin/php /usr/local/libexec/orbit-gateway-rust-start.php serve
 Restart=on-failure
 RestartSec=2s
 

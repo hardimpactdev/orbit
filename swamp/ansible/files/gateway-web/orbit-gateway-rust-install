@@ -7,9 +7,21 @@ service_account=${2:-orbit}
 [[ $service_account =~ ^[a-z_][a-z0-9_-]*$ ]]
 id "$service_account" >/dev/null
 
+listener=orbit-gateway-listener
+[[ $service_account != "$listener" ]]
+if ! id "$listener" >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$listener"
+fi
+[[ $(id -G "$listener") == "$(id -g "$listener")" && $(id -gn "$listener") == "$listener" ]]
+if ! command -v setfacl >/dev/null; then
+    apt-get -qq update
+    DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends acl
+fi
+install -D -o root -g root -m 0644 "$assets/orbit-gateway-rust-start.php" /usr/local/libexec/orbit-gateway-rust-start.php
+
 for unit in orbit-gateway-rust.service orbit-gateway-rust-worker.service; do
     rendered=$(mktemp)
-    sed "s/^User=orbit$/User=$service_account/" "$assets/$unit" >"$rendered"
+    sed "s/^User=orbit$/User=$service_account/; s/^Environment=ORBIT_RUST_PHP_USER=orbit$/Environment=ORBIT_RUST_PHP_USER=$service_account/" "$assets/$unit" >"$rendered"
     install -o root -g root -m 0644 "$rendered" "/etc/systemd/system/$unit"
     rm -f -- "$rendered"
 done

@@ -172,15 +172,15 @@ final readonly class RouteRustFamily
 
     public function passThrough(Request $request, string $family, string $socket): Response
     {
+        $body = $request->getContent();
+        if (app(ValidateRequestBodySize::class)->exceedsLimit(strlen($body))) {
+            return self::payloadTooLarge($request);
+        }
         foreach ($request->headers->all('Content-Type') as $type) {
             if ($type !== null && str_starts_with(strtolower(trim(explode(';', $type, 2)[0])), 'multipart/')) {
                 return app(RecordCommandActivity::class)->refuseBody($request, 'validation.failed',
                     'The request data is invalid.', ['body' => ['The request content type is unsupported.']], 422);
             }
-        }
-        $body = $request->getContent();
-        if (app(ValidateRequestBodySize::class)->exceedsLimit(strlen($body))) {
-            return self::payloadTooLarge($request);
         }
 
         RustRecordOutbox::deferUntilResponse();

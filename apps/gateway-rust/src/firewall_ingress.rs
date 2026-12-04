@@ -74,14 +74,40 @@ impl Connected<axum::serve::IncomingStream<'_, UnixListener>> for UnixPeer {
     }
 }
 
-fn trusted_peer_uid() -> io::Result<u32> {
-    match std::env::var("ORBIT_RUST_PHP_UID") {
-        Ok(value) => value
-            .parse()
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid ORBIT_RUST_PHP_UID")),
-        Err(std::env::VarError::NotPresent) => Ok(crate::unix_descriptor::owner()),
+fn configured_uid(variable: &str) -> io::Result<Option<u32>> {
+    match std::env::var(variable) {
+        Ok(value) => value.parse().map(Some).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("invalid {variable}"))
+        }),
+        Err(std::env::VarError::NotPresent) => Ok(None),
         Err(error) => Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
     }
+}
+
+fn listener_rpc(request: &Request) -> bool {
+    use axum::http::Method;
+    match *request.method() {
+        Method::GET => request.uri().path() == "/engine/local-plans",
+        Method::POST => matches!(
+            request.uri().path(),
+            "/engine/bus" | "/engine/analytics-disable" | crate::credential_admission::PATH
+        ),
+        _ => false,
+    }
+}
+
+fn allow_php_socket(path: &Path, uid: u32) -> io::Result<()> {
+    for (file, access) in [(path, "rw"), (path.parent().unwrap(), "x")] {
+        if !std::process::Command::new("/usr/bin/setfacl")
+            .args(["-m", &format!("u:{uid}:{access}"), "--"])
+            .arg(file)
+            .status()?
+            .success()
+        {
+            return Err(io::Error::other("could not grant PHP access to its socket"));
+        }
+    }
+    Ok(())
 }
 
 fn notify_ready() -> io::Result<()> {
@@ -106,10 +132,21 @@ pub fn serve(app: io::Result<Application>, path: &Path, forward_peer: bool) -> E
         .build()
         .and_then(|rt| {
             rt.block_on(async {
-                let trusted_uid = trusted_peer_uid()?;
+                let trusted_uid = configured_uid("ORBIT_RUST_PHP_UID")?.unwrap_or_else(crate::unix_descriptor::owner);
+                let listener_uid = if forward_peer { None } else { configured_uid("ORBIT_RUST_LISTENER_UID")? };
                 let app = app?;
                 app.boot().await.map_err(io::Error::other)?;
                 let (listener, _lock) = bind_private(path)?;
+                if forward_peer && trusted_uid != crate::unix_descriptor::owner() {
+                    allow_php_socket(path, trusted_uid)?;
+                }
+                // SQLite removes its WAL and SHM on last close. Keep the listener's bind mounts
+                // attached to the live files for the lifetime of the managed worker.
+                let _store = if listener_uid.is_some() {
+                    Some(app.scope(async || {
+                        crate::activity_http::gateway_db()?.typed::<laravel::db::sqlx::Sqlite>()?.acquire().await
+                    }).await.map_err(io::Error::other)?)
+                } else { None };
                 let recovery = if forward_peer {
                     None
                 } else {
@@ -152,7 +189,8 @@ pub fn serve(app: io::Result<Application>, path: &Path, forward_peer: bool) -> E
                     move |ConnectInfo(peer): ConnectInfo<UnixPeer>,
                           request: Request,
                           next: Next| async move {
-                        if peer.0 != Some(trusted_uid) {
+                        if peer.0 != Some(trusted_uid)
+                            && !(listener_uid.is_some() && peer.0 == listener_uid && listener_rpc(&request)) {
                             return Err(StatusCode::FORBIDDEN);
                         }
                         Ok(next.run(request).await)

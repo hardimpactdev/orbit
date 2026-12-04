@@ -63,38 +63,7 @@ pub(super) struct Request<'a> {
     pub headers: &'a HeaderMap,
     pub id: &'a str,
     pub deadline: Deadline,
-    input: PublicInput,
-    rejected: Option<StatusCode>,
-}
-
-impl Request<'_> {
-    pub fn body(&self) -> Result<&[u8], Answer> {
-        if let Some(status) = self.rejected {
-            return Err(error(
-                status,
-                if status == StatusCode::PAYLOAD_TOO_LARGE {
-                    "http.413"
-                } else {
-                    "http.400"
-                },
-                "The request body could not be read.",
-                json!({}),
-            ));
-        }
-        if self
-            .headers
-            .get("content-type")
-            .and_then(|h| h.to_str().ok())
-            .and_then(|media| media.split(';').next())
-            .is_some_and(|media| media.trim().eq_ignore_ascii_case("multipart/form-data"))
-        {
-            return Err(crate::public_http::validation_error(
-                "body",
-                "Multipart input is not supported.",
-            ));
-        }
-        Ok(&self.input.bytes)
-    }
+    pub body: Bytes,
 }
 
 #[derive(Clone, Copy)]
@@ -121,8 +90,26 @@ impl Command {
             Self::Renew => (renew::COMMAND, renew::unhandled),
         };
         let answer = laravel::task::spawn(async move {
-            let rejected = body.as_ref().err().map(BytesRejection::status);
-            let input = PublicInput::from_http(&headers, &uri, body.unwrap_or_default());
+            let input = match body {
+                Ok(bytes) => PublicInput::from_http(&headers, &uri, bytes),
+                Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+                    Err(crate::public_http::payload_too_large())
+                }
+                Err(e) => Err(error(
+                    e.status(),
+                    "http.400",
+                    "The request body could not be read.",
+                    json!({}),
+                )),
+            };
+            let input = match input {
+                Ok(input) => input,
+                Err(answer) => {
+                    let audit = CommandAudit::start(command, &id, peer, &uri, &json!({})).await?;
+                    audit.finish(None, answer.0.as_u16(), &answer.1).await?;
+                    return Ok(answer);
+                }
+            };
             let audit = CommandAudit::start(command, &id, peer, &uri, &input.fields).await?;
             let request = Request {
                 peer,
@@ -130,8 +117,7 @@ impl Command {
                 headers: &headers,
                 id: &id,
                 deadline,
-                input,
-                rejected,
+                body: input.bytes,
             };
             let mut subject = None;
             let admit = async {
