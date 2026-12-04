@@ -102,8 +102,7 @@ async fn admit(
     let routed =
         target.platform == "linux" && engine::routed(target.id, Kind::Remove.name()).await?;
     let _writer = WRITER.lock().await;
-    let db = crate::activity_http::gateway_db()?;
-    let mut tx = db.begin().await?;
+    let mut tx = firewall::admission_transaction().await?;
     let rows = tx
         .query(laravel::db::sqlx::AssertSqlSafe(format!(
             "select id, action, source, protocol, port, label from firewall_rules where node_id = ? and port = ?{}{} order by protocol, source",
