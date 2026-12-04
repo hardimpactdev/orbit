@@ -1185,15 +1185,18 @@ mod fingerprint_tests {
     #[test]
     fn the_executor_refusal_names_its_reason() {
         for (report, reason) in [
-            (json!(null), Some("no_report")),
-            (json!({}), Some("no_report")),
-            (json!({"actions": "ufw.ensure_rule"}), Some("no_report")),
-            (json!({"actions": []}), Some("unsupported")),
+            (serde_json::json!(null), Some("no_report")),
+            (serde_json::json!({}), Some("no_report")),
+            (
+                serde_json::json!({"actions": "ufw.ensure_rule"}),
+                Some("no_report"),
+            ),
+            (serde_json::json!({"actions": []}), Some("unsupported")),
             (
                 json!({"actions": ["proof.noop", "ufw.rule.list"]}),
                 Some("unsupported"),
             ),
-            (json!({"actions": [7, "ufw.ensure_rule"]}), None),
+            (serde_json::json!({"actions": [7, "ufw.ensure_rule"]}), None),
         ] {
             assert_eq!(super::refusal_reason(&report), reason, "{report}");
         }
