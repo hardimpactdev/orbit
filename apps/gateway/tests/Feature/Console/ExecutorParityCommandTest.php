@@ -5,11 +5,16 @@ declare(strict_types=1);
 use App\Actions\Nodes\AllocateInstanceBridgeAction;
 use App\Domain\Instances\InstanceContainer;
 use App\Domain\Instances\Power\InstanceSleep;
+use App\Domain\Nodes\NodeExecutorInput;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Projects\ProjectType;
 use App\Infrastructure\AgentCommands\AgentDelivery;
 use App\Infrastructure\AgentView\WebSocketClient;
+use App\Infrastructure\Caddy\Build\CaddyListenerRule;
+use App\Infrastructure\Caddy\Build\CaddySite;
+use App\Infrastructure\Caddy\Build\NodeCaddyfileRenderer;
+use App\Infrastructure\Caddy\Build\NodeCaddySiteSource;
 use App\Infrastructure\Executor\ExecutorParity;
 use App\Infrastructure\Processes\CommandResult;
 use App\Infrastructure\Ssh\KnownHostsStore;
@@ -30,12 +35,14 @@ require_once __DIR__.'/../Domain/Instances/ContainerInstanceHelpers.php';
 
 uses(LazilyRefreshDatabase::class);
 
-function parityNode(string $name, string $ip, RoleName $role): Node
+function parityNode(string $name, string $ip, ?RoleName $role = null): Node
 {
     $node = Node::withoutEvents(fn (): Node => Node::query()->create(['name' => $name, 'status' => 'active', 'platform' => 'linux', 'architecture' => 'x86_64',
         'wireguard_ip' => $ip, 'public_ssh_host' => $ip, 'user' => 'orbit', 'ssh_host_key_type' => 'ssh-ed25519', 'ssh_host_key' => "{$name}-key",
         'ssh_host_fingerprint' => "SHA256:{$name}"]));
-    $node->roles()->create(['role' => $role, 'status' => 'active']);
+    if ($role !== null) {
+        $node->roles()->create(['role' => $role, 'status' => 'active']);
+    }
 
     return $node;
 }
@@ -54,12 +61,13 @@ beforeEach(function (): void {
     ]], JSON_THROW_ON_ERROR));
     app()->instance(AgentDelivery::class, new AgentDelivery($this->manifest, '/unused'));
     config(['orbit.executor.public_keys' => [base64_encode(str_repeat('k', 32))]]);
-    parityNode('app-prod', '10.45.0.3', RoleName::AppProd);
     $this->first = parityNode('app-dev-1', '10.45.0.2', RoleName::AppDev);
     $this->second = parityNode('app-dev-2', '10.45.0.4', RoleName::AppDev);
     $this->reports = [];
+    $this->probes = [];
     $this->mock(SshExecutor::class, fn ($mock) => $mock->shouldReceive('execute')
         ->andReturnUsing(function (SshConnection $connection, RemoteCommand $command): CommandResult {
+            $this->probes[$connection->host] = $command->arguments[2];
             expect($command->arguments[0])->toBe('sh')->and($command->arguments[2])->toContain('sha256sum /usr/local/libexec/orbit-executor')
                 ->and($command->arguments[2])->toContain('sudo -n sha256sum "/proc/$pid/exe"');
 
@@ -71,15 +79,23 @@ afterEach(function (): void {
     @unlink($this->manifest);
 });
 
-it('passes when every app-dev Node runs the pinned executor build, and reads no other Node', function (): void {
+it('checks the pinned executor on every managed Linux Node, including a Node without Caddy', function (): void {
+    parityNode('app-prod', '10.45.0.3', RoleName::AppProd);
+    parityNode('agent', '10.45.0.5', RoleName::Agent);
+    parityNode('wireguard-only', '10.45.0.6', RoleName::Agent)->forceFill(['ssh_host_fingerprint' => null])->saveQuietly();
+    parityNode('mac', '10.45.0.7', RoleName::Agent)->forceFill(['platform' => 'macos'])->saveQuietly();
     $this->reports = ['10.45.0.2' => new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\ncaddy:\n", '', 1, false),
         '10.45.0.4' => new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\ncaddy:\n", '', 1, false),
-        // The Gateway's own Node runs the executor too.
-        '10.45.0.1' => new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\ncaddy:\n", '', 1, false)];
+        '10.45.0.3' => new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\ncaddy:\n", '', 1, false),
+        '10.45.0.5' => new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\n", '', 1, false)];
 
     $this->artisan('orbit:executor-parity', ['--json' => true])
         ->expectsOutputToContain('"ok":true')
         ->assertSuccessful();
+
+    expect($this->probes['10.45.0.3'])->toContain('127.0.0.1:2019')
+        ->and($this->probes['10.45.0.5'])->not->toContain('127.0.0.1:2019')
+        ->and($this->probes)->not->toHaveKey('10.45.0.6')->not->toHaveKey('10.45.0.7');
 });
 
 it('refuses and names each Node that runs another build, lacks the executor or is unreachable', function (): void {
@@ -119,8 +135,48 @@ it('refuses a Node whose service still runs another build than the installed pin
         ->assertFailed();
 });
 
+it('reads a Node with no role and refuses it while its executor is missing, but never reads a macOS Node', function (): void {
+    $bare = parityNode('bare', '10.45.0.5');
+    Node::withoutEvents(fn (): Node => Node::query()->create(['name' => 'mac', 'status' => 'active', 'platform' => 'macos', 'architecture' => 'arm64',
+        'wireguard_ip' => '10.45.0.6', 'public_ssh_host' => '10.45.0.6', 'user' => 'orbit', 'ssh_host_key_type' => 'ssh-ed25519', 'ssh_host_key' => 'mac-key',
+        'ssh_host_fingerprint' => 'SHA256:mac']));
+    $healthy = new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\ncaddy:\n", '', 1, false);
+    $this->reports = ['10.45.0.2' => $healthy, '10.45.0.4' => $healthy, '10.45.0.1' => $healthy];
+
+    $this->artisan('orbit:executor-parity')
+        ->expectsOutputToContain("bare (#{$bare->id}): executor.node_unreachable")
+        ->doesntExpectOutputToContain('mac (')
+        ->assertFailed();
+
+    $this->reports['10.45.0.5'] = new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\n", '', 1, false);
+    $this->artisan('orbit:executor-parity', ['--json' => true])->expectsOutputToContain('"ok":true')->assertSuccessful();
+    expect($this->probes['10.45.0.5'])->not->toContain('127.0.0.1:2019')
+        ->and($this->probes['10.45.0.2'])->toContain('127.0.0.1:2019');
+});
+
+it('gives a Linux Node with no role the firewall family and a macOS Node no executor at all', function (): void {
+    $bare = parityNode('bare', '10.45.0.5');
+    $mac = parityNode('mac', '10.45.0.6', RoleName::Agent);
+    $mac->update(['platform' => 'macos']);
+
+    expect(NodeExecutorInput::for($bare->refresh())['enabled'] ?? null)->toBe("firewall\nproof\n")
+        ->and(NodeExecutorInput::for($this->first->refresh())['enabled'] ?? null)->toBe("docker\nfirewall\ngit\nhost\nincus\ninstance\npower\nprocess\nproof\nroute\n")
+        ->and(NodeExecutorInput::for($mac->refresh()))->toBeNull();
+});
+
+it('omits a roleless Linux peer without a pinned SSH fingerprint from intent and fleet parity', function (): void {
+    $peer = parityNode('peer', '10.45.0.7');
+    $peer->updateQuietly(['ssh_host_fingerprint' => null]);
+    $healthy = new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\ncaddy:\n", '', 1, false);
+    $this->reports = ['10.45.0.2' => $healthy, '10.45.0.4' => $healthy];
+
+    $this->artisan('orbit:executor-parity', ['--json' => true])
+        ->doesntExpectOutputToContain('"node":"peer"')->expectsOutputToContain('"ok":true')->assertSuccessful();
+    expect(NodeExecutorInput::for($peer))->toBeNull()->and($this->probes)->not->toHaveKey('10.45.0.7');
+});
+
 it('refuses when it checked no executor Node', function (): void {
-    Node::query()->whereIn('id', [$this->first->id, $this->second->id])->update(['status' => 'removing']);
+    Node::query()->update(['status' => 'removing']);
 
     $this->artisan('orbit:executor-parity')->expectsOutputToContain('checked no executor Node')->assertFailed();
     $this->artisan('orbit:executor-parity', ['--json' => true])->expectsOutputToContain('"ok":false')->assertFailed();
@@ -216,6 +272,31 @@ it('refuses a Node whose loaded Caddy config it could not read', function (): vo
         '10.45.0.1' => new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\ncaddy:\n", '', 1, false)];
 
     $this->artisan('orbit:executor-parity')->expectsOutputToContain("app-dev-1 (#{$this->first->id}): caddy.config_unreadable")->assertFailed();
+});
+
+it('refuses an active app-prod Node with a healthy executor when its Caddy config is unreadable', function (): void {
+    $prod = parityNode('app-prod', '10.45.0.3', RoleName::AppProd);
+    $healthy = new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\ncaddy:\n", '', 1, false);
+    $this->reports = ['10.45.0.2' => $healthy, '10.45.0.4' => $healthy,
+        '10.45.0.3' => new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\n", '', 1, false)];
+
+    $this->artisan('orbit:executor-parity')
+        ->expectsOutputToContain("app-prod (#{$prod->id}): caddy.config_unreadable")
+        ->assertFailed();
+});
+
+it('requires a readable Caddy config when a failed role still serves a site', function (): void {
+    $this->first->roles()->where('role', RoleName::AppDev)->update(['status' => 'failed', 'failed_step' => 'converge:Check the role']);
+    $source = Mockery::mock(NodeCaddySiteSource::class);
+    $source->shouldReceive('sites')->withArgs(fn (Node $node): bool => $node->is($this->first))->once()
+        ->andReturn([new CaddySite('app-dev', 'example.test', CaddyListenerRule::Wildcard, ['example.test'], 443, 'example.test {}')]);
+    app()->instance(NodeCaddyfileRenderer::class, new NodeCaddyfileRenderer([$source]));
+    $this->reports = ['10.45.0.2' => new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\n", '', 1, false),
+        '10.45.0.4' => new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\ncaddy:\n", '', 1, false)];
+
+    $this->artisan('orbit:executor-parity')
+        ->expectsOutputToContain("app-dev-1 (#{$this->first->id}): caddy.config_unreadable")
+        ->assertFailed();
 });
 
 it('finds the activation proxy of every site on the Node by its asleep-marker route, with or without a rewrite', function (): void {

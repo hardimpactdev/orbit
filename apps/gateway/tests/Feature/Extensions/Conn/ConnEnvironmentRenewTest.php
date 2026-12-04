@@ -377,6 +377,19 @@ it('renews the due held sessions of a server once its renewed Gateway session is
     expect($hold->input['renews_pairing_id'])->toBe($due->id)->and($hold->input['caller_node_id'])->toBe($phone->id);
 });
 
+it('rejects malformed JSON before admitting a renewal', function (string $content): void {
+    $node = renewNode(1);
+    renewServer($this->project, $node, 'asked', 20);
+    $phone = renewNode(7);
+    $phone->accessibleNodes()->attach($node->id);
+    $this->call('POST', '/api/v1/conn/environments/env-asked/renew', server: [
+        'REMOTE_ADDR' => $phone->wireguard_ip, 'CONTENT_TYPE' => 'application/json',
+        'HTTP_ACCEPT' => 'application/json', 'HTTP_IDEMPOTENCY_KEY' => 'bad-json',
+    ], content: $content)->assertUnprocessable()->assertJsonPath('error.code', 'validation.failed')
+        ->assertJsonPath('error.details.body.0', 'The request body must be a valid JSON object.');
+    expect(Operation::query()->where('kind', 'conn.environment_renew')->exists())->toBeFalse();
+})->with(['truncated object' => ['{"value":'], 'trailing input' => ['{}x']]);
+
 it('admits a renewal through the route at once, past the wait for a stopped container, and refuses a second while it runs', function (): void {
     $node = renewNode(1);
     $environment = renewServer($this->project, $node, 'asked', 20);

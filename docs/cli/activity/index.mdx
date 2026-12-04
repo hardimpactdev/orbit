@@ -30,6 +30,8 @@ A copy turn, [`task:turn`](/cli/task/turn), records its input without `prompt`: 
 
 [Conn](/reference/conn) T3 server registration records `conn:environment:register` with only the environment ID, label, and URL, so the admin session never enters Activity. A profile settings write records only section names and versions, because the document can hold workspace pictures, themes, and device values. `conn:profile:settings:update` records the document version it replaced and the names of the sections it sent. `conn:profile:settings:patch` records each section name with the version the client sent. The Conn extension contributes these rules through the `ActivityInputRedaction` [plug-in point](/reference/extensions#plug-in-points), so they apply while `conn` is off too.
 
+Conn Instance creation records the selected Project as its subject. Destroy records the Instance and its owning Node. Renewal records the environment and its Node when assigned. A refused body still produces one failed Activity with the request ID.
+
 `firewall:allow`, `firewall:deny` and `firewall:remove` record the target Node, the rule's port, protocol and source, the outcome and the request ID. A refusal before the rule exists still identifies the path-bound Node.
 
 When firewall writes or database query and import Operations route to Rust, the Rust handler records the request's Activity. PHP records the failed attempt if it cannot connect to the Unix listener. If the socket reply times out after Rust accepted the request, the Rust Activity can still show `succeeded`.

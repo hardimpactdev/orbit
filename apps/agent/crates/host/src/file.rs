@@ -591,9 +591,9 @@ fn guarded_guest_file(
     let Some((bytes, wanted)) = desired else {
         let (Some(revision), Some(ids)) = (revision, revision_ids) else { return Err(invalid("from_revision")); };
         let ids = guest.host_ids(ids).map_err(failed)?;
-        let entry = conditional::Entry::at(stdfs::File::from(folder), leaf.as_ref());
+        let mut entry = conditional::Entry::at(stdfs::File::from(folder), leaf.as_ref());
         still()?;
-        let changes = conditional::delete_entry(&entry, &revision.sha256, Some(ids))?;
+        let changes = conditional::delete_entry(&mut entry, &revision.sha256, Some(ids))?;
         still()?;
         return Ok(changes);
     };

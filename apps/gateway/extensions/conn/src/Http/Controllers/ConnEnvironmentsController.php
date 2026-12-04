@@ -13,6 +13,7 @@ use App\Http\Requests\Operations\StartsOperation;
 use App\Models\Node;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Validation\ValidationException;
 use Orbit\Extensions\Conn\Actions\AdmitConnCleanupAction;
 use Orbit\Extensions\Conn\Actions\AdmitConnRenewalAction;
 use Orbit\Extensions\Conn\Actions\RegisterConnEnvironmentAction;
@@ -75,6 +76,11 @@ final class ConnEnvironmentsController extends Controller
         $caller = $request->user();
         assert($caller instanceof Node);
         $access->assert($caller, $environment);
+
+        $content = $request->getContent();
+        if ($request->isJson() && trim($content) !== '' && ! json_validate($content)) {
+            throw ValidationException::withMessages(['body' => ['The request body must be a valid JSON object.']]);
+        }
 
         return response()->json(['data' => OperationData::fromModel($action->execute($environment, $caller))->toArray(),
             'meta' => ['request_id' => $request->attributes->getString('orbit.request_id')]], 202);
