@@ -26,9 +26,11 @@ git -C "$REPO" archive HEAD apps/cli packages/php-sdk/src packages/php-sdk/compo
 (cd "$A/cli/apps/cli" && composer install --no-dev --no-scripts --no-interaction --quiet --prefer-dist)
 # The PHP Gateway, for parity evidence through its own public route (the public HTTP front controller): only tracked files of the
 # committed tree, so no .env, cached config, storage or local state; runtime packages from its own composer.lock without
-# dev packages or scripts. Each run points it at fixture-only env, caches, storage, keys and a private SQLite copy.
+# dev packages or scripts. Each run points it at fixture-only env, caches, storage, keys and a private SQLite copy. The
+# release's Rust start script comes along: the rust parity backend starts the managed units with it (fixture/managed-rust.sh).
 mkdir -p "$A/php"
-git -C "$REPO" archive HEAD apps/gateway packages/php-sdk/src packages/php-sdk/composer.json | tar -C "$A/php" -x --exclude='apps/gateway/tests' --exclude='apps/gateway/storage' \
+git -C "$REPO" archive HEAD apps/gateway packages/php-sdk/src packages/php-sdk/composer.json \
+    swamp/ansible/files/gateway-web/orbit-gateway-rust-start.php | tar -C "$A/php" -x --exclude='apps/gateway/tests' --exclude='apps/gateway/storage' \
     --exclude='*.env*' --exclude='apps/gateway/bootstrap/cache/*.php'
 (cd "$A/php/apps/gateway" && composer install --no-dev --no-scripts --no-interaction --quiet --prefer-dist)
 # Migrate the clean archived PHP tree, using private storage, caches, DB and a generated test application key.

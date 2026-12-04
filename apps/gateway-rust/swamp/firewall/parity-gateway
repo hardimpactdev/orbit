@@ -31,16 +31,31 @@ launch nats "$SPIKE_NATS_BIN" -c "$D/nats.conf"
 timeout 10 bash -c 'until curl --noproxy "*" -fsS http://127.0.0.1:18222/varz >/dev/null 2>&1; do sleep .1; done' \
     || { printf 'nats-ready\n' >"$D/readiness-failure"; exit 1; }
 if [[ $backend == rust ]]; then
-    mkdir -m700 "$D/sockets"
-    export ORBIT_RUST_ENGINE_SOCKET="$D/sockets/engine.sock" ORBIT_RUST_FAMILIES=firewall ORBIT_RUST_SOCKET="$D/sockets/firewall.sock"
-    SPIKE_FIREWALL_SOCKET="$ORBIT_RUST_SOCKET" SPIKE_HTTP_PORT=18432 launch rust-api "$B" serve
-    launch rust-worker "$B" engine:worker
-    if ! timeout 10 bash -c 'until [[ -S $ORBIT_RUST_SOCKET && -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'; then
-        failure=rust-sockets
+    # The managed topology of a release (swamp/ansible/files/gateway-web): orbit-gateway-rust-worker.service runs
+    # `orbit-gateway-rust-start.php engine:worker`, its ExecStartPost `listener-config` stages the keyless listener manifest,
+    # and orbit-gateway-rust.service serves ORBIT_RUST_LISTEN_SOCKET as orbit-gateway-listener (fixture/managed-rust.sh,
+    # started by holder.sh, which also installed the start script and the account). PHP passes the family through to the
+    # listener's socket, as orbit.rust_socket names it; the listener reaches the bus only through the worker's engine socket.
+    start=/usr/local/libexec/orbit-gateway-rust-start.php
+    W=$D/run/orbit-gateway-rust-worker
+    mkdir -m700 "$W"
+    export ORBIT_RUST_FAMILIES=firewall ORBIT_RUST_SOCKET="$D/run/orbit-gateway-rust/http.sock" ORBIT_RUST_ENGINE_SOCKET="$W/engine.sock"
+    unit=(RUNTIME_DIRECTORY="$W" ORBIT_RUST_PHP_USER="$(id -un)" ORBIT_RUST_LISTENER_USER=orbit-gateway-listener)
+    launch rust-worker env "${unit[@]}" php "$start" engine:worker
+    failure=
+    if ! timeout 20 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'; then
+        failure=rust-worker-socket
+    elif ! env "${unit[@]}" php "$start" listener-config >>"$D/rust-worker.log" 2>&1; then
+        failure=rust-listener-config
+    elif ! timeout 20 bash -c 'until [[ -S $ORBIT_RUST_SOCKET ]]; do sleep .1; done' 2>/dev/null; then
+        # The fixture's user cannot list the listener's folder; the socket appears once the listener granted it access.
+        failure=rust-listener-socket
+    fi
+    if [[ -n $failure ]]; then
         for process in rust-api rust-worker; do
-            if grep -Fq 'Gateway socket needs a private directory' "$D/$process.log"; then
+            if grep -Fq 'Gateway socket needs a private directory' "$D/$process.log" 2>/dev/null; then
                 failure="$failure $process-private-directory"
-            elif grep -Eiq 'permission denied|address already in use|connection refused|no such file|migration' "$D/$process.log"; then
+            elif grep -Eiq 'permission denied|address already in use|connection refused|no such file|migration|could not' "$D/$process.log" 2>/dev/null; then
                 failure="$failure $process-start-error"
             fi
         done
