@@ -10,9 +10,8 @@ use App\Models\Node;
 use App\Models\NodeRole;
 
 /**
- * The executor install of a converge (ADR 0266 slice 1, ADR 0267 P10; docs/reference/executor.md). Only a Node whose roles enable
- * an action family gets it: the pinned binary from the agent delivery, its plain service, the relay user's one sudo rule, the
- * pinned Gateway keys, the Node id and the per-role allowlist. A Node with several roles enables the union of their families.
+ * The executor install for a managed Linux Node. Every executor serves proof, and its allowlist adds the families of the Node's roles.
+ * Convergence uses the pinned delivery binary and Gateway keys (docs/reference/executor.md).
  */
 final readonly class NodeExecutorInput
 {
@@ -27,7 +26,7 @@ final readonly class NodeExecutorInput
     public const int RestoreThreads = 32;
 
     /**
-     * The families each role enables. The no-op `proof` and sleep/wake/discard `power` families ship on app-dev; `clone` joins with its slice
+     * The families each role adds to the baseline. The sleep/wake/discard `power` family ships on app-dev; `clone` joins with its slice
      * (`app-prod` gets `power` when ADR 0265 brings sleep to production). A VPN Node places the private DNS records (`dns`). `process`
      * (Process start and stop, Node-timer enable) is on app-dev only; app-prod joins in a later rollout. `host` holds the host-resource
      * primitives (files, dotenv and JSON keys, access lists, trust, units, configuration sets, HTTP probes, the host name) that the Route flows compose
@@ -49,12 +48,7 @@ final readonly class NodeExecutorInput
             'instance',
             'power',
             'process',
-            'proof',
             'route',
-        ],
-        // The Gateway's own Node runs the executor too: it joins the bus and reports its clock (ADR 0271 N7).
-        RoleName::Gateway->value => [
-            'proof',
         ],
         RoleName::Vpn->value => [
             'dns',
@@ -83,6 +77,10 @@ final readonly class NodeExecutorInput
     /** @return array<string,mixed>|null */
     public static function for(Node $node): ?array
     {
+        if (! app(ManagedNodeEligibility::class)->allows($node)) {
+            return null;
+        }
+
         $roles = array_values($node->roles()->get()->map(static fn (NodeRole $assignment): RoleName => $assignment->role)->all());
         $keys = config('orbit.executor.public_keys');
 
@@ -96,7 +94,7 @@ final readonly class NodeExecutorInput
         // processes join with the Gateway's key; any other user there stays out.
         $guard = NodeBusAccess::guard(in_array(RoleName::Gateway, $roles, true) ? $node->user : null);
 
-        return $intent === null ? null : [...$intent, 'unit' => self::unit($guard !== null), 'bus_url' => NodeBusAccess::url(),
+        return [...$intent, 'unit' => self::unit($guard !== null), 'bus_url' => NodeBusAccess::url(),
             'bus_path' => NodeBusAccess::Path, 'bus_guard' => $guard, 'bus_guard_path' => NodeBusAccess::GuardPath];
     }
 
@@ -105,20 +103,17 @@ final readonly class NodeExecutorInput
      * @param  array<string, array{sha256: string, path?: string, url?: string}>  $artifacts
      * @param  list<string>  $keys
      * @param  string  $version  The Cargo version of the pinned agent delivery.
-     * @return array<string,mixed>|null
+     * @return array<string,mixed>
      */
-    public static function intent(string $nodeId, string $user, string $artifactKey, array $roles, array $artifacts, array $keys, string $version): ?array
+    public static function intent(string $nodeId, string $user, string $artifactKey, array $roles, array $artifacts, array $keys, string $version): array
     {
-        $families = [];
+        $families = ['proof'];
         foreach ($roles as $role) {
             array_push($families, ...(self::RoleFamilies[$role->value] ?? []));
         }
         $families = array_values(array_filter(array_unique($families),
             static fn (string $family): bool => version_compare($version, self::FamilySince[$family] ?? '0.0.0', '>=')));
         sort($families);
-        if ($families === []) {
-            return null;
-        }
         $artifact = $artifacts[$artifactKey] ?? null;
         // Rollout (docs/reference/executor.md#rollout): until the pinned delivery carries the executor and the Gateway pins a key,
         // the converge skips the install and records why. Nothing uses the executor before then. Once both are present the install

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::activity_http::{self, Answer};
+use crate::families::conn_tasks::conn::public::relay::Deadline;
 use crate::families::core_ops::{
     analytics_http, analytics_update, metrics_credential_admission, schedule_create,
     schedule_run_public, vault_public,
@@ -23,7 +24,10 @@ use crate::families::database::{
     public_create, public_destroy, public_server_create, public_sql, public_update, server_close,
     server_create, user_create,
 };
-use crate::route_publication::contributions::{Contributions, MAX_BYTES};
+use crate::route_publication::{
+    contributions::{Contributions, MAX_BYTES},
+    dns,
+};
 
 pub(crate) const PATH: &str = "/engine/credential-admission";
 
@@ -56,6 +60,7 @@ pub(crate) enum Operation {
     NodeWorkWaits {
         nodes: Vec<i64>,
     },
+    DnsContributions {},
     WebsocketAppCreate {
         name: String,
     },
@@ -69,6 +74,20 @@ pub(crate) enum Operation {
     },
     Conn {
         input: conn::Request,
+    },
+    ConnAliasCreate {
+        deadline: Deadline,
+        project_id: i64,
+        body: Vec<u8>,
+    },
+    ConnAliasDestroy {
+        deadline: Deadline,
+        instance_id: i64,
+        acknowledge_unsaved: bool,
+    },
+    ConnEnvironmentRenew {
+        deadline: Deadline,
+        environment_id: String,
     },
     ProjectMergeEvidence {
         project: i64,
@@ -136,6 +155,17 @@ pub(crate) async fn post(
         .ok()
 }
 
+async fn request_worker(request: &Request) -> Option<reqwest::Response> {
+    let timeout = match &request.operation {
+        Operation::ProjectMergeEvidence { .. } => Duration::from_secs(120),
+        Operation::ConnAliasCreate { deadline, .. }
+        | Operation::ConnAliasDestroy { deadline, .. }
+        | Operation::ConnEnvironmentRenew { deadline, .. } => deadline.remaining(),
+        _ => Duration::from_secs(8),
+    };
+    post(PATH, request, timeout).await
+}
+
 pub(crate) async fn caddy_contributions(
     request_id: &str,
     caller: i64,
@@ -147,22 +177,44 @@ pub(crate) async fn caddy_contributions(
         replay: None,
         operation: Operation::CaddyContributions { node },
     };
-    let mut response = post(PATH, &request, Duration::from_secs(8))
+    let bytes = contribution_bytes(&request, contributions_unavailable).await?;
+    Contributions::from_provider(node, &bytes).map_err(|_| contributions_unavailable())
+}
+
+#[allow(dead_code, reason = "Shared worker client for DNS admission families")]
+pub(crate) async fn dns_contributions(
+    request_id: &str,
+    caller: i64,
+) -> laravel::Result<Vec<dns::Hostname>> {
+    let request = Request {
+        request_id: request_id.to_owned(),
+        caller,
+        replay: None,
+        operation: Operation::DnsContributions {},
+    };
+    let bytes = contribution_bytes(&request, || {
+        laravel::abort_with(503, "private_dns.contributions_unavailable")
+    })
+    .await?;
+    dns::decode_contributions(&bytes)
+}
+
+async fn contribution_bytes(
+    request: &Request,
+    unavailable: impl Fn() -> laravel::Error + Copy,
+) -> laravel::Result<Vec<u8>> {
+    let mut response = request_worker(request)
         .await
         .filter(|reply| reply.status() == StatusCode::OK)
-        .ok_or_else(contributions_unavailable)?;
+        .ok_or_else(unavailable)?;
     let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| contributions_unavailable())?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
         if chunk.len() > MAX_BYTES - bytes.len() {
-            return Err(contributions_unavailable());
+            return Err(unavailable());
         }
         bytes.extend_from_slice(&chunk);
     }
-    Contributions::from_provider(node, &bytes).map_err(|_| contributions_unavailable())
+    Ok(bytes)
 }
 
 fn contributions_unavailable() -> laravel::Error {
@@ -170,14 +222,7 @@ fn contributions_unavailable() -> laravel::Error {
 }
 
 pub(crate) async fn send(request: &Request) -> Option<Answer> {
-    let timeout = Duration::from_secs(
-        if matches!(request.operation, Operation::ProjectMergeEvidence { .. }) {
-            120
-        } else {
-            8
-        },
-    );
-    let Some(response) = post(PATH, request, timeout).await else {
+    let Some(response) = request_worker(request).await else {
         eprintln!("Credential admission worker did not answer");
         return None;
     };
@@ -240,6 +285,11 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                         .map(|body| (StatusCode::OK, body, None))
                 }
             }
+            Operation::DnsContributions {} if request.replay.is_none() => dns::read_contributions()
+                .await
+                .and_then(|records| serde_json::to_value(records).map_err(Into::into))
+                .map(|body| (StatusCode::OK, body, None)),
+            Operation::DnsContributions {} => Ok(invalid()),
             Operation::WebsocketAppCreate { name } => Ok(
                 crate::families::core_ops::websocket_admission::commit_create(
                     &name,
@@ -272,6 +322,49 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 .await
             }
             Operation::Conn { input } => conn::apply(request.caller, request.replay, input).await,
+            Operation::ConnAliasCreate {
+                project_id,
+                body,
+                deadline,
+            } => {
+                crate::families::conn_tasks::conn::public::create_alias::commit(
+                    deadline,
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    project_id,
+                    body,
+                )
+                .await
+            }
+            Operation::ConnAliasDestroy {
+                deadline,
+                instance_id,
+                acknowledge_unsaved,
+            } => {
+                crate::families::conn_tasks::conn::public::destroy_alias::commit(
+                    deadline,
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    instance_id,
+                    acknowledge_unsaved,
+                )
+                .await
+            }
+            Operation::ConnEnvironmentRenew {
+                environment_id,
+                deadline,
+            } => {
+                crate::families::conn_tasks::conn::public::renew::commit(
+                    deadline,
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    &environment_id,
+                )
+                .await
+            }
             Operation::ProjectMergeEvidence {
                 project,
                 number,
@@ -362,7 +455,16 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 .await
             }
         }
-        .unwrap_or_else(|_| unavailable())
+        .unwrap_or_else(|err| {
+            crate::public_http::report_failure(
+                &request.request_id,
+                "credential_admission",
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("operation.admission_unavailable"),
+                Some(&err),
+            );
+            unavailable()
+        })
     } else {
         invalid()
     };

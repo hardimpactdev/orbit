@@ -71,6 +71,18 @@ pub(crate) async fn check(
     .await
 }
 
+pub(crate) async fn check_on_worker(
+    tx: &mut AnyTransaction<'_>,
+    work: Work<'_>,
+) -> laravel::Result<Option<Answer>> {
+    check_with_wait(tx, work, async |nodes| {
+        let reply = read_php_waits(nodes).await?;
+        let typed: Waits = serde_json::from_value(reply).map_err(|_| unavailable())?;
+        Ok(typed.waits)
+    })
+    .await
+}
+
 pub(crate) async fn check_with_wait(
     tx: &mut AnyTransaction<'_>,
     work: Work<'_>,

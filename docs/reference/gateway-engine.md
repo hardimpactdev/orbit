@@ -165,6 +165,14 @@ The worker checks the exact base commit again before asking GitHub to squash the
 
 The `conn` family switch sends held-session requests to Rust. The private credential worker opens a usable session for its caller. The Gateway returns its bearer credential with `Cache-Control: no-store`. If a session is pending, the Gateway returns that Operation. Otherwise Rust records one hold and queues its native start. [Held sessions](/reference/conn#held-sessions)
 
+## Conn Instance aliases and environment renewal
+
+Enabling the `conn` family sends `conn:instance:create`, `conn:instance:destroy` and `conn:environment:renew` to Rust through the ordinary Gateway and MCP routes. Send the clone name and branch or the destroy consent in the JSON body. Multipart requests are refused. The public listener records Activity and passes the Gateway's remaining admission time to the private worker, which checks the cutoff before committing. A keyed retry keeps its Operation identity when the route switches between PHP and Rust.
+
+Branch lookup uses the Project’s repository read access. A branch conflict includes the holder’s ID and name when the caller can access its Node. All three routes check a stored idempotency key before validating request fields.
+
+Conn destroy commits its removal and queues the Operation before the start worker stops native Schedules. Deploy the matching PHP start worker before enabling the family switch. A Schedule cleanup failure is recorded on the Operation before teardown starts. A predecessor whose Swamp start is in flight keeps its lock until settlement. After the Instance row is deleted, the destroy receipt identifies the serving Node for access checks and keyed replay. Renewal rejects malformed JSON before it admits an Operation.
+
 ## Conn environment restart
 
 The development receipt plan for `conn.environment_restart` binds to the admitted Instance lock. It reads the container state, machine-info digest and invocation-bound service membership before publishing the guarded restart. A missing receipt keeps the order identity and lock for recovery. After a confirmed replacement invocation, the engine schedules up to 21 signed label reads and PHP projects the terminal result through the existing Conn contract. [Conn restart](/reference/conn#restart-for-the-machine-name)
@@ -913,6 +921,8 @@ Process and Schedule command Activities identify the owning Node or Instance and
 With the `websocket` family enabled, PHP relays app creation, rotation, destruction, and registry sync to the public Rust handlers. Rust verifies the peer and directed Gateway access, and records the request's Activity. For app creation and rotation, the keyless listener sends the validated app name, caller identity, and replay identity to the private worker socket. The worker seals the new credential with Laravel-compatible encryption and commits the app change, registry revision, and Operation in one transaction. PHP's runtime registry snapshot reads the stored credential for Reverb.
 
 An authorized keyed create or rotate retry returns HTTP 202 with the original Operation when the caller, target, and input match, even if the private worker is unavailable. A fresh create or rotate returns HTTP 503 `websocket.gateway_unavailable` if the worker cannot answer.
+
+The Rust private DNS renderer reads Node, role and Route facts through the publication transaction and accepts the current or prospective fleet sites from admission. It renders the dnsmasq records and requester catalog together. The private worker supplies extension hostnames from the Gateway registry before admission opens its writer transaction.
 
 With direct Rust broadcasting enabled, Rust stages `route.created` on Route reservation and `route.updated` on target-set admission. The withdrawal worker snapshots `route.deleted` before deleting the row. The shared outbox publishes these snapshots after the transaction commits.
 

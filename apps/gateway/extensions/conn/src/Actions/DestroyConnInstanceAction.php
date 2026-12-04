@@ -10,7 +10,7 @@ use App\Domain\Shared\ResourceOperationException;
 use App\Models\Instance;
 use App\Models\Node;
 use App\Models\Operation;
-use Illuminate\Support\Facades\DB;
+use Closure;
 use Orbit\Extensions\Conn\Domain\ConnInstanceWorkState;
 
 /** Conn consent, or a clean workspace read, precedes the existing forced engine. */
@@ -29,14 +29,13 @@ final readonly class DestroyConnInstanceAction
         }
 
         // A running completion of the clone is cancelled in the same transaction, and the removal starts when it has ended.
-        $operation = $this->destroy->execute($instance, true, 'node:'.$caller->id, $requestId, cancelCompletion: true);
+        return $this->destroy->execute($instance, true, 'node:'.$caller->id, $requestId, cancelCompletion: true,
+            within: static function (Closure $record) use ($caller): Operation {
+                $operation = $record();
+                $operation->update(['state' => [...($operation->state ?? []), 'conn_destroy_caller_node_id' => $caller->id]]);
 
-        return DB::transaction(function () use ($operation, $caller): Operation {
-            $recorded = Operation::query()->lockForUpdate()->findOrFail($operation->id);
-            $recorded->update(['state' => [...($recorded->state ?? []), 'conn_destroy_caller_node_id' => $caller->id]]);
-
-            return $recorded;
-        });
+                return $operation;
+            }, removeSchedulesAtStart: true);
     }
 
     public static function assertContainer(Instance $instance): void
