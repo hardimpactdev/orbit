@@ -19,10 +19,9 @@ use laravel::axum::http::StatusCode;
 use laravel::axum::response::Response;
 use serde_json::Value;
 
-use crate::activity_http::{Answer, error};
 use crate::firewall::{self, Admission, Kind};
 
-pub async fn deny(
+pub(crate) async fn deny(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(node): Path<String>,
     request: Request,
@@ -30,59 +29,31 @@ pub async fn deny(
     firewall::http(Kind::Deny, peer, node, request).await
 }
 
-/// HTTP and MCP share this admission path. A new run publishes its start after the database commit.
-pub async fn admitted(
+/// HTTP and MCP share this admission path (crate::firewall::admitted_as). A new run publishes its start after the database
+/// commit.
+pub(crate) async fn admitted(
     peer: SocketAddr,
     node: &str,
     content: &[u8],
     key: Admission,
     request_id: &str,
 ) -> (StatusCode, Value) {
-    firewall::started(
-        admit(peer, node, content, key, request_id).await,
-        Kind::Deny,
-        request_id,
-    )
-    .await
+    firewall::admitted_as(Kind::Deny, peer, node, content, key, request_id).await
 }
 
-async fn admit(
-    peer: SocketAddr,
-    node: &str,
-    content: &[u8],
-    key: Admission,
-    request_id: &str,
-) -> laravel::Result<(Answer, Option<i64>)> {
-    let prelude = match firewall::prelude(peer, node, content, key, Kind::Deny, request_id).await? {
-        Ok(prelude) => prelude,
-        Err(answer) => return Ok((answer, None)),
-    };
-    let data = match firewall::validated(&prelude.input) {
-        Ok(data) => data,
-        Err(details) => {
-            return Ok((
-                error(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "validation.failed",
-                    "The request data is invalid.",
-                    details,
-                ),
-                None,
-            ));
-        }
-    };
-    firewall::store_rule(&prelude, &data, Kind::Deny, request_id).await
+/// A port or an ordered range as its bounds; `None` when it does not parse.
+fn bounds(port: &str) -> Option<(u32, u32)> {
+    let (start, end) = port.split_once(':').unwrap_or((port, port));
+    Some((start.parse().ok()?, end.parse().ok()?))
 }
 
-/// FirewallProtectedPorts::overlaps: two ports or ranges share at least one port.
+/// FirewallProtectedPorts::overlaps: two ports or ranges share at least one port. A side that does not parse counts as
+/// overlapping, so a malformed protected entry refuses the deny instead of turning the guard off.
 fn overlaps(left: &str, right: &str) -> bool {
-    let range = |p: &str| -> (u32, u32) {
-        let mut parts = p.split(':').map(|x| x.parse::<u32>().unwrap_or(0));
-        let a = parts.next().unwrap_or(0);
-        (a, parts.next().unwrap_or(a))
-    };
-    let (a, b) = (range(left), range(right));
-    a.0 <= b.1 && b.0 <= a.1
+    match (bounds(left), bounds(right)) {
+        (Some(a), Some(b)) => a.0 <= b.1 && b.0 <= a.1,
+        _ => true,
+    }
 }
 
 /// FirewallProtectedPorts::guard: the first protected port (unique, in entry order) the denied port or range overlaps,
@@ -120,6 +91,12 @@ mod tests {
                 && overlaps("30:40", "40:50")
         );
         assert!(!overlaps("21", "22") && !overlaps("23:30", "22") && !overlaps("10:20", "21:30"));
+    }
+
+    #[test]
+    fn a_protected_entry_that_does_not_parse_still_refuses() {
+        assert!(overlaps("", "8443") && overlaps("ssh", "8443") && overlaps("22:", "8443"));
+        assert_eq!(guard(["not-a-port"], "8443"), Some("not-a-port"));
     }
 
     /// PHP's OperationRequestFingerprint for `firewall:deny` differs from allow's only by the route default.

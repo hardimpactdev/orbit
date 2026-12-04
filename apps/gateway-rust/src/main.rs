@@ -669,7 +669,11 @@ fn main() -> ExitCode {
             } else {
                 DatabaseConnection::new(format!("sqlite://{gateway_db}"))
             };
-            if (managed_gateway || worker) && broadcast_stage::enabled() {
+            // A firewall serve that writes beside the shared engine worker stages its Operation and Activity
+            // snapshots in the same outbox as the managed Gateway, so operation.created is not lost while Rust
+            // owns the family's broadcasts.
+            if (managed_gateway || worker || relay_firewall_activity) && broadcast_stage::enabled()
+            {
                 gateway.init_sql.extend(
                     broadcast_stage::HOOKS
                         .iter()
