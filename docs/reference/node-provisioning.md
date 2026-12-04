@@ -353,6 +353,10 @@ Caddy installation writes `/etc/sysctl.d/60-orbit-caddy.conf` (`root:root`, `064
 
 Each role assignment tracks `node_roles.node_untouched`: if an initial `node:role:add` fails at the OS check before changing the Node, `node:role:remove` deletes the record directly without contacting the Node.
 
+### Role release folders
+
+A role that installs releases keeps them beside its install path: the path is the `current` link into `<path>.releases`, and `<path>.install.lock` serializes its converges. Today only `websocket` does this (`/opt/orbit/websocket`). These folders hold the role's code and its `.env`, not role data. So when a Node loses the role, through `node:role:remove` or as the source of `node:role:relocate`, the removal deletes the link, the releases folder and the lock with the unit and the site, with or without `--purge-data`. A Node that still holds the role keeps them. The install path must be absolute and at least two folders deep, or the removal is refused with `operation.execution_forbidden`.
+
 ### Role Ansible phases
 
 `node:role:add` and role convergence run one Swamp step per Ansible phase (`prerequisites`, `node`, `publication`, `firewall`, `exporters`, `prometheus`, `check`) from `/opt/orbit/ansible` on the Swamp Node. Tool Manager setup, certificate signing, Analytics initialization, and Swamp bootstrap run as dedicated native steps.
