@@ -21,8 +21,7 @@ use crate::public_http::{CommandAudit, PublicInput, unique_json};
 
 const COMMAND: &str = "operation:cancel";
 
-/// The kinds this handler cancels: the PHP route forwards `operation:cancel` here for these and runs its own action for every
-/// other kind (RouteRustFamily::RUST_CANCEL_KINDS).
+/// RouteRustFamily forwards these kinds except for task-copy creates, which PHP settles with the group.
 const OWNED_KINDS: &[&str] = &[
     "conn.pairing_create",
     "conn.pairing_revoke",
@@ -214,6 +213,16 @@ async fn admit(
     let Some(row) = load_operation(&mut tx, id).await? else {
         return Ok(super::missing());
     };
+    if row.kind == "instance.create"
+        && tx
+            .query("select 1 from instances where id = ? and task_workspace_owner_id is not null")
+            .bind(row.target_id)
+            .scalar::<i64>()
+            .await?
+            .is_some()
+    {
+        return Ok(super::missing());
+    }
     *subject = Some((id, row.node_id));
     if !OWNED_KINDS.contains(&row.kind.as_str()) {
         // PHP forwards only the kinds above; another kind here is a routing fault, never a cancel to answer.
@@ -439,12 +448,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn cancellation_calls_instance_settlement_under_the_operation_lock() -> laravel::Result<()>
-    {
-        let file = tempfile::NamedTempFile::new()?;
+    fn application(file: &tempfile::NamedTempFile) -> laravel::Application {
         let url = format!("sqlite://{}", file.path().display());
-        let application = laravel::Application::configure()
+        laravel::Application::configure()
             .replace_env(laravel::config::Env::default())
             .with_config(move |config, _| {
                 config.database.add_connection(
@@ -452,8 +458,70 @@ mod tests {
                     laravel::config::database::ConnectionConfig::new(url),
                 );
             })
-            .create();
-        application.scope(async || {
+            .with_routing(|routing, _| super::super::register(routing))
+            .create()
+    }
+
+    #[tokio::test]
+    async fn direct_cancel_leaves_task_copy_creates_for_php() -> laravel::Result<()> {
+        use laravel::testing::MakesHttpRequests;
+
+        let file = tempfile::NamedTempFile::new()?;
+        let app = application(&file);
+        app.scope(async || {
+            let db = gateway_db()?;
+            for statement in [
+                "create table nodes (id integer primary key, name text, wireguard_ip text, status text)",
+                "insert into nodes values (1,'gateway','127.0.0.1','active')",
+                "create table node_roles (node_id integer, role text, status text)",
+                "insert into node_roles values (1,'gateway','active')",
+                "create table activity_log (id integer primary key, log_name text, description text, event text,
+                    properties text, request_id text, command text, caller_node_id integer, caller_ip text, status text,
+                    created_at text, updated_at text, duration_ms integer, error_code text, subject_type text,
+                    subject_id integer, target_node_id integer)",
+                "create table instances (id integer primary key, task_workspace_owner_id integer)",
+                "insert into instances values (9,17), (10,null)",
+                "create table operations (id integer primary key, kind text, target_type text, target_id integer,
+                    node_id integer, operation_version integer, parent_operation_id integer, triggered_by text,
+                    input text, state text, status text, sequence integer, attempts integer, started_at text,
+                    cancel_requested_at text, error_code text, executor_result text, result text, finished_at text,
+                    current_step text, failed_step text, lock_key text, created_at text, updated_at text)",
+                "insert into operations (id,kind,target_type,target_id,node_id,operation_version,input,status,sequence,attempts,lock_key)
+                    values (7,'instance.create','instance',9,1,1,'{}','queued',1,0,'instance:9'),
+                           (8,'instance.create','instance',10,1,1,'{}','queued',1,0,'instance:10')",
+                "create table route_publication_holds (operation_id integer)",
+                "insert into route_publication_holds values (7)",
+                "create table route_withdrawal_holds (operation_id integer)",
+                "create table rust_firewall_starts (operation_id integer)",
+            ] {
+                db.query(statement).statement().await?;
+            }
+
+            app.post("/api/v1/operations/7/cancel")
+                .json(json!({}))
+                .await
+                .assert_not_found()
+                .assert_exact_json(json!({"error": {
+                    "code": "http.404", "message": "Resource not found.", "details": {}
+                }}));
+            assert_eq!(db.query("select count(*) from operations where id = 7 and status = 'queued'
+                and sequence = 1 and cancel_requested_at is null and lock_key = 'instance:9'").scalar::<i64>().await?, Some(1));
+            assert_eq!(db.query("select operation_id from route_publication_holds").scalar::<i64>().await?, Some(7));
+
+            app.post("/api/v1/operations/8/cancel")
+                .json(json!({}))
+                .await
+                .assert_ok()
+                .assert_json_path("data.status", "cancelled");
+            Ok(())
+        }).await
+    }
+
+    #[tokio::test]
+    async fn cancellation_calls_instance_settlement_under_the_operation_lock() -> laravel::Result<()>
+    {
+        let file = tempfile::NamedTempFile::new()?;
+        application(&file).scope(async || {
             let db = gateway_db()?;
             db.query("create table operations (id integer primary key, status text, cancel_requested_at text,
                 finished_at text, error_code text, current_step text, failed_step text,

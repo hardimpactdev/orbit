@@ -192,6 +192,8 @@ When the `websocket` role is active, subscribe to `private-operation.{id}` (auth
 
 A caller with access to the Operation's serving Node can cancel it. While Conn is enabled, a caller with access to any Node can also cancel a Conn Operation it requested, an `instance.create` it admitted, or an `instance.complete` it admitted or whose clone it created. A removal (`instance.destroy`) and a reservation's finalize are cancelled only with access to the serving Node. The answer is the compact record of a read: `input` keeps its scalars and `steps` lists the recorded steps.
 
+Use the PHP Gateway to cancel a task copy’s `instance.create`. Cancelling a queued create there fails the reserved task group and queues the copy for destruction. The standalone Rust listener returns `404 http.404` for a task-copy create and leaves the Operation and its holds intact.
+
 Two special rules protect data integrity:
 
 - **PHP Index before worker claim:** The Gateway can cancel an admitted Rust refresh before any orders are sent. Once claimed, the worker settles in-flight orders and resumes the admitted units before releasing the Instance hold.
