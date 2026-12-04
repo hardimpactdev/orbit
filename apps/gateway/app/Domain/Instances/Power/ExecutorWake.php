@@ -98,7 +98,7 @@ final readonly class ExecutorWake
         return $operation;
     }
 
-    /** Conn calls this from its launch worker; the committed handoff also survives a lost enqueue. */
+    /** The committed handoff survives a lost enqueue. */
     public function dispatchDeferred(int $operationId): void
     {
         DB::afterCommit(static function () use ($operationId): void {

@@ -60,9 +60,6 @@ final readonly class RouteRustFamily
             'database:import' => ['database_import', 'database.import'],
             'vault:sync' => ['vault', 'vault.sync'],
 
-            'conn:launch:create' => ['conn', 'conn.launch'],
-            'conn:launch:cancel' => ['conn', 'conn.launch'],
-            'conn:launch:retry' => ['conn', 'conn.launch'],
             'conn:instance:create' => ['conn', 'instance.create'],
             'conn:instance:destroy' => ['conn', 'instance.destroy'],
             'conn:operation:cancel' => ['conn', 'conn.operation_cancel'],

@@ -11,7 +11,6 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
 use Orbit\Extensions\Conn\Models\ConnPairing;
-use Orbit\Extensions\Conn\Models\ConnProfile;
 
 require 'vendor/autoload.php';
 $app = require 'bootstrap/app.php';
@@ -33,49 +32,12 @@ if ($argv[1] === 'cleanup') {
             Operation::query()->whereKey($leg['cancel_operation'])->delete();
             Instance::query()->whereKey($leg['cancel_instance'])->delete();
         }
-        Operation::query()->where('kind', 'conn.launch')->where('target_type', 'conn_profile')->where('target_id', $fixture['profile_id'])->delete();
-        DB::table('conn_profile_bindings')->where('node_id', $fixture['caller_id'])->delete();
-        if ($fixture['old_profile_binding'] !== null) {
-            DB::table('conn_profile_bindings')->insert($fixture['old_profile_binding']);
-        }
-        ConnProfile::query()->whereKey($fixture['profile_id'])->delete();
-        Operation::query()->whereKey($fixture['guard_operation'])->delete();
-        DB::table('instance_runtimes')->where('instance_id', $fixture['default_instance'])->delete();
-        Instance::query()->whereKey($fixture['default_instance'])->delete();
-        DB::table('settings')->where('scope_type', 'gateway')->where('scope_id', 0)
-            ->whereIn('key', ['ai_router.enabled', 'ai_router.node_id'])->delete();
-        if ($fixture['old_model_settings'] !== []) {
-            DB::table('settings')->insert($fixture['old_model_settings']);
-        }
         Project::query()->whereKey($fixture['project_id'])->delete();
         $switch()->delete();
         if ($fixture['switch'] !== null) {
             DB::table('settings')->insert($fixture['switch']);
         }
     });
-
-    return;
-}
-
-if ($argv[1] === 'seed-launch-retry') {
-    $fixture = json_decode(file_get_contents($file), true, flags: JSON_THROW_ON_ERROR);
-    $case = json_decode(file_get_contents($argv[3]), true, flags: JSON_THROW_ON_ERROR);
-    $launch = Operation::query()->where('kind', 'conn.launch')->where('target_type', 'conn_profile')
-        ->where('target_id', $fixture['profile_id'])->where('status', 'queued')->findOrFail($case['result']['id']);
-    if (($case['target'] ?? 'launch') === 'application') {
-        $instance = Instance::query()->findOrFail($case['body']['target']['instance_id']);
-        Instance::withoutEvents(static fn () => $instance->update(['status' => 'source_resolved']));
-        $completion = Operation::withoutEvents(static fn () => Operation::query()->create([
-            'kind' => 'instance.complete', 'target_type' => 'instance', 'target_id' => $instance->id, 'node_id' => $instance->node_id,
-            'status' => 'failed', 'sequence' => 2, 'attempts' => 1, 'input' => [],
-            'error_code' => 'instance.container_process_inactive', 'finished_at' => now(),
-        ]));
-        $launch->forceFill(['status' => 'succeeded', 'finished_at' => now(), 'state' => [
-            'launch_phase' => 'ready', 'launch_children' => ['completion_operation_id' => ['id' => $completion->id]],
-        ]])->save();
-    } else {
-        $launch->forceFill(['status' => 'waiting', 'state' => [...($launch->state ?? []), 'launch_phase' => 'needs_retry']])->save();
-    }
 
     return;
 }
@@ -117,33 +79,6 @@ $fixture = DB::transaction(static function () use ($argv, $switch): array {
         'name' => 'Conn proof '.$nonce, 'code' => 'ZCX', 'slug' => 'conn-proof-'.$nonce,
         'type' => 'node-package', 'root' => '.', 'default_branch' => 'main', 'repository_url' => 'https://github.com/example/conn-proof',
     ]));
-    $profile = ConnProfile::withoutEvents(static fn () => ConnProfile::query()->create(['name' => 'proof '.$nonce, 'settings' => []]));
-    $bindings = DB::table('conn_profile_bindings')->where('node_id', $caller->id);
-    $oldBinding = $bindings->first();
-    $bindings->delete();
-    DB::table('conn_profile_bindings')->insert(['node_id' => $caller->id, 'conn_profile_id' => $profile->id]);
-    $appDev = Node::query()->whereHas('roles', static fn ($query) => $query->where('role', 'app-dev')->where('status', 'active'))->firstOrFail();
-    $default = Instance::withoutEvents(static fn () => Instance::query()->create([
-        'project_id' => $project->id, 'node_id' => $appDev->id, 'name' => 'default',
-        'checkout_path' => '/srv/'.$nonce.'-default', 'status' => 'active',
-    ]));
-    DB::table('instance_runtimes')->insert([
-        'instance_id' => $default->id, 'node_id' => $appDev->id, 'incus_project' => 'orbit-proof',
-        'container_name' => 'conn-proof-'.$nonce, 'bridge_address' => '192.0.2.108',
-        'runtime_version' => 'proof-runtime', 'agent_version' => 'proof-agent',
-        'power_state' => 'running', 'seed_commit' => str_repeat('a', 40),
-    ]);
-    $modelSettings = DB::table('settings')->where('scope_type', 'gateway')->where('scope_id', 0)
-        ->whereIn('key', ['ai_router.enabled', 'ai_router.node_id']);
-    $oldModelSettings = $modelSettings->get()->all();
-    $modelSettings->delete();
-    foreach (['ai_router.enabled' => '1', 'ai_router.node_id' => (string) $appDev->id] as $key => $value) {
-        DB::table('settings')->insert(['scope_type' => 'gateway', 'scope_id' => 0, 'key' => $key, 'value' => $value, 'is_secret' => false]);
-    }
-    $guard = Operation::withoutEvents(static fn () => Operation::query()->create([
-        'kind' => 'ai_router.task_guard', 'target_type' => 'node', 'target_id' => $appDev->id, 'node_id' => $appDev->id,
-        'status' => 'succeeded', 'sequence' => 1, 'attempts' => 1, 'input' => ['intent' => ['state' => 'present']],
-    ]));
     $secret = bin2hex(random_bytes(24));
     $legs = [];
     foreach (['php', 'rust'] as $owner) {
@@ -178,8 +113,6 @@ $fixture = DB::transaction(static function () use ($argv, $switch): array {
 
     }
 
-    return ['project_id' => $project->id, 'caller_id' => $caller->id, 'switch' => $oldSetting, 'legs' => $legs,
-        'profile_id' => $profile->id, 'old_profile_binding' => $oldBinding, 'old_model_settings' => $oldModelSettings,
-        'guard_operation' => $guard->id, 'default_instance' => $default->id, 'default_node' => $appDev->id];
+    return ['project_id' => $project->id, 'caller_id' => $caller->id, 'switch' => $oldSetting, 'legs' => $legs];
 });
 file_put_contents($file, json_encode($fixture, JSON_THROW_ON_ERROR), LOCK_EX);

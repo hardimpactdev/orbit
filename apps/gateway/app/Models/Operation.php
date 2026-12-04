@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace App\Models;
 
-use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\RoutePublicationHolds;
 use App\Domain\Operations\RouteWriteNodes;
@@ -122,23 +121,10 @@ final class Operation extends Model
         $query->where('kind', '!=', 'tasks.cancel');
     }
 
-    /** @param Builder<self> $query */
-    public function scopePubliclyVisible(Builder $query): void
-    {
-        $query->whereNotIn('kind', OperationKinds::PrivateConnKinds);
-    }
-
     #[\Override]
     public function resolveRouteBinding($value, $field = null): ?self
     {
-        $query = self::query()->withCallerNodeName()->where($field ?? $this->getRouteKeyName(), $value);
-        if (request()->routeIs('operation:direct:*')) {
-            $query->where('kind', '!=', OperationKinds::ConnLaunch);
-        } else {
-            $query->publiclyVisible();
-        }
-
-        return $query->first();
+        return self::query()->withCallerNodeName()->where($field ?? $this->getRouteKeyName(), $value)->first();
     }
 
     #[\Override]

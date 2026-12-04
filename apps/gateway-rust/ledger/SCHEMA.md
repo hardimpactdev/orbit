@@ -1,6 +1,6 @@
 # Migration Ledger Schema (`apps/gateway-rust/ledger/families/<family>.json`)
 
-Each durable operation prefix (23 prefixes across 129 durable operations) has its own JSON file under `apps/gateway-rust/ledger/families/<family>.json`.
+Each durable operation prefix (23 prefixes across 125 durable operations) has its own JSON file under `apps/gateway-rust/ledger/families/<family>.json`.
 
 Because each of the 5 parallel Beast instances owns a disjoint set of prefixes, updating a family ledger NEVER causes cross-instance merge conflicts. The Gateway Migration panel on Nick's Mac (`orbit-gateway-migration-panel`) syncs directly from these JSON files on `origin/feat/gateway-rust-migration` (and optionally `origin/migration/*`).
 

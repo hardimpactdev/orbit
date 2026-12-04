@@ -6,7 +6,7 @@ covers:
   - apps/gateway/config/operation_versions.php
   - apps/gateway/app/{Domain/Operations/**,Actions/Operations/**,Data/Operations/**,Http/Requests/Operations/**,Console/Commands/CheckOperationCleanupCommand.php,Console/Commands/RepairOperationFenceCommand.php}
   - apps/gateway/app/{Http/Controllers/Api/OperationsController.php,Models/Operation*.php,Jobs/Operations/**}
-  - apps/gateway/database/migrations/{2026_12_03_000000_allow_cold_recipe_image_rebuilds,2026_12_28_000000_add_operation_idempotency_keys,*create_operation_idempotency_aliases_table,*route_publication_holds*,*pin_operation_versions,*fence_conn_launch_retries,*create_operation_cleanup_tasks}.php
+  - apps/gateway/database/migrations/{2026_12_03_000000_allow_cold_recipe_image_rebuilds,2026_12_28_000000_add_operation_idempotency_keys,*create_operation_idempotency_aliases_table,*route_publication_holds*,*pin_operation_versions,*fence_conn_launch_retries,*retire_conn_launches,*create_operation_cleanup_tasks}.php
   - packages/php-sdk/src/{Requests,Responses}/Operations/**
   - apps/cli/app/{Commands/Operations/**,Support/Operations/**,Commands/Concerns/FollowsOperations.php}
   - apps/web/src/{api/operations.ts,realtime/operation.ts,pages/OperationPanel.tsx}
@@ -95,7 +95,7 @@ The private Rust Metrics exporter preference plan records `operation.timed_out` 
 
 When a bound Operation reaches its deadline, the reconciler marks it `failed` with `operation.timed_out`, sets `overdue_since` (queuing one `operation:overdue-alert` webhook on `tasks`), and forwards `workflow.cancel` to Swamp. Target holds stay locked until Swamp confirms the bound run is terminal or 60 minutes elapse (`native_terminal_status: unproven`). An Operation that timed out before Swamp bound its start to a run stays in every reconciler pass after its hold is released, until Swamp's lookup by its start key finds the run or verifies that none exists. If a bound run actually completed before its deadline and its terminal history arrives later, the reconciler reopens and projects the true outcome.
 
-Peer configuration writers keep their holds until the Gateway verifies settlement. The 60-minute stale-hold sweep skips those holds.
+Peer configuration writers and bound T3 restarts admitted by earlier releases keep their holds until the Gateway verifies settlement. The 60-minute stale-hold sweep skips those holds.
 
 A run that ended after its deadline stays timed out, but a projection that declares `DirectOperationLateResult` receives the run's terminal result and its verified history once, as the reconciler records that end, so its records keep what the run proved. It also learns when an Operation never ran: a cancel before its run, or a lost start Swamp has no run for. Tool Operations and Tool and Node convergence use it ([Ownership](/reference/tools#ownership)).
 
@@ -127,8 +127,6 @@ Every Operation exposes a consistent structure:
 | `poll_after_seconds` | Recommended polling delay (`2`–`15` s while active, `null` when terminal) |
 | `hold_wait_reason`, `ready_at` | Route wait reason (if waiting) and wake readiness timestamp (for `instance.wake`) |
 
-Public list, show, and cancel endpoints apply `Operation::scopePubliclyVisible`, which excludes internal `PrivateConnKinds` Operations from general callers.
-
 ### Operation versions across a Gateway release
 
 Admission pins each Operation's version from `apps/gateway/config/operation_versions.php`, keeping in-flight Operations on their original workflow, inputs, and handlers across releases.
@@ -137,11 +135,13 @@ To phase out an old version, move it to `retained` while open work drains, then 
 
 ### Record coordination and native children
 
-Parent Operations that coordinate multiple children (such as `proof.run` and [Conn launches](/reference/conn#durable-launches-v1)) do not bind a Swamp run of their own. They advance stored state and child admissions under the parent row lock, dispatch native work after commit, and use `ReconcileSwampOperations` to recover missed child settlements.
+Parent Operations that coordinate multiple children (such as `proof.run`) do not bind a Swamp run of their own. They advance stored state and child admissions under the parent row lock, dispatch native work after commit, and use `ReconcileSwampOperations` to recover missed child settlements.
 
 ### Kinds that left the registry
 
-Kinds removed from the registry remain readable in `operation:list` and `operation:show` history. The reconciler makes no Swamp calls for them and closes any still-open row on cancel or at its history budget.
+Kinds removed from the registry remain readable in `operation:list` and `operation:show` history. The reconciler closes these Operations on cancellation or when their budget expires. When a Conn launch dispatch ends, the Gateway asks Swamp to delete its private request from the vault and logs a failed deletion.
+
+A Conn environment restart admitted before the upgrade keeps its Instance lock while its Swamp run can still be active. If the start reply was lost, the reconciler looks up the recorded start key. A verified non-start permits cancellation or expiry. If Swamp finds the run, the reconciler forwards any cancellation and waits for terminal history for that Operation and Node. A receipt-backed restart uses the engine’s recorded outcome. If its handler stopped before recording an outcome, cancellation or expiry releases the lock once any published order has had time to finish.
 
 ## Start an operation
 
@@ -159,7 +159,7 @@ When a development Gateway switches a family between PHP and Rust, Operations ad
 
 Start endpoints accept `Idempotency-Key` (`1`–`128` chars of `A-Za-z0-9._:-`, case-sensitive, scoped per kind; required on automatic deploys and worker starts). Replaying the same key, target, and input returns `202` with the first Operation returned for that key even after it ends; a different target or input returns `409 operation.idempotency_conflict`. For a staged operation such as the Conn Server rollout, a replay still returns the original stage, not the next one. A request whose work runs as another kind, such as the `tool.install` of a `release` Tool that runs as `tool.release`, binds its own kind and key to that Operation, so a replay returns it.
 
-By default, fingerprints are portable across callers with access to the target. Endpoints declared with `bindCaller: true` (such as automatic deploys at `POST /api/v1/instances/{instance}/deploy/automatic`, keyed Conn starts, WebSocket app Operations, task pull-request merges, proof runs, and `node.base_inventory`) also bind `caller_node_id` and `command`, so a different caller Node replaying the same key receives `409 operation.idempotency_conflict`. Durable Conn launches (`POST /api/v1/conn/launches`) are an exception: they scope keys per caller Node (`keyed: false`), so two callers sending the same `Idempotency-Key` for the same target receive `202` with different launch IDs.
+By default, fingerprints are portable across callers with access to the target. Endpoints declared with `bindCaller: true` (such as automatic deploys at `POST /api/v1/instances/{instance}/deploy/automatic`, keyed Conn starts, WebSocket app Operations, task pull-request merges, proof runs, and `node.base_inventory`) also bind `caller_node_id` and `command`, so a different caller Node replaying the same key receives `409 operation.idempotency_conflict`.
 
 Internal callers use `OperationIdempotency::under()` and `OperationIdempotency::suspended()`. Keyed Operations are never pruned. `GET /api/v1/conn/environments/{environment}/session` ignores `Idempotency-Key` and deduplicates via its open `conn.session_hold` Operation instead.
 

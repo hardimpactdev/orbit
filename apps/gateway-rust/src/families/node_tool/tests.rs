@@ -44,7 +44,7 @@ async fn removal_replay_survives_deleted_target_and_respects_parent_and_fingerpr
     let mut db = fixture().await;
     sqlx::raw_sql(
         r#"INSERT INTO operations (id, kind, idempotency_key, idempotency_fingerprint, input)
-            VALUES (17, 'node.remove', 'key', 'fp', '{"launch_operation_id":31}');
+            VALUES (17, 'node.remove', 'key', 'fp', '{"proof_operation_id":31}');
            INSERT INTO operation_idempotency_aliases VALUES ('node.remove', 'alias', 17, 'other');"#,
     )
     .execute(&mut db)

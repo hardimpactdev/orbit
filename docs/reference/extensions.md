@@ -83,7 +83,7 @@ Core calls extensions exclusively through these typed interfaces:
 | `App\Domain\DatabaseConnections\DatabaseConnectionUpdateHook` | [`database:update`](/cli/database/update) | Validate updates and run post-commit hooks (`ai-router` cache, core SQL guard). |
 | `App\Domain\DatabaseConnections\DatabaseConnectionRemovalGuard` | [`database:destroy`](/cli/database/destroy) | Refuse deleting connections owned by an extension or core feature. |
 | `App\Domain\Operations\DirectOperationContribution` | Direct-start Operation registry | Contribute workflow and projection declarations (`conn`, `vault`, `ai-router`). |
-| `App\Domain\Operations\OperationSecretSource` | Private Operation secret resolver | Resolve extension-owned execution secrets (`vault`, `conn`). |
+| `App\Domain\Operations\OperationSecretSource` | Private Operation secret resolver | Resolve extension-owned execution secrets (`vault`). |
 | `App\Domain\Operations\OperationRecordCoordinator` | Operation admission & lifecycle | Coordinate extension-owned Operation records (`conn`). |
 | `App\Domain\Gateway\ExactRequestBody` | Request body size middleware | Exempt specific routes from PHP post-size trimming so routes bound bodies after auth (`documents`, core `mcp`/`mcp/search`). |
 | `App\Domain\Instances\InstanceLifecycleContribution` | Container create, complete, migrate, destroy, wake | Manage T3 environments, reserved-clone `createPairing()` hints (returning `{label, scopes}` for the engine `t3` step while Conn is on, passed into `projectCreate()` as `pairing`), held sessions, and cleanup (`conn`). |

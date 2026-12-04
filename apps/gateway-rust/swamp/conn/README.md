@@ -18,7 +18,7 @@ This comparison covers the component boundaries with synthetic inputs. Full pari
 
 Use [paired/proof.yaml](paired/proof.yaml) in a disposable Swamp repository on `nested-gateway`. Stage [paired/run.sh](paired/run.sh) and the crate's compiled main test binary as `run.sh` and `conn-tests` in an orbit-owned `mktemp -d /home/orbit/conn-paired.XXXXXXXX` directory. Compile with `CARGO_TARGET_DIR=/home/agent/cargo-target cargo test --locked --no-run` from the spike crate. Name the workflow file `workflows/workflow-conn-php-rust-paired.yaml`. Run with `HOME=/home/orbit`, `SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key`, and `--input bundle=<staged-directory>`. Remove the staged directory and disposable repository after the run. The workflow removes its own stock source, vendor, and log fixture on exit.
 
-The stock side exercises PHP admission and projection fixtures. The launch filter covers existing-target authorization, encrypted intent, the child version pins, and late cancel refusal. The Rust side uses a disposable loopback HTTP and WebSocket provider and checks launch settlement against an exact child identity. The proof leaves end-to-end Gateway ownership and live Conn effects pending.
+The stock fixtures cover pairing failures, revocation, held sessions and Node access. The Rust provider test exercises the HTTP and WebSocket contracts on loopback.
 
 The paired runner also checks the SQLite attempt fence. It exercises wrong-run rejection, receipt replay, recovery of an elapsed attempt, terminal receipt reads and retirement after the Operation reaches a terminal state. The [provider attempt design](../../conn-project-tasks-design/conn/provider-attempts.md) records the parent-owned runtime wiring needed for a public mutation comparison.
 

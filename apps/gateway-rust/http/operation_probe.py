@@ -38,7 +38,7 @@ CASES = [
     ("200 timed out (no stderr_recorded key), cancel requested", "127.0.10.2", "14", rid(14), 200),
     ("200 queued, never started", "127.0.10.2", "17", rid(15), 200),
     ("200 leading zeros bind the same Operation", "127.0.10.2", "010", rid(16), 200),
-    ("404 private Conn kind", "127.0.10.2", "15", rid(17), 404),
+    ("200 historical Conn launch", "127.0.10.2", "15", rid(17), 200),
     ("404 missing", "127.0.10.2", "999", rid(18), 404),
     ("404 before access: caller without edges, missing", "127.0.10.3", "999", rid(19), 404),
     ("403 unknown peer", "127.0.10.9", "10", rid(20), 403),
@@ -73,6 +73,8 @@ if mode == "parity":
             problems.append(f"rust status {rs}")
         if ph != request_id or rh != request_id:
             problems.append(f"request id header php {ph} rust {rh}")
+        if target == "15" and (pb.get("data", {}).get("id"), pb.get("data", {}).get("kind")) != (15, "conn.launch"):
+            problems.append("historical Operation id or kind differs")
         if pb != rb:
             problems.append("body differs")
         print(f"  {'ok  ' if not problems else 'FAIL'} {name}: {ps}" + ("" if not problems else " — " + "; ".join(problems)))

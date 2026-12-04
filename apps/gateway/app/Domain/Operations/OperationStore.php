@@ -18,11 +18,9 @@ use App\Domain\Proof\RustProofEvaluator;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskEnd;
 use App\Domain\Tasks\TaskLifecycle;
-use App\Jobs\Operations\ReconcileSwampOperations;
 use App\Models\Operation;
 use Illuminate\Database\QueryException;
 use Illuminate\Database\UniqueConstraintViolationException;
-use Illuminate\Support\Arr;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -127,12 +125,8 @@ final readonly class OperationStore
     {
         $record = Operation::query()->lockForUpdate()->findOrFail($parent->id);
         $children = app(DirectOperation::class)->pinnedChildVersions($record);
-        $retry = Arr::get($record->state ?? [], 'launch_retry_requests.application.id');
-        $applicationRetry = $record->kind === OperationKinds::ConnLaunch && $record->status === OperationStatus::Succeeded && $kind === 'instance.complete'
-            && is_string($retry) && $this->idempotency->key === 'conn-launch:'.$record->id.':complete:'.$retry;
-        if (($record->status->terminal() && ! $applicationRetry) || ! isset($children[$kind])
-            || ($kind === 'proof.command' && ($input['proof_operation_id'] ?? null) !== $record->id)
-            || (in_array($kind, [OperationKinds::ConnLaunchInspect, OperationKinds::ConnLaunchDispatch], true) && ($input['launch_operation_id'] ?? null) !== $record->id)) {
+        if ($record->status->terminal() || ! isset($children[$kind])
+            || ($kind === 'proof.command' && ($input['proof_operation_id'] ?? null) !== $record->id)) {
             throw new ResourceOperationException('operation.child_unadmitted', 'The open parent has no admission for this child Operation.', 409);
         }
 
@@ -223,11 +217,8 @@ final readonly class OperationStore
                 && ($current->status !== $operation->status || $current->error_code !== $operation->error_code)) {
                 app(TaskEnd::class)->destroyEnded($operation);
             }
-            if (is_int($operation->state['conn_launch_owner'] ?? null)) {
-                $settlement = app(NativeRunCancellation::class);
-                if (! OperationBroadcaster::usesWakeOutbox($operation) && $settlement->settled($operation) && ! $settlement->settled($current)) {
-                    ReconcileSwampOperations::dispatch()->afterCommit();
-                }
+            if (! $current->status->terminal() && $operation->status->terminal() && in_array($operation->kind, ['conn.launch', 'conn.launch_dispatch'], true)) {
+                RetiredOperationSettlement::removeDispatchCopyAfterCommit($operation);
             }
             // Every end of a deploy reaches here too: a run's report, a refused start, a cancel before the run, an unreadable result, and
             // the settlement of a timed-out run. Its copies then leave the vault; a default is never destroyed, so nothing else removes them.

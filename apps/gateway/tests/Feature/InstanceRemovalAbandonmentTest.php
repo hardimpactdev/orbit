@@ -143,7 +143,7 @@ it('migrates populated prior schema without rewriting rows or losing triggers', 
         $migrator->usingConnection('abandonment_migration', function () use ($migrator, $seed): void {
             $migrator->getRepository()->createRepository();
             $new = database_path('migrations/2027_02_07_000000_allow_abandoned_instance_removals.php');
-            $files = array_values(array_diff(glob(database_path('migrations/*.php')), [$new]));
+            $files = array_values(array_filter(glob(database_path('migrations/*.php')), fn (string $file): bool => $file < $new));
             $migrator->run($files);
             $savedTriggers = DB::select("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'");
             DB::statement('PRAGMA foreign_keys = OFF');
@@ -152,7 +152,8 @@ it('migrates populated prior schema without rewriting rows or losing triggers', 
             }
             foreach ($seed as $table => $rows) {
                 if ($rows !== []) {
-                    DB::table($table)->insert($rows);
+                    $columns = array_flip(DB::connection()->getSchemaBuilder()->getColumnListing($table));
+                    DB::table($table)->insert(array_map(fn (array $row): array => array_intersect_key($row, $columns), $rows));
                 }
             }
             foreach ($savedTriggers as $trigger) {

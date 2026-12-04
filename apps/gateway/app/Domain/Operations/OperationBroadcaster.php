@@ -67,9 +67,6 @@ final readonly class OperationBroadcaster
 
     private function broadcast(Operation $operation, RecordEventType $type, string $channel = 'orbit'): void
     {
-        if (in_array($operation->kind, OperationKinds::PrivateConnKinds, true)) {
-            return;
-        }
         $notice = self::notice($operation);
         if (self::usesWakeOutbox($operation)) {
             $this->wakeNotices->record($operation, $type, $notice, $channel);

@@ -1,14 +1,13 @@
 //! Connection-local hooks. SQLite rolls their inserts back with the outer transaction or savepoint.
 pub(crate) const HOOKS: &[&str] = &[
     "CREATE TEMP TRIGGER orbit_operation_created AFTER INSERT ON main.operations
-    WHEN NEW.kind NOT IN ('conn.launch','conn.launch_inspect','conn.launch_dispatch') BEGIN
+    BEGIN
         INSERT INTO rust_broadcast_outbox(event,channel,snapshot)
         VALUES ('operation.created','orbit',json_array(NEW.id,NEW.kind,NEW.target_type,NEW.target_id,NEW.status,NEW.sequence,NEW.current_step));
     END",
     "CREATE TEMP TRIGGER orbit_operation_updated AFTER UPDATE ON main.operations
-    WHEN NEW.kind NOT IN ('conn.launch','conn.launch_inspect','conn.launch_dispatch')
-       AND (NEW.sequence IS NOT OLD.sequence OR NEW.status IS NOT OLD.status OR NEW.current_step IS NOT OLD.current_step
-            OR (OLD.cancel_requested_at IS NULL AND NEW.cancel_requested_at IS NOT NULL)) BEGIN
+    WHEN NEW.sequence IS NOT OLD.sequence OR NEW.status IS NOT OLD.status OR NEW.current_step IS NOT OLD.current_step
+            OR (OLD.cancel_requested_at IS NULL AND NEW.cancel_requested_at IS NOT NULL) BEGIN
         INSERT INTO rust_broadcast_outbox(event,channel,snapshot)
         VALUES ('operation.updated','operation.' || NEW.id,json_array(NEW.id,NEW.kind,NEW.target_type,NEW.target_id,NEW.status,NEW.sequence,NEW.current_step));
         INSERT INTO rust_broadcast_outbox(event,channel,snapshot)
@@ -88,12 +87,6 @@ mod tests {
             .unwrap();
         // This connection has no hook, just like PHP's own writer.
         reader.execute("INSERT INTO operations VALUES (2,'firewall.allow','node_firewall',2,'queued',1,NULL,NULL)").await.unwrap();
-        writer
-            .execute(
-                "INSERT INTO operations VALUES (3,'conn.launch','instance',2,'queued',1,NULL,NULL)",
-            )
-            .await
-            .unwrap();
         writer.execute("INSERT INTO activity_log VALUES (1,'commands','r','activity:list','succeeded',NULL,NULL,NULL,0,'2026-01-01')").await.unwrap();
 
         let rows: Vec<(String, String, String)> =

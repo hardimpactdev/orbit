@@ -312,46 +312,4 @@ mod tests {
         node.development = true;
         assert!(placement_refusal(&node).is_none());
     }
-
-    #[tokio::test]
-    async fn launch_requires_the_latest_successful_model_guard_to_be_present() -> laravel::Result<()>
-    {
-        let file = tempfile::NamedTempFile::new()?;
-        let url = format!("sqlite://{}", file.path().display());
-        let application = laravel::Application::configure()
-            .replace_env(laravel::config::Env::default())
-            .with_config(move |config, _| {
-                config.database.add_connection(
-                    "gateway",
-                    laravel::config::database::ConnectionConfig::new(url),
-                );
-            })
-            .create();
-        application.scope(async || {
-            let db = crate::activity_http::gateway_db()?;
-            for statement in [
-                "create table projects (id integer primary key, slug text, type text, source_access text, default_branch text,
-                    root text, repository_url text, source_profile_error text, php_version text)",
-                "insert into projects values (1,'fixture','node-package','github_app','main','.','https://github.com/orbit/fixture',null,null)",
-                "create table nodes (id integer primary key, status text, platform text)",
-                "insert into nodes values (2,'active','linux'), (3,'active','linux')",
-                "create table node_roles (node_id integer, role text, status text)",
-                "insert into node_roles values (2,'app-dev','active')",
-                "create table settings (scope_type text, scope_id integer, key text, value text, is_secret integer)",
-                "insert into settings values ('gateway',0,'ai_router.enabled','1',0), ('gateway',0,'ai_router.node_id','3',0)",
-                "create table operations (id integer primary key, node_id integer, kind text, status text, input text)",
-                r#"insert into operations values
-                    (1,3,'ai_router.task_guard','succeeded','{"intent":{"state":"present"}}'),
-                    (2,3,'ai_router.model_forwarder','succeeded','{"intent":{"state":"absent"}}'),
-                    (3,3,'ai_router.task_guard','failed','{"intent":{"state":"present"}}')"#,
-            ] {
-                db.query(statement).statement().await?;
-            }
-            let mut tx = db.begin().await?;
-            assert_eq!(qualify(&mut tx, 1, 2).await?.unwrap().2, Some("ai_router.guard_missing"));
-            tx.query("update operations set status = 'succeeded' where id = 3").statement().await?;
-            assert!(qualify(&mut tx, 1, 2).await?.is_none());
-            Ok(())
-        }).await
-    }
 }

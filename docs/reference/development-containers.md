@@ -269,7 +269,7 @@ Loopback socket proxies on `127.0.0.1:1025` and `127.0.0.1:2525` forward contain
 
 ### Container server
 
-Projects select `container_server` (`conn` by default, or `t3`; task copies always use `conn`). The core recipe pins the Linux Conn Server tarball, T3, and `chrome-headless-shell`. The Conn launch check uses the contract version reported by the pinned release. `/etc/orbit/instance` gates `t3.service` so default Instances never boot T3.
+Projects select `container_server` (`conn` by default, or `t3`; task copies always use `conn`). The core recipe pins the Linux Conn Server tarball, T3, and `chrome-headless-shell`. `/etc/orbit/instance` gates `t3.service` so default Instances never boot T3.
 
 #### Conn Server pin
 
@@ -388,10 +388,6 @@ Clone creation starts T3 on its allocated host proxy port, creates the workspace
 ### Threads
 
 Developers interact with a clone's T3 server directly through Conn; task copies run turns via Swamp.
-
-### Conn launch transport
-
-[Durable Conn launches](/reference/conn#durable-launches-v1) wake or create the container, verify T3 readiness, and deliver the initial prompt over the sealed session.
 
 ### Swamp drives T3
 

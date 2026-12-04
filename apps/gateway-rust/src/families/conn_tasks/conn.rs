@@ -3,11 +3,6 @@ mod gateway;
 mod http;
 #[expect(
     dead_code,
-    reason = "The launch settlement contract is staged until its coordinator registers the handler"
-)]
-mod launch;
-#[expect(
-    dead_code,
     reason = "Managed authority notices are staged until the revocation coordinator calls the publisher"
 )]
 mod notices;

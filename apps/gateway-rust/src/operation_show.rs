@@ -3,8 +3,8 @@
 //!
 //! 1. The route's `whereNumber('operation')`: a non-numeric id matches no route, so it is a 404 before any route
 //!    middleware (no peer check, no audit row) with `details: []` (NormalizeErrorDetails did not run).
-//! 2. RequireActiveWireGuardPeer (403), then binding: Operation::resolveRouteBinding with `publiclyVisible()` (private
-//!    Conn kinds are a 404) and `caller_node_name` from the Node named by `input.caller_node_id`.
+//! 2. RequireActiveWireGuardPeer (403), then binding: Operation::resolveRouteBinding with `caller_node_name` from the
+//!    Node named by `input.caller_node_id`.
 //! 3. RequireNodeAccess with ServingNode::OperationOwning: the Operation's Node (whatever its status) or, without one,
 //!    the single active Gateway; NodeAccessAuthorizer::allows() against it (crate::activity_http::allows_serving).
 //! 4. ShowOperationRequest: `after_sequence` (integer ≥ 0) is validated, then unused.
@@ -27,7 +27,6 @@ use crate::activity_http::{
 use crate::sanitizer::{php_filter, php_value};
 
 const SUBJECT: &str = "App\\Models\\Operation";
-const PRIVATE_KINDS: &[&str] = &["conn.launch", "conn.launch_inspect", "conn.launch_dispatch"];
 const TERMINAL: &[&str] = &["succeeded", "failed", "cancelled", "interrupted"];
 
 #[derive(laravel::db::FromRow)]
@@ -143,12 +142,9 @@ async fn show_inner(
                     o.current_step, o.failed_step, o.error_code, o.attempts, o.triggered_by, o.cancel_requested_at,
                     o.started_at, o.finished_at, o.created_at,
                     (select n.name from nodes n where n.id = json_extract(o.input, '$.caller_node_id')) as caller_node_name
-             from operations o where o.id = ? and o.kind not in (?, ?, ?) limit 1",
+             from operations o where o.id = ? limit 1",
         )
         .bind(operation.to_owned())
-        .bind(PRIVATE_KINDS[0])
-        .bind(PRIVATE_KINDS[1])
-        .bind(PRIVATE_KINDS[2])
         .select_one_as::<OperationRow>()
         .await?;
     let Some(row) = row else {
@@ -386,4 +382,52 @@ pub(crate) fn summary(row: &OperationRow) -> Value {
         "hold_wait_reason": hold_wait_reason,
         "ready_at": result.get("ready_at").filter(|v| v.is_string()).cloned().unwrap_or(Value::Null),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stored(kind: &str, status: &str) -> OperationRow {
+        OperationRow {
+            id: 42,
+            kind: kind.into(),
+            target_type: "instance".into(),
+            target_id: 9,
+            node_id: Some(2),
+            input: r#"{"launch_operation_id":3}"#.into(),
+            state: Some("{}".into()),
+            result: None,
+            status: status.into(),
+            sequence: 3,
+            current_step: None,
+            failed_step: None,
+            error_code: None,
+            attempts: 1,
+            triggered_by: Some("node:2".into()),
+            cancel_requested_at: None,
+            started_at: Some("2026-12-01 06:00:00".into()),
+            finished_at: None,
+            created_at: Some("2026-12-01 06:00:00".into()),
+            caller_node_name: None,
+        }
+    }
+
+    /// An Operation of a kind that left the registry is history: it renders under the kind it recorded.
+    #[test]
+    fn a_removed_kind_renders_under_its_recorded_kind() {
+        for kind in [
+            "conn.launch",
+            "conn.launch_inspect",
+            "conn.launch_dispatch",
+            "conn.environment_restart",
+        ] {
+            for status in ["queued", "waiting", "succeeded", "failed", "cancelled"] {
+                let shown = summary(&stored(kind, status));
+                assert_eq!(shown["kind"], kind);
+                assert_eq!(shown["status"], status);
+                assert_eq!(shown["id"], 42);
+            }
+        }
+    }
 }

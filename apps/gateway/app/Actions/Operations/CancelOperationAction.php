@@ -41,7 +41,6 @@ final readonly class CancelOperationAction
     {
         DB::transaction(function () use ($operation): void {
             $operation->setRawAttributes(Operation::query()->whereKey($operation->id)->lockForUpdate()->firstOrFail()->getAttributes(), true);
-            abort_if(in_array($operation->kind, OperationKinds::PrivateConnKinds, true), 404);
             if ($operation->status->terminal() || ProjectRustSettlement::hasCompletedProvider($operation)) {
                 return;
             }
@@ -85,8 +84,8 @@ final readonly class CancelOperationAction
         if (RustLocalOperation::owns($operation)) {
             return $operation;
         }
-        // A kind that left the registry has no run to stop and no reconciler read: the request ends it here.
-        if (! $operation->status->terminal() && RetiredOperationSettlement::retired($operation)) {
+        // A bound restart still needs the native cancellation and terminal history paths.
+        if (! $operation->status->terminal() && RetiredOperationSettlement::retired($operation) && RetiredOperationSettlement::restartRun($operation) === null) {
             return app(RetiredOperationSettlement::class)->settle($operation);
         }
         // A proof owns a task group with a copy for each of its runs; cancelling the proof without the groups would leave the copies running.

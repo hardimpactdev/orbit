@@ -1,6 +1,6 @@
 -- Synthetic Operations for the operation:show probe, loaded after fixtures.sql. Node 6 is a non-Gateway owner;
 -- node 7 holds an access edge to node 6 only. Operation 11 and 13 have no node (Gateway fallback), 16 belongs to the
--- provisioning node 4, and 15 is a private Conn kind.
+-- provisioning node 4, and 15 is a historical Conn launch.
 insert into nodes (id, name, status, public_ssh_host, wireguard_ip, created_at, updated_at) values
   (6, 'spike-worker-node', 'active', '127.0.10.6', '127.0.10.6', '2026-12-01 06:00:00', '2026-12-01 06:00:00'),
   (7, 'spike-peer-edge-to-node-6', 'active', '127.0.10.7', '127.0.10.7', '2026-12-01 06:00:00', '2026-12-01 06:00:00');
