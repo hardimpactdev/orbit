@@ -314,3 +314,4 @@ additionalFiles:
   - ansible/requirements.yml
   - ansible/build_vars.py
   - ansible/ansible.cfg
+  - ansible/files/play_record.py

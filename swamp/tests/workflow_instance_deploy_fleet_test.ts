@@ -47,6 +47,9 @@ const passed = {
 const restoreSteps = ["Restore the old seed", "Start on the old seed", "Start the restored fleet"];
 const merged = ["Prepare the container", "Finish the container"];
 
+/** How a step runs the container play: through the recorder that leaves the reason of an exit with no result (ansible/files/play_record.py). */
+const RECORDER = '/opt/orbit/ansible/venv/bin/python -I "$ORBIT_ANSIBLE/files/play_record.py" ';
+
 Deno.test("a container deployment runs its phases in two steps, each one play of the phases that share their failure handling", () => {
     // One step per failure handling: no step of a single phase stays (docs/cli/instance/deploy.mmd).
     for (const gone of ["Check the inner fleet", "Keep the current seed", "Fetch into the mirror", "Install the Processes",
@@ -56,15 +59,15 @@ Deno.test("a container deployment runs its phases in two steps, each one play of
     assertEquals(phases("Prepare the container", nested), ["php", "fleet_start", "seed", "fetch"]);
     // The start and the probe run first, in a step of their own, which leaves the Project's PHP to "Prepare the container".
     assertEquals(step("Start the container").task.inputs.run,
-        'timeout 580 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags start,probe -e phases=start,probe -e checkout_probe=true "$ORBIT_ANSIBLE/instance-container.yml"');
+        RECORDER + 'timeout 580 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags start,probe -e phases=start,probe -e checkout_probe=true "$ORBIT_ANSIBLE/instance-container.yml"');
     // The PHP symbol index of a Laravel default comes right before its seed; a container whose intent has no `php_index` skips it.
     assertEquals(phases("Finish the container", container), ["processes", "php_index", "seed", "check"]);
     assertEquals(phases("Finish the container", nested), ["processes", "fleet_refresh", "php_index", "seed", "check"]);
     // The same list selects the tags and orders the phases; only the fleet check reads the room a refresh needs.
     assertEquals(step("Prepare the container").task.inputs.run,
-        'timeout "$ORBIT_PHASE_SECONDS" /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags "$ORBIT_PHASES" -e "phases=$ORBIT_PHASES" -e fleet_room_check=true -e fleet_deploy_allow_missing_build=true "$ORBIT_ANSIBLE/instance-container.yml"');
+        RECORDER + 'timeout "$ORBIT_PHASE_SECONDS" /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags "$ORBIT_PHASES" -e "phases=$ORBIT_PHASES" -e fleet_room_check=true -e fleet_deploy_allow_missing_build=true "$ORBIT_ANSIBLE/instance-container.yml"');
     assertEquals(step("Finish the container").task.inputs.run,
-        'timeout "$ORBIT_PHASE_SECONDS" /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags "$ORBIT_PHASES" -e "phases=$ORBIT_PHASES" "$ORBIT_ANSIBLE/instance-container.yml"');
+        RECORDER + 'timeout "$ORBIT_PHASE_SECONDS" /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags "$ORBIT_PHASES" -e "phases=$ORBIT_PHASES" "$ORBIT_ANSIBLE/instance-container.yml"');
     // Each bound is the sum of its phases' bounds: php 60 + fetch 400; processes 120 + php_index 630 + seed 120 + check 60; a nested fleet
     // adds the check 400 and the first seed 120, and the refresh 4,200.
     assertEquals([seconds("Prepare the container", container), seconds("Prepare the container", nested)], ["460", "980"]);
@@ -263,6 +266,9 @@ Deno.test("the restart after a restore keeps the failed phase's result and adds 
         // The worker's Ansible venv Python stands in as this machine's python3.
         const python = new TextDecoder().decode(new Deno.Command("sh", { args: ["-c", "command -v python3"] }).outputSync().stdout).trim();
         Deno.symlinkSync(python, `${folder}/venv/bin/python`);
+        // The recorder ships with the playbooks, in the folder that ORBIT_ANSIBLE names.
+        Deno.mkdirSync(`${folder}/files`);
+        Deno.copyFileSync(new URL("../ansible/files/play_record.py", import.meta.url), `${folder}/files/play_record.py`);
         const receipt = { status: "done", operation: "31729", action: "discard", target: "2454", delivery: "swamp" };
         // The restart's play writes its own result, with the receipt.
         Deno.writeTextFileSync(`${folder}/venv/bin/ansible-playbook`,
