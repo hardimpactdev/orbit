@@ -17,7 +17,7 @@ The Gateway engine runs an Operation as a state machine inside the Gateway. Each
 
 Operation kinds move off Swamp one at a time. The owner recorded on the Operation controls its transitions. A signed Wake that needs to boot the guest keeps the same Operation through the native boot.
 
-The managed public Rust listener delegates signed executor traffic and PHP providers to the private `engine:worker` Unix socket. The worker holds the executor signing key and NATS credentials. The listener accepts HTTP requests from the FrankenPHP account and uses its own system account to access the mounted SQLite store and worker RPC socket. [Service accounts and sockets](/reference/gateway-recovery#start-the-rust-gateway)
+The managed public Rust listener delegates signed executor traffic and PHP providers to the private `engine:worker` Unix socket. The worker holds the executor signing key and NATS credentials. For Gateway rollback it reads the release inventory and takes the release lock. For Fleet peer DNS it takes the Gateway account’s per-peer configuration lock before admitting the change. The listener accepts HTTP requests from the FrankenPHP account and uses its own system account to access the mounted SQLite store and worker RPC socket. [Service accounts and sockets](/reference/gateway-recovery#start-the-rust-gateway)
 
 ## Preference-only Metrics exporter Operations in the development spike
 
@@ -37,11 +37,11 @@ The worker records the observation and terminal decision against the Operation. 
 
 ## Receipt-bound Tool and Router plans
 
-`ORBIT_RUST_RECEIPT_PLANS` selects individual Operation kinds for the private Rust worker. Public routes still authorize and admit requests in PHP. Selection requires the worker to share the Gateway SQLite store and the Node to advertise every required action and feature. The Operation retains its recorded worker owner and lock through cancellation, expiry and receipt reconciliation.
+`ORBIT_RUST_RECEIPT_PLANS` selects individual Operation kinds for the private Rust worker. PHP admits these Operations by default. Selection requires the worker to share the Gateway SQLite store and the Node to advertise every required action and feature. The Operation retains its recorded worker owner and lock through cancellation, expiry and receipt reconciliation.
 
 When a receipt plan uses multiple Nodes, PHP checks the capabilities of each step's Node and freezes the participating Nodes, step targets and order at admission. Rust sends each step to its recorded Node and checks that Node on the receipt. An expired signed order is recovered from the journal of the Node that received it, using the same operation, step, action and target. The Operation keeps its fence while the outcome is unknown.
 
-The opt-in kinds cover first publication and unused removal of an APT repository, a first install of a bounded pinned release archive, and first-Router preparation for an empty Cluster. APT key retrieval requires an approved HTTPS host in `ORBIT_RUST_TOOL_KEY_HOSTS`.
+The opt-in kinds cover first publication and unused removal of an APT repository, a first install of a bounded pinned release archive, and first-Router preparation for an empty Cluster. APT key retrieval requires an approved HTTPS host in `ORBIT_RUST_TOOL_KEY_HOSTS`. With the `tool` family enabled, the private worker signs the reads used to qualify repository removal. An edited managed source file fails admission with `409 tool.repository_conflict`.
 
 First-Router preparation selects `cluster.router_set.r2` for the first Router of a no-TLD, Route-free Cluster without an eligible LAN rule. It requires preinstalled Caddy and OpenSSL and a Caddy coordinate already at the required floor. The Node refreshes all configured APT sources and installs the current candidates in one transaction. A successful read-back confirms both packages are installed and Caddy still meets the floor before the Router can be selected. Requests that need the pinned Caddy DEB installed use the stock workflow.
 

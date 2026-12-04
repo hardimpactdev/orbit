@@ -68,9 +68,9 @@ Rust's `gateway_config::enabled_families` parses the switch. The managed router 
 | `DELETE /api/v1/instances/{instance}/analytics` | analytics | Direct /api/v1/analytics-disable-r2 | Instance, eligibility, caller, admission capture | Rust teardown admission and plan | L |
 | `POST /api/v1/instances/{instance}/analytics` | analytics | PHP receipt plan | Provider eligibility, route/site configuration and credentials | Rust analytics enable engine | L |
 | `POST /api/v1/analytics/update` | analytics | Forward configured; PHP worker admission exists | Provider/account/credential lookup and fleet update plan | Rust receipt plan. Public Rust route missing | L |
-| `POST /api/v1/nodes/{node}/roles` | node_roles | Direct public path, RustNodeRoles | Bound Node, role/add-vs-converge validation, config/caller and replay | Rust role plan, mutation and notices | L |
-| `DELETE /api/v1/nodes/{node}/roles/{role}` | node_roles | Direct public path, RustNodeRoles | Role resolution and permitted removal, actor, revision | Rust role removal and notices | L |
-| `POST /api/v1/nodes/{node}/roles/{role}/relocate` | node_roles | PHP admission + /engine/role-relocate/manifest | Source/destination access, locked assignment and validated manifest capture | Rust manifest and relocation worker | L |
+| `POST /api/v1/nodes/{node}/roles` | node_roles | Public pass-through when `node_roles` is enabled | Bound Node, role/add-vs-converge validation, config/caller and replay | Paired HTTP, MCP, Reverb and byte-identical Caddy proof (with extension sites kept) | L |
+| `DELETE /api/v1/nodes/{node}/roles/{role}` | node_roles | Public pass-through when `node_roles` is enabled | Role resolution and permitted removal, actor, revision | Paired HTTP, MCP, Reverb and byte-identical Caddy proof (with extension sites kept) | L |
+| `POST /api/v1/nodes/{node}/roles/{role}/relocate` | node_roles | Public pass-through when `node_roles` is enabled | Source/destination access, locked assignment and validated manifest capture | Paired HTTP, MCP, Reverb and byte-identical Caddy proof (with extension sites kept) | L |
 
 ### Instance
 
@@ -146,12 +146,12 @@ Rust's `gateway_config::enabled_families` parses the switch. The managed router 
 
 | Public endpoint | Family | Current mechanism | PHP work for Rust to take over | Existing Rust and remaining work | Size |
 | --- | --- | --- | --- | --- | --- |
-| `POST /api/v1/nodes/{node}/tools/converge` | tool | PHP admission → worker/provider | Tool target, package/policy and permitted repositories, credential and version binding | Rust scoped receipt graph | L |
-| `POST /api/v1/tools` | tools | PHP admission → worker/provider | Tool target, package/policy and permitted repositories, credential and version binding | Rust scoped receipt graph | L |
-| `POST /api/v1/tools/{tool}/update` | tools | PHP admission → worker/provider | Tool target, package/policy and permitted repositories, credential and version binding | Rust scoped receipt graph | L |
-| `DELETE /api/v1/tools/{tool}` | tools | PHP admission → worker/provider | Tool target, package/policy and permitted repositories, credential and version binding | Rust scoped receipt graph | L |
-| `POST /api/v1/apt-repositories` | tool | PHP admission → worker/provider | Tool target, package/policy and permitted repositories, credential and version binding | Rust scoped receipt graph | L |
-| `DELETE /api/v1/apt-repositories/{repository}` | tool | PHP admission → worker/provider | Tool target, package/policy and permitted repositories, credential and version binding | Rust scoped receipt graph | L |
+| `POST /api/v1/nodes/{node}/tools/converge` | tool | Public pass-through when `tool` is enabled | Tool target, package/policy and permitted repositories, credential and version binding | Paired HTTP, MCP, Reverb, outage and switchback proof | L |
+| `POST /api/v1/tools` | tool | Public pass-through when `tool` is enabled | Tool target, package/policy and permitted repositories, credential and version binding | Paired HTTP, MCP, Reverb, outage and switchback proof | L |
+| `POST /api/v1/tools/{tool}/update` | tool | Public pass-through when `tool` is enabled | Tool target, package/policy and permitted repositories, credential and version binding | Paired HTTP, MCP, Reverb, outage and switchback proof | L |
+| `DELETE /api/v1/tools/{tool}` | tool | Public pass-through when `tool` is enabled | Tool target, package/policy and permitted repositories, credential and version binding | Paired HTTP, MCP, Reverb, outage and switchback proof | L |
+| `POST /api/v1/apt-repositories` | tool | Public pass-through when `tool` is enabled | Tool target, package/policy and permitted repositories, credential and version binding | Paired HTTP, MCP, Reverb, outage and switchback proof | L |
+| `DELETE /api/v1/apt-repositories/{repository}` | tool | Public pass-through when `tool` is enabled | Tool target, package/policy and permitted repositories, credential and version binding | Paired HTTP, MCP, Reverb and live removal proof | L |
 
 ### Proof worker-backed endpoints
 
@@ -224,25 +224,25 @@ Rust's `gateway_config::enabled_families` parses the switch. The managed router 
 
 | Public endpoint | Family | Current mechanism | PHP work for Rust to take over | Existing Rust and remaining work | Size |
 | --- | --- | --- | --- | --- | --- |
-| `POST /api/v1/gateway/releases` | gateway | Forward configured; ordinary PHP orchestration | Pinned artifact, role, release inventory and topology | Rust release worker slices. No public admission | L |
-| `POST /api/v1/gateway/releases/{release}/rollback` | gateway | Forward configured; PHP retained-release opt-in | Retained SHA, release inventory, rollback and health policy | Rust retained rollback plan | L |
+| `POST /api/v1/gateway/releases` | gateway | PHP admission | Pinned artifact, role, release inventory and topology | Rust handler staged. Switch after successful paired deploy on the staging ZFS Gateway with a prepared candidate and release bridge | L |
+| `POST /api/v1/gateway/releases/{release}/rollback` | gateway | Public pass-through when gateway is enabled | Retained SHA, release inventory, rollback and health policy | Paired HTTP and MCP retained rollback proof | L |
 
 ### Fleet worker-backed endpoints
 
 | Public endpoint | Family | Current mechanism | PHP work for Rust to take over | Existing Rust and remaining work | Size |
 | --- | --- | --- | --- | --- | --- |
-| `POST /api/v1/fleet/rollout` | fleet | Forward configured; scoped PHP worker path | Fleet scope, version and selected Nodes, target holds and rollout policy | Rust scoped fleet graph or receipts | L |
-| `POST /api/v1/fleet/reboot` | fleet | Forward configured; scoped PHP worker path | Fleet scope, version and selected Nodes, target holds and rollout policy | Rust scoped fleet graph or receipts | L |
-| `POST /api/v1/fleet/conn-server/rollout` | fleet | Forward configured; scoped PHP worker path | Fleet scope, version and selected Nodes, target holds and rollout policy | Rust scoped fleet graph or receipts | L |
-| `POST /api/v1/fleet/cli/converge` | fleet | Forward configured; scoped PHP worker path | Fleet scope, version and selected Nodes, target holds and rollout policy | Rust scoped fleet graph or receipts | L |
-| `POST /api/v1/fleet/nodes/{node}/peer-dns` | fleet | Forward configured; scoped PHP worker path | Fleet scope, version and selected Nodes, target holds and rollout policy | Rust scoped fleet graph or receipts | L |
+| `POST /api/v1/fleet/rollout` | fleet | Public pass-through when `fleet` is enabled | Fleet scope, version and selected Nodes, target holds and rollout policy | Paired HTTP, MCP, Reverb, outage and switchback proof | L |
+| `POST /api/v1/fleet/reboot` | fleet | Public pass-through when `fleet` is enabled | Fleet scope, version and selected Nodes, target holds and rollout policy | Paired HTTP, MCP, Reverb, outage and switchback proof | L |
+| `POST /api/v1/fleet/conn-server/rollout` | fleet | Public pass-through when `fleet` is enabled | Fleet scope, version and selected Nodes, target holds and rollout policy | Paired HTTP, MCP, Reverb, outage and switchback proof | L |
+| `POST /api/v1/fleet/cli/converge` | fleet | Public pass-through when `fleet` is enabled | Fleet scope, version and selected Nodes, target holds and rollout policy | Paired HTTP, MCP, Reverb, outage and switchback proof | L |
+| `POST /api/v1/fleet/nodes/{node}/peer-dns` | fleet | Public pass-through when `fleet` is enabled | Fleet scope, version and selected Nodes, target holds and rollout policy | Paired HTTP, MCP, Reverb, outage and switchback proof | L |
 
 ### Cluster worker-backed endpoints
 
 | Public endpoint | Family | Current mechanism | PHP work for Rust to take over | Existing Rust and remaining work | Size |
 | --- | --- | --- | --- | --- | --- |
-| `PUT /api/v1/clusters/{cluster}/router/{node}` | clusters | PHP admission → worker/provider | Cluster peers and target, router/DNS admission checks and state capture | Rust router worker or guarded Unix writer | L |
-| `DELETE /api/v1/clusters/{cluster}/router` | clusters | PHP admission → worker/provider | Cluster peers and target, router/DNS admission checks and state capture | Rust router worker or guarded Unix writer | L |
+| `PUT /api/v1/clusters/{cluster}/router/{node}` | cluster | Public pass-through when `cluster` is enabled | Cluster peers and target, router/DNS admission checks and state capture | Paired HTTP, MCP, Reverb and byte-identical Caddy proof (with extension sites kept) | L |
+| `DELETE /api/v1/clusters/{cluster}/router` | cluster | Public pass-through when `cluster` is enabled | Cluster peers and target, router/DNS admission checks and state capture | Paired HTTP, MCP, Reverb and byte-identical Caddy proof (with extension sites kept) | L |
 
 ### Family route coverage gaps
 

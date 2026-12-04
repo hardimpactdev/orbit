@@ -122,6 +122,21 @@ async fn stored_secondary_checkout_uses_shared_caddy_renderer() -> laravel::Resu
         assert!(render(tx, 2, &prod).await?.contains("php_fastcgi unix//run/php/production.46b42b42.sock"));
         tx.query("update routes set web_root='public' where id=6").statement().await?;
         assert_eq!(capture(tx, 2).await?[0].php_socket.as_deref(), Some("/run/php/production.sock"));
+        for sql in [
+            "insert into instance_runtimes values (4,null,'10.150.1.5',3773)",
+            "update instances set vite_port=5174 where id=4",
+            "insert into processes values (1,'instance',4,'active',json_object('preset','vp-dev'))",
+        ] {
+            tx.query(sql).statement().await?;
+        }
+        let production_container = capture(tx, 2).await?;
+        assert_eq!(production_container[0].local_http_upstream.as_deref(), Some("10.150.1.5:8080"));
+        assert!(production_container[0].asleep_marker.is_none());
+        tx.query("update node_roles set role='app-dev' where node_id=2").statement().await?;
+        let container = capture(tx, 2).await?;
+        assert_eq!(container[0].local_http_upstream.as_deref(), Some("10.150.1.5:8080"));
+        assert_eq!(container[0].vite_upstream.as_deref(), Some("10.150.1.5:5174"));
+        assert_eq!(container[0].asleep_marker.as_deref(), Some("/data/caddy/orbit/hibernation/app-instance-4.asleep"));
         tx.query("update routes set transition_node_id=9 where id=6").statement().await?;
         assert!(capture(tx, 2).await.is_err());
         Ok(())

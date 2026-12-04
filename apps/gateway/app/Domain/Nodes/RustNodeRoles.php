@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Domain\Nodes;
 
+use App\Domain\Broadcasting\RustRecordOutbox;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\RustGatewayRouting;
 use App\Domain\Shared\ResourceOperationException;
@@ -47,6 +48,10 @@ final readonly class RustNodeRoles
         $socket = RustGatewayRouting::socket('node_roles');
         if ($socket === '') {
             return null;
+        }
+
+        if (config()->boolean('orbit.rust_direct_broadcast')) {
+            RustRecordOutbox::deferUntilResponse();
         }
 
         $headers = [

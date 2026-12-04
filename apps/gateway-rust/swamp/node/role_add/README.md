@@ -1,6 +1,6 @@
 # Stock PHP node role baselines
 
-From the Orbit checkout on `mig-node-tool`, run `./run-live.sh role_add`, `./run-live.sh role_converge`, or `./run-live.sh role_remove` from this directory. The script prints sanitized evidence after Swamp verifies fixture cleanup and the caller verifies removal of the private Swamp repository.
+From an Orbit task copy with a running `nested-gateway` Swamp service, run `./run-live.sh role_add`, `./run-live.sh role_converge`, or `./run-live.sh role_remove` from this directory. The script prints sanitized evidence after Swamp verifies fixture cleanup and the caller verifies removal of the private Swamp repository.
 
 Each run exports the chart's pinned Gateway source and copies dependencies from the nested Gateway after comparing Composer locks. Swamp runs as `orbit` using the provisioned API key file. The stock PHP server runs inside private user, network and PID namespaces with fresh SQLite, application storage and credentials. Only loopback is available. PHP's ordinary HTTP routes, peer identity middleware, directed grants and idempotency run against fixture records. The loopback caller stands in for transport from a WireGuard peer. This exercises the record-only agent branch with real persisted changes and covers neither WireGuard transport nor host-bearing role branches.
 
@@ -12,7 +12,7 @@ On the same Instance, append `pair` to any of the three commands above. The laun
 builds the committed Rust candidate, stages it alongside the pinned PHP source,
 and runs the operation's `pair.yaml`. Each leg starts with a fresh migrated database and a fresh private namespace. Both legs enter the ordinary PHP HTTP routes. The Rust leg hands validated, authorized role writes to a private per-fixture Unix socket.
 
-The pair compares public receipt fields apart from wall-clock timestamps, stored fingerprints, replay and conflicting-key behavior, assignment and client settings, and the absence of queued or engine work. It checks that a caller without the directed grant is refused, that a competing Node hold blocks the write, and that the expected owner recorded the receipt. The `pair` mode uses Laravel's log broadcaster. Use `live` for JetStream and Reverb.
+The pair repeats the HTTP key through the MCP role tool and compares public receipt fields apart from wall-clock timestamps, stored fingerprints, replay and conflicting-key behavior, assignment and client settings, and the absence of queued or engine work. It checks that a caller without the directed grant is refused, that the Rust handler independently rejects unknown, inactive and unauthorized peers, that a competing Node hold blocks the write, and that the expected owner recorded the receipt. The `pair` mode uses Laravel's log broadcaster. Use `live` for JetStream and Reverb.
 
 ## Live notices
 
@@ -23,4 +23,4 @@ SPIKE_NATS_BIN=/absolute/path/to/nats-server ./run-live.sh role_add live
 SPIKE_NATS_BIN=/absolute/path/to/nats-server ./run-live.sh role_remove live
 ```
 
-Each leg starts a private JetStream store and Reverb server. The Rust leg also runs the Gateway engine consumer to relay committed notices. A separate fixture Gateway identity authorizes the `private-orbit` subscription, and the role caller uses its directed grant to the target. The pair compares the complete envelope delivered to the WebSocket subscriber with the stored JetStream envelope. It checks the payload against PHP and checks that keyed replay adds no notice. The Swamp cleanup job retires the leg directories, and the launcher verifies removal of the repository.
+Each leg starts a private JetStream store and Reverb server. The Rust leg runs the shared broadcaster on its worker socket and verifies that the worker sent exactly one NodeUpdated event. A separate fixture Gateway identity authorizes the `private-orbit` subscription, and the role caller uses its directed grant to the target. The pair compares the complete envelope delivered to the WebSocket subscriber with the stored JetStream envelope. It checks the payload against PHP and checks that keyed replay adds no notice. The Swamp cleanup job retires the leg directories, and the launcher verifies removal of the repository.

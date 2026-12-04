@@ -42,6 +42,18 @@ api() {
     curl --noproxy '*' -fsS --max-time 10 -H 'Accept: application/json' "http://192.0.2.1:18431$1" "${@:2}"
 }
 audit() { php "$base/audit.php" "$1" "$base"; }
+probe() {
+    local suffix=$1 address=$2 status=$3 code=$4 command=$5 path=$6 body=$7
+    local request_id="2ff69ead-2376-4b46-bfc3-5ad3039acb$suffix"
+    local actual
+    actual=$(curl --noproxy '*' -sS --max-time 10 --interface "$address" \
+        -H 'Accept: application/json' -H 'Content-Type: application/json' \
+        -H "X-Orbit-Request-Id: $request_id" -H "Idempotency-Key: $fixture" \
+        --data "$body" -o "$base/probe.json" -w '%{http_code}' "http://192.0.2.1:18431/api/v1$path")
+    [[ $actual == "$status" ]]
+    jq -e --arg code "$code" '.error.code == $code' "$base/probe.json" >/dev/null
+    php "$base/audit.php" request-activity "$base" "$request_id" "$command" "$code"
+}
 observe_host() {
     ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$base/known_hosts" \
         -o ConnectTimeout=3 -i "$base/id" orbit@192.0.2.1 \
@@ -69,8 +81,12 @@ case "$phase" in
         printf '%s\n' retained_incompatible_and_stopped live_healthy_and_no_owned_preparation >&3
         ;;
     request)
-        status=$(api "/api/v1/gateway/releases/${old:0:12}/rollback" -X POST -H 'Content-Type: application/json' \
-            -H "Idempotency-Key: $fixture" --data '{}' -o "$base/accepted.json" -w '%{http_code}')
+        mcp=$(jq -nc --arg release "${live:0:12}" '{
+            jsonrpc:"2.0",id:1,method:"tools/call",
+            params:{name:"gateway-release-rollback",arguments:{release:$release}}}')
+        api /mcp -X POST -H 'Accept: application/json, text/event-stream' -H 'Content-Type: application/json'             -H 'X-Orbit-Request-Id: 2ff69ead-2376-4b46-bfc3-5ad3039acb01' --data "$mcp" >"$base/mcp.json"
+        jq -e '.result.content[0].text | fromjson | .error.code == "gateway.release_already_current"' "$base/mcp.json" >/dev/null
+        status=$(api "/api/v1/gateway/releases/${old:0:12}/rollback" -X POST -H 'Content-Type: application/json'             -H 'X-Orbit-Request-Id: 2ff69ead-2376-4b46-bfc3-5ad3039acb02'             -H "Idempotency-Key: $fixture" --data '{}' -o "$base/accepted.json" -w '%{http_code}')
         [[ $status == 202 ]]
         jq -er --arg old "$old" '.data | select(.trigger == "rollback" and .sha == $old and .force == true) |
             .id | select(type == "number" and . > 0)' "$base/accepted.json" >"$base/record"
@@ -128,6 +144,23 @@ case "$phase" in
                     then .status == "skipped"
                     else .name == "Build the release" or .status != "failed" end))' "$base/native-history.json" >/dev/null
         fi
+        rollback="/gateway/releases/${live:0:12}/rollback"
+        probe 03 127.0.0.5 403 peer.identity_unknown gateway:release:rollback "$rollback" '{}'
+        probe 04 127.0.0.2 403 peer.identity_unknown gateway:release:rollback "$rollback" '{}'
+        probe 05 127.0.0.3 403 node_access.required gateway:release:rollback "$rollback" '{}'
+        probe 06 192.0.2.1 422 validation.failed gateway:release:rollback "$rollback" '{"unexpected":true}'
+        probe 07 192.0.2.1 422 gateway.release_already_current gateway:release:rollback "$rollback" '{}'
+        probe 08 192.0.2.1 422 gateway.release_already_current gateway:release:rollback "$rollback" '{}'
+        if [[ $owner == rust ]]; then
+            listener_pid=$(<"$base/listener-pid")
+            [[ $listener_pid =~ ^[1-9][0-9]*$ ]]
+            kill "$listener_pid"
+            timeout 10 bash -c 'while kill -0 "$1" 2>/dev/null; do sleep .1; done' _ "$listener_pid"
+            probe 09 192.0.2.1 503 gateway.gateway_unavailable gateway:release:rollback "$rollback" '{}'
+            ORBIT_RUST_FAMILIES= php artisan config:cache >/dev/null
+            probe 10 192.0.2.1 422 gateway.release_already_current gateway:release:rollback "$rollback" '{}'
+        fi
+        printf '%s\n' public_refusals_validation_and_repeats_checked >&3
         printf '%s\n' prior_live_sha_and_units_unchanged retained_old_still_stopped no_preparation_or_switch \
             no_activation_publication_migration_token_or_fleet_enqueue >&3
         ;;

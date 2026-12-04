@@ -1,6 +1,9 @@
 <?php
+
 declare(strict_types=1);
 
+use App\Domain\WireGuard\VpnSettings;
+use App\Jobs\Operations\ReconcileSwampOperations;
 use App\Models\Node;
 use Illuminate\Contracts\Console\Kernel;
 
@@ -8,7 +11,7 @@ require 'vendor/autoload.php';
 $app = require 'bootstrap/app.php';
 $app->make(Kernel::class)->bootstrap();
 if ($argv[1] === 'reconcile') {
-    $app->call([new App\Jobs\Operations\ReconcileSwampOperations(), 'handle']);
+    $app->call([new ReconcileSwampOperations, 'handle']);
     exit;
 }
 if ($argv[1] === 'compare-agent-verifier') {
@@ -24,12 +27,15 @@ $target = $create('target', '127.0.0.3');
 foreach (['gateway', 'vpn', 'swamp'] as $role) {
     $worker->roles()->create(['role' => $role, 'status' => 'active']);
 }
-$update = trim(file_get_contents($argv[2].'/proof')) === 'update';
+$proof = trim(file_get_contents($argv[2].'/proof'));
+if ($proof === 'ssh_access_converge') {
+    $create('inactive-fixture', '127.0.0.8')->forceFill(['status' => 'provisioning'])->saveQuietly();
+}
+$update = $proof === 'update';
 if ($update) {
     $worker->roles()->create(['role' => 'app-dev', 'status' => 'active']);
     $worker->forceFill(['settings' => ['apps' => ['path' => '/mnt/previous-apps'], 'instance_host' => true]])->saveQuietly();
 }
-$proof = trim(file_get_contents($argv[2].'/proof'));
 $pin = explode(' ', trim(file_get_contents($argv[2].($update || in_array($proof, ['remove', 'ssh_access_converge', 'agent_rekey', 'converge'], true) ? '/host.pub' : '/worker-host.pub'))));
 $worker->forceFill([
     'ssh_host_key_type' => $pin[0],
@@ -44,7 +50,7 @@ if ($proof === 'remove') {
 
 if ($proof === 'add') {
     $target->deleteQuietly();
-    app(App\Domain\WireGuard\VpnSettings::class)->configure('127.0.0.0/24');
+    app(VpnSettings::class)->configure('127.0.0.0/24');
 }
 
 if ($proof === 'base_inventory') {

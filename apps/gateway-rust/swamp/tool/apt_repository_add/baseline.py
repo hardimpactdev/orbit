@@ -7,6 +7,8 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import ssl
+import sqlite3
 import uuid
 from pathlib import Path
 
@@ -46,10 +48,50 @@ def request(base, path, expected, method="GET", body=None, key=None):
         return json.load(response)["data"]
 
 
+def reverb_records(fixture, operation_id, command):
+    with sqlite3.connect(fixture / "gateway.sqlite") as db:
+        rows = db.execute(
+            "select id,request_id,status,properties,target_node_id,subject_id from activity_log where command=? order by id",
+            (command,),
+        ).fetchall()
+    require(len(rows) == 3 and len({row[1] for row in rows}) == 3, "Expected one Activity per request")
+    require(all(row[2] == "succeeded" and json.loads(row[3]) == {"input": []} and row[4:] == (None, None)
+                for row in rows), "Tool Activity differs from its stock projection")
+    activities = {row[0]: (i, row[1]) for i, row in enumerate(rows)}
+    feed = fixture / "reverb.jsonl"
+    for _ in range(100):
+        records = [json.loads(line) for line in feed.read_text().splitlines()] if feed.exists() else []
+        operation_events = [record for record in records if record["type"].startswith("operation.")
+                            and record["id"] == operation_id]
+        activity_events = [record for record in records if record["type"].startswith("activity.")
+                           and record["id"] in activities]
+        if len(activity_events) >= 6 and any(record["data"]["status"] == "succeeded" for record in operation_events):
+            break
+        time.sleep(0.1)
+    require(len(activity_events) == 6, "Expected two Reverb Activity events per request")
+    require(operation_events and operation_events[0]["type"] == "operation.created"
+            and operation_events[-1]["data"]["status"] == "succeeded", "Missing Operation snapshots")
+    for record in activity_events:
+        data = record["data"]
+        logical_id, request_id = activities[record["id"]]
+        require(data["request_id"] == request_id, "Reverb Activity request ID differs from the store")
+        data["id"] = record["id"] = logical_id
+        data["request_id"] = str(logical_id)
+        data["duration_ms"] = data["duration_ms"] is not None
+        del data["occurred_at"]
+    for record in operation_events:
+        record["data"]["id"] = record["id"] = 0
+    for record in operation_events + activity_events:
+        require(bool(record.pop("at")), "Missing Reverb event timestamp")
+    return {"operation": operation_events, "activity": activity_events}
+
+
 def run(fixture, case, owner):
     config = json.loads((fixture / "config.json").read_text())
     require(config["owner"] == owner, "Fixture owner mismatch")
     require(config["case"] == case, "Fixture case mismatch")
+    reverb = (fixture / "reverb-pair").is_file()
+    execution_owner = "rust" if reverb else owner
     oversized = config.get("oversized_plan", False)
     interruption = config.get("release_scenario")
     terminal = "failed" if oversized or interruption else "succeeded"
@@ -135,8 +177,31 @@ def run(fixture, case, owner):
     replay = api(path, 202, method, body, key)
     require(replay["id"] == identifier and replay["kind"] == case,
             "Keyed replay selected a different Operation")
+    if case == "tool.apt_repository_remove":
+        # The public Gateway tool dispatches the same DELETE with the same retry key.
+        body = json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "tool-apt-repository-remove", "arguments": {
+                "repository": int(config["repository_id"]), "Idempotency-Key": key,
+            }},
+        }).encode()
+        call = urllib.request.Request("https://127.0.0.2/mcp", method="POST", data=body, headers={
+            "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+        })
+        tls = ssl.create_default_context(cafile=str(fixture / "cert.pem"))
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=tls))
+        with opener.open(call, timeout=12) as response:
+            tool = json.load(response)["result"]
+        require(not tool.get("isError"), "MCP repository removal replay failed")
+        operation_data = json.loads(tool["content"][0]["text"])["operation"]
+        require(operation_data["id"] == identifier, "MCP replay selected a different Operation")
+        if owner == "rust":
+            trace = (fixture / "rust-ingress.log").read_text().splitlines()
+            replies = [json.loads(line.split(" ", 1)[1]) for line in trace if line.startswith("family-ingress ")]
+            require(sum(row[:2] == ["DELETE", "/api/v1/" + path] and row[-1] == 202 for row in replies) == 3,
+                    "Expected the original and both replays at the Rust ingress")
     after = adapter(fixture, "observe")
-    require(after["operation_owner"] == ("php" if oversized else owner), "The requested worker did not own the Operation")
+    require(after["operation_owner"] == ("php" if oversized else execution_owner), "The requested worker did not own the Operation")
     require(after["neighbors_digest"] == before["neighbors_digest"], "Neighbor resources changed")
     result = operation["result"]
     if oversized:
@@ -209,10 +274,12 @@ def run(fixture, case, owner):
         require(result["repository"] == config["name"] and result["error_code"] is None,
                 "Unexpected repository projection")
     wire = json.loads(subprocess.check_output(
-        [sys.executable, str(fixture / "check-wire.py"), "tool.remove-oversized" if oversized else interruption or case, owner, str(identifier), str(fixture / "wire.log")],
+        [sys.executable, str(fixture / "check-wire.py"), "tool.remove-oversized" if oversized else interruption or case, execution_owner, str(identifier), str(fixture / "wire.log")],
         timeout=5,
     ))
-    return {"case": case, "owner": owner, "http": 202, "terminal": terminal, "wire": wire,
+    broadcasts = reverb_records(fixture, identifier, "tool:apt-repository-remove") if reverb else None
+    return {"case": case, "owner": owner, "http": 202, "terminal": terminal,
+            **({"broadcasts": broadcasts} if reverb else {}), "wire": wire,
             **({"scenario": "oversized-plan", "public_error": operation["error_code"],
                 **({"executor_error": "apt.plan_too_large"} if owner == "rust" else {})} if oversized else {}),
             **({"scenario": interruption, "hold_verified": True, "tree_retained": retained,
@@ -276,6 +343,7 @@ def main():
         require(len(legs) == 2, "Both Gateway legs must pass")
         php, rust = legs["php"], legs["rust"]
         require(php.pop("result") == rust.pop("result"), "The public results differed")
+        require(php.get("broadcasts") == rust.get("broadcasts"), "Reverb events differed")
         if selected:
             require(php["manager_status"] == rust["manager_status"], "The Tool Manager states differed")
         print(json.dumps({"case": case, "paired": True, "php": php, "rust": rust}, separators=(",", ":")))

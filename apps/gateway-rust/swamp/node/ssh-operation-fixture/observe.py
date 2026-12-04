@@ -12,12 +12,14 @@ import time
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 base = Path(sys.argv[1])
 owner = sys.argv[2]
 proof = (base / "proof").read_text().strip()
 inventory = proof == "base_inventory"
+reverb = not inventory and (base / "subscribed").exists()
+worker_owned = owner == "rust" or reverb
 node = 17 if inventory else 1
 kind = "node." + proof
 operation_path = f"nodes/{node}/" + ("base-inventory" if inventory else "ssh-access/converge")
@@ -29,13 +31,37 @@ def api(path, method="GET", status=200, key=None):
         headers = {"Accept": "application/json"}
         if key:
             headers["Idempotency-Key"] = key
-        conn.request(method, "/api/v1/" + path, headers=headers)
+        body = None
+        if not inventory and path == operation_path and method == "POST":
+            headers["Content-Type"] = "application/json"
+            body = "{}"
+        conn.request(method, "/api/v1/" + path, body=body, headers=headers)
         response = conn.getresponse()
         payload = json.load(response)
     assert response.status == status and payload["meta"]["request_id"], (
         response.status, payload.get("error", {}).get("code")
     )
     return payload["data"]
+
+
+def replay_over_mcp(key, operation_id):
+    body = json.dumps({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {
+            "name": "node-ssh-access-converge",
+            "arguments": {"node": node, "Idempotency-Key": key},
+        },
+    })
+    with closing(http.client.HTTPSConnection("127.0.0.2", 18443, context=tls, timeout=10)) as conn:
+        conn.request("POST", "/mcp", body=body, headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        })
+        response = conn.getresponse()
+        assert response.status == 200, response.status
+        reply = json.load(response)["result"]
+    assert not reply.get("isError", False)
+    assert json.loads(reply["content"][0]["text"])["operation"]["id"] == operation_id
 
 
 def ingest_fact():
@@ -67,6 +93,37 @@ def database():
     return closing(connection)
 
 
+def verify_routing_switch(mode):
+    identity = str(uuid4())
+    switchback = mode == "switchback"
+    headers = {
+        "Accept": "application/json", "Content-Type": "application/json",
+        "X-Orbit-Request-Id": identity, "Idempotency-Key": "ssh-pair-initial",
+    }
+    with closing(http.client.HTTPConnection("127.0.0.2", 18431, timeout=10)) as conn:
+        conn.request("POST", "/api/v1/" + operation_path, body="{}", headers=headers)
+        response = conn.getresponse()
+        payload = json.load(response)
+    with database() as db:
+        operation, = db.execute("select id, status from operations where kind=?", (kind,)).fetchall()
+        activity, = db.execute("select status, error_code from activity_log where request_id=?", (identity,)).fetchall()
+    assert operation["status"] == "succeeded"
+    if switchback:
+        assert response.status == 202 and payload["data"]["id"] == operation["id"]
+        assert tuple(activity) == ("succeeded", None)
+    else:
+        assert response.status == 503 and payload["error"]["code"] == "node.gateway_unavailable"
+        assert tuple(activity) == ("failed", "node.gateway_unavailable")
+    verdict_path = base / "observation.json"
+    verdict = json.loads(verdict_path.read_text())
+    verdict[mode] = True
+    verdict_path.write_text(json.dumps(verdict))
+
+
+if len(sys.argv) > 3:
+    verify_routing_switch(sys.argv[3])
+    sys.exit(0)
+
 if inventory:
     fact_time = ingest_fact()
 else:
@@ -90,6 +147,12 @@ assert result["status"] == "succeeded", (result["status"], result["error_code"])
 assert api(operation_path, "POST", 202, "ssh-pair-initial")["id"] == op_id
 if not inventory:
     assert api(operation_path, "POST", 202, "ssh-pair-reuse")["id"] == op_id
+    replay_over_mcp("ssh-pair-initial", op_id)
+    if owner == "rust":
+        ingress = (base / "rust-ingress.log").read_text().splitlines()
+        accepted = [json.loads(line.split(" ", 1)[1]) for line in ingress if line.startswith("family-ingress ")]
+        assert sum(row[:2] == ["POST", "/api/v1/" + operation_path] and row[-1] == 202
+                   for row in accepted) == 4
 
 with database() as db:
     row, = db.execute("select * from operations where kind=?", (kind,)).fetchall()
@@ -158,8 +221,8 @@ else:
         before[0].st_mode, before[0].st_uid, before[0].st_gid
     )
     assert stat.S_IMODE(metadata.st_mode) == 0o600 and metadata.st_nlink == 1
-    assert logins >= (2 if owner == "stock-php" else 1)
-    if owner == "rust":
+    assert logins >= (1 if worker_owned else 2)
+    if worker_owned:
         assert logins == 1
     # Force a second independent pinned connection. The OpenSSH log confirms
     # the prior operation login authenticated against the managed file itself.
@@ -176,7 +239,7 @@ else:
 events = [json.loads(line) for line in (base / "wire.log").read_text().splitlines() if line.startswith("{")]
 orders = [event for event in events if event["sid"] == 3]
 receipts = [event for event in events if event["sid"] == 2]
-if owner == "rust":
+if worker_owned:
     assert run_id == f"engine-{op_id}" and state["engine"]["owner"] == "rust"
     assert "swamp_start" not in state
     if not inventory:
@@ -209,8 +272,81 @@ else:
     for name in native_steps:
         assert any(step["name"] == name and step["status"] == "succeeded" for step in job["steps"])
 
-if inventory or owner == "stock-php":
+if inventory or not worker_owned:
     assert orders == receipts == []
+if reverb:
+    broadcast_path = base / "reverb.jsonl"
+    with database() as db:
+        activities = db.execute(
+            "select id, request_id, status from activity_log where command=? order by id",
+            ("node:ssh-access:converge",),
+        ).fetchall()
+    assert len(activities) == 4 and len({row["request_id"] for row in activities}) == 4
+    activity_index = {row["id"]: index for index, row in enumerate(activities)}
+    assert all(row["status"] == "succeeded" for row in activities)
+    for _ in range(100):
+        records = [json.loads(line) for line in broadcast_path.read_text().splitlines()] if broadcast_path.exists() else []
+        operation_events = [record for record in records if record["type"].startswith("operation.")
+                            and record["data"]["kind"] == kind]
+        activity_events = [record for record in records if record["type"].startswith("activity.")
+                           and record["data"]["command"] == "node:ssh-access:converge"]
+        if len(activity_events) >= 8 and any(record["data"]["status"] == "succeeded" for record in operation_events):
+            break
+        time.sleep(0.1)
+    assert len(activity_events) == 8
+    for row in activities:
+        assert [(record["type"], record["data"]["status"]) for record in activity_events
+                if record["id"] == row["id"]] == [
+                    ("activity.created", "running"), ("activity.updated", "succeeded")
+                ]
+    assert operation_events[0]["type"] == "operation.created"
+    assert operation_events[-1]["data"]["status"] == "succeeded"
+
+    def public_projection(record):
+        data = dict(record["data"])
+        if record["type"].startswith("activity."):
+            id = activity_index[data["id"]]
+            assert data["request_id"] == activities[id]["request_id"]
+            data["request_id"] = str(id)
+            data["duration_ms"] = data["duration_ms"] is not None
+            del data["occurred_at"]
+        else:
+            assert data["id"] == op_id
+            id = 0
+        data["id"] = id
+        assert record["at"] and record["id"] == record["data"]["id"]
+        return {"type": record["type"], "id": id, "data": data}
+
+    observations["reverb_activity"] = [public_projection(record) for record in activity_events]
+    observations["reverb_operation"] = [public_projection(record) for record in operation_events]
+
+if reverb:
+    refusals = [
+        ("127.0.0.7", "{}", 403, "peer.identity_unknown"),
+        ("127.0.0.8", "{}", 403, "peer.identity_unknown"),
+        ("127.0.0.3", "{}", 403, "node_access.required"),
+        ("127.0.0.1", '{"unexpected":true}', 422, "validation.failed"),
+    ]
+    for peer, body, status, code in refusals:
+        identity = str(uuid4())
+        with closing(http.client.HTTPConnection(
+            "127.0.0.2", 18431, source_address=(peer, 0), timeout=10,
+        )) as conn:
+            conn.request("POST", "/api/v1/" + operation_path, body=body, headers={
+                "Accept": "application/json", "Content-Type": "application/json",
+                "X-Orbit-Request-Id": identity,
+            })
+            response = conn.getresponse()
+            assert response.status == status and json.load(response)["error"]["code"] == code
+        with database() as db:
+            row, = db.execute(
+                "select command, status, error_code from activity_log where request_id=?",
+                (identity,),
+            ).fetchall()
+            assert tuple(row) == ("node:ssh-access:converge", "failed", code)
+            assert db.execute("select count(*) from operations").fetchone()[0] == 1
+    observations["public_refusals"] = [code for _, _, _, code in refusals]
+
 print(json.dumps({
     "owner": owner, "status": "succeeded", "http_status": 202, "native_run_id": run_id,
     "native_steps": native_steps, "native_job": native_job, "replay_same_operation": True,

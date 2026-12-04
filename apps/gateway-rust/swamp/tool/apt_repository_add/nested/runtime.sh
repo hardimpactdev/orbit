@@ -101,12 +101,28 @@ export ORBIT_AGENT_DELIVERY="$base/agent-manifest.json"
 php "$base/bus.php" configuration "$base" >"$base/bus-configuration.log" 2>&1
 "$base/nats" -c "$base/nats.conf" >"$base/nats.log" 2>&1 &
 timeout 10 bash -c 'until (exec 3<>/dev/tcp/127.0.0.1/14222) 2>/dev/null; do sleep .1; done'
-if [[ $owner == rust ]]; then
+if [[ -f $base/reverb-pair ]]; then
+    export PROOF_CASE=tool.apt_repository_remove
+    php "$base/fixture.php" seed-reverb "$PROOF_CASE" >"$base/reverb.env"
+    set -a
+    source "$base/reverb.env"
+    set +a
+    fixture=$base bundle=$base
+    source "$base/start-reverb.sh"
+    printf 'APP_KEY=%s\n' "$APP_KEY" > .env
+    export ORBIT_RUST_DIRECT_BROADCAST=1 ORBIT_RUST_BROADCAST_PROJECTOR="$base/projector.php"
+    export ORBIT_RUST_BROADCAST_PHP
+    ORBIT_RUST_BROADCAST_PHP=$(command -v php)
+fi
+if [[ $owner == rust || -f $base/reverb-pair ]]; then
     export ORBIT_RUST_ENGINE_SOCKET="$base/private/engine.sock"
+    export ORBIT_RUST_RECEIPT_PLANS="$(cat "$base/case")"
+    if [[ $ORBIT_RUST_RECEIPT_PLANS == cluster.router_set ]]; then
+        export ORBIT_RUST_CADDY_PROVIDER="$base/projector.php" ORBIT_RUST_CADDY_PHP="$(command -v php)"
+    fi
     "$base/worker" engine:worker >"$base/rust.log" 2>&1 &
     timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
     curl --noproxy '*' -fsS -H 'Accept: application/json' --unix-socket "$ORBIT_RUST_ENGINE_SOCKET" http://127.0.0.1/engine/local-plans >"$base/plans.json"
-    export ORBIT_RUST_RECEIPT_PLANS="$(cat "$base/case")"
     case $ORBIT_RUST_RECEIPT_PLANS in
         cluster.router_set)
             python3 -c 'import json,sys; assert "cluster.router_set.r2" in json.load(open(sys.argv[1]))["plans"]' "$base/plans.json"
@@ -122,6 +138,9 @@ export CONSUMER_LOG="$base/consumer.log"
 timeout 20 bash -c 'until grep -q "consuming receipts" "$CONSUMER_LOG"; do sleep .1; done'
 sudo -n nft -f "$base/executor/bus-guard.nft" >"$base/nft.log" 2>&1 || { echo guard-failed; exit 1; }
 executor=("$base/agent" execute serve)
+if [[ -f $base/standalone-executor ]]; then
+    executor=("$base/agent" serve)
+fi
 if [[ $owner == rust && $(cat "$base/case") == tool.release ]]; then
     executor=("$base/release-executor" "$base")
 fi
@@ -134,12 +153,26 @@ fi
 php "$base/delivery.php" "$base" >"$base/wire.log" 2>&1 &
 export WIRE="$base/wire.log"
 timeout 10 bash -c 'until grep -q "^ready" "$WIRE"; do sleep .1; done'
+if [[ $owner == rust && ( $(cat "$base/case") == tool.apt_repository_remove || $(cat "$base/case") == cluster.router_set ) ]]; then
+    export ORBIT_RUST_FAMILIES="${ORBIT_RUST_RECEIPT_PLANS%%.*}" ORBIT_RUST_SOCKET="$base/private/gateway.sock"
+    env -i PATH="$PATH" HOME="$HOME" ORBIT_HOME="$ORBIT_HOME" DB_DATABASE="$DB_DATABASE" \
+        ORBIT_RUST_ENGINE_SOCKET="$ORBIT_RUST_ENGINE_SOCKET" ORBIT_RUST_DIRECT_BROADCAST="${ORBIT_RUST_DIRECT_BROADCAST:-}" \
+        ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" SPIKE_TRACE_FAMILY_INGRESS=1 \
+        "$base/worker" serve >"$base/rust-ingress.log" 2>&1 &
+    timeout 10 bash -c 'until [[ -S $ORBIT_RUST_SOCKET ]]; do sleep .1; done'
+fi
 php -S 127.0.0.2:18431 -t public public/index.php >"$base/http.log" 2>&1 &
 php artisan queue:work gateway --queue=operation-starts,operations --sleep=1 >"$base/queue.log" 2>&1 &
 for i in {1..15}; do
     if curl --noproxy '*' --cacert "$base/cert.pem" -sf -o /dev/null https://127.0.0.2:443/up; then break; fi
     sleep 1
 done
+if [[ -f $base/reverb-pair ]]; then
+    timeout 15 bash -c 'until (exec 3<>/dev/tcp/127.0.0.1/18080) 2>/dev/null; do sleep .1; done'
+    php "$base/subscribe.php" "$base" 18431 127.0.0.2 >"$base/subscriber.log" 2>&1 &
+    export TOOL_PROOF_DIR="$base"
+    timeout 15 bash -c 'until [[ -f $TOOL_PROOF_DIR/subscribed ]]; do sleep .1; done'
+fi
 if ! python3 "$base/baseline.py" leg "$(cat "$base/case")" "$base" "$owner"; then
     python3 "$base/history.py" "$base" >"$base/history.json" 2>"$base/history.log" || true
     exit 1

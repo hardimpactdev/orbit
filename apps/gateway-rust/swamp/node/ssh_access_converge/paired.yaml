@@ -44,7 +44,6 @@ jobs:
               import json
               import sys
               from pathlib import Path
-              from uuid import UUID
 
               observations = Path(sys.argv[1])
               php, rust = [
@@ -58,11 +57,12 @@ jobs:
                   assert leg["replay_same_operation"] is True
                   assert type(leg["terminal_ms"]) is int and leg["terminal_ms"] >= 0
               assert php["observations"] == rust["observations"]
-              UUID(php["native_run_id"])
-              assert php["native_steps"] == ['Log in with Swamp identity']
-              assert php["signed_orders"] == php["signed_receipts"] == 0
-              assert rust["native_steps"] == [] and rust["native_run_id"] is None
-              assert rust["signed_orders"] == rust["signed_receipts"] == 1
+              for leg in (php, rust):
+                  assert leg["native_steps"] == [] and leg["native_run_id"] is None
+                  assert leg["signed_orders"] == leg["signed_receipts"] == 1
+              assert rust["outage"] is True and rust["switchback"] is True
+              assert len(php["observations"]["reverb_activity"]) == 8
+              assert len(php["observations"]["reverb_operation"]) >= 2
               print("paired observations verified")
               PYTHON
       - name: parity

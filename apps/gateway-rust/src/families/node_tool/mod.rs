@@ -27,9 +27,14 @@ mod cluster_router_set;
 mod control_ssh;
 pub(crate) mod converge;
 mod inventory_receipt;
+mod public_ssh_access;
 pub(crate) mod remove;
+mod role_claim;
+mod role_publication;
 pub(crate) mod role_relocate;
 mod role_relocate_dns;
+pub(crate) mod role_worker;
+mod role_workflow;
 mod roles;
 mod scope;
 #[cfg(test)]
@@ -53,8 +58,32 @@ pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
 
 pub(crate) fn register(routing: &mut Routing) {
     routing.api(|route| {
-        route.post("/v1/nodes/{node}/roles", roles::add_or_converge);
-        route.delete("/v1/nodes/{node}/roles/{role}", roles::remove);
+        route.post("/v1/nodes/{node}/roles", roles::dispatch_add);
+        route.delete("/v1/nodes/{node}/roles/{role}", roles::dispatch_remove);
+        route.post(
+            "/v1/nodes/{node}/roles/{role}/relocate",
+            roles::public_relocate,
+        );
+    });
+}
+
+pub(crate) fn register_public_roles(routing: &mut Routing) {
+    routing.api(|route| {
+        route.post("/v1/nodes/{node}/roles", roles::public_add);
+        route.delete("/v1/nodes/{node}/roles/{role}", roles::public_remove);
+        route.post(
+            "/v1/nodes/{node}/roles/{role}/relocate",
+            roles::public_relocate,
+        );
+    });
+}
+
+pub(crate) fn register_public(routing: &mut Routing) {
+    routing.api(|route| {
+        route.post(
+            "/v1/nodes/{node}/ssh-access/converge",
+            public_ssh_access::start,
+        );
     });
 }
 

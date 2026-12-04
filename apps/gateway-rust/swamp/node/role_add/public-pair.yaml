@@ -1,0 +1,50 @@
+id: 6d4e7c90-2b38-4b72-9a14-5f3b8c0e4a11
+name: phase1-public-passthrough-pair
+version: 1
+description: Paired PHP vs Rust public pass-through proof over HTTP, MCP and Reverb with cleanup verification.
+inputs:
+  type: object
+  properties:
+    runner: {type: string, pattern: '^/home/orbit/phase1-proof[.][a-zA-Z0-9]{8}/bundle/public-fixture[.]sh$'}
+    suite: {type: string, pattern: '^[a-z0-9_]+$'}
+  required: [runner, suite]
+  additionalProperties: false
+jobs:
+  - name: pair
+    steps:
+      - name: exchange
+        task:
+          <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+          behaviorName: phase1-public-pair-exchange
+          inputs:
+            timeout: 300000
+            env: &env
+              RUNNER: '${{ inputs.runner }}'
+              SUITE: '${{ inputs.suite }}'
+            run: '"$RUNNER" pair "$SUITE"'
+      - name: parity
+        dependsOn: [{step: exchange, condition: &ok {type: succeeded}}]
+        task:
+          type: assert
+          expr: >-
+            steps.exchange.outputs.stdout.contains('"paired":true') &&
+            steps.exchange.outputs.stdout.contains('"reverb_parity":true')
+          message: PHP and Rust legs matched on HTTP, MCP, Activity, Reverb, outage and switchback.
+          severity: high
+  - name: cleanup
+    dependsOn: [{job: pair, condition: {type: always}}]
+    steps:
+      - name: retire
+        task:
+          <<: *command
+          behaviorName: phase1-public-pair-retire
+          inputs:
+            env: *env
+            run: '"$RUNNER" cleanup "$SUITE"'
+      - name: retired
+        dependsOn: [{step: retire, condition: *ok}]
+        task:
+          type: assert
+          expr: 'steps.retire.outputs.stdout.contains(''"leftovers":0'')'
+          message: Assert zero leftover fixture resources after proof cleanup.
+          severity: high

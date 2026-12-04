@@ -17,3 +17,15 @@ python3 "$proof_job/harness/run-leg.py" "$proof_job" rust run
 ```
 
 Keep the two run IDs, assertions, source and binary pins, and redacted step observations. The Gateway observation counts successful signed order broadcasts, Valkey pushes and waiter pop attempts. The source binds one signer call to each broadcast and one waiter invocation to each round trip. The authenticated listener and matched journal establish relay participation. Compare host state from the target's service invocation IDs, network and firewall state, and the executor configuration file metadata.
+
+
+## Public HTTP and MCP pair
+
+The public pair creates disposable network and mount namespaces on the nested Gateway. It pins the published executor from the original proof and runs the binary with only the proof family enabled. A fixture client authenticates as the target agent, passes each Reverb order to the binary through its stock relay, and returns the signed-order receipt lines to Reverb. The ordinary Gateway Agent View listener records the result and wakes the waiting request in Valkey. The fixture runs the ordinary Gateway through HTTP and MCP and compares its private Orbit subscriber frames across PHP and Rust.
+
+From the checkout root, provide the published executor binary from the provisioning guide and the pinned NATS server. The launcher checks the executor digest and NATS version and removes both fixtures after the pair.
+
+```bash
+SPIKE_NATS_BIN=/path/to/nats-server SPIKE_EXECUTOR_BINARY=/path/to/orbit-executor \
+  apps/gateway-rust/swamp/node/role_add/run-live.sh executor_proof live
+```

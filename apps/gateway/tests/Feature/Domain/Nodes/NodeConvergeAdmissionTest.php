@@ -127,6 +127,16 @@ function servingReleaseCheckout(string $commit): string
     return test()->servingRelease.'/orbit/apps/gateway';
 }
 
+it('admits node convergence in PHP with the node family enabled', function (): void {
+    config(['orbit.rust_families' => 'node', 'orbit.rust_socket' => '/test/node.sock']);
+    Http::fake(fn () => Http::response([], 503));
+
+    $this->postJson($this->url, ['base' => true])->assertAccepted()
+        ->assertJsonPath('data.kind', 'node.converge');
+    expect(Operation::query()->sole()->kind)->toBe('node.converge');
+    Http::assertNothingSent();
+});
+
 it('captures base from recorded state, redacts its verifier and dispatches copies before exactly one workflow', function (): void {
     $role = $this->node->roles()->create(['role' => RoleName::AppProd, 'status' => 'failed', 'error_code' => 'earlier']);
     $before = $role->refresh()->getAttributes();

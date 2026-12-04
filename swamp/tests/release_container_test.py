@@ -729,6 +729,26 @@ class ReleaseTest(unittest.TestCase):
             release.main(args)
         mocks["power"].assert_not_called()
 
+    def test_zfs_referenced_measurement_decides_the_forward_deploy_at_pool_limit(self):
+        gib = 1024**3
+        args = ["capacity", "gateway", "--live", SHA[:12]]
+        # zfs get -Hp returns one byte count and a newline. At the boundary, one byte changes admission.
+        referenced = 270000000
+        for reading in ("270000000\n", "270000001\n"):
+            with self.subTest(reading=reading):
+                stack, mocks = self.gateway_node(pool_used=4 * gib - referenced, referenced=reading)
+                with stack:
+                    if reading == "270000000\n":
+                        self.assertEqual(release.main(args)["required_bytes"]["pool"], gib + referenced)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "gateway.release_node_capacity: pool needs"):
+                            release.main(args)
+                mocks["zfs"].assert_called_once_with(
+                    "get", "-Hp", "-o", "value", "referenced",
+                    "tank/releases/containers/orbit-releases_gateway-" + SHA[:12],
+                )
+                mocks["power"].assert_not_called()
+
     def test_gateway_admission_refuses_without_a_positive_release_measurement(self):
         args = ["capacity", "gateway", "--live", SHA[:12]]
         for case, reading, root in (("missing", "-\n", "tank"), ("negative", "-1\n", "tank"), ("zero", "0\n", "tank"),

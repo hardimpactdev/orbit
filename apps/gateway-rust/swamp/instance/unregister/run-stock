@@ -101,6 +101,10 @@ orbit bash -ec '
     cmp "$src/composer.lock" "$dst/composer.lock"
     cp -a --reflink=auto "$src/vendor" "$dst/"
 ' _ "$base"
+if [[ $scenario == peer_dns* ]]; then
+    orbit mkdir -p "$base/source/apps/gateway/resources/mcp"
+    stage source/apps/gateway/resources/mcp/tools.json "$here/../../../../../apps/gateway/resources/mcp/tools.json"
+fi
 if [[ $scenario == register || $scenario == register-rust ]]; then
     tar -cf - apps/gateway/resources/mcp/tools.json | orbit tar -xf - -C "$base/source"
 fi

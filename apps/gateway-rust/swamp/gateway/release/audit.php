@@ -22,9 +22,15 @@ $app->make(Kernel::class)->bootstrap();
 $read = static fn (string $file): string => trim(file_get_contents("$base/$file"));
 $require = static function (bool $condition, string $check): void {
     if (! $condition) {
+        fwrite(STDERR, "Release proof assertion failed: {$check}\n");
         throw new RuntimeException($check);
     }
 };
+
+set_exception_handler(static function (Throwable $failure): never {
+    fwrite(STDERR, sprintf("Release audit exception %s at line %d\n", $failure::class, $failure->getLine()));
+    exit(1);
+});
 
 switch ($action) {
     case 'seed':
@@ -44,6 +50,12 @@ switch ($action) {
         ]));
         foreach (['vpn', 'gateway', 'swamp'] as $role) {
             $node->roles()->create(['role' => $role, 'status' => 'active']);
+        }
+        foreach (['inactive' => ['127.0.0.2', 'failed'], 'no-access' => ['127.0.0.3', 'active']] as $name => [$address, $status]) {
+            Node::withoutEvents(static fn () => Node::query()->create([
+                'name' => $name, 'wireguard_ip' => $address, 'public_ssh_host' => $address, 'status' => $status,
+                'platform' => 'linux', 'architecture' => 'x86_64', 'user' => 'orbit',
+            ]));
         }
         app(GatewayServingHost::class)->remember($node);
         $live = $read('live');
@@ -72,6 +84,13 @@ switch ($action) {
         break;
     case 'migrations':
         echo json_encode(DB::table('migrations')->orderBy('id')->get(), JSON_THROW_ON_ERROR);
+        break;
+    case 'request-activity':
+        [, , , $requestId, $command, $code] = $argv;
+        $activity = DB::table('activity_log')->where('request_id', $requestId)->sole();
+        $require($activity->command === $command && $activity->error_code === $code && $activity->status === 'failed',
+            'one Activity for release probe');
+        Operation::query()->sole();
         break;
     case 'inspect':
         $operation = Operation::query()->sole();
@@ -102,7 +121,41 @@ switch ($action) {
             $require(app(GatewayReleaseRunProjection::class)->workflowInput($operation)['execution_secrets'] === [], 'stock has no GitHub token input');
             $require(is_string($native) && preg_match('/^[a-f0-9-]{36}$/D', $native) === 1 && $steps->isEmpty(), 'stock Swamp owner');
         }
-        $evidence = json_encode(['operation_id' => $id, 'release_record_id' => $record, 'product_run_id' => $native], JSON_THROW_ON_ERROR);
+        $activityQuery = DB::table('activity_log')->where('command', 'gateway:release:rollback');
+        // MCP assigns a fresh request ID to its internal API call.
+        $activities = (clone $activityQuery)->whereNotNull('caller_node_id')->orderBy('id')->get();
+        $require($activities->count() === 2
+            && $activities[0]->error_code === 'gateway.release_already_current' && $activities[0]->status === 'failed'
+            && $activities[1]->request_id === '2ff69ead-2376-4b46-bfc3-5ad3039acb02' && $activities[1]->status === 'succeeded',
+            'one Activity per HTTP and MCP request');
+        $terminal = $activityQuery->whereNull('caller_node_id')->sole();
+        $require($terminal->error_code === 'gateway.release_recovery_incompatible'
+            && (json_decode((string) $terminal->properties, true, flags: JSON_THROW_ON_ERROR)['sha'] ?? null) === $read('old'),
+            'release recorder has one terminal Activity');
+        $audit = ['operation_id' => $id, 'release_record_id' => $record, 'product_run_id' => $native];
+        $eventsFile = "$base/reverb-proof/reverb.jsonl";
+        if (is_dir(dirname($eventsFile))) {
+            $events = array_map(static fn (string $line): array => json_decode($line, true, flags: JSON_THROW_ON_ERROR), file($eventsFile, FILE_IGNORE_NEW_LINES) ?: []);
+            $frames = [];
+            foreach ($activities as $activity) {
+                $pair = array_values(array_filter($events, static fn (array $event): bool => in_array($event['type'], ['activity.created', 'activity.updated'], true)
+                    && (int) $event['id'] === (int) $activity->id));
+                $require(array_column($pair, 'type') === ['activity.created', 'activity.updated'], 'paired Activity frames');
+                foreach ($pair as $frame) {
+                    $payload = $frame['data'];
+                    unset($payload['id'], $payload['occurred_at'], $payload['request_id'], $payload['duration_ms']);
+                    $frames[] = ['type' => $frame['type'], 'data' => $payload];
+                }
+            }
+            $nodeEvents = array_values(array_filter($events, static fn (array $event): bool => $event['type'] === 'node.updated'
+                && (int) $event['id'] === 1));
+            $require(count($nodeEvents) >= 2, 'Gateway Node updates bracket the release');
+            $updates = array_column(array_column($nodeEvents, 'data'), 'updating');
+            $require(($updates[0]['kind'] ?? null) === 'gateway_release'
+                && ($updates[0]['release'] ?? null) === $record && end($updates) === null, 'Gateway Node release update state');
+            $audit['reverb_activity'] = $frames;
+        }
+        $evidence = json_encode($audit, JSON_THROW_ON_ERROR);
         $require(file_put_contents("$base/audit.json", $evidence) === strlen($evidence), 'proof audit write');
         break;
     default:

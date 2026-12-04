@@ -52,8 +52,7 @@ final readonly class ExecutorProofOperation
         }
 
         try {
-            $this->send($operation, ExecutorOrderSigner::fromConfig());
-            $result = $this->wait($operation);
+            $result = $this->observe($operation);
         } catch (Throwable $exception) {
             $this->abort($operation);
             report($exception);
@@ -64,6 +63,14 @@ final readonly class ExecutorProofOperation
         $this->finish($operation, $result);
 
         return $operation;
+    }
+
+    /** Round-trip the signed order for an already admitted Operation. */
+    public function observe(Operation $operation): ExecutorWaitResult
+    {
+        $this->send($operation, ExecutorOrderSigner::fromConfig());
+
+        return $this->wait($operation);
     }
 
     /**
@@ -121,7 +128,7 @@ final readonly class ExecutorProofOperation
 
     private function rust(Operation $operation): ?RustExecutorProof
     {
-        if (($operation->state['executor_proof_owner'] ?? null) !== 'rust') {
+        if (($operation->state['executor_proof_owner'] ?? null) !== 'rust' || ($operation->state['executor_proof_public'] ?? false) === true) {
             return null;
         }
 

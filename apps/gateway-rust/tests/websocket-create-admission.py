@@ -2,48 +2,14 @@
 """Exercise the keyless HTTP listener and credential worker with a migrated Gateway store."""
 import argparse
 import json
-import subprocess
-import uuid
 from pathlib import Path
 
-from credential_gateway import credential_gateway, php
-
-
-def exchange(socket_path, method, path, body, peer="10.232.0.2", key=None):
-    request_id = str(uuid.uuid4())
-    command = [
-        "curl", "--silent", "--show-error", "--max-time", "12", "--noproxy", "*",
-        "--unix-socket", str(socket_path), "--request", method,
-        "--header", "Content-Type: application/json",
-        "--header", f"X-Orbit-Request-Id: {request_id}",
-        "--data-binary", "@-", "--write-out", "\n%{http_code}", f"http://127.0.0.1{path}",
-    ]
-    if peer:
-        command.extend(["--header", f"X-Orbit-Ingress-Peer: {peer}"])
-    if key:
-        command.extend(["--header", f"Idempotency-Key: {key}"])
-    output = subprocess.run(command, input=json.dumps(body), capture_output=True,
-                            check=True, text=True, timeout=14).stdout
-    content, status = output.rsplit("\n", 1)
-    try:
-        reply = json.loads(content)
-    except ValueError:
-        raise AssertionError(f"Non-JSON reply from {path}: HTTP {status}") from None
-    return int(status), reply, request_id
+from gateway_admission_fixture import exchange, gateway_fixture, php
 
 
 def verify(binary, nats):
-    with credential_gateway(binary, nats) as (db, keyed, listener_socket, worker):
-        db.executescript("""
-            insert into nodes (id,name,public_ssh_host,wireguard_ip,status) values
-              (1,'gateway','10.232.0.1','10.232.0.1','active'),
-              (2,'peer','10.232.0.2','10.232.0.2','active'),
-              (3,'denied','10.232.0.3','10.232.0.3','active'),
-              (4,'inactive','10.232.0.4','10.232.0.4','provisioning'),
-              (5,'other-peer','10.232.0.5','10.232.0.5','active');
-            insert into node_roles (node_id,role,status) values (1,'gateway','active');
-            insert into node_access (consumer_node_id,serving_node_id) values (2,1), (5,1);
-        """)
+    with gateway_fixture(binary, nats) as (db, root, worker, keyed):
+        listener_socket = root / "http.sock"
 
         def create(body, **options):
             status, reply, request_id = exchange(listener_socket, "POST", "/api/v1/websocket-apps",

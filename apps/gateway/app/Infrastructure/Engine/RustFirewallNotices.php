@@ -6,9 +6,11 @@ namespace App\Infrastructure\Engine;
 
 use App\Data\DatabaseConnections\DatabaseConnectionData;
 use App\Data\Nodes\NodeData;
+use App\Data\Nodes\NodeUpdatingData;
 use App\Domain\Broadcasting\RecordBroadcast;
 use App\Domain\Broadcasting\RecordEventBroadcaster;
 use App\Domain\Broadcasting\RecordEventType;
+use App\Domain\Nodes\NodeUpdateKind;
 use App\Domain\Operations\OperationBroadcaster;
 use App\Models\DatabaseConnection;
 use App\Models\Node;
@@ -55,21 +57,10 @@ final readonly class RustFirewallNotices
             $notice = DatabaseConnectionData::fromModel($connection)->toArray();
         }
         if ($type === RecordEventType::NodeUpdated) {
-            $node = Node::query()->find($id);
-            if ($node === null) {
+            $notice = self::nodeSnapshot($id, $notice);
+            if ($notice === null) {
                 return;
             }
-            // Restore the committed role state even if another role writer has since changed the Node.
-            $node->primary_agent = (bool) $notice['primary_agent'];
-            $roles = [];
-            $assignments = $notice['assignments'] ?? null;
-            if (is_array($assignments)) {
-                foreach ($assignments as $assignment) {
-                    $roles[] = (new NodeRole)->newFromBuilder([...ValidatedData::object($assignment), 'node_id' => $id]);
-                }
-            }
-            $node->setRelation('roles', new Collection($roles));
-            $notice = NodeData::fromModel($node)->toArray();
         }
         $context = ['type' => $type->value, 'id' => $id];
         if ($type === RecordEventType::OperationUpdated) {
@@ -78,5 +69,36 @@ final readonly class RustFirewallNotices
         if ($fleet) {
             $this->broadcaster->deliver(new RecordBroadcast($type, $id, $notice, 'orbit', $at), $context);
         }
+    }
+
+    /** @param array<string,mixed> $notice
+     * @return array<string,mixed>|null
+     */
+    public static function nodeSnapshot(int $id, array $notice): ?array
+    {
+        $node = Node::query()->find($id);
+        if ($node === null) {
+            return null;
+        }
+        // Restore the committed role state even if another role writer has since changed the Node.
+        $node->primary_agent = (bool) $notice['primary_agent'];
+        $roles = [];
+        $assignments = $notice['assignments'] ?? null;
+        if (is_array($assignments)) {
+            foreach ($assignments as $assignment) {
+                $roles[] = (new NodeRole)->newFromBuilder([...ValidatedData::object($assignment), 'node_id' => $id]);
+            }
+        }
+        $node->setRelation('roles', new Collection($roles));
+
+        $updates = isset($notice['gateway_release'], $notice['gateway_release_since'])
+            ? [$id => new NodeUpdatingData(
+                NodeUpdateKind::GatewayRelease,
+                ValidatedData::string($notice['gateway_release_since']),
+                ValidatedData::integer($notice['gateway_release']),
+            )]
+            : null;
+
+        return NodeData::fromModel($node, $updates)->toArray();
     }
 }

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use laravel::config::broadcasting::Reverb;
 use laravel_events::broadcast::reverb::{Event, signed_query};
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
 
 static FAILURES: AtomicU64 = AtomicU64::new(0);
 
@@ -283,6 +284,8 @@ impl Row {
 #[derive(Deserialize)]
 struct Projection {
     destinations: Vec<Destination>,
+    #[serde(default)]
+    records: HashMap<i64, String>,
     nats_seed: Option<String>,
     reverb_error: bool,
 }
@@ -367,32 +370,63 @@ impl Publisher {
             &body,
             laravel::now().timestamp().as_second(),
         );
-        self.client
+        let response = self
+            .client
             .post(format!("{}{path}", self.settings.endpoint))
             .query(&query)
             .header("Content-Type", "application/json")
             .body(body)
             .send()
-            .await
-            .is_ok_and(|response| response.status().is_success())
+            .await;
+        match response {
+            Ok(response) if response.status().is_success() => true,
+            Ok(response) => {
+                tracing::warn!(
+                    status = response.status().as_u16(),
+                    "Rust Reverb rejected a record"
+                );
+                false
+            }
+            Err(error) => {
+                tracing::warn!(
+                    connect = error.is_connect(),
+                    timeout = error.is_timeout(),
+                    "Rust Reverb record transport failed"
+                );
+                false
+            }
+        }
     }
 }
 
-async fn project() -> Option<Projection> {
+async fn project(rows: &[Row]) -> Option<Projection> {
     let path = std::env::var_os("ORBIT_RUST_BROADCAST_PROJECTOR")?;
     let php = std::env::var_os("ORBIT_RUST_BROADCAST_PHP")?;
-    let output = tokio::time::timeout(
-        Duration::from_secs(2),
-        tokio::process::Command::new(php)
+    let records: Vec<_> = rows
+        .iter()
+        .filter(|row| row.event == "node.updated")
+        .filter_map(|row| {
+            let snapshot = serde_json::from_str::<serde_json::Value>(&row.snapshot).ok()?;
+            Some(serde_json::json!({"row": row.id, "snapshot": snapshot, "at": row.at}))
+        })
+        .collect();
+    let input = serde_json::to_vec(&records).ok()?;
+    let output = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut child = tokio::process::Command::new(php)
             .arg(path)
             .arg("broadcast-config")
             .env_remove("APP_KEY")
             .env_remove("APP_PREVIOUS_KEYS")
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true)
-            .output(),
-    )
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(&input).await?;
+        }
+        child.wait_with_output().await
+    })
     .await
     .ok()?
     .ok()?;
@@ -471,7 +505,7 @@ pub(crate) async fn drain() {
 }
 
 async fn deliver(rows: Vec<Row>, cooldown: &mut HashMap<Option<IpAddr>, Instant>) {
-    let Some(projection) = project().await else {
+    let Some(mut projection) = project(&rows).await else {
         failed(
             "Could not resolve Rust broadcast configuration",
             rows.len() as u64,
@@ -496,7 +530,12 @@ async fn deliver(rows: Vec<Row>, cooldown: &mut HashMap<Option<IpAddr>, Instant>
     }
     let bus = realtime(projection.nats_seed).await;
     for row in rows {
-        let Ok(Some(payload)) = row.payload() else {
+        let payload = if row.event == "node.updated" {
+            projection.records.remove(&row.id)
+        } else {
+            row.payload().ok().flatten()
+        };
+        let Some(payload) = payload else {
             failed("Could not encode Rust broadcast snapshot", 1);
             continue;
         };

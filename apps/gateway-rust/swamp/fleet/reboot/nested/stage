@@ -193,6 +193,7 @@ run_owner() (
         incus file push "$private/gateway-signing.pub" "$name/etc/orbit/executor/gateway.pub" --mode 0644
         incus exec "$name" -- systemd-run --quiet --unit=fleet-reboot-executor /usr/bin/fleet-reboot-executor execute serve
     done
+    orbit touch "$base/executors-started"
     for attempt in {1..180}; do
         if ! remote systemctl is-active --quiet "$unit"; then break; fi
         if orbit test -e "$base/cleanup-requested" && ! orbit test -e "$base/hosts-removed"; then

@@ -56,21 +56,28 @@ final class OperationRunBudgets
         if (RustInstanceAdmission::completeUnclaimed($operation) || (! isset($operation->state['swamp_run_id']) && $operation->attempts === 0)) {
             return self::AdmissionSeconds;
         }
-        $captured = $operation->input['run_budget_seconds'] ?? null;
-        if (in_array($operation->kind, self::CapturedKinds, true) && is_int($captured) && $captured > 0) {
+
+        return self::executionSeconds($operation->kind, $operation->input);
+    }
+
+    /** @param array<string,mixed> $input */
+    public static function executionSeconds(string $kind, array $input): int
+    {
+        $captured = $input['run_budget_seconds'] ?? null;
+        if (in_array($kind, self::CapturedKinds, true) && is_int($captured) && $captured > 0) {
             return $captured;
         }
-        $budget = OperationBudgetTable::SecondsByKind[$operation->kind] ?? null;
+        $budget = OperationBudgetTable::SecondsByKind[$kind] ?? null;
         if (is_int($budget)) {
             return $budget;
         }
         if (is_string($budget)) {
-            $seconds = $operation->input[$budget] ?? null;
+            $seconds = $input[$budget] ?? null;
 
-            return is_int($seconds) && $seconds > 0 ? $seconds : (OperationBudgetTable::UncapturedSeconds[$operation->kind] ?? 60);
+            return is_int($seconds) && $seconds > 0 ? $seconds : (OperationBudgetTable::UncapturedSeconds[$kind] ?? 60);
         }
 
-        return self::historySeconds($operation->kind);
+        return self::historySeconds($kind);
     }
 
     /** The longest successful run of the kind in the last 14 days x 1.5, rounded up to a minute, at least 15 minutes; 30 minutes without a success. */

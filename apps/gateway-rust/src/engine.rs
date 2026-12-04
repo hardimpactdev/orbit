@@ -277,6 +277,37 @@ async fn node_actions(node: i64) -> laravel::Result<Vec<String>> {
         })
         .unwrap_or_default())
 }
+pub(crate) async fn supports_local_plan(plan: &str) -> bool {
+    use std::{os::unix::fs::MetadataExt, time::Duration};
+
+    async fn report() -> Option<(Value, std::fs::Metadata)> {
+        let socket = std::env::var_os("ORBIT_RUST_ENGINE_SOCKET")?;
+        let store = std::fs::metadata(std::env::var_os("DB_DATABASE")?).ok()?;
+        let body = reqwest::Client::builder()
+            .unix_socket(std::path::PathBuf::from(socket))
+            .timeout(Duration::from_secs(1))
+            .build()
+            .ok()?
+            .get("http://127.0.0.1/engine/local-plans")
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .bytes()
+            .await
+            .ok()?;
+        Some((serde_json::from_slice(&body).ok()?, store))
+    }
+
+    report().await.is_some_and(|(report, store)| {
+        report["store"]["device"].as_u64() == Some(store.dev())
+            && report["store"]["inode"].as_u64() == Some(store.ino())
+            && report["plans"]
+                .as_array()
+                .is_some_and(|plans| plans.iter().any(|entry| entry == plan))
+    })
+}
 
 /// ExecutorOrderSigner's key: ORBIT_EXECUTOR_SIGNING_KEY, a base64 libsodium Ed25519 secret key (seed and public key).
 fn signing_key() -> laravel::Result<ed25519_dalek::SigningKey> {
@@ -297,9 +328,14 @@ fn signing_key() -> laravel::Result<ed25519_dalek::SigningKey> {
     Ok(key)
 }
 
+pub(crate) fn signer_fingerprint() -> laravel::Result<String> {
+    Ok(hex::encode(Sha256::digest(
+        signing_key()?.verifying_key().as_bytes(),
+    )))
+}
+
 pub(crate) fn check_signer(expected: &str) -> laravel::Result<()> {
-    let key = signing_key()?;
-    if hex::encode(Sha256::digest(key.verifying_key().as_bytes())) != expected {
+    if signer_fingerprint()? != expected {
         return Err(fail("engine.signer_mismatch"));
     }
     Ok(())

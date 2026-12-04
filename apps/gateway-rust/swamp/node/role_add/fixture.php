@@ -3,23 +3,25 @@
 declare(strict_types=1);
 
 use App\Actions\Nodes\RecordAgentClientsAction;
+use App\Domain\Broadcasting\RealtimeConnection;
 use App\Domain\Settings\SettingRepository;
 use App\Domain\Settings\SettingScope;
 use App\Domain\Settings\SettingScopeType;
+use App\Domain\WebSocket\WebSocketAppIssuer;
+use App\Domain\WebSocket\WebSocketRegistry;
 use App\Infrastructure\Engine\EngineBus;
 use App\Infrastructure\Engine\GatewayBus;
 use App\Infrastructure\Engine\NatsCredentials;
 use App\Infrastructure\Engine\RustFirewallNotices;
+use App\Infrastructure\WebSocket\WebSocketDnsTarget;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\WebSocketApp;
 use App\Models\WebSocketRuntime;
-use App\Domain\WebSocket\WebSocketAppIssuer;
-use App\Domain\WebSocket\WebSocketRegistry;
-use App\Infrastructure\WebSocket\WebSocketDnsTarget;
-use Illuminate\Support\Str;
 use Illuminate\Contracts\Console\Kernel;
+use Illuminate\Support\Facades\Broadcast;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 
 require 'vendor/autoload.php';
 $app = require 'bootstrap/app.php';
@@ -30,13 +32,55 @@ if ($action === 'seed-bus') {
     echo NatsCredentials::newSeed();
     exit;
 }
+if ($action === 'worker-seed') {
+    echo GatewayBus::gatewaySeed();
+    exit;
+}
+if ($action === 'executor-ready') {
+    try {
+        app(RealtimeConnection::class)->configureBroadcasting();
+        $connection = Broadcast::connection('reverb');
+        $users = $connection->getPusher()->getPresenceUsers('presence-node.2')->users;
+        $ids = array_map(static fn (object $user): string => $user->id, $users);
+        exit(in_array('agent.2', $ids, true) && array_any($ids, static fn (string $id): bool => str_starts_with($id, 'gateway.')) ? 0 : 1);
+    } catch (Throwable) {
+        exit(1);
+    }
+}
+if ($action === 'executor-seed') {
+    $target = Node::query()->where('name', 'target')->sole();
+    $secret = bin2hex(random_bytes(32));
+    file_put_contents(getenv('HOME').'/agent-token', $secret);
+    $target->forceFill(['ssh_host_fingerprint' => 'fixture', 'agent_secret_hash' => hash('sha256', $secret)])->saveQuietly();
+    DB::table('database_connections')->insert([
+        'slug' => 'executor-fixture-queue', 'driver' => 'redis', 'host' => '127.0.0.1', 'port' => 16379,
+    ]);
+    $pair = sodium_crypto_sign_keypair();
+    file_put_contents('/etc/orbit/executor/gateway.pub', base64_encode(sodium_crypto_sign_publickey($pair))."\n");
+    file_put_contents('/etc/orbit/executor/enabled', "proof\n");
+    file_put_contents('/etc/orbit/executor/node', $target->id."\n");
+    file_put_contents('/etc/orbit/executor/restore-threads', "16\n");
+    echo base64_encode(sodium_crypto_sign_secretkey($pair));
+
+    exit;
+}
 if ($action === 'seed-reverb') {
     $caller = Node::withoutEvents(static fn (): Node => Node::query()->create([
         'name' => 'realtime-gateway', 'wireguard_ip' => '127.0.0.4', 'status' => 'active',
         'platform' => 'linux', 'architecture' => 'x86_64',
         'public_ssh_host' => '127.0.0.4', 'user' => 'orbit',
     ]));
-    $caller->roles()->create(['role' => 'gateway', 'status' => 'active']);
+    if ($case === 'executor_proof') {
+        $caller->accessibleNodes()->attach(Node::query()->where('name', 'caller')->sole());
+    } elseif ($case === 'ssh_access_converge') {
+        $caller->accessibleNodes()->attach(Node::query()->where('name', 'worker')->sole());
+    } elseif ($case === 'gateway.release') {
+        $caller->accessibleNodes()->attach(Node::query()->where('name', 'gateway')->sole());
+    } elseif ($case === 'tool.apt_repository_remove') {
+        $caller->accessibleNodes()->attach(Node::query()->where('name', 'proof')->sole());
+    } else {
+        $caller->roles()->create(['role' => 'gateway', 'status' => 'active']);
+    }
     $caller->roles()->create(['role' => 'websocket', 'status' => 'active']);
     (new WebSocketDnsTarget)->markServing($caller->id);
     $issued = (new WebSocketAppIssuer)->issue(WebSocketApp::GatewayName);
@@ -72,7 +116,13 @@ if ($action === 'seed') {
     $caller = $makeNode('caller', '127.0.0.1');
     $node = $makeNode('target', '127.0.0.2');
     $neighbor = $makeNode('neighbor', '127.0.0.3');
+    $makeNode('inactive', '127.0.0.5')->forceFill(['status' => 'provisioning'])->saveQuietly();
     $caller->accessibleNodes()->attach($node->id);
+    if ($case === 'executor_proof') {
+        $caller->roles()->create(['role' => 'gateway', 'status' => 'active']);
+
+        exit;
+    }
     $neighbor->roles()->create(['role' => 'agent', 'status' => 'active']);
     app(RecordAgentClientsAction::class)->execute($neighbor, ['grok']);
     if ($case !== 'role_add') {

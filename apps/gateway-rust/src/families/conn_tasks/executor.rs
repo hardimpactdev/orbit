@@ -4,6 +4,7 @@ use laravel::routing::Routing;
 
 #[path = "executor_proof.rs"]
 mod executor_proof;
+pub(crate) use executor_proof::run_public_proof;
 
 use crate::firewall_notices;
 
@@ -20,5 +21,11 @@ pub(crate) fn register_private_routes(routing: &mut Routing) {
     routing.routes(|route| {
         route.post("/engine/executor-proof/start", executor_proof::start);
         route.post("/engine/executor-proof/finish", executor_proof::finish);
+    });
+}
+
+pub(crate) fn register_public_route(routing: &mut Routing) {
+    routing.api(|route| {
+        route.post("/v1/nodes/{node}/executor/proof", executor_proof::diagnose);
     });
 }

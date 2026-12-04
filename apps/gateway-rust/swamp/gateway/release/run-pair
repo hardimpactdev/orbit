@@ -69,6 +69,10 @@ run_owner() (
                 orbit grep -hE '^Gateway Release host observation failed at line [0-9]+$' "$guest/before.log" "$guest/observe.log" >&2 2>/dev/null || true
                 orbit cat "$guest/proof.json" 2>/dev/null | jq -ce 'select(type == "object") |
                     {run_id:(.id // .runId),status,failed_steps:[.jobs[]?.steps[]? | select(.status=="failed") | .name]}' >&2 || true
+                orbit grep -hEo 'paired Activity frames|Gateway Node updates bracket the release|release starts with a frozen update|[45][0-9][0-9] HTTP|[Tt]imed out|[Cc]onnection refused|[Nn]o such file'                     "$guest/observe.log" "$guest/reverb-proof/subscriber.log" "$guest/rust-gateway.log" >&2 2>/dev/null || true
+                orbit grep -hEo 'Operation identity|operation identity|retained intent|serving release record|Rust owner|signed refusal evidence|receipt plan steps|retained read receipts|one Activity per HTTP and MCP request|Release proof assertion failed: [A-Za-z ]+|Release audit exception [A-Za-z\\]+ at line [0-9]+|paired Activity frames|Gateway Node updates bracket the release|Release fixture Activity count: [0-9]+|Release fixture Activity: [{][^}]*[}]'                     "$guest/terminal.log" "$guest/seed.log" >&2 2>/dev/null || true
+                orbit grep -hEo '[A-Za-z0-9_]+[.]php|line [0-9]+|SQLSTATE\[[A-Z0-9]+\]|database is locked|no such table|no such column|does not exist|not found|Unable to [a-z]+|PHP (Fatal|Parse) error|Uncaught [A-Za-z]+' \
+                    "$guest/terminal.log" "$guest/observe.log" >&2 2>/dev/null || true
                 orbit cat "$guest/history.json" 2>/dev/null >&2
                 orbit sh -c 'for name in create before request terminal observe cleanup audit.json; do
                     path="$1/$name"
@@ -170,6 +174,25 @@ JQ
         cmp "$package/composer.lock" "/home/orbit/orbit/$package/composer.lock"
         cp -a --reflink=auto "/home/orbit/orbit/$package/vendor" "$package/"
     done' _ "$guest/source"
+    orbit mkdir -p "$guest/source/apps/gateway/resources/mcp"
+    orbit tee "$guest/source/apps/gateway/resources/mcp/tools.json" >/dev/null <"$repo/apps/gateway/resources/mcp/tools.json"
+    if [[ ${ORBIT_RELEASE_PROOF_REVERB:-0} == 1 ]]; then
+        orbit mkdir "$guest/reverb-proof"
+        for file in start-reverb.sh subscribe.php fixture.php; do
+            orbit tee "$guest/reverb-proof/$file" >/dev/null <"$here/../../node/role_add/$file"
+        done
+        orbit bash -ec '
+            src=$(readlink -f /opt/orbit/websocket)
+            dst="$1/reverb"
+            mkdir -p "$dst/bootstrap/cache"
+            for path in vendor artisan app config composer.lock routes; do
+                cp -a --reflink=auto "$src/$path" "$dst/"
+            done
+            cp "$src/bootstrap/app.php" "$dst/bootstrap/"
+            echo "<?php return [];" >"$dst/bootstrap/providers.php"
+            cp "$dst/vendor/laravel/reverb/config/reverb.php" "$dst/config/reverb.php"
+        ' _ "$guest/reverb-proof"
+    fi
     if [[ $owner == rust ]]; then
         objcopy --strip-debug "$worker" "$base/worker"
         orbit tee "$guest/worker" >/dev/null <"$base/worker"
@@ -233,5 +256,18 @@ JQ
     summary=$(jq -ce --arg code_revision "$revision" --argjson audit "$audit" '. + $audit + {code_revision:$code_revision}' <<<"$summary")
     disk
 )
-run_owner stock-php "$(git -C "$repo" rev-parse f9f06d2cb1917ed750371897a5805e0af5b797fe)"
-run_owner rust "$(git -C "$repo" rev-parse HEAD)"
+results=$(mktemp -d)
+trap 'rm -rf -- "$results"' EXIT
+mode=${ORBIT_RELEASE_PROOF_OWNER:-pair}
+if [[ $mode == pair || $mode == stock-php ]]; then
+    run_owner stock-php "$(git -C "$repo" rev-parse f9f06d2cb1917ed750371897a5805e0af5b797fe)" >"$results/stock"
+    cat "$results/stock"
+fi
+if [[ $mode == pair || $mode == rust ]]; then
+    run_owner rust "$(git -C "$repo" rev-parse HEAD)" >"$results/candidate"
+    cat "$results/candidate"
+fi
+if [[ $mode == pair && ${ORBIT_RELEASE_PROOF_REVERB:-0} == 1 ]]; then
+    jq -ne --slurpfile stock "$results/stock" --slurpfile candidate "$results/candidate" '
+        ($stock[0].reverb_activity | length) == 4 and $stock[0].reverb_activity == $candidate[0].reverb_activity' >/dev/null
+fi

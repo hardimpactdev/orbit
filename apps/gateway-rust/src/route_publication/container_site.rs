@@ -67,7 +67,7 @@ async fn vite_port(
     tx: &mut AnyTransaction<'_>,
     instance: i64,
     container: &Container,
-) -> laravel::Result<Option<i64>> {
+) -> laravel::Result<Option<u16>> {
     #[derive(laravel::db::FromRow)]
     struct Process {
         runtime_config: String,
@@ -79,52 +79,53 @@ async fn vite_port(
         .map(|row| serde_json::from_str(&row.runtime_config))
         .collect::<Result<_, _>>()
         .map_err(|_| invalid("caddy.input_invalid"))?;
-    checked_vite_port(&configs, container.vite_port, container.ssr_port)
+    configured_vite_port(&configs, container.vite_port, container.ssr_port)
 }
 
-fn checked_vite_port(
-    processes: &[Value],
+fn configured_vite_port(
+    configs: &[Value],
     allocated: Option<i64>,
     ssr: Option<i64>,
-) -> laravel::Result<Option<i64>> {
-    let mut presets = processes
+) -> laravel::Result<Option<u16>> {
+    let mut presets = configs
         .iter()
         .enumerate()
-        .filter(|(_, row)| matches!(row["preset"].as_str(), Some("vite" | "vp-dev")));
-    let Some((index, config)) = presets.next() else {
+        .filter(|(_, config)| matches!(config["preset"].as_str(), Some("vite" | "vp-dev")));
+    let Some((index, preset)) = presets.next() else {
         return Ok(None);
     };
-    let assigned = config["preset"] == "vp-dev";
-    let unavailable = || invalid("caddy.route_catalog_unavailable");
-    let port = if assigned { allocated } else { Some(5173) }.ok_or_else(unavailable)?;
+    let assigned = preset["preset"] == "vp-dev";
+    let port = if assigned { allocated } else { Some(5173) };
+    let port = port
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| {
+            *port >= 1024 && !matches!(port, 3773 | 8080) && Some(i64::from(*port)) != ssr
+        })
+        .ok_or_else(|| invalid("caddy.route_catalog_unavailable"))?;
     if presets.next().is_some()
-        || !(1024..=65535).contains(&port)
-        || [Some(8080), Some(3773), ssr].contains(&Some(port))
+        || configs
+            .iter()
+            .enumerate()
+            .any(|(i, config)| i != index && uses_port(config, port))
     {
-        return Err(unavailable());
-    }
-    let port_text = port.to_string();
-    let argument = format!("--port={port}");
-    for (other, config) in processes.iter().enumerate() {
-        if other == index {
-            continue;
-        }
-        let environment = &config["environment"];
-        let args: Vec<_> = config["command"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
-        if environment["PORT"] == port_text
-            || environment["ORBIT_DEV_SERVER_PORT"] == port_text
-            || args.contains(&argument.as_str())
-            || args.windows(2).any(|args| args == ["--port", &port_text])
-        {
-            return Err(unavailable());
-        }
+        return Err(invalid("caddy.route_catalog_unavailable"));
     }
     Ok(assigned.then_some(port))
+}
+
+fn uses_port(config: &Value, port: u16) -> bool {
+    let port = port.to_string();
+    let env = &config["environment"];
+    let args: Vec<_> = config["command"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    env["PORT"] == port
+        || env["ORBIT_DEV_SERVER_PORT"] == port
+        || args.contains(&format!("--port={port}").as_str())
+        || args.windows(2).any(|pair| pair == ["--port", &port])
 }
 
 #[cfg(test)]
@@ -135,16 +136,16 @@ mod tests {
     #[test]
     fn only_a_valid_vp_dev_preset_adds_the_vite_proxy() -> laravel::Result<()> {
         assert_eq!(
-            checked_vite_port(&[json!({"preset":"vp-dev"})], Some(5174), None)?,
+            configured_vite_port(&[json!({"preset":"vp-dev"})], Some(5174), None)?,
             Some(5174)
         );
         assert_eq!(
-            checked_vite_port(&[json!({"preset":"vite"})], None, None)?,
+            configured_vite_port(&[json!({"preset":"vite"})], None, None)?,
             None
         );
-        assert!(checked_vite_port(&[json!({"preset":"vp-dev"})], Some(8080), None).is_err());
+        assert!(configured_vite_port(&[json!({"preset":"vp-dev"})], Some(8080), None).is_err());
         assert!(
-            checked_vite_port(
+            configured_vite_port(
                 &[
                     json!({"preset":"vp-dev"}),
                     json!({"command":["npm","--port","5174"]}),

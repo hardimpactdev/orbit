@@ -54,12 +54,31 @@ cp "$base/id.pub" "$base/orbit/ssh/id_ed25519.pub"
 cp "$base/known_hosts" "$base/orbit/ssh/known_hosts"
 export ORBIT_HOME="$base/orbit" APP_ENV=local APP_DEBUG=false DB_CONNECTION=sqlite DB_DATABASE="$base/gateway.sqlite"
 export ORBIT_GATEWAY_CHECKOUT="$PWD" APP_VERSION="$(cat "$base/live")"
+export ORBIT_GATEWAY_RELEASE_CHECKOUT="$ORBIT_GATEWAY_CHECKOUT"
 export QUEUE_CONNECTION=gateway ORBIT_GATEWAY_QUEUE_DRIVER=database BROADCAST_CONNECTION=null CACHE_STORE=file SESSION_DRIVER=array LOG_CHANNEL=single
 export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat "$base/id.pub")"
 export APP_KEY="base64:$(php -r 'echo base64_encode(random_bytes(32));')"
 touch "$DB_DATABASE"
 php artisan migrate --force --no-interaction >"$base/migrate.log" 2>&1
 php "$base/audit.php" seed "$base" >"$base/seed.log" 2>&1
+if [[ -d $base/reverb-proof ]]; then
+    fixture="$base/reverb-proof"
+    bundle="$fixture"
+    php "$bundle/fixture.php" seed-reverb gateway.release >"$fixture/credentials.env"
+    set -a
+    source "$fixture/credentials.env"
+    set +a
+    printf 'APP_KEY=%s
+' "$APP_KEY" > .env
+    source "$bundle/start-reverb.sh"
+    runtime_pids+=("$reverb_proxy_pid" "$reverb_server_pid")
+    if [[ $owner == rust ]]; then
+        export ORBIT_RUST_DIRECT_BROADCAST=true
+        export ORBIT_RUST_BROADCAST_PROJECTOR="$base/source/swamp/ansible/files/gateway-web/orbit-gateway-rust-start.php"
+        export ORBIT_RUST_BROADCAST_PHP
+        ORBIT_RUST_BROADCAST_PHP=$(command -v php)
+    fi
+fi
 if [[ $owner == rust ]]; then
     export ORBIT_NATS_PORT=14222 ORBIT_NATS_SEED="$(cat "$base/keys/account")"
     export SPIKE_NATS_URL=nats://192.0.2.1:14222 SPIKE_NATS_SEED_FILE="$base/keys/user"
@@ -71,13 +90,19 @@ if [[ $owner == rust ]]; then
     "$base/nats" -c "$base/nats.conf" >"$base/nats.log" 2>&1 &
     runtime_pids+=("$!")
     timeout 10 bash -c 'until (exec 3<>/dev/tcp/192.0.2.1/14222) 2>/dev/null; do sleep .1; done'
-    "$base/worker" engine:worker >"$base/rust.log" 2>&1 &
+    ORBIT_RUST_RELEASE_FACTS_SCRIPT="$base/source/swamp/ansible/files/gateway-web/orbit-gateway-rust-start.php" \
+        ORBIT_RUST_RELEASE_FACTS_PHP="$(command -v php)" "$base/worker" engine:worker >"$base/rust.log" 2>&1 &
     runtime_pids+=("$!")
     timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
     php artisan orbit:engine-consume >"$base/consumer.log" 2>&1 &
     runtime_pids+=("$!")
     export CONSUMER_LOG="$base/consumer.log"
     timeout 20 bash -c 'until grep -q "consuming receipts" "$CONSUMER_LOG"; do sleep .1; done'
+    export ORBIT_RUST_FAMILIES=gateway ORBIT_RUST_SOCKET="$base/gateway.sock"
+    env -u APP_KEY -u APP_PREVIOUS_KEYS ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" SPIKE_NATIVE_DB="$base/public.sqlite" "$base/worker" serve >"$base/rust-gateway.log" 2>&1 &
+    runtime_pids+=("$!")
+    printf '%s\n' "$!" >"$base/listener-pid"
+    timeout 10 bash -c 'until [[ -S $ORBIT_RUST_SOCKET ]]; do sleep .1; done'
     touch "$base/bus-ready"
     php "$base/audit.php" ready "$base" >"$base/receipt-ready.log" 2>&1
 fi
@@ -85,6 +110,13 @@ php -S 192.0.2.1:18431 -t public public/index.php >"$base/http.log" 2>&1 &
 http_pid=$!
 php artisan queue:work gateway --queue=operation-starts,operations --sleep=1 >"$base/queue.log" 2>&1 &
 queue_pid=$!
+if [[ -d $base/reverb-proof ]]; then
+    timeout 15 bash -c 'until curl --noproxy "*" -sS -o /dev/null http://192.0.2.1:18431/up &&
+        curl --noproxy "*" -sS --cacert "$ORBIT_HOME/ca/root.pem" --resolve reverb.orbit:443:127.0.0.4 -o /dev/null https://reverb.orbit/up; do sleep .2; done'
+    PROOF_CASE=gateway.release php "$fixture/subscribe.php" "$fixture" 18431 192.0.2.1 >"$fixture/subscriber.log" 2>&1 &
+    runtime_pids+=("$!")
+    timeout 15 bash -c 'until [[ -f $1/subscribed ]]; do sleep .2; done' _ "$fixture"
+fi
 printf '%s\n' "$queue_pid" "$http_pid" "${runtime_pids[@]}" >"$base/runtime-pids"
 printf '%s\n' "$http_pid" "$queue_pid" >"$base/service-pids"
 timeout 20 bash -c 'until curl --noproxy "*" -fsS -o /dev/null http://192.0.2.1:18431/up; do sleep .2; done'

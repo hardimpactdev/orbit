@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::activity_http::{self, Answer};
+use crate::families::cluster::worker as cluster_worker;
 use crate::families::conn_tasks::conn::public::relay::Deadline;
 use crate::families::core_ops::vault_public;
 use crate::families::core_ops::{analytics_http, analytics_update, metrics_credential_admission};
@@ -22,6 +23,10 @@ use crate::families::database::{
     public_create, public_destroy, public_server_create, public_sql, public_update, server_close,
     server_create, user_create,
 };
+use crate::families::fleet::worker as fleet_worker;
+use crate::families::gateway::{self, ReleaseRequest};
+use crate::families::node_tool::role_worker;
+use crate::families::tool::worker as tool_worker;
 use crate::route_publication::{
     contributions::{Contributions, MAX_BYTES},
     dns,
@@ -48,11 +53,20 @@ pub(crate) struct Replay {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Operation {
+    ExecutorProof {
+        node: i64,
+    },
     AnalyticsUpdate {
         version: String,
     },
     MetricsCredentialReset {},
     CaddyContributions {
+        node: i64,
+    },
+    GatewayRelease {
+        input: ReleaseRequest,
+    },
+    FleetPeerDns {
         node: i64,
     },
     NodeWorkWaits {
@@ -124,6 +138,21 @@ pub(crate) enum Operation {
     Vault {
         input: vault_public::Admission,
     },
+    NodeRole {
+        input: role_worker::Request,
+    },
+    ClusterRouter {
+        input: cluster_worker::Request,
+    },
+    Fleet {
+        input: fleet_worker::Request,
+    },
+    AptRepositoryRemove {
+        repository_id: i64,
+    },
+    Tool {
+        input: tool_worker::Request,
+    },
 }
 
 async fn request_worker(request: &Request) -> Option<reqwest::Response> {
@@ -137,6 +166,14 @@ async fn request_worker(request: &Request) -> Option<reqwest::Response> {
             Operation::ConnAliasCreate { deadline, .. }
             | Operation::ConnAliasDestroy { deadline, .. }
             | Operation::ConnEnvironmentRenew { deadline, .. } => deadline.remaining(),
+            Operation::NodeRole { .. }
+            | Operation::ClusterRouter { .. }
+            | Operation::ExecutorProof { .. }
+            | Operation::FleetPeerDns { .. }
+            | Operation::GatewayRelease { .. }
+            | Operation::Fleet { .. }
+            | Operation::AptRepositoryRemove { .. }
+            | Operation::Tool { .. } => Duration::from_secs(20),
             _ => Duration::from_secs(8),
         })
         .build()
@@ -260,6 +297,31 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                         .map(|body| (StatusCode::OK, body, None))
                 }
             }
+            Operation::GatewayRelease { input } if input.valid() && request.replay.is_none() => {
+                let command = input.command();
+                let result =
+                    gateway::commit_release(input, request.caller, &request.request_id).await;
+                Ok(crate::public_http::command_answer(
+                    &request.request_id,
+                    command,
+                    result,
+                ))
+            }
+            Operation::FleetPeerDns { node } if node > 0 => {
+                let result = crate::families::fleet::commit_peer_dns(
+                    node,
+                    request.caller,
+                    request.replay.as_ref(),
+                    &request.request_id,
+                )
+                .await;
+                Ok(crate::public_http::command_answer(
+                    &request.request_id,
+                    "fleet:peer-dns:reconcile",
+                    result,
+                ))
+            }
+            Operation::GatewayRelease { .. } | Operation::FleetPeerDns { .. } => Ok(invalid()),
             Operation::NodeWorkWaits { nodes } => {
                 if nodes.is_empty()
                     || nodes.iter().any(|&node| node < 1)
@@ -418,6 +480,33 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 vault_public::commit(&request.request_id, request.caller, request.replay, input)
                     .await
             }
+            Operation::NodeRole { input } => {
+                role_worker::commit(&request.request_id, request.caller, request.replay, input)
+                    .await
+            }
+            Operation::ClusterRouter { input } => {
+                cluster_worker::admit(&request.request_id, request.replay.as_ref(), input).await
+            }
+            Operation::ExecutorProof { node } if node > 0 && request.replay.is_none() => {
+                crate::families::conn_tasks::executor::run_public_proof(node, &request.request_id)
+                    .await
+            }
+            Operation::ExecutorProof { .. } => Ok(invalid()),
+            Operation::Fleet { input } => {
+                fleet_worker::admit(&request.request_id, request.replay.as_ref(), input).await
+            }
+            Operation::AptRepositoryRemove { repository_id } => {
+                crate::families::tool::remove_repository(
+                    repository_id,
+                    request.caller,
+                    request.replay.as_ref(),
+                    &request.request_id,
+                )
+                .await
+            }
+            Operation::Tool { input } => {
+                tool_worker::admit(&request.request_id, request.replay.as_ref(), input).await
+            }
             Operation::ServerDestroy { slug, server } => {
                 server_close::destroy(
                     &request.request_id,
@@ -461,7 +550,7 @@ fn invalid() -> Answer {
     )
 }
 
-fn unavailable() -> Answer {
+pub(crate) fn unavailable() -> Answer {
     activity_http::error(
         StatusCode::SERVICE_UNAVAILABLE,
         "operation.admission_unavailable",
@@ -558,6 +647,30 @@ mod tests {
                 encoded["operation"],
                 json!({"kind":"caddy_contributions","node":node})
             );
+            assert_eq!(
+                admit(Ok(Json(request))).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn release_admission_rejects_malformed_identifiers_before_reading_inventory() {
+        for input in [
+            ReleaseRequest::Deploy {
+                commit: "not-a-sha".into(),
+                reconcile: false,
+            },
+            ReleaseRequest::Rollback {
+                release: "invalid".into(),
+            },
+        ] {
+            let request = Request {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                caller: 1,
+                replay: None,
+                operation: Operation::GatewayRelease { input },
+            };
             assert_eq!(
                 admit(Ok(Json(request))).await.status(),
                 StatusCode::BAD_REQUEST

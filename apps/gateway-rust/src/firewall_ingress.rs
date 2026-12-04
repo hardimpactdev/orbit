@@ -87,7 +87,10 @@ fn configured_uid(variable: &str) -> io::Result<Option<u32>> {
 fn listener_rpc(request: &Request) -> bool {
     use axum::http::Method;
     match *request.method() {
-        Method::GET => request.uri().path() == "/engine/local-plans",
+        Method::GET => matches!(
+            request.uri().path(),
+            "/engine/local-plans" | "/engine/signer-fingerprint"
+        ),
         Method::POST => matches!(
             request.uri().path(),
             "/engine/bus" | "/engine/analytics-disable" | crate::credential_admission::PATH
@@ -328,6 +331,8 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
                     "firewall-rules/allow",
                     "firewall-rules/deny",
                     "firewall-rules/remove",
+                    "executor/proof",
+                    "ssh-access/converge",
                 ][..],
             ),
             ("/api/v1/database-connections/", &["query", "import"][..]),
@@ -335,6 +340,7 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
                 "/api/v1/projects/",
                 &["maintenance/inspect", "maintenance/routine", "pr-merge"][..],
             ),
+            ("/api/v1/fleet/nodes/", &["peer-dns"][..]),
         ]
         .iter()
         .any(|(prefix, actions)| {
@@ -343,6 +349,23 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
                 .is_some_and(|(_, action)| actions.contains(&action))
         });
 
+    let public_tool = (request.method() == laravel::axum::http::Method::DELETE
+        && path
+            .strip_prefix("/api/v1/apt-repositories/")
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())))
+        || (std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
+            && public_tool_route(request.method(), path));
+    let public_release = request.method() == laravel::axum::http::Method::POST
+        && (path == "/api/v1/gateway/releases"
+            || path
+                .strip_prefix("/api/v1/gateway/releases/")
+                .and_then(|path| path.strip_suffix("/rollback"))
+                .is_some_and(|release| {
+                    release.len() == 12
+                        && release
+                            .bytes()
+                            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                }));
     let public_websocket = match *request.method() {
         laravel::axum::http::Method::POST => {
             let path = request.uri().path();
@@ -383,6 +406,19 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
         );
     let public_database_connection = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
         && public_database_connection_write(request.method(), path);
+    let public_node_roles = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
+        && public_node_role_route(request.method(), path);
+    let public_cluster_router = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
+        && public_cluster_router_route(request.method(), path);
+    let public_fleet = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
+        && request.method() == axum::http::Method::POST
+        && matches!(
+            path,
+            "/api/v1/fleet/rollout"
+                | "/api/v1/fleet/reboot"
+                | "/api/v1/fleet/cli/converge"
+                | "/api/v1/fleet/conn-server/rollout"
+        );
     let public_analytics_metrics = request.method() == laravel::axum::http::Method::POST
         && matches!(
             path,
@@ -452,6 +488,11 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
         && !public_database_server
         && !public_vault
         && !public_database_connection
+        && !public_node_roles
+        && !public_cluster_router
+        && !public_fleet
+        && !public_tool
+        && !public_release
     {
         let ingress = PhpIngress::from_headers(request.headers())?;
         request.extensions_mut().insert(ingress);
@@ -496,6 +537,18 @@ mod tests {
     }
 
     #[test]
+    fn listener_may_read_the_workers_public_signer_fingerprint() {
+        let request = Request::get("/engine/signer-fingerprint")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(listener_rpc(&request));
+        let event = Request::post("/engine/event")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(!listener_rpc(&event));
+    }
+
+    #[test]
     fn only_a_keyed_private_handoff_supplies_the_public_requests_fingerprint() {
         let mut headers = HeaderMap::new();
         let digest = "bc".repeat(32);
@@ -525,6 +578,70 @@ fn public_database_connection_write(method: &axum::http::Method, path: &str) -> 
             && path
                 .strip_prefix("/api/v1/database-connections/")
                 .is_some_and(|slug| !slug.is_empty() && !slug.contains('/')))
+}
+
+fn public_node_role_route(method: &axum::http::Method, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/nodes/") else {
+        return false;
+    };
+    let Some((node, tail)) = rest.split_once('/') else {
+        return false;
+    };
+    if node.is_empty() || !node.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    match *method {
+        axum::http::Method::POST => {
+            tail == "roles"
+                || tail
+                    .strip_prefix("roles/")
+                    .and_then(|s| s.strip_suffix("/relocate"))
+                    .is_some_and(|role| !role.is_empty() && !role.contains('/'))
+        }
+        axum::http::Method::DELETE => tail
+            .strip_prefix("roles/")
+            .is_some_and(|role| !role.is_empty() && !role.contains('/')),
+        _ => false,
+    }
+}
+
+fn public_cluster_router_route(method: &axum::http::Method, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/clusters/") else {
+        return false;
+    };
+    let Some((cluster, tail)) = rest.split_once('/') else {
+        return false;
+    };
+    if cluster.is_empty() || !cluster.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    match *method {
+        axum::http::Method::PUT => tail
+            .strip_prefix("router/")
+            .is_some_and(|node| !node.is_empty() && node.bytes().all(|b| b.is_ascii_digit())),
+        axum::http::Method::DELETE => tail == "router",
+        _ => false,
+    }
+}
+
+fn public_tool_route(method: &axum::http::Method, path: &str) -> bool {
+    match *method {
+        axum::http::Method::POST => {
+            matches!(path, "/api/v1/apt-repositories" | "/api/v1/tools")
+                || path
+                    .strip_prefix("/api/v1/tools/")
+                    .and_then(|rest| rest.strip_suffix("/update"))
+                    .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+                || path
+                    .strip_prefix("/api/v1/nodes/")
+                    .and_then(|rest| rest.strip_suffix("/tools/converge"))
+                    .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        }
+        axum::http::Method::DELETE => path
+            .strip_prefix("/api/v1/tools/")
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())),
+        _ => false,
+    }
 }
 
 #[cfg(test)]

@@ -97,7 +97,99 @@ it('serves firewall reads in PHP regardless of the switch', function (): void {
     Http::assertNothingSent();
 });
 
-it('keeps Tool and Cluster requests on the public Gateway admission path', function (): void {
+it('forwards Node SSH convergence before PHP peer and body validation', function (): void {
+    config(['orbit.rust_families' => 'node', 'orbit.rust_socket' => '/test/node.sock']);
+    $url = '/api/v1/nodes/'.$this->target->id.'/ssh-access/converge?fixture=1';
+    $body = '{"unexpected":1}';
+    Http::fake(fn () => Http::response(['data' => ['id' => 77]], 202));
+
+    $this->call('POST', $url, server: [
+        'REMOTE_ADDR' => '192.0.2.123',
+        'HTTP_ACCEPT' => 'application/json',
+        'CONTENT_TYPE' => 'application/json',
+        'HTTP_IDEMPOTENCY_KEY' => 'ssh-convergence-proof',
+    ], content: $body)->assertAccepted()->assertJsonPath('data.id', 77);
+
+    Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1'.$url
+        && $request->body() === $body
+        && $request->header('X-Orbit-Ingress-Peer') === ['192.0.2.123']
+        && $request->header('Idempotency-Key') === ['ssh-convergence-proof']);
+    expect(Activity::query()->where('command', 'node:ssh-access:converge')->count())->toBe(0);
+});
+
+it('refuses consumed multipart for executor proof before the private diagnostic', function (): void {
+    $this->caller->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
+    config(['orbit.rust_families' => 'executor', 'orbit.rust_socket' => '/test/executor.sock']);
+    Http::fake();
+    $url = '/api/v1/nodes/'.$this->target->id.'/executor/proof';
+    $requestId = 'c0d89c70-3c45-4dd4-ba07-cabbb3917293';
+    $this->call('POST', $url, server: [
+        'HTTP_ACCEPT' => 'application/json',
+        'CONTENT_TYPE' => 'multipart/form-data; boundary=orbit',
+        'CONTENT_LENGTH' => '73',
+        'HTTP_X_ORBIT_REQUEST_ID' => $requestId,
+    ], content: '')->assertUnprocessable()->assertHeader('X-Orbit-Request-Id', $requestId)
+        ->assertJsonPath('error.details.body.0', 'The request content type is unsupported.');
+    Http::assertNothingSent();
+    $activity = Activity::query()->sole();
+    expect($activity->request_id)->toBe($requestId)->and($activity->command)->toBe('node:executor:proof')
+        ->and($activity->status)->toBe('failed')->and(Operation::query()->exists())->toBeFalse();
+});
+
+it('forwards Gateway rollback without PHP admission', function (): void {
+    $path = '/api/v1/gateway/releases/0123456789ab/rollback';
+    config(['orbit.rust_families' => 'gateway', 'orbit.rust_socket' => '/test/gateway.sock']);
+    $body = '{"unexpected":"Rust validates this"}';
+    Http::fake(fn () => Http::response(['data' => ['id' => 77]], 202));
+
+    $this->call('POST', $path, server: [
+        'REMOTE_ADDR' => '192.0.2.123',
+        'HTTP_ACCEPT' => 'application/json',
+        'CONTENT_TYPE' => 'application/json',
+        'HTTP_IDEMPOTENCY_KEY' => 'release proof',
+    ], content: $body)->assertAccepted()->assertJsonPath('data.id', 77);
+
+    Http::assertSent(fn (Request $request): bool => $request->method() === 'POST'
+        && $request->url() === 'http://127.0.0.1'.$path
+        && $request->body() === $body
+        && $request->header('X-Orbit-Ingress-Peer') === ['192.0.2.123']
+        && $request->header('Idempotency-Key') === ['release proof']);
+    expect(Activity::query()->where('command', 'gateway:release:rollback')->count())->toBe(0);
+});
+
+it('keeps Gateway deploy on PHP with the Gateway family enabled', function (): void {
+    config(['orbit.rust_families' => 'gateway', 'orbit.rust_socket' => '/test/gateway.sock']);
+    Http::fake();
+
+    $this->withServerVariables(['REMOTE_ADDR' => '192.0.2.123'])
+        ->postJson('/api/v1/gateway/releases', [])->assertForbidden()
+        ->assertJsonPath('error.code', 'peer.identity_unknown');
+
+    Http::assertNothingSent();
+});
+
+it('passes the original APT repository removal to Rust', function (): void {
+    config(['orbit.rust_families' => 'tool', 'orbit.rust_socket' => '/test/tool.sock']);
+    $url = '/api/v1/apt-repositories/007?fixture=1';
+    $body = '{"example":"untouched"}';
+    Http::fake(fn () => Http::response(['data' => ['id' => 77]], 202));
+
+    $this->call('DELETE', $url, server: [
+        'REMOTE_ADDR' => '192.0.2.123',
+        'HTTP_ACCEPT' => 'application/json',
+        'CONTENT_TYPE' => 'application/json',
+        'HTTP_IDEMPOTENCY_KEY' => 'remove-repository-proof',
+    ], content: $body)->assertAccepted()->assertJsonPath('data.id', 77);
+
+    Http::assertSent(fn (Request $request): bool => $request->method() === 'DELETE'
+        && $request->url() === 'http://127.0.0.1'.$url
+        && $request->body() === $body
+        && $request->header('X-Orbit-Ingress-Peer') === ['192.0.2.123']
+        && $request->header('Idempotency-Key') === ['remove-repository-proof']);
+    expect(Activity::query()->where('command', 'tool:apt-repository-remove')->count())->toBe(0);
+});
+
+it('keeps phase two Tool and Cluster requests on the public Gateway admission path', function (): void {
     config([
         'orbit.rust_families' => 'tool,cluster',
         'orbit.rust_socket' => '/test/backend.sock',
@@ -105,15 +197,152 @@ it('keeps Tool and Cluster requests on the public Gateway admission path', funct
     Http::fake();
 
     $this->getJson('/api/v1/tools?node_id='.$this->target->id)->assertOk();
+    $this->getJson('/api/v1/apt-repositories?node_id='.$this->target->id)->assertOk();
+    $this->postJson('/api/v1/tools/adopt', [])->assertUnprocessable();
     $this->getJson('/api/v1/clusters')->assertOk();
-    $this->postJson('/api/v1/tools', [])->assertUnprocessable();
     $cluster = Cluster::query()->create(['name' => 'dev']);
-    $router = '/api/v1/clusters/'.$cluster->id.'/router/'.$this->target->id;
-    $this->putJson($router)->assertConflict()->assertJsonPath('error.code', 'cluster.router_node_invalid');
-    $this->caller->accessibleNodes()->detach($this->target);
-    $this->putJson($router)->assertForbidden();
+    $this->target->update(['cluster_id' => $cluster->id]);
+    $this->getJson('/api/v1/clusters/'.$cluster->id)->assertOk();
     Http::assertNothingSent();
 });
+
+it('passes all Tool Operation routes untouched to the public Rust listener', function (): void {
+    config([
+        'orbit.rust_families' => 'tool',
+        'orbit.rust_socket' => '/test/backend.sock',
+    ]);
+    $seen = [];
+    Http::fake(static function (Request $request) use (&$seen) {
+        $seen[] = [$request->method(), parse_url($request->url(), PHP_URL_PATH), $request->body()];
+
+        return Http::response(['data' => ['id' => 91], 'meta' => ['request_id' => 'req-tool']], 202);
+    });
+
+    $this->postJson('/api/v1/apt-repositories', ['node_id' => $this->target->id])->assertStatus(202);
+    $this->deleteJson('/api/v1/apt-repositories/7')->assertStatus(202);
+    $this->postJson('/api/v1/tools', ['node_id' => $this->target->id])->assertStatus(202);
+    $this->postJson('/api/v1/tools/9/update', ['desired_version' => '1.0'])->assertStatus(202);
+    $this->deleteJson('/api/v1/tools/9')->assertStatus(202);
+    $this->postJson('/api/v1/nodes/'.$this->target->id.'/tools/converge', ['tool_ids' => [9]])->assertStatus(202);
+
+    expect($seen)->toBe([
+        ['POST', '/api/v1/apt-repositories', json_encode(['node_id' => $this->target->id])],
+        ['DELETE', '/api/v1/apt-repositories/7', '[]'],
+        ['POST', '/api/v1/tools', json_encode(['node_id' => $this->target->id])],
+        ['POST', '/api/v1/tools/9/update', json_encode(['desired_version' => '1.0'])],
+        ['DELETE', '/api/v1/tools/9', '[]'],
+        ['POST', '/api/v1/nodes/'.$this->target->id.'/tools/converge', json_encode(['tool_ids' => [9]])],
+    ]);
+    expect(Activity::query()->count())->toBe(0);
+});
+
+it('serves Node and Gateway release phase two routes in PHP when their families are enabled', function (): void {
+    $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
+    config(['orbit.rust_families' => 'node,node_roles,gateway', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake();
+
+    $node = '/api/v1/nodes/'.$this->target->id;
+    $this->getJson($node.'/roles')->assertOk();
+    $this->postJson($node.'/ssh-host-key')->assertUnprocessable();
+    $this->getJson('/api/v1/gateway/releases')->assertOk();
+    $this->getJson('/api/v1/gateway/release-automation')->assertOk();
+
+    Http::assertNothingSent();
+});
+
+it('passes Node role add, remove and relocate unchanged to Rust', function (): void {
+    config(['orbit.rust_families' => 'node_roles', 'orbit.rust_socket' => '/test/roles.sock']);
+    Http::fake(fn () => Http::response(['data' => ['id' => 77]], 202));
+    $base = '/api/v1/nodes/'.$this->target->id.'/roles';
+
+    foreach ([
+        ['POST', $base, '{"role":"app-dev"}', 'node:role:add'],
+        ['DELETE', $base.'/app-dev', '{"force":true}', 'node:role:remove'],
+        ['POST', $base.'/ingress/relocate', '{"force":true}', 'node:role:relocate'],
+    ] as [$method, $url, $body, $command]) {
+        $this->call($method, $url, server: [
+            'REMOTE_ADDR' => '192.0.2.123',
+            'HTTP_ACCEPT' => 'application/json',
+            'CONTENT_TYPE' => 'application/json',
+            'HTTP_IDEMPOTENCY_KEY' => 'role-proof',
+        ], content: $body)->assertAccepted()->assertJsonPath('data.id', 77);
+
+        Http::assertSent(fn (Request $request): bool => $request->method() === $method
+            && $request->url() === 'http://127.0.0.1'.$url
+            && $request->body() === $body
+            && $request->header('X-Orbit-Ingress-Peer') === ['192.0.2.123']
+            && $request->header('Idempotency-Key') === ['role-proof']);
+        expect(Activity::query()->where('command', $command)->count())->toBe(0);
+    }
+});
+
+it('passes Cluster Router mutations through untouched when the cluster capability is enabled', function (): void {
+    $cluster = Cluster::query()->create(['name' => 'router-cutover', 'state' => 'inactive']);
+    config(['orbit.rust_families' => 'cluster', 'orbit.rust_socket' => '/test/cluster.sock']);
+    Http::fake(fn () => Http::response(['data' => ['id' => 88]], 202));
+
+    foreach ([
+        ['PUT', '/api/v1/clusters/'.$cluster->id.'/router/'.$this->target->id, '', 'cluster:router:set'],
+        ['DELETE', '/api/v1/clusters/'.$cluster->id.'/router', '{"force":true}', 'cluster:router:unset'],
+    ] as [$method, $url, $body, $command]) {
+        $this->call($method, $url, server: [
+            'REMOTE_ADDR' => '192.0.2.124',
+            'HTTP_ACCEPT' => 'application/json',
+            'CONTENT_TYPE' => 'application/json',
+            'HTTP_IDEMPOTENCY_KEY' => 'router-proof',
+        ], content: $body)->assertAccepted()->assertJsonPath('data.id', 88);
+
+        Http::assertSent(fn (Request $request): bool => $request->method() === $method
+            && $request->url() === 'http://127.0.0.1'.$url
+            && $request->body() === $body
+            && $request->header('X-Orbit-Ingress-Peer') === ['192.0.2.124']
+            && $request->header('Idempotency-Key') === ['router-proof']);
+        expect(Activity::query()->where('command', $command)->count())->toBe(0);
+    }
+});
+
+it('passes Fleet maintenance routes through untouched when the fleet capability is enabled', function (): void {
+    config(['orbit.rust_families' => 'fleet', 'orbit.rust_socket' => '/test/fleet.sock']);
+    Http::fake(fn () => Http::response(['data' => ['id' => 91]], 202));
+
+    foreach ([
+        ['/api/v1/fleet/rollout', '{}', 'fleet:rollout'],
+        ['/api/v1/fleet/reboot', '{}', 'fleet:reboot'],
+        ['/api/v1/fleet/cli/converge', '{}', 'fleet:cli:converge'],
+        ['/api/v1/fleet/conn-server/rollout', '{"dry_run":true,"scope":"canary"}', 'fleet:conn-server:rollout'],
+    ] as [$url, $body, $command]) {
+        $this->call('POST', $url, server: [
+            'REMOTE_ADDR' => '192.0.2.125',
+            'HTTP_ACCEPT' => 'application/json',
+            'CONTENT_TYPE' => 'application/json',
+            'HTTP_IDEMPOTENCY_KEY' => 'fleet-proof',
+        ], content: $body)->assertAccepted()->assertJsonPath('data.id', 91);
+
+        Http::assertSent(fn (Request $request): bool => $request->method() === 'POST'
+            && $request->url() === 'http://127.0.0.1'.$url
+            && $request->body() === $body
+            && $request->header('X-Orbit-Ingress-Peer') === ['192.0.2.125']
+            && $request->header('Idempotency-Key') === ['fleet-proof']);
+        expect(Activity::query()->where('command', $command)->count())->toBe(0);
+    }
+});
+
+it('refuses consumed Fleet multipart even when PHP retained a partial list of reboot targets', function (bool $truncated): void {
+    config(['orbit.rust_families' => 'fleet', 'orbit.rust_socket' => '/test/fleet.sock']);
+    Http::fake();
+    $count = $truncated ? max(1, (int) ini_get('max_input_vars')) : 1;
+    $this->call('POST', '/api/v1/fleet/reboot', parameters: ['node_ids' => array_fill(0, $count, (string) $this->target->id)], server: [
+        'REMOTE_ADDR' => '192.0.2.125',
+        'HTTP_ACCEPT' => 'application/json',
+        'CONTENT_TYPE' => 'multipart/form-data; boundary=orbit',
+        'CONTENT_LENGTH' => '65536',
+    ], content: '')->assertUnprocessable()
+        ->assertJsonPath('error.details.body.0', 'The request content type is unsupported.');
+
+    Http::assertNothingSent();
+    expect(Operation::query()->exists())->toBeFalse()
+        ->and(Activity::query()->sole()->command)->toBe('fleet:reboot');
+})->with([false, true]);
 
 it('keeps node add on PHP when the Node family is enabled', function (): void {
     $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
@@ -443,19 +672,18 @@ it('keeps the original Swamp start durable when the PHP queue rejects the enqueu
     expect($starts->count())->toBe(0);
 });
 
-it('routes an enabled node family only after peer access and leaves other families on PHP', function (): void {
+it('keeps base inventory on PHP when the node family serves SSH access convergence', function (): void {
     config(['orbit.rust_families' => 'node', 'orbit.rust_socket' => '/test/node.sock']);
-    Http::fake(fn () => Http::response(['data' => ['served_by' => 'node-socket']]));
-    $url = '/api/v1/nodes/'.$this->target->id;
+    Http::fake();
+    $url = '/api/v1/nodes/'.$this->target->id.'/base-inventory?unexpected=1';
 
-    $this->getJson($url)->assertOk()->assertJsonPath('data.served_by', 'node-socket');
+    $this->call('POST', $url, server: ['HTTP_ACCEPT' => 'application/json'])->assertUnprocessable()->assertJsonPath('error.code', 'validation.failed');
     $this->getJson('/api/v1/firewall-rules?node='.$this->target->id)->assertOk()
         ->assertJsonPath('data.0.node_id', $this->target->id);
 
     $this->caller->accessibleNodes()->detach($this->target);
-    $this->getJson($url)->assertForbidden();
-    Http::assertSentCount(1);
-    Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1'.$url);
+    $this->call('POST', $url, server: ['HTTP_ACCEPT' => 'application/json'])->assertForbidden();
+    Http::assertNothingSent();
 });
 
 it('keeps the receipt fence for Rust-owned database mutations', function (string $kind): void {

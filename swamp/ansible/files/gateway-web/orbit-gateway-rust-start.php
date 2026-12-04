@@ -4,28 +4,43 @@ declare(strict_types=1);
 
 use App\Domain\Broadcasting\RealtimeConnection;
 use App\Domain\Broadcasting\RealtimeConnectionData;
+use App\Domain\Clusters\RustClusterRouterCapture;
+use App\Domain\Executor\ExecutorProofOperation;
+use App\Domain\Fleet\RustFleetCapture;
+use App\Domain\GatewayReleases\GatewayReleaseException;
 use App\Domain\GatewayReleases\GatewayReleaseLayout;
 use App\Domain\GitHub\RepositoryReadAccess;
 use App\Domain\Instances\InstanceDestroyReplicationSlots;
 use App\Domain\Instances\InstanceFolderPlan;
+use App\Domain\Nodes\RustNodeRoleCapture;
 use App\Domain\Operations\NodeWorkAdmission;
+use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\RustGatewayRouting;
 use App\Domain\Routes\ContributedPrivateHostnames;
 use App\Domain\Shared\ResourceOperationException;
+use App\Domain\Tools\RustToolCapture;
 use App\Infrastructure\Caddy\Build\CaddyContributions;
 use App\Infrastructure\Engine\GatewayBus;
+use App\Infrastructure\Engine\RustFirewallNotices;
+use App\Infrastructure\Gateway\GatewayHorizon;
+use App\Infrastructure\Gateway\GatewayQueueRedis;
+use App\Infrastructure\GatewayReleases\RustReleaseFacts;
+use App\Infrastructure\GitHub\GitHubActionsUnavailable;
 use App\Infrastructure\MachineSoftware\CurrentRecipe;
+use App\Jobs\Fleet\AdmitFleetRollout;
 use App\Jobs\Instances\RefreshDefaultAgentInstructions;
 use App\Models\Instance;
 use App\Models\Node;
+use App\Models\Operation;
 use App\Models\Project;
+use App\Support\ValidatedData;
 use Illuminate\Contracts\Console\Kernel;
 use Orbit\Extensions\Conn\Domain\ConnInstanceWorkState;
 use Symfony\Component\Process\Process;
 
 try {
     $command = $argv[1] ?? '';
-    if (! in_array($command, ['serve', 'listener-config', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions', 'dns-contributions', 'node-work-waits', 'agent-instructions-digest', 'refresh-agent-instructions', 'conn-work-state', 'check-replication-slots', 'repository-read', 'conn-renewal-binary'], true)) {
+    if (! in_array($command, ['serve', 'listener-config', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions', 'executor-proof-observe', 'release-facts', 'node-work-waits', 'node-role-capture', 'cluster-router-capture', 'fleet-capture', 'fleet-continue-release', 'tool-capture', 'dns-contributions', 'agent-instructions-digest', 'refresh-agent-instructions', 'conn-work-state', 'check-replication-slots', 'repository-read', 'conn-renewal-binary'], true)) {
         throw new RuntimeException('Invalid Rust Gateway service command.');
     }
 
@@ -151,6 +166,82 @@ try {
         exit(0);
     }
 
+    if ($command === 'node-role-capture') {
+        $request = ValidatedData::object(json_decode(stream_get_contents(STDIN, 65536), true, flags: JSON_THROW_ON_ERROR));
+        echo json_encode($app->make(RustNodeRoleCapture::class)->capture($request), JSON_THROW_ON_ERROR);
+        exit(0);
+    }
+
+    if ($command === 'cluster-router-capture') {
+        $request = ValidatedData::object(json_decode(stream_get_contents(STDIN, 65536), true, flags: JSON_THROW_ON_ERROR));
+        echo json_encode($app->make(RustClusterRouterCapture::class)->capture($request), JSON_THROW_ON_ERROR);
+        exit(0);
+    }
+
+    if ($command === 'fleet-capture') {
+        $request = ValidatedData::object(json_decode(stream_get_contents(STDIN, 65536), true, flags: JSON_THROW_ON_ERROR));
+        echo json_encode($app->make(RustFleetCapture::class)->capture($request), JSON_THROW_ON_ERROR);
+        exit(0);
+    }
+
+    if ($command === 'tool-capture') {
+        $request = ValidatedData::object(json_decode(stream_get_contents(STDIN, 65536), true, flags: JSON_THROW_ON_ERROR));
+        echo json_encode($app->make(RustToolCapture::class)->capture($request), JSON_THROW_ON_ERROR);
+        exit(0);
+    }
+
+    if ($command === 'fleet-continue-release') {
+        $id = filter_var($argv[2] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if (count($argv) !== 3 || $id === false) {
+            throw new RuntimeException('A release ID is required.');
+        }
+        AdmitFleetRollout::dispatch($id);
+        echo '{"dispatched":true}';
+        exit(0);
+    }
+
+    if ($command === 'release-facts') {
+        $request = ValidatedData::object(json_decode(stream_get_contents(STDIN, 2048), true, flags: JSON_THROW_ON_ERROR));
+        $facts = $app->make(RustReleaseFacts::class);
+        try {
+            $data = match ($request['kind'] ?? '') {
+                'listing' => $facts->listing(ValidatedData::string($request['commit'])),
+                'run' => $facts->run(ValidatedData::integer($request['id'])),
+                'delivery' => $facts->delivery(ValidatedData::string($request['commit']), ValidatedData::integer($request['gateway'])),
+                default => throw new RuntimeException('Invalid release fact kind.'),
+            };
+            echo json_encode(['data' => $data], JSON_THROW_ON_ERROR);
+        } catch (GitHubActionsUnavailable) {
+            echo '{"unavailable":true}';
+        } catch (GatewayReleaseException $error) {
+            echo json_encode(['status' => $error->status, 'code' => $error->errorCode, 'message' => $error->getMessage()], JSON_THROW_ON_ERROR);
+        }
+        exit(0);
+    }
+
+    if ($command === 'executor-proof-observe') {
+        $binding = ValidatedData::object(json_decode(stream_get_contents(STDIN, 2048), true, flags: JSON_THROW_ON_ERROR));
+        $operation = Operation::query()
+            ->whereKey(ValidatedData::integer($binding['operation']))
+            ->where('kind', 'executor.proof')
+            ->where('status', OperationStatus::Running)
+            ->where('request_id', ValidatedData::string($binding['request_id']))
+            ->where('triggered_by', ExecutorProofOperation::TriggeredBy)
+            ->where('target_type', 'node')
+            ->whereColumn('target_id', 'node_id')
+            ->where('input->action', ExecutorProofOperation::Action)
+            ->where('state->executor_proof_owner', 'rust')
+            ->where('state->executor_proof_public', true)
+            ->firstOrFail();
+        $result = $app->make(ExecutorProofOperation::class)->observe($operation);
+        echo json_encode([
+            'status' => $result->status->value,
+            'accepted_ms' => $result->acceptedMs,
+            'line_json' => $result->line === null ? null : json_encode($result->line, JSON_THROW_ON_ERROR),
+        ], JSON_THROW_ON_ERROR);
+        exit(0);
+    }
+
     if ($command === 'dns-contributions') {
         $records = [];
         /** @var ContributedPrivateHostnames $source */
@@ -183,7 +274,24 @@ try {
             'ca' => $connection->caCertificatePath,
             'address' => $connection->resolveAddress,
         ], $connections);
+        $inputs = stream_get_contents(STDIN, 262144);
+        $records = [];
+        foreach (json_decode($inputs === '' ? '[]' : $inputs, true, flags: JSON_THROW_ON_ERROR) as $entry) {
+            try {
+                $snapshot = ValidatedData::object($entry['snapshot']);
+                $id = ValidatedData::integer($snapshot['id']);
+                $record = RustFirewallNotices::nodeSnapshot($id, $snapshot);
+                if ($record !== null) {
+                    $records[$entry['row']] = json_encode([
+                        'type' => 'node.updated', 'id' => $id, 'at' => $entry['at'], 'data' => $record,
+                    ], JSON_THROW_ON_ERROR);
+                }
+            } catch (Throwable) {
+                // Leave this record absent so the worker can report it and deliver the rest of the batch.
+            }
+        }
         echo json_encode([
+            'records' => (object) $records,
             'destinations' => $destinations,
             'reverb_error' => $reverbError,
             'nats_seed' => GatewayBus::enabled() ? GatewayBus::realtimeSeed() : null,
@@ -231,15 +339,17 @@ try {
             'ORBIT_HOME',
             'ORBIT_RUST_CONN_OPERATIONS_SOCKET', 'ORBIT_RUST_RECEIPT_PLANS',
             'ORBIT_CONN_LAUNCH_RECIPIENTS', 'ORBIT_DATABASE_RECIPIENTS',
-            'ORBIT_RUST_NODE_SSH_CONTROL_NODE',
+            'ORBIT_RUST_NODE_SSH_CONTROL_NODE', 'ORBIT_RUST_NODE_SSH_ACCESS_NODE',
         ]))
         : getenv();
     // Public WebSocket admission receives ciphertext prepared by PHP and runs without the encryption keys.
     unset($environment['APP_KEY'], $environment['APP_PREVIOUS_KEYS'],
+        $environment['ORBIT_RUST_EXECUTOR_PROOF_PROVIDER'], $environment['ORBIT_RUST_EXECUTOR_PROOF_PHP'],
         $environment['ORBIT_RUST_BROADCAST_PROJECTOR'], $environment['ORBIT_RUST_BROADCAST_PHP'],
         $environment['ORBIT_SWAMP_RUN_TOKEN'], $environment['ORBIT_SWAMP_READ_TOKEN'],
         $environment['ORBIT_RUST_SWAMP_ENVIRONMENT'], $environment['ORBIT_RUST_CADDY_PROVIDER'],
-        $environment['ORBIT_RUST_CADDY_PHP']);
+        $environment['ORBIT_RUST_CADDY_PHP'],
+        $environment['ORBIT_RUST_RELEASE_FACTS_SCRIPT'], $environment['ORBIT_RUST_RELEASE_FACTS_PHP']);
     $environment = array_replace($environment, [
         'DB_DATABASE' => config()->string('database.connections.sqlite.database'),
         'ORBIT_RUST_BUS_ENABLED' => GatewayBus::enabled() ? '1' : '0',
@@ -293,6 +403,16 @@ try {
     if ($listenerUser !== false) {
         $environment['ORBIT_RUST_LISTENER_UID'] = (string) $listener['uid'];
     }
+    if (in_array('executor', RustGatewayRouting::enabledFamilies(), true)) {
+        $environment['ORBIT_RUST_EXECUTOR_PROOF_PROVIDER'] = __FILE__;
+        $environment['ORBIT_RUST_EXECUTOR_PROOF_PHP'] = PHP_BINARY;
+    }
+    $environment['ORBIT_GATEWAY_RELEASE_CHECKOUT'] = config()->string('orbit.gateway_checkout');
+    $environment['ORBIT_GATEWAY_RELEASE_KEEP'] = (string) config()->integer('orbit.gateway_releases.keep');
+    $environment['ORBIT_GATEWAY_HORIZON_DRAIN'] = (string) GatewayHorizon::drainSeconds();
+    $environment['ORBIT_GATEWAY_HORIZON_CONFIGURED'] = GatewayQueueRedis::configured() ? '1' : '0';
+    $environment['ORBIT_RUST_RELEASE_FACTS_SCRIPT'] = __FILE__;
+    $environment['ORBIT_RUST_RELEASE_FACTS_PHP'] = PHP_BINARY;
     $seedFile = tempnam($runtime, 'nats-');
     if ($seedFile === false || file_put_contents($seedFile, GatewayBus::gatewaySeed(), LOCK_EX) === false
         || ! rename($seedFile, $runtime.'/nats.seed')) {

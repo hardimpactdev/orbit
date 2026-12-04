@@ -36,6 +36,28 @@ pub(crate) fn report_failure(
     let _ = writeln!(std::io::stderr().lock(), "<3>{record}");
 }
 
+pub(crate) fn command_answer(
+    request_id: &str,
+    command: &str,
+    result: laravel::Result<Answer>,
+) -> Answer {
+    result.unwrap_or_else(|cause| {
+        report_failure(
+            request_id,
+            command,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Some("gateway.unhandled"),
+            Some(&cause),
+        );
+        crate::activity_http::error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "gateway.unhandled",
+            "The gateway could not complete the request.",
+            json!({}),
+        )
+    })
+}
+
 fn diagnostic_cause(cause: &(dyn StdError + 'static)) -> Value {
     if let Some(error) = cause.downcast_ref::<sqlx::Error>() {
         if let Some(database) = error.as_database_error() {
@@ -481,6 +503,7 @@ pub struct CommandAudit {
     id: i64,
     started: Instant,
     properties: Value,
+    tool_command: bool,
 }
 
 fn audit_input(fields: &Value) -> Value {
@@ -512,11 +535,16 @@ impl CommandAudit {
     ) -> laravel::Result<Self> {
         let started = Instant::now();
         let caller = crate::activity_http::active_peer(peer).await?.ok();
-        let properties = json!({
-            "method": method.as_str(),
-            "path": uri.path().trim_matches('/'),
-            "input": audit_input(fields)
-        });
+        let tool_command = command.starts_with("tool:");
+        let properties = if tool_command {
+            json!({"input": []})
+        } else {
+            json!({
+                "method": method.as_str(),
+                "path": uri.path().trim_matches('/'),
+                "input": audit_input(fields)
+            })
+        };
         let id = gateway_db()?
             .query("insert into activity_log (log_name, description, event, properties, request_id, command,
                 caller_node_id, caller_ip, status, created_at, updated_at)
@@ -534,11 +562,14 @@ impl CommandAudit {
             id,
             started,
             properties,
+            tool_command,
         })
     }
 
     pub fn record_input(&mut self, fields: &Value) {
-        self.properties["input"] = audit_input(fields);
+        if !self.tool_command {
+            self.properties["input"] = audit_input(fields);
+        }
     }
 
     pub async fn refuse_extraction(
@@ -593,6 +624,45 @@ impl CommandAudit {
             .await
     }
 
+    pub async fn finish_tool(
+        mut self,
+        subject: Option<(&str, i64)>,
+        target_node: Option<i64>,
+        tool_projection: Option<Value>,
+        status: u16,
+        body: &Value,
+    ) -> laravel::Result<()> {
+        if let Some(projection) = tool_projection {
+            self.properties["tool"] = projection;
+        }
+        let code = if status >= 400 {
+            Some(
+                body["error"]["code"]
+                    .as_str()
+                    .map_or_else(|| format!("http.{status}"), str::to_owned),
+            )
+        } else {
+            None
+        };
+        gateway_db()?
+            .query(
+                "update activity_log set status = ?, duration_ms = ?, error_code = ?, properties = ?,
+                subject_type = ?,
+                subject_id = ?, target_node_id = ?, updated_at = datetime('now') where id = ? and status = 'running'",
+            )
+            .bind(if status >= 400 { "failed" } else { "succeeded" })
+            .bind(i64::try_from(self.started.elapsed().as_millis()).unwrap_or(i64::MAX))
+            .bind(code)
+            .bind(crate::php_json::encode(&self.properties))
+            .bind(subject.map(|(model, _)| model))
+            .bind(subject.map(|(_, id)| id))
+            .bind(target_node)
+            .bind(self.id)
+            .statement()
+            .await?;
+        Ok(())
+    }
+
     pub async fn finish_subject(
         self,
         subject: Option<(&str, i64, Option<i64>)>,
@@ -618,8 +688,8 @@ impl CommandAudit {
             .bind(i64::try_from(self.started.elapsed().as_millis()).unwrap_or(i64::MAX))
             .bind(code)
             .bind(crate::php_json::encode(&self.properties))
-            .bind(subject.map(|(model, _, _)| model))
-            .bind(subject.map(|(_, id, _)| id))
+            .bind(subject.filter(|_| !self.tool_command).map(|(model, _, _)| model))
+            .bind(subject.filter(|_| !self.tool_command).map(|(_, id, _)| id))
             .bind(subject.and_then(|(_, _, node)| node))
             .bind(self.id)
             .statement()

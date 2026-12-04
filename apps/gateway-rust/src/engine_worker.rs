@@ -103,6 +103,12 @@ pub(crate) async fn supports_local_plan(plan: &str) -> bool {
             .is_some_and(|plans| plans.iter().any(|entry| entry.as_str() == Some(plan)))
 }
 
+pub(crate) async fn signer_fingerprint() -> Result<Json<String>, StatusCode> {
+    crate::engine::signer_fingerprint()
+        .map(Json)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
 pub async fn local_plans() -> Result<Json<serde_json::Value>, StatusCode> {
     let store = std::fs::metadata(super::var("DB_DATABASE", "gateway.sqlite"))
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;

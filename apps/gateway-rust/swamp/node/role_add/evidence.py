@@ -19,13 +19,15 @@ def step(job_name, step_name):
             label = line.split(":", 1)[0]
             if label in ("RuntimeError", "AssertionError"):
                 print(line, file=sys.stderr)
+            elif line.lstrip().startswith("File ") and "/public-probe.py" in line:
+                print(line.strip(), file=sys.stderr)
             elif label.endswith(("Error", "Exception")) and label.replace(".", "").isidentifier():
                 print(label, file=sys.stderr)
         raise RuntimeError(f"Swamp {job_name}/{step_name}: {item['status']}")
     return item
 
 
-case, source, live, *candidate = sys.argv[1:]
+case, source, instance, live, *candidate = sys.argv[1:]
 run = json.loads(Path("run.json").read_text())
 if not run["jobs"]:
     raise RuntimeError(f"Swamp returned zero jobs ({run.get('status')})")
@@ -51,7 +53,7 @@ print(json.dumps({
     "php_owner": "stock",
     **({"rust_source_commit": candidate[0], "rust_sha256": candidate[1],
         "php_vs_rust_parity": True} if candidate else {}),
-    "instance": "mig-node-tool",
+    "instance": instance,
     "runner": "nested-gateway",
     "workflow_id": str(uuid.UUID(run["workflowId"])),
     "run_id": str(uuid.UUID(run["id"])),

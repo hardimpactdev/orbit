@@ -60,6 +60,24 @@ final readonly class RouteRustFamily
             'database:server:create' => ['database_server', 'database_server.create'],
             'database:user:create' => ['database_user', 'database_user.create'],
             'database:import' => ['database_import', 'database.import'],
+
+            'gateway:release:rollback' => ['gateway', 'gateway.release'],
+
+            'fleet:rollout' => ['fleet', 'fleet.rollout'],
+            'fleet:reboot' => ['fleet', 'fleet.reboot'],
+            'fleet:conn-server:rollout' => ['fleet', 'fleet.conn_server_rollout'],
+            'fleet:cli:converge' => ['fleet', 'fleet.cli_converge'],
+            'fleet:peer-dns:reconcile' => ['fleet', 'fleet.peer_dns'],
+
+            'node:executor:proof' => ['executor', 'executor.proof'],
+
+            'node:ssh-access:converge' => ['node', 'node.ssh_access_converge'],
+            'node:role:add' => ['node_roles', 'node.role_add'],
+            'node:role:relocate' => ['node_roles', 'node.role_relocate'],
+            'tool:apt-repository-add' => ['tool', 'tool.apt_repository_add'],
+            'tool:install' => ['tool', 'tool.install'],
+            'tool:update' => ['tool', 'tool.update'],
+            'tool:converge' => ['tool', 'tool.converge'],
             'vault:sync' => ['vault', 'vault.sync'],
 
             'conn:launch:create' => ['conn', 'conn.launch'],
@@ -82,11 +100,16 @@ final readonly class RouteRustFamily
             'database:server:update' => ['database_server', 'database_server.close'],
         ],
         'DELETE' => [
+            'cluster:router:unset' => ['cluster', 'cluster.router_unset'],
             'database:destroy' => ['database', 'database.destroy'],
             'database:server:destroy' => ['database_server', 'database_server.destroy'],
+            'node:role:remove' => ['node_roles', 'node.role_remove'],
+            'tool:remove' => ['tool', 'tool.remove'],
+            'tool:apt-repository-remove' => ['tool', 'tool.apt_repository_remove'],
             'vault:destroy' => ['vault', 'vault.teardown'],
         ],
         'PUT' => [
+            'cluster:router:set' => ['cluster', 'cluster.router_set'],
             'vault:setup' => ['vault', 'vault.setup'],
         ],
     ];

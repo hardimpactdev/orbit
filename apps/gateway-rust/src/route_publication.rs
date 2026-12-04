@@ -11,6 +11,16 @@ pub mod checkout;
 mod container_site;
 pub mod contributions;
 pub mod dns;
+#[allow(
+    dead_code,
+    reason = "publication identity is staged ahead of Router and role admission"
+)]
+pub(crate) mod identity;
+#[allow(
+    dead_code,
+    reason = "stored listeners are staged ahead of role and Router admission"
+)]
+pub(crate) mod stored_node;
 pub mod topology;
 
 use std::{collections::BTreeSet, io::Write as _, net::Ipv4Addr, path::PathBuf, time::Duration};

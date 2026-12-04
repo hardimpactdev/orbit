@@ -45,7 +45,12 @@ if [[ $case_name == unregister-rust ]]; then enable_rust_reverb; fi
 launch consumer as_orbit php artisan orbit:engine-consume
 launch rust-worker as_orbit env "${rust_broadcast_environment[@]}" "$base/rust-gateway" engine:worker
 wait_for test -S "$ORBIT_RUST_ENGINE_SOCKET"
-launch rust-family as_orbit env SPIKE_INSTANCE_SOCKET="$ORBIT_RUST_SOCKET" "$base/rust-gateway" serve
+if [[ $case_name == peer_dns-rust ]]; then
+    export ORBIT_RUST_FAMILIES=fleet
+    launch rust-family as_orbit env -u APP_KEY -u APP_PREVIOUS_KEYS ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" SPIKE_NATIVE_DB="$state/data/fleet.sqlite" "$base/rust-gateway" serve
+else
+    launch rust-family as_orbit env SPIKE_INSTANCE_SOCKET="$ORBIT_RUST_SOCKET" "$base/rust-gateway" serve
+fi
 wait_for test -S "$ORBIT_RUST_SOCKET"
 
 mkdir -p "$guest/etc/orbit/executor" "$guest/var/lib/orbit/executor"
@@ -107,6 +112,24 @@ if [[ $case_name == peer_dns-rust ]]; then
     [[ $(public -H 'Content-Type: application/json' -H "Idempotency-Key: ${base##*/}" -d '{}' \
         -o "$state/data/replay.json" "http://127.0.0.1:8080/api/v1/$endpoint") == 202 ]]
     as_orbit php "$base/stock.php" replay
+    mcp=$(php -r 'echo json_encode(["jsonrpc"=>"2.0","id"=>1,"method"=>"tools/call",
+        "params"=>["name"=>"fleet-peer-dns-reconcile","arguments"=>["node"=>1,"Idempotency-Key"=>$argv[1]]]], JSON_THROW_ON_ERROR);' "${base##*/}")
+    as_orbit curl --noproxy '*' --interface "$request_address" --max-time 10 --silent --show-error         -H 'Accept: application/json, text/event-stream' -H 'Content-Type: application/json' --data "$mcp"         -o "$state/data/mcp.json" http://127.0.0.1:8080/mcp
+    php -r '
+        $public = json_decode(file_get_contents($argv[1]), true, flags: JSON_THROW_ON_ERROR);
+        $mcp = json_decode(file_get_contents($argv[2]), true, flags: JSON_THROW_ON_ERROR);
+        $tool = json_decode($mcp["result"]["content"][0]["text"] ?? "null", true, flags: JSON_THROW_ON_ERROR);
+        if (($mcp["result"]["isError"] ?? false) || ($tool["operation"]["id"] ?? null) !== ($public["data"]["id"] ?? null)) {
+            echo "MCP replay observed=", json_encode([
+                "code" => $tool["error"]["code"] ?? $mcp["error"]["code"] ?? null,
+                "result" => is_array($mcp["result"] ?? null),
+                "is_error" => $mcp["result"]["isError"] ?? null,
+                "http_id" => is_numeric($public["data"]["id"] ?? null) ? (int) $public["data"]["id"] : null,
+                "mcp_id" => is_numeric($tool["operation"]["id"] ?? null) ? (int) $tool["operation"]["id"] : null,
+            ], JSON_THROW_ON_ERROR), PHP_EOL;
+            exit(1);
+        }
+    ' "$state/data/replay.json" "$state/data/mcp.json" >>"$base/progress"
     peer_file_identity | cmp "$state/peer-files.before" -
     observe_peer_dns
 else

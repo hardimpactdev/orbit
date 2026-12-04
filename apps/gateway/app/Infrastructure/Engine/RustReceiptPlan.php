@@ -179,22 +179,10 @@ final readonly class RustReceiptPlan
         if (($operation->lock_key === null && ! $hostDeploy) || ($steps === [] && ! $dynamic && ! $deferred)) {
             throw new RuntimeException('engine.fence_missing');
         }
-        $after = [];
-        foreach ($steps as $name => $spec) {
-            $node = ValidatedData::integer($spec['node'] ?? $operation->node_id);
-            $steps[$name]['node'] = $node;
-            OperationEngineStep::query()->create([
-                'operation_id' => $operation->id, 'name' => $name, 'node_id' => $node,
-                'action' => $spec['action'], 'target' => $spec['target'] ?? (string) $node, 'after' => $spec['after'] ?? $after,
-                'budget_ms' => $spec['budget_ms'] ?? 180_000, 'resend_ms' => $spec['resend_ms'] ?? 10_000,
-                'optional' => $spec['optional'] ?? false,
-                'success' => isset($spec['expect']) || isset($spec['receipt_expect']) || ($spec['restore'] ?? $spec['clone'] ?? $spec['create'] ?? null) === 'output'
-                    || data_get($spec, 'transfer_preparation.mode') === 'output'
-                    || in_array($spec['migrate'] ?? null, ['image', 'checkout', 'stage', 'retention-root', 'pack', 'unpack', 'recheck', 'source-git', 'guest-git',
-                        'runtime-source', 'runtime-pack', 'runtime-unpack', 'seed-read', 'seed-inventory'], true)
-                    || in_array($spec['transfer'] ?? null, ['layout', 'stage', 'pack', 'unpack'], true) ? 'output' : 'applied',
-            ]);
-            $after = [$name];
+        foreach (self::stepRows($operation->node_id, $steps) as $row) {
+            $steps[$row['name']] = $row['spec'];
+            unset($row['spec']);
+            OperationEngineStep::query()->create(['operation_id' => $operation->id, ...$row]);
         }
         $state = $operation->state ?? [];
         $now = now()->getTimestampMs();
@@ -222,6 +210,34 @@ final readonly class RustReceiptPlan
                 report($exception);
             }
         });
+    }
+
+    /**
+     * @param  array<string, array<string,mixed>>  $steps
+     * @return list<array{name:string,node_id:int,action:mixed,target:mixed,after:mixed,budget_ms:mixed,resend_ms:mixed,optional:mixed,success:string,spec:array<string,mixed>}>
+     */
+    public static function stepRows(?int $defaultNode, array $steps): array
+    {
+        $rows = [];
+        $after = [];
+        foreach ($steps as $name => $spec) {
+            $node = ValidatedData::integer($spec['node'] ?? $defaultNode);
+            $rows[] = [
+                'name' => $name, 'node_id' => $node,
+                'action' => $spec['action'], 'target' => $spec['target'] ?? (string) $node, 'after' => $spec['after'] ?? $after,
+                'budget_ms' => $spec['budget_ms'] ?? 180_000, 'resend_ms' => $spec['resend_ms'] ?? 10_000,
+                'optional' => $spec['optional'] ?? false,
+                'success' => isset($spec['expect']) || isset($spec['receipt_expect']) || ($spec['restore'] ?? $spec['clone'] ?? $spec['create'] ?? null) === 'output'
+                    || data_get($spec, 'transfer_preparation.mode') === 'output'
+                    || in_array($spec['migrate'] ?? null, ['image', 'checkout', 'stage', 'retention-root', 'pack', 'unpack', 'recheck', 'source-git', 'guest-git',
+                        'runtime-source', 'runtime-pack', 'runtime-unpack', 'seed-read', 'seed-inventory'], true)
+                    || in_array($spec['transfer'] ?? null, ['layout', 'stage', 'pack', 'unpack'], true) ? 'output' : 'applied',
+                'spec' => [...$spec, 'node' => $node],
+            ];
+            $after = [$name];
+        }
+
+        return $rows;
     }
 
     public static function owns(Operation $operation): bool

@@ -1,0 +1,18 @@
+{
+  "run_id": "3bd81d15-c5ff-467c-bd11-8a3ad494add3",
+  "case": "tool.apt_repository_remove",
+  "stock_php": "aebf577567349acb599e2406e35dc8d4129a629e",
+  "candidate": "84ca46f6f1916db600a7415ad8ceb3b176538c53",
+  "http_status": 202,
+  "http_and_mcp_replay": true,
+  "operation_status": "succeeded",
+  "repository_files_and_record_removed": true,
+  "neighbor_resources_unchanged": true,
+  "signed_reads_per_leg": 7,
+  "signed_orders_per_leg": 3,
+  "durable_receipts_per_leg": 3,
+  "activity_rows_per_leg": 3,
+  "activity_events_per_leg": 6,
+  "operation_and_activity_reverb_payloads_match": true,
+  "fixture_leftovers": 0
+}

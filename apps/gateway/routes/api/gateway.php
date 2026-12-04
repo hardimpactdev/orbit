@@ -27,15 +27,17 @@ Route::middleware([RequireActiveWireGuardPeer::class])
     ->name('gateway:openapi');
 
 // Gateway releases run in their own systemd unit; deploy and rollback answer 202 with the queued record.
-Route::middleware([RequireActiveWireGuardPeer::class, RequireNodeAccess::class, RouteRustFamily::class.':gateway'])
+Route::middleware([RequireActiveWireGuardPeer::class, RequireNodeAccess::class])
     ->prefix('gateway')->group(function (): void {
         Route::get('releases', [GatewayReleasesController::class, 'index'])->name('gateway:release:list');
-        Route::post('releases', [GatewayReleasesController::class, 'store'])->name('gateway:release:deploy');
+        Route::post('releases', [GatewayReleasesController::class, 'store'])
+            ->name('gateway:release:deploy');
         Route::get('releases/{release}', [GatewayReleasesController::class, 'show'])
             ->where('release', '[0-9a-f]{1,40}')
             ->name('gateway:release:show');
         Route::post('releases/{release}/rollback', [GatewayReleasesController::class, 'rollback'])
             ->where('release', '[0-9a-f]{12}')
+            ->middleware(RouteRustFamily::class.':gateway')
             ->name('gateway:release:rollback');
         Route::get('release-automation', [GatewayReleaseAutomationController::class, 'show'])->name('gateway:auto-release:status');
         Route::post('release-automation/enable', [GatewayReleaseAutomationController::class, 'enable'])->name('gateway:auto-release:enable');

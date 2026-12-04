@@ -105,7 +105,6 @@ async fn production(
          from routes r join route_targets t on t.route_id=r.id
          join instances i on i.id=t.instance_id join projects p on p.id=i.project_id
          where r.id=? and i.id=? and r.kind='app' and i.production_home is not null
-           and not exists(select 1 from instance_runtimes runtime where runtime.instance_id=i.id)
          limit 1",
     ).bind(route).bind(instance).select_one_as::<ProductionCheckout>().await?;
     row.map(|row| {

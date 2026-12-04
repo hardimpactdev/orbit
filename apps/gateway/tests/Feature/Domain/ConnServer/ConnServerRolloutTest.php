@@ -9,6 +9,7 @@ use App\Domain\ConnServer\ConnServerRolloutProjection;
 use App\Domain\Doctor\DoctorFamily;
 use App\Domain\Doctor\FactDoctor;
 use App\Domain\Engine\EngineRun;
+use App\Domain\Fleet\RustFleetCapture;
 use App\Domain\GatewayReleases\GatewayReleaseInventory;
 use App\Domain\GatewayReleases\GatewayReleaseObserver;
 use App\Domain\Nodes\RoleName;
@@ -19,14 +20,19 @@ use App\Domain\Tools\ToolConvergeIntent;
 use App\Domain\Tools\ToolOperationException;
 use App\Http\Requests\Fleet\AdmitConnServerRolloutRequest;
 use App\Infrastructure\AgentCommands\AgentDelivery;
+use App\Infrastructure\Engine\EngineBus;
 use App\Jobs\Operations\StartAdmittedSwampRun;
 use App\Models\ConnServerNode;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
 use App\Models\Tool;
+use Basis\Nats\Client;
+use Basis\Nats\Message\Payload;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Validator;
 use Symfony\Component\Yaml\Yaml;
@@ -921,4 +927,36 @@ it('projects a failed pinned download and the later checked Node', function (): 
         ['node_id' => $first, 'outcome' => 'failed', 'reason' => 'conn_server.hash_mismatch', 'rolled_back' => false],
         ['node_id' => $later, 'outcome' => 'checked', 'observed_version' => '0.5.1'],
     ])->and($tool->fresh()->installed_version)->toBe('0.5.1');
+});
+
+it('captures the qualified dry run with its ordered receipt plan and budget', function (): void {
+    $node = connServerNode('target', 61, ['canary' => true, 'platform' => 'linux', 'path' => '/opt/conn-server/current', 'service' => 'conn-server.service']);
+    $node->update(['platform' => 'linux', 'architecture' => 'x86_64']);
+    enrollConnServer($node);
+    $database = TestOrbitHome::scratch('conn-server-capture.sqlite');
+    File::ensureDirectoryExists(dirname($database));
+    touch($database);
+    DB::connection()->setDatabaseName($database);
+    $store = stat($database);
+    config(['orbit.rust_engine_socket' => '/test/engine.sock', 'orbit.rust_receipt_plans' => [ConnServerRollout::Kind],
+        'orbit.rust_conn_server_rollout_nodes' => [(string) $node->id]]);
+    Http::fake(['*/engine/local-plans' => Http::response(['plans' => [ConnServerRollout::Kind.'.r1'],
+        'store' => ['device' => $store['dev'], 'inode' => $store['ino']]])]);
+    $actions = ['archive.member.read', 'file.delete_if_digest', 'file.download.ensure', 'file.ensure', 'file.read', 'http.probe', 'systemd.unit.exec_start.read'];
+    $client = Mockery::mock(Client::class);
+    $client->shouldReceive('dispatch')->andReturn(new Payload(json_encode(['actions' => $actions, 'node_targets' => $actions,
+        'features' => ['file.download.ensure_expected_digest', 'http.probe.body', 'http.probe.expect']], JSON_THROW_ON_ERROR)));
+    app()->instance(EngineBus::class, new EngineBus(static fn (): Client => $client));
+
+    $capture = app(RustFleetCapture::class)->capture(['action' => 'conn_server', 'dry_run' => true, 'scope' => 'nodes', 'node_ids' => [$node->id]]);
+    expect($capture['ok'] ?? $capture)->toBeTrue()
+        ->and($capture['rust_plan'])->toBeArray();
+    $names = array_map(fn (string $name): string => $node->id.'-'.$name,
+        ['current', 'stage-before', 'stage', 'download', 'unit', 'archive', 'health', 'remove-archive', 'remove-stage', 'verify-absence']);
+    expect(array_column($capture['rust_plan'], 'name'))->toBe($names)
+        ->and($capture['rust_plan'][6]['spec']['action'])->toBe('http.probe')
+        ->and($capture['rust_plan'][7]['after'])->toBe([$names[6]])
+        ->and($capture['rust_plan'][7]['spec']['cleanup_after'])->toBe($names[2])
+        ->and($capture['budget_seconds'])->toBeGreaterThan(0)
+        ->and(Operation::query()->where('kind', ConnServerRollout::Kind)->count())->toBe(0);
 });

@@ -1,0 +1,28 @@
+{
+  "run_id": "c7c3589c-7c67-461a-8f85-74284650ce21",
+  "workflow": "node-ssh-access-converge-paired",
+  "status": "succeeded",
+  "gateway_source": "3b5e49f798228086e195aeeb37813f7de9ce3590",
+  "rust_binary_sha256": "8cb43bdad851d046fb6a815f4eb5fdc36822a27da37e65ba889a54391aac1b9b",
+  "executor_binary_sha256": "6a6a6528fc732e269fe2259c739e7ff0c8b6f4ce87635430738cc126a41c159c",
+  "stock_php": {
+    "http_status": 202,
+    "native_run_id": "0957def1-a5e1-4c9c-bfb9-2f10625f4ff4",
+    "signed_orders": 0,
+    "signed_receipts": 0
+  },
+  "rust": {
+    "http_status": 202,
+    "public_unix_ingress_responses": 4,
+    "signed_orders": 1,
+    "signed_receipts": 1
+  },
+  "both_legs": {
+    "mcp_replays_http_operation": true,
+    "footprint_digest_matches": true,
+    "operator_line_preserved": true,
+    "keyfile_metadata_preserved": true,
+    "fresh_pinned_login": true
+  },
+  "fixture_leftovers": 0
+}
