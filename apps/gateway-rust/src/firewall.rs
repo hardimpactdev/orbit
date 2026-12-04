@@ -1193,7 +1193,7 @@ mod fingerprint_tests {
             ),
             (serde_json::json!({"actions": []}), Some("unsupported")),
             (
-                json!({"actions": ["proof.noop", "ufw.rule.list"]}),
+                serde_json::json!({"actions": ["proof.noop", "ufw.rule.list"]}),
                 Some("unsupported"),
             ),
             (serde_json::json!({"actions": [7, "ufw.ensure_rule"]}), None),
