@@ -860,6 +860,23 @@ async fn an_elapsed_retry_time_does_not_override_evidence_of_a_refused_credentia
     }
 }
 #[tokio::test]
+async fn an_active_provider_backoff_holds_back_an_elapsed_retry_time() {
+    let cache = Memory::default();
+    let live = retrying(quota_error(500));
+    let collector = Collector::new(cache.clone(), proxy(&live));
+    // The provider's backoff runs past the retry time, as it does after an Orbit toggle cleared the cached error.
+    cache
+        .set(
+            &format!("{BACKOFF_PREFIX}account"),
+            &(RETRY as u64 + 3600).to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+    collector.collect(RETRY + 60.).await.unwrap();
+    assert_eq!(live.lock().unwrap().patches, Vec::<bool>::new());
+}
+#[tokio::test]
 async fn an_exhausted_window_that_has_reset_does_not_hold_back_an_elapsed_retry_time() {
     let cache = Memory::default();
     let live = retrying(

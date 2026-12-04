@@ -519,8 +519,11 @@ impl<C: Cache, A: Api> Collector<C, A> {
             {
                 account["status"] = previous["status"].clone();
             }
-            self.settle_cooldown(file, &key, &mut account, false, now)
-                .await;
+            // An active provider backoff vetoes a cooldown clear, even when the account's own retry time has passed.
+            if !backed_off {
+                self.settle_cooldown(file, &key, &mut account, false, now)
+                    .await;
+            }
             return Ok(Some(account));
         }
         let mut reservation = account.clone();
