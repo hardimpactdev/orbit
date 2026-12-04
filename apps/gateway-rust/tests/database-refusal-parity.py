@@ -109,6 +109,16 @@ def verify(binary, nats):
         db.execute("""update operations set lock_key='database_server:3', state='{"engine":{"owner":"rust"}}' where id=1""")
         db.commit()
         compare("POST", con + "/shop/users", user, 409, "operation.target_busy")
+        # An existing user create holds its own lock. PHP checks the SSH target and worker
+        # identity before it tries to record another Operation under that lock.
+        db.execute("""update operations set kind='database_user.create', lock_key='database_user:3', state='{}' where id=1""")
+        db.commit()
+        compare("POST", con + "/shop/users", user, 503, "swamp.ssh_target_unavailable")
+        db.execute("update nodes set user='orbit', ssh_host_key_type='ssh-ed25519', ssh_host_key='fixture' where id=1")
+        db.commit()
+        compare("POST", con + "/shop/users", user, 503, "swamp.ssh_identity_unavailable")
+        assert db.execute("select count(*) from operations").fetchone() == (1,)
+        assert db.execute("select count(*) from database_execution_intents").fetchone() == (0,)
 
 
 if __name__ == "__main__":

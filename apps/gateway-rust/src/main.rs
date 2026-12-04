@@ -637,6 +637,9 @@ fn main() -> ExitCode {
         // allowed values. Pass only the Gateway's encryption settings and configure other services explicitly.
         .replace_env(encryption_env)
         .with_config(move |config, _| {
+            config.set(firewall_swamp::WorkerSshPublicKey(
+                std::env::var("ORBIT_SWAMP_SSH_PUBLIC_KEY").unwrap_or_default(),
+            ));
             config
                 .redis
                 .add_connection("default", ConnectionConfig::new(redis).database(database));

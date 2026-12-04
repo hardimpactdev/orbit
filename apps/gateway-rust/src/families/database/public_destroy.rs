@@ -229,12 +229,8 @@ async fn managed_plan(
     {
         return Ok(Err(reject(StatusCode::CONFLICT, "operation.target_busy", "Another Operation owns this target.")));
     }
-    if tx.query("select id from operations where kind='database.create' and target_type='database_server' and target_id=?
-        and status='failed' and error_code='database.name_conflict' and json_extract(state,'$.engine.owner')='rust'
-        and json_extract(input,'$.connection_id')=?")
-        .bind(server).bind(target.id).scalar::<i64>().await?.is_some()
-    {
-        return Ok(Err(reject(StatusCode::CONFLICT, "database.ownership_unproven", "The Database connection has no exclusive recorded owner.")));
+    if destroy::create_name_conflict(tx, server, target.id).await? {
+        return Ok(Err(destroy::ownership_unproven()));
     }
     let host = tx
         .query(
@@ -246,10 +242,6 @@ async fn managed_plan(
         .select_one_as::<Host>()
         .await?
         .ok_or_else(|| std::io::Error::other("database server disappeared during removal"))?;
-    let mut ssh = json!({});
-    if let Err(answer) = firewall_swamp::plan(tx, false, host.node, &mut ssh).await? {
-        return Ok(Err(answer));
-    }
     let databases = match database_names(
         target.database.as_deref(),
         target.test_database.as_deref(),
@@ -268,6 +260,9 @@ async fn managed_plan(
         .select_as::<(String,)>().await?;
     users.retain(|(user,)| !user.is_empty() && user != "default" && !reserved(&host.driver, user));
     let users: Vec<String> = users.into_iter().map(|(user,)| user).collect();
+    if let Err(answer) = firewall_swamp::ssh_input(tx, host.node).await? {
+        return Ok(Err(answer));
+    }
     let Some(statements) = destroy_statements::render(&host.driver, &databases, &users) else {
         return Ok(Err(reject(
             StatusCode::UNPROCESSABLE_ENTITY,

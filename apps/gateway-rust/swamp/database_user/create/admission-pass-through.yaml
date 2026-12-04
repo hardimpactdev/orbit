@@ -8,6 +8,10 @@ inputs:
     stage:
       type: string
       pattern: '^/home/orbit/fam-data-proof-[a-f0-9]{12}$'
+    scenario:
+      type: string
+      enum: [admission, missing-identity, missing-host-key]
+      default: admission
   required: [stage]
 jobs:
   - name: admission
@@ -21,7 +25,8 @@ jobs:
           inputs:
             env:
               STAGE: '${{ inputs.stage }}'
-            run: 'bash "$STAGE/admission-run"'
+              SCENARIO: '${{ inputs.scenario }}'
+            run: 'bash "$STAGE/admission-run" "$SCENARIO"'
       - name: check
         dependsOn:
           - step: observe
@@ -30,5 +35,5 @@ jobs:
           type: assert
           expr: >-
             steps.observe.outputs.stdout.contains('"verified": true')
-          message: The PHP entry point admitted and replayed the two Rust Operations with redacted Activity.
+          message: The public admission scenario completed its response, Activity and database assertions.
           severity: high

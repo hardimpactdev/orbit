@@ -66,6 +66,28 @@ $create = fn (string $driver, string $username) => test()->postJson("/api/v1/dat
     'username' => $username, 'password' => 'caller-secret-sentinel',
 ]);
 
+it('refuses a Database User without the worker SSH identity', function () use ($create): void {
+    config(['swamp.ssh_public_key' => '']);
+
+    $create('mysql', 'reporting')->assertStatus(503)->assertContent(json_encode(['error' => [
+        'code' => 'swamp.ssh_identity_unavailable',
+        'message' => 'Configure the swamp worker SSH public key before starting native SSH work.',
+        'details' => (object) [],
+    ]], JSON_THROW_ON_ERROR));
+    expect(Operation::query()->count())->toBe(0)->and(DatabaseExecutionIntent::query()->count())->toBe(0);
+});
+
+it('refuses a Database User without the target Node host key', function () use ($create): void {
+    Node::query()->where('name', 'db')->update(['ssh_host_key' => null]);
+
+    $create('mysql', 'reporting')->assertStatus(503)->assertContent(json_encode(['error' => [
+        'code' => 'swamp.ssh_target_unavailable',
+        'message' => 'Official SSH requires the stored target address, user and host key.',
+        'details' => (object) [],
+    ]], JSON_THROW_ON_ERROR));
+    expect(Operation::query()->count())->toBe(0)->and(DatabaseExecutionIntent::query()->count())->toBe(0);
+});
+
 it('refuses the admin login and system roles before any run', function (string $driver, string $username) use ($create): void {
     $create($driver, $username)->assertStatus(422)->assertJsonPath('error.code', 'database.user_reserved');
 

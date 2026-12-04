@@ -16,10 +16,12 @@ $app->make(Kernel::class)->bootstrap();
 foreach (['127.0.0.1' => 'active', '127.0.0.2' => 'failed', '127.0.0.3' => 'active'] as $ip => $status) {
     $node = Node::withoutEvents(fn () => Node::query()->create([
         'name' => 'proof-'.str_replace('.', '-', $ip), 'status' => $status, 'platform' => 'linux',
+        'ssh_host_key_type' => 'ssh-ed25519', 'ssh_host_key' => $argv[2] === 'missing-host-key' ? null : 'fixture-host-key',
         'wireguard_ip' => $ip, 'public_ssh_host' => $ip, 'user' => 'orbit',
     ]));
     if ($ip === '127.0.0.1') {
         $node->roles()->create(['role' => 'gateway', 'status' => 'active']);
+        $node->roles()->create(['role' => 'swamp', 'status' => 'active']);
         $gatewayNode = $node;
     }
 }

@@ -1,8 +1,11 @@
-//! Terminal local admission for the PHP Gateway's explicit keep-items request.
-use laravel::axum::{
-    Extension, Json,
-    http::{HeaderMap, StatusCode},
-    response::Response,
+//! Local custody cleanup and admission for an explicit keep-items request.
+use laravel::{
+    axum::{
+        Extension, Json,
+        http::{HeaderMap, StatusCode},
+        response::Response,
+    },
+    db::AnyTransaction,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -175,13 +178,7 @@ async fn admit(
         .ok_or_else(|| laravel::abort_with(500, "Vault retention admission did not create an Operation"))?;
     committed_operation(&mut tx, operation, true, true).await?;
 
-    tx.query("delete from vault_items").statement().await?;
-    tx.query("delete from settings where scope_type='gateway' and scope_id=0 and (
-        key in ('vault.configuration','vault.last_synced_at','vault.last_verified_at','vault.last_error')
-        or (key like 'vault.operation.%' and not exists (
-            select 1 from operations where kind like 'vault.%' and status not in ('succeeded','failed','cancelled')
-                and id<>? and settings.key='vault.operation.' || operations.id)))")
-        .bind(operation).statement().await?;
+    clear_local_custody(&mut tx, operation).await?;
 
     tx.query("update operations set status='succeeded', sequence=2, lock_key=null,
         result='{\"outcome\":\"succeeded\",\"data\":{\"backend\":\"absent\"}}',started_at=?,finished_at=?,updated_at=? where id=?")
@@ -190,4 +187,82 @@ async fn admit(
     let data = operation_data(&mut tx, operation, false).await?;
     tx.commit().await?;
     Ok(Ok(data))
+}
+
+pub(super) async fn clear_local_custody(
+    tx: &mut AnyTransaction<'_>,
+    operation: i64,
+) -> laravel::Result<()> {
+    tx.query("delete from vault_items").statement().await?;
+    // Keep recoverable interrupted snapshots as PHP's VaultOperationSecrets does.
+    tx.query("delete from settings where scope_type='gateway' and scope_id=0 and (
+        key in ('vault.configuration','vault.last_synced_at','vault.last_verified_at','vault.last_error')
+        or (key like 'vault.operation.%' and not exists (
+            select 1 from operations where kind like 'vault.%' and status not in ('succeeded','failed','cancelled')
+                and id<>? and settings.key='vault.operation.' || operations.id)))")
+        .bind(operation).statement().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn keep_items_releases_local_custody_and_preserves_pending_snapshots()
+    -> laravel::Result<()> {
+        use laravel::{
+            config::database::{ConnectionConfig, Database},
+            db::DatabaseManager,
+        };
+        let db = DatabaseManager::new(&Database::default(), ".")
+            .connect(ConnectionConfig::new("sqlite::memory:"))?;
+        let mut tx = db.begin().await?;
+        for statement in [
+            "create table operations (id integer primary key, kind text, status text)",
+            "create table settings (scope_type text, scope_id integer, key text, value text)",
+            "create table vault_items (id integer primary key)",
+            "insert into vault_items values (1)",
+            "insert into operations values (1,'vault.teardown','queued'), (2,'vault.sync','cancelled'),
+             (3,'vault.setup','failed'), (4,'vault.sync','succeeded'), (5,'vault.setup','queued'),
+             (6,'vault.sync','running'), (7,'vault.teardown','waiting'), (8,'vault.sync','interrupted')",
+            "insert into settings values
+             ('gateway',0,'vault.configuration','fixture'), ('gateway',0,'vault.last_synced_at','fixture'),
+             ('gateway',0,'vault.last_verified_at','fixture'), ('gateway',0,'vault.last_error','fixture'),
+             ('gateway',0,'other.setting','fixture'), ('node',1,'vault.operation.2','fixture'),
+             ('gateway',0,'vault.operation.9','orphan fixture')",
+            "insert into settings
+             select 'gateway',0,'vault.operation.' || id,'snapshot fixture' from operations",
+        ] {
+            tx.query(statement).statement().await?;
+        }
+
+        clear_local_custody(&mut tx, 1).await?;
+
+        assert_eq!(
+            tx.query("select id from vault_items")
+                .scalar::<i64>()
+                .await?,
+            None
+        );
+        let settings = tx
+            .query("select key, value from settings order by scope_type, key")
+            .select_as::<(String, String)>()
+            .await?;
+        assert_eq!(
+            settings
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("other.setting", "fixture"),
+                ("vault.operation.5", "snapshot fixture"),
+                ("vault.operation.6", "snapshot fixture"),
+                ("vault.operation.7", "snapshot fixture"),
+                ("vault.operation.8", "snapshot fixture"),
+                ("vault.operation.2", "fixture"),
+            ],
+        );
+        Ok(())
+    }
 }

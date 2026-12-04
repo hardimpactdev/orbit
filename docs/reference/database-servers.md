@@ -190,6 +190,8 @@ Validation refuses the slug `default`, key patterns starting with `*`, `?`, `[`,
 
 `database:user:create` adds or updates an additional user on a managed MySQL or PostgreSQL connection (for example a read-only reporting login). `database:user:list` lists users created for a connection.
 
+Invalid request fields return HTTP 422. For a valid request, an unfinished Database removal on the server returns HTTP 409 with `database.server_in_use` before Orbit checks SSH. Orbit checks the target Node’s stored SSH address, user and host key before it checks the worker’s public key. An incomplete target returns HTTP 503 with `swamp.ssh_target_unavailable`. A missing or invalid worker public key returns HTTP 503 with `swamp.ssh_identity_unavailable`. Both refusals leave the Operation and credential intent counts unchanged.
+
 ```bash
 orbit database:user:create dlf-leden --username=reporting --read-only
 ```
@@ -223,6 +225,8 @@ The Rust Gateway admits the same MySQL and PostgreSQL plain or gzip imports. It 
 ## Remove a database
 
 `database:destroy` drops the primary database, test database, recorded test pool, and any user created for the connection that no other connection on the server shares. Unrecorded names, admin logins, and system roles are never dropped. Orbit deletes the Gateway record only after every planned object is gone; if a failure interrupts removal, repeat the command to finish.
+
+If the create Operation failed with `database.name_conflict` for this connection, removal returns `database.ownership_unproven` (409) before planning any drops. A later successful create for the same connection resolves the refusal.
 
 Before dropping anything, Orbit checks the complete removal set:
 

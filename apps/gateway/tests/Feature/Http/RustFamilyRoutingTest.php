@@ -497,7 +497,8 @@ it('preserves a database creation hold after an ambiguous terminal result', func
     $safety->assertNoRustMutation(72);
 });
 
-it('refuses PHP deletion of a Rust create reservation with a foreign name', function (): void {
+it('refuses PHP deletion of a create reservation with a foreign name', function (array $state): void {
+    Http::fake();
     $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
     $server = DatabaseServer::query()->create([
         'slug' => 'isolated', 'driver' => 'pgsql', 'node_id' => $this->target->id,
@@ -515,16 +516,28 @@ it('refuses PHP deletion of a Rust create reservation with a foreign name', func
         'kind' => 'database.create', 'target_type' => 'database_server', 'target_id' => $server->id,
         'node_id' => $this->target->id, 'status' => 'failed', 'error_code' => 'database.name_conflict',
         'triggered_by' => 'operator', 'input' => ['connection_id' => $connection->id],
-        'state' => ['engine' => ['owner' => 'rust']],
+        'state' => $state,
     ]);
     $this->deleteJson('/api/v1/database-connections/foreign')
         ->assertConflict()->assertJsonPath('error.code', 'database.ownership_unproven');
     $this->assertDatabaseHas('database_connections', ['id' => $connection->id]);
     $this->assertDatabaseMissing('operations', ['kind' => 'database.destroy']);
+    Http::assertNothingSent();
     $safety = app(DatabaseDestroySafety::class);
     $safety->assertAcceptsRemoval($server);
     $safety->assertOwnsConnection($sibling);
-});
+    Operation::query()->create([
+        'kind' => 'database.create', 'target_type' => 'database_server', 'target_id' => $server->id,
+        'node_id' => $this->target->id, 'status' => 'succeeded',
+        'triggered_by' => 'operator', 'input' => ['connection_id' => $connection->id],
+        'state' => [],
+    ]);
+    $safety->assertOwnsConnection($connection);
+})->with([
+    'Rust owner' => [['engine' => ['owner' => 'rust']]],
+    'Swamp owner' => [['engine' => ['owner' => 'swamp']]],
+    'no recorded owner' => [[]],
+]);
 
 it('forwards whole database removal requests and preserves a Rust refusal', function (): void {
     config(['orbit.rust_families' => 'database', 'orbit.rust_socket' => '/test/database.sock']);
