@@ -432,13 +432,37 @@ def proof_diff(ancestor, head):
     return paths, count >= 300
 
 
+def git_file(rev, path):
+    """A regular file's text at a revision, or None only when the revision's tree has no such path. Any other entry or read failure raises."""
+    def fail(detail):
+        raise ValueError(f'cannot read {path} at {rev}: {detail}')
+    listing = subprocess.run(['timeout', '60', 'git', 'ls-tree', '-z', rev, '--', path], capture_output=True)
+    if listing.returncode != 0:
+        fail(os.fsdecode(listing.stderr).strip() or 'git ls-tree failed')
+    if not listing.stdout:
+        return None
+    entries = [entry for entry in listing.stdout.split(b'\0') if entry]
+    meta, _, name = entries[0].partition(b'\t')
+    mode, kind, oid = meta.decode().split(' ')
+    if len(entries) != 1 or os.fsdecode(name) != path or kind != 'blob' or mode not in ('100644', '100755'):
+        fail(f'not a regular file (mode {mode}, type {kind})')
+    blob = subprocess.run(['timeout', '60', 'git', 'cat-file', 'blob', oid], capture_output=True)
+    if blob.returncode != 0:
+        fail(os.fsdecode(blob.stderr).strip() or 'git cat-file failed')
+    # A damaged object store can return another valid blob under this ID, so the content must hash to the tree's ID.
+    hashed = subprocess.run(['timeout', '60', 'git', 'hash-object', '--stdin'], input=blob.stdout, capture_output=True)
+    if hashed.returncode != 0 or hashed.stdout.decode().strip() != oid:
+        fail(f'blob {oid} does not match its content')
+    # Same newline handling as the text-mode `git show` this replaced.
+    return blob.stdout.decode().replace('\r\n', '\n').replace('\r', '\n')
+
+
 def proof_history(ancestor, head):
     """Each non-merge commit after the merge base with its SHA, selection list and changed paths. A merge, such as a target sync, adds nothing."""
     commits = subprocess.check_output(['timeout', '60', 'git', 'rev-list', '--no-merges', f'{ancestor}..{head}'], text=True).split()
     history = []
     for commit in commits:
-        process = subprocess.run(['timeout', '60', 'git', 'show', f'{commit}:{SELECTION}'], capture_output=True, text=True)
-        history.append((commit, process.stdout if process.returncode == 0 else None, proof_diff(f'{commit}^', commit)[0]))
+        history.append((commit, git_file(commit, SELECTION), proof_diff(f'{commit}^', commit)[0]))
     return history
 
 
@@ -488,14 +512,7 @@ def main():
     # The full-history plan job supplies one comparison for builds, fixtures and proof.
     if a.proof_cases:
         def read(ref, path):
-            commit = {'base': base, 'head': a.head}.get(ref, ref)
-            process = subprocess.run(['timeout', '60', 'git', 'show', f'{commit}:{path}'], capture_output=True, text=True)
-            if process.returncode:
-                exists = subprocess.run(['timeout', '60', 'git', 'cat-file', '-e', f'{commit}:{path}'], capture_output=True)
-                if exists.returncode == 1 or exists.returncode == 128:
-                    return None
-                raise ValueError(process.stderr)
-            return process.stdout
+            return git_file({'base': base, 'head': a.head}.get(ref, ref), path)
         files = subprocess.check_output(['timeout', '60', 'git', 'ls-tree', '-r', '--name-only', a.head, '--', 'swamp/proof'], text=True).splitlines()
         files = [file for file in files if re.fullmatch(r'swamp/proof/[a-z][a-z0-9_]*/[a-z][a-z0-9_-]*\.cases\.yaml', file)]
         paths, capped = proof_diff(base, a.head)

@@ -638,6 +638,84 @@ class RegistryFastSelectionTest(unittest.TestCase):
         result = self.mid_pr_rule_edit('** skip\napps/gateway/demo/** demo:run\n', '** skip\n', revert=True)
         self.assertFalse(result['proof_run'])
 
+    def proof_commits(self, *commits, cases=None):
+        """A target with `** skip`, then one commit per (selection list, {path: text}). Returns the target, each commit and the fixture."""
+        fixture = json.loads((Path(loader.path).resolve().parents[1] / 'tools/fixtures/proof-case-selection.json').read_text())['tests'][0]
+        proof = self.root / 'swamp/proof'
+        proof.mkdir(parents=True, exist_ok=True)
+        (proof / 'batches.yaml').write_text(fixture['after_batches'])
+        for file, command in (cases or {}).items():
+            (self.root / file).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / file).write_text(fixture['after'].replace('demo:run', command))
+        (proof / 'selection.txt').write_text('** skip\n')
+        target, shas = self.commit(self.initial), []
+        for rules, files in commits:
+            (proof / 'selection.txt').write_text(rules)
+            for path, text in files.items():
+                path = self.root / path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+            shas.append(self.commit(self.initial))
+        return target, shas, fixture
+
+    def plan_process(self, base):
+        args = ['python3', loader.path, '--base', base, '--head', 'HEAD', '--proof-cases']
+        return subprocess.run(args, cwd=self.root, text=True, capture_output=True, timeout=60)
+
+    def drop_object(self, spec):
+        """Make one blob unreadable, as a damaged or partial clone would."""
+        sha = self.git('rev-parse', spec)
+        (self.root / '.git/objects' / sha[:2] / sha[2:]).unlink()
+
+    def selected_commands(self, process):
+        self.assertEqual(process.returncode, 0, process.stderr)
+        return {entry['command'] for entry in json.loads(process.stdout)['proof_cases'] if entry['only'] is None or entry['only']}
+
+    def test_proof_fails_closed_when_an_earlier_selection_list_is_unreadable(self):
+        target, shas, _ = self.proof_commits(
+            ('** skip\napps/gateway/** demo:run\n', {'apps/gateway/demo/run.py': 'pass\n'}),
+            ('** skip\n', {}), cases={'swamp/proof/demo/run.cases.yaml': 'demo:run'})
+        self.assertEqual(self.selected_commands(self.plan_process(target)), {'demo:run'})
+        self.drop_object(f'{shas[0]}:swamp/proof/selection.txt')
+        process = self.plan_process(target)
+        self.assertNotEqual(process.returncode, 0, process.stdout)
+        self.assertIn(f'cannot read swamp/proof/selection.txt at {shas[0]}', process.stderr)
+
+    def test_proof_fails_closed_when_an_earlier_cases_file_is_unreadable(self):
+        deploy = 'swamp/proof/gateway/release-deploy.cases.yaml'
+        fixture = json.loads((Path(loader.path).resolve().parents[1] / 'tools/fixtures/proof-case-selection.json').read_text())['tests'][0]
+        spec = lambda command, tag: fixture['after'].replace('demo:run', command) + f'# {tag}\n'
+        # Base, the earlier commit and the head each hold their own blob, so only the earlier commit's read can fail.
+        target, shas, _ = self.proof_commits(
+            ('** skip\napps/gateway/** gateway:release-deploy\n',
+             {'apps/gateway/release/deploy0.py': 'pass\n', deploy: spec('gateway:release-deploy', 'earlier')}),
+            ('** skip\napps/gateway/** gateway:release:deploy\n', {deploy: spec('gateway:release:deploy', 'head')}),
+            cases={deploy: 'gateway:release:deploy'})
+        blobs = {self.git('rev-parse', f'{rev}:{deploy}') for rev in (target, shas[0], shas[1])}
+        self.assertEqual(len(blobs), 3)
+        self.assertEqual(self.selected_commands(self.plan_process(target)), {'gateway:release:deploy'})
+        self.drop_object(f'{shas[0]}:{deploy}')
+        process = self.plan_process(target)
+        self.assertNotEqual(process.returncode, 0, process.stdout)
+        self.assertIn(f'cannot read {deploy} at {shas[0]}', process.stderr)
+
+    def test_proof_fails_closed_when_an_earlier_selection_list_is_a_symlink(self):
+        proof = self.root / 'swamp/proof'
+        target, shas, _ = self.proof_commits(cases={'swamp/proof/demo/run.cases.yaml': 'demo:run'})
+        (proof / 'rules.txt').write_text('** skip\napps/gateway/** demo:run\n')
+        (proof / 'selection.txt').unlink()
+        (proof / 'selection.txt').symlink_to('rules.txt')
+        (self.root / 'apps/gateway/demo').mkdir(parents=True, exist_ok=True)
+        (self.root / 'apps/gateway/demo/run.py').write_text('pass\n')
+        earlier = self.commit(self.initial)
+        (proof / 'selection.txt').unlink()
+        (proof / 'selection.txt').write_text('** skip\napps/gateway/** demo:run\n')
+        self.commit(self.initial)
+        process = self.plan_process(target)
+        self.assertNotEqual(process.returncode, 0, process.stdout)
+        self.assertIn(f'cannot read swamp/proof/selection.txt at {earlier}', process.stderr)
+        self.assertIn('not a regular file', process.stderr)
+
     def test_proof_planner_rejects_an_unmapped_path_even_after_300_mapped_files(self):
         rules = self.root / plan.SELECTION
         rules.parent.mkdir(parents=True)

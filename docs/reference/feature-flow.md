@@ -87,6 +87,7 @@ Matching rules:
 - Each file supplies its `command`. An explicit head mapping to a different command fails with `proof.selection_invalid`.
 - Two names mapped at head to one cases file must both match it.
 - The check also applies to a cases file with no case yet.
+- A read error fails the selection. Only a path absent from the commit's tree counts as missing.
 
 ### Case-level narrowing
 
