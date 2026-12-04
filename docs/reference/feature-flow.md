@@ -29,8 +29,9 @@ The job selects and runs cases against the PR head without checking out the PR c
 - `BASE` is the merge base of the PR’s base and head, as `bin/ci-build-plan` computes it.
 - Orbit applies the head’s selection list to the full diff from that merge base.
 - Each earlier non-merge commit can add commands for paths that still differ at head.
-- Orbit ignores earlier names that differ from the command declared at head.
-- Admission checks retained names against any cases file present at the earlier commit.
+- A valid earlier mapping selects its cases file under its head declaration, even after a later `skip`.
+
+An earlier spelling that disagreed with its cases file is ignored only when the head maps the same still-changed path to the command the same file declares at head. Otherwise both CI and the Gateway fail with `proof.selection_invalid`.
 
 The proof run itself:
 
