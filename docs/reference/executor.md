@@ -893,7 +893,7 @@ With `file.stat.guest_permissions`, send `at`, `revision: true`, and `permission
 
 With `file.stat.guest_metadata`, send `at`, `revision: true`, and `metadata: true` to read the final guest entry without following a symlink. The result adds `metadata` with the guest UID, GID, mode, link count, and a `revision` containing the device, inode, and change time.
 
-With `file.ensure.guest_metadata`, send `at`, `state: "metadata"`, `path`, and `from_revision` from that read, with a desired `uid`, `mode`, or both. The executor preserves the entry's group and contents. A mode change requires a regular file or directory. An owner change requires a directory or a link count of one. A replaced or changed entry returns `owned_revision_conflict`.
+With `file.ensure.guest_metadata`, send `at`, `state: "metadata"`, `path`, and `from_revision` from that read, with a desired `uid`, `mode`, or both. The executor preserves the entry's group and contents. A mode change requires a regular file or directory. An owner change requires a directory or a link count of one. A difference in device, inode or change time returns `owned_revision_conflict`. Two changes to the same inode can share a filesystem clock tick and report the same revision.
 
 With `file.ensure.guest_directory_copy`, send `at`, `state: "copy_directory"`, and `copy: {source, path, uid, gid}`. The source must be a real canonical directory and the destination must be absent in a directory owned by the guest account. The copy preserves interior symlinks. The caller owns cleanup of incomplete staging.
 
@@ -3418,7 +3418,7 @@ Build a temporary network path with a namespace pin, a veth pair and a route. Ea
 
 `netns.ensure` takes an absolute pin `path`, a 64-digit lowercase hexadecimal `owner` and `state` (`present` or `absent`). The pin's parent directory must be protected and root-owned. The action returns `state` and, for a present pin, the namespace's `device` and `inode`.
 
-Supply those fields in `from` to require the same namespace on a later order. A foreign owner or a changed pin returns `netns.conflict`. Removal unmounts the pin and removes its private directory.
+Supply those fields in `from` to require the same namespace on a later order. A foreign owner or a changed pin returns `netns.conflict`. Removal unmounts the pin and removes its private directory. Orders sharing a protected parent run one at a time. An overlapping writer receives `netns.busy`, and the lock is released when the active order returns.
 
 ### Veth pair
 
