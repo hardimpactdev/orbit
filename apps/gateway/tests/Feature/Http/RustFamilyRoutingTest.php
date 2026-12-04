@@ -672,19 +672,18 @@ it('keeps the original Swamp start durable when the PHP queue rejects the enqueu
     expect($starts->count())->toBe(0);
 });
 
-it('routes an enabled node family only after peer access and leaves other families on PHP', function (): void {
+it('keeps base inventory on PHP when the node family serves SSH access convergence', function (): void {
     config(['orbit.rust_families' => 'node', 'orbit.rust_socket' => '/test/node.sock']);
-    Http::fake(fn () => Http::response(['data' => ['served_by' => 'node-socket']]));
-    $url = '/api/v1/nodes/'.$this->target->id.'/base-inventory';
+    Http::fake();
+    $url = '/api/v1/nodes/'.$this->target->id.'/base-inventory?unexpected=1';
 
-    $this->call('POST', $url, server: ['HTTP_ACCEPT' => 'application/json'])->assertOk()->assertJsonPath('data.served_by', 'node-socket');
+    $this->call('POST', $url, server: ['HTTP_ACCEPT' => 'application/json'])->assertUnprocessable()->assertJsonPath('error.code', 'validation.failed');
     $this->getJson('/api/v1/firewall-rules?node='.$this->target->id)->assertOk()
         ->assertJsonPath('data.0.node_id', $this->target->id);
 
     $this->caller->accessibleNodes()->detach($this->target);
     $this->call('POST', $url, server: ['HTTP_ACCEPT' => 'application/json'])->assertForbidden();
-    Http::assertSentCount(1);
-    Http::assertSent(fn (Request $request): bool => $request->url() === 'http://127.0.0.1'.$url);
+    Http::assertNothingSent();
 });
 
 it('keeps the receipt fence for Rust-owned database mutations', function (string $kind): void {

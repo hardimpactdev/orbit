@@ -68,7 +68,7 @@ def launch(stack, argv, logfile, env=None):
 
 
 @contextmanager
-def gateway_fixture(binary, nats, worker_env=None):
+def gateway_fixture(binary, nats, worker_env=None, shared_env=None):
     with tempfile.TemporaryDirectory(prefix="gateway-admission-") as directory, ExitStack() as stack:
         root = Path(directory)
         database = root / "gateway.sqlite"
@@ -87,6 +87,7 @@ def gateway_fixture(binary, nats, worker_env=None):
             "ORBIT_RUST_ENGINE_SOCKET": str(worker_socket),
             "SPIKE_NATIVE_DB": str(root / "native.sqlite"),
         }
+        common.update(shared_env or {})
         keyed = common | {"APP_KEY": "base64:" + base64.b64encode(os.urandom(32)).decode()}
         subprocess.run(["php", "artisan", "migrate", "--force", "--no-interaction"],
                        cwd=GATEWAY, env=keyed, capture_output=True, check=True, timeout=30)

@@ -75,7 +75,7 @@ pub(crate) async fn bind_state(
         .bind(id)
         .statement()
         .await?;
-    Ok(())
+    crate::firewall_notices::operation(tx, id, false, false).await
 }
 
 pub(super) enum Next {

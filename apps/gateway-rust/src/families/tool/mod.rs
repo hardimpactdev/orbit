@@ -1,7 +1,9 @@
 use laravel::routing::Routing;
 
+mod manager_scope;
 mod package;
 mod public_repository;
+pub(crate) use public_repository::commit as remove_repository;
 mod public_tools;
 mod release;
 mod repository;

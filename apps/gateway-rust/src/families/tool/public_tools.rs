@@ -1069,6 +1069,13 @@ mod tests {
 
                 // 3. Removing the same Tool with the SAME key and SAME empty body must NOT replay
                 //    the update receipt; it must proceed and admit a distinct removal Operation.
+                gateway_db()
+                    .unwrap()
+                    .query("update operations set status='succeeded', lock_key=null where id=?")
+                    .bind(update_id)
+                    .statement()
+                    .await
+                    .unwrap();
                 let remove_replay = match check_replay(
                     &headers,
                     "tool.remove",

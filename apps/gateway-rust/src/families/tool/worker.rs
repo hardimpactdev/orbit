@@ -287,6 +287,17 @@ async fn commit_plan(
     replay: Option<&Replay>,
     publish_engine_ids: &mut Vec<i64>,
 ) -> laravel::Result<Result<i64, Answer>> {
+    if !(plan.kind == "tool.converge" && plan.record_result.is_some()) {
+        let scopes = super::manager_scope::scopes(
+            &plan.kind,
+            &plan.input,
+            plan.lock_key.as_deref(),
+            plan.node_id,
+        );
+        if let Some(answer) = super::manager_scope::conflict(tx, plan.node_id, &scopes).await? {
+            return Ok(Err(answer));
+        }
+    }
     if tx
         .query("select 1 from deprecated_operation_versions where kind = ? and version = 1")
         .bind(&plan.kind)
@@ -466,10 +477,11 @@ async fn commit_plan(
         .await?
         {
             Ok(id) => child_release_ids.push(id),
+            Err((_, _, Some("operation.target_busy"))) => continue,
             Err(answer) => return Ok(Err(answer)),
         }
     }
-    if !child_release_ids.is_empty() {
+    if plan.kind == "tool.converge" {
         if plan.input.get("release_operations").is_some() {
             plan.input["release_operations"] = json!(child_release_ids);
         }
@@ -477,7 +489,11 @@ async fn commit_plan(
             && result.get("release_operations").is_some()
         {
             result["release_operations"] = json!(child_release_ids);
-            result["outcome"] = json!("applied");
+            result["outcome"] = json!(if child_release_ids.is_empty() {
+                "unchanged"
+            } else {
+                "applied"
+            });
         }
     }
 

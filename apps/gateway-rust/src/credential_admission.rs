@@ -147,6 +147,9 @@ pub(crate) enum Operation {
     Fleet {
         input: fleet_worker::Request,
     },
+    AptRepositoryRemove {
+        repository_id: i64,
+    },
     Tool {
         input: tool_worker::Request,
     },
@@ -169,6 +172,7 @@ async fn request_worker(request: &Request) -> Option<reqwest::Response> {
             | Operation::FleetPeerDns { .. }
             | Operation::GatewayRelease { .. }
             | Operation::Fleet { .. }
+            | Operation::AptRepositoryRemove { .. }
             | Operation::Tool { .. } => Duration::from_secs(20),
             _ => Duration::from_secs(8),
         })
@@ -490,6 +494,15 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
             Operation::ExecutorProof { .. } => Ok(invalid()),
             Operation::Fleet { input } => {
                 fleet_worker::admit(&request.request_id, request.replay.as_ref(), input).await
+            }
+            Operation::AptRepositoryRemove { repository_id } => {
+                crate::families::tool::remove_repository(
+                    repository_id,
+                    request.caller,
+                    request.replay.as_ref(),
+                    &request.request_id,
+                )
+                .await
             }
             Operation::Tool { input } => {
                 tool_worker::admit(&request.request_id, request.replay.as_ref(), input).await

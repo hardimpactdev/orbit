@@ -22,6 +22,8 @@ For observer-only Fleet Rollout, set `ORBIT_RUST_OBSERVER_ROLLOUT_NODES` to the 
 
 `ORBIT_RUST_FAMILIES` selects API families by comma-separated name, such as `firewall,route`. The list defaults to empty. Set `ORBIT_RUST_SOCKET` to the private HTTP listener's path. Its default is `/run/orbit-gateway-rust/http.sock`. Rebuild the Gateway's cached configuration and reload its web workers to apply the change. Remove a family from the list to restore PHP routing.
 
+The `node` family routes `POST /api/v1/nodes/{node}/ssh-access/converge` to Rust. PHP admits `POST /api/v1/nodes/{node}/converge` with every family configuration.
+
 `ORBIT_RUST_EXCLUDED_OPERATIONS` is a comma-separated list of Operation kinds that PHP handles inside a selected family. The default list is `ai_router.task_guard,instance.start,node.add,instance.fleet`. `ORBIT_RUST_ENGINE_SOCKET` identifies the separate worker for persisted Rust-owned Operations. [Rust development worker](/reference/gateway-engine#rust-development-worker)
 
 ### Rust record broadcasts

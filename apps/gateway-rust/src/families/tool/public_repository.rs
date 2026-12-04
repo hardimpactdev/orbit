@@ -14,13 +14,15 @@ use serde_json::{Value, json};
 
 use crate::{
     activity_http::{
-        Answer, active_peer, error, gateway_db, gateway_response, request_id, respond,
-        target_access,
+        Answer, NodeRow, active_caller, active_peer, error, gateway_db, gateway_response,
+        request_id, respond, target_access,
     },
+    credential_admission::{self, Replay},
     engine,
-    firewall::{now, operation_data},
+    firewall::now,
     public_http::{
-        CommandAudit, PublicInput, idempotency_key, operation_fingerprint, operation_replay,
+        CommandAudit, PublicInput, accepted_operation, idempotency_key, operation_fingerprint,
+        replay_operation_answer,
     },
 };
 
@@ -46,13 +48,6 @@ struct Node {
     platform: Option<String>,
     wireguard_ip: Option<String>,
     ssh_host_fingerprint: Option<String>,
-}
-
-#[derive(laravel::db::FromRow)]
-struct Writer {
-    kind: String,
-    input: String,
-    lock_key: Option<String>,
 }
 
 pub(super) async fn remove(
@@ -145,44 +140,16 @@ async fn admit(
         return Ok(not_found());
     };
     let mut tx = gateway_db()?.begin().await?;
-    // The target and the receipt key must remain stable through admission.
-    tx.query("update apt_repositories set id = id where 0")
-        .statement()
-        .await?;
-    let repository = tx
-        .query(
-            "select node_id,name,status,error_code,operation_id,definition from apt_repositories where id = ?",
-        )
-        .bind(repository_id)
-        .select_one_as::<Repository>()
-        .await?;
-    let node_id = match &repository {
-        Some(record) => Some(record.node_id),
-        None => {
-            tx.query(
-                "select node_id from operations where kind = ? and idempotency_key = ?
-                 and json_extract(input,'$.repository_id') = ? limit 1",
-            )
-            .bind(KIND)
-            .bind(
-                headers
-                    .get("Idempotency-Key")
-                    .and_then(|value| value.to_str().ok()),
-            )
-            .bind(repository_id)
-            .scalar::<i64>()
-            .await?
-        }
-    };
-    let Some(node_id) = node_id else {
-        return Ok(not_found());
-    };
-    let Some(node) = tx.query(
-        "select id,name,user,status,platform,wireguard_ip,ssh_host_fingerprint from nodes where id = ?",
-    ).bind(node_id).select_one_as::<Node>().await? else {
-        return Ok(not_found());
-    };
-    if let Some(answer) = target_access(&caller, node.id, &node.name).await? {
+    if let Err(answer) = target(
+        &mut tx,
+        &caller,
+        repository_id,
+        headers
+            .get("Idempotency-Key")
+            .and_then(|value| value.to_str().ok()),
+    )
+    .await?
+    {
         return Ok(answer);
     }
     let key = match idempotency_key(headers) {
@@ -200,12 +167,93 @@ async fn admit(
             body,
         )
     });
-    if let Some((key, fingerprint)) = key.zip(fingerprint.as_deref()) {
-        match operation_replay(&mut tx, KIND, key, fingerprint).await? {
-            Ok(Some(id)) => return accepted(&mut tx, id, request_id).await,
-            Ok(None) => {}
-            Err(answer) => return Ok(answer),
+    if let Some((key, fingerprint)) = key.zip(fingerprint.as_deref())
+        && let Some(answer) =
+            replay_operation_answer(&mut tx, KIND, key, fingerprint, request_id).await?
+    {
+        return Ok(answer);
+    }
+    tx.commit().await?;
+    Ok(credential_admission::send(&credential_admission::Request {
+        request_id: request_id.to_owned(),
+        caller: caller.id,
+        replay: key.zip(fingerprint).map(|(key, fingerprint)| Replay {
+            key: key.to_owned(),
+            fingerprint,
+        }),
+        operation: credential_admission::Operation::AptRepositoryRemove { repository_id },
+    })
+    .await
+    .unwrap_or_else(credential_admission::unavailable))
+}
+
+async fn target(
+    tx: &mut AnyTransaction<'_>,
+    caller: &NodeRow,
+    repository_id: i64,
+    key: Option<&str>,
+) -> laravel::Result<Result<(Option<Repository>, Node), Answer>> {
+    let repository = tx
+        .query(
+            "select node_id,name,status,error_code,operation_id,definition from apt_repositories where id = ?",
+        )
+        .bind(repository_id)
+        .select_one_as::<Repository>()
+        .await?;
+    let node_id = match &repository {
+        Some(record) => Some(record.node_id),
+        None => {
+            tx.query(
+                "select node_id from operations where kind = ? and idempotency_key = ?
+                 and json_extract(input,'$.repository_id') = ? limit 1",
+            )
+            .bind(KIND)
+            .bind(key)
+            .bind(repository_id)
+            .scalar::<i64>()
+            .await?
         }
+    };
+    let Some(node_id) = node_id else {
+        return Ok(Err(not_found()));
+    };
+    let Some(node) = tx.query(
+        "select id,name,user,status,platform,wireguard_ip,ssh_host_fingerprint from nodes where id = ?",
+    ).bind(node_id).select_one_as::<Node>().await? else {
+        return Ok(Err(not_found()));
+    };
+    if let Some(answer) = target_access(caller, node.id, &node.name).await? {
+        return Ok(Err(answer));
+    }
+    Ok(Ok((repository, node)))
+}
+
+pub(crate) async fn commit(
+    repository_id: i64,
+    caller: i64,
+    replay: Option<&Replay>,
+    request_id: &str,
+) -> laravel::Result<Answer> {
+    let caller = match active_caller(caller).await? {
+        Ok(caller) => caller,
+        Err(answer) => return Ok(answer),
+    };
+    let (key, fingerprint) = replay
+        .map(|r| (r.key.as_str(), r.fingerprint.as_str()))
+        .unzip();
+    let mut tx = gateway_db()?.begin().await?;
+    tx.query("update apt_repositories set id = id where 0")
+        .statement()
+        .await?;
+    let (repository, node) = match target(&mut tx, &caller, repository_id, key).await? {
+        Ok(target) => target,
+        Err(answer) => return Ok(answer),
+    };
+    if let Some((key, fingerprint)) = key.zip(fingerprint)
+        && let Some(answer) =
+            replay_operation_answer(&mut tx, KIND, key, fingerprint, request_id).await?
+    {
+        return Ok(answer);
     }
     let Some(repository) = repository else {
         return Ok(not_found());
@@ -227,13 +275,8 @@ async fn admit(
             json!({}),
         ));
     }
-    if apt_held(&mut tx, node.id).await? {
-        return Ok(error(
-            StatusCode::CONFLICT,
-            "operation.target_busy",
-            "Another Tool Operation owns a selected manager on this Node.",
-            json!({}),
-        ));
+    if let Some(answer) = super::manager_scope::conflict(&mut tx, node.id, &["apt"]).await? {
+        return Ok(answer);
     }
     let ssh = match crate::firewall_swamp::ssh_input(&mut tx, node.id).await? {
         Ok(value) => value,
@@ -282,7 +325,7 @@ async fn admit(
     } else {
         crate::firewall_swamp::start(&mut tx, id, node.id, Some("operation-tool-converge")).await?;
     }
-    let response = accepted(&mut tx, id, request_id).await?;
+    let response = accepted_operation(&mut tx, id, true, request_id).await?;
     tx.commit().await?;
     if plan.is_some()
         && let Err(error) = engine::publish_start(id).await
@@ -316,46 +359,6 @@ fn manager_error(node: &Node) -> Option<Answer> {
     ))
 }
 
-async fn apt_held(tx: &mut AnyTransaction<'_>, node: i64) -> laravel::Result<bool> {
-    let writers = tx.query(
-        "select kind,input,lock_key from operations where node_id = ?
-         and (status in ('queued','running','waiting') or lock_key is not null)
-         and (kind like 'tool.%' or (kind = 'node.converge' and
-          (json_extract(input,'$._converge.tool_scope') = 1 or json_array_length(input,'$._converge.intent.tools') > 0)))",
-    ).bind(node).select_as::<Writer>().await?;
-    Ok(writers.iter().any(|writer| {
-        let input = serde_json::from_str::<Value>(&writer.input).unwrap_or_default();
-        let intent = match writer.kind.as_str() {
-            "node.converge" => Some(&input["_converge"]["intent"]),
-            "tool.converge" => Some(&input["intent"]),
-            _ => None,
-        };
-        match intent {
-            Some(intent) => intent["tools"].as_array().is_none_or(|tools| {
-                tools
-                    .iter()
-                    .any(|tool| manager_owns_apt(tool["manager"].as_str()))
-                    || intent["repositories"]
-                        .as_array()
-                        .is_some_and(|repositories| !repositories.is_empty())
-            }),
-            None => manager_owns_apt(input["manager"].as_str().or_else(|| {
-                writer
-                    .lock_key
-                    .as_deref()
-                    .and_then(|key| key.rsplit_once(':').map(|(_, suffix)| suffix))
-            })),
-        }
-    }))
-}
-
-fn manager_owns_apt(manager: Option<&str>) -> bool {
-    !matches!(
-        manager,
-        Some("vp" | "composer" | "brew" | "brew-cask" | "conn-server" | "release")
-    )
-}
-
 fn not_found() -> Answer {
     error(
         StatusCode::NOT_FOUND,
@@ -363,17 +366,4 @@ fn not_found() -> Answer {
         "Resource not found.",
         json!({}),
     )
-}
-
-async fn accepted(
-    tx: &mut AnyTransaction<'_>,
-    id: i64,
-    request_id: &str,
-) -> laravel::Result<Answer> {
-    let data = operation_data(tx, id, true).await?;
-    Ok((
-        StatusCode::ACCEPTED,
-        json!({"data": data, "meta": {"request_id": request_id}}),
-        None,
-    ))
 }
