@@ -28,7 +28,8 @@ use Illuminate\Support\Facades\DB;
 
 /**
  * `env:sync` on a container Instance. Orbit never renders an existing container's `.env` again, so this writes only the keys of the
- * Instance's attached connections, and the keys env:update stored since the last sync, into the file in place, adds the network paths to their servers, and restarts what runs.
+ * Instance's attached connections, and the keys env:update stored since the last sync, into the file in place, removes the keys Orbit
+ * wrote and no longer stores (a detach's), adds the network paths to their servers, and restarts what runs.
  * The values travel only as one vault copy; the Operation input and result hold key names.
  */
 final readonly class ContainerConnectionEnvironment implements DirectOperationProjection
@@ -57,6 +58,7 @@ final readonly class ContainerConnectionEnvironment implements DirectOperationPr
             }
             // With no key to write, the run still reconciles the websocket path: a removed app closes it in the running container.
             $keys = array_keys($this->lines($instance));
+            $remove = $this->withdrawn($instance, $keys);
             $paths = app(InstanceContainer::class)->connectionPaths($instance, $runtime);
             $container = app(InstanceContainer::class)->intent($instance, $runtime);
             $running = $container['web_config'] === null ? [] : [InstanceContainer::FrankenPhpUnit];
@@ -71,7 +73,7 @@ final readonly class ContainerConnectionEnvironment implements DirectOperationPr
                     'acl' => $container['acl'], 'network' => $container['network'], 'bridge_cidr' => $container['bridge_cidr'],
                     'bridge_admitted_at' => $container['bridge_admitted_at'], 'environment_file' => $container['environment_file'],
                     'app_account' => $container['app_account']],
-                'connection_environment' => ['keys' => $keys, ...$paths,
+                'connection_environment' => ['keys' => $keys, 'remove' => $remove, ...$paths,
                     // The one composed NO_PROXY value when it is not the base, for the one guest writer; null leaves the container's files alone.
                     'proxy_environment' => $container['proxy_environment'] ?? null,
                     // What runs in the Instance: its own web unit and its running Process units. try-restart skips a stopped unit.
@@ -119,18 +121,36 @@ final readonly class ContainerConnectionEnvironment implements DirectOperationPr
         return $lines;
     }
 
+    /**
+     * The keys Orbit wrote into the file and no longer stores or renders: a detach forgets a connection's or websocket app's keys and
+     * leaves them owned (InstanceEnvironmentStore::forget), so this sync removes their lines. A key Orbit never wrote is never owned.
+     *
+     * @param  list<string>  $keys  The keys this sync writes.
+     * @return list<string>
+     */
+    public function withdrawn(Instance $instance, array $keys): array
+    {
+        $stored = array_keys(app(InstanceEnvironmentStore::class)->values($instance));
+        $remove = array_values(array_diff($instance->environment_owned_keys ?? [], $stored, $keys));
+        sort($remove, SORT_STRING);
+
+        return $remove;
+    }
+
     public function input(Operation $operation): array
     {
         $instance = Instance::query()->with('node')->findOrFail($operation->target_id);
-        $admitted = ValidatedData::stringList(ValidatedData::object($operation->input['connection_environment'])['keys']);
+        $plan = ValidatedData::object($operation->input['connection_environment']);
+        $admitted = ValidatedData::stringList($plan['keys']);
         $lines = $this->lines($instance);
-        if (array_keys($lines) !== $admitted) {
+        $remove = $this->withdrawn($instance, array_keys($lines));
+        if (array_keys($lines) !== $admitted || $remove !== ValidatedData::stringList($plan['remove'] ?? [])) {
             throw new ResourceOperationException('env.connection_changed', 'The attached connections or the stored keys to write changed after admission; run env:sync again.', 409);
         }
         $secrets = ['connection_environment' => ['vault' => 'orbit-control-inputs', 'key' => 'instance-environment-'.$operation->id]];
         if (! $operation->status->terminal()) {
             $secrets['connection_environment'] = app(SwampCommandStep::class)->executionCopy('orbit-control-inputs', 'instance-environment-'.$operation->id,
-                json_encode(['lines' => $lines], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES));
+                json_encode(['lines' => $lines, 'remove' => $remove], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES));
         }
 
         return ['intent' => [...$operation->input, 'ssh_execution' => app(SwampSshExecutionInput::class)->forNode($instance->node)],
@@ -150,10 +170,12 @@ final readonly class ContainerConnectionEnvironment implements DirectOperationPr
                 $instance = Instance::query()->lockForUpdate()->findOrFail($operation->target_id);
                 $keys = [...($instance->environment_owned_keys ?? []), ...ValidatedData::stringList($environment['written'] ?? []),
                     ...ValidatedData::stringList($environment['added'] ?? []), ...ValidatedData::stringList($environment['unchanged'] ?? [])];
-                $keys = array_values(array_unique($keys));
+                // A withdrawn key is no longer Orbit's: its line is gone, or it holds the Project's reference and stays the Project's.
+                $plan = ValidatedData::object($operation->input['connection_environment']);
+                $keys = array_values(array_diff(array_unique($keys), ValidatedData::stringList($plan['remove'] ?? [])));
                 sort($keys, SORT_STRING);
                 // The admitted keys of env:update are written (or kept as the Project's reference): later syncs leave their lines alone.
-                $admitted = ValidatedData::stringList(ValidatedData::object($operation->input['connection_environment'])['keys']);
+                $admitted = ValidatedData::stringList($plan['keys']);
                 // A key whose stored value is gone leaves the list too: only a new env:update marks it again.
                 $stored = array_keys(app(InstanceEnvironmentStore::class)->values($instance));
                 $pending = array_values(array_intersect(array_diff($instance->environment_pending_keys ?? [], $admitted), $stored));

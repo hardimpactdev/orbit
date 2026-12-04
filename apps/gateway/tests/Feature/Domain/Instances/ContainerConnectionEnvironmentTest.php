@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use App\Actions\Instances\StartInstanceEnvironmentSyncAction;
 use App\Actions\Instances\UpdateInstanceEnvironmentAction;
+use App\Actions\WebSocket\DetachWebSocketAppAction;
 use App\Domain\Instances\Environment\ContainerConnectionEnvironment;
 use App\Domain\Instances\Environment\InstanceEnvironmentStore;
 use App\Domain\Instances\InstanceContainer;
@@ -229,8 +230,11 @@ it('keeps the host Instance on the full render path', function (): void {
 
 it('projects the key names of the result and records the written keys as Orbit-owned', function (): void {
     $instance = connectionEnvFixture();
+    // An owned key that is still stored stays Orbit's; only a key no longer stored is removed.
+    app(InstanceEnvironmentStore::class)->seedForCreate($instance, ['APP_KEY' => 'base64:fixture']);
     $instance->forceFill(['environment_owned_keys' => ['APP_KEY']])->save();
     $operation = app(ContainerConnectionEnvironment::class)->start($instance, null, null);
+    expect($operation->input['connection_environment']['remove'])->toBe([]);
     $operation->forceFill(['status' => 'running', 'state' => ['swamp_run_id' => 'connection-env-proof']])->save();
     $result = ['environment' => ['status' => 'changed', 'written' => ['DB_HOST', 'DB_PORT'], 'added' => ['DB_PASSWORD'], 'kept' => ['DB_USERNAME'], 'unchanged' => ['DB_CONNECTION']],
         'network' => ['egress_added' => 1, 'firewall' => 1], 'restarted' => ['orbit-process-1.service']];
@@ -350,4 +354,56 @@ it('refuses env:update on a container while an env:sync runs, so no stored value
     expect(fn () => app(UpdateInstanceEnvironmentAction::class)->execute($instance->refresh(), 'VITE_REVERB_HOST', 'second.example'))->toThrow(
         fn (ResourceOperationException $error) => expect($error->errorCode)->toBe('instance.lifecycle_busy'));
     expect(app(InstanceEnvironmentStore::class)->values($instance)['VITE_REVERB_HOST'])->toBe('first.example');
+});
+
+it('removes a detached websocket app\'s keys at the next sync, so its secret does not stay in the file, and keeps keys Orbit never wrote', function (): void {
+    // Instance 4321, 2026-12-04: attach, sync, detach, sync. The second sync reported `unchanged` and all seven keys stayed in `.env`.
+    $instance = connectionEnvFixture(false);
+    app(InstanceEnvironmentStore::class)->seedForCreate($instance, ['APP_NAME' => 'Tool']);
+    $instance->forceFill(['environment_owned_keys' => ['APP_NAME'], 'provisioning_step' => 'active'])->save();
+    $services = containerDefaultNode('Services', '10.44.0.3', false);
+    $services->roles()->create(['role' => RoleName::WebSocket, 'status' => 'active']);
+    $app = WebSocketApp::query()->create(['name' => 'omega-migration', 'app_id' => '1001', 'key' => 'reverb-key', 'secret' => CONNECTION_ENV_SECRET, 'credential_generation' => 1]);
+    $target = WebSocketAppTarget::query()->create(['websocket_app_id' => $app->id, 'instance_id' => $instance->id]);
+    app(InstanceEnvironmentStore::class)->seedForCreate($instance, app(WebSocketAppEnvProjection::class)->project($app, $target));
+
+    $attached = pendingKeysSync($instance);
+    expect($attached['keys'])->toBe(WebSocketAppEnvProjection::Keys)
+        ->and($instance->refresh()->environment_owned_keys)->toBe(['APP_NAME', ...WebSocketAppEnvProjection::Keys]);
+
+    app(DetachWebSocketAppAction::class)->execute($instance->refresh(), $app);
+    expect(array_keys(app(InstanceEnvironmentStore::class)->values($instance)))->toBe(['APP_NAME']);
+
+    $vault = connectionEnvVault();
+    $operation = app(ContainerConnectionEnvironment::class)->start($instance->refresh(), null, null);
+    expect($operation->input['connection_environment']['keys'])->toBe([])
+        ->and($operation->input['connection_environment']['remove'])->toBe(WebSocketAppEnvProjection::Keys)
+        ->and(json_encode($operation->input))->not->toContain(CONNECTION_ENV_SECRET);
+    app(ContainerConnectionEnvironment::class)->input($operation);
+    $copy = json_decode(collect($vault->puts)->firstWhere('key', 'instance-environment-'.$operation->id)['value'], true, 512, JSON_THROW_ON_ERROR);
+    expect($copy)->toBe(['lines' => [], 'remove' => WebSocketAppEnvProjection::Keys]);
+
+    $operation->forceFill(['status' => 'running', 'state' => ['swamp_run_id' => 'detach-'.$operation->id]])->save();
+    app(ContainerConnectionEnvironment::class)->apply($operation, ['status' => 'succeeded', 'run_id' => 'detach-'.$operation->id,
+        'started_at' => now()->toIso8601String(), 'finished_at' => now()->toIso8601String(),
+        'result' => ['environment' => ['status' => 'changed', 'written' => [], 'added' => [], 'kept' => [], 'unchanged' => [],
+            'removed' => WebSocketAppEnvProjection::Keys]]]);
+    $operation->forceFill(['lock_key' => null])->save();
+
+    // The keys are Orbit's no more: the sync after that has nothing to remove, and a stored key Orbit wrote stays.
+    expect($instance->refresh()->environment_owned_keys)->toBe(['APP_NAME'])
+        ->and(app(ContainerConnectionEnvironment::class)->withdrawn($instance, []))->toBe([]);
+});
+
+it('refuses a changed set of keys to remove at the run start', function (): void {
+    $instance = connectionEnvFixture();
+    $instance->forceFill(['environment_owned_keys' => ['REVERB_APP_SECRET']])->save();
+    connectionEnvVault();
+    $operation = app(ContainerConnectionEnvironment::class)->start($instance, null, null);
+    expect($operation->input['connection_environment']['remove'])->toBe(['REVERB_APP_SECRET']);
+    // The key is stored again before the run starts: removing its line would drop a key Orbit now holds.
+    app(InstanceEnvironmentStore::class)->seedForCreate($instance, ['REVERB_APP_SECRET' => 'again']);
+
+    expect(fn () => app(ContainerConnectionEnvironment::class)->input($operation))->toThrow(
+        fn (ResourceOperationException $error) => expect($error->errorCode)->toBe('env.connection_changed'));
 });

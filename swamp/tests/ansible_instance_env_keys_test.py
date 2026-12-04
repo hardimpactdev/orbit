@@ -59,11 +59,12 @@ sys.exit(subprocess.run(args).returncode)
         fake.chmod(0o755)
         self.env = {**os.environ, 'PATH': str(self.bin) + ':' + os.environ['PATH'], 'KEYS_FIXTURE': str(self.root)}
 
-    def run_rule(self, data=None, lines=None, check=True):
+    def run_rule(self, data=None, lines=None, check=True, remove=None):
         if data is not None:
             self.envfile.write_bytes(data)
+        given = {'lines': LINES if lines is None else lines, **({} if remove is None else {'remove': remove})}
         result = subprocess.run([sys.executable, '-c', SOURCE.read_text(), 'fixture', 'fixture', '/srv/workspace/app/.env'],
-                                input=json.dumps({'lines': lines or LINES}).encode(), env=self.env, capture_output=True, check=False)
+                                input=json.dumps(given).encode(), env=self.env, capture_output=True, check=False)
         self.assertNotIn(SECRET.encode(), result.stdout + result.stderr)
         self.assertNotIn(b'Secret', result.stdout + result.stderr)
         for call in json.loads(self.calls.read_text()):
@@ -132,6 +133,28 @@ sys.exit(subprocess.run(args).returncode)
         self.assertEqual(sorted(result['written']), ['DB_HOST', 'DB_PORT'])
         self.assertEqual(self.envfile.read_bytes(), b'\xef\xbb\xbfDB_HOST="10.44.0.7"\nDB_PORT="3306"\n')
 
+    def test_a_detached_apps_keys_are_removed_and_keys_orbit_never_wrote_stay(self):
+        # Instance 4321, 2026-12-04: after `instance:websocket:remove`, the sync left all seven keys, the deleted app's secret too.
+        reverb = ['BROADCAST_CONNECTION', 'REVERB_APP_ID', 'REVERB_APP_KEY', 'REVERB_APP_SECRET', 'REVERB_HOST', 'REVERB_PORT', 'REVERB_SCHEME']
+        before = (b'\xef\xbb\xbfBROADCAST_CONNECTION="reverb"\nAPP_NAME="Omega"\nREVERB_APP_ID="1001"\nREVERB_APP_KEY="key"\r\n'
+                  b'REVERB_APP_SECRET="gone-secret"\n# REVERB_HOST=commented\nREVERB_HOST="reverb.orbit"\nREVERB_PORT="8443"\n'
+                  b'VITE_REVERB_APP_KEY="${REVERB_APP_KEY}"\nREVERB_SCHEME="https"\nCUSTOM=kept')
+        result = self.run_rule(before, lines={}, remove=reverb)
+        self.assertEqual(result['status'], 'changed')
+        self.assertEqual(result['removed'], reverb)
+        self.assertEqual(result['written'] + result['added'] + result['kept'] + result['unchanged'], [])
+        self.assertEqual(self.envfile.read_bytes(),
+                         b'\xef\xbb\xbfAPP_NAME="Omega"\n# REVERB_HOST=commented\nVITE_REVERB_APP_KEY="${REVERB_APP_KEY}"\nCUSTOM=kept')
+        self.assertFalse((self.root / 'app/.env.orbit-keys').exists())
+        again = self.run_rule(lines={}, remove=reverb)
+        self.assertEqual((again['status'], again['removed']), ('unchanged', []))
+
+    def test_removal_beside_writes_keeps_a_reference_and_every_duplicate_goes(self):
+        before = b'DB_HOST=old\nREVERB_APP_SECRET=a\nREVERB_APP_KEY="${OWN_KEY}"\nREVERB_APP_SECRET=b\n'
+        result = self.run_rule(before, {'DB_HOST': LINES['DB_HOST']}, remove=['REVERB_APP_KEY', 'REVERB_APP_SECRET', 'ABSENT_KEY'])
+        self.assertEqual((result['written'], result['removed'], result['kept']), (['DB_HOST'], ['REVERB_APP_SECRET'], ['REVERB_APP_KEY']))
+        self.assertEqual(self.envfile.read_bytes(), b'DB_HOST="10.44.0.7"\nREVERB_APP_KEY="${OWN_KEY}"\n')
+
     def test_a_bare_carriage_return_file_is_refused(self):
         before = b'A=1\rDB_HOST=old\r'
         self.assertEqual(self.run_rule(before, check=False)['error_detail'], 'line endings')
@@ -159,14 +182,18 @@ sys.exit(subprocess.run(args).returncode)
         self.assertEqual((self.root / 'app/target').read_bytes(), b'DB_HOST=x\n')
         self.envfile.unlink()
         self.envfile.write_bytes(b'A=1\n')
-        for lines in [{'DB_HOST': 'OTHER="x"'}, {'db_host': 'db_host=x'}, {'DB_HOST': 'DB_HOST="x"\nEVIL=1'}, {'DB_HOST': 'DB_HOST="x"\r'}]:
+        for lines in [{'DB_HOST': 'OTHER="x"'}, {'db_host': 'db_host=x'}, {'DB_HOST': 'DB_HOST="x"\nEVIL=1'}, {'DB_HOST': 'DB_HOST="x"\r'}, {}]:
             self.assertEqual(self.run_rule(lines=lines, check=False)['error_detail'], 'input')
+        for remove in [['a=1'], 'A', [1], ['DB_HOST']]:
+            self.assertEqual(self.run_rule(lines={'DB_HOST': LINES['DB_HOST']}, remove=remove, check=False)['error_detail'], 'input')
         self.assertEqual(self.envfile.read_bytes(), b'A=1\n')
 
     def test_playbook_keeps_values_out_of_argv_and_logs(self):
         playbook = PLAYBOOK.read_text()
         write = playbook[playbook.index('- name: Write the connection keys'):playbook.index('- name: Require a safe key result')]
         self.assertIn('no_log: true', write)
+        # A sync with only keys to remove still runs the writer: the sync after a detach removes the app's keys.
+        self.assertIn("when: (plan['keys'] + plan.remove | default([])) | length > 0", write)
         self.assertIn("stdin: \"{{ lookup('ansible.builtin.env', 'ORBIT_CONNECTION_ENVIRONMENT') }}\"", write)
         self.assertEqual(playbook.count("'ORBIT_CONNECTION_ENVIRONMENT'"), 1)
         workflow = WORKFLOW.read_text()

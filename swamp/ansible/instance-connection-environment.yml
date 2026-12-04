@@ -1,6 +1,6 @@
 ---
 # env:sync on a container Instance (docs/cli/env/sync.mdx): add the attached connections' network paths, write only their keys
-# into the container's .env in place, then restart what runs. Database paths are only added. The path to an attached websocket app's
+# into the container's .env in place, remove the keys Orbit wrote and no longer stores (`plan.remove`), then restart what runs. Database paths are only added. The path to an attached websocket app's
 # private endpoint, with its private name, is reconciled: a removed app's rule, firewall rule and hosts line go. So are a clone's own-site
 # rules: the plan's `reconciled` names the descriptions it owns and the rules it keeps. The values come only from
 # ORBIT_CONNECTION_ENVIRONMENT.
@@ -148,9 +148,10 @@
           register: connection_proxy_write
           changed_when: connection_proxy_write.rc == 0 and (connection_proxy_write.stdout | from_json).changed
 
-        # A run with no key to write, such as the sync after a websocket app's remove, only reconciles the path.
+        # A run with no key to write or remove only reconciles the path. After a websocket app's remove, its keys are in
+        # `plan.remove`: their lines go, so a deleted app's secret does not stay in the file.
         - name: Write the connection keys
-          when: plan['keys'] | length > 0
+          when: (plan['keys'] + plan.remove | default([])) | length > 0
           ansible.builtin.command:
             argv: [python3, -c, "{{ lookup('ansible.builtin.file', playbook_dir ~ '/instance_env_keys.py') }}",
                    "{{ container.project }}", "{{ container.name }}", "{{ container.environment_file }}"]
@@ -162,7 +163,7 @@
           changed_when: connection_keys.rc == 0 and (connection_keys.stdout | from_json).status == 'changed'
 
         - name: Require a safe key result
-          when: plan['keys'] | length > 0
+          when: (plan['keys'] + plan.remove | default([])) | length > 0
           ansible.builtin.assert:
             that: connection_keys.rc == 0
             fail_msg: >-
@@ -174,8 +175,8 @@
         - name: Keep only the public key result
           ansible.builtin.set_fact:
             connection_result: >-
-              {{ connection_keys.stdout | from_json if plan['keys'] | length > 0
-                 else {'status': 'unchanged', 'written': [], 'added': [], 'kept': [], 'unchanged': []} }}
+              {{ connection_keys.stdout | from_json if (plan['keys'] + plan.remove | default([])) | length > 0
+                 else {'status': 'unchanged', 'written': [], 'added': [], 'kept': [], 'unchanged': [], 'removed': []} }}
 
         - name: Refresh what runs only after the file changed
           when: connection_result.status == 'changed'

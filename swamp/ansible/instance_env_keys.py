@@ -1,8 +1,9 @@
-"""Replace or add only the named keys in a container's .env; every other byte stays.
+"""Replace or add only the named keys in a container's .env, and remove the keys Orbit withdraws; every other byte stays.
 
 Runs on the Node (Ansible already needs its Python). argv: Incus project, container, .env path in the container.
-stdin: {"lines": {"KEY": "KEY=\"value\""}}, the rendered lines from the Gateway's vault copy. Values never reach argv,
-stdout or stderr: the result names keys only. A key whose value holds an unescaped `${` stays as the Project wrote it.
+stdin: {"lines": {"KEY": "KEY=\"value\""}, "remove": ["KEY"]}, the rendered lines from the Gateway's vault copy and the names
+of the keys Orbit wrote before and no longer stores, such as a detached websocket app's. Values never reach argv, stdout or
+stderr: the result names keys only. A key whose value holds an unescaped `${` stays as the Project wrote it.
 """
 import hashlib
 import io
@@ -98,15 +99,26 @@ def assignments(lines):
     return found
 
 
-def edit(data, wanted):
-    """The new bytes and the public key lists. `wanted` maps key to its rendered line."""
+def edit(data, wanted, remove=()):
+    """The new bytes and the public key lists. `wanted` maps key to its rendered line; `remove` names the keys whose lines go."""
     if re.search(rb'\r(?!\n)', data):
         # phpdotenv also splits on a bare CR; this rule edits LF and CRLF files only.
         raise Refused('line endings')
     lines = data.split(b'\n')
     found = assignments(lines)
-    result = {'written': [], 'added': [], 'kept': [], 'unchanged': []}
+    result = {'written': [], 'added': [], 'kept': [], 'unchanged': [], 'removed': []}
     appended = []
+    dropped = set()
+    for key in sorted(remove):
+        spans = found.get(key, [])
+        if not spans:
+            continue
+        if any(REFERENCE.search(b'\n'.join(lines[start:end + 1])) for start, end in spans):
+            result['kept'].append(key)
+            continue
+        for start, end in spans:
+            dropped.update(range(start, end + 1))
+        result['removed'].append(key)
     for key in sorted(wanted):
         line = wanted[key].encode()
         spans = found.get(key, [])
@@ -127,6 +139,12 @@ def edit(data, wanted):
                 lines[start] = bom + line + ending
                 changed = True
         result['written' if changed else 'unchanged'].append(key)
+    if dropped:
+        bom = lines[0].startswith(BOM)
+        lines = [line for index, line in enumerate(lines) if index not in dropped]
+        # The byte-order mark belongs to the file, not to a removed first line.
+        if bom and not lines[0].startswith(BOM):
+            lines[0] = BOM + lines[0]
     if appended:
         if lines[-1] != b'':
             lines.append(b'')
@@ -134,7 +152,7 @@ def edit(data, wanted):
     return b'\n'.join(lines), result
 
 
-def apply(prefix, path, temporary, remove, wanted):
+def apply(prefix, path, temporary, remove, wanted, withdrawn=()):
     def command(argv, data=None):
         return subprocess.run(argv, input=data, capture_output=True, check=True).stdout
 
@@ -164,7 +182,7 @@ def apply(prefix, path, temporary, remove, wanted):
         if kind != b'file':
             raise Refused('file ' + kind.decode('ascii', 'replace'))
         data = command(prefix + ['cat', '--', path])
-        content, result = edit(data, wanted)
+        content, result = edit(data, wanted, withdrawn)
         if content == data:
             return {'status': 'unchanged', **result}
         command(prefix + ['sh', '-c', REPLACE, 'sh', path, temporary], content)
@@ -186,14 +204,17 @@ def main():
         signal.signal(name, interrupted)
     try:
         project, container, path = sys.argv[1:]
-        wanted = json.loads(sys.stdin.buffer.read())['lines']
-        if not isinstance(wanted, dict) or not wanted or not all(
+        given = json.loads(sys.stdin.buffer.read())
+        wanted = given['lines']
+        withdrawn = given.get('remove', [])
+        if not isinstance(wanted, dict) or not isinstance(withdrawn, list) or not (wanted or withdrawn) or not all(
                 isinstance(key, str) and KEY.fullmatch(key) and isinstance(line, str)
-                and line.startswith(key + '=') and '\n' not in line and '\r' not in line for key, line in wanted.items()):
+                and line.startswith(key + '=') and '\n' not in line and '\r' not in line for key, line in wanted.items()) or not all(
+                isinstance(key, str) and KEY.fullmatch(key) and key not in wanted for key in withdrawn):
             raise Refused('input')
         temporary = os.path.join(os.path.dirname(path), '.env.orbit-keys')
         result = apply(['incus', '--project', project, 'exec', container, '--'], path, temporary,
-                       ['incus', '--project', project, 'file', 'delete', '--force', container + temporary], wanted)
+                       ['incus', '--project', project, 'file', 'delete', '--force', container + temporary], wanted, withdrawn)
     except Refused as refusal:
         print(json.dumps({'error_code': 'env.configuration_invalid', 'error_detail': refusal.detail}))
         return 1
