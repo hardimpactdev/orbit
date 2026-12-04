@@ -1,5 +1,5 @@
-//! `POST /api/v1/nodes/{node}/firewall-rules/allow` (route `firewall:allow`, MCP tool `firewall-allow`) ported from the PHP
-//! Gateway for the firewall.allow engine spike. It reproduces, in PHP's actual order:
+//! `POST /api/v1/nodes/{node}/firewall-rules/allow` (route `firewall:allow`, MCP tool `firewall-allow`), served behind PHP's
+//! pass-through, and the admission path firewall:deny shares with it. It reproduces PHP's order:
 //!
 //! 1. EnsureRequestId and RequireActiveWireGuardPeer (403 `peer.identity_unknown`).
 //! 2. The `{node}` binding (404 `http.404`), then RequireNodeAccess with ServingNode::Target (403 `node_access.required`).
@@ -16,8 +16,11 @@
 //! before the Form Request: a malformed key is a 422; a key this kind already has replays that Operation with a 202 when the
 //! fingerprint matches, else 409 `operation.idempotency_conflict`; a new key is stored on the Operation it admits.
 //!
-//! Not reproduced (see README): key aliases (no firewall path makes one), the top-level JSON inspector, the role and managed rules among the protected entries (only 22, the
-//! public SSH port and the VPN port), and the Swamp SSH intent (`input.firewall.ssh`).
+//! The protected entries are 22, the Node's public SSH port, the VPN port and the role and managed rules
+//! (crate::firewall_desired::protected_entries). A Node off the engine path keeps the Swamp fallback (crate::firewall_swamp)
+//! until plan item p1-firewall-fallback-removal-after-soak removes it. Every request writes one Activity row
+//! (crate::public_http::CommandAudit). Not reproduced: key aliases (no firewall path makes one) and the top-level JSON
+//! inspector.
 
 use std::net::SocketAddr;
 
@@ -211,9 +214,8 @@ async fn http_command(
     audit.record_input(&input.fields);
     let key = IdempotencyKey::from_http(&headers, input.fields);
     let (status, body) = match kind {
-        Kind::Allow => admitted(peer, &node, &input.bytes, key, &request_id).await,
-        Kind::Deny => {
-            crate::firewall_deny::admitted(peer, &node, &input.bytes, key, &request_id).await
+        Kind::Allow | Kind::Deny => {
+            admitted_as(kind, peer, &node, &input.bytes, key, &request_id).await
         }
         Kind::Remove => {
             crate::firewall_remove::admitted(peer, &node, &input.bytes, key, &request_id).await
@@ -244,9 +246,21 @@ pub async fn admitted(
     key: Admission,
     request_id: &str,
 ) -> (StatusCode, Value) {
+    admitted_as(Kind::Allow, peer, node, content, key, request_id).await
+}
+
+/// The admission of a rule store (allow or deny): the prelude, the Form Request and store_rule, then the start event.
+pub(crate) async fn admitted_as(
+    kind: Kind,
+    peer: SocketAddr,
+    node: &str,
+    content: &[u8],
+    key: Admission,
+    request_id: &str,
+) -> (StatusCode, Value) {
     started(
-        admit(peer, node, content, key, request_id).await,
-        Kind::Allow,
+        admit(kind, peer, node, content, key, request_id).await,
+        kind,
         request_id,
     )
     .await
@@ -292,13 +306,14 @@ pub async fn started(
 }
 
 async fn admit(
+    kind: Kind,
     peer: SocketAddr,
     node: &str,
     content: &[u8],
     key: Admission,
     request_id: &str,
 ) -> laravel::Result<(Answer, Option<i64>)> {
-    let prelude = match prelude(peer, node, content, key, Kind::Allow, request_id).await? {
+    let prelude = match prelude(peer, node, content, key, kind, request_id).await? {
         Ok(prelude) => prelude,
         Err(answer) => return Ok((answer, None)),
     };
@@ -316,7 +331,7 @@ async fn admit(
             ));
         }
     };
-    store_rule(&prelude, &data, Kind::Allow, request_id).await
+    store_rule(&prelude, &data, kind, request_id).await
 }
 
 async fn target_node(node: &str) -> laravel::Result<Option<TargetNode>> {
@@ -866,7 +881,7 @@ pub async fn store_rule(
             .bind(at.clone()).bind(at)
             .insert_returning_id()
             .await?
-            .unwrap_or_default(),
+            .ok_or_else(|| laravel::abort_with(500, "firewall rule insert returned no id"))?,
     };
     let mut input = json!({"rule_id": rule_id, "label": label, "action": action, "source": data.source, "protocol": data.protocol,
         "port": data.port, "node_id": node.id, "caller_node_id": caller,
