@@ -600,6 +600,51 @@ class RegistryFastSelectionTest(unittest.TestCase):
         result = self.mid_pr_rule_edit('** skip\napps/gateway/demo/** demo:run\n', '** skip\n', revert=True)
         self.assertFalse(result['proof_run'])
 
+    def release_deploy_commits(self, *commits):
+        """Each commit writes (selection list, the cases file's command) and changes its own gateway code file."""
+        fixture = json.loads((Path(loader.path).resolve().parents[1] / 'tools/fixtures/proof-case-selection.json').read_text())['tests'][0]
+        proof = self.root / 'swamp/proof'
+        (proof / 'gateway').mkdir(parents=True)
+        (proof / 'batches.yaml').write_text(fixture['after_batches'])
+        cases = proof / 'gateway/release-deploy.cases.yaml'
+        cases.write_text(fixture['after'].replace('demo:run', 'gateway:release-deploy'))
+        (proof / 'selection.txt').write_text('** skip\n')
+        target = self.commit(self.initial)
+        for index, (rules, command) in enumerate(commits):
+            (proof / 'selection.txt').write_text(rules)
+            cases.write_text(fixture['after'].replace('demo:run', command))
+            code = self.root / f'apps/gateway/release/deploy{index}.py'
+            code.parent.mkdir(parents=True, exist_ok=True)
+            code.write_text('pass\n')
+            self.commit(self.initial)
+        args = ['python3', loader.path, '--base', target, '--head', 'HEAD', '--proof-cases']
+        return subprocess.run(args, cwd=self.root, text=True, capture_output=True, timeout=60)
+
+    def test_proof_runs_a_command_renamed_across_commits_once_under_the_head_name(self):
+        process = self.release_deploy_commits(
+            ('** skip\napps/gateway/** gateway:release-deploy\n', 'gateway:release-deploy'),
+            ('** skip\napps/gateway/** gateway:release:deploy\n', 'gateway:release:deploy'))
+        self.assertEqual(process.returncode, 0, process.stderr)
+        result = json.loads(process.stdout)
+        self.assertEqual([(entry['command'], entry['file']) for entry in result['proof_cases']],
+                         [('gateway:release:deploy', 'swamp/proof/gateway/release-deploy.cases.yaml')])
+        self.assertEqual(result['proof_cases'][0]['only'], ['a', 'b', 'c', 'v[x]', 'v[y]'])
+
+    def test_proof_refuses_two_names_for_one_cases_file_within_one_commit(self):
+        # Only the first commit's own list names both; the head's list names one.
+        process = self.release_deploy_commits(
+            ('** skip\napps/gateway/** gateway:release-deploy\nswamp/proof/gateway/** gateway:release:deploy\n', 'gateway:release:deploy'),
+            ('** skip\napps/gateway/** gateway:release:deploy\n', 'gateway:release:deploy'))
+        self.assertNotEqual(process.returncode, 0)
+        self.assertIn('proof.selection_invalid: swamp/proof/gateway/release-deploy.cases.yaml is mapped to both', process.stderr)
+
+    def test_proof_refuses_an_earlier_name_its_own_cases_file_does_not_declare(self):
+        process = self.release_deploy_commits(
+            ('** skip\napps/gateway/** gateway:release-deploy\n', 'gateway:release:deploy'),
+            ('** skip\napps/gateway/** gateway:release:deploy\n', 'gateway:release:deploy'))
+        self.assertNotEqual(process.returncode, 0)
+        self.assertIn('must declare gateway:release-deploy', process.stderr)
+
     def test_merge_base_excludes_main_only_fast_check_and_shared_rule_edits(self):
         self.git('checkout', '-qb', 'topic')
         topic = self.commit(self.initial.replace('cost = 40', 'cost = 45'))

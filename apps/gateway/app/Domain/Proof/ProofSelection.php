@@ -156,6 +156,9 @@ final readonly class ProofSelection
             } catch (ResourceOperationException) {
                 continue;
             }
+            // Many paths can name one command: read each cases file of this commit once. Read errors propagate.
+            $specs = [];
+            $named = [];
             foreach (array_intersect($commit['paths'], $present) as $path) {
                 $rule = $parsed->match($path);
                 if ($rule?->kind === ProofRuleKind::Everything) {
@@ -163,11 +166,18 @@ final readonly class ProofSelection
                 } elseif ($rule?->kind === ProofRuleKind::Commands) {
                     foreach ($rule->commands as $command) {
                         $commands[$command][] = $path;
-                        $spec = isset($commit['readSpec']) ? $commit['readSpec'](self::fileOf($command)) : null;
-                        if ($spec === null) {
+                        if (isset($named[$command])) {
+                            continue;
+                        }
+                        $named[$command] = true;
+                        $file = self::fileOf($command);
+                        if (! array_key_exists($file, $specs)) {
+                            $specs[$file] = isset($commit['readSpec']) ? $commit['readSpec']($file) : null;
+                        }
+                        if ($specs[$file] === null) {
                             $unchecked[$command] = true;
                         } else {
-                            self::declaredCommand($spec, $command);
+                            self::declaredCommand($specs[$file], $command);
                         }
                     }
                 }

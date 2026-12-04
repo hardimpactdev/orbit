@@ -513,3 +513,26 @@ it('keeps the budget table out of the shared code but not the rules that read it
     'the budget rules' => ['apps/gateway/app/Domain/Operations/OperationRunBudgets.php', ProofRuleKind::None],
     'the kinds' => ['apps/gateway/app/Domain/Operations/OperationKinds.php', ProofRuleKind::None],
 ]);
+
+it('reads each cases file of an earlier commit once, however many changed paths name its command', function (): void {
+    $paths = array_map(static fn (int $i): string => "apps/gateway/app/Actions/Fleet/Deploy{$i}.php", range(1, 100));
+    $reads = [];
+    $commit = ['list' => "apps/gateway/**  gateway:release:deploy\n", 'paths' => $paths, 'readSpec' => function (string $file) use (&$reads): array {
+        $reads[] = $file;
+
+        return ['command' => 'gateway:release:deploy', 'cases' => [['id' => 'deploy']]];
+    }];
+
+    $earlier = ProofSelection::earlier([$commit, $commit], $paths);
+
+    expect($reads)->toBe(array_fill(0, 2, 'swamp/proof/gateway/release-deploy.cases.yaml'))
+        ->and($earlier['commands']['gateway:release:deploy'])->toHaveCount(100)
+        ->and($earlier['checked'])->toBe(['gateway:release:deploy']);
+});
+
+it('still fails closed when reading an earlier cases file fails', function (): void {
+    $commit = ['list' => "apps/gateway/**  gateway:release:deploy\n", 'paths' => ['apps/gateway/a.php', 'apps/gateway/b.php'],
+        'readSpec' => static fn (string $file): never => throw new RuntimeException('GitHub tree read failed')];
+
+    expect(fn () => ProofSelection::earlier([$commit], $commit['paths']))->toThrow(RuntimeException::class, 'GitHub tree read failed');
+});
