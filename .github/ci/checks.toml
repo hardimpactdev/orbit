@@ -14,14 +14,15 @@ shard_workers = 2
 unit_ceiling_seconds = 180
 slice_seconds = 60
 slice_startup_seconds = 6
-pr_shards = 20
-# Bound queued fixture jobs across both classes. The migration-to-main comparison needs 19
-# ordinary shards and all 10 tool-dependent shards. The shared runner pool still has 10 slots.
-# Keep the per-class limits and per-lane deadlines so every admitted unit retains its check.
+pr_shards = 20 # Normal limit for ordinary shards.
+# Normal combined budget for the shared pool of 10 runner slots.
 runner_shards = 29
-# Extra spreading target, not a wave count. Retain jobs needed for admission up to runner_shards.
+# Required units can use more jobs in either class. The migration compared with an older
+# verified base needs up to 51 jobs. Keep the lane limits and deadlines on those jobs.
+max_runner_shards = 60
+# Extra spreading target. Retain any jobs needed for admission above this target.
 spread_shards = 16
-# Tool-dependent shards keep a separate per-class limit and also count against runner_shards.
+# Normal limit for tool-dependent shards, which also count against runner_shards.
 self_hosted_shards = 10
 # Concurrent units in one self-hosted shard. Its runner container shares the Node's memory with proof copies; four
 # Ansible units at once made the cgroup reclaim memory until the heaviest units ran past unit_ceiling_seconds.

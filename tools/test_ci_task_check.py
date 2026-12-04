@@ -541,7 +541,7 @@ class CapacityPreflightTest(unittest.TestCase):
         units = check['units']
         budget, table, defaults = units.configuration()
         # Reproduce the host_updates selection of #3908 through the real planner, with no free shard.
-        budget = {**budget, 'runner_shards': 0}
+        budget = {**budget, 'runner_shards': 0, 'max_runner_shards': 0}
         # Keep the real host_updates registry entry; unrelated mandatory reservations are tested by the pool suite.
         table = {name: fixture for name, fixture in table.items() if name.endswith('/ansible_instance_host_updates_test.ts')}
         plan = units.plan(['swamp/ansible/tasks/instance-host.yml'], budget, table, defaults)

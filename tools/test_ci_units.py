@@ -205,7 +205,7 @@ class PlanningTest(unittest.TestCase):
         self.assertEqual((count, 0), (placed(alone), named(alone)))
         self.assertNotIn('capacity', alone)
         # Keep this overflow scenario independent of the production queue budget.
-        constrained = {**budget, 'runner_shards': 21}
+        constrained = {**budget, 'runner_shards': 21, 'max_runner_shards': 21}
         paths = ['swamp/ansible/fleet-converge-inputs.json', 'swamp/ansible/tasks/instance-host.yml']
         both = units.plan(paths, constrained, fixtures, defaults)
         self.assertNotIn('capacity', both)
@@ -642,7 +642,8 @@ class TableTest(unittest.TestCase):
     def test_table_files_costs_and_unsliceable_rules(self):
         budget, fixtures, defaults = units.configuration()
         self.assertEqual({**budget, 'machinery_canary': [], 'capacity_gap': [], 'capacity_gap_first': []},
-                         {**BUDGET, 'shard_workers': 2, 'shard_deadline_seconds': 210, 'lane_seconds': 130, 'pr_shards': 20, 'runner_shards': 29, 'self_hosted_shards': 10, 'spread_shards': 16})
+                         {**BUDGET, 'shard_workers': 2, 'shard_deadline_seconds': 210, 'lane_seconds': 130, 'pr_shards': 20,
+                          'runner_shards': 29, 'max_runner_shards': 60, 'self_hosted_shards': 10, 'spread_shards': 16})
         self.assertTrue(defaults)
         for f in fixtures.values():
             self.assertTrue((ROOT / f['file']).is_file(), f['file'])
