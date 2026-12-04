@@ -8,6 +8,7 @@ use App\Domain\Proof\ProofRuleKind;
 use App\Domain\Proof\ProofSelection;
 use App\Domain\Proof\ProofSelectionList;
 use App\Domain\Shared\ResourceOperationException;
+use Symfony\Component\Yaml\Yaml;
 
 const PROOF_LIST = <<<'LIST'
 # path glob                                   selects
@@ -38,9 +39,20 @@ function proofChanges(array $files, bool $complete = true): ProofChangedFiles
         ? new ProofChangedFile($file, 'modified') : new ProofChangedFile($file[0], $file[1], $file[2] ?? null), $files), $complete);
 }
 
+function proofFixtureSpec(string $file): array
+{
+    $command = match ($file) {
+        'swamp/proof/firewall/allow.cases.yaml' => 'firewall:allow',
+        'swamp/proof/firewall/deny.cases.yaml' => 'firewall:deny',
+        'swamp/proof/node/role-add.cases.yaml' => 'node:role:add',
+    };
+
+    return ['command' => $command, 'cases' => [['id' => 'example']]];
+}
+
 function proofSelect(array $files, bool $all = false, bool $complete = true, ?string $list = PROOF_LIST): array
 {
-    $result = ProofSelection::select($list, proofChanges($files, $complete), $all, PROOF_CASES_FILES);
+    $result = ProofSelection::select($list, proofChanges($files, $complete), $all, PROOF_CASES_FILES, proofFixtureSpec(...));
 
     return ['files' => $result->files(), 'cases' => $result->cases, 'uncovered' => $result->uncovered, 'because' => $result->everythingBecause, 'nothing' => $result->nothingToProve()];
 }
@@ -104,7 +116,7 @@ it('selects every case for a wildcard path', function (): void {
     $selected = proofSelect(['tools/swamp-proof-guest/terminal.py']);
 
     expect($selected['files'])->toBe(PROOF_CASES_FILES)->and($selected['because'])->toBe('wildcard')
-        ->and(array_column($selected['cases'], 'command'))->toBe(['firewall:allow', 'firewall:deny', 'node:role-add']);
+        ->and(array_column($selected['cases'], 'command'))->toBe(['firewall:allow', 'firewall:deny', 'node:role:add']);
 });
 
 it('lets the last matching line win', function (): void {
@@ -208,8 +220,8 @@ it('classifies every tracked path of the repository with the checked-in selectio
 });
 
 it('carries the merge base of the commit into the selection, for the proof of a new case', function (): void {
-    $byCommand = ProofSelection::select(PROOF_LIST, proofChanges(['swamp/workflows/workflow-firewall-direct.yaml']), false, PROOF_CASES_FILES);
-    $everything = ProofSelection::select(PROOF_LIST, proofChanges(['docs/a.md']), true, PROOF_CASES_FILES);
+    $byCommand = ProofSelection::select(PROOF_LIST, proofChanges(['swamp/workflows/workflow-firewall-direct.yaml']), false, PROOF_CASES_FILES, proofFixtureSpec(...));
+    $everything = ProofSelection::select(PROOF_LIST, proofChanges(['docs/a.md']), true, PROOF_CASES_FILES, proofFixtureSpec(...));
 
     expect($byCommand->mergeBase)->toBe(str_repeat('a', 40))->and($everything->mergeBase)->toBe(str_repeat('a', 40));
 });
@@ -222,7 +234,7 @@ it('keeps the Node detail proof and shared list coverage for an owning path chan
     $files = array_map(static fn (string $file): string => substr($file, strlen($root) + 1),
         glob($root.'/swamp/proof/*/*.cases.yaml'));
     $selected = ProofSelection::select((string) file_get_contents($root.'/swamp/proof/selection.txt'),
-        proofChanges([$path]), false, ProofSelection::casesFiles($files));
+        proofChanges([$path]), false, ProofSelection::casesFiles($files), fn (string $file): array => Yaml::parseFile($root.'/'.$file));
 
     expect($selected->files())->toBe([
         ...($family ? ['swamp/proof/node/converge.cases.yaml'] : []),
@@ -327,6 +339,7 @@ it('selects both approved Node proofs for their shared projection and role contr
     $result = ProofSelection::select(
         (string) file_get_contents(dirname(base_path(), 2).'/swamp/proof/selection.txt'),
         proofChanges([$path]), false, ['swamp/proof/node/list.cases.yaml', 'swamp/proof/node/role-add.cases.yaml'],
+        fn (string $file): array => Yaml::parseFile(dirname(base_path(), 2).'/'.$file),
     );
 
     expect($result->everythingBecause)->toBeNull()->and($result->cases)->toBe([
@@ -447,6 +460,7 @@ it('selects the recorded Node list proof for its implementation and cases', func
     $result = ProofSelection::select(
         (string) file_get_contents(dirname(base_path(), 2).'/swamp/proof/selection.txt'),
         proofChanges([$path]), false, ['swamp/proof/node/list.cases.yaml'],
+        fn (string $file): array => Yaml::parseFile(dirname(base_path(), 2).'/'.$file),
     );
 
     expect($result->everythingBecause)->toBeNull()->and($result->cases)->toBe([

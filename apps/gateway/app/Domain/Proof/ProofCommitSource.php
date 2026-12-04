@@ -35,7 +35,8 @@ interface ProofCommitSource
     public function range(string $from, string $to): ?ProofCommitRange;
 
     /**
-     * Every intervening commit's diff against its first parent; base exclusive, head inclusive.
+     * The diff of every intervening non-merge commit against its parent; base exclusive, head inclusive.
+     * A merge brings in another line's changes, such as a sync with the target branch, so it is left out.
      * Null means the base is missing or is not an ancestor. An incomplete history throws.
      *
      * @return array<string,ProofChangedFiles>|null

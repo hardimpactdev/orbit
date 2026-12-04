@@ -19,16 +19,20 @@ use App\Models\Project;
 use App\Models\Route;
 use Basis\Nats\Client;
 use Basis\Nats\Message\Payload;
-use Illuminate\Support\Facades\Artisan;
+use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
+use Tests\Support\MigratedDatabaseCopy;
+
+uses(LazilyRefreshDatabase::class);
 
 it('admits a valid default private tracking host with both Rust fences through HTTP', function (): void {
     $database = tempnam(sys_get_temp_dir(), 'orbit-gateway-analytics-enable-');
     if ($database === false) {
         throw new RuntimeException('Could not create the Analytics fixture database.');
     }
+    MigratedDatabaseCopy::write($database);
     config(['database.connections.sqlite.database' => $database, 'orbit.rust_engine_socket' => '/test/engine.sock',
         'orbit.rust_receipt_plans' => ['analytics.enable']]);
     DB::purge('sqlite');
@@ -36,7 +40,6 @@ it('admits a valid default private tracking host with both Rust fences through H
         DB::purge('sqlite');
         unlink($database);
     });
-    expect(Artisan::call('migrate', ['--force' => true]))->toBe(0);
     Queue::fake();
     $cluster = Cluster::query()->create(['name' => 'analytics-proof', 'tld' => 'fixture.test']);
     $node = Node::withoutEvents(fn (): Node => Node::query()->create([

@@ -11,23 +11,29 @@ use App\Jobs\Operations\StartAdmittedSwampRun;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Setting;
-use Illuminate\Support\Facades\Artisan;
+use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Orbit\Extensions\Vault\Domain\VaultException;
 use Orbit\Extensions\Vault\Domain\VaultRustResultProjection;
 use Orbit\Extensions\Vault\Domain\VaultSettings;
+use Tests\Support\MigratedDatabaseCopy;
+
+uses(LazilyRefreshDatabase::class);
 
 it('retains the encrypted Vault setup snapshot and lock until its effects settle', function (OperationStatus $terminal): void {
     $database = tempnam(sys_get_temp_dir(), 'orbit-gateway-test-vault-');
+    if ($database === false) {
+        throw new RuntimeException('Could not create the SQLite fixture database.');
+    }
+    MigratedDatabaseCopy::write($database);
     config(['database.connections.sqlite.database' => $database, 'orbit.rust_vault_cli' => '/bin/true', 'orbit.rust_engine_socket' => '/test/engine.sock']);
     DB::purge('sqlite');
     $this->beforeApplicationDestroyed(static function () use ($database): void {
         DB::purge('sqlite');
         unlink($database);
     });
-    expect(Artisan::call('migrate', ['--force' => true]))->toBe(0);
     $gateway = Node::withoutEvents(fn (): Node => Node::query()->create([
         'name' => 'gateway', 'platform' => 'linux', 'status' => 'active', 'wireguard_ip' => '10.44.0.2',
         'public_ssh_host' => '10.44.0.2', 'user' => 'orbit',

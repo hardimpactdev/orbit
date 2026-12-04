@@ -34,7 +34,7 @@ The selection list maps the CLI, Gateway, SDK and native execution files for `no
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--base=SHA` | none | Prove the union selected by every commit after this ancestor through `commit`, on the `commit` tree. Cannot be combined with `--all`. |
+| `--base=SHA` | none | Select paths that differ between this ancestor and `commit` using the rules at `commit`, plus what each earlier commit's rules selected for those paths. Cannot be combined with `--all`. |
 | `--all` | off | Run every case, not only the cases that the commit selects. A cases file with no case yet is listed as uncovered. |
 | `--report-only` | off | Record reporting intent. Capacity waits and pool eligibility are the same with or without this flag. |
 | `--idempotency-key=KEY` | generated | Retry the same start with a permanent key. See [Start keys](/reference/operations#retry-a-start-with-a-key). |
@@ -46,9 +46,9 @@ orbit proof:run 0123456789abcdef0123456789abcdef01234567
 
 In a terminal, an omitted commit is asked for with a text prompt. A noninteractive or `--json` call that omits it is refused with `proof.commit_invalid`, and so is a value that is not a full lowercase SHA. A refused call sends no request.
 
-Orbit selects the cases from the commit and optional ancestor base. The calling Node needs an access grant to the Gateway Node. When [proof CI](/reference/feature-flow#the-proof-ci) runs for a pull request that carries undelivered main changes, it supplies the last verified delivery as the base and requires passing cases for that range.
+Orbit selects the cases from the commit and optional ancestor base. The calling Node needs an access grant to the Gateway Node. [Proof CI](/reference/feature-flow#the-proof-ci) supplies the merge base of the pull request’s base and head for same-repository pull requests. The base must be an ancestor of the tested head.
 
-Built so far: the trust check, the case selection, the run in copies and the verdict of each case. The CI job `proof-run` is part of Required checks: when it runs, its result always gates the merge, and no switch makes it report-only. Main runs no proof after the merge. Today CI starts no proof: the repository variable `ORBIT_PROOF_ENABLED` is unset ([off in the live fleet](/reference/old-paths#off-in-the-live-fleet)). A failed case or missing verdict fails it. Capacity waits never pass as a proof. Not built yet: the receipt store.
+Built so far: the trust check, the case selection, the run in copies and the verdict of each case. The CI job `proof-run` is part of Required checks: when it runs, its result always gates the merge, and no switch makes it report-only. Main runs no proof after the merge. CI starts selected proofs when the repository variable `ORBIT_PROOF_ENABLED` is `true`. A failed case or missing verdict fails it. Capacity waits never pass as a proof. Not built yet: the receipt store.
 
 The CI wrapper waits up to 270 minutes, covering the two-hour admission budget and two-hour execution budget with 30 minutes of margin. Its Actions jobs allow 275 minutes. See [CI time budgets](/reference/implementation-loop) for the separate fast-check limits.
 
@@ -62,9 +62,9 @@ Orbit proves only code that it can trust. The commit must be the head of a branc
 
 Orbit lists the files that differ between the commit and its merge base with `main`, and maps each path to commands with the selection list in the commit. A code change runs the command’s whole cases file. A change only to its cases selects added or changed entries and users of changed fixtures, vars or batch setup. The runner expands and compares both definitions. Changes to the runner, selection code or selection list disable narrowing for every selected command. Tooling alone selects no commands. Unknown fixture keys select the whole file. CI publishes its exact base/head result, and Orbit reads it; a missing or invalid result runs the whole file. Deleted entries select nothing. `--all` and an incomplete file list run every case. A selection-list change alone selects nothing. [Choose the cases](/reference/feature-flow#choose-the-cases) holds the mapping rule.
 
-With `--base`, Orbit first verifies that the full lowercase SHA is an ancestor of the tested commit. It selects each intervening commit against that commit's first parent, with that commit's selection list, and unions the selections. Changes that are later reverted still select their cases. Only the newest tree executes, and only the newest exact SHA must pass trust. This does not prove every intermediate tree.
+With `--base`, Orbit compares the supplied ancestor to the tested commit once. The tested commit’s selection list covers all paths in that diff, including a path added before its mapping. Each non-merge commit after the base also keeps what its own selection list selected for a path that still differs at the tested commit, so a later `skip` rule cannot drop that proof. Merging the target branch into a PR or reverting a change leaves only the PR’s remaining changes to prove. Equal commits have an empty diff. A missing base or a base outside the commit’s ancestry fails with `proof.base_not_ancestor`.
 
-A whole-file selection runs every current case of that file. Narrow selections union case ids, retaining those still present at the tested SHA. Removed files and ids are listed as uncovered with `gone at tested SHA`; they do not fail the proof. The case receipt format stays the same. An equal base and commit selects nothing. Missing or non-ancestor bases are refused; an incomplete history read cannot pass.
+GitHub lists at most 300 files per comparison. At that count Orbit selects every cases file at the tested commit. Explicit mappings must match the file’s declared `command`, including during this fallback. A mismatch fails with `proof.selection_invalid`.
 
 When only paths that need no proof changed, such as documentation and charts, the command succeeds with `Skipped — nothing to prove (proof.nothing_to_prove)`. It starts nothing. A path that matches no line of the selection list is refused with `proof.path_unmapped`, so a new kind of file never passes unproven by accident. Paths that are marked as having no case yet, and commands without a cases file, are listed as uncovered in the result and do not fail the run. So is a cases file that states `cases: []`, however it is selected; see [Choose the cases](/reference/feature-flow#choose-the-cases).
 
