@@ -145,7 +145,7 @@ function copyProofSource(): object
         /** @var array<string,ProofChangedFiles>|null non-merge commit => its own diff; null when the base is not an ancestor */
         public ?array $history = [];
 
-        public function history(string $base, string $head): ?array
+        public function history(string $base, string $head, array $present = []): ?array
         {
             return $this->history;
         }

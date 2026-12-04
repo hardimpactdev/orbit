@@ -374,7 +374,7 @@ class BuildPlanTest(unittest.TestCase):
         self.assertTrue(self.proof_run(['docs/a.md', 'swamp/proof/firewall/x.sh'], SELECTION))
         self.assertFalse(self.proof_run(['swamp/proof/firewall/x.md'], SELECTION))
 
-    def test_an_unmapped_path_starts_the_job_so_the_gateway_refuses_it(self):
+    def test_an_unmapped_path_requires_proof_planning(self):
         self.assertTrue(plan.proof_run(['newdir/file.txt'], SELECTION))
 
     def test_no_change_or_no_list_decides_as_the_gateway_does(self):
@@ -772,6 +772,30 @@ class RegistryFastSelectionTest(unittest.TestCase):
             ('** skip\nswamp/zzz/** demo:a-b\n', {**{path: None for path in added}, file: fixture['after'].replace('demo:run', 'demo:a-b')}),
             cases={file: 'demo:a-b', 'swamp/proof/demo/run.cases.yaml': 'demo:run'})
         self.assertEqual(self.selected_commands(self.plan_process(target)), {'demo:a-b', 'demo:run'})
+    def test_proof_planner_rejects_an_unmapped_path_even_after_300_mapped_files(self):
+        rules = self.root / plan.SELECTION
+        rules.parent.mkdir(parents=True)
+        rules.write_text('docs/** skip\n')
+        base = self.commit(self.initial)
+        docs = self.root / 'docs'
+        docs.mkdir()
+        for index in range(300):
+            (docs / f'{index}.md').touch()
+        docs_head = self.commit(self.initial)
+        worker = self.root / 'tools/worker.ts'
+        worker.parent.mkdir()
+        worker.touch()
+        self.commit(self.initial)
+
+        artifact = self.root / 'proof-selection.json'
+        for changed_files, ancestor in ((301, base), (1, docs_head)):
+            with self.subTest(changed_files=changed_files):
+                result = subprocess.run(['python3', loader.path, '--base', ancestor, '--proof-cases',
+                                         '--proof-selection-output', str(artifact)],
+                                        cwd=self.root, capture_output=True, text=True, timeout=60)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('proof.path_unmapped: The path [tools/worker.ts] matches no line of swamp/proof/selection.txt.', result.stderr)
+                self.assertFalse(artifact.exists())
 
     def test_merge_base_excludes_main_only_fast_check_and_shared_rule_edits(self):
         self.git('checkout', '-qb', 'topic')
