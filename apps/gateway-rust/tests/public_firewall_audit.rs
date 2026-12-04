@@ -751,7 +751,11 @@ async fn assert_firewall_remove_admission(report: Report, ownership: &str) {
         assert!(response.starts_with("HTTP/1.1 409 "), "{response}");
         let body: Value = serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(body["error"]["code"], "firewall.executor_unavailable");
-        let reason = if report == Report::Silent { "no_report" } else { "unsupported" };
+        let reason = if report == Report::Silent {
+            "no_report"
+        } else {
+            "unsupported"
+        };
         assert_eq!(body["error"]["details"], json!({"reason": reason}));
         let (operations, status): (i64, String) = sqlx::query_as(
             "SELECT (SELECT count(*) FROM operations), (SELECT status FROM firewall_rules WHERE id = 9)",

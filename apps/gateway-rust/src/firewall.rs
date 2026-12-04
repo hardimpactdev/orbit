@@ -702,7 +702,13 @@ pub(crate) async fn executor_refusal(node: i64) -> Option<Answer> {
 /// The refusal reason for a capability report, or none when it lists `ufw.ensure_rule`.
 fn refusal_reason(report: &Value) -> Option<&'static str> {
     match report["actions"].as_array() {
-        Some(actions) if actions.iter().any(|action| action.as_str() == Some(engine::ACTION)) => None,
+        Some(actions)
+            if actions
+                .iter()
+                .any(|action| action.as_str() == Some(engine::ACTION)) =>
+        {
+            None
+        }
         Some(_) => Some("unsupported"),
         None => Some("no_report"),
     }
@@ -1183,7 +1189,10 @@ mod fingerprint_tests {
             (json!({}), Some("no_report")),
             (json!({"actions": "ufw.ensure_rule"}), Some("no_report")),
             (json!({"actions": []}), Some("unsupported")),
-            (json!({"actions": ["proof.noop", "ufw.rule.list"]}), Some("unsupported")),
+            (
+                json!({"actions": ["proof.noop", "ufw.rule.list"]}),
+                Some("unsupported"),
+            ),
             (json!({"actions": [7, "ufw.ensure_rule"]}), None),
         ] {
             assert_eq!(super::refusal_reason(&report), reason, "{report}");

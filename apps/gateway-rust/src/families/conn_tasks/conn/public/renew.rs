@@ -349,8 +349,7 @@ pub(crate) async fn commit(
         });
         (runtime.node_id, input, Some(step.step_spec))
     } else {
-        let ssh_execution = match crate::swamp_start::ssh_input(&mut tx, runtime.node_id).await?
-        {
+        let ssh_execution = match crate::swamp_start::ssh_input(&mut tx, runtime.node_id).await? {
             Ok(ssh) => ssh,
             Err(answer) => return Ok(answer),
         };

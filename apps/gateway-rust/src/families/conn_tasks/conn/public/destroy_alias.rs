@@ -14,11 +14,11 @@ use crate::{
             native_destroy,
         },
     },
-    swamp_start,
     public_http::{
         accepted_operation, operation_fingerprint_preserving_fractions, replay_operation_answer,
         required_idempotency_key,
     },
+    swamp_start,
 };
 
 const KIND: &str = "instance.destroy";

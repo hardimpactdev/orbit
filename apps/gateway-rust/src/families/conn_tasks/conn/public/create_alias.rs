@@ -18,12 +18,12 @@ use crate::{
             clone_environment, container, create_request, placement, route,
         },
     },
-    swamp_start,
     node_work_admission::{self, Work},
     public_http::{
         accepted_operation, idempotency_key, operation_fingerprint_preserving_fractions,
         replay_operation_answer,
     },
+    swamp_start,
 };
 
 use super::{development_unit, readiness};
