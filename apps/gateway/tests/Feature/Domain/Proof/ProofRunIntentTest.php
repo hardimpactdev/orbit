@@ -426,6 +426,8 @@ describe('proof:run admission', function (): void {
         'an admission command whose proof cannot be read' => [static fn (int $id): string => proofQueueEntry(['commandName' => AdmitProofRun::class,
             'command' => 'O:'.strlen(AdmitProofRun::class).':"'.AdmitProofRun::class.'":0:{}'])],
         'an encrypted command that does not decrypt' => [static fn (int $id): string => proofQueueEntry(['commandName' => AdmitProofRun::class, 'command' => 'eyJpdiI6IiJ9'])],
+        'an empty handler beside a matching admission command' => [static fn (int $id): string => json_encode(['uuid' => 'proof-test', 'job' => '',
+            'data' => ['commandName' => AdmitProofRun::class, 'command' => serialize(new AdmitProofRun($id))]], JSON_THROW_ON_ERROR)],
     ]);
 
     it('finds the admission job beside an entry it cannot classify, as Laravel would run it', function (Closure $entry): void {

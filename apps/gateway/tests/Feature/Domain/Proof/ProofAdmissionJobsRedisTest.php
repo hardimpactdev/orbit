@@ -10,8 +10,10 @@ use Illuminate\Support\Facades\Redis;
 use Illuminate\Support\Str;
 
 /**
- * The reader against a real Redis or Valkey server: ORBIT_TEST_REDIS (host:port, default 127.0.0.1:6379). Without a server the test
- * is skipped. It writes only keys under its own random prefix, and removes them.
+ * The reader against a real Redis or Valkey server: ORBIT_TEST_REDIS (host:port, default 127.0.0.1:6379). The test is in the
+ * `privileged` group, which the Gateway suite excludes, and runs only with ORBIT_TEST_REDIS_ENABLED=1:
+ * `ORBIT_TEST_REDIS_ENABLED=1 vendor/bin/pest --group privileged tests/Feature/Domain/Proof/ProofAdmissionJobsRedisTest.php`.
+ * With the flag set it fails when no server answers. It writes only keys under its own random prefix, and removes them.
  */
 function proofTestRedis(): ?array
 {
@@ -39,7 +41,10 @@ function proofTestRedisQueue(array $server, string $prefix, int $database): void
 }
 
 beforeEach(function (): void {
-    $server = proofTestRedis() ?? $this->markTestSkipped('No Redis or Valkey server at ORBIT_TEST_REDIS or 127.0.0.1:6379.');
+    if (getenv('ORBIT_TEST_REDIS_ENABLED') !== '1') {
+        $this->markTestSkipped('Set ORBIT_TEST_REDIS_ENABLED=1 with a Redis or Valkey server at ORBIT_TEST_REDIS or 127.0.0.1:6379.');
+    }
+    $server = proofTestRedis() ?? throw new RuntimeException('No Redis or Valkey server at ORBIT_TEST_REDIS or 127.0.0.1:6379.');
     $this->redisServer = $server;
     $this->redisPrefix = 'orbit-proof-test-'.Str::lower(Str::random(10)).':';
     proofTestRedisQueue($server, $this->redisPrefix, 14);
@@ -88,4 +93,4 @@ it('finds the admission job in the real queue while it waits, is reserved or is 
     // Another database of the same server: its empty queue says nothing of the job.
     proofTestRedisQueue($this->redisServer, $this->redisPrefix, 15);
     expect($jobs->held($proof))->toBeNull();
-});
+})->group('privileged');

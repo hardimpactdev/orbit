@@ -152,9 +152,9 @@ final readonly class ProofAdmissionJobs
         if (! is_array($job) || ! is_string($job['job'] ?? null) || ! is_array($job['data'] ?? null)) {
             return null;
         }
-        // Only the command handler runs a job object; a payload for another handler (a queued listener, say) never admits a proof.
+        // Only the command handler's exact name is read; any other or empty handler string cannot be told apart.
         if ($job['job'] !== CallQueuedHandler::class.'@call') {
-            return false;
+            return null;
         }
         $command = self::command($job['data']['command'] ?? null);
         $name = $job['data']['commandName'] ?? null;
