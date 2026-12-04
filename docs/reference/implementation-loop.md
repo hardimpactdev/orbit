@@ -90,7 +90,7 @@ When a task for container hosts changes persistent fixture state, regenerate sav
 
 ### The proof run job
 
-When `ORBIT_PROOF_ENABLED=true`, `proof-eligibility` and `proof-run` (plus `proof-outside.yml` for forks and `ci-proof-manual.yml` for manual runs) execute `bin/ci-proof-run` against the PR head (`timeout-minutes: 275`, `WAIT=270m`). Same-repository PRs pass the merge base of the target and head. The planner checks every path in the local diff against the head’s selection list. An unmapped path fails planning with `proof.path_unmapped`, even if GitHub omits it from the comparison. The planner and Gateway keep each earlier PR commit’s own selection for paths still changed and select every cases file when the final diff reaches the 300-file comparison limit. See [The proof CI](/reference/feature-flow#the-proof-ci).
+When `ORBIT_PROOF_ENABLED=true`, `proof-eligibility` and `proof-run` (plus `proof-outside.yml` for forks and `ci-proof-manual.yml` for manual runs) execute `bin/ci-proof-run` against the PR head (`timeout-minutes: 275`, `WAIT=270m`). Same-repository PRs pass the merge base of the target and head. The planner checks every path in the local diff against the head’s selection list. An unmapped path fails planning with `proof.path_unmapped`, even if GitHub omits it from the comparison. For paths still changed, the planner and Gateway keep earlier commands whose cases files still declare them at head. At the 300-file limit they select every cases file. See [The proof CI](/reference/feature-flow#the-proof-ci).
 
 ## Local checks and gates
 
