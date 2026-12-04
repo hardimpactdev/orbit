@@ -206,7 +206,7 @@ Operation reads do not request terminal history or expire Operations. The event 
 - A nonterminal parent records completed child evidence and stays open. Serve may announce the root’s end before saving history. An unavailable read waits for the next pass.
 - An Operation past its budget is expired. A history that shows the run ended within its budget wins.
 
-An unbound Operation marked `swamp.start_uncertain` looks up its recorded workflow and start key. PHP preserves the owner and broadcaster when it binds the run. After timeout, an Operation with a target hold continues the lookup until PHP binds the run or the hold expires.
+An unbound Operation marked `swamp.start_uncertain` looks up its recorded workflow and start key. PHP preserves the owner and broadcaster when it binds the run. After a timeout, PHP continues the lookup until it finds the run or Swamp confirms that none exists. A Conn environment restart admitted before the upgrade keeps its Instance hold during this lookup. [Kinds that left the registry](/reference/operations#kinds-that-left-the-registry)
 
 - An unsettled migrate gets this lookup even without a target hold. Its first expiry fixes its recovery limit.
 - A recorded cancel that Swamp has not confirmed is forwarded for up to an hour. Cancels go after the reads and stop 150 seconds into the pass.

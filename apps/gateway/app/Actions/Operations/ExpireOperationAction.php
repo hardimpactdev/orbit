@@ -124,7 +124,7 @@ final readonly class ExpireOperationAction
         foreach ($stale as $id) {
             DB::transaction(function () use ($id, &$freed): void {
                 $current = Operation::query()->lockForUpdate()->whereKey($id)->firstOrFail();
-                if (! self::awaitsSettlement($current) || RetiredOperationSettlement::restartRun($current) !== null
+                if (! self::awaitsSettlement($current) || RetiredOperationSettlement::restartRun($current) !== null || RetiredOperationSettlement::awaitsRestartStart($current)
                     || (in_array($current->kind, PeerConfigurationFence::Kinds, true) && ($current->input['peer_configuration_nodes'] ?? null) !== [])) {
                     return;
                 }

@@ -180,19 +180,26 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
             $completedAt = $at;
         };
         try {
+            if (RetiredOperationSettlement::awaitsRestartStart($operation)) {
+                $step->recoverUnbound($operation);
+                $operation->refresh();
+            }
             if (($run = RetiredOperationSettlement::restartRun($operation)) !== null
-                && (! $operation->status->terminal() || ExpireOperationAction::awaitsSettlement($operation))) {
+                && (! $operation->status->terminal() || ExpireOperationAction::needsTerminalReceipt($operation))) {
                 if ($operation->cancel_requested_at !== null || OperationRunBudgets::deadline($operation)?->isPast()) {
                     app(NativeRunCancellation::class)->request($operation, reconcile: false);
                 }
-                $history = $step->boundHistory($operation, $run, 'operation-conn-environment-restart');
+                $history = $step->boundHistory($operation, $run, RetiredOperationSettlement::RestartWorkflow);
                 $status = is_string($history['status'] ?? null) ? OperationStatus::tryFrom($history['status']) : null;
 
-                if ($status?->terminal() && ExpireOperationAction::awaitsSettlement($operation)) {
+                if ($status?->terminal() && ExpireOperationAction::needsTerminalReceipt($operation)) {
                     return $expire->settle($operation, $run, $status->value);
                 }
 
                 return app(RetiredOperationSettlement::class)->settle($operation, $status);
+            }
+            if ($operation->kind === RetiredOperationSettlement::Restart && RetiredOperationSettlement::retired($operation)) {
+                return app(RetiredOperationSettlement::class)->settle($operation);
             }
             if (app(DirectOperation::class)->definition($operation) === null) {
                 return $operation;

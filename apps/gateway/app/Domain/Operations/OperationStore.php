@@ -217,6 +217,9 @@ final readonly class OperationStore
                 && ($current->status !== $operation->status || $current->error_code !== $operation->error_code)) {
                 app(TaskEnd::class)->destroyEnded($operation);
             }
+            if (! $current->status->terminal() && $operation->status->terminal() && in_array($operation->kind, ['conn.launch', 'conn.launch_dispatch'], true)) {
+                RetiredOperationSettlement::removeDispatchCopyAfterCommit($operation);
+            }
             // Every end of a deploy reaches here too: a run's report, a refused start, a cancel before the run, an unreadable result, and
             // the settlement of a timed-out run. Its copies then leave the vault; a default is never destroyed, so nothing else removes them.
             if (InstanceDeployExecutionCopies::ended($operation) && ! InstanceDeployExecutionCopies::ended($current)) {

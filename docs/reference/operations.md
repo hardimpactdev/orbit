@@ -139,7 +139,9 @@ Parent Operations that coordinate multiple children (such as `proof.run`) do not
 
 ### Kinds that left the registry
 
-Kinds removed from the registry remain readable in `operation:list` and `operation:show` history. The reconciler makes no Swamp calls for them and closes any still-open row on cancel or at its history budget.
+Kinds removed from the registry remain readable in `operation:list` and `operation:show` history. The reconciler closes these Operations on cancellation or when their budget expires. When a Conn launch dispatch ends, the Gateway asks Swamp to delete its private request from the vault and logs a failed deletion.
+
+A Conn environment restart admitted before the upgrade keeps its Instance lock while its Swamp run can still be active. If the start reply was lost, the reconciler looks up the recorded start key. A verified non-start permits cancellation or expiry. If Swamp finds the run, the reconciler forwards any cancellation and waits for terminal history for that Operation and Node. A receipt-backed restart uses the engine’s recorded outcome. If its handler stopped before recording an outcome, cancellation or expiry releases the lock once any published order has had time to finish.
 
 ## Start an operation
 
