@@ -19,9 +19,17 @@ if ! command -v setfacl >/dev/null; then
 fi
 install -D -o root -g root -m 0644 "$assets/orbit-gateway-rust-start.php" /usr/local/libexec/orbit-gateway-rust-start.php
 
+# The units run the pinned runtime's PHP, as a release container has it. A host Gateway (a nested fleet's Gateway runs
+# from its checkout) has no pinned runtime, only the distribution's php8.5: the units then run that one.
+runtime_php=/opt/orbit-runtime/current/php/8.5/bin/php
+php=$runtime_php
+if [[ ! -x $runtime_php ]] && command -v php8.5 >/dev/null; then
+    php=$(command -v php8.5)
+fi
+
 for unit in orbit-gateway-rust.service orbit-gateway-rust-worker.service; do
     rendered=$(mktemp)
-    sed "s/^User=orbit$/User=$service_account/" "$assets/$unit" >"$rendered"
+    sed -e "s/^User=orbit$/User=$service_account/" -e "s#$runtime_php #$php #g" "$assets/$unit" >"$rendered"
     install -o root -g root -m 0644 "$rendered" "/etc/systemd/system/$unit"
     rm -f -- "$rendered"
 done
