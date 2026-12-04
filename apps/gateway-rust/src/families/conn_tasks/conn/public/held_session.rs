@@ -240,13 +240,6 @@ async fn acquire(
         return Ok(Session::Operation(super::missing()));
     };
     let refusal = match server.instance_status.as_deref() {
-        None => Some(conflict(
-            "conn.environment_not_instance",
-            &format!(
-                "{} is not the T3 server of a container Instance; pair with it as a device.",
-                server.label
-            ),
-        )),
         Some("removing") => Some(conflict(
             "instance.removal_conflict",
             "This Instance is being removed.",
@@ -365,6 +358,8 @@ mod tests {
                 "insert into instances values (12,'active')",
                 "insert into instance_runtimes values (12,'running')",
                 "insert into conn_environments values (4,'dev server',12,datetime('now','+1 hour'))",
+                "insert into conn_environments values (5,'host server',null,datetime('now','+1 hour'))",
+                "insert into conn_environments values (6,'expired host server',null,datetime('now','-1 hour'))",
                 "insert into conn_pairings (id,node_id,conn_environment_id,held,session,session_expires_at)
                     values (10,18,4,1,'opaque fixture',datetime('now','+1 hour'))",
             ] {
@@ -392,6 +387,18 @@ mod tests {
                 panic!("expected the existing held session");
             };
             assert_eq!(pairing.id, 10);
+            let host = Environment {id: 5, environment_id: "host".into(), url: "https://host.example".into(), node_id: Some(19)};
+            let Session::Operation((status, body, _)) = acquire(&host, &caller, Some(1), "host").await? else {
+                panic!("an accessible registered host must admit a hold");
+            };
+            assert_eq!(status, StatusCode::ACCEPTED);
+            assert_eq!(body["data"]["input"]["conn_environment_id"], 5);
+            let expired = Environment {id: 6, environment_id: "expired".into(), ..host};
+            let Session::Operation((status, _, code)) = acquire(&expired, &caller, Some(1), "expired").await? else {
+                panic!("an expired host admin session must refuse a new hold");
+            };
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(code, Some("conn.session_expired"));
             Ok(())
         }).await
     }

@@ -524,7 +524,7 @@ An appended IPv4 rule lands at the end of the IPv4 rules, ahead of the IPv6 rule
 
 A rule at another number is deleted by its specification and inserted at that admitted position. The read-back checks the logical number. The delete runs only when the previous place is also a position the frontend would admit on the list without the rule. An unreachable new place or an unreachable restore refuses `firewall.input_invalid` before the delete.
 
-An absent rule is deleted by its specification wherever it sits, and the delete names that rule only. A failed `ufw` change stops. Every rule the order does not name stays where it was.
+An absent rule is deleted by its specification wherever it sits. The executor checks the stored tuple before deleting an IPv4 interface rule for any port and protocol, or an untagged input rule. For either form it omits the `comment` argument from the delete command. A failed `ufw` change stops. Every other rule stays where it was.
 
 When the insert fails after that delete, the primitive inserts the previous place again and reads the records back. When the records match the original order, the original failure is returned. When they differ, the result is `firewall.verify_failed`.
 

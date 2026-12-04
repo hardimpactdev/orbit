@@ -1385,20 +1385,30 @@ describe('until-revoked lifetimes, with the hourly tick disabled', function (): 
 
 it('projects an admitted Rust :dataset through the stock held-session writer', function (bool $renew): void {
     config(['orbit.rust_conn_operations_socket' => '/fixture/conn.sock']);
+    $caller = $this->phone;
+    $environment = $this->environment;
+    if (! $caller instanceof Node || ! $environment instanceof ConnEnvironment) {
+        throw new RuntimeException('Expected a caller and a registered environment.');
+    }
+
     $admission = app(AdmitConnSessionHoldAction::class);
     $previous = $renew
-        ? ConnPairing::query()->create(['node_id' => $this->phone->id, 'conn_environment_id' => $this->environment->id,
+        ? ConnPairing::query()->create(['node_id' => $caller->id, 'conn_environment_id' => $environment->id,
             'held' => true, 'client_label' => 'previous hold', 'session' => 'fixture-previous-session', 'session_expires_at' => now()->addDays(3650)])
         : null;
     $operation = $previous === null
-        ? $admission->hold($this->phone, $this->environment)
+        ? $admission->hold($caller, $environment)
         : $admission->renew($previous, forProvenanceUpgrade: true);
-    expect($operation)->toBeInstanceOf(Operation::class);
-    $owner = ['operation_id' => $operation->id, 'environment_id' => $this->environment->id,
-        'pairing_id' => $operation->target_id, 'caller_node_id' => $this->phone->id];
+    if (! $operation instanceof Operation) {
+        throw new RuntimeException('Expected an admitted Rust hold.');
+    }
+
+    $label = ConnPairing::query()->findOrFail($operation->target_id)->client_label;
+    $owner = ['operation_id' => $operation->id, 'environment_id' => $environment->id,
+        'pairing_id' => $operation->target_id, 'caller_node_id' => $caller->id];
     $receipt = Arr::except(heldReceipt($operation), ['session_ref', 'link_ref']);
     $receipt['private_result'] = Crypt::encryptString(json_encode([
-        'owner' => $owner, 'purpose' => 'held_session', 'registered_url' => $this->environment->url,
+        'owner' => $owner, 'purpose' => 'held_session', 'registered_url' => $environment->url,
         'link_id' => $receipt['pairing_link_id'], 'link_expires_at' => $receipt['link_expires_at'], 'credential' => 'fixture-held-session',
     ], JSON_THROW_ON_ERROR));
     Http::preventStrayRequests();
@@ -1407,10 +1417,10 @@ it('projects an admitted Rust :dataset through the stock held-session writer', f
             'operation_id' => $operation->id, 'run_id' => $operation->state['swamp_run_id'], 'status' => 'succeeded',
             'started_at' => now()->toISOString(), 'private_receipt' => $receipt,
         ]),
-        '*/session-hold/link' => function (Request $request) use ($owner, $operation) {
+        '*/session-hold/link' => function (Request $request) use ($owner, $label) {
             expect($request['owner'])->toBe($owner)
                 ->and($request['server']['admin_session'])->toBe('private-admin-fix-login')
-                ->and($request['label'])->toBe($operation->input['intent']['label'])
+                ->and($request['label'])->toBe($label)
                 ->and($request['scopes'])->toBe(IssueConnPairingAction::Scopes)
                 ->and($request['session_ttl'])->toBe(ConnSessionLifetime::UntilRevoked)
                 ->and($request['orbit_held'])->toBeTrue();
@@ -1432,7 +1442,7 @@ it('projects an admitted Rust :dataset through the stock held-session writer', f
         ->and($operation->result)->not->toHaveKey('private_result')
         ->and($this->vault->sent)->toBe([]);
     if ($previous !== null) {
-        expect($previous->fresh()->withdrawn_at)->not->toBeNull()
+        expect($previous->refresh()->withdrawn_at)->not->toBeNull()
             ->and(revokes()[0]->input['pairing_ids'])->toBe([$previous->id]);
     }
     Http::assertSentCount(5);

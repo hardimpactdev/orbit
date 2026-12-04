@@ -437,7 +437,8 @@ mod tests {
             "owner": {"pairing_id": 3, "caller_node_id": 2, "environment_id": 7},
             "label": "Held", "scopes": ["orchestration:read"], "session_ttl": "until-revoked"
         });
-        let matches = |request| matches_admission(Effect::HoldLink, &row, &admitted, request);
+        let effect = Effect::HoldLink;
+        let matches = |request: &Value| matches_admission(effect, &row, &admitted, request);
         assert!(!matches(&request));
         request["orbit_held"] = json!(false);
         assert!(!matches(&request));
