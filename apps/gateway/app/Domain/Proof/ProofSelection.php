@@ -9,6 +9,8 @@ use App\Domain\Shared\ResourceOperationException;
 /**
  * Chooses the cases of a commit from its changed paths and its selection list
  * ([Choose the cases](/reference/feature-flow#choose-the-cases)). Reads only the selected case definitions.
+ *
+ * @phpstan-type Earlier array{files:array<string,list<string>>,missing:array<string,string>,everything:bool}
  */
 final readonly class ProofSelection
 {
@@ -34,7 +36,7 @@ final readonly class ProofSelection
      * @param  string|null  $list  the selection list of the commit, null when the commit has none
      * @param  list<string>  $casesFiles  every cases file of the commit
      * @param  callable(string):array<string,mixed>  $readSpec
-     * @param  array{commands:array<string,list<string>>,everything:bool,checked?:list<string>}|null  $earlier  what earlier commits' own rules select, from {@see self::earlier()}
+     * @param  Earlier|null  $earlier  what earlier commits' own rules select, from {@see self::earlier()}
      *
      * @throws ResourceOperationException proof.selection_invalid, proof.path_unmapped
      */
@@ -73,46 +75,29 @@ final readonly class ProofSelection
                     details: ['path' => $unmapped[0], 'paths' => array_slice($unmapped, 0, 20)]);
             }
         }
-        $checked = [];
         if ($earlier !== null) {
             if ($earlier['everything']) {
                 $everything ??= 'wildcard';
             }
-            foreach ($earlier['commands'] as $command => $earlierPaths) {
-                if (! isset($commands[$command]) && in_array($command, $earlier['checked'] ?? [], true)) {
-                    $checked[$command] = true;
-                }
-                $commands[$command] ??= $earlierPaths[0];
-            }
+            $commands += $earlier['missing'];
         }
 
-        // An earlier commit's name was already checked against its own cases file, so a renamed command plans its file under the head's name.
         $cases = [];
         ksort($commands);
         foreach ($commands as $command => $path) {
             $file = self::fileOf($command);
             if (in_array($file, $casesFiles, true)) {
-                $cases[] = isset($checked[$command]) ? ['file' => $file] : ['command' => $command, 'file' => $file];
+                $cases[] = ['command' => $command, 'file' => $file];
             } else {
                 $uncovered[] = ['path' => $path, 'reason' => 'no cases file for '.$command];
             }
         }
-        $named = array_column(array_filter($cases, static fn (array $case): bool => isset($case['command'])), 'file');
-        $seen = [];
-        $cases = array_values(array_filter($cases, static function (array $case) use ($named, &$seen): bool {
-            if (isset($case['command'])) {
-                return true;
-            }
-            if (in_array($case['file'], $named, true) || isset($seen[$case['file']])) {
-                return false;
-            }
-
-            return $seen[$case['file']] = true;
-        }));
+        $additionalFiles = array_keys($earlier['files'] ?? []);
         if ($everything !== null || in_array(self::BatchesFile, $paths, true)) {
-            foreach (array_diff($casesFiles, array_column($cases, 'file')) as $file) {
-                $cases[] = ['file' => $file];
-            }
+            $additionalFiles = $casesFiles;
+        }
+        foreach (array_diff($additionalFiles, array_column($cases, 'file')) as $file) {
+            $cases[] = ['file' => $file];
         }
         $selected = [];
         foreach ($cases as $case) {
@@ -133,20 +118,22 @@ final readonly class ProofSelection
      * What earlier commits' own selection lists select for their changes that still differ at the head.
      * A later rule, such as a change to `skip`, cannot drop proof for code the PR still changes. Skip, `none:` and
      * unmapped paths add nothing: the head's list governs them. A malformed earlier list adds nothing; the head's list is checked.
-     * With `readSpec`, each name is checked against the cases file at the commit that named it. A name every naming commit
-     * checked is listed in `checked`; the head then plans its file under the command it declares, so a rename still runs.
+     * A valid earlier mapping selects its file even after a rename. An invalid earlier spelling requires a
+     * head rule for the same path that selects the current declaration of the same file.
      *
-     * @param  iterable<array{list:?string,paths:list<string>,readSpec?:callable(string):?array<string,mixed>}>  $commits  each earlier commit's list, its changed paths and its cases file reader (null when the file is absent)
+     * @param  iterable<array{list:?string,paths:list<string>,readSpec:callable(string):?array<string,mixed>}>  $commits
      * @param  list<string>  $present  the paths that differ between the base and the head
-     * @return array{commands:array<string,list<string>>,everything:bool,checked:list<string>} command => the paths that selected it
+     * @param  list<string>  $casesFiles  every cases file at head
+     * @param  callable(string):array<string,mixed>  $readSpec  read a cases file at head
+     * @return Earlier
      *
      * @throws ResourceOperationException proof.selection_invalid when a commit names a command its own cases file does not declare
      */
-    public static function earlier(iterable $commits, array $present): array
+    public static function earlier(iterable $commits, array $present, array $casesFiles, callable $readSpec, ?ProofSelectionList $headRules): array
     {
-        $commands = [];
+        $files = [];
+        $missing = [];
         $everything = false;
-        $unchecked = [];
         foreach ($commits as $commit) {
             if ($commit['list'] === null) {
                 continue;
@@ -156,27 +143,40 @@ final readonly class ProofSelection
             } catch (ResourceOperationException) {
                 continue;
             }
+            $specs = [];
             foreach (array_intersect($commit['paths'], $present) as $path) {
                 $rule = $parsed->match($path);
                 if ($rule?->kind === ProofRuleKind::Everything) {
                     $everything = true;
                 } elseif ($rule?->kind === ProofRuleKind::Commands) {
                     foreach ($rule->commands as $command) {
-                        $commands[$command][] = $path;
-                        $spec = isset($commit['readSpec']) ? $commit['readSpec'](self::fileOf($command)) : null;
-                        if ($spec === null) {
-                            $unchecked[$command] = true;
-                        } else {
+                        $file = self::fileOf($command);
+                        $atHead = in_array($file, $casesFiles, true);
+                        $spec = $specs[$file] ??= $commit['readSpec']($file);
+                        if ($spec !== null && self::declaredCommand($spec, null) !== $command) {
+                            $headCommand = $atHead ? self::declaredCommand($readSpec($file), null) : null;
+                            if ($headCommand !== null && in_array($headCommand, $headRules?->match($path)->commands ?? [], true)
+                                && self::fileOf($headCommand) === $file) {
+                                continue;
+                            }
                             self::declaredCommand($spec, $command);
                         }
+                        if (! $atHead) {
+                            $missing[$command] ??= $path;
+
+                            continue;
+                        }
+                        if ($spec === null) {
+                            self::declaredCommand($readSpec($file), $command);
+                        }
+                        $files[$file][$path] = $path;
                     }
                 }
             }
         }
-        ksort($commands);
+        ksort($files);
 
-        return ['commands' => array_map(static fn (array $paths): array => array_values(array_unique($paths)), $commands), 'everything' => $everything,
-            'checked' => array_values(array_diff(array_keys($commands), array_keys($unchecked)))];
+        return ['files' => array_map(array_values(...), $files), 'missing' => $missing, 'everything' => $everything];
     }
 
     /** @param  array<string,mixed>  $spec */
