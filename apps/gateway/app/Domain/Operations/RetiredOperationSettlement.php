@@ -79,7 +79,8 @@ final readonly class RetiredOperationSettlement
             $outcome = data_get($engine, 'receipt_outcome.status');
             if (is_int($finished) && is_string($outcome) && ($status = OperationStatus::tryFrom($outcome))?->terminal()) {
                 $error = data_get($engine, 'receipt_outcome.timed_out') === true ? 'operation.timed_out' : null;
-                $this->finish($current, $status, $error, CarbonImmutable::createFromTimestampMs($finished));
+                $result = data_get($engine, 'restart_result');
+                $this->finish($current, $status, $error, CarbonImmutable::createFromTimestampMs($finished), is_array($result) ? $result : []);
 
                 return $current;
             }
@@ -112,12 +113,16 @@ final readonly class RetiredOperationSettlement
         return $sent->contains(static fn (OperationEngineStep $step): bool => now()->getTimestampMs() < max($step->first_order_expires_ms, is_int($publication) ? $publication : 0) + $step->budget_ms);
     }
 
-    private function finish(Operation $operation, OperationStatus $status, ?string $error = null, ?CarbonImmutable $at = null): void
+    /** @param array<array-key, mixed> $result */
+    private function finish(Operation $operation, OperationStatus $status, ?string $error = null, ?CarbonImmutable $at = null, array $result = []): void
     {
         $error ??= in_array($status, [OperationStatus::Failed, OperationStatus::Interrupted], true) ? 'operation.native_failed' : null;
+        if ($error === 'operation.timed_out') {
+            $result['error_code'] = $error;
+        }
         $this->store->change($operation, ['status' => $status, 'finished_at' => $at ?? now(), 'error_code' => $error,
             'current_step' => null, 'failed_step' => null, 'lock_key' => null,
-            ...($error === 'operation.timed_out' ? ['result' => [...($operation->result ?? []), 'error_code' => $error]] : [])]);
+            ...($result === [] ? [] : ['result' => [...($operation->result ?? []), ...$result]])]);
     }
 
     /** A dispatch owns the copy. Its parent can also outlive a dispatch whose cleanup never ran. */

@@ -200,6 +200,7 @@ function retiredConnServe(): HandshakeCountingServe
 }
 
 it('settles a receipt-backed restart from the engine and never reads its synthetic ID from Swamp', function (bool $finished): void {
+    $result = ['answer' => 'busy', 'reason' => 'processes', 'terminals' => 1, 'commands' => 2];
     $operation = removedConnOperation('conn.environment_restart', OperationStatus::Running, minutes: 1);
     $engine = ['owner' => 'rust', 'started_ms' => now()->subMinute()->getTimestampMs(), 'deadline_ms' => now()->addMinutes(2)->getTimestampMs(),
         'receipt_plan' => ['kind' => $operation->kind, 'fence' => $operation->lock_key]];
@@ -211,7 +212,7 @@ it('settles a receipt-backed restart from the engine and never reads its synthet
 
     if ($finished) {
         $operation->update(['state' => [...$operation->state, 'engine' => [...$engine, 'finished_ms' => now()->getTimestampMs(),
-            'receipt_outcome' => ['status' => 'succeeded']]]]);
+            'receipt_outcome' => ['status' => 'succeeded'], 'restart_result' => $result]]]);
     } else {
         $this->travel(32)->minutes();
     }
@@ -220,6 +221,8 @@ it('settles a receipt-backed restart from the engine and never reads its synthet
     expect($operation->refresh()->status)->toBe($finished ? OperationStatus::Succeeded : OperationStatus::Failed)
         ->and($operation->error_code)->toBe($finished ? null : 'operation.timed_out')->and($operation->lock_key)->toBeNull()
         ->and($serve->frames)->toBeEmpty();
+    test()->withServerVariables(['REMOTE_ADDR' => '10.44.0.2'])->getJson('/api/v1/operations/'.$operation->id)
+        ->assertOk()->assertJsonPath('data.result', $finished ? $result : ['error_code' => 'operation.timed_out']);
 })->with(['committed receipt' => true, 'abandoned plan' => false]);
 
 it('recovers an uncertain restart before releasing its Instance lock', function (bool $found, bool $expired): void {

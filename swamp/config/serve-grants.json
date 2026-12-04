@@ -1,5 +1,7 @@
 {
+  "_comment": "Remove the Conn dispatch delete grant once admitted launches and dispatches have drained and the rollback window has closed.",
   "grants": [
+    {"subject": "user:orbit-gateway", "effect": "allow", "actions": ["write"], "methods": ["delete"], "resource": "vault:orbit-control-inputs", "condition": "key.matches(\"^conn-launch-dispatch-[1-9][0-9]*$\")"},
     {"subject": "user:orbit-gateway", "effect": "allow", "actions": ["read", "write"], "resource": "vault:orbit-control-inputs", "condition": "key.matches(\"^swamp-cfgmgmt-docker_container-[a-f0-9-]{36}-(check|apply)-state-[a-zA-Z0-9.:_-]+-current\\\\.env$\")"},
     {"subject": "service:scheduler", "effect": "deny", "actions": ["read", "write"], "resource": "vault:orbit-worker-enrollment"},
     {"subject": "service:webhook", "effect": "deny", "actions": ["read", "write"], "resource": "vault:orbit-worker-enrollment"},

@@ -62,10 +62,20 @@ Deno.test("Gateway renders the manifest and serve grants without widening native
             rendered["grants/orbit-serve.yaml"],
         ).grants;
         assertEquals(others, JSON.parse(await Deno.readTextFile(serve)).grants);
-        // Native resource outputs have generated keys, separate from Gateway execution-input copies.
-        const outputs = others.filter((grant: { subject: string }) =>
+        const gatewayGrants = others.filter((grant: { subject: string }) =>
             grant.subject === "user:orbit-gateway"
         );
+        const scoped = gatewayGrants.filter((grant: { methods?: string[] }) => grant.methods !== undefined);
+        assertEquals(scoped, [{
+            subject: "user:orbit-gateway",
+            effect: "allow",
+            actions: ["write"],
+            methods: ["delete"],
+            resource: "vault:orbit-control-inputs",
+            condition: 'key.matches("^conn-launch-dispatch-[1-9][0-9]*$")',
+        }]);
+        // Native resource outputs have generated keys, separate from Gateway execution-input copies.
+        const outputs = gatewayGrants.filter((grant: { methods?: string[] }) => grant.methods === undefined);
         assertEquals(outputs.length, 1);
         const output = outputs[0];
         assertEquals(output.resource, "vault:orbit-control-inputs");
