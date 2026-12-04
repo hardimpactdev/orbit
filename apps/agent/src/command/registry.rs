@@ -458,16 +458,15 @@ mod tests {
         let calls = std::sync::atomic::AtomicUsize::new(0);
         for (index, lock) in ["keyed-target", "keyed-resource"].iter().enumerate() {
             let key = format!("op-42.lock-{index}");
-            let ctx = || {
+            // Retries get a fresh deadline but keep the operation's original creation time.
+            let created_at = time::OffsetDateTime::now_utc().unix_timestamp() - 1;
+            let ctx = |timestamp| {
                 Context::new(
                     Platform::Linux,
                     std::time::Instant::now() + Duration::from_millis(350),
                 )
                 .with_effect_masks(vec![])
-                .with_effect_identity(
-                    "11111111-1111-4111-8111-111111111111".into(),
-                    time::OffsetDateTime::now_utc().unix_timestamp(),
-                )
+                .with_effect_identity("11111111-1111-4111-8111-111111111111".into(), timestamp)
             };
             let attempt = |context: &Context| {
                 with_locks::<Keyed>(json!({}), context, resource_locks, |_| {
@@ -483,7 +482,7 @@ mod tests {
             )
             .unwrap();
             assert!(
-                matches!(attempt(&ctx()), Outcome::Refused { code, .. } if code == "agent.target_busy")
+                matches!(attempt(&ctx(created_at)), Outcome::Refused { code, .. } if code == "agent.target_busy")
             );
             assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), index);
             assert_eq!(
@@ -494,8 +493,15 @@ mod tests {
                 "unknown"
             );
             drop(held);
-            assert!(matches!(attempt(&ctx()), Outcome::Ok(_)));
-            assert!(matches!(attempt(&ctx()), Outcome::Ok(_)));
+            let expected = Outcome::Ok(json!({"ran":true}));
+            assert_eq!(attempt(&ctx(created_at)), expected);
+            assert_eq!(attempt(&ctx(created_at)), expected);
+
+            let changed_identity = attempt(&ctx(created_at + 1));
+            assert!(
+                matches!(&changed_identity, Outcome::Refused { code, .. } if code == "agent.effect_conflict"),
+                "{changed_identity:?}"
+            );
             assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), index + 1);
         }
         std::fs::remove_dir_all(receipt_directory).unwrap();
