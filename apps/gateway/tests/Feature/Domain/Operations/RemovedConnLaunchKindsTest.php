@@ -181,7 +181,9 @@ it('preserves launch intent and dispatch data for the draining and rolled-back G
 
     (require database_path('migrations/2027_04_03_000103_retire_conn_launches.php'))->up();
 
-    expect((array) $intents->clone()->where('operation_id', $launch->id)->first())->toMatchArray(['request' => '{"target":"one"}', 'dispatch' => '{"step":"ready"}']);
+    expect((array) $intents->clone()->where('operation_id', $launch->id)->first())->toMatchArray(['request' => '{"target":"one"}', 'dispatch' => '{"step":"ready"}'])
+        ->and(DB::table('sqlite_schema')->where('name', 'operations_version_launch_retry')->exists())->toBeTrue()
+        ->and(DB::table('operation_version_dependencies')->where('kind', 'conn.launch')->where('child_kind', 'conn.launch_dispatch')->exists())->toBeTrue();
     $launch->update(['lock_key' => null]);
     $next = removedConnOperation('conn.launch', OperationStatus::Queued);
     $intents->insert(['operation_id' => $next->id, 'request' => '{"target":"two"}']);
