@@ -13,6 +13,7 @@ use App\Domain\Engine\MachineBus;
 use App\Domain\Engine\StepSpec;
 use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Instances\Environment\DevelopmentCreateEnvironment;
+use App\Domain\Instances\Environment\EnvironmentFingerprints;
 use App\Models\Instance;
 use App\Models\Operation;
 use App\Support\ValidatedData;
@@ -180,7 +181,8 @@ final readonly class InstanceCreateEngineFlow implements EngineDefinition, Engin
             'checkout' => [...$where, 'instance_id' => ValidatedData::integer($operation->target_id), 'workspace' => $container['workspace'], 'branch' => $container['branch'],
                 ...self::start($run, $clone, ValidatedData::string($container['mirror'])),
                 'environment_file' => $container['environment_file'], 'group' => ValidatedData::integer(ValidatedData::object($container['workspace_ids'])['group']),
-                'environment' => ['blob' => ['content' => app(DevelopmentCreateEnvironment::class)->content($instance())]],
+                // The render this run writes, with the fingerprints of its values staged for the projection (EnvironmentFingerprints).
+                'environment' => ['blob' => ['content' => app(EnvironmentFingerprints::class)->staging($operation, app(DevelopmentCreateEnvironment::class)->content($instance()))]],
                 ...(($clone['clean_workspace'] ?? false) === true && ! self::seedClean($run, $clone) ? ['clean' => true] : []),
                 ...(isset($operation->input['environment_clone']) ? ['merge' => ValidatedData::object($operation->input['environment_clone'])] : [])],
             't3' => [...$where, 'unit' => $t3['unit'], 't3' => $t3['t3'], 'port' => $t3['internal_port'], 'workspace' => $container['workspace'],

@@ -1,4 +1,4 @@
-"""The case comparison uses the same fixtures as Gateway Pest tests."""
+"""The runner's case comparison and the planner's line selection use the same fixtures as Gateway Pest tests."""
 import importlib.machinery
 import importlib.util
 import json
@@ -27,7 +27,11 @@ class ProofCaseSelectionTest(unittest.TestCase):
                     return test[('before' if ref == 'base' else 'after') + ('_batches' if path.endswith('batches.yaml') else '')]
                 paths = [file] + (['apps/demo/run.php'] if test.get('code_changed') else []) + test.get('changed_paths', [])
                 result = plan.proof_cases(paths, f'** none: shared tooling\n{file} demo:run\napps/demo/** demo:run', read, [file])
-                self.assertEqual(result, [{'command': 'demo:run', 'file': file, **chosen}])
+                # The planner selects from changed lines (bin/ci-build-plan): a change outside every case, to a shared
+                # var or fixture, or to batches.yaml selects whole files; `planner` records where it selects more.
+                planned = test.get('planner', test['expected'])
+                self.assertEqual(result, [{'command': 'demo:run', 'file': file, 'only': list(planned), 'reasons': planned}])
+                self.assertLessEqual(set(test['expected']), set(planned), 'the planner selects at least what the runner does')
 
     def test_full_planner_keeps_case_ids_and_ignores_documentation(self):
         file = 'swamp/proof/demo/run.cases.yaml'

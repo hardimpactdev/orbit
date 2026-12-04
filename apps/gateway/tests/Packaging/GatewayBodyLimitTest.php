@@ -19,6 +19,7 @@ it('serves declared and chunked 65 MiB refusals through the packaged FrankenPHP 
     MigratedDatabaseCopy::write($database);
     $db = new PDO("sqlite:$database");
     $db->exec("INSERT INTO nodes (name,status,platform,user,public_ssh_host,wireguard_ip) VALUES ('peer','active','linux','orbit','192.0.2.1','192.0.2.1')");
+    $db->exec('INSERT INTO node_access (consumer_node_id,serving_node_id) VALUES (1,1)');
 
     $socket = stream_socket_server('tcp://127.0.0.1:0');
     $address = stream_socket_get_name($socket, false);
@@ -57,9 +58,8 @@ it('serves declared and chunked 65 MiB refusals through the packaged FrankenPHP 
             $response = (new Process([...$curl, ...$args]))->mustRun()->getOutput();
             expect($response)->toBe("{\"error\":{\"code\":\"http.413\",\"message\":\"The request body is too large.\",\"details\":{}}}\n413");
         }
-        expect($db->query("SELECT command FROM activity_log WHERE status = 'failed' AND error_code = 'http.413' ORDER BY id")->fetchAll(PDO::FETCH_COLUMN))
-            ->toBe(['doctor', 'project:update', 'doctor'])
-            ->and($db->query('SELECT COUNT(*) FROM activity_log')->fetchColumn())->toBe(3);
+        // An oversized request records no command Activity, even for a granted peer.
+        expect($db->query('SELECT COUNT(*) FROM activity_log')->fetchColumn())->toBe(0);
 
         // The same worker must still expose the JSON of the next, admitted chunked request.
         (new Process([...$curl, '-H', 'Transfer-Encoding: chunked', '-d', '{"families":["role"]}', "http://$address/api/v1/doctor"]))->mustRun();

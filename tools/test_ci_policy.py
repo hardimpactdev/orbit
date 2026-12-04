@@ -279,7 +279,7 @@ class RequiredGateTest(unittest.TestCase):
         expression = caller.split('  required:\n', 1)[1].split(key + '${{ ', 1)[1].split(' }}', 1)[0]
         terms = [re.fullmatch(r"([a-z_.-]+(?:\.[A-Za-z_]+)*) == '([^']*)'", term.strip()) for term in expression.split('&&')]
         if key != 'PROOF_REQUIRED: ':
-            terms = terms[:-1]  # the timeout's `275 || 2` tail
+            terms = terms[:-1]  # the timeout's `360 || 2` tail
         self.assertTrue(all(terms), expression)
         return all(context[term[1]] == term[2] for term in terms)
 
@@ -329,7 +329,7 @@ class RequiredGateTest(unittest.TestCase):
     def test_pr_proof_runs_from_the_merge_base_to_its_head(self):
         import yaml
         workflow = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
-        step, = [step for step in workflow['jobs']['proof-run']['steps'] if step.get('run') == 'python3 -I bin/ci-proof-run']
+        step, = [step for step in workflow['jobs']['proof-run']['steps'] if step.get('run') == 'exec python3 -I bin/ci-proof-run']
         self.assertEqual(step['env']['PROOF_BASE'], '${{ needs.changes.outputs.proof_base }}')
         self.assertEqual(step['env']['PROOF_SHA'], '${{ github.event.pull_request.head.sha }}')
         changes = workflow['jobs']['changes']

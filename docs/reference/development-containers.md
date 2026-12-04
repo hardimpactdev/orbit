@@ -611,6 +611,8 @@ Refresh compares `orbit:node-converge-digest --base` digests and skips convergin
 
 `instance.seed_copy` pushes updated nested-fleet default seeds over WireGuard port `8444` (`incus copy --refresh --mode=push`) to every CI Node offering proof places ([The seed listener](/reference/node-provisioning#the-seed-listener)).
 
+A seed holds the files that name its own Node's Instance bridge address: `/etc/nftables.conf`, apt's egress proxy in `/etc/apt/apt.conf.d/90orbit-egress`, and the runtime environment in `90-orbit-runtime.conf` and `90-orbit-runtime.sh`. So a copy made on another Node than its default's gets these files for its own Node's bridge before its first start. Without them, apt, the firewall and the units would use the default Node's address, which the copy's Node does not serve.
+
 ### The doctor warning
 
 Doctor checks container bridge health (`node.instance_bridge_unhealthy`), host ID maps, and nested-fleet readiness on every container host.

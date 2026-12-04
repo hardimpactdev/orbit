@@ -14,6 +14,8 @@ sequenceDiagram
   GW-->>CLI: Follow one proof Operation
   GW->>GH: Select commands<br/>check trust
   %%> Read the trusted commit, selection list and cases. A fork needs approval of this head and run-proofs. No selected command succeeds without a copy. Trust passes before any copy exists: a copy holds the nested Club key, so untrusted code never reaches one.
+  %%> Supersede:
+  %%> - Once trusted, a CI pool proof keyed `ci-proof.pr-<number>.…` cancels every older open proof with the same pull request key at another commit, as operation:cancel does, and records `superseded_by` on it. A manual proof, a manual CI dispatch, a merge queue proof and another pull request's proof have another key and are never cancelled. A cancel that fails is reported and the proof goes on.
   %%> Retry:
   %%> - A GitHub read that fails with a transport error or a 5xx answer is read once more after 2 s, once in the first admission attempt (a later attempt keeps that attempt's selection and reads GitHub no more). A rate limit, 401, 403, 404 or 422 is not read again.
   %%> On failure:
@@ -23,13 +25,13 @@ sequenceDiagram
     %%> Refuse a missing or non-ancestor base. Apply the head's selection list to paths in this comparison. For those paths, run each valid earlier mapping's cases file under its head name. Refuse an invalid earlier spelling unless head maps that path to the command the same cases file declares at head. An equal base selects nothing. Select every cases file if the final comparison reaches 300 files. Explicit head mappings must match the declared command.
   end
   CLI->>CLI: Expand base and head<br/>with the runner
-  %%> The runner validates and expands fixtures, list vars, variants and batch setup. Compare its canonical per-case definitions by id. Command code changes select the whole file. Runner, selection code or selection list changes disable narrowing for every selected command. Tooling alone selects no commands. Unknown fixture keys and any planning doubt select the whole file.
+  %%> Map each changed line of the cases file, at the base and at the head, to the case that holds it; the runner validates the file and expands the selected cases to their variants. A change outside every case, or to an anchor another part uses, selects the whole file, and any change to batches.yaml beyond comments, blank lines and trailing spaces selects every file. Command code changes select the whole file. Runner, selection code or selection list changes disable narrowing for every selected command. Tooling alone selects no commands. Text that does not show its cases plainly, and any planning doubt, select the whole file.
   CLI->>GH: Publish the selection<br/>for this base and head
   %%> CI consumes this same result and uploads proof-selection.json before proof admission. Include every considered file, even when it selects zero cases.
   GW->>GH: Read the runner selection<br/>for this base and head
   %%> Accept only the exact version, head, merge base and cases file. A missing, expired, malformed or mismatched result selects the whole file.
   GW->>GW: Record case ids<br/>and reasons
-  %%> Select added and changed cases and their variants, and users whose expanded dependencies changed. Deleted cases select nothing. Report changed, added, uses changed fixture, uses changed var, batch setup changed, command code changed or proof tooling changed. A verified zero-case selection succeeds without a copy.
+  %%> Select added, changed and moved cases and their variants, and in a file with spread the cases whose Node changes. Deleted cases select nothing. Report changed, added, batch setup changed, file settings changed, command code changed, proof tooling changed or selection uncertain. A verified zero-case selection succeeds without a copy.
   %%> A selected cases file with `cases: []`, by --all, by its command's code or by a range, selects nothing and is listed as uncovered (none: no case yet).
   GW->>GW: Plan selected cases<br/>in batches
   %%> Expand selected variant ids only. Sum measured case seconds from prior reports; unseen cases use the measured median, or one second with no history.
@@ -42,7 +44,7 @@ sequenceDiagram
   %%> When:
   %%> - An open parent with runs or an unresolved child holds the place. Stale children and their parent's run list cannot hold it alone. Parent cancellation alone cannot free it.
   %%> - A held start stays protected while its parent is open within its 7200-second allowance from creation. The watchdog cancels unreleased children without a native run when their parent ended or is missing, using normal group cleanup.
-  %%> - Other parents retry every 20 seconds. While a proof holds the place, show "Waiting for proof Operation <id> to finish." as the step and capacity reason. A waiting parent reads `waiting` and has no start time; at admission it reads `running` with its start time, and the step clears. It holds no place.
+  %%> - Other parents retry every 20 seconds. Every admission job, the first and each retry, must be taken by a worker within 300 seconds and finish its pass within the job's 1200-second timeout; a parent without runs that missed this makes the minute watchdog check the queue. It fails the parent with proof.admission_interrupted only when the queue list, delayed set and reserved set hold no admission job for it. It reads only the queue the parent recorded at dispatch; another queue, a read error or an entry it cannot classify fails nothing. Parents recorded by an older Gateway keep the 7500-second rule. While a proof holds the place, show "Waiting for proof Operation <id> to finish." as the step and capacity reason. A waiting parent reads `waiting` and has no start time; at admission it reads `running` with its start time, and the step clears. It holds no place.
   %%> On failure:
   %%> - A child that nothing ends stops holding the place after its own deadline plus the existing 60-minute stale-hold bound. Without a deadline, use its last activity plus the longest shard budget and that bound. A timed-out lock holder uses its finish time, or last activity when absent, plus the bound.
   %%> - If that cancellation is lost, a held child of an ended or missing parent stops holding the place 60 minutes after its last activity. Admission past a stale child warns after commit and gateway:status reports gateway.proof_place_stale_child. Admission never changes the stale child.

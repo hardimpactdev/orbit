@@ -10,7 +10,10 @@ use App\Domain\GitHub\GitHubReadFailureKind;
 use App\Domain\GitHub\GitHubReview;
 use App\Domain\GitHub\GitHubReviewState;
 use App\Domain\Nodes\RoleName;
+use App\Domain\Operations\OperationIdempotency;
+use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationStatus;
+use App\Domain\Proof\ProofAdmissionJobs;
 use App\Domain\Proof\ProofBatchPlan;
 use App\Domain\Proof\ProofChangedFile;
 use App\Domain\Proof\ProofChangedFiles;
@@ -21,6 +24,7 @@ use App\Domain\Proof\ProofCopies;
 use App\Domain\Proof\ProofMergeBaseReplay;
 use App\Domain\Proof\ProofPullRequest;
 use App\Domain\Proof\ProofRunIntent;
+use App\Domain\Proof\ProofRunWatch;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskExtensionState;
 use App\Domain\Tasks\TaskVmRemoved;
@@ -28,6 +32,8 @@ use App\Http\Mcp\ApiDispatcher;
 use App\Http\Mcp\ApiOperationTool;
 use App\Http\Mcp\ToolManifest;
 use App\Jobs\Proof\AdmitProofRun;
+use App\Jobs\Proof\CancelProofGroup;
+use App\Jobs\Tasks\DestroyTaskCopy;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Project;
@@ -35,11 +41,23 @@ use App\Models\Task;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Http\Request;
 use Illuminate\Support\Env;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
 
 uses(LazilyRefreshDatabase::class);
 
 const PROOF_SHA = 'b3f1c0de00000000000000000000000000000001';
+
+/**
+ * A Gateway queue payload for Laravel's command handler with the given data.
+ *
+ * @param  array<string,mixed>  $data
+ */
+function proofQueueEntry(array $data): string
+{
+    return json_encode(['uuid' => 'proof-test', 'job' => 'Illuminate\\Queue\\CallQueuedHandler@call', 'data' => $data], JSON_THROW_ON_ERROR);
+}
 
 /** A repository that GitHub would describe: configure what the commit is, what it changes and who approved it. */
 function proofSource(): object
@@ -81,10 +99,16 @@ function proofSource(): object
 
         public array $checkedCommits = [];
 
+        /** Runs at the first read of the admission, while a worker holds its job. */
+        public ?Closure $onExists = null;
+
         public function commitExists(string $sha): bool
         {
             $this->reads++;
             $this->checkedCommits[] = $sha;
+            if ($this->onExists !== null) {
+                ($this->onExists)();
+            }
 
             return $this->down ? throw $this->failure ?? GitHubApiException::unavailable() : $this->exists;
         }
@@ -293,6 +317,160 @@ describe('proof:run admission', function (): void {
             ->and($seconds)->toBeLessThan(1.0)
             ->and(Task::query()->count())->toBe(0)->and(Operation::query()->where('kind', 'proof.command')->count())->toBe(0);
         Queue::assertPushed(AdmitProofRun::class, static fn (AdmitProofRun $job): bool => $job->operationId === $proof->id);
+    });
+
+    it('ends a proof whose admission job no worker took within minutes, not after the two-hour budget', function (): void {
+        // CI run 47270753367: the job of proof 51637 was never taken, and the proof read `running` for 2 h 05 min before it failed.
+        Queue::fake();
+        proofWorld(proofSource());
+        $proof = app(ProofRunIntent::class)->start(PROOF_SHA, false, 'tester', null);
+
+        $this->travel(ProofRunIntent::PickupSeconds - 30)->seconds();
+        expect(app(ProofRunWatch::class)->sweep())->toBe(0)->and($proof->refresh()->status)->toBe(OperationStatus::Running);
+
+        $this->travel(60)->seconds();
+        expect(app(ProofRunWatch::class)->sweep())->toBe(1);
+
+        $proof->refresh();
+        expect($proof->status)->toBe(OperationStatus::Failed)->and($proof->error_code)->toBe('proof.admission_interrupted')
+            ->and(proofFailureDetail($proof))->toBe(ProofRunWatch::Lost)
+            ->and($proof->result)->toMatchArray(['commit' => PROOF_SHA, 'outcome' => 'failed', 'cases' => [], 'receipt_url' => null]);
+    });
+
+    it('keeps a proof whose admission job still waits in the queue past the pickup time, and ends it once the job is gone', function (): void {
+        // A release drain or busy workers can hold a healthy job longer than five minutes: only a job the queue no longer holds was lost.
+        proofWorld(proofSource());
+        $proof = app(ProofRunIntent::class)->start(PROOF_SHA, false, 'tester', null);
+        expect(DB::table('jobs')->where('queue', 'tasks')->count())->toBe(1);
+
+        $this->travel(ProofRunIntent::PickupSeconds + 1500)->seconds();
+        expect(app(ProofRunWatch::class)->sweep())->toBe(0)->and($proof->refresh()->status)->toBe(OperationStatus::Running);
+
+        // A worker took the job and holds it: the job stays in the queue's store until it ends.
+        DB::table('jobs')->where('queue', 'tasks')->update(['reserved_at' => now()->getTimestamp(), 'attempts' => 1]);
+        expect(app(ProofRunWatch::class)->sweep())->toBe(0)->and($proof->refresh()->status)->toBe(OperationStatus::Running);
+
+        DB::table('jobs')->where('queue', 'tasks')->delete();
+        expect(app(ProofRunWatch::class)->sweep())->toBe(1);
+        expect($proof->refresh()->status)->toBe(OperationStatus::Failed)->and($proof->error_code)->toBe('proof.admission_interrupted');
+    });
+
+    it('keeps a proof past its admission deadline while the queue cannot be read, and checks again on the next pass', function (): void {
+        Queue::fake();
+        proofWorld(proofSource());
+        // A Redis server that refuses the connection.
+        config(['queue.connections.gateway' => ['driver' => 'redis', 'connection' => 'proof-unreachable', 'queue' => 'tasks'],
+            'database.redis.proof-unreachable' => ['host' => '127.0.0.1', 'port' => 1, 'database' => 0, 'timeout' => 1]]);
+        $proof = app(ProofRunIntent::class)->start(PROOF_SHA, false, 'tester', null);
+        $this->travel(ProofRunIntent::PickupSeconds + 60)->seconds();
+        Log::spy();
+
+        expect(app(ProofRunWatch::class)->sweep())->toBe(0)->and($proof->refresh()->status)->toBe(OperationStatus::Running);
+        Log::shouldHaveReceived('warning')->withArgs(static fn (string $message): bool => str_contains($message, 'could not read the queue'));
+
+        // The job's queue answers again; here it is the database queue, as a later dispatch recorded it.
+        config(['queue.connections.gateway' => ['driver' => 'database', 'connection' => null, 'table' => 'jobs', 'queue' => 'tasks']]);
+        $proof->forceFill(['state' => [...$proof->state, ProofAdmissionJobs::IdentityKey => ProofAdmissionJobs::identity()]])->save();
+        expect(app(ProofRunWatch::class)->sweep())->toBe(1)->and($proof->refresh()->error_code)->toBe('proof.admission_interrupted');
+    });
+
+    it('keeps a proof past its admission deadline when the watchdog reads another queue than the one its job went to', function (): void {
+        // A configuration change between the dispatch and the watch: an empty queue elsewhere says nothing of the job.
+        proofWorld(proofSource());
+        $proof = app(ProofRunIntent::class)->start(PROOF_SHA, false, 'tester', null);
+        expect($proof->refresh()->state[ProofAdmissionJobs::IdentityKey])->toMatchArray(['driver' => 'database', 'table' => 'jobs', 'queue' => 'tasks']);
+        $this->travel(ProofRunIntent::PickupSeconds + 60)->seconds();
+        config(['queue.connections.gateway.table' => 'failed_jobs']);
+
+        expect(app(ProofRunWatch::class)->sweep())->toBe(0)->and($proof->refresh()->status)->toBe(OperationStatus::Running);
+
+        // Back on the job's own queue, which no longer holds it.
+        config(['queue.connections.gateway.table' => 'jobs']);
+        DB::table('jobs')->where('queue', 'tasks')->delete();
+        expect(app(ProofRunWatch::class)->sweep())->toBe(1)->and($proof->refresh()->error_code)->toBe('proof.admission_interrupted');
+    });
+
+    it('keeps a proof without a recorded queue identity until the admission budget ends', function (): void {
+        proofWorld(proofSource());
+        $proof = app(ProofRunIntent::class)->start(PROOF_SHA, false, 'tester', null);
+        $proof->refresh()->forceFill(['state' => array_diff_key($proof->state ?? [], [ProofAdmissionJobs::IdentityKey => true])])->save();
+        DB::table('jobs')->where('queue', 'tasks')->delete();
+
+        $this->travel(ProofRunIntent::PickupSeconds + 60)->seconds();
+        expect(app(ProofRunWatch::class)->sweep())->toBe(0)->and($proof->refresh()->status)->toBe(OperationStatus::Running);
+
+        $this->travel(ProofRunWatch::AdmissionSeconds)->seconds();
+        expect(app(ProofRunWatch::class)->sweep())->toBe(1)->and($proof->refresh()->error_code)->toBe('proof.admission_interrupted');
+    });
+
+    it('keeps a proof past its admission deadline while the queue holds an entry it cannot classify', function (Closure $entry): void {
+        proofWorld(proofSource());
+        $proof = app(ProofRunIntent::class)->start(PROOF_SHA, false, 'tester', null);
+        // Only other jobs beside it: another proof's admission and another job class.
+        Queue::connection('gateway')->push(new AdmitProofRun($proof->id + 1));
+        Queue::connection('gateway')->push(new DestroyTaskCopy(7));
+        $own = DB::table('jobs')->where('queue', 'tasks')->orderBy('id')->value('id');
+        DB::table('jobs')->where('id', $own)->update(['payload' => $entry($proof->id)]);
+        $this->travel(ProofRunIntent::PickupSeconds + 60)->seconds();
+
+        expect(app(ProofAdmissionJobs::class)->held($proof->refresh()))->toBeNull()
+            ->and(app(ProofRunWatch::class)->sweep())->toBe(0)->and($proof->refresh()->status)->toBe(OperationStatus::Running);
+
+        // Every entry left is another job: the admission job is gone.
+        DB::table('jobs')->where('id', $own)->delete();
+        expect(app(ProofAdmissionJobs::class)->held($proof))->toBeFalse()
+            ->and(app(ProofRunWatch::class)->sweep())->toBe(1)->and($proof->refresh()->error_code)->toBe('proof.admission_interrupted');
+    })->with([
+        'a payload that is not JSON' => [static fn (int $id): string => '{"job":'],
+        'a command without a name that cannot be read' => [static fn (int $id): string => proofQueueEntry(['command' => 'O:9:"broken'])],
+        'a command name of the wrong type' => [static fn (int $id): string => proofQueueEntry(['commandName' => 7, 'command' => serialize(new DestroyTaskCopy(7))])],
+        'a command name that is not the command' => [static fn (int $id): string => proofQueueEntry(['commandName' => DestroyTaskCopy::class, 'command' => serialize(new AdmitProofRun($id + 1))])],
+        'a missing command name on another class' => [static fn (int $id): string => proofQueueEntry(['command' => serialize(new DestroyTaskCopy(7))])],
+        'an admission command whose proof cannot be read' => [static fn (int $id): string => proofQueueEntry(['commandName' => AdmitProofRun::class,
+            'command' => 'O:'.strlen(AdmitProofRun::class).':"'.AdmitProofRun::class.'":0:{}'])],
+        'an encrypted command that does not decrypt' => [static fn (int $id): string => proofQueueEntry(['commandName' => AdmitProofRun::class, 'command' => 'eyJpdiI6IiJ9'])],
+        'an empty handler beside a matching admission command' => [static fn (int $id): string => json_encode(['uuid' => 'proof-test', 'job' => '',
+            'data' => ['commandName' => AdmitProofRun::class, 'command' => serialize(new AdmitProofRun($id))]], JSON_THROW_ON_ERROR)],
+    ]);
+
+    it('finds the admission job beside an entry it cannot classify, as Laravel would run it', function (Closure $entry): void {
+        proofWorld(proofSource());
+        $proof = app(ProofRunIntent::class)->start(PROOF_SHA, false, 'tester', null);
+        DB::table('jobs')->where('queue', 'tasks')->update(['payload' => $entry($proof->id)]);
+        DB::table('jobs')->insert(['queue' => 'tasks', 'payload' => '{"job":', 'attempts' => 0, 'available_at' => now()->getTimestamp(), 'created_at' => now()->getTimestamp()]);
+        $this->travel(ProofRunIntent::PickupSeconds + 60)->seconds();
+
+        expect(app(ProofAdmissionJobs::class)->held($proof->refresh()))->toBeTrue()
+            ->and(app(ProofRunWatch::class)->sweep())->toBe(0)->and($proof->refresh()->status)->toBe(OperationStatus::Running);
+    })->with([
+        // Laravel's CallQueuedHandler reads the command, not its name.
+        'without a command name' => [static fn (int $id): string => proofQueueEntry(['command' => serialize(new AdmitProofRun($id))])],
+        'encrypted' => [static fn (int $id): string => proofQueueEntry(['commandName' => AdmitProofRun::class, 'command' => encrypt(serialize(new AdmitProofRun($id)))])],
+    ]);
+
+    it('lets a worker finish a slow pass within the job timeout, and ends the proof once that worker stopped', function (): void {
+        Queue::fake();
+        $source = proofSource();
+        proofWorld($source);
+        $proof = app(ProofRunIntent::class)->start(PROOF_SHA, false, 'tester', null);
+        $kept = null;
+        $ended = null;
+        $source->onExists = function () use ($proof, &$kept, &$ended): void {
+            // Past the pickup time, but the worker took the job: its pass may run as long as the job's timeout.
+            $this->travel(ProofRunIntent::PickupSeconds + 300)->seconds();
+            $kept = app(ProofRunWatch::class)->sweep() === 0 && ! $proof->refresh()->status->terminal();
+            // A pass past the job's timeout has no worker left: the queue stopped it.
+            $this->travel(AdmitProofRun::TimeoutSeconds)->seconds();
+            $ended = app(ProofRunWatch::class)->sweep();
+        };
+
+        app(ProofRunIntent::class)->admit($proof->id);
+
+        $proof->refresh();
+        expect($kept)->toBeTrue()->and($ended)->toBe(1)
+            ->and($proof->status)->toBe(OperationStatus::Failed)->and($proof->error_code)->toBe('proof.admission_interrupted')
+            ->and($proof->input['runs'])->toBe([])
+            ->and(Operation::query()->where('kind', 'proof.command')->count())->toBe(0);
     });
 
     it('refuses the request itself only for what the database shows: no Swamp Node', function (): void {
@@ -1020,4 +1198,74 @@ it('admits the generated MCP range input through the typed request and queues th
     expect($proof->input['base'])->toBe($base);
     expect($source->reads)->toBe(0);
     Queue::assertPushed(AdmitProofRun::class, static fn (AdmitProofRun $job): bool => $job->operationId === $proof->id);
+});
+
+/** A proof as `orbit proof:run` starts it, under the idempotency key that bin/ci-proof-run sends. */
+function proofKeyed(string $key, string $commit, ?Node $caller): Operation
+{
+    return app(OperationIdempotency::class)->under(OperationKinds::ProofRun, $key, hash('sha256', $key),
+        fn (): Operation => app(ProofRunIntent::class)->start($commit, false, 'tester', null, authenticatedCaller: $caller));
+}
+
+function proofCiRunner(string $name, string $ip): Node
+{
+    $node = Node::withoutEvents(fn (): Node => Node::query()->create(['name' => $name, 'status' => 'active', 'platform' => 'linux', 'wireguard_ip' => $ip, 'public_ssh_host' => $ip, 'user' => 'orbit']));
+    $node->roles()->create(['role' => RoleName::CiRunner, 'status' => 'active']);
+
+    return $node;
+}
+
+describe('a newer CI proof of the same pull request', function (): void {
+    // PR #4610 on 2026-12-04: the jobs of a15dc5f4 and f2f4bfc7 were cancelled, but their proofs 52333 and 52474 held the only proof
+    // place for hours, so the proof 52481 of the head 3d2fc507 failed proof.capacity_timeout without ever starting.
+    it('cancels the older open proofs of that pull request at other commits once it is trusted, and frees their places', function (): void {
+        Queue::fake();
+        proofWorld(proofSource());
+        $runner = proofCiRunner('shark', '10.44.0.13');
+        $operator = Node::withoutEvents(fn (): Node => Node::query()->create(['name' => 'laptop', 'status' => 'active', 'platform' => 'linux', 'wireguard_ip' => '10.44.0.20', 'public_ssh_host' => '10.44.0.20', 'user' => 'orbit']));
+        $old = str_repeat('c', 40);
+
+        $queued = proofKeyed('ci-proof.pr-7.100.1', $old, $runner);
+        $group = Task::query()->create(['project_id' => Project::query()->create(['name' => 'p', 'slug' => 'p', 'repository_url' => 'https://github.com/hardimpactdev/orbit.git', 'default_branch' => 'main', 'root' => 'public'])->id,
+            'title' => 'Proof', 'brief' => 'Brief', 'status' => 'running']);
+        $working = proofKeyed('ci-proof.pr-7.101.1', str_repeat('d', 40), $runner);
+        $shard = Operation::query()->create(['kind' => 'proof.command', 'target_type' => 'task_group', 'target_id' => $group->id, 'node_id' => 1, 'status' => OperationStatus::Running,
+            'input' => ['proof_operation_id' => $working->id, 'command' => 'firewall:allow', 'file' => 'f']]);
+        $working->update(['input' => [...$working->input, 'runs' => [['command' => 'firewall:allow', 'file' => 'f', 'group_id' => $group->id, 'operation_id' => $shard->id]]], 'started_at' => now()]);
+        $kept = [
+            'another pull request' => proofKeyed('ci-proof.pr-8.102.1', $old, $runner),
+            'a pull request whose number starts the same' => proofKeyed('ci-proof.pr-70.103.1', $old, $runner),
+            'the same commit' => proofKeyed('ci-proof.pr-7.104.1', PROOF_SHA, $runner),
+            'a manual CI dispatch' => proofKeyed('ci-proof.105.1', $old, $runner),
+            'a manual proof:run' => proofKeyed('proof.run.0b5f7d0e-6a43-4a43-9a6e-4f4f4f4f4f4f', $old, $runner),
+            'a proof outside the CI pool' => proofKeyed('ci-proof.pr-7.106.1', $old, $operator),
+        ];
+
+        $proof = proofKeyed('ci-proof.pr-7.200.1', PROOF_SHA, $runner);
+        $newer = proofKeyed('ci-proof.pr-7.201.1', str_repeat('e', 40), $runner);
+        app(ProofRunIntent::class)->admit($proof->id);
+
+        foreach ([$queued, $working] as $superseded) {
+            expect($superseded->refresh()->status)->toBe(OperationStatus::Cancelled)
+                ->and($superseded->state[ProofRunIntent::SupersededByKey])->toBe($proof->id)->and($superseded->error_code)->toBeNull();
+        }
+        Queue::assertPushed(CancelProofGroup::class, static fn (CancelProofGroup $job): bool => $job->operationId === $shard->id);
+        foreach ([...$kept, 'a newer proof' => $newer] as $case => $other) {
+            expect($other->refresh()->status)->not->toBe(OperationStatus::Cancelled, $case)->and($other->state)->not->toHaveKey(ProofRunIntent::SupersededByKey);
+        }
+        expect($proof->refresh()->status)->not->toBe(OperationStatus::Cancelled);
+    });
+
+    it('cancels nothing when it is refused at its trust check', function (): void {
+        Queue::fake();
+        proofWorld($source = proofSource());
+        $source->branches = [];
+        $runner = proofCiRunner('shark', '10.44.0.13');
+        $older = proofKeyed('ci-proof.pr-7.100.1', str_repeat('c', 40), $runner);
+
+        $proof = proofKeyed('ci-proof.pr-7.200.1', PROOF_SHA, $runner);
+        app(ProofRunIntent::class)->admit($proof->id);
+
+        expect($proof->refresh()->error_code)->toBe('proof.commit_untrusted')->and($older->refresh()->status)->toBe(OperationStatus::Running);
+    });
 });

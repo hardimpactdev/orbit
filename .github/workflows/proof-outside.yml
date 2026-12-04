@@ -24,6 +24,7 @@ jobs:
     env:
       GH_REPO: ${{ github.repository }}
       PROOF_SHA: ${{ github.event.pull_request.head.sha }}
+      PROOF_PULL_REQUEST: ${{ github.event.pull_request.number }}
       PROOF_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     if: >-
       vars.ORBIT_PROOF_ENABLED == 'true'
@@ -57,7 +58,8 @@ jobs:
           persist-credentials: false
       - name: Run orbit proof:run on the pull request head
         id: proof
-        run: python3 -I bin/ci-proof-run
+        # `exec`: GitHub signals only the step's shell on cancel, so without it the script and the CLI never learn of it.
+        run: exec python3 -I bin/ci-proof-run
       - name: Publish the outside proof result on this head
         if: always()
         env:

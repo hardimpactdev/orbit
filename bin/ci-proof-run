@@ -14,9 +14,11 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 SHA = re.compile(r'[0-9a-f]{40}([0-9a-f]{24})?')
+PULL_REQUEST = re.compile(r'[1-9][0-9]{0,9}')
 # Two hours of admission plus two hours of execution, with setup/reporting/cancellation margin.
 WAIT = 270 * 60
 
@@ -133,20 +135,42 @@ def run(sha, key, orbit, diagnostic=None, base=None):
         args.extend(('--base', base))
     child = subprocess.Popen(args,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    # A cancelled job gets SIGINT, then SIGTERM. Orbit cancels its run on both.
+    # A cancelled job gets SIGINT, then SIGTERM 7.5 s later, then SIGKILL 2.5 s after that, and only on the step's own process: the
+    # step must `exec` this script (tools/test_ci_proof_run.py). Orbit cancels its run on the first signal. A later signal is not
+    # forwarded: the CLI has then restored its default handlers and is sending the cancel, which a second signal would kill.
+    forwarded = []
+
+    def forward_signal(number, frame):
+        if not forwarded:
+            forwarded.append(number)
+            child.send_signal(number)
+
     for name in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(name, lambda number, frame: child.send_signal(number))
+        signal.signal(name, forward_signal)
+    # The CLI's progress, such as the ID of the Operation it follows, reaches the job log while the proof runs, not after it ends.
+    # The receipt keeps the exact last 4 KiB of stderr, across line boundaries.
+    tail, chunks = bytearray(), []
+
+    def forward():
+        for line in child.stderr:
+            print(line, file=sys.stderr, end='', flush=True)
+            tail.extend(line.encode())
+            del tail[:-4096]
+
+    readers = [threading.Thread(target=forward, daemon=True), threading.Thread(target=lambda: chunks.append(child.stdout.read()), daemon=True)]
+    for reader in readers:
+        reader.start()
     try:
-        output, stderr = child.communicate(timeout=WAIT)
-        code = child.returncode
+        code = child.wait(timeout=WAIT)
     except subprocess.TimeoutExpired:
         child.send_signal(signal.SIGINT)
-        output, stderr = child.communicate()
+        child.wait()
         code = 124
-    if stderr:
-        print(stderr, file=sys.stderr, end='')
-        if diagnostic is not None:
-            diagnostic['cli_stderr'] = stderr[-4096:]
+    for reader in readers:
+        reader.join()
+    output = ''.join(chunks)
+    if tail and diagnostic is not None:
+        diagnostic['cli_stderr'] = bytes(tail).decode(errors='replace')
     return code, output
 
 
@@ -157,7 +181,12 @@ def main():
     base = os.environ.get('PROOF_BASE') or None
     if base is not None and not SHA.fullmatch(base):
         sys.exit('PROOF_BASE must be a full lowercase commit SHA.')
-    key = f"ci-proof.{os.environ.get('GITHUB_RUN_ID', 'local')}.{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}"
+    pull_request = os.environ.get('PROOF_PULL_REQUEST') or None
+    if pull_request is not None and not PULL_REQUEST.fullmatch(pull_request):
+        sys.exit('PROOF_PULL_REQUEST must be the pull request number.')
+    # A pull request's key names it: the Gateway cancels this PR's older proofs at other commits, which a lost job cancel leaves running.
+    key = (f"ci-proof.{f'pr-{pull_request}.' if pull_request else ''}{os.environ.get('GITHUB_RUN_ID', 'local')}"
+           f".{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}")
     check_eligibility = os.environ.get('PROOF_CHECK_ELIGIBILITY') == 'true'
     # Re-read after the self-hosted runner queue. Errors fail, rather than becoming an ineligible result.
     allowed = True

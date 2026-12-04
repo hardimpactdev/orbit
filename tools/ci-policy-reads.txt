@@ -15,6 +15,7 @@ apps/gateway/resources/machine-software/**
 apps/gateway/tests/.pest/**
 .agents/swamp-upstream/swamp-source.json
 apps/agent/Cargo.toml
+apps/gateway/extensions/*/agent/Cargo.toml
 apps/agent/scripts/build-delivery
 apps/agent/src/commands/ci_runner.rs
 apps/cli/design/Flows/node-add-package-failure.json

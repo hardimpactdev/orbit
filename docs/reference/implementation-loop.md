@@ -46,7 +46,7 @@ Address every blocking finding and repeat affected checks before merging.
 | `agent` | `cargo check --locked --all-targets` and `cargo clippy --locked --workspace --all-targets -- -D warnings` run in parallel with `scripts/check-crates test --locked` for the agent and its composed extensions. Each job has a four-minute limit, and both gate `Required checks`. |
 | `swamp` | Swamp control checks, workflow validation, and Deno operation tests |
 | `proof-run` | Selected command proofs when `ORBIT_PROOF_ENABLED=true` |
-| `ci-policy` | Runner policy, workflow hygiene, and `checks.toml` checks |
+| `ci-policy` | Runner policy, workflow hygiene, and `checks.toml` checks (6 min timeout) |
 
 Pull requests and merge queue runs read the caches that `main` saved. `main` runs no tests, so three jobs there save those caches and gate nothing: `gateway-test-caches`, `web-test-caches`, and `agent-test-caches`. Both Rust jobs only restore the Cargo cache, which holds the registry, Git dependencies, and compiled dependencies in `apps/agent/target`. The warm job on `main` clears workspace build outputs before saving because fresh checkouts rebuild them. After a lockfile change the Rust jobs start from the newest entry built by the same compiler on the same operating system and architecture, and Cargo rebuilds what changed.
 
@@ -90,7 +90,13 @@ When a task for container hosts changes persistent fixture state, regenerate sav
 
 ### The proof run job
 
-When `ORBIT_PROOF_ENABLED=true`, `proof-eligibility` and `proof-run` (plus `proof-outside.yml` for forks and `ci-proof-manual.yml` for manual runs) execute `bin/ci-proof-run` against the PR head (`timeout-minutes: 275`, `WAIT=270m`). Same-repository PRs pass the merge base of the target and head. The planner checks every path in the local diff against the head’s selection list. An unmapped path fails planning with `proof.path_unmapped`, even if GitHub omits it from the comparison. For paths still changed, the planner and Gateway retain every valid earlier proof under its current command name. At the 300-file limit they select every cases file. See [The proof CI](/reference/feature-flow#the-proof-ci).
+When `ORBIT_PROOF_ENABLED=true`, `proof-eligibility` and `proof-run` (plus `proof-outside.yml` for forks and `ci-proof-manual.yml` for manual runs) execute `bin/ci-proof-run` against the PR head (`timeout-minutes: 275`, `WAIT=270m`). The wrapper forwards the CLI's progress, including the ID of the proof Operation it follows, to the job log while the proof runs. On cancel, GitHub signals only the step's own process, so the step `exec`s the wrapper. The wrapper passes the first signal to the CLI, which cancels the proof. A pull request's proof key names the pull request, so a newer push also cancels the older proof at the Gateway.
+
+Same-repository PRs pass the merge base of the target and head. The planner checks every path in the local diff against the head’s selection list. An unmapped path fails planning with `proof.path_unmapped`, even if GitHub omits it from the comparison. For paths still changed, the planner and Gateway retain every valid earlier proof under its current command name. At the 300-file limit they select every cases file. See [The proof CI](/reference/feature-flow#the-proof-ci).
+
+When a blocking proof is selected on a same-repository pull request, `Required checks` waits for it through the jobs API (`bin/ci-delivery`). On a fork pull request it reads the `Orbit outside proof` commit status once instead and fails unless it passed.
+
+With a selected proof, the `timeout-minutes` of `Required checks` is 360, the GitHub-hosted maximum. Without a selected proof it is 2, and no polling happens. A jobs-API error during the wait, such as an HTTP 502, is logged and retried. The proof's 275-minute budget, plus 5 minutes for reporting, starts when `Required checks` first sees `CI proof` as `in_progress`. While the proof is queued for an `orbit-proof` runner, `Required checks` waits up to 70 minutes. After that it fails and names the proof's state.
 
 ## Local checks and gates
 

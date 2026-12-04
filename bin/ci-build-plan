@@ -16,7 +16,6 @@ JOBS = ('php', 'gateway-static', 'gateway-tests', 'gateway-real-clients', 'cli',
 ROOT = Path(__file__).resolve().parent.parent
 registry = SimpleNamespace(**runpy.run_path(str(ROOT / 'bin/ci-registry')))
 SELECTION = 'swamp/proof/selection.txt'
-SELECTION_COMMAND = re.compile(r'[a-z][a-z0-9_-]*(?::[a-z][a-z0-9_-]*)+')
 
 
 @lru_cache(maxsize=4096)
@@ -37,25 +36,388 @@ def selection_regex(glob):
     return re.compile(pattern)
 
 
-def selection_rules(text):
-    """The lines of `swamp/proof/selection.txt` as (glob regex, selects a proof). The Gateway refuses a malformed line."""
-    rules = []
-    for number, line in enumerate(text.splitlines(), 1):
-        line = line.strip()
-        if not line or line.startswith('#'):
+# The Gateway's grammar for the list, byte for byte (`ProofSelectionList`, `ProofSelectionRule`): PHP strings are bytes,
+# `trim` strips only these characters, and PCRE's `\s` is ASCII whitespace. tools/fixtures/proof-parser-parity.json
+# holds the inputs both readers must agree on.
+PHP_TRIM = b' \t\n\r\0\x0b'
+SELECTION_GLOB = re.compile(rb'[^\s\\\[\]{}!/][^\s\\\[\]{}!]*')
+SELECTION_WORD = re.compile(rb'[a-z][a-z0-9_-]*(?::[a-z][a-z0-9_-]*)+')
+
+
+class SelectionGlob:
+    """One glob of the list, matched on the path's bytes as the Gateway does: `?` is one byte."""
+
+    def __init__(self, glob):
+        pattern, i = b'', 0
+        while i < len(glob):
+            if glob.startswith(b'**', i):
+                i += 2
+                if glob.startswith(b'/', i):
+                    i += 1
+                    pattern += b'(?:.*/)?'
+                else:
+                    pattern += b'.*'
+                continue
+            pattern += b'[^/]*' if glob[i:i + 1] == b'*' else b'[^/]' if glob[i:i + 1] == b'?' else re.escape(glob[i:i + 1])
+            i += 1
+        self.regex = re.compile(pattern)
+
+    def fullmatch(self, path):
+        return self.regex.fullmatch(os.fsencode(path))
+
+
+def selection_lines(text):
+    """The lines of `swamp/proof/selection.txt` in order, as (glob, value). The value is `skip`, `*`, `none: <reason>`
+    or the commands joined by one space. A malformed line refuses the whole list, as `proof:run` does."""
+    lines = []
+    for number, line in enumerate(re.split(rb'\r\n|\n|\r', text.encode('utf-8', 'surrogateescape')), 1):
+        line = line.strip(PHP_TRIM)
+        if not line or line.startswith(b'#'):
             continue
-        parts = line.split(None, 1)
-        if len(parts) != 2:
-            raise ValueError(f'{SELECTION} line {number}: a line holds a path glob and its value')
-        glob, value = parts[0], parts[1].strip()
-        if value == 'skip' or (value.startswith('none:') and value[5:].strip()):
-            selects = False
-        elif value == '*' or all(SELECTION_COMMAND.fullmatch(word) for word in value.split()):
-            selects = True
+        parts = re.split(rb'\s+', line, maxsplit=1)
+        if len(parts) != 2 or not SELECTION_GLOB.fullmatch(parts[0]):
+            raise ValueError(f'proof.selection_invalid: {SELECTION} line {number}: a line holds a path glob and its value')
+        value = parts[1].strip(PHP_TRIM)
+        if value in (b'skip', b'*'):
+            pass
+        elif value.startswith(b'none:'):
+            if not value[5:].strip(PHP_TRIM):
+                raise ValueError(f'proof.selection_invalid: {SELECTION} line {number}: `none:` needs a reason')
+            value = b'none: ' + value[5:].strip(PHP_TRIM)
         else:
-            raise ValueError(f'{SELECTION} line {number}: [{value}] is not skip, *, none: or a family:command')
-        rules.append((selection_regex(glob), selects))
-    return rules
+            words = re.split(rb'\s+', value)
+            for word in words:
+                if not SELECTION_WORD.fullmatch(word):
+                    raise ValueError(f'proof.selection_invalid: {SELECTION} line {number}: [{os.fsdecode(word)}] is not skip, *, none: or a family:command')
+            value = b' '.join(dict.fromkeys(words))
+        lines.append((SelectionGlob(parts[0]), value.decode('utf-8', 'surrogateescape')))
+    return lines
+
+
+def selection_rules(text):
+    """The lines of `swamp/proof/selection.txt` as (glob, selects a proof)."""
+    return [(glob, value != 'skip' and not value.startswith('none:')) for glob, value in selection_lines(text)]
+
+
+# Which cases an edit of a cases file touches comes from its changed lines, not from a parse: the planner's PyYAML and
+# the Gateway's Symfony disagree on enough YAML that comparing their readings cannot tell what changed for the Gateway.
+# A changed line selects the case whose text holds it; once one case of a file runs, the Gateway parses the whole file
+# and reports any error. The parse only expands variants and checks that the text shows the cases as the parse does.
+PROOF_TOOLING = ('swamp/proof/runner/', 'apps/gateway/app/Domain/Proof/', 'apps/gateway/app/Infrastructure/Proof/')
+PROOF_TOOLING_FILES = ('swamp/proof/selection.txt', 'bin/ci-build-plan', 'bin/ci-proof-run', '.github/workflows/ci.yml')
+CASE_ID_LINE = re.compile(r'''id: +(?:([a-zA-Z0-9_-]+)|"([a-zA-Z0-9_-]+)"|'([a-zA-Z0-9_-]+)')(?: +#.*)? *''')
+COMMENT_OR_BLANK = re.compile(r' *(?:#.*)?')
+
+
+class Unmapped(Exception):
+    """The plain text does not show which case a changed line belongs to: the whole file is selected."""
+
+
+def yaml_layout(text):
+    """What PyYAML's scanner shows of a text, by 0-based line: lines of a value spanning lines (a scalar or a flow
+    collection, its first and last line included), continuation lines of such a value, and anchors and aliases.
+
+    Inside a value spanning lines, a comment, blank line or trailing space can be content, and the parsers may disagree.
+    Raises Unmapped when PyYAML cannot scan the text, or when it breaks lines where the Gateway does not.
+    """
+    sys.path.insert(0, str(ROOT / 'swamp/proof/runner'))
+    import yaml
+    from spec import Loader
+
+    if re.search('[\r\x85\u2028\u2029]', text):
+        raise Unmapped('a line break only one parser sees')
+    spanned, continued, anchors, aliases = set(), set(), {}, {}
+
+    def span(first, end):
+        spanned.update(range(first, end.line + 1))
+        # A block scalar ends at the start of the next line: that line is not part of it.
+        continued.update(range(first + 1, end.line + (1 if end.column else 0)))
+
+    depth, opened = 0, 0
+    try:
+        for token in yaml.scan(text, Loader=Loader):
+            if isinstance(token, (yaml.FlowMappingStartToken, yaml.FlowSequenceStartToken)):
+                if not depth:
+                    opened = token.start_mark.line
+                depth += 1
+            elif isinstance(token, (yaml.FlowMappingEndToken, yaml.FlowSequenceEndToken)):
+                depth -= 1
+                if not depth and token.end_mark.line != opened:
+                    span(opened, token.end_mark)
+            elif isinstance(token, yaml.ScalarToken) and token.end_mark.line != token.start_mark.line:
+                span(token.start_mark.line, token.end_mark)
+            elif isinstance(token, yaml.AnchorToken):
+                anchors.setdefault(token.value, set()).add(token.start_mark.line)
+            elif isinstance(token, yaml.AliasToken):
+                aliases.setdefault(token.value, set()).add(token.start_mark.line)
+    except yaml.YAMLError as error:
+        raise Unmapped(str(error)) from error
+    return SimpleNamespace(spanned=spanned, continued=continued, anchors=anchors, aliases=aliases)
+
+
+def case_spans(text, layout):
+    """The cases of a cases file as (first line, end line, id), 0-based and end-exclusive, read from the plain text.
+
+    A case runs from its item in the block list of the top-level `cases:` key to the next item; comments after a case
+    belong to it. Its id is the plain or quoted `id:` key at the item's mapping column. Raises Unmapped when the text
+    does not show this plainly: no single `cases:` line, a flow list, a line under-indented in the list (a wrapped flow
+    continuation, too), an item without exactly one such id line, a tab as indentation or a repeated id. PyYAML must
+    then read the same ids in the same order.
+    """
+    sys.path.insert(0, str(ROOT / 'swamp/proof/runner'))
+    import yaml
+    from spec import Loader
+
+    lines = text.split('\n')
+
+    def blank(k):
+        return k not in layout.spanned and COMMENT_OR_BLANK.fullmatch(lines[k]) is not None
+
+    def indent(k):
+        return len(lines[k]) - len(lines[k].lstrip(' '))
+
+    structural = [k for k in range(len(lines)) if not blank(k) and k not in layout.continued]
+    tops = [k for k in structural if indent(k) == 0]
+    headers = [k for k in tops if re.match(r'''["']?cases["']? *:|\?''', lines[k])]
+    if len(headers) != 1 or not re.fullmatch(r'cases:(?: +(?:#.*)?)?', lines[headers[0]]):
+        raise Unmapped('no single block `cases:` line')
+    header = headers[0]
+    body = [k for k in structural if k > header]
+    if not body or not re.match(r' *-(?: |$)', lines[body[0]]):
+        raise Unmapped('`cases:` holds no block list')
+    item_indent = indent(body[0])
+    starts, end = [], len(lines)
+    for k in body:
+        if lines[k][indent(k):indent(k) + 1] == '\t':
+            raise Unmapped(f'line {k + 1}: a tab as indentation')
+        if indent(k) == item_indent and re.match(r' *-(?: |$)', lines[k]):
+            starts.append(k)
+        elif indent(k) == 0:
+            end = k  # The next top-level key ends the list.
+            break
+        elif indent(k) <= item_indent:
+            raise Unmapped(f'line {k + 1}: under-indented in the case list')
+    # A continuation line of a value spanning lines must sit inside its case too.
+    if any(header < k < end and lines[k].strip(' ') and indent(k) <= item_indent for k in layout.continued):
+        raise Unmapped('a value spanning lines is under-indented in the case list')
+
+    spans, ids = [], []
+    for first, last in zip(starts, starts[1:] + [end]):
+        item = re.match(r' *-( +)(.*)', lines[first])
+        if item and item.group(2) and not item.group(2).startswith('#'):
+            if item.group(2)[0] in '-[{&*!|>?%@`':
+                raise Unmapped(f'line {first + 1}: a case is not a plain block mapping')
+            column = item.start(2)
+        else:
+            inner = [k for k in structural if first < k < last]
+            if not inner:
+                raise Unmapped(f'line {first + 1}: an empty case')
+            column = indent(inner[0])
+        found = []
+        for k in (k for k in structural if first <= k < last):
+            if k == first:
+                content = lines[k][column:] if column < len(lines[k]) and item and item.group(2) else ''
+            elif indent(k) == column:
+                content = lines[k][column:]
+            elif indent(k) < column:
+                raise Unmapped(f'line {k + 1}: under-indented in its case')
+            else:
+                continue
+            if re.match(r'''["']?id["']? *:''', content):
+                found.append(CASE_ID_LINE.fullmatch(content))
+        if len(found) != 1 or found[0] is None:
+            raise Unmapped(f'line {first + 1}: a case without exactly one plain `id:` line')
+        ids.append(next(group for group in found[0].groups() if group))
+        spans.append((first, last, ids[-1]))
+    if len(set(ids)) != len(ids):
+        raise Unmapped('a repeated case id')
+    try:
+        parsed = yaml.load(text, Loader=Loader)
+    except yaml.YAMLError as error:
+        raise Unmapped(str(error)) from error
+    cases = parsed.get('cases') if isinstance(parsed, dict) else None
+    if not isinstance(cases, list) or [case.get('id') if isinstance(case, dict) else None for case in cases] != ids:
+        raise Unmapped('the text and the parse show different cases')
+    return spans
+
+
+def changed_lines(before, after, layouts, place=None):
+    """The 0-based lines that changed at the base and at the head, without edits both parsers skip.
+
+    Skipped, as checked against Symfony in tools/fixtures/proof-parser-parity.json: lines that are blank or only a `#`
+    comment (leading spaces only), and trailing spaces. Never inside a value spanning lines, or next to one on the other
+    side, where such a line can be content. `place(side, line)` names the part of the file a line belongs to: an
+    added or removed block that can slide over equal lines (a removed case whose last lines repeat the case before it)
+    takes the position that touches the fewest parts. Also returns the equal lines that carry content as (base line, head line) pairs.
+    """
+    import difflib
+
+    old, new = before.split('\n'), after.split('\n')
+    trimmed = [line.rstrip(' ') for line in old], [line.rstrip(' ') for line in new]
+
+    def significant(side, lines, inside):
+        return {k for k in lines if inside or k in layouts[side].spanned or not COMMENT_OR_BLANK.fullmatch(trimmed[side][k])}
+
+    def cost(side, lines):
+        parts = {place(side, k) for k in significant(side, lines, False)}
+        # Then prefer a block that also keeps its blank and comment lines in one part.
+        return len(parts) + 1000 * (None in parts), len({place(side, k) for k in lines})
+
+    opcodes = difflib.SequenceMatcher(None, *trimmed, autojunk=False).get_opcodes()
+    hunks = []
+    for n, (tag, i1, i2, j1, j2) in enumerate(opcodes):
+        if tag == 'equal':
+            continue
+        if place and tag in ('delete', 'insert'):
+            side, first, last = (0, i1, i2) if tag == 'delete' else (1, j1, j2)
+            lines = trimmed[side]
+            # Up to the end of the previous block, which may itself have slid down.
+            above = i1 - hunks[-1][1] if hunks else i1
+            below = opcodes[n + 1][2] - opcodes[n + 1][1] if n + 1 < len(opcodes) else 0
+            shifts = [0]
+            shift = 1
+            while shift <= above and lines[first - shift] == lines[last - shift]:
+                shifts.append(-shift)
+                shift += 1
+            shift = 1
+            while shift <= below and lines[first + shift - 1] == lines[last + shift - 1]:
+                shifts.append(shift)
+                shift += 1
+            shift = min(shifts, key=lambda shift: (cost(side, range(first + shift, last + shift)), abs(shift)))
+            i1, i2, j1, j2 = i1 + shift, i2 + shift, j1 + shift, j2 + shift
+        hunks.append((i1, i2, j1, j2))
+    changed, pairs = (set(), set()), []
+    i = j = 0
+    for i1, i2, j1, j2 in hunks + [(len(old), len(old), len(new), len(new))]:
+        # Equal lines differ at most by trailing spaces: content only inside a value spanning lines.
+        for a, b in zip(range(i, i1), range(j, j1)):
+            if significant(0, [a], False):
+                pairs.append((a, b))
+            if old[a] != new[b] and (a in layouts[0].spanned or b in layouts[1].spanned):
+                changed[0].add(a)
+                changed[1].add(b)
+        inside = (i1 - 1 in layouts[0].spanned and i2 in layouts[0].spanned) or (j1 - 1 in layouts[1].spanned and j2 in layouts[1].spanned)
+        changed[0].update(significant(0, range(i1, i2), inside))
+        changed[1].update(significant(1, range(j1, j2), inside))
+        i, j = i2, j2
+    return changed, pairs
+
+
+def edited_cases(before, after):
+    """The ids of the cases whose text an edit touches, at the base or at the head, and the base's ids.
+
+    Raises Unmapped with the reason the whole file is selected: a change outside every case (the file header,
+    `command`, shared values, anything before the first case or after the list), an anchor in an edited case that
+    another part of the file uses, or text that does not show its cases plainly.
+    """
+    layouts = yaml_layout(before), yaml_layout(after)
+    spans = case_spans(before, layouts[0]), case_spans(after, layouts[1])
+
+    def place(side, line):
+        return next((case for case in spans[side] if case[0] <= line < case[1]), None)
+
+    changed, pairs = changed_lines(before, after, layouts, place)
+    touched = set()
+    for side, lines in enumerate(changed):
+        for k in lines:
+            case = place(side, k)
+            if case is None:
+                raise Unmapped('file settings changed')
+            touched.add((side, case))
+    # A touched case also touches the cases that hold its unchanged lines on the other side: deleting `- id: b` moves
+    # the rest of case b into case a at the head, though no line of a changes.
+    across = {}
+    for a, b in pairs:
+        across.setdefault((0, place(0, a)), set()).add((1, place(1, b)))
+        across.setdefault((1, place(1, b)), set()).add((0, place(0, a)))
+    pending = list(touched)
+    while pending:
+        for other in across.get(pending.pop(), ()):
+            if other not in touched:
+                if other[1] is None:
+                    raise Unmapped('file settings changed')
+                touched.add(other)
+                pending.append(other)
+    for side, (first, last, _) in touched:
+        layout = layouts[side]
+        for name, defined in layout.anchors.items():
+            if any(first <= k < last for k in defined) and any(not first <= k < last for k in layout.aliases.get(name, ())):
+                raise Unmapped('file settings changed')
+    return {case[2] for _, case in touched}, {case[2] for case in spans[0]}
+
+
+def batches_changed(before, after):
+    """Whether `batches.yaml` changed beyond edits both parsers skip; any other change selects every cases file."""
+    if before == after:
+        return False
+    if before is None or after is None:
+        return True
+    try:
+        return any(changed_lines(before, after, (yaml_layout(before), yaml_layout(after)))[0])
+    except Unmapped:
+        return True
+
+
+def changed_case_selection(before, after, before_batches, after_batches, code_changed, paths, file_changed):
+    """The cases of one cases file to prove, as the artifact entry {'only', 'reasons'}. `only` None is the whole file.
+
+    The file-level rules come first: changed command code or proof tooling, or a changed `batches.yaml`, selects every
+    case. Then each changed line selects its case: see edited_cases.
+    """
+    sys.path.insert(0, str(ROOT / 'swamp/proof/runner'))
+    from selection import definitions
+
+    try:
+        current, raw = definitions(after, after_batches)
+    except Exception:  # Invalid or unknown definitions must select work, never nothing_to_prove.
+        return {'only': None, 'reasons': {}}
+
+    def every(reason):
+        return {'only': list(current), 'reasons': dict.fromkeys(current, reason)}
+
+    if code_changed:
+        return every('command code changed')
+    # Tooling changes do not select commands, but must never narrow their own proof.
+    if any(path.startswith(PROOF_TOOLING) or path in PROOF_TOOLING_FILES for path in paths):
+        return every('proof tooling changed')
+    if batches_changed(before_batches, after_batches):
+        return every('batch setup changed')
+    if not file_changed or before == after:
+        return {'only': [], 'reasons': {}}
+    if before is None:
+        return every('added')
+    try:
+        touched, earlier = edited_cases(before, after)
+    except Unmapped as reason:
+        return every('file settings changed' if str(reason) == 'file settings changed' else 'selection uncertain')
+    reasons = {}
+    for case in raw['cases']:
+        if case['id'] in touched:
+            # A variant runs as `id[name]`: changing the case selects all its variants.
+            variants = [key for key in current if key == case['id'] or key.startswith(case['id'] + '[')]
+            if not variants and case.get('waits') is None:
+                return every('selection uncertain')
+            # A case that waits for a named reason never runs: its edit selects nothing, as the Gateway plans none.
+            reasons.update(dict.fromkeys(variants, 'changed' if case['id'] in earlier else 'added'))
+    # A removed case's lines select nothing: the head has no such case to run.
+    if raw.get('spread'):
+        # `spread` places cases on Nodes in turn, in file order: an added, removed, moved or relocked case can move the
+        # cases after it to another Node. The runner places them, so its reading decides which ones moved.
+        try:
+            previous, _ = definitions(before, before_batches)
+        except Exception:
+            return every('selection uncertain')
+        moved = {key.partition('[')[0] for key, definition in current.items()
+                 if key in previous and definition['case']['node'] != previous[key]['case']['node']}
+        for key in current:
+            if key.partition('[')[0] in moved:
+                reasons.setdefault(key, 'file settings changed')  # As for an edit, every variant of the case.
+    return {'only': [key for key in current if key in reasons], 'reasons': reasons}
+
+
+def empty_cases(definition):
+    """The Gateway's `$spec['cases'] === []`: PHP reads an empty mapping as an empty array too."""
+    return definition.get('cases') in ([], {})
 
 
 def proof_run(paths, selection):
@@ -87,15 +449,10 @@ def instance_execution_coverage(paths, selection, read, tracked_paths=()):
     from selection import definitions
     import yaml
 
-    parsed = []
-    for text in (read('base', SELECTION), selection):
-        rules = selection_rules(text or '')
-        values = [line.strip().split(None, 1)[1].strip() for line in (text or '').splitlines()
-                  if line.strip() and not line.strip().startswith('#')]
-        parsed.append(list(zip(rules, values)))
+    parsed = [selection_lines(text or '') for text in (read('base', SELECTION), selection)]
 
     def commands(path, rules):
-        value = next((value for (regex, _), value in reversed(rules) if regex.fullmatch(path)), '')
+        value = next((value for regex, value in reversed(rules) if regex.fullmatch(path)), '')
         if value == '*':
             return set(INSTANCE_COMMANDS)
         return set() if value == 'skip' or value.startswith('none:') else set(value.split()) & set(INSTANCE_COMMANDS)
@@ -123,7 +480,7 @@ def instance_execution_coverage(paths, selection, read, tracked_paths=()):
         if text is None:
             return []
         raw = yaml.safe_load(text)
-        if isinstance(raw, dict) and raw.get('command') == command and raw.get('cases') == []:
+        if isinstance(raw, dict) and raw.get('command') == command and empty_cases(raw):
             return []
         cases, _ = definitions(text, read(ref, 'swamp/proof/batches.yaml'))
         return [name for name, definition in cases.items()
@@ -176,10 +533,7 @@ def report_instance_execution_coverage(coverage, selected):
 
 def selection_values(selection):
     """Each line of a selection list as (glob regex, value); the last matching line wins."""
-    rules = selection_rules(selection)
-    # Keep the parser's validation and glob semantics; retain each value for command ownership.
-    values = [line.strip().split(None, 1)[1].strip() for line in selection.splitlines() if line.strip() and not line.strip().startswith('#')]
-    return list(reversed([(regex, value) for (regex, _), value in zip(rules, values)]))
+    return list(reversed(selection_lines(selection)))
 
 
 def proof_cases(paths, selection, read, files, coverage=(), *, capped=False, history=()):
@@ -190,7 +544,6 @@ def proof_cases(paths, selection, read, files, coverage=(), *, capped=False, his
     """
     import sys
     sys.path.insert(0, str(ROOT / 'swamp/proof/runner'))
-    from selection import select as select_cases
     from spec import Loader
     import yaml
 
@@ -286,13 +639,13 @@ def proof_cases(paths, selection, read, files, coverage=(), *, capped=False, his
         command = definition.get('command') if isinstance(definition, dict) else None
         if not isinstance(command, str) or (mapped is not None and command != mapped):
             raise ValueError(f'proof.selection_invalid: {file} must declare {mapped or "a command"}')
-        if definition.get('cases') == []:
+        if empty_cases(definition):
             chosen = {'only': [], 'reasons': {}}
         else:
             owners = set(commands.get(command, ())).union(historical_paths.get(file, ()))
             code_changed = everything or bool(owners.difference((file, batch_path)))
-            chosen = select_cases(read('base', file), head_text, code_changed,
-                                  read('base', batch_path), read('head', batch_path), changed_paths=paths)
+            chosen = changed_case_selection(read('base', file), head_text, read('base', batch_path), read('head', batch_path),
+                                            code_changed, paths, file in paths)
         # Keep empty entries in the artifact: the Gateway must distinguish verified zero from missing data.
         result.append({'command': command, 'file': file, **chosen})
     return sorted(result, key=lambda entry: entry['command'])
@@ -432,13 +785,37 @@ def proof_diff(ancestor, head):
     return paths, count >= 300
 
 
+def git_file(rev, path):
+    """A regular file's text at a revision, or None only when the revision's tree has no such path. Any other entry or read failure raises."""
+    def fail(detail):
+        raise ValueError(f'cannot read {path} at {rev}: {detail}')
+    listing = subprocess.run(['timeout', '60', 'git', 'ls-tree', '-z', rev, '--', path], capture_output=True)
+    if listing.returncode != 0:
+        fail(os.fsdecode(listing.stderr).strip() or 'git ls-tree failed')
+    if not listing.stdout:
+        return None
+    entries = [entry for entry in listing.stdout.split(b'\0') if entry]
+    meta, _, name = entries[0].partition(b'\t')
+    mode, kind, oid = meta.decode().split(' ')
+    if len(entries) != 1 or os.fsdecode(name) != path or kind != 'blob' or mode not in ('100644', '100755'):
+        fail(f'not a regular file (mode {mode}, type {kind})')
+    blob = subprocess.run(['timeout', '60', 'git', 'cat-file', 'blob', oid], capture_output=True)
+    if blob.returncode != 0:
+        fail(os.fsdecode(blob.stderr).strip() or 'git cat-file failed')
+    # A damaged object store can return another valid blob under this ID, so the content must hash to the tree's ID.
+    hashed = subprocess.run(['timeout', '60', 'git', 'hash-object', '--stdin'], input=blob.stdout, capture_output=True)
+    if hashed.returncode != 0 or hashed.stdout.decode().strip() != oid:
+        fail(f'blob {oid} does not match its content')
+    # Same newline handling as the text-mode `git show` this replaced.
+    return blob.stdout.decode().replace('\r\n', '\n').replace('\r', '\n')
+
+
 def proof_history(ancestor, head):
     """Each non-merge commit after the merge base with its SHA, selection list and changed paths. A merge, such as a target sync, adds nothing."""
     commits = subprocess.check_output(['timeout', '60', 'git', 'rev-list', '--no-merges', f'{ancestor}..{head}'], text=True).split()
     history = []
     for commit in commits:
-        process = subprocess.run(['timeout', '60', 'git', 'show', f'{commit}:{SELECTION}'], capture_output=True, text=True)
-        history.append((commit, process.stdout if process.returncode == 0 else None, proof_diff(f'{commit}^', commit)[0]))
+        history.append((commit, git_file(commit, SELECTION), proof_diff(f'{commit}^', commit)[0]))
     return history
 
 
@@ -488,14 +865,7 @@ def main():
     # The full-history plan job supplies one comparison for builds, fixtures and proof.
     if a.proof_cases:
         def read(ref, path):
-            commit = {'base': base, 'head': a.head}.get(ref, ref)
-            process = subprocess.run(['timeout', '60', 'git', 'show', f'{commit}:{path}'], capture_output=True, text=True)
-            if process.returncode:
-                exists = subprocess.run(['timeout', '60', 'git', 'cat-file', '-e', f'{commit}:{path}'], capture_output=True)
-                if exists.returncode == 1 or exists.returncode == 128:
-                    return None
-                raise ValueError(process.stderr)
-            return process.stdout
+            return git_file({'base': base, 'head': a.head}.get(ref, ref), path)
         files = subprocess.check_output(['timeout', '60', 'git', 'ls-tree', '-r', '--name-only', a.head, '--', 'swamp/proof'], text=True).splitlines()
         files = [file for file in files if re.fullmatch(r'swamp/proof/[a-z][a-z0-9_]*/[a-z][a-z0-9_-]*\.cases\.yaml', file)]
         paths, capped = proof_diff(base, a.head)
