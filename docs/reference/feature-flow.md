@@ -35,7 +35,9 @@ An earlier spelling that disagreed with its cases file is ignored only when the 
 
 The proof run itself:
 
-- The workflow timeout is `275` minutes (`WAIT=270m` in `bin/ci-proof-run`: admission wait plus execution budget). A new push or cancelled job cancels the active proof run.
+- The workflow timeout is `275` minutes (`WAIT=270m` in `bin/ci-proof-run`: admission wait plus execution budget).
+- A new push or cancelled job cancels the active proof run. The step `exec`s the wrapper. The runner's SIGINT then reaches the CLI, and the CLI cancels the Operation.
+- A newer proof of the same pull request cancels its older proofs at the Gateway ([Cancel a proof](/cli/proof/run#cancel-a-proof)).
 - The job summary lists cases, uncovered paths, and a private receipt link without command output or hostnames.
 - A run with uncovered paths and no cases passes and states that clearly; a capacity failure or any failed/unrun selected case fails the job.
 - Proof tests the PR head, not `main` after merge.

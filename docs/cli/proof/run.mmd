@@ -14,6 +14,8 @@ sequenceDiagram
   GW-->>CLI: Follow one proof Operation
   GW->>GH: Select commands<br/>check trust
   %%> Read the trusted commit, selection list and cases. A fork needs approval of this head and run-proofs. No selected command succeeds without a copy. Trust passes before any copy exists: a copy holds the nested Club key, so untrusted code never reaches one.
+  %%> Supersede:
+  %%> - Once trusted, a CI pool proof keyed `ci-proof.pr-<number>.…` cancels every older open proof with the same pull request key at another commit, as operation:cancel does, and records `superseded_by` on it. A manual proof, a manual CI dispatch, a merge queue proof and another pull request's proof have another key and are never cancelled. A cancel that fails is reported and the proof goes on.
   %%> Retry:
   %%> - A GitHub read that fails with a transport error or a 5xx answer is read once more after 2 s, once in the first admission attempt (a later attempt keeps that attempt's selection and reads GitHub no more). A rate limit, 401, 403, 404 or 422 is not read again.
   %%> On failure:

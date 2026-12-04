@@ -10,6 +10,8 @@ use App\Domain\GitHub\GitHubReadFailureKind;
 use App\Domain\GitHub\GitHubReview;
 use App\Domain\GitHub\GitHubReviewState;
 use App\Domain\Nodes\RoleName;
+use App\Domain\Operations\OperationIdempotency;
+use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Proof\ProofAdmissionJobs;
 use App\Domain\Proof\ProofBatchPlan;
@@ -30,6 +32,7 @@ use App\Http\Mcp\ApiDispatcher;
 use App\Http\Mcp\ApiOperationTool;
 use App\Http\Mcp\ToolManifest;
 use App\Jobs\Proof\AdmitProofRun;
+use App\Jobs\Proof\CancelProofGroup;
 use App\Jobs\Tasks\DestroyTaskCopy;
 use App\Models\Node;
 use App\Models\Operation;
@@ -1195,4 +1198,74 @@ it('admits the generated MCP range input through the typed request and queues th
     expect($proof->input['base'])->toBe($base);
     expect($source->reads)->toBe(0);
     Queue::assertPushed(AdmitProofRun::class, static fn (AdmitProofRun $job): bool => $job->operationId === $proof->id);
+});
+
+/** A proof as `orbit proof:run` starts it, under the idempotency key that bin/ci-proof-run sends. */
+function proofKeyed(string $key, string $commit, ?Node $caller): Operation
+{
+    return app(OperationIdempotency::class)->under(OperationKinds::ProofRun, $key, hash('sha256', $key),
+        fn (): Operation => app(ProofRunIntent::class)->start($commit, false, 'tester', null, authenticatedCaller: $caller));
+}
+
+function proofCiRunner(string $name, string $ip): Node
+{
+    $node = Node::withoutEvents(fn (): Node => Node::query()->create(['name' => $name, 'status' => 'active', 'platform' => 'linux', 'wireguard_ip' => $ip, 'public_ssh_host' => $ip, 'user' => 'orbit']));
+    $node->roles()->create(['role' => RoleName::CiRunner, 'status' => 'active']);
+
+    return $node;
+}
+
+describe('a newer CI proof of the same pull request', function (): void {
+    // PR #4610 on 2026-12-04: the jobs of a15dc5f4 and f2f4bfc7 were cancelled, but their proofs 52333 and 52474 held the only proof
+    // place for hours, so the proof 52481 of the head 3d2fc507 failed proof.capacity_timeout without ever starting.
+    it('cancels the older open proofs of that pull request at other commits once it is trusted, and frees their places', function (): void {
+        Queue::fake();
+        proofWorld(proofSource());
+        $runner = proofCiRunner('shark', '10.44.0.13');
+        $operator = Node::withoutEvents(fn (): Node => Node::query()->create(['name' => 'laptop', 'status' => 'active', 'platform' => 'linux', 'wireguard_ip' => '10.44.0.20', 'public_ssh_host' => '10.44.0.20', 'user' => 'orbit']));
+        $old = str_repeat('c', 40);
+
+        $queued = proofKeyed('ci-proof.pr-7.100.1', $old, $runner);
+        $group = Task::query()->create(['project_id' => Project::query()->create(['name' => 'p', 'slug' => 'p', 'repository_url' => 'https://github.com/hardimpactdev/orbit.git', 'default_branch' => 'main', 'root' => 'public'])->id,
+            'title' => 'Proof', 'brief' => 'Brief', 'status' => 'running']);
+        $working = proofKeyed('ci-proof.pr-7.101.1', str_repeat('d', 40), $runner);
+        $shard = Operation::query()->create(['kind' => 'proof.command', 'target_type' => 'task_group', 'target_id' => $group->id, 'node_id' => 1, 'status' => OperationStatus::Running,
+            'input' => ['proof_operation_id' => $working->id, 'command' => 'firewall:allow', 'file' => 'f']]);
+        $working->update(['input' => [...$working->input, 'runs' => [['command' => 'firewall:allow', 'file' => 'f', 'group_id' => $group->id, 'operation_id' => $shard->id]]], 'started_at' => now()]);
+        $kept = [
+            'another pull request' => proofKeyed('ci-proof.pr-8.102.1', $old, $runner),
+            'a pull request whose number starts the same' => proofKeyed('ci-proof.pr-70.103.1', $old, $runner),
+            'the same commit' => proofKeyed('ci-proof.pr-7.104.1', PROOF_SHA, $runner),
+            'a manual CI dispatch' => proofKeyed('ci-proof.105.1', $old, $runner),
+            'a manual proof:run' => proofKeyed('proof.run.0b5f7d0e-6a43-4a43-9a6e-4f4f4f4f4f4f', $old, $runner),
+            'a proof outside the CI pool' => proofKeyed('ci-proof.pr-7.106.1', $old, $operator),
+        ];
+
+        $proof = proofKeyed('ci-proof.pr-7.200.1', PROOF_SHA, $runner);
+        $newer = proofKeyed('ci-proof.pr-7.201.1', str_repeat('e', 40), $runner);
+        app(ProofRunIntent::class)->admit($proof->id);
+
+        foreach ([$queued, $working] as $superseded) {
+            expect($superseded->refresh()->status)->toBe(OperationStatus::Cancelled)
+                ->and($superseded->state[ProofRunIntent::SupersededByKey])->toBe($proof->id)->and($superseded->error_code)->toBeNull();
+        }
+        Queue::assertPushed(CancelProofGroup::class, static fn (CancelProofGroup $job): bool => $job->operationId === $shard->id);
+        foreach ([...$kept, 'a newer proof' => $newer] as $case => $other) {
+            expect($other->refresh()->status)->not->toBe(OperationStatus::Cancelled, $case)->and($other->state)->not->toHaveKey(ProofRunIntent::SupersededByKey);
+        }
+        expect($proof->refresh()->status)->not->toBe(OperationStatus::Cancelled);
+    });
+
+    it('cancels nothing when it is refused at its trust check', function (): void {
+        Queue::fake();
+        proofWorld($source = proofSource());
+        $source->branches = [];
+        $runner = proofCiRunner('shark', '10.44.0.13');
+        $older = proofKeyed('ci-proof.pr-7.100.1', str_repeat('c', 40), $runner);
+
+        $proof = proofKeyed('ci-proof.pr-7.200.1', PROOF_SHA, $runner);
+        app(ProofRunIntent::class)->admit($proof->id);
+
+        expect($proof->refresh()->error_code)->toBe('proof.commit_untrusted')->and($older->refresh()->status)->toBe(OperationStatus::Running);
+    });
 });
