@@ -2067,7 +2067,7 @@ Without `layout`, or with `layout` `bare`, the new repository is bare (`init --q
 
 With `git.checkout.guarded_rename`, send `worktree`, destination `branch`, a guest `at` account, and `guarded_rename: {source, expected_commit, transaction, instance_uuid}`. The guest must hold a standalone repository using Git's files backend. The executor verifies a read-only mount of its running binary and invokes the rename helper as the guest account.
 
-The helper takes Git's native locks and checks the symbolic HEAD, expected commit and destination before publishing. It preserves branch configuration and reflogs. Replay uses the same transaction ID to recover an interrupted publication. A replay already at the expected destination and commit returns zero changes.
+The helper takes Git's native locks and checks the symbolic HEAD, expected commit and destination before publishing. It preserves branch configuration and reflogs. Only one attempt may hold the transaction ID at a time. Once an attempt returns, a replay with the same ID and plan can immediately take ownership and recover an interrupted publication. A replay already at the expected destination and commit returns zero changes.
 
 `reset`, an object id, resets hard, and `clean` removes untracked files that are not ignored. Each runs only when the work tree differs, and both need `destructive: true`, else `git.destructive_not_allowed`. A clean is an order of its own, on the branch `HEAD` is already on: with `reset`, `start` or `rename_from`, or on another branch, it fails `git.input_invalid`. So the flow sends it after the switch or reset, and its candidates follow the tree's current ignore rules. A repeat answers 0 changes.
 

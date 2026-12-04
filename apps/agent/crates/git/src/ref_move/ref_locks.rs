@@ -8,7 +8,7 @@ use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as
 use std::os::unix::io::AsRawFd as _;
 use std::path::{Component, Path, PathBuf};
 
-use libc::{flock, LOCK_EX, LOCK_NB, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK};
+use libc::{O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK};
 
 #[derive(Clone, Copy)]
 pub(super) enum PublishMode {
@@ -36,7 +36,14 @@ pub(super) struct NativeLocks {
     records_dir: File,
     records: PathBuf,
     /// Keeps retries of one exact operation from running concurrently.
-    _owner: File,
+    owner: File,
+}
+
+impl Drop for NativeLocks {
+    fn drop(&mut self) {
+        // A fork can keep the open file description alive after we close our descriptor.
+        let _ = self.owner.unlock();
+    }
 }
 
 impl NativeLocks {
@@ -73,14 +80,22 @@ impl NativeLocks {
         if !owner.metadata()?.is_file() {
             return Err(invalid("transaction owner is not a regular file"));
         }
-        // SAFETY: the live descriptor is held by the returned lock set.
-        if unsafe { flock(owner.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let identity = gitdir.metadata()?;
+        owner.try_lock()?;
+        let locks = Self {
+            gitdir,
+            records_dir,
+            records,
+            owner,
+        };
+        locks.confirm_plan(plan)?;
+        Ok(locks)
+    }
+
+    fn confirm_plan(&self, plan: &[u8]) -> io::Result<()> {
+        let identity = self.gitdir.metadata()?;
         let mut durable_plan = format!("{}:{}\n", identity.dev(), identity.ino()).into_bytes();
         durable_plan.extend_from_slice(plan);
-        let confirmed = records.join("plan");
+        let confirmed = self.records.join("plan");
         match bounded_file(&confirmed, 64 * 1024)? {
             Some(held) if held == durable_plan => {}
             Some(_) => {
@@ -89,21 +104,16 @@ impl NativeLocks {
                 ));
             }
             None => {
-                let staging = records.join("plan-next");
+                let staging = self.records.join("plan-next");
                 remove_regular(&staging)?;
                 let mut file = new_file(&staging)?;
                 file.write_all(&durable_plan)?;
                 file.sync_all()?;
                 fs::rename(staging, confirmed)?;
-                records_dir.sync_all()?;
+                self.records_dir.sync_all()?;
             }
         }
-        Ok(Self {
-            gitdir,
-            records_dir,
-            records,
-            _owner: owner,
-        })
+        Ok(())
     }
 
     /// The staged inode is durable before Git sees its lock name. A retry can
@@ -452,6 +462,21 @@ mod tests {
     }
 
     #[test]
+    fn replay_can_reacquire_while_a_duplicate_owner_descriptor_is_open() {
+        let tree = Temp::new();
+        let held = NativeLocks::open(&tree.0, "proof", PLAN).unwrap();
+        let duplicate = held.owner.try_clone().unwrap();
+        assert!(matches!(
+            NativeLocks::open(&tree.0, "proof", PLAN),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock
+        ));
+
+        drop(held);
+        let _replay = NativeLocks::open(&tree.0, "proof", PLAN).unwrap();
+        drop(duplicate);
+    }
+
+    #[test]
     fn child_exits_with_native_locks_for_replay() {
         let Ok(path) = std::env::var("NATIVE_REF_CHILD") else {
             return;
@@ -491,7 +516,10 @@ mod tests {
         assert!(String::from_utf8_lossy(&blocked.stderr).contains(".lock"));
         assert_eq!(git(&tree.0, &["rev-parse", "HEAD"]).stdout, initial);
 
-        assert!(NativeLocks::open(&dotgit, "proof", b"changed plan").is_err());
+        assert!(matches!(
+            NativeLocks::open(&dotgit, "proof", b"changed plan"),
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput
+        ));
         let replay = NativeLocks::open(&dotgit, "proof", PLAN).unwrap();
         assert!(NativeLocks::open(&dotgit, "proof", PLAN).is_err());
         replay.claim(Path::new(HEAD)).unwrap();
