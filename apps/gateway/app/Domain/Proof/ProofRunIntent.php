@@ -49,6 +49,24 @@ final readonly class ProofRunIntent
 
     public const int RetrySeconds = 20;
 
+    /**
+     * How long a queued admission job usually waits for a worker. The tasks queue alerts on a 60 s wait (config/horizon.php). A job may
+     * wait longer, for example while a release drains the workers, so a missed deadline only makes the watchdog look for the job.
+     */
+    public const int PickupSeconds = 300;
+
+    /**
+     * The state key that holds the Unix time by which the admission writes again. Past it, the watchdog ends the proof only when the
+     * queue holds no admission job of it ({@see ProofAdmissionJobs}).
+     */
+    public const string DeadlineKey = 'admission_deadline';
+
+    /**
+     * The state flag of a proof recorded under the deadline rule. Only such a proof gets a deadline; a proof that an older Gateway
+     * recorded keeps the two-hour rule of ProofRunWatch::AdmissionSeconds for its whole life, whichever worker takes it.
+     */
+    public const string DeadlinePolicyKey = 'admission_deadline_policy';
+
     public function __construct(private ProofCommitTrust $trust, private ProofCommitSource $source, private ProofSettings $settings,
         private OperationIdempotency $idempotency, private OperationStore $store, private ProofGroup $groups, private ProofBatchPlan $plan) {}
 
@@ -72,7 +90,8 @@ final readonly class ProofRunIntent
                 'ci_pool' => $authenticatedCaller?->status === LifecycleStatus::Active && $authenticatedCaller->roles()
                     ->where('role', RoleName::CiRunner)->where('status', LifecycleStatus::Active)->exists(),
                 'runs' => []], $caller, $requestId);
-        $this->store->change($proof, ['status' => OperationStatus::Running]);
+        $this->store->change($proof, ['status' => OperationStatus::Running,
+            'state' => [...self::withDeadline([...($proof->state ?? []), self::DeadlinePolicyKey => true], self::PickupSeconds), ProofAdmissionJobs::IdentityKey => ProofAdmissionJobs::identity()]]);
         try {
             app(Dispatcher::class)->dispatch(new AdmitProofRun($proof->id));
         } catch (Throwable $exception) {
@@ -91,6 +110,12 @@ final readonly class ProofRunIntent
         if (! $proof instanceof Operation || $proof->kind !== OperationKinds::ProofRun || ! in_array($proof->status, [OperationStatus::Running, OperationStatus::Waiting], true) || $proof->input['runs'] !== []) {
             return;
         }
+        // A worker took the job: the pass writes again (a wait, its runs or its end) within the job's timeout, or the worker stopped.
+        if (! $this->whileOpen($proof->id, fn (Operation $current) => $current->input['runs'] !== [] ? null
+            : (self::enrolled($current) ? $this->store->change($current, ['state' => self::withDeadline($current->state, AdmitProofRun::TimeoutSeconds + 60)]) : null))) {
+            return;
+        }
+        $proof->refresh();
         $input = ValidatedData::object($proof->input);
         $commit = ValidatedData::string($input['commit']);
         $uncovered = [];
@@ -201,7 +226,7 @@ final readonly class ProofRunIntent
     private function recordRuns(Operation $proof, Operation $current, array $intent, array $runs, array $batches): void
     {
         $state = $current->state ?? [];
-        unset($state['capacity_wait_reason']);
+        unset($state['capacity_wait_reason'], $state[self::DeadlineKey]);
         $this->store->change($proof, ['status' => OperationStatus::Running, 'input' => [...$intent, 'runs' => $runs, 'batches' => $batches], 'started_at' => now(), 'current_step' => null, 'state' => $state]);
     }
 
@@ -336,7 +361,9 @@ final readonly class ProofRunIntent
             if (! $this->whileOpen($proof->id, static fn () => null)) {
                 return false;
             }
-            $this->whileOpen($proof->id, fn (Operation $current) => $this->store->change($current, ['status' => OperationStatus::Waiting, 'current_step' => $step, 'state' => [...($current->state ?? []), 'capacity_wait_reason' => $reason]]));
+            $this->whileOpen($proof->id, fn (Operation $current) => $this->store->change($current, ['status' => OperationStatus::Waiting, 'current_step' => $step,
+                'state' => [...(self::enrolled($current) ? [...self::withDeadline($current->state, self::RetrySeconds + self::PickupSeconds), ProofAdmissionJobs::IdentityKey => ProofAdmissionJobs::identity()]
+                    : ($current->state ?? [])), 'capacity_wait_reason' => $reason]]));
             app(Dispatcher::class)->dispatch(new AdmitProofRun($proof->id)->delay(self::RetrySeconds));
         } catch (Throwable $exception) {
             report($exception);
@@ -345,6 +372,32 @@ final readonly class ProofRunIntent
         }
 
         return true;
+    }
+
+    /**
+     * Whether the admission of an open proof without runs missed the time by which it promised to write again. Its job may still wait
+     * in the queue, so the watchdog then looks for it. A proof recorded before the deadline rule has no deadline.
+     */
+    public static function deadlineMissed(Operation $proof): bool
+    {
+        $deadline = $proof->state[self::DeadlineKey] ?? null;
+
+        return self::enrolled($proof) && is_int($deadline) && $deadline < now()->getTimestamp();
+    }
+
+    /** Whether the proof was recorded under the deadline rule. */
+    private static function enrolled(Operation $proof): bool
+    {
+        return ($proof->state[self::DeadlinePolicyKey] ?? null) === true;
+    }
+
+    /**
+     * @param  array<string,mixed>|null  $state
+     * @return array<string,mixed>
+     */
+    private static function withDeadline(?array $state, int $seconds): array
+    {
+        return [...($state ?? []), self::DeadlineKey => now()->addSeconds($seconds)->getTimestamp()];
     }
 
     /**
@@ -406,7 +459,7 @@ final readonly class ProofRunIntent
     private function select(string $commit, bool $all, ?string $base): ProofSelectionResult
     {
         try {
-            $earlier = null;
+            $commits = [];
             if ($base === null) {
                 $changes = $this->source->changes($commit);
             } else {
@@ -418,27 +471,30 @@ final readonly class ProofRunIntent
                 }
                 $changes = $range->changes;
                 // Each PR commit keeps what its own rules selected for a change the head still holds. Merges, such as target syncs, add nothing.
-                $commits = [];
                 foreach ($history as $sha => $commitChanges) {
                     $commits[] = ['list' => $this->source->file($sha, ProofSelectionList::Path), 'paths' => $commitChanges->paths(), 'readSpec' => $this->specAt($sha)];
                 }
-                $earlier = ProofSelection::earlier($commits, $changes->paths());
             }
             $list = $this->source->file($commit, ProofSelectionList::Path);
             $casesFiles = ProofSelection::casesFiles($this->source->proofPaths($commit));
-            $selection = ProofSelection::select($list, $changes, $all, $casesFiles, fn (string $file): array => $this->plan->definition($commit, $file), $earlier);
+            $specs = [];
+            $readSpec = function (string $file) use ($commit, &$specs): array {
+                return $specs[$file] ??= $this->plan->definition($commit, $file);
+            };
+            $rules = $list === null ? null : ProofSelectionList::parse($list);
+            $earlier = ProofSelection::earlier($commits, $changes->paths(), $casesFiles, $readSpec, $rules);
+            $selection = ProofSelection::select($list, $changes, $all, $casesFiles, $readSpec, $earlier);
             if ($selection->cases === []) {
                 return $selection;
             }
             $result = $selection->everythingBecause === null ? $this->source->caseSelection($changes->mergeBase, $commit) : null;
-            $rules = $list === null ? null : ProofSelectionList::parse($list);
             $selected = [];
             foreach ($selection->cases as $candidate) {
                 $codeChanged = $selection->everythingBecause !== null || array_any($changes->paths(), static function (string $path) use ($rules, $candidate): bool {
                     $rule = $rules?->match($path);
 
                     return $path !== $candidate['file'] && $path !== ProofSelection::BatchesFile && $rule?->kind === ProofRuleKind::Commands && in_array($candidate['command'], $rule->commands, true);
-                }) || array_any($earlier === null ? [] : array_merge(...array_values(array_filter($earlier['commands'], static fn (string $command): bool => ProofSelection::fileOf($command) === $candidate['file'], ARRAY_FILTER_USE_KEY))),
+                }) || array_any($earlier['files'][$candidate['file']] ?? [],
                     static fn (string $path): bool => $path !== $candidate['file'] && $path !== ProofSelection::BatchesFile);
                 // The runner also decides code changes, including explicit execution-coverage gaps.
                 // Only an all-cases request or uncertain path inventory overrides its validated result.

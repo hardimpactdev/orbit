@@ -30,31 +30,99 @@ function bootstrapFixture(): array
     $bytes = pack('N', 11).'ssh-ed25519'.pack('N', 32).str_repeat('k', 32);
     file_put_contents($home.'.hostkey.pub', 'ssh-ed25519 '.base64_encode($bytes)." root@fixture\n");
 
-    $processes = new class(app(ProcessRunner::class), $home) implements ProcessRunner
+    // The bootstrap runs three programs. Each is answered in this process, with the exact arguments checked, so the test spends
+    // no wall-clock time on a child process: on a CI runner the first exec of `ssh-keygen` and `openssl` (this is the only test
+    // that runs `ssh-keygen`) took seconds and pushed the test past its 5-second limit. The CA key stays a real 4096-bit key and
+    // the root certificate a real signature over it, which the action validates.
+    $processes = new class($home) implements ProcessRunner
     {
         public int $keyGenerations = 0;
 
-        public function __construct(private ProcessRunner $native, private string $home) {}
+        public function __construct(private string $home) {}
 
         public function run(ProcessInvocation $invocation): CommandResult
         {
-            if (array_slice($invocation->arguments, 0, 2) !== ['openssl', 'genrsa']) {
-                return $this->native->run($invocation);
-            }
+            match ($invocation->arguments[0]) {
+                'ssh-keygen' => $this->sshKey($invocation->arguments),
+                'openssl' => $invocation->arguments[1] === 'genrsa' ? $this->caKey($invocation->arguments) : $this->caCertificate($invocation->arguments),
+                default => throw new RuntimeException('Unexpected bootstrap command: '.implode(' ', $invocation->arguments)),
+            };
 
-            // Prime search has unbounded runtime. Keep a real 4096-bit key, signing and SSH generation; fix only that input.
-            expect($invocation->arguments)->toBe(['openssl', 'genrsa', '-out', $this->home.'/ca/root.key', '4096']);
+            return new CommandResult(0, '', '', 0, false);
+        }
+
+        /** @param list<string> $arguments */
+        private function sshKey(array $arguments): void
+        {
+            $key = $this->home.'/ssh/id_ed25519';
+            expect($arguments)->toBe(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'orbit-gateway', '-f', $key]);
+            [$private, $public] = bootstrapOpenSshKey('orbit-gateway');
+            // Written 0644, so the action's own chmod is what makes the private key 0600.
+            file_put_contents($key, $private);
+            chmod($key, 0o644);
+            file_put_contents($key.'.pub', $public);
+        }
+
+        /** @param list<string> $arguments */
+        private function caKey(array $arguments): void
+        {
+            // Prime search has unbounded runtime: use a fixed real 4096-bit key.
+            expect($arguments)->toBe(['openssl', 'genrsa', '-out', $this->home.'/ca/root.key', '4096']);
             if (! copy(__DIR__.'/../../../Fixtures/gateway-bootstrap-root.key', $this->home.'/ca/root.key')) {
                 throw new RuntimeException('Could not copy the test-only Gateway CA key.');
             }
             $this->keyGenerations++;
+        }
 
-            return new CommandResult(0, '', '', 0, false);
+        /** @param list<string> $arguments */
+        private function caCertificate(array $arguments): void
+        {
+            $key = $this->home.'/ca/root.key';
+            $certificate = $this->home.'/ca/root.pem';
+            expect($arguments)->toBe([
+                'openssl', 'req', '-x509', '-new', '-key', $key, '-out', $certificate, '-days', '3650', '-subj', '/CN=Orbit Root CA',
+                '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'keyUsage=critical,keyCertSign,cRLSign',
+            ]);
+            $configuration = $this->home.'/ca/openssl.cnf';
+            file_put_contents($configuration, "[req]\ndistinguished_name = dn\n[dn]\n[ca]\n"
+                ."basicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign,cRLSign\n");
+            $privateKey = openssl_pkey_get_private((string) file_get_contents($key));
+            $options = ['config' => $configuration, 'digest_alg' => 'sha256'];
+            $request = openssl_csr_new(['commonName' => 'Orbit Root CA'], $privateKey, $options);
+            $signed = $request instanceof OpenSSLCertificateSigningRequest
+                ? openssl_csr_sign($request, null, $privateKey, 3650, [...$options, 'x509_extensions' => 'ca'], random_int(1, PHP_INT_MAX))
+                : false;
+            unlink($configuration);
+            if ($signed === false || ! openssl_x509_export_to_file($signed, $certificate)) {
+                throw new RuntimeException('Could not sign the test Gateway root certificate.');
+            }
         }
     };
     app()->instance(ProcessRunner::class, $processes);
 
     return [$home, 'SHA256:'.rtrim(base64_encode(hash('sha256', $bytes, true)), '='), $processes];
+}
+
+/**
+ * A new ed25519 key pair in the files `ssh-keygen -N ''` writes: an unencrypted `openssh-key-v1` private key and its public line.
+ *
+ * @return array{string, string}
+ */
+function bootstrapOpenSshKey(string $comment): array
+{
+    $pair = sodium_crypto_sign_keypair();
+    $public = sodium_crypto_sign_publickey($pair);
+    $field = static fn (string $value): string => pack('N', strlen($value)).$value;
+    $publicBlob = $field('ssh-ed25519').$field($public);
+    $check = random_bytes(4);
+    $private = $check.$check.$field('ssh-ed25519').$field($public).$field(sodium_crypto_sign_secretkey($pair)).$field($comment);
+    $private .= substr("\1\2\3\4\5\6\7", 0, (8 - strlen($private) % 8) % 8);
+    $body = "openssh-key-v1\0".$field('none').$field('none').$field('').pack('N', 1).$field($publicBlob).$field($private);
+
+    return [
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n".chunk_split(base64_encode($body), 70, "\n")."-----END OPENSSH PRIVATE KEY-----\n",
+        'ssh-ed25519 '.base64_encode($publicBlob)." {$comment}\n",
+    ];
 }
 
 function bootstrapData(string $ip = '10.45.0.1', ?string $operator = null): BootstrapGatewayData

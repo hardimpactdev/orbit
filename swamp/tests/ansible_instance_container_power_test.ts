@@ -136,7 +136,8 @@ type Sleep = { ok: boolean; output: string; result: Record<string, unknown>; mar
 /** The sleep phase with a Caddy admin answer, the Incus fixture and the helper fixture behind a `systemd-run` of the fixture. */
 async function sleep(
     options: { caddy?: string; clone?: boolean; web?: boolean; status?: string; anonAfter?: number; pauseFails?: boolean; stopFails?: boolean; resumeFails?: boolean;
-        nested?: boolean; inner?: Record<string, string>; route?: boolean | null; busy?: number; crash?: string; settle?: number; earlier?: Record<string, unknown> },
+        nested?: boolean; inner?: Record<string, string>; route?: boolean | null; busy?: number; crash?: string; settle?: number; earlier?: Record<string, unknown>;
+        env?: Record<string, string> },
 ): Promise<Sleep> {
     const folder = Deno.makeTempDirSync();
     const servers: Deno.HttpServer[] = [];
@@ -180,7 +181,7 @@ async function sleep(
                 "-e", "ansible_python_interpreter={{ ansible_playbook_python }}", "-e", `caddy_admin=http://127.0.0.1:${caddy.addr.port}`,
                 "-e", `marker_owner=${user}`, "-e", `marker_group=${group}`, `${playbook(folder)}/instance-container-power.yml`],
             env: { HOST_FIXTURE: folder, ORBIT_RUN: `${folder}/run`, ORBIT_OPERATION_ID: "41", PATH: `${folder}/bin:${Deno.env.get("PATH")}`,
-                ANSIBLE_HOME: `${folder}/ansible-home`, ANSIBLE_NOCOLOR: "1", ANSIBLE_CONFIG: `${shipped}/ansible.cfg` },
+                ANSIBLE_HOME: `${folder}/ansible-home`, ANSIBLE_NOCOLOR: "1", ANSIBLE_CONFIG: `${shipped}/ansible.cfg`, ...(options.env ?? {}) },
         }).output();
         const lines = (() => { try { return Deno.readTextFileSync(`${folder}/calls`).split("\n").filter(Boolean).map((line) => JSON.parse(line) as string[]); } catch { return []; } })();
         const helper = readHelperCalls(folder);
@@ -214,6 +215,27 @@ Deno.test({ name: "a sleep refuses before it changes anything when Caddy's loade
     assert(!unready.ok, unready.output);
     assertEquals(unready.result, { error_code: "instance.sleep_route_unready" });
     assertEquals([unready.marker, unready.calls, unready.status], [false, [], "Running"]);
+} });
+
+Deno.test({ name: "a sleep reads Caddy's loopback admin directly even when HTTP_PROXY is set without 127.0.0.1 in NO_PROXY", ignore: !available, async fn() {
+    let proxyHits = 0;
+    const proxy = Deno.serve({ port: 0, hostname: "127.0.0.1", onListen() {} }, () => {
+        proxyHits++;
+        return new Response("proxy refused", { status: 502 });
+    });
+    try {
+        const proxyUrl = `http://127.0.0.1:${proxy.addr.port}`;
+        const done = await sleep({
+            status: "Stopped",
+            env: { HTTP_PROXY: proxyUrl, http_proxy: proxyUrl, NO_PROXY: "example.test", no_proxy: "example.test" },
+        });
+        assert(done.ok, done.output);
+        assertEquals(proxyHits, 0);
+        assertEquals(done.result.sleep, "stopped");
+        assert(done.marker);
+    } finally {
+        await proxy.shutdown();
+    }
 } });
 
 Deno.test({ name: "a sleep is one phase: the marker, the helper's install, its prepare through the Instance's unit, and counter reads until RAM holds nothing", ignore: !available, async fn() {

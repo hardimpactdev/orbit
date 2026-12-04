@@ -213,7 +213,10 @@ class ProofGateTest(unittest.TestCase):
                 return json.dumps([statuses or []]).encode()
             self.assertEqual(argv[-1], 'repos/hardimpactdev/orbit/actions/runs/123/jobs?filter=all&per_page=100')
             self.assertIn('--paginate', argv)
-            return json.dumps([{'jobs': next(snapshots)}]).encode()
+            snapshot = next(snapshots)
+            if isinstance(snapshot, Exception):
+                raise snapshot
+            return json.dumps([{'jobs': snapshot}]).encode()
         result = None
         with patch.dict(os.environ, PROOF_REQUIRED=str(proof_required).lower(), FORK_PROOF=str(fork).lower(),
                         SELF_HOSTED_FIXTURES='none', CI_RUN_ID='123', PROOF_SHA='a' * 40,
@@ -297,6 +300,76 @@ class ProofGateTest(unittest.TestCase):
         self.assertIsNone(error)
         self.assertEqual(github.call_count, 2)
         sleep.assert_called_once_with(15)
+
+    def proof_row(self, status):
+        return {'name': 'CI proof', 'status': status, 'conclusion': 'success' if status == 'completed' else None,
+                'id': 1, 'run_attempt': 1}
+
+    def test_a_github_api_error_while_waiting_is_retried_not_a_failure(self):
+        # Run 47210969591 attempt 4: one HTTP 502 on the poll failed Required after 9.5 minutes of waiting.
+        bad_gateway = subprocess.CalledProcessError(1, ['gh', 'api'], b'gh: Server Error (HTTP 502)')
+        stalled = subprocess.TimeoutExpired(['gh', 'api'], 65)
+        error, github, sleep = self.run_required(proof_required=True, snapshots=[
+            [self.proof_row('in_progress')], bad_gateway, stalled, [self.proof_row('completed')]])
+        self.assertIsNone(error)
+        self.assertEqual(github.call_count, 4)
+
+    def test_required_waits_while_the_proof_is_queued_for_a_runner(self):
+        # Queued for 69 minutes, then a 250-minute run: past 275 minutes of Required, within the proof's own budget.
+        clock = iter([0, 0, 69 * 60, 70 * 60, 320 * 60])
+        with patch.object(delivery.time, 'monotonic', side_effect=lambda: next(clock)):
+            error, github, _ = self.run_required(proof_required=True, snapshots=[
+                [self.proof_row('queued')], [self.proof_row('in_progress')],
+                [self.proof_row('in_progress')], [self.proof_row('completed')]])
+        self.assertIsNone(error)
+        self.assertEqual(github.call_count, 4)
+
+    def test_a_running_proof_past_its_budget_or_a_proof_queued_past_the_job_limit_fails(self):
+        clock = iter([0, 0, 10 * 60, 291 * 60])
+        with patch.object(delivery.time, 'monotonic', side_effect=lambda: next(clock)):
+            error, _, _ = self.run_required(proof_required=True, snapshots=[
+                [self.proof_row('in_progress')], [self.proof_row('in_progress')]])
+        self.assertEqual(error, 'CI proof exceeded its 275-minute budget')
+        clock = iter([0, 0, 70 * 60])
+        with patch.object(delivery.time, 'monotonic', side_effect=lambda: next(clock)):
+            error, _, _ = self.run_required(proof_required=True, snapshots=[[self.proof_row('queued')]])
+        self.assertEqual(error, "Timed out waiting for required jobs: ['CI proof'] (CI proof: queued)")
+
+    def test_a_proof_that_starts_within_the_queue_wait_always_gets_its_full_budget(self):
+        # Required may run 360 minutes. A proof still queued after 70 minutes fails then, with its state named,
+        # instead of starting late and being cut off by Required's own job limit (e.g. started at 85, done at 356).
+        clock = iter([0, 0, 1 * 60, 70 * 60])
+        with patch.object(delivery.time, 'monotonic', side_effect=lambda: next(clock)):
+            error, github, _ = self.run_required(proof_required=True, snapshots=[
+                [self.proof_row('queued')], [self.proof_row('queued')]])
+        self.assertEqual(error, "Timed out waiting for required jobs: ['CI proof'] (CI proof: queued)")
+        self.assertEqual(github.call_count, 2)
+        # Seen running at the first poll past the queue wait: it keeps all 275 minutes, and Required still ends
+        # before 360 minutes.
+        clock = iter([0, 0, 69 * 60, 70.5 * 60, 350 * 60])
+        with patch.object(delivery.time, 'monotonic', side_effect=lambda: next(clock)):
+            error, github, _ = self.run_required(proof_required=True, snapshots=[
+                [self.proof_row('queued')], [self.proof_row('in_progress')],
+                [self.proof_row('in_progress')], [self.proof_row('completed')]])
+        self.assertIsNone(error)
+        self.assertEqual(github.call_count, 4)
+
+    def test_api_retries_honour_the_active_deadline_and_report_the_last_error(self):
+        # A proof first seen running at minute 1 has its deadline at minute 281, also when the poll there fails.
+        bad_gateway = subprocess.CalledProcessError(1, ['gh', 'api'], b'gh: Server Error (HTTP 502)')
+        clock = iter([0, 0, 1 * 60, 281 * 60])
+        with patch.object(delivery.time, 'monotonic', side_effect=lambda: next(clock)):
+            error, github, _ = self.run_required(proof_required=True, snapshots=[
+                [self.proof_row('in_progress')], bad_gateway])
+        self.assertEqual(error, f'CI proof exceeded its 275-minute budget; last API error: {bad_gateway}')
+        self.assertEqual(github.call_count, 2)
+        # A queued proof: failed polls end at the queue wait, with the last known state and API error.
+        clock = iter([0, 0, 1 * 60, 70 * 60])
+        with patch.object(delivery.time, 'monotonic', side_effect=lambda: next(clock)):
+            error, _, _ = self.run_required(proof_required=True, snapshots=[
+                [self.proof_row('queued')], bad_gateway])
+        self.assertEqual(error, "Timed out waiting for required jobs: ['CI proof'] (CI proof: queued); "
+                                f'last API error: {bad_gateway}')
 
 
 class EvidenceTest(unittest.TestCase):

@@ -3,6 +3,7 @@ cases = [
   "the batches run when every deploy step was skipped, and when the Project has none",
   "a failed deploy step, fetch or skip list runs no batch; the run folder goes and the report runs",
   "a workspace at another commit runs no batch",
+  "a failed required deploy step writes its command's stderr tail and keeps its exit code; a passed one prints nothing",
 ]
 file = "swamp/tests/proof_run_copy_workflow_test.ts"
 cost = 1

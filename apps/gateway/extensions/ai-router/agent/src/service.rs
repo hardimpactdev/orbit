@@ -159,6 +159,7 @@ fn authorized(headers: &HeaderMap, token: &str) -> bool {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.strip_prefix("Bearer ") == Some(token))
 }
+#[expect(clippy::result_large_err, reason = "the handlers return the rejection Response as it is")]
 async fn read(app: &App, headers: &HeaderMap) -> Result<Value, Response> {
     if !authorized(headers, &app.read_token) {
         return Err(response(401, json!({"error": "unauthorized"})));

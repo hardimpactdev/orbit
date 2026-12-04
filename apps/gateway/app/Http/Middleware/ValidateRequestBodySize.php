@@ -7,12 +7,15 @@ namespace App\Http\Middleware;
 use App\Domain\Gateway\ExactRequestBody;
 use Closure;
 use Illuminate\Container\Attributes\Tag;
-use Illuminate\Http\Middleware\ValidatePostSize;
 use Illuminate\Http\Request;
 use Symfony\Component\HttpFoundation\Response;
 
-/** MCP envelopes and contributed exact bodies ({@see ExactRequestBody}) enforce their own bounded limits after authorization. */
-final class ValidateRequestBodySize extends ValidatePostSize
+/**
+ * Streams an unknown-length body through Caddy's cap. {@see RefuseOversizedRequestBody} refuses oversized requests
+ * earlier. MCP envelopes and contributed exact bodies ({@see ExactRequestBody}) enforce their own bounded limits after
+ * authorization.
+ */
+final class ValidateRequestBodySize
 {
     /** The MCP envelopes, which the MCP server bounds after active-peer authorization. */
     private const array MCP_PATHS = ['mcp', 'mcp/search'];
@@ -25,17 +28,42 @@ final class ValidateRequestBodySize extends ValidatePostSize
     ) {}
 
     /** @param Closure(Request): Response $next */
-    public function handle($request, Closure $next): Response
+    public function handle(Request $request, Closure $next): Response
     {
-        if (self::keepsExactBody($request)) {
-            return $next($request);
-        }
-        $response = parent::handle($request, $next);
-        if (! $response instanceof Response) {
-            throw new \LogicException('HTTP middleware must return a response.');
+        if ($request->server->has('ORBIT_STREAMED_JSON_TYPE') && $request->server->get('CONTENT_LENGTH') === '') {
+            $this->readStreamedBody($request);
         }
 
-        return $response;
+        return $next($request);
+    }
+
+    private function readStreamedBody(Request $request): void
+    {
+        // php://input can be reopened. Read in blocks so the web limit also
+        // applies to methods and content types whose bodies PHP ignores.
+        $stream = $request->getContent(true);
+        while (! feof($stream)) {
+            if (fread($stream, 8192) === false) {
+                throw new \RuntimeException('Could not read the request body.');
+            }
+        }
+        fclose($stream);
+
+        $type = $request->server->get('ORBIT_STREAMED_JSON_TYPE');
+        if (is_string($type) && $type !== '') {
+            $request->headers->set('Content-Type', $type);
+            $request->server->set('CONTENT_TYPE', $type);
+            $request->request->replace($request->json()->all());
+            $request->setJson($request->request);
+            $request->setMethod($request->getRealMethod());
+        }
+    }
+
+    public static function exceedsLimit(mixed $length): bool
+    {
+        $limit = ini_parse_quantity((string) ini_get('post_max_size'));
+
+        return $limit > 0 && is_numeric($length) && $length > $limit;
     }
 
     /**

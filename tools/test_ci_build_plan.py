@@ -288,7 +288,8 @@ class BuildPlanTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual({'agent'}, self.selected([path]))
         for path in ('apps/gateway/extensions/documents/agent/src/lib.rs',
-                     'apps/gateway/extensions/ai-router/agent/Cargo.toml'):
+                     'apps/gateway/extensions/ai-router/agent/Cargo.toml',
+                     'apps/gateway/extensions/ai-router/agent/src/collector.rs'):
             self.assertIn('agent', self.selected([path]))
         for path in ('apps/web/src/main.ts', 'apps/agent/AGENTS.md'):
             self.assertNotIn('agent', self.selected([path]), path)
@@ -670,12 +671,14 @@ class RegistryFastSelectionTest(unittest.TestCase):
         edit = lambda text: text.replace('start: "False"', 'start: False').replace('timeout: 1500', 'timeout: 1600')
         self.assertEqual(self.real_start_edit(edit, quoted), (True, {'process:start': self.ALL_START}))
 
-    def mid_pr_rule_edit(self, before, after, revert=False):
-        """Commit 1 changes mapped code; commit 2 changes only selection.txt; a target sync merges in between."""
+    def mid_pr_rule_edit(self, before, after, revert=False, command='demo:run', head_command=None):
+        """A target sync separates the code change from the final rule and declaration."""
         fixture = json.loads((Path(loader.path).resolve().parents[1] / 'tools/fixtures/proof-case-selection.json').read_text())['tests'][0]
         proof = self.root / 'swamp/proof'
-        (proof / 'demo').mkdir(parents=True)
-        (proof / 'demo/run.cases.yaml').write_text(fixture['after'])
+        family, name = command.split(':', 1)
+        (proof / family).mkdir(parents=True)
+        cases = proof / family / f"{name.replace(':', '-')}.cases.yaml"
+        cases.write_text(fixture['after'].replace('demo:run', command))
         (proof / 'batches.yaml').write_text(fixture['after_batches'])
         rules = proof / 'selection.txt'
         rules.write_text(before)
@@ -693,18 +696,53 @@ class RegistryFastSelectionTest(unittest.TestCase):
         self.git('checkout', '-q', 'topic')
         self.git('merge', '-q', '--no-edit', 'target')
         rules.write_text(after)
+        if head_command is not None:
+            cases.write_text(fixture['after'].replace('demo:run', head_command))
         self.commit(self.initial)
         if revert:
             code.unlink()
             self.commit(self.initial)
         args = ['python3', loader.path, '--base', target, '--head', 'HEAD', '--proof-cases']
-        return json.loads(subprocess.check_output(args, cwd=self.root, text=True, timeout=60))
+        return json.loads(subprocess.run(args, cwd=self.root, capture_output=True, text=True, check=True, timeout=60).stdout)
 
     def test_proof_keeps_an_earlier_mapping_that_a_later_commit_changes_to_skip(self):
         result = self.mid_pr_rule_edit('** skip\napps/gateway/demo/** demo:run\n', '** skip\n')
         self.assertTrue(result['proof_run'])
         self.assertEqual([(entry['command'], entry['only']) for entry in result['proof_cases']],
                          [('demo:run', ['a', 'b', 'c', 'v[x]', 'v[y]'])])
+
+    def test_proof_ignores_a_historical_command_corrected_at_head(self):
+        result = self.mid_pr_rule_edit('** skip\napps/gateway/demo/** gateway:release-deploy\n',
+                                       '** skip\napps/gateway/demo/** gateway:release:deploy\n',
+                                       command='gateway:release:deploy')
+        self.assertTrue(result['proof_run'])
+        self.assertEqual([(entry['command'], entry['only']) for entry in result['proof_cases']],
+                         [('gateway:release:deploy', ['a', 'b', 'c', 'v[x]', 'v[y]'])])
+
+    def test_valid_historical_mapping_proves_the_renamed_command_after_skip(self):
+        result = self.mid_pr_rule_edit('** skip\napps/gateway/demo/** gateway:release-deploy\n', '** skip\n',
+                                       command='gateway:release-deploy', head_command='gateway:release:deploy')
+        self.assertEqual([(entry['command'], entry['only']) for entry in result['proof_cases']],
+                         [('gateway:release:deploy', ['a', 'b', 'c', 'v[x]', 'v[y]'])])
+
+    def assert_invalid_history(self, head_rules, head_command=None):
+        with self.assertRaises(subprocess.CalledProcessError) as failure:
+            self.mid_pr_rule_edit('** skip\napps/gateway/demo/** gateway:release-deploy\n', head_rules,
+                                  command='gateway:release:deploy', head_command=head_command)
+        self.assertIn('proof.selection_invalid', failure.exception.stderr)
+        self.assertIn('gateway:release-deploy', failure.exception.stderr)
+
+    def test_renaming_the_declaration_to_an_invalid_historical_name_does_not_validate_it(self):
+        self.assert_invalid_history('** skip\n', head_command='gateway:release-deploy')
+
+    def test_invalid_historical_mapping_without_a_correction_fails(self):
+        self.assert_invalid_history('** skip\n')
+
+    def test_correcting_another_changed_path_does_not_excuse_an_invalid_historical_mapping(self):
+        self.assert_invalid_history('** skip\nswamp/proof/selection.txt gateway:release:deploy\n')
+
+    def test_mapping_the_path_to_a_different_cases_file_does_not_correct_history(self):
+        self.assert_invalid_history('** skip\napps/gateway/demo/** gateway:other\n', head_command='gateway:other')
 
     def test_proof_adds_a_mapping_that_a_later_commit_gives_earlier_code(self):
         result = self.mid_pr_rule_edit('** skip\n', '** skip\napps/gateway/demo/** demo:run\n')
@@ -715,6 +753,84 @@ class RegistryFastSelectionTest(unittest.TestCase):
     def test_proof_drops_an_earlier_mapping_for_code_the_head_no_longer_changes(self):
         result = self.mid_pr_rule_edit('** skip\napps/gateway/demo/** demo:run\n', '** skip\n', revert=True)
         self.assertFalse(result['proof_run'])
+
+    def proof_commits(self, *commits, cases=None):
+        """A target with `** skip`, then one commit per (selection list, {path: text}). Returns the target, each commit and the fixture."""
+        fixture = json.loads((Path(loader.path).resolve().parents[1] / 'tools/fixtures/proof-case-selection.json').read_text())['tests'][0]
+        proof = self.root / 'swamp/proof'
+        proof.mkdir(parents=True, exist_ok=True)
+        (proof / 'batches.yaml').write_text(fixture['after_batches'])
+        for file, command in (cases or {}).items():
+            (self.root / file).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / file).write_text(fixture['after'].replace('demo:run', command))
+        (proof / 'selection.txt').write_text('** skip\n')
+        target, shas = self.commit(self.initial), []
+        for rules, files in commits:
+            (proof / 'selection.txt').write_text(rules)
+            for path, text in files.items():
+                path = self.root / path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+            shas.append(self.commit(self.initial))
+        return target, shas, fixture
+
+    def plan_process(self, base):
+        args = ['python3', loader.path, '--base', base, '--head', 'HEAD', '--proof-cases']
+        return subprocess.run(args, cwd=self.root, text=True, capture_output=True, timeout=60)
+
+    def drop_object(self, spec):
+        """Make one blob unreadable, as a damaged or partial clone would."""
+        sha = self.git('rev-parse', spec)
+        (self.root / '.git/objects' / sha[:2] / sha[2:]).unlink()
+
+    def selected_commands(self, process):
+        self.assertEqual(process.returncode, 0, process.stderr)
+        return {entry['command'] for entry in json.loads(process.stdout)['proof_cases'] if entry['only'] is None or entry['only']}
+
+    def test_proof_fails_closed_when_an_earlier_selection_list_is_unreadable(self):
+        target, shas, _ = self.proof_commits(
+            ('** skip\napps/gateway/** demo:run\n', {'apps/gateway/demo/run.py': 'pass\n'}),
+            ('** skip\n', {}), cases={'swamp/proof/demo/run.cases.yaml': 'demo:run'})
+        self.assertEqual(self.selected_commands(self.plan_process(target)), {'demo:run'})
+        self.drop_object(f'{shas[0]}:swamp/proof/selection.txt')
+        process = self.plan_process(target)
+        self.assertNotEqual(process.returncode, 0, process.stdout)
+        self.assertIn(f'cannot read swamp/proof/selection.txt at {shas[0]}', process.stderr)
+
+    def test_proof_fails_closed_when_an_earlier_cases_file_is_unreadable(self):
+        deploy = 'swamp/proof/gateway/release-deploy.cases.yaml'
+        fixture = json.loads((Path(loader.path).resolve().parents[1] / 'tools/fixtures/proof-case-selection.json').read_text())['tests'][0]
+        spec = lambda command, tag: fixture['after'].replace('demo:run', command) + f'# {tag}\n'
+        # Base, the earlier commit and the head each hold their own blob, so only the earlier commit's read can fail.
+        target, shas, _ = self.proof_commits(
+            ('** skip\napps/gateway/** gateway:release-deploy\n',
+             {'apps/gateway/release/deploy0.py': 'pass\n', deploy: spec('gateway:release-deploy', 'earlier')}),
+            ('** skip\napps/gateway/** gateway:release:deploy\n', {deploy: spec('gateway:release:deploy', 'head')}),
+            cases={deploy: 'gateway:release:deploy'})
+        blobs = {self.git('rev-parse', f'{rev}:{deploy}') for rev in (target, shas[0], shas[1])}
+        self.assertEqual(len(blobs), 3)
+        self.assertEqual(self.selected_commands(self.plan_process(target)), {'gateway:release:deploy'})
+        self.drop_object(f'{shas[0]}:{deploy}')
+        process = self.plan_process(target)
+        self.assertNotEqual(process.returncode, 0, process.stdout)
+        self.assertIn(f'cannot read {deploy} at {shas[0]}', process.stderr)
+
+    def test_proof_fails_closed_when_an_earlier_selection_list_is_a_symlink(self):
+        proof = self.root / 'swamp/proof'
+        target, shas, _ = self.proof_commits(cases={'swamp/proof/demo/run.cases.yaml': 'demo:run'})
+        (proof / 'rules.txt').write_text('** skip\napps/gateway/** demo:run\n')
+        (proof / 'selection.txt').unlink()
+        (proof / 'selection.txt').symlink_to('rules.txt')
+        (self.root / 'apps/gateway/demo').mkdir(parents=True, exist_ok=True)
+        (self.root / 'apps/gateway/demo/run.py').write_text('pass\n')
+        earlier = self.commit(self.initial)
+        (proof / 'selection.txt').unlink()
+        (proof / 'selection.txt').write_text('** skip\napps/gateway/** demo:run\n')
+        self.commit(self.initial)
+        process = self.plan_process(target)
+        self.assertNotEqual(process.returncode, 0, process.stdout)
+        self.assertIn(f'cannot read swamp/proof/selection.txt at {earlier}', process.stderr)
+        self.assertIn('not a regular file', process.stderr)
 
     def test_proof_planner_rejects_an_unmapped_path_even_after_300_mapped_files(self):
         rules = self.root / plan.SELECTION

@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use App\Http\Middleware\ValidateRequestBodySize;
 use Illuminate\Foundation\Application;
 use Illuminate\Http\Request;
 
@@ -19,4 +20,11 @@ require __DIR__.'/../vendor/autoload.php';
 /** @var Application $app */
 $app = require_once __DIR__.'/../bootstrap/app.php';
 
-$app->handleRequest(Request::capture());
+// A web-layer refusal keeps only the metadata needed to match and audit the command.
+if (($_SERVER['ORBIT_BODY_TOO_LARGE'] ?? null) === '1' || ValidateRequestBodySize::exceedsLimit($_SERVER['CONTENT_LENGTH'] ?? null)) {
+    $request = new Request(server: [...$_SERVER, 'ORBIT_BODY_TOO_LARGE' => '1'], content: '');
+} else {
+    $request = Request::capture();
+}
+
+$app->handleRequest($request);
