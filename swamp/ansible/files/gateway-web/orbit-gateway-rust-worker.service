@@ -1,8 +1,7 @@
 [Unit]
 Description=Orbit Gateway Rust engine worker
 After=network-online.target
-Wants=network-online.target
-Upholds=orbit-gateway-rust.service
+Wants=network-online.target orbit-gateway-rust.service
 
 [Service]
 Type=notify
