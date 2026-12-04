@@ -8,6 +8,7 @@ use App\Actions\Operations\StartOperationAction;
 use App\Actions\Tasks\CreateTaskGroupAction;
 use App\Data\Tasks\CreateTaskGroupData;
 use App\Domain\GitHub\GitHubApiException;
+use App\Domain\GitHub\GitHubComparisonStatus;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationKinds;
@@ -104,9 +105,7 @@ final readonly class ProofRunIntent
                 $this->assertExecutionEnabled();
             } else {
                 $this->trust->assert($commit);
-                $selection = isset($input['base'])
-                    ? $this->selectRange(ValidatedData::string($input['base']), $commit)
-                    : $this->select($commit, ($input['all'] ?? false) === true);
+                $selection = $this->select($commit, ($input['all'] ?? false) === true, isset($input['base']) ? ValidatedData::string($input['base']) : null);
                 $uncovered = $selection->uncovered;
                 $intent = [...$input, 'everything_because' => $selection->everythingBecause, 'cases' => $selection->cases, 'selected_commands' => array_values(array_unique(array_column($selection->cases, 'command'))), 'uncovered' => $selection->uncovered];
                 // A proof that was cancelled or ended as lost while the job read GitHub stays as it is.
@@ -404,94 +403,19 @@ final readonly class ProofRunIntent
             ProofWarmPool::Deliverables, mode: TaskMode::Manual));
     }
 
-    /**
-     * @param  array{command:string,file:string,only?:list<string>,reasons?:array<string,string>}  $earlier
-     * @param  array{command:string,file:string,only?:list<string>,reasons?:array<string,string>}  $later
-     * @return array{command:string,file:string,only?:list<string>,reasons?:array<string,string>}
-     */
-    private static function unionCase(array $earlier, array $later): array
-    {
-        if (! isset($earlier['only']) || ! isset($later['only'])) {
-            return ['command' => $later['command'], 'file' => $later['file'], 'reasons' => ['*' => 'selected by an intervening commit']];
-        }
-
-        return ['command' => $later['command'], 'file' => $later['file'],
-            'only' => array_values(array_unique([...$earlier['only'], ...$later['only']])),
-            'reasons' => [...($earlier['reasons'] ?? []), ...($later['reasons'] ?? [])]];
-    }
-
-    private function selectRange(string $base, string $commit): ProofSelectionResult
+    private function select(string $commit, bool $all, ?string $base): ProofSelectionResult
     {
         try {
-            $history = $this->source->history($base, $commit)
-                ?? throw new ResourceOperationException('proof.base_not_ancestor', 'The proof base must be an ancestor of the tested commit.', 409);
-            // The head's rules also select over the whole range, so a later rule change covers an earlier commit's paths.
-            $range = $this->source->range($base, $commit);
-            if ($range === null || $range->changes->mergeBase !== $base) {
-                throw GitHubApiException::unavailable();
-            }
-            $selections = [];
-            foreach ($history as $sha => $changes) {
-                $selections[] = $this->select($sha, false, $changes);
-            }
-            $selections[] = $this->select($commit, false, $range->changes);
-            $wanted = [];
-            $mapped = [];
-            $uncovered = [];
-            $everything = null;
-            foreach ($selections as $selection) {
-                $everything ??= $selection->everythingBecause;
-                foreach ($selection->uncovered as $row) {
-                    $uncovered[$row['path'].':'.$row['reason']] = $row;
+            if ($base === null) {
+                $changes = $this->source->changes($commit);
+            } else {
+                $range = $this->source->range($base, $commit);
+                if ($range === null || ! in_array($range->status, [GitHubComparisonStatus::Ahead, GitHubComparisonStatus::Identical], true)
+                    || $range->changes->mergeBase !== $base) {
+                    throw new ResourceOperationException('proof.base_not_ancestor', 'The proof base must be an ancestor of the tested commit.', 409);
                 }
-                foreach ($selection->cases as $case) {
-                    $file = $case['file'];
-                    $wanted[$file] = isset($wanted[$file]) ? self::unionCase($wanted[$file], $case) : $case;
-                    if (in_array($file, $selection->mapped, true)) {
-                        $mapped[$file] = $case['command'];
-                    }
-                }
+                $changes = $range->changes;
             }
-            $current = ProofSelection::casesFiles($this->source->proofPaths($commit));
-            $selected = [];
-            foreach ($wanted as $file => $case) {
-                if (! in_array($file, $current, true)) {
-                    $uncovered[$file] = ['path' => $file, 'reason' => 'gone at tested SHA'];
-
-                    continue;
-                }
-                $spec = $this->plan->definition($commit, $file);
-                // A command the selection list names stays, so the batch plan refuses a cases file that declares another one.
-                $case['command'] = $mapped[$file] ?? ProofSelection::declaredCommand($spec);
-                $ids = array_keys(ProofBatchPlan::population($spec));
-                if (isset($case['only'])) {
-                    foreach (array_diff($case['only'], $ids) as $gone) {
-                        $uncovered[$file.'#'.$gone] = ['path' => $file.'#'.$gone, 'reason' => 'gone at tested SHA'];
-                    }
-                    $case['only'] = array_values(array_intersect($ids, $case['only']));
-                    $case['reasons'] = array_intersect_key($case['reasons'] ?? [], array_flip($case['only']));
-                    if ($case['only'] === []) {
-                        continue;
-                    }
-                } elseif ($ids === []) {
-                    // The file is there but holds no case yet at the tested commit.
-                    $uncovered[$file] = ['path' => $file, 'reason' => ProofSelection::NoCaseYet];
-
-                    continue;
-                }
-                $selected[] = $case;
-            }
-
-            return new ProofSelectionResult($selected, array_values($uncovered), $everything, $base);
-        } catch (GitHubApiException $exception) {
-            throw ProofGitHubRefusal::from($exception, 'the cases cannot be selected');
-        }
-    }
-
-    private function select(string $commit, bool $all, ?ProofChangedFiles $changes = null): ProofSelectionResult
-    {
-        try {
-            $changes ??= $this->source->changes($commit);
             $list = $this->source->file($commit, ProofSelectionList::Path);
             $casesFiles = ProofSelection::casesFiles($this->source->proofPaths($commit));
             $selection = ProofSelection::select($list, $changes, $all, $casesFiles, fn (string $file): array => $this->plan->definition($commit, $file));
@@ -517,7 +441,7 @@ final readonly class ProofRunIntent
                 }
             }
 
-            return new ProofSelectionResult($selected, $selection->uncovered, $selection->everythingBecause, $selection->mergeBase, $selection->mapped);
+            return new ProofSelectionResult($selected, $selection->uncovered, $selection->everythingBecause, $selection->mergeBase);
         } catch (GitHubApiException $exception) {
             throw ProofGitHubRefusal::from($exception, 'the cases cannot be selected');
         }

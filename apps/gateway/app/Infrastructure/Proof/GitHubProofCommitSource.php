@@ -113,31 +113,8 @@ final class GitHubProofCommitSource implements ProofCommitSource
     public function changes(string $sha): ProofChangedFiles
     {
         $response = $this->get($this->contentsToken(), 'comparison', $this->path('/compare/'.rawurlencode($this->settings->baseBranch()).'...'.$sha), ['per_page' => 1]);
-        $mergeBase = $response->json('merge_base_commit.sha');
-        $rows = $response->json('files') ?? [];
-        if (! is_string($mergeBase) || preg_match('/\A[0-9a-f]{40}\z/D', $mergeBase) !== 1 || ! is_array($rows) || ! array_is_list($rows) || count($rows) > self::COMPARE_FILES) {
-            throw GitHubApiException::unavailable();
-        }
 
-        // GitHub lists no more than 300 files of a comparison and gives no total, so a full list may be cut.
-        return new ProofChangedFiles($mergeBase, $this->changedFiles($rows), count($rows) < self::COMPARE_FILES);
-    }
-
-    /**
-     * @param  array<int, mixed>  $rows  the `files` of a comparison
-     * @return list<ProofChangedFile>
-     */
-    private function changedFiles(array $rows): array
-    {
-        $files = [];
-        foreach ($rows as $row) {
-            if (! is_array($row) || ! is_string($row['filename'] ?? null) || ! is_string($row['status'] ?? null)) {
-                throw GitHubApiException::unavailable();
-            }
-            $files[] = new ProofChangedFile($row['filename'], $row['status'], is_string($row['previous_filename'] ?? null) ? $row['previous_filename'] : null);
-        }
-
-        return $files;
+        return $this->comparisonFiles($response);
     }
 
     public function range(string $from, string $to): ?ProofCommitRange
@@ -146,68 +123,29 @@ final class GitHubProofCommitSource implements ProofCommitSource
         if ($response->status() !== 200) {
             return null;
         }
-        $status = GitHubComparisonStatus::tryFrom(is_string($response->json('status')) ? $response->json('status') : '');
-        $mergeBase = $response->json('merge_base_commit.sha');
-        $rows = $response->json('files') ?? [];
-        if ($status === null || ! is_string($mergeBase) || ! is_array($rows) || ! array_is_list($rows) || count($rows) > self::COMPARE_FILES) {
-            throw GitHubApiException::unavailable();
-        }
+        $status = GitHubComparisonStatus::tryFrom(is_string($response->json('status')) ? $response->json('status') : '')
+            ?? throw GitHubApiException::unavailable();
 
-        return new ProofCommitRange($status, new ProofChangedFiles($mergeBase, $this->changedFiles($rows), count($rows) < self::COMPARE_FILES));
+        return new ProofCommitRange($status, $this->comparisonFiles($response));
     }
 
-    public function history(string $base, string $head): ?array
+    private function comparisonFiles(Response $response): ProofChangedFiles
     {
-        $parents = [];
-        $total = null;
-        for ($page = 1; ; $page++) {
-            $response = $this->get($this->contentsToken(), 'comparison', $this->path('/compare/'.$base.'...'.$head), ['per_page' => self::PAGE_SIZE, 'page' => $page], [404, 422]);
-            if ($response->status() !== 200) {
-                return null;
-            }
-            $status = $response->json('status');
-            if (! in_array($status, ['ahead', 'identical', 'behind', 'diverged'], true)) {
-                throw GitHubApiException::unavailable();
-            }
-            if (! in_array($status, ['ahead', 'identical'], true) || $response->json('merge_base_commit.sha') !== $base) {
-                return null;
-            }
-            $count = $response->json('total_commits');
-            $rows = $response->json('commits');
-            if (! is_int($count) || $count < 0 || ($total !== null && $total !== $count) || ! is_array($rows) || ! array_is_list($rows)
-                || count($rows) !== min(self::PAGE_SIZE, $count - count($parents))) {
-                throw GitHubApiException::unavailable();
-            }
-            $total = $count;
-            foreach ($rows as $row) {
-                $sha = is_array($row) ? ($row['sha'] ?? null) : null;
-                $rowParents = is_array($row) ? ($row['parents'] ?? null) : null;
-                $firstParent = is_array($rowParents) ? ($rowParents[0] ?? null) : null;
-                $parent = is_array($firstParent) ? ($firstParent['sha'] ?? null) : null;
-                if (! is_string($sha) || preg_match('/\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z/D', $sha) !== 1
-                    || ! is_string($parent) || preg_match('/\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z/D', $parent) !== 1
-                    || $sha === $base || isset($parents[$sha])) {
-                    throw GitHubApiException::unavailable();
-                }
-                $parents[$sha] = $parent;
-            }
-            if (count($parents) === $total) {
-                break;
-            }
-        }
-        if (($base === $head && $parents !== []) || ($base !== $head && ! isset($parents[$head]))) {
+        $mergeBase = $response->json('merge_base_commit.sha');
+        $rows = $response->json('files');
+        if (! is_string($mergeBase) || preg_match('/\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z/D', $mergeBase) !== 1 || ! is_array($rows) || ! array_is_list($rows) || count($rows) > self::COMPARE_FILES) {
             throw GitHubApiException::unavailable();
         }
-        $history = [];
-        foreach ($parents as $sha => $parent) {
-            $range = $this->range($parent, $sha);
-            if ($range === null || $range->changes->mergeBase !== $parent) {
+        $files = [];
+        foreach ($rows as $row) {
+            if (! is_array($row) || ! is_string($row['filename'] ?? null) || ! is_string($row['status'] ?? null)) {
                 throw GitHubApiException::unavailable();
             }
-            $history[$sha] = $range->changes;
+            $files[] = new ProofChangedFile($row['filename'], $row['status'], is_string($row['previous_filename'] ?? null) ? $row['previous_filename'] : null);
         }
 
-        return $history;
+        // GitHub gives no file total. A full first page may be truncated.
+        return new ProofChangedFiles($mergeBase, $files, count($files) < self::COMPARE_FILES);
     }
 
     public function file(string $sha, string $path): ?string

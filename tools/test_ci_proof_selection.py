@@ -41,6 +41,21 @@ class ProofCaseSelectionTest(unittest.TestCase):
         self.assertEqual(plan.proof_cases(['docs/a.md'], selection, read, [file]), [])
         self.assertEqual(plan.proof_cases(['apps/demo/run.php', file], selection, read, [file])[0]['only'], ['a', 'b', 'c', 'v[x]', 'v[y]'])
 
+    def test_capped_comparison_keeps_mapped_commands_and_leaves_empty_files_unselected(self):
+        file = 'swamp/proof/demo/run.cases.yaml'
+        empty = 'swamp/proof/demo/other.cases.yaml'
+        fixture = json.loads((ROOT / 'tools/fixtures/proof-case-selection.json').read_text())['tests'][0]
+        documents = {file: fixture['after'], empty: 'command: demo:other\ncases: []\n',
+                     'swamp/proof/batches.yaml': fixture['after_batches']}
+        def read(ref, path):
+            return documents[path]
+        args = (['apps/demo/run.py'], 'apps/demo/** demo:run', read, [file, empty])
+        selected = plan.proof_cases(*args, capped=True)
+        self.assertEqual({entry['command'] for entry in selected if entry['only'] is None or entry['only']}, {'demo:run'})
+        documents[file] = documents[file].replace('command: demo:run', 'command: demo:deny')
+        with self.assertRaisesRegex(ValueError, 'proof.selection_invalid.*demo:run'):
+            plan.proof_cases(*args, capped=True)
+
     def test_tooling_changes_widen_selected_commands_but_select_nothing_alone(self):
         fixture = json.loads((ROOT / 'tools/fixtures/proof-case-selection.json').read_text())['tests'][0]
         file = 'swamp/proof/demo/run.cases.yaml'

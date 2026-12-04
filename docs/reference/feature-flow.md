@@ -28,7 +28,6 @@ The job selects and runs cases against the PR head without checking out the PR c
 - `proof-run` runs `orbit proof:run HEAD --base BASE` with a run/attempt idempotency key.
 - `BASE` is the merge base of the PR’s base and head, as `bin/ci-build-plan` computes it.
 - Orbit applies the head’s selection list to the full diff from that merge base.
-- Orbit also adds each commit’s own selection to the result.
 - The workflow timeout is `275` minutes (`WAIT=270m` in `bin/ci-proof-run`: admission wait plus execution budget). A new push or cancelled job cancels the active proof run.
 - The job summary lists cases, uncovered paths, and a private receipt link without command output or hostnames.
 - A run with uncovered paths and no cases passes and states that clearly; a capacity failure or any failed/unrun selected case fails the job.
@@ -77,7 +76,8 @@ Matching rules:
 - Last matching line wins; documentation globs (`**/*.md`, `**/*.mdx`, `**/*.mmd`) stay at the bottom.
 - Unmapped paths fail with `proof.path_unmapped`; malformed lines fail with `proof.selection_invalid`.
 - Renames and deletes match both old and new paths; editing `selection.txt` alone selects nothing.
-- An incomplete GitHub file list, a missing selection list, or `--all` selects every case. Each cases file supplies its command name in `command`.
+- A comparison with 300 or more changed files, a missing selection list, or `--all` selects every cases file.
+- Each file supplies its `command`. An explicit mapping to a different command fails with `proof.selection_invalid`.
 
 ### Case-level narrowing
 

@@ -74,42 +74,44 @@ final readonly class ProofSelection
         }
 
         $cases = [];
-        $discovered = $casesFiles;
-        if ($everything === null) {
-            ksort($commands);
-            foreach ($commands as $command => $path) {
-                $file = self::fileOf($command);
-                if (in_array($file, $casesFiles, true)) {
-                    $cases[] = ['command' => $command, 'file' => $file];
-                } else {
-                    $uncovered[] = ['path' => $path, 'reason' => 'no cases file for '.$command];
-                }
+        ksort($commands);
+        foreach ($commands as $command => $path) {
+            $file = self::fileOf($command);
+            if (in_array($file, $casesFiles, true)) {
+                $cases[] = ['command' => $command, 'file' => $file];
+            } else {
+                $uncovered[] = ['path' => $path, 'reason' => 'no cases file for '.$command];
             }
-            $discovered = in_array(self::BatchesFile, $paths, true) ? array_diff($casesFiles, array_column($cases, 'file')) : [];
         }
-        foreach ($discovered as $file) {
-            $cases[] = ['file' => $file];
+        if ($everything !== null || in_array(self::BatchesFile, $paths, true)) {
+            foreach (array_diff($casesFiles, array_column($cases, 'file')) as $file) {
+                $cases[] = ['file' => $file];
+            }
         }
         $selected = [];
         foreach ($cases as $case) {
             $spec = $readSpec($case['file']);
+            $command = self::declaredCommand($spec, $case['command'] ?? null);
             if (($spec['cases'] ?? null) === []) {
                 $uncovered[] = ['path' => $case['file'], 'reason' => self::NoCaseYet];
 
                 continue;
             }
-            $selected[] = ['command' => $case['command'] ?? self::declaredCommand($spec), 'file' => $case['file']];
+            $selected[] = ['command' => $command, 'file' => $case['file']];
         }
 
-        $mapped = array_column(array_filter($cases, static fn (array $case): bool => isset($case['command'])), 'file');
-
-        return new ProofSelectionResult($selected, $uncovered, $everything, $changes->mergeBase, $mapped);
+        return new ProofSelectionResult($selected, $uncovered, $everything, $changes->mergeBase);
     }
 
     /** @param  array<string,mixed>  $spec */
-    public static function declaredCommand(array $spec): string
+    public static function declaredCommand(array $spec, ?string $expected): string
     {
-        return is_string($spec['command'] ?? null) ? $spec['command']
+        $command = $spec['command'] ?? null;
+        if ($expected !== null && $command !== $expected) {
+            throw new ResourceOperationException('proof.selection_invalid', 'Selected command '.$expected.' has no valid cases.', 409);
+        }
+
+        return is_string($command) ? $command
             : throw new ResourceOperationException('proof.selection_invalid', 'Selected cases file has no command.', 409);
     }
 

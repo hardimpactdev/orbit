@@ -11,7 +11,6 @@ use App\Domain\GitHub\GitHubReview;
 use App\Domain\GitHub\GitHubReviewState;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationStatus;
-use App\Domain\Proof\ProofBatchPlan;
 use App\Domain\Proof\ProofChangedFile;
 use App\Domain\Proof\ProofChangedFiles;
 use App\Domain\Proof\ProofCommitRange;
@@ -81,8 +80,6 @@ function proofSource(): object
 
         public array $checkedCommits = [];
 
-        public array $pathSets = [];
-
         public function commitExists(string $sha): bool
         {
             $this->reads++;
@@ -131,36 +128,22 @@ function proofSource(): object
 
         public ?array $selection = null;
 
-        public array $selections = [];
-
         public function caseSelection(string $base, string $head): ?array
         {
-            return $this->selections[$head] ?? $this->selection;
+            return $this->selection;
         }
 
         public function proofPaths(string $sha): array
         {
-            return $this->pathSets[$sha] ?? $this->paths;
+            return $this->paths;
         }
 
-        /** @var array<string,ProofCommitRange|null> release commit => how the merge base stands to it; an unknown commit is null */
+        /** @var array<string,ProofCommitRange|null> base SHA => comparison with the tested head */
         public array $ranges = [];
-
-        public ?array $history = null;
-
-        public function history(string $base, string $head): ?array
-        {
-            return $this->history;
-        }
 
         public function range(string $from, string $to): ?ProofCommitRange
         {
-            if (array_key_exists($from, $this->ranges)) {
-                return $this->ranges[$from];
-            }
-
-            // A range proof's net diff: the configured changed files from the base to the head.
-            return $this->history === null ? null : new ProofCommitRange(GitHubComparisonStatus::Ahead, new ProofChangedFiles($from, $this->files, $this->complete));
+            return $to === PROOF_SHA ? ($this->ranges[$from] ?? null) : null;
         }
     };
 }
@@ -468,21 +451,32 @@ describe('proof:run admission', function (): void {
             ->and($proof->input['uncovered'])->toBe([['path' => $import, 'reason' => 'none: no case yet']]);
     });
 
-    it('refuses an explicitly mapped command when its cases file declares a different command', function (bool $range): void {
+    it('refuses an explicitly mapped command when its cases file declares a different command', function (bool $range, bool $capped): void {
         $source = proofSource();
         $workflow = new ProofChangedFile('swamp/workflows/workflow-firewall-direct.yaml', 'modified');
         $source->files = [$workflow];
+        if ($capped) {
+            foreach (range(1, 299) as $i) {
+                $source->files[] = new ProofChangedFile("docs/{$i}.md", 'added');
+            }
+            $source->complete = false;
+        }
         $source->documents[PROOF_SHA.':swamp/proof/firewall/allow.cases.yaml'] = "command: firewall:deny\ncases:\n  - {id: deny, batch: fresh-fleet}\n";
+        $base = str_repeat('a', 40);
+        $source->selection = ['version' => 1, 'base' => $base, 'head' => PROOF_SHA, 'files' => [
+            ['command' => 'firewall:allow', 'file' => 'swamp/proof/firewall/allow.cases.yaml', 'only' => [], 'reasons' => []],
+        ]];
         if ($range) {
-            $source->history = [PROOF_SHA => new ProofChangedFiles(str_repeat('a', 40), [$workflow], true)];
+            $changes = new ProofChangedFiles($base, $source->files, $source->complete);
+            $source->ranges[$base] = new ProofCommitRange(GitHubComparisonStatus::Ahead, $changes);
         }
         proofWorld($source);
 
-        $proof = proofAdmitted(base: $range ? str_repeat('a', 40) : null);
+        $proof = proofAdmitted(base: $range ? $base : null);
 
         expect($proof->error_code)->toBe('proof.selection_invalid')
             ->and(proofFailureDetail($proof))->toBe('Selected command firewall:allow has no valid cases.');
-    })->with(['head' => false, 'range with --base' => true]);
+    })->with(['head' => [false, false], 'range' => [true, false], 'capped head' => [false, true], 'capped range' => [true, true]]);
 
     it('lists a cases file with no case as uncovered, for --all and when its command code changed', function (): void {
         config(['proof.execution' => false]);
@@ -720,97 +714,62 @@ it('admits a waiting proof from its retry job, and no other status', function ()
     expect($waiting->refresh()->input)->toHaveKey('cases')->and($queued->refresh()->input)->not->toHaveKey('cases');
 });
 
-it('unions per-commit selections despite an empty net diff and drops IDs gone at the tested SHA', function (): void {
+it('uses the head mapping for a new top-level path added before its rule', function (): void {
     config(['proof.execution' => false]);
     $source = proofSource();
-    $source->branches = ['main'];
     $base = str_repeat('a', 40);
-    $middle = str_repeat('c', 40);
-    $file = 'swamp/proof/firewall/allow.cases.yaml';
-    $source->history = [$middle => new ProofChangedFiles($base, [new ProofChangedFile($file, 'modified')], true),
-        PROOF_SHA => new ProofChangedFiles($middle, [new ProofChangedFile($file, 'modified')], true)];
-    foreach ([$middle => [$base, ['first', 'removed']], PROOF_SHA => [$middle, ['second[one]']]] as $sha => [$parent, $ids]) {
-        $source->selections[$sha] = ['version' => 1, 'base' => $parent, 'head' => $sha, 'files' => [
-            ['command' => 'firewall:allow', 'file' => $file, 'only' => $ids, 'reasons' => array_fill_keys($ids, 'changed')],
-        ]];
-    }
-    $source->documents[PROOF_SHA.':'.$file] = "command: firewall:allow\ncases:\n  - {id: first, batch: fresh-fleet}\n  - {id: second, batch: fresh-fleet, variants: [{name: one}, {name: two}]}\n";
-    proofWorld($source);
-
-    $proof = proofAdmitted(base: $base);
-
-    expect($proof->input['base'])->toBe($base);
-    expect($source->checkedCommits)->toBe([PROOF_SHA]);
-    expect($proof->input['cases'])->toBe([['command' => 'firewall:allow', 'file' => $file,
-        'only' => ['first', 'second[one]'], 'reasons' => ['first' => 'changed', 'second[one]' => 'changed']]]);
-    expect($proof->input['uncovered'])->toBe([['path' => $file.'#removed', 'reason' => 'gone at tested SHA']]);
-    expect($proof->error_code)->toBe('proof.execution_disabled');
-});
-
-it('uses the historical selection list and current population for a whole-file selection', function (string $state): void {
-    config(['proof.execution' => false]);
-    $source = proofSource();
-    $source->branches = ['main'];
-    $base = str_repeat('a', 40);
-    $middle = str_repeat('c', 40);
-    $file = 'swamp/proof/firewall/allow.cases.yaml';
-    $source->history = [$middle => new ProofChangedFiles($base, [new ProofChangedFile('old/input.py', 'modified')], true), PROOF_SHA => new ProofChangedFiles($middle, [], true)];
-    $source->documents[$middle.':swamp/proof/selection.txt'] = "old/input.py  firewall:allow\n";
-    $source->documents[PROOF_SHA.':'.$file] = $state === 'empty' ? "command: firewall:allow\ncases: []\n" : "command: firewall:allow\ncases:\n  - {id: newly-added, batch: fresh-fleet}\n";
-    if ($state === 'missing') {
-        $source->pathSets[PROOF_SHA] = [];
-    }
-    proofWorld($source);
-
-    $proof = proofAdmitted(base: $base);
-
-    if ($state !== 'current') {
-        expect($proof->result['outcome'])->toBe('nothing_to_prove');
-        // A file that is gone is gone; a file that is there with no case has no case yet.
-        expect($proof->input['uncovered'])->toBe([['path' => $file, 'reason' => $state === 'empty' ? 'none: no case yet' : 'gone at tested SHA']]);
-    } else {
-        expect($proof->input['cases'])->toBe([['command' => 'firewall:allow', 'file' => $file, 'reasons' => ['*' => 'command code changed']]]);
-        expect(app(ProofBatchPlan::class)->read(PROOF_SHA, $proof->input['cases'])[0]['cases'])->toBe(['newly-added']);
-    }
-})->with(['current', 'empty', 'missing']);
-
-it('selects with the head rules over the whole range when a later commit maps an earlier commit path', function (): void {
-    config(['proof.execution' => false]);
-    $source = proofSource();
-    $source->branches = ['main'];
-    $base = str_repeat('a', 40);
-    $middle = str_repeat('c', 40);
-    $code = new ProofChangedFile('apps/cli/app/Commands/Firewall/AllowCommand.php', 'modified');
+    $first = str_repeat('c', 40);
+    $code = new ProofChangedFile('newdir/allow.php', 'added');
     $list = new ProofChangedFile('swamp/proof/selection.txt', 'modified');
-    // Commit 1 changes code that its own rules skip; commit 2 maps that code to firewall:allow.
-    $source->history = [$middle => new ProofChangedFiles($base, [$code], true), PROOF_SHA => new ProofChangedFiles($middle, [$list], true)];
-    $source->files = [$code, $list];
-    $source->documents[$middle.':swamp/proof/selection.txt'] = "apps/**  skip\n";
-    $source->list = "apps/cli/app/Commands/Firewall/**  firewall:allow\nswamp/proof/selection.txt  skip\n";
+    $source->documents[$first.':swamp/proof/selection.txt'] = "swamp/proof/selection.txt  skip\n";
+    $source->list = "newdir/**  firewall:allow\nswamp/proof/selection.txt  skip\n";
+    $source->ranges[$first] = new ProofCommitRange(GitHubComparisonStatus::Ahead, new ProofChangedFiles($first, [$list], true));
+    $source->ranges[$base] = new ProofCommitRange(GitHubComparisonStatus::Ahead, new ProofChangedFiles($base, [$code, $list], true));
     proofWorld($source);
 
     $proof = proofAdmitted(base: $base);
 
-    expect($proof->input['selected_commands'])->toBe(['firewall:allow'])
-        ->and($proof->input['cases'])->toBe([['command' => 'firewall:allow', 'file' => 'swamp/proof/firewall/allow.cases.yaml', 'reasons' => ['*' => 'command code changed']]])
-        ->and($proof->error_code)->toBe('proof.execution_disabled');
+    expect($proof->error_code)->toBe('proof.execution_disabled')
+        ->and($proof->input['selected_commands'])->toBe(['firewall:allow'])
+        ->and($source->checkedCommits)->toBe([PROOF_SHA]);
 });
 
-it('refuses a nonancestor range without admitting copies', function (): void {
+it('selects only the PR diff when the head merges a large target update', function (): void {
+    config(['proof.execution' => false]);
     $source = proofSource();
-    $source->branches = ['main'];
+    $base = str_repeat('a', 40); // The target tip is the merge base after the sync.
+    $first = str_repeat('c', 40); // The PR tip before it merged the target.
+    $workflow = new ProofChangedFile('swamp/workflows/workflow-firewall-direct.yaml', 'modified');
+    $source->paths[] = 'swamp/proof/firewall/deny.cases.yaml';
+    $source->documents[PROOF_SHA.':swamp/proof/firewall/deny.cases.yaml'] = "command: firewall:deny\ncases:\n  - {id: deny, batch: fresh-fleet}\n";
+    $source->ranges[$first] = new ProofCommitRange(GitHubComparisonStatus::Ahead, new ProofChangedFiles($first, [new ProofChangedFile('docs/target.md', 'added')], false));
+    $source->ranges[$base] = new ProofCommitRange(GitHubComparisonStatus::Ahead, new ProofChangedFiles($base, [$workflow], true));
     proofWorld($source);
 
-    $proof = proofAdmitted(base: str_repeat('a', 40));
+    $proof = proofAdmitted(base: $base);
 
-    expect($proof->error_code)->toBe('proof.base_not_ancestor');
-    expect($proof->input['runs'])->toBe([]);
+    expect($proof->input['everything_because'])->toBeNull()
+        ->and($proof->input['selected_commands'])->toBe(['firewall:allow']);
 });
+
+it('refuses a missing or nonancestor base without admitting copies', function (?GitHubComparisonStatus $status): void {
+    $source = proofSource();
+    $base = str_repeat('a', 40);
+    if ($status !== null) {
+        $source->ranges[$base] = new ProofCommitRange($status, new ProofChangedFiles(str_repeat('c', 40), [], true));
+    }
+    proofWorld($source);
+
+    $proof = proofAdmitted(base: $base);
+
+    expect($proof->error_code)->toBe('proof.base_not_ancestor')
+        ->and($proof->input['runs'])->toBe([]);
+})->with([null, GitHubComparisonStatus::Behind, GitHubComparisonStatus::Diverged]);
 
 it('has nothing to prove for equal ancestor and head', function (): void {
     $source = proofSource();
     $source->branches = ['main'];
-    $source->history = [];
+    $source->ranges[PROOF_SHA] = new ProofCommitRange(GitHubComparisonStatus::Identical, new ProofChangedFiles(PROOF_SHA, [], true));
     proofWorld($source);
 
     $proof = proofAdmitted(base: PROOF_SHA);

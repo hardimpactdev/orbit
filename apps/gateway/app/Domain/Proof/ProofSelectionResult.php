@@ -16,9 +16,8 @@ final readonly class ProofSelectionResult
      * @param  list<Uncovered>  $uncovered
      * @param  string|null  $everythingBecause  why every case was selected: all_requested, file_list_incomplete, selection_list_missing or wildcard
      * @param  string  $mergeBase  the merge base of the commit with the default branch, which the proof of a new case needs
-     * @param  list<string>  $mapped  the cases files whose command the selection list names; the file must declare that command
      */
-    public function __construct(public array $cases, public array $uncovered, public ?string $everythingBecause, public string $mergeBase, public array $mapped = []) {}
+    public function __construct(public array $cases, public array $uncovered, public ?string $everythingBecause, public string $mergeBase) {}
 
     public function nothingToProve(): bool
     {
