@@ -167,12 +167,13 @@ final readonly class RecordCommandActivity
         return Activity::query()->create($attributes);
     }
 
-    public function recordOversized(Request $request): void
+    /** Records an active peer's command refused at the body limit, with `http.413` or the access denial it met first. */
+    public function recordOversized(Request $request, string $errorCode = 'http.413'): void
     {
         $startedAt = microtime(true);
         $attributes = $this->attributes($request, oversized: true);
         if ($attributes['caller_node_id'] !== null) {
-            Activity::query()->create([...$attributes, 'status' => 'failed', 'error_code' => 'http.413', 'duration_ms' => $this->duration($startedAt)]);
+            Activity::query()->create([...$attributes, 'status' => 'failed', 'error_code' => $errorCode, 'duration_ms' => $this->duration($startedAt)]);
         }
     }
 

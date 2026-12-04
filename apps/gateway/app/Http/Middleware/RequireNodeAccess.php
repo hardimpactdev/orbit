@@ -30,6 +30,30 @@ final readonly class RequireNodeAccess
      */
     public function handle(Request $request, Closure $next): Response
     {
+        $decision = $this->decide($request, bodyUnread: false);
+
+        return $decision instanceof JsonResponse ? $decision : $next($request);
+    }
+
+    /**
+     * The access decision for a request whose body the Gateway refused unread: true when the caller passes the route's
+     * check, false when the check denies it, and null when the answer needs the body (no serving Node follows from the
+     * path and query, and the caller has no access at all) or the check cannot run.
+     */
+    public function admitsUnreadBody(Request $request): ?bool
+    {
+        $decision = $this->decide($request, bodyUnread: true);
+
+        return match (true) {
+            $decision === true => true,
+            $decision instanceof JsonResponse => $decision->getStatusCode() === 403 ? false : null,
+            default => null,
+        };
+    }
+
+    /** @return true|JsonResponse|null null only when $bodyUnread leaves the decision to the body */
+    private function decide(Request $request, bool $bodyUnread): true|JsonResponse|null
+    {
         $scope = $this->scope($request);
 
         if (! $scope instanceof ServingNode) {
@@ -54,7 +78,7 @@ final readonly class RequireNodeAccess
 
         if ($scope === ServingNode::Collection) {
             if ($this->authorizer->hasAnyAccess($consumer)) {
-                return $next($request);
+                return true;
             }
 
             $request->attributes->set('orbit.error_code', 'node_access.required');
@@ -71,7 +95,8 @@ final readonly class RequireNodeAccess
         }
 
         if ($servingNodes === []) {
-            return $next($request);
+            // Without the body, a Node it would name is unknown: only a caller with some access is admitted.
+            return $bodyUnread && ! $this->authorizer->hasAnyAccess($consumer) ? null : true;
         }
 
         if (
@@ -79,7 +104,7 @@ final readonly class RequireNodeAccess
             && count($servingNodes) === 1
             && $this->sameNode($consumer, $servingNodes[0])
         ) {
-            return $next($request);
+            return true;
         }
 
         if (in_array($scope, [ServingNode::CandidateClone, ServingNode::InstanceTransfer, ServingNode::InstanceCreation], true)
@@ -92,12 +117,12 @@ final readonly class RequireNodeAccess
                 }
             }
 
-            return $next($request);
+            return true;
         }
 
         foreach ($servingNodes as $servingNode) {
             if ($this->authorizer->allows($consumer, $servingNode)) {
-                return $next($request);
+                return true;
             }
         }
 
