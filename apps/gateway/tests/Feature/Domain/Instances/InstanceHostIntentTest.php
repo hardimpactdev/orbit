@@ -516,6 +516,24 @@ describe('the Instance image', function (): void {
             ->and($files['/etc/profile.d/90-orbit-runtime.sh']['mode'])->toBe('0644');
     });
 
+    it('writes the egress proxy of its own Node into every existing container, and names no other Node\'s address', function (): void {
+        // A container copied from another Node's seed names that Node's proxy (the incident of 3 December 2026): the converge writes the
+        // right files over them, in running, stopped and frozen containers alike. The mark leaves the image's name as it was.
+        $beast = InstanceImage::for('10.253.0.1');
+        $shark = InstanceImage::for('10.253.4.1');
+        $proxy = static fn (array $image): array => array_column(array_filter($image['files'], static fn (array $file): bool => in_array($file['path'], InstanceImage::ProxyPaths, true)), null, 'path');
+
+        expect(array_keys($proxy($shark)))->toEqualCanonicalizing(InstanceImage::ProxyPaths);
+        foreach (InstanceImage::proxyFiles('10.253.4.1') as $file) {
+            $written = $proxy($shark)[$file['path']];
+            expect($written)->toBe([...$file, 'existing' => true])
+                ->and($written['content'])->toContain('10.253.4.1:3128')->not->toContain('10.253.0.1')
+                ->and($proxy($beast)[$file['path']]['content'])->toContain('10.253.0.1:3128')->not->toContain('10.253.4.1');
+        }
+        // The alias still follows the definition alone: the same files, marked or not, name the same image.
+        expect($shark['alias'])->not->toBe($beast['alias'])->and(InstanceImage::for('10.253.4.1')['alias'])->toBe($shark['alias']);
+    });
+
     it('installs each published static PHP build as php/<version>, checked against its extensions, and no unpublished one', function (): void {
         $recipe = app(CurrentRecipe::class)->currentRecipe()->instances;
         $build = $recipe->php['8.5'];
@@ -558,7 +576,9 @@ describe('the Instance image', function (): void {
 
     it('gives every container, also one from an older image, the linker, font and Git files, and rebuilds the linker cache at first start', function (): void {
         $image = InstanceImage::for('10.253.0.1');
-        $shared = array_column(array_filter($image['files'], static fn (array $file): bool => ($file['existing'] ?? false) === true), null, 'path');
+        // The egress proxy's files are marked too, and each Node's own (the next test); these are the ones that do not depend on the Node.
+        $shared = array_column(array_filter($image['files'], static fn (array $file): bool => ($file['existing'] ?? false) === true
+            && ! in_array($file['path'], InstanceImage::ProxyPaths, true)), null, 'path');
 
         expect(array_keys($shared))->toBe(['/etc/ld.so.conf.d/zz-orbit-browser.conf', '/etc/fonts/fonts.conf', '/etc/gitconfig', '/etc/sudoers.d/orbit-agent', InstanceImage::AppUserSwap,
             InstanceImage::GitHubToken, '/etc/systemd/system/orbit-github-token.service', '/etc/systemd/system/orbit-github-token.timer',
