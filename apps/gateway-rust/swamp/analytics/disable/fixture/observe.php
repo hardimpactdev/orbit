@@ -21,6 +21,7 @@ use App\Models\Operation;
 use App\Models\Project;
 use App\Models\Route;
 use Illuminate\Contracts\Console\Kernel;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\DB;
@@ -58,7 +59,7 @@ function gateway(string $path, string $method = 'GET', array $input = [], ?strin
     return $request->send($method, 'https://gateway.orbit/api/v1/'.$path);
 }
 
-function analyticsActivities(): \Illuminate\Database\Query\Builder
+function analyticsActivities(): Builder
 {
     return DB::table('activity_log')->where('command', 'instance:analytics:disable');
 }

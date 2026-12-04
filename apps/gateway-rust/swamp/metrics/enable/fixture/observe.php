@@ -19,6 +19,7 @@ use App\Jobs\Operations\ReconcileSwampOperations;
 use App\Models\Node;
 use App\Models\Operation;
 use Illuminate\Contracts\Console\Kernel;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\DB;
@@ -62,7 +63,7 @@ function mcpEnable(string $base, array $arguments, string $address): Response
             'params' => ['name' => 'metrics-enable', 'arguments' => $arguments]]);
 }
 
-function metricsActivities(): \Illuminate\Database\Query\Builder
+function metricsActivities(): Builder
 {
     return DB::table('activity_log')->where('command', 'metrics:enable');
 }

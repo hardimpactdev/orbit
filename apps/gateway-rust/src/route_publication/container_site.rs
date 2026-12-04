@@ -157,34 +157,3 @@ mod tests {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn only_a_valid_vp_dev_preset_adds_the_vite_proxy() -> laravel::Result<()> {
-        assert_eq!(
-            configured_vite_port(&[json!({"preset":"vp-dev"})], Some(5174), None)?,
-            Some(5174)
-        );
-        assert_eq!(
-            configured_vite_port(&[json!({"preset":"vite"})], None, None)?,
-            None
-        );
-        assert!(configured_vite_port(&[json!({"preset":"vp-dev"})], Some(8080), None).is_err());
-        assert!(
-            configured_vite_port(
-                &[
-                    json!({"preset":"vp-dev"}),
-                    json!({"command":["npm","--port","5174"]}),
-                ],
-                Some(5174),
-                None
-            )
-            .is_err()
-        );
-        Ok(())
-    }
-}

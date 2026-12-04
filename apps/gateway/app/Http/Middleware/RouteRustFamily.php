@@ -179,9 +179,9 @@ final readonly class RouteRustFamily
             }
             // Caddy supplies a default FastCGI form type on bodyless writes. HTTP_CONTENT_TYPE records the wire header.
             if ($publication && str_starts_with($request->server->getString('SERVER_SOFTWARE'), 'Caddy/')
-                    && ! $request->server->has('HTTP_CONTENT_TYPE')
-                    && $request->server->getString('CONTENT_LENGTH') === '0'
-                    && $request->headers->get('Content-Type') === 'application/x-www-form-urlencoded') {
+                && ! $request->server->has('HTTP_CONTENT_TYPE')
+                && $request->server->getString('CONTENT_LENGTH') === '0'
+                && $request->headers->get('Content-Type') === 'application/x-www-form-urlencoded') {
                 unset($headers['Content-Type']);
             }
             $upstream = Http::withoutRedirecting()->connectTimeout(1)->timeout($timeout)

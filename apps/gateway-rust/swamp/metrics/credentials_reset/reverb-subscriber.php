@@ -5,6 +5,7 @@ declare(strict_types=1);
 use App\Infrastructure\AgentView\StreamWebSocketClient;
 use App\Infrastructure\AgentView\WebSocketEndpoint;
 use Illuminate\Contracts\Console\Kernel;
+use Illuminate\Http\Client\RequestException;
 use Illuminate\Support\Facades\Http;
 
 require getcwd().'/vendor/autoload.php';
@@ -62,7 +63,7 @@ try {
         }
     }
 } catch (Throwable $failure) {
-    $status = $failure instanceof \Illuminate\Http\Client\RequestException ? $failure->response->status() : (int) $failure->getCode();
+    $status = $failure instanceof RequestException ? $failure->response->status() : (int) $failure->getCode();
     fwrite(STDERR, sprintf("Gateway Reverb subscriber failed (%s, status %d, line %d)\n",
         get_class($failure), $status, $failure->getLine()));
     exit(1);

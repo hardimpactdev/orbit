@@ -10,6 +10,7 @@ use App\Domain\Settings\SettingScopeType;
 use App\Domain\Settings\SettingValueProtection;
 use App\Infrastructure\AgentView\StreamWebSocketClient;
 use App\Infrastructure\AgentView\WebSocketEndpoint;
+use App\Infrastructure\AppDev\DevelopmentDnsConfigRenderer;
 use App\Infrastructure\AppDev\DevelopmentSiteRepository;
 use App\Infrastructure\Caddy\Build\CaddySiteCertificates;
 use App\Infrastructure\Caddy\Build\NodeCaddyfileRenderer;
@@ -24,6 +25,8 @@ use App\Models\Operation;
 use App\Models\Project;
 use App\Models\Route;
 use Illuminate\Contracts\Console\Kernel;
+use Illuminate\Database\Query\Builder;
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\DB;
@@ -48,7 +51,7 @@ function gateway(string $path, string $method = 'GET', array $input = [], ?strin
     return $request->send($method, 'https://gateway.orbit/api/v1/'.$path);
 }
 
-function analyticsActivities(): \Illuminate\Database\Query\Builder
+function analyticsActivities(): Builder
 {
     return DB::table('activity_log')->where('command', 'instance:analytics:enable');
 }
@@ -96,7 +99,7 @@ function seedPublicationRoutes(Project $project, string $checkout): void
 
 function dnsDigests(): array
 {
-    $renderer = app(\App\Infrastructure\AppDev\DevelopmentDnsConfigRenderer::class);
+    $renderer = app(DevelopmentDnsConfigRenderer::class);
     $catalog = json_encode(['requesters' => $renderer->registeredRequesters(), ...$renderer->catalog()->toPublished()],
         JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES)."\n";
 
@@ -117,8 +120,7 @@ function observeEvents(string $base, int $operation, array $requests): array
     };
     do {
         $frames = $read();
-        $terminal = array_filter($frames, static fn (array $frame): bool =>
-            $frame['channel'] === "private-operation.$operation" && ($frame['payload']['data']['status'] ?? null) === 'succeeded');
+        $terminal = array_filter($frames, static fn (array $frame): bool => $frame['channel'] === "private-operation.$operation" && ($frame['payload']['data']['status'] ?? null) === 'succeeded');
         $last = end($requests);
         $finished = array_filter($frames, static fn (array $frame): bool => $frame['event'] === 'activity.updated'
             && ($frame['payload']['data']['request_id'] ?? null) === $last);
@@ -456,7 +458,7 @@ try {
         'terminal_ms' => (int) ((hrtime(true) - $started) / 1e6)], JSON_THROW_ON_ERROR);
 } catch (Throwable $failure) {
     fwrite(STDERR, 'analytics fixture: exception-line-'.$failure->getLine().PHP_EOL);
-    if ($failure instanceof \Illuminate\Http\Client\ConnectionException
+    if ($failure instanceof ConnectionException
         && preg_match('/cURL error ([0-9]+)/', $failure->getMessage(), $curl)) {
         fwrite(STDERR, 'analytics fixture: curl-'.$curl[1].PHP_EOL);
     }

@@ -14,6 +14,7 @@ use App\Jobs\Operations\ReconcileSwampOperations;
 use App\Models\Node;
 use App\Models\Operation;
 use Illuminate\Contracts\Console\Kernel;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\DB;
@@ -53,7 +54,7 @@ function mcpDisableExporter(string $base, array $arguments, string $address): Re
             'params' => ['name' => 'metrics-exporter-disable', 'arguments' => $arguments]]);
 }
 
-function exporterActivities(): \Illuminate\Database\Query\Builder
+function exporterActivities(): Builder
 {
     return DB::table('activity_log')->where('command', 'metrics:exporter:disable');
 }
