@@ -45,9 +45,10 @@ const server = Deno.serve({
                     version: 1,
                     payload: {
                         clientSessions: [
-                            { sessionId: "admin", current: true, client: { label: "Gateway" } },
-                            { sessionId: "old", client: { label: "Gateway" } },
-                            { sessionId: "device", subject: "one-time-token", client: { label: "Phone" } },
+                            { sessionId: "admin", current: true, subject: "mcp-client", client: { label: "Gateway" } },
+                            { sessionId: "old", current: false, subject: "mcp-client", client: { label: "Gateway" } },
+                            { sessionId: "device", current: false, subject: "one-time-token", client: { label: "Phone" } },
+                            { sessionId: "held", current: false, subject: "orbit-held-session", client: { label: "Held" } },
                         ],
                     },
                 }],
@@ -63,7 +64,8 @@ const server = Deno.serve({
         if (body.label === "Ambiguous") return request.signal.aborted
             ? json({}, 500)
             : new Response(new ReadableStream({ start(controller) { controller.error(new Error()); } }));
-        if (body.sessionTtl !== "until-revoked" || body.scopes.join() !== "orchestration:read") {
+        if (body.sessionTtl !== "until-revoked" || body.scopes.join() !== "orchestration:read" ||
+            body.orbitHeld !== (body.label === "Held" ? true : undefined)) {
             return json({}, 400);
         }
         return json({
@@ -73,8 +75,8 @@ const server = Deno.serve({
             expiresAt: "2030-01-01T00:00:00Z",
         });
     }
-    if (path === "/api/auth/clients/revoke" && ["device", "old"].includes(body.sessionId)) {
-        return json({ revoked: body.sessionId === "device" });
+    if (path === "/api/auth/clients/revoke" && ["device", "old", "held"].includes(body.sessionId)) {
+        return json({ revoked: body.sessionId !== "old" });
     }
     if (path === "/api/auth/pairing-links/revoke" && body.id === "fixture-pairing") {
         return json({ revoked: true });

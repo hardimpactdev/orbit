@@ -43,7 +43,8 @@ const server = Deno.serve({
     if (request.method !== "POST") return json({}, 405);
     const body = await request.json();
     if (url.pathname === "/api/auth/pairing-token" && body.sessionTtl === "until-revoked" &&
-        body.scopes.includes("orchestration:read")) {
+        body.scopes.includes("orchestration:read") &&
+        body.orbitHeld === (body.label.includes(" via Orbit ") ? true : undefined)) {
         labels.push(body.label);
         const id = "fixture-link-" + ++counts.issue;
         return json({ id, credential, label: body.label, expiresAt: new Date(Date.now() + 300_000).toISOString() });

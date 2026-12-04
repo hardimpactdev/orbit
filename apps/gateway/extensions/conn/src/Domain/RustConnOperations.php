@@ -104,7 +104,8 @@ final readonly class RustConnOperations
             $owner = $this->owner($operation);
             $body = ValidatedData::object(json_decode(ValidatedData::string($intent['request_body']), true, flags: JSON_THROW_ON_ERROR));
             $link = $this->request($operation, $path, ['run' => $identity['run'], 'owner' => $owner, 'server' => $server,
-                'label' => $body['label'], 'scopes' => $body['scopes'], 'session_ttl' => $body['sessionTtl']], pending: true);
+                'label' => $body['label'], 'scopes' => $body['scopes'], 'session_ttl' => $body['sessionTtl'],
+                ...isset($body['orbitHeld']) ? ['orbit_held' => $body['orbitHeld']] : []], pending: true);
             if ($operation->kind === 'conn.session_hold' && is_string($link['private_result'] ?? null)) {
                 $this->request($operation, 'session-hold/redeem', ['run' => $identity['run'], 'owner' => $owner, 'server' => $server,
                     'private_link' => $link['private_result']], pending: true);

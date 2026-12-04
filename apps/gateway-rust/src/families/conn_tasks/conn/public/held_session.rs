@@ -280,7 +280,7 @@ async fn acquire(
         .ok_or_else(|| std::io::Error::other("Held pairing insert returned no ID"))?;
     let key = format!("conn-session-hold-{}", Uuid::new_v4());
     let request_body = format!(
-        r#"{{"label":{},"scopes":{},"sessionTtl":"until-revoked"}}"#,
+        r#"{{"label":{},"scopes":{},"sessionTtl":"until-revoked","orbitHeld":true}}"#,
         crate::php_json::encode(&json!(label)),
         crate::php_json::encode(&json!(SCOPES))
     );
@@ -384,6 +384,10 @@ mod tests {
                 assert_eq!(*first.get_or_insert(operation), operation);
             }
             assert_eq!(db.query("select count(*) from rust_firewall_starts").scalar::<i64>().await?, Some(1));
+            let request_body = db.query("select json_extract(input, '$.intent.request_body') from operations where id = ?")
+                .bind(first.unwrap()).scalar::<String>().await?.unwrap();
+            let request_body: serde_json::Value = serde_json::from_str(&request_body).unwrap();
+            assert_eq!(request_body["orbitHeld"], true);
             let Session::Held(pairing) = acquire(&environment, &NodeRow {id: 18, name: "other".into()}, Some(1), "held").await? else {
                 panic!("expected the existing held session");
             };

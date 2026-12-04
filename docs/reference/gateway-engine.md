@@ -167,6 +167,8 @@ The worker checks the exact base commit again before asking GitHub to squash the
 
 The `conn` family switch sends held-session requests to Rust. The private credential worker opens a usable session for its caller. The Gateway returns its bearer credential with `Cache-Control: no-store`. If a session is pending, the Gateway returns that Operation. Otherwise Rust records one hold and queues its native start. [Held sessions](/reference/conn#held-sessions)
 
+Rust sends `orbitHeld: true` when issuing the pairing link for a hold or renewal. It recognizes the resulting `orbit-held-session` subject when revoking a previous hold.
+
 ## Conn Instance aliases and environment renewal
 
 Enabling the `conn` family sends `conn:instance:create`, `conn:instance:destroy` and `conn:environment:renew` to Rust through the ordinary Gateway and MCP routes. Send the clone name and branch or the destroy consent in the JSON body. Multipart requests are refused. The public listener records Activity and passes the Gateway's remaining admission time to the private worker, which checks the cutoff before committing. A keyed retry keeps its Operation identity when the route switches between PHP and Rust.

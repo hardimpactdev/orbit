@@ -90,6 +90,8 @@ Settling watches poll PR status, check runs (`checks: read`, up to 1,000 runs), 
 
 For review-and-merge Projects, ready and merge steps first read PR state, checks (`checks: read`), and workflow suites (`actions: read`). They then mint a short-lived `pull_requests: write` (ready) or `contents: write` plus `pull_requests: write` (merge) token and revoke it afterward. Merging as the App triggers `push` workflows on the default branch, unlike `GITHUB_TOKEN`, and remains bound by repository rulesets.
 
+Before merging a task PR, Orbit reads the effective rules of its base branch with repository metadata access. For a required squash queue, Orbit reads the PR's queue entry with `pull_requests: read` and uses the merge token to enqueue the verified head if needed. See [task PR merges](/reference/tasks#ready-and-merge-a-task-pull-request).
+
 ## Find the newest green commit
 
 Automatic Gateway releases and production automatic deployments walk up to 20 first-parent commits on the target branch (stopping at the currently deployed commit) and pick the newest commit where:

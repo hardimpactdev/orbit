@@ -187,6 +187,11 @@ def frames(path):
 
 if mode == "capture":
     operation, request_id = call(fixture["legs"][owner]["selector"])
+    request_body, = db.execute(
+        "select json_extract(input, '$.intent.request_body') from operations where id = ?",
+        (operation,),
+    ).fetchone()
+    assert json.loads(request_body)["orbitHeld"] is True, (owner, "held-session provenance")
     assert call(fixture["legs"][owner]["selector"], mcp=True) == operation
     sequence, cancel_request = cancel(owner)
     assert cancel(owner, mcp=True)[0] == sequence
