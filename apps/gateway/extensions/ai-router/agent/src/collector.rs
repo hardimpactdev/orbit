@@ -26,6 +26,10 @@ pub enum Error {
     Request,
 }
 impl Error {
+    /// Whether a failed call may still have taken effect: only a response that rejects it (a 4xx) says it did not.
+    fn may_have_applied(&self) -> bool {
+        !matches!(self, Self::Http(status, _) if (400..500).contains(status))
+    }
     pub fn message(&self) -> String {
         match self {
             Self::Http(status, _) => format!("HTTP {status}"),
@@ -216,32 +220,103 @@ impl<C: Cache, A: Api> Collector<C, A> {
             .await
             .map(drop)
     }
+    async fn stored(&self, key: &str) -> Result<Value, Error> {
+        match self.cache.get(key).await? {
+            Some(raw) => match serde_json::from_str(&raw) {
+                Ok(value @ Value::Object(_)) => Ok(value),
+                _ => Err(Error::Cache),
+            },
+            None => Ok(json!({})),
+        }
+    }
+    /// One account's file as CLIProxyAPI holds it now. The round's list is older than the calls a reset makes.
+    async fn live_file(&self, id: &str) -> Result<Option<Value>, Error> {
+        Ok(self
+            .auth_files()
+            .await?
+            .into_iter()
+            .find(|f| account_id(f) == id))
+    }
     /// Clears a cooldown that CLIProxyAPI still holds after the provider ended it. CLIProxyAPI has no call that clears a cooldown
     /// alone: it drops an account's error and cooldown only when a disabled account is enabled again, which is what an operator's
-    /// disable and enable does. The account is marked before the two calls, so that a collector that stops between them enables
-    /// the account again at its next round instead of leaving it disabled.
+    /// disable and enable does, and its disable has no condition on the account's state.
+    ///
+    /// The reset keeps its own record in the account's cache entry: the time of the attempt, and `cooldown_reset_pending` from before
+    /// its disable until the account is enabled again. Both are written before the disable. A disable that fails without a rejection
+    /// (a lost response may have applied it) leaves the record, and the next round settles it against the live state
+    /// (`finish_reset`). Orbit's own toggle clears `cooldown_reset_pending`, so a reset never enables an account that an operator
+    /// disabled through Orbit after the reset began.
+    ///
+    /// One race stays: an operator who disables the account in CLIProxyAPI itself, not through Orbit, between this method's read of
+    /// the live file and its disable, or between its disable and its enable, is indistinguishable from the reset's own disable, and
+    /// the enable undoes it. Each call follows its read at once, which keeps that window to one request.
     async fn clear_cooldown(
         &self,
-        file: &Value,
+        id: &str,
         key: &str,
         account: &mut Value,
         now: f64,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
+        let Some(live) = self.live_file(id).await? else {
+            return Ok(false);
+        };
+        if live["disabled"] == true || text(&live["status"]) != "error" {
+            // An operator disabled it, or CLIProxyAPI ended the error itself, since the round listed the files.
+            return Ok(false);
+        }
+        account["cooldown_reset_at"] = json!(now);
         account["cooldown_reset_pending"] = json!(true);
         self.cache.set(key, &account.to_string(), None).await?;
-        if let Err(error) = self.set_disabled(file, true).await {
-            account["cooldown_reset_pending"] = Value::Null;
-            self.cache.set(key, &account.to_string(), None).await?;
+        if let Err(error) = self.set_disabled(&live, true).await {
+            if !error.may_have_applied() {
+                account["cooldown_reset_pending"] = Value::Null;
+                self.cache.set(key, &account.to_string(), None).await?;
+            }
             return Err(error);
         }
-        if self.set_disabled(file, false).await.is_err() {
-            self.set_disabled(file, false).await?;
+        self.finish_reset(id, key, account, now).await
+    }
+    /// Ends a reset that began to disable the account, in whichever state the account is in now: enables it when it is disabled, and
+    /// only records the end when it is enabled (the disable never applied, or the enable did and its response was lost). It stops
+    /// without a change when Orbit's toggle cleared the record since: an operator set the account's state. Whether it enabled the
+    /// account.
+    async fn finish_reset(
+        &self,
+        id: &str,
+        key: &str,
+        account: &mut Value,
+        now: f64,
+    ) -> Result<bool, Error> {
+        let stored = self.stored(key).await?;
+        if stored["cooldown_reset_pending"] != true {
+            account["disabled"] = stored["disabled"].clone();
+            account["status"] = json!(if stored["disabled"] == true {
+                "disabled"
+            } else {
+                "enabled"
+            });
+            account["cooldown_reset_pending"] = Value::Null;
+            return Ok(false);
         }
-        account["cooldown_reset_pending"] = Value::Null;
-        account["cooldown_reset_at"] = json!(now);
-        account["status"] = json!("active");
+        let live = self.live_file(id).await?;
+        let enabled = match live.filter(|f| f["disabled"] == true) {
+            Some(file) => {
+                if self.set_disabled(&file, false).await.is_err() {
+                    self.set_disabled(&file, false).await?;
+                }
+                true
+            }
+            None => false,
+        };
+        if enabled {
+            account["cooldown_reset_at"] = json!(now);
+            account["status"] = json!("active");
+        }
+        account["disabled"] = json!(false);
         account["unavailable"] = json!(false);
-        self.cache.set(key, &account.to_string(), None).await
+        account["cooldown_reset_pending"] = Value::Null;
+        self.cache.set(key, &account.to_string(), None).await?;
+        Ok(enabled)
     }
     /// Clears the cooldown of an account when this round shows it is over, and logs it. A failed clear is logged and left for the
     /// next round: it must not end the round for the other accounts.
@@ -256,9 +331,10 @@ impl<C: Cache, A: Api> Collector<C, A> {
         if !stale_cooldown(file, account, fresh, now) {
             return;
         }
-        let id = text(&account["id"]).to_owned();
-        match self.clear_cooldown(file, key, account, now).await {
-            Ok(()) => eprintln!("Cleared the stale cooldown of account {id}: the provider's quota shows headroom or its retry time has passed."),
+        let id = account_id(file).to_owned();
+        match self.clear_cooldown(&id, key, account, now).await {
+            Ok(true) => eprintln!("Cleared the stale cooldown of account {id}: the provider's quota shows headroom or its retry time has passed."),
+            Ok(false) => eprintln!("Left account {id} as it is: it changed after the round listed it."),
             Err(error) => eprintln!("Clearing the stale cooldown of account {id} failed: {}", error.message()),
         }
     }
@@ -418,20 +494,12 @@ impl<C: Cache, A: Api> Collector<C, A> {
         for (key, value) in json!({"id": id, "provider": provider, "label": label, "disabled": file["disabled"] == true, "status": file["status"].as_str().filter(|s| !s.is_empty()).unwrap_or("enabled"), "windows": array(&previous["windows"]), "error": previous["error"], "success": file.get("success").unwrap_or(&json!(0)), "failed": file.get("failed").unwrap_or(&json!(0))}).as_object().expect("object") {
             account[key] = value.clone();
         }
-        if account["disabled"] == true && previous["cooldown_reset_pending"] == true {
-            // A reset of a cooldown stopped between its disable and its enable: this account is disabled by Orbit, not by an operator.
-            match self.set_disabled(file, false).await {
-                Ok(()) => {
-                    account["disabled"] = json!(false);
-                    account["status"] = json!("active");
-                    account["cooldown_reset_pending"] = Value::Null;
-                    self.cache.set(&key, &account.to_string(), None).await?;
-                    eprintln!("Enabled account {id} again after an interrupted cooldown reset.");
-                }
-                Err(error) => eprintln!(
-                    "Enabling account {id} after an interrupted cooldown reset failed: {}",
-                    error.message()
-                ),
+        if previous["cooldown_reset_pending"] == true {
+            // A reset of a cooldown stopped after it began: this account may be disabled by Orbit, not by an operator.
+            match self.finish_reset(id, &key, &mut account, now).await {
+                Ok(true) => eprintln!("Enabled account {id} again after an interrupted cooldown reset."),
+                Ok(false) => eprintln!("Ended the interrupted cooldown reset of account {id}: the account needed no enable."),
+                Err(error) => eprintln!("Ending the interrupted cooldown reset of account {id} failed: {}", error.message()),
             }
         }
         if account["disabled"] == true {
@@ -608,7 +676,18 @@ fn stale_cooldown(file: &Value, account: &Value, fresh: bool, now: f64) -> bool 
             .iter()
             .all(|w| number(&w["remaining_percent"]).is_some_and(|r| r > 0.));
     let elapsed = timestamp(&file["next_retry_after"]).is_some_and(|at| at > 0. && at <= now);
-    headroom || elapsed
+    headroom || (elapsed && !evidence_against(account, now))
+}
+/// What the collector knows of the account that CLIProxyAPI's retry time does not: the provider refused its credential (quota HTTP
+/// 401 or 403), the provider holds it in backoff, or a quota window is used up and not yet reset. The retry time is a guess that
+/// ends the cooldown early only when none of these says otherwise.
+fn evidence_against(account: &Value, now: f64) -> bool {
+    matches!(text(&account["error"]), "HTTP 401" | "HTTP 403")
+        || text(&account["status"]) == "backoff"
+        || array(&account["windows"]).iter().any(|w| {
+            number(&w["remaining_percent"]).is_some_and(|r| r <= 0.)
+                && timestamp(&w["resets_at"]).is_none_or(|at| at > now)
+        })
 }
 fn check_status(payload: &Value, now: f64) -> Result<(), Error> {
     let status = payload["status_code"].as_u64().unwrap_or(200);
