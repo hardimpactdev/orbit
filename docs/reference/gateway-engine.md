@@ -17,7 +17,7 @@ The Gateway engine runs an Operation as a state machine inside the Gateway. Each
 
 Operation kinds move off Swamp one at a time. The owner recorded on the Operation controls its transitions. A signed Wake that needs to boot the guest keeps the same Operation through the native boot.
 
-The managed public Rust listener delegates signed executor traffic and PHP providers to the private `engine:worker` Unix socket. The worker holds the executor signing key and NATS credentials.
+The managed public Rust listener delegates signed executor traffic and PHP providers to the private `engine:worker` Unix socket. The worker holds the executor signing key and NATS credentials. The listener runs under its own system account with access to the shared SQLite store and the worker’s admission RPCs. [Service accounts and sockets](/reference/gateway-recovery#start-the-rust-gateway)
 
 ## Preference-only Metrics exporter Operations in the development spike
 

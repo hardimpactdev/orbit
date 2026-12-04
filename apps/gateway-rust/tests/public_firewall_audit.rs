@@ -407,11 +407,11 @@ async fn listener_finishes_the_same_activity_with_sanitized_input_and_an_ordered
     );
 }
 
-async fn assert_refused_input(path: &str, media: &str, input: &[u8]) {
+async fn assert_refused_input(method: &str, path: &str, media: &str, input: &[u8]) {
     let mut gateway = Gateway::start().await;
     let mut stream = gateway.connect().await;
     stream.write_all(format!(
-        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Orbit-Ingress-Peer: 127.0.0.1\r\nX-Orbit-Request-Id: {REQUEST_ID}\r\nContent-Type: {media}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Orbit-Ingress-Peer: 127.0.0.1\r\nX-Orbit-Request-Id: {REQUEST_ID}\r\nContent-Type: {media}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         input.len()).as_bytes()).await.unwrap();
     stream.write_all(input).await.unwrap();
     let mut response = String::new();
@@ -446,46 +446,93 @@ async fn public_listener_refuses_unparseable_input_before_admission() {
         ("application/x-www-form-urlencoded", &[0xff]),
         ("application/x-www-form-urlencoded", b"port=%ff"),
     ] {
-        assert_refused_input(ALLOW, media, body).await;
+        assert_refused_input("POST", ALLOW, media, body).await;
     }
 }
 
 #[tokio::test]
 async fn analytics_disable_asks_the_worker_without_spawning_php_from_serve() {
-    let gateway = Gateway::start().await;
-    std::fs::create_dir(gateway.dir.path().join("bin")).unwrap();
-    let marker = gateway.dir.path().join("spawned");
-    std::fs::write(
-        gateway.dir.path().join("bin/analytics-disable-r2-plan.php"),
-        format!(
-            "<?php touch('{}'); echo '{{\"decision\":\"stock\"}}';",
-            marker.display()
-        ),
-    )
+    let mut gateway = Gateway::start().await;
+    sqlx::query("create table operation_engine_steps (operation_id integer)")
+        .execute(&mut gateway.db)
+        .await
+        .unwrap();
+    let dir = gateway.dir.path();
+    std::fs::create_dir(dir.join("bin")).unwrap();
+    // Only the worker gets the planner configuration and can return this decision.
+    std::fs::write(dir.join("bin/analytics-disable-r2-plan.php"),
+        r#"<?php echo json_encode(['decision'=>'refuse','status'=>409,'error'=>['code'=>getenv('PLANNER_DECISION')]]);"#).unwrap();
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    assert!(
+        Command::new("php")
+            .current_dir(root.join("../gateway"))
+            .arg(root.join("swamp/project/routine/start-broker.php"))
+            .arg(dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    // The worker needs a bus connection at boot. This case only exercises its HTTP planner.
+    let broker = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("nats://{}", broker.local_addr().unwrap());
+    tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let (stream, _) = broker.accept().await.unwrap();
+        let (reader, mut writer) = stream.into_split();
+        writer
+            .write_all(b"INFO {\"version\":\"2.15.2\",\"nonce\":\"fixture\"}\r\n")
+            .await
+            .unwrap();
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line == "PING" && writer.write_all(b"PONG\r\n").await.is_err() {
+                break;
+            }
+        }
+    });
+    let socket = dir.join("evidence.sock");
+    let executable = std::env::var_os("NEXTEST_BIN_EXE_orbit-gateway")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_orbit-gateway").into());
+    let mut worker = tokio::process::Command::new(executable)
+        .arg("engine:worker")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("SPIKE_NATS_URL", url)
+        .env("SPIKE_NATS_SEED_FILE", dir.join("worker.seed"))
+        .env("DB_DATABASE", dir.join("gateway.sqlite"))
+        .env("SPIKE_NATIVE_DB", dir.join("worker.sqlite"))
+        .env("ORBIT_RUST_ENGINE_SOCKET", &socket)
+        .env("SPIKE_ANALYTICS_DISABLE_GATEWAY", dir)
+        .env("PLANNER_DECISION", "analytics.worker_decision")
+        .kill_on_drop(true)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !socket.exists() {
+            assert!(
+                worker.try_wait().unwrap().is_none(),
+                "worker exited before readiness"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
     .unwrap();
-    let worker = tokio::net::UnixListener::bind(gateway.dir.path().join("evidence.sock")).unwrap();
     let payload = serde_json::json!({"instance_id":1,"instance_node_id":1,
-        "database":gateway.dir.path().join("gateway.sqlite"),"gateway":gateway.dir.path()})
+        "database":dir.join("gateway.sqlite"),"gateway":dir})
     .to_string();
     let mut client = gateway
         .request("/api/v1/analytics-disable-r2", "127.0.0.1", payload.len())
         .await;
     client.write_all(payload.as_bytes()).await.unwrap();
     let mut response = String::new();
-    tokio::select! {
-        result = worker.accept() => {
-            let (mut stream, _) = result.unwrap();
-            let mut wire = vec![0; 4096];
-            let n = stream.read(&mut wire).await.unwrap();
-            assert!(wire[..n].starts_with(b"POST /engine/analytics-disable "));
-            stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await.unwrap();
-        }
-        _ = client.read_to_string(&mut response) => panic!("serve completed without calling the worker"),
-        _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("private worker call timed out"),
-    }
     client.read_to_string(&mut response).await.unwrap();
-    assert!(response.starts_with("HTTP/1.1 204"));
-    assert!(!marker.exists());
+    assert!(response.starts_with("HTTP/1.1 409"), "{response}");
+    assert!(response.contains("analytics.worker_decision"));
+    worker.kill().await.unwrap();
 }
 
 #[tokio::test]
@@ -571,4 +618,15 @@ async fn php_body_limit_controls_extraction_and_records_one_failure_per_refusal(
             .await
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn held_session_refuses_unreadable_body_and_records_one_failure() {
+    assert_refused_input(
+        "GET",
+        "/api/v1/conn/environments/sample/session",
+        "text/plain",
+        b"x",
+    )
+    .await;
 }

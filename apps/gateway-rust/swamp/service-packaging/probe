@@ -25,6 +25,7 @@ done
 test ! -e /etc/orbit/gateway-web
 test ! -e /home/orbit/web
 test ! -e /usr/local/libexec/orbit-gateway-rust
+test ! -e /usr/local/libexec/orbit-gateway-rust-start.php
 test ! -e /usr/local/bin/nats-server
 test ! -e /etc/nats/nats.conf
 
@@ -56,7 +57,7 @@ cleanup() {
     done
     systemctl daemon-reload
     rm -rf -- "$proof" /home/orbit/web /etc/orbit/gateway-web
-    rm -f -- /usr/local/libexec/orbit-gateway-rust /usr/local/bin/nats-server /etc/nats/nats.conf
+    rm -f -- /usr/local/libexec/orbit-gateway-rust /usr/local/libexec/orbit-gateway-rust-start.php /usr/local/bin/nats-server /etc/nats/nats.conf
 }
 trap cleanup EXIT
 trap 'printf "proof failed at line %s\n" "$LINENO" >&2' ERR
@@ -208,8 +209,7 @@ if [[ ${1:-} == database-query-import ]]; then
     exit
 fi
 socket=/run/orbit-gateway-rust/http.sock
-test "$(stat -c '%a:%U' "${socket%/*}")" = 700:orbit
-test "$(stat -c '%a:%U' "$socket")" = 600:orbit
+"$root/apps/gateway-rust/swamp/service-packaging/check-listener"
 if runuser -u nobody -- curl --max-time 2 --silent --unix-socket "$socket" http://localhost/; then
     echo 'unauthorized local account reached the listener' >&2
     exit 1
@@ -235,7 +235,6 @@ for ((attempt=0; attempt<30; attempt++)); do
     if ! kill -0 "$old_pid" 2>/dev/null; then break; fi
     sleep 0.1
 done
-test -S "$socket"
 expect_status 503 '/api/v1/firewall-rules'
 test "$(field error code)" = firewall.gateway_unavailable
 for ((attempt=0; attempt<100; attempt++)); do
