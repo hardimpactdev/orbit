@@ -8,7 +8,7 @@ covers:
   - "{tools/check_budget.py,tools/pest_runtime.py,bin/pest-plain,swamp/tests/_support/slice.ts}"
   - "{apps/*,packages/php-sdk}/rector.php"
   - tools/{phpstan/**,ci-runners/{setup.sh,javascript.py,user-manager.sh},agent_command.py}
-  - .github/{ci/**,workflows/*.yml,actions/{agent-cargo-cache,nextest,php,rust-gateway-cargo}/action.yml}
+  - .github/{ci/**,workflows/*.yml,actions/{agent-cargo-cache,agent-linux-delivery,nextest,php,rust-gateway-cargo}/action.yml}
   - apps/gateway/{phpunit.xml,database/migrations/2026_12_04_000000_seed_schema_baseline_reference_rows.php,tests/Support/TestDatabaseEnvironment.php,tests/Support/TestDatabaseGuard.php}
 ---
 
@@ -44,13 +44,14 @@ Address every blocking finding and repeat affected checks before merging.
 | `docs` | Generated contracts (`bin/build-api`, web API types), `composer docs-build`, `composer docs-lint`, `bin/docs-impact --gate` and the CLI dev dependencies for the contract replay (PRs and `merge_group`), Docs Pest suite, `bin/check-executor-actions`, and `bin/check-flows` (2 min timeout) |
 | `web` | `bun run check`, `bun run test:unit`, `bun run test:browser`, and `bun run build` (PRs and `merge_group`) |
 | `agent` | `cargo check --locked --all-targets` and `cargo clippy --locked --workspace --all-targets -- -D warnings` run in parallel with `scripts/check-crates test --locked` for the agent and its composed extensions. Each job has a four-minute limit, and both gate `Required checks`. |
+| `agent-release` | The agent selector also starts a 30-minute job that runs `scripts/build-delivery` for `x86_64-unknown-linux-musl`. Both the agent and executor must compile for `Required checks` to pass. |
 | `swamp` | Swamp control checks, workflow validation, and Deno operation tests |
 | `proof-run` | Selected command proofs when `ORBIT_PROOF_ENABLED=true` |
 | `ci-policy` | Runner policy, workflow hygiene, and `checks.toml` checks |
 
-Pull requests and merge queue runs read the caches that `main` saved. `main` runs no tests, so three jobs there save those caches and gate nothing: `gateway-test-caches`, `web-test-caches`, and `agent-test-caches`. Both Rust jobs only restore the Cargo cache, which holds the registry, Git dependencies, and compiled dependencies in `apps/agent/target`. The agent cache action pins the Rust compiler for both checks and cache warming.
+Pull requests and merge queue runs restore caches saved on `main`. The `gateway-test-caches`, `web-test-caches`, `agent-test-caches` and `agent-release-cache` jobs warm those caches on pushes to `main` and gate no checks.
 
-The warm job on `main` clears workspace build outputs before saving because fresh checkouts rebuild them. After a lockfile change the Rust jobs start from the newest entry built by the same compiler on the same operating system and architecture, and Cargo rebuilds what changed.
+The two Rust agent caches hold the registry, Git dependencies and compiled dependencies in `apps/agent/target`. The musl release build uses a separate key from lint and tests. Both warm jobs use the same pinned compiler as the checks and clear workspace outputs before saving. After a lockfile change, each build can restore its latest dependencies for the same compiler, OS and architecture.
 
 Local `bin/ci-units run` timing files (`ci-unit-times.json`) are ignored by Git and rejected by `Required checks` if force-added.
 
@@ -86,7 +87,7 @@ Self-hosted runners live in the shared `self-hosted, hardimpact, orbit-shard` po
 
 ### Self-hosted fixture shards
 
-Selected Swamp shape fixtures run in `merge_group` and task-handoff pushes on the self-hosted shard pool (two workers per shard). Budget limits in `.github/ci/checks.toml` target a 5-minute PR wall time: `shard_seconds = 150`, `shard_deadline_seconds = 210`, `shard_ceiling_seconds = 240`, `unit_ceiling_seconds = 180`, `runner_shards = 21`, `pr_shards = 20`, `self_hosted_shards = 10`, `slowest_runner_factor = 1.15`. Run `bin/ci-units cuts` to inspect shard packing; jobs track elapsed time via `ORBIT_JOB_STARTED_AT`.
+Selected Swamp shape fixtures run in `merge_group` and task-handoff pushes on the self-hosted shard pool (two workers per shard). Budget limits in `.github/ci/checks.toml` target a 5-minute PR wall time: `shard_seconds = 150`, `shard_deadline_seconds = 210`, `shard_ceiling_seconds = 240`, `unit_ceiling_seconds = 180`, `runner_shards = 29`, `pr_shards = 20`, `self_hosted_shards = 10`, `slowest_runner_factor = 1.15`. Run `bin/ci-units cuts` to inspect shard packing; jobs track elapsed time via `ORBIT_JOB_STARTED_AT`.
 
 For a hosted fixture with a [known capacity gap](/decisions/0262-prove-changed-operations-on-the-pull-request), a resource rename can select just its `mandatory_cases`. The fixture and its shared inputs must differ only in references to the renamed path. If an independently declared `phase_inputs` path changes at the same time, its `mandatory_cases` also run. A change to test behavior, the registered case list, or any other input keeps the normal selection rule.
 

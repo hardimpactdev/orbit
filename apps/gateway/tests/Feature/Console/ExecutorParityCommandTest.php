@@ -10,6 +10,10 @@ use App\Domain\Operations\OperationStatus;
 use App\Domain\Projects\ProjectType;
 use App\Infrastructure\AgentCommands\AgentDelivery;
 use App\Infrastructure\AgentView\WebSocketClient;
+use App\Infrastructure\Caddy\Build\CaddyListenerRule;
+use App\Infrastructure\Caddy\Build\CaddySite;
+use App\Infrastructure\Caddy\Build\NodeCaddyfileRenderer;
+use App\Infrastructure\Caddy\Build\NodeCaddySiteSource;
 use App\Infrastructure\Executor\ExecutorParity;
 use App\Infrastructure\Processes\CommandResult;
 use App\Infrastructure\Ssh\KnownHostsStore;
@@ -54,7 +58,6 @@ beforeEach(function (): void {
     ]], JSON_THROW_ON_ERROR));
     app()->instance(AgentDelivery::class, new AgentDelivery($this->manifest, '/unused'));
     config(['orbit.executor.public_keys' => [base64_encode(str_repeat('k', 32))]]);
-    parityNode('app-prod', '10.45.0.3', RoleName::AppProd);
     $this->first = parityNode('app-dev-1', '10.45.0.2', RoleName::AppDev);
     $this->second = parityNode('app-dev-2', '10.45.0.4', RoleName::AppDev);
     $this->reports = [];
@@ -71,11 +74,15 @@ afterEach(function (): void {
     @unlink($this->manifest);
 });
 
-it('passes when every app-dev Node runs the pinned executor build, and reads no other Node', function (): void {
+it('checks the pinned executor on every managed Linux Node, including a Node without Caddy', function (): void {
+    parityNode('app-prod', '10.45.0.3', RoleName::AppProd);
+    parityNode('agent', '10.45.0.5', RoleName::Agent);
+    parityNode('wireguard-only', '10.45.0.6', RoleName::Agent)->forceFill(['ssh_host_fingerprint' => null])->saveQuietly();
+    parityNode('mac', '10.45.0.7', RoleName::Agent)->forceFill(['platform' => 'macos'])->saveQuietly();
     $this->reports = ['10.45.0.2' => new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\ncaddy:\n", '', 1, false),
         '10.45.0.4' => new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\ncaddy:\n", '', 1, false),
-        // The Gateway's own Node runs the executor too.
-        '10.45.0.1' => new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\ncaddy:\n", '', 1, false)];
+        '10.45.0.3' => new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\ncaddy:\n", '', 1, false),
+        '10.45.0.5' => new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\n", '', 1, false)];
 
     $this->artisan('orbit:executor-parity', ['--json' => true])
         ->expectsOutputToContain('"ok":true')
@@ -216,6 +223,20 @@ it('refuses a Node whose loaded Caddy config it could not read', function (): vo
         '10.45.0.1' => new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\ncaddy:\n", '', 1, false)];
 
     $this->artisan('orbit:executor-parity')->expectsOutputToContain("app-dev-1 (#{$this->first->id}): caddy.config_unreadable")->assertFailed();
+});
+
+it('requires a readable Caddy config when a failed role still serves a site', function (): void {
+    $this->first->roles()->where('role', RoleName::AppDev)->update(['status' => 'failed', 'failed_step' => 'converge:Check the role']);
+    $source = Mockery::mock(NodeCaddySiteSource::class);
+    $source->shouldReceive('sites')->withArgs(fn (Node $node): bool => $node->is($this->first))->once()
+        ->andReturn([new CaddySite('app-dev', 'example.test', CaddyListenerRule::Wildcard, ['example.test'], 443, 'example.test {}')]);
+    app()->instance(NodeCaddyfileRenderer::class, new NodeCaddyfileRenderer([$source]));
+    $this->reports = ['10.45.0.2' => new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\n", '', 1, false),
+        '10.45.0.4' => new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\ncaddy:\n", '', 1, false)];
+
+    $this->artisan('orbit:executor-parity')
+        ->expectsOutputToContain("app-dev-1 (#{$this->first->id}): caddy.config_unreadable")
+        ->assertFailed();
 });
 
 it('finds the activation proxy of every site on the Node by its asleep-marker route, with or without a rewrite', function (): void {
