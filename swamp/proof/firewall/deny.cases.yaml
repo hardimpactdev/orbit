@@ -1,0 +1,14 @@
+command: firewall:deny
+chart: firewall/deny
+target: app-dev
+sources: [gateway]
+cases:
+  - id: broadcast-parity
+    batch: firewall-broadcast
+    exclusive: true
+    timeout: 2400
+    covers: []
+    summary: Run signed PHP and Rust firewall writes and compare the Reverb captures on both channels.
+    act:
+      - firewall_broadcast_parity: {}
+    expect: []

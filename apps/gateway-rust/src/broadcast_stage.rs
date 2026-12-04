@@ -33,6 +33,7 @@ pub(crate) const HOOKS: &[&str] = &[
 
 pub(crate) fn enabled() -> bool {
     std::env::var_os("ORBIT_RUST_BROADCAST_PROJECTOR").is_some()
+        || std::env::var("ORBIT_RUST_DIRECT_BROADCAST").as_deref() == Ok("1")
 }
 
 #[cfg(test)]

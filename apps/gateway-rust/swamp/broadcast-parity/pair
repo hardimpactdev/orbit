@@ -170,7 +170,7 @@ capture_leg() {
     wait_file "$capture/subscribed-private-orbit"
     test -e "$capture/unauthorized-denied"
 
-    for verb in allow remove; do
+    for verb in allow remove deny remove; do
         systemctl kill --kill-whom=all --signal=STOP "$engine"
         engine_paused=1
         key=$(cat /proc/sys/kernel/random/uuid)
@@ -178,7 +178,10 @@ capture_leg() {
         printf '%s\n' "$request_id" >>"$capture/requests"
         submit
         id=$(field data id)
-        if [[ $verb == allow ]]; then operation=$id; fi
+        if [[ $verb != remove ]]; then
+            operation=$id
+            rollback=
+        fi
         printf '%s\n' "$id" >>"$capture/ids"
         touch "$capture/watch-$id"
         wait_file "$capture/subscribed-private-operation.$id"
@@ -216,16 +219,6 @@ import sys
 with open(sys.argv[1]) as response:
     print(json.dumps(json.load(response)["data"]))
 PYTHON
-        if [[ $verb == allow ]]; then
-            python3 - "$id" >"$capture/rule" <<'PYTHON'
-import sqlite3
-import sys
-
-with sqlite3.connect("file:/home/orbit/.orbit/gateway.sqlite?mode=ro", uri=True) as db:
-    row = db.execute("SELECT json_extract(input,'$.rule_id') FROM operations WHERE id = ?", (int(sys.argv[1]),)).fetchone()
-    print(row[0])
-PYTHON
-        fi
         # Replay the same idempotency key after settlement.
         request_id=$(cat /proc/sys/kernel/random/uuid)
         printf '%s\n' "$request_id" >>"$capture/requests"

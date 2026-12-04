@@ -17,7 +17,7 @@ covers:
 
 ## Where it runs
 
-Node convergence installs the executor on any Linux Node whose roles enable at least one action family: `app-dev` enables `docker`, `firewall`, `host`, `incus`, `instance`, `power`, `process`, `proof`, and `route`; `vpn` enables `dns` and `host`; `gateway` enables `proof`.
+Convergence installs the executor on active Linux Nodes with a WireGuard address and a pinned SSH host fingerprint. Every such Node enables `proof` for signed proof orders, including Nodes with no role. Agent `0.16.0` adds the [firewall family](#the-firewall-family) to this baseline. Roles add their own families. `app-dev` adds `docker`, `git`, `host`, `incus`, `instance`, `power`, `process` and `route`. `vpn` adds `dns` and `host`. A Node whose only role is `app-prod` uses the baseline.
 
 | Path | Content |
 | --- | --- |
@@ -36,7 +36,7 @@ Node convergence installs the executor on any Linux Node whose roles enable at l
 
 ### Rollout
 
-Convergence skips executor installation until the pinned agent delivery includes `executor-linux-x86_64` (`executor.release_missing`) and `ORBIT_EXECUTOR_PUBLIC_KEYS` is non-empty (`executor.keys_missing`). Families newer than the pinned agent version stay disabled automatically (`NodeExecutorInput::FamilySince`).
+Convergence skips executor installation until the pinned agent delivery includes `executor-linux-x86_64` (`executor.release_missing`) and `ORBIT_EXECUTOR_PUBLIC_KEYS` is non-empty (`executor.keys_missing`). Families newer than the pinned agent version stay disabled automatically. Run `orbit node:converge <node> --base --full` to install or refresh the executor without applying roles.
 
 Configure the Gateway under `orbit.executor` in `config/orbit.php`:
 
@@ -59,7 +59,7 @@ Before enabling `ORBIT_EXECUTOR_WAKE_ENABLED` or `ORBIT_EXECUTOR_POWER_ENABLED`,
 php artisan orbit:executor-parity [--json]
 ```
 
-The command inspects each executor Node over pinned SSH and exits `0` only when every Node runs the pinned binary on disk and in memory, has an active `orbit-executor.service`, has no unrecorded frozen containers (`instance.frozen_unrecorded`), and passes the [activation proxy](#activation-proxy) check.
+The command inspects each executor Node over pinned SSH and exits `0` only when every Node runs the pinned binary on disk and in memory, has an active `orbit-executor.service`, and has no unrecorded frozen containers (`instance.frozen_unrecorded`). If an active or provisioning role installs Caddy (including `app-dev` and `app-prod`), or the Node has a configured Caddy site, parity also requires a readable Caddy configuration and checks each loaded [activation proxy](#activation-proxy).
 
 | Problem | Fix |
 | --- | --- |
@@ -368,7 +368,7 @@ Each list of actions holds one entry per line in wire-name order, ending in its 
 | The dispatch in `apps/agent/crates/executor/src/lib.rs` | `Action::Variant => family(order, crate::primitive, answer),` in `Families::run`, which names each action's own primitive |
 | `ExecutorOrderSigner::Actions` in the Gateway | `'wire.name',` |
 | The catalogue above | Its own row, marked Built |
-| `NodeExecutorInput::RoleFamilies` and `FamilySince` | Only for a new family: `'family',` under each role that enables it, and `'family' => 'x.y.z',` |
+| `NodeExecutorInput::RoleFamilies` (or `LinuxFamilies` for a family every managed Linux Node needs) and `FamilySince` | Only for a new family: `'family',` under each role that enables it, and `'family' => 'x.y.z',` |
 
 A new primitive ships in an agent release and reaches a Node through the pin. A flow that uses only existing primitives ships in a Gateway release alone.
 
@@ -458,6 +458,13 @@ An executor with the `route` family reports these features (`orbit_executor_rout
 | `tls.csr_input` | `tls.ensure_csr` | The folder, owner, modes and subject in the input |
 
 ### The firewall family
+
+[`node:add`](/reference/node-provisioning) installs and enables ufw on every managed Linux Node. Enabling the `firewall` family makes the actions shipped in that delivery available. Before admitting work that lists rules, the Gateway checks that the target executor reports `ufw.rule.list`.
+
+| Action | Minimum agent |
+| --- | --- |
+| `ufw.ensure_rule` | `0.16.0` |
+| `ufw.rule.list` | `0.53.0` |
 
 `ufw.ensure_rule` has two forms. An input that names any tuple field (`route`, `interface_in`, `interface_out`, `destination` or `position`) takes the exact form.
 
@@ -743,7 +750,7 @@ Pass `{"package":"curl","state":"present"}` to `apt.plan` to select the default 
 
 Refresh accepts `/etc/apt/sources.list` or a direct `.list` or `.sources` file in `/etc/apt/sources.list.d`. APT uses the host's configured trust and fails the refresh on any source error. With `require_package_index: true`, the source must also list at least one regular, nonempty Packages index in APT's lists directory. The executor advertises this input as `apt.index_refresh_require_packages`. The `apt.index_refresh_all_sources` feature supports `source_list: null`. Use a named source with `require_package_index`.
 
-Conditional file and symlink actions require canonical absolute paths and refuse symlink parents. Publication claims a vacant name atomically. A conflicting entry returns `owned_revision_conflict`. Deletion checks the inode and revision again before unlinking. Writers outside the executor must coordinate changes to that name because Linux performs the last check and unlink as separate operations.
+Conditional file and symlink actions require canonical absolute paths and refuse symlink parents. Publication claims a vacant name atomically. A conflicting entry returns `owned_revision_conflict`. Deletion holds the parent directory lock while it checks the inode and revision, unlinks the file and verifies absence. It releases the lock before returning. Writers outside the executor must coordinate changes to that name because Linux performs the last check and unlink as separate operations.
 
 The `file.ensure.path_guard` feature adds two guarded forms for a Node path. Both hold the parent directory lock and verify the resulting path state.
 
@@ -758,7 +765,7 @@ Both forms refuse a conflicting live entry with `owned_revision_conflict`. Combi
 
 `apt.apply` takes `package`, an `expected` object with `coordinate` (an exact installed version or null) and `held` (a boolean), and a `desired` object with `state` (`present` or `absent`). Supply an exact `version` for `present`.
 
-The executor takes the dpkg frontend and database locks before reading the installed coordinate and hold. It keeps the frontend lock through the final read. A changed prior state returns `apt.prior_changed`. A matching desired state returns zero changes, including for a held package. A held package that needs a change returns `package.held`.
+The executor takes the dpkg frontend and database locks before reading the installed coordinate and hold. It releases the database lock immediately before invoking dpkg and keeps the frontend lock through the final read. A changed prior state returns `apt.prior_changed`. A matching desired state returns zero changes, including for a held package. A held package that needs a change returns `package.held`.
 
 The live APT simulation must select one unqualified package at the requested version for installation, or just that package for removal. A wider transaction returns `apt.plan_changed`. For installation the executor downloads the exact archive through APT, checks its package and version, and gives that archive alone to dpkg with `--force-confold`. For removal it uses `dpkg --remove`, which retains conffiles. Both use the sources already on the host.
 
@@ -893,7 +900,7 @@ With `file.stat.guest_permissions`, send `at`, `revision: true`, and `permission
 
 With `file.stat.guest_metadata`, send `at`, `revision: true`, and `metadata: true` to read the final guest entry without following a symlink. The result adds `metadata` with the guest UID, GID, mode, link count, and a `revision` containing the device, inode, and change time.
 
-With `file.ensure.guest_metadata`, send `at`, `state: "metadata"`, `path`, and `from_revision` from that read, with a desired `uid`, `mode`, or both. The executor preserves the entry's group and contents. A mode change requires a regular file or directory. An owner change requires a directory or a link count of one. A replaced or changed entry returns `owned_revision_conflict`.
+With `file.ensure.guest_metadata`, send `at`, `state: "metadata"`, `path`, and `from_revision` from that read, with a desired `uid`, `mode`, or both. The executor preserves the entry's group and contents. A mode change requires a regular file or directory. An owner change requires a directory or a link count of one. A difference in device, inode or change time returns `owned_revision_conflict`. Two changes to the same inode can share a filesystem clock tick and report the same revision.
 
 With `file.ensure.guest_directory_copy`, send `at`, `state: "copy_directory"`, and `copy: {source, path, uid, gid}`. The source must be a real canonical directory and the destination must be absent in a directory owned by the guest account. The copy preserves interior symlinks. The caller owns cleanup of incomplete staging.
 
@@ -3418,7 +3425,7 @@ Build a temporary network path with a namespace pin, a veth pair and a route. Ea
 
 `netns.ensure` takes an absolute pin `path`, a 64-digit lowercase hexadecimal `owner` and `state` (`present` or `absent`). The pin's parent directory must be protected and root-owned. The action returns `state` and, for a present pin, the namespace's `device` and `inode`.
 
-Supply those fields in `from` to require the same namespace on a later order. A foreign owner or a changed pin returns `netns.conflict`. Removal unmounts the pin and removes its private directory.
+Supply those fields in `from` to require the same namespace on a later order. A foreign owner or a changed pin returns `netns.conflict`. Removal unmounts the pin and removes its private directory. Orders sharing a protected parent run one at a time. An overlapping writer receives `netns.busy`, and the lock is released when the active order returns.
 
 ### Veth pair
 
@@ -3515,7 +3522,7 @@ A leased proof fixture can select the private Rust worker for one no-op or one s
 
 ## Proof key
 
-Nested proof runs (`swamp/proof/node/converge.cases.yaml`) generate a throwaway Ed25519 key pair on the nested Gateway via `tools/swamp-proof-guest/executor-order.php` (`storage/app/private/executor-proof.key`, mode `0600`). The suite tests relay execution, order tampering, replay rejection, round-trip latency, and lost-result recovery. Its `install` mode plans each proof batch's executor install. For each nested Node it answers what the nested Gateway's converge would install from its delivery (`NodeExecutorInput::intent`). The install is keyed by the proof key's public half and has no machine bus. A Node whose roles enable no family gets null. The batch setup applies it with the converge's own `swamp/ansible/tasks/node-executor.yml` through `swamp/ansible/proof-executors.yml` ([the agent under test](/cli/proof/proof#the-agent-under-test)).
+Nested proof runs (`swamp/proof/node/converge.cases.yaml`) generate a throwaway Ed25519 key pair on the nested Gateway via `tools/swamp-proof-guest/executor-order.php` (`storage/app/private/executor-proof.key`, mode `0600`). The suite tests relay execution, order tampering, replay rejection, round-trip latency, and lost-result recovery. Its `install` mode plans each proof batch's executor install. For each nested Node it answers what the nested Gateway's converge would install from its delivery (`NodeExecutorInput::intent`). The install is keyed by the proof key's public half and has no machine bus. The batch setup applies it with the converge's own `swamp/ansible/tasks/node-executor.yml` through `swamp/ansible/proof-executors.yml` ([the agent under test](/cli/proof/proof#the-agent-under-test)).
 
 ## Rust sleep and discard
 

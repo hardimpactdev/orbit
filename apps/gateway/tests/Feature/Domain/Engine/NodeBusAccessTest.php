@@ -130,7 +130,7 @@ it('admits the Gateway\'s runtime user beside root on the Gateway\'s own host, a
     app()->instance(AgentDelivery::class, new AgentDelivery($manifest, '/unused'));
     config(['orbit.executor.public_keys' => ['k']]);
     foreach ([$this->gateway, $this->node] as $node) {
-        $node->forceFill(['architecture' => 'x86_64'])->saveQuietly();
+        $node->forceFill(['architecture' => 'x86_64', 'ssh_host_fingerprint' => 'SHA256:fixture'])->saveQuietly();
         $node->roles()->create(['role' => RoleName::Vpn, 'status' => 'active']);
     }
 

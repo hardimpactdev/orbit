@@ -175,7 +175,7 @@ pub(crate) fn repository(origin: &str) -> laravel::Result<Option<String>> {
     )))
 }
 
-fn app_jwt(id: i64, pem: &str) -> Option<String> {
+pub(crate) fn app_jwt(id: i64, pem: &str) -> Option<String> {
     use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
     let (begin, end, pkcs8) = if pem.starts_with("-----BEGIN RSA PRIVATE KEY-----") {
         (

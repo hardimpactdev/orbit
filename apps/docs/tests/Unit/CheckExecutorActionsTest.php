@@ -4,6 +4,13 @@ declare(strict_types=1);
 
 use Symfony\Component\Process\Process;
 
+it('documents the minimum agent for each firewall action', function (): void {
+    $reference = (string) file_get_contents(dirname(__DIR__, 4).'/docs/reference/executor.md');
+    preg_match_all('/^\| `(ufw\.[a-z_.]+)` \| `([0-9.]+)` \|$/m', $reference, $rows);
+
+    expect(array_combine($rows[1], $rows[2]))->toMatchArray(['ufw.ensure_rule' => '0.16.0', 'ufw.rule.list' => '0.53.0']);
+});
+
 it('keeps every executor action to a built catalogue row or a line of the shrinking list', function (array $patches, int $exitCode, string $message, array $files = [], ?string $absent = null): void {
     $process = new Process(['node', '-', dirname(__DIR__, 4), json_encode($patches, JSON_THROW_ON_ERROR), json_encode($files, JSON_THROW_ON_ERROR)], env: ['BASE' => 'base']);
     // The base commit's lists are the lists on disk, read before any patch. PHP still reads the patched signer. Each added

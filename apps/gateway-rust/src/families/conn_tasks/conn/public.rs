@@ -1,25 +1,18 @@
 mod cancel;
 mod cancel_create;
 mod cleanup;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Kept for the Conn alias Process refresh, which has no caller in this tree yet"
-    )
-)]
-mod development_unit;
+pub(crate) mod create_alias;
+pub(crate) mod destroy_alias;
+pub(crate) mod development_unit;
 mod held_session;
 mod pairing;
 mod provider;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "The Conn alias admission uses these checks")
-)]
 pub(crate) mod readiness;
+pub(crate) mod relay;
+pub(crate) mod renew;
 
 use laravel::axum::http::StatusCode;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::activity_http::{Answer, NodeRow, allows_serving, error, gateway_db};
 
@@ -27,8 +20,20 @@ pub(in crate::families::conn_tasks) fn register(routing: &mut laravel::routing::
     routing.api(|route| {
         route.post("/v1/conn/operations/{operation}/cancel", cancel::cancel);
         route.post(
+            "/v1/conn/projects/{project}/instances",
+            async |parts, body| relay::Command::Create.handle(parts, body).await,
+        );
+        route.post(
+            "/v1/conn/instances/{instance_id}/destroy",
+            async |parts, body| relay::Command::Destroy.handle(parts, body).await,
+        );
+        route.post(
             "/v1/conn/environments/{environment}/sessions/cleanup",
             cleanup::cleanup,
+        );
+        route.post(
+            "/v1/conn/environments/{environment}/renew",
+            async |parts, body| relay::Command::Renew.handle(parts, body).await,
         );
         route.post(
             "/v1/conn/environments/{environment}/pairings",
@@ -97,4 +102,29 @@ fn missing() -> Answer {
         "Resource not found.",
         json!({}),
     )
+}
+
+async fn worker_php_json(command: &str, args: &[String]) -> laravel::Result<Value> {
+    let provider = std::env::var("ORBIT_RUST_CADDY_PROVIDER")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| laravel::abort_with(503, "conn.gateway_unavailable"))?;
+    let php = std::env::var("ORBIT_RUST_CADDY_PHP")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "php".to_owned());
+    let mut cmd = tokio::process::Command::new(php);
+    cmd.kill_on_drop(true).arg(&provider).arg(command);
+    for arg in args {
+        cmd.arg(arg);
+    }
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
+        .await
+        .map_err(|_| laravel::abort_with(503, "conn.gateway_unavailable"))?
+        .map_err(|_| laravel::abort_with(503, "conn.gateway_unavailable"))?;
+    if !output.status.success() {
+        return Err(laravel::abort_with(503, "conn.gateway_unavailable"));
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|_| laravel::abort_with(503, "conn.gateway_unavailable"))
 }

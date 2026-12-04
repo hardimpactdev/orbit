@@ -1,0 +1,36 @@
+{
+    "before": {
+        "node_id": 1,
+        "records": "# Managed by Orbit.\naddress=/.dev.test/10.44.0.5\naddress=/.prod.test/10.44.0.4\nhost-record=analytics.orbit,10.44.0.6\nhost-record=collector.example,10.44.0.6\nhost-record=gateway.orbit,10.44.0.1\nhost-record=metrics.orbit,10.44.0.1\nhost-record=public.example,10.44.0.1\nlocal=/dev.test/\nlocal=/prod.test/\n",
+        "catalog": "{\"requesters\":{\"10.44.0.1\":1,\"10.44.0.2\":2,\"10.44.0.3\":3,\"10.44.0.4\":4,\"10.44.0.5\":5,\"10.44.0.6\":6},\"records\":{\"analytics.orbit\":\"10.44.0.6\",\"collector.example\":\"10.44.0.6\",\"gateway.orbit\":\"10.44.0.1\",\"metrics.orbit\":\"10.44.0.1\",\"public.example\":\"10.44.0.1\"},\"suffixes\":{\"dev.test\":\"10.44.0.5\",\"prod.test\":\"10.44.0.4\"},\"overrides\":{\"node:2\":{\"dev.test\":\"192.0.2.5\",\"stats.example\":\"192.0.2.5\"},\"node:3\":{\"dev.test\":\"192.0.2.5\",\"stats.example\":\"192.0.2.5\"},\"node:5\":{\"dev.test\":\"192.0.2.5\",\"stats.example\":\"192.0.2.5\"}}}\n",
+        "digest": "74c96e9f67eca20c01e384d0d46dd77586ee7ba1042fece3755470d775f8b688",
+        "retired": {
+            "node:2": {
+                "public.example": "192.0.2.5"
+            },
+            "node:3": {
+                "public.example": "192.0.2.5"
+            },
+            "node:5": {
+                "public.example": "192.0.2.5"
+            }
+        }
+    },
+    "after": {
+        "node_id": 1,
+        "records": "# Managed by Orbit.\naddress=/.dev.test/10.44.0.5\naddress=/.prod.test/10.44.0.4\nhost-record=analytics.orbit,10.44.0.6\nhost-record=collector.example,10.44.0.6\nhost-record=gateway.orbit,10.44.0.1\nhost-record=metrics.orbit,10.44.0.1\nhost-record=public.example,10.44.0.1\nhost-record=stats.example,10.44.0.5\nlocal=/dev.test/\nlocal=/prod.test/\n",
+        "catalog": "{\"requesters\":{\"10.44.0.1\":1,\"10.44.0.2\":2,\"10.44.0.3\":3,\"10.44.0.4\":4,\"10.44.0.5\":5,\"10.44.0.6\":6},\"records\":{\"analytics.orbit\":\"10.44.0.6\",\"collector.example\":\"10.44.0.6\",\"gateway.orbit\":\"10.44.0.1\",\"metrics.orbit\":\"10.44.0.1\",\"public.example\":\"10.44.0.1\",\"stats.example\":\"10.44.0.5\"},\"suffixes\":{\"dev.test\":\"10.44.0.5\",\"prod.test\":\"10.44.0.4\"},\"overrides\":{\"node:2\":{\"dev.test\":\"192.0.2.5\",\"stats.example\":\"192.0.2.5\"},\"node:3\":{\"dev.test\":\"192.0.2.5\",\"stats.example\":\"192.0.2.5\"},\"node:5\":{\"dev.test\":\"192.0.2.5\",\"stats.example\":\"192.0.2.5\"}}}\n",
+        "digest": "ce5da42596aefc99481d65a6e09786827d16b1ad0b92e25f4ee99f662ef3cebb",
+        "retired": {
+            "node:2": {
+                "public.example": "192.0.2.5"
+            },
+            "node:3": {
+                "public.example": "192.0.2.5"
+            },
+            "node:5": {
+                "public.example": "192.0.2.5"
+            }
+        }
+    }
+}

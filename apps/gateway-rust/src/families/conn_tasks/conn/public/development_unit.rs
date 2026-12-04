@@ -1,4 +1,4 @@
-//! Render a live development systemd definition for an Instance Process.
+//! Capture development systemd units for Conn clone creation.
 use laravel::db::AnyTransaction;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -30,6 +30,16 @@ pub(super) async fn render(
     process: i64,
     definition: &str,
 ) -> laravel::Result<Option<Value>> {
+    render_with_status(tx, instance, process, definition, false).await
+}
+
+async fn render_with_status(
+    tx: &mut AnyTransaction<'_>,
+    instance: i64,
+    process: i64,
+    definition: &str,
+    allow_reserved: bool,
+) -> laravel::Result<Option<Value>> {
     let Some(row) = tx.query("select d.name, d.spec, i.checkout_path, coalesce(i.root, project.root) as root,
             project.php_version, i.vite_port, i.ssr_port,
             case when exists(select 1 from processes source
@@ -54,8 +64,8 @@ pub(super) async fn render(
             join instance_runtimes runtime on runtime.instance_id = i.id
             join process_definitions d on d.id = ? and d.project_id = i.project_id
             join processes p on p.id = ? and p.owner_type = 'instance' and p.owner_id = i.id and p.source_definition_id = d.id
-            where i.id = ? and i.status = 'source_resolved'")
-        .bind(definition).bind(process).bind(instance).select_one_as::<Unit>().await?
+            where i.id = ? and (i.status = 'source_resolved' or (? and i.status = 'reserved'))")
+        .bind(definition).bind(process).bind(instance).bind(allow_reserved).select_one_as::<Unit>().await?
     else {
         return Ok(None);
     };
@@ -67,18 +77,226 @@ pub(super) async fn render(
     Ok(render_unit(process, &row, &spec, &recipe))
 }
 
-fn render_unit(id: i64, row: &Unit, spec: &Value, recipe: &Value) -> Option<Value> {
-    let root = row.root.as_deref().unwrap_or_default();
+#[derive(laravel::db::FromRow)]
+struct RetryDefinition {
+    id: String,
+    name: String,
+    spec: String,
+    desired: String,
+}
+
+#[derive(laravel::db::FromRow)]
+struct RetryPlacement {
+    project: i64,
+    root: Option<String>,
+    captured: bool,
+    runs_t3: bool,
+}
+
+/// Capture the development Process records while admitting a container clone.
+pub(crate) async fn capture_for_development(
+    tx: &mut AnyTransaction<'_>,
+    instance: i64,
+) -> laravel::Result<Vec<Value>> {
+    let mismatch = || crate::engine::fail("engine.instance_plan_mismatch");
+    let placement = tx
+        .query(
+            "select i.project_id as project, coalesce(i.root,p.root) as root,
+            i.runtime_definitions_captured_at is not null as captured,
+            r.t3_port is not null as runs_t3 from instances i
+            join instance_runtimes r on r.instance_id=i.id
+            join projects p on p.id=i.project_id
+            where i.id=? and i.status in ('source_resolved','reserved')
+              and r.clone_source_instance_id is not null",
+        )
+        .bind(instance)
+        .select_one_as::<RetryPlacement>()
+        .await?
+        .ok_or_else(mismatch)?;
+    let directory = application_directory(placement.root.as_deref());
+    let definitions = tx
+        .query(
+            "select d.id, d.name, d.spec, case when exists (
+                select 1 from processes source
+                where source.owner_type='instance' and source.owner_id=r.clone_source_instance_id
+                and source.source_definition_id=d.id and source.status <> 'removing'
+                and source.desired_state='stopped'
+            ) then 'stopped' else 'running' end as desired
+            from process_definitions d join instance_runtimes r on r.instance_id=?
+            where d.project_id=? and exists (
+                select 1 from json_each(d.environments) where value='development'
+            ) and (? or json_extract(d.spec,'$.preset') is not 'vite') order by d.name,d.id",
+        )
+        .bind(instance)
+        .bind(placement.project)
+        .bind(placement.runs_t3)
+        .select_as::<RetryDefinition>()
+        .await?;
+    if placement.captured {
+        let ids = definitions
+            .iter()
+            .map(|definition| &definition.id)
+            .collect::<Vec<_>>();
+        tx.query("delete from processes where owner_type='instance' and owner_id=?
+            and (source_definition_id is null or source_definition_id not in (select value from json_each(?)))")
+            .bind(instance).bind(serde_json::to_string(&ids)?).statement().await?;
+    }
+
+    let at = crate::engine::now();
+    for definition in definitions {
+        let spec: Value = serde_json::from_str(&definition.spec)?;
+        let config = retry_config(&spec, &directory)?;
+        let cwd = spec["working_directory"].as_str().unwrap_or(&directory);
+        let restart = spec["restart_policy"].as_str().unwrap_or("never");
+        let keep_alive = spec["keep_alive"] == true;
+        let restart_on_deploy = spec
+            .get("restart_on_deploy")
+            .is_none_or(|value| *value == true);
+        let existing = tx
+            .query(
+                "select id from processes where owner_type='instance' and owner_id=?
+            and source_definition_id=? order by id limit 1",
+            )
+            .bind(instance)
+            .bind(&definition.id)
+            .scalar::<i64>()
+            .await?;
+        if let Some(id) = existing.filter(|_| placement.captured) {
+            tx.query("update processes set name=?,runtime='systemd',working_directory=?,runtime_config=?,
+                restart_policy=?,keep_alive=?,restart_on_deploy=?,desired_state=?,status='provisioning',
+                failed_step=null,error_code=null,updated_at=? where id=?")
+                .bind(&definition.name).bind(cwd).bind(config.to_string()).bind(restart)
+                .bind(keep_alive).bind(restart_on_deploy).bind(&definition.desired).bind(&at).bind(id)
+                .statement().await?;
+        } else {
+            tx.query("delete from processes where owner_type='instance' and owner_id=? and name=? and status='removing'")
+                .bind(instance).bind(&definition.name).statement().await?;
+            tx.query("insert into processes (owner_type,owner_id,source_definition_id,name,runtime,working_directory,
+                runtime_config,restart_policy,keep_alive,restart_on_deploy,desired_state,status,created_at,updated_at)
+                values ('instance',?,?,?,'systemd',?,?,?,?,?,?,'provisioning',?,?)")
+                .bind(instance).bind(&definition.id).bind(&definition.name).bind(cwd).bind(config.to_string())
+                .bind(restart).bind(keep_alive).bind(restart_on_deploy).bind(&definition.desired).bind(&at).bind(&at)
+                .statement().await?;
+        }
+    }
+
+    tx.query(
+        "update instances set vite_port=coalesce(vite_port,case when exists (
+        select 1 from processes where owner_type='instance' and owner_id=?
+        and json_extract(runtime_config,'$.preset')='vp-dev'
+    ) then 5173 end), runtime_definitions_captured_at=coalesce(runtime_definitions_captured_at,?)
+    where id=?",
+    )
+    .bind(instance)
+    .bind(&at)
+    .bind(instance)
+    .statement()
+    .await?;
+    let records = tx
+        .query(
+            "select id, source_definition_id from processes
+        where owner_type='instance' and owner_id=? and status <> 'removing' order by id",
+        )
+        .bind(instance)
+        .select_as::<RetryRecord>()
+        .await?;
+    let mut units = Vec::with_capacity(records.len());
+    for record in records {
+        let definition = record
+            .source_definition_id
+            .as_deref()
+            .ok_or_else(mismatch)?;
+        units.push(
+            render_with_status(tx, instance, record.id, definition, true)
+                .await?
+                .ok_or_else(mismatch)?,
+        );
+    }
+    Ok(units)
+}
+
+#[derive(laravel::db::FromRow)]
+struct RetryRecord {
+    id: i64,
+    source_definition_id: Option<String>,
+}
+
+fn retry_config(spec: &Value, application: &str) -> laravel::Result<Value> {
+    let invalid = || crate::engine::fail("process.container_command_unsupported");
+    if spec["runtime"] != "systemd" {
+        return Err(crate::engine::fail("process.target_unsupported"));
+    }
+    let command = match spec["preset"].as_str() {
+        Some("vite")
+            if spec["command"]
+                == json!(["vite", "--host=0.0.0.0", "--port=5173", "--strictPort"]) =>
+        {
+            json!([
+                format!("{application}/node_modules/.bin/vite"),
+                "--host=0.0.0.0",
+                "--port=5173",
+                "--strictPort"
+            ])
+        }
+        Some("vp-dev")
+            if spec["command"]
+                == json!([
+                    "vp",
+                    "dev",
+                    "--host=0.0.0.0",
+                    "--port=${ORBIT_DEV_SERVER_PORT}",
+                    "--strictPort",
+                    "--base=/__orbit/vite/"
+                ]) =>
+        {
+            json!([
+                "/usr/local/bin/vp",
+                "dev",
+                "--host=127.0.0.1",
+                "--port=${ORBIT_DEV_SERVER_PORT}",
+                "--strictPort",
+                "--base=/__orbit/vite/"
+            ])
+        }
+        None if spec.get("preset").is_none() => spec["command"].clone(),
+        _ => return Err(invalid()),
+    };
+    let mut config = json!({"command": command, "environment_file": format!("{application}/.env")});
+    if spec["environment"]
+        .as_object()
+        .is_some_and(|environment| !environment.is_empty())
+    {
+        config["environment"] = spec["environment"].clone();
+    }
+    for field in [
+        "environment_file",
+        "required_mount_paths",
+        "preset",
+        "preset_version",
+    ] {
+        if let Some(value) = spec.get(field) {
+            config[field] = value.clone();
+        }
+    }
+    Ok(config)
+}
+
+fn application_directory(root: Option<&str>) -> String {
+    let root = root.unwrap_or_default();
     let root = if root == "public" {
         ""
     } else {
         root.strip_suffix("/public").unwrap_or(root)
     };
-    let application = if root.is_empty() || root == "." {
+    if root.is_empty() || root == "." {
         WORKSPACE.to_owned()
     } else {
         format!("{WORKSPACE}/{root}")
-    };
+    }
+}
+
+fn render_unit(id: i64, row: &Unit, spec: &Value, recipe: &Value) -> Option<Value> {
+    let application = application_directory(row.root.as_deref());
     let place = |text: &str| text.replace(row.checkout_path.trim_end_matches('/'), WORKSPACE);
     let cwd = place(spec["working_directory"].as_str().unwrap_or(&application));
     let default_env_file = format!("{application}/.env");
@@ -476,17 +694,24 @@ mod tests {
                 "insert into node_roles values (2,'app-dev')",
                 "create table instances (id integer primary key, project_id integer, node_id integer, checkout_path text,
                     root text, vite_port integer, ssr_port integer, first_setup_pending integer,
-                    task_workspace_owner_id integer, status text)",
-                "insert into instances values (3,1,2,'/srv/workspace',null,5173,null,1,null,'source_resolved')",
-                "create table instance_runtimes (instance_id integer, clone_source_instance_id integer)",
-                "insert into instance_runtimes values (3,4)",
-                "create table process_definitions (id text primary key, project_id integer, name text, spec text)",
+                    task_workspace_owner_id integer, status text,runtime_definitions_captured_at text)",
+                "insert into instances values (3,1,2,'/srv/workspace',null,5173,null,1,null,'source_resolved','captured')",
+                "create table instance_runtimes (instance_id integer, clone_source_instance_id integer,t3_port integer)",
+                "insert into instance_runtimes values (3,4,30001)",
+                "create table process_definitions (id text primary key, project_id integer, name text, spec text,environments text)",
                 r#"insert into process_definitions values ('unit-uuid',1,'frontend',
-                    '{"runtime":"systemd","preset":"vite","command":["vite","--host=0.0.0.0","--port=5173","--strictPort"]}')"#,
+                    '{"runtime":"systemd","preset":"vite","command":["vite","--host=0.0.0.0","--port=5173","--strictPort"]}','["development"]')"#,
                 "create table processes (id integer primary key, owner_type text, owner_id integer,
-                    source_definition_id text, status text, desired_state text)",
-                "insert into processes values (5,'instance',3,'unit-uuid','failed','running'),
-                    (6,'instance',4,'unit-uuid','active','stopped')",
+                    source_definition_id text, status text, desired_state text,
+                    name text,runtime text,working_directory text,runtime_config text,restart_policy text,
+                    keep_alive integer,restart_on_deploy integer,failed_step text,error_code text,
+                    created_at text,updated_at text)",
+                "insert into processes (id,owner_type,owner_id,source_definition_id,status,desired_state)
+                    values (5,'instance',3,'unit-uuid','failed','running'),
+                    (6,'instance',4,'unit-uuid','active','stopped'),
+                    (8,'instance',3,'retired-definition','failed','running')",
+                r#"insert into process_definitions values ('second-uuid',1,'worker',
+                    '{"runtime":"systemd","command":["php","artisan","queue:work"]}','["development"]')"#,
                 "create table routes (id integer primary key, domain text, status text, web_root text, replaces_route_id integer)",
                 "insert into routes values (7,'fixture.orbit','pending',null,null)",
                 "create table route_targets (route_id integer, instance_id integer)",
@@ -504,6 +729,13 @@ mod tests {
             assert!(content.contains("UnsetEnvironment=VITE_DEV_SERVER_CERT VITE_DEV_SERVER_KEY\n"));
             assert!(!content.contains("Environment=ORBIT_DEV_SERVER_PORT"));
             assert!(content.contains("\"/srv/workspace/node_modules/.bin/vite\""));
+            let refreshed = capture_for_development(&mut tx, 3).await?;
+            assert_eq!(refreshed.len(), 2);
+            assert_eq!(refreshed[0], unit);
+            assert_eq!(refreshed[1]["desired"], "running");
+            assert_eq!(tx.query("select status from processes where id=5").scalar::<String>().await?.as_deref(), Some("provisioning"));
+            assert!(tx.query("select id from processes where source_definition_id='retired-definition'").scalar::<i64>().await?.is_none());
+
             Ok(())
         }).await
     }
