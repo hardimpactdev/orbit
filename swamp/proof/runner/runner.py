@@ -17,10 +17,10 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-# The one fleet-reset callable, shared with the Ansible reset of a copy (swamp/ansible/tasks/instance-fleet-reset.yml).
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'ansible'))
+# The job's fleet reset: the shared fleet-reset callable (swamp/ansible/instance_fleet_reset.py) with its waits.
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'tools/swamp-proof-guest'))
 import fleet as fleet_module
-import instance_fleet_reset as fleet_reset
+import fleet_reset
 import selection
 import spec as spec_module
 import steps
