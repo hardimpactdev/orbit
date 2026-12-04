@@ -14,6 +14,7 @@ RuntimeDirectoryMode=0700
 ProtectHome=tmpfs
 ProtectSystem=strict
 PrivateTmp=yes
+PrivateNetwork=yes
 RestrictAddressFamilies=AF_UNIX
 TemporaryFileSystem=/run
 BindPaths=/run/orbit-gateway-rust
