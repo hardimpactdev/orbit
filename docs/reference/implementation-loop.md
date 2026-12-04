@@ -37,6 +37,7 @@ Address every blocking finding and repeat affected checks before merging.
 
 | Job | What it runs |
 | --- | --- |
+| `gateway-static` | `composer analyse`, `pest --list-tests`, and the real-kernel nftables tests of the model forwarder and the Instance egress proxy (2 min timeout; restores the Gateway vendor cache and saves none) |
 | `gateway-tests` | Gateway static checks and 5 Pest shards (`vendor/bin/pest --parallel --shard=N/5`, timed by `apps/gateway/tests/.pest/shards.json`) |
 | `gateway-real-clients` | Gateway tests requiring real MySQL/PostgreSQL clients (`ORBIT_REAL_DATABASE_CLIENTS=1`) |
 | `cli-tests` | CLI static checks and Pest suite |
