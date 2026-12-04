@@ -28,6 +28,7 @@ use App\Models\WebSocketAppTarget;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
+use Symfony\Component\Process\Process;
 
 uses(LazilyRefreshDatabase::class);
 require_once __DIR__.'/ContainerInstanceHelpers.php';
@@ -405,5 +406,98 @@ it('refuses a changed set of keys to remove at the run start', function (): void
     app(InstanceEnvironmentStore::class)->seedForCreate($instance, ['REVERB_APP_SECRET' => 'again']);
 
     expect(fn () => app(ContainerConnectionEnvironment::class)->input($operation))->toThrow(
+        fn (ResourceOperationException $error) => expect($error->errorCode)->toBe('env.connection_changed'));
+});
+
+/**
+ * Run the Node writer (swamp/ansible/instance_env_keys.py) on a `.env` with the vault copy PHP produced, through a stand-in `incus` that
+ * runs the command on a local folder.
+ *
+ * @return array{result: array<string, mixed>, file: string}
+ */
+function connectionEnvWriter(string $copy, string $file): array
+{
+    $folder = sys_get_temp_dir().'/orbit-env-writer-'.bin2hex(random_bytes(6));
+    mkdir($folder.'/bin', 0700, true);
+    file_put_contents($folder.'/.env', $file);
+    file_put_contents($folder.'/bin/incus', <<<'PY'
+#!/usr/bin/python3
+import os, subprocess, sys
+root, args = os.environ['WRITER_FIXTURE'], sys.argv[1:]
+if args[2:4] == ['file', 'delete']:
+    try:
+        os.unlink(root + '/.env.orbit-keys')
+    except FileNotFoundError:
+        sys.stderr.write('Error: file does not exist\n')
+        sys.exit(1)
+    sys.exit(0)
+sys.exit(subprocess.run([a.replace('/srv/workspace', root) for a in args[args.index('--') + 1:]]).returncode)
+PY);
+    chmod($folder.'/bin/incus', 0700);
+    try {
+        $run = new Process(['timeout', '20', 'python3', '-c', (string) file_get_contents(base_path('../../swamp/ansible/instance_env_keys.py')),
+            'fixture', 'instance-1', '/srv/workspace/.env'], env: ['PATH' => $folder.'/bin:/usr/bin:/bin', 'WRITER_FIXTURE' => $folder]);
+        $run->setInput($copy);
+        $run->run();
+
+        return ['result' => json_decode($run->getOutput(), true, 16, JSON_THROW_ON_ERROR), 'file' => (string) file_get_contents($folder.'/.env')];
+    } finally {
+        exec('rm -rf '.escapeshellarg($folder));
+    }
+}
+
+it('hands a removal-only copy the Node writer accepts: `lines` is an object, and the deleted app\'s secret leaves the file', function (): void {
+    $copy = ContainerConnectionEnvironment::copy([], WebSocketAppEnvProjection::Keys);
+    expect($copy)->toStartWith('{"lines":{},');
+
+    $ran = connectionEnvWriter($copy, "APP_NAME=Omega\nREVERB_APP_SECRET=\"".CONNECTION_ENV_SECRET."\"\nREVERB_HOST=reverb.orbit\nCUSTOM=kept\n");
+
+    expect($ran['result']['status'])->toBe('changed')
+        ->and($ran['result']['removed'])->toBe(['REVERB_APP_SECRET', 'REVERB_HOST'])
+        ->and($ran['file'])->toBe("APP_NAME=Omega\nCUSTOM=kept\n");
+});
+
+it('removes no line on a container after an attach and a detach with no sync between, and keeps the host\'s detach ownership', function (): void {
+    // Someone wrote BROADCAST_CONNECTION=log by hand; an attach and a detach with no sync between never wrote it, so it is not Orbit's.
+    $instance = connectionEnvFixture(false);
+    app(InstanceEnvironmentStore::class)->seedForCreate($instance, ['APP_NAME' => 'Tool']);
+    $instance->forceFill(['environment_owned_keys' => ['APP_NAME'], 'provisioning_step' => 'active'])->save();
+    $app = WebSocketApp::query()->create(['name' => 'tool', 'app_id' => '1001', 'key' => 'reverb-key', 'secret' => CONNECTION_ENV_SECRET, 'credential_generation' => 1]);
+    $attach = function () use ($instance, $app): void {
+        $target = WebSocketAppTarget::query()->create(['websocket_app_id' => $app->id, 'instance_id' => $instance->id]);
+        app(InstanceEnvironmentStore::class)->seedForCreate($instance, app(WebSocketAppEnvProjection::class)->project($app, $target));
+    };
+
+    $attach();
+    app(DetachWebSocketAppAction::class)->execute($instance->refresh(), $app);
+
+    expect($instance->refresh()->environment_owned_keys)->toBe(['APP_NAME'])
+        ->and(app(ContainerConnectionEnvironment::class)->start($instance, null, null)->input['connection_environment']['remove'])->toBe([]);
+
+    // A host sync renders the whole file: there a detach still records the forgotten keys, so its admission does not refuse them.
+    Operation::query()->update(['lock_key' => null, 'status' => 'succeeded']);
+    $instance->runtime()->delete();
+    $attach();
+    app(DetachWebSocketAppAction::class)->execute($instance->refresh(), $app);
+    expect($instance->refresh()->environment_owned_keys)->toBe(['APP_NAME', ...WebSocketAppEnvProjection::Keys]);
+});
+
+it('runs a plan admitted before removal existed as admitted, write-only, and checks a plan that admitted no removal', function (): void {
+    $instance = connectionEnvFixture();
+    $instance->forceFill(['environment_owned_keys' => ['REVERB_APP_SECRET']])->save();
+    $vault = connectionEnvVault();
+    containerDefaultNode('control', '10.44.0.209', false)->roles()->create(['role' => RoleName::Swamp, 'status' => 'active']);
+    $operation = app(ContainerConnectionEnvironment::class)->start($instance, null, null);
+    $plan = $operation->input['connection_environment'];
+    unset($plan['remove']);
+    $operation->forceFill(['input' => [...$operation->input, 'connection_environment' => $plan]])->save();
+
+    app(ContainerConnectionEnvironment::class)->input($operation->refresh());
+    $copy = json_decode(collect($vault->puts)->firstWhere('key', 'instance-environment-'.$operation->id)['value'], true, 512, JSON_THROW_ON_ERROR);
+    expect($copy)->not->toHaveKey('remove')->and(array_keys($copy['lines']))->toBe($plan['keys']);
+
+    // A new plan that admitted `remove: []` is checked: the key became removable after admission.
+    $operation->forceFill(['input' => [...$operation->input, 'connection_environment' => [...$plan, 'remove' => []]]])->save();
+    expect(fn () => app(ContainerConnectionEnvironment::class)->input($operation->refresh()))->toThrow(
         fn (ResourceOperationException $error) => expect($error->errorCode)->toBe('env.connection_changed'));
 });

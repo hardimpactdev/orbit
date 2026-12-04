@@ -155,6 +155,29 @@ sys.exit(subprocess.run(args).returncode)
         self.assertEqual((result['written'], result['removed'], result['kept']), (['DB_HOST'], ['REVERB_APP_SECRET'], ['REVERB_APP_KEY']))
         self.assertEqual(self.envfile.read_bytes(), b'DB_HOST="10.44.0.7"\nREVERB_APP_KEY="${OWN_KEY}"\n')
 
+    def test_a_literal_duplicate_goes_and_its_reference_twin_stays(self):
+        before = b'REVERB_APP_SECRET=old\nAPP_NAME=x\nREVERB_APP_SECRET=${OWN_SECRET}\n'
+        result = self.run_rule(before, lines={}, remove=['REVERB_APP_SECRET'])
+        self.assertEqual((result['removed'], result['kept']), (['REVERB_APP_SECRET'], ['REVERB_APP_SECRET']))
+        self.assertEqual(self.envfile.read_bytes(), b'APP_NAME=x\nREVERB_APP_SECRET=${OWN_SECRET}\n')
+
+    def test_removing_the_only_line_without_a_final_newline_while_writing_another(self):
+        result = self.run_rule(b'REVERB_HOST=old', {'DB_HOST': LINES['DB_HOST']}, remove=['REVERB_HOST'])
+        self.assertEqual((result['removed'], result['added']), (['REVERB_HOST'], ['DB_HOST']))
+        self.assertEqual(self.envfile.read_bytes(), b'DB_HOST="10.44.0.7"\n')
+        self.run_rule(b'REVERB_HOST=old', lines={}, remove=['REVERB_HOST'])
+        self.assertEqual(self.envfile.read_bytes(), b'')
+
+    def test_removing_the_only_line_after_a_bom_keeps_the_bom(self):
+        result = self.run_rule(b'\xef\xbb\xbfREVERB_HOST=old', {'DB_HOST': LINES['DB_HOST']}, remove=['REVERB_HOST'])
+        self.assertEqual((result['removed'], result['added']), (['REVERB_HOST'], ['DB_HOST']))
+        self.assertEqual(self.envfile.read_bytes(), b'\xef\xbb\xbfDB_HOST="10.44.0.7"\n')
+        self.run_rule(b'\xef\xbb\xbfREVERB_HOST=old\n', lines={}, remove=['REVERB_HOST'])
+        self.assertEqual(self.envfile.read_bytes(), b'\xef\xbb\xbf')
+        # A BOM file whose first line stays keeps one BOM.
+        self.run_rule(b'\xef\xbb\xbfAPP=1\nREVERB_HOST=old\n', lines={}, remove=['REVERB_HOST'])
+        self.assertEqual(self.envfile.read_bytes(), b'\xef\xbb\xbfAPP=1\n')
+
     def test_a_bare_carriage_return_file_is_refused(self):
         before = b'A=1\rDB_HOST=old\r'
         self.assertEqual(self.run_rule(before, check=False)['error_detail'], 'line endings')

@@ -110,15 +110,17 @@ def edit(data, wanted, remove=()):
     appended = []
     dropped = set()
     for key in sorted(remove):
-        spans = found.get(key, [])
-        if not spans:
-            continue
-        if any(REFERENCE.search(b'\n'.join(lines[start:end + 1])) for start, end in spans):
-            result['kept'].append(key)
-            continue
-        for start, end in spans:
+        # Each assignment on its own: a literal line goes, so no old secret stays beside the Project's `${...}` line, which stays.
+        literal = False
+        for start, end in found.get(key, []):
+            if REFERENCE.search(b'\n'.join(lines[start:end + 1])):
+                if key not in result['kept']:
+                    result['kept'].append(key)
+                continue
             dropped.update(range(start, end + 1))
-        result['removed'].append(key)
+            literal = True
+        if literal:
+            result['removed'].append(key)
     for key in sorted(wanted):
         line = wanted[key].encode()
         spans = found.get(key, [])
@@ -139,16 +141,19 @@ def edit(data, wanted, remove=()):
                 lines[start] = bom + line + ending
                 changed = True
         result['written' if changed else 'unchanged'].append(key)
+    # The byte-order mark belongs to the file, not to a removed first line.
+    bom = 0 in dropped and lines[0].startswith(BOM)
     if dropped:
-        bom = lines[0].startswith(BOM)
         lines = [line for index, line in enumerate(lines) if index not in dropped]
-        # The byte-order mark belongs to the file, not to a removed first line.
-        if bom and not lines[0].startswith(BOM):
-            lines[0] = BOM + lines[0]
+        # Every line went: an empty file, which the appended lines start.
+        if not lines:
+            lines = [b'']
     if appended:
         if lines[-1] != b'':
             lines.append(b'')
         lines[-1:] = appended + [b'']
+    if bom:
+        lines[0] = BOM + lines[0]
     return b'\n'.join(lines), result
 
 

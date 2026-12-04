@@ -122,8 +122,9 @@ final readonly class ContainerConnectionEnvironment implements DirectOperationPr
     }
 
     /**
-     * The keys Orbit wrote into the file and no longer stores or renders: a detach forgets a connection's or websocket app's keys and
-     * leaves them owned (InstanceEnvironmentStore::forget), so this sync removes their lines. A key Orbit never wrote is never owned.
+     * The keys Orbit wrote into the file and no longer stores or renders, such as a detached websocket app's. On a container only a
+     * write proves ownership (create, clone, a passed sync): InstanceEnvironmentStore::forget adds none, so a line someone wrote by
+     * hand before an attach and a detach with no sync between stays.
      *
      * @param  list<string>  $keys  The keys this sync writes.
      * @return list<string>
@@ -143,18 +144,31 @@ final readonly class ContainerConnectionEnvironment implements DirectOperationPr
         $plan = ValidatedData::object($operation->input['connection_environment']);
         $admitted = ValidatedData::stringList($plan['keys']);
         $lines = $this->lines($instance);
-        $remove = $this->withdrawn($instance, array_keys($lines));
-        if (array_keys($lines) !== $admitted || $remove !== ValidatedData::stringList($plan['remove'] ?? [])) {
+        // A plan admitted before removal existed has no `remove`: it runs as admitted, write-only. A plan with `remove`, also `[]`, is checked.
+        $remove = array_key_exists('remove', $plan) ? $this->withdrawn($instance, array_keys($lines)) : null;
+        if (array_keys($lines) !== $admitted || ($remove !== null && $remove !== ValidatedData::stringList($plan['remove']))) {
             throw new ResourceOperationException('env.connection_changed', 'The attached connections or the stored keys to write changed after admission; run env:sync again.', 409);
         }
         $secrets = ['connection_environment' => ['vault' => 'orbit-control-inputs', 'key' => 'instance-environment-'.$operation->id]];
         if (! $operation->status->terminal()) {
             $secrets['connection_environment'] = app(SwampCommandStep::class)->executionCopy('orbit-control-inputs', 'instance-environment-'.$operation->id,
-                json_encode(['lines' => $lines, 'remove' => $remove], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES));
+                self::copy($lines, $remove));
         }
 
         return ['intent' => [...$operation->input, 'ssh_execution' => app(SwampSshExecutionInput::class)->forNode($instance->node)],
             'execution_secrets' => $secrets];
+    }
+
+    /**
+     * The vault copy the Node writer reads (swamp/ansible/instance_env_keys.py): `lines` is always a JSON object, also with no line,
+     * so a removal-only sync is valid input; `remove` is left out for a plan admitted without it.
+     *
+     * @param  array<string, string>  $lines
+     * @param  list<string>|null  $remove
+     */
+    public static function copy(#[\SensitiveParameter] array $lines, ?array $remove): string
+    {
+        return json_encode(['lines' => (object) $lines, ...($remove === null ? [] : ['remove' => $remove])], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
     }
 
     public function apply(Operation $operation, array $data): Operation
