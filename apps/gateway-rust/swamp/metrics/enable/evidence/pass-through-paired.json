@@ -142,5 +142,14 @@
       "leftovers": 0,
       "candidate_commit": "1f79ced3a38b19b52199f5368456ea2ab7eea502"
     }
+  },
+  "migration_base_retry": {
+    "stock_commit": "a7091e6ab556a7713e589434308111990e34fe98",
+    "candidate_commit": "c4ef964f0f849872447385497651b5055e4731ac",
+    "rust_binary_sha256": "7530b9fa3a8d02b1d9e4f9b5a9ec41852335578b470665bbc4d313f9410f1625",
+    "run_id": "14c37c18-799d-4c35-922d-81afb279050b",
+    "status": "failed",
+    "failure": "Stock PHP failed the reverb-operation-terminal assertion. Grafana and Prometheus were running.",
+    "leftovers": 0
   }
 }
