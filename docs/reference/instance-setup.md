@@ -90,7 +90,7 @@ For routed Laravel checkouts, `.env` (with `APP_URL`, `APP_KEY`, and `APP_NAME`)
 
 Running an empty Project setup list records a successful Operation and clears the pending setup state. No setup command runs on the Node.
 
-A seeded development copy starts from the default's completed deployment. It verifies the workspace and registers the clone's own Conn environment before its create succeeds. The completion Operation handles the copy's final setup and activation.
+A seeded development copy starts from the default's completed deployment. It can start on another eligible Node that holds the default's current seed. It verifies the workspace and registers the clone's own Conn environment before its create succeeds. The completion Operation handles the copy's final setup and activation.
 
 ## Deadlines
 

@@ -154,9 +154,11 @@ it('gives the run of a copy publish the .env Orbit renders for the Instance as a
     $inputs = app(DirectOperation::class)->workflowInputs($operation);
 
     $key = 'task-publish-environment-'.$operation->id;
+    $readKey = 'task-publish-read-'.$operation->id;
     $rendered = app(DevelopmentCreateEnvironment::class)->content($instance->refresh());
     expect($inputs['execution_secrets']['environment'])->toBe(['vault' => 'orbit-control-inputs', 'key' => $key])
-        ->and($vault->puts)->toBe([['key' => $key, 'value' => $rendered]])
+        ->and($inputs['execution_secrets']['read_authorization'])->toBe(['vault' => 'orbit-control-inputs', 'key' => $readKey])
+        ->and($vault->puts)->toBe([['key' => $key, 'value' => $rendered], ['key' => $readKey, 'value' => '']])
         ->and($rendered)->toContain('base64:not-a-real-key')
         ->and(json_encode($inputs))->not->toContain('not-a-real-key')
         ->and($operation->refresh()->input)->not->toHaveKey('execution_secrets.environment');
@@ -164,7 +166,7 @@ it('gives the run of a copy publish the .env Orbit renders for the Instance as a
     $vm = $operation->replicate();
     $vm->input = array_diff_key($operation->input, ['workspace' => true]);
     expect(app(DirectOperation::class)->workflowInputs($vm)['execution_secrets'])->not->toHaveKey('environment')
-        ->and($vault->puts)->toHaveCount(1);
+        ->and($vault->puts)->toHaveCount(2);
 });
 
 it('gives the run of a nested-fleet copy the Club key reference the nested starts read, and no other copy', function (?string $key, bool $nested, bool $expected): void {
@@ -297,7 +299,7 @@ it('confirms the published draft without rechecking the live base or body', func
         'api.github.com/repos/example/trial/installation' => Http::response(['id' => 19]),
         'api.github.com/app/installations/19/access_tokens' => Http::response(['token' => 'fixture-read',
             'expires_at' => $expiry, 'permissions' => ['pull_requests' => 'read']], 201),
-        'api.github.com/repos/example/trial/pulls/7' => Http::response(['state' => 'open', 'draft' => true, 'body' => 'Edited after push.',
+        'api.github.com/repos/example/trial/pulls/7' => Http::response(['state' => 'open', 'merged' => false, 'draft' => true, 'body' => 'Edited after push.',
             'head' => ['ref' => $input['branch'], 'sha' => $input['commit'], 'repo' => ['full_name' => 'example/trial']],
             'base' => ['ref' => 'main', 'sha' => str_repeat('d', 40), 'repo' => ['full_name' => 'example/trial']]]),
         'api.github.com/installation/repositories*' => Http::response(['total_count' => 1, 'repositories' => [['full_name' => 'example/trial']]]),
@@ -312,6 +314,20 @@ it('confirms the published draft without rechecking the live base or body', func
     Http::assertSent(fn (Request $request): bool => $request->url() === 'https://api.github.com/app/installations/19/access_tokens'
         && $request['permissions'] === ['pull_requests' => 'read']);
 });
+
+it('projects bundle failures onto the publish operation', function (string $step, string $detail, string $code): void {
+    [$group, $operation, $run] = runningCopyPublish();
+    $projected = app(TaskPublishProjection::class)->apply($operation, ['run_id' => $run, 'status' => 'failed', 'started_at' => now()->subMinute()->toIso8601String(),
+        'finished_at' => now()->toIso8601String(), 'failure' => ['failed_step' => $step, 'detail' => $detail]]);
+
+    expect($projected->error_code)->toBe($code)->and($projected->result)->toBe(['error_code' => $code])
+        ->and($projected->state['native_failure']['detail'])->toBe($detail)->and($group->refresh()->pr_url)->toBeNull();
+})->with([
+    ['Check the fetch', 'Git prerequisite fetch failed: fatal: remote error: upload-pack: not our ref '.str_repeat('f', 40), 'tasks.publish_prerequisite_missing'],
+    ['Fetch the start commit', 'Command exited with code 128', 'tasks.publish_prerequisite_missing'],
+    ['Read bundle prerequisites', 'Invalid bundle header', 'tasks.publish_bundle_invalid'],
+    ['Import the bundle', 'fatal: early EOF', 'tasks.publish_bundle_invalid'],
+]);
 
 it('names the copy check\'s and the base check\'s refusal with its code and its paths, lines and secret names, and nothing is pushed', function (string $step, ?string $detail, array $result): void {
     [$group, $check] = copyPublishWorld();

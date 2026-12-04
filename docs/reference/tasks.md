@@ -5,11 +5,11 @@ covers:
   - "{apps/gateway-rust/src/families/conn_tasks/tasks*.rs,apps/gateway/{app/{Data/Tasks/**,Domain/{Tasks,Problems}/**,Infrastructure/Tasks/**,Support/Percentile.php},config/{swamp,task_pull_requests}.php}}"
   - "{apps/gateway/app/Actions/Tasks/**,.claude/skills,.agents/swamp-upstream/**,apps/gateway-rust/swamp/tasks/publish/live/observe.py}"
   - "apps/gateway/app/Http/{Requests/Tasks/**,Controllers/Api/{TasksController,TaskGroupsController,TaskPullRequestController,TaskInsightsController,TaskSwampRunsController,AgentThreadsController,TaskQuestionsController}.php}"
-  - "apps/gateway/app/Console/Commands/{TaskPullRequestGateCommand,TaskPublishWhenDoneCommand,FileProblemsCommand,TaskInsightsBackfillCommand,TaskInsightsRefreshCommand}.php"
-  - "apps/gateway/app/Models/{Task,TaskComment,TaskCheck,TaskQuestion,TaskReviewedCommit,AgentThread,JevDecision,ProblemFingerprint,ProblemCollectorState}.php"
+  - "apps/gateway/app/Console/Commands/{TaskPullRequestGateCommand,TaskPullRequestMergeQueuePollCommand,TaskPublishWhenDoneCommand,FileProblemsCommand,TaskInsightsBackfillCommand,TaskInsightsRefreshCommand}.php"
+  - "apps/gateway/app/Models/{Task,TaskComment,TaskCheck,TaskQuestion,TaskReviewedCommit,TaskPullRequestMergeQueue,AgentThread,JevDecision,ProblemFingerprint,ProblemCollectorState}.php"
   - "{apps/gateway/resources/tasks/**,swamp/extensions/behaviors/operations/{task-repository/{assets,lifecycle,publication,check}.ts,tasks/publish.ts,dependency-merge/**},swamp/workflows/{workflow-operation-dependency-merge,workflow-operation-task-publish,workflow-operation-task-pr-ready,workflow-operation-task-pr-merge,workflow-operation-task-check,workflow-task-check-ci}.yaml,swamp/extensions/behaviors/_lib/public_output.ts}"
   - apps/docs/app/{Documentation/DocsImpact.php,Console/Commands/DocsImpactCommand.php}
-  - "apps/gateway/database/migrations/{2026_12_03_000000_allow_cold_recipe_image_rebuilds,2026_12_31_000000_add_task_vm_publish_error_code,2027_01_04_000000_add_task_insight_fields,2027_01_18_000000_create_task_review_rounds_table,2027_01_20_000000_keep_review_mode_off_subtasks,2027_01_22_000000_run_review_round_as_one_operation,2027_01_31_000000_clear_copied_subtask_token_totals,2027_02_02_000001_add_task_idle_save,2027_02_19_000000_add_task_pr_modes,2027_03_07_000000_convert_legacy_problem_evidence,2027_03_12_000000_create_task_insight_records_and_totals,2027_03_13_000000_repair_watched_pr_state_of_completed_groups,2027_03_15_000000_rerecord_task_insights_with_unknown_tokens,2027_03_18_000000_rerecord_task_insights_with_handoffs,2027_03_20_000000_rerecord_task_insights_with_finding_categories,2027_04_02_000001_create_rust_task_cancel_effects,2027_04_03_000000_add_mode_to_tasks,2027_04_03_000001_add_tasks_max_to_nodes,2027_04_03_000002_create_task_drive_claims_table}.php"
+  - "apps/gateway/database/migrations/{2026_12_03_000000_allow_cold_recipe_image_rebuilds,2026_12_31_000000_add_task_vm_publish_error_code,2027_01_04_000000_add_task_insight_fields,2027_01_18_000000_create_task_review_rounds_table,2027_01_20_000000_keep_review_mode_off_subtasks,2027_01_22_000000_run_review_round_as_one_operation,2027_01_31_000000_clear_copied_subtask_token_totals,2027_02_02_000001_add_task_idle_save,2027_02_19_000000_add_task_pr_modes,2027_03_07_000000_convert_legacy_problem_evidence,2027_03_12_000000_create_task_insight_records_and_totals,2027_03_13_000000_repair_watched_pr_state_of_completed_groups,2027_03_15_000000_rerecord_task_insights_with_unknown_tokens,2027_03_18_000000_rerecord_task_insights_with_handoffs,2027_03_20_000000_rerecord_task_insights_with_finding_categories,2027_04_02_000001_create_rust_task_cancel_effects,2027_04_03_000000_add_mode_to_tasks,2027_04_03_000001_add_tasks_max_to_nodes,2027_04_03_000002_create_task_drive_claims_table,2027_04_03_000000_create_task_pull_request_merge_queues_table}.php"
 ---
 
 # Tasks
@@ -405,6 +405,8 @@ In a gated group, the completion of the subtask and the publish of C1 accept the
 
 `POST /api/v1/tasks/{task}/publish` (`tasks.publish`) exports the verified candidate bundle from the task copy, scans for secrets, pushes `task-{id}` to GitHub via a short-lived App token, and opens or updates the pull request.
 
+The worker fetches the recorded start and every prerequisite named in the bundle from the Project repository. For an empty range, it uses the start as the candidate and still checks the admitted tree, the environment and the pull request text. A prerequisite fetch failure returns `tasks.publish_prerequisite_missing` with Git's diagnostic. An unreadable or corrupt bundle returns `tasks.publish_bundle_invalid`. Both failures stop the publish before the push.
+
 The done check is the newest handoff check of the last completed subtask. The reviewer approved it, or [a carried approval](#a-carried-approval) reached it. Publish takes either as approved, with the check's pull request text.
 
 ### Publication state
@@ -448,6 +450,8 @@ Projects that opt into automated review and merge allow Orbit to review incoming
 `tasks.pr_merge` needs the reviewer's GitHub approval of the exact head. The approval of any commit of the head check's validated chain also counts ([A carried approval](#a-carried-approval)). Otherwise it refuses `tasks_pr.approval_missing`.
 
 The development worker checks the admitted head before acting and records `tasks_pr.head_moved` if it changed. See [Task pull request plans](/reference/gateway-engine#task-pull-request-plans) for opt-in scope and reconciliation.
+
+Before dispatching a task merge, the Gateway reads every page of the effective GitHub rulesets for the pull request's actual base branch. When a `SQUASH` merge queue is required, Orbit adopts an existing queue entry on the admitted head or enqueues it via GraphQL `enqueuePullRequest` with `expectedHeadOid`. The Gateway then reconciles the durable pending record via `task:pr-merge-queue-poll`, same-key HTTP replay, and subsequent merge requests on the group until GitHub confirms the merge. Unreadable rulesets or queue queries fail closed (`tasks_pr.github_unreadable`) and never default to direct squash. See [`task:pr-merge`](/cli/task/pr-merge) and [`project:pr-merge`](/cli/project/pr-merge).
 
 ### No merge
 
@@ -525,7 +529,9 @@ Verified Gateway releases stamp `deployed_at` on merged tasks carried by that re
 
 ### Thread token metrics
 
-Each `AgentThread` records input, output, cache read/write tokens, and cost per turn.
+Each `AgentThread` records input, output, cache read/write tokens, and cost per turn. A thread with a usage snapshot also records reasoning tokens, tool uses, duration, its usage revision, and a split by model ([Thread usage](/reference/conn#thread-usage)). Its `input_tokens` excludes the cache. When a snapshot omits `cost_usd`, `TaskTurnProjection` estimates an API-equivalent USD cost through `ModelCostEstimator` ([Model prices](/reference/conn#model-prices)); equal-revision copy turns never reprice.
+
+A Conn root thread's total includes its child threads. A group's insights skip a child thread's tokens when its root is in the same group, so each token counts once.
 
 ### Tokens and line diff
 

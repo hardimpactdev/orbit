@@ -58,7 +58,7 @@ final readonly class GatewayBus
             $exports[] = "{ service: \"{$prefix}.open.>\", accounts: [{$clients}] }";
             $imports[] = "{ service: { account: {$account}, subject: \"{$prefix}.open.>\" } }";
         }
-        foreach (['EVENTS', 'TARGET_NOTICES'] as $stream) {
+        foreach (['EVENTS', 'TARGET_NOTICES', 'PROFILE_NOTICES'] as $stream) {
             foreach (['INFO' => 'singleton', 'MSG.NEXT' => 'stream'] as $operation => $response) {
                 $subject = "\$JS.API.CONSUMER.{$operation}.{$stream}.*";
                 $exports[] = "{ service: \"{$subject}\", accounts: [{$clients}], response_type: {$response} }";

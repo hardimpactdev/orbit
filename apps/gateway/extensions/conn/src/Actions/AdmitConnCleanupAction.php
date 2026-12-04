@@ -29,8 +29,9 @@ final readonly class AdmitConnCleanupAction
         $gateway = $this->nodes->activeGatewayId() ?? throw new ResourceOperationException('conn.gateway_missing', 'Cleanup needs one active Gateway Node.', 409);
 
         return DB::transaction(function () use ($environment, $caller, $gateway): ?Operation {
-            $environment = ConnEnvironment::query()->lockForUpdate()->findOrFail($environment->id);
-            if ($environment->cleanup_version <= $environment->cleanup_completed_version) {
+            // A server unregistered since the caller read it owes no cleanup here.
+            $environment = ConnEnvironment::query()->lockForUpdate()->find($environment->id);
+            if (! $environment instanceof ConnEnvironment || $environment->cleanup_version <= $environment->cleanup_completed_version) {
                 return null;
             }
             // A pairing admitted before the new session was recorded carries the old one; revoking it now would fail that pairing.

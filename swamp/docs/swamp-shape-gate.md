@@ -196,11 +196,13 @@ subprocess call.
 
 Guide rule 6 permits host-tool transaction locks. The Python AST checker accepts
 only proven file descriptors for the canonical UFW, observer self-update,
-WireGuard peer config and documents cleanup lock paths. It follows literal paths, Path joins, open/fdopen
+WireGuard peer config and documents cleanup lock paths. UFW takes `/run/orbit-firewall/lock` in a root-owned directory. The checker follows literal paths, Path joins, open/fdopen
 and with bindings, and accepts exclusive acquisition (optionally nonblocking)
 or release. Dynamic paths, other files, unrelated descriptors, sleeps and retry
 loops remain findings. Naming a tool in a comment grants no exception. Python
 heredocs use this AST rule once rather than a second shell-token lock count.
+
+A frozen comparison that predates the UFW path change applies the merged main patch to that analyzer entry before scanning. The comparison keeps its own remaining rules and baseline limits.
 
 The parameterized PHP/FPM transaction also qualifies when its tracked sibling
 scripts prove the complete source contract. The Host constructor fixes the root

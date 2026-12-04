@@ -119,7 +119,7 @@ client.get('https://api.provider.example/gateway-state')
 
 Deno.test("only_proven_named_host_tool_flocks_are_not_workflow_mutexes", async () => {
     const source =
-        "import os,fcntl\nfd=os.open('/run/lock/orbit-firewall.lock',os.O_RDWR)\nfcntl.flock(fd,fcntl.LOCK_EX)\n";
+        "import os,fcntl\nfd=os.open('/run/orbit-firewall/lock',os.O_RDWR)\nfcntl.flock(fd,fcntl.LOCK_EX)\n";
     assertEquals(await scan(source), []);
     assertEquals(
         await scan(
@@ -128,11 +128,15 @@ Deno.test("only_proven_named_host_tool_flocks_are_not_workflow_mutexes", async (
         [],
     );
     assertEquals(
-        await scan(source.replaceAll("orbit-firewall", "orbit-self-update")),
+        await scan(
+            source.replaceAll("/run/orbit-firewall/lock", "/run/lock/orbit-self-update.lock"),
+        ),
         [],
     );
     assertEquals(
-        await scan(source.replaceAll("orbit-firewall", "orbit-wireguard-peer")),
+        await scan(
+            source.replaceAll("/run/orbit-firewall/lock", "/run/lock/orbit-wireguard-peer.lock"),
+        ),
         [],
     );
     assertEquals(
@@ -149,9 +153,10 @@ Deno.test("only_proven_named_host_tool_flocks_are_not_workflow_mutexes", async (
     );
     for (
         const variant of [
+            source.replaceAll("/run/orbit-firewall/lock", "/run/lock/orbit-firewall.lock"),
             source.replaceAll("orbit-firewall", "workflow"),
             source.replaceAll(
-                "'/run/lock/orbit-firewall.lock'",
+                "'/run/orbit-firewall/lock'",
                 "os.environ['LOCK']",
             ),
             source.replaceAll("fcntl.LOCK_EX)", "fcntl.LOCK_SH)"),
@@ -183,7 +188,7 @@ Deno.test("only_proven_named_host_tool_flocks_are_not_workflow_mutexes", async (
 
 Deno.test("late_outer_fd_rebinding_is_not_a_proven_tool_lock", async () => {
     const source =
-        "import os,fcntl\nfd=os.open('/run/lock/orbit-firewall.lock',os.O_RDWR)\ndef acquire():\n    fcntl.flock(fd,fcntl.LOCK_EX)\nfd=os.open('/tmp/workflow.lock',os.O_RDWR)\nacquire()\n";
+        "import os,fcntl\nfd=os.open('/run/orbit-firewall/lock',os.O_RDWR)\ndef acquire():\n    fcntl.flock(fd,fcntl.LOCK_EX)\nfd=os.open('/tmp/workflow.lock',os.O_RDWR)\nacquire()\n";
     assert(
         (await scan(source)).some((row) => row["rule"] === "custom-control"),
     );
@@ -191,7 +196,7 @@ Deno.test("late_outer_fd_rebinding_is_not_a_proven_tool_lock", async () => {
 
 Deno.test("outer_lock_and_origin_bindings_include_loop_and_destructuring_writes", async () => {
     const lock =
-        "import os,fcntl\nfd=os.open('/run/lock/orbit-firewall.lock',os.O_RDWR)\ndef acquire():\n    fcntl.flock(fd,fcntl.LOCK_EX)\n";
+        "import os,fcntl\nfd=os.open('/run/orbit-firewall/lock',os.O_RDWR)\ndef acquire():\n    fcntl.flock(fd,fcntl.LOCK_EX)\n";
     const origin =
         "import urllib.request\nORIGIN='https://api.provider.example/v1/'\ndef request(path):\n    urllib.request.Request(ORIGIN+path)\n";
     for (
@@ -222,7 +227,7 @@ Deno.test("outer_lock_and_origin_bindings_include_loop_and_destructuring_writes"
         );
     }
     const asynchronous =
-        "import fcntl,os\nasync def outer(items):\n    fd=os.open('/run/lock/orbit-firewall.lock',os.O_RDWR)\n    def acquire():\n        fcntl.flock(fd,fcntl.LOCK_EX)\n    async for fd in items:\n        pass\n    acquire()\n";
+        "import fcntl,os\nasync def outer(items):\n    fd=os.open('/run/orbit-firewall/lock',os.O_RDWR)\n    def acquire():\n        fcntl.flock(fd,fcntl.LOCK_EX)\n    async for fd in items:\n        pass\n    acquire()\n";
     assert(
         (await scan(asynchronous)).some((row) =>
             row["rule"] === "custom-control"

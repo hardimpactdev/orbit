@@ -14,6 +14,7 @@ parameters:
         - ../../tools/phpstan
     databaseMigrationsPath:
         - database/migrations
+        - extensions/conn/database/migrations
         - vendor/nckrtl/horizon-new-dawn/database/migrations
     configDirectories:
         - config

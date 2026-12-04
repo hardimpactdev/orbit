@@ -167,6 +167,8 @@ The worker checks the exact base commit again before asking GitHub to squash the
 
 The `conn` family switch sends held-session requests to Rust. The private credential worker opens a usable session for its caller. The Gateway returns its bearer credential with `Cache-Control: no-store`. If a session is pending, the Gateway returns that Operation. Otherwise Rust records one hold and queues its native start. [Held sessions](/reference/conn#held-sessions)
 
+Rust admits holds on registered host servers while their Gateway admin session is active. Holds on container servers also check the Instance's lifecycle and power state. Rust sends `orbitHeld: true` when issuing the pairing link for a hold or renewal. It recognizes the resulting `orbit-held-session` subject when revoking a previous hold.
+
 ## Conn Instance aliases and environment renewal
 
 Enabling the `conn` family sends `conn:instance:create`, `conn:instance:destroy` and `conn:environment:renew` to Rust through the ordinary Gateway and MCP routes. Send the clone name and branch or the destroy consent in the JSON body. Multipart requests are refused. The public listener records Activity and passes the Gateway's remaining admission time to the private worker, which checks the cutoff before committing. A keyed retry keeps its Operation identity when the route switches between PHP and Rust.
@@ -877,6 +879,7 @@ A kind that implements `EngineSkip` decides, from the results of the steps a Nod
 | `ENGINE` | `orbit.engine.>` | Limits, 24 h, message schedules | `gateway-engine` for start and deadline events |
 | `EVENTS` | `orbit.events.>` | Limits, 1 h | One pull consumer per Conn client connection |
 | `TARGET_NOTICES` | `orbit.conn.target.>` | Limits, 10 min | One filtered pull consumer per managed target connection |
+| `PROFILE_NOTICES` | `orbit.conn.profile.>` | Limits, 15 min | One filtered pull consumer (`conn-p-*`) per Conn profile client authenticated as `conn-profile:<key>` |
 | `KV_CONTENT` | `$KV.CONTENT.n<node>.<sha256>` | One per key, 1 h | Direct get by the Node |
 | `KV_NODES` | `$KV.NODES.n<node>` | One per key, 5 min, no rollup | Direct get by the Gateway |
 

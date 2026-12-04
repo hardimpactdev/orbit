@@ -524,7 +524,7 @@ An appended IPv4 rule lands at the end of the IPv4 rules, ahead of the IPv6 rule
 
 A rule at another number is deleted by its specification and inserted at that admitted position. The read-back checks the logical number. The delete runs only when the previous place is also a position the frontend would admit on the list without the rule. An unreachable new place or an unreachable restore refuses `firewall.input_invalid` before the delete.
 
-An absent rule is deleted by its specification wherever it sits, and the delete names that rule only. A failed `ufw` change stops. Every rule the order does not name stays where it was.
+An absent rule is deleted by its specification wherever it sits. The executor checks the stored tuple before deleting an IPv4 interface rule for any port and protocol, or an untagged input rule. For either form it omits the `comment` argument from the delete command. A failed `ufw` change stops. Every other rule stays where it was.
 
 When the insert fails after that delete, the primitive inserts the previous place again and reads the records back. When the records match the original order, the original failure is returned. When they differ, the result is `firewall.verify_failed`.
 
@@ -534,12 +534,12 @@ A logical place `set_rule` cannot reach refuses `firewall.input_invalid` before 
 
 The exact form reads ufw's own records: the `### tuple ###` lines of `/etc/ufw/user.rules` and `/etc/ufw/user6.rules`. ufw keeps them whether or not the firewall is active. They hold each family apart and each comment hex-encoded, so a comment over several lines is read whole. The rule's own record matches it in traffic, action, log and comment.
 
-ufw keeps one rule per traffic tuple and family. An add that differs only in action, log or comment replaces that rule. A delete by specification removes it whatever its comment. So another record with the rule's traffic refuses `firewall.rule_foreign` before any change, for `present` and `absent` alike. A route rule and a plain rule are different traffic: the delete of one leaves the other.
+ufw keeps one rule per traffic tuple and family. An add that differs only in action, log or comment replaces that rule. The next executor pin adds the ownership comment to the delete. The pinned 0.56.0 executor checks the comment at inventory time and deletes by traffic specification. Another record with the rule's traffic refuses `firewall.rule_foreign` before any change, for `present` and `absent` alike. A route rule and a plain rule are different traffic: the delete of one leaves the other.
 
 | Ensure | Families | Change |
 | --- | --- | --- |
 | `present` | The address's or the CIDR's family. A rule from and to anywhere needs both where ufw uses IPv6. | Adds each needed family's missing record, or places that one record at `position`: `ufw [insert <n>] [route] <spec> comment <comment>`. Refuses an inactive ufw. |
-| `absent` | Each family ufw manages that still holds the rule's record | Deletes each one: `ufw --force [route] delete <spec>`, on an active or an inactive ufw. A lone half goes alone. |
+| `absent` | Each family ufw manages that still holds the rule's record | Deletes each one: `ufw --force [route] delete <spec> comment <comment>`, on an active or an inactive ufw. A lone half goes alone. |
 
 ufw uses IPv6 as its backend's `use_ipv6` decides: its `IPV6` setting is `yes`, read from `/etc/default/ufw` and `/etc/ufw/ufw.conf` as ufw reads it, and `/proc/sys/net/ipv6` exists. Where it does not, ufw manages IPv4 alone and does not read `user6.rules`, and neither does the primitive. So after `IPV6=no`, `absent` deletes the IPv4 half and is done, as `ufw delete` is. `ufw.rule.list` then answers no entry for that rule.
 

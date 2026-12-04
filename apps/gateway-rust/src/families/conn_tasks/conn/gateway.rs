@@ -195,6 +195,7 @@ struct Issue {
     label: String,
     scopes: Vec<String>,
     session_ttl: String,
+    orbit_held: Option<bool>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -246,6 +247,7 @@ async fn issue_link(input: Issue, purpose: Purpose) -> Value {
         label: &input.label,
         scopes: &scopes,
         session_ttl: &input.session_ttl,
+        orbit_held: input.orbit_held,
     };
     let link = match conn.pairing_create(&intent).await {
         Ok(link) => link,

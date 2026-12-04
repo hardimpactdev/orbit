@@ -10,6 +10,7 @@ use App\Console\Commands\TaskInsightsRefreshCommand;
 use App\Console\Commands\TaskMergeRoundCommand;
 use App\Console\Commands\TaskPublishWhenDoneCommand;
 use App\Console\Commands\TaskPullRequestGateCommand;
+use App\Console\Commands\TaskPullRequestMergeQueuePollCommand;
 use App\Console\Commands\TaskSettleCommand;
 use App\Domain\Instances\ContainerModelRoute;
 use App\Domain\Tasks\BriefCoverageLabeler;
@@ -113,6 +114,7 @@ final class TasksServiceProvider extends ExtensionServiceProvider
             TaskPublishWhenDoneCommand::class,
             TaskMergeRoundCommand::class,
             TaskSettleCommand::class,
+            TaskPullRequestMergeQueuePollCommand::class,
             TaskInsightsBackfillCommand::class,
             TaskInsightsRefreshCommand::class,
         ]);

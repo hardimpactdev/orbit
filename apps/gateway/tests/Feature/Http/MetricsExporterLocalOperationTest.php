@@ -23,14 +23,21 @@ use App\Jobs\Operations\ReconcileSwampOperations;
 use App\Jobs\Operations\StartAdmittedSwampRun;
 use App\Models\Node;
 use App\Models\Operation;
-use Illuminate\Support\Facades\Artisan;
+use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
+use Tests\Support\MigratedDatabaseCopy;
+
+uses(LazilyRefreshDatabase::class);
 
 beforeEach(function (): void {
     $this->database = tempnam(sys_get_temp_dir(), 'orbit-gateway-test-metrics-');
+    if ($this->database === false) {
+        throw new RuntimeException('Could not create the SQLite fixture database.');
+    }
+    MigratedDatabaseCopy::write($this->database);
     config(['database.connections.sqlite.database' => $this->database, 'orbit.rust_metrics_exporter_preference' => true,
         'orbit.rust_engine_socket' => '/test/engine.sock']);
     DB::purge('sqlite');
@@ -38,7 +45,6 @@ beforeEach(function (): void {
         DB::purge('sqlite');
         unlink($this->database);
     });
-    expect(Artisan::call('migrate', ['--force' => true]))->toBe(0);
 
     $node = static fn (string $name, string $address): Node => Node::withoutEvents(fn (): Node => Node::query()->create([
         'name' => $name, 'platform' => 'linux', 'status' => 'active', 'wireguard_ip' => $address, 'public_ssh_host' => $address, 'user' => 'orbit',

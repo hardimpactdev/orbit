@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use App\Actions\Broadcasting\ShowRealtimeConfigAction;
+use App\Domain\Engine\NatsProfileAuthenticator;
 use App\Domain\Engine\NodeBusAccess;
 use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Nodes\NodeExecutorInput;
@@ -196,7 +197,7 @@ it('adds the canonical prefix beside the conn-server 0.6.6 prefix inside the acc
         expect($config)->toContain("{ service: \"{$prefix}.open.>\", accounts: [RELAY_CLIENTS] }");
         $imports[] = "{ service: { account: RELAY, subject: \"{$prefix}.open.>\" } }";
     }
-    foreach (['EVENTS', 'TARGET_NOTICES'] as $stream) {
+    foreach (['EVENTS', 'TARGET_NOTICES', 'PROFILE_NOTICES'] as $stream) {
         foreach (['INFO' => 'singleton', 'MSG.NEXT' => 'stream'] as $operation => $response) {
             expect($config)->toContain("{ service: \"\$JS.API.CONSUMER.{$operation}.{$stream}.*\", accounts: [RELAY_CLIENTS], response_type: {$response} }");
             foreach (['nats', 'relay'] as $prefix) {
@@ -229,4 +230,50 @@ it('pins the WSS listener to a distinct transport-aware callout issuer', functio
         ->and(GatewayBus::config())->toContain("issuer: {$issuer},")->not->toContain('issuer: '.$legacy['iss'])
         ->and($response['iss'])->toBe($issuer)
         ->and(busSignedClaims($response['nats']['jwt'], $seed)['iss'])->toBe($issuer);
+});
+
+it('authorizes conn-profile websocket clients and caps JWT expiry to remaining binding lifetime', function (): void {
+    $eventKey = str_repeat('ab', 16);
+    app()->instance(NatsProfileAuthenticator::class, new readonly class($eventKey) implements NatsProfileAuthenticator
+    {
+        public function __construct(private string $expectedKey) {}
+
+        public function authorizeProfileNats(Node $peer, string $eventKey): int
+        {
+            if ($eventKey !== $this->expectedKey) {
+                throw new InvalidArgumentException('wrong key');
+            }
+
+            return 420;
+        }
+    });
+
+    $reply = NatsCredentials::claims(NodeBusAccess::authorize(busAuthRequest(
+        '10.44.0.2',
+        transport: 'websocket',
+        options: ['user' => "conn-profile:{$eventKey}"],
+    )));
+    expect($reply['nats'])->toHaveKey('jwt');
+    $claims = NatsCredentials::claims($reply['nats']['jwt']);
+    expect($claims['sub'])->toStartWith('U')
+        ->and($claims['nats']['pub']['allow'])->toContain("nats.open.PROFILE_NOTICES.conn-p-NSERVER-17.orbit.conn.profile.{$eventKey}.updated")
+        ->and($claims['nats']['pub']['allow'])->toContain('nats.MSG.NEXT.PROFILE_NOTICES.conn-p-NSERVER-17')
+        ->and($claims['nats']['sub']['allow'])->toBe(['_INBOX.conn-p-NSERVER-17.>'])
+        ->and($claims['exp'] - $claims['iat'])->toBe(420);
+
+    // Wrong key is refused
+    $wrong = NatsCredentials::claims(NodeBusAccess::authorize(busAuthRequest(
+        '10.44.0.2',
+        transport: 'websocket',
+        options: ['user' => 'conn-profile:'.str_repeat('cd', 16)],
+    )));
+    expect($wrong['nats'])->not->toHaveKey('jwt');
+
+    // Extra password is refused
+    $withPass = NatsCredentials::claims(NodeBusAccess::authorize(busAuthRequest(
+        '10.44.0.2',
+        transport: 'websocket',
+        options: ['user' => "conn-profile:{$eventKey}", 'pass' => 'nope'],
+    )));
+    expect($withPass['nats'])->not->toHaveKey('jwt');
 });

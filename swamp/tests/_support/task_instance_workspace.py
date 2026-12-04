@@ -177,6 +177,7 @@ class WorkspaceHarness(unittest.TestCase):
 
     def publication(self):
         """A committed candidate and a publication scratch on this worker, as a copy's publish names them to the export."""
+        start = self.git('rev-parse', 'HEAD')
         self.git('add', '--all')
         self.git('commit', '--quiet', '-m', 'Candidate')
         self.intent['head'] = self.git('rev-parse', 'HEAD')
@@ -186,7 +187,7 @@ class WorkspaceHarness(unittest.TestCase):
         scratch = Path('/tmp/orbit-task-publish-' + uuid.uuid4().hex)
         scratch.mkdir(mode=0o700)
         self.addCleanup(shutil.rmtree, scratch, True)
-        self.intent.update({'worker_bundle': str(scratch / 'candidate.bundle'), 'environment_path': 'apps/web/.env',
+        self.intent.update({'start': start, 'worker_bundle': str(scratch / 'candidate.bundle'), 'environment_path': 'apps/web/.env',
                             'worker_environment': str(scratch / 'environment')})
         return scratch
 

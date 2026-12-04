@@ -34,6 +34,7 @@ impl Pairing<'_> {
         !session.current
             && match session.subject {
                 "one-time-token" => session.label == Some(self.label),
+                "orbit-held-session" => self.held && session.label == Some(self.label),
                 "mcp-client" => {
                     !self.held
                         && session.ip_address == Some(self.ip_address)
@@ -161,11 +162,12 @@ impl Selection<'_> {
             };
         }
         let mut receipt = receipt(replies);
-        if (self.has_pairings && receipt.revoked == 0)
-            || self
-                .delivered_slots
-                .iter()
-                .any(|slots| !slots.iter().any(|index| replies[*index] == Some(true)))
+        if receipt.error.is_none()
+            && ((self.has_pairings && receipt.revoked == 0)
+                || self
+                    .delivered_slots
+                    .iter()
+                    .any(|slots| !slots.iter().any(|index| replies[*index] == Some(true))))
         {
             receipt.error = Some(RevocationError::Unmatched);
         }
@@ -252,6 +254,10 @@ mod tests {
                 issued_at_ms: Some(20),
             },
             session("linked", "Phone", false),
+            Session {
+                subject: "orbit-held-session",
+                ..session("orbit-held", "Phone", false)
+            },
         ];
         let normal = select(&rows, &[], &[pairing("Phone")]).unwrap();
         assert_eq!(normal.session_ids, ["oauth", "linked"]);
@@ -264,7 +270,7 @@ mod tests {
             }],
         )
         .unwrap();
-        assert_eq!(held.session_ids, ["linked"]);
+        assert_eq!(held.session_ids, ["linked", "orbit-held"]);
     }
 
     #[test]
@@ -277,7 +283,7 @@ mod tests {
             Receipt {
                 completed: vec![0],
                 revoked: 1,
-                error: Some(RevocationError::Unmatched),
+                error: Some(RevocationError::Failed),
             }
         );
         assert_eq!(

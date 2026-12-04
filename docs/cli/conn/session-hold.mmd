@@ -1,5 +1,5 @@
 sequenceDiagram
-  %% Target design: Conn plan O4 (Nick, 2026-11-14): Orbit pairs with a container T3 server on demand, holds the session, renews it, and hands it to the Node; the Node talks to the server directly. DECISIONS R1-R4. docs/reference/conn.md#held-sessions.
+  %% Target design: Conn plan O4 (Nick, 2026-11-14): Orbit pairs with a container or registered host T3 server on demand, holds the session, renews it, and hands it to the Node; the Node talks to the server directly. DECISIONS R1-R4. docs/reference/conn.md#held-sessions.
   %% status: draft
   %% command: none · API (conn-environment-session)
   %% kind: conn.session_hold
@@ -17,7 +17,7 @@ sequenceDiagram
   %%> - `GET /api/v1/conn/environments/ENV/session`
   %%> - syntax: the MCP tool `conn-environment-session` with `environment`
   %%> Input:
-  %%> - the container Instance's T3 server; the calling Node is whose session it is
+  %%> - a registered host T3 server or a container Instance's T3 server; the calling Node is whose session it is
   %%> Not included:
   %%> - there is no `orbit` command; no pairing step on the device
   Note over GW: Check access, find session<br/>held pairing · Node · ENV
@@ -37,13 +37,15 @@ sequenceDiagram
   else no held session yet
     Note over GW: Record held pairing 7<br/>task #5172 · session to vault
     %%> Requirements:
-    %%> - ENV is a container Instance's server, else `conn.environment_not_instance`; not removing; not asleep, else `conn.environment_asleep`
+    %%> - a container Instance's server is not removing, else `instance.removal_conflict`, and not asleep, else `conn.environment_asleep`; a host server has neither check
     %%> - the Gateway's admin session on ENV has not ended, else `conn.session_expired`
     %%> What it does:
     %%> - takes ENV's row lock: an open hold of the same Node answers instead, so concurrent first reads start one task
     %%> - ignores `Idempotency-Key`: a repeated read answers the current state, never a replay
     %%> - records held pairing 7 with a unique label, such as `phone via Orbit k3j9x0qa`
     %%> - pushes the admin session to the Swamp vault after commit (R3)
+    %%> - at the run's start, refuses with `conn.environment_changed` before that copy if ENV's URL is no longer the admitted one; the refused start reached no server, so pairing 7 is settled and the admin session's vault copy is deleted after commit
+    %%> - a registration that moves a host server to another URL is refused with `operation.target_busy` while this hold is open
     %%> Pre-mint:
     %%> - the same admission runs without a read when the switch `ORBIT_CONN_HELD_SESSION_PREMINT` is on (off by default) and the Gateway records a container server at the end of instance:create or instance:migrate: once for each Node of the creating Node's profile that reaches ENV
     GW->>SW: Start run, full intent<br/>operation-conn-session-hold
@@ -58,7 +60,8 @@ sequenceDiagram
   %%> - mktemp creates a private directory for both T3 replies
   SW->>T3: Mint a pairing link<br/>POST /api/auth/pairing-token
   %%> How:
-  %%> - one bounded curl from 209 with the admin session from `vault.get`, the label, the scopes and `sessionTtl: "until-revoked"`
+  %%> - one bounded curl from 209 with the admin session from `vault.get`, the label, the scopes, `sessionTtl: "until-revoked"` and `orbitHeld: true`
+  %%> - a Conn Server from 0.7.1 records the session as Orbit-held (subject `orbit-held-session`), which its linked-environment opt-out and sender attribution trust; an older one ignores the field
   Note over SW: Read the link
   %%> What it does:
   %%> - a typed data method reads T3's pairing result; the echoed label must match
@@ -99,16 +102,32 @@ sequenceDiagram
   opt renewal (hourly, at wake)
     Note over GW: Renew under 7 days left<br/>renews_pairing_id
     %%> When:
-    %%> - each held session that ends within seven days; also on Instances no device uses; a wake renews a sleeping Instance's
+    %%> - each held session that ends within seven days, on host and container servers; also on servers no device uses; a wake renews a sleeping Instance's
     %%> - a long-lived session, one that ends more than a year away, is never renewed; only a dated one from an older server is
+    %%> - except for provenance: on a Conn Server from 0.7.1, a held session the client list names `one-time-token` is renewed once, however far its end; one named `orbit-held-session` is marked `orbit_held`
     %%> What it does:
     %%> - the same run makes the new session; on success the old one is withdrawn and revoked by its pairing id
+    %%> - each renewal locks ENV, then reads and locks the session it renews: one withdrawn, settled, not due, ungranted, or removed with an unregistered server renews nothing, and the sweep goes on with the next
   end
   opt a withdrawn session owes its revoke
     Note over GW: Admit the owed revoke<br/>conn/pairing-revoke.mmd
     %%> Who starts it:
-    %%> - the end of the hold, revoke or cleanup that held the server, and the Instance's wake
-    %%> - the five-minute `conn:owed-work:advance` tick, for a revoke that failed at least 15 minutes ago or whose admission a crash lost; never the hourly renewal
+    %%> - the end of the hold, revoke or cleanup that held the server, and a container Instance's wake
+    %%> - the five-minute `conn:owed-work:advance` tick, for a revoke that failed at least 15 minutes ago or whose admission a crash lost
+    %%> - the hourly held-session sweep, for each server that owes one and runs; it settles a withdrawn session past its recorded end first
+    %%> Settles:
+    %%> - a revoke that covered the session; an unmatched revoke of one pairing alone, only when every revoke request answered or the inventory lookup found nothing
+    %%> - a matched session whose revoke timed out, was refused or answered unreadably fails as `conn.revocation_failed`: the pairing stays withdrawn and owed
     %%> Not included:
-    %%> - a sleeping or removing Instance starts nothing until its wake
+    %%> - a container whose Instance sleeps or is being removed starts nothing until its wake; a host server never waits
+  end
+  opt the host server is unregistered
+    Note over GW: Owe held labels<br/>with the Gateway session
+    %%> What it does:
+    %%> - unregister keeps the label of each held session that still owes a revoke beside the Gateway's admin session in `conn_owed_gateway_revokes`, then removes the pairings; a second unregister with the same bearer adds to the same row
+    %%> Who revokes them:
+    %%> - the `conn:owed-work:advance` tick, once `GET /health` names `conn-server` 0.5.0 or later; it lists `GET /api/auth/clients` and revokes each non-current `one-time-token` session with an owed label through `POST /api/auth/clients/revoke`
+    %%> - it uses the kept admin session, or the current one of a later registration of the same server; a malformed list keeps everything owed
+    %%> - only then `POST /api/auth/logout` ends the kept session, claimed in one transaction with `logout_started_at`; a failed call keeps everything owed for the next tick
+    %%> - a server registered again with the kept bearer still gets the held revokes, but no logout; a registration with that bearer after the claim is refused with `conn.session_revoking`
   end

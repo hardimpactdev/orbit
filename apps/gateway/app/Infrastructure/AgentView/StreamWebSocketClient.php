@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Infrastructure\AgentView;
 
+use App\Domain\Tasks\ThreadUsage;
 use App\Support\ValidatedData;
 use Closure;
 
@@ -281,6 +282,9 @@ final class StreamWebSocketClient implements WebSocketClient
             $decoded = json_decode($payload, associative: true);
 
             if (is_array($decoded) && ! array_is_list($decoded)) {
+                if (str_contains($payload, '"by_model"')) {
+                    $decoded = ThreadUsage::preserveByModel($decoded, json_decode($payload, associative: false));
+                }
                 $messages[] = ValidatedData::object($decoded);
             }
         }

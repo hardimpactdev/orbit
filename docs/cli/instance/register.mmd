@@ -43,16 +43,14 @@ sequenceDiagram
         %%> - the Gateway reads the Nodes from the admitted intent; the call carries the run ID
         %%> - a Node that another Route write holds is waited for, up to 5 s per call and 2 minutes in all; then the step fails with `route_hold.busy` and the Route step does not run
         %%> - the hold has a 5-minute lease and ends with the Operation, so a lost run cannot keep a Node
+        %%> - the Gateway returns fresh Caddyfiles that include current Route, role and extension sites on each held Node
         SW->>N: Create the Route<br/>child route-create
         %%> A completed registration needs --setup to check its Processes before marking the runtime awake.
-        SW->>GW: Release the Route Nodes<br/>operation:direct:route-release
-        %%> What it does:
-        %%> - gives the Nodes back as soon as the Route step ends, whatever its result; the Route writes that wait for them then start
-        %%> - runs beside the next step, so it adds no time
       end
       alt every step passes
         SW-->>GW: Run succeeded
         Note over GW: Record the result<br/>Instance active · URL
+        %%> The Gateway publishes the Route in the catalog and releases its Nodes in the same transaction.
       else a step fails
         SW--xGW: Run failed<br/>failed step · error code
         Note over GW: Keep the Instance reserved<br/>rerun repairs it

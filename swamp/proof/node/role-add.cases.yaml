@@ -192,10 +192,16 @@ cases:
     exclusive: true
     timeout: 1200
     setup:
-      - fault: {on: app-dev, command: ufw, fail_after: {match: allow, count: 1}}
+      - service: {on: app-dev, name: docker.socket, state: stop}
+      - service: {on: app-dev, name: docker.service, state: stop}
+      - service: {on: app-dev, name: docker.service, state: inactive}
+      - fault: {on: app-dev, phase: role-firewall}
     stages:
       - act:
           - cli: {run: [node:role:add, "${app-dev.id}", database], expect: {exit: 1, status: failed, steps: {name: Open the firewall, count: 1}}}
+          - cli: {run: [node:role:list, "${app-dev.id}"], expect: {exit: 0, json: [{path: "assignments[role=database].status", equals: failed}, {path: "assignments[role=database].failed_step", equals: "converge:Open the firewall"}]}}
+        expect:
+          - service: {on: app-dev, name: docker.service, state: active}
       - act:
           - fault: {clear: true}
           - cli: {run: [node:role:add, "${app-dev.id}", database, --converge], expect: {exit: 0, status: succeeded}}

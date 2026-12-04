@@ -879,7 +879,7 @@ it('deletes every execution copy of a removed Instance over one connection', fun
         ->and($this->socket->connects)->toBe(1)->and($clone->fresh())->toBeNull();
 });
 
-it('deletes the rendered .env copies of the task copy\'s publishes, and no other Instance\'s', function (): void {
+it('deletes the environment and read credentials of the task copy\'s publishes, and no other Instance\'s', function (): void {
     $clone = destroyClone(destroyDefault());
     $mine = Operation::query()->create(['kind' => 'tasks.publish', 'target_type' => 'task_group', 'target_id' => 1, 'node_id' => $clone->node_id,
         'status' => 'failed', 'input' => ['instance_id' => $clone->id, 'workspace' => []], 'state' => []]);
@@ -892,7 +892,9 @@ it('deletes the rendered .env copies of the task copy\'s publishes, and no other
 
     $deleted = collect($this->socket->messages)->where('type', 'vault.delete')->pluck('payload.key');
     expect($deleted)->toContain('task-publish-environment-'.$mine->id)
-        ->and($deleted)->not->toContain('task-publish-environment-'.$other->id);
+        ->and($deleted)->toContain('task-publish-read-'.$mine->id)
+        ->and($deleted)->not->toContain('task-publish-environment-'.$other->id)
+        ->and($deleted)->not->toContain('task-publish-read-'.$other->id);
 });
 
 it('leaves a destroy whose start failed for good as a failed removal that a new destroy starts again', function (): void {

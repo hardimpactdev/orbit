@@ -142,7 +142,8 @@ function copyProofSource(): object
             return ['swamp/proof/firewall/allow.cases.yaml'];
         }
 
-        public ?array $history = null;
+        /** @var array<string,ProofChangedFiles>|null non-merge commit => its own diff; null when the base is not an ancestor */
+        public ?array $history = [];
 
         public function history(string $base, string $head): ?array
         {

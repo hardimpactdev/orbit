@@ -7,6 +7,7 @@ namespace App\Infrastructure\GitHub;
 use App\Domain\GitHub\GitHubApi;
 use App\Domain\GitHub\GitHubAppCredentials;
 use App\Domain\GitHub\GitHubCommitComparison;
+use App\Domain\GitHub\GitHubMergeQueueEntry;
 use App\Domain\GitHub\GitHubOpenedPullRequest;
 use App\Domain\GitHub\GitHubPullRequest;
 use App\Domain\GitHub\GitHubPullRequestDraft;
@@ -51,6 +52,16 @@ final readonly class CachedGitHubApi implements GitHubApi
     public function rulesRequireUpToDate(#[SensitiveParameter] string $token, GitHubRepository $repository, string $branch): bool
     {
         return $this->github->rulesRequireUpToDate($token, $repository, $branch);
+    }
+
+    public function branchMergeQueueMethod(#[SensitiveParameter] string $token, GitHubRepository $repository, string $branch): ?string
+    {
+        return $this->github->branchMergeQueueMethod($token, $repository, $branch);
+    }
+
+    public function pullRequestMergeQueueEntry(#[SensitiveParameter] string $token, GitHubRepository $repository, int $number): ?GitHubMergeQueueEntry
+    {
+        return $this->github->pullRequestMergeQueueEntry($token, $repository, $number);
     }
 
     public function protectionRequiresUpToDate(#[SensitiveParameter] string $token, GitHubRepository $repository, string $branch): bool

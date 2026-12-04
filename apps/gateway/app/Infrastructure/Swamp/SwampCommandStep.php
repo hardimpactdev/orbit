@@ -17,6 +17,7 @@ use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Schedules\ScheduleFires;
 use App\Domain\Shared\ResourceOperationException;
+use App\Domain\Tasks\ThreadUsage;
 use App\Infrastructure\AgentView\WebSocketClient;
 use App\Infrastructure\AgentView\WebSocketEndpoint;
 use App\Jobs\Operations\FillNativeRunStepTimes;
@@ -829,7 +830,11 @@ final readonly class SwampCommandStep
         $content = $row['content'] ?? null;
         // Native JSON resources are parsed by data.query; text resources still need decoding.
         if (is_string($content)) {
-            $content = json_decode($content, true);
+            $rawJson = $content;
+            $content = json_decode($rawJson, true);
+            if (is_array($content) && str_contains($rawJson, '"by_model"')) {
+                $content = ThreadUsage::preserveByModel($content, json_decode($rawJson, false));
+            }
         }
         if (! is_array($content) || array_is_list($content)) {
             throw $this->unavailable();

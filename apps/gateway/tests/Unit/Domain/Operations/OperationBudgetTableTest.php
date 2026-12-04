@@ -27,7 +27,7 @@ it('selects no proof for a budget-only change even when budgeted commands have c
         glob($root.'/swamp/proof/*/*.cases.yaml') ?: []);
     $selected = ProofSelection::select((string) file_get_contents($root.'/swamp/proof/selection.txt'),
         new ProofChangedFiles(str_repeat('a', 40), [new ProofChangedFile('apps/gateway/app/Domain/Operations/OperationBudgetTable.php', 'modified')], true),
-        false, ProofSelection::casesFiles($files));
+        false, ProofSelection::casesFiles($files), fn (string $file): array => Yaml::parseFile($root.'/'.$file));
 
     expect($selected->files())->toBe([])
         ->and($selected->everythingBecause)->toBeNull()

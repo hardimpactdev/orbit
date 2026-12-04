@@ -31,11 +31,20 @@ final readonly class InstanceImage
     public const array NestedPackages = ['wireguard-tools', 'sqlite3', 'zstd', 'btrfs-progs'];
 
     /**
-     * OS packages beyond the stock image: the firewall, ACLs on the workspace, Git for the workspace repository, sudo for
-     * `agent`'s grant (self::SudoGrant), and `dig`, which the Swamp fixtures run as CI runners do (tools/ci-runners/setup.sh).
-     * The stock image ships sudo too, so a container of an older image has it.
+     * The C toolchain that the pinned Rust in the runtime folder links with (docs/reference/development-containers.md#the-rust-toolchain): `gcc` is the `cc`
+     * that rustc calls as its linker and that C build scripts compile with (`ring`, `libsqlite3-sys`, `pcre2-sys`), `libc6-dev` holds the C
+     * library's headers and start files, and `binutils` holds `ld` and `ar`. `pkg-config` is not here: the Rust Gateway builds
+     * without it, as those crates compile their own bundled C. An existing default installs them with the program `install-build-toolchain` of the runtime folder, which a development deploy step runs
+     * (docs/reference/development-containers.md#a-default-that-already-runs); InstanceFolderPlan builds that program from this list.
      */
-    public const array Packages = ['acl', 'git', 'nftables', 'sudo', 'bind9-dnsutils'];
+    public const array BuildPackages = ['gcc', 'libc6-dev', 'binutils'];
+
+    /**
+     * OS packages beyond the stock image: the firewall, ACLs on the workspace, Git for the workspace repository, sudo for
+     * `agent`'s grant (self::SudoGrant), `dig`, which the Swamp fixtures run as CI runners do (tools/ci-runners/setup.sh), and the
+     * build toolchain (self::BuildPackages). The stock image ships sudo too, so a container of an older image has it.
+     */
+    public const array Packages = ['acl', 'git', 'nftables', 'sudo', 'bind9-dnsutils', ...self::BuildPackages];
 
     /**
      * `agent`'s passwordless sudo in every container, normal and nested (ADR 0268, amendment): the only sudo path an image keeps.

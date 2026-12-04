@@ -11,13 +11,16 @@ use App\Models\Node;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Orbit\Extensions\Conn\Actions\CreateConnProfileAction;
+use Orbit\Extensions\Conn\Actions\DeleteConnProfilePanelAction;
 use Orbit\Extensions\Conn\Actions\PatchConnProfileSettingsAction;
 use Orbit\Extensions\Conn\Actions\ReplaceConnProfileSettingsAction;
+use Orbit\Extensions\Conn\Actions\UpsertConnProfilePanelAction;
 use Orbit\Extensions\Conn\Data\ConnProfileData;
 use Orbit\Extensions\Conn\Data\ConnProfileSettingsData;
 use Orbit\Extensions\Conn\Http\Requests\PatchConnProfileSettingsRequest;
 use Orbit\Extensions\Conn\Http\Requests\ReplaceConnProfileSettingsRequest;
 use Orbit\Extensions\Conn\Http\Requests\StoreConnProfileRequest;
+use Orbit\Extensions\Conn\Http\Requests\UpsertConnProfilePanelRequest;
 use Orbit\Extensions\Conn\Models\ConnProfile;
 
 #[RequiresNodeAccess(ServingNode::Collection)]
@@ -70,6 +73,42 @@ final class ConnProfilesController extends Controller
     ): JsonResponse {
         return response()->json([
             'data' => ConnProfileSettingsData::fromModel($action->execute($profile, $this->caller($request), $request->payload()))->toArray(),
+            'meta' => $this->meta($request),
+        ]);
+    }
+
+    public function panels(Request $request, ConnProfile $profile): JsonResponse
+    {
+        $panels = $profile->settings['panels'] ?? null;
+
+        return response()->json([
+            'data' => [
+                'items' => is_array($panels) ? $panels['items'] : [],
+                'version' => $profile->section_meta['panels']['version'] ?? ($panels === null ? null : 0),
+            ],
+            'meta' => $this->meta($request),
+        ]);
+    }
+
+    public function upsertPanel(
+        UpsertConnProfilePanelRequest $request,
+        ConnProfile $profile,
+        UpsertConnProfilePanelAction $action,
+    ): JsonResponse {
+        return response()->json([
+            'data' => ConnProfileSettingsData::fromModel($action->execute($profile, $this->caller($request), $request->panel()))->toArray(),
+            'meta' => $this->meta($request),
+        ]);
+    }
+
+    public function deletePanel(
+        Request $request,
+        ConnProfile $profile,
+        string $panel_id,
+        DeleteConnProfilePanelAction $action,
+    ): JsonResponse {
+        return response()->json([
+            'data' => ConnProfileSettingsData::fromModel($action->execute($profile, $this->caller($request), $panel_id))->toArray(),
             'meta' => $this->meta($request),
         ]);
     }

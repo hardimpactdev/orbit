@@ -99,7 +99,7 @@ fn the_t3_route_rule_is_added_with_its_exact_comment_and_a_repeat_changes_nothin
     assert_eq!(ensure_rule(&ufw, &t3("present")), Ok(0));
     // A delete that leaves the record fails the read-back.
     assert_eq!(ensure_rule(&ufw, &t3("absent")), Err(Failure::from("firewall.remove_verify_failed")));
-    assert_eq!(ufw.applied.borrow().last().map(String::as_str), Some("--force route delete allow in on wg0 out on br0 from any to 10.253.0.12 port 3773 proto tcp"));
+    assert_eq!(ufw.applied.borrow().last().map(String::as_str), Some("--force route delete allow in on wg0 out on br0 from any to 10.253.0.12 port 3773 proto tcp comment acme:x-12-t3"));
 }
 
 #[test]
@@ -173,7 +173,7 @@ fn a_route_rule_and_an_input_rule_are_different_traffic() {
     let mut absent = json!({"action": "allow", "route": true, "interface_in": "br0", "source": "10.253.0.12",
         "destination": "10.44.0.1", "port": "80", "protocol": "tcp", "comment": "acme:x-12-web", "ensure": "absent"});
     assert_eq!(ensure_rule(&ufw, &absent), Ok(1));
-    assert_eq!(*ufw.applied.borrow(), ["--force route delete allow in on br0 from 10.253.0.12 to 10.44.0.1 port 80 proto tcp"]);
+    assert_eq!(*ufw.applied.borrow(), ["--force route delete allow in on br0 from 10.253.0.12 to 10.44.0.1 port 80 proto tcp comment acme:x-12-web"]);
     absent["route"] = json!(false);
     absent["comment"] = json!("acme:x-12-input");
     assert_eq!(ensure_rule(&ufw, &absent), Err(Failure::from("firewall.rule_foreign")));
@@ -190,7 +190,7 @@ fn absent_deletes_its_own_record_on_an_inactive_firewall_and_present_refuses_the
     present["ensure"] = json!("present");
     assert_eq!(ensure_rule(&ufw, &present), Err(Failure::from("firewall.backend_inactive")));
     assert_eq!(ensure_rule(&ufw, &input), Ok(1));
-    assert_eq!(*ufw.applied.borrow(), ["--force delete allow in on br0 from 10.253.0.12 to 10.44.0.1 port 5432 proto tcp"]);
+    assert_eq!(*ufw.applied.borrow(), ["--force delete allow in on br0 from 10.253.0.12 to 10.44.0.1 port 5432 proto tcp comment acme:x-12-database"]);
     assert_eq!(ensure_rule(&ufw, &input), Ok(0));
 }
 
@@ -223,7 +223,7 @@ fn a_rule_from_and_to_anywhere_adds_and_deletes_each_family_on_its_own() {
     let half = Records::new(&[], &[&six]).then(&[], &[]);
     half.active.set(false);
     assert_eq!(ensure_rule(&half, &ssh("absent")), Ok(1));
-    assert_eq!(*half.applied.borrow(), ["--force delete allow in on br0 from ::/0 to ::/0 port 22 proto tcp"]);
+    assert_eq!(*half.applied.borrow(), ["--force delete allow in on br0 from ::/0 to ::/0 port 22 proto tcp comment acme:ssh"]);
 }
 
 #[test]
@@ -442,7 +442,7 @@ fn without_usable_ipv6_ufw_manages_ipv4_alone_and_its_ipv6_records_are_not_read(
     both.ipv6.set(false);
     both.active.set(false);
     assert_eq!(ensure_rule(&both, &ssh("absent")), Ok(1));
-    assert_eq!(*both.applied.borrow(), ["--force delete allow in on br0 from 0.0.0.0/0 to 0.0.0.0/0 port 22 proto tcp"]);
+    assert_eq!(*both.applied.borrow(), ["--force delete allow in on br0 from 0.0.0.0/0 to 0.0.0.0/0 port 22 proto tcp comment acme:ssh"]);
     assert_eq!(ensure_rule(&both, &ssh("absent")), Ok(0));
     assert_eq!(rule_list(&both, &json!({"comment_prefix": "acme:"})).map(|listed| listed.rules.len()), Ok(0));
 }
@@ -701,7 +701,7 @@ fn a_deny_above_the_allow_denies_the_cidr_until_the_allow_is_placed_first() {
     assert_eq!(
         *ufw.applied.borrow(),
         [
-            "--force delete allow in on wg0 from 10.44.0.128/25 to 10.44.0.3 port 8318 proto tcp",
+            "--force delete allow in on wg0 from 10.44.0.128/25 to 10.44.0.3 port 8318 proto tcp comment acme:guard",
             "insert 1 allow in on wg0 from 10.44.0.128/25 to 10.44.0.3 port 8318 proto tcp comment acme:guard",
         ]
     );
@@ -717,7 +717,7 @@ fn deleting_the_allow_removes_only_that_rule_and_a_repeat_changes_nothing() {
     assert_eq!(ensure_rule(&ufw, &guard("deny", "any", "acme:guard-deny", 2, "present")), Ok(1));
     ufw.applied.borrow_mut().clear();
     assert_eq!(ensure_rule(&ufw, &guard("allow", "10.44.0.128/25", "acme:guard", 1, "absent")), Ok(1));
-    assert_eq!(*ufw.applied.borrow(), ["--force delete allow in on wg0 from 10.44.0.128/25 to 10.44.0.3 port 8318 proto tcp"]);
+    assert_eq!(*ufw.applied.borrow(), ["--force delete allow in on wg0 from 10.44.0.128/25 to 10.44.0.3 port 8318 proto tcp comment acme:guard"]);
     assert_eq!(ufw.rules().iter().map(|rule| rule.comment.as_str()).collect::<Vec<_>>(), ["acme:guard-deny"]);
     assert_eq!(ensure_rule(&ufw, &guard("allow", "10.44.0.128/25", "acme:guard", 1, "absent")), Ok(0));
 }
@@ -775,7 +775,7 @@ fn a_failed_change_leaves_the_other_rule_in_place() {
     assert_eq!(
         *ufw.applied.borrow(),
         [
-            "--force delete allow in on wg0 from 10.44.0.128/25 to 10.44.0.3 port 8318 proto tcp",
+            "--force delete allow in on wg0 from 10.44.0.128/25 to 10.44.0.3 port 8318 proto tcp comment acme:guard",
             "insert 1 allow in on wg0 from 10.44.0.128/25 to 10.44.0.3 port 8318 proto tcp comment acme:guard",
             "insert 2 allow in on wg0 from 10.44.0.128/25 to 10.44.0.3 port 8318 proto tcp comment acme:guard",
         ]

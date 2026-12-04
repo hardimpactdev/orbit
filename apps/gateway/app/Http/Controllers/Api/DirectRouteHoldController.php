@@ -36,7 +36,12 @@ final class DirectRouteHoldController extends Controller
             throw new ResourceOperationException('route_hold.busy', 'Another Route write holds a Node of this step.', 423);
         }
 
-        return response()->json(['data' => ['held' => $nodes], 'meta' => ['request_id' => $request->attributes->getString('orbit.request_id')]]);
+        $data = ['held' => $nodes];
+        if ($operation->kind === 'instance.register' && isset($operation->input['route_create'])) {
+            $data['route'] = $holds->heldCreatePlan($operation);
+        }
+
+        return response()->json(['data' => $data, 'meta' => ['request_id' => $request->attributes->getString('orbit.request_id')]]);
     }
 
     public function release(DirectRouteHoldRequest $request, Operation $operation, RoutePublicationHolds $holds): JsonResponse

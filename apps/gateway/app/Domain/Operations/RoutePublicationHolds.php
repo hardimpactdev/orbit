@@ -540,13 +540,16 @@ final class RoutePublicationHolds
         $nodes = self::nodes($operation);
         $deadline = microtime(true) + $waitSeconds;
         while ($nodes !== []) {
-            // A call repeated after a lost answer finds its own hold: renew it, whoever waits.
+            // Registration commits its Route at terminal projection. Its publisher must keep ownership until then.
+            $lease = $operation->kind === 'instance.register' && isset($operation->input['route_create'])
+                ? null : now()->addSeconds(self::LeaseSeconds);
+            // A call repeated after a lost answer finds its own hold, whoever waits.
             if ($this->holdsAll($operation->id, $nodes)) {
-                DB::table('route_publication_holds')->where('operation_id', $operation->id)->whereIn('node_id', $nodes)->update(['lease_until' => now()->addSeconds(self::LeaseSeconds)]);
+                DB::table('route_publication_holds')->where('operation_id', $operation->id)->whereIn('node_id', $nodes)->update(['lease_until' => $lease]);
 
                 return $nodes;
             }
-            if (! $this->waitingOverlaps($nodes) && $this->acquire($operation->id, $nodes, now()->addSeconds(self::LeaseSeconds))) {
+            if (! $this->waitingOverlaps($nodes) && $this->acquire($operation->id, $nodes, $lease)) {
                 return $nodes;
             }
             if (microtime(true) >= $deadline) {
@@ -606,7 +609,7 @@ final class RoutePublicationHolds
     /** @param list<int> $nodes */
     private function holdsAll(int $operationId, array $nodes): bool
     {
-        return DB::table('route_publication_holds')->where('operation_id', $operationId)->whereIn('node_id', $nodes)->whereNotNull('lease_until')->count() === count($nodes);
+        return DB::table('route_publication_holds')->where('operation_id', $operationId)->whereIn('node_id', $nodes)->count() === count($nodes);
     }
 
     /** @param list<int> $nodes */
@@ -830,6 +833,22 @@ final class RoutePublicationHolds
         }
     }
 
+    /** The admitted Route create plan with the whole Caddyfiles its publisher can now write under its hold.
+     * @return array<string,mixed>
+     */
+    public function heldCreatePlan(Operation $operation): array
+    {
+        $plan = ValidatedData::object($operation->input['route_create']);
+        $route = Route::query()->findOrFail(ValidatedData::integer($plan['route_id']));
+        // A restore publishes its retiring Route with its removing target active, as at its admission.
+        $route = $operation->kind === 'instance.restore' ? StartInstanceRestoreAction::candidate($route) : $route;
+        $lifecycle = ValidatedData::object($operation->input['route_lifecycle']);
+
+        return app(NativeRouteCreatePlan::class)->refreshCaddy($route, $plan,
+            preparedWorkloads: in_array($operation->kind, ['instance.create', 'instance.register'], true),
+            publicActivated: ($lifecycle['public_activated'] ?? false) === true);
+    }
+
     /** Only unstarted creates can replace their whole publication from the current catalog; their resource intent stays fixed. */
     private function refreshPublication(Operation $operation): void
     {
@@ -842,13 +861,7 @@ final class RoutePublicationHolds
                 return;
             }
             $input = $current->input;
-            $plan = ValidatedData::object($input['route_create']);
-            $route = Route::query()->findOrFail(ValidatedData::integer($plan['route_id']));
-            // A restore publishes its retiring Route with its removing target active, as at its admission.
-            $route = $current->kind === 'instance.restore' ? StartInstanceRestoreAction::candidate($route) : $route;
-            $lifecycle = ValidatedData::object($input['route_lifecycle']);
-            $input['route_create'] = app(NativeRouteCreatePlan::class)->refreshCaddy($route, $plan,
-                $current->kind === 'instance.create', ($lifecycle['public_activated'] ?? false) === true);
+            $input['route_create'] = $this->heldCreatePlan($current);
             if (is_array($input['direct_provisioning'] ?? null)) {
                 $input['direct_provisioning']['route'] = $input['route_create'];
             }

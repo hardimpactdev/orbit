@@ -34,6 +34,7 @@ use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Sleep;
 use Tests\Support\HandshakeCountingServe;
 use Tests\Support\SwampNodeFixture;
+use Tests\Support\TimeBudget;
 
 uses(LazilyRefreshDatabase::class);
 
@@ -131,6 +132,8 @@ it('starts a clone create and its completion on one serve handshake each', funct
 });
 
 it('starts eight clone creates and their completions inside one serve window with no 429 and no deferral', function (): void {
+    // Eight container defaults, creates and completions in one test: 1 s of processor time and 2.5 s of wall clock in a four-worker run.
+    TimeBudget::seconds(15);
     $node = containerDefaultNode();
     $defaults = array_map(fn (int $index): Instance => handshakeDefault($node, 'tool-'.$index), range(1, 8));
     $serve = new HandshakeCountingServe;

@@ -230,6 +230,7 @@ fn matches_admission(effect: Effect, row: &Operation, admitted: &Value, request:
                 body["label"] == request["label"]
                     && body["scopes"] == request["scopes"]
                     && body["sessionTtl"] == request["session_ttl"]
+                    && body["orbitHeld"] == request["orbit_held"]
             })
         }
         Effect::Revoke => {
@@ -413,6 +414,37 @@ pub(super) async fn retire(id: i64, run: &str) -> Result<(), StatusCode> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn held_link_attempt_requires_the_admitted_provenance() {
+        let admitted = json!({
+            "conn_environment_id": 7, "caller_node_id": 2,
+            "intent": {"pairing_id": 3, "request_body": json!({
+                "label": "Held", "scopes": ["orchestration:read"],
+                "sessionTtl": "until-revoked", "orbitHeld": true
+            }).to_string()}
+        });
+        let row = Operation {
+            kind: "conn.session_hold".into(),
+            target_type: "conn_pairing".into(),
+            target_id: 3,
+            status: "running".into(),
+            input: admitted.to_string(),
+            state: String::new(),
+            cancel_requested_at: None,
+        };
+        let mut request = json!({
+            "owner": {"pairing_id": 3, "caller_node_id": 2, "environment_id": 7},
+            "label": "Held", "scopes": ["orchestration:read"], "session_ttl": "until-revoked"
+        });
+        let effect = Effect::HoldLink;
+        let matches = |request: &Value| matches_admission(effect, &row, &admitted, request);
+        assert!(!matches(&request));
+        request["orbit_held"] = json!(false);
+        assert!(!matches(&request));
+        request["orbit_held"] = json!(true);
+        assert!(matches(&request));
+    }
 
     #[tokio::test]
     async fn attempt_replays_recovers_and_retires_only_under_its_owner() {
