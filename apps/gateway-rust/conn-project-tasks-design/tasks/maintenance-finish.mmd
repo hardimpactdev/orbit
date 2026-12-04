@@ -1,0 +1,19 @@
+sequenceDiagram
+  %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
+  %% status: draft
+  %% command: internal · maintenance finish
+  %% kind: tasks.maintenance_finish
+  autonumber
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane DB icon=server pill=target tone=amber
+  participant GW as Gateway<br/>Laravel API
+  participant DB as Gateway store<br/>Durable records
+  Note over GW: Receive settled evidence
+  %%> Requirements:
+  %%> - The normal observe projection rechecks repository and the watched PR, then keys admission by group and its publish Operation.
+  GW->>DB: Lock and check the group
+  %%> How:
+  %%> - Require settling maintenance, a passed bound check, completed subtasks, no workspace or active ownership and a no-change outcome or proved matching ended published PR.
+  DB-->>GW: Record completion
+  %%> Result:
+  %%> - Commit one succeeded record and group completion. On refusal retain state and run the existing assistance path.

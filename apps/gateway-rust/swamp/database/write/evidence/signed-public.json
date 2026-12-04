@@ -1,0 +1,100 @@
+{
+  "case_id": "migration-database-connection-signed-write",
+  "run_id": "0a0877ca-7d3d-41b8-834b-7963a3aabfe1",
+  "fixture": "mdbd-e0fdedce1431876a",
+  "status": "succeeded",
+  "duration_ms": 254994,
+  "jobs": [
+    {
+      "name": "stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "candidate",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "parity",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare",
+          "status": "succeeded"
+        },
+        {
+          "name": "verify-parity",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove",
+          "status": "succeeded"
+        },
+        {
+          "name": "zero-leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "observations": {
+    "comparison": {
+      "candidate": {
+        "observation": {
+          "keyed_replay": true,
+          "missing_count": 0,
+          "result": {
+            "backend": "active",
+            "row_count": 1,
+            "truncated": false
+          },
+          "same_count": 1,
+          "selective_effect": true
+        },
+        "operation_id": 746,
+        "owner": "rust",
+        "receipted_actions": [
+          "docker.container.read",
+          "postgres.row.update"
+        ]
+      },
+      "matched": true,
+      "scenario": "write",
+      "stock": {
+        "observation": {
+          "keyed_replay": true,
+          "missing_count": 0,
+          "result": {
+            "backend": "active",
+            "row_count": 1,
+            "truncated": false
+          },
+          "same_count": 1,
+          "selective_effect": true
+        },
+        "operation_id": 720,
+        "owner": "php"
+      }
+    },
+    "cleanup": {
+      "leftovers": 0
+    }
+  }
+}

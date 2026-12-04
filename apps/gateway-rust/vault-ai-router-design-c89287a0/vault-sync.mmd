@@ -1,0 +1,67 @@
+sequenceDiagram
+  %% Optimized R1. PHP and Existing reference e41b21770bcdcebab1299b8476b61246484a48c5. One ordinary published Database item.
+  %% status: approved
+  %% command: vault:sync
+  %% kind: vault.sync
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane SW icon=workflow pill=executes tone=green
+  %% lane VW icon=server pill=target tone=purple
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant SW as Vault worker<br/>Gateway service
+  participant VW as Vaultwarden<br/>vault.orbit Route
+  CLI->>GW: vault:sync
+  %%> Command:
+  %%> - orbit vault:sync
+  %%> - syntax: [--idempotency-key=KEY] [--json]
+  %%> - HTTP and MCP send POST /api/v1/vault/sync. An eligible minute tick uses the same admission.
+  Note over GW: Admit and bind sync<br/>vault lock · frozen ledger
+  %%> Requirements:
+  %%> - Check the active peer, Gateway grant, extension, stored account, request identity and vault lock.
+  %%> - Capture wanted sources and fingerprints plus the existing ledger, then bind an encrypted snapshot and durable worker.
+  GW-->>CLI: 202 Accepted<br/>Operation data
+  %%> Result:
+  %%> - Public data contains only the operation identity and safe fields.
+  GW->>SW: Deliver bound work<br/>operation ID · stage
+  %%> What it does:
+  %%> - Hydrate the exact snapshot and authenticate a private bounded CLI session to the admitted Orbit origin.
+  SW->>VW: Read live and trash<br/>scoped cipher inventory
+  %%> What it does:
+  %%> - Refresh from Vaultwarden, then read the admitted collection's live and trashed ciphers.
+  Note over SW: Gate the reconcile<br/>typed ledger comparison
+  %%> Requirements:
+  %%> - Compare identity, source marker, collection, fingerprint and revision. Reject shared deletion before a mutation.
+  %%> - Choose exact deletes, creates, edits, adoption or unchanged rows. Resolve ambiguity before effects.
+  opt Admitted deletions exist
+    SW->>VW: Delete matching ciphers<br/>exact ID and source
+    %%> What it does:
+    %%> - Issue each journaled permanent delete and retain individually confirmed effects.
+  end
+  opt Admitted writes exist
+    SW->>VW: Apply wanted ciphers<br/>private stdin per cipher
+    %%> What it does:
+    %%> - Create or edit each journaled Database item after the deletion stage settles. Unresolved deletes block writes to the same source.
+  end
+  SW->>VW: Read back collection<br/>confirm IDs and revisions
+  %%> What it does:
+  %%> - Confirm deletes and wanted items by exact scope and identity. Resolve uncertain replies without a second blind create.
+  %%> - Close the session and remove private files before reporting success.
+  alt Effects and cleanup confirmed
+    SW-->>GW: Return verified ledger<br/>backend=synced
+    %%> Result:
+    %%> - Validate row lengths and unique sources, commit the ledger and verification timestamps, and succeed under the fence.
+  else A stage fails, is cancelled or expires
+    SW--xGW: Return safe failure<br/>ledger stays in force
+    %%> Result:
+    %%> - Keep the existing ledger, record the safe error on failure and reconcile outstanding effects under the bound owner.
+  end
+  loop Poll until terminal
+    CLI->>GW: operation:show ID
+    %%> What it does:
+    %%> - Follow the Operation. Vault status is a separate read.
+    GW-->>CLI: Return terminal status<br/>result or safe code
+    %%> Result:
+    %%> - The result carries bounded source, cipher ID, revision and fingerprint rows.
+  end

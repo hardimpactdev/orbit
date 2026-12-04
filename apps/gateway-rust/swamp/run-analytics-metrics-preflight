@@ -1,0 +1,36 @@
+#!/bin/bash
+set -euo pipefail
+if [[ $# != 2 ]]; then
+    echo 'Usage: run-analytics-metrics-preflight FAMILY OPERATION' >&2
+    exit 2
+fi
+case "$1.$2" in
+    analytics.enable|analytics.update|metrics.enable|metrics.disable|metrics.credentials_reset) ;;
+    *) echo 'Unknown analytics or metrics operation' >&2; exit 2 ;;
+esac
+cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
+family=$1
+op=$2
+name="$family-${op//_/-}"
+root=apps/gateway-rust
+remote() {
+    incus exec nested-gateway -- runuser -u orbit -- env HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 "$@"
+}
+fixture=$(remote mktemp -d "/home/orbit/$name-XXXXXXXX")
+cleanup() {
+    if remote rm -rf -- "$fixture" && remote test ! -e "$fixture"; then
+        echo outer_fixture_leftovers=0 >&2
+    else
+        echo 'Failed to remove the disposable preflight fixture' >&2
+        exit 1
+    fi
+}
+trap cleanup EXIT
+swamp() {
+    remote sh -c 'cd "$HOME"; exec swamp "$@"' sh "$@"
+}
+swamp repo init "$fixture/repo" --no-vault --tool none --json >/dev/null
+git show "origin/main:apps/gateway/app/Domain/${family^}/direct-operations.php" | remote sh -c 'cat > "$1/stock.php"' sh "$fixture"
+remote sh -c 'cat > "$1/core_ops.rs"' sh "$fixture" < "$root/src/families/core_ops/mod.rs"
+remote sh -c 'cat > "$1/repo/workflows/workflow-$2-paired-preflight.yaml"' sh "$fixture" "$name" < "$root/swamp/$family/$op/proof.yaml"
+swamp workflow run "$name-paired-preflight" --repo-dir "$fixture/repo" --input "fixture=${fixture##*/}" --json

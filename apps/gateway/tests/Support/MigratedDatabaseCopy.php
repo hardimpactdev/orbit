@@ -25,6 +25,8 @@ final class MigratedDatabaseCopy
             DB::rollBack();
         }
         DB::statement('VACUUM INTO ?', [$path]);
+        // Connections opened for the copy use real commit callbacks outside the test transaction.
+        app()->forgetInstance('db.transactions');
         // Laravel's teardown finds the connection outside a transaction and marks the database unmigrated. It is as migrated as it was.
         test()->beforeApplicationDestroyed(static function (): void {
             RefreshDatabaseState::$migrated = true;

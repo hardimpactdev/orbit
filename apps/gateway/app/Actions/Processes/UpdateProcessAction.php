@@ -40,9 +40,10 @@ final readonly class UpdateProcessAction
     public function admit(Process $process, UpdateProcessData $update, ?Node $caller = null, ?string $requestId = null): Operation
     {
         return $this->lease->run($process, fn (Process $fresh): Operation => DB::transaction(function () use ($fresh, $update, $caller, $requestId): Operation {
+            $commandUpdate = $fresh->status === LifecycleStatus::Active && $update->providedFields === ['command'];
             $this->record($fresh, $update);
 
-            return app(ProcessOperationAdmission::class)->execute($fresh, 'update', caller: $caller, requestId: $requestId);
+            return app(ProcessOperationAdmission::class)->execute($fresh, 'update', caller: $caller, requestId: $requestId, commandUpdate: $commandUpdate);
         }));
     }
 

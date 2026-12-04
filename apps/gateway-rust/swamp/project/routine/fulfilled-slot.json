@@ -1,0 +1,16 @@
+{
+  "project": {
+    "id": 32,
+    "repository": "git@github.com:NCKRTL/launch.git",
+    "default_branch": "main",
+    "check": "composer check"
+  },
+  "groups": [{
+    "id": 1,
+    "project_id": 32,
+    "status": "completed",
+    "taskable_id": null,
+    "brief": "Update dependencies within current constraints. Use this project's private Swamp extension configuration and shared maintenance extensions. Preserve version constraints and release-age policy.\r\n\r\nSwamp schedule: 32-routine-2026-11-16"
+  }],
+  "admitted_at": "2026-11-22T23:59:59Z"
+}

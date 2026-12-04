@@ -1,0 +1,52 @@
+{
+  "id": "90cbb3af-c9a9-4300-9d83-5e1ae0ee4ccb",
+  "name": "result",
+  "modelId": "a1e98ee7-85ae-42fd-8ba0-313d7560bed7",
+  "modelName": "ps-launch-wr-ps-php-03",
+  "modelType": "command/shell",
+  "version": 1,
+  "contentType": "application/json",
+  "lifetime": "infinite",
+  "garbageCollection": 10,
+  "streaming": false,
+  "tags": {
+    "type": "resource",
+    "specName": "result",
+    "modelName": "ps-launch-wr-ps-php-03",
+    "source": "step-output",
+    "workflow": "process-start-r1",
+    "workflowId": "c52a13bd-c7ef-484d-b54e-b632690804c1",
+    "workflowRunId": "047538dc-8d7b-4d78-b5c6-583a8ca11dd7",
+    "job": "setup",
+    "step": "launch",
+    "initiatedBy": "user:nckrtl",
+    "_swamp.kind": "resource"
+  },
+  "ownerDefinition": {
+    "ownerType": "model-method",
+    "ownerRef": "a1e98ee7-85ae-42fd-8ba0-313d7560bed7",
+    "workflowId": "c52a13bd-c7ef-484d-b54e-b632690804c1",
+    "workflowRunId": "047538dc-8d7b-4d78-b5c6-583a8ca11dd7",
+    "workflowName": "process-start-r1",
+    "jobName": "setup",
+    "stepName": "launch",
+    "source": "step-output"
+  },
+  "createdAt": "2026-12-01T23:01:12.438Z",
+  "size": 271,
+  "checksum": "23c9a552c2ddfd01bb5b4c1d3504c2b6953b70da86b6a05bc2d7206879ede7a7",
+  "contentPath": ".swamp/data/command/shell/a1e98ee7-85ae-42fd-8ba0-313d7560bed7/result/1/raw",
+  "content": {
+    "exitCode": 2,
+    "executedAt": "2026-12-01T23:01:12.410Z",
+    "command": "/home/orbit/pcs/proof/run-step \"$N\" \"$OWNER\" setup",
+    "durationMs": 7274,
+    "stdout": "ready wr-ps-php-03",
+    "stderr": "/home/orbit/pcs/php/routing/start: line 86: unexpected EOF while looking for matching `\"'"
+  },
+  "contentEncoding": "utf-8",
+  "replacementQuery": "swamp data query 'modelType == \"command/shell\" && modelId == \"a1e98ee7-85ae-42fd-8ba0-313d7560bed7\" && name == \"result\" && version == 1' --select content",
+  "warnings": [
+    "swamp data get is deprecated and will be removed in a future release. Read this item with: swamp data query 'modelType == \"command/shell\" && modelId == \"a1e98ee7-85ae-42fd-8ba0-313d7560bed7\" && name == \"result\" && version == 1' --select content"
+  ]
+}

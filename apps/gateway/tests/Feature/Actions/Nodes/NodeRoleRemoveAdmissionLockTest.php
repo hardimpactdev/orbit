@@ -246,3 +246,19 @@ it('withdraws the wake directory boot rule when the app-dev role leaves', functi
 
     expect(array_column($plan['files'], 'path'))->toContain(TmpfilesFootprintArtifact::Path);
 });
+
+it('stops and retires the ZFS collector when removing the Metrics role', function (): void {
+    SwampNodeFixture::ensure()->roles()->create(['role' => RoleName::Gateway, 'status' => LifecycleStatus::Active]);
+    $assignment = $this->node->roles()->create(['role' => RoleName::Metrics, 'status' => LifecycleStatus::Removing]);
+    $capture = app(NativeNodeRoleRemovalInput::class);
+    $plan = $capture->capture($this->node, $assignment, $capture->publications($this->node, RoleName::Metrics));
+
+    expect(array_column(array_column($plan['stop_units'], 'input'), 'unit'))
+        ->toContain('orbit-zfs-pools.timer', 'orbit-zfs-pools.service')
+        ->and(array_column($plan['files'], 'path'))->toContain(
+            '/etc/systemd/system/orbit-zfs-pools.timer',
+            '/etc/systemd/system/orbit-zfs-pools.service',
+            '/etc/orbit/service-metrics/zfs-pools.sh',
+            '/var/lib/prometheus/node-exporter/orbit_zfs_pools.prom',
+        );
+});

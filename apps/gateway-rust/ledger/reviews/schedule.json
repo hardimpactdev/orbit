@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "family": "schedule",
+  "status": "approved",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-02T23:15:17Z",
+  "commit": "0b4e9d6a95160034c4c791695ce1ddddb4bf523c",
+  "blocking_findings": [],
+  "notes": "Host Schedule scope. Nick approved the narrow Node-sealed stdin exception. Paired trigger and Run evidence and due-slot lease-loss coverage cleared the remaining blockers."
+}

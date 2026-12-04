@@ -1,0 +1,43 @@
+id: 5f758f9f-45ff-40e6-a287-397e90ce8221
+name: conn-gateway-settlement
+version: 1
+description: Drive the four candidate Conn actions through a private Rust listener and a disposable loopback provider.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^/home/orbit/migration-conn-gateway\.[a-zA-Z0-9]+$'}
+  required: [fixture]
+  additionalProperties: false
+jobs:
+  - name: case
+    steps:
+      - name: run
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: conn-gateway-run
+          methodName: execute
+          inputs:
+            env:
+              FIXTURE: '${{ inputs.fixture }}'
+            run: 'bash "$FIXTURE/exercise" "$FIXTURE"'
+      - name: verify
+        dependsOn: [{step: run, condition: {type: succeeded}}]
+        task:
+          type: assert
+          expr: 'steps.run.outputs.stdout.contains("conn_gateway_component=passed")'
+          message: The four Conn actions settled, retired their private data, and did not resend on replay.
+          severity: high
+  - name: cleanup
+    dependsOn: [{job: case, condition: {type: completed}}]
+    steps:
+      - name: remove-runtime
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: conn-gateway-cleanup
+          methodName: execute
+          inputs:
+            env:
+              FIXTURE: '${{ inputs.fixture }}'
+            run: 'rm -rf -- "$FIXTURE/runtime" && test ! -e "$FIXTURE/runtime"'

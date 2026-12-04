@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+base=$(dirname "$(realpath "$0")")
+exec ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=5 -o IdentitiesOnly=yes \
+    -o "UserKnownHostsFile=$base/known_hosts" -o StrictHostKeyChecking=yes \
+    -i "$base/client" -p "$(cat "$base/port")" root@10.45.0.2 "$@"

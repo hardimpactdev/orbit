@@ -1,0 +1,381 @@
+{
+  "instance": 4225,
+  "node": "beast",
+  "worktree": "t3/f5cbe24b",
+  "model": "gpt-6.2-sol",
+  "reasoning_effort": "high",
+  "workflow_id": "62ae8f64-f65e-425a-86c6-816c74f6547a",
+  "workflow_sha256": "4d8f2d9c291bc472bf289da7bc9f39e82616ef4af7f6e97bf7e3d06ef308e123",
+  "run_id": "0c975046-8afa-40a3-ae9f-df4855ba4395",
+  "inputs": {
+    "fixture": "sr1-pair09",
+    "candidate": "rust-3efa8ba6d47c"
+  },
+  "status": "succeeded",
+  "started_at": "2026-12-02T01:30:48.693Z",
+  "completed_at": "2026-12-02T01:31:56.176Z",
+  "run_sha256": "3aa078cf6acb33540f732ca279a71c1b6170e16a773a12be0caa86b9c461876a",
+  "history_sha256": "45a176b8c0a7202e9c542daa3f3f7c7695a5276a9e3349b0d788b6c3f5808d3e",
+  "jobs": {
+    "php": {
+      "status": "succeeded",
+      "assertions": {
+        "eligible": "succeeded",
+        "projected": "succeeded",
+        "frozen": "succeeded",
+        "correlated": "succeeded"
+      },
+      "result_data_ids": {
+        "launch": "b0c82ee3-cc03-447d-a836-895ecdb1e788",
+        "read-before": "538f5feb-3692-4b71-ab5f-3dbdb6a69725",
+        "post-and-poll": "23fbd137-ef35-4185-957d-35c0a23eb94e",
+        "read-after": "d48415a5-3a82-4573-817a-647b486488b4",
+        "correlate": "d7476cc4-9abe-4b13-9a1e-5c4133f8fb0d"
+      },
+      "comparison": {
+        "owner": "php",
+        "operation": 1,
+        "node": 2,
+        "version": 1,
+        "no_parent": true,
+        "order": {
+          "action": "sleep",
+          "node": "2",
+          "target": "946433096",
+          "operation": "1",
+          "nonce": "1ffcb182d587e3c3b729167479ef6116",
+          "expires_ms": 1796175086578,
+          "power_check": "route"
+        },
+        "receipt": {
+          "operation": "1",
+          "action": "sleep",
+          "target": "946433096",
+          "status": "done",
+          "receipt": {
+            "sleep": "frozen",
+            "plan": "ready",
+            "reason": null,
+            "processes": 11,
+            "mapping_bytes": 74846208,
+            "ram_bytes": 4210688,
+            "swap_bytes": 29044736,
+            "residual_anon_bytes": 0,
+            "residual_file_bytes": 0,
+            "total_us": 456080,
+            "reclaim_us": 365162,
+            "swap_subtree": 0
+          },
+          "repeat": false,
+          "node_clock_ms": 1796175081582
+        },
+        "signed_orders": 1,
+        "terminal_receipts": 1,
+        "terminal_ms": 6407,
+        "before": {
+          "incus": "running",
+          "init_pid": 56242,
+          "init_started": "194852957",
+          "marker": false,
+          "loaded_matcher": true,
+          "frozen": false,
+          "residual_anon_bytes": 28884992,
+          "residual_file_bytes": 70742016,
+          "swap_bytes": 0
+        },
+        "after": {
+          "incus": "frozen",
+          "init_pid": 56242,
+          "init_started": "194852957",
+          "marker": true,
+          "loaded_matcher": true,
+          "frozen": true,
+          "residual_anon_bytes": 45056,
+          "residual_file_bytes": 0,
+          "swap_bytes": 28999680
+        },
+        "same_init": true,
+        "residual_within_bound": true,
+        "fence_released": true
+      },
+      "running_artifacts": [
+        "gateway_commit=0517c52bf0120bfbaa7bc8259ae76aa00abf86a4",
+        "gateway_tree=aaf574d9e0e32e9f820fed0fcf29ac2ea6e135a7",
+        "sdk_tree=91eb4cf5199ceab2c16861020f374b44fdc13827",
+        "owner=php",
+        "6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /home/orbit/sleep-r1-f5cbe/artifacts/orbit-agent",
+        "bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee  /usr/bin/php",
+        "678ade3bfc088749c81a681adc603333ee0bb023b6a6cfe3c0f58bef8ff854e9  /usr/bin/caddy",
+        "6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /proc/57544/exe",
+        "net=net:[4026537369] mount=mnt:[4026537346]"
+      ]
+    },
+    "php-cleanup": {
+      "status": "succeeded",
+      "assertions": {
+        "cleaned": "succeeded"
+      },
+      "result_data_ids": {
+        "down": "43ca64df-755a-4c22-bdf9-0f7e0448c122"
+      },
+      "cleanup": "cleaned sr1-pair09-php guest=absent files=absent"
+    },
+    "rust": {
+      "status": "succeeded",
+      "assertions": {
+        "eligible": "succeeded",
+        "projected": "succeeded",
+        "frozen": "succeeded",
+        "correlated": "succeeded"
+      },
+      "result_data_ids": {
+        "launch": "35141eb3-ac36-42eb-8660-517044deb7e9",
+        "read-before": "420892d1-6ba4-4657-8fc3-bbf306e5573d",
+        "post-and-poll": "7c25ca5e-44fb-4532-910e-45b7f12cace4",
+        "read-after": "331417e3-dd4f-44d3-8a4d-19dd3fc5fbf8",
+        "correlate": "b5bca9f5-98ab-4b14-89d8-5b95df2db6b8"
+      },
+      "comparison": {
+        "owner": "rust",
+        "operation": 1,
+        "node": 2,
+        "version": 1,
+        "no_parent": true,
+        "order": {
+          "action": "sleep",
+          "node": "2",
+          "target": "921707918",
+          "operation": "1:sleep",
+          "nonce": "db401124e43c221e41e24cf75e1b7d30",
+          "expires_ms": 1796175117905,
+          "power_check": "route",
+          "input": null
+        },
+        "receipt": {
+          "operation": "1:sleep",
+          "action": "sleep",
+          "target": "921707918",
+          "status": "done",
+          "receipt": {
+            "sleep": "frozen",
+            "plan": "ready",
+            "reason": null,
+            "processes": 11,
+            "mapping_bytes": 68210688,
+            "ram_bytes": 4370432,
+            "swap_bytes": 29372416,
+            "residual_anon_bytes": 0,
+            "residual_file_bytes": 0,
+            "total_us": 346449,
+            "reclaim_us": 246632,
+            "swap_subtree": 0
+          },
+          "repeat": false,
+          "node_clock_ms": 1796175113005
+        },
+        "signed_orders": 1,
+        "terminal_receipts": 1,
+        "terminal_ms": 4316,
+        "before": {
+          "incus": "running",
+          "init_pid": 57960,
+          "init_started": "194857121",
+          "marker": false,
+          "loaded_matcher": true,
+          "frozen": false,
+          "residual_anon_bytes": 29216768,
+          "residual_file_bytes": 67325952,
+          "swap_bytes": 0
+        },
+        "after": {
+          "incus": "frozen",
+          "init_pid": 57960,
+          "init_started": "194857121",
+          "marker": true,
+          "loaded_matcher": true,
+          "frozen": true,
+          "residual_anon_bytes": 0,
+          "residual_file_bytes": 0,
+          "swap_bytes": 29372416
+        },
+        "same_init": true,
+        "residual_within_bound": true,
+        "fence_released": true
+      },
+      "running_artifacts": [
+        "gateway_commit=3efa8ba6d47c21fa62bfa656f11ee0027798affc",
+        "gateway_tree=f55c696aa0781b92c812f95655a07b04e24631dc",
+        "sdk_tree=91eb4cf5199ceab2c16861020f374b44fdc13827",
+        "owner=rust",
+        "6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /home/orbit/sleep-r1-f5cbe/artifacts/orbit-agent",
+        "bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee  /usr/bin/php",
+        "678ade3bfc088749c81a681adc603333ee0bb023b6a6cfe3c0f58bef8ff854e9  /usr/bin/caddy",
+        "2a28e5d063de0b0bf3820222a32c2c71d74bda4007c21ec82539772390cecc79  /proc/58892/exe",
+        "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  /proc/58880/exe",
+        "6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /proc/58925/exe",
+        "net=net:[4026537346] mount=mnt:[4026537159]",
+        "{\"actions\":[\"discard\",\"sleep\",\"wake\"],\"features\":[\"discard.fenced\",\"discard.legacy\"],\"clock\":true}"
+      ]
+    },
+    "rust-cleanup": {
+      "status": "succeeded",
+      "assertions": {
+        "cleaned": "succeeded"
+      },
+      "result_data_ids": {
+        "down": "6b1e3e28-0cbe-4190-85a6-43e5f219e3ce"
+      },
+      "cleanup": "cleaned sr1-pair09-rust guest=absent files=absent"
+    }
+  },
+  "partial_runs": [
+    {
+      "fixture": "sr1-pair01",
+      "run_id": "e0595833-2c73-4102-a54b-4c3e9eaeea91",
+      "status": "failed",
+      "sha256": "30a403851cfc37ab779a171af2e1a0006686fe2ad5a3c5b3cf8e9027b5835db5",
+      "jobs": {
+        "php": "failed",
+        "php-cleanup": "succeeded",
+        "rust": "failed",
+        "rust-cleanup": "succeeded"
+      },
+      "note": "Stock fixture lacked the Valkey tools. Rust setup and the running guest checks passed, then admission reported a missing delivery manifest."
+    },
+    {
+      "fixture": "sr1-pair02",
+      "run_id": "6120ec11-58d8-4e6e-b69e-f15ff478b87c",
+      "status": "failed",
+      "sha256": "1a52017ec7cb19e47ffb12e78edbb8f927d1537dd0a58d4bf1df43bc54014ef0",
+      "jobs": {
+        "php": "failed",
+        "php-cleanup": "succeeded",
+        "rust": "failed",
+        "rust-cleanup": "succeeded"
+      },
+      "note": "Stock document cleanup state used an invalid fixture directory. Rust admission showed that it still loaded the legacy recipe."
+    },
+    {
+      "fixture": "sr1-pair03",
+      "run_id": "8bd62ca8-e8bd-4dd9-9a72-cc41df51e475",
+      "status": "failed",
+      "sha256": "8925b0bee8884fd816732ad6f07206194542e3209db891bd0e099cd8f1612eb6",
+      "jobs": {
+        "php": "failed",
+        "php-cleanup": "succeeded",
+        "rust": "failed",
+        "rust-cleanup": "succeeded"
+      },
+      "note": "Stock fixture staged a provenance manifest in place of its agent delivery manifest. Rust froze and projected the result. The collector failed on blank lines in the executor journal."
+    },
+    {
+      "fixture": "sr1-pair04",
+      "run_id": "cf75d5bd-170c-4cf5-8030-e9ccaa25530f",
+      "status": "failed",
+      "sha256": "dd543d9c50ed8f2d0b3cc70e52993fe475b1a750a52eb42c1bb290d4f7dc8e07",
+      "jobs": {
+        "php": "failed",
+        "php-cleanup": "succeeded",
+        "rust": "succeeded",
+        "rust-cleanup": "succeeded"
+      },
+      "note": "Stock fixture lacked the pinned input file read by its legacy container intent. Rust passed its full leg."
+    },
+    {
+      "fixture": "sr1-pair05",
+      "run_id": "ea026cee-b71c-4931-ab52-e6c4509f1c38",
+      "status": "failed",
+      "sha256": "56f06a731db3d516263a74dc5c77070b3ff5a8cc9daf546a2951d446cef12b0c",
+      "jobs": {
+        "php": "failed",
+        "php-cleanup": "succeeded",
+        "rust": "failed",
+        "rust-cleanup": "succeeded"
+      },
+      "note": "Stock published one signed Sleep order. The proof relay could not traverse its private socket directory."
+    },
+    {
+      "fixture": "sr1-pair06",
+      "run_id": "a59dd02c-c5c9-4468-9200-01be18862701",
+      "status": "failed",
+      "sha256": "063e483bc35523e9f857594d6668fe187ff944eaefe908f69fa2086475105b9e",
+      "jobs": {
+        "php": "failed",
+        "php-cleanup": "succeeded",
+        "rust": "succeeded",
+        "rust-cleanup": "succeeded"
+      },
+      "note": "Stock executor froze the guest. The fixture Reverb tenant did not attach the authenticated member ID to returned results."
+    },
+    {
+      "fixture": "sr1-pair07",
+      "run_id": "46745775-706d-4d32-8533-77d5ee1caab3",
+      "status": "failed",
+      "sha256": "3af1a5a0eaf44d0e0e41c6b2c195811bea98bd3b10c89c8bcce452c93b890e88",
+      "jobs": {
+        "php": "succeeded",
+        "php-cleanup": "succeeded",
+        "rust": "failed",
+        "rust-cleanup": "succeeded"
+      },
+      "note": "Stock passed and recorded a Valkey notification warning. Rust's correlated result reported incomplete freeze."
+    },
+    {
+      "fixture": "sr1-pair08",
+      "run_id": "cfa8d3bc-1b2a-4e3e-a3dc-fb58aca3d92a",
+      "status": "failed",
+      "sha256": "961be65d2d1925e5a2fd4b09a54b9034a71eee1ff16608c07e301c97ad8384da",
+      "jobs": {
+        "php": "succeeded",
+        "php-cleanup": "succeeded",
+        "rust": "failed",
+        "rust-cleanup": "succeeded"
+      },
+      "note": "Stock passed with its registered Valkey connection. Rust guest init exceeded the fixture readiness budget."
+    }
+  ],
+  "fixture_smoke_checks": [
+    {
+      "fixture": "sr1-initial-php",
+      "status": "failed",
+      "observed": "Incus required an isolated ID map.",
+      "cleanup": "guest=absent files=absent"
+    },
+    {
+      "fixture": "sr1-stock2-php",
+      "status": "failed",
+      "observed": "The restricted project refused the swap override.",
+      "cleanup": "guest=absent files=absent"
+    },
+    {
+      "fixture": "sr1-stock3-php",
+      "status": "failed",
+      "observed": "The guest ran. Gateway seed data and Reverb setup needed their own project code and cache paths. The executor required the 16-thread minimum.",
+      "cleanup": "guest=absent files=absent"
+    }
+  ],
+  "checks": {
+    "gateway_pest": {
+      "tests": 160,
+      "assertions": 1685,
+      "status": "passed"
+    },
+    "rust_sleep_tests": {
+      "tests": 2,
+      "status": "passed"
+    },
+    "rust_build": {
+      "profile": "dev",
+      "debug_info": 0,
+      "incremental": false,
+      "jobs": 1,
+      "rustc": "1.100.1",
+      "status": "passed"
+    },
+    "phpstan": "passed",
+    "pint": "passed",
+    "docs_build_and_lint": "passed",
+    "swamp_workflow_validation": "passed",
+    "task_check": "CI planning failed because spikes/ is an unregistered source root"
+  }
+}

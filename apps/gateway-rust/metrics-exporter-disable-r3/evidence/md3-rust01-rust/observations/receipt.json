@@ -1,0 +1,15 @@
+{
+  "created_at": "2026-12-02 02:34:43",
+  "dispatched_at": null,
+  "finished_at": "2026-12-02 02:34:43",
+  "id": 1,
+  "node_id": 2,
+  "operation_version": 1,
+  "sequence": 2,
+  "started_at": "2026-12-02 02:34:43",
+  "state": "{\"engine\":{\"observed_preference\":\"disabled\",\"owner\":\"rust\",\"local_plan\":\"metrics.exporter_preference\",\"deadline_ms\":1796179483000,\"budget_seconds\":600,\"start_pending\":false,\"started_ms\":1796178883596,\"finished_ms\":1796178883596},\"swamp_run_id\":\"engine-1\"}",
+  "status": "succeeded",
+  "target_id": 2,
+  "target_type": "metrics",
+  "worker": null
+}

@@ -5,7 +5,10 @@ declare(strict_types=1);
 namespace App\Actions\Operations;
 
 use App\Domain\Engine\Engine;
+use App\Domain\Engine\RustLocalOperation;
 use App\Domain\Instances\Power\ExecutorFence;
+use App\Domain\Instances\RustInstanceAdmission;
+use App\Domain\Nodes\PeerConfigurationFence;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationLateResult;
 use App\Domain\Operations\DirectOperationTimeout;
@@ -14,6 +17,7 @@ use App\Domain\Operations\OperationOverdueAlerts;
 use App\Domain\Operations\OperationRunBudgets;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
+use App\Domain\Projects\ProjectRustSettlement;
 use App\Models\Operation;
 use Illuminate\Support\Facades\DB;
 
@@ -22,6 +26,9 @@ final readonly class ExpireOperationAction
 {
     public function execute(Operation $operation): Operation
     {
+        if (RustLocalOperation::owns($operation)) {
+            return $operation;
+        }
         $deadline = OperationRunBudgets::deadline($operation);
         if ($operation->status->terminal() || $deadline === null || $deadline->isFuture() || ! DirectOperation::owns($operation) || Engine::requiresReceipt($operation)) {
             return $operation;
@@ -29,12 +36,16 @@ final readonly class ExpireOperationAction
 
         return DB::transaction(function () use ($operation): Operation {
             $current = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            if (RustLocalOperation::owns($current)) {
+                return $current;
+            }
             $deadline = OperationRunBudgets::deadline($current);
-            if ($current->status->terminal() || $deadline === null || $deadline->isFuture() || Engine::requiresReceipt($current)) {
+            if ($current->status->terminal() || $deadline === null || $deadline->isFuture() || Engine::requiresReceipt($current) || ProjectRustSettlement::hasCompletedProvider($current)) {
                 return $current;
             }
             $state = $current->state ?? [];
-            $overdue = isset($state['swamp_run_id']) && ! isset($state['overdue_since']);
+            $unclaimedComplete = RustInstanceAdmission::completeUnclaimed($current);
+            $overdue = ! $unclaimedComplete && isset($state['swamp_run_id']) && ! isset($state['overdue_since']);
             $overdueSince = $deadline->toIso8601ZuluString('microsecond');
             if ($overdue) {
                 $state['overdue_since'] = $overdueSince;
@@ -62,7 +73,11 @@ final readonly class ExpireOperationAction
                 $projection->timedOut($current);
             }
             // A run that outlives its Operation holds its behavior locks and its SSH session; a dead VM would hold them forever.
-            app(NativeRunCancellation::class)->request($current);
+            if ($unclaimedComplete) {
+                DB::afterCommit(fn () => $this->releaseUnclaimedComplete($current->id));
+            } else {
+                app(NativeRunCancellation::class)->request($current);
+            }
             if ($overdue) {
                 app(OperationOverdueAlerts::class)->raise($current, $seconds, $overdueSince);
             }
@@ -71,24 +86,44 @@ final readonly class ExpireOperationAction
         });
     }
 
+    public function releaseUnclaimedComplete(int $id): void
+    {
+        DB::transaction(static function () use ($id): void {
+            $current = Operation::query()->lockForUpdate()->findOrFail($id);
+            if (! self::awaitsSettlement($current) || ! RustInstanceAdmission::completeUnclaimed($current)
+                || $current->lock_key !== OperationStore::lockKey('instance', $current->target_id)) {
+                return;
+            }
+
+            $state = $current->state;
+            $timeout = $state['native_timeout'] ?? null;
+            if (! is_array($timeout)) {
+                return;
+            }
+            $state['native_timeout'] = [...$timeout, 'no_run_verified_at' => now()->toISOString()];
+            app(OperationStore::class)->change($current, ['lock_key' => null, 'state' => $state]);
+        });
+    }
+
     /** How long a timed-out Operation may hold its target while Swamp has not proven that its run ended. */
     public const int HoldMinutes = 60;
 
     /**
      * Frees the target of a timed-out Operation after `HoldMinutes` without proof that its run ended: a run that was asked to cancel an
-     * hour ago and still has no terminal is lost, and a lost run must not hold its target for ever. Conn launch children keep
-     * their hold because the parent must verify a native terminal before dispatch, recovery or owned resource removal.
+     * hour ago and still has no terminal is lost, and a lost run must not hold its target for ever. Conn launch children and peer configuration
+     * writers keep their holds until native settlement confirms the run stopped.
      * Returns how many it freed.
      */
     public function releaseStaleHolds(): int
     {
         $freed = 0;
         $stale = Operation::query()->where('status', OperationStatus::Failed)->where('error_code', 'operation.timed_out')->whereNotNull('lock_key')
+            ->where(static fn ($query) => $query->whereNotIn('kind', PeerConfigurationFence::Kinds)->orWhereJsonLength('input->peer_configuration_nodes', 0))
             ->whereNull('state->conn_launch_owner')->where('finished_at', '<', now()->subMinutes(self::HoldMinutes))->pluck('id');
         foreach ($stale as $id) {
             DB::transaction(function () use ($id, &$freed): void {
                 $current = Operation::query()->lockForUpdate()->whereKey($id)->firstOrFail();
-                if (! self::awaitsSettlement($current) || isset($current->state['conn_launch_owner'])) {
+                if (! self::awaitsSettlement($current) || (in_array($current->kind, PeerConfigurationFence::Kinds, true) && ($current->input['peer_configuration_nodes'] ?? null) !== []) || isset($current->state['conn_launch_owner'])) {
                     return;
                 }
                 $timeout = $current->state['native_timeout'] ?? [];

@@ -8,6 +8,7 @@ cases = [
   "a deployment sends only what the workspace lacks; a force-moved branch, local commits and a first build get what the checkout needs",
   "a deploy step with inputs is named unchanged after it passed at the same inputs, and due again when one moves or is missing",
   "a proof checkout fetches the commit by SHA from the public repository, checks it out detached and names the due deploy steps; a missing commit fails by name",
+  "container checkout waits for guest exec and shutdown forces a wedged guest",
   "a deployment checks out the branch's new commit, seeds it and deletes the older seed",
   "a deployment refuses a pinned commit off the branch at its fetch, and dirty or diverged work at its checkout",
   "merged deploy steps keep the commit, checkout, bundle and seed, and flush each phase's handlers before the next",
@@ -128,13 +129,13 @@ cases = [
 ]
 file = "swamp/tests/ansible_instance_container_test.ts"
 self_hosted = true
-cost = 9728
+cost = 9858
 # 162.648s, hosted four-worker run 43002948719 (completed unit).
 # Each retained case cost is its measured time on hosted run 43787856522 (PR 3857, 2026-11-16) x 1.15, rounded up;
 # a split or moved part is an ESTIMATE from its plays' share of the measured case. Startup is added per slice.
 # The six newly split cases use completed local observations in tools/tests/ci-container-split-costs.json x 2.1, rounded up + 1s.
 # Every registered case has its own slice; startup is added separately.
-slices = 126
+slices = 127
 inputs = [
   "swamp/ansible/instance_node_runtime.py",
   "swamp/ansible/instance_workspace_owner.py",
@@ -178,6 +179,8 @@ inputs = [
 ]
 
 [case_costs]
+"container checkout waits for guest exec and shutdown forces a wedged guest" = 130
+
 "a failed start retains its task and bounded stderr and hides private task output" = 5
   "the first build makes the container, checks out the default branch, starts FrankenPHP and seeds it; a rerun changes nothing" = 103 # hosted run 43787856522: 88.8s x 1.15, rounded up
   "a converted default Node store refreshes its same-commit seed once at the existing snapshot boundary" = 102 # hosted run 43787856522: 88.3s x 1.15, rounded up

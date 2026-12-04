@@ -14,12 +14,14 @@ use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\OperationBudgetTable;
 use App\Domain\Operations\OperationStatus;
+use App\Infrastructure\Engine\RustReceiptSettlement;
 use App\Jobs\Operations\StartAdmittedSwampRun;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Project;
+use App\Models\Schedule;
 use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\DB;
@@ -108,6 +110,46 @@ function switchRun(Operation $operation, string $status, array $result = []): Op
 }
 
 describe('switching a container server to conn', function (): void {
+    it('re-arms only desired enabled recurring timers after a cold boot', function (string $kind): void {
+        ['instance' => $instance, 'runtime' => $runtime] = serverSwitchFixture(ContainerServer::T3, InstanceRuntimePowerState::Stopped);
+        $scheduleInput = [
+            'target_type' => $instance->getMorphClass(), 'target_id' => $instance->id, 'host_node_id' => $instance->node_id,
+            'calendar' => '*-*-* *:*:00', 'command' => 'true', 'timeout_seconds' => 60, 'status' => 'active', 'trigger' => 'container',
+        ];
+        $enabled = Schedule::query()->create([...$scheduleInput, 'name' => 'enabled', 'desired_timer_state' => 'enabled']);
+        Schedule::query()->create([...$scheduleInput, 'name' => 'disabled', 'desired_timer_state' => 'disabled']);
+        Operation::query()->create([
+            'kind' => 'instance.sleep', 'target_type' => 'instance', 'target_id' => $instance->id, 'node_id' => $instance->node_id,
+            'status' => OperationStatus::Succeeded, 'input' => ['signed_power' => true, 'container_schedule_power' => true],
+            'result' => ['sleep' => 'stopped'],
+        ]);
+        $boot = Operation::query()->create([
+            'kind' => $kind, 'target_type' => 'instance', 'target_id' => $instance->id, 'node_id' => $instance->node_id,
+            'lock_key' => 'instance:'.$instance->id, 'status' => OperationStatus::Running, 'input' => [],
+            'state' => ['swamp_run_id' => 'cold-boot'],
+        ]);
+        $projection = app(DirectOperation::class)->projection($boot);
+        $outcome = ['status' => 'succeeded', 'run_id' => 'cold-boot', 'started_at' => now()->toIso8601String(),
+            'finished_at' => now()->toIso8601String(), 'result' => ['wake' => 'started']];
+        $continuation = $projection->apply($boot, $outcome);
+        $projection->apply($boot, $outcome);
+        $state = $continuation->state;
+        $steps = $state['engine']['receipt_plan']['steps'];
+        expect($continuation->status)->toBe(OperationStatus::Running)
+            ->and($continuation->lock_key)->toBe('instance:'.$instance->id)
+            ->and($runtime->refresh()->power_state)->toBe(InstanceRuntimePowerState::Running)
+            ->and(array_keys($steps))->toBe(['check-running', 'timer-0'])
+            ->and($steps['check-running']['expect'])->toBe(['state' => 'present', 'status' => 'Running'])
+            ->and($steps['timer-0']['input'])->toMatchArray(['unit' => 'orbit-schedule-'.$enabled->id.'.timer', 'enabled' => true, 'state' => 'running']);
+
+        $state['engine']['finished_ms'] = now()->getTimestampMs();
+        $state['engine']['receipt_outcome'] = ['status' => 'succeeded'];
+        $continuation->forceFill(['state' => $state])->save();
+        app(RustReceiptSettlement::class)->apply($continuation->id);
+        expect($continuation->refresh()->status)->toBe(OperationStatus::Succeeded)
+            ->and($continuation->lock_key)->toBeNull();
+    })->with(['instance.start', 'instance.wake']);
+
     it('switches a running t3 runtime to conn, updates its Conn environment version, and keeps its address', function (): void {
         ['instance' => $instance, 'runtime' => $runtime, 'environment' => $environment] = serverSwitchFixture(ContainerServer::T3, InstanceRuntimePowerState::Running);
         bindAgentActivity(AgentActivity::read(false, now()->subMinutes(5)->getTimestamp()));
@@ -297,6 +339,16 @@ describe('switching a container server to conn', function (): void {
 
     it('gives the wake that applies a deferred switch the import wait and keeps the switch pending until a wake reports the recorded server', function (): void {
         ['instance' => $instance, 'environment' => $environment] = serverSwitchFixture(ContainerServer::T3, InstanceRuntimePowerState::Stopped);
+        $schedule = Schedule::query()->create([
+            'target_type' => $instance->getMorphClass(), 'target_id' => $instance->id, 'host_node_id' => $instance->node_id,
+            'name' => 'scheduled-work', 'calendar' => '*-*-* *:*:00', 'command' => 'true', 'timeout_seconds' => 60,
+            'status' => 'active', 'desired_timer_state' => 'enabled', 'trigger' => 'container',
+        ]);
+        Operation::query()->create([
+            'kind' => 'instance.sleep', 'target_type' => 'instance', 'target_id' => $instance->id,
+            'node_id' => $instance->node_id, 'status' => OperationStatus::Succeeded,
+            'input' => ['signed_power' => true, 'container_schedule_power' => true], 'result' => ['sleep' => 'frozen'],
+        ]);
         Queue::fake([StartAdmittedSwampRun::class]);
         $this->postJson('/api/v1/instances/'.$instance->id.'/server-switch')->assertAccepted();
         $wake = fn (): Operation => Operation::query()->findOrFail(
@@ -305,6 +357,7 @@ describe('switching a container server to conn', function (): void {
 
         $first = $wake();
         expect($first->input['server_import_seconds'])->toBe(InstanceServerSwitch::ImportSeconds)
+            ->and($first->input)->not->toHaveKey('container_schedule_power')
             ->and($first->input['container']['clone']['t3']['t3'])->toBe(ContainerServer::Conn->program())
             ->and($first->input['container']['clone']['t3']['version_pattern'])->toBe(ContainerServer::Conn->versionPattern());
 
@@ -316,11 +369,21 @@ describe('switching a container server to conn', function (): void {
         $second = $wake();
         expect($second->id)->not->toBe($first->id)
             ->and($second->input['server_import_seconds'])->toBe(InstanceServerSwitch::ImportSeconds);
-        switchRun($second, 'succeeded', ['wake' => 'started', 'marker_found' => false, 'server_version' => '0.1.10']);
+        $rearm = switchRun($second, 'succeeded', ['wake' => 'started', 'marker_found' => false, 'server_version' => '0.1.10']);
+        expect($rearm->status)->toBe(OperationStatus::Running)
+            ->and($rearm->lock_key)->toBe('instance:'.$instance->id);
+        $state = $rearm->state;
+        $state['engine']['finished_ms'] = now()->getTimestampMs();
+        $state['engine']['receipt_outcome'] = ['status' => 'succeeded'];
+        $timer = $state['engine']['receipt_plan']['steps']['timer-0']['input'];
+        expect($timer)->toMatchArray(['unit' => 'orbit-schedule-'.$schedule->id.'.timer', 'enabled' => true, 'state' => 'running']);
+        $rearm->forceFill(['state' => $state])->save();
+        app(RustReceiptSettlement::class)->apply($rearm->id);
 
         expect($environment->refresh()->server_version)->toBe('0.1.10')
-            ->and(InstanceServerSwitch::pendingForWake($instance))->toBeFalse()
-            ->and(array_key_exists('server_import_seconds', $wake()->input))->toBeFalse();
+            ->and(InstanceServerSwitch::pendingForWake($instance))->toBeFalse();
+        $schedule->delete();
+        expect($wake()->input)->not->toHaveKey('server_import_seconds');
     });
 
     it('names the contract version in the T3 program version line', function (): void {

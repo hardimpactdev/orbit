@@ -321,3 +321,283 @@ pub(crate) fn encode(text: &str) -> String {
     }
     out
 }
+
+impl NodeSystem {
+    /// Returns the init PID of the exact running container, without retaining its environment or other configuration.
+    ///
+    /// # Errors
+    ///
+    /// The ID is malformed, the inspect failed, or Docker reports a different run.
+    pub fn exact_running_pid(&self, id: &str, started_at: &str) -> Result<u32, Failure> {
+        Ok(self.exact_running(id, started_at)?.state.pid)
+    }
+
+    /// Returns the single IPv4 endpoint and init PID of the exact running container.
+    ///
+    /// # Errors
+    ///
+    /// The run changed or has no unambiguous IPv4 endpoint.
+    pub fn exact_running_ipv4(
+        &self,
+        id: &str,
+        started_at: &str,
+    ) -> Result<(u32, std::net::Ipv4Addr), Failure> {
+        let run = self.exact_running(id, started_at)?;
+        let mut endpoints = run
+            .network_settings
+            .into_iter()
+            .flat_map(|settings| settings.networks.into_iter().flatten())
+            .filter_map(|(_, network)| network.ip_address?.parse::<std::net::Ipv4Addr>().ok())
+            .filter(|ip| {
+                !ip.is_unspecified()
+                    && !ip.is_loopback()
+                    && !ip.is_multicast()
+                    && !ip.is_broadcast()
+            });
+        let Some(ip) = endpoints.next().filter(|_| endpoints.next().is_none()) else {
+            return Err(Failure::new(
+                "docker.endpoint_unavailable",
+                "the named container has no unique IPv4 endpoint",
+            ));
+        };
+        Ok((run.state.pid, ip))
+    }
+
+    /// Verifies a TCP endpoint is published by the named running container.
+    ///
+    /// # Errors
+    ///
+    /// The run changed, the inspect failed, or the endpoint is not a matching TCP binding.
+    pub fn exact_published_tcp(
+        &self,
+        id: &str,
+        started_at: &str,
+        port: u16,
+        endpoint: std::net::SocketAddr,
+    ) -> Result<u32, Failure> {
+        let found = self.exact_running(id, started_at)?;
+        let stale = || Failure::new("docker.run_changed", "the named container run is unavailable");
+        let bindings = found
+            .network_settings
+            .and_then(|network| network.ports)
+            .and_then(|mut ports| ports.remove(&format!("{port}/tcp")).flatten())
+            .ok_or_else(stale)?;
+        if !bindings.iter().any(|binding| {
+            binding.port.parse::<u16>() == Ok(endpoint.port())
+                && (binding.ip == endpoint.ip()
+                    || (binding.ip.is_unspecified()
+                        && endpoint.ip().is_loopback()
+                        && binding.ip.is_ipv4() == endpoint.is_ipv4()))
+        }) {
+            return Err(stale());
+        }
+        Ok(found.state.pid)
+    }
+
+    fn exact_running(&self, id: &str, started_at: &str) -> Result<ExactContainer, Failure> {
+        let stale = || {
+            Failure::new(
+                "docker.run_changed",
+                "the named container run is unavailable",
+            )
+        };
+        if id.len() != 64
+            || !id
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(stale());
+        }
+        let (_, found) = self.read_fields::<ExactContainer>(&format!("/containers/{id}/json"))?;
+        let found = found.ok_or_else(stale)?;
+        if found.id != id
+            || found.state.status != "running"
+            || found.state.started_at != started_at
+            || found.state.pid == 0
+            || matches!(found.host_config.network_mode.as_str(), "host" | "")
+            || found.host_config.network_mode.starts_with("container:")
+        {
+            return Err(stale());
+        }
+        Ok(found)
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ExactContainer {
+    id: String,
+    state: ExactState,
+    host_config: ExactHostConfig,
+    network_settings: Option<ExactNetworkSettings>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ExactState {
+    status: String,
+    started_at: String,
+    pid: u32,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ExactHostConfig {
+    network_mode: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ExactNetworkSettings {
+    ports: Option<std::collections::BTreeMap<String, Option<Vec<ExactBinding>>>>,
+    networks: Option<std::collections::BTreeMap<String, ExactNetwork>>,
+}
+
+#[derive(serde::Deserialize)]
+struct ExactBinding {
+    #[serde(rename = "HostIp")]
+    ip: std::net::IpAddr,
+    #[serde(rename = "HostPort")]
+    port: String,
+}
+
+#[derive(serde::Deserialize)]
+struct ExactNetwork {
+    #[serde(rename = "IPAddress")]
+    ip_address: Option<String>,
+}
+
+#[cfg(test)]
+mod exact_run_tests {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::net::UnixListener;
+    use std::time::{Duration, Instant};
+
+    use serde_json::json;
+
+    use super::NodeSystem;
+
+    #[test]
+    fn exact_attachment_requires_the_full_running_private_network_identity() {
+        let id = "a".repeat(64);
+        let started_at = "2026-12-02T10:00:00.900Z";
+        for (returned_id, start, status, mode, accepted) in [
+            (id.as_str(), started_at, "running", "bridge", true),
+            (id.as_str(), started_at, "running", "host", false),
+            (id.as_str(), started_at, "running", "container:other", false),
+            (id.as_str(), started_at, "exited", "bridge", false),
+            (
+                id.as_str(),
+                "2026-12-02T10:00:01Z",
+                "running",
+                "bridge",
+                false,
+            ),
+            ("different", started_at, "running", "bridge", false),
+        ] {
+            let body = json!({
+                "Id": returned_id,
+                "State": {"Status": status, "StartedAt": start, "Pid": 2345},
+                "HostConfig": {"NetworkMode": mode},
+                "Config": {"Env": ["FIXTURE_SECRET=ignored"]},
+            });
+            with_inspect(&id, &body, |api| {
+                assert_eq!(
+                    api.exact_running_pid(&id, started_at).ok(),
+                    accepted.then_some(2345)
+                );
+            });
+        }
+    }
+    #[test]
+    fn exact_attachment_refuses_ambiguous_or_loopback_service_addresses() {
+        let id = "b".repeat(64);
+        let start = "2026-12-02T10:00:00Z";
+        for (networks, expected) in [
+            (
+                json!({"backend": {"IPAddress": "172.20.0.5"}}),
+                Some((3456, [172, 20, 0, 5].into())),
+            ),
+            (json!({"backend": {"IPAddress": "127.0.0.1"}}), None),
+            (
+                json!({"backend": {"IPAddress": "172.20.0.5"}, "other": {"IPAddress": "172.21.0.5"}}),
+                None,
+            ),
+        ] {
+            let body = json!({
+                "Id": id,
+                "State": {"Status": "running", "StartedAt": start, "Pid": 3456},
+                "HostConfig": {"NetworkMode": "backend"},
+                "NetworkSettings": {"Networks": networks},
+            });
+            with_inspect(&id, &body, |api| {
+                assert_eq!(api.exact_running_ipv4(&id, start).ok(), expected);
+            });
+        }
+    }
+
+    #[test]
+    fn published_attachment_requires_the_matching_tcp_address_and_port() {
+        let id = "a".repeat(64);
+        let started_at = "2026-12-02T10:00:00.900Z";
+        let body = json!({
+            "Id": id,
+            "State": {"Status": "running", "StartedAt": started_at, "Pid": 2345},
+            "HostConfig": {"NetworkMode": "bridge"},
+            "NetworkSettings": {"Ports": {
+                "6379/tcp": [
+                    {"HostIp":"10.45.0.3", "HostPort":"42731"},
+                    {"HostIp":"0.0.0.0", "HostPort":"42732"}
+                ],
+                "6380/udp": [{"HostIp":"10.45.0.3", "HostPort":"42731"}],
+                "6381/tcp": null,
+            }},
+        });
+        for (port, endpoint, accepted) in [
+            (6379, "10.45.0.3:42731", true),
+            (6379, "127.0.0.1:42732", true),
+            (6379, "10.45.0.3:42732", false),
+            (6379, "10.45.0.4:42731", false),
+            (6379, "10.45.0.3:42730", false),
+            (6379, "[::1]:42732", false),
+            (6380, "10.45.0.3:42731", false),
+            (6381, "10.45.0.3:42731", false),
+        ] {
+            with_inspect(&id, &body, |api| {
+                assert_eq!(
+                    api.exact_published_tcp(&id, started_at, port, endpoint.parse().unwrap())
+                        .ok(),
+                    accepted.then_some(2345)
+                );
+            });
+        }
+    }
+
+    fn with_inspect(id: &str, body: &serde_json::Value, check: impl FnOnce(NodeSystem)) {
+        let directory = tempfile::tempdir().expect("socket directory");
+        let socket = directory.path().join("docker.sock");
+        let listener = UnixListener::bind(&socket).expect("mock Docker socket");
+        std::thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let (mut stream, _) = listener.accept().expect("inspect");
+                let mut request = String::new();
+                let mut reader = BufReader::new(&stream);
+                reader.read_line(&mut request).expect("request line");
+                assert_eq!(request, format!("GET /containers/{id}/json HTTP/1.0\r\n"));
+                loop {
+                    request.clear();
+                    reader.read_line(&mut request).expect("header");
+                    if request == "\r\n" || request.is_empty() {
+                        break;
+                    }
+                }
+                write!(stream, "HTTP/1.0 200 OK\r\n\r\n{body}").expect("inspect response");
+            });
+            check(NodeSystem::new(
+                &socket,
+                Instant::now() + Duration::from_secs(2),
+            ));
+            server.join().expect("inspect request");
+        });
+    }
+}

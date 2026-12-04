@@ -1,0 +1,311 @@
+{
+  "id": "43317d38-16cf-458d-b1a4-8b0b665ab67b",
+  "workflowId": "55ea2bce-7916-4f20-a23b-adfe7e5df835",
+  "workflowName": "metrics-exporter-enable-r3-pair",
+  "inputs": {
+    "candidate": "me3-rust01"
+  },
+  "status": "succeeded",
+  "jobs": [
+    {
+      "name": "parity",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T02:35:35.085Z",
+          "completedAt": "2026-12-02T02:35:35.233Z",
+          "duration": 148,
+          "dataArtifacts": [
+            {
+              "dataId": "115e3454-3cf3-400f-907b-e62364d7a0ef",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "me3-parity-me3-rust01",
+                "source": "step-output",
+                "workflow": "metrics-exporter-enable-r3-pair",
+                "workflowId": "55ea2bce-7916-4f20-a23b-adfe7e5df835",
+                "workflowRunId": "43317d38-16cf-458d-b1a4-8b0b665ab67b",
+                "job": "parity",
+                "step": "compare",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              },
+              "attributes": {
+                "exitCode": 0,
+                "executedAt": "2026-12-02T02:35:35.189Z",
+                "command": "/home/orbit/metrics-exporter-r3-enable-20dc5e3e/tools/run-step \"$CANDIDATE\" rust paired",
+                "durationMs": 59,
+                "stdout": "full_input_matched=yes compact_get_matched=yes terminal_result_matched=yes separate_clean_namespaces=yes",
+                "stderr": ""
+              }
+            },
+            {
+              "dataId": "3a75561a-81bc-4efd-9754-9602730aa2d9",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "me3-parity-me3-rust01",
+                "source": "step-output",
+                "workflow": "metrics-exporter-enable-r3-pair",
+                "workflowId": "55ea2bce-7916-4f20-a23b-adfe7e5df835",
+                "workflowRunId": "43317d38-16cf-458d-b1a4-8b0b665ab67b",
+                "job": "parity",
+                "step": "compare",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "d410018d-21a9-4818-8da2-cf9bc3565130",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "me3-parity-me3-rust01"
+              }
+            },
+            {
+              "dataId": "84c5840b-2e7e-4353-8fdb-b97706c762c3",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "me3-parity-me3-rust01"
+              }
+            }
+          ],
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-02T02:35:35.189Z",
+            "command": "/home/orbit/metrics-exporter-r3-enable-20dc5e3e/tools/run-step \"$CANDIDATE\" rust paired",
+            "durationMs": 59,
+            "stdout": "full_input_matched=yes compact_get_matched=yes terminal_result_matched=yes separate_clean_namespaces=yes",
+            "stderr": ""
+          }
+        },
+        {
+          "name": "public-parity",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T02:35:35.235Z",
+          "completedAt": "2026-12-02T02:35:35.243Z",
+          "duration": 8,
+          "assertResult": {
+            "passed": true,
+            "expr": "steps.compare.outputs.stdout.contains(\"full_input_matched=yes compact_get_matched=yes terminal_result_matched=yes separate_clean_namespaces=yes\")",
+            "message": "The two disposable Gateway runs agree on canonical inputs and the same preference-only result.",
+            "severity": "high"
+          }
+        }
+      ],
+      "startedAt": "2026-12-02T02:35:35.083Z",
+      "completedAt": "2026-12-02T02:35:35.244Z",
+      "duration": 161
+    }
+  ],
+  "startedAt": "2026-12-02T02:35:35.056Z",
+  "completedAt": "2026-12-02T02:35:35.248Z",
+  "duration": 192,
+  "path": "/home/orbit/metrics-exporter-r3-enable-20dc5e3e/repo/.swamp/workflow-runs/55ea2bce-7916-4f20-a23b-adfe7e5df835/workflow-run-43317d38-16cf-458d-b1a4-8b0b665ab67b.yaml",
+  "workflowDataArtifacts": [
+    {
+      "dataId": "208275a2-bacb-4d7d-b0bc-807db0de1155",
+      "name": "report-swamp-workflow-summary",
+      "version": 1,
+      "tags": {
+        "type": "report",
+        "reportName": "@swamp/workflow-summary",
+        "reportScope": "workflow",
+        "modelName": "metrics-exporter-enable-r3-pair"
+      }
+    },
+    {
+      "dataId": "c0873390-c7ca-4a43-8e98-2cb7097e6929",
+      "name": "report-swamp-workflow-summary-json",
+      "version": 1,
+      "tags": {
+        "type": "report",
+        "reportName": "@swamp/workflow-summary",
+        "reportScope": "workflow",
+        "modelName": "metrics-exporter-enable-r3-pair"
+      }
+    }
+  ],
+  "initiatedBy": "user:nckrtl",
+  "reports": [
+    {
+      "name": "@swamp/method-summary",
+      "scope": "method",
+      "success": true,
+      "markdown": "# me3-parity-me3-rust01 (command/shell) → execute: succeeded | git sha: 537e03d\n\nexecute on me3-parity-me3-rust01 (command/shell) succeeded, producing 1 resource (result), 1 file (log).\n\n## Provenance\n\n- Triggered by: workflow (run 43317d38-16cf-458d-b1a4-8b0b665ab67b, step compare)\n- Initiated by: user:nckrtl\n- Model version: 2026.02.09.1\n- Definition hash: c5d3873ee01890f0649c6ca4b7140b442aa0a7e9503d952c8d7ca30e96a5afbe\n\n## Arguments\n\n**Method Arguments**\n\n- env\n- run\n\n## Data Output\n\n| Name | Kind | Retrieval Command |\n| ---- | ---- | ----------------- |\n| **result** | resource | `swamp data query 'workflowRunId == \"43317d38-16cf-458d-b1a4-8b0b665ab67b\" && modelType == \"command/shell\" && modelId == \"01819cca-a74c-43ee-ae59-1036587ff511\" && name == \"result\" && version == 1' --select content` |\n| **log** | file | `swamp data query 'workflowRunId == \"43317d38-16cf-458d-b1a4-8b0b665ab67b\" && modelType == \"command/shell\" && modelId == \"01819cca-a74c-43ee-ae59-1036587ff511\" && name == \"log\" && version == 1' --select content` |",
+      "json": {
+        "status": "succeeded",
+        "modelId": "01819cca-a74c-43ee-ae59-1036587ff511",
+        "modelName": "me3-parity-me3-rust01",
+        "modelType": "command/shell",
+        "methodName": "execute",
+        "swampSha": "537e03d",
+        "provenance": {
+          "definitionHash": "c5d3873ee01890f0649c6ca4b7140b442aa0a7e9503d952c8d7ca30e96a5afbe",
+          "modelVersion": "2026.02.09.1",
+          "triggeredBy": "workflow",
+          "workflowId": "55ea2bce-7916-4f20-a23b-adfe7e5df835",
+          "workflowRunId": "43317d38-16cf-458d-b1a4-8b0b665ab67b",
+          "stepName": "compare",
+          "initiatedBy": "user:nckrtl"
+        },
+        "narrative": "execute on me3-parity-me3-rust01 (command/shell) succeeded, producing 1 resource (result), 1 file (log).",
+        "globalArgs": [],
+        "methodArgs": [
+          "env",
+          "run"
+        ],
+        "outputSpecs": [
+          {
+            "specName": "result",
+            "kind": "resource",
+            "description": "Shell command execution result (exit code, timing, command)",
+            "schema": {
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "type": "object",
+              "properties": {
+                "exitCode": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991,
+                  "description": "Exit code of the command"
+                },
+                "executedAt": {
+                  "type": "string",
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                  "description": "Timestamp when execution completed"
+                },
+                "command": {
+                  "type": "string",
+                  "description": "The command that was executed"
+                },
+                "durationMs": {
+                  "description": "Execution duration in milliseconds",
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "stdout": {
+                  "description": "Standard output from the command",
+                  "type": "string"
+                },
+                "stderr": {
+                  "description": "Standard error from the command",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "exitCode",
+                "executedAt",
+                "command"
+              ],
+              "additionalProperties": false
+            }
+          },
+          {
+            "specName": "log",
+            "kind": "file",
+            "description": "Shell command output (stdout and stderr)",
+            "contentType": "text/plain"
+          }
+        ],
+        "dataProduced": [
+          {
+            "name": "result",
+            "kind": "resource",
+            "specName": "result",
+            "version": 1,
+            "lifetime": "infinite",
+            "availability": "persistent",
+            "retrievalCommand": "swamp data query 'workflowRunId == \"43317d38-16cf-458d-b1a4-8b0b665ab67b\" && modelType == \"command/shell\" && modelId == \"01819cca-a74c-43ee-ae59-1036587ff511\" && name == \"result\" && version == 1' --select content"
+          },
+          {
+            "name": "log",
+            "kind": "file",
+            "specName": "log",
+            "version": 1,
+            "lifetime": "infinite",
+            "availability": "persistent",
+            "retrievalCommand": "swamp data query 'workflowRunId == \"43317d38-16cf-458d-b1a4-8b0b665ab67b\" && modelType == \"command/shell\" && modelId == \"01819cca-a74c-43ee-ae59-1036587ff511\" && name == \"log\" && version == 1' --select content"
+          }
+        ]
+      }
+    },
+    {
+      "name": "@swamp/workflow-summary",
+      "scope": "workflow",
+      "success": true,
+      "markdown": "# metrics-exporter-enable-r3-pair: succeeded\n\n2 succeeded · 0 failed · 0 skipped\n\n## Job: parity (succeeded)\n\n| Step | Task | Status |\n| ---- | ---- | ------ |\n| compare | me3-parity-me3-rust01 → execute | succeeded |\n| public-parity | assert | succeeded |",
+      "json": {
+        "status": "succeeded",
+        "workflowId": "55ea2bce-7916-4f20-a23b-adfe7e5df835",
+        "workflowRunId": "43317d38-16cf-458d-b1a4-8b0b665ab67b",
+        "workflowName": "metrics-exporter-enable-r3-pair",
+        "totalSteps": 2,
+        "succeeded": 2,
+        "failed": 0,
+        "skipped": 0,
+        "failures": [],
+        "steps": [
+          {
+            "jobName": "parity",
+            "stepName": "compare",
+            "taskType": "model_method",
+            "modelName": "me3-parity-me3-rust01",
+            "modelType": "command/shell",
+            "methodName": "execute",
+            "status": "succeeded",
+            "dataProduced": [
+              {
+                "name": "result",
+                "kind": "resource",
+                "specName": "result",
+                "version": 1,
+                "lifetime": "infinite",
+                "availability": "persistent",
+                "retrievalCommand": "swamp data query 'workflowRunId == \"43317d38-16cf-458d-b1a4-8b0b665ab67b\" && jobName == \"parity\" && stepName == \"compare\" && name == \"result\" && version == 1' --select content"
+              },
+              {
+                "name": "log",
+                "kind": "file",
+                "specName": "log",
+                "version": 1,
+                "lifetime": "infinite",
+                "availability": "persistent",
+                "retrievalCommand": "swamp data query 'workflowRunId == \"43317d38-16cf-458d-b1a4-8b0b665ab67b\" && jobName == \"parity\" && stepName == \"compare\" && name == \"log\" && version == 1' --select content"
+              }
+            ],
+            "retrievalCommands": [
+              "swamp data query 'workflowRunId == \"43317d38-16cf-458d-b1a4-8b0b665ab67b\" && jobName == \"parity\" && stepName == \"compare\" && name == \"result\" && version == 1' --select content",
+              "swamp data query 'workflowRunId == \"43317d38-16cf-458d-b1a4-8b0b665ab67b\" && jobName == \"parity\" && stepName == \"compare\" && name == \"log\" && version == 1' --select content"
+            ]
+          },
+          {
+            "jobName": "parity",
+            "stepName": "public-parity",
+            "taskType": "assert",
+            "status": "succeeded",
+            "dataProduced": [],
+            "retrievalCommands": []
+          }
+        ]
+      }
+    }
+  ]
+}

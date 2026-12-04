@@ -1,0 +1,125 @@
+{
+  "case_id": "migration-database-server-create-signed",
+  "run_id": "e987bbe1-7b58-48fb-b4ec-ae3d5499c8ed",
+  "fixture": "mdbd-e5fa7379d49dc14d",
+  "status": "succeeded",
+  "duration_ms": 79524,
+  "jobs": [
+    {
+      "name": "stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "candidate",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "parity",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare",
+          "status": "succeeded"
+        },
+        {
+          "name": "verify-parity",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove",
+          "status": "succeeded"
+        },
+        {
+          "name": "zero-leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "observations": {
+    "comparison": {
+      "candidate": {
+        "authenticated_ping": true,
+        "credential_redacted": true,
+        "dedicated_mount": true,
+        "healthy": true,
+        "http": 202,
+        "keyed_replay": true,
+        "kind": "database_server.create",
+        "php_spec_hash_matches": true,
+        "private_acl": true,
+        "private_publication": true,
+        "process_active": true,
+        "published_noauth": true,
+        "result": {
+          "backend": "active"
+        },
+        "server_active": true,
+        "status": "succeeded"
+      },
+      "elapsed_ms": {
+        "candidate": 23210,
+        "stock": 25882
+      },
+      "matched": true,
+      "operation_ids": {
+        "php": 812,
+        "rust": 813
+      },
+      "owners": {
+        "candidate": "rust",
+        "stock": "php"
+      },
+      "receipted_actions": [
+        "docker.image.ensure",
+        "docker.volume.dedicated",
+        "valkey.acl_file.create",
+        "docker.container.configured.create",
+        "docker.container.configured.health",
+        "valkey.endpoint.read",
+        "valkey.endpoint.authenticate"
+      ],
+      "scenario": "create",
+      "stock": {
+        "authenticated_ping": true,
+        "credential_redacted": true,
+        "dedicated_mount": true,
+        "healthy": true,
+        "http": 202,
+        "keyed_replay": true,
+        "kind": "database_server.create",
+        "php_spec_hash_matches": true,
+        "private_acl": true,
+        "private_publication": true,
+        "process_active": true,
+        "published_noauth": true,
+        "result": {
+          "backend": "active"
+        },
+        "server_active": true,
+        "status": "succeeded"
+      }
+    },
+    "cleanup": {
+      "leftovers": 0
+    }
+  }
+}

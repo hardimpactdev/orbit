@@ -6,8 +6,13 @@ use App\Domain\Instances\Environment\DevelopmentCreateEnvironment;
 use App\Domain\Instances\Environment\InstanceEnvironmentContext;
 use App\Domain\Instances\Environment\InstanceEnvironmentRenderer;
 use App\Domain\Instances\Environment\InstanceEnvironmentStore;
+use App\Domain\Instances\Environment\RustInstanceEnvironmentSync;
+use App\Domain\Operations\OperationStatus;
+use App\Domain\Operations\OperationStore;
 use App\Domain\Projects\ProjectEnvironmentTemplateRefresh;
+use App\Infrastructure\Engine\RustReceiptSettlement;
 use App\Models\Instance;
+use App\Models\OperationEngineStep;
 use Dotenv\Dotenv;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 
@@ -93,3 +98,35 @@ it('keeps awkward mixed and literal values byte-identical while enabling only wh
 
     expect(app(DevelopmentCreateEnvironment::class)->content($instance))->toBe($expected);
 });
+
+it('projects bound sync write receipts using the same key-only public result as Swamp', function (string $changes, bool $changed): void {
+    $instance = nativeDotenvInstance("SOURCE=fixture\n");
+    $lock = OperationStore::lockKey('instance', $instance->id);
+    $operation = app(OperationStore::class)->create(
+        RustInstanceEnvironmentSync::Kind, 'instance', $instance->id, $instance->node_id,
+        ['direct_environment' => ['keys' => ['SOURCE'], 'testing' => null, 'runtime' => null]], 'operator', null,
+        lockKey: $lock, prepareNativeStart: false,
+    );
+    $now = now()->getTimestampMs();
+    $operation->forceFill(['status' => OperationStatus::Running, 'state' => [
+        'swamp_run_id' => 'engine-'.$operation->id,
+        'engine' => ['owner' => 'rust', 'started_ms' => $now, 'finished_ms' => $now + 50,
+            'receipt_plan' => ['kind' => RustInstanceEnvironmentSync::Kind, 'fence' => $lock],
+            'receipt_outcome' => ['status' => 'succeeded']],
+    ]])->saveOrFail();
+    OperationEngineStep::query()->create([
+        'operation_id' => $operation->id, 'name' => RustInstanceEnvironmentSync::Write,
+        'node_id' => $instance->node_id, 'action' => 'file.ensure', 'target' => (string) $instance->node_id,
+        'after' => [], 'status' => 'done', 'output' => $changes, 'budget_ms' => 1000, 'resend_ms' => 100,
+    ]);
+
+    app(RustReceiptSettlement::class)->apply($operation->id);
+
+    expect($operation->refresh()->status)->toBe(OperationStatus::Succeeded)
+        ->and($operation->result)->toBe([
+            'instance_id' => $instance->id, 'changed' => $changed, 'keys' => ['SOURCE'], 'key_count' => 1,
+            'test_database' => null, 'environment_changed' => $changed, 'testing_status' => null,
+            'runtime_refresh' => 'skipped_development', 'restarted_process_ids' => [],
+        ])->and($operation->lock_key)->toBeNull()
+        ->and($instance->refresh()->environment_owned_keys)->toBe(['SOURCE']);
+})->with([['0', false], ['1', true]]);

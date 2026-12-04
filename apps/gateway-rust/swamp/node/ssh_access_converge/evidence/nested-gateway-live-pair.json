@@ -1,0 +1,72 @@
+{
+  "assert_step": "parity",
+  "case_id": "ssh-access-preserves-operator-line",
+  "cleanup_assert_step": "zero leftovers",
+  "expected": {
+    "fresh_pinned_login": true,
+    "http_status": 202,
+    "metadata_preserved": true,
+    "ready": true,
+    "replay_same_operation": true,
+    "signed_orders": {
+      "rust": 1,
+      "stock-php": 0
+    },
+    "signed_receipts": {
+      "rust": 1,
+      "stock-php": 0
+    }
+  },
+  "fixture_leftovers": 0,
+  "job": "compare",
+  "observed": [
+    {
+      "http_status": 202,
+      "native_job": "ssh_access",
+      "native_run_id": "30308cda-8a42-4d91-ad8e-3f844ca9731b",
+      "native_steps": [
+        "Log in with Swamp identity"
+      ],
+      "observations": {
+        "footprint_digest_matches": true,
+        "fresh_pinned_login": true,
+        "metadata_matches": true,
+        "mode": "0600",
+        "preserved_operator_line": true,
+        "ready": true
+      },
+      "owner": "stock-php",
+      "replay_same_operation": true,
+      "signed_orders": 0,
+      "signed_receipts": 0,
+      "status": "succeeded",
+      "terminal_ms": 7509
+    },
+    {
+      "http_status": 202,
+      "native_job": null,
+      "native_run_id": null,
+      "native_steps": [],
+      "observations": {
+        "footprint_digest_matches": true,
+        "fresh_pinned_login": true,
+        "metadata_matches": true,
+        "mode": "0600",
+        "preserved_operator_line": true,
+        "ready": true
+      },
+      "owner": "rust",
+      "replay_same_operation": true,
+      "signed_orders": 1,
+      "signed_receipts": 1,
+      "status": "succeeded",
+      "terminal_ms": 3307
+    }
+  ],
+  "php_vs_rust_parity": true,
+  "source_commit": "7b979f6499e4867cf11b34177c4d4b2ce800e74b",
+  "swamp_run_id": "e96ba0c7-9e32-4a12-acd0-92657f31e330",
+  "verdict": "passed",
+  "verified_at": "2026-12-02T20:55:01Z",
+  "worker_source_commit": "d39fb6c79a61218cee49aad96371d741e02a46cf"
+}

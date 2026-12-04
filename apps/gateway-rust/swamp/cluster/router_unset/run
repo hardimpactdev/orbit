@@ -1,0 +1,109 @@
+#!/bin/bash
+set -euo pipefail
+export CARGO_TARGET_DIR=/home/agent/cargo-target
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+cd "$here"
+guest() { sudo -n incus exec nested-gateway -- "$@"; }
+private() {
+    guest runuser -u orbit -- env HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key \
+        SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 "$@"
+}
+for utilization in "$(df --output=pcent / | tail -1)" "$(guest df --output=pcent / | tail -1)"; do
+    (( ${utilization%%%} < 75 ))
+done
+base=$(private mktemp -d /home/orbit/router-unset.XXXXXXXX)
+archive=
+cleanup() {
+    local rc=$?
+    trap - EXIT
+    if private test -x "$base/scenario"; then
+        private "$base/scenario" down >/dev/null || rc=1
+    fi
+    if [[ -n $archive ]]; then rm -f -- "$archive"; fi
+    guest rm -rf -- "$base"
+    guest test ! -e "$base"
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+if [[ -n ${WRITER:-} ]]; then
+    test -x "$WRITER"
+    private install -m 0500 /dev/null "$base/writer"
+    guest sh -c 'cat > "$1"' _ "$base/writer" <"$WRITER"
+fi
+if [[ -n ${WRITER:-} ]]; then
+    source=$(git rev-parse "${CANDIDATE_REF:-HEAD}^{commit}")
+else
+    source=$(git rev-parse "${STOCK_REF:-HEAD}^{commit}")
+fi
+if [[ -n ${WRITER:-} ]]; then
+    bus=apps/gateway/app/Infrastructure/Engine/GatewayBus.php
+    version=$(git show "$source:$bus" | sed -n "s/.*const string Version = '\([^']*\)';/\1/p")
+    digest=$(git show "$source:$bus" | sed -n "s/.*const string Sha256 = '\([^']*\)';/\1/p")
+    asset="nats-server-v$version-linux-amd64"
+    archive=$(mktemp)
+    if ! (curl -fsSL --max-time 60 "https://github.com/nats-io/nats-server/releases/download/v$version/$asset.tar.gz" -o "$archive" &&
+        printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --status &&
+        tar -xOf "$archive" "$asset/nats-server" | private sh -c 'cat >"$1/nats"; chmod 0500 "$1/nats"' _ "$base"); then
+        rm -f -- "$archive"
+        exit 1
+    fi
+    rm -f -- "$archive"
+    archive=
+fi
+stock=/home/orbit/orbit/apps/gateway
+git show "$source:apps/gateway/composer.lock" | guest cmp - "$stock/composer.lock"
+private mkdir "$base/source"
+git -C "$(git rev-parse --show-toplevel)" archive "$source" apps/gateway packages/php-sdk | private tar -xf - -C "$base/source"
+guest cp -a --reflink=auto "$stock/vendor" "$base/source/apps/gateway/vendor"
+guest chown -R orbit:orbit "$base/source/apps/gateway/vendor"
+tar -cf - proof.yaml scenario observe.php snapshot.py check.py reservation.py | private tar -xf - -C "$base"
+private bash -s -- "$base" "$source" <<'BASH'
+set -euo pipefail
+umask 077
+cd "$1"
+stage=initialize
+trap 'rc=$?; if (( rc )); then printf "Router Unset proof failed during %s (exit %s)\n" "$stage" "$rc" >&2; fi' EXIT
+swamp repo init repo --tool none --no-vault --json >init.log 2>&1
+stage=validate
+cp proof.yaml repo/workflows/workflow-router-unset.yaml
+swamp workflow validate cluster-router-unset-stock-php --repo-dir repo --json >validate.log 2>&1
+stage=run
+run_started=$SECONDS
+if ! swamp workflow run cluster-router-unset-stock-php --repo-dir repo --input "runner=$PWD/scenario" --timeout 120s --json >run.json 2>run.log; then
+    # Keep raw Gateway and Swamp output in the disposable fixture.
+    if [[ -f failure-stage ]]; then
+        awk '/^[a-z0-9_-]+$/ {print "Scenario failed during " $0}' failure-stage >&2
+    fi
+    if [[ -f scenario.stderr ]]; then
+        grep -Eo 'private Cluster Router writer: [a-zA-Z _]+|AssertionError|RustRouterUnsetWriter.php", line [0-9]+' scenario.stderr >&2 || true
+    fi
+    exit 1
+fi
+stage=collect
+test ! -e source && test ! -e live
+python3 - "$2" "$((SECONDS - run_started))" <<'PY'
+import hashlib
+import json
+import re
+import sys
+from pathlib import Path
+
+run = json.loads(Path("run.json").read_text())
+run_id = run.get("runId") or run.get("id")
+assert re.fullmatch(r"[a-f0-9-]{36}", run_id or ""), sorted(run)
+writer = Path("writer")
+build = {}
+if writer.exists():
+    with writer.open("rb") as binary:
+        build["writer_sha256"] = hashlib.file_digest(binary, "sha256").hexdigest()
+print(json.dumps({
+    "case_id": "cluster-router-unset-" + ("rust" if Path("writer").exists() else "stock-php"), "gateway_source": sys.argv[1],
+    "run_id": run_id, "elapsed_seconds": int(sys.argv[2]), "job": "router-unset", "assert_step": "durable-result",
+    "cleanup_assert_step": "zero leftovers", "fixture_leftovers": 0,
+    **build,
+    "observed": json.loads(Path("effects.json").read_text()),
+}, indent=2, sort_keys=True))
+PY
+BASH

@@ -1,0 +1,34 @@
+id: eade431e-da91-4488-a89e-c02438d32796
+name: project-forge-pair
+version: 1
+description: Compare Project Detect, Observe and PR merge against a disposable TLS forge.
+inputs:
+  type: object
+  properties:
+    bundle: {type: string}
+    source: {type: string, default: /home/orbit/orbit}
+  required: [bundle]
+  additionalProperties: false
+jobs:
+  - name: compare
+    steps:
+      - name: admit-and-settle
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: project-forge-pair
+          methodName: execute
+          inputs:
+            timeout: 180000
+            env:
+              PROOF_BUNDLE: '${{ inputs.bundle }}'
+              SOURCE_REPO: '${{ inputs.source }}'
+            run: |
+              bash "$PROOF_BUNDLE/run-worker-pair" "$SOURCE_REPO" "$PROOF_BUNDLE" forge
+      - name: verify-parity-and-cleanup
+        dependsOn: [{step: admit-and-settle, condition: {type: succeeded}}]
+        task:
+          type: assert
+          expr: 'steps["admit-and-settle"].outputs.stdout.contains("forge_parity=passed") && steps["admit-and-settle"].outputs.stdout.contains("leftovers=0")'
+          message: PHP and Rust persisted the same result and the isolated worker and fixture were removed.
+          severity: high

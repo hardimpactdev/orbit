@@ -315,9 +315,15 @@ it('declares and grants no vault pattern that nothing writes, and keeps the nest
         ->and($granted)->toContain('^nested-fleet-club-api-key$');
 });
 
-it('names in the registry only workflows and alternates that exist under swamp/workflows', function (): void {
-    // The top-level name of each workflow file; Swamp starts a workflow by it.
-    $names = collect(glob(dirname(base_path(), 2).'/swamp/workflows/*.yaml') ?: [])
+it('names in the registry only shipped workflows and checked-in opt-in providers', function (): void {
+    $root = dirname(base_path(), 2);
+    $shipped = glob($root.'/swamp/workflows/*.yaml') ?: [];
+    $providers = [
+        $root.'/apps/gateway-rust/swamp/process/install_instance_definitions/operation-instance-register-rust-member.yaml',
+        $root.'/apps/gateway-rust/swamp/tasks/publish/provider.yaml',
+        $root.'/apps/gateway-rust/swamp/tasks/dependency_merge/provider.yaml',
+    ];
+    $names = collect([...$shipped, ...$providers])
         ->map(static fn (string $file): ?string => preg_match('/^name: "?([a-z0-9_.-]+)"?$/m', (string) file_get_contents($file), $match) === 1 ? $match[1] : null)->all();
     $named = collect(app(DirectOperation::class)->definitions())->flatMap(static fn (array $definition): array => [$definition['workflow'], ...($definition['alternate_workflows'] ?? [])])->unique();
 
@@ -570,7 +576,8 @@ describe('nested-fleet Projects', function (): void {
         $this->withoutMiddleware([RequireActiveWireGuardPeer::class, RequireNodeAccess::class]);
         config(['instances.nested_fleet_projects' => [$project->id]]);
         $this->patchJson('/api/v1/projects/'.$project->id, ['nested_fleet' => true])->assertOk();
-        $group = vmEraGroup($project->refresh());
+        $project->refresh()->forceFill(['source_facts_captured_at' => now()])->save();
+        $group = vmEraGroup($project);
         $before = $rows();
         expect(fn () => app(TaskProvisionIntent::class)->start($group, 'test', null))
             ->toThrow(fn (ResourceOperationException $error) => expect([$error->errorCode, $error->status])->toBe(['tasks.copy_source_unavailable', 409]));

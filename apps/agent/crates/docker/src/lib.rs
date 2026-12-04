@@ -8,27 +8,34 @@
 //! - [`container_read`] (`docker.container.read`): one container's run, status and image. With `labels`, also the named
 //!   labels and the networks it is attached to, when that answer fits one reply. It changes nothing.
 //! - [`image_ensure`] (`docker.image.ensure`): one image at a named digest, present or absent.
+//! - [`promtool_validate`] (`docker.promtool.validate`): one configuration checked with a pinned local image.
 //! - [`volume_ensure`] (`docker.volume.ensure`): one named volume, present or absent. The order decides retention and names its labels.
+//! - [`volume_read`] (`docker.volume.read`): one named volume and the ownership labels ordered by the Gateway.
 //!
 //! The Gateway sends every container name, image name and volume name. The socket is the Docker default unless the input
 //! names another one. A restart's record lives in the executor's journal, which hands it to the primitive, so this crate
 //! holds no other path.
 
 mod api;
+mod configured;
 mod container;
 mod create;
 mod image;
+mod promtool;
 mod volume;
 
 #[cfg(test)]
 mod tests;
 
 pub use api::NodeSystem;
+pub use configured::{container_configured_create, container_configured_health};
 pub use container::{
-    container_ensure, container_read, container_restart, Attempt, Container, Restart,
+    container_ensure, container_read, container_read_presence, container_restart, Attempt,
+    Container, Restart,
 };
 pub use image::image_ensure;
-pub use volume::volume_ensure;
+pub use promtool::promtool_validate;
+pub use volume::{volume_dedicated, volume_ensure, volume_read, DedicatedVolume};
 
 /// Why a primitive failed: a stable code, and a detail for the executor's log only.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +61,7 @@ impl Failure {
 #[must_use]
 pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
     &[
+        (7, "docker.promtool.validate", &["docker.promtool.validate_rules"]),
         // `docker.container.ensure` takes `parity` and its `image`: the container branch of `process.ensure_state`.
         (7, "docker.container.ensure", &["docker.container.parity"]),
         // `docker.container.restart` takes `parity` and its `image`, `expect` and `restart_seconds`: the container branch of
@@ -67,6 +75,17 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (7, "docker.container.read", &["docker.container.read_replay"]),
         // `docker.container.ensure` takes `create`, and with it a pinned image reference, mounts and an env file.
         (7, "docker.container.ensure", &["docker.container.create"]),
+        // `docker.container.ensure` takes a full expected ID or an explicit absence assertion.
+        (
+            7,
+            "docker.container.ensure",
+            &["docker.container.expected_id"],
+        ),
+        (
+            7,
+            "docker.container.read",
+            &["docker.container.read_presence"],
+        ),
         // `docker.container.read` takes `labels`: the named labels, and the networks the container is attached to.
         (
             7,

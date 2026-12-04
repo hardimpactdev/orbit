@@ -1,0 +1,50 @@
+{
+  "scenario_id": "host-env-import-adopts-owned-file",
+  "run_id": "d07eff04-0ba2-4b52-a96f-1f0aef867574",
+  "php_build": "46b4f75c95085e3107ff8a75b2447f245bf4c6a4",
+  "owner": "rust",
+  "rust_source": "46b4f75c95085e3107ff8a75b2447f245bf4c6a4",
+  "rust_binary_sha256": "fafb431bfe0f7e6559d5fb29942e04a9c284c5c784cf143b99bf55bceab2c99a",
+  "executor_sha256": "12cf6c62d0551047d94c6de2cb663367cef5abc7c8b29d833302faaa622334ce",
+  "status": "succeeded",
+  "steps": {
+    "stock": {
+      "setup": "succeeded",
+      "check-setup": "succeeded",
+      "act": "succeeded",
+      "check-act": "succeeded",
+      "observe": "succeeded",
+      "check-observe": "succeeded"
+    },
+    "cleanup": {
+      "cleanup": "succeeded",
+      "check-cleanup": "succeeded"
+    }
+  },
+  "operation_id": 1,
+  "product_run_id": "engine-1",
+  "http_status": 202,
+  "public_result": {
+    "instance_id": 1,
+    "operation": "import",
+    "changed": true,
+    "key_count": 2
+  },
+  "point_reads": 2,
+  "accepted_to_terminal_ms": 2278,
+  "checks": {
+    "public_result_matches": true,
+    "vault_copy_absent": true,
+    "owned_regular_file": true,
+    "file_digest_unchanged": true,
+    "stored_value_encrypted": true,
+    "existing_value_preserved": true,
+    "public_results_value_free": true,
+    "staging_absent": true,
+    "idempotent_replay": true,
+    "owner_bound_at_public_admission": true,
+    "guarded_read_confirmed": true,
+    "sealed_ranges_removed": true
+  },
+  "leftovers": 0
+}

@@ -15,6 +15,7 @@ use App\Models\Operation;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Orbit\Extensions\Conn\Domain\ConnSessionLifetime;
+use Orbit\Extensions\Conn\Domain\RustConnOperations;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
 use Orbit\Extensions\Conn\Models\ConnPairing;
 
@@ -49,14 +50,20 @@ final readonly class IssueConnPairingAction
             $pairing = ConnPairing::query()->create(['node_id' => $node->id, 'conn_environment_id' => $environment->id,
                 'client_label' => $node->name.' via Orbit '.Str::lower(Str::random(8))]);
 
+            $rust = app(RustConnOperations::class);
+            $socket = $rust->socket();
             $reference = ['vault' => 'orbit-control-inputs', 'key' => 'conn-pairing-create-'.Str::uuid()];
             $operation = $this->operations->execute('conn.pairing_create', 'conn_pairing', $pairing->id, $gateway,
                 ['conn_environment_id' => $environment->id, 'intent' => ['url' => $environment->url, 'pairing_id' => $pairing->id, 'label' => $pairing->client_label,
                     'request_body' => json_encode(['label' => $pairing->client_label, 'scopes' => self::Scopes, 'sessionTtl' => ConnSessionLifetime::UntilRevoked], JSON_THROW_ON_ERROR)],
                     'execution_secrets' => ['admin_session' => $reference],
-                    'pairing_ids' => [$pairing->id], 'caller_node_id' => $node->id], 'operator', null);
+                    'pairing_ids' => [$pairing->id], 'caller_node_id' => $node->id], 'operator', null, start: $socket === null);
             if ($operation->wasRecentlyCreated) {
-                app(SwampCommandStep::class)->executionCopy($reference['vault'], $reference['key'], $environment->admin_session);
+                if ($socket === null) {
+                    app(SwampCommandStep::class)->executionCopy($reference['vault'], $reference['key'], $environment->admin_session);
+                } else {
+                    $rust->bind($operation, $socket, $environment->admin_session);
+                }
             }
 
             return $operation;

@@ -1,0 +1,105 @@
+sequenceDiagram
+  %% Proposed signed executor steps for process.upgrade. Blocked notes identify missing contracts at the pin.
+  %% PHP and chart reference: 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4
+  %% Landed executor source: 45d58a64d0d3b1b9e0cbf0aaad8bd8896d0981d6 (#4461), 8ce0a14a9ab97574245ce7429dd3c7a8f66af7d5 (#4438)
+  %% First author chart: c3b3fdf0e9a56a7f9ea437e4e74daa9f40211039 · blob 83718a4bd070c7b39871db6d91809579190939c3
+  %% status: draft
+  %% Phase 1 review base: f9f06d2cb1917ed750371897a5805e0af5b797fe
+  %% command: process:upgrade
+  %% kind: process.upgrade
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane R icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant R as Rust Gateway<br/>handler and worker
+  participant N as Target Node<br/>executor
+  CLI->>GW: Request Process upgrade<br/>POST /processes/{id}/upgrade
+  %%> Command:
+  %%> - Under /api/v1, request a different version for a desired-running host systemd Process with a recorded artifact and stable release layout.
+  Note over GW: Candidate blocked at pin<br/>executor capability check
+  %%> Requirements:
+  %%> - Use a matched Gateway signer and Node executor with #4461 file.read_entries semantics and #4438 archive.unpack. Fresh-version fetch, owner/version validation, checked publication and NRestarts checks still gate the candidate. Pruning requires complete discovery of the protected set.
+  %%> - The following frame is the required design. Candidate selection and dispatch stay blocked before mutation. The stock reference runs separately.
+  opt Required candidate plan once all gaps are covered
+  GW->>R: Forward the upgrade<br/>private Process handler
+  %%> Inputs:
+  %%> - The ordinary PHP endpoint checks the calling peer and Node access. The proposed private handler receives the authorized request, caller and request identity.
+  Note over R: Resolve one release tag<br/>one GitHub GET outside lock
+  %%> Inputs:
+  %%> - Check artifact, desired state, layout and start eligibility. A recorded same-version request revalidates under lock and settles unchanged without a lookup or host work.
+  %%> - For the different-version fixture, one published v-tag supplies the expected asset URL and SHA-256. A missing v-tag or separate checksum manifest adds a request only on its respective branch.
+  Note over R: Revalidate under lock<br/>process:<id> · release snapshot
+  %%> Requirements:
+  %%> - Re-read desired state, artifact, source, argv, recorded version and folder under the Process lock. Require idle host placement and bind the resolved URL and digest without another tag lookup.
+  Note over R: Bind intent and worker<br/>queued Operation · executor steps
+  %%> What it does:
+  %%> - Capture the artifact ID, previous version, destination, unit and argv. Keep the Process lifecycle state through admission.
+  %%> - Commit the Operation with its executor plan and Rust worker ownership before publishing its durable start.
+  R-->>GW: Return the admission<br/>committed Operation ID
+  %%> Result:
+  %%> - PHP can return this Operation through its ordinary response contract.
+  GW-->>CLI: Accept the Operation<br/>HTTP 202 · data.id
+  %%> Result:
+  %%> - Return the admitted ID and meta.request_id while the worker performs the bound steps.
+  GW->>R: Deliver the start<br/>PHP durable subscriber
+  %%> What it does:
+  %%> - Route the start to the private worker recorded on the Operation. Each Node arrow is a signed order on ORDERS. The Node verifies it and publishes a receipt on RECEIPTS. PHP delivers each receipt to Rust, which matches Operation, step and Node before advancing.
+  R->>N: Inspect the release layout<br/>file.read
+  %%> On the Node:
+  %%> - Inspect each path prefix leading to the folder and releases. Require real directories, record the folder ownership, and read current with entries={limit:1}. Require listing.state=target and exactly releases/<name>. The opened descriptor supplies the text without following the link. Verify the named directory and derive before from that target.
+  R->>N: Scan the release directory<br/>file.read
+  %%> On the Node:
+  %%> - Request entries={limit:64} and continue sorted names with after=<last name> until truncated=false. Read the type of each direct entry, including hidden names, and reject store links at admission to staging. Over 4096 scanned names cannot be exhausted through the cursor. An incomplete scan cannot authorize mutation.
+  %%> - For an existing destination, require a real version directory and matching .orbit-sha256 marker. Reuse it and check its binary in place. The fresh fixture needs download and extraction.
+  Note over R: Blocked: download archive<br/>pinned URL · SHA-256
+  %%> Required capability:
+  %%> - For the fresh version, stage the admitted asset on the Node, with digest verification and the stock retry bounds. http.probe checks an HTTP expectation. It has no archive-to-path output. file.ensure accepts a blob or existing local file.
+  R->>N: Extract the staged archive<br/>archive.unpack
+  %%> On the Node:
+  %%> - Given a local tar or tar.gz, send archive, sha256, destination=<staging>/unpacked and format. The existing destination parent holds a private snapshot. Hash and extract that snapshot, validate the manifest and read the staged tree back. A different destination tree can be exchanged, so use only the disposable staging name.
+  %%> - The extracted tree belongs to the executor. Require the store owner/group to match, or retain an ownership gap. Only after extraction write the admitted digest marker with file.ensure.
+  Note over R: Blocked: check and publish<br/>version argv · no-clobber rename
+  %%> Required capability:
+  %%> - Read the executable type and mode. The stock check runs the admitted version argv as the folder owner within ten seconds. No signed check returns that verdict. Only after it passes, publish the checked tree under the free version name without clobbering another directory. archive.unpack can exchange an existing directory and cannot provide this later promotion. Clean staging on success or failure.
+  Note over R: Arm rollback result<br/>before · process.rollback_failed
+  %%> What it does:
+  %%> - Persist the conservative failure outcome before moving current. Only verified restoration may replace it with a rolled-back result.
+  R->>N: Switch current atomically<br/>file.ensure
+  %%> On the Node:
+  %%> - Use state=link, path=<folder>/current, target=releases/<version> and the observed owner and group. The host primitive atomically renames a temporary relative link over current.
+  R->>N: Verify the switched link<br/>file.read
+  %%> On the Node:
+  %%> - Request entries={limit:1} on current. Require listing.state=target and the exact relative releases/<version> text from the opened descriptor. Apply the same read-back to a restored link.
+  R->>N: Restart the Process<br/>systemd.unit.restart
+  %%> On the Node:
+  %%> - Bind one named host-unit restart with budget_ms. The order journals its attempt and checks for a new active invocation. This receipt covers the restart phase only.
+  Note over R: Blocked: verify stability<br/>two NRestarts reads · 10 s
+  %%> Required capability:
+  %%> - The worker needs ActiveState=active twice ten seconds apart and identical NRestarts. systemd.unit.read returns load_state, active_state, unit_file_state and invocation_id. It omits NRestarts. A new invocation at restart cannot supply either counter.
+  R->>N: Re-scan before pruning<br/>file.read
+  %%> On the Node:
+  %%> - Page the live store again. Read types and every relevant link target, including current. On the bounded ordinary layout, Rust can protect new, before, previous and resolved references and select other real version directories. A same-version recheck selects none.
+  Note over R: Guard the removal set<br/>complete names · resolved targets
+  %%> Requirements:
+  %%> - Raw target text alone does not reproduce realpath -m across link chains. Require the complete scan and resolved references before any deletion. An exhausted scan bound, truncated target or unresolved chain leaves pruning blocked for that layout.
+  R->>N: Prune eligible releases<br/>file.ensure
+  %%> On the Node:
+  %%> - Send state=absent, recursive=true for each eligible directory only after the guard. Pruning is best effort.
+  R->>N: Read remaining releases<br/>file.read
+  %%> On the Node:
+  %%> - Page the remaining real directories to completion. The sorted difference from eligible names is pruned. A failed or partial removal still present is excluded.
+  opt Switch, restart or stability check failed
+  Note over R: Restore and verify before<br/>link · restart · stability reads
+  %%> What it does:
+  %%> - Restore the observed relative link, verify its exact target with file.read entries, then restart. Both NRestarts observations remain blocked. Report process.upgrade_rolled_back only after verified restoration. Otherwise retain process.rollback_failed.
+  end
+  Note over R: Project the release result<br/>before · after · upgraded · pruned
+  %%> Result:
+  %%> - On success, update the matching artifact version, digest and previous_version. Pre-switch failure leaves the Process intact. Failed restoration can leave it failed.
+  CLI->>GW: Read the Operation<br/>GET /api/v1/operations/{id}
+  %%> Result:
+  %%> - Poll the committed Process Operation ID through ordinary PHP ingress. Terminal success requires every applicable verification above.
+  end

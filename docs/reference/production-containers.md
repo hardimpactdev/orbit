@@ -51,6 +51,10 @@ Draining waits up to 600 seconds for queued send bytes to clear before stopping 
 
 `instance:rollback <instance>` starts the stopped `old` container (`rollback.release_not_retained` if absent), refreshes `.env` and database listeners, runs readiness checks (skipping `public/storage` validation), switches traffic and hands over work, stops the rolled-away live as the new `old`, pauses automatic deploys, and blocks the rolled-away commit. Rollback runs no deploy steps, performs no capacity check, and never restores database data.
 
+An already converted Instance without database listeners, a separate testing environment or scheduled timers can use the opt-in Rust rollback plan. Before serving the retained release, the plan checks the live selector, release inventory, upstream, and sealed guest identities. It keeps the same Instance hold and confirms the selected release from fresh Node observations after handover.
+
+Orbit checks the retained release's full commit and sealed artifact before serving it. The former live release stops after the Route check and connection drain. The final inventory records that release as `old`.
+
 ## Sleep and wake
 
 Preparation containers already sleep and wake via `orbit-instance-power --release`. Sleeping **live** production containers is **planned** ([ADR 0265](/decisions/0265-sleep-idle-production-containers)). An idle live container will sleep after one hour without stopping on full swap, while `never_sleep`, `keep_alive`, and attached Node services keep it awake. Caddy will hold visitor requests for up to 10 seconds during wake and return `503` with `Retry-After` on timeout or failure.
@@ -127,6 +131,8 @@ A switch-back, and the restoration receipt after a failure before cutover, apply
 ### Rollout
 
 The first deploy of an undeployed clone runs in the release controller on the Node. An existing app-prod Node adopts a clone only after the Gateway is updated and the Node is converged with `orbit node:converge <node> --roles=app-prod`, which installs the new controller. Until then its first deploy fails at `Build the Instance release` with `deployment.step_failed`.
+
+Release handover disables the outgoing Schedule timers before enabling the candidate's timers. Enabled ad hoc container Schedules are included with retained timers. A Schedule service already started runs independently of the trigger switch. For timer re-arm when a development deployment starts a quiesced guest, see [development deployments](/reference/deployments#development-defaults). [Container timers](/reference/schedules#container-timers)
 
 ### A checkout production Instance
 

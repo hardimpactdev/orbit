@@ -19,6 +19,8 @@ Migrated Schedule log reads use the native vault key: `nckrtl-process-command-as
 
 Recorded reads such as [`node:metrics`](/cli/node/metrics) do not use command steps. The Gateway reads its saved observation and agent state without creating an Operation, starting a workflow, or asking Swamp to collect a fresh sample.
 
+Reconciliation checks recorded engine ownership before it selects a native result. [Operations that only store an exporter preference](/reference/gateway-engine#preference-only-metrics-exporter-operations-in-the-development-spike) recover a pending engine start without reading workflow history.
+
 ## Secret inputs
 
 Call `executionCopy(string $vault, string $key, string $value): array{vault:string,key:string}` when the source value changes. The value is a sensitive parameter. The helper sends one native `vault.put` request over the authenticated TLS WebSocket and retains only a synchronization digest. The value is in `payload.value`, never process arguments. It accepts only a matching vault/key acknowledgement from a `local_encryption` vault before recording synchronization. Pass the returned descriptor in `execution_secrets`; never pass a secret value in workflow inputs.
@@ -27,7 +29,7 @@ Serve rate-limits requests and WebSocket handshakes per client and answers `429`
 
 The execution copies that one transaction admits share a single WebSocket, because serve matches each reply to its request by `id`. After every copy is acknowledged, the Gateway queues the native starts on its `operation-starts` queue and answers admission without waiting for them. Children of a proof are [held until all their copies succeed](/reference/operations#direct-swamp-starts), then queued together.
 
-Each start job opens one connection. Its run-time execution copies and its `workflow.run` share it, and it closes when the start ends: serve streams every event of the run to the socket that started it, and `workflow.run` has no detach. So one start costs one handshake, plus one for each read on the read token that building its inputs makes. A start is a priority caller of the [handshake ledger](#handshake-ledger), so screen reads never take its place in serve's window.
+Each start job opens one connection. Its run-time execution copies and its `workflow.run` share it, and it closes when the start ends: serve streams every event of the run to the socket that started it, and `workflow.run` has no detach. So one start costs one handshake, plus one for each read on the read token that building its inputs makes. A start is a priority caller of the [handshake ledger](#handshake-ledger), so screen reads never take its place in serve's window. A [Conn destroy](/reference/conn#remove-an-instance) also opens a Schedule connection for each trigger, workflow and secret it removes before submitting teardown.
 
 A clone create costs three: its start, the completion's read of the T3 session, and the completion's start. A request that fails closes its connection, and the next request opens a new one.
 
@@ -104,7 +106,13 @@ The shared subscriber calls `projectTerminal(Operation $operation, array $termin
 
 Beside the decoded result, `apply` receives the native run as `native_run`, so a projection can tell which steps ran when the result step printed nothing; `process.upgrade` uses it to decide whether `Switch current` ran.
 
+The same verified root history supplies missing step progress while the Operation is open. The progress write rechecks the run binding under a row lock and leaves the live event cursor intact.
+
 Each family commits its domain changes and terminal result in its own short transaction; the shared result writer locks and rechecks the original run binding and terminal status. No history request runs under that row lock. It does not repeat host or domain checks, poll status, resume a run or invoke an effect.
+
+The development dependency merge path binds a read-only policy workflow to the admitted Operation. Its terminal selector supplies the qualified pull request and base identity after the read grant is revoked. PHP verifies the run binding before handing the Operation and its existing group lock to the Rust worker. [Dependency merge settings](/reference/gateway-environment#rust-development-sockets)
+
+For a task publish with added docs waiver lines, the read workflow first finishes its checks and cleans up. The projection retains that run ID, sets the same Operation back to queued with its hold intact, and queues the standard publish workflow. Reconciliation queues a missed start while it is still unsubmitted. The standard workflow owns the write grant and the public result.
 
 A `completed` event can carry a failed run status. Native `interrupted` remains `interrupted`; it is a terminal non-success status. Serve never continues it at boot, because every workflow sets `autoContinue: false` ([rule 6 of the Swamp shape guide](https://github.com/hardimpactdev/orbit/blob/main/swamp/docs/swamp-shape.md)). A failed or cancelled run can have no selected output because the step was skipped. A failed or interrupted run with an empty result, or a selected JSON outcome of `succeeded`, projects `{"error_code":"operation.native_failed"}`. A cleanup failure therefore fails the Operation even when the selected action succeeded. Cancellation keeps any selected evidence, or an empty result when none was recorded.
 
@@ -196,7 +204,9 @@ Operation reads do not request terminal history or expire Operations. The event 
 - A bound run gets an exact root history read and any declared child evidence reads. A terminal history is projected through `SwampCommandStep::projectTerminal`.
 - A nonterminal parent records completed child evidence and stays open. Serve may announce the root’s end before saving history. An unavailable read waits for the next pass.
 - An Operation past its budget is expired. A history that shows the run ended within its budget wins.
-- An unbound Operation marked `swamp.start_uncertain` gets the exact lookup of its start. A timed-out Operation that holds its target gets the same lookup until binding or hold expiry.
+
+An unbound Operation marked `swamp.start_uncertain` looks up its recorded workflow and start key. PHP preserves the owner and broadcaster when it binds the run. After timeout, an Operation with a target hold continues the lookup until PHP binds the run or the hold expires.
+
 - An unsettled migrate gets this lookup even without a target hold. Its first expiry fixes its recovery limit.
 - A recorded cancel that Swamp has not confirmed is forwarded for up to an hour. Cancels go after the reads and stop 150 seconds into the pass.
 - A cancel waits for the end of the run's database fill step. That end asks for a pass at once, and the pass checks the rule again before it sends ([Cancel an operation](/reference/operations#cancel-an-operation)).
@@ -270,11 +280,19 @@ The synthetic dev-worker runs `2ebfa2a6-bb7e-4ad2-8a5b-867095984e93` and `249120
 
 `StartSwampRun` admits every Operation the same way. It then starts a kind listed in `ORBIT_ENGINE_KINDS` on the [Gateway engine](/reference/gateway-engine) instead of Swamp, when every Node the kind touches supports its primitives. Such an Operation has no Swamp run.
 
-The reconciler nudges an engine Operation each minute while a start or an order may have been lost. A [signed clone removal](/reference/gateway-engine#instancedestroy), a [task copy's sync](/reference/gateway-engine#taskssync), a [Process start or stop or a Node-timer enable](/reference/gateway-engine#processstart-and-processstop) an engine-run [Route update](/reference/gateway-engine#routeupdate) and an engine-run [Route removal](/reference/gateway-engine#routedestroy) keep nudging past their budget until their Node returns each step's result. `StartSwampRun` takes their target's Operation lock in the transaction that binds their steps.
+The reconciler nudges an engine Operation each minute while a start or an order may have been lost. For the Rust zero-step completion retry, the Operation row also recovers a checked outcome awaiting PHP projection. A [signed clone removal](/reference/gateway-engine#instancedestroy), a [task copy's sync](/reference/gateway-engine#taskssync), a [Process start or stop or a Node-timer enable](/reference/gateway-engine#processstart-and-processstop) an engine-run [Route update](/reference/gateway-engine#routeupdate) and an engine-run [Route removal](/reference/gateway-engine#routedestroy) keep nudging past their budget until their Node returns each step's result. `StartSwampRun` takes their target's Operation lock in the transaction that binds their steps.
+
+#### Receipt-bound admission
+
+The development spike's [Process lifecycle](/reference/gateway-engine#process-lifecycle-receipt-plans) and [retained Schedule installation](/reference/gateway-engine#schedule-definition-installation) receipt plans bind their executor steps during admission. The reconciler resumes the bound worker and projects its stored outcome through the Gateway.
 
 That transaction does only cheap checks: the Route update's Caddyfile recheck is its first engine step, outside it.
 
 A retry of an engine-run Route update never starts on Swamp: `StartSwampRun` fails it with `route.update_engine_chain`.
+
+### A host Deploy script
+
+The Rust host `instance.deploy` plan uses `instance-deploy-project-script` for one configured Project step. Its private stdin comes from the existing Operation-scoped vault key. The Gateway claims the script step before submission and binds a distinct Swamp run ID. A lost confirmation can recover only the exact workflow, inputs and runtime tag. The checkout account and flock guard the script, and Rust consumes its bounded exit result before reading the final checkout.
 
 ## Node execution through official SSH
 

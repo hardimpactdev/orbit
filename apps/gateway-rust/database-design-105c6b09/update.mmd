@@ -1,0 +1,57 @@
+sequenceDiagram
+  %% Candidate design from pinned PHP. See update.md.
+  %% status: reviewed
+  %% command: database:update
+  %% kind: database.update
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane R icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant CLI as CLI / MCP<br/>orbit · API
+  participant GW as Gateway<br/>PHP admission
+  participant R as Rust Gateway<br/>operation worker
+  participant N as Database Node<br/>signed executor
+  CLI->>GW: database:update SLUG<br/>--database=INDEX
+  %%> Command:
+  %%> - `orbit database:update SLUG --database=INDEX`
+  %%> - syntax: `orbit database:update SLUG --database=INDEX`
+  Note over GW: Select and bind plan
+  %%> Requirements:
+  %%> - Apply stock hooks and choose the live candidate for one active Docker-managed Valkey Connection and an index-only change to a different non-null index.
+  %%> - Pin the Connection revision and patch, Server, Node, Process, container name, admin credential revision and features before any patch.
+  GW-->>CLI: 202 Accepted<br/>OPERATION
+  %%> Result:
+  %%> - Return the committed Operation ID for ordinary polling.
+  GW->>R: Wake bound worker
+  %%> Inputs:
+  %%> - Load the pinned target and worker owner. Use orbit-nats machine types and canonical subjects. Recover each step by its durable order identity.
+  R->>N: Read exact container<br/>docker.container.read
+  %%> How:
+  %%> - Sign the exact name with replay=first. Match the configured image and running state before pinning the full ID and start instant.
+  N-->>R: Bound container run
+  %%> Returns:
+  %%> - A missing or mismatched run ends the live path before login or record changes.
+  R->>N: Read database count<br/>valkey.config.read
+  %%> How:
+  %%> - Target that run and open the sealed admin credential in memory. Read only the databases configuration key.
+  N-->>R: Count and run receipt
+  %%> Returns:
+  %%> - A positive integer with the same run fingerprint authorizes the range comparison.
+  alt Confirmed outcome
+  Note over GW,R: Project terminal result
+  %%> Result:
+  %%> - Require INDEX < count and the unchanged admission revision under its fence. Apply the Connection patch and terminal success atomically, then broadcast.
+  else Refusal or missing result
+  Note over GW,R: Settle failure
+  %%> Result:
+  %%> - Retain the old index on range refusal (database.index_invalid), malformed count (database.server_command_failed), cancellation, timeout, lost evidence or stale revision.
+  end
+  loop Until terminal
+  CLI->>GW: operation:show OPERATION
+  %%> How:
+  %%> - Read the authorized Operation through the normal endpoint.
+  GW-->>CLI: Status and result
+  %%> Returns:
+  %%> - Return its stock public result or bounded error.
+  end

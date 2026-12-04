@@ -1,0 +1,108 @@
+{
+  "case_id": "migration-database-server-close-signed",
+  "run_id": "7f88baed-81c3-4ea9-a82e-efa4d1849b1c",
+  "fixture": "mdbd-7f7e6ee817292f06",
+  "status": "succeeded",
+  "duration_ms": 78860,
+  "jobs": [
+    {
+      "name": "stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "candidate",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "parity",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare",
+          "status": "succeeded"
+        },
+        {
+          "name": "verify-parity",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove",
+          "status": "succeeded"
+        },
+        {
+          "name": "zero-leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "observations": {
+    "comparison": {
+      "candidate": {
+        "authenticated_ping": true,
+        "blank_password_refused": true,
+        "http": 202,
+        "keyed_replay": true,
+        "kind": "database_server.close",
+        "published_noauth": true,
+        "result": {
+          "default_open": false
+        },
+        "status": "succeeded"
+      },
+      "matched": true,
+      "operation_ids": {
+        "php": 775,
+        "rust": 777
+      },
+      "owners": {
+        "candidate": "rust",
+        "stock": "php"
+      },
+      "receipted_actions": [
+        "docker.container.read",
+        "valkey.acl_user.ensure",
+        "valkey.endpoint.read"
+      ],
+      "scenario": "close",
+      "stock": {
+        "authenticated_ping": true,
+        "blank_password_refused": true,
+        "http": 202,
+        "keyed_replay": true,
+        "kind": "database_server.close",
+        "published_noauth": true,
+        "result": {
+          "default_open": false
+        },
+        "status": "succeeded"
+      }
+    },
+    "cleanup": {
+      "leftovers": 0
+    }
+  },
+  "build": {
+    "php_checkout": "ee77b47808d0d502603eb206c1c86c93c5fb02f6",
+    "rust_gateway_sha256": "906af99468695ec0d9112a7ae1fabaffc7fbe6dad99cf643c63267938304eb9c",
+    "executor_sha256": "864d4189930d6aca578bf116550c5e4593b66fbfd2bcc8a44c39d2ecc249a8f6"
+  }
+}

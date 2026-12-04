@@ -1,0 +1,41 @@
+id: c1c2a079-9f31-4f4f-9bfd-7d5468694ee6
+name: instance-complete-prepared-services
+version: 1
+description: Observe the actual Create handover and the selected Complete owner for the prepared one-Process clone.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^[a-f0-9]{24}$'}
+    owner: {type: string, enum: [php, rust]}
+    outcome: {type: string, enum: [succeeded, failed]}
+  required: [fixture, owner, outcome]
+jobs:
+- name: completion
+  steps:
+  - name: observe
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "complete-prepared-services-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: '/home/orbit/mig-complete-worker-"$FIXTURE"/native-retry "$FIXTURE" composed'
+  - name: check
+    dependsOn: [{step: observe, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps.observe.outputs.stdout.contains('"owner":"' + inputs.owner + '"') &&
+        steps.observe.outputs.stdout.contains('"create_handover":true') &&
+        (inputs.outcome == "succeeded"
+          ? steps.observe.outputs.stdout.contains('"ready":true') && steps.observe.outputs.stdout.contains('"instance_active":true')
+          : steps.observe.outputs.stdout.contains('"captured_failure":true')
+            && steps.observe.outputs.stdout.contains('"source_resolved":true')
+            && steps.observe.outputs.stdout.contains('"requires_definition_change":true')) &&
+        steps.observe.outputs.stdout.contains('"captured_member_projected":true') &&
+        (inputs.owner == "php" ? steps.observe.outputs.stdout.contains('"signed_steps":0')
+          : steps.observe.outputs.stdout.contains('"used_signed_services":true'))
+      message: Complete must settle the actual handover with the captured Process through the selected owner.
+      severity: high

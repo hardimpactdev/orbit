@@ -45,6 +45,20 @@ final readonly class NodeSettingsProjection implements DirectOperationProjection
             $code = $data['error_code'] = 'node.settings_root_failed';
             $data['status'] = $status->value;
         }
+
+        return $this->settle($operation, $data, $status, $code);
+    }
+
+    /** @param array<string, mixed> $data */
+    public function applyReceipts(Operation $operation, array $data): Operation
+    {
+        return $this->settle($operation, $data, OperationStatus::from(ValidatedData::string($data['status'])),
+            ValidatedData::nullableString($data['error_code'] ?? null));
+    }
+
+    /** @param array<string, mixed> $data */
+    private function settle(Operation $operation, array $data, OperationStatus $status, ?string $code): Operation
+    {
         if (($status === OperationStatus::Failed && $code === null) || ($status !== OperationStatus::Failed && $code !== null)) {
             throw new ResourceOperationException('operation.result_invalid', 'The settings action needs its refusal code.', 422);
         }

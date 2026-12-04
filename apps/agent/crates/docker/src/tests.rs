@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 
 use super::{
-    container_ensure, container_read, container_restart, image_ensure, volume_ensure, Attempt,
+    container_ensure, container_read, container_restart, image_ensure, promtool_validate,
+    volume_ensure, volume_read, Attempt,
 };
 
 #[derive(Clone)]
@@ -90,6 +91,8 @@ struct State {
     fail_creates: u32,
     /// How many starts Docker answers 500, leaving the container as it is.
     fail_starts: u32,
+    /// Exit status of the disposable validator container.
+    validation_exit: i32,
     /// How long Docker takes to answer each request, in order; a request past the list answers at once.
     delays: Vec<std::time::Duration>,
     /// The status each next read finds, in order, as a container that settles after a restart; a read past the list finds
@@ -105,7 +108,7 @@ struct State {
 }
 
 struct Fake {
-    _dir: tempfile::TempDir,
+    directory: tempfile::TempDir,
     socket: String,
     state: Arc<Mutex<State>>,
 }
@@ -124,7 +127,7 @@ impl Fake {
             }
         });
         Self {
-            _dir: dir,
+            directory: dir,
             socket: socket.display().to_string(),
             state,
         }
@@ -538,6 +541,7 @@ fn answer(state: &mut State, method: &str, target: &str, content_type: Option<&s
             (204, None)
         }
         ("POST", "rename") => rename_container(state, &name, query),
+        ("POST", "wait") => (200, Some(json!({"StatusCode": state.validation_exit}))),
         ("DELETE", "") => {
             if state.containers[&name].status == "running" && !query.contains("force=true") {
                 return (409, Some(json!({"message": "running"})));
@@ -667,7 +671,8 @@ fn create_container(state: &mut State, query: &str, body: &str) -> (u16, Option<
         held.push(HeldMount { kind: "volume".to_owned(), source: anon, target: dest, read_only: false });
     }
     state.create_bodies.push(body.to_owned());
-    let id = format!("made{runs:04}");
+    let validator = spec.get("Entrypoint").is_some();
+    let id = if validator { format!("{runs:064x}") } else { format!("made{runs:04}") };
     state.containers.insert(
         name,
         Container {
@@ -678,7 +683,7 @@ fn create_container(state: &mut State, query: &str, body: &str) -> (u16, Option<
             image,
             config_image: requested,
             label_bytes: 0,
-            labels: BTreeMap::new(),
+            labels: spec.get("Labels").and_then(label_map).unwrap_or_default(),
             networks: Vec::new(),
             secret: None,
             volumes: Vec::new(),
@@ -1011,6 +1016,76 @@ fn absent_deletes_exactly_that_container_and_never_its_volumes() {
         code(fake.order(&json!({"state": "absent", "remove_volumes": true}))),
         Err("docker.input_invalid")
     );
+}
+
+#[test]
+fn presence_read_distinguishes_a_missing_container_from_an_inspect_failure() {
+    let fake = Fake::new();
+    let input = json!({"socket": fake.socket, "name": "web-1", "timeout_seconds": 3,
+                       "presence": true, "replay": "first", "labels": ["owner"]});
+    let read = || crate::container_read_presence(&input).map_err(|error| error.code);
+    assert_eq!(read(), Ok(None));
+
+    let id = "a".repeat(64);
+    fake.with("web-1", &id, "running");
+    fake.change("web-1", |container| {
+        container.labels.insert("owner".into(), "fixture".into());
+    });
+    let container = read().unwrap().unwrap();
+    assert_eq!(container.id, id);
+    assert_eq!(
+        container.labels.unwrap().get("owner").map(String::as_str),
+        Some("fixture")
+    );
+
+    fake.state
+        .lock()
+        .unwrap()
+        .overrides
+        .insert("json", (500, None, None));
+    assert_eq!(read(), Err("docker.api_failed"));
+    assert_eq!(fake.changing().len(), 0);
+}
+
+#[test]
+fn fenced_absence_deletes_by_full_id_and_retries_without_changes() {
+    let fake = Fake::new();
+    let id = "a".repeat(64);
+    fake.with("web-1", &id, "running");
+    let order = fake.order(&json!({"state": "absent", "expected_id": id, "force": true}));
+    assert_eq!(container_ensure(&order), Ok(1));
+    assert_eq!(container_ensure(&order), Ok(0));
+    assert_eq!(
+        fake.changing(),
+        [format!("DELETE /containers/{id}?v=false&force=true")]
+    );
+}
+
+#[test]
+fn fenced_absence_refuses_a_replacement_a_rename_and_an_ambiguous_inspect() {
+    let fake = Fake::new();
+    let id = "a".repeat(64);
+    let order = fake.order(&json!({"state": "absent", "expected_id": id, "force": true}));
+    let assert_absent = fake.order(&json!({"state": "absent", "expected_id": null}));
+    let code = |order| container_ensure(order).map_err(|failure| failure.code);
+    fake.with("web-1", &"b".repeat(64), "exited");
+    assert_eq!(code(&order), Err("docker.container_id_mismatch"));
+    assert_eq!(code(&assert_absent), Err("docker.container_id_mismatch"));
+    fake.state.lock().unwrap().containers.clear();
+    fake.with("renamed", &id, "exited");
+    assert_eq!(code(&order), Err("docker.readback_mismatch"));
+    assert_eq!(code(&assert_absent), Ok(0));
+    fake.state
+        .lock()
+        .unwrap()
+        .overrides
+        .insert("json", (500, None, None));
+    assert_eq!(code(&assert_absent), Err("docker.api_failed"));
+    assert_eq!(
+        code(&fake.order(&json!({"state": "absent", "expected_id": "abc"}))),
+        Err("docker.input_invalid")
+    );
+    assert_eq!(fake.changing().len(), 0);
 }
 
 #[test]
@@ -2571,6 +2646,73 @@ fn volume_code(order: &Value) -> Result<u32, &'static str> {
 }
 
 #[test]
+fn volume_read_confirms_retention_and_returns_only_requested_labels() {
+    let fake = Fake::new();
+    let order = json!({
+        "socket": fake.socket,
+        "name": "data",
+        "timeout_seconds": 3,
+        "labels": {"managed": "yes"}
+    });
+
+    assert_eq!(volume_read(&order).expect("absent volume"), Value::Null);
+    fake.insert(
+        "data",
+        "data",
+        "kept",
+        BTreeMap::new(),
+        label_map(&json!({"managed": "yes", "other": "private"})),
+    );
+    assert_eq!(
+        volume_read(&order).expect("matching volume"),
+        json!({"name": "data", "labels": {"managed": "yes"}})
+    );
+    assert_eq!(fake.volume_data("data").as_deref(), Some("kept"));
+    assert_eq!(fake.changing().len(), 0);
+}
+
+#[test]
+fn volume_read_refuses_unrelated_or_unowned_volumes_without_writes() {
+    let fake = Fake::new();
+    let order = json!({
+        "socket": fake.socket,
+        "name": "data",
+        "timeout_seconds": 3,
+        "labels": managed_labels()
+    });
+
+    fake.insert("data", "data", "foreign", BTreeMap::new(), None);
+    assert_eq!(
+        volume_read(&order).expect_err("ownership mismatch").code,
+        "docker.volume_label_mismatch"
+    );
+    fake.keep_as("data", "other", "foreign");
+    assert_eq!(
+        volume_read(&order).expect_err("name mismatch").code,
+        "docker.volume_unrelated"
+    );
+    assert_eq!(fake.volume_data("data").as_deref(), Some("foreign"));
+    assert_eq!(fake.changing().len(), 0);
+}
+
+#[test]
+fn volume_read_rejects_mutation_and_invalid_ownership_inputs() {
+    let fake = Fake::new();
+    let mut order = fake.volume_order("present");
+    assert_eq!(
+        volume_read(&order).expect_err("mutation field").code,
+        "docker.input_invalid"
+    );
+    order.as_object_mut().expect("order object").remove("state");
+    order["labels"] = json!({});
+    assert_eq!(
+        volume_read(&order).expect_err("empty ownership labels").code,
+        "docker.input_invalid"
+    );
+    assert_eq!(fake.changing().len(), 0);
+}
+
+#[test]
 fn a_kept_volume_stays_and_a_removed_one_is_read_back_gone() {
     let fake = Fake::new();
     fake.keep("data", "kept");
@@ -2718,6 +2860,112 @@ fn volume_create_rejects_missing_json_content_type_and_client_sends_it() {
 
     assert_eq!(volume_code(&fake.volume_order("present")), Ok(1));
     assert_eq!(fake.volume_data("data").as_deref(), Some(""));
+}
+
+fn validator_order(fake: &Fake) -> Value {
+    let path = fake.directory.path().join("candidate.yml");
+    std::fs::write(&path, "scrape_configs: []\n").expect("stage the candidate");
+    let digest = format!("sha256:{}", "a".repeat(64));
+    hold_image(fake, "prom/prometheus", &digest, "local-image", &[]);
+    json!({
+        "socket": fake.socket,
+        "name": "candidate-validator",
+        "image": format!("prom/prometheus@{digest}"),
+        "path": path,
+        "timeout_seconds": 10
+    })
+}
+
+#[test]
+fn promtool_runs_only_the_fixed_check_and_cleans_up_on_success_and_failure() {
+    for (exit, want) in [(0, Ok(0)), (1, Err("docker.promtool_invalid_config"))] {
+        let fake = Fake::new();
+        let order = validator_order(&fake);
+        fake.state.lock().expect("state").validation_exit = exit;
+
+        assert_eq!(promtool_validate(&order, "42:validate").map_err(|error| error.code), want);
+        assert!(fake.status("candidate-validator").is_none());
+        let state = fake.state.lock().expect("state");
+        let sent: Value = serde_json::from_str(&state.create_bodies[0]).expect("create spec");
+        assert_eq!(sent["Image"], order["image"]);
+        assert_eq!(sent["Entrypoint"], json!(["/bin/promtool"]));
+        assert_eq!(sent["Cmd"], json!(["check", "config", "/etc/prometheus/prometheus.yml"]));
+        assert_eq!(sent["HostConfig"]["NetworkMode"], "none");
+        assert_eq!(sent["HostConfig"]["CapDrop"], json!(["ALL"]));
+        assert_eq!(sent["HostConfig"]["ReadonlyRootfs"], true);
+        assert_eq!(sent["HostConfig"]["Mounts"], json!([{
+            "Type": "bind", "Source": order["path"],
+            "Target": "/etc/prometheus/prometheus.yml", "ReadOnly": true
+        }]));
+        assert_eq!(sent["Labels"]["com.prometheus.validation.order"], "42:validate");
+        let id = format!("{:064x}", 1);
+        assert_eq!(state.requests, [
+            "GET /containers/candidate-validator/json".to_owned(),
+            "POST /containers/create?name=candidate-validator".to_owned(),
+            format!("POST /containers/{id}/start"),
+            format!("POST /containers/{id}/wait"),
+            format!("DELETE /containers/{id}?v=true&force=true"),
+        ]);
+    }
+}
+
+#[test]
+fn promtool_mounts_pool_rules_at_the_fixed_read_only_path() {
+    let fake = Fake::new();
+    let mut order = validator_order(&fake);
+    let rules = fake.directory.path().join("pool-rules.yml");
+    std::fs::write(&rules, "groups: []\n").expect("stage rules");
+    order["rules_path"] = json!(rules);
+
+    assert_eq!(promtool_validate(&order, "42:validate").expect("validate with rules"), 0);
+    let state = fake.state.lock().expect("state");
+    let sent: Value = serde_json::from_str(&state.create_bodies[0]).expect("create spec");
+    assert_eq!(sent["HostConfig"]["Mounts"][1], json!({
+        "Type": "bind", "Source": rules,
+        "Target": "/etc/prometheus/rules.yml", "ReadOnly": true
+    }));
+}
+
+#[test]
+fn promtool_reclaims_its_own_stale_container_and_preserves_a_foreign_one() {
+    let fake = Fake::new();
+    let order = validator_order(&fake);
+    let stale = "c".repeat(64);
+    fake.with("candidate-validator", &stale, "running");
+    assert_eq!(
+        promtool_validate(&order, "42:validate").expect_err("foreign container").code,
+        "docker.promtool_name_in_use"
+    );
+    assert_eq!(fake.changing().len(), 0);
+    fake.change("candidate-validator", |found| {
+        found.labels.insert("com.prometheus.validation.order".to_owned(), "42:validate".to_owned());
+    });
+    assert_eq!(promtool_validate(&order, "42:validate").expect("retry"), 0);
+    assert_eq!(fake.changing()[0], format!("DELETE /containers/{stale}?v=true&force=true"));
+    assert!(fake.status("candidate-validator").is_none());
+}
+
+#[test]
+fn promtool_rejects_unpinned_images_unsafe_paths_and_custom_commands() {
+    let fake = Fake::new();
+    let order = validator_order(&fake);
+    let link = fake.directory.path().join("linked.yml");
+    std::os::unix::fs::symlink(order["path"].as_str().expect("path"), &link).expect("symlink");
+    for (key, value) in [
+        ("image", json!("prom/prometheus:latest")),
+        ("path", json!(link)),
+        ("path", json!(fake.directory.path())),
+        ("argv", json!(["/bin/sh"])),
+        ("timeout_seconds", json!(5)),
+    ] {
+        let mut malformed = order.clone();
+        malformed[key] = value;
+        assert_eq!(
+            promtool_validate(&malformed, "42:validate").expect_err("malformed validator order").code,
+            "docker.input_invalid"
+        );
+    }
+    assert_eq!(fake.requests().len(), 0);
 }
 
 const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";

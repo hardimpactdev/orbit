@@ -1,0 +1,91 @@
+{
+  "scenario_id": "development-mail-delivers-through-socket",
+  "php_vs_rust_parity": true,
+  "leftovers": 0,
+  "php": {
+    "operation_id": 1,
+    "product_run_id": "3b10d661-ac71-42ab-a0ce-ea38c5e4880d",
+    "http_status": 202,
+    "result": {
+      "mail": {
+        "status": "applied",
+        "ports": [
+          1025,
+          2525
+        ]
+      },
+      "mailer": {
+        "status": "changed",
+        "lines": [
+          2
+        ]
+      }
+    },
+    "elapsed_ms": 21770,
+    "checks": {
+      "owner_verified": true,
+      "terminal_projection": true,
+      "exact_bytes_and_metadata": true,
+      "application_cache_cleared": true,
+      "active_web_unit_replaced": true,
+      "guest_staging_absent": true,
+      "exact_mailer_only": true,
+      "mailpit_two_deliveries": true,
+      "scoped_smtp_acl": true
+    },
+    "owner": "php",
+    "gateway_build": "689747f315c9efd0a1a20f94ff59157d81599d44",
+    "run_id": "615a69d1-2801-49aa-a6a2-8526044a434c",
+    "job": "stock",
+    "assert_step": "check-observe",
+    "cleanup_assert_step": "check-cleanup",
+    "leftovers": 0
+  },
+  "rust": {
+    "operation_id": 1,
+    "product_run_id": "engine-1",
+    "http_status": 202,
+    "result": {
+      "mail": {
+        "status": "applied",
+        "ports": [
+          1025,
+          2525
+        ]
+      },
+      "mailer": {
+        "status": "changed",
+        "lines": [
+          2
+        ]
+      }
+    },
+    "elapsed_ms": 7085,
+    "checks": {
+      "owner_verified": true,
+      "terminal_projection": true,
+      "exact_bytes_and_metadata": true,
+      "application_cache_cleared": true,
+      "active_web_unit_replaced": true,
+      "guest_staging_absent": true,
+      "exact_mailer_only": true,
+      "mailpit_two_deliveries": true,
+      "scoped_smtp_acl": true
+    },
+    "orders": 34,
+    "owner": "rust",
+    "gateway_build": "689747f315c9efd0a1a20f94ff59157d81599d44",
+    "run_id": "cdcbd35d-f946-4500-b8ea-45f900dc8c05",
+    "job": "stock",
+    "assert_step": "check-observe",
+    "cleanup_assert_step": "check-cleanup",
+    "binary_source": "6abb6e337dcf993d9d9074df93f8979c85b4a0ba",
+    "worker_sha256": "c9a4fd7b197a2d73546e36bc81e93ab7dbed59fd367595b7be26ee1dbb758e0e",
+    "executor_sha256": "6d6dd8f7e7018567116f80a228e8933286c5f3c47c8ff8f5b07da5277beeb969",
+    "leftovers": 0
+  },
+  "fixture": {
+    "mailpit_version": "1.34.1",
+    "mailpit_binary_sha256": "8756bfce5f97d5ff7d0ac588b8b9df3ed78290bd6acf482a27a5efdddd1ef7b4"
+  }
+}

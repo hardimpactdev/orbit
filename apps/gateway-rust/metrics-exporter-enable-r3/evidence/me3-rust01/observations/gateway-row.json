@@ -1,0 +1,79 @@
+{
+  "id": 1,
+  "kind": "metrics.exporter_enable",
+  "target_type": "metrics",
+  "target_id": 2,
+  "node_id": 2,
+  "lock_key": null,
+  "input": {
+    "exporter_node_id": 2,
+    "enabled": true,
+    "ssh_execution": {
+      "control_node_id": 1,
+      "identity_file": "/etc/orbit/swamp-role-worker/ssh-identity",
+      "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAhmv0ZTfFNLrYLmCjb1GYCz2lIKl3YEQJI4RZ7KiwhQ orbit@nested-gateway",
+      "target": {
+        "name": "target",
+        "node_id": 2,
+        "host": "127.0.0.2",
+        "user": "root",
+        "port": 22,
+        "host_keys": [
+          "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAQyDmozKHzUCn9O64COsxuuYIhTOMC3MPloeNwcpD9y"
+        ]
+      }
+    },
+    "exporter_address": "127.0.0.2",
+    "metrics_address": null,
+    "runtime": null,
+    "scrape_wait": [
+      "timeout",
+      "60",
+      "sh",
+      "-c",
+      "until body=$(curl -fs \"$1\") && printf %s \"$body\" | grep -qF -- \"$2\"; do sleep 1; done; printf %s \"$body\"",
+      "scrape-wait",
+      "http://127.0.0.1:9090/api/v1/targets?state=active",
+      "\"127.0.0.2:9100\""
+    ],
+    "service": null
+  },
+  "state": {
+    "engine": {
+      "observed_preference": "enabled",
+      "owner": "rust",
+      "local_plan": "metrics.exporter_preference",
+      "deadline_ms": 1796179475000,
+      "budget_seconds": 600,
+      "start_pending": false,
+      "started_ms": 1796178876007,
+      "finished_ms": 1796178876007
+    },
+    "swamp_run_id": "engine-1"
+  },
+  "result": "{\"node_id\":2,\"status\":\"enabled\",\"preference_only\":true}",
+  "status": "succeeded",
+  "sequence": 2,
+  "current_step": null,
+  "failed_step": null,
+  "error_code": null,
+  "attempts": 0,
+  "worker": null,
+  "triggered_by": "operator",
+  "request_id": "e344defc-bed0-4ba7-a51f-73440681ffb3",
+  "cancel_requested_at": null,
+  "dispatched_at": null,
+  "started_at": "2026-12-02 02:34:36",
+  "finished_at": "2026-12-02 02:34:36",
+  "created_at": "2026-12-02 02:34:35",
+  "updated_at": "2026-12-02 02:34:36",
+  "idempotency_key": "me3-rust01-exporter-enable",
+  "idempotency_fingerprint": "c7c61e75bf561cba6bc8b07f25242342c8b7bb97d0c9d93f7fd32b0e519f2e10",
+  "executor_result": null,
+  "executor_result_received_us": null,
+  "operation_version": 1,
+  "child_versions": "[]",
+  "parent_operation_id": null,
+  "executor_accepted_us": null,
+  "write_nodes": null
+}

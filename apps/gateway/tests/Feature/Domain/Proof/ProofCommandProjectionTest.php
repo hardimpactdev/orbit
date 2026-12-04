@@ -11,6 +11,7 @@ use App\Domain\Operations\OperationStatus;
 use App\Domain\Proof\ProofBatchProjection;
 use App\Domain\Proof\ProofCommandProjection;
 use App\Domain\Proof\ProofRunSettlement;
+use App\Domain\Proof\RustProofEvaluator;
 use App\Domain\Tasks\TaskGroupStatus;
 use App\Infrastructure\AgentView\WebSocketClient;
 use App\Infrastructure\AgentView\WebSocketEndpoint;
@@ -26,6 +27,7 @@ use App\Models\Operation;
 use App\Models\Project;
 use App\Models\Task;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\RateLimiter;
 
@@ -34,7 +36,7 @@ uses(LazilyRefreshDatabase::class);
 const PROOF_RUN_ID = '6b69badf-4f06-4f2e-82d7-21b62c1f587a';
 
 /** The `proof.run` of the CLI with `$commands` runs, each as the Gateway records it at admission: a run in the copy its group owns. */
-function proofRuns(array $commands): array
+function proofRuns(array $commands, bool $rust = false): array
 {
     $host = Node::withoutEvents(fn (): Node => Node::query()->create([
         'name' => 'beast', 'status' => 'active', 'platform' => 'linux', 'architecture' => 'x86_64', 'public_ssh_host' => '10.44.0.11', 'public_ssh_port' => 22,
@@ -56,7 +58,8 @@ function proofRuns(array $commands): array
         $group->taskable()->associate($copy)->save();
         $file = 'swamp/proof/'.str_replace(':', '/', $command).'.cases.yaml';
         $run = Operation::query()->create(['kind' => 'proof.command', 'target_type' => 'task_group', 'target_id' => $group->id, 'node_id' => $host->id, 'status' => OperationStatus::Running,
-            'state' => ['swamp_run_id' => PROOF_RUN_ID], 'input' => [
+            ...($rust ? ['parent_operation_id' => $proof->id] : []),
+            'state' => ['swamp_run_id' => PROOF_RUN_ID, ...($rust ? [RustProofEvaluator::StateKey => '/fixture/evaluator'] : [])], 'input' => [
                 'proof_operation_id' => $proof->id, 'commit' => str_repeat('a', 40), 'command' => $command, 'file' => $file, 'copy' => true,
                 'group_id' => $group->id, 'instance_id' => $copy->id, 'node_id' => $host->id,
             ]]);
@@ -602,4 +605,26 @@ it('declares the copy workflow as the only workflow of a proof run, and keeps th
     // A run admitted before the copy path recorded its workflow; its reads keep that name, and no start of it is made again.
     $run->update(['state' => [...$run->state, 'swamp_start' => ['key' => 'operation:'.$run->id, 'workflow' => 'operation-proof-run']]]);
     expect(app(DirectOperation::class)->workflowFor($run->refresh()))->toBe('operation-proof-run');
+});
+
+it('passes the admitted parent and full report to the pinned Command evaluator', function (): void {
+    Queue::fake();
+    [$parent, [[$operation]]] = proofRuns(['firewall:allow'], rust: true);
+    $terminal = proofEnded('succeeded', [], PROOF_PASSED);
+    $report = $terminal['result']['report'];
+    $evaluator = Process::class;
+    $evaluator::fake(['*proof:command-report*' => function ($process) use ($operation, $parent, $report, $evaluator) {
+        expect(json_decode($process->input, true, flags: JSON_THROW_ON_ERROR))->toMatchArray([
+            'operation' => $operation->id, 'run' => PROOF_RUN_ID, 'parent' => $parent->id, 'report_base64' => base64_encode($report),
+        ]);
+
+        return $evaluator::result(json_encode([
+            'operation' => $operation->id, 'run' => PROOF_RUN_ID, 'parent' => $parent->id, 'report_sha256' => hash('sha256', $report),
+            'verdict' => ['ran' => true, 'cases' => [['verdict' => 'failed', 'case' => 'main']], 'batches' => []],
+        ], JSON_THROW_ON_ERROR));
+    }]);
+
+    $projected = app(ProofCommandProjection::class)->apply($operation, $terminal);
+
+    expect($projected->error_code)->toBe('proof.cases_failed')->and($parent->refresh()->status)->toBe(OperationStatus::Failed);
 });

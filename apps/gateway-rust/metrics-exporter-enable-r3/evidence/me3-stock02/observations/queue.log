@@ -1,0 +1,8 @@
+  2026-12-02 02:17:17 App\Jobs\Operations\StartAdmittedSwampRun ...... RUNNING
+[2026-12-02 02:17:17] testing.INFO: Swamp direct start {"operation_id":1,"outcome":"started","duration_ms":256,"kind":"metrics.exporter_enable","inputs_ms":20,"connect_ms":8,"send_ms":0,"first_event_ms":220,"bind_ms":3,"broadcast_ms":1,"queue_wait_ms":1512} 
+  2026-12-02 02:17:17 App\Jobs\Operations\StartAdmittedSwampRun  317.26ms DONE
+  2026-12-02 02:17:18 App\Jobs\Operations\ProjectEndedNativeRun ...... RUNNING
+  2026-12-02 02:17:18 App\Jobs\Operations\ProjectEndedNativeRun . 38.31ms DONE
+  2026-12-02 02:17:18 App\Jobs\Operations\ReconcileSwampOperations ... RUNNING
+[2026-12-02 02:17:18] testing.INFO: Operation reconcile pass ran. {"duration_ms":33.196,"operations":0,"unsettled":0} 
+  2026-12-02 02:17:18 App\Jobs\Operations\ReconcileSwampOperations  34.77ms DONE

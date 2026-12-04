@@ -1,0 +1,160 @@
+{
+  "id": "71fe4fa1-9e3e-49d4-9262-d9d8ba07ddc8",
+  "workflowId": "83866ddd-7a8a-41f3-935e-fc78e38b781d",
+  "workflowName": "withdraw-existing-secondary",
+  "inputs": {
+    "fixture": "rd-php-01",
+    "owner": "php",
+    "route": 2,
+    "instance": 1,
+    "selected": "secondary.withdraw.test",
+    "sibling": "sibling.withdraw.test",
+    "address": "10.231.0.2",
+    "marker": "/marker.txt",
+    "selectedBytes": "secondary-content",
+    "siblingBytes": "sibling-content"
+  },
+  "status": "failed",
+  "source": "1b722c5208cca736f087c5debd99b9423fa1c1be",
+  "executor_source": "78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9",
+  "sha256": {
+    "orbit-agent": "6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca",
+    "nats-server": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66",
+    "php8.5": "bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee",
+    "caddy": "678ade3bfc088749c81a681adc603333ee0bb023b6a6cfe3c0f58bef8ff854e9",
+    "swamp": "0171346a3588019a73a0e9d28e64447688ad87261e6eceb49b3febf6bd603da3",
+    "dnsmasq": "e39a5fa229a8268a6ae5a9564028a6c6510e523197b654cf9a6f698f7c2c331b",
+    "serve.php": "0f531507e1e1f84193c43f5af5a2e443364a0612d0d1a82e682401099d63f47a"
+  },
+  "jobs": [
+    {
+      "name": "setup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "provision",
+          "status": "succeeded",
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-01T20:06:48.790Z",
+            "command": "set -eu\nD=$(\"$B/fx\" path \"$N\")\ntest ! -e \"$D\"\n\"$B/fx\" up \"$N\"\n\"$B/fx\" in \"$N\" -- \"$B/start\" \"$D\" \"$OWNER\"\n\"$B/fx\" target \"$N\" -- \"$B/publish-fixture\" \"$D\"",
+            "durationMs": 3671,
+            "stdout": "ready rd-php-01",
+            "stderr": "shell-init: error retrieving current directory: getcwd: cannot access parent directories: No such file or directory"
+          },
+          "startedAt": "2026-12-01T20:06:45.082Z",
+          "completedAt": "2026-12-01T20:06:48.929Z",
+          "artifacts": [
+            {
+              "dataId": "5d7b13c2-5028-4668-b2e2-f0d423ac23da",
+              "version": 1,
+              "name": "result"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "before",
+      "status": "failed",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "failed",
+          "error": "Command exited with code 127",
+          "startedAt": "2026-12-01T20:06:48.932Z",
+          "completedAt": "2026-12-01T20:06:49.290Z",
+          "artifacts": [
+            {
+              "dataId": "50bf040f-49e4-4d82-b750-f0173df48beb",
+              "version": 1,
+              "name": "result"
+            }
+          ]
+        },
+        {
+          "name": "selected-site-serves",
+          "status": "skipped",
+          "completedAt": "2026-12-01T20:06:49.292Z",
+          "artifacts": []
+        }
+      ]
+    },
+    {
+      "name": "destroy",
+      "status": "skipped",
+      "steps": [
+        {
+          "name": "request",
+          "status": "skipped",
+          "completedAt": "2026-12-01T20:06:49.294Z",
+          "artifacts": []
+        },
+        {
+          "name": "same-operation",
+          "status": "skipped",
+          "completedAt": "2026-12-01T20:06:49.294Z",
+          "artifacts": []
+        }
+      ]
+    },
+    {
+      "name": "after",
+      "status": "skipped",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "skipped",
+          "completedAt": "2026-12-01T20:06:49.295Z",
+          "artifacts": []
+        },
+        {
+          "name": "selected-site-withdrawn",
+          "status": "skipped",
+          "completedAt": "2026-12-01T20:06:49.295Z",
+          "artifacts": []
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "release",
+          "status": "succeeded",
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-01T20:06:49.815Z",
+            "command": "set -eu\nD=$(\"$B/fx\" path \"$N\")\ntest \"$D\" = \"$B/runs/$N\"\n\"$B/fx\" down \"$N\"\nsudo -n rm -rf --one-file-system -- \"$D\"\ntest ! -e \"$D\"\ntest ! -d \"/sys/fs/cgroup/system.slice/orbit-$N.scope\"",
+            "durationMs": 502,
+            "stdout": "down rd-php-01 left=0",
+            "stderr": ""
+          },
+          "startedAt": "2026-12-01T20:06:49.297Z",
+          "completedAt": "2026-12-01T20:06:49.877Z",
+          "artifacts": [
+            {
+              "dataId": "daaab095-7aac-4ac4-a844-168afc9f8954",
+              "version": 1,
+              "name": "result"
+            }
+          ]
+        },
+        {
+          "name": "fixture-released",
+          "status": "succeeded",
+          "startedAt": "2026-12-01T20:06:49.878Z",
+          "completedAt": "2026-12-01T20:06:49.881Z",
+          "artifacts": [],
+          "assertResult": {
+            "passed": true,
+            "expr": "steps.release.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\"",
+            "message": "fixture-released did not match the reserved withdrawal case.",
+            "severity": "high"
+          }
+        }
+      ]
+    }
+  ]
+}

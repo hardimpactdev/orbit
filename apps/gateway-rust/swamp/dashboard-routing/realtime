@@ -1,0 +1,36 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+D=$1 dir=$2 reverb=$(dirname "$2")/reverb
+cd "$dir/php/apps/gateway"
+source "$D/env.sh"
+R="$D/routing"
+export APP_CONFIG_CACHE="$R/cache/config.php" APP_PACKAGES_CACHE="$R/cache/packages.php" APP_SERVICES_CACHE="$R/cache/services.php"
+mkdir -p "$D/ca" "$D/reverb/storage/logs" "$D/reverb/cache"
+php "$dir/setup.php" "$D/keys/reverb.env"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=reverb.orbit -addext 'subjectAltName=DNS:reverb.orbit' -keyout "$D/keys/reverb-key" -out "$D/ca/root.pem" 2>/dev/null
+cat > "$D/reverb/Caddyfile" <<CADDY
+{
+    admin off
+    auto_https disable_redirects
+    persist_config off
+}
+https://reverb.orbit {
+    bind 10.231.0.1
+    tls $D/ca/root.pem $D/keys/reverb-key
+    reverse_proxy 127.0.0.1:18080
+}
+CADDY
+export HOME="$D/reverb"
+setsid caddy run --config "$D/reverb/Caddyfile" >"$D/reverb/caddy.log" 2>&1 </dev/null &
+(
+    cd "$reverb"
+    export APP_CONFIG_CACHE="$D/reverb/cache/config.php" APP_PACKAGES_CACHE="$D/reverb/cache/packages.php" APP_SERVICES_CACHE="$D/reverb/cache/services.php" LARAVEL_STORAGE_PATH="$D/reverb/storage"
+    export APP_KEY="base64:$(cat "$R/app-key")" LOG_CHANNEL=stderr CACHE_STORE=array
+    set -a; source "$D/keys/reverb.env"; set +a
+    exec setsid php artisan reverb:start --host=127.0.0.1 --port=18080
+) > "$D/reverb/server.log" 2>&1 </dev/null &
+for _ in {1..100}; do if curl -fsS --noproxy '*' --cacert "$D/ca/root.pem" --resolve reverb.orbit:443:10.231.0.1 https://reverb.orbit/up >/dev/null 2>&1; then break; fi; sleep .1; done
+setsid php "$dir/subscriber.php" "$D" </dev/null >"$D/subscriber.log" 2>&1 & echo $! >"$D/subscriber.pid"
+for _ in {1..120}; do test -e "$D/subscribed-private-orbit" && exit 0; kill -0 "$(cat "$D/subscriber.pid")" || break; sleep .1; done
+cat "$D/subscriber.log" "$D/reverb/server.log"; exit 1

@@ -122,6 +122,13 @@ final readonly class DocsImpact
                 }
             }
 
+            // The Rust Gateway keeps archived experiments and proof inputs alongside the crate.
+            // These can have explicit path coverage above. Only compiled source declares API surfaces.
+            if (str_starts_with($path, 'apps/gateway-rust/')
+                && preg_match('#^apps/gateway-rust/(?:src/.+\.rs|build\.rs)$#', $path) !== 1) {
+                continue;
+            }
+
             $source = is_file($this->root.'/'.$path) ? $this->read($path) : null;
             $baseSource = $base === null ? null : $this->gitAllowMissing(['show', $base.':'.$path]);
             if (str_contains($source ?? '', "\0") || str_contains($baseSource ?? '', "\0")) {
@@ -1665,6 +1672,32 @@ final readonly class DocsImpact
     /** @param array<string, true> $tracked */
     private function matchesAny(array $tracked, string $pattern): bool
     {
+        $alternatives = $this->alternativeExpressions($pattern);
+        // Keep the original PCRE evaluation order for patterns that can exceed its limits.
+        if (array_all($alternatives, static fn (array $expression): bool => strlen($expression[1]) < 4096 && substr_count($expression[0], '*') <= 4)) {
+            foreach ($alternatives as [$alternative, $regex]) {
+                $prefix = substr($alternative, 0, strcspn($alternative, '*'));
+                if ($prefix === $alternative) {
+                    if (isset($tracked[$alternative]) || isset($tracked[$alternative."\n"])) {
+                        return true;
+                    }
+
+                    continue;
+                }
+
+                $tree = str_ends_with($alternative, '/**') ? substr($alternative, 0, -2) : null;
+                foreach ($tracked as $path => $_) {
+                    if (str_starts_with($path, $prefix)
+                        && (preg_match($regex, $path) === 1 || ($tree !== null && str_starts_with($path, $tree)))) {
+                        return true;
+                    }
+                }
+            }
+
+            return str_ends_with($pattern, '/**')
+                && array_any(array_keys($tracked), fn (string $path): bool => str_starts_with($path, substr($pattern, 0, -2)));
+        }
+
         foreach ($tracked as $path => $_) {
             if ($this->matches($path, $pattern)) {
                 return true;

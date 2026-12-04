@@ -1,0 +1,331 @@
+#!/usr/bin/env bash
+# Run as root through incus exec on one of the nested proof Nodes.
+set -euo pipefail
+
+action=${1:?}
+fixture=${2:?}
+[[ $EUID == 0 && $fixture =~ ^p1-[a-f0-9]{16}$ ]]
+project=orbit-instances-nested
+pool=orbit-instances
+image=0b121a91976b4101a5dabf56cf8198d19fa119e617f235fec562f84e56b55155
+network=orbitinst0
+acl=orbitinst0-proxy
+marker=user.orbit.seed-copy-proof
+run_dir="/run/orbit-seed-copy-$fixture"
+client_dir=/root/.config/incus
+holder=proof-seed
+holder_volume=proof-seed-inner
+source_name="seed-copy-$fixture"
+source_volume="$source_name-inner"
+snapshot="seed-${fixture#p1-}${fixture#p1-}01234567"
+previous="seed-${fixture#p1-}${fixture#p1-}76543210"
+previous_base="base-${previous#seed-}"
+
+inc() { incus --force-local --project "$project" "$@"; }
+
+present() {
+    awk -v name="$1" '$0 == name { found=1 } END { exit !found }'
+}
+
+source_guest_owned() {
+    [[ $(inc config get "$source_name" "$marker") == "$fixture" ]]
+}
+
+source_volume_owned() {
+    [[ $(inc storage volume get "$pool" "$source_volume" "$marker") == "$fixture" ]]
+}
+
+target_owned() {
+    [[ $(incus --force-local project get "$project" "$marker") == "$fixture" ]]
+}
+
+instance_snapshots() {
+    incus --force-local query "/1.0/instances/$1/snapshots?recursion=1&project=$project"
+}
+
+volume_snapshots() {
+    incus --force-local query "/1.0/storage-pools/$pool/volumes/custom/$1/snapshots?recursion=1&project=$project"
+}
+
+snapshot_time() {
+    python3 -c '
+        import json, sys
+        stamp, = [item["created_at"] for item in json.load(sys.stdin) if item["name"].split("/")[-1] == sys.argv[1]]
+        assert stamp
+        print(stamp)
+    ' "$1"
+}
+
+take_pair() {
+    inc storage volume snapshot create "$pool" "$source_volume" "$1" >&2
+    inc snapshot create "$source_name" "$1" >&2
+}
+
+ssh_keys=/home/orbit/.ssh/authorized_keys
+
+case "$action" in
+    authorize-gateway)
+        [[ $(hostname -s) =~ ^nested-app-(dev|prod)$ ]]
+        read -r type key comment
+        [[ $type == ssh-ed25519 && $key =~ ^[A-Za-z0-9+/]{68}$ ]]
+        [[ -f $ssh_keys && ! -L $ssh_keys ]]
+        ! grep -Fq " $fixture" "$ssh_keys"
+        printf 'restrict,from="10.45.0.1" %s %s %s\n' "$type" "$key" "$fixture" >>"$ssh_keys"
+        ;;
+    revoke-gateway)
+        [[ $(hostname -s) =~ ^nested-app-(dev|prod)$ ]]
+        if [[ -f $ssh_keys && ! -L $ssh_keys ]]; then
+            python3 -c '
+                import os, sys
+                with open(sys.argv[1], "r+b") as keys:
+                    marker = (" " + sys.argv[2]).encode()
+                    lines = [line for line in keys if not line.rstrip().endswith(marker)]
+                    keys.seek(0)
+                    keys.writelines(lines)
+                    keys.truncate()
+                    os.fsync(keys.fileno())
+            ' "$ssh_keys" "$fixture"
+            ! grep -Fq " $fixture" "$ssh_keys"
+        fi
+        ;;
+    prepare-source)
+        [[ $(hostname -s) == nested-app-dev ]]
+        projects=$(incus --force-local project list --format csv -c n)
+        ! present "$project" <<<"$projects"
+        incus --force-local project create "$project" -c "$marker=$fixture" -c features.images=true \
+            -c features.networks=false -c features.networks.zones=false -c features.profiles=true -c features.storage.volumes=true >&2
+        (
+            stage=$(mktemp -d "/var/tmp/orbit-seed-copy-image-$fixture.XXXXXXXX")
+            trap 'rm -rf -- "$stage"' EXIT
+            cd "$stage"
+            incus --force-local --project orbit-instances image export "$image" >&2
+            files=(./*)
+            if [[ ${#files[@]} == 1 ]]; then
+                inc image import "${files[0]}" >&2
+            else
+                inc image import "./$image.tar.xz" "./$image.rootfs.squashfs" >&2
+            fi
+        )
+        inc storage volume create "$pool" "$source_volume" "$marker=$fixture" >&2
+        inc init "$image" "$source_name" --no-profiles --storage "$pool" \
+            -c security.idmap.isolated=true -c boot.autostart=false -c "$marker=$fixture" >&2
+        inc config device add "$source_name" eth0 nic network="$network" >&2
+        inc config device add "$source_name" inner-pool disk pool="$pool" source="$source_volume" path=/srv/inner-pool >&2
+        case ${3:-fresh} in
+            fresh) take_pair "$snapshot" ;;
+            refresh) take_pair "$previous" ;;
+            *) exit 2 ;;
+        esac
+        ;;
+    prepare-target)
+        [[ $(hostname -s) == nested-app-prod ]]
+        [[ -z $(incus --force-local config get core.https_address) ]]
+        addr=${3:?}
+        [[ $addr == 10.45.0.3:8444 ]]
+        projects=$(incus --force-local project list --format csv -c n)
+        pools=$(incus --force-local storage list --format csv -c n)
+        ! present "$project" <<<"$projects"
+        ! present "$pool" <<<"$pools"
+        incus --force-local project create "$project" -c "$marker=$fixture" \
+            -c features.images=false -c features.networks=false -c features.networks.zones=false \
+            -c features.profiles=true -c features.storage.volumes=true >&2
+        incus --force-local storage create "$pool" btrfs "source=/var/lib/incus/storage-pools/$pool" "$marker=$fixture" >&2
+        acl_names=$(incus --force-local network acl list --format json | python3 -c 'import json,sys; print("\n".join(record["name"] for record in json.load(sys.stdin)))' )
+        ! present "$acl" <<<"$acl_names"
+        incus --force-local network acl create "$acl" "$marker=$fixture" >&2
+        incus --force-local config set core.https_address "$addr" >&2
+        ;;
+    prepare-client)
+        [[ $(hostname -s) == nested-app-dev ]]
+        remote=${3:?}
+        [[ $remote =~ ^proof-node-[0-9]+$ ]]
+        incus remote list --format json |
+            python3 -c 'import json,sys; assert sys.argv[1] not in json.load(sys.stdin)' "$remote"
+        [[ ! -e $client_dir/servercerts/$remote.crt ]]
+        for file in client.crt client.key; do
+            [[ ! -e $client_dir/$file && ! -L $client_dir/$file ]]
+        done
+        umask 077
+        mkdir "$run_dir"
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+            -days 1 -subj "/CN=$fixture" -keyout "$run_dir/client.key" -out "$run_dir/client.crt" 2>/dev/null
+        ln -s "$run_dir/client.key" "$client_dir/client.key"
+        ln -s "$run_dir/client.crt" "$client_dir/client.crt"
+        cat "$run_dir/client.crt"
+        ;;
+    trust-source)
+        [[ $(hostname -s) == nested-app-prod ]]
+        target_owned
+        umask 077
+        mkdir "$run_dir"
+        cat > "$run_dir/client.crt"
+        incus --force-local config trust add-certificate "$run_dir/client.crt" --name "$fixture" \
+            --restricted --projects "$project" >&2
+        ;;
+    certificate)
+        [[ $(hostname -s) == nested-app-prod ]]
+        target_owned
+        cat /var/lib/incus/server.crt
+        ;;
+    prepare-refresh)
+        [[ $(hostname -s) == nested-app-dev ]]
+        source_guest_owned
+        source_volume_owned
+        remote=${3:?}
+        [[ $remote =~ ^proof-node-[0-9]+$ ]]
+        umask 077
+        cat >"$run_dir/server.crt"
+        incus remote add "$remote" https://10.45.0.3:8444 --accept-certificate --auth-type tls >&2
+        cmp "$run_dir/server.crt" "$client_dir/servercerts/$remote.crt"
+        rm -- "$run_dir/server.crt"
+        flags=(--mode=push --refresh --project "$project" --target-project "$project")
+        incus storage volume copy "$pool/$source_volume" "$remote:$pool/$holder_volume" "${flags[@]}" >&2
+        incus copy "$source_name" "$remote:$holder" --device "eth0,ipv4.address=" \
+            --device "eth0,security.acls=$acl" --device "inner-pool,source=$holder_volume" "${flags[@]}" >&2
+        inc snapshot rename "$source_name" "$previous" "$previous_base" >&2
+        inc storage volume snapshot rename "$pool" "$source_volume" "$previous" "$previous_base" >&2
+        take_pair "$snapshot"
+        ;;
+    remember-previous)
+        [[ $(hostname -s) == nested-app-prod ]]
+        target_owned
+        umask 077
+        instance_snapshots "$holder" | snapshot_time "$previous" >"$run_dir/instance-time"
+        volume_snapshots "$holder_volume" | snapshot_time "$previous" >"$run_dir/volume-time"
+        ;;
+    observe-target)
+        [[ $(hostname -s) == nested-app-prod ]]
+        target_owned
+        inc list "$holder" --format json | python3 -c '
+            import json, sys
+            holder, volume, acl, fixture, marker = sys.argv[1:]
+            instance, = [item for item in json.load(sys.stdin) if item["name"] == holder]
+            devices = instance["devices"]
+            assert instance["status"] == "Stopped"
+            assert instance["config"][marker] == fixture
+            assert devices["eth0"].get("ipv4.address", "") == ""
+            assert devices["eth0"]["security.acls"] == acl
+            assert devices["inner-pool"]["source"] == volume
+        ' "$holder" "$holder_volume" "$acl" "$fixture" "$marker"
+        instance_snapshots "$holder" | snapshot_time "$snapshot" >/dev/null
+        volume_snapshots "$holder_volume" | snapshot_time "$snapshot" >/dev/null
+        if [[ -f $run_dir/instance-time && -f $run_dir/volume-time ]]; then
+            [[ $(instance_snapshots "$holder" | snapshot_time "$previous_base") == "$(cat "$run_dir/instance-time")" ]]
+            [[ $(volume_snapshots "$holder_volume" | snapshot_time "$previous_base") == "$(cat "$run_dir/volume-time")" ]]
+            printf '%s\n' '{"holder_stopped":true,"guest_snapshot":true,"volume_snapshot":true,"devices_remapped":true,"base_creation_times_preserved":true}'
+            exit 0
+        fi
+        printf '%s\n' '{"holder_stopped":true,"guest_snapshot":true,"volume_snapshot":true,"devices_remapped":true}'
+        ;;
+    observe-source-release)
+        [[ $(hostname -s) == nested-app-dev ]]
+        source_guest_owned
+        source_volume_owned
+        for half in instance volume; do
+            if [[ $half == instance ]]; then
+                observed=$(instance_snapshots "$source_name")
+            else
+                observed=$(volume_snapshots "$source_volume")
+            fi
+            python3 -c '
+                import json, sys
+                names = {item["name"].split("/")[-1] for item in json.load(sys.stdin)}
+                assert sys.argv[1] in names and sys.argv[2] not in names
+            ' "$snapshot" "$previous_base" <<<"$observed"
+        done
+        printf '%s\n' '{"source_bases_released":true}'
+        ;;
+    cleanup-source)
+        [[ $(hostname -s) == nested-app-dev ]]
+        remote=${3:-}
+        if [[ -n $remote && -d $run_dir ]]; then
+            [[ $remote =~ ^proof-node-[0-9]+$ ]]
+            addresses=$(incus remote list --format json | python3 -c '
+                import json, sys
+                remote = json.load(sys.stdin).get(sys.argv[1])
+                print(json.dumps(None if remote is None else remote["Addrs"]))
+            ' "$remote")
+            if [[ $addresses != null ]]; then
+                [[ $addresses == '["https://10.45.0.3:8444"]' ]]
+                incus remote remove "$remote" >&2
+            fi
+            [[ ! -e $client_dir/servercerts/$remote.crt ]]
+        fi
+        for file in client.crt client.key; do
+            if [[ -L $client_dir/$file && $(readlink "$client_dir/$file") == "$run_dir/$file" ]]; then
+                rm -- "$client_dir/$file"
+            fi
+        done
+        if [[ -d $run_dir ]]; then
+            rm -f -- "$run_dir/client.crt" "$run_dir/client.key" "$run_dir/server.crt"
+            rmdir -- "$run_dir"
+        fi
+        projects=$(incus --force-local project list --format csv -c n)
+        if ! present "$project" <<<"$projects"; then exit 0; fi
+        target_owned
+        guests=$(inc list --format csv -c n)
+        if present "$source_name" <<<"$guests"; then
+            source_guest_owned
+            inc delete "$source_name" >&2
+        fi
+        volumes=$(inc storage volume list "$pool" --format csv -c n)
+        if present "$source_volume" <<<"$volumes"; then
+            source_volume_owned
+            inc storage volume delete "$pool" "$source_volume" >&2
+        fi
+        guests=$(inc list --format csv -c n)
+        volumes=$(inc storage volume list "$pool" --format csv -c n)
+        ! present "$source_name" <<<"$guests"
+        ! present "$source_volume" <<<"$volumes"
+        images=$(inc image list --format csv -c F)
+        if present "$image" <<<"$images"; then inc image delete "$image" >&2; fi
+        incus --force-local project delete "$project" >&2
+        projects=$(incus --force-local project list --format csv -c n)
+        ! present "$project" <<<"$projects"
+        ;;
+    cleanup-target)
+        [[ $(hostname -s) == nested-app-prod ]]
+        projects=$(incus --force-local project list --format csv -c n)
+        if present "$project" <<<"$projects"; then
+            target_owned
+            trusted=$(incus --force-local config trust list --format csv -c nF)
+            while IFS=, read -r name fingerprint; do
+                if [[ $name == "$fixture" ]]; then
+                    [[ $fingerprint =~ ^[a-f0-9]{64}$ ]]
+                    incus --force-local config trust remove "$fingerprint" >&2
+                fi
+            done <<<"$trusted"
+            if [[ -d $run_dir ]]; then
+                rm -f -- "$run_dir/client.crt" "$run_dir/instance-time" "$run_dir/volume-time"
+                rmdir -- "$run_dir"
+            fi
+            if [[ $(incus --force-local config get core.https_address) == 10.45.0.3:8444 ]]; then
+                incus --force-local config unset core.https_address >&2
+            fi
+            guests=$(inc list --format csv -c n)
+            if present "$holder" <<<"$guests"; then
+                [[ $(inc config get "$holder" "$marker") == "$fixture" ]]
+                inc delete "$holder" >&2
+            fi
+            pools=$(incus --force-local storage list --format csv -c n)
+            if present "$pool" <<<"$pools"; then
+                [[ $(incus --force-local storage get "$pool" "$marker") == "$fixture" ]]
+                volumes=$(inc storage volume list "$pool" --format csv -c n)
+                if present "$holder_volume" <<<"$volumes"; then
+                    [[ $(inc storage volume get "$pool" "$holder_volume" "$marker") == "$fixture" ]]
+                    inc storage volume delete "$pool" "$holder_volume" >&2
+                fi
+                incus --force-local storage delete "$pool" >&2
+            fi
+            acl_names=$(incus --force-local network acl list --format json | python3 -c 'import json,sys; print("\n".join(record["name"] for record in json.load(sys.stdin)))' )
+            if present "$acl" <<<"$acl_names"; then
+                [[ $(incus --force-local network acl get "$acl" "$marker") == "$fixture" ]]
+                incus --force-local network acl delete "$acl" >&2
+            fi
+            incus --force-local project delete "$project" >&2
+        fi
+        projects=$(incus --force-local project list --format csv -c n)
+        ! present "$project" <<<"$projects"
+        ;;
+    *) exit 2 ;;
+esac

@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+[[ $# == 3 && $1 == migrate && $3 =~ ^p1-[a-f0-9]{16}$ && $(hostname -s) == "$3-gateway" ]]
+phase=$2 fixture=$3
+base="/var/tmp/mig-migrate-$fixture"
+unit="mig-migrate-$fixture.service"
+cd "$base"
+
+case "$phase" in
+    setup)
+        if [[ $(cat "$base/owner") == php ]]; then
+            systemd-run --quiet --unit="$unit" --property=RuntimeMaxSec=15min --property=TimeoutStopSec=10s \
+            --property=StandardOutput="append:$base/services.out" --property=StandardError="append:$base/services.err" \
+            "$base/runtime" services "$fixture"
+        fi
+        for ((try=0;try<120;try++)); do
+            if [[ -f ready ]]; then exit 0; fi
+            systemctl is-active --quiet "$unit"
+            sleep 1
+        done
+        exit 1
+        ;;
+    act) "$base/runtime" act "$fixture" >act.out 2>act.err ;;
+    observe)
+        exec 2>observe.err
+        trap 'printf "Migrate observer failed at line %s\n" "$LINENO" >&2' ERR
+        "$base/runtime" observe "$fixture" >observed.json
+        field() {
+            python3 -c 'import json,re,sys; v=json.load(sys.stdin)[sys.argv[1]]; assert re.fullmatch(sys.argv[2], v); print(v)' "$2" "$3" <"$1"
+        }
+        expected=$(field checkout.json head '[a-f0-9]{40}|[a-f0-9]{64}')
+        project=$(field observed.json project '[A-Za-z0-9_-]+')
+        guest=$(field observed.json guest '[A-Za-z0-9_-]+')
+        workspace=$(field observed.json workspace '/srv/[A-Za-z0-9_/-]+')
+        retained=$(field observed.json retained_path '/home/orbit/[A-Za-z0-9_./-]+')
+        unit_name=$(field seed.json unit 'orbit-process-[a-z0-9.-]+[.]service')
+        domain="migrate-$fixture.migrate.test"
+        ssh=(ssh -F /dev/null -i "$base/keys/identity" -o BatchMode=yes -o IdentitiesOnly=yes
+            -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$base/known_hosts" orbit@10.237.27.3)
+        source="/home/orbit/migrate-$fixture/checkout"
+        tree="$retained/$(printf '%s' "$source" | sha256sum | cut -d ' ' -f1)"
+        "${ssh[@]}" test ! -e "$source"
+        "${ssh[@]}" sudo -n test -d "$tree"
+        "${ssh[@]}" sudo -n cat "$retained/retained.json" | python3 -c '
+import datetime,json,sys
+receipt=json.load(sys.stdin)
+assert receipt["retained_git_path"] == sys.argv[1]
+assert datetime.datetime.fromisoformat(receipt["retained_git_at"]).tzinfo is not None
+' "$retained"
+        retained_git=(sudo -n git -c "safe.directory=$tree" -C "$tree")
+        [[ $("${ssh[@]}" "${retained_git[@]}" rev-parse HEAD) == "$expected" ]]
+        retained_refs=$("${ssh[@]}" "${retained_git[@]}" for-each-ref "--format='%(refname) %(objectname)'" refs/heads refs/stash | sha256sum | cut -d ' ' -f1)
+        retained_index=$("${ssh[@]}" "${retained_git[@]}" ls-files --stage -z | sha256sum | cut -d ' ' -f1)
+        [[ $retained_refs == "$(field checkout.json refs_sha256 '[a-f0-9]{64}')" && $retained_index == "$(field checkout.json index_sha256 '[a-f0-9]{64}')" ]]
+        [[ $("${ssh[@]}" sudo -n cat "$tree/staged.txt") == 'Staged fixture bytes' ]]
+        [[ $("${ssh[@]}" sudo -n cat "$tree/untracked.txt") == 'Untracked fixture bytes' ]]
+        [[ $("${ssh[@]}" sudo -n cat "$tree/.env") == 'PROOF_IGNORED=fixture' ]]
+        node_git=(sudo -n incus --force-local exec "$guest" --project "$project" -- /usr/sbin/runuser -u agent -- git -C "$workspace")
+        node_guest=(sudo -n incus --force-local exec "$guest" --project "$project" --)
+        [[ $("${ssh[@]}" "${node_git[@]}" rev-parse HEAD) == "$expected" ]]
+        refs=$("${ssh[@]}" "${node_git[@]}" for-each-ref "--format='%(refname) %(objectname)'" refs/heads refs/stash | sha256sum | cut -d ' ' -f1)
+        index=$("${ssh[@]}" "${node_git[@]}" ls-files --stage -z | sha256sum | cut -d ' ' -f1)
+        [[ $refs == "$(field checkout.json refs_sha256 '[a-f0-9]{64}')" && $index == "$(field checkout.json index_sha256 '[a-f0-9]{64}')" ]]
+        [[ $("${ssh[@]}" "${node_git[@]}" diff --cached --name-only) == staged.txt ]]
+        [[ $("${ssh[@]}" "${node_guest[@]}" cat "$workspace/untracked.txt") == 'Untracked fixture bytes' ]]
+        [[ $("${ssh[@]}" "${node_guest[@]}" cat "$workspace/.env") == 'PROOF_IGNORED=fixture' ]]
+        "${ssh[@]}" "${node_guest[@]}" systemctl is-active --quiet "$unit_name"
+        wait_unit=systemd-networkd-wait-online.service
+        [[ $("${ssh[@]}" "${node_guest[@]}" readlink "/etc/systemd/system/$wait_unit") == /dev/null ]]
+        [[ $("${ssh[@]}" "${node_guest[@]}" systemctl show "$wait_unit" --property=LoadState --value) == masked ]]
+        "${ssh[@]}" "${node_guest[@]}" timeout 30 systemctl start network-online.target
+        "${ssh[@]}" "${node_guest[@]}" systemctl is-active --quiet network-online.target
+        [[ $("${ssh[@]}" systemctl show -p LoadState --value "$unit_name") == not-found ]]
+        [[ $(curl --noproxy '*' -fsS --max-time 10 --cacert "$base/home/ca/root.pem" \
+            --resolve "$domain:443:10.237.27.3" -H 'X-Orbit-Probe: 1' "https://$domain/") == 'Migrate fixture' ]]
+        snapshots=$("${ssh[@]}" sudo -n incus --force-local snapshot list "$guest" --project "$project" --format csv -c n)
+        [[ $snapshots == "seed-$expected" ]]
+        python3 -c '
+import json,sys
+result=json.load(sys.stdin)
+del result["retained_path"], result["workspace"]
+result.update(git_preserved=True, source_retained=True, retained_layout_checked=True, process_started=True, host_process_retired=True,
+              tls_ready=True, incus_seed_matches_verified_head=True, network_wait_masked=True, network_online_within_30s=True)
+print(json.dumps(result))
+' <observed.json >observed.tmp
+        mv observed.tmp observed.json
+        ;;
+    cleanup)
+        if [[ $(systemctl show -p LoadState --value "$unit") != not-found ]]; then
+            systemctl stop "$unit"
+            systemctl reset-failed "$unit" 2>/dev/null || :
+        fi
+        [[ $(systemctl show -p MainPID --value "$unit") == 0 ]]
+        ;;
+    *) exit 2 ;;
+esac

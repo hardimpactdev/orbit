@@ -235,6 +235,18 @@ it('counts no commit that a publish pushed, nor its history, and counts a later 
         ->and(workspaceState('instance-2', $baseline, published: ['--all', 'HEAD'])['commits']['count'])->toBe(3);
 });
 
+it('skips history when every local tip is already excluded', function (): void {
+    $baseline = workspaceRecord();
+    $clone = $this->folder.'/clone';
+    workspaceCommit($clone, 'published.txt', "published\n");
+    $tip = trim(workspaceGit($clone, 'rev-parse', 'HEAD'));
+    $published = [...array_map(static fn (int $id): string => hash('sha1', "missing {$id}"), range(1, 5000)), $tip];
+
+    file_put_contents($this->folder.'/argv.log', '');
+    expect(workspaceState('instance-2', $baseline, published: $published)['state'])->toBe('clean');
+    expect(file_get_contents($this->folder.'/argv.log'))->not->toContain('"rev-list"');
+});
+
 it('passes only hex baseline heads to rev-list and drops an untracked baseline above 2000 entries', function (): void {
     $baseline = workspaceRecord();
     $baseline['heads'][] = '--all';

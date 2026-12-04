@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+base=$(cd -- "$(dirname -- "$0")" && pwd)
+[[ $1 =~ ^mf-[a-f0-9]{24}$ && $base == "/home/orbit/$1" ]]
+phase=$2
+case "$phase" in create|before|request|terminal|observe|cleanup) ;; *) exit 2 ;; esac
+source "$base/driver.env"
+[[ $DB_DATABASE == "$base/gateway.sqlite" && $ORBIT_HOME == "$base/orbit" ]]
+if [[ $phase != cleanup ]]; then printf "%s\n" "$phase" >"$base/phase"; fi
+exec 3>&1
+exec >"$base/$phase.log" 2>&1
+trap 'printf "CLI fixture %s failed at line %s\n" "$phase" "$LINENO"' ERR
+api() {
+    curl --noproxy '*' -fsS --max-time 10 -H 'Accept: application/json' "http://192.0.2.1:18431$1" "${@:2}"
+}
+observe() {
+    for octet in 2 3; do
+        ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$base/known_hosts" \
+            -o ConnectTimeout=3 -i "$base/id" "orbit@192.0.2.$octet" sudo -n bash -s <<'OBSERVE'
+set -eu
+active=/usr/local/bin/orbit
+pinned=/usr/local/bin/orbit-0.9001.0
+profile=/root/.orbit/config.json
+readlink "$active"
+stat -c '%u:%g' "$active"
+runuser -u orbit -- "$active" --version
+runuser -u orbit -- "$active" self-update --help
+if [[ -f $pinned && ! -L $pinned ]]; then
+    sha256sum "$pinned" | cut -d' ' -f1
+    stat -c '%u:%g:%a' "$pinned"
+else
+    echo absent
+    echo absent
+fi
+if [[ -e $profile ]]; then
+    test -f "$profile" && test ! -L "$profile" && test ! -L /root/.orbit
+    sha256sum "$profile" | cut -d' ' -f1
+    stat -c '%u:%g:%a' /root/.orbit "$profile"
+else
+    test ! -e /root/.orbit
+    printf '%s\n' absent absent absent
+fi
+systemctl is-active --quiet orbit-agent.service
+systemctl show -p InvocationID --value orbit-agent.service
+systemctl show -p InvocationID --value orbit-executor.service
+test -z "$(ip route show default)"
+OBSERVE
+    done
+}
+cd "$base/source/apps/gateway"
+case "$phase" in
+create) test -e "$base/ready" ;;
+before)
+    if ! observe >"$base/before"; then
+        printf 'CLI fixture before failed at line %s\n' "$LINENO" >&2
+        exit 1
+    fi
+    php "$base/seed.php" plan "$base" >"$base/plan.json"
+    python3 - "$base" <<'PYTHON'
+import hashlib
+import json
+import re
+import sys
+from pathlib import Path
+base = Path(sys.argv[1])
+rows = (base / "before").read_text().splitlines()
+plan = json.loads((base / "plan.json").read_text())
+pin = json.loads((base / "cli.json").read_text())["assets"][0]
+profile = (base / "profile").read_bytes()
+assert [node["id"] for node in plan] == [2, 3]
+for node in plan:
+    assert node["eligible"] and node["user"] == "orbit"
+    assert node["skip_reason"] is None and node["plan_error"] is None and node["ssh"]
+    assert node["profile"].encode() == profile
+    assert node["release"] == {"version": "0.9001.0", "sha256": pin["sha256"], "url": pin["url"]}
+assert len(rows) == 20
+assert rows[:8] == ["orbit-0.9001.0", "0:0", "Orbit 0.9001.0", pin["sha256"], "0:0:755",
+                    hashlib.sha256(profile).hexdigest(), "0:0:700", "0:0:600"]
+assert rows[10:18] == ["orbit-0.9000.0", "0:0", "Orbit 0.9000.0", *["absent"] * 5]
+assert all(re.fullmatch(r"[a-f0-9]{32}", row) and int(row, 16) for row in rows[8:10] + rows[18:20])
+PYTHON
+    printf '%s\n' eligible_and_pinned current_then_stale >&3
+    ;;
+request)
+    # The request lists the Nodes in reverse to exercise ordinary PHP membership ordering.
+    status=$(api /api/v1/fleet/cli/converge -X POST -H 'Content-Type: application/json' -H "Idempotency-Key: $1" \
+        --data '{"node_ids":[3,2]}' -o "$base/accepted.json" -w '%{http_code}')
+    [[ $status == 202 ]]
+    python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["data"]; assert d["kind"]=="fleet.cli_converge" and type(d["id"]) is int; print(d["id"])' "$base/accepted.json" >"$base/operation"
+    printf '%s\n' http_202 one_cli_converge_operation >&3
+    ;;
+terminal)
+    id=$(<"$base/operation")
+    deadline=$((SECONDS + 390))
+    while (( SECONDS < deadline )); do
+        if [[ $(<"$base/owner") == stock-php ]]; then
+            timeout 15 php "$base/seed.php" reconcile "$base" >>"$base/reconcile.log" 2>&1
+        fi
+        api "/api/v1/operations/$id" >"$base/terminal.json"
+        status=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["data"]["status"])' "$base/terminal.json")
+        [[ $status == succeeded ]] && break
+        if [[ $status != queued && $status != running && $status != waiting ]]; then
+            php "$base/seed.php" inspect "$base" >"$base/operation-audit.json"
+            exit 1
+        fi
+        sleep 2
+    done
+    [[ ${status:-} == succeeded ]]
+    php "$base/seed.php" inspect "$base" >"$base/operation-audit.json"
+    python3 - "$base" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+base = Path(sys.argv[1])
+terminal = json.loads((base / "terminal.json").read_text())["data"]
+audit = json.loads((base / "operation-audit.json").read_text())
+assert terminal["id"] == audit["id"] == int((base / "operation").read_text())
+assert terminal["result"]["error_code"] is None
+expected = {"ok": True, "error_code": None, "step": "cli", "cli_version": "0.9001.0", "agent_version": None}
+assert terminal["result"]["nodes"] == [
+    {**expected, "node_id": 2, "outcome": "unchanged"},
+    {**expected, "node_id": 3, "outcome": "converged"},
+]
+plan = json.loads((base / "plan.json").read_text())
+assert [r["id"] for r in audit["intent"]] == [2, 3]
+for admitted, planned in zip(audit["intent"], plan, strict=True):
+    assert admitted["cli_release"] == planned["release"] and admitted["profile"] == planned["profile"]
+    assert admitted["skip_reason"] is None and admitted["agent_version"] is None
+if (base / "owner").read_text().strip() == "rust":
+    assert audit["owner"] == "rust"
+    steps = {step["name"]: step for step in audit["steps"]}
+    assert steps["2-profile-after"]["done_ms"] <= steps["3-inspect"]["first_sent_ms"]
+    for phase in ["link-before", "disk-before", "download", "candidate", "publish", "link-after"]:
+        assert steps[f"2-{phase}"]["status"] == "skipped"
+    assert [(step["name"], step["action"], step["status"]) for step in steps.values()
+            if step["first_order_expires_ms"] is not None] == [
+        ("2-directory", "file.ensure", "done"), ("2-profile", "file.ensure", "done"),
+        ("3-download", "file.download.ensure", "done"), ("3-publish", "file.ensure", "done"),
+        ("3-directory", "file.ensure", "done"), ("3-profile", "file.ensure", "done"),
+    ]
+    assert steps["2-profile"]["output"] == "0" and steps["3-profile"]["output"] == "1"
+else:
+    assert audit["owner"] == "php" and not audit["steps"]
+    assert audit["run_id"] and not audit["run_id"].startswith("engine-")
+PYTHON
+    printf '%s\n' succeeded ordered_unchanged_then_converged >&3
+    ;;
+observe)
+    observe >"$base/after"
+    python3 - "$base" <<'PYTHON'
+import sys
+from pathlib import Path
+base = Path(sys.argv[1])
+before = (base / "before").read_text().splitlines()
+after = (base / "after").read_text().splitlines()
+assert len(before) == len(after) == 20
+assert after[:10] == before[:10]
+assert after[10:18] == before[:8]
+assert after[18:20] == before[18:20]
+PYTHON
+    printf '%s\n' digest_mode_and_relative_link active_pinned_version exact_root_profile_and_modes observer_invocation_unchanged >&3
+    ;;
+cleanup)
+    touch "$base/cleanup-requested"
+    deadline=$((SECONDS + 100))
+    while (( SECONDS < deadline )) && [[ ! -e $base/hosts-removed ]]; do sleep 1; done
+    test -e "$base/hosts-removed"
+    echo leftovers=0 >&3
+    ;;
+esac

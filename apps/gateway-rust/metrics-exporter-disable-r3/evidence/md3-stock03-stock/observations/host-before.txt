@@ -1,0 +1,11 @@
+sshd_pid=21
+listener_state
+LISTEN 0      128    10.231.0.2:22 0.0.0.0:*
+network
+[{"ifindex":1,"ifname":"lo","flags":["LOOPBACK","UP","LOWER_UP"],"mtu":65536,"qdisc":"noqueue","operstate":"UNKNOWN","group":"default","txqlen":1000,"link_type":"loopback","address":"00:00:00:00:00:00","broadcast":"00:00:00:00:00:00","addr_info":[{"family":"inet","local":"127.0.0.1","prefixlen":8,"scope":"host","label":"lo","valid_life_time":4294967295,"preferred_life_time":4294967295},{"family":"inet6","local":"::1","prefixlen":128,"scope":"host","protocol":"kernel_lo","valid_life_time":4294967295,"preferred_life_time":4294967295}]},{"ifindex":2,"link_index":3,"ifname":"md3target","flags":["BROADCAST","MULTICAST","UP","LOWER_UP"],"mtu":1500,"qdisc":"noqueue","operstate":"UP","group":"default","txqlen":1000,"link_type":"ether","address":"0e:cb:ef:de:52:46","broadcast":"ff:ff:ff:ff:ff:ff","link_netnsid":0,"addr_info":[{"family":"inet","local":"10.231.0.2","prefixlen":30,"scope":"global","label":"md3target","valid_life_time":4294967295,"preferred_life_time":4294967295},{"family":"inet6","local":"fe80::ccb:efff:fede:5246","prefixlen":64,"scope":"link","tentative":true,"protocol":"kernel_ll","valid_life_time":4294967295,"preferred_life_time":4294967295}]}]
+exporter_package
+state_checksums
+0374e8e1be8c12f7fdd661f851b67387e0fef9e5a7f51f4f67147520fd829f43  canary
+23ff15031f760dba4b3b6e84de3874046e80cb0392dda8b95e2b811bceed41b4  host.pub
+e8ae107624f39bf9f7311df6ad49482aca4bc97bb996052af3b41f10b3b01b0b  sshd.conf
+ed1fb3a2289af6b9c6e5ad3c6c5b7fb2e28dfe5b56f1fd211ecc1d305ba82ffb  sshd.log

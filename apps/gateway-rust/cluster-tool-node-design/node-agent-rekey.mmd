@@ -1,0 +1,50 @@
+sequenceDiagram
+  %% Optimized R1. PHP and documentation source e41b21770bcdcebab1299b8476b61246484a48c5.
+  %% status: approved
+  %% command: orbit:node-agent-rekey
+  %% kind: node.agent_rekey
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  participant CLI as Operator<br/>Gateway Artisan
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as Target Node<br/>executor
+  CLI->>GW: Agent rekey NODE<br/>Gateway Artisan
+  %%> Input:
+  %%> - A local Gateway operator supplies a positive Node and attempt. The same attempt replays the prior Operation. A higher attempt starts new work only under the Node fence.
+  Note over GW: Qualify before key issue
+  %%> Requirements:
+  %%> - Require an active managed Linux Node with independent reachable executor identity, pinned managed target, Node hold, and a private operation-bound transfer and digest-check capability. The hold covers other writers of the agent file and unit.
+  GW->>EN: Bind rekey and Node hold
+  %%> How:
+  %%> - The Gateway generates one new credential, records its verifier and binds private transfer, Node, four steps and owner after eligibility. The stock path creates a Swamp execution copy. The candidate must preserve recovery access without that copy.
+  GW-->>CLI: Print Operation ID
+  %%> Result:
+  %%> - Artisan prints the progress ID after admission. The old verifier stays authoritative until terminal commit.
+  EN->>N: Write private key file<br/>ORDERS · sealed file write
+  %%> On the Node:
+  %%> - Proposed one-resource private write to the fixed root-owned 0600 agent path. Plain public blobs are insufficient. Keep the payload out of operation state, argv, logs and receipts.
+  N-->>EN: Deliver scoped receipt
+  %%> Result:
+  %%> - A verified write enables restart. A failed transfer or write stops the sequence.
+  EN->>N: Restart observation agent<br/>ORDERS · systemd restart
+  %%> On the Node:
+  %%> - Use systemd.unit.restart with parity=false with its at-most-once journal and boot policy unchanged. This replaces the cfgmgmt restart; keep the executor alive independently.
+  N-->>EN: Deliver restart receipt
+  %%> Result:
+  %%> - Require verified transition to an active invocation. Never issue a new step solely because a receipt is missing.
+  EN->>N: Verify agent and file<br/>ORDERS · two reads
+  %%> Why:
+  %%> - After restart, read unit state and compare the file with the admitted verifier independently. The checks can run in parallel, and the digest result carries match only.
+  N-->>EN: Deliver check results
+  %%> Result:
+  %%> - Success uses two mutation orders and two read orders with four correlated results. Both checks are required before promotion.
+  Note over EN: Commit verifier and end<br/>rekeyed · restarted
+  %%> Result:
+  %%> - Atomically rotate the Gateway verifier only on success and retire private handoff material. Otherwise keep the old verifier even if the host file changed. Cancel before dispatch by retiring the handoff. Keep ambiguous publication fenced through cancellation and expiry until authoritative evidence. Use orbit_nats::machine and orbit_nats::subjects for the signed exchanges.
+  CLI->>GW: operation:show ID
+  %%> Input:
+  %%> - Poll the ordinary authorized Operation endpoint for the safe summary.

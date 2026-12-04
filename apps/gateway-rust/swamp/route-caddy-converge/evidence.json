@@ -1,0 +1,331 @@
+{
+  "instance": 4225,
+  "node": "beast",
+  "scenario": "route-caddy-converge-publish",
+  "approved_commit": "87ab37ea09be705e00f0a7cdd9766e9787e81abc",
+  "approved_chart": "fe655ff1c2624d12f2812d4a51b9be8249f05a5f",
+  "approved_brief": "98e00286dc0f4f36fd5eccd5d52d71930465ec70",
+  "workflow_sha256": "aa3509a59520c573a676c3b4c27a09ae07eb0c0f0251ea93d9423eb55a0f2305",
+  "source": {
+    "gateway_source": "d0a2934bf28d722808c30be1155b13c3febd7812",
+    "executor_source": "a480e428beb03835de3d681f02a8a8ac810271df",
+    "shared_route_integration": "2f047397c70aa6bbe25eb0459fb41d83d321310a",
+    "target_source": "c5ab734e10bea91efc5906a34b3334fc89772aae",
+    "source_trees": {
+      "gateway": "598e622efd827c79679dc0418f1a3f79a84f2037",
+      "php_sdk": "91eb4cf5199ceab2c16861020f374b44fdc13827",
+      "executor": "b16f30b1803b3061bb582dff042beaa266562e61",
+      "spike": "2a1512d26f9d090d76d5efed06f385bb1ef4e9a5"
+    },
+    "gateway_executable": {
+      "path": "/tmp/route-caddy-4225.I7mw73gg/rust-gateway",
+      "nested_path": "/home/orbit/route-caddy-4225.I7mw73gg/rust-gateway",
+      "sha256": "1577becbea068d0dc0d001370850ecb7cb5b45909b1c1c2d214c93d7ae5c1688"
+    },
+    "executor_executable": {
+      "path": "/tmp/route-caddy-4225.I7mw73gg/orbit-agent",
+      "nested_path": "/home/orbit/route-caddy-4225.I7mw73gg/orbit-agent",
+      "sha256": "d2a36cf92dda6bf0a7690986653b876653870ed9ca82c65a8b87c5a997aa2040",
+      "feature": "config.caddy_staged_publication",
+      "verified_report": "/tmp/route-caddy-4225.I7mw73gg/executor-capabilities.json"
+    }
+  },
+  "poll_interval_ms": 100,
+  "acceptance_boundary": "Buffered Artisan command return",
+  "cases": {
+    "stock": {
+      "workflow_run": "1a0e6e58-c6e1-45d7-84bb-9384d3a115fc",
+      "workflow_history": "/tmp/route-caddy-4225.I7mw73gg/stock10-native.json",
+      "workflow_history_sha256": "4ee2f067c4e628f2cf31fd9099369dcda6b47f0bc0a8feeb59b7ac727978c11b",
+      "raw_calls": "/tmp/route-caddy-4225.I7mw73gg/cc-php-stock10",
+      "raw_call_sha256": {
+        "desired.sha256": "394ace0cfce348d30c0c91b5fe1021c2091dd57118790d00415f5e62b7ee7893",
+        "https-A.body": "db72899e32ee493042e170fa9dfa985f011606e9b01a49b224a64949d73b1234",
+        "https-A.metrics": "be6f950d9daf4289b974231e478c301970c008c0fa83b1b51e9aa7e423d901bf",
+        "https-B.body": "eb217ef943389ec3ef4077e85d60a64d80354fd80e5c2ae3410837a8e215707d",
+        "https-B.metrics": "be6f950d9daf4289b974231e478c301970c008c0fa83b1b51e9aa7e423d901bf",
+        "live-after.sha256": "394ace0cfce348d30c0c91b5fe1021c2091dd57118790d00415f5e62b7ee7893",
+        "live-after.stat": "d7fb95605f1ccbb92226962bd5ef005d704b95337abd8f3899e734bd147e6ba5",
+        "live-before.sha256": "6999e7226bf4e59f5841de6c1763a07ed9c634c749f0bab0d4cde255753d52be",
+        "live-before.stat": "348fe502559eb09989ad0d12a0781f0738031c8e5c25c720dd18977aa4f82d30",
+        "operation-id": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+        "operation.json": "19b852d08e23fd9f63406eede4debc6c6f8df4c75ff9f6ef8df546abe825c9c4",
+        "polls.jsonl": "3df4e339bde9357e345f798741c1805e9f698495b1906ce4a6ae60be4f499d05",
+        "reload-after": "9efd053c5aa924e6a1177e188661dc9a19cbfe44eebae26b4bd7d94658ea013e",
+        "reload-before": "330682a4ed4e0489c4b4d13c8f66860bd1a73d5522435030fb1193bd5e2d78f3",
+        "starts.log": "dba343bcf2d913edde46d88fa55ae9a6263305db042db2b7746b8a1ee9127fc6",
+        "stock-child.json": "29b2c35819e1ed7948d44926f8c30b8b70a541d2ee2716d71d13737750e68c55",
+        "submission.json": "d185d8c30e37cf0413327a7fb6a0f0fe8e3567e0392097054fec64b0aa91023b",
+        "swamp-worker.log": "525249d24425e07040ef63da2991446ff0fb2d779d2bd59ccc110b65e395db59",
+        "target-sshd.log": "3a5bb452dafd75d0123685cc6c486c1f953d2bd10209f197d1cb105278de2e1e"
+      },
+      "operation": 1,
+      "operation_owner": "php",
+      "target_id": 2,
+      "command_exit": 0,
+      "command_start_to_acceptance_ms": 356.418169,
+      "acceptance_to_first_public_terminal_ms": 5947.659597,
+      "last_nonterminal_ns": 1941243700839222,
+      "public_polls": 58,
+      "terminal": {
+        "ready": true,
+        "result": "published",
+        "version": "357bd2996f266278c8abf459d2e0c810"
+      },
+      "caddyfile_sha256": "357bd2996f266278c8abf459d2e0c810d56ce43df666c3a7086830394352a2b8",
+      "caddyfile_before": "regular file root:caddy 640 9",
+      "caddyfile_after": "regular file root:caddy 640 10",
+      "reload_before": "{ path=/usr/bin/caddy ; argv[]=/usr/bin/caddy reload --config /etc/caddy/Caddyfile --force ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }",
+      "reload_after": "{ path=/usr/bin/caddy ; argv[]=/usr/bin/caddy reload --config /etc/caddy/Caddyfile --force ; ignore_errors=no ; start_time=[Tue 2026-12-01 23:29:23 UTC] ; stop_time=[Tue 2026-12-01 23:29:23 UTC] ; pid=85 ; code=exited ; status=0 }",
+      "https": {
+        "A": {
+          "body_sha256": "db72899e32ee493042e170fa9dfa985f011606e9b01a49b224a64949d73b1234",
+          "metrics": "https=200 address=10.233.0.2 redirects=0 tls_verify=0"
+        },
+        "B": {
+          "body_sha256": "eb217ef943389ec3ef4077e85d60a64d80354fd80e5c2ae3410837a8e215707d",
+          "metrics": "https=200 address=10.233.0.2 redirects=0 tls_verify=0"
+        }
+      },
+      "assertions": {
+        "setup": {},
+        "publication": {
+          "precondition": "succeeded",
+          "published": "succeeded",
+          "backend_b": "succeeded",
+          "dispatch_boundary": "succeeded"
+        },
+        "cleanup": {
+          "cleaned": "succeeded"
+        }
+      },
+      "stock_source": "0517c52bf0120bfbaa7bc8259ae76aa00abf86a4",
+      "child_run": "2d120a20-6ea4-4520-a0c0-de8d5af71d79",
+      "node_dispatches": {
+        "ssh": 4,
+        "cfgmgmt": 1
+      },
+      "child_steps": {
+        "Read the input": "succeeded",
+        "Check the connection": "succeeded",
+        "Write the Caddyfile": "succeeded",
+        "Validate the Caddyfile": "succeeded",
+        "Reload Caddy": "succeeded",
+        "Check the Caddyfile": "succeeded",
+        "Check the publication": "succeeded"
+      }
+    },
+    "rust": {
+      "workflow_run": "a2c9f5d6-47b1-48a0-bb4c-4d8b12887d7f",
+      "workflow_history": "/tmp/route-caddy-4225.I7mw73gg/rust05-native.json",
+      "workflow_history_sha256": "2348ba77ff074601090bbd732ec61d37ca066684fa73ade2ebb6ddfd37b65607",
+      "raw_calls": "/tmp/route-caddy-4225.I7mw73gg/cc-rust-candidate05",
+      "raw_call_sha256": {
+        "bus.jsonl": "07acfc74bd3d3a76c8d7cb3425ec53d5a2213616cfa59a0a4a61023e29a92ffe",
+        "desired.sha256": "394ace0cfce348d30c0c91b5fe1021c2091dd57118790d00415f5e62b7ee7893",
+        "executor-capabilities.json": "7a633e3833d119f12c4cce49100c8d3ad1c0cb613ccdd5c4dd8711f55c737deb",
+        "gateway-signing-public": "23243d27bf8789bc8a432c76969a2d3c158236c4ff6cc0eae7de8d8c26e7c516",
+        "https-A.body": "db72899e32ee493042e170fa9dfa985f011606e9b01a49b224a64949d73b1234",
+        "https-A.metrics": "be6f950d9daf4289b974231e478c301970c008c0fa83b1b51e9aa7e423d901bf",
+        "https-B.body": "eb217ef943389ec3ef4077e85d60a64d80354fd80e5c2ae3410837a8e215707d",
+        "https-B.metrics": "be6f950d9daf4289b974231e478c301970c008c0fa83b1b51e9aa7e423d901bf",
+        "jetstream.json": "d817ee06da17b91c704ed57aee736526b828d137fbd5c45d554a94f140c0fda7",
+        "live-after.sha256": "394ace0cfce348d30c0c91b5fe1021c2091dd57118790d00415f5e62b7ee7893",
+        "live-after.stat": "a703f5fdf8b0b4df7e22ce5f08cafdc76f92f262675255ddf06ea4d704dc74e6",
+        "live-before.sha256": "6999e7226bf4e59f5841de6c1763a07ed9c634c749f0bab0d4cde255753d52be",
+        "live-before.stat": "348fe502559eb09989ad0d12a0781f0738031c8e5c25c720dd18977aa4f82d30",
+        "operation-id": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+        "operation.json": "f3339958f50a56bf65025ac1f25227eefd7a9ae05a79c1a6bac2495a6cacc8e5",
+        "polls.jsonl": "9a7236281032cf6936fcec47caa26864c95bd14a1e70132d0d6b33248b66b3ec",
+        "reload-after": "386f1ea7d79787cffb8b6b93b5dbd3971ecf8811ca3910da8bbeb8ea0eaa1a66",
+        "reload-before": "330682a4ed4e0489c4b4d13c8f66860bd1a73d5522435030fb1193bd5e2d78f3",
+        "running-executor.sha256": "a8fba7996e7b96a64128a43452b93c97baf931b30f9bc55eceae889ceafbe344",
+        "running-gateway.sha256": "01948a8cf5c4ece4b400ae01e4f297fa767955dac03f0ff80bf4a353079fba55",
+        "steps.json": "3aad17f26ebd1cd52fc834ec6bd31bde25c4977c8543e5a3c0b8df79b633fe1e",
+        "submission.json": "31b8bd71ee150ac5c20990cf3d29d3231a4bc753a6038e41c7c7279dcbe0191f"
+      },
+      "operation": 1,
+      "operation_owner": "rust",
+      "target_id": 2,
+      "command_exit": 0,
+      "command_start_to_acceptance_ms": 232.356166,
+      "acceptance_to_first_public_terminal_ms": 4829.523362,
+      "last_nonterminal_ns": 1941318187465927,
+      "public_polls": 49,
+      "terminal": {
+        "ready": true,
+        "result": "published",
+        "version": "357bd2996f266278c8abf459d2e0c810"
+      },
+      "caddyfile_sha256": "357bd2996f266278c8abf459d2e0c810d56ce43df666c3a7086830394352a2b8",
+      "caddyfile_before": "regular file root:caddy 640 9",
+      "caddyfile_after": "regular file root:caddy 640 11",
+      "reload_before": "{ path=/usr/bin/caddy ; argv[]=/usr/bin/caddy reload --config /etc/caddy/Caddyfile --force ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }",
+      "reload_after": "{ path=/usr/bin/caddy ; argv[]=/usr/bin/caddy reload --config /etc/caddy/Caddyfile --force ; ignore_errors=no ; start_time=[Tue 2026-12-01 23:30:40 UTC] ; stop_time=[Tue 2026-12-01 23:30:40 UTC] ; pid=92 ; code=exited ; status=0 }",
+      "https": {
+        "A": {
+          "body_sha256": "db72899e32ee493042e170fa9dfa985f011606e9b01a49b224a64949d73b1234",
+          "metrics": "https=200 address=10.233.0.2 redirects=0 tls_verify=0"
+        },
+        "B": {
+          "body_sha256": "eb217ef943389ec3ef4077e85d60a64d80354fd80e5c2ae3410837a8e215707d",
+          "metrics": "https=200 address=10.233.0.2 redirects=0 tls_verify=0"
+        }
+      },
+      "assertions": {
+        "setup": {},
+        "publication": {
+          "precondition": "succeeded",
+          "published": "succeeded",
+          "backend_b": "succeeded",
+          "dispatch_boundary": "succeeded"
+        },
+        "cleanup": {
+          "cleaned": "succeeded"
+        }
+      },
+      "node_dispatches": {
+        "signed_orders": 4,
+        "matched_receipts": 4,
+        "stored_starts": 1,
+        "content_kv_entries": 1
+      },
+      "bus_consumers": {
+        "gateway-engine": {
+          "ack_floor": 1,
+          "delivered": 1,
+          "pending_ack": 0,
+          "redelivered": 0
+        },
+        "node-2": {
+          "ack_floor": 4,
+          "delivered": 4,
+          "pending_ack": 0,
+          "redelivered": 0
+        },
+        "gateway-receipts": {
+          "ack_floor": 4,
+          "delivered": 4,
+          "pending_ack": 0,
+          "redelivered": 0
+        }
+      }
+    }
+  },
+  "earlier_incomplete_runs": [
+    {
+      "artifact": "/tmp/route-caddy-4225.I7mw73gg/rust01-native.json",
+      "stderr": "/tmp/route-caddy-4225.I7mw73gg/rust01-native.err",
+      "run": "80a5cc04-67f3-443f-9084-153be4189321",
+      "status": "failed",
+      "failed_steps": [
+        "setup/launch"
+      ]
+    },
+    {
+      "artifact": "/tmp/route-caddy-4225.I7mw73gg/rust02-native.json",
+      "stderr": "/tmp/route-caddy-4225.I7mw73gg/rust02-native.err",
+      "run": "79f7e770-f464-4799-a66c-68c79c756464",
+      "status": "failed",
+      "failed_steps": [
+        "setup/launch"
+      ]
+    },
+    {
+      "artifact": "/tmp/route-caddy-4225.I7mw73gg/rust03-native.json",
+      "stderr": "/tmp/route-caddy-4225.I7mw73gg/rust03-native.err",
+      "run": "b76f0700-5c97-43db-b306-6cce05a21aad",
+      "status": "failed",
+      "failed_steps": [
+        "publication/submit_and_poll"
+      ]
+    },
+    {
+      "artifact": "/tmp/route-caddy-4225.I7mw73gg/rust04-native.json",
+      "stderr": "/tmp/route-caddy-4225.I7mw73gg/rust04-native.err",
+      "run": "65eedbcc-6a7e-4546-a514-c89b4d8d1e1c",
+      "status": "failed",
+      "failed_steps": [
+        "publication/collect_dispatches"
+      ]
+    },
+    {
+      "artifact": "/tmp/route-caddy-4225.I7mw73gg/stock01-native.json",
+      "stderr": "/tmp/route-caddy-4225.I7mw73gg/stock01-native.err",
+      "status": "launcher_lost_connection",
+      "native_history": "/tmp/route-caddy-4225.I7mw73gg/stock01-native-history.json"
+    },
+    {
+      "artifact": "/tmp/route-caddy-4225.I7mw73gg/stock02-native.json",
+      "stderr": "/tmp/route-caddy-4225.I7mw73gg/stock02-native.err",
+      "run": "e372e270-85be-4a81-80f9-c3e3b1ae3f96",
+      "status": "failed",
+      "failed_steps": [
+        "setup/launch"
+      ]
+    },
+    {
+      "artifact": "/tmp/route-caddy-4225.I7mw73gg/stock03-native.json",
+      "stderr": "/tmp/route-caddy-4225.I7mw73gg/stock03-native.err",
+      "run": "2476637d-1063-455e-9e42-6333cb7aa6fd",
+      "status": "failed",
+      "failed_steps": [
+        "publication/arrange"
+      ]
+    },
+    {
+      "artifact": "/tmp/route-caddy-4225.I7mw73gg/stock04-native.json",
+      "stderr": "/tmp/route-caddy-4225.I7mw73gg/stock04-native.err",
+      "run": "7a6fa4f2-5268-491e-b614-46db0e71ee72",
+      "status": "failed",
+      "failed_steps": [
+        "publication/arrange"
+      ]
+    },
+    {
+      "artifact": "/tmp/route-caddy-4225.I7mw73gg/stock05-native.json",
+      "stderr": "/tmp/route-caddy-4225.I7mw73gg/stock05-native.err",
+      "run": "dffc45f2-3628-466a-a166-954e5253b0d7",
+      "status": "failed",
+      "failed_steps": [
+        "publication/arrange"
+      ]
+    },
+    {
+      "artifact": "/tmp/route-caddy-4225.I7mw73gg/stock06-native.json",
+      "stderr": "/tmp/route-caddy-4225.I7mw73gg/stock06-native.err",
+      "run": "dd7ae8c2-75e6-4f56-8d1d-145d90b52c5f",
+      "status": "failed",
+      "failed_steps": [
+        "publication/arrange"
+      ]
+    },
+    {
+      "artifact": "/tmp/route-caddy-4225.I7mw73gg/stock07-native.json",
+      "stderr": "/tmp/route-caddy-4225.I7mw73gg/stock07-native.err",
+      "run": "f385b723-1e26-444c-a75c-a546185d4534",
+      "status": "failed",
+      "failed_steps": [
+        "publication/arrange"
+      ]
+    },
+    {
+      "artifact": "/tmp/route-caddy-4225.I7mw73gg/stock08-native.json",
+      "stderr": "/tmp/route-caddy-4225.I7mw73gg/stock08-native.err",
+      "run": "638c34a4-8d43-4750-8843-1bfb8be54b7c",
+      "status": "failed",
+      "failed_steps": [
+        "setup/launch"
+      ]
+    },
+    {
+      "artifact": "/tmp/route-caddy-4225.I7mw73gg/stock09-native.json",
+      "stderr": "/tmp/route-caddy-4225.I7mw73gg/stock09-native.err",
+      "run": "b2142f42-4c24-4fd1-8514-7dc92a38ac75",
+      "status": "failed",
+      "failed_steps": [
+        "publication/submit_and_poll"
+      ]
+    }
+  ]
+}

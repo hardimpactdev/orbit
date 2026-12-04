@@ -19,7 +19,13 @@ const Rule = z.object({
     comment: z.string().regex(/^orbit(?: [\x20-\x7e]{1,64})?$/).refine((
         value,
     ) => !/['"]/.test(value)),
-    retain: z.boolean().default(false),
+    retain: z.union([
+        z.object({ tcp: z.boolean(), udp: z.boolean() }),
+        z.boolean(),
+    ])
+        .default(false).transform((retain) =>
+            typeof retain === "boolean" ? { tcp: retain, udp: retain } : retain
+        ),
 }).passthrough();
 const Intent = z.object({ rule: Rule, ensure: z.enum(["present", "absent"]) })
     .passthrough();
@@ -31,7 +37,7 @@ export type Row = {
     comment: string;
     direction?: string;
 };
-type Valid = z.infer<typeof Rule> & { protocols: string[] };
+type Valid = z.infer<typeof Rule> & { protocols: ("tcp" | "udp")[] };
 
 export class Refusal extends Error {}
 
@@ -294,7 +300,7 @@ export function plan(intent: unknown, stdout: string): string[][] {
         for (const [source, row] of lines(rule, protocol)) {
             let exists = rows.some((item) => key(item) === key(row));
             if (ensure === "absent") {
-                if (exists && !rule.retain) {
+                if (exists && !rule.retain[protocol]) {
                     run(
                         "--force",
                         "delete",
@@ -345,14 +351,16 @@ export function check(
 ): { backend: string; skipped?: string } {
     const { rule, ensure } = validated(intent);
     const wanted = new Set(
-        rule.protocols.flatMap((protocol) =>
-            lines(rule, protocol).map(([, row]) => key(row))
-        ),
+        rule.protocols
+            .filter((protocol) => ensure !== "absent" || !rule.retain[protocol])
+            .flatMap((protocol) =>
+                lines(rule, protocol).map(([, row]) => key(row))
+            ),
     );
     const rows = inventory(stdout);
     const present = rows.filter((row) => wanted.has(key(row))).length;
     if (ensure === "absent") {
-        if (!rule.retain && present) {
+        if (present) {
             throw new Refusal("firewall.remove_verify_failed");
         }
         return { backend: "absent" };

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Actions\Operations;
 
+use App\Domain\Engine\RustHostControl;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStatus;
@@ -24,19 +25,19 @@ final readonly class StartOperationAction
      * @param  bool  $start  False records the Operation queued without its run: the caller then ends it, or starts the run with
      *                       SwampDispatch::start (the wake's agent resume, InstanceWake).
      */
-    public function execute(string $kind, string $targetType, int $targetId, ?int $nodeId, array $input, ?string $triggeredBy, ?string $requestId, array $supersedes = [], ?string $expectedWriter = null, ?string $lockKey = null, bool $start = true, ?Operation $parent = null): Operation
+    public function execute(string $kind, string $targetType, int $targetId, ?int $nodeId, array $input, ?string $triggeredBy, ?string $requestId, array $supersedes = [], ?string $expectedWriter = null, ?string $lockKey = null, bool $start = true, ?Operation $parent = null, bool $workerPublication = false): Operation
     {
         app(DirectOperation::class)->writer($kind);
         if (($existing = $this->idempotency->replay($kind, $parent)) !== null) {
             return $existing;
         }
-        $operation = $this->store->create($kind, $targetType, $targetId, $nodeId, $input, $triggeredBy, $requestId, $lockKey, $parent);
+        $operation = $this->store->create($kind, $targetType, $targetId, $nodeId, $input, $triggeredBy, $requestId, $lockKey, $parent, prepareNativeStart: ! $workerPublication, workerPublication: $workerPublication, bindRuntimeAtAdmission: $start && ! $workerPublication);
         // A Route write beside an engine-run Route update on one of its Nodes is refused, never queued behind it.
         if ($start && $operation->wasRecentlyCreated) {
             RouteWriteNodes::refuseBesideEngine($operation);
         }
         // A Route write that finds one of its Nodes held waits (status waiting) and starts when the Nodes are free.
-        if ($start && $operation->wasRecentlyCreated && app(RoutePublicationHolds::class)->admit($operation)) {
+        if ($start && $operation->wasRecentlyCreated && ! RustHostControl::owns($operation) && app(RoutePublicationHolds::class)->admit($operation)) {
             app(SwampDispatch::class)->start($operation);
         }
 

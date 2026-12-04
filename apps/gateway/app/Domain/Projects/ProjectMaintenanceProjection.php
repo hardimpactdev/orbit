@@ -86,11 +86,17 @@ final readonly class ProjectMaintenanceProjection implements DirectOperationProj
     {
         return DB::transaction(function () use ($operation, $data): Operation {
             $operation = Operation::query()->whereKey($operation->id)->lockForUpdate()->firstOrFail();
-            if ($operation->status->terminal()) {
+            if ($operation->status->terminal() || ProjectRustSettlement::hasCompletedProvider($operation)) {
                 return $operation;
             }
             $result = ValidatedData::object($data['result'] ?? []);
             if ($operation->kind === 'project.detect') {
+                if (($operation->state[ProjectRustSettlement::Provider] ?? false) === true && $data['status'] === 'succeeded') {
+                    app(DirectOperation::class)->assertRun($operation, ValidatedData::string($data['run_id']));
+                    if ($this->handoffUnchangedInspection($operation, $data, $result)) {
+                        return $operation;
+                    }
+                }
                 $result = $data['status'] === 'succeeded' ? $this->inspected($operation, $result) : ['error_code' => $data['error_code'] ?? 'project.scan_failed'];
 
                 return app(DirectOperation::class)->project($operation, $data, $this->admit($operation, $result, $data['status'] === 'succeeded'));
@@ -102,12 +108,49 @@ final readonly class ProjectMaintenanceProjection implements DirectOperationProj
                 throw new ResourceOperationException('operation.result_invalid', 'Project result identity differs from the admitted input.', 422);
             }
             if ($operation->kind === 'project.observe' && $data['status'] === 'succeeded') {
+                if (($operation->state[ProjectRustSettlement::Provider] ?? null) === true) {
+                    app(DirectOperation::class)->assertRun($operation, ValidatedData::string($data['run_id']));
+                    if (app(ProjectRustObservation::class)->handoff($operation, $data, $result)) {
+                        return $operation;
+                    }
+                }
                 $this->observe($operation, $result);
             }
+            unset($result['findings_refresh']);
             $result = $this->admit($operation, $result, $data['status'] === 'succeeded');
 
             return app(DirectOperation::class)->project($operation, $data, $result);
         });
+    }
+
+    /**
+     * @param  array<string, mixed>  $data
+     * @param  array<string, mixed>  $result
+     */
+    private function handoffUnchangedInspection(Operation $operation, array $data, array $result): bool
+    {
+        $read = $result['manifests'] ?? null;
+        if (array_intersect(['sources', 'registries', 'updates'], array_keys($result)) !== [] || ! is_array($read)
+            || ($read['changed'] ?? null) !== [] || ($read['fetch'] ?? null) !== ''
+            || ! is_string($read['commit'] ?? null) || preg_match('/\A[0-9a-f]{40}\z/D', $read['commit']) !== 1
+            || ! is_array($read['manifests'] ?? null) || $operation->cancel_requested_at !== null
+            || ! ProjectInspection::query()->where('project_id', $operation->target_id)->exists()) {
+            return false;
+        }
+        foreach ($read['manifests'] as $files) {
+            if (! is_array($files) || $files === [] || ! array_all($files,
+                static fn (mixed $sha): bool => is_string($sha) && preg_match('/\A[0-9a-f]{40,64}\z/D', $sha) === 1)) {
+                return false;
+            }
+        }
+
+        return app(ProjectRustSettlement::class)->completed($operation, $data, 'project_detect', [
+            'project' => $operation->input['project'],
+            'prefix' => [
+                'open' => false, 'check_due' => false, 'commit' => $read['commit'],
+                'manifests' => (object) $read['manifests'], 'changed' => [], 'fetch' => '',
+            ],
+        ]);
     }
 
     /**

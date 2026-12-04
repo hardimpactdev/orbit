@@ -84,9 +84,9 @@ final readonly class NodeDesiredConvergeInput
      *
      * @return array<string,mixed>
      */
-    public function baseIntent(Node $node): array
+    public function baseIntent(Node $node, ?DesiredCliReleaseData $cli = null): array
     {
-        return $this->intent($node, $this->agent($node), [], false, null, [], null);
+        return $this->intent($node, $this->agent($node), [], false, null, [], null, cli: $cli);
     }
 
     /** The digest of {@see baseIntent()}: it holds no time, token or random id, so it moves only when the base intent does. */
@@ -173,7 +173,7 @@ final readonly class NodeDesiredConvergeInput
             'vp_lock' => VitePlusRuntimeLock::read($recipe->tools['vp']->forArchitecture('amd64')),
             ...(GatewayReleaseHost::retiredFpm($node) ? ['retired_gateway_fpm' => true] : []),
             'tools' => $tools, 'repositories' => app(ToolConvergeIntent::class)->repositories($tools), 'network' => $network, 'role_units' => NodeRoleUnits::for($node),
-            // Only a Node whose roles enable an executor family carries the install (docs/reference/executor.md).
+            // Managed Linux Nodes carry the executor in the base converge (docs/reference/executor.md).
             ...(($executor = NodeExecutorInput::for($node)) === null ? [] : ['executor' => $executor]),
             ...($playbook === null ? [] : ['playbook' => $playbook]),
             // The roles phase that runs the Instance host branch (InstanceHostIntent::role) may rebuild the stock, Instance and nested images

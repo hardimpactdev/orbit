@@ -22,6 +22,32 @@ docs/**                                          skip
 packages/**                                      skip
 tools/**                                         skip
 scripts/**                                       skip
+spikes/**                                        skip
+
+# Rust Gateway operation changes select the existing fleet command cases.
+# Standalone proof prerequisites are listed in apps/gateway-rust/swamp/README.md.
+apps/gateway-rust/**                              skip
+apps/gateway-rust/src/**                          none: no fleet command case mapped; Rust tests still run
+# firewall:deny runs the paired PHP/Rust Reverb proof.
+apps/gateway-rust/swamp/broadcast-parity/**        firewall:deny
+apps/gateway-rust/src/firewall*.rs                firewall:allow firewall:deny firewall:list firewall:remove
+apps/gateway-rust/src/route*.rs                   route:create route:update route:destroy
+apps/gateway-rust/src/families/core_ops/route*.rs   route:create route:update route:destroy
+apps/gateway-rust/src/families/core_ops/process*.rs process:start process:restart
+apps/gateway-rust/src/families/core_ops/schedule_enable.rs process:start
+apps/gateway-rust/src/families/instance/create.rs   instance:create
+apps/gateway-rust/src/families/instance/clone.rs    instance:clone
+apps/gateway-rust/src/families/instance/migrate.rs  instance:migrate
+apps/gateway-rust/src/families/instance_fleet/complete.rs instance:complete
+apps/gateway-rust/src/families/instance_fleet/instance_destroy.rs instance:destroy
+apps/gateway-rust/src/families/instance_fleet/instance_fleet_worker.rs instance:fleet
+apps/gateway-rust/src/families/instance_fleet/power.rs instance:sleep instance:wake
+apps/gateway-rust/src/families/instance_fleet/register.rs instance:register
+apps/gateway-rust/src/families/instance_fleet/unregister.rs instance:unregister
+apps/gateway-rust/src/families/instance_fleet/wake.rs instance:wake
+apps/gateway-rust/src/families/database/import.rs  none: database:import has no runnable fleet cases yet (swamp/proof/database/import.cases.yaml has cases: [])
+apps/gateway-rust/swamp/service-packaging/**       gateway:release:deploy
+apps/gateway-rust/swamp/release/**                 skip
 
 # Swamp code that no case covers yet is listed as uncovered and does not fail the run.
 swamp/**                                         none: no case yet
@@ -31,6 +57,7 @@ swamp/workflows/workflow-operation-firewall-direct.yaml    firewall:allow firewa
 swamp/extensions/behaviors/operations/firewall/**          firewall:allow firewall:deny firewall:remove
 swamp/ansible/tasks/firewall*.yml                          firewall:allow firewall:deny firewall:remove
 swamp/proof/firewall/allow.cases.yaml                      firewall:allow
+swamp/proof/firewall/deny.cases.yaml                       firewall:deny
 swamp/proof/firewall/list.cases.yaml                       firewall:list
 # The Gateway and CLI code of the firewall commands. The cases of the other commands read firewall:list (`record`).
 apps/cli/app/Commands/Firewall/**                          firewall:allow firewall:deny firewall:list firewall:remove

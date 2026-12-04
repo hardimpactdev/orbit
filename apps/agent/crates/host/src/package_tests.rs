@@ -303,6 +303,27 @@ fn kept() -> Record {
 }
 
 #[test]
+fn verify_only_refuses_package_drift_without_invoking_a_mutation() {
+    let manager = Manager::new();
+    manager
+        .packages
+        .borrow_mut()
+        .insert("hello".into(), at_version("1.0"));
+    let input = |version| json!({"package": "hello", "state": "present", "version": version, "verify_only": true});
+    assert_eq!(
+        package_ensure(&manager, &input("1.0")).expect("same coordinate"),
+        0
+    );
+    assert_eq!(
+        package_ensure(&manager, &input("2.0"))
+            .expect_err("changed coordinate")
+            .code,
+        "package.version_mismatch"
+    );
+    assert_eq!(manager.programs(), ["/usr/bin/dpkg-query"; 2]);
+}
+
+#[test]
 fn first_install_sets_the_pin_and_a_repeat_changes_nothing() {
     let manager = Manager::new();
     manager.offer("hello", &["2:1.2.3-1"]);
@@ -699,6 +720,7 @@ impl Archive {
             "var/lib/dpkg/updates",
             "var/cache/apt/archives/partial",
             "var/log/apt",
+            "var/tmp",
             "tmp",
         ] {
             std::fs::create_dir_all(apt.join(path)).expect("root directory");
@@ -774,9 +796,20 @@ impl Archive {
     fn isolated(&self, argv: &[String]) -> Vec<String> {
         let mut isolated = Vec::with_capacity(argv.len() + 1);
         for arg in argv {
-            isolated.push(arg.clone());
+            if let Some(source) = arg.strip_prefix("Dir::Etc::sourcelist=") {
+                isolated.push(format!(
+                    "Dir::Etc::sourcelist={}",
+                    self.path(source).display()
+                ));
+            } else {
+                isolated.push(arg.clone());
+            }
             if arg == "/usr/bin/dpkg" || arg == "/usr/bin/dpkg-query" {
                 isolated.push(format!("--admindir={}", self.admindir.display()));
+            }
+            if arg == "/usr/bin/dpkg" {
+                isolated.push(format!("--instdir={}", self.path("/").display()));
+                isolated.push("--force-not-root".to_owned());
             }
         }
         isolated
@@ -804,6 +837,8 @@ fn build_deb(repo: &Path, deb: &Deb) {
     let work = tempfile::tempdir().expect("deb work directory");
     let debian = work.path().join("DEBIAN");
     std::fs::create_dir(&debian).expect("DEBIAN");
+    std::fs::set_permissions(&debian, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("Debian control directory mode");
     let depends = match deb.depends {
         Some(depends) => format!("Depends: {depends}\n"),
         None => String::new(),
@@ -831,6 +866,13 @@ fn build_deb(repo: &Path, deb: &Deb) {
 impl System for Archive {
     fn root(&self) -> &Path {
         self.dir.path()
+    }
+
+    fn path(&self, value: &str) -> PathBuf {
+        self.dir
+            .path()
+            .join("apt")
+            .join(value.trim_start_matches('/'))
     }
 
     fn run(&self, _seconds: u32, argv: &[String]) -> Result<String, String> {
@@ -941,4 +983,129 @@ fn a_pin_with_no_neighbor_installs_only_that_package() {
         "simulation uses the install argument list"
     );
     assert_eq!(apt[1].last().map(String::as_str), Some("solo=1.0"));
+}
+
+#[test]
+fn package_read_returns_presence_exact_coordinate_and_hold() {
+    let manager = Manager::new();
+    manager.hold("example", "2:1.0~rc1-3");
+    let input = json!({"package": "example"});
+    assert_eq!(
+        serde_json::to_value(package_read(&manager, &input).expect("held")).expect("json"),
+        json!({"present": true, "coordinate": "2:1.0~rc1-3", "held": true})
+    );
+    let absent = package_read(&manager, &json!({"package": "missing"})).expect("absent");
+    assert_eq!(
+        serde_json::to_value(absent).expect("json"),
+        json!({"present": false, "coordinate": null, "held": false})
+    );
+    assert_eq!(manager.programs(), ["/usr/bin/dpkg-query"; 2]);
+    assert!(
+        package_read(&manager, &json!({"package": "example*"})).is_err(),
+        "no glob"
+    );
+    assert_eq!(manager.programs().len(), 2);
+}
+
+#[test]
+fn apt_primitives_use_the_real_resolver_in_a_disposable_root() {
+    use crate::{apt_index_refresh, apt_manager_version, apt_plan};
+
+    let archive = Archive::new(
+        &[],
+        &[
+            Deb {
+                package: "fixture-app",
+                version: "2:1.0-1",
+                depends: Some("fixture-lib (= 1.5)"),
+            },
+            Deb {
+                package: "fixture-lib",
+                version: "1.5",
+                depends: None,
+            },
+        ],
+    );
+    // A second source would fail an unscoped update.
+    std::fs::write(
+        archive.path("/etc/apt/sources.list.d/broken.list"),
+        "unreadable source syntax\n",
+    )
+    .expect("write excluded source");
+    assert_eq!(
+        apt_index_refresh(
+            &archive,
+            &json!({"source_list": "/etc/apt/sources.list", "require_package_index": true})
+        )
+        .expect("scoped refresh"),
+        1
+    );
+    std::fs::remove_file(archive.path("/etc/apt/sources.list.d/broken.list"))
+        .expect("remove excluded source");
+    let version = apt_manager_version(&archive, &json!({})).expect("APT banner");
+    assert!(serde_json::to_value(version).expect("json")["version"]
+        .as_str()
+        .expect("version")
+        .starts_with("apt "));
+    let before = archive.installed();
+    let plan = apt_plan(
+        &archive,
+        &json!({"package": "fixture-app", "state": "present"}),
+    )
+    .expect("real apt plan");
+    assert_eq!(
+        serde_json::to_value(plan).expect("json"),
+        json!({
+            "candidate": "2:1.0-1",
+            "install": [{"package": "fixture-lib", "version": "1.5"}, {"package": "fixture-app", "version": "2:1.0-1"}],
+            "remove": []
+        })
+    );
+    assert_eq!(archive.installed(), before);
+}
+
+#[test]
+fn apt_apply_installs_and_removes_an_exact_coordinate_in_a_disposable_root() {
+    let archive = Archive::new(
+        &[("fixture-neighbor", "1.0")],
+        &[Deb {
+            package: "fixture-app",
+            version: "2:1.0-1",
+            depends: None,
+        }],
+    );
+    let install = json!({
+        "package": "fixture-app",
+        "expected": {"coordinate": null, "held": false},
+        "desired": {"state": "present", "version": "2:1.0-1"}
+    });
+    assert_eq!(
+        crate::apt_apply(&archive, &install).expect("exact install"),
+        1
+    );
+    let read = || {
+        serde_json::to_value(
+            package_read(&archive, &json!({"package": "fixture-app"})).expect("package read"),
+        )
+        .expect("package state")
+    };
+    assert_eq!(
+        read(),
+        json!({"present": true, "coordinate": "2:1.0-1", "held": false})
+    );
+
+    let remove = json!({
+        "package": "fixture-app",
+        "expected": {"coordinate": "2:1.0-1", "held": false},
+        "desired": {"state": "absent"}
+    });
+    assert_eq!(
+        crate::apt_apply(&archive, &remove).expect("exact removal"),
+        1
+    );
+    assert_eq!(
+        read(),
+        json!({"present": false, "coordinate": null, "held": false})
+    );
+    assert!(archive.installed().contains("Package: fixture-neighbor"));
 }

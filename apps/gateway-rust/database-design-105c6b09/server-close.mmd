@@ -1,0 +1,67 @@
+sequenceDiagram
+  %% Migration scope reviewed against origin/main. See server-close.md.
+  %% status: reviewed
+  %% command: database:server:update
+  %% kind: database_server.close
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane R icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant CLI as CLI / MCP<br/>orbit · API
+  participant GW as Gateway<br/>PHP admission
+  participant R as Rust Gateway<br/>operation worker
+  participant N as Database Node<br/>signed executor
+  CLI->>GW: database:server:update<br/>SLUG --require-password
+  %%> Command:
+  %%> - `orbit database:server:update SLUG --require-password`
+  %%> - syntax: `orbit database:server:update SLUG --require-password`
+  Note over GW: Select and bind plan
+  %%> Requirements:
+  %%> - Select an active adopted Valkey server with an exact Docker Process, known open state and no passwordless recorded consumers.
+  %%> - Pin Node, Process, published endpoint, ACL identity and credential revision. Hold Server and consumer changes.
+  GW-->>CLI: 202 Accepted<br/>OPERATION
+  %%> Result:
+  %%> - Return the committed Operation ID for ordinary polling.
+  GW->>R: Wake bound worker
+  %%> Inputs:
+  %%> - Load the persisted worker owner, target, revision, capabilities and sequence. Use orbit-nats machine types and subject builders.
+  R->>N: Read exact container<br/>docker.container.read
+  %%> How:
+  %%> - Pin the first signed container ID, running start instant and image.
+  N-->>R: Bound container run
+  %%> Returns:
+  %%> - Require the admitted endpoint and a saveable ACL file on this run.
+  R->>N: Close default ACL<br/>valkey.acl_user.ensure
+  %%> How:
+  %%> - Check default sessions, set the credential hash, save and read back the ACL, and close other default sessions as stock does.
+  N-->>R: Saved ACL receipt
+  %%> Returns:
+  %%> - Confirm live and persisted ACL state. Report a competing session as in-use.
+  R->>N: Probe default access<br/>valkey.endpoint.read
+  %%> How:
+  %%> - Use a fresh unauthenticated connection to the same published endpoint and require NOAUTH.
+  N-->>R: Access readback
+  %%> Returns:
+  %%> - Return the bounded access state and run identity.
+  alt Confirmed outcome
+  Note over GW,R: Project terminal result
+  %%> Result:
+  %%> - Commit default_open=false only after the saved ACL and matching endpoint readback.
+  else Refusal or uncertain effect
+  Note over GW,R: Settle failure
+  %%> Result:
+  %%> - Retain the recorded value on refusal or uncertain persistence. Use exact evidence to settle, and never reopen access as rollback.
+  else Cancelled, interrupted or timed out
+  Note over GW,R: Stop issuing orders
+  %%> Result:
+  %%> - Preserve the stock terminal status and any confirmed effects. Hold uncertain resources until the journal settles and the effect is quiescent.
+  end
+  loop Until terminal
+  CLI->>GW: operation:show OPERATION
+  %%> How:
+  %%> - Read the authorized Operation through the normal endpoint.
+  GW-->>CLI: Status and result
+  %%> Returns:
+  %%> - Return its stock public result or bounded error.
+  end

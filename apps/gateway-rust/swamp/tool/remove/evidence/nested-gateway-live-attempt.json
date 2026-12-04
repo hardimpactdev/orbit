@@ -1,0 +1,14 @@
+{
+  "assert_step": "parity",
+  "candidate": "9feaac442f7b9bc72fb01e8fa35bf06d06af3f9d",
+  "case": "tool.remove",
+  "fixture_leftovers": 0,
+  "gap": "both fixtures stopped during namespace setup",
+  "job": "pair",
+  "observed": {},
+  "paired": false,
+  "php_vs_rust_parity": false,
+  "run_id": "c23e0695-7e85-43fe-9807-3f2af1aef054",
+  "stock_php": "3c2770a9d8422540e6dfd48c8af2491ee4e4cd96",
+  "verified_at": "2026-12-02T20:34:52Z"
+}

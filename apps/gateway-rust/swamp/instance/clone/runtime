@@ -1,0 +1,405 @@
+#!/usr/bin/env bash
+# Run the stock clone with private accounts, homes, Caddy, SSH and Git transport.
+set -Eeuo pipefail
+umask 077
+fixture=${1:?}
+phase=${2:?}
+[[ $EUID == 0 && $(hostname -s) == nested-app-prod && $fixture =~ ^p1-[a-f0-9]{16}$ ]]
+base="/var/tmp/mig-clone-$fixture"
+app="$base/source/apps/gateway"
+product="$base/source/swamp"
+domain="preview-$fixture.clone.test"
+cd "$base"
+owner=$(cat owner)
+scenario=$(cat scenario)
+[[ $scenario == anonymous || $scenario == private || $scenario == submodules ]]
+[[ $owner == php || $owner == rust ]]
+trap 'printf "Runtime failed at line %s\n" "$LINENO" >&2' ERR
+
+app_env() {
+    cd "$app"
+    export HOME="$base/home" ORBIT_HOME="$base/home" APP_ENV=local APP_DEBUG=false APP_URL=https://gateway.orbit
+    export APP_KEY="$(cat "$base/keys/laravel")" DB_CONNECTION=sqlite DB_DATABASE="$base/gateway.sqlite"
+    export LARAVEL_STORAGE_PATH="$base/storage" CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database BROADCAST_CONNECTION=null LOG_CHANNEL=stderr
+    export ORBIT_AGENT_DELIVERY="$base/delivery.json"
+    export ORBIT_GATEWAY_CHECKOUT="$app" ORBIT_SWAMP_ADDRESS=127.0.0.1 ORBIT_SWAMP_CA_PATH="$base/home/ca/root.pem"
+    export ORBIT_SWAMP_RUN_TOKEN="$(cat "$base/keys/swamp-api")"
+    export ORBIT_SWAMP_READ_TOKEN="$ORBIT_SWAMP_RUN_TOKEN"
+    export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat "$base/keys/identity.pub")"
+    export ORBIT_ENGINE_KINDS= ORBIT_NATS_SEED=
+    if [[ $owner == rust && -f $base/keys/executor-key ]]; then
+        export ORBIT_NATS_SEED="$(cat "$base/keys/nats-account")"
+        export ORBIT_EXECUTOR_SIGNING_KEY="$(cat "$base/keys/executor-key")"
+        export ORBIT_RUST_ENGINE_SOCKET="$base/work/engine.sock" ORBIT_RUST_FAMILIES=instance ORBIT_RUST_SOCKET="$base/work/engine.sock"
+        export ORBIT_RUST_RECEIPT_PLANS=instance.clone
+        export SPIKE_NATS_SEED_FILE="$base/keys/nats-worker" SPIKE_NATS_URL=nats://127.0.0.1:4222
+    fi
+    export SHELL=/usr/bin/bash USER=root LOGNAME=root
+    export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 DENO_DIR="$base/deno"
+    export SWAMP_HOME="$base/swamp-home" SWAMP_CONFIG_DIR="$base/swamp-config" ANSIBLE_HOME="$base/ansible-home"
+    export SWAMP_API_KEY_FILE="/run/mig-clone-club-$fixture/swamp-club-api-key"
+    unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+}
+php_fixture() { php "$base/fixture.php" "$1" "$base" "$fixture"; }
+licensed_swamp() {
+    local proxy=http://127.0.0.1:38081
+    if [[ $1 == worker && $2 == connect ]]; then proxy=; fi
+    exec setpriv --reuid=orbit --regid=orbit --init-groups --inh-caps +net_bind_service --ambient-caps +net_bind_service \
+        env HOME=/home/orbit USER=orbit LOGNAME=orbit HTTPS_PROXY="$proxy" https_proxy="$proxy" \
+        NO_PROXY=127.0.0.1,127.0.0.2,127.0.0.3,swamp.orbit,gateway.orbit \
+        no_proxy=127.0.0.1,127.0.0.2,127.0.0.3,swamp.orbit,gateway.orbit SWAMP_HOME="$base/swamp-user/home" SWAMP_CONFIG_DIR="$base/swamp-user/config" \
+        ANSIBLE_HOME="$base/swamp-user/ansible" "$base/swamp" "$@"
+}
+
+candidate_git() {
+    runuser -u orbit -- env HOME=/home/orbit XDG_CONFIG_HOME=/home/orbit/.config sh -ec '
+        cd "$HOME"
+        exec /usr/bin/git "$@"
+    ' _ "$@"
+}
+
+proof_check() {
+    local label=$1
+    shift
+    if ! "$@"; then printf "fixture-check: %s\n" "$label" >&2; return 1; fi
+}
+
+api() { curl --noproxy '*' -fsS --max-time 10 -H 'Accept: application/json' "$@"; }
+wait_for() {
+    for ((attempt=0;attempt<120;attempt++)); do
+        if "$@" >/dev/null 2>&1; then return; fi
+        sleep .25
+    done
+    printf 'Service readiness failed: %s\n' "$1" >&2
+    return 1
+}
+
+mount_fixture() {
+    mkdir -p "$base"/{run,tmp,orbit-user,orbit-data,orbit-etc,caddy,caddy-data,shm,work,trust,ssl,home/ca,storage,logs}
+    chmod 755 "$base/run" "$base/caddy" "$base/orbit-user" "$base/orbit-etc" "$base/trust" "$base/ssl"
+    chmod 1777 "$base/tmp" "$base/shm"
+    mount --make-rprivate /
+    install -d -m 755 "$base/etc-upper"
+    mkdir "$base/etc-work"
+    mount -t overlay overlay -o "lowerdir=/etc,upperdir=$base/etc-upper,workdir=$base/etc-work,userxattr" /etc
+    # PAM reads /etc/environment for each fixture SSH login. Drop the
+    # container's proxy entries so Git reaches the isolated HTTPS origin.
+    sed -i -E '/^[[:space:]]*(export[[:space:]]+)?[[:alnum:]_]*proxy[[:space:]]*=/Id' /etc/environment
+    touch "$base/run/caddy-real"
+    mount --bind /usr/bin/caddy "$base/run/caddy-real"
+    if [[ $owner == php ]]; then
+        mount --bind "$base/opt-orbit" /opt/orbit
+        club="mig-clone-club-$fixture"
+        mkdir "$base/run/$club"
+        mount --bind "/run/$club" "$base/run/$club"
+    fi
+    mount --rbind "$base/run" /run
+    mount --bind "$base/tmp" /tmp
+    mount --bind "$base/orbit-etc" /etc/orbit
+    mount --bind "$base/orbit-data" /var/lib/orbit
+    install -d -m 755 "$base/homes"
+    mount --bind "$base/homes" /home
+    install -d -o orbit -g orbit -m 755 /home/orbit
+    mount --bind "$base/caddy" /etc/caddy
+    install -d -o caddy -g caddy -m 750 "$base/caddy-home"
+    mount --bind "$base/caddy-home" /var/lib/caddy
+    mount --bind "$base/shm" /dev/shm
+    install -m 644 /etc/ssl/certs/ca-certificates.crt "$base/ssl/ca-certificates.crt"
+    mount --bind "$base/trust" /usr/local/share/ca-certificates
+    mount --bind "$base/ssl" /etc/ssl/certs
+    printf '127.0.0.1 localhost swamp.orbit\n127.0.0.3 gateway.orbit\n127.0.0.4 %s\n127.0.0.5 git.clone.test\n' "$domain" >"$base/hosts"
+    if [[ $scenario == private ]]; then printf '127.0.0.5 github.com\n127.0.0.6 api.github.com\n' >>"$base/hosts"; fi
+    chmod 644 "$base/hosts"
+    mount --bind "$base/hosts" /etc/hosts
+    cat >"$base/systemctl" <<'SHIM'
+#!/usr/bin/env sh
+set -eu
+[ "$#" -eq 2 ] && [ "$1" = reload ]
+case "$2" in caddy|caddy.service) ;; *) exit 1 ;; esac
+exec /usr/bin/caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
+SHIM
+    chmod 755 "$base/systemctl"
+    mount --bind "$base/systemctl" /usr/bin/systemctl
+    cat >"$base/caddy-command" <<'SHIM'
+#!/usr/bin/env bash
+if [[ $1 == validate ]]; then
+    exec /run/caddy-real "$@" 2> >(tee -a /var/lib/caddy/validation.log >&2)
+fi
+exec /run/caddy-real "$@"
+SHIM
+    chmod 755 "$base/caddy-command"
+    mount --bind "$base/caddy-command" /usr/bin/caddy
+    mkdir -p /run/{lock,sshd} /etc/orbit/swamp-role-worker
+    install -d -m 700 /run/orbit
+    install -d -o root -g caddy -m 750 /etc/caddy/orbit-certificates
+    install -d -m 755 /dev/shm/orbit /dev/shm/orbit/hibernation
+    ip link set lo up
+    printf '%s\n' "$$" >"$base/service-pid"
+}
+
+serve() {
+    mount_fixture
+    chmod 711 "$base"
+    install -d -o orbit -g orbit -m 755 /home/orbit/apps
+    install -d -o orbit -g orbit -m 700 /home/orbit/.ssh
+    install -o orbit -g orbit -m 600 "$base/keys/identity.pub" /home/orbit/.ssh/authorized_keys
+    chmod 755 /etc/orbit/swamp-role-worker
+    install -o orbit -g orbit -m 600 "$base/keys/identity" /etc/orbit/swamp-role-worker/ssh-identity
+    for address in 127.0.0.1 127.0.0.2 127.0.0.4; do
+        printf '%s %s\n' "$address" "$(cut -d ' ' -f1-2 "$base/keys/host.pub")" >>/home/orbit/.ssh/known_hosts
+    done
+    chown orbit:orbit /home/orbit/.ssh/known_hosts
+    checkout="/home/orbit/apps/clone-$fixture"
+    git_host=git.clone.test
+    git_path="$fixture.git"
+    if [[ $scenario == private ]]; then
+        git_host=github.com
+        git_path="orbit-proof/$fixture.git"
+    fi
+    origin="https://$git_host/$git_path"
+    candidate_git init -q -b main "$checkout"
+    runuser -u orbit -- mkdir "$checkout/public"
+    printf 'clone fixture %s\n' "$fixture" >"$checkout/public/index.html"
+    printf '%s\n' '/.env' >"$checkout/.gitignore"
+    chown -R orbit:orbit "$checkout"
+    chmod 644 "$checkout/public/index.html" "$checkout/.gitignore"
+    candidate_git -C "$checkout" add .
+    candidate_git -C "$checkout" -c user.email=proof@example.invalid -c user.name='Clone proof' commit -qm fixture
+    if [[ $scenario == submodules ]]; then
+        for repo in /home/orbit/leaf /home/orbit/middle; do
+            candidate_git init -q -b main "$repo"
+            candidate_git -C "$repo" -c user.email=proof@example.invalid -c user.name='Clone proof' commit --allow-empty -qm fixture
+        done
+        candidate_git -C /home/orbit/middle -c protocol.file.allow=always submodule add --quiet /home/orbit/leaf nested
+        candidate_git -C /home/orbit/middle -c user.email=proof@example.invalid -c user.name='Clone proof' commit -qam nested
+        candidate_git -C "$checkout" -c protocol.file.allow=always submodule add --quiet /home/orbit/middle modules
+        candidate_git -C "$checkout" -c protocol.file.allow=always submodule update --init --recursive --quiet
+        candidate_git -C "$checkout" -c user.email=proof@example.invalid -c user.name='Clone proof' commit -qam modules
+        proof_check recursive_submodules test "$(candidate_git -C "$checkout" submodule status --recursive | wc -l)" = 2
+    fi
+    head=$(candidate_git -C "$checkout" rev-parse HEAD)
+    candidate_git -C "$checkout" remote add origin "$origin"
+    candidate_git -C "$checkout" update-ref refs/remotes/origin/main "$head"
+    candidate_git -C "$checkout" branch --quiet --set-upstream-to origin/main
+    printf 'PROOF_VALUE=%s\n' "$(cat "$base/keys/env-value")" >"$checkout/.env"
+    chown orbit:orbit "$checkout/.env"
+    mkdir -p "$base/git-root/$(dirname "$git_path")"
+    candidate_git -C "$checkout" bundle create /tmp/source.bundle --all
+    git clone --quiet --bare /tmp/source.bundle "$base/git-root/$git_path"
+    git -C "$base/git-root/$git_path" update-server-info
+    printf '{"path":"%s","origin":"%s","head":"%s"}\n' "$checkout" "$origin" "$head" >"$base/checkout.json"
+    app_env
+    touch "$base/gateway.sqlite"
+    php artisan migrate --force --no-interaction
+    php_fixture seed >"$base/seed.json"
+    declare -A services
+    start() {
+        local service=$1
+        shift
+        "$@" </dev/null >"$base/logs/$service.log" 2>&1 &
+        services[$!]=$service
+    }
+    start ssh bash -c 'umask 022; exec /usr/sbin/sshd "$@"' _ -D -e -f /dev/null -h "$base/keys/host" -o ListenAddress=127.0.0.1 -o ListenAddress=127.0.0.2 -o ListenAddress=127.0.0.4 \
+        -o AuthorizedKeysFile=.ssh/authorized_keys -o PasswordAuthentication=no -o PermitRootLogin=no \
+        -o AllowUsers=orbit -o UsePAM=yes -o 'Subsystem=sftp internal-sftp'
+    cat >"$base/gateway.Caddyfile" <<CADDY
+{
+    admin off
+    auto_https disable_redirects
+}
+https://gateway.orbit {
+    bind 127.0.0.3
+    tls $base/keys/swamp-tls.pem $base/keys/swamp-tls.key
+    reverse_proxy 127.0.0.1:18431
+}
+CADDY
+    git_auth=
+    if [[ $scenario == private ]]; then
+        start github-api python3 "$base/github-api.py" "$base" "$fixture"
+        hash=$(php -r 'echo password_hash(trim(stream_get_contents(STDIN)), PASSWORD_BCRYPT);' <"$base/keys/git-token")
+        git_auth=$(printf 'basic_auth {\n x-access-token %s\n}' "$hash")
+    fi
+    cat >>"$base/gateway.Caddyfile" <<CADDY
+https://swamp.orbit {
+    bind 127.0.0.1
+    tls $base/keys/swamp-tls.pem $base/keys/swamp-tls.key
+    reverse_proxy 127.0.0.1:9418
+}
+https://$git_host {
+    bind 127.0.0.5
+    tls $base/keys/swamp-tls.pem $base/keys/swamp-tls.key
+    $git_auth
+    root * $base/git-root
+    log {
+        output file $base/logs/git-access.log
+    }
+    file_server
+}
+CADDY
+    if [[ $scenario == private ]]; then
+        cat >>"$base/gateway.Caddyfile" <<CADDY
+https://api.github.com {
+    bind 127.0.0.6
+    tls $base/keys/swamp-tls.pem $base/keys/swamp-tls.key
+    reverse_proxy 127.0.0.1:18433
+}
+CADDY
+    fi
+    # Swamp and the Gateway callback use distinct 127/8 addresses on the private loopback.
+    install -m 644 "$base/home/ca/root.pem" /usr/local/share/ca-certificates/orbit-managed-root-ca.crt
+    printf '{\n admin 127.0.0.1:2019\n auto_https disable_redirects\n}\n' >/etc/caddy/Caddyfile
+    chown root:caddy /etc/caddy/Caddyfile
+    chmod 640 /etc/caddy/Caddyfile
+    (umask 022; update-ca-certificates >/dev/null)
+    chmod 644 /etc/ssl/certs/ca-certificates.crt
+    chmod 711 "$base" "$base/source"
+    if [[ $owner == rust ]]; then
+        php_fixture keys
+        app_env
+        php_fixture nats
+        start nats "$base/nats-server" -c "$base/nats.conf"
+        wait_for grep -F 'Server is ready' "$base/logs/nats.log"
+        start rust "$base/rust-gateway" engine:worker
+        wait_for test -S "$ORBIT_RUST_ENGINE_SOCKET"
+        start consumer php artisan orbit:engine-consume
+        wait_for grep -F 'consuming receipts and engine events' "$base/logs/consumer.log"
+        start node-bus python3 "$base/node-bus.py" 127.0.0.2 127.0.0.4
+        install -d -m 700 /etc/orbit/executor /var/lib/orbit/executor
+        for node in 2 3; do
+            config="$base/executor-$node"
+            address=127.0.0.2
+            [[ $node != 3 ]] || address=127.0.0.4
+            install -d -m 700 "$config"/{etc,state}
+            install -m 600 "$base/keys/executor-public" "$config/etc/gateway.pub"
+            printf 'host\ngit\nroute\n' >"$config/etc/enabled"
+            printf '%s\n' "$node" >"$config/etc/node"
+            printf '16\n' >"$config/etc/restore-threads"
+            printf '{"url":"nats://%s:4222"}\n' "$address" >"$config/etc/nats.json"
+            start "executor-$node" unshare --mount --propagation private bash -ec '
+                umask 022
+                mount --bind "$1/etc" /etc/orbit/executor
+                mount --bind "$1/state" /var/lib/orbit/executor
+                exec "$2" execute serve
+            ' _ "$config" "$base/executor"
+            wait_for grep -F 'serving /run/orbit-executor.sock' "$base/logs/executor-$node.log"
+        done
+        wait_for php_fixture report
+    else
+        chmod 755 "$base/swamp"
+        install -d -o orbit -g orbit -m 700 "$base/swamp-user" "$base/worker-cache"
+        sed -i "s/^repoId:.*/repoId: $(cat /proc/sys/kernel/random/uuid)/" "$product/.swamp.yaml"
+        chown -R orbit:orbit "$product" "$base/deno"
+        runuser -u orbit -- test -r "$SWAMP_API_KEY_FILE"
+        cd "$product"
+        start egress python3 "$base/egress.py" inside "$base/egress.sock"
+        wait_for curl --noproxy "" -fsS --max-time 4 --proxy http://127.0.0.1:38081 https://swamp-club.com/
+        (licensed_swamp vault create local_encryption orbit-control-inputs --json) >/dev/null
+        (licensed_swamp access token mint gateway --principal "user:mig-clone-$fixture" --duration 20m --json) >/dev/null
+        (licensed_swamp access token reveal gateway --yes --json) |
+            python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("token") or d.get("credential") or d["value"])' >"$base/keys/swamp-api"
+        (licensed_swamp worker token create "mig-clone-$fixture" --duration 20m --json) |
+            python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/keys/swamp-worker"
+        for name in swamp-api swamp-worker; do
+            install -o orbit -g orbit -m 600 "$base/keys/$name" "$base/swamp-user/$name"
+        done
+        start serve licensed_swamp serve --host 127.0.0.1 --port 9418 --auth-mode token --admins "user:mig-clone-$fixture" \
+            --no-schedule --enable-internal-api --trusted-hosts swamp.orbit
+        wait_for api http://127.0.0.1:9418/ready
+        start worker licensed_swamp worker connect ws://127.0.0.1:9418 --label role=swamp --concurrency 1 \
+            --token-file "$base/swamp-user/swamp-worker" --server-token-file "$base/swamp-user/swamp-api" \
+            --cache-dir "$base/worker-cache"
+        wait_for grep -F 'Enrolled' "$base/logs/worker.log"
+    fi
+    app_env
+    cd "$app"
+    start api php -S 127.0.0.1:18431 -t public public/index.php
+    start gateway-tls /usr/bin/caddy run --config "$base/gateway.Caddyfile" --adapter caddyfile
+    start caddy env XDG_DATA_HOME=/var/lib/caddy XDG_CONFIG_HOME=/var/lib/caddy /usr/bin/caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+    wait_for api http://127.0.0.1:18431/up
+    wait_for api http://127.0.0.1:2019/config/
+
+    if [[ $scenario == private ]]; then
+        status=$(curl --noproxy '*' -sS --max-time 10 --cacert "$base/home/ca/root.pem" \
+            --output /dev/null --write-out '%{http_code}' "$origin/info/refs")
+        proof_check anonymous_git_denied test "$status" = 401
+    else
+        wait_for candidate_git ls-remote --exit-code "$origin" refs/heads/main
+    fi
+
+    touch "$base/ready"
+    wait -n -p ended || :
+    printf 'Fixture service exited: %s\n' "${services[${ended:-0}]:-unknown}" >&2
+    exit 1
+}
+
+case "$phase" in
+    services) serve ;;
+    act)
+        app_env
+        id=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["candidate_id"])' <"$base/seed.json")
+        data=$(printf '{"node_id":3,"name":"production","preview_name":"preview-%s"}' "$fixture")
+        status=$(curl --noproxy '*' -sS --max-time 10 -H 'Accept: application/json' \
+            -H 'Content-Type: application/json' --data "$data" \
+            -o "$base/accepted.json" -w '%{http_code}' "http://127.0.0.1:18431/api/v1/instances/$id/clone")
+        [[ $status == 202 ]]
+        operation=$(python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; assert d["kind"]=="instance.clone"; print(d["id"])' <"$base/accepted.json")
+        php artisan queue:work gateway --queue=operation-starts --stop-when-empty --sleep=0 --tries=1 --timeout=150
+        for ((attempt=0;attempt<180;attempt++)); do
+            php_fixture settle
+            api "http://127.0.0.1:18431/api/v1/operations/$operation" >"$base/terminal.json"
+            status=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["status"])' <"$base/terminal.json")
+            case "$status" in
+                succeeded) [[ $scenario != submodules ]]; exit ;;
+                failed) [[ $scenario == submodules ]]; exit ;;
+                running|waiting|queued) sleep 1 ;;
+                *) exit 1 ;;
+            esac
+        done
+        exit 1
+        ;;
+    observe)
+        app_env
+        php_fixture observe >"$base/result.json"
+        project=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["project_id"])' <"$base/seed.json")
+        user="orbit-app-$project"
+        home="/home/$user"
+        target="$home/releases/initial"
+        source="/home/orbit/apps/clone-$fixture"
+        if [[ $scenario == submodules ]]; then
+            proof_check release_absent test ! -e "$home"
+            cat "$base/result.json"
+            exit 0
+        fi
+        head=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["head"])' <"$base/checkout.json")
+        origin=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["origin"])' <"$base/checkout.json")
+        proof_check release_head test "$(runuser -u "$user" -- git -C "$target" rev-parse HEAD)" = "$head"
+        proof_check release_origin test "$(runuser -u "$user" -- git -C "$target" remote get-url origin)" = "$origin"
+        proof_check candidate_head test "$(candidate_git -C "$source" rev-parse HEAD)" = "$head"
+        proof_check candidate_clean test -z "$(candidate_git -C "$source" status --porcelain --untracked-files=all)"
+        proof_check environment_link test "$(readlink -f "$target/.env")" = "$home/.env"
+        proof_check environment_permissions test "$(stat -c '%U:%G:%a' "$home/.env")" = "$user:orbit-env:640"
+        proof_check environment_value php -r '
+            require "vendor/autoload.php";
+            $values = Dotenv\Dotenv::parse(file_get_contents($argv[1]));
+            exit(($values["PROOF_VALUE"] ?? null) === trim(file_get_contents($argv[2])) ? 0 : 1);
+        ' "$home/.env" "$base/keys/env-value"
+        proof_check sole_release test "$(find "$home/releases" -mindepth 1 -maxdepth 1 -printf '%f\n')" = initial
+        status=$(curl --noproxy '*' -sS --max-time 10 --cacert "$base/home/ca/root.pem" \
+            --resolve "$domain:443:127.0.0.4" --output "$base/preview-body" --write-out '%{http_code}' "https://$domain/")
+        proof_check preview_status test "$status" = 503
+        proof_check preview_body test "$(cat "$base/preview-body")" = 'Orbit Route unavailable'
+        if [[ $scenario == private && $owner == rust ]]; then
+            credential_digest=$(printf 'https://x-access-token:%s@github.com\n' "$(cat "$base/keys/git-token")" | sha256sum | cut -d ' ' -f1)
+            proof_check private_credential_not_cached test ! -e "$base/executor-3/state/blobs/$credential_digest"
+        fi
+        python3 -c '
+            import json, sys
+            from pathlib import Path
+            data = json.loads(Path(sys.argv[1]).read_text())
+            if sys.argv[2] == "private":
+                data["authenticated_repository"] = True
+            print(json.dumps(data | {"tls_site_served": True, "undeployed_preview": True, "initial_git_identity": True, "source_unchanged": True, "protected_environment": True}))
+        ' "$base/result.json" "$scenario"
+        ;;
+    *) exit 2 ;;
+esac

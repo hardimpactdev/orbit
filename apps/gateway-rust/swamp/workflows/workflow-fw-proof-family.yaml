@@ -1,0 +1,394 @@
+id: 41cb160e-8d62-4060-ba49-45f4bce90f11
+name: fw-proof-family
+description: >-
+  family-allow-deny-remove-list: HTTP allow, MCP deny and CLI remove on one target. After each mutation the public
+  list and its live form consume the real agent reader's next UFW report. Native assertions compare all three surfaces,
+  terminal Operations, signed orders, applied receipts, traffic and state before and after the reads.
+version: 1
+tags: {proof: firewall.family, case: family-allow-deny-remove-list}
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^[a-z0-9][a-z0-9-]{0,40}$'}
+    fx: {type: string, default: /home/orbit/fw-proof/fixture/fx}
+    artifacts: {type: string, default: /home/orbit/fw-proof/artifacts}
+  required: [fixture]
+  additionalProperties: false
+jobs:
+- name: fixture-up
+  steps:
+  - name: host firewall before
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-fam-host-before-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          set -e
+          v4=$(sudo -n iptables-save); v6=$(sudo -n ip6tables-save)
+          tables=$(printf '%s\n%s\n' "$v4" "$v6" | grep -v '^#' | sed -E 's/\[[0-9]+:[0-9]+\]//' | sha256sum | cut -c1-16)
+          f() { if sudo -n test -e "$1"; then sudo -n find "$1" -type f -exec sha256sum {} + | sort | sha256sum | cut -c1-16; else echo absent; fi; }
+          printf 'tables=%s etc_ufw=%s usr_sbin_ufw=%s' "$tables" "$(f /etc/ufw)" "$(f /usr/sbin/ufw)"
+  - name: up
+    dependsOn: [{step: host firewall before, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-fam-up-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: timeout 120 "$FX" up "$FIXTURE"
+        env: {FX: '${{ inputs.fx }}', FIXTURE: '${{ inputs.fixture }}'}
+  - name: fixture is ready
+    dependsOn: [{step: up, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps.up.outputs.stdout.trim() == "ready " + inputs.fixture', message: the fixture did not come up, severity: high}
+
+- name: family
+  dependsOn: [{job: fixture-up, condition: {type: succeeded}}]
+  steps:
+  - name: setup
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-family-setup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          set -eu
+          D=$("$FX" path "$FIXTURE")
+          sqlite3 "$D/gateway.sqlite" "delete from firewall_rules where node_id=2 and label='fixture deny';"
+          "$FX" target "$FIXTURE" -- sh -c 'setsid python3 -I -m http.server 9000 --bind 10.231.0.2 --directory /usr/share </dev/null >/dev/null 2>&1 &'
+          "$FX" target "$FIXTURE" -- ufw allow 9000/tcp >/dev/null
+          timeout 15 sh -c 'until "$0" target "$1" -- ss -Hltn "sport = :9000" | grep -q LISTEN; do sleep .2; done' "$FX" "$FIXTURE"
+          front=$("$FX" proc "$FIXTURE" tls-front)
+          mkdir -m 0700 "$D/cli-home"
+          printf '{"active_gateway":"fx","gateways":{"fx":{"url":"https://127.0.0.1:18443","ca_path":"%s/tls/ca.pem"}}}' "$D" >"$D/cli-home/config.json"
+          chmod 0600 "$D/cli-home/config.json"
+          printf '%s rules=%s' "$(echo "$front" | cut -d' ' -f1-2)" "$(sqlite3 "$D/gateway.sqlite" 'select count(*) from firewall_rules where node_id=2')"
+        env: &fx {FX: '${{ inputs.fx }}', FIXTURE: '${{ inputs.fixture }}', CLI: '${{ inputs.artifacts + "/cli/apps/cli/orbit" }}', PATH: '${{ inputs.artifacts + "/bin:/usr/bin:/bin:/usr/sbin:/sbin" }}', LD_LIBRARY_PATH: '${{ inputs.artifacts + "/lib" }}'}
+  - name: fresh-target
+    dependsOn: [{step: setup, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps.setup.outputs.stdout.trim() == "ok tls-front rules=0"
+      message: fresh-target failed
+      severity: high
+  - name: traffic-before
+    dependsOn: [{step: fresh-target, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-family-traffic-before-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: &traffic |-
+          p() { c=$("$FX" in "$FIXTURE" -- curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 2 --interface "$1" "http://10.231.0.2:$2/"); r=$?; printf '%s:%s' "$c" "$r"; }
+          for port in 8443 9000; do printf '%s=%s,%s ' "$port" "$(p 10.231.0.1 "$port")" "$(p 10.231.1.1 "$port")"; done
+        env: *fx
+  - name: initial-traffic
+    dependsOn: [{step: traffic-before, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["traffic-before"].outputs.stdout.trim() == "8443=000:28,000:28 9000=200:0,200:0"
+      message: initial-traffic failed
+      severity: high
+  - name: allow-http
+    dependsOn: [{step: initial-traffic, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-fam-allow-http-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          set -e
+          R=$("$FX" in "$FIXTURE" -- curl --noproxy '*' -s -w '\n%{http_code}' -H 'Content-Type: application/json' -H 'Accept: application/json' \
+              -H "Idempotency-Key: fam-a-$FIXTURE" -X POST http://127.0.0.1:18431/api/v1/nodes/2/firewall-rules/allow \
+              -d '{"port":"8443","protocol":"tcp","source":"10.231.0.1"}')
+          OP=$(printf '%s' "$R" | sed '$d' | jq -r .data.id)
+          timeout 60 sh -c 'until "$FX" in "$FIXTURE" -- curl --noproxy "*" -sf "http://127.0.0.1:18431/api/v1/operations/$0" | jq -e ".data.status | IN(\"succeeded\",\"failed\",\"cancelled\",\"interrupted\")" >/dev/null; do sleep 0.2; done' "$OP"
+          printf '%s %s ' "$(printf '%s' "$R" | tail -n1)" "$OP"
+          "$FX" in "$FIXTURE" -- curl --noproxy '*' -sf "http://127.0.0.1:18431/api/v1/operations/$OP" | jq -j '[.data.kind, .data.status, (.data.result | tojson), .data.error_code] | map(tostring) | join(" ")'
+        env: *fx
+  - name: allow-terminal
+    dependsOn: [{step: allow-http, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["allow-http"].outputs.stdout.trim().matches("^202 [0-9]+ firewall\\.allow succeeded \\{\"backend\":\"active\"\\} null$")
+      message: allow-terminal failed
+      severity: high
+  - name: allow-fact
+    dependsOn: [{step: allow-terminal, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-family-allow-fact-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          "$FX" report-ufw "$FIXTURE"
+        env: *fx
+  - name: allow-list
+    dependsOn: [{step: allow-fact, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-family-allow-list-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: &lists |-
+          set -eu
+          D=$("$FX" path "$FIXTURE")
+          http(){ "$FX" in "$FIXTURE" -- curl --noproxy '*' -fsS "$@"; }
+          state(){
+            sqlite3 "$D/gateway.sqlite" '.dump operations firewall_rules operation_engine_steps node_facts' | sha256sum | cut -d' ' -f1
+            jq -sc '[.[] | select(.via=="core" and (.subject=="orbit.node.2.orders" or .subject=="orbit.receipts.2"))] | length' "$D/tap.jsonl"
+          }
+          before=$(state)
+          for mode in normal live; do
+            query='?node=2'; args='{"node":2}'; flag=''
+            if [ "$mode" = live ]; then query="$query&live=1"; args='{"node":2,"live":true}'; flag=--live; fi
+            H=$(http "http://127.0.0.1:18431/api/v1/firewall-rules$query" | jq -ceS '.data')
+            rpc=$(jq -cn --argjson args "$args" '{jsonrpc:"2.0",id:12,method:"tools/call",params:{name:"firewall-list",arguments:$args}}')
+            M=$(http -H 'Content-Type: application/json' -d "$rpc" http://127.0.0.1:18431/mcp | jq -ceS 'select(.result.isError==false) | .result.content[0].text | fromjson | .data')
+            C=$(timeout 60 "$FX" in "$FIXTURE" -- env ORBIT_HOME="$D/cli-home" php "$CLI" firewall:list --node=2 $flag --json </dev/null | jq -ceS '.nodes | map(.rules |= map(del(.backend_status)))')
+            printf '%s=%s mcp=%s cli=%s ' "$mode" "$(printf '%s' "$H" | jq -er 'select(length==1 and .[0].node_id==2) | [.[0].rules[] | [.port,.protocol,.source,.action,.status,(.match // "-")] | join("/")] | join(",")')" "$(test "$H" = "$M" && echo equal || echo different)" "$(test "$H" = "$C" && echo equal || echo different)"
+            if [ "$mode" = live ]; then
+              echo "$H" | jq -er --arg at "$(echo "$FACT" | jq -r .observed_at)" '.[0].live | "backend=\(.backend_status) fresh=\(.observed_at == $at)"'
+            fi
+          done
+          after=$(state)
+          printf 'operations=%s unchanged=%s' "$(sqlite3 "$D/gateway.sqlite" 'select count(*) from operations where node_id=2')" "$(test "$before" = "$after" && echo yes || echo no)"
+        env: {<<: *fx, FACT: '${{ steps["allow-fact"].outputs.stdout.trim() }}'}
+  - name: allow-list-verdict
+    dependsOn: [{step: allow-list, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["allow-list"].outputs.stdout.trim() == "normal=8443/tcp/10.231.0.1/allow/active/- mcp=equal cli=equal live=8443/tcp/10.231.0.1/allow/active/exact mcp=equal cli=equal backend=active fresh=true\noperations=1 unchanged=yes"
+      message: allow-list-verdict failed
+      severity: high
+  - name: allow-traffic
+    dependsOn: [{step: allow-list-verdict, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-family-allow-traffic-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: *traffic
+        env: *fx
+  - name: allow-traffic-verdict
+    dependsOn: [{step: allow-traffic, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["allow-traffic"].outputs.stdout.trim() == "8443=200:0,000:28 9000=200:0,200:0"
+      message: allow-traffic-verdict failed
+      severity: high
+  - name: deny-mcp
+    dependsOn: [{step: allow-traffic-verdict, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-fam-deny-mcp-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          set -e
+          RPC=$(jq -cn --arg k "fam-b-$FIXTURE" '{jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"firewall-deny",arguments:{node:2,"Idempotency-Key":$k,port:"9000",protocol:"tcp",source:"any"}}}')
+          R=$("$FX" in "$FIXTURE" -- curl --noproxy '*' -s -H 'Content-Type: application/json' -X POST http://127.0.0.1:18431/mcp -d "$RPC")
+          OP=$(printf '%s' "$R" | jq -r '.result.content[0].text | fromjson | .data.id')
+          timeout 60 sh -c 'until "$FX" in "$FIXTURE" -- curl --noproxy "*" -sf "http://127.0.0.1:18431/api/v1/operations/$0" | jq -e ".data.status | IN(\"succeeded\",\"failed\",\"cancelled\",\"interrupted\")" >/dev/null; do sleep 0.2; done' "$OP"
+          printf '%s %s ' "$(printf '%s' "$R" | jq -r .result.isError)" "$OP"
+          "$FX" in "$FIXTURE" -- curl --noproxy '*' -sf "http://127.0.0.1:18431/api/v1/operations/$OP" | jq -j '[.data.kind, .data.status, (.data.result | tojson), .data.error_code] | map(tostring) | join(" ")'
+        env: *fx
+  - name: deny-terminal
+    dependsOn: [{step: deny-mcp, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["deny-mcp"].outputs.stdout.trim().matches("^false [0-9]+ firewall\\.deny succeeded \\{\"backend\":\"active\"\\} null$")
+      message: deny-terminal failed
+      severity: high
+  - name: deny-fact
+    dependsOn: [{step: deny-terminal, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-family-deny-fact-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          "$FX" report-ufw "$FIXTURE"
+        env: *fx
+  - name: deny-list
+    dependsOn: [{step: deny-fact, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-family-deny-list-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: *lists
+        env: {<<: *fx, FACT: '${{ steps["deny-fact"].outputs.stdout.trim() }}'}
+  - name: deny-list-verdict
+    dependsOn: [{step: deny-list, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["deny-list"].outputs.stdout.trim() == "normal=8443/tcp/10.231.0.1/allow/active/-,9000/tcp/any/deny/active/- mcp=equal cli=equal live=8443/tcp/10.231.0.1/allow/active/exact,9000/tcp/any/deny/active/exact mcp=equal cli=equal backend=active fresh=true\noperations=2 unchanged=yes"
+      message: deny-list-verdict failed
+      severity: high
+  - name: deny-traffic
+    dependsOn: [{step: deny-list-verdict, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-family-deny-traffic-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: *traffic
+        env: *fx
+  - name: deny-traffic-verdict
+    dependsOn: [{step: deny-traffic, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["deny-traffic"].outputs.stdout.trim() == "8443=200:0,000:28 9000=000:28,000:28"
+      message: deny-traffic-verdict failed
+      severity: high
+  - name: remove-cli
+    dependsOn: [{step: deny-traffic-verdict, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-fam-remove-cli-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          H=$("$FX" path "$FIXTURE")/cli-home
+          O=$(timeout 90 "$FX" in "$FIXTURE" -- env ORBIT_HOME="$H" php "$CLI" firewall:remove 8443 --node=2 --protocol=tcp --from=10.231.0.1 --yes --idempotency-key="fam-rc-$FIXTURE" --json </dev/null 2>/dev/null)
+          printf 'exit=%s ' "$?"
+          printf '%s' "$O" | jq -j '[.id, .kind, .status, (.result | tojson), .error_code] | map(tostring) | join(" ")'
+        env: *fx
+  - name: remove-terminal
+    dependsOn: [{step: remove-cli, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["remove-cli"].outputs.stdout.trim().matches("^exit=0 [0-9]+ firewall\\.remove succeeded \\{\"backend\":\"absent\"\\} null$")
+      message: remove-terminal failed
+      severity: high
+  - name: remove-fact
+    dependsOn: [{step: remove-terminal, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-family-remove-fact-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          "$FX" report-ufw "$FIXTURE"
+        env: *fx
+  - name: remove-list
+    dependsOn: [{step: remove-fact, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-family-remove-list-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: *lists
+        env: {<<: *fx, FACT: '${{ steps["remove-fact"].outputs.stdout.trim() }}'}
+  - name: remove-list-verdict
+    dependsOn: [{step: remove-list, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["remove-list"].outputs.stdout.trim() == "normal=9000/tcp/any/deny/active/- mcp=equal cli=equal live=9000/tcp/any/deny/active/exact mcp=equal cli=equal backend=active fresh=true\noperations=3 unchanged=yes"
+      message: remove-list-verdict failed
+      severity: high
+  - name: remove-traffic
+    dependsOn: [{step: remove-list-verdict, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-family-remove-traffic-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: *traffic
+        env: *fx
+  - name: remove-traffic-verdict
+    dependsOn: [{step: remove-traffic, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["remove-traffic"].outputs.stdout.trim() == "8443=000:28,000:28 9000=000:28,000:28"
+      message: remove-traffic-verdict failed
+      severity: high
+  - name: operations and bus
+    dependsOn: [{step: remove-traffic-verdict, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-fam-bus-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          set -e
+          D=$("$FX" path "$FIXTURE")
+          sqlite3 "$D/gateway.sqlite" "select id || ' ' || kind || ' ' || status from operations where node_id = 2 order by id" | while read -r id kind status; do
+            printf '%s %s %s\n' "$kind" "$status" "$(jq -s -r --arg op "$id:ensure-0" '
+              [.[] | select(.via == "core" and .subject == "orbit.node.2.orders" and .body.payload.operation == $op)] as $o |
+              [.[] | select(.via == "core" and .subject == "orbit.receipts.2" and .body.line.operation == $op)] as $r |
+              "orders=\($o | length) \($o[0].body.payload.input.action)/\($o[0].body.payload.input.port) ensure=\($o[0].body.payload.input.ensure) receipts=\($r | length) \($r[0].body.line.status) changes=\($r[0].body.line.changes)"' "$D/tap.jsonl")"
+          done | paste -sd'|'
+        env: *fx
+  - name: family-allow-deny-remove-list
+    dependsOn: [{step: operations and bus, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["operations and bus"].outputs.stdout.trim().matches("^firewall.allow succeeded orders=1 allow/8443 ensure=present receipts=1 applied changes=1\\|firewall.deny succeeded orders=1 deny/9000 ensure=present receipts=1 applied changes=2\\|firewall.remove succeeded orders=1 allow/8443 ensure=absent receipts=1 applied changes=1$")
+      message: family-allow-deny-remove-list failed
+      severity: high
+
+- name: fixture-down
+  dependsOn:
+  - {job: fixture-up, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: family, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  steps:
+  - name: down
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-fam-down-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: timeout 60 "$FX" down "$FIXTURE"
+        env: {FX: '${{ inputs.fx }}', FIXTURE: '${{ inputs.fixture }}'}
+  - name: nothing of the fixture is left
+    dependsOn: [{step: down, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps.down.outputs.stdout.trim() == "down " + inputs.fixture + " left=0"', message: processes of the fixture are left, severity: high}
+  - name: host firewall after
+    dependsOn: [{step: down, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-fam-host-after-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          set -e
+          v4=$(sudo -n iptables-save); v6=$(sudo -n ip6tables-save)
+          tables=$(printf '%s\n%s\n' "$v4" "$v6" | grep -v '^#' | sed -E 's/\[[0-9]+:[0-9]+\]//' | sha256sum | cut -c1-16)
+          f() { if sudo -n test -e "$1"; then sudo -n find "$1" -type f -exec sha256sum {} + | sort | sha256sum | cut -c1-16; else echo absent; fi; }
+          printf 'tables=%s etc_ufw=%s usr_sbin_ufw=%s' "$tables" "$(f /etc/ufw)" "$(f /usr/sbin/ufw)"
+  - name: the host firewall is unchanged
+    dependsOn: [{step: host firewall after, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps["host firewall after"].outputs.stdout.trim() == steps["host firewall before"].outputs.stdout.trim()', message: the host's firewall tables or ufw files changed while the fixture existed, severity: high}

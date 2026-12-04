@@ -1,5 +1,5 @@
 //! The incus family of the executor (ADR 0271 N3; docs/reference/executor.md#primitives): primitives on one Incus resource,
-//! through the Incus REST API over its unix socket. No primitive here runs the `incus` command.
+//! through the Incus REST API over its unix socket. Remote push uses the Incus client's migration protocol.
 //!
 //! - [`instance_ensure`] (`incus.instance.ensure`): one Incus instance, copied from a snapshot, running, stopped or absent;
 //!   with `unshift`, a copy's root shifted back by its source's id map before its first start.
@@ -18,7 +18,9 @@
 //! - [`project_ensure`] (`incus.project.ensure`): selected configuration of one project, or its absence.
 //! - [`project_read`] (`incus.project.read`): one project's description, configuration and users, or its absence, read only.
 //! - [`snapshot_ensure`] (`incus.snapshot.ensure`): one snapshot of one instance, or its absence.
+//! - [`snapshot_rename`] (`incus.snapshot.rename`): rename one instance snapshot.
 //! - [`volume_snapshot_ensure`] (`incus.volume.snapshot.ensure`): one snapshot of one custom storage volume, or its absence.
+//! - [`volume_snapshot_rename`] (`incus.volume.snapshot.rename`): rename one custom volume snapshot.
 //! - [`volume_read`] (`incus.volume.read`): the state, description, configuration, users and snapshots of one storage volume,
 //!   read only.
 //!
@@ -32,16 +34,20 @@ mod api;
 mod config;
 mod device;
 mod exec;
+mod image;
 #[cfg(test)]
 mod exec_tests;
 #[cfg(test)]
 mod fake;
 mod instance;
+mod launch;
+mod listener;
 mod list;
 mod network;
 mod pool;
 mod profile;
 mod project;
+mod push;
 mod read;
 mod shift;
 mod snapshot;
@@ -69,19 +75,23 @@ pub use acl::acl_ensure;
 pub use acl_read::{acl_read, AclRead, AclRule};
 pub use api::NodeSystem;
 pub use config::config_ensure;
-pub use device::device_ensure;
+pub use device::{device_bind_guarded, device_ensure};
 pub use exec::{plain_path, Executed, Inner};
+pub use image::{image_read, Image};
 pub use instance::instance_ensure;
+pub use launch::instance_launch;
+pub use listener::{listener_read, Listener};
 pub use list::{volume_list, Volume, VolumeList};
 pub use network::network_ensure;
 pub use pool::{pool_read, PoolRead};
 pub use profile::{profile_ensure, profile_read, ProfileRead};
 pub use project::{project_ensure, project_read, ProjectRead};
+pub use push::{instance_push, remote_read, volume_push, RemoteIdentity};
 pub use read::{instance_read, Devices, Disk, Expanded, InstanceRead, Origin, Snapshot};
-pub use snapshot::snapshot_ensure;
+pub use snapshot::{snapshot_ensure, snapshot_rename};
 pub use volume::volume_ensure;
 pub use volume_read::{volume_read, VolumeRead};
-pub use volume_snapshot::volume_snapshot_ensure;
+pub use volume_snapshot::{volume_snapshot_ensure, volume_snapshot_rename};
 
 /// Why a primitive failed: a stable code, and a detail for the executor's log only.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,7 +204,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // The incus writes are receipt-fenced: an expiry before the target lock settles nothing, and the answer goes back only
         // after its `done` record.
         (9, "incus.acl.ensure", &["incus.acl.ensure_fenced"]),
-        (9, "incus.device.ensure", &["incus.device.ensure_fenced"]),
+        (9, "incus.device.ensure", &["incus.device.ensure_fenced", "incus.device.grow_only"]),
         (9, "incus.volume.ensure", &["incus.volume.ensure_fenced"]),
         // `incus.instance.read` takes `expanded: true`: the type, `ephemeral` and the expanded disk devices.
         (9, "incus.instance.read", &["incus.instance.read_expanded"]),
@@ -211,9 +221,11 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // before its start, on a btrfs pool.
         (9, "incus.instance.ensure", &["incus.instance.unshift"]),
         // `incus.instance.ensure` takes `config` with `source`: keys set in the copy's create, converged on an existing copy.
-        (9, "incus.instance.ensure", &["incus.instance.ensure_config"]),
+        (9, "incus.instance.ensure", &["incus.instance.ensure_config", "incus.instance.inherit_snapshot_settings"]),
         // `incus.instance.read` takes `devices: true`: the expanded configuration and every expanded device.
-        (9, "incus.instance.read", &["incus.instance.read_devices"]),
+        (9, "incus.instance.read", &["incus.instance.read_devices", "incus.instance.read_ipv4"]),
+        (9, "incus.instance.read", &["incus.instance.read_last_used_at"]),
+        (9, "incus.snapshot.ensure", &["incus.snapshot.ensure_created_at"]),
         // `incus.volume.ensure` takes `take_from` on `present`: a missing volume is first renamed from that one of the same source.
         (9, "incus.volume.ensure", &["incus.volume.ensure_take"]),
         // `incus.acl.ensure` takes `etag` on `present`: the `PUT`'s `If-Match`. A delete takes none.

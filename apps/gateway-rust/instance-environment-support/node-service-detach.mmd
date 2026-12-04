@@ -1,0 +1,77 @@
+sequenceDiagram
+  %% Phase 1 audit at f9f06d2cb1; approval scope is in the adjacent review.
+  %% status: reviewed
+  %% command: instance:node-service:detach · local container path
+  %% kind: instance.node_service_detach
+  autonumber
+  %% lane CALL icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=ingress tone=blue
+  %% lane R icon=gateway pill=worker tone=purple
+  %% lane B icon=workflow pill=async tone=green
+  %% lane N icon=server pill=executor tone=amber
+  participant CALL as CLI / MCP<br/>HTTP clients
+  participant GW as Gateway<br/>Laravel API
+  participant R as Rust Gateway<br/>admission · worker
+  participant B as NATS<br/>orders · receipts
+  participant N as Instance Node<br/>executor · guest
+  CALL->>GW: Detach one Node service
+  %%> DELETE /api/v1/instances/{instance}/node-service-targets/{target}. PHP keeps authentication, authorization and request ID handling.
+  GW->>R: Admit scoped withdrawal
+  %%> Replay the key if already admitted. Lock the Instance environment and target. Resolve the attachment and the complete retained endpoint set on the running guest. Capture the local port and exact owned unit names.
+  R-->>GW: Committed Operation
+  %%> Record durable ownership and local withdrawal intent before dispatch. The host-checkout record-only path has no Node sends.
+  GW-->>CALL: HTTP 202<br/>Operation ID
+  %%> Use the same public response and follow the same Operation.
+  par Runtime and unit guards
+    R->>B: Observe guest resources<br/>one read per resource
+    %%> Read the pinned Incus guest and both target unit resources. Inspect all retained unit resources needed for the plan. Refuse foreign definitions, links and drop-ins before removing anything.
+    N-->>R: Guest observations
+    %%> Confirm the selected attachment can be withdrawn without removing a port retained by another attachment.
+  and ACL ownership
+    R->>B: Observe ACL revision<br/>incus.acl.read
+    %%> Read the current ACL's owned Node-service entries and retained entries independently of the unit reads. Read the ETag and retain unrelated rules when building the replacement.
+    N-->>R: ACL observations
+    %%> Build the retained local endpoint list. Do not remove foreign entries or shared endpoints.
+  end
+  R->>B: Withdraw owned egress<br/>incus.acl.ensure_etag
+  %%> Submit the complete ACL with foreign and retained rules preserved and require the observed ETag. A remote attachment additionally needs bridge and UFW ownership handling, outside this local path.
+  N-->>R: Network receipt
+  %%> Match the scoped after-state before activating unit removal.
+  R->>R: Record pending unit work
+  %%> Persist the remaining activation names and selected removals before any guest write. Keep earlier pending removals and retain activation names only for units still desired. Clear the obligation after successful convergence and readiness. This row adds no executor order.
+  R->>B: Disable and stop units<br/>socket then service
+  %%> When the selected pair exists and no retained attachment owns its port, disable and stop its socket, then stop its service. Guest strict systemd ensure accepts both suffixes. Require full ownership observations separately.
+  N-->>R: Unit receipts
+  %%> Require proof that the selected socket and service stopped before deleting their files.
+  R->>B: Remove unit files<br/>one order per file
+  %%> Block this mutation until the guest writer can compare the current resource with its inspected revision and remove only that file. Pinned file.ensure with at does not admit from_sha256.
+  N-->>R: Guarded deletion receipts
+  %%> Confirm success for every required deletion before reloading. The selected files cannot be removed by an unguarded path order.
+  opt Retained unit files differ
+    R->>B: Repair retained files<br/>one order per change
+    %%> Converge only changed owned definitions with stock owner and mode. The same guest revision-guarded file contract is open. Capture success before reload.
+    N-->>R: Retained file receipts
+    %%> Require a successful receipt for each repaired file, while keeping pending activation names durable.
+  end
+  opt Pending work, removal or failed unit
+    R->>B: Reload guest manager<br/>blocked at spike pin
+    %%> Reload only after successful required file mutations. Removal, previously pending removal, pending activation or an observed failed unit can require a reload. The standalone guest manager contract remains open.
+    R->>B: Reset and try-restart<br/>only affected units
+    %%> Reset failed units in the admitted set, then try-restart retained pending services. Preserve stopped services. The guest running-only restart contract remains open.
+  end
+  opt Retained socket drift
+    R->>B: Enable retained sockets<br/>enable --now if unready
+    %%> Use the stock readiness predicate to select only drifted retained sockets. Preserve ready units. A visual row can cover several actual unit orders.
+  end
+  R->>B: Read retained sockets<br/>withdraw probe=false
+  %%> Read each retained socket's effective readiness after any repair. Stock withdrawal skips active proxy traffic probes and does not start a service just to test it.
+  N-->>R: Final guest observations
+  %%> Require retained readiness and the guarded deletion receipts. The future Swamp proof independently checks selected-port absence and still-working sibling traffic.
+  R->>R: Remove attachment row
+  %%> Project detached and delete only the selected attachment under the terminal transaction. A refused or incomplete host operation retains the record.
+  Note over R: Settle failure or timeout
+  %%> Honor the captured stock deadline and cancellation policy. Stop scheduling dependent work after failure or cancellation. Reconcile already dispatched work before releasing conflicting-write holds. Preserve the phase-specific result and cleanup obligations.
+  CALL->>GW: Read Operation
+  %%> Fetch the terminal result with the original caller's access.
+  GW-->>CALL: Succeeded<br/>detached target
+  %%> Return the existing attachment result and remaining port summary.

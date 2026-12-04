@@ -1,0 +1,38 @@
+sequenceDiagram
+  %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
+  %% Phase 1 stock review at 3c2770a9d8422540e6dfd48c8af2491ee4e4cd96.
+  %% status: draft
+  %% command: task:turn
+  %% kind: tasks.copy_turn
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=executes tone=purple
+  %% lane N icon=server pill=target tone=amber
+  %% lane T3 icon=server pill=target tone=amber
+  participant CLI as Caller<br/>HTTP / MCP
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>Durable worker
+  participant N as Target Node<br/>Signed executor
+  participant T3 as T3 server<br/>Scoped API
+  CLI->>GW: task:turn TASK
+  %%> Command:
+  %%> - POST /api/v1/tasks/{task}/turn with admitted role and thread inputs.
+  Note over GW: Pin the turn scope
+  %%> Requirements:
+  %%> - Require current subtask and owned ready copy, serialize group work, pin role, model, provider instance and effort. Retain the protected review checkout rules. Provider or base-model changes select a new thread. Effort-only changes can reconfigure the same thread. #4488 takes the resolved Node capacity lock.
+  GW-->>CLI: 202 · Operation
+  %%> Returns:
+  %%> - The request admits a turn Operation. It can later report an unsettled provider run that still holds the group.
+  EN->>N: Bind the copy and UID
+  %%> How:
+  %%> - Read the exact guest identity and model authority. First candidate selects one implementer continuation with no existing outstanding turn or pending runtime requests.
+  EN->>T3: Continue the bound thread
+  %%> How:
+  %%> - Use typed guest-local T3 RPC for the exact thread and request identity. Resume only the admitted provider instance. Persist the submit claim and bounded transcript references.
+  T3-->>EN: Settle exact provider run
+  %%> Retry:
+  %%> - Read the same run while it is outstanding. Timeout, interruption or questions may retain the unsettled marker. No second send on ambiguous acceptance.
+  Note over GW: Project turn and hold
+  %%> Result:
+  %%> - Validate redacted usage and transcript, preserve prior or unsettled turn ordering, and release the group only with evidence. Later provider events cannot certify another turn.

@@ -1,0 +1,108 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd -- "$(dirname -- "$0")"
+guest() { sudo -n incus exec nested-gateway -- "$@"; }
+private() {
+    guest runuser -u orbit -- env HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key \
+        SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 "$@"
+}
+for utilization in "$(df --output=pcent / | tail -1)" "$(guest df --output=pcent / | tail -1)"; do
+    (( ${utilization%%%} < 75 ))
+done
+base=$(private mktemp -d /home/orbit/inventory-ssh.XXXXXXXX)
+fixture="$base/ssh"
+cleanup() {
+    local rc=$?
+    trap - EXIT
+    guest rm -rf -- "$base"
+    guest test ! -e "$base"
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+private mkdir -m 700 "$fixture"
+source=$(git rev-parse "${STOCK_REF:-origin/main}^{commit}")
+git show "$source:swamp/extensions/behaviors/operations/node-base-inventory/collect.py" |
+    private tee "$fixture/collector.py" >/dev/null
+collector_sha=$(git show "$source:swamp/extensions/behaviors/operations/node-base-inventory/collect.py" | sha256sum | cut -d' ' -f1)
+candidate=${RUST_TEST_BINARY:-}
+if [[ -n $candidate ]]; then
+    test -x "$candidate"
+    private install -m 0500 /dev/null "$fixture/rust-tests"
+    guest sh -c 'cat > "$1"' _ "$fixture/rust-tests" <"$candidate"
+fi
+start=$(date +%s)
+private tee "$base/ssh-fixture" <ssh-fixture >/dev/null
+if [[ ${LIVE_SWAMP:-0} == 1 ]]; then
+    test -n "$candidate"
+    private tee "$base/transport-proof.yaml" <transport-proof.yaml >/dev/null
+    run=$(private bash -s -- "$base" "$collector_sha" <<'SWAMP'
+set -euo pipefail
+umask 077
+cd "$1"
+stage=initialize
+trap 'rc=$?; if (( rc )); then printf "Wave 3 Swamp failed during %s (exit %s)\n" "$stage" "$rc" >&2; fi' EXIT
+swamp repo init repo --tool none --no-vault --json >init.log 2>&1
+stage=validate
+cp transport-proof.yaml repo/workflows/workflow-node-wave3.yaml
+swamp workflow validate node-wave3-paired-ssh --repo-dir repo --json >validate.log 2>&1
+stage=run
+swamp workflow run node-wave3-paired-ssh --repo-dir repo --input "base=$PWD" --input "source_sha=$2" \
+    --timeout 120s --json >run.json 2>run.log
+stage=verify
+test ! -e ssh
+python3 - <<'PYTHON'
+import json
+import re
+from pathlib import Path
+
+run = json.loads(Path("run.json").read_text())
+run_id = run.get("runId") or run.get("id")
+assert re.fullmatch(r"[a-f0-9-]{36}", run_id or "")
+assert run["status"] == "succeeded"
+for job_name, step_name in (("paired-ssh", "transport parity"), ("cleanup", "zero leftovers")):
+    job = next(item for item in run["jobs"] if item["name"] == job_name)
+    step = next(item for item in job["steps"] if item["name"] == step_name)
+    assert job["status"] == step["status"] == "succeeded"
+print(run_id)
+PYTHON
+SWAMP
+    )
+else
+    summary=$(guest timeout --kill-after=5 110 unshare --net --pid --mount --fork --kill-child --mount-proc \
+        /bin/bash "$base/ssh-fixture" "$fixture" "$collector_sha")
+    test "$summary" = 'bounded pinned collector'
+    run=
+fi
+guest rm -rf -- "$base"
+guest test ! -e "$base"
+python3 - "$source" "$collector_sha" "$(( $(date +%s) - start ))" "${candidate:+rust}" "$run" <<'PYTHON'
+import json
+import sys
+
+candidate = bool(sys.argv[4])
+run_id = sys.argv[5]
+print(json.dumps({
+    "case_id": "node-wave3-paired-ssh-fixture" if candidate else "base-inventory-services-ssh-preflight",
+    **({
+        "rust_collector_executions": 1,
+        "normalized_collector_results_equal": True,
+        "ssh_read_sequence_verified": True,
+        "enrollment_peer": "synthetic Darwin responses on Linux loopback",
+        "operation_parity": False,
+    } if candidate else {}),
+    **({"swamp_run_id": run_id, "job": "paired-ssh", "assert_step": "transport parity",
+        "cleanup_assert_step": "zero leftovers"} if run_id else {}),
+    "source": sys.argv[1],
+    "collector_sha256": sys.argv[2],
+    "elapsed_seconds": int(sys.argv[3]),
+    "host_key_mismatch_rejected": True,
+    "stock_collector_executions": 1,
+    "private_secret_match": True,
+    "private_material_absent_from_stdout": True,
+    "fixture_secret_unchanged": True,
+    "fixture_leftovers": 0,
+}, indent=2, sort_keys=True))
+PYTHON

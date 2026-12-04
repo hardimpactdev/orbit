@@ -1,0 +1,68 @@
+sequenceDiagram
+  %% Optimized R2. Stock e41b21770bcdcebab1299b8476b61246484a48c5, matched PHP 12e31ef8ce39ace868fe9f44cd52f7fceba54c3a.
+  %% R1 stays at 1e686ee7a7d535fdac3fbd9e67094e3f6dddd6c8. See the review brief for source, execution and isolation pins.
+  %% status: approved
+  %% command: internal Node pin publication
+  %% kind: node.worker_known_hosts
+  autonumber
+  %% lane API icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  participant API as Authorized API<br/>first pin request
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>bound worker
+  participant N as Swamp Node<br/>host executor
+  API->>GW: Record the first host pin<br/>POST · NODE · public key
+  %%> Input:
+  %%> - POST /api/v1/nodes/{node}/ssh-host-key takes the observed WireGuard host, ssh-ed25519 type and public value. PHP authenticates the active peer and requires its directed target grant.
+  Note over GW: Validate and lock Node<br/>approved address and key
+  %%> Requirements:
+  %%> - Match the stored WireGuard address and validate a complete Ed25519 host key. Compute the fingerprint from its bytes. An identical stored pin returns the Node without saving or calling the publisher. A different or incomplete stored pin is refused.
+  Note over GW: Qualify the worker<br/>before pin side effects
+  %%> Requirements:
+  %%> - Preselect the candidate for a sole stable active Linux Swamp role on the disposable worker. Bind the real systemd User, primary group and passwd home. All eligible worker slots must resolve to the same UID, GID and /home/USER/.ssh/known_hosts. The managed parent and plain file already exist.
+  %%> - Require a fresh compatible host executor report for that same Node, the matched worker and database, and settled prior publication and enrollment work. Only this fixture's first-pin caller can initiate a writer during the comparison. Hold other Swamp workload and interactive SSH away from the target file.
+  %%> - Stock Linux Node Add can update /home/orbit/.ssh/known_hosts locally on the controller. An overlapping baseline or role movement keeps this plan ineligible. A stock writer can bypass a Rust file hold.
+  Note over GW: Bind pin and publication<br/>same PHP transaction
+  %%> How:
+  %%> - Save the approved first pin. Its synchronous Node updated callback captures the complete snapshot with the new row visible, then writes a fresh node-pins Operation, frozen bytes and digest, Rust owner, two steps and the worker-file hold through the same PHP connection.
+  %%> - Persist a pending engine start with the bind. A rollback leaves neither pin nor publication, and nobody stages a blob or dispatches work before commit.
+  GW-->>API: 200 OK<br/>updated Node
+  %%> Result:
+  %%> - Preserve the ordinary Node envelope and request ID. The publication has its own identity and terminal result. Start delivery may overlap the response after commit.
+  GW->>EN: Deliver committed start<br/>ENGINE · bound Operation
+  %%> How:
+  %%> - PHP publishes after commit. Its durable subscriber routes the event by saved owner, and reconciliation can recover a lost publication using the same Operation. No stock Swamp start is recorded for this bind.
+  Note over EN: Use the admitted bytes<br/>one worker file
+  %%> Why:
+  %%> - Use this Operation's immutable complete snapshot, including its original address ordering, newline and hash. An old accepted snapshot keeps its own digest and outcome. Never replace its content with a later pin query.
+  %%> - The worker-file hold spans the write and independent check. Prior stock writers have settled, no new stock or enrollment writer can be initiated by the isolated driver, and the bound writer owns both steps until settled.
+  EN->>N: Write known hosts<br/>ORDERS · file.ensure
+  %%> On the Node:
+  %%> - Stage only the exact public pin bytes in the target-scoped CONTENT bucket. Use orbit_nats::machine and orbit_nats::subjects to sign and address one host file.ensure with the admitted absolute path, worker user and group, 0600 and content blob digest. The executor checks the digest and uses the existing parent.
+  N-->>GW: Return mutation receipt<br/>RECEIPTS · applied
+  %%> Result:
+  %%> - Accept a correlated applied result for the bound step, including an unchanged file. PHP delivers it to the saved owner before acknowledging. The executor journal and stable step ID keep a redelivery from writing a different snapshot.
+  EN->>N: Verify the worker file<br/>ORDERS · file.read
+  %%> Why:
+  %%> - After accepting the write receipt, make a distinct signed host metadata read of the same path. Require a present plain file, matching SHA-256, admitted numeric UID/GID and mode 0600.
+  N-->>GW: Return metadata receipt<br/>RECEIPTS · output
+  %%> Result:
+  %%> - PHP delivers the correlated read outcome to Rust. Success uses two distinct signed orders and two result receipts. The metadata read is fresh and has no content range or separate durable file-read journal.
+  alt Exact receipt verified
+    Note over EN: Project and release<br/>known_hosts_ready · digest
+    %%> Result:
+    %%> - Record known_hosts_ready=true and this snapshot's digest, then release the file hold with terminal commit.
+  else Failure or uncertain work
+    Note over EN: Settle the original owner<br/>safe terminal result
+    %%> Result:
+    %%> - A proved write failure stops before the read. A failed or mismatched read supplies no readiness result. Retain the accepted Node pin and any file effect. A request cancelled before publication starts no write.
+    %%> - A possibly published write stays held through correlated receipt or authoritative engine and executor settlement. Recover by bound owner and step identity. A timeout alone cannot release possible work or authorize a Swamp retry.
+  end
+  API->>GW: operation:show ID
+  %%> Input:
+  %%> - The ordinary authorized Operation read exposes the automatic publication's safe result. The first-pin response still carries Node data.
+  GW-->>API: Status and safe result
+  %%> Result:
+  %%> - Compare one native PHP publication step against the two signed candidate steps on equivalent already-provisioned disposable workers. The candidate runs zero product Swamp phases in the qualified fixture. The review brief pins the single planned pair.

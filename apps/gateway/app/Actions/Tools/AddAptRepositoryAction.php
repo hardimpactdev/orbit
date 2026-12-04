@@ -10,10 +10,12 @@ use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tools\AptRepositories;
 use App\Domain\Tools\AptRepositoryOutcomes;
 use App\Domain\Tools\AptRepositoryStatus;
+use App\Domain\Tools\RustAptRepositoryAdmission;
 use App\Domain\Tools\ToolConvergeIntent;
 use App\Domain\Tools\ToolManagerName;
 use App\Domain\Tools\ToolPolicy;
 use App\Http\Requests\Tools\AptRepositoryRules;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
 use App\Models\AptRepository;
 use App\Models\Node;
@@ -59,6 +61,7 @@ final readonly class AddAptRepositoryAction
             }
             $previous = $record === null ? null : ['status' => $record->status->value, 'error_code' => $record->error_code, 'operation_id' => $record->operation_id];
             $record ??= new AptRepository(['node_id' => $node->id, 'name' => $name]);
+            $plan = ($record->exists ? null : app(RustAptRepositoryAdmission::class)->plan($node, $definition, false));
             $record->fill(['definition' => $definition, 'status' => AptRepositoryStatus::Adding, 'error_code' => null])->save();
             // The preferences the run writes before the source: the repository's owned members keep their pin, every other package of its
             // origins stays at priority 1.
@@ -69,8 +72,12 @@ final readonly class AddAptRepositoryAction
 
             $operation = $this->start->execute('tool.apt_repository_add', 'node_tools', $node->id, $node->id,
                 ['manager' => ToolManagerName::Apt->value, 'repository_id' => $record->id, 'name' => $name, 'previous' => $previous, 'intent' => $intent],
-                'operator', $requestId, lockKey: ToolManagerName::Apt->scope()->operationLockKey($node->id));
+                'operator', $requestId, lockKey: ToolManagerName::Apt->scope()->operationLockKey($node->id), start: $plan === null);
             AptRepositoryOutcomes::claim([$record->id], $operation->id);
+
+            if ($plan !== null) {
+                app(RustReceiptPlan::class)->bind($operation, $plan);
+            }
 
             return $operation;
         });

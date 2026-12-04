@@ -1,0 +1,35 @@
+{
+  "scenario": "cli-converge-versioned-profile",
+  "revision": "b05e601bf13cd9235538429aabd809fac5df8399",
+  "verified_at": "2026-12-02T23:28:37Z",
+  "legs": [
+    {
+      "owner": "php",
+      "proof_run_id": "8fbb7168-4c90-4877-95bb-827957aeb3ef",
+      "operation_id": 1,
+      "product_run_id": "82598110-d9c2-4b19-a01a-c0f2590a3597",
+      "leftovers": 0,
+      "scenario": "cli-converge-versioned-profile",
+      "ordered_outcomes": [
+        "unchanged",
+        "converged"
+      ],
+      "versioned_binary_and_profile_verified": true,
+      "observer_invocations_unchanged": true
+    },
+    {
+      "owner": "rust",
+      "proof_run_id": "e7e0e7e7-5f2d-4c73-90ca-b2e5b4b06b34",
+      "operation_id": 1,
+      "product_run_id": "engine-1",
+      "leftovers": 0,
+      "scenario": "cli-converge-versioned-profile",
+      "ordered_outcomes": [
+        "unchanged",
+        "converged"
+      ],
+      "versioned_binary_and_profile_verified": true,
+      "observer_invocations_unchanged": true
+    }
+  ]
+}

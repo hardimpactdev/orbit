@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+trap 'printf "gateway runtime error line %s\n" "$LINENO" >&2' ERR
+umask 077
+base=$1
+owner=$(<"$base/owner")
+scenario=$(<"$base/scenario")
+workflow=$(<"$base/workflow")
+export HTTP_PROXY= HTTPS_PROXY= ALL_PROXY= http_proxy= https_proxy= all_proxy=
+cd "$base/repo"
+swamp serve --repo-dir "$base/repo" --port 9418 --host 127.0.0.1 --auth-mode token --admins user:nckrtl \
+    --club-api-key-file "$SWAMP_API_KEY_FILE" --trusted-hosts swamp.orbit --remote-only >"$base/serve.log" 2>&1 &
+timeout 25 bash -c 'until curl -sf -o /dev/null http://127.0.0.1:9418/ready; do sleep .2; done'
+swamp worker connect ws://127.0.0.1:9418 --token-file="$base/enrollment.token" --server-token-file="$base/worker-access.token" \
+    --cache-dir="$base/worker-cache" --concurrency 1 --label role=swamp --label node=1 >"$base/worker.log" 2>&1 &
+for i in {1..20}; do
+    if swamp worker list --server ws://127.0.0.1:9418 --token-file "$base/serve-driver.token" --json >"$base/workers.json" 2>"$base/list.log" &&
+        python3 -c 'import json,sys; assert "swamp" in str(json.load(sys.stdin))' <"$base/workers.json"; then
+        touch "$base/enrolled"
+        break
+    fi
+    sleep 1
+done
+test -e "$base/enrolled"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=swamp.orbit \
+    -addext 'subjectAltName=DNS:swamp.orbit' -out "$base/cert.pem" -keyout "$base/tls.key" >"$base/tls.log" 2>&1
+artifact_url=https://artifact.orbit/orbit-agent
+artifact_file="$base/assets/orbit-agent"
+if [[ $scenario == conn_server_rollout ]]; then
+    artifact_url=$(<"$base/artifact-url")
+    artifact_file="$base/conn-server.tar.gz"
+    asset_path=${artifact_url#https://github.com}
+    mkdir -p "$base/assets$(dirname "$asset_path")"
+    ln -s "$artifact_file" "$base/assets$asset_path"
+fi
+artifact_host=${artifact_url#https://}
+artifact_host=${artifact_host%%/*}
+cat >"$base/Caddyfile" <<CADDY
+{
+    admin off
+    auto_https disable_redirects
+    persist_config off
+}
+https://swamp.orbit {
+    bind 127.0.0.1
+    tls $base/cert.pem $base/tls.key
+    reverse_proxy 127.0.0.1:9418
+}
+https://$artifact_host {
+    bind 192.0.2.1
+    tls $base/artifact.pem $base/artifact.key
+    root * $base/assets
+    file_server
+}
+CADDY
+XDG_DATA_HOME="$base/caddy-data" XDG_CONFIG_HOME="$base/caddy-config" caddy run --config "$base/Caddyfile" >"$base/caddy.log" 2>&1 &
+caddy_pid=$!
+curl_status=0
+for attempt in {1..20}; do
+    if curl --noproxy '*' -fsS --cacert "$base/artifact.pem" --max-time 10 \
+        --resolve "$artifact_host:443:192.0.2.1" \
+        "$artifact_url" -o "$base/artifact-check" 2>"$base/artifact-check.log"; then
+        curl_status=0
+        break
+    else
+        curl_status=$?
+    fi
+    if ! kill -0 "$caddy_pid" 2>/dev/null; then
+        caddy_status=0
+        wait "$caddy_pid" || caddy_status=$?
+        printf 'artifact readiness: Caddy exit %s\n' "$caddy_status" >&2
+        break
+    fi
+    sleep .25
+done
+if ! cmp -s "$base/artifact-check" "$artifact_file"; then
+    printf 'artifact readiness: curl exit %s\n' "$curl_status" >&2
+    exit 1
+fi
+rm "$base/artifact-check"
+cd "$base/source/apps/gateway"
+mkdir "$base/orbit/ssh"
+cp "$base/id" "$base/orbit/ssh/id_ed25519"
+cp "$base/id.pub" "$base/orbit/ssh/id_ed25519.pub"
+cp "$base/known_hosts" "$base/orbit/ssh/known_hosts"
+export ORBIT_HOME="$base/orbit" APP_ENV=local APP_DEBUG=false DB_CONNECTION=sqlite DB_DATABASE="$base/gateway.sqlite"
+export ORBIT_GATEWAY_CHECKOUT="$PWD"
+export QUEUE_CONNECTION=gateway ORBIT_GATEWAY_QUEUE_DRIVER=database BROADCAST_CONNECTION=null CACHE_STORE=file SESSION_DRIVER=array LOG_CHANNEL=single
+export ORBIT_SWAMP_ADDRESS=127.0.0.1 ORBIT_SWAMP_CA_PATH="$base/cert.pem"
+export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat "$base/id.pub")"
+export ORBIT_SWAMP_RUN_TOKEN ORBIT_SWAMP_READ_TOKEN APP_KEY
+ORBIT_SWAMP_RUN_TOKEN=$(cat "$base/user-run.token")
+ORBIT_SWAMP_READ_TOKEN=$(cat "$base/user-read.token")
+APP_KEY="base64:$(php -r 'echo base64_encode(random_bytes(32));')"
+export APP_VERSION="$(cat "$base/revision")" ORBIT_AGENT_DELIVERY="$base/delivery.json"
+export ORBIT_CLI_RELEASE_STATIC_MANIFEST="$base/cli.json"
+touch "$DB_DATABASE"
+php artisan migrate --force --no-interaction >"$base/migrate.log" 2>&1
+php "$base/seed.php" seed "$base" >"$base/seed.log" 2>&1
+export ORBIT_NATS_PORT=14222 ORBIT_NATS_SEED="$(cat "$base/keys/account")"
+export SPIKE_NATS_URL=nats://192.0.2.1:14222 SPIKE_NATS_SEED_FILE="$base/keys/user"
+export ORBIT_EXECUTOR_SIGNING_KEY="$(cat "$base/signing.key")"
+export ORBIT_EXECUTOR_PUBLIC_KEYS="$(cat "$base/keys/gateway.pub")"
+php "$base/seed.php" bus "$base" >"$base/bus-configuration.log" 2>&1
+"$base/nats" -DV -c "$base/nats.conf" >"$base/nats.log" 2>&1 &
+timeout 10 bash -c 'until (exec 3<>/dev/tcp/192.0.2.1/14222) 2>/dev/null; do sleep .1; done'
+if [[ $owner == rust ]]; then
+    export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock"
+    case "$scenario" in
+        rollout) export ORBIT_RUST_RECEIPT_PLANS=fleet.rollout ORBIT_RUST_OBSERVER_ROLLOUT_NODES=2,3 ;;
+        cli_converge) export ORBIT_RUST_RECEIPT_PLANS=fleet.cli_converge ORBIT_RUST_FLEET_CLI_NODES=2,3 ;;
+        conn_server_rollout)
+            export ORBIT_RUST_RECEIPT_PLANS=fleet.conn_server_rollout
+            export ORBIT_RUST_CONN_SERVER_ROLLOUT_NODES="$(cat "$base/node-id")"
+            ;;
+        *) exit 2 ;;
+    esac
+    "$base/worker" engine:worker >"$base/rust.log" 2>&1 &
+    timeout 10 bash -c 'until [[ -S $ORBIT_RUST_ENGINE_SOCKET ]]; do sleep .1; done'
+fi
+php artisan orbit:engine-consume >"$base/consumer.log" 2>&1 &
+export CONSUMER_LOG="$base/consumer.log"
+timeout 20 bash -c 'until grep -q "consuming receipts" "$CONSUMER_LOG"; do sleep .1; done'
+touch "$base/bus-ready"
+php "$base/seed.php" ready "$base" >"$base/bus-ready.log" 2>&1
+php -S 192.0.2.1:18431 -t public public/index.php >"$base/http.log" 2>&1 &
+php artisan queue:work gateway --queue=operation-starts,operations --sleep=1 >"$base/queue.log" 2>&1 &
+timeout 15 bash -c 'until curl -sf -o /dev/null http://192.0.2.1:18431/up; do sleep .2; done'
+for key in HOME ORBIT_HOME APP_ENV APP_DEBUG APP_KEY DB_CONNECTION DB_DATABASE ORBIT_GATEWAY_CHECKOUT \
+    QUEUE_CONNECTION ORBIT_GATEWAY_QUEUE_DRIVER BROADCAST_CONNECTION CACHE_STORE SESSION_DRIVER LOG_CHANNEL \
+    ORBIT_SWAMP_ADDRESS ORBIT_SWAMP_CA_PATH ORBIT_SWAMP_SSH_PUBLIC_KEY ORBIT_SWAMP_RUN_TOKEN ORBIT_SWAMP_READ_TOKEN \
+    ORBIT_NATS_PORT ORBIT_NATS_SEED ORBIT_EXECUTOR_SIGNING_KEY ORBIT_EXECUTOR_PUBLIC_KEYS \
+    APP_VERSION ORBIT_AGENT_DELIVERY ORBIT_CLI_RELEASE_STATIC_MANIFEST; do
+    printf 'export %s=%q\n' "$key" "${!key}"
+done >"$base/driver.env"
+touch "$base/ready"
+cd "$base/driver-repo"
+args=(--input "fixture=${base##*/}")
+if [[ $scenario == rollout ]]; then args+=(--input "driver=$base/driver"); fi
+proof_timeout=7m
+if [[ $scenario == conn_server_rollout ]]; then proof_timeout=9m; fi
+if ! swamp workflow run "$workflow" "${args[@]}" --skip-reports --timeout "$proof_timeout" --json >"$base/proof.json" 2>"$base/proof.log"; then
+    if [[ $owner == stock-php && -s $base/operation-audit.json ]]; then
+        product=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("run_id") or "")' "$base/operation-audit.json")
+        if [[ $product =~ ^[0-9a-f-]{36}$ ]]; then
+            swamp workflow history get "$product" --server ws://127.0.0.1:9418 \
+                --token-file "$base/serve-driver.token" --json >"$base/product-history.json" 2>/dev/null || true
+            if [[ $scenario == cli_converge ]]; then
+                for child in fleet-release-node node-cli-install; do
+                    swamp workflow history get "$child" --server ws://127.0.0.1:9418 \
+                        --token-file "$base/serve-driver.token" --json >"$base/$child-history.json" 2>/dev/null || true
+                done
+            fi
+        fi
+    fi
+    exit 1
+fi
+python3 - "$base" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+base = Path(sys.argv[1])
+proof = json.loads((base / "proof.json").read_text())
+assert proof["status"] == "succeeded"
+scenario = (base / "scenario").read_text().strip()
+if scenario == "conn_server_rollout":
+    assert not (base / "owns-service").exists()
+    summary = {
+        "owner": (base / "owner").read_text().strip(),
+        "scenario": "conn-linux-explicit-dry-run",
+        "proof_run_id": proof.get("runId") or proof["id"],
+        "operation_id": int((base / "operation").read_text()),
+        "version": (base / "version").read_text().strip(),
+        "checked_and_observed_version_matches": True,
+        "current_and_invocation_unchanged": True,
+        "service_leftovers": 0,
+    }
+    print(json.dumps(summary))
+    sys.exit(0)
+audit = json.loads((base / "operation-audit.json").read_text())
+summary = {"owner": audit["owner"], "proof_run_id": proof.get("runId") or proof["id"],
+           "operation_id": audit["id"], "product_run_id": audit["run_id"], "leftovers": 0}
+if scenario == "cli_converge":
+    summary.update(scenario="cli-converge-versioned-profile", ordered_outcomes=["unchanged", "converged"],
+                   versioned_binary_and_profile_verified=True, observer_invocations_unchanged=True)
+else:
+    summary.update(ordered_outcomes=["converged", "unchanged"], restart_counts=[1, 0],
+                   cli_profile_converge_unchanged=True)
+print(json.dumps(summary))
+PYTHON

@@ -13,6 +13,7 @@ use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationBudgetTable;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
@@ -281,17 +282,25 @@ final readonly class ProofSeeds
             return DB::transaction(function () use ($source, $input, $trigger): ?Operation {
                 Instance::query()->whereKey($source->instance_id)->lockForUpdate()->firstOrFail();
                 $current = $this->source();
+                $ready = $current === null ? [] : $this->ready($current, holding: false);
                 if ($current === null || $current->instance_id !== $source->instance_id
                     || $current->seed_commit !== $input['commit'] || $current->seed_taken_at?->toIso8601String() !== $input['taken_at']
-                    || array_diff($input['targets'], array_map(static fn (Node $node): int => $node->id, $this->ready($current, holding: false))) !== []) {
+                    || array_diff($input['targets'], array_map(static fn (Node $node): int => $node->id, $ready)) !== []) {
                     return null;
                 }
                 if (self::claimedByDeployment($source->instance_id)) {
                     throw new ResourceOperationException(self::Held, 'A deployment of the default holds its seed or waits for it.', 409);
                 }
 
-                return app(StartOperationAction::class)->execute(self::Kind, 'instance', $source->instance_id, $source->node_id, $input,
-                    $trigger, null, lockKey: self::holdKey($source->instance_id));
+                $bound = array_values(array_filter($ready, static fn (Node $node): bool => in_array($node->id, $input['targets'], true)));
+                $plan = app(RustSeedCopy::class)->plan($current, $bound, $input);
+                $operation = app(StartOperationAction::class)->execute(self::Kind, 'instance', $source->instance_id, $source->node_id, $input,
+                    $trigger, null, lockKey: self::holdKey($source->instance_id), start: $plan === null);
+                if ($plan !== null) {
+                    app(RustReceiptPlan::class)->bind($operation, $plan);
+                }
+
+                return $operation;
             });
         } catch (ResourceOperationException $refused) {
             Log::info('Proof seed copy not admitted.', ['trigger' => $trigger, 'code' => $refused->errorCode]);

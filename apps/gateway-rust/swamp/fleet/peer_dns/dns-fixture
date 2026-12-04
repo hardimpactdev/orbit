@@ -1,0 +1,126 @@
+# Sourced by the stock proof runtime. The peer owns its resolver bus and
+# its WireGuard keys, and gets distinct private and public DNS servers.
+peer() { nsenter --net="/proc/$peer_pid/ns/net" -- chroot "$guest" "$@"; }
+
+prepare_peer_dns() {
+    unshare --net sleep infinity &
+    peer_pid=$!
+    for _ in {1..50}; do
+        if [[ $(readlink "/proc/$peer_pid/ns/net") != "$(readlink /proc/self/ns/net)" ]]; then break; fi
+        sleep .1
+    done
+    [[ $(readlink "/proc/$peer_pid/ns/net") != "$(readlink /proc/self/ns/net)" ]]
+    printf 'net %s\n' "$(readlink "/proc/$peer_pid/ns/net")" >>"$base/namespace"
+    peer ip link set lo up
+    ip link add peer-uplink type veth peer name uplink netns "$peer_pid"
+    ip addr add 192.0.2.1/24 dev peer-uplink
+    ip link set peer-uplink up
+    peer ip addr add 192.0.2.2/24 dev uplink
+    peer ip link set uplink up
+
+    progress peer-dns-wireguard
+    wg genkey >"$state/keys/vpn-wg"
+    wg pubkey <"$state/keys/vpn-wg" >"$state/keys/vpn-wg.pub"
+    wg genkey >"$guest/run/peer-wg"
+    wg pubkey <"$guest/run/peer-wg" >"$state/data/peer-wg.pub"
+    chmod 644 "$state/data/peer-wg.pub"
+    ip link add proof-vpn type wireguard
+    ip addr add 10.44.0.1/24 dev proof-vpn
+    wg set proof-vpn private-key "$state/keys/vpn-wg" listen-port 51820 \
+        peer "$(cat "$state/data/peer-wg.pub")" allowed-ips 10.44.0.2/32 endpoint 192.0.2.2:51820
+    ip link set proof-vpn up
+    peer ip link add orbit type wireguard
+    peer ip addr add 10.44.0.2/24 dev orbit
+    peer wg set orbit private-key /run/peer-wg listen-port 51820 \
+        peer "$(cat "$state/keys/vpn-wg.pub")" allowed-ips 10.44.0.0/24 endpoint 192.0.2.1:51820
+    peer ip link set orbit up
+
+    mkdir -p "$guest/etc/wireguard" "$guest/run/dbus" "$guest/run/systemd/resolve" "$guest/run/lock"
+    chmod 0755 "$guest/run/dbus" "$guest/run/systemd" "$guest/run/systemd/resolve"
+    mkdir -p "$guest/etc/systemd/resolved.conf.d"
+    cat >"$guest/etc/systemd/resolved.conf.d/zz-proof.conf" <<'CONF'
+[Resolve]
+DNSStubListener=no
+DNSSEC=no
+DNSOverTLS=no
+LLMNR=no
+MulticastDNS=no
+CONF
+    cat >"$guest/etc/wireguard/orbit.conf" <<'CONF'
+[Interface]
+Address = 10.44.0.2/24
+PostUp = /usr/bin/true
+CONF
+    cat >"$state/expected-hook" <<'CONF'
+[Interface]
+PostUp = resolvectl dns %i 10.44.0.1; resolvectl domain %i \~orbit \~private.test
+Address = 10.44.0.2/24
+PostUp = /usr/bin/true
+CONF
+    printf 'orbit\n10.44.0.1\norbit\nprivate.test\n' >"$state/expected-marker"
+    launch private-dns dnsmasq --conf-file=/dev/null --pid-file= --keep-in-foreground --no-resolv --no-hosts --bind-interfaces \
+        --listen-address=10.44.0.1 --address=/gateway.orbit/10.44.0.1
+    launch public-dns dnsmasq --conf-file=/dev/null --pid-file= --keep-in-foreground --no-resolv --no-hosts --bind-interfaces \
+        --listen-address=192.0.2.1 --address=/example.com/192.0.2.45
+    for _ in {1..20}; do
+        if peer dig @10.44.0.1 gateway.orbit A +short +time=1 +tries=1 | grep -Fxq 10.44.0.1; then break; fi
+        sleep .25
+    done
+    if ! peer dig @10.44.0.1 gateway.orbit A +short +time=1 +tries=1 | grep -Fxq 10.44.0.1; then
+        progress "Offline private DNS readiness failed: $(cat "$state/private-dns.log")"
+        return 1
+    fi
+    progress peer-dns-services
+    launch peer-dbus peer dbus-daemon --system --nofork --nopidfile
+    for _ in {1..50}; do
+        if [[ -S $guest/run/dbus/system_bus_socket ]]; then break; fi
+        sleep .1
+    done
+    [[ -S $guest/run/dbus/system_bus_socket ]]
+    peer chown systemd-resolve:systemd-resolve /run/systemd/resolve
+    launch peer-resolved peer setpriv --reuid=systemd-resolve --regid=systemd-resolve --init-groups \
+        --inh-caps=+net_raw --ambient-caps=+net_raw /usr/lib/systemd/systemd-resolved
+    for _ in {1..100}; do
+        if peer resolvectl status >/dev/null 2>&1; then break; fi
+        sleep .1
+    done
+    progress peer-dns-stale-policy
+    peer resolvectl dns uplink 192.0.2.1
+    peer resolvectl domain uplink '~.'
+    peer resolvectl default-route uplink yes
+    peer resolvectl dns orbit 10.44.0.9
+    peer resolvectl domain orbit '~obsolete.test'
+    peer resolvectl default-route orbit no
+    [[ $(peer resolvectl dns orbit) == *': 10.44.0.9' ]]
+    [[ $(peer resolvectl domain orbit) == *': ~obsolete.test' ]]
+    ! grep -Fq 'PostUp = resolvectl dns %i ' "$guest/etc/wireguard/orbit.conf"
+    test ! -e "$guest/etc/wireguard/orbit.dns-link"
+    if ! peer_query example.com 192.0.2.45 uplink 2>"$state/peer-query.log"; then
+        progress "Offline public DNS readiness failed: $(cat "$state/peer-query.log")"
+        return 1
+    fi
+    peer resolvectl status uplink >"$state/uplink.before"
+}
+
+peer_query() {
+    local output
+    output=$(peer timeout 15 resolvectl query --cache=no --type=A "$1")
+    [[ $output == *"$2"* && $output == *"-- link: $3"* ]]
+}
+
+observe_peer_dns() {
+    cmp "$state/expected-hook" "$guest/etc/wireguard/orbit.conf"
+    cmp "$state/expected-marker" "$guest/etc/wireguard/orbit.dns-link"
+    [[ $(stat -c '%u %g %a' "$guest/etc/wireguard/orbit.dns-link") == '0 0 600' ]]
+    [[ $(peer resolvectl dns orbit) == *': 10.44.0.1' ]]
+    [[ $(peer resolvectl domain orbit) == *': ~orbit ~private.test' ]]
+    [[ $(peer resolvectl default-route orbit) == *': no' ]]
+    peer resolvectl status uplink | cmp "$state/uplink.before" -
+    peer_query gateway.orbit 10.44.0.1 orbit
+    peer_query example.com 192.0.2.45 uplink
+}
+
+peer_file_identity() {
+    stat -c '%i %u %g %a %s %y %z' "$guest/etc/wireguard"/orbit.{conf,dns-link}
+    sha256sum "$guest/etc/wireguard"/orbit.{conf,dns-link}
+}

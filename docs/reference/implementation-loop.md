@@ -8,7 +8,7 @@ covers:
   - "{tools/check_budget.py,tools/pest_runtime.py,bin/pest-plain,swamp/tests/_support/slice.ts}"
   - "{apps/*,packages/php-sdk}/rector.php"
   - tools/{phpstan/**,ci-runners/{setup.sh,javascript.py,user-manager.sh},agent_command.py}
-  - .github/{ci/**,workflows/*.yml,actions/{agent-cargo-cache,php}/action.yml}
+  - .github/{ci/**,workflows/*.yml,actions/{agent-cargo-cache,agent-linux-delivery,nextest,php,rust-gateway-cargo}/action.yml}
   - apps/gateway/{phpunit.xml,database/migrations/2026_12_04_000000_seed_schema_baseline_reference_rows.php,tests/Support/TestDatabaseEnvironment.php,tests/Support/TestDatabaseGuard.php}
 ---
 
@@ -44,11 +44,14 @@ Address every blocking finding and repeat affected checks before merging.
 | `docs` | Generated contracts (`bin/build-api`, web API types), `composer docs-build`, `composer docs-lint`, `bin/docs-impact --gate` and the CLI dev dependencies for the contract replay (PRs and `merge_group`), Docs Pest suite, `bin/check-executor-actions`, and `bin/check-flows` (3 min timeout) |
 | `web` | `bun run check`, `bun run test:unit`, `bun run test:browser`, and `bun run build` (PRs and `merge_group`) |
 | `agent` | `cargo check --locked --all-targets` and `cargo clippy --locked --workspace --all-targets -- -D warnings` run in parallel with `scripts/check-crates test --locked` for the agent and its composed extensions. Each job has a four-minute limit, and both gate `Required checks`. |
+| `agent-release` | The agent selector also starts a 30-minute job that runs `scripts/build-delivery` for `x86_64-unknown-linux-musl`. Both the agent and executor must compile for `Required checks` to pass. |
 | `swamp` | Swamp control checks, workflow validation, and Deno operation tests |
 | `proof-run` | Selected command proofs when `ORBIT_PROOF_ENABLED=true` |
 | `ci-policy` | Runner policy, workflow hygiene, and `checks.toml` checks |
 
-Pull requests and merge queue runs read the caches that `main` saved. `main` runs no tests, so three jobs there save those caches and gate nothing: `gateway-test-caches`, `web-test-caches`, and `agent-test-caches`. Both Rust jobs only restore the Cargo cache, which holds the registry, Git dependencies, and compiled dependencies in `apps/agent/target`. The warm job on `main` clears workspace build outputs before saving because fresh checkouts rebuild them. After a lockfile change the Rust jobs start from the newest entry built by the same compiler on the same operating system and architecture, and Cargo rebuilds what changed.
+Pull requests and merge queue runs restore caches saved on `main`. The `gateway-test-caches`, `web-test-caches`, `agent-test-caches` and `agent-release-cache` jobs warm those caches on pushes to `main` and gate no checks.
+
+The two Rust agent caches hold the registry, Git dependencies and compiled dependencies in `apps/agent/target`. The musl release build uses a separate key from lint and tests. Both warm jobs use the same pinned compiler as the checks and clear workspace outputs before saving. After a lockfile change, each build can restore its latest dependencies for the same compiler, OS and architecture.
 
 The agent jobs, the agent release builds and the development containers build with one Rust version, the pin of the shared runtime folder, which the cache action and the release workflow read with `bin/rust-pin rust` ([The Rust toolchain](/reference/development-containers#the-rust-toolchain)). The CI policy tests fail when a CI file selects another, and a change of the recipe, `bin/rust-pin` or its reader selects the agent jobs.
 
@@ -63,6 +66,12 @@ The Docs job removes `GITHUB_TOKEN`, `GH_TOKEN` and `COMPOSER_AUTH` before the i
 ### Full suites gate merges
 
 Pull requests run fast unit/static/control checks and selected proofs. The `merge_group` run adds the selected Swamp fixture shards. Every changed PHP project runs its full Pest suite in CI; Test Impact Analysis (`--tia`, `--locally`, `PEST_TIA`) is disabled.
+
+### Rust Gateway CI
+
+Changes under `apps/gateway-rust`, to its local crates, or to the shared database import script select the Rust Gateway checks. Pull requests and branch pushes run the Linux release rehearsal alongside formatting, Clippy and test compilation. The merge queue runs formatting, Clippy and the tests. Main delivery builds the versioned artifact before the Gateway release commit becomes eligible.
+
+The test job uploads one nextest archive. Each shard installs PHP, the Gateway Composer dependencies and the ACL tools so the archived tests can run the managed launcher and worker. Rust jobs have a 30-minute cap. CI and the task check run `cargo fmt --check` on the whole crate.
 
 ### Merge queue
 
@@ -82,7 +91,9 @@ Self-hosted runners live in the shared `self-hosted, hardimpact, orbit-shard` po
 
 ### Self-hosted fixture shards
 
-Selected Swamp shape fixtures run in `merge_group` and task-handoff pushes on the self-hosted shard pool (two workers per shard). Budget limits in `.github/ci/checks.toml` target a 5-minute PR wall time: `shard_seconds = 150`, `shard_deadline_seconds = 210`, `shard_ceiling_seconds = 240`, `unit_ceiling_seconds = 180`, `runner_shards = 21`, `pr_shards = 20`, `self_hosted_shards = 10`, `slowest_runner_factor = 1.15`. Run `bin/ci-units cuts` to inspect shard packing; jobs track elapsed time via `ORBIT_JOB_STARTED_AT`.
+The PR pre-check plans both classes of Swamp fixtures. The merge queue runs both matrices on the shared runner pool, with two workers per shard. Task-handoff pushes can run the ordinary shards. A unit can fill a 150-second lane on its own. Units sharing a lane have 130 seconds of declared time between them (`slowest_runner_factor = 1.15`). The unit ceiling is 180 seconds, the shard deadline is 210 seconds from the job's first step, and the job ceiling is 240 seconds. `bin/ci-units cuts` reports units the runner cut.
+
+Plans normally use up to 29 shards across both classes, with limits of 20 ordinary and 10 tool-dependent shards. Required units can use extra shards in either class, up to 60 shared jobs (`max_runner_shards` in `.github/ci/checks.toml`). Named capacity gaps use space in the normal limits and in shards required by the selection. The ten runner slots serve large plans over more waves. Required checks fails if any required unit still exceeds the plan's capacity.
 
 For a hosted fixture with a [known capacity gap](/decisions/0262-prove-changed-operations-on-the-pull-request), a resource rename can select just its `mandatory_cases`. The fixture and its shared inputs must differ only in references to the renamed path. If an independently declared `phase_inputs` path changes at the same time, its `mandatory_cases` also run. A change to test behavior, the registered case list, or any other input keeps the normal selection rule.
 

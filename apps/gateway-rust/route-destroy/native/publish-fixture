@@ -1,0 +1,67 @@
+#!/bin/bash
+# Called only via fx target, in the disposable systemd manager's mount, PID and network namespaces.
+set -euo pipefail
+D=$1
+[[ $D == /home/orbit/rd-ef6e/runs/rd-* && -S /run/systemd/private && -f $D/ready ]]
+units=/etc/orbit/worker-proof/units
+test -d "$units"
+mount --make-rprivate /
+mount -t tmpfs -o mode=1777 tmpfs /dev/shm
+mkdir -p /dev/shm/orbit/hibernation /data/caddy/orbit/hibernation /run/lock
+touch /dev/shm/orbit/hibernation/app-instance-1.awake
+chown -R caddy:caddy /data/caddy/orbit/hibernation
+install -m 0644 "$D/ca/root.pem" /usr/local/share/ca-certificates/orbit-managed-root-ca.crt
+install -m 0640 -o root -g caddy "$D/Caddyfile" /etc/caddy/Caddyfile
+mkdir -p /srv/rd-proof/{public,secondary}
+printf 'secondary-content' >/srv/rd-proof/secondary/marker.txt
+printf 'sibling-content' >/srv/rd-proof/public/marker.txt
+leaf() {
+    local scope=$1 domain=$2 dir=/etc/caddy/orbit-certificates/$1/current
+    mkdir -p "$dir"
+    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$domain" -keyout "$dir/key.pem" -out /run/leaf.csr 2>/dev/null
+    openssl x509 -req -in /run/leaf.csr -CA "$D/ca/root.pem" -CAkey "$D/keys/ca.key" -set_serial "$3" -days 1 -extfile <(echo "subjectAltName=DNS:$domain") -out "$dir/cert.pem" 2>/dev/null
+    chown -R root:caddy "/etc/caddy/orbit-certificates/$scope"
+    chmod 0750 "/etc/caddy/orbit-certificates/$scope" "$dir"
+    chmod 0640 "$dir/key.pem"
+    mkdir -p "/home/orbit/.orbit/certificates/$scope"
+    cp -a "$dir" "/home/orbit/.orbit/certificates/$scope/"
+}
+leaf app-instance-1 sibling.withdraw.test 1
+leaf route-2 secondary.withdraw.test 2
+rm -rf /etc/dnsmasq.d
+mkdir -p /etc/dnsmasq.d /var/lib/orbit/private-dns
+install -m644 "$D/records" /etc/dnsmasq.d/orbit-records.conf
+install -m644 "$D/catalog" /var/lib/orbit/private-dns/catalog.json
+cat >/etc/dnsmasq.conf <<'EOF'
+no-resolv
+no-hosts
+bind-interfaces
+listen-address=127.0.0.55
+local=/withdraw.test/
+conf-dir=/etc/dnsmasq.d
+EOF
+cat >"$units/dnsmasq.service" <<'EOF'
+[Unit]
+DefaultDependencies=no
+[Service]
+ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --conf-file=/etc/dnsmasq.conf
+EOF
+cat >"$units/orbit-private-dns.service" <<'EOF'
+[Unit]
+DefaultDependencies=no
+[Service]
+ExecStart=/usr/bin/php8.5 /var/lib/orbit/private-dns/releases/2b67399d032be594/serve.php --listen=10.231.0.2 --port=53 --catalog=/var/lib/orbit/private-dns/catalog.json --upstream=127.0.0.55:53
+EOF
+cat >"$units/caddy.service" <<'EOF'
+[Unit]
+DefaultDependencies=no
+[Service]
+User=caddy
+Group=caddy
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+ExecStart=/usr/bin/caddy run --config /etc/caddy/Caddyfile
+ExecReload=/usr/bin/caddy reload --config /etc/caddy/Caddyfile
+EOF
+systemctl daemon-reload
+systemctl start dnsmasq orbit-private-dns caddy
+

@@ -30,7 +30,7 @@ use sha2::{Digest as _, Sha256};
 
 #[cfg(test)]
 use crate::fs::NOFOLLOW;
-use crate::{absolute, invalid, parse, Failure, System, DIGEST};
+use crate::{absolute, invalid, parse, Failure, Ids, Owner, System, DIGEST};
 
 /// Permission bits stored from an archive entry. Setuid, setgid and sticky are cleared on write.
 const MODE_BITS: u32 = 0o777;
@@ -56,6 +56,45 @@ struct Input {
     sha256: String,
     destination: String,
     format: Format,
+    #[serde(default)]
+    owner: Option<ArchiveOwner>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArchiveOwner {
+    uid: u32,
+    gid: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewInput {
+    archive: String,
+    sha256: String,
+    destination: String,
+    format: Format,
+    owner: Owner,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestNewInput {
+    at: crate::at::At,
+    archive: String,
+    sha256: String,
+    destination: String,
+    format: Format,
+    owner: crate::at::Ids,
+    #[serde(default)]
+    replace_empty: bool,
+}
+
+/// The directory that an absent-only unpack published.
+#[derive(Debug, Serialize)]
+pub struct Unpacked {
+    path: String,
+    identity: crate::directory::DirectoryIdentity,
 }
 
 /// How the archive bytes are read. The order names one; the commands are fixed here.
@@ -124,6 +163,8 @@ enum Place {
     Create,
     /// The destination is a different tree: one exchange, then the previous tree is removed.
     Exchange,
+    /// The destination is an observed empty directory. Preserve it until verification commits.
+    ExchangeEmpty((u64, u64)),
 }
 
 /// The archive file and the destination parent this call uses. Later steps read this file and
@@ -257,16 +298,202 @@ impl Drop for Stage {
 /// copy stays beside the destination when the exchange back fails), and `archive.cleanup_failed`
 /// when removing the previous tree fails after the commit.
 pub fn archive_unpack(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
+    if input.get("owner").is_some_and(serde_json::Value::is_null)
+        || input.as_array().is_some_and(|fields| fields.len() > 4)
+    {
+        return Err(invalid("archive owner"));
+    }
     let input: Input = parse(input)?;
+    let (parent, name, mut snapshot, want) = read_archive(system, &input)?;
+    let owner = input.owner.map(|owner| Ids { uid: owner.uid, gid: owner.gid, mode: DIR_MODE });
+    match disposition(&parent, &name, &want, owner.unwrap_or_else(default_ids))? {
+        None => Ok(0),
+        Some(Place::Exchange) if owner.is_some() => Err(failed("the owned stage already has a different tree")),
+        Some(place) => install(
+            &parent,
+            &name,
+            place,
+            &mut snapshot.file,
+            input.format,
+            &want,
+            (owner, || Ok(())),
+        )
+        .map(|_| 1),
+    }
+}
+
+/// Publish a digest-checked archive into a vacant directory with the specified owner and mode.
+/// Returns the precise installed directory identity for later compensation.
+///
+/// # Errors
+/// Refuses an occupied destination, unsafe archive entries, or a failed verification.
+pub fn archive_unpack_new(
+    system: &impl System,
+    raw: &serde_json::Value,
+) -> Result<Unpacked, Failure> {
+    if raw.get("at").is_some() {
+        return archive_unpack_guest(system, raw);
+    }
+    let raw: NewInput = parse(raw)?;
+    if !raw.owner.valid() {
+        return Err(invalid("archive owner"));
+    }
+    let owner = raw.owner.ids(system, "archive.unpack_failed")?;
+    let input = Input {
+        archive: raw.archive,
+        sha256: raw.sha256,
+        destination: raw.destination,
+        format: raw.format,
+        owner: None,
+    };
+    let (parent, name, mut snapshot, want) = read_archive(system, &input)?;
+    publish_new(&input, &parent, &name, &mut snapshot, &want, (owner, || Ok(())), false)
+}
+
+fn archive_unpack_guest(
+    system: &impl System,
+    raw: &serde_json::Value,
+) -> Result<Unpacked, Failure> {
+    if !crate::at::objects(raw, &[&["at"], &["at", "instance"], &["owner"]]) {
+        return Err(invalid("at and owner are objects"));
+    }
+    let order: GuestNewInput = parse(raw)?;
+    let input = Input {
+        archive: order.archive,
+        sha256: order.sha256,
+        destination: order.destination,
+        format: order.format,
+        owner: None,
+    };
+    let Some(mode) = order.owner.bits() else {
+        return Err(invalid("guest archive owner"));
+    };
+    if !order.at.valid()
+        || !crate::bounded(&input.archive)
+        || !crate::bounded(&input.destination)
+        || !DIGEST.is_match(&input.sha256)
+        || [0, u32::MAX].contains(&order.owner.uid)
+        || [0, u32::MAX].contains(&order.owner.gid)
+    {
+        return Err(invalid("guest archive input"));
+    }
+    let guest = order.at.guest(system).map_err(failed)?;
+    let (parent_path, name) = crate::guest::split(&input.destination)
+        .ok_or_else(|| invalid("guest archive destination"))?;
+    let parent = guest
+        .folder(parent_path)
+        .map_err(failed)?
+        .ok_or_else(|| failed("the guest destination parent is missing"))?;
+    let owner = guest
+        .host_ids(Ids {
+            uid: order.owner.uid,
+            gid: order.owner.gid,
+            mode,
+        })
+        .map_err(failed)?;
+    let (source, source_name, _) = open_parent(&system.path(&input.archive))?;
+    let archive = open_archive_at(&source, &source_name)?;
+    let mut snapshot = Snapshot::capture(archive, &source, &source_name)?;
+    let want = checked_manifest(&mut snapshot, &input)?;
+    let unchanged = || {
+        order.at.still(system, &guest).map_err(failed)?;
+        let current = guest
+            .folder(parent_path)
+            .map_err(failed)?
+            .ok_or_else(|| failed("the guest destination parent disappeared"))?;
+        if held_inode(&parent)? != held_inode(&current)? {
+            return Err(failed("the guest destination parent changed"));
+        }
+        Ok(())
+    };
+    unchanged()?;
+    publish_new(
+        &input,
+        &parent,
+        OsStr::new(name),
+        &mut snapshot,
+        &want,
+        (owner, unchanged),
+        order.replace_empty,
+    )
+}
+
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "The flags represent independent properties of the request"
+)]
+fn publish_new(
+    input: &Input,
+    parent: &OwnedFd,
+    name: &OsStr,
+    snapshot: &mut Snapshot,
+    want: &BTreeMap<PathBuf, Node>,
+    publication: (Ids, impl Fn() -> Result<(), Failure>),
+    replace_empty: bool,
+) -> Result<Unpacked, Failure> {
+    let place = match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => Place::Create,
+        Ok(stat) if replace_empty && FileType::from_raw_mode(stat.st_mode).is_dir() => {
+            Place::ExchangeEmpty(empty_identity(parent, name)?)
+        }
+        Ok(_) => {
+            return Err(Failure::new(
+                "archive.destination_occupied",
+                "the destination already exists",
+            ))
+        }
+        Err(error) => return Err(failed(error.to_string())),
+    };
+    let (owner, unchanged) = publication;
+    let (device, inode) = install(
+        parent,
+        name,
+        place,
+        &mut snapshot.file,
+        input.format,
+        want,
+        (Some(owner), unchanged),
+    )?;
+    Ok(Unpacked {
+        path: input.destination.clone(),
+        identity: crate::directory::DirectoryIdentity { device, inode },
+    })
+}
+
+fn empty_identity(parent: &OwnedFd, name: &OsStr) -> Result<(u64, u64), Failure> {
+    let dir = open_dir(parent, name).map_err(|error| failed(error.to_string()))?;
+    if !list_names(&dir).map_err(|error| failed(error.to_string()))?.is_empty() {
+        return Err(Failure::new("archive.destination_occupied", "the destination is not empty"));
+    }
+    held_inode(&dir)
+}
+
+type ReadArchive = (OwnedFd, OsString, Snapshot, BTreeMap<PathBuf, Node>);
+
+fn read_archive(system: &impl System, input: &Input) -> Result<ReadArchive, Failure> {
     if !absolute(&input.archive) || !absolute(&input.destination) || !DIGEST.is_match(&input.sha256)
     {
         return Err(invalid("archive"));
     }
-    let opened = distinct(
-        &system.path(&input.archive),
-        &system.path(&input.destination),
-    )?;
+    if input.owner.is_some_and(|owner| owner.uid == 0 || owner.gid == 0 || owner.uid == u32::MAX || owner.gid == u32::MAX) {
+        return Err(invalid("archive owner"));
+    }
+    let archive = system.path(&input.archive);
+    let destination = system.path(&input.destination);
+    let opened = if input.owner.is_some() {
+        owned_stage(&archive, &destination)?
+    } else {
+        distinct(&archive, &destination)?
+    };
     let mut snapshot = Snapshot::capture(opened.archive, &opened.parent, &opened.name)?;
+    let want = checked_manifest(&mut snapshot, input)?;
+    Ok((opened.parent, opened.name, snapshot, want))
+}
+
+fn checked_manifest(
+    snapshot: &mut Snapshot,
+    input: &Input,
+) -> Result<BTreeMap<PathBuf, Node>, Failure> {
     if snapshot.digest != input.sha256 {
         return Err(Failure::new(
             "archive.digest_mismatch",
@@ -278,18 +505,32 @@ pub fn archive_unpack(system: &impl System, input: &serde_json::Value) -> Result
     }
     #[cfg(test)]
     note_snapshot()?;
-    let want = manifest(&mut snapshot.file, input.format)?;
-    match disposition(&opened.parent, &opened.name, &want)? {
-        None => Ok(0),
-        Some(place) => install(
-            &opened.parent,
-            &opened.name,
-            place,
-            &mut snapshot.file,
-            input.format,
-            &want,
-        ),
+    manifest(&mut snapshot.file, input.format)
+}
+
+/// An owned stage derives both distinct names from one canonical parent descriptor. Neither child can be a mount.
+fn owned_stage(archive: &Path, destination: &Path) -> Result<Opened, Failure> {
+    let parent = archive.parent().filter(|parent| Some(*parent) == destination.parent())
+        .ok_or_else(|| invalid("an owned archive and its destination must be siblings"))?;
+    let archive_name = archive.file_name().ok_or_else(|| invalid("archive name"))?;
+    let name = destination.file_name().filter(|name| *name != archive_name)
+        .ok_or_else(|| invalid("archive destination"))?.to_os_string();
+    let parent = open_nofollow(parent)?;
+    let stat = rustix::fs::fstat(&parent).map_err(|_| undetermined())?;
+    if stat.st_uid != installed_owner().0 || stat.st_mode & 0o022 != 0 {
+        return Err(failed("the destination parent must be owned by the executor and protected from other writers"));
     }
+    let archive = open_archive_at(&parent, archive_name)?;
+    let parent_mount = mount_id(&parent)?;
+    if mount_id(&archive)? != parent_mount {
+        return Err(undetermined());
+    }
+    match open_dir(&parent, &name) {
+        Ok(existing) if mount_id(&existing)? == parent_mount => {}
+        Err(Errno::NOENT) => {}
+        _ => return Err(undetermined()),
+    }
+    Ok(Opened { archive, parent, name })
 }
 
 /// The opened archive and destination parent, or `host.input_invalid` when one location contains
@@ -681,6 +922,11 @@ fn bind_source(mount: &Mount, mounts: &[Mount]) -> Result<Option<PathBuf>, Failu
         })
         .max_by_key(|other| other.root.as_os_str().len());
     let Some(base) = base else {
+        // A container's namespace root can be a subdirectory of a filesystem whose
+        // enclosing mount is invisible. Nothing here can address that hidden ancestor.
+        if mount.point == Path::new("/") {
+            return Ok(None);
+        }
         return Err(undetermined());
     };
     let rest = mount
@@ -776,6 +1022,10 @@ fn mount_by_id(id: u64, mounts: &[Mount]) -> Result<&Mount, Failure> {
 /// directory or link, or the tree is past the size cap. `archive.pack_failed` when a read, a write
 /// or the read-back fails, a directory changes while the handles are acquired, or the source
 /// changes during the pack.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep validation, execution, and settlement of this primitive together"
+)]
 pub fn archive_pack(system: &impl System, input: &serde_json::Value) -> Result<Packed, Failure> {
     let input: PackInput = parse(input)?;
     let mode = mode_bits(&input.mode)?;
@@ -783,13 +1033,66 @@ pub fn archive_pack(system: &impl System, input: &serde_json::Value) -> Result<P
         return Err(invalid("archive"));
     }
     let checked = open_checked(&system.path(&input.source), &system.path(&input.archive))?;
+    if let Some(identity) = input.source_identity {
+        if input.checkout.is_some() {
+            return Err(invalid("the source has two identity bindings"));
+        }
+        if held_inode(&checked.source)? != (identity.device, identity.inode) {
+            return Err(pack_failed("the source identity changed"));
+        }
+    }
     #[cfg(test)]
     note_checked()?;
-    let listed = list_tree(&checked.source)?;
+    let checkout = input
+        .checkout
+        .as_ref()
+        .map(|checkout| open_checkout(system, &checked, &input.source, checkout))
+        .transpose()?;
+    let mut parts = Vec::new();
+    match &checkout {
+        None => parts.push(PackPart::new(&checked.source, "", Include::All)?),
+        Some(checkout) => {
+            parts.push(PackPart::new(
+                &checked.source,
+                "",
+                Include::Checkout(&checkout.environment),
+            )?);
+            parts.push(PackPart::new(
+                &checkout.common,
+                ".git",
+                Include::Common(&checkout.overlay),
+            )?);
+            if let Some(git) = &checkout.git {
+                parts.push(PackPart::new(
+                    git,
+                    ".git",
+                    Include::Exact(&checkout.overlay),
+                )?);
+            }
+        }
+    }
+    let entries = parts
+        .iter()
+        .map(|part| part.entries.len() + usize::from(matches!(part.include, Include::Common(_))))
+        .sum::<usize>();
+    if entries > entry_limit() {
+        return Err(refused("the archive has too many entries"));
+    }
     let entries =
-        u32::try_from(listed.len()).map_err(|_| refused("the archive has too many entries"))?;
+        u32::try_from(entries).map_err(|_| refused("the archive has too many entries"))?;
+    if let Some(checkout) = &checkout {
+        checkout.refuse_environment_alias(&parts)?;
+    }
+    parts
+        .iter()
+        .flat_map(|part| &part.entries)
+        .filter(|item| matches!(item.kind, ListedKind::File))
+        .try_fold(0u64, |mut bytes, item| {
+            account(&mut bytes, item.len)?;
+            Ok::<_, Failure>(bytes)
+        })?;
     let mut scratch = PackScratch::create(&checked.archive, &checked.archive_name)?;
-    fill(&mut scratch.file, input.format, &checked.source, &listed)?;
+    fill(&mut scratch.file, input.format, &parts)?;
     scratch
         .file
         .sync_all()
@@ -797,7 +1100,13 @@ pub fn archive_pack(system: &impl System, input: &serde_json::Value) -> Result<P
     let digest = hash_file(&mut scratch.file).map_err(|error| pack_failed(error.to_string()))?;
     #[cfg(test)]
     note_packed()?;
-    confirm_source(&checked.source, &listed)?;
+    for part in &parts {
+        confirm_source(part.root, &part.entries, part.include)?;
+    }
+    if let Some(checkout) = &checkout {
+        checkout.confirm()?;
+        checkout.refuse_environment_alias(&parts)?;
+    }
     let changes = place_archive(&checked, &scratch, &digest, mode)?;
     scratch.disarm();
     rustix::fs::fsync(&checked.archive).map_err(|error| pack_failed(error.to_string()))?;
@@ -806,10 +1115,21 @@ pub fn archive_pack(system: &impl System, input: &serde_json::Value) -> Result<P
     if read_back != digest {
         return Err(pack_failed("the archive read-back differs"));
     }
+    let bound = input.checkout.is_some() || input.source_identity.is_some();
+    let bytes = bound
+        .then(|| {
+            written
+                .metadata()
+                .map(|metadata| metadata.len())
+                .map_err(|error| pack_failed(error.to_string()))
+        })
+        .transpose()?;
     Ok(Packed {
         sha256: digest,
         entries,
         changes,
+        bytes,
+        archive: bound.then_some(input.archive),
     })
 }
 
@@ -822,6 +1142,12 @@ pub struct Packed {
     pub entries: u32,
     /// 0 when the file already held these bytes, else 1.
     pub changes: u32,
+    /// Archive length needed by a bounded cross-Node checkout relay.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// Archive name used to bind checkout delivery to the file just written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -831,6 +1157,333 @@ struct PackInput {
     archive: String,
     format: Format,
     mode: String,
+    checkout: Option<CheckoutInput>,
+    source_identity: Option<crate::directory::DirectoryIdentity>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckoutInput {
+    git_dir: String,
+    common_dir: String,
+    environment: PathBuf,
+    identity: crate::directory::DirectoryIdentity,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LayoutInput {
+    source: String,
+    common_dir: Option<String>,
+}
+
+/// Locations of an admitted checkout and its Git metadata.
+#[derive(Debug, Serialize)]
+pub struct CheckoutLayout {
+    source: String,
+    git_dir: String,
+    common_dir: String,
+    identity: crate::directory::DirectoryIdentity,
+}
+
+/// Observe the plain Git layout of an admitted checkout without running Git as root.
+///
+/// # Errors
+/// Refuses symlink ancestors, changed Git metadata, or a worktree outside the admitted common directory.
+pub fn archive_checkout_read(
+    system: &impl System,
+    raw: &serde_json::Value,
+) -> Result<CheckoutLayout, Failure> {
+    let order: LayoutInput = parse(raw)?;
+    if !crate::bounded(&order.source)
+        || order
+            .common_dir
+            .as_deref()
+            .is_some_and(|path| !crate::bounded(path))
+    {
+        return Err(invalid("checkout archive paths"));
+    }
+    let source = &system.path(&order.source);
+    let root = open_nofollow(source)?;
+    let config = if let Some(common) = &order.common_dir {
+        let common = system.path(common);
+        let git = control_path(&root, ".git", "gitdir: ", source)?;
+        if git.parent() != Some(common.join("worktrees").as_path()) {
+            return Err(pack_failed(
+                "the worktree is outside the admitted Git directory",
+            ));
+        }
+        let held = open_nofollow(&git)?;
+        if control_path(&held, "commondir", "", &git)? != common
+            || control_path(&held, "gitdir", "", &git)? != source.join(".git")
+        {
+            return Err(pack_failed("the Git layout control changed"));
+        }
+        (git, common)
+    } else {
+        let git = source.join(".git");
+        open_dir(&root, OsStr::new(".git"))
+            .map_err(|_| pack_failed("missing ordinary Git directory"))?;
+        (git.clone(), git)
+    };
+    let (device, inode) = held_inode(&root)?;
+    let report_path = |directory: &Path| {
+        directory
+            .strip_prefix(system.root())
+            .ok()
+            .and_then(Path::to_str)
+            .map(|path| format!("/{path}"))
+            .filter(|path| crate::bounded(path))
+            .ok_or_else(|| pack_failed("the Git directory has no reportable path"))
+    };
+    Ok(CheckoutLayout {
+        source: order.source,
+        git_dir: report_path(&config.0)?,
+        common_dir: report_path(&config.1)?,
+        identity: crate::directory::DirectoryIdentity { device, inode },
+    })
+}
+
+const WORKTREE_OVERLAY: [&str; 4] = ["HEAD", "index", "ORIG_HEAD", "logs/HEAD"];
+
+struct CheckedCheckout {
+    worktree_path: PathBuf,
+    worktree_identity: (u64, u64),
+    git_path: PathBuf,
+    common_path: PathBuf,
+    git: Option<OwnedFd>,
+    common: OwnedFd,
+    environment: PathBuf,
+    overlay: BTreeSet<PathBuf>,
+}
+
+impl CheckedCheckout {
+    fn refuse_environment_alias(&self, parts: &[PackPart<'_>]) -> Result<(), Failure> {
+        match fs::metadata(self.worktree_path.join(&self.environment)) {
+            Ok(meta)
+                if parts
+                    .iter()
+                    .flat_map(|part| &part.entries)
+                    .any(|item| item.dev == meta.dev() && item.ino == meta.ino()) =>
+            {
+                Err(pack_failed(
+                    "an archived path aliases the excluded environment",
+                ))
+            }
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(pack_failed("cannot verify the excluded environment")),
+        }
+    }
+
+    fn confirm(&self) -> Result<(), Failure> {
+        let marker = open_directory(&self.worktree_path)?;
+        if held_inode(&marker)? != self.worktree_identity {
+            return Err(pack_failed("the checkout directory was replaced"));
+        }
+        let current = if let Some(expected_git) = &self.git {
+            let directory = control_path(&marker, ".git", "gitdir: ", &self.worktree_path)?;
+            if directory != self.git_path {
+                return Err(pack_failed("the checkout moved to another Git directory"));
+            }
+            let git = open_directory(&self.git_path)?;
+            if held_inode(&git)? != held_inode(expected_git)?
+                || control_path(&git, "commondir", "", &self.git_path)? != self.common_path
+                || control_path(&git, "gitdir", "", &self.git_path)?
+                    != self.worktree_path.join(".git")
+                || overlay_paths(&self.git_path)? != self.overlay
+            {
+                return Err(pack_failed("the linked Git layout changed"));
+            }
+            open_directory(&self.common_path)?
+        } else {
+            let current = open_directory(&self.common_path)?;
+            let worktrees = self.common_path.join("worktrees");
+            match fs::read_dir(worktrees) {
+                Ok(mut entries) => {
+                    if entries.next().is_some() {
+                        return Err(pack_failed("the checkout owns other worktrees"));
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(pack_failed(error.to_string())),
+            }
+            current
+        };
+        if held_inode(&current)? != held_inode(&self.common)? {
+            return Err(pack_failed("the common Git directory was replaced"));
+        }
+        absent_path(&self.common_path.join("objects/info/alternates"))
+    }
+}
+
+fn open_checkout(
+    system: &impl System,
+    checked: &Checked,
+    source: &str,
+    input: &CheckoutInput,
+) -> Result<CheckedCheckout, Failure> {
+    if !absolute(&input.git_dir)
+        || !absolute(&input.common_dir)
+        || input.environment.as_os_str().is_empty()
+        || !input
+            .environment
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+        || input.environment.starts_with(".git")
+    {
+        return Err(invalid("checkout archive paths"));
+    }
+    let worktree_path =
+        fs::canonicalize(system.path(source)).map_err(|error| pack_failed(error.to_string()))?;
+    let git_path = anchor(&system.path(&input.git_dir))?;
+    let common_path = anchor(&system.path(&input.common_dir))?;
+    let common = open_directory(&common_path)?;
+    refuse_opened(&common, &checked.archive, &checked.archive_name)?;
+    let (git, overlay) = if git_path == common_path {
+        if common_path != worktree_path.join(".git") {
+            return Err(pack_failed(
+                "the common Git directory does not belong to the checkout",
+            ));
+        }
+        (None, BTreeSet::new())
+    } else {
+        if git_path.parent() != Some(common_path.join("worktrees").as_path()) {
+            return Err(pack_failed(
+                "the admitted Git directory is not a linked worktree",
+            ));
+        }
+        let git = open_directory(&git_path)?;
+        refuse_opened(&git, &checked.archive, &checked.archive_name)?;
+        (Some(git), overlay_paths(&git_path)?)
+    };
+    let worktree_identity = held_inode(&checked.source)?;
+    if (input.identity.device, input.identity.inode) != worktree_identity {
+        return Err(pack_failed("the checkout identity changed"));
+    }
+    let checkout = CheckedCheckout {
+        worktree_path,
+        worktree_identity,
+        git_path,
+        common_path,
+        git,
+        common,
+        environment: input.environment.clone(),
+        overlay,
+    };
+    checkout.confirm()?;
+    Ok(checkout)
+}
+
+fn control_path(root: &OwnedFd, file: &str, prefix: &str, base: &Path) -> Result<PathBuf, Failure> {
+    let mut value = String::new();
+    let file = File::from(
+        rustix::fs::openat(
+            root,
+            file,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(|_| pack_failed("cannot open the Git layout"))?,
+    );
+    if !file
+        .metadata()
+        .map_err(|error| pack_failed(error.to_string()))?
+        .is_file()
+    {
+        return Err(pack_failed("the Git layout control is not a regular file"));
+    }
+    file.take(8193)
+        .read_to_string(&mut value)
+        .map_err(|_| pack_failed("cannot read the Git layout"))?;
+    let value = value
+        .strip_prefix(prefix)
+        .and_then(|path| path.strip_suffix('\n'))
+        .filter(|path| !path.is_empty() && path.len() < 8192 && !path.contains('\n'))
+        .ok_or_else(|| pack_failed("the Git layout control is malformed"))?;
+    fs::canonicalize(base.join(value))
+        .map_err(|_| pack_failed("the admitted Git path no longer resolves"))
+}
+
+fn overlay_paths(git: &Path) -> Result<BTreeSet<PathBuf>, Failure> {
+    let mut paths = BTreeSet::new();
+    for name in WORKTREE_OVERLAY {
+        match fs::symlink_metadata(git.join(name)) {
+            Ok(meta) if meta.is_file() => {
+                paths.insert(PathBuf::from(name));
+            }
+            Ok(_) => return Err(pack_failed("a linked Git control is not a regular file")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(pack_failed(error.to_string())),
+        }
+    }
+    Ok(paths)
+}
+
+fn absent_path(path: &Path) -> Result<(), Failure> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(pack_failed("the Git object store uses alternates")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(pack_failed(error.to_string())),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Include<'a> {
+    All,
+    Checkout(&'a Path),
+    Common(&'a BTreeSet<PathBuf>),
+    Exact(&'a BTreeSet<PathBuf>),
+}
+
+impl Include<'_> {
+    fn descends(self, path: &Path) -> bool {
+        match self {
+            Self::All => true,
+            Self::Checkout(environment) => {
+                !path.starts_with(".git") && !path.starts_with(environment)
+            }
+            Self::Common(overlay) => {
+                !["worktrees", "commondir", "gitdir", "config.worktree"]
+                    .iter()
+                    .any(|name| path.starts_with(name))
+                    && !path
+                        .file_name()
+                        .is_some_and(|name| name.as_bytes().ends_with(b".lock"))
+                    && !overlay.contains(path)
+            }
+            Self::Exact(files) => files.iter().any(|file| file.starts_with(path)),
+        }
+    }
+
+    fn includes(self, path: &Path) -> bool {
+        match self {
+            Self::Exact(files) => files.contains(path),
+            _ => self.descends(path),
+        }
+    }
+}
+
+struct PackPart<'a> {
+    root: &'a OwnedFd,
+    prefix: &'static str,
+    include: Include<'a>,
+    entries: Vec<Listed>,
+}
+
+impl<'a> PackPart<'a> {
+    fn new(root: &'a OwnedFd, prefix: &'static str, include: Include<'a>) -> Result<Self, Failure> {
+        let entries = list_tree(root, include)?;
+        if matches!(include, Include::Exact(paths) if paths.len() != entries.len()) {
+            return Err(pack_failed("the linked Git overlay could not be read"));
+        }
+        Ok(Self {
+            root,
+            prefix,
+            include,
+            entries,
+        })
+    }
 }
 
 /// One path in the source tree, relative to the source directory.
@@ -1054,10 +1707,10 @@ fn require_dir(path: &Path, name: &str) -> Result<(), Failure> {
     }
 }
 
-fn list_tree(root: &OwnedFd) -> Result<Vec<Listed>, Failure> {
+fn list_tree(root: &OwnedFd, include: Include<'_>) -> Result<Vec<Listed>, Failure> {
     let mut listed = Vec::new();
     let mut bytes = 0u64;
-    list_dir(root, Path::new(""), &mut listed, &mut bytes, 0)?;
+    list_dir(root, Path::new(""), &mut listed, &mut bytes, 0, include)?;
     Ok(listed)
 }
 
@@ -1067,8 +1720,9 @@ fn list_dir(
     listed: &mut Vec<Listed>,
     bytes: &mut u64,
     pending: usize,
+    include: Include<'_>,
 ) -> Result<(), Failure> {
-    let names = entry_names(dir, rel, listed.len() + pending)?;
+    let names = entry_names(dir, rel, listed.len() + pending, include)?;
     for (index, name) in names.iter().enumerate() {
         let child = child_of(rel, name)?;
         let stat = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
@@ -1079,16 +1733,18 @@ fn list_dir(
             account(bytes, id.len)?;
         }
         let descend = matches!(kind, ListedKind::Dir);
-        listed.push(Listed {
-            rel: child.clone(),
-            kind,
-            mode: id.mode,
-            dev: id.dev,
-            ino: id.ino,
-            len: id.len,
-            mtime: id.mtime,
-            ctime: id.ctime,
-        });
+        if include.includes(&child) {
+            listed.push(Listed {
+                rel: child.clone(),
+                kind,
+                mode: id.mode,
+                dev: id.dev,
+                ino: id.ino,
+                len: id.len,
+                mtime: id.mtime,
+                ctime: id.ctime,
+            });
+        }
         if descend {
             let child_dir = rustix::fs::openat(
                 dir,
@@ -1098,7 +1754,7 @@ fn list_dir(
             )
             .map_err(|error| pack_failed(format!("{}: {error}", child.display())))?;
             let waiting = names.len() - index - 1;
-            list_dir(&child_dir, &child, listed, bytes, waiting)?;
+            list_dir(&child_dir, &child, listed, bytes, waiting, include)?;
         }
     }
     Ok(())
@@ -1107,7 +1763,12 @@ fn list_dir(
 /// Names in `dir`, sorted. `already` is the entries already chosen plus names still waiting in
 /// outer directories. The next name past the budget is refused before the rest of the directory
 /// is read.
-fn entry_names(dir: &OwnedFd, rel: &Path, already: usize) -> Result<Vec<OsString>, Failure> {
+fn entry_names(
+    dir: &OwnedFd,
+    rel: &Path,
+    already: usize,
+    include: Include<'_>,
+) -> Result<Vec<OsString>, Failure> {
     let mut names = Vec::new();
     let limit = entry_limit();
     let mut entries =
@@ -1118,12 +1779,16 @@ fn entry_names(dir: &OwnedFd, rel: &Path, already: usize) -> Result<Vec<OsString
         if bytes == b"." || bytes == b".." {
             continue;
         }
+        let name = OsStr::from_bytes(bytes);
+        if !include.descends(&rel.join(name)) {
+            continue;
+        }
         #[cfg(test)]
         NAMES_READ.with(|cell| cell.set(cell.get().saturating_add(1)));
         if already + names.len() >= limit {
             return Err(refused("the archive has too many entries"));
         }
-        names.push(OsStr::from_bytes(bytes).to_os_string());
+        names.push(name.to_os_string());
     }
     names.sort();
     Ok(names)
@@ -1184,17 +1849,17 @@ fn file_len(size: i64) -> Result<u64, Failure> {
     u64::try_from(size).map_err(|_| pack_failed("a file length is negative"))
 }
 
-fn fill(file: &mut File, format: Format, root: &OwnedFd, listed: &[Listed]) -> Result<(), Failure> {
+fn fill(file: &mut File, format: Format, parts: &[PackPart<'_>]) -> Result<(), Failure> {
     match format {
         Format::Tar => {
-            write_tar(file, root, listed)?;
+            write_tar(file, parts)?;
             Ok(())
         }
         Format::TarGz => {
             let encoder = flate2::GzBuilder::new()
                 .mtime(0)
                 .write(file, flate2::Compression::default());
-            let encoder = write_tar(encoder, root, listed)?;
+            let encoder = write_tar(encoder, parts)?;
             encoder
                 .finish()
                 .map_err(|error| pack_failed(error.to_string()))?;
@@ -1203,38 +1868,48 @@ fn fill(file: &mut File, format: Format, root: &OwnedFd, listed: &[Listed]) -> R
     }
 }
 
-fn write_tar<W: Write>(writer: W, root: &OwnedFd, listed: &[Listed]) -> Result<W, Failure> {
+fn write_tar<W: Write>(writer: W, parts: &[PackPart<'_>]) -> Result<W, Failure> {
     let mut builder = tar::Builder::new(writer);
     let mut first: BTreeMap<(u64, u64), PathBuf> = BTreeMap::new();
-    for item in listed {
-        match &item.kind {
-            ListedKind::File => {
-                if let Some(target) = first.get(&(item.dev, item.ino)).cloned() {
-                    append_link(
-                        &mut builder,
-                        &item.rel,
-                        &target,
-                        item.mode,
-                        tar::EntryType::Link,
-                    )?;
-                } else {
-                    first.insert((item.dev, item.ino), item.rel.clone());
-                    append_file(&mut builder, root, item)?;
-                }
-            }
-            ListedKind::Dir => append_empty(
+    for part in parts {
+        if matches!(part.include, Include::Common(_)) {
+            let stat =
+                rustix::fs::fstat(part.root).map_err(|error| pack_failed(error.to_string()))?;
+            append_empty(
                 &mut builder,
-                &item.rel,
-                item.mode,
+                Path::new(part.prefix),
+                stat.st_mode & MODE_BITS,
                 tar::EntryType::Directory,
-            )?,
-            ListedKind::Symlink(target) => append_link(
-                &mut builder,
-                &item.rel,
-                target,
-                item.mode,
-                tar::EntryType::Symlink,
-            )?,
+            )?;
+        }
+        for item in &part.entries {
+            let path = Path::new(part.prefix).join(&item.rel);
+            match &item.kind {
+                ListedKind::File => {
+                    if let Some(target) = first.get(&(item.dev, item.ino)).cloned() {
+                        append_link(
+                            &mut builder,
+                            &path,
+                            &target,
+                            item.mode,
+                            tar::EntryType::Link,
+                        )?;
+                    } else {
+                        append_file(&mut builder, part.root, item, &path)?;
+                        first.insert((item.dev, item.ino), path);
+                    }
+                }
+                ListedKind::Dir => {
+                    append_empty(&mut builder, &path, item.mode, tar::EntryType::Directory)?;
+                }
+                ListedKind::Symlink(target) => append_link(
+                    &mut builder,
+                    &path,
+                    target,
+                    item.mode,
+                    tar::EntryType::Symlink,
+                )?,
+            }
         }
     }
     builder
@@ -1246,6 +1921,7 @@ fn append_file<W: Write>(
     builder: &mut tar::Builder<W>,
     root: &OwnedFd,
     item: &Listed,
+    path: &Path,
 ) -> Result<(), Failure> {
     let mut file = open_listed(root, &item.rel)?;
     let expect = identity_of(&file)?;
@@ -1261,7 +1937,7 @@ fn append_file<W: Write>(
         finished: false,
     };
     builder
-        .append_data(&mut header, &item.rel, &mut source)
+        .append_data(&mut header, path, &mut source)
         .map_err(|error| pack_failed(error.to_string()))?;
     Ok(())
 }
@@ -1368,8 +2044,8 @@ fn changed(rel: &Path) -> Failure {
 
 /// The packed listing must still be the source: names, kinds, inodes and change times. Drift
 /// leaves the destination untouched, and the scratch file is dropped with this error.
-fn confirm_source(root: &OwnedFd, listed: &[Listed]) -> Result<(), Failure> {
-    let again = list_tree(root)?;
+fn confirm_source(root: &OwnedFd, listed: &[Listed], include: Include<'_>) -> Result<(), Failure> {
+    let again = list_tree(root, include)?;
     if again.len() != listed.len() {
         return Err(pack_failed("the source changed while it was packed"));
     }
@@ -1602,11 +2278,12 @@ fn disposition(
     parent: &OwnedFd,
     name: &OsStr,
     want: &BTreeMap<PathBuf, Node>,
+    owner: Ids,
 ) -> Result<Option<Place>, Failure> {
     match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Directory => {
             let dir = open_dir(parent, name).map_err(|error| failed(error.to_string()))?;
-            if agrees(&dir, want)? {
+            if agrees_as(&dir, want, owner)? {
                 Ok(None)
             } else {
                 Ok(Some(Place::Exchange))
@@ -1625,43 +2302,124 @@ fn install(
     file: &mut File,
     format: Format,
     want: &BTreeMap<PathBuf, Node>,
-) -> Result<u32, Failure> {
+    publication: (Option<Ids>, impl Fn() -> Result<(), Failure>),
+) -> Result<(u64, u64), Failure> {
+    let (owner, unchanged) = publication;
     #[cfg(test)]
     relocate_parent()?;
-    let mut stage = Stage::create(parent, dest_name)?;
+    let mut private = owner
+        .is_some()
+        .then(|| Stage::create(parent, dest_name))
+        .transpose()?;
+    let mut stage = Stage::create(
+        private.as_ref().map_or(parent, |folder| &folder.dir),
+        dest_name,
+    )?;
     let written = finish(read_entries(file, format, Some(&stage.dir))?)?;
     if written != *want {
         return Err(failed("the snapshot did not yield the same manifest"));
     }
-    rustix::fs::fchmod(&stage.dir, Mode::from_raw_mode(DIR_MODE))
+    let owner = match owner {
+        Some(owner) => {
+            set_tree_owner(&stage.dir, owner)?;
+            owner
+        }
+        None => default_ids(),
+    };
+    rustix::fs::fchmod(&stage.dir, Mode::from_raw_mode(owner.mode))
         .map_err(|error| failed(error.to_string()))?;
-    if !agrees(&stage.dir, want)? {
+    if !agrees_as(&stage.dir, want, owner)? {
         return Err(failed("the stage does not match the archive"));
     }
     sync_tree(&stage.dir)?;
-    publish(parent, &stage.name, dest_name, place)?;
-    if let Err(error) = confirm(parent, dest_name, want) {
-        return Err(restore_after(parent, &mut stage, dest_name, place, error));
+    let identity = held_inode(&stage.dir)?;
+    unchanged()?;
+    if let Place::ExchangeEmpty(previous) = place {
+        if empty_identity(parent, dest_name)? != previous {
+            return Err(failed("the empty destination changed before publication"));
+        }
+    }
+    publish(parent, &stage, dest_name, place)?;
+    let verify = || {
+        if let Place::ExchangeEmpty(previous) = place {
+            if empty_identity(&stage.parent, &stage.name)? != previous {
+                return Err(failed("the empty destination changed during publication"));
+            }
+        }
+        confirm(parent, dest_name, want, owner, identity)?;
+        unchanged()
+    };
+    if let Err(error) = verify() {
+        if !matches!(directory_at(parent, dest_name), Ok(Some(found)) if found == identity) {
+            stage.disarm();
+            if let Some(private) = &mut private {
+                private.disarm();
+            }
+            return Err(Failure::new(
+                "archive.restore_failed",
+                "the published directory was replaced",
+            ));
+        }
+        let error = restore_after(parent, &mut stage, dest_name, place, error);
+        if error.code == "archive.restore_failed" {
+            if let Some(private) = &mut private {
+                private.disarm();
+            }
+        }
+        return Err(error);
     }
     stage.disarm();
-    if place == Place::Exchange {
-        remove_previous(parent, &stage.name)?;
+    match place {
+        Place::Create => {}
+        Place::Exchange => remove_previous(&stage.parent, &stage.name)?,
+        Place::ExchangeEmpty(_) => {
+            if let Err(error) = rustix::fs::unlinkat(&stage.parent, &stage.name, AtFlags::REMOVEDIR) {
+                if let Some(private) = &mut private {
+                    private.disarm();
+                }
+                return Err(Failure::new("archive.cleanup_failed", error.to_string()));
+            }
+        }
     }
-    Ok(1)
+    Ok(identity)
 }
 
-fn confirm(parent: &OwnedFd, name: &OsStr, want: &BTreeMap<PathBuf, Node>) -> Result<(), Failure> {
+fn set_tree_owner(dir: &OwnedFd, owner: Ids) -> Result<(), Failure> {
+    let uid = rustix::process::Uid::from_raw(owner.uid);
+    let gid = rustix::process::Gid::from_raw(owner.gid);
+    for name in list_names(dir).map_err(|error| failed(error.to_string()))? {
+        let stat = rustix::fs::statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|error| failed(error.to_string()))?;
+        if FileType::from_raw_mode(stat.st_mode).is_dir() {
+            let child = open_dir(dir, &name).map_err(|error| failed(error.to_string()))?;
+            set_tree_owner(&child, owner)?;
+        } else {
+            rustix::fs::chownat(dir, &name, Some(uid), Some(gid), AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|error| failed(error.to_string()))?;
+        }
+    }
+    rustix::fs::fchown(dir, Some(uid), Some(gid)).map_err(|error| failed(error.to_string()))
+}
+
+fn confirm(
+    parent: &OwnedFd,
+    name: &OsStr,
+    want: &BTreeMap<PathBuf, Node>,
+    owner: Ids,
+    identity: (u64, u64),
+) -> Result<(), Failure> {
     #[cfg(test)]
     if fault_is(Fault::BeforeCommit) {
         return Err(failed("the read-back was interrupted"));
     }
     let dir = open_dir(parent, name).map_err(|error| failed(error.to_string()))?;
-    if !agrees(&dir, want)? {
+    if held_inode(&dir)? != identity || !agrees_as(&dir, want, owner)? {
         return Err(failed("the destination read-back differs"));
     }
     rustix::fs::fsync(parent).map_err(|error| failed(error.to_string()))
 }
 
+/// Transfer the validated entries while the root still has its private executor-owned mode.
 fn restore_after(
     parent: &OwnedFd,
     stage: &mut Stage,
@@ -1669,7 +2427,7 @@ fn restore_after(
     place: Place,
     error: Failure,
 ) -> Failure {
-    match undo(parent, &stage.name, dest, place) {
+    match undo(parent, stage, dest, place) {
         Ok(()) => error,
         Err(Undo::Kept(detail)) => {
             // The reverse exchange failed. The stage name still holds the previous tree, and
@@ -1691,11 +2449,17 @@ fn restore_after(
     }
 }
 
-fn publish(parent: &OwnedFd, stage: &OsStr, dest: &OsStr, place: Place) -> Result<(), Failure> {
+fn publish(parent: &OwnedFd, stage: &Stage, dest: &OsStr, place: Place) -> Result<(), Failure> {
     match place {
-        Place::Create => rustix::fs::renameat(parent, stage, parent, dest)
-            .map_err(|error| failed(format!("rename: {error}"))),
-        Place::Exchange => exchange(parent, stage, dest),
+        Place::Create => rustix::fs::renameat_with(
+            &stage.parent,
+            &stage.name,
+            parent,
+            dest,
+            RenameFlags::NOREPLACE,
+        )
+        .map_err(|error| failed(format!("rename: {error}"))),
+        Place::Exchange | Place::ExchangeEmpty(_) => exchange(&stage.parent, &stage.name, parent, dest),
     }
 }
 
@@ -1705,25 +2469,25 @@ enum Undo {
     Lost(String),
 }
 
-fn undo(parent: &OwnedFd, stage: &OsStr, dest: &OsStr, place: Place) -> Result<(), Undo> {
+fn undo(parent: &OwnedFd, stage: &Stage, dest: &OsStr, place: Place) -> Result<(), Undo> {
     match place {
         Place::Create => {
             remove_tree(parent, dest).map_err(|error| Undo::Lost(format!("restore: {error}")))?;
         }
-        Place::Exchange => {
-            exchange(parent, stage, dest).map_err(|error| Undo::Kept(error.detail))?;
+        Place::Exchange | Place::ExchangeEmpty(_) => {
+            exchange(&stage.parent, &stage.name, parent, dest).map_err(|error| Undo::Kept(error.detail))?;
         }
     }
     rustix::fs::fsync(parent).map_err(|error| Undo::Lost(format!("restore: {error}")))?;
     Ok(())
 }
 
-fn exchange(parent: &OwnedFd, left: &OsStr, right: &OsStr) -> Result<(), Failure> {
+fn exchange(left_parent: &OwnedFd, left: &OsStr, right_parent: &OwnedFd, right: &OsStr) -> Result<(), Failure> {
     #[cfg(test)]
     if block_reverse_exchange() {
         return Err(failed("exchange: the reverse exchange was interrupted"));
     }
-    rustix::fs::renameat_with(parent, left, parent, right, RenameFlags::EXCHANGE)
+    rustix::fs::renameat_with(left_parent, left, right_parent, right, RenameFlags::EXCHANGE)
         .map_err(|error| failed(format!("exchange: {error}")))
 }
 
@@ -2364,17 +3128,25 @@ fn installed_owner() -> (u32, u32) {
 
 /// Whether `root` holds `want`, including the root directory. The walk stops at the first
 /// difference and does not read a file once its name, type, owner, mode or length already differs.
-fn agrees(root: &OwnedFd, want: &BTreeMap<PathBuf, Node>) -> Result<bool, Failure> {
-    let owner = installed_owner();
+fn default_ids() -> Ids {
+    let (uid, gid) = installed_owner();
+    Ids {
+        uid,
+        gid,
+        mode: DIR_MODE,
+    }
+}
+
+fn agrees_as(root: &OwnedFd, want: &BTreeMap<PathBuf, Node>, owner: Ids) -> Result<bool, Failure> {
     let stat = rustix::fs::fstat(root).map_err(|error| failed(error.to_string()))?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::Directory
-        || (stat.st_uid, stat.st_gid) != owner
-        || stat.st_mode & COMPARE_MODE != DIR_MODE
+        || (stat.st_uid, stat.st_gid) != (owner.uid, owner.gid)
+        || stat.st_mode & COMPARE_MODE != owner.mode
     {
         return Ok(false);
     }
     let kids = child_index(want);
-    walk_agree(root, Path::new(""), want, &kids, owner)
+    walk_agree(root, Path::new(""), want, &kids, (owner.uid, owner.gid))
 }
 
 fn child_index(nodes: &BTreeMap<PathBuf, Node>) -> BTreeMap<PathBuf, BTreeSet<OsString>> {
@@ -2977,3 +3749,96 @@ impl Drop for SwapArchive {
 #[cfg(test)]
 #[path = "archive_tests.rs"]
 mod archive_tests;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemberRead {
+    archive: String,
+    sha256: String,
+    member: String,
+}
+
+/// List one exact regular member in a bounded, digest-pinned gzip tar archive.
+///
+/// # Errors
+///
+/// Refuses invalid input, digest mismatch, unsupported archive metadata and missing or ambiguous members.
+pub fn archive_member_read(
+    system: &impl System,
+    input: &serde_json::Value,
+) -> Result<String, Failure> {
+    const COMPRESSED_LIMIT: u64 = 128 << 20;
+    const EXPANDED_LIMIT: u64 = 256 << 20;
+    let input: MemberRead = parse(input)?;
+    if !absolute(&input.archive)
+        || !DIGEST.is_match(&input.sha256)
+        || input.member.len() > 255
+        || input.member.split('/').any(|part| matches!(part, "" | "." | ".."))
+    {
+        return Err(invalid("archive member read"));
+    }
+    let failure = || Failure::new("archive.member_unreadable", "archive member could not be verified");
+    let (parent, name, _) = open_parent(&system.path(&input.archive)).map_err(|_| failure())?;
+    let file = open_archive_at(&parent, &name).map_err(|_| failure())?;
+    let mut bytes = Vec::new();
+    file.take(COMPRESSED_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| failure())?;
+    if u64::try_from(bytes.len()).map_or(true, |length| length > COMPRESSED_LIMIT) {
+        return Err(failure());
+    }
+    if crate::sha256(&bytes) != input.sha256 {
+        return Err(Failure::new("archive.hash_mismatch", "archive digest differs"));
+    }
+
+    let mut expanded = flate2::read::MultiGzDecoder::new(bytes.as_slice()).take(EXPANDED_LIMIT + 1);
+    let mut archive = tar::Archive::new(&mut expanded);
+    let mut found = false;
+    let mut long_name = None;
+    for (index, entry) in archive
+        .entries()
+        .map_err(|_| failure())?
+        .raw(true)
+        .enumerate()
+    {
+        let mut entry = entry.map_err(|_| failure())?;
+        let kind = entry.header().entry_type();
+        if index >= 4096 {
+            return Err(failure());
+        }
+        if kind.is_gnu_longname() {
+            if long_name.is_some()
+                || entry.path_bytes().as_ref() != b"././@LongLink"
+                || !(2..=4097).contains(&entry.size())
+            {
+                return Err(failure());
+            }
+            let mut path = Vec::new();
+            entry.read_to_end(&mut path).map_err(|_| failure())?;
+            if path.pop() != Some(0) || path.contains(&0) {
+                return Err(failure());
+            }
+            long_name = Some(path);
+            continue;
+        }
+        if !(kind.is_file() || kind.is_dir() || kind.is_symlink() || kind.is_hard_link()) {
+            return Err(failure());
+        }
+        let path = long_name
+            .take()
+            .map_or_else(|| entry.path_bytes(), std::borrow::Cow::Owned);
+        if path == input.member.as_bytes() {
+            if found || !kind.is_file() {
+                return Err(failure());
+            }
+            found = true;
+        }
+    }
+
+    // Consume the remainder to validate gzip trailers and enforce the total expansion limit.
+    io::copy(&mut expanded, &mut io::sink()).map_err(|_| failure())?;
+    if !found || long_name.is_some() || expanded.limit() == 0 {
+        return Err(failure());
+    }
+    Ok(serde_json::json!({"member": input.member, "sha256": input.sha256}).to_string())
+}

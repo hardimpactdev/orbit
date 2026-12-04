@@ -61,6 +61,8 @@ An `apps.path` must:
 
 During `node.update`, Orbit creates missing directories and converges the apps folder itself (never its contents) to `<managed-user>:<managed-group>` mode `0755`, refusing symlinks.
 
+An explicit apps-root-only change can use the receipt worker on an active managed Linux app-dev Node. This path requires existing root-owned parent directories and verifies the folder's numeric owner, group and mode before saving the setting. The Operation holds the Node through settlement.
+
 ## Failure codes
 
 CLI option checks refuse invalid input before sending a request: `node.reference_required`, `node.option_required`, `node.name_required`, `node.platform_required`, `node.reboot_hold_invalid`, `node.setting_unknown`, `node.setting_duplicate`, `node.setting_invalid`, `node.ci_option_conflict`, and `node.ci_places_invalid`.

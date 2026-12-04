@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace App\Domain\DatabaseServers;
 
 use App\Domain\Operations\OperationStatus;
+use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\ResourceOperationException;
+use App\Models\DatabaseConnection;
 use App\Models\DatabaseServer;
 use App\Models\Operation;
 use Illuminate\Support\Arr;
@@ -37,6 +39,7 @@ final readonly class DatabaseDestroySafety
 
     public function assertAcceptsCreates(DatabaseServer $server): void
     {
+        $this->assertNoRustMutation($server->id);
         $operations = Operation::query()->whereIn('kind', ['database.destroy', 'instance.destroy'])
             ->whereNotIn('status', OperationStatus::terminalValues())->get();
         foreach ($operations as $operation) {
@@ -49,12 +52,34 @@ final readonly class DatabaseDestroySafety
         }
     }
 
+    public function assertNoRustMutation(int $server): void
+    {
+        if (Operation::query()->whereIn('kind', ['database.create', 'database.destroy', 'database.import'])
+            ->where('lock_key', OperationStore::lockKey('database_server', $server))
+            ->where('state->engine->owner', 'rust')
+            ->where(static fn ($query) => $query->whereIn('status', OperationStatus::openValues())
+                ->orWhere('state->engine->hold_resource', true))->exists()) {
+            throw new ResourceOperationException('operation.target_busy', 'Another Operation owns this target.', 409);
+        }
+    }
+
     public function assertAcceptsRemoval(DatabaseServer $server): void
     {
+        $this->assertNoRustMutation($server->id);
         if (Operation::query()->whereIn('kind', ['database.create', 'database_user.create'])
             ->where('target_type', 'database_server')->where('target_id', $server->id)
             ->whereNotIn('status', OperationStatus::terminalValues())->exists()) {
             throw new ResourceOperationException('database.server_in_use', 'Database creation is unfinished on this server.', 409);
+        }
+    }
+
+    public function assertOwnsConnection(DatabaseConnection $connection): void
+    {
+        if (Operation::query()->where('kind', 'database.create')->where('status', OperationStatus::Failed->value)
+            ->where('target_type', 'database_server')->where('target_id', $connection->database_server_id)
+            ->where('error_code', 'database.name_conflict')->where('state->engine->owner', 'rust')
+            ->where('input->connection_id', $connection->id)->exists()) {
+            throw new ResourceOperationException('database.ownership_unproven', 'The Database connection has no exclusive recorded owner.', 409);
         }
     }
 

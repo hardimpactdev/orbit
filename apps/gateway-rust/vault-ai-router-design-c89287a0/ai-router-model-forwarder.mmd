@@ -1,0 +1,66 @@
+sequenceDiagram
+  %% Optimized R2. PHP and Existing reference e41b21770bcdcebab1299b8476b61246484a48c5. Ordinary Gateway-console apply on an eligible agent Node.
+  %% status: approved
+  %% command: Gateway console ai-router:model-forwarder
+  %% kind: ai_router.model_forwarder
+  autonumber
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane SW icon=workflow pill=executes tone=green
+  %% lane R icon=server pill=target tone=amber
+  %% lane N icon=server pill=target tone=purple
+  %% lane P icon=server pill=observer tone=amber
+  participant GW as Gateway<br/>Laravel console
+  participant SW as AI router work<br/>Gateway worker
+  participant R as Router Node<br/>signed executor
+  participant N as Agent Node<br/>signed executor
+  participant P as Probe Node<br/>outside task range
+  Note over GW: Admit the forwarder<br/>Gateway console
+  %%> Command:
+  %%> - ai-router:model-forwarder NODE --bridge=BRIDGE --address=IP
+  %%> - syntax: NODE [--bridge=BRIDGE] [--address=IP] [--remove]
+  %%> - The command returns an Operation ID. It has no public HTTP or MCP admission.
+  Note over GW: Pin the two targets<br/>shared router fence
+  %%> Requirements:
+  %%> - Require enabled router, active Linux agent Node, WireGuard addresses, an installed guard for apply, valid bridge intent and all required capabilities.
+  %%> - Exclude the router, Swamp and VPN Nodes. Require the active Gateway address for fixed copy routes and pin the succeeded guard state.
+  GW->>SW: Deliver bound work<br/>operation ID · stage
+  %%> What it does:
+  %%> - Persist exact Node IDs, bridge, guard origin, safe config and guard digest. Hydrate sealed slots only for router work. Send signed one-resource orders and advance on matching RECEIPTS.
+  alt Apply the forwarder
+    SW->>N: Check the bridge<br/>exact interface and address
+    %%> Requirements:
+    %%> - Read back the exact bridge IP and the fixed local resource bindings before the first mutation.
+    SW->>N: Install local protection<br/>table · units · listener
+    %%> What it does:
+    %%> - Install the no-key service, early boot table and bridge-only allow. Verify active table before listening and before guard admission.
+    %%> - Use nft.table.ensure and nft.counter.read for orbit_ai_router_forwarder under the agent Node's ai-router-forwarder target scope.
+    SW->>R: Add the guard source<br/>signed guard resource orders
+    %%> What it does:
+    %%> - Apply the shared guard plan with the agent WireGuard source. Only the router executor gets sealed task and anchor slots.
+    SW->>P: Observe outside refusal<br/>Node reachable · port denied
+    %%> What it does:
+    %%> - Verify refusal from the stock-equivalent outside source, without credentials.
+    SW->>N: Verify the bridge path<br/>401 · drop · reset
+    %%> What it does:
+    %%> - In a temporary namespace on the admitted bridge require 401 through the listener without a key, a failed direct path with a drop increment, and both host-origin resets with counter increments.
+    %%> - Confirm the namespace is gone. Check the no-key Caddy configuration and exact fixed Orbit routes.
+  else Withdraw the forwarder
+    SW->>R: Revoke the guard source<br/>skip for an absent guard
+    %%> What it does:
+    %%> - Read back the guard policy before removing local protection. With a present guard, preserve its outside-source check.
+    SW->>N: Withdraw local resources<br/>verify absence and refusal
+    %%> What it does:
+    %%> - Remove owned listener, units, rule, table, files and system account; confirm the router is reachable and the guard port refuses this Node.
+  end
+  alt All required receipts agree
+    SW-->>GW: Record the forwarder<br/>origin · admitted digest
+    %%> Result:
+    %%> - Succeed once under the router fence. Consumers read origin and presence from succeeded Operation history.
+  else Failure, cancellation or deadline
+    SW--xGW: Record safe outcome<br/>stage · refusal code
+    %%> Result:
+    %%> - Preserve last succeeded state and reconcile issued writes before releasing the fence. A partially installed table remains protective.
+  end
+  Note over GW: Read Operation status<br/>result or safe code
+  %%> What it does:
+  %%> - Observe by the numeric ID returned by the console. The terminal result uses the existing origin or error field.

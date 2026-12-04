@@ -61,7 +61,7 @@ contract = module('task_check_contract', ROOT / 'bin/cli-contract')
 # The executor's Rust, which bin/check-executor-actions reads: the enum of its actions and the literals of its crates.
 EXECUTOR_CRATES = 'apps/agent/crates/'
 PARTS = ('ci-plan', 'docs-impact', 'check-flows', 'docs-lint', 'pint', 'phpstan', 'pest', 'web-check', 'swamp-shape',
-         'fixture-population', 'ci-policy', 'fixtures')
+         'fixture-population', 'ci-policy', 'fixtures', 'rust-gateway')
 PHP_PROJECTS = review['PHP_PROJECTS']
 # The CI jobs that run a project's Pest suite or its static analysis. CI runs no PHPStan on apps/docs.
 PEST_JOBS = {'gateway-tests': 'apps/gateway', 'cli-tests': 'apps/cli', 'sdk-tests': 'packages/php-sdk', 'docs': 'apps/docs'}
@@ -141,7 +141,7 @@ OVER_BUDGET = 'over budget, not run to the end (warning)'
 # The most bytes of one output or summary line; a longer line keeps its start and names its size.
 LINE_BYTES = 300
 NOT_IN_CHECK = ('Not in this check: Rector, the full PHPStan analysis, the full Gateway, CLI and docs Pest suites, web app '
-                'browser tests and Vite builds, Rust formatting, generated contracts, Swamp workflow validation. CI runs them.')
+                'browser tests and Vite builds, Rust agent formatting, generated contracts, Swamp workflow validation. CI runs them.')
 DEFAULT_BUDGET = 420
 # The delivery receipt that every run leaves under the Git directory, never committed (docs/reference/tasks.md#handoffs).
 RECEIPT = 'orbit-handoff/delivery.json'
@@ -990,6 +990,17 @@ def main(argv=None):
                else Part('ci-policy', 'not selected', 0, 'no changed path is read by a policy test; CI runs the full policy suite'))
     if want('fixtures'):
         record(fixtures(plan, deadline, table, paths))
+
+    if want('rust-gateway'):
+        if jobs['rust-gateway']:
+            record(timed('rust-gateway', [
+                ['cargo', 'fmt', '--check'],
+                ['cargo', 'clippy', '--locked', '--all-targets', '--', '-D', 'warnings'],
+                ['cargo', 'test', '--locked'],
+            ], deadline, cwd=ROOT / 'apps/gateway-rust',
+                env={'CARGO_BUILD_JOBS': '2', 'RUST_TEST_THREADS': '2'}))
+        else:
+            record(Part('rust-gateway', 'not selected', 0, 'CI does not select Rust Gateway checks'))
 
     lines = report(parts, base, time.monotonic() - started)
     print('\n'.join(lines), flush=True)

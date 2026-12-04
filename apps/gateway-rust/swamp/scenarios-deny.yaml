@@ -1,0 +1,166 @@
+# Proposed native proof scenarios for firewall.deny (chart docs/cli/firewall/deny.mmd, draft). Nothing here is built or run:
+# the Rust Gateway has no deny route yet, and every status is `proposed` until Nick reviews the chart and a native run proves
+# the case. Template: allow-http (workflows/workflow-fw-proof-reference.yaml): a real request, the terminal state, the
+# target's real ufw rows and traffic, and a negative that removes the rule's row and shows the effect goes away.
+#
+# Fixture facts the cases rely on (fixture/fx, fixture/fixtures.sql, fixture/target.sh):
+# - the target 10.231.0.2 starts with `default deny incoming`, `allow 22/tcp` (both families) and a listener on 8443;
+#   the harness sources are 10.231.0.1 (the cases' `gateway`) and 10.231.1.1 (their `app-prod`);
+# - Node 2 has public SSH port 2222 and no roles; the VPN port is the default 51820; Node 3 is darwin, Node 4 has no
+#   access grant, Node 5's firewall lock is held; Node 2 has a recorded active deny 9000/tcp from any, absent from ufw.
+#
+# `fx_reuse`:
+# - `env-only`: fx works as it is except that `ORBIT_ENGINE_KINDS` in its env.sh must also list firewall.deny (one line);
+#   no deny case can pass while fx sets `ORBIT_ENGINE_KINDS=firewall.allow` alone.
+# - `env+sql`: also needs new rows in fixtures.sql.
+# - `env+gateway`: also needs a Gateway capability the spike lacks (named in `needs`).
+# Every case also needs the spike's deny route and MCP tool `firewall-deny` (and `firewall-deny` in artifacts/tools.json).
+command: firewall:deny
+kind: firewall.deny
+chart: docs/cli/firewall/deny.mmd
+template: {workflow: fw-proof-reference, case: allow-http}
+
+cases:
+- id: deny-http
+  reference: true
+  source:
+  - swamp/proof/firewall/list.cases.yaml (deny on a peer port, listed active)
+  - docs/cli/firewall/deny.mdx (an allow for one source can be overridden by a narrower deny; narrower first)
+  - apps/agent/crates/firewall/src/tests.rs narrower_rules_sit_above_broader_ones_whatever_their_action
+  expectation: >-
+    Setup: an unrecorded `ufw allow 8443/tcp` (any source) and `ufw allow 8080/tcp` as control; probes show 8443 and 8080
+    reach from 10.231.0.1 and 10.231.1.1 (200:0). Act: HTTP POST /api/v1/nodes/2/firewall-rules/deny
+    {"port":"8443","protocol":"tcp","source":"10.231.1.1","label":"proof"} answers `202 <id> queued firewall.deny`.
+    operation:show ends `succeeded {"backend":"active"} null ensure-0:succeeded`. Traffic: 10.231.1.1 to 8443 is 000:28,
+    10.231.0.1 to 8443 still 200:0, control 200:0 from both. ufw: `8443/tcp DENY IN 10.231.1.1 # orbit proof` sits above
+    `8443/tcp ALLOW IN Anywhere`; no other row changed. Record: one firewall_rules row (2, 8443, deny, tcp, 10.231.1.1,
+    active). Bus: one order `ufw.ensure_rule` with input {"action":"deny",...,"ensure":"present","retain":false}, one
+    receipt applied, changes 1. Negative: `ufw delete deny proto tcp from 10.231.1.1 to any port 8443`, then 10.231.1.1
+    connects again (200:0), so the block was the rule.
+  fixture: the same jobs and steps as allow-http with the ufw setup inverted (allow added, deny asserted); no new fx command.
+  fx_reuse: env-only
+
+- id: deny-any-above-peer-trust
+  source:
+  - docs/cli/firewall/deny.mdx ("A deny without --from also blocks WireGuard peers")
+  - apps/agent/crates/firewall/src/tests.rs a_deny_sits_above_wireguard_trust_and_an_allowed_source_above_the_deny
+  expectation: >-
+    Setup: an unrecorded managed-style trust row `ufw allow from 10.231.0.0/16 comment 'orbit:peer-trust'` (stands in for
+    WireGuard peer trust) and control 8080; 8443 reaches from both sources. Act: deny 8443 with no source and no protocol.
+    Terminal succeeded. ufw: `8443/tcp DENY IN Anywhere`, `8443/udp DENY IN Anywhere` and their `(v6)` rows, all above the
+    `orbit:peer-trust` row. Traffic: 8443/tcp from both sources 000:28; control 200:0. Record: protocol any, source any,
+    active. Negative: delete the IPv4 8443/tcp deny row and both sources connect again through the trust row.
+  fixture: one extra `fx target ufw` setup line for the trust row; IPv6 is checked by rows only (the fixture has no IPv6 probe).
+  fx_reuse: env-only
+
+- id: deny-below-narrow-allow
+  source:
+  - docs/cli/firewall/deny.mdx ("add the allows first, then the deny")
+  - swamp/proof/firewall/allow.cases.yaml broad-allow-keeps-narrow-deny (the mirror case)
+  expectation: >-
+    Setup through the Gateway: allow 8443/tcp from 10.231.0.1 succeeds (8443 still blocked from 10.231.1.1 by the default
+    policy). Then an unrecorded `ufw allow 8443/tcp` so both sources connect (200:0). Verify the two IPv4 rows for 8443
+    in order: `8443/tcp ALLOW IN 10.231.0.1 # orbit`, then `8443/tcp ALLOW IN Anywhere`. Act: deny 8443/tcp from any.
+    Terminal succeeded. The broad deny replaces the unrecorded broad allow. The exact ordered IPv4 rows for 8443 are
+    `8443/tcp ALLOW IN 10.231.0.1 # orbit` and `8443/tcp DENY IN Anywhere # orbit`. Traffic: 10.231.0.1 200:0,
+    10.231.1.1 000:28. Two active records (allow and deny, different sources). Negative: delete the narrow allow row and
+    10.231.0.1 is blocked too.
+  fixture: uses the allow route as setup; no new fx command.
+  fx_reuse: env-only
+
+- id: deny-protected-port
+  source:
+  - apps/gateway/tests/Feature/Actions/Firewall/StoreFirewallRuleActionTest.php "keeps refusing a deny on a protected port"
+  - app/Domain/Firewall/FirewallProtectedPorts.php guard (overlap, any source, any protocol)
+  - docs/cli/firewall/deny.mdx warning
+  expectation: >-
+    Each over HTTP and as the MCP error result, 422 firewall.protected_port: 22 (any); 22 from 10.231.1.1 with
+    --protocol udp; 2222 (Node 2's public SSH port); 51820/udp (the VPN port); range 20:30 (overlaps 22); range 2000:3000
+    (overlaps 2222). Order of refusals: deny 22 on Node 5 (busy lock) answers firewall.protected_port, not
+    operation.target_busy; deny 22 on Node 3 answers firewall.platform_unsupported (platform first). For each: no rule, no
+    Operation, no order, ufw rows unchanged, 22/tcp still reachable.
+  fixture: existing nodes and settings; probe 22 needs a listener on 22 in the target, or assert the ufw row instead.
+  fx_reuse: env-only
+
+- id: deny-protected-role-port
+  source:
+  - app/Domain/Firewall/FirewallProtectedPorts.php entries (managed rules of any action and role-owned rules)
+  - apps/gateway/tests/Feature/Infrastructure/Nodes/NodeRoleFirewallInputTest.php (role-owned shapes)
+  expectation: >-
+    With Node 2 holding a role whose catalog owns a port (and a managed desired rule on another port), a deny on each
+    port, and on a range covering it, is 422 firewall.protected_port; a deny on an adjacent port outside them is admitted.
+    Nothing recorded or sent for the refusals.
+  fixture: a node_roles row for Node 2 in fixtures.sql (role chosen so the catalog yields a port that is not 22/2222/51820).
+  fx_reuse: env+gateway
+  needs: the Rust port of NodeFirewallRuleCatalog::ownedByRole and NodeFirewallDesiredRules::forNode; allow's spike checks only 22, the public SSH port and the VPN port.
+
+- id: deny-repairs-recorded-drift
+  source:
+  - apps/gateway/tests/Feature/Http/FirewallAllowTest.php "reuses a failed or active identity in a new Operation" (allow-only today)
+  - docs/cli/firewall/deny.mdx (repeat applies missing changes, else skipped)
+  expectation: >-
+    The fixture's recorded active deny 9000/tcp from any has no ufw row. A deny 9000/tcp from any reuses that record (same
+    id, provisioning, then active), succeeds with changes 2 (IPv4 and IPv6 rows added). A second deny with a fresh key
+    succeeds with result {"backend":"active","skipped":"firewall.rule_exists"}, one order and one receipt applied with
+    changes 0, ufw rows identical before and after. Negative: delete the IPv4 9000/tcp deny row and 9000 is no longer
+    denied by a rule (the third repeat would report changes 1; asserting the row count is enough).
+  fixture: the existing 9000 record; 9000 has no listener, so verdicts are ufw rows and the record, not traffic.
+  fx_reuse: env-only
+
+- id: deny-failed-then-retry
+  source:
+  - apps/gateway/tests/Feature/Http/FirewallAllowTest.php "records and lists the failed native step" with deny
+  - fw-proof-node inactive-firewall (the allow version of the failure receipt)
+  expectation: >-
+    With `fx proc ufw-disable`: deny 8443/tcp from 10.231.1.1 ends failed with error_code firewall.backend_inactive and
+    failed_step ensure-0; the record is failed with the same error_code and failed_step; ufw stays inactive and is not
+    enabled. After `fx proc ufw-enable` and an unrecorded `ufw allow 8443/tcp`, the same deny (fresh key) reuses the
+    record id, clears error_code and failed_step, ends succeeded, and 10.231.1.1 is blocked (000:28). Negative as deny-http.
+  fixture: existing fx proc ufw-disable and ufw-enable.
+  fx_reuse: env-only
+
+- id: deny-conflict-with-allow
+  source:
+  - apps/gateway/tests/Feature/Http/FirewallAllowTest.php "refuses the opposite identity" (allow against deny)
+  expectation: >-
+    After the job's own allow 8443/tcp from 10.231.0.1 succeeds, deny 8443 from 10.231.0.1/32 with --protocol tcp is 409
+    firewall.rule_conflict over HTTP and MCP (normalized source); deny 8443 from 10.231.0.1 without --protocol is 409
+    firewall.rule_overlap. Nothing recorded or sent; 10.231.0.1 still connects.
+  why_distinct: >-
+    The identity check is shared code in PHP, but allow's Rust port hard-codes `action != "allow"`; this proves the
+    generalization in the other direction once. allow's overlapping-rule covers the overlap code itself.
+  fx_reuse: env-only
+
+- id: deny-key-per-kind
+  source:
+  - apps/gateway/resources/mcp/tools.json firewall-deny (Idempotency-Key "scoped to this operation kind")
+  - database unique (kind, idempotency_key); OperationRequestFingerprint target firewall_action
+  expectation: >-
+    Key k-shared used first for allow 8443/tcp from 10.231.0.1, then for deny 8080/tcp from 10.231.1.1: the deny is a new
+    Operation of kind firewall.deny (not a replay and not operation.idempotency_conflict); a retry of the deny with k-shared
+    replays the deny's Operation id. The fingerprint's target carries firewall_action deny.
+  fx_reuse: env-only
+
+# Allow cases that deny shares through the same code, referenced and not repeated. Each runs for deny only by swapping the
+# path and the kind; port them only if the deny route stops sharing the handler.
+shared_with_allow:
+- {case: retry-key, workflow: fw-proof-admission, shared: idempotency replay}
+- {case: changed-input, workflow: fw-proof-admission, shared: idempotency conflict}
+- {case: invalid-input, workflow: fw-proof-admission, shared: StoreFirewallRuleRequest}
+- {case: malformed-key, workflow: fw-proof-admission, shared: Idempotency-Key validation}
+- {case: unsupported-node, workflow: fw-proof-admission, shared: Linux check (order versus protected_port is in deny-protected-port)}
+- {case: missing-grant, workflow: fw-proof-admission, shared: RequireNodeAccess}
+- {case: overlapping-rule, workflow: fw-proof-admission, shared: identity overlap}
+- {case: busy-node, workflow: fw-proof-admission, shared: the Node's firewall lock}
+- {case: executor-offline, workflow: fw-proof-node, shared: engine deadline and resend}
+- {case: inactive-firewall, workflow: fw-proof-node, shared: executor refusal before mutation}
+- {case: D1-D7, workflow: fw-proof-recovery, shared: durable start, reconciler and receipt recovery (needs engine routing and reconcile by kind list, not firewall.allow alone)}
+- {case: protocols, file: swamp/proof/firewall/allow.cases.yaml, shared: planner per protocol}
+- {case: interrupted-reorder, file: swamp/proof/firewall/allow.cases.yaml, shared: planner move; for deny the window opens the port, which the chart states}
+
+# Not covered by any case above.
+uncovered:
+  "read:firewall-list": "The Rust Gateway has no firewall:list (GET /api/v1/firewall-rules); records are read from SQLite, as in allow-http."
+  "traffic:ipv6": "The fixture has no IPv6 probe; IPv6 deny rows are checked as rows only."
+  "doctor:drift": "No doctor in the spike."
+  "cli": "No CLI run; HTTP and MCP only, as for allow."

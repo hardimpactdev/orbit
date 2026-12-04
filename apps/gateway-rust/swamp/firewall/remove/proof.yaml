@@ -1,0 +1,176 @@
+id: f89d9e93-8b5c-45a8-b745-9e470791d3a6
+name: core-firewall-remove-paired
+description: Compare firewall.remove through the public PHP front door on two disposable Gateways.
+version: 1
+tags: {proof: firewall.remove}
+inputs:
+  type: object
+  properties:
+    bundle: {type: string}
+    fixture: {type: string, pattern: '^[a-z0-9][a-z0-9-]{0,30}$'}
+  required: [bundle, fixture]
+  additionalProperties: false
+jobs:
+- name: php
+  steps:
+  - name: observe
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "core-fw-remove-php-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env: &environment
+          BUNDLE: '${{ inputs.bundle }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          FX_ROOT: '${{ inputs.bundle + "/runs" }}'
+          BACKEND: php
+          PATH: '${{ inputs.bundle + "/artifacts/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" }}'
+          LD_LIBRARY_PATH: '${{ inputs.bundle + "/artifacts/lib" }}'
+        run: &observe |-
+          bash -s <<'PROOF'
+            set -euo pipefail
+            name="$FIXTURE-$BACKEND"
+            export FX_FIREWALL_PARITY_BACKEND="$BACKEND"
+            if [[ $(timeout 115 bash "$BUNDLE/fixture/fx" up "$name") != "ready $name" ]]; then
+              diagnostic="$FX_ROOT/$name/readiness-failure"
+              if [[ -r $diagnostic ]]; then cat "$diagnostic" >&2; fi
+              exit 1
+            fi
+            fx() { bash "$BUNDLE/fixture/fx" "$1" "$name" "${@:2}"; }
+            test "$(fx in -- readlink /proc/self/ns/net)" != "$(readlink /proc/self/ns/net)"
+            test "$(fx target -- readlink /proc/self/ns/net)" != "$(fx in -- readlink /proc/self/ns/net)"
+            db="$(fx path)/gateway.sqlite"
+            url=http://10.231.0.1:18431/api/v1
+            request() { fx in -- curl --noproxy '*' -sS --max-time 30 -H 'Accept: application/json' "$@"; }
+            traffic() {
+              local address code status
+              for address in 10.231.0.1 10.231.1.1; do
+                status=0
+                code=$(fx in -- curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 2 --interface "$address" http://10.231.0.2:8443/) || status=$?
+                printf '%s:%s\n' "$code" "$status"
+              done | jq -Rc . | jq -sc .
+            }
+            fx target -- ufw insert 1 deny 8443/tcp >/dev/null
+          fx target -- ufw insert 1 allow proto tcp from 10.231.0.1 to any port 8443 comment 'orbit parity' >/dev/null
+          sqlite3 "$db" "INSERT INTO firewall_rules(node_id,action,source,protocol,port,status,label,created_at,updated_at) VALUES (2,'allow','10.231.0.1','tcp','8443','active','parity',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
+            before=$(traffic)
+            response=$(request -w '\n%{http_code}' -H 'Content-Type: application/json' -H "Idempotency-Key: $name" \
+              -d '{"port":"8443","protocol":"tcp","source":"10.231.0.1"}' "$url/nodes/2/firewall-rules/remove")
+            status=$(tail -n1 <<<"$response")
+            test "$status" = 202 || { jq -c '{error: .error.code}' <<<"$(sed '$d' <<<"$response")"; exit 1; }
+            admitted=$(sed '$d' <<<"$response")
+            id=$(jq -er '.data.id' <<<"$admitted")
+            admission=$(jq -c --argjson status "$status" '[$status,.data.status,.data.kind]' <<<"$admitted")
+            for attempt in {1..150}; do
+              show=$(request "$url/operations/$id")
+              if jq -e '.data.status | IN("succeeded","failed","cancelled","interrupted")' <<<"$show" >/dev/null; then break; fi
+              sleep .2
+            done
+            owner=$(sqlite3 "$db" "SELECT coalesce(json_extract(state,'$.engine.owner'),'php') FROM operations WHERE id=$id AND json_extract(state,'$.engine') IS NOT NULL")
+            test "$owner" = "$BACKEND"
+            terminal=$(jq -c '.data | {kind,status,result,error_code,steps:[.steps[] | [.name,.status]]}' <<<"$show")
+            after=$(traffic)
+            rows=$(fx target -- ufw status numbered | sed -nE 's/^\[ *[0-9]+\] *(.*)/\1/p' | tr -s ' ' | sed 's/ *$//' | jq -Rc . | jq -sc .)
+            record=$(sqlite3 -json "$db" "SELECT action,label,port,protocol,source,status FROM firewall_rules WHERE node_id=2 AND port='8443'")
+            bus=$(jq -sc --arg op "$id:ensure-0" '
+              [.[] | select(.via=="core" and .subject=="orbit.node.2.orders" and .body.payload.operation==$op)] as $o |
+              [.[] | select(.via=="core" and .subject=="orbit.receipts.2" and .body.line.operation==$op)] as $r |
+              {orders:[$o[].body.payload|[.action,.input]],receipts:($r|length),status:$r[0].body.line.status,
+                changes:$r[0].body.line.changes,nonce_matches:($o[0]!=null and $r[0].msg_id==$o[0].body.payload.nonce)}' "$(fx path)/tap.jsonl")
+            jq -cSn --argjson admission "$admission" --argjson before "$before" --argjson after "$after" \
+              --argjson terminal "$terminal" --argjson rows "$rows" --argjson record "${record:-[]}" --argjson bus "$bus" \
+              '{$admission,$before,$after,$terminal,$rows,$record,$bus}' | tee "$(fx path)/observation.json"
+          PROOF
+  - name: live result
+    dependsOn: [{step: observe, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: &expected >-
+        steps.observe.outputs.stdout.trim().contains('"admission":[202,"queued","firewall.remove"]')
+        && steps.observe.outputs.stdout.trim().contains('"before":["200:0","000:28"]')
+        && steps.observe.outputs.stdout.trim().contains('"after":["000:28","000:28"]')
+        && steps.observe.outputs.stdout.trim().contains('"terminal":{"error_code":null,"kind":"firewall.remove","result":{"backend":"absent"},"status":"succeeded","steps":[["ensure-0","succeeded"]]}')
+        && steps.observe.outputs.stdout.trim().contains('"record":[]')
+        && steps.observe.outputs.stdout.trim().contains('"bus":{"changes":1,"nonce_matches":true,"orders":[["ufw.ensure_rule",{"action":"allow","comment":"orbit parity","ensure":"absent","port":"8443","protocol":"tcp","retain":false,"source":"10.231.0.1"}]],"receipts":1,"status":"applied"}')
+        && !steps.observe.outputs.stdout.trim().contains("8443/tcp ALLOW IN 10.231.0.1 # orbit parity")
+      message: Firewall admission, terminal result, receipt, rule or live traffic differed from the scenario.
+      severity: high
+- name: rust
+  steps:
+  - name: observe
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "core-fw-remove-rust-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          <<: *environment
+          BACKEND: rust
+        run: *observe
+  - name: live result
+    dependsOn: [{step: observe, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: *expected
+      message: Firewall admission, terminal result, receipt, rule or live traffic differed from the scenario.
+      severity: high
+- name: parity
+  dependsOn:
+  - {job: php, condition: {type: succeeded}}
+  - {job: rust, condition: {type: succeeded}}
+  steps:
+  - name: compare observations
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "core-fw-remove-parity-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env: *environment
+        run: |
+          cmp -s "$FX_ROOT/$FIXTURE-php/observation.json" "$FX_ROOT/$FIXTURE-rust/observation.json" && echo equal
+  - name: same live result
+    dependsOn: [{step: compare observations, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["compare observations"].outputs.stdout.trim() == "equal"'
+      message: PHP and Rust produced different firewall results.
+      severity: high
+- name: fixture-down
+  dependsOn:
+  - {job: php, condition: {type: always}}
+  - {job: rust, condition: {type: always}}
+  - {job: parity, condition: {type: always}}
+  steps:
+  - name: down
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "core-fw-remove-down-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env: *environment
+        run: |-
+          bash -s <<'PROOF'
+            set -uo pipefail
+            status=0
+            for backend in php rust; do
+              name="$FIXTURE-$backend"
+              if [[ $(timeout 30 bash "$BUNDLE/fixture/fx" down "$name") != "down $name left=0" ]]; then
+                status=1
+                continue
+              fi
+              sudo -n rm -rf -- "$FX_ROOT/$name"
+              if [[ -e $FX_ROOT/$name ]]; then status=1; fi
+            done
+            test "$status" = 0 && echo "php=0 rust=0"
+          PROOF
+  - name: zero leftovers
+    dependsOn: [{step: down, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.down.outputs.stdout.trim() == "php=0 rust=0"'
+      message: A firewall fixture survived teardown.
+      severity: high

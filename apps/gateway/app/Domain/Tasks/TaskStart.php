@@ -56,9 +56,11 @@ final readonly class TaskStart
         if (($replay = $this->idempotency->replay('instance.create')) !== null) {
             return $replay;
         }
+        $provision = app(TaskProvisionIntent::class);
+        $provision->assertPlacement($group, $this->idempotency->key);
         // Check lifecycle eligibility BEFORE Node capacity so permanent refusals (backlog, group_closed,
         // copy_removing, already_claimed) are never masked by retryable tasks.node_full.
-        app(TaskProvisionIntent::class)->assertProvisionable($group, $this->idempotency->key);
+        $provision->assertProvisionable($group, $this->idempotency->key);
         $nodeId = TaskNodeCapacity::targetNodeId($group);
         $wasClaimed = $group->status === TaskGroupStatus::Running && $group->taskable_id === null;
 

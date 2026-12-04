@@ -10,12 +10,15 @@ use App\Domain\DatabaseConnections\DatabaseDriver;
 use App\Domain\Instances\InstanceRemovalKind;
 use App\Domain\Instances\InstanceRemovalStatus;
 use App\Domain\Instances\InstanceState;
+use App\Domain\Instances\RustInstanceRestore;
 use App\Domain\NodeFacts\NodeAgentLiveness;
 use App\Domain\NodeFacts\NodeAgentState;
 use App\Domain\NodeFacts\NodeFactKind;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
+use App\Domain\Operations\RoutePublicationHolds;
+use App\Domain\Operations\RouteWriteNodes;
 use App\Domain\Routes\NativeRouteCreatePlan;
 use App\Domain\Routes\NativeRouteLifecycleInput;
 use App\Domain\Routes\RouteExecutionProof;
@@ -118,6 +121,23 @@ final readonly class StartInstanceRestoreAction
                 'route_lifecycle' => $lifecycle, 'route_create' => app(NativeRouteCreatePlan::class)->forCreate($candidate, $lifecycle),
                 'participant_node_ids' => array_values(array_unique([$instance->node_id, ...ValidatedData::integerList($capture['participant_node_ids'])])),
                 'route_secrets' => $capture['execution_secrets'], 'run_budget_seconds' => 900];
+
+            $rust = app(RustInstanceRestore::class);
+            if (($capture = $rust->capture($input)) !== null) {
+                $candidate = [...$input, 'rust_restore' => $capture];
+                if (($steps = $rust->steps($candidate)) !== null) {
+                    $operation = $this->operations->execute('instance.restore', 'instance', $instance->id, $instance->node_id,
+                        $candidate, $caller, $requestId, lockKey: OperationStore::lockKey('instance', $instance->id), start: false);
+                    if ($operation->wasRecentlyCreated) {
+                        RouteWriteNodes::refuseBesideEngine($operation);
+                        if (app(RoutePublicationHolds::class)->admit($operation)) {
+                            $rust->bind($operation, $steps);
+                        }
+                    }
+
+                    return $operation;
+                }
+            }
 
             return $this->operations->execute('instance.restore', 'instance', $instance->id, $instance->node_id, $input, $caller, $requestId,
                 lockKey: OperationStore::lockKey('instance', $instance->id));

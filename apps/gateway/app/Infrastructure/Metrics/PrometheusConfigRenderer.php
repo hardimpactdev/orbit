@@ -13,6 +13,10 @@ use Throwable;
 
 final readonly class PrometheusConfigRenderer
 {
+    public const string PoolRulesPath = '/etc/prometheus/rules.yml';
+
+    public const string HostPoolRulesPath = '/etc/orbit/metrics/orbit-zfs.rules.yml';
+
     /**
      * How often Prometheus scrapes every node exporter and cAdvisor. A scrape only serializes
      * values each exporter already collects, measured at about 0.03s for cAdvisor and 0.1s for
@@ -36,7 +40,8 @@ final readonly class PrometheusConfigRenderer
         $this->guardTargets($nodes);
 
         return
-            "global:\n  scrape_interval: ".self::ScrapeInterval."\n  evaluation_interval: ".self::ScrapeInterval."\nscrape_configs:\n"
+            "global:\n  scrape_interval: ".self::ScrapeInterval."\n  evaluation_interval: ".self::ScrapeInterval
+            ."\nrule_files:\n  - ".self::PoolRulesPath."\nscrape_configs:\n"
             .$this->job('orbit-node-exporter', $nodes, MetricsFootprint::ExporterPort, null)
             .$this->job('orbit-cadvisor', $nodes, MetricsFootprint::CadvisorPort, null)
             .$this->serviceJobs($services)

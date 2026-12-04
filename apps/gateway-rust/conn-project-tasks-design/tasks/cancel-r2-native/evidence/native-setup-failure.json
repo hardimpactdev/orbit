@@ -1,0 +1,46 @@
+{
+  "source": {
+    "approval": "12b842c4dd7fb9daea7289267f66c4cd5412b331",
+    "chart_commit": "05d1c07ceaf4cb1df303c1cec3ef6a1e8d121ca4",
+    "stock_php": "12e31ef8ce39ace868fe9f44cd52f7fceba54c3a",
+    "implementation": "95cb4c59cf11650b564a2f5da32775e2d35ea2a9",
+    "matched_tree": "743dee087a3fae4678f07d1d638d97a4adb01835",
+    "fixture_commit": "cc93cb2434a7904ed7e72d52c28d3fcbdc89b750"
+  },
+  "release": {
+    "sha256": "14d5da284c52b9e94c48e31a6f9afcc4a7076fdb8ad9e0b81635dfef3c059e6b",
+    "bytes": 55573056,
+    "build": "cargo build --release --locked --offline; CARGO_INCREMENTAL=0",
+    "focused_rust": "2 passed: transferred flock after sender disconnect and qualified opened SQLite writer",
+    "matched_php": "8 passed, 49 assertions",
+    "compiler_release": "2026-12-02T09:53:33Z"
+  },
+  "native": {
+    "workflow": "e34c6e33-e4e7-49c3-890c-fde868d0ecba",
+    "workflow_blob": "2272876558087c45db277e1e96c7bc9929acd582",
+    "run": "4f74d60d-a605-4b89-a91d-6f9a56e70af9",
+    "started_at": "2026-12-02T09:55:18.853Z",
+    "completed_at": "2026-12-02T09:55:20.856Z",
+    "status": "failed",
+    "step": "ordinary-cancel-pair",
+    "exit_code": 127,
+    "stderr": "/home/orbit/task-cancel-r2-05d1c0/tools/pair: line 78: jq: command not found",
+    "result_artifact": "d8d488e6-6b7d-4d85-91b7-0cd0a4c623bb",
+    "log_artifact": "4ba02c32-5155-4c48-8335-aedc3649e4d8",
+    "stock_public_requests": 0,
+    "rust_public_requests": 0,
+    "cleanup_verified": [
+      "runtime directory absent",
+      "port 18468 unbound"
+    ],
+    "released_at": "2026-12-02T09:56:39Z"
+  },
+  "staged_correction": {
+    "approval": "12b842c4dd7fb9daea7289267f66c4cd5412b331",
+    "chart_commit": "05d1c07ceaf4cb1df303c1cec3ef6a1e8d121ca4",
+    "stock_php": "12e31ef8ce39ace868fe9f44cd52f7fceba54c3a",
+    "implementation": "95cb4c59cf11650b564a2f5da32775e2d35ea2a9",
+    "matched_tree": "743dee087a3fae4678f07d1d638d97a4adb01835",
+    "fixture_commit": "5a215534f8dccc1cf37e425653d9b9a15310a1bf"
+  }
+}

@@ -5,6 +5,7 @@ declare(strict_types=1);
 use App\Actions\Certificates\SignDirectCertificatesAction;
 use App\Actions\Instances\StartInstanceDestroyAction;
 use App\Actions\Instances\StartInstanceRestoreAction;
+use App\Data\Instances\InstanceData;
 use App\Domain\AgentView\AgentNodeView;
 use App\Domain\AgentView\AgentStateView;
 use App\Domain\AgentView\AgentViewFreshness;
@@ -31,6 +32,7 @@ use App\Models\InstanceRemoval;
 use App\Models\Node;
 use App\Models\NodeFact;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use App\Models\Project;
 use App\Models\Route;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
@@ -153,6 +155,42 @@ it('republishes the same Route through the Route create plan and records the Ins
     // A later destroy starts a new removal.
     $next = app(StartInstanceDestroyAction::class)->execute($this->instance->fresh(), true);
     expect($next->input['removal_id'])->not->toBe($this->removal->id);
+});
+
+it('settles a Rust restore only after the TLS probe and journal clearance have completed', function (): void {
+    config(['orbit.rust_direct_broadcast' => true]);
+    $operation = ($this->restore)();
+    $ms = now()->getTimestampMs();
+    $operation->update(['status' => 'running', 'started_at' => now(), 'state' => [
+        'swamp_run_id' => 'engine-'.$operation->id,
+        'engine' => ['owner' => 'rust', 'started_ms' => $ms, 'finished_ms' => $ms + 1,
+            'receipt_outcome' => ['status' => 'succeeded', 'published' => true]],
+    ]]);
+    foreach (['probe-0' => ['route.probe', 'done'], 'clear-1' => ['postgres.database.journal.clear', 'sent']] as $name => [$action, $status]) {
+        OperationEngineStep::query()->create([
+            'operation_id' => $operation->id, 'name' => $name, 'node_id' => $this->node->id,
+            'target' => (string) $this->node->id, 'action' => $action, 'after' => [],
+            'status' => $status, 'budget_ms' => 60_000, 'resend_ms' => 40_000,
+        ]);
+    }
+
+    $projection = app(InstanceRestoreProjection::class);
+    expectRestoreRefusal(fn () => $projection->applyReceipt($operation), 'operation.result_invalid');
+    $this->assertDatabaseCount('rust_broadcast_outbox', 0);
+    expect($operation->fresh()->lock_key)->toBe('instance:'.$this->instance->id)
+        ->and($this->route->fresh()->status)->toBe(RouteStatus::Retiring);
+    OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'clear-1')->update(['status' => 'done']);
+    $projection->applyReceipt($operation);
+    $projection->applyReceipt($operation);
+    expect($operation->fresh()->result)->toBe(['restored' => true, 'instance_id' => $this->instance->id,
+        'removal_id' => $this->removal->id, 'route_id' => $this->route->id])
+        ->and($this->route->fresh()->status)->toBe(RouteStatus::Active)
+        ->and($this->instance->fresh()->status)->toBe(InstanceState::Active)
+        ->and($this->removal->fresh()->status)->toBe(InstanceRemovalStatus::Abandoned);
+    $notice = DB::table('rust_broadcast_outbox')->where('event', 'instance.updated')->sole();
+    expect($notice->channel)->toBe('orbit')
+        ->and(json_decode($notice->snapshot, true, flags: JSON_THROW_ON_ERROR))
+        ->toBe(InstanceData::fromModel($this->instance->refresh())->toArray());
 });
 
 it('lets the Route create sign step sign the admitted leaf of a restore', function (): void {

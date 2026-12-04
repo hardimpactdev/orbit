@@ -1,0 +1,48 @@
+{
+  "assert_step": "parity",
+  "candidate": "4841e81deb0b485b53e51e64a73a5fe29156a964",
+  "case": "tool.remove",
+  "cleanup_assert_step": "retired",
+  "expected": {
+    "effects_verified": true,
+    "http": 202,
+    "replay": true,
+    "terminal": "failed"
+  },
+  "fixture_leftovers": 0,
+  "job": "pair",
+  "observed": {
+    "php": {
+      "effects_verified": true,
+      "elapsed_seconds": 5.571,
+      "http": 202,
+      "public_error": "tool.removal_plan_unsafe",
+      "replay": true,
+      "terminal": "failed",
+      "wire": {
+        "durable_receipts": 0,
+        "signed_orders": 0,
+        "signed_reads": 0
+      }
+    },
+    "rust": {
+      "effects_verified": true,
+      "elapsed_seconds": 6.925,
+      "executor_error": "apt.plan_too_large",
+      "http": 202,
+      "public_error": "tool.removal_plan_unsafe",
+      "replay": true,
+      "terminal": "failed",
+      "wire": {
+        "durable_receipts": 0,
+        "signed_orders": 0,
+        "signed_reads": 3
+      }
+    }
+  },
+  "php_vs_rust_parity": true,
+  "run_id": "4db6963d-8268-4267-b80c-b9cf36e2642e",
+  "scenario": "oversized-plan",
+  "stock_php": "3c2770a9d8422540e6dfd48c8af2491ee4e4cd96",
+  "verified_at": "2026-12-02T21:15:40Z"
+}

@@ -1,0 +1,10 @@
+use crate::families::{EngineHandler, receipt_plan};
+
+const KIND: &str = "tasks.check";
+pub(crate) const PLAN: &str = "tasks.check.r1";
+
+pub(super) const ENGINE_HANDLER: EngineHandler = EngineHandler {
+    supports: |kind| kind == KIND,
+    advance: |id, deadline| Box::pin(receipt_plan::advance(id, deadline)),
+    on_receipt: |node, line| Box::pin(receipt_plan::on_receipt(node, line)),
+};

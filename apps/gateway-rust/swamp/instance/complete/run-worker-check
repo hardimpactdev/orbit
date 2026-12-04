@@ -1,0 +1,604 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+repo=$(git -C "$here" rev-parse --show-toplevel)
+mode=${1:-check}
+[[ $# -le 1 && $mode =~ ^(check|default|clone|r5-php|r5-rust|composed-php|composed-rust|composed-runtime-php|composed-runtime-rust|composed-runtime-fetch-php|composed-runtime-fetch-rust|composed-runtime-failure-php|composed-runtime-failure-rust|finalize-php|finalize-rust)$ ]]
+revision=$(git -C "$here" rev-parse --verify "${MIG_GATEWAY_REVISION:-HEAD}^{commit}")
+exec 9>/run/lock/mig-instance-fleet-proof.lock
+flock -w 60 9
+df -P / /srv/inner-pool | awk 'NR > 1 {sub(/%/,"",$5); if ($5 >= 75) exit 1}'
+node() { incus exec nested-app-dev -- "$@"; }
+gateway() { incus exec nested-gateway -- "$@"; }
+orbit() { gateway runuser -u orbit -- "$@"; }
+for runner in node orbit; do
+    "$runner" df -P / | awk 'NR == 2 {sub(/%/,"",$5); if ($5 >= 75) exit 1}'
+done
+
+fixture=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
+[[ $fixture =~ ^[a-f0-9]{24}$ ]]
+high_id=$((1100000000 + 16#${fixture:0:7} * 2))
+node_base="/var/lib/mig-complete-worker-$fixture"
+gateway_base="/home/orbit/mig-complete-worker-$fixture"
+port=$((30000 + 16#${fixture:0:4} % 25000))
+node_worker_unit="mig-complete-worker-$fixture.service"
+gateway_unit="mig-complete-gateway-$fixture.service"
+ssh_relay_unit="mig-complete-relay-$fixture.service"
+bus_unit="mig-complete-bus-$fixture.service"
+retry_unit="mig-complete-retry-$fixture.service"
+node_owned= gateway_owned= egress= node_egress= placement_owned= router_owned= router_nic= proof_pid=
+retire() {
+    local runner=$1 stop_unit=$2
+    "$runner" bash -ec '
+        systemctl stop "$1" 2>/dev/null || true
+        systemctl reset-failed "$1" 2>/dev/null || true
+        for _ in {1..20}; do
+            if [[ $(systemctl show "$1" -p LoadState --value) == not-found ]]; then exit 0; fi
+            sleep .25
+        done
+        printf "Fixture service still loaded: %s\n" "$1" >&2
+        exit 1
+    ' _ "$stop_unit"
+}
+cleanup() {
+    local status=$?
+    trap - EXIT
+    if [[ -n $proof_pid ]]; then
+        kill "$proof_pid" 2>/dev/null || true
+        wait "$proof_pid" 2>/dev/null || true
+    fi
+    if [[ -n $router_nic ]]; then
+        local holder
+        holder=$(gateway systemctl show "$gateway_unit" -p MainPID --value)
+        if [[ $holder =~ ^[1-9][0-9]*$ ]] && gateway nsenter -t "$holder" -n -- ip link show "$router_nic" >/dev/null 2>&1; then
+            gateway nsenter -t "$holder" -n -- ip link set "$router_nic" netns 1 || status=1
+        fi
+        sudo -n incus config device remove nested-gateway "$router_nic" >/dev/null || status=1
+    fi
+    if [[ -n $router_owned ]]; then
+        "$here/../finalize/router-host" cleanup "$fixture" || status=1
+    fi
+    if [[ -n $node_owned ]]; then
+        retire node "$node_worker_unit" || exit 1
+    fi
+    if [[ -n $gateway_owned && $mode != check ]]; then
+        retire gateway "$retry_unit" || exit 1
+        retire gateway "$gateway_unit" || exit 1
+        retire gateway "$ssh_relay_unit" || exit 1
+        retire gateway "$bus_unit" || exit 1
+    fi
+    if [[ -n $node_owned ]]; then
+        if [[ -n $placement_owned ]]; then
+            for id in "$((high_id + 1))" "$high_id"; do
+                name="instance-$id"
+                if node incus info "$name" --project orbit-instances >/dev/null 2>&1; then
+                    node incus delete "$name" --force --project orbit-instances >&2
+                fi
+                if node incus network acl show "$name" --project default >/dev/null 2>&1; then
+                    node incus network acl delete "$name" --project default >&2
+                fi
+                if node incus info "$name" --project orbit-instances >/dev/null 2>&1 ||
+                    node incus network acl show "$name" --project default >/dev/null 2>&1; then
+                    printf '%s\n' 'A run-owned placement resource remains.' >&2
+                    exit 1
+                fi
+                node incus storage volume list orbit-instances --project orbit-instances --format csv -c n |
+                    awk -v name="$name" '$0 == name || index($0, name "/") == 1 {found=1} END {exit found}'
+                node bash -euo pipefail -c '
+                    comment="# orbit:$1-t3"
+                    list() { ufw status numbered; }
+                    while read -r number; do
+                        [[ -n $number ]] || continue
+                        ufw --force delete "$number" >/dev/null
+                    done < <(list | awk -v suffix="$comment" '"'"'
+                        substr($0,length($0)-length(suffix)+1)==suffix {
+                            sub(/^\[[[:space:]]*/, ""); sub(/\].*$/, ""); if ($0 ~ /^[0-9]+$/) print
+                        }
+                    '"'"' | sort -rn)
+                    list | awk -v suffix="$comment" '"'"'
+                        substr($0,length($0)-length(suffix)+1)==suffix {found=1} END {exit found}
+                    '"'"'
+                ' _ "$name"
+            done
+        fi
+        node python3 -c 'from shutil import rmtree; import sys; rmtree(sys.argv[1])' "$node_base"
+        node test ! -e "$node_base"
+    fi
+    if [[ -n $gateway_owned ]]; then
+        if (( status != 0 )) && [[ $mode != check ]]; then
+            orbit sh -ec '
+                cd "$1"; if [ -f stage ]; then printf "Stock default stage: "; cat stage; fi
+                if [ -f native-exit ]; then printf "Native retry exit: "; cat native-exit; fi
+                if [ -r consumer.log ]; then grep -oE "complete[.]scope[.]refused[.][a-z-]+" consumer.log | sort -u || :; fi
+                if [ -r native-composed.err ]; then
+                    grep -oE "^Complete fixture (placement|member|runtime)-refused$|\"(completion_status|owner|plan|steps|current_step|failed_step|executor_error|completion_error)\":(\"[a-z0-9._-]{1,120}\"|[0-9]{1,4}|null)" native-composed.err || :
+                fi
+                for log in holder.log seed.log php.log swamp.log worker.log consumer.log rust-engine.log token.err create-dispatch.log retry-init.log retry-validate.log retry-run.log retry-history.log retry-dispatch.log native-retry.err native-composed.err; do
+                  if [ -r "$log" ]; then
+                    grep -oE "SQLSTATE\[[A-Z0-9]+\]|Permission denied|Connection refused|No such file or directory|ErrorException|InvalidArgumentException|no such table|extension asset not found|certificate verify failed|unknown authority|Failed to bind|Address already in use|unsupported worker|[A-Za-z]+Exception|TypeError|[A-Za-z0-9_]+[.]php:[0-9]+|configuration value [a-z_.]+" "$log" | sort -u || :
+                  fi
+                done
+            ' _ "$gateway_base" >&2 || true
+        fi
+        orbit python3 -c 'from shutil import rmtree; import sys; rmtree(sys.argv[1])' "$gateway_base"
+        orbit test ! -e "$gateway_base"
+    fi
+    if [[ -n $egress ]]; then
+        sudo -n incus config device remove nested-gateway "$egress" >/dev/null
+    fi
+    if [[ -n $node_egress ]]; then
+        sudo -n incus config device remove nested-app-dev "$node_egress" >/dev/null || status=1
+    fi
+    if (( status == 0 )); then
+        if [[ $(node systemctl show "$node_worker_unit" -p LoadState --value) != not-found ]]; then
+            printf 'Fixture Node worker still loaded after cleanup: %s\n' "$node_worker_unit" >&2
+            exit 1
+        fi
+        jq -n --arg revision "$revision" --argjson first_id "$high_id" \
+            --argjson create "${create:-null}" --argjson deploy "${deploy:-null}" --argjson clone "${clone:-null}" --argjson retry "${retry:-null}" --argjson composed "${composed:-null}" --argjson finalized "${finalized:-null}" \
+            '{stock_revision:$revision,worker_ssh_passed:true,shared_instance_present:true,first_unused_fixture_id:$first_id,leftovers:0,node_worker_unloaded:true}
+                + (if $create == null then {} else {default_create:$create,default_deploy:$deploy} end)
+                + (if $clone == null then {} else {clone_preparation:$clone} end)
+                + (if $retry == null then {} else {r5_retry:$retry} end)
+                + (if $composed == null then {} else {composed_completion:$composed} end)
+                + (if $finalized == null then {} else {finalized:$finalized} end)'
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+node mkdir -m 755 "$node_base"
+node_owned=yes
+orbit mkdir -m 700 "$gateway_base"
+gateway_owned=yes
+orbit ssh-keygen -q -t ed25519 -N '' -f "$gateway_base/identity"
+if [[ $mode == finalize-* ]]; then
+    router_owned=yes
+    read -r router_address router_client < <(orbit cat "$gateway_base/identity.pub" | "$here/../finalize/router-host" prepare "$fixture")
+    [[ $router_address =~ ^10[.]231[.]251[.]2$ && $router_client =~ ^10[.]231[.]251[.]3$ ]]
+    router_nic="g${fixture:0:12}"
+    sudo -n incus config device add nested-gateway "$router_nic" nic "network=gd${fixture:0:12}" "name=$router_nic" "ipv4.address=$router_client" >/dev/null
+    printf '%s\n' "$router_address" | orbit tee "$gateway_base/router-address" >/dev/null
+    printf '%s %s\n' "$router_nic" "$router_client" | orbit tee "$gateway_base/router-interface" >/dev/null
+    orbit tee "$gateway_base/router-host.pub" < "/tmp/mig-finalize-router-$fixture/host.pub" >/dev/null
+fi
+node ssh-keygen -q -t ed25519 -N '' -f "$node_base/host"
+orbit cat "$gateway_base/identity.pub" |
+    node sh -ec 'printf "restrict,pty " > "$1/authorized_keys"; cat >> "$1/authorized_keys"; chmod 644 "$1/authorized_keys"' _ "$node_base"
+node cat "$node_base/host.pub" |
+    orbit sh -ec 'umask 077; cat > "$1/host.pub"' _ "$gateway_base"
+orbit openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+    -subj '/CN=Complete proof worker' -addext 'basicConstraints=critical,CA:TRUE' \
+    -keyout "$gateway_base/ca.key" -out "$gateway_base/ca.pem" >/dev/null 2>&1
+orbit cat "$gateway_base/ca.pem" |
+    node sh -ec 'umask 077; cat > "$1/gateway-ca.pem"' _ "$node_base"
+node sh -ec 'umask 077; cat > "$1/node-worker"; chmod 700 "$1/node-worker"' _ "$node_base" < "$here/node-worker"
+orbit sh -ec 'umask 077; cat > "$1/worker-check.yml"' _ "$gateway_base" < "$here/worker-check.yml"
+git -C "$here" show "$revision:swamp/ansible/tasks/address-node.yml" |
+    orbit sh -ec 'umask 077; cat > "$1/address-node.yml"' _ "$gateway_base"
+if [[ $mode != check ]]; then
+    origin_port=$((55000 + 16#${fixture:0:4} % 10000))
+    if node ss -ltn "sport = :$origin_port" | grep -q ":$origin_port"; then exit 1; fi
+    orbit mkdir "$gateway_base/mig-$fixture"
+    orbit sh -ec 'umask 077; cat > "$1/git-origin"; chmod 700 "$1/git-origin"' _ "$gateway_base" < "$here/git-origin"
+    pin=()
+    if [[ $mode == composed-runtime-* ]]; then
+        node_version=$(/opt/orbit-runtime/current/bin/node --version)
+        node_version=${node_version#v}
+        if [[ $mode == composed-runtime-fetch-* ]]; then
+            node_version=24.22.0
+            orbit touch "$gateway_base/composed-runtime-fetch"
+        fi
+        [[ $node_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+        if [[ $mode == composed-runtime-failure-* ]]; then orbit touch "$gateway_base/composed-failure"; fi
+        pin=(--node-version "$node_version")
+        orbit touch "$gateway_base/composed-runtime"
+        printf '%s\n' "$node_version" | orbit tee "$gateway_base/node-version" >/dev/null
+    fi
+    orbit "$gateway_base/git-origin" prepare "$gateway_base/mig-$fixture/origin" "${pin[@]}"
+    orbit tar -cf - -C "$gateway_base/mig-$fixture" origin |
+        node tar -xf - --no-same-owner -C "$node_base"
+    for runner in node orbit; do
+        target=$node_base
+        if [[ $runner == orbit ]]; then target=$gateway_base; fi
+        printf '%s\n' "$origin_port" | "$runner" tee "$target/origin-port" >/dev/null
+    done
+    node sh -ec 'umask 077; cat > "$1/git-origin"; chmod 700 "$1/git-origin"' _ "$node_base" < "$here/git-origin"
+fi
+if [[ $mode == clone || $mode == r5-* || $mode == composed-* || $mode == finalize-* ]]; then
+    bus_port=$((20000 + 16#${fixture:0:4} % 10000))
+    broker=${MIG_COMPLETE_NATS:-/home/agent/.cache/orbit-instance-proof/nats-server}
+    [[ -x $broker ]]
+    for runner in node orbit; do
+        target=$node_base
+        if [[ $runner == orbit ]]; then target=$gateway_base; fi
+        printf '%s\n' "$bus_port" | "$runner" tee "$target/bus-port" >/dev/null
+    done
+    orbit sh -ec 'umask 077; cat > "$1/nats-server"; chmod 700 "$1/nats-server"' _ "$gateway_base" < "$broker"
+    orbit sh -ec 'umask 077; cat > "$1/node-bus"' _ "$gateway_base" < "$here/node-bus"
+    if [[ $mode == *-rust ]]; then
+        rust_worker=${MIG_COMPLETE_RUST:?Provide a tracked Rust Gateway binary.}
+        [[ -x $rust_worker ]]
+        orbit sh -ec 'umask 077; cat > "$1/rust-worker"; chmod 700 "$1/rust-worker"' _ "$gateway_base" < "$rust_worker"
+    fi
+    if [[ $mode == finalize-* ]]; then
+        agent_binary=${MIG_FINALIZE_AGENT:?Provide an executor binary with the guarded rename capability.}
+        [[ -x $agent_binary ]]
+        node sh -ec 'umask 022; cat > "$1/proof-agent"; chmod 755 "$1/proof-agent"' _ "$node_base" < "$agent_binary"
+        if [[ $mode == finalize-rust ]]; then orbit touch "$gateway_base/finalize-rust"; fi
+    fi
+    if [[ $mode == composed*-rust ]]; then
+        agent_binary=${MIG_COMPLETE_AGENT:?Provide an executor binary with the Complete capabilities.}
+        [[ -x $agent_binary ]]
+        node sh -ec 'umask 077; cat > "$1/proof-agent"; chmod 700 "$1/proof-agent"' _ "$node_base" < "$agent_binary"
+        orbit touch "$gateway_base/composed-rust"
+    fi
+fi
+node systemd-run --quiet --unit="$node_worker_unit" --property=RuntimeMaxSec=22min \
+    /usr/bin/unshare --mount "$node_base/node-worker" "$node_base" "$port"
+for _ in {1..20}; do
+    if node ss -ltn "sport = :$port" | grep -q "10.45.0.2:$port"; then break; fi
+    node systemctl is-active --quiet "$node_worker_unit"
+    sleep .25
+done
+node ss -ltn "sport = :$port" | grep -q "10.45.0.2:$port"
+orbit sh -ec '
+    cd "$1"; export ANSIBLE_LOCAL_TEMP="$1/ansible-tmp"
+    export ANSIBLE_SSH_ARGS="-o ControlMaster=no -o IdentitiesOnly=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=$1/known_hosts"
+    timeout -k 5 90 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, \
+        -e "run=$1 target_port=$2 fixture=$3 high_id=$4" worker-check.yml >check.log 2>&1 || {
+        sed -nE '"'"'
+            s#([A-Za-z0-9+/_=-]{40,})#<redacted>#g
+            /^\[ERROR\]|^ERROR|^TASK |^(node|localhost) +:/p
+        '"'"' check.log >&2
+        exit 1
+    }
+' _ "$gateway_base" "$port" "$fixture" "$high_id"
+
+if [[ $mode == check ]]; then exit; fi
+node incus query /1.0/instances/instance-2?project=orbit-instances |
+    jq -e '.status == "Running" and .expanded_devices.eth0["ipv4.address"] == "10.253.1.2"' >/dev/null
+for id in "$high_id" "$((high_id + 1))"; do
+    if node incus network acl show "instance-$id" --project default >/dev/null 2>&1; then exit 1; fi
+done
+placement_owned=yes
+proxy=${HTTPS_PROXY:-${https_proxy:-}}
+[[ $proxy =~ ^http://([[:alnum:].-]+:[0-9]+)/?$ ]]
+parent_proxy=${BASH_REMATCH[1]}
+egress="$fixture-egress"
+sudo -n incus config device add nested-gateway "$egress" proxy bind=instance \
+    listen=tcp:127.0.0.1:38081 "connect=tcp:$parent_proxy" >/dev/null
+for asset in default-fixture.php default-runtime admit-default native-retry proof-r5-retry.yaml proof-composed-paired.yaml; do
+    orbit sh -ec 'umask 077; cat > "$1/$2"; chmod 700 "$1/$2"' _ "$gateway_base" "$asset" < "$here/$asset"
+done
+if [[ $mode == finalize-* ]]; then
+    orbit sh -ec 'umask 077; cat >"$1/finalize-fixture.php"; touch "$1/finalize"' _ "$gateway_base" < "$here/../finalize/fixture.php"
+    orbit sh -ec 'umask 077; cat >"$1/finalize-observe"; chmod 700 "$1/finalize-observe"' _ "$gateway_base" < "$here/../finalize/swamp-observe"
+    orbit sh -ec 'umask 077; cat >"$1/proof-finalize.yaml"' _ "$gateway_base" < "$here/../finalize/proof-paired.yaml"
+fi
+orbit sh -ec 'umask 077; cat > "$1/ssh-relay.py"' _ "$gateway_base" < "$here/../php_index/ssh-relay.py"
+printf '%s\n' "$high_id" | orbit tee "$gateway_base/high-id" >/dev/null
+agent_hash=$(node sha256sum /usr/local/bin/orbit-agent | cut -d ' ' -f1)
+jq -n --arg hash "$agent_hash" --arg revision "$revision" \
+    '{commit:$revision,version:"0.1.0",artifacts:{"linux-x86_64":{sha256:$hash,path:"/usr/local/bin/orbit-agent"}}}' |
+    orbit tee "$gateway_base/delivery.json" >/dev/null
+
+orbit mkdir "$gateway_base/source"
+git -C "$repo" archive "$revision" apps/gateway packages/php-sdk swamp |
+    orbit tar -xf - -C "$gateway_base/source"
+orbit bash -euo pipefail -c '
+    base=$1
+    cd /home/orbit/orbit
+    for package in apps/gateway packages/php-sdk; do
+        cmp "$base/source/$package/composer.lock" "$package/composer.lock"
+        cp -a --reflink=auto "$package/vendor" "$base/source/$package/"
+    done
+    mkdir -p "$base"/{deno,storage,orbit-home}
+    install -d -m 700 "$base/orbit-home/ssh"
+    install -m 600 "$base/identity" "$base/orbit-home/ssh/id_ed25519"
+    install -m 644 "$base/identity.pub" "$base/orbit-home/ssh/id_ed25519.pub"
+    { printf "127.0.0.2 "; cat "$base/host.pub"; } >"$base/orbit-home/ssh/known_hosts"
+    cp -a --reflink=auto /home/orbit/.swamp/deno-cache/{npm,remote} "$base/deno/"
+    for extension in ssh cfgmgmt; do
+        mkdir -p "$base/source/swamp/extensions/models/$extension"
+        cp -a --reflink=auto "swamp/.swamp/pulled-extensions/@swamp/$extension/models/." \
+            "$base/source/swamp/extensions/models/$extension/"
+    done
+    php -r '"'"'echo "base64:",base64_encode(random_bytes(32));'"'"' >"$base/app-key"
+    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=swamp.orbit" \
+        -keyout "$base/swamp.key" -out "$base/swamp.csr" >/dev/null 2>&1
+    printf "%s\n" "subjectAltName=DNS:swamp.orbit" "basicConstraints=critical,CA:FALSE" \
+        "extendedKeyUsage=serverAuth" >"$base/swamp.ext"
+    openssl x509 -req -in "$base/swamp.csr" -CA "$base/ca.pem" -CAkey "$base/ca.key" \
+        -set_serial 1 -days 1 -extfile "$base/swamp.ext" -out "$base/swamp.pem" >/dev/null 2>&1
+' _ "$gateway_base"
+orbit env HTTPS_PROXY=http://127.0.0.1:38081 https_proxy=http://127.0.0.1:38081 \
+    timeout -k 5 90 "$gateway_base/default-runtime" "$gateway_base" provision
+gateway systemd-run --quiet --uid=orbit --unit="$ssh_relay_unit" --property=RuntimeMaxSec=22min \
+    /usr/bin/python3 "$gateway_base/ssh-relay.py" outer "$gateway_base" "$port"
+if [[ $mode == clone || $mode == r5-* || $mode == composed-* || $mode == finalize-* ]]; then
+    gateway systemd-run --quiet --uid=orbit --unit="$bus_unit" --property=RuntimeMaxSec=22min \
+        /usr/bin/python3 "$gateway_base/node-bus" outer "$gateway_base" "$bus_port"
+fi
+gateway systemd-run --quiet --unit="$gateway_unit" --property=RuntimeMaxSec=22min \
+    /usr/bin/unshare --mount --net "$gateway_base/default-runtime" "$gateway_base" hold
+for _ in {1..100}; do
+    if [[ $(orbit cat "$gateway_base/stage" 2>/dev/null || true) == ready ]]; then break; fi
+    gateway systemctl is-active --quiet "$gateway_unit"
+    sleep 1
+done
+[[ $(orbit cat "$gateway_base/stage") == ready ]]
+pid=$(gateway systemctl show "$gateway_unit" -p MainPID --value)
+[[ $pid =~ ^[1-9][0-9]*$ ]]
+if [[ $mode == clone || $mode == r5-* || $mode == composed-* || $mode == finalize-* ]]; then
+    orbit cat "$gateway_base/signing.pub" |
+        node sh -ec 'umask 077; cat > "$1/signing.pending"; mv "$1/signing.pending" "$1/signing.pub"' _ "$node_base"
+fi
+run_phase() {
+    gateway nsenter -t "$pid" -m -n -- runuser -u orbit -- \
+        timeout -k 5 520 "$gateway_base/default-runtime" "$gateway_base" "$1"
+}
+native_case() {
+    local phase=$1 owner=$2 workflow=$3 asset=$4 expected=${5:-}
+    gateway systemd-run --quiet --unit="$retry_unit" --property=RuntimeMaxSec=3min \
+        /usr/bin/nsenter -t "$pid" -m -n -- runuser -u orbit -- \
+        "$gateway_base/default-runtime" "$gateway_base" "$phase"
+    orbit bash -euo pipefail -c '
+        base=$1; fixture=$2; owner=$3; workflow=$4; asset=$5; expected=$6
+        outcome=()
+        if [[ -n $expected ]]; then outcome=(--input "outcome=$expected"); fi
+        cd "$base"
+        export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+        export SWAMP_HOME="$base/swamp-home" SWAMP_CONFIG_DIR="$base/swamp-config" DENO_DIR="$base/deno"
+        export HTTPS_PROXY=http://127.0.0.1:38081 https_proxy=http://127.0.0.1:38081
+        export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
+        swamp repo init "$base/proof-repo" --tool none --no-vault --json >/dev/null 2>"$base/retry-init.log"
+        cp "$base/$asset" "$base/proof-repo/workflows/workflow-$workflow.yaml"
+        swamp workflow validate "$workflow" --repo-dir "$base/proof-repo" --json >/dev/null 2>"$base/retry-validate.log"
+        swamp workflow run "$workflow" --repo-dir "$base/proof-repo" \
+            --input "fixture=$fixture" --input "owner=$owner" "${outcome[@]}" --skip-reports --timeout 3m --json >"$base/native-run.json" 2>"$base/retry-run.log"
+        id=$(python3 -c '"'"'import json,sys; d=json.load(sys.stdin); print(d.get("id") or d["runId"])'"'"' <"$base/native-run.json")
+        [[ $id =~ ^[a-f0-9-]{36}$ ]]
+        swamp workflow history get "$id" --repo-dir "$base/proof-repo" --json >"$base/native-history.json" 2>"$base/retry-history.log"
+        python3 -c '"'"'import json,sys; d=json.load(sys.stdin); assert d["id"]==sys.argv[1] and d["status"]=="succeeded"; job,=d["jobs"]; check,=(s for s in job["steps"] if s["name"]=="check"); assert check["status"]=="succeeded"; print(d["id"])'"'"' "$id" <"$base/native-history.json"
+    ' _ "$gateway_base" "$fixture" "$owner" "$workflow" "$asset" "$expected"
+}
+if [[ $mode == finalize-* ]]; then
+    printf '%s\n' 'Starting isolated CLIProxyAPI.' >&2
+    run_phase router-config | "$here/../finalize/router-host" upstream "$fixture"
+    printf '%s\n' 'Applying the stock task guard.' >&2
+    if ! guard=$(run_phase guard-apply); then
+        "$here/../finalize/router-host" inspect "$fixture" >&2 || :
+        exit 1
+    fi
+fi
+create=$(run_phase create)
+if [[ $mode == composed-runtime-* ]]; then
+    node incus exec --project orbit-instances "instance-$high_id" -- runuser -u www-data -- /usr/bin/python3 -c '
+import shutil
+from pathlib import Path
+live = Path("/var/lib/orbit/vite-plus-home/js_runtime")
+shared = Path("/opt/orbit-runtime/current/vite-plus-home/js_runtime")
+assert shared.is_dir()
+live.parent.mkdir(mode=0o2770, parents=True, exist_ok=True)
+if live.is_symlink():
+    live.unlink()
+elif live.exists():
+    assert live.is_dir()
+    shutil.rmtree(live)
+live.symlink_to(shared)
+assert live.is_symlink()
+'
+elif [[ $mode == composed-* ]]; then
+    runtime_prepare=$(git -C "$repo" show "$revision:swamp/ansible/instance_node_runtime.py")
+    node incus exec --project orbit-instances "instance-$high_id" -- runuser -u www-data -- /usr/bin/python3 -c "$runtime_prepare" prepare '{}' |
+        jq -e '.status == "converted" or .status == "unchanged"' >/dev/null
+fi
+assert_pinned_version_absent() {
+    if ! node incus exec "$1" --project orbit-instances -- sh -ec '
+        test -L /var/lib/orbit/vite-plus-home/js_runtime
+        test ! -e "/var/lib/orbit/vite-plus-home/js_runtime/node/$1"
+        test ! -e "/opt/orbit-runtime/current/vite-plus-home/js_runtime/node/$1"
+    ' _ "$node_version"; then
+        printf '%s\n' 'The fetch fixture requires a version absent from the inherited store and recipe.' >&2
+        return 1
+    fi
+}
+if [[ $mode == composed-runtime-fetch-* ]]; then
+    relay_port=38082
+    [[ -z $(node ss -H -ltn "sport = :$relay_port") ]]
+    node_egress="$fixture-node-egress"
+    sudo -n incus config device add nested-app-dev "$node_egress" proxy bind=instance \
+        "listen=tcp:127.0.0.1:$relay_port" "connect=tcp:$parent_proxy" >/dev/null
+    node incus config device add "instance-$high_id" complete-fetch-egress proxy --project orbit-instances bind=instance \
+        "listen=tcp:127.0.0.1:$relay_port" "connect=tcp:127.0.0.1:$relay_port" >/dev/null
+    relay="http://127.0.0.1:$relay_port"
+    node incus config set "instance-$high_id" --project orbit-instances \
+        "environment.HTTP_PROXY=$relay" "environment.HTTPS_PROXY=$relay" \
+        "environment.http_proxy=$relay" "environment.https_proxy=$relay"
+    if ! node incus exec "instance-$high_id" --project orbit-instances -- runuser -u www-data -- \
+        curl --noproxy '' --silent --fail --head --max-time 10 \
+        "https://nodejs.org/dist/v$node_version/SHASUMS256.txt" >/dev/null; then
+        printf '%s\n' 'The disposable guest could not reach the Node release through its fixture relay.' >&2
+        exit 1
+    fi
+fi
+deploy=$(run_phase deploy)
+if [[ $mode == composed-runtime-* ]]; then
+    node incus exec --project orbit-instances "instance-$high_id" -- test -L /var/lib/orbit/vite-plus-home/js_runtime
+fi
+if [[ $mode == composed-runtime-fetch-* ]]; then
+    assert_pinned_version_absent "instance-$high_id"
+fi
+node incus exec "instance-$high_id" --project orbit-instances -- \
+    python3 -c 'import json; d=json.load(open("/etc/orbit/seed-manifest.json")); assert d["services_digest"] and d["agent_digest"]'
+if [[ $mode == clone || $mode == r5-* || $mode == composed-* || $mode == finalize-* ]]; then
+    if node ss -ltn 'sport = :3800' | grep -q ':3800' ||
+        node incus list --project orbit-instances --format json |
+            jq -e 'any(.[].expanded_devices[]?; .type == "proxy" and (.listen // "" | endswith(":3800")))' >/dev/null; then
+        exit 1
+    fi
+    node_facts() {
+        local name="instance-$((high_id + 1))"
+        node incus exec --project orbit-instances --cwd /srv/workspace "$name" -- runuser -u agent -- git rev-parse HEAD
+        node incus exec --project orbit-instances "$name" -- \
+            python3 -c 'from urllib.request import urlopen; import json,hashlib; response=json.load(urlopen("http://127.0.0.1:3773/.well-known/t3/environment",timeout=5)); identity=response["environmentId"]; assert identity; print(hashlib.sha256(identity.encode()).hexdigest())'
+    }
+    if [[ $mode == finalize-* ]]; then
+        printf '%s\n' 'Reserving the Conn clone.' >&2
+        df -P / /srv/inner-pool | awk 'NR > 1 {sub(/%/,"",$5); if ($5 >= 75) exit 1}'
+        reservation=$(run_phase reserve)
+        guest="instance-$((high_id + 1))"
+        draft=$(jq -er '.branch | select(test("^draft-[a-f0-9]{8}$"))' <<<"$reservation")
+        branch() {
+            node incus exec --project orbit-instances --cwd /srv/workspace "$guest" -- runuser -u agent -- git symbolic-ref --short HEAD
+        }
+        session() {
+            node incus exec --project orbit-instances "$guest" -- /usr/bin/python3 -c "$(cat "$here/../finalize/session.py")" "$1" "$fixture"
+        }
+        invocation() {
+            node incus exec --project orbit-instances "$guest" -- systemctl show t3.service -p InvocationID --value
+        }
+        guest_identity() {
+            node incus query "/1.0/instances/$guest?project=orbit-instances" |
+                jq -er '.config["volatile.uuid"] | select(test("^[a-f0-9-]{36}$"))'
+        }
+        [[ $(branch) == "$draft" ]]
+        before=$(node_facts)
+        original_guest=$(guest_identity)
+        original_server=$(invocation)
+        [[ $original_server =~ ^[a-f0-9]{32}$ ]]
+        run_phase pairing
+        paired=$(orbit cat "$gateway_base/pairing-private.json" | session pair)
+        orbit rm -f -- "$gateway_base/pairing-private.json"
+        expected_owner=${mode#finalize-}
+        proof_output="/tmp/mig-finalize-router-$fixture/finalize-result"
+        native_case await-finalize "$expected_owner" instance-finalize-reservation proof-finalize.yaml > "$proof_output" &
+        proof_pid=$!
+        for _ in {1..100}; do
+            if orbit test -f "$gateway_base/native-exit"; then break; fi
+            kill -0 "$proof_pid"
+            sleep 1
+        done
+        if [[ $(orbit cat "$gateway_base/native-exit") != 0 ]]; then
+            label="finalize-proof.mig-$fixture"
+            if verified=$(session verify); then
+                if jq -e --arg label "$label" '.label == $label' <<<"$verified" >/dev/null; then
+                    printf '%s\n' 'Conn answered with the final label through its original session.' >&2
+                else
+                    printf '%s\n' 'Conn answered with a different label.' >&2
+                fi
+            fi
+            orbit sh -ec 'grep -oE "instance[.]finalize label read [a-z-]+" "$1/rust-engine.log" | sort | uniq -c' _ "$gateway_base" >&2 || :
+            node sh -ec 'grep -oE "http[.]probe [0-9]+:verify-[a-z]+ failed: [a-z_.]+ [A-Za-z ]+" "$1/executor.log" | sort | uniq -c' _ "$node_base" >&2 || :
+            orbit cat "$gateway_base/finalize-state.json" >&2 || :
+            exit 1
+        fi
+        finalized=$(orbit cat "$gateway_base/native-finalize.json")
+        [[ $(branch) == finalize-proof && $(node_facts) == "$before" && $(guest_identity) == "$original_guest" && $(invocation) == "$original_server" ]]
+        verified=$(session verify)
+        label="finalize-proof.mig-$fixture"
+        jq -e --arg label "$label" --argjson before "$paired" '.identity == $before.identity and .label == $label and .label != $before.label' <<<"$verified" >/dev/null
+        node incus exec --project orbit-instances "$guest" -- /usr/bin/python3 -c '
+from pathlib import Path
+import socket, sys
+label, guest = sys.argv[1:]
+assert Path("/etc/hostname").read_text().strip() == label and socket.gethostname() == label
+assert Path("/etc/machine-info").read_text() == "PRETTY_HOSTNAME="+label+"\n"
+assert "ORBIT_INSTANCE=finalize-proof" in Path("/etc/orbit/instance").read_text().splitlines()
+line = next(row for row in Path("/etc/hosts").read_text().splitlines() if row.split() and row.split()[0] == "127.0.1.1")
+assert line.split()[1:] == [label, "finalize-proof", guest]
+' "$label" "$guest"
+        finalized=$(jq -ce --argjson reserved "$reservation" --argjson guard "$guard" '
+            select(.environment==$reserved.environment and .instance_id==$reserved.instance_id)
+            | . + $guard + {same_commit:true,final_branch:true,same_guest:true,guest_name_files_match:true,original_session_live:true}
+        ' <<<"$finalized")
+        printf '%s\n' "$finalized" | orbit tee "$gateway_base/finalize-observed.pending" >/dev/null
+        orbit mv "$gateway_base/finalize-observed.pending" "$gateway_base/finalize-observed.json"
+        wait "$proof_pid"
+        proof_pid=
+        run_id=$(< "$proof_output")
+        [[ $run_id =~ ^[a-f0-9-]{36}$ ]]
+        finalized=$(jq -ce --arg run_id "$run_id" '. + {wrapper_run:$run_id}' <<<"$finalized")
+        exit
+    fi
+    if [[ $mode == composed-* ]]; then
+        run_phase composed-definition
+        run_phase clone >&2
+        before=$(node_facts)
+        guest="instance-$((high_id + 1))"
+        expected_owner=${mode##*-}
+        if [[ $mode == composed-runtime-fetch-* ]]; then
+            [[ $(node incus config get "$guest" --project orbit-instances environment.HTTPS_PROXY) == "$relay" ]]
+            node incus config device get "$guest" --project orbit-instances complete-fetch-egress bind | grep -Fxq instance
+            if [[ $expected_owner == php ]]; then assert_pinned_version_absent "$guest"; fi
+        fi
+        outcome=succeeded
+        if [[ $mode == composed-runtime-failure-* ]]; then outcome=failed; fi
+        native_run=$(native_case await-composed "$expected_owner" instance-complete-prepared-services proof-composed-paired.yaml "$outcome")
+        composed=$(orbit cat "$gateway_base/native-composed.json")
+        [[ $(node_facts) == "$before" ]]
+        process_unit=$(jq -er '.unit | select(test("^orbit-process-[1-9][0-9]*-[a-z0-9-]+[.]service$"))' <<<"$composed")
+        if [[ $outcome == failed ]]; then
+            ! node incus exec "$guest" --project orbit-instances -- systemctl is-active --quiet "$process_unit" || exit 1
+        else
+            node incus exec "$guest" --project orbit-instances -- systemctl is-active --quiet "$process_unit"
+        fi
+        node incus exec "$guest" --project orbit-instances -- systemctl is-enabled --quiet "$process_unit"
+        actual=$(node incus exec "$guest" --project orbit-instances -- sha256sum "/etc/systemd/system/$process_unit" | cut -d " " -f1)
+        [[ $actual == "$(jq -er .unit_sha256 <<<"$composed")" ]]
+        node incus exec "$guest" --project orbit-instances -- python3 -c '
+import os
+import re
+import stat
+from pathlib import Path
+
+workspace = Path("/srv/workspace")
+for root, dirs, files in os.walk(workspace):
+    for path in [Path(root), *(Path(root) / name for name in files + dirs)]:
+        info = path.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            assert info.st_mode & 0o70 == 0o70
+        elif stat.S_ISREG(info.st_mode):
+            assert info.st_mode & 0o60 == 0o60
+        if stat.S_ISDIR(info.st_mode) or info.st_nlink == 1:
+            assert info.st_uid != 33
+
+shared = Path("/opt/orbit-runtime/current/vite-plus-home/js_runtime/node")
+store = Path("/var/lib/orbit/vite-plus-home/js_runtime")
+private = store / "node"
+assert store.is_dir() and not store.is_symlink() and private.is_dir() and not private.is_symlink()
+assert not list(store.parent.glob("js_runtime.complete-*"))
+for version in shared.iterdir():
+    if re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+", version.name) and (version / "bin/node").is_file():
+        local = private / version.name
+        assert local.is_dir() and not local.is_symlink()
+'
+        if [[ $mode == composed-runtime-* ]]; then
+            actual_version=$(node incus exec "$guest" --project orbit-instances -- "/var/lib/orbit/vite-plus-home/js_runtime/node/$node_version/bin/node" --version)
+            [[ $actual_version == "v$node_version" ]]
+            composed=$(jq -ce --arg version "$node_version" '. + {converted_store:true,pinned_node:$version,installed_binary_verified:true}' <<<"$composed")
+        fi
+        if [[ $mode == composed-runtime-fetch-* ]]; then
+            composed=$(jq -ce '. + {pinned_version_absent_before_complete:true}' <<<"$composed")
+        fi
+        composed=$(jq -ce --arg run "$native_run" --arg outcome "$outcome" '
+            . + {proof_run_id:$run,unit_bytes_match:true,unit_matches_and_runs:($outcome == "succeeded"),original_t3_live:true,workspace_rights:true,prepared_store:true}
+        ' <<<"$composed")
+        exit
+    fi
+    run_phase clone >&2
+    clone=$(run_phase cancel-first-completion)
+    if [[ $mode == r5-* ]]; then
+        before=$(node_facts)
+        expected_owner=${mode#r5-}
+        native_run=$(native_case await-native "$expected_owner" instance-complete-r5-retry proof-r5-retry.yaml)
+        retry=$(orbit cat "$gateway_base/native-retry.json")
+        [[ $(node_facts) == "$before" ]]
+        retry=$(jq -ce --arg owner "$expected_owner" --arg run "$native_run" \
+            'select(.owner == $owner) | . + {run_id:$run,checkout_unchanged:true,original_t3_live:true}' <<<"$retry")
+    fi
+fi

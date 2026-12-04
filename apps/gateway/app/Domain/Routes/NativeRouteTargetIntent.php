@@ -27,7 +27,7 @@ final readonly class NativeRouteTargetIntent
     /** @param array<string,mixed> $input
      * @return array<string,mixed>
      */
-    public function forRoute(Route $route, array $input): array
+    public function forRoute(Route $route, array $input, ?Instance $prospectiveTarget = null): array
     {
         $mode = ValidatedData::string($input['mode'] ?? 'targets');
         if (! in_array($mode, ['target', 'targets', 'targets_recover', 'state_only'], true)) {
@@ -51,8 +51,8 @@ final readonly class NativeRouteTargetIntent
         }
         $prepared = [];
         if ($binding) {
-            $instance = Instance::query()->with(['node', 'project'])->findOrFail(ValidatedData::integer($input['instance_id']));
-            if (! $route->targets()->where('instance_id', $instance->id)->exists()) {
+            $instance = $prospectiveTarget ?? Instance::query()->with(['node', 'project'])->findOrFail(ValidatedData::integer($input['instance_id']));
+            if ($prospectiveTarget === null && ! $route->targets()->where('instance_id', $instance->id)->exists()) {
                 throw new ResourceOperationException('route.target_conflict', 'The admitted Instance must be bound to the Route.', 409);
             }
             $pairs = [[$instance, $route]];

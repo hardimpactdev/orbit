@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+base=$(dirname "$(realpath "$0")")
+tag=${base##*/}
+[[ $tag =~ ^ifp-start-[a-f0-9]{12}$ && $base == "/home/orbit/orbit-start-proof/$tag" ]]
+remote="/var/lib/orbit-start-proof/$tag"
+port=$(cat "$base/port")
+node() {
+    ssh -F /dev/null -p "$port" -i "$base/client" -o BatchMode=yes -o IdentitiesOnly=yes         -o "UserKnownHostsFile=$base/known_hosts" -o StrictHostKeyChecking=yes -o ConnectTimeout=3 root@10.45.0.2 "$@"
+}
+if [[ ${1:?} == cleanup ]]; then
+    node "$remote/worker-node" stop
+    node "$remote/ordinary-node" cleanup
+    exit
+fi
+cd "$base"
+export APP_ENV=local APP_DEBUG=false APP_KEY="base64:$(openssl rand -base64 32)"
+export APP_CONFIG_CACHE="$base/cache/config.php" APP_PACKAGES_CACHE="$base/cache/packages.php" APP_SERVICES_CACHE="$base/cache/services.php"
+export DB_CONNECTION=sqlite DB_DATABASE="$base/gateway.sqlite" LARAVEL_STORAGE_PATH="$base/storage"
+export ORBIT_GATEWAY_CHECKOUT="$base/source/apps/gateway" ORBIT_HOME="$base/home" ORBIT_GATEWAY_QUEUE_DRIVER=database LOG_CHANNEL=stderr
+export ORBIT_AGENT_DELIVERY="$base/delivery.json" RUST_LOG=error
+export ORBIT_NATS_PORT=$((24000 + 16#${tag: -4} % 10000))
+export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock" ORBIT_RUST_RECEIPT_PLANS=instance.start
+export SPIKE_NATS_SEED_FILE="$base/keys/worker" SPIKE_NATS_URL="nats://10.45.0.1:$ORBIT_NATS_PORT"
+export NO_PROXY=10.45.0.1,10.45.0.2,127.0.0.1,localhost no_proxy=10.45.0.1,10.45.0.2,127.0.0.1,localhost
+pids=()
+stage() { printf '%s\n' "$1" >>"$base/gateway-stage"; }
+fixture() { php "$base/worker-fixture.php" "$base" "$1"; }
+cleanup() {
+    local status=$?
+    trap - EXIT
+    if ((status != 0)); then
+        if [[ -f $base/gateway.sqlite ]]; then fixture diagnostics >>"$base/gateway-stage" 2>/dev/null || :; fi
+        for name in migrate nats rust consumer; do
+            if [[ -f $base/$name.log ]]; then
+                grep -oEi 'permission denied|authorization violation|address already in use|connection refused|database is locked|engine\.[a-z_]+|no such file|not found' "$base/$name.log" | sort -u >>"$base/gateway-stage" || :
+            fi
+        done
+    fi
+    if ((${#pids[@]})); then
+        kill "${pids[@]}" 2>/dev/null || :
+        wait "${pids[@]}" 2>/dev/null || :
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+wait_for() {
+    for attempt in {1..120}; do
+        if "$@" >/dev/null 2>&1; then return; fi
+        sleep .25
+    done
+    return 1
+}
+stage prepare
+node "$remote/worker-node" prepare >guest.json 2>prepare.log || {
+    grep -oEi "permission denied|not found|does not exist|already exists|failed to|no such file|timed out|operation is busy|unexpected EOF|signal|exit status|connection reset|not running|broken pipe|returned" prepare.log | sort -u >>"$base/gateway-stage" || :
+    exit 1
+}
+mkdir -p keys cache home storage/{logs,framework/{cache/data,views,sessions}}
+touch gateway.sqlite
+(cd source/apps/gateway && php artisan migrate --force --no-interaction) >migrate.log 2>&1
+fixture seed
+export ORBIT_NATS_SEED="$(cat keys/nats)" ORBIT_EXECUTOR_SIGNING_KEY="$(cat keys/signing)"
+fixture nats
+stage nats
+"$base/nats-server" -c "$base/nats.conf" >nats.log 2>&1 &
+pids+=("$!")
+wait_for grep -Fq 'Server is ready' nats.log
+stage rust
+"$base/rust-gateway" engine:worker >rust.log 2>&1 &
+pids+=("$!")
+wait_for test -S "$ORBIT_RUST_ENGINE_SOCKET"
+stage consumer
+php "$base/source/apps/gateway/artisan" orbit:engine-consume >consumer.log 2>&1 &
+pids+=("$!")
+wait_for grep -Fq 'consuming receipts and engine events' consumer.log
+stage executor
+node "mkdir -p '$remote/etc/executor'"
+node "cat >'$remote/etc/executor/gateway.pub'" <keys/executor.pub
+node "printf 'host\nincus\ninstance\npower\n' >'$remote/etc/executor/enabled'; printf '7\n' >'$remote/etc/executor/node'; printf '16\n' >'$remote/etc/executor/restore-threads'"
+printf '{"url":"nats://10.45.0.1:%s"}\n' "$ORBIT_NATS_PORT" | node "cat >'$remote/etc/executor/nats.json'"
+node "$remote/worker-node" serve
+wait_for fixture ready
+stage admitted
+fixture admit
+for attempt in {1..210}; do
+    if fixture terminal; then break; fi
+    sleep 1
+done
+stage observe
+fixture observe >"$base/worker-evidence.json"
+node "$remote/worker-node" observe

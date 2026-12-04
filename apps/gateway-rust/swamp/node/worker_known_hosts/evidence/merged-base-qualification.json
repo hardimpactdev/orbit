@@ -1,0 +1,32 @@
+{
+  "base_commit": "119f90783d896ef3258d2466ae3b712474617e55",
+  "case_id": "worker-known-hosts-first-pin-stable-worker",
+  "cleanup": {
+    "assert_step": "zero leftovers",
+    "disposable_repo_removed": true,
+    "job": "cleanup",
+    "leftovers": 0,
+    "status": "succeeded"
+  },
+  "comparison": {
+    "assert_step": "parity",
+    "job": "compare",
+    "status": "skipped"
+  },
+  "fixture_qualification": {
+    "expected": "Two isolated co-role worker fixtures with a product adapter and fixture-local Swamp authorization",
+    "job": "compare",
+    "observed": "No qualified product fixtures or product adapter were provisioned for the run. The adapter refused both prepares before admitting any request.",
+    "status": "failed",
+    "step": "qualify-and-observe"
+  },
+  "managed_key_file_used": true,
+  "operation": "node.worker_known_hosts",
+  "php_vs_rust_parity": false,
+  "product_requests": 0,
+  "run_id": "9643395e-a999-4060-ac55-fbd6a8683804",
+  "runner": "nested-gateway",
+  "runner_account": "orbit",
+  "status": "failed",
+  "workflow_validated": true
+}

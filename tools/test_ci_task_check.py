@@ -541,7 +541,7 @@ class CapacityPreflightTest(unittest.TestCase):
         units = check['units']
         budget, table, defaults = units.configuration()
         # Reproduce the host_updates selection of #3908 through the real planner, with no free shard.
-        budget = {**budget, 'runner_shards': 0}
+        budget = {**budget, 'runner_shards': 0, 'max_runner_shards': 0}
         # Keep the real host_updates registry entry; unrelated mandatory reservations are tested by the pool suite.
         table = {name: fixture for name, fixture in table.items() if name.endswith('/ansible_instance_host_updates_test.ts')}
         plan = units.plan(['swamp/ansible/tasks/instance-host.yml'], budget, table, defaults)
@@ -1164,10 +1164,12 @@ class WebCheckTest(unittest.TestCase):
     def test_web_check_is_not_selected_when_ci_does_not_select_web_job(self):
         calls = []
         jobs = {**JOBS, 'api-reference': False, 'web': False}
-        stubs = self._stubs(['docs/reference/tasks.md'], jobs, lambda *a, **kw: (calls.append(a), (0, ''))[1])
         output = io.StringIO()
-        with patch.dict(check['main'].__globals__, stubs), redirect_stdout(output):
-            code = check['main'](['--only', 'web-check'])
+        with tempfile.TemporaryDirectory() as scratch:
+            stubs = self._stubs(['docs/reference/tasks.md'], jobs,
+                                lambda *a, **kw: (calls.append(a), (0, ''))[1], root=Path(scratch))
+            with patch.dict(check['main'].__globals__, stubs), redirect_stdout(output):
+                code = check['main'](['--only', 'web-check'])
         self.assertEqual(code, 0)
         self.assertIn('==> web-check: not selected', output.getvalue())
         self.assertEqual(calls, [])

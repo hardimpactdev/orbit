@@ -6,6 +6,8 @@ namespace App\Domain\Operations;
 
 use App\Domain\Broadcasting\RecordEventBroadcaster;
 use App\Domain\Broadcasting\RecordEventType;
+use App\Domain\Broadcasting\RustRecordOutbox;
+use App\Domain\Instances\InstanceRecordBroadcaster;
 use App\Domain\Instances\Power\ExecutorPowerIntent;
 use App\Domain\Instances\Power\ExecutorWake;
 use App\Domain\Instances\Power\ExecutorWakeNotices;
@@ -45,6 +47,24 @@ final readonly class OperationBroadcaster
             || ExecutorPowerIntent::managed($operation) || ExecutorWake::owns($operation));
     }
 
+    public static function stagesProgressInTransaction(Operation $operation): bool
+    {
+        return self::usesWakeOutbox($operation) || self::usesRustRecordOutbox($operation);
+    }
+
+    private static function usesRustRecordOutbox(Operation $operation): bool
+    {
+        // A native Swamp run admitted by Rust shares the admission publisher through settlement.
+        if ($operation->kind === 'analytics.update' && config()->boolean('orbit.rust_direct_broadcast')) {
+            return data_get($operation->state, 'engine.owner') === 'rust'
+                || data_get($operation->state, 'swamp_start.broadcast') === 'rust';
+        }
+
+        return InstanceRecordBroadcaster::usesRustOutbox($operation)
+            || (in_array($operation->kind, ['database.read', 'database.write', 'database.import'], true)
+                && data_get($operation->state, 'swamp_start.broadcast') === 'rust');
+    }
+
     private function broadcast(Operation $operation, RecordEventType $type, string $channel = 'orbit'): void
     {
         if (in_array($operation->kind, OperationKinds::PrivateConnKinds, true)) {
@@ -53,6 +73,11 @@ final readonly class OperationBroadcaster
         $notice = self::notice($operation);
         if (self::usesWakeOutbox($operation)) {
             $this->wakeNotices->record($operation, $type, $notice, $channel);
+
+            return;
+        }
+        if (self::usesRustRecordOutbox($operation)) {
+            RustRecordOutbox::stage($type, $channel, array_values($notice));
 
             return;
         }

@@ -1,0 +1,62 @@
+sequenceDiagram
+  %% R2 for manual open=false, unchanged policy sources and a fresh registry snapshot. See the paired brief for exact PHP, collector and policy pins.
+  %% status: approved
+  %% command: project:maintenance:inspect
+  %% kind: project.detect
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane GH icon=server pill=target tone=amber
+  %% lane EN icon=workflow pill=executes tone=purple
+  %% lane SW icon=workflow pill=executes tone=green
+  participant CLI as Caller<br/>CLI / HTTP / MCP
+  participant GW as Gateway<br/>PHP API and start
+  participant GH as GitHub<br/>App installation
+  participant EN as Rust worker<br/>Pinned result
+  participant SW as Swamp<br/>Stock workflow
+  CLI->>GW: maintenance:inspect ID
+  %%> Command:
+  %%> - orbit project:maintenance:inspect PROJECT uses POST /api/v1/projects/{project}/maintenance/inspect. The generated tool reaches the same API. The selected case has open=false.
+  Note over GW: Record queued intent
+  %%> How:
+  %%> - Apply ordinary authorization and optional keyed replay. Lock the Project for local validation and capture repository, branch, configured check, open and admitted_at. Use the existing Operation and post-commit start queue. Provider reads and inspection snapshots belong to the worker.
+  GW-->>CLI: 202 · queued Operation
+  %%> Returns:
+  %%> - Return the ordinary Operation envelope and request ID. Replay keeps the original Operation ID.
+  Note over GW: Claim the queued start
+  %%> How:
+  %%> - Use the same start and budget clocks. Before a classifier read, require manual open=false, the supported pinned policy, both compatible result owners and proven prefix failure mapping. Capture the latest manifests, sources and registry stamp at worker input time. Compute the stock check_due once from that timestamp.
+  alt Manual, fresh and bridge qualified
+    GW->>GH: Read default head
+    %%> How:
+    %%> - PHP mints the same repository contents-read App grant. GET commits/{default_branch} as the raw SHA, with the stock API version and media type. Persist the admitted identity and validated 40-hex commit as classifier evidence.
+    GW->>GH: Read the pinned tree
+    %%> How:
+    %%> - GET git/trees/{commit}?recursive=1. Use the captured commit, never a new branch resolution. Keep the tree SHA separate from the commit. The collector requires a complete tree and the stock blob and required-path checks.
+    Note over GW: Select policy sources
+    %%> Result:
+    %%> - Apply configuredProject and the pinned selector to the actual tree and previous manifests. Record the exact commit, manifests, changed and fetch outputs. Persist the evidence and next owner under the Operation lock, with a final cancel and deadline check before either can start.
+    alt Empty changed set
+      GW->>EN: Bind the narrow result
+      %%> How:
+      %%> - Commit the Rust owner and private evidence identity before waking it. Accept only the captured unchanged outcome under the same plan and deadline. Rust returns the bound selector evidence. PHP retains App custody and inspection writes.
+      Note over GW: Project the inspection
+      %%> Result:
+      %%> - Pass the captured manifests output through the normal PHP projection. Keep the retained sources, registry timestamp, targets and blocked findings. The prior manifest snapshot determines changed_sources. The projection uses its original clock for inspected_at.
+    else Changed sources
+      GW->>SW: Continue the stock scan
+      %%> How:
+      %%> - The qualified continuation consumes the exact prefix outputs and original input snapshot on the same Operation. Run the existing changed-blob, package, registry and update phases. Record the actual native run identity and use its original projection. The continuation contract is absent at the reviewed migration base.
+    else Collector refuses
+      Note over GW: Apply stock failure
+      %%> Result:
+      %%> - An unsuccessful head read sends no tree request. Use the corresponding start or collector failure contract, including selector refusal, on the admitted Operation. Prior inspection remains intact. A classifier crash before durable evidence resumes the same bounded claim. Cancellation or expiry can win before a result or owner binds.
+    end
+  else Scheduled, due or bridge unavailable
+    GW->>SW: Start the full stock run
+    %%> How:
+    %%> - Start the original project-maintenance-inspect workflow. Scheduled or manual open=true, missing or due registry stamp, and an unavailable continuation or classifier contract use this path before any probe reads. Use the same worker-time snapshot and existing native start, result and recovery contracts.
+  end
+  GW-->>CLI: Read the same Operation
+  %%> Returns:
+  %%> - Poll the original ID. Selected scope returns the usual inspection summary with no admitted groups. After binding, only that owner may act on a retry, timeout or lost acknowledgement.

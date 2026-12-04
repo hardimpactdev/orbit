@@ -1,0 +1,17 @@
+{
+  "case_id": "instance-finalize-signed-guest-carrier",
+  "recorded_at": "2026-12-03T03:35:09Z",
+  "instance": "mig-instance-shark",
+  "node": "nested-app-dev",
+  "agent_source_commit": "9651877185",
+  "agent_sha256": "f2b07527834659127eb81b1fdef80885cdb133eceb929c82916195aeda7ee1fe",
+  "verdict": "passed",
+  "observed": {
+    "signed_rename": true,
+    "replay_unchanged": true,
+    "stale_commit_refused": true,
+    "mount_removed": true,
+    "leftovers": 0
+  },
+  "php_vs_rust_parity": false
+}

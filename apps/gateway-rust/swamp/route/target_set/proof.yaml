@@ -1,0 +1,190 @@
+id: 8fa1cecd-ada4-4c63-ab8f-a635e053a98e
+name: core-route-target-set-paired
+description: Compare route.target_set through the public PHP front door on two disposable Gateways.
+version: 1
+tags: {proof: route.target_set}
+inputs:
+  type: object
+  properties:
+    bundle: {type: string}
+    fixture: {type: string, pattern: '^[a-z0-9][a-z0-9]{0,13}$'}
+  required: [bundle, fixture]
+  additionalProperties: false
+jobs:
+- name: php
+  steps:
+  - name: observe
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "core-route-target-set-php-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env: &environment
+          BUNDLE: '${{ inputs.bundle }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          FX_ROOT: '${{ inputs.bundle + "/runs" }}'
+          BACKEND: php
+          PATH: '${{ inputs.bundle + "/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" }}'
+          LD_LIBRARY_PATH: '${{ inputs.bundle + "/lib" }}'
+        run: &observe |
+          bash -s <<'PROOF'
+            set -euo pipefail
+            umask 077
+            name="cc-$BACKEND-$FIXTURE"
+            dir="$FX_ROOT/$name"
+            fx() { "$BUNDLE/fx" "$1" "$name" "${@:2}"; }
+            artisan() { fx in "$BUNDLE/gateway" "$dir" artisan orbit:caddy-build cc-target "$@"; }
+            api() { fx in curl --noproxy '*' -sS --max-time 10 --cacert "$dir/ca/root.pem" -H 'Accept: application/json' "$@"; }
+            url=https://10.233.0.1:18443/api/v1
+            site() { fx in curl --noproxy '*' -fsS --max-time 5 --cacert "$dir/ca/root.pem" https://site.caddy.test/; }
+            diagnose() {
+              local status=$?
+              if [[ -n ${projector:-} ]]; then wait "$projector" || true; fi
+              if (( status != 0 )) && [[ $BACKEND == php && ${id:-} =~ ^[0-9]+$ ]]; then
+                local run
+                run=$(sqlite3 "$dir/gateway.sqlite" "SELECT json_extract(state,'$.swamp_run_id') FROM operations WHERE id=$id") || return "$status"
+                if [[ $run =~ ^[0-9a-f-]{36}$ ]]; then
+                  (cd "$dir/serve-repo"; SWAMP_NO_TELEMETRY=1 SWAMP_HOME="$dir/swamp-home" swamp workflow history get "$run" --json) 2>/dev/null |
+                    jq -c '{id,status,jobs:[.jobs[]|{name,status,steps:[.steps[]|{name,status}]}]}' >&2 || true
+                fi
+              fi
+              if (( status != 0 )) && [[ $BACKEND == php && -d $dir/serve-repo ]]; then
+                (
+                  cd "$dir/serve-repo"
+                  export SWAMP_NO_TELEMETRY=1 SWAMP_HOME="$dir/swamp-home"
+                  swamp workflow history search --json |
+                    jq -r '.. | objects | select(.status == "failed") | (.id // .runId // .workflowRunId // empty)' |
+                    sort -u | while IFS= read -r child; do
+                      [[ $child =~ ^[0-9a-f-]{36}$ ]] || continue
+                      swamp workflow history get "$child" --json |
+                        jq -c 'select(.workflowName=="route-create-site") |
+                          {id,status,jobs:[.jobs[]|{name,status,steps:[.steps[]|{name,status}]}]}'
+                      swamp workflow history get "$child" --json |
+                        jq -r 'select(.workflowName=="route-create-site") | .jobs[].steps[] | .error? | strings' |
+                        grep -Eio 'extensionFile|ansible/[a-z.]+|bundle[^:]{0,40}missing|not found|denied|no such file|not a function|relative path|registry|import|permission|resolve|package|deno|checksum|manifest|not declared|network' || true
+                    done
+                  for behavior in ansible-input route-site-2; do
+                    swamp data get "$behavior" result --json 2>&1 |
+                      jq -r '.. | objects | .stdout?,.stderr?,.error? | strings' |
+                      grep -Eo 'TASK [[][^]]+[]]|Permission denied|No such file or directory|[a-z_]+[.][a-z_]+_failed|playbook[^:]*could not be found|UNREACHABLE!|Behavior not found: [a-z0-9-]+|Data not found' || true
+                  done
+                ) >&2 || true
+              fi
+              return "$status"
+            }
+            trap diagnose EXIT
+            fx up
+            fx in "$BUNDLE/gateway" "$dir" start
+            artisan --dry-run | fx target sh -c 'cat >/etc/caddy/Caddyfile && systemctl reload caddy.service'
+            before=$(site)
+            test "$(sqlite3 "$dir/gateway.sqlite" 'SELECT instance_id FROM route_targets WHERE route_id=1')" = 1
+            reply=$(api -w '\n%{http_code}' -X PUT -H 'Content-Type: application/json' -H "Idempotency-Key: $name" \
+              -d '{"instance_id":2}' "$url/routes/1/target")
+            status=$(tail -n1 <<<"$reply")
+            body=$(sed '$d' <<<"$reply")
+            test "$status" = 202 || { jq -c --arg status "$status" '{http:$status,error:.error.code}' <<<"$body" >&2; exit 1; }
+            id=$(jq -er '.data.id' <<<"$body")
+            [[ $id =~ ^[0-9]+$ ]]
+            replay=$(api -X PUT -H 'Content-Type: application/json' -H "Idempotency-Key: $name" -d '{"instance_id":2}' "$url/routes/1/target")
+            test "$(jq -er '.data.id' <<<"$replay")" = "$id"
+            if [[ $BACKEND == php ]]; then
+              fx in "$BUNDLE/gateway" "$dir" "$BUNDLE/observe.php" "$id" >"$dir/projector.log" 2>&1 &
+              projector=$!
+            fi
+            deadline=$((SECONDS + 200))
+            while (( SECONDS < deadline )); do
+              show=$(api "$url/operations/$id")
+              if jq -e '.data.status | IN("succeeded","failed","cancelled","interrupted")' <<<"$show" >/dev/null; then break; fi
+              sleep .5
+            done
+            db="$dir/gateway.sqlite"
+            owner=$(sqlite3 -cmd '.timeout 5000' "$db" "SELECT coalesce(json_extract(state,'$.engine.owner'), 'php') FROM operations WHERE id=$id AND json_extract(state,'$.swamp_run_id') IS NOT NULL")
+            if [[ $owner != "$BACKEND" ]]; then echo "Operation owner: ${owner:-unbound}" >&2; exit 1; fi
+            terminal=$(jq -c '.data | {kind,status,result,error_code}' <<<"$show")
+            jq -e ' .status == "succeeded"' <<<"$terminal" >/dev/null || { jq -c '{status,error_code}' <<<"$terminal" >&2; exit 1; }
+            after=$(site)
+            test "$(sqlite3 "$db" 'SELECT instance_id || ":" || position FROM route_targets WHERE route_id=1')" = 2:0
+            jq -e '.kind=="route.target_set" and .status=="succeeded" and .result=={ready:true,route_id:1}' <<<"$terminal" >/dev/null
+            jq -cSn --arg before "$before" --arg after "$after" --argjson terminal "$terminal" \
+              '{$before,$after,$terminal,admission:202,replay:true,association:[2,0]}' | tee "$dir/observation.json"
+          PROOF
+  - name: live result
+    dependsOn: [{step: observe, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: &expected >-
+        steps.observe.outputs.stdout.trim().contains('"before":"Caddy Converge backend A"')
+        && steps.observe.outputs.stdout.trim().contains('"after":"Caddy Converge backend B"')
+        && steps.observe.outputs.stdout.trim().contains('"status":"succeeded"')
+      message: The new target did not serve over trusted HTTPS.
+      severity: high
+- name: rust
+  steps:
+  - name: observe
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "core-route-target-set-rust-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          <<: *environment
+          BACKEND: rust
+        run: *observe
+  - name: live result
+    dependsOn: [{step: observe, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: *expected
+      message: Route admission, terminal result, catalog or trusted HTTPS differed from the scenario.
+      severity: high
+- name: parity
+  dependsOn:
+  - {job: php, condition: {type: succeeded}}
+  - {job: rust, condition: {type: succeeded}}
+  steps:
+  - name: compare observations
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "core-route-target-set-parity-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env: *environment
+        run: |
+          cmp -s "$FX_ROOT/cc-php-$FIXTURE/observation.json" "$FX_ROOT/cc-rust-$FIXTURE/observation.json" && echo equal
+  - name: same live result
+    dependsOn: [{step: compare observations, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["compare observations"].outputs.stdout.trim() == "equal"'
+      message: PHP and Rust produced different Route results.
+      severity: high
+- name: fixture-down
+  dependsOn:
+  - {job: php, condition: {type: always}}
+  - {job: rust, condition: {type: always}}
+  - {job: parity, condition: {type: always}}
+  steps:
+  - name: down
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "core-route-target-set-down-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env: *environment
+        run: |
+          status=0
+          for backend in php rust; do
+            test "$(timeout 30 "$BUNDLE/fx" down "cc-$backend-$FIXTURE")" = left=0 || status=1
+          done
+          test "$status" = 0 && echo "php=0 rust=0"
+  - name: zero leftovers
+    dependsOn: [{step: down, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.down.outputs.stdout.trim() == "php=0 rust=0"'
+      message: A Route fixture survived teardown.
+      severity: high

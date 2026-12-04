@@ -1,0 +1,72 @@
+sequenceDiagram
+  %% Phase 1 design reviewed against origin/main PHP. See import.md.
+  %% status: reviewed
+  %% command: database:import
+  %% kind: database.import
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane R icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  %% lane SW icon=workflow pill=executes tone=purple
+  participant CLI as CLI / MCP<br/>orbit · API
+  participant GW as Gateway<br/>PHP admission
+  participant R as Rust Gateway<br/>operation worker
+  participant N as Database Node<br/>signed executor
+  participant SW as Stock Swamp<br/>PHP workflow
+  CLI->>GW: database:import SLUG<br/>--file=DUMP.sql
+  %%> Command:
+  %%> - `orbit database:import SLUG --file=DUMP.sql`
+  %%> - syntax: `orbit database:import SLUG --file=DUMP.sql`
+  Note over GW: Select and bind plan
+  %%> Requirements:
+  %%> - Validate access, managed SQL connection, active server, owner credentials and absolute file path before acceptance. File ownership and emptiness are execution checks.
+  %%> - Select an isolated managed PostgreSQL database and one plain dump on its server Node.
+  %%> - Pin Connection, Server, Process, owner login, file path and unprivileged opener UID.
+  alt Candidate capabilities absent
+  GW->>SW: Start stock workflow<br/>operation-database-import
+  %%> How:
+  %%> - Bind the ordinary PHP owner before effects; use the existing Swamp workflow with its stock projection.
+  else Candidate eligible
+  Note over GW: Bind worker and intent
+  %%> How:
+  %%> - Persist the candidate owner, holds and target identity with the admitted Operation.
+  end
+  GW-->>CLI: 202 Accepted<br/>OPERATION
+  %%> Result:
+  %%> - Return the committed Operation ID for ordinary polling.
+  opt Candidate owner bound
+  GW->>R: Wake bound worker
+  %%> Inputs:
+  %%> - Load the persisted target, revision, capabilities and exact sequence. Use ADR 0275 machine types and subject builders.
+  %%> - Stop issuing effects on cancellation or deadline. Reconcile outstanding receipts and quiescence before releasing holds or compensating.
+  R->>N: Read exact container<br/>docker.container.read
+  %%> How:
+  %%> - Sign the exact name and validate the first Docker ID, start instant and image.
+  N-->>R: Bound container run
+  %%> Returns:
+  %%> - Keep the run fingerprint for owner authentication and restore.
+  R->>N: Load one plain dump<br/>proposed signed primitive
+  %%> How:
+  %%> - Open one owned regular file, authenticate to the exact database, check emptiness, restore in one transaction and read back the table count.
+  N-->>R: Restore receipt
+  %%> Returns:
+  %%> - Return outcome, bytes and table count with the bound resource identity. Keep dump contents and diagnostics private.
+  alt Confirmed outcome
+  Note over GW,R: Project terminal result
+  %%> Result:
+  %%> - Match the receipt and publish stock bytes_read, tables and exit_code where known. Successful stock results omit database_state.
+  else Refusal or uncertain effect
+  Note over GW,R: Settle failure
+  %%> Result:
+  %%> - Keep unchanged, empty, partial and unknown distinct when projecting failed runs. Cancelled and interrupted callbacks have no import-specific result fields. Resolve ambiguous dispatch without replaying the load.
+  end
+  end
+  loop Until terminal
+  CLI->>GW: operation:show OPERATION
+  %%> How:
+  %%> - Read the authorized Operation through the normal endpoint.
+  GW-->>CLI: Status and result
+  %%> Returns:
+  %%> - Return its stock public result or bounded error.
+  end

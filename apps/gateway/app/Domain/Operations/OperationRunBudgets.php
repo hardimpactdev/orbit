@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace App\Domain\Operations;
 
+use App\Domain\Engine\RustLocalOperation;
 use App\Domain\InstanceMigration\DeferredMigrationScheduleRuns;
+use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Proof\ProofChildStarts;
 use App\Domain\Tasks\TaskEnd;
 use App\Models\Operation;
@@ -48,7 +50,10 @@ final class OperationRunBudgets
 
     public static function seconds(Operation $operation): int
     {
-        if (! isset($operation->state['swamp_run_id']) && $operation->attempts === 0) {
+        if (($binding = RustLocalOperation::binding($operation)) !== null) {
+            return $binding['budget_seconds'];
+        }
+        if (RustInstanceAdmission::completeUnclaimed($operation) || (! isset($operation->state['swamp_run_id']) && $operation->attempts === 0)) {
             return self::AdmissionSeconds;
         }
         $captured = $operation->input['run_budget_seconds'] ?? null;
@@ -75,10 +80,13 @@ final class OperationRunBudgets
             return self::$history[$kind];
         }
         $longest = null;
+        $localKind = in_array($kind, RustLocalOperation::MetricsKinds, true);
         foreach (Operation::query()->where('kind', $kind)->where('status', OperationStatus::Succeeded)
             ->whereNotNull('started_at')->where('finished_at', '>=', now()->subDays(14))->where('finished_at', '<=', now())
-            ->whereNotNull('state->swamp_run_id')->select(['started_at', 'finished_at'])->cursor() as $success) {
-            if ($success->started_at === null || $success->finished_at === null) {
+            ->whereNotNull('state->swamp_run_id')->select($localKind
+                ? ['id', 'kind', 'operation_version', 'parent_operation_id', 'target_type', 'target_id', 'node_id', 'input', 'state', 'started_at', 'finished_at']
+                : ['started_at', 'finished_at'])->cursor() as $success) {
+            if (($localKind && RustLocalOperation::owns($success)) || $success->started_at === null || $success->finished_at === null) {
                 continue;
             }
             $duration = $success->started_at->diffInSeconds($success->finished_at, false);
@@ -97,6 +105,9 @@ final class OperationRunBudgets
     /** Held writes, Schedule fires and proof children start their clocks when released. */
     public static function deadline(Operation $operation): ?CarbonImmutable
     {
+        if (($binding = RustLocalOperation::binding($operation)) !== null) {
+            return CarbonImmutable::createFromTimestampMs($binding['deadline_ms']);
+        }
         if (RoutePublicationHolds::waitsForNodes($operation) || DeferredMigrationScheduleRuns::waiting($operation) || ProofChildStarts::held($operation) || TaskEnd::waitsForDestroy($operation)) {
             return null;
         }

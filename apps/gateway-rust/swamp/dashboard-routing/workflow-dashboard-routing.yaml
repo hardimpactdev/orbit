@@ -1,0 +1,65 @@
+id: 55e187b6-9c98-4eff-ab13-da20faed1ca4
+name: dashboard-routing
+version: 1
+description: Observe the authorized private dashboard channels during two public firewall mutations on one Gateway release.
+inputs:
+  type: object
+  properties:
+    release: {type: string, enum: [stock, php, rust]}
+    fixture: {type: string, pattern: '^wr-dash-[a-z0-9]{1,6}$'}
+  required: [release, fixture]
+jobs:
+- name: setup
+  steps:
+  - name: launch
+    task:
+      <<: &cmd {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: '${{ "dash-launch-" + inputs.fixture }}'
+      inputs:
+        env: &env {N: '${{ inputs.fixture }}', B: '${{ "/home/orbit/fw-proof/dashboard-4225/" + inputs.release }}'}
+        run: '"$B/run" "$N" setup'
+- name: observe
+  dependsOn: [{job: setup, condition: &ok {type: succeeded}}]
+  steps:
+  - name: allow
+    task:
+      <<: *cmd
+      behaviorName: '${{ "dash-allow-" + inputs.fixture }}'
+      inputs: {env: *env, run: '"$B/run" "$N" allow'}
+  - name: allow-verified
+    dependsOn: [{step: allow, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.allow.outputs.stdout.contains("allow subscriber/poll/replay verified") && steps.allow.outputs.stdout.contains("8443/tcp")'
+      message: Expect an allow admission, websocket and polling evidence, and live target rules.
+      severity: high
+  - name: remove
+    dependsOn: [{step: allow-verified, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "dash-remove-" + inputs.fixture }}'
+      inputs: {env: *env, run: '"$B/run" "$N" remove'}
+  - name: remove-verified
+    dependsOn: [{step: remove, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.remove.outputs.stdout.contains("remove subscriber/poll/replay verified") && steps.remove.outputs.stdout.contains("target_rule_absent=true")'
+      message: Expect a remove admission, websocket and polling evidence, and closed target port.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: setup, condition: &finished {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: observe, condition: *finished}
+  steps:
+  - name: down
+    task:
+      <<: *cmd
+      behaviorName: '${{ "dash-down-" + inputs.fixture }}'
+      inputs: {env: *env, run: '"$B/run" "$N" cleanup'}
+  - name: cleaned
+    dependsOn: [{step: down, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.down.outputs.stdout.contains("down " + inputs.fixture + " left=0") && steps.down.outputs.stdout.contains("scope_and_files_removed=true") && steps.down.outputs.stdout.contains("host_firewall_unchanged=true")'
+      message: Expect no private fixture files, delegated scope or live processes.
+      severity: high

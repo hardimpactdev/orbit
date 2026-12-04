@@ -33,6 +33,7 @@ use App\Domain\Instances\InstanceRemovalStep;
 use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\InstanceState;
 use App\Domain\Instances\NativeDevelopmentInstanceInput;
+use App\Domain\Instances\RustInstanceDestroy;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationRunBudgets;
 use App\Domain\Operations\OperationStatus;
@@ -458,7 +459,12 @@ it('starts the entire Swamp destroy if its admitted plan or executor is outside 
             'runtime' => 'systemd', 'runtime_config' => ['command' => ['node', 'worker.js']], 'status' => 'active']);
     }
     $bus = destroyBus();
-    $bus->shouldReceive('nodeActions')->with($clone->node_id)->times($case === 'not advertised' ? 1 : 0)->andReturn(['instance.stop']);
+    if ($case === 'missing ufw.rule.list') {
+        $bus->shouldReceive('nodeActions')->with($clone->node_id)->once()->andReturn(array_values(array_diff(DestroyActions, ['ufw.rule.list'])));
+        $bus->shouldReceive('nodeFeatures')->andReturn(DestroyFeatures);
+    } else {
+        $bus->shouldReceive('nodeActions')->with($clone->node_id)->times($case === 'not advertised' ? 1 : 0)->andReturn(['instance.stop']);
+    }
     $bus->shouldNotReceive('publishStart', 'publishOrder');
     $operation = signedDestroy($clone);
     app(StartSwampRun::class)->start($operation);
@@ -466,7 +472,7 @@ it('starts the entire Swamp destroy if its admitted plan or executor is outside 
     expect($run)->toHaveCount(1)->and($run[0]['payload']['workflowIdOrName'])->toBe('operation-instance-destroy')
         ->and(Engine::owns($operation->refresh()))->toBeFalse()
         ->and(OperationEngineStep::query()->where('operation_id', $operation->id)->exists())->toBeFalse();
-})->with(['not a clone', 'process', 'not advertised']);
+})->with(['not a clone', 'process', 'not advertised', 'missing ufw.rule.list']);
 
 it('does not select signed removal for other admitted obligations or altered ownership', function (string $path, mixed $value): void {
     $clone = destroyClone(destroyDefault());
@@ -1770,6 +1776,32 @@ it('keeps the bound order of a removal bound before the lists moved, so one past
         ->and(array_values(array_filter($sent(), static fn (array $order): bool => $order['operation'] === $operation->id.':rule-0'))[0]['input'])->toBe([...$rule, 'ensure' => 'absent']);
 })->with(['before its stop', 'past the delete']);
 
+it('binds the admitted Rust owner with the removal steps and settles through the stock projection', function (): void {
+    $clone = destroyClone(destroyDefault());
+    $bus = destroyBus();
+    $bus->shouldReceive('nodeActions')->andReturn(DestroyActions);
+    $bus->shouldReceive('nodeFeatures')->andReturn(DestroyFeatures);
+    $bus->shouldReceive('publishStart')->once();
+
+    $operation = signedDestroy($clone);
+    $operation->update(['input' => [...$operation->input, 'rust_destroy' => RustInstanceDestroy::Plan]]);
+    app(StartSwampRun::class)->start($operation);
+
+    $operation->refresh();
+    expect(RustInstanceDestroy::owns($operation))->toBeTrue()
+        ->and($operation->lock_key)->toBe(OperationStore::lockKey('instance', $clone->id))
+        ->and(OperationEngineStep::query()->where('operation_id', $operation->id)->orderBy('id')->pluck('name')->all())->toBe(DestroyRemovalSteps);
+
+    // A redelivery can finish the saved Rust outcome without calling the worker a second time.
+    OperationEngineStep::query()->where('operation_id', $operation->id)->update(['status' => 'done']);
+    $operation->update(['state' => [...$operation->state, 'engine' => [...$operation->state['engine'], 'finished_ms' => Engine::nowMs()]]]);
+    app(Engine::class)->onEvent('orbit.engine.deadline', ['operation' => $operation->id]);
+
+    expect($operation->refresh()->status)->toBe(OperationStatus::Succeeded)
+        ->and($operation->result)->toMatchArray(['removed' => true])
+        ->and(Instance::query()->find($clone->id))->toBeNull();
+});
+
 it('fails a never-published removal step bound on the deleted instance.destroy action, so a retry runs the composed steps', function (string $status): void {
     $clone = destroyClone(destroyDefault());
     $bus = destroyBus();
@@ -1848,6 +1880,39 @@ it('records the withdrawal and frees the held Route Nodes at the release step, a
         ->and(InstanceRemoval::query()->findOrFail($operation->input['removal_id'])->route_withdrawn_at)->not->toBeNull()
         ->and(DB::table('route_publication_holds')->where('operation_id', $operation->id)->exists())->toBeFalse()
         ->and($release())->toBe(['route_hold_released' => false, 'http_status' => '000']);
+});
+
+it('keeps the Rust withdrawal barrier and its release result durable together', function (): void {
+    $clone = destroyClone(destroyDefault());
+    destroyBus();
+    $operation = routeOwningDestroy($clone);
+    $input = $operation->input;
+    $input['route_engine'][$clone->node_id]['pools'] = [];
+    $input['rust_destroy'] = RustInstanceDestroy::Plan;
+    $operation->forceFill(['status' => 'running', 'input' => $input,
+        'state' => ['swamp_run_id' => EngineRun::runIdOf($operation->id), 'engine' => [
+            'owner' => 'rust', 'plan' => RustInstanceDestroy::Plan, 'started_ms' => Engine::nowMs(),
+            'withdrawal_requested' => 'release',
+        ]],
+    ])->save();
+    foreach (['sibling-'.$clone->node_id, 'release'] as $name) {
+        OperationEngineStep::query()->create(['operation_id' => $operation->id, 'name' => $name, 'node_id' => 0,
+            'action' => $name === 'release' ? 'route.release' : 'route.probe', 'target' => 'gateway',
+            'after' => $name === 'release' ? ['sibling-'.$clone->node_id] : [], 'status' => 'pending', 'sends' => 0,
+            'budget_ms' => 30_000, 'resend_ms' => 10_000]);
+    }
+    DB::table('route_publication_holds')->insert(['operation_id' => $operation->id, 'node_id' => $clone->node_id]);
+    $bridge = app(RustInstanceDestroy::class);
+
+    expect($bridge->resolveWithdrawal($operation->id))->toBeFalse()
+        ->and(DB::table('route_publication_holds')->where('operation_id', $operation->id)->exists())->toBeTrue();
+
+    OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'sibling-'.$clone->node_id)->update(['status' => 'done']);
+    expect($bridge->resolveWithdrawal($operation->id))->toBeTrue()
+        ->and($bridge->resolveWithdrawal($operation->id))->toBeFalse()
+        ->and(json_decode(data_get($operation->refresh()->state, 'engine.withdrawal_work.output'), true))->toBe(['route_hold_released' => true, 'http_status' => '200'])
+        ->and(InstanceRemoval::query()->findOrFail($input['removal_id'])->route_withdrawn_at)->not->toBeNull()
+        ->and(DB::table('route_publication_holds')->where('operation_id', $operation->id)->exists())->toBeFalse();
 });
 
 it('projects a failed withdrawal step as the Swamp run\'s Route withdrawal failure', function (string $name): void {

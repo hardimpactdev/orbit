@@ -7,9 +7,29 @@ import sys
 import tempfile
 from pathlib import Path
 
+UFW_LOCK_POLICY = "170f8798feac12807c356c7a045cd5d6a70bf773"
+
 
 def git(*args, cwd=None):
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, check=True).stdout
+
+
+def includes(repo, tip, commit):
+    return subprocess.run(
+        ["git", "merge-base", "--is-ancestor", commit, tip],
+        cwd=repo, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+    ).returncode == 0
+
+
+def apply_ufw_lock_policy(repo, rules, prefix, base, head):
+    """Use main's exact UFW path replacement when the comparison base predates it."""
+    if not includes(repo, head, UFW_LOCK_POLICY) or includes(repo, base, UFW_LOCK_POLICY):
+        return
+    analyzer = prefix + "bin/swamp-shape-python.py"
+    patch = git("diff", "--no-ext-diff", "--no-textconv", "--unified=0",
+                UFW_LOCK_POLICY + "^", UFW_LOCK_POLICY, "--", analyzer, cwd=repo)
+    if patch:
+        subprocess.run(["git", "apply", "--unidiff-zero"], input=patch, cwd=rules, check=True)
 
 
 def evidence_repair(baseline, candidate, before, after):
@@ -47,7 +67,7 @@ def check(base, deno):
     prefix = git("rev-parse", "--show-prefix").decode().strip()
     base = git("rev-parse", "--verify", "--end-of-options", base + "^{commit}").decode().strip()
     checker = prefix + "bin/check-swamp-shape.ts"
-    exists = subprocess.run(["git", "cat-file", "-e", f"{base}:{checker}"], capture_output=True)
+    exists = subprocess.run(["git", "cat-file", "-e", f"{base}:{checker}"], capture_output=True, check=False)
     if exists.returncode:
         # The initial history import compares with source from before the gate.
         # The current checker still enforces its baseline derived from that source.
@@ -65,6 +85,7 @@ def check(base, deno):
                 if prefix:
                     git("sparse-checkout", "set", "--cone", prefix.rstrip("/"), cwd=tree)
                 git("checkout", "--quiet", "--detach", ref, cwd=tree)
+            apply_ufw_lock_policy(repo, trees[0], prefix, base, head)
             rules, source = (tree / prefix for tree in trees)
             allowance = source / "config/swamp-shape-baseline.json"
             candidate = allowance.read_bytes()

@@ -1,0 +1,94 @@
+sequenceDiagram
+  %% Target design: Documents Disable R3. PHP admits the command and runs the hook after one completed delete.
+  %% status: draft
+  %% command: extension:disable
+  %% kind: extension.disable
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane PHP icon=gateway pill=intent tone=blue
+  %% lane R icon=server pill=executes tone=green
+  %% lane RT icon=server pill=observer tone=amber
+  participant CLI as CLI / API<br/>orbit · clients
+  participant PHP as PHP Gateway<br/>extension settings
+  participant R as Rust Gateway<br/>private writer
+  participant RT as Reverb<br/>configured notices
+  CLI->>PHP: Disable Documents<br/>POST /extensions/SLUG/disable
+  %%> Command:
+  %%> - orbit extension:disable documents --json targets POST /api/v1/extensions/documents/disable.
+  Note over PHP: Start POST Activity<br/>request ID · running record
+  %%> How:
+  %%> - Keep the ordinary PHP caller lookup, request-ID handling and Activity insert separate from settings SQL.
+  Note over PHP: Authenticate and authorize<br/>active peer · Gateway access
+  %%> Requirements:
+  %%> - Resolve the active WireGuard peer from REMOTE_ADDR and apply RequireNodeAccess with ServingNode::Gateway.
+  alt Admission and slug validation pass
+    Note over PHP: Resolve the provider<br/>stock slug validation
+    %%> How:
+    %%> - Validate the route slug against the running registry, then resolve the provider inside the action.
+    Note over PHP: Check enabled dependents<br/>declared dependency first
+    %%> How:
+    %%> - Read a dependent's switch only after its declared list matches the slug. The pinned catalog has no Documents dependent, so this check issues zero settings reads for Documents.
+    alt No enabled dependent
+      alt Selected Documents write
+        Note over PHP: Verify the actual PDO file<br/>main path · device · inode
+        %%> Requirements:
+        %%> - Derive the main file with PRAGMA database_list on Setting's effective SQLite write PDO. Check the canonical regular file, release pin and open descriptor using the shared writable binding design.
+        alt PHP file identity qualified
+          PHP->>R: Send typed Disable command<br/>trusted Unix socket · one request
+          %%> Input:
+          %%> - Send the server-derived file identity, authenticated peer and request ID. The private command fixes the Documents setting identity.
+          Note over R: Compare file identity<br/>retained writable gateway handle
+          %%> Requirements:
+          %%> - Qualify the actually opened main file before serving. Compare device and inode in memory before any settings SQL.
+          alt Writer identity matches and handle is idle
+            Note over R: Complete one DELETE<br/>identity-bound · autocommit
+            %%> How:
+            %%> - Use the same exclusive idle handle, with no active transaction or unfinished statement. Complete one non-returning DELETE. Get the affected count from that result. Zero SELECTs and zero explicit transaction commands.
+          else Writer rejects before SQL
+            Note over R: Return typed writer error<br/>zero settings SQL
+            %%> Result:
+            %%> - A mismatched identity or unusable handle cannot reach the settings statement.
+          end
+          R-->>PHP: Acknowledge the outcome<br/>after implicit commit · or error
+          %%> Result:
+          %%> - A matching deleted or already_absent acknowledgment establishes success. A statement error or ambiguous exchange reaches PHP's selected error path.
+        else PHP file identity refused
+          Note over PHP: Keep selected error<br/>zero exchanges · zero settings SQL
+          %%> Result:
+          %%> - File qualification failure reaches no private writer.
+        end
+      else Stock PHP selection
+        Note over PHP: Delete through write PDO<br/>one bound DELETE · rowCount
+        %%> How:
+        %%> - Other providers and an unselected Documents request use SettingRepository::delete. The store accepts zero or one affected row without a switch pre-read.
+      end
+      alt Stock DELETE or matched acknowledgment succeeds
+        Note over PHP: Run the disable hook<br/>after deletion · even on repeat
+        %%> Result:
+        %%> - Documents inherits an empty hook. Other providers keep their existing PHP hook after the stock delete. A hook failure leaves the switch off.
+      else Delete failed or outcome ambiguous
+        Note over PHP: Report the writer failure<br/>ordinary PHP error envelope
+        %%> Result:
+        %%> - The failed request reaches no disable hook. The next ordinary invocation starts at admission and can successfully delete zero rows.
+      end
+    else Enabled dependent found
+      Note over PHP: Refuse the disable<br/>extension.required · HTTP 409
+      %%> Result:
+      %%> - The stock check returns required_by and reaches neither the DELETE nor the hook.
+    end
+  else Admission or validation refused
+    Note over PHP: Keep ordinary refusal<br/>stock status and error
+    %%> Result:
+    %%> - Refused admission or an invalid slug reaches no settings writer or hook.
+  end
+  Note over PHP: Set response and Activity<br/>result or ordinary error
+  %%> How:
+  %%> - Success projects HTTP 200 with data.name, data.enabled false and meta.request_id. Independently save the ordinary Activity terminal update.
+  PHP-->>CLI: Send public response<br/>X-Orbit-Request-Id
+  %%> Result:
+  %%> - On success the request ID agrees with the body. The CLI resets local discovery, prints name and enabled for JSON, and exits zero.
+  opt Configured record notices
+    PHP->>RT: Deliver configured notices<br/>after the response
+    %%> How:
+    %%> - Keep ordinary Activity notices. A stock provider hook can stage its own notice after deletion. Documents stages none.
+  end

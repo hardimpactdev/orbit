@@ -84,6 +84,14 @@ final readonly class InstanceGitHubReadTokens implements NativeGitHubTokenIssuer
         return $token === null ? '' : 'https://x-access-token:'.$token."@github.com\n";
     }
 
+    /** The caller must reverify the admitted host deployment before sending this line to its Node. */
+    public function hostDeploymentLine(string $origin): string
+    {
+        $token = $this->cachedReadToken($origin);
+
+        return $token === null ? '' : 'https://x-access-token:'.$token."@github.com\n";
+    }
+
     /** Drops any cached installation and scoped read token for the Operation's repository, so the next fetch mints fresh ones. */
     public function forget(Operation $operation): void
     {

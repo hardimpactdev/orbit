@@ -1,0 +1,43 @@
+# Remove a loaded host systemd Process
+
+## Phase 1 review against `f9f06d2cb1917ed750371897a5805e0af5b797fe`
+
+Remove an active enabled unreferenced Node-owned systemd Process, preserving the failed-cache guard.
+
+- Two independent successful reads of the full unloaded-unit state, including both PIDs, cgroup and job.
+
+The capability check occurs before candidate admission and before mutating the fixture. The stock PHP owner retains start, terminal selection, cancellation and timeout. A future candidate must bind its owner before start and settle late receipts against the bound owner and terminal state.
+
+The success projection deletes the Process once. Failure retains its removing status. The reset-failed primitive cannot replace either observation.
+
+Draft for parent review, then Nick. The ordinary DELETE removes the unit and its private directory, verifies runtime and boot removal, and only then deletes the Gateway row. [Raw destroy chart](destroy.mmd)
+
+## Signed executor proposal
+
+**Destroy still needs two successful reads of an unloaded unit.** After unlink, send `systemd.manager.ensure` with `reloaded=true`, `budget_ms=20000` and `files` naming the removed unit. Bind one 32-lowercase-hex nonce to that removal and an absolute durable marker outside the Process directory. A `yes` requires reload. An unlisted unit also requires it when the marker lacks the nonce. The executor checks the manager again and records the nonce, so repeated omission alone does not reload twice.
+
+The first manager-state observation depends only on reload. The two independent absent-path reads join reload and directory cleanup. Only an otherwise inert `not-found/failed/failed` unit with empty boot state, both PIDs zero, no cgroup and no job qualifies for strict `systemd.unit.ensure` with `enabled=false`, `reset_failed=true` and `state` omitted. That order clears failed state without starting the unit. After reset **or skip**, require a fresh successful observation of all eight fields before deleting the row. `unit.missing`, the reset receipt and the file receipts cannot supply that observation. [Unit read at #4463](https://github.com/hardimpactdev/orbit/blob/6b96305b02febc1a2d80ccb7034b77935360588b/apps/agent/crates/host/src/unit_parity.rs)
+
+**Release dependency.** The comparison needs a matched Gateway signer and Node executor containing #4451 and the #4463 semantics, advertising `systemd.manager.ensure_files`, `systemd.unit.strict_parity` and `systemd.unit.ensure_reset_failed`. These are source pins. Installed release identity and positive unloaded-unit receipts still need verification.
+
+PHP resolves the Process ID, checks peer access and locks the record. Tagged guards include database and Instance Node-service dependencies. A custom-proxy Route targeting the Process refuses removal. The shared admission checks upgrade and engine fences and resolves the removal target. A development container Process requires its own named Instance and an absent current definition. PHP records `process.destroy` with `preserve_record=false` and marks the row removing. The 202 response returns the Operation. PHP binds its stock post-commit start and terminal reader to that Operation. [Route](../../../apps/gateway/routes/api/process.php) · [Controller](../../../apps/gateway/app/Http/Controllers/Api/ProcessesController.php) · [DestroyProcessAction::admit](../../../apps/gateway/app/Actions/Processes/DestroyProcessAction.php) · [Placement and fences](../../../apps/gateway/app/Domain/Processes/ProcessOperationAdmission.php) · [Container restriction](../../../apps/gateway/app/Domain/Processes/ContainerProcessChange.php)
+
+**Stock PHP reference price for this case.** One `operation-process-destroy` start, nine target-facing invocations, one local assertion, zero child runs and zero signed orders. Disable/stop apply, the loaded-unit stop and unit-file removal come first. Directory removal and daemon-reload depend on unit-file removal and can overlap. The first state read follows reload. The two independent absent-file checks join reload and environment cleanup. The guarded cache reset joins both checks and the first state read. The clean fixture skips reset and still pays a second state read. Keep these reads distinct for stock parity. Reusing the first read after a skipped reset would change the point at which remaining host state is observed. [Workflow and guards](../../../swamp/workflows/workflow-operation-process-destroy.yaml) · [Engine bindings](../../../apps/gateway/app/Domain/Processes/ProcessControlEngineFlow.php) · [Executor catalog](../../../apps/agent/crates/executor-core/src/action.rs)
+
+Only an otherwise inert failed-cache entry qualifies for a scoped `reset-failed`, costing one additional SSH invocation. A Vite host Process has another environment-file removal. Docker uses its own remove/check pair and host environment cleanup. An Instance-container target starts the stock `operation-process-container` child. The declared native selector is `process / Verify it is gone`. PHP returns `{"ready":true}` and deletes the ordinary Process once on successful terminal projection. The migrated public chart calls the retained failure record failed. PHP keeps it **removing** with the reported code. [Declaration](../../../apps/gateway/app/Domain/Processes/direct-operations.php) · [Public result](../../../apps/gateway/app/Domain/Processes/ProcessControlProjection.php) · [Deletion and failure state](../../../apps/gateway/app/Domain/Processes/ProcessOperationCompletion.php)
+
+## Proposed comparison after the gaps close
+
+Swamp can run the stock PHP reference and observe the candidate independently. Record stock workflow invocations separately from candidate signed orders, terminal receipts and independent host observations. Candidate admission and host mutation are gated on the missing semantics in the chart. These are comparison criteria, with no measured candidate counts or timings.
+
+Give each isolated fixture one loaded, active, enabled, unreferenced Node-owned sleep unit. Confirm its unit file, boot link, MainPID and Process row. Place a known private fixture file in its owned `/etc/orbit/processes/<id>` directory and record one unrelated control unit. Through ordinary authorized PHP ingress DELETE `/api/v1/processes/{id}` once per owner, using stock PHP in one fixture and candidate Rust admission in the other. Require 202, the matching target ID, one bound run and evidence of the successful end assertion for its owner.
+
+Poll `GET /api/v1/operations/{id}` for succeeded and `{"ready":true}`. Query the owner’s Process collection and confirm the ID is absent. Independently check the unit, boot link and owned directory are gone, systemd reports not-found, no active runtime, zero PIDs and empty job/cgroup, and the control unit still runs. Compare public results and host effects. Record actual ingress handler, worker, Operation/run IDs, stock invocations and candidate order/receipt counts, request-to-202 and 202-to-terminal times including poll interval. Clean up the fixture-owned resources.
+
+## Source pins
+
+Previous executor chart and brief at `cf96e9d793c3d10915e444ea6b03bae6583e51a5` were blobs `89bb3428d05c922410dd4ab9b52892bf469bb40c` and `cd3d2c93e205f9c9e1205cabbaa0793ce6e809e2`. The manager action and signer landed in [#4451](https://github.com/hardimpactdev/orbit/commit/a5ae47041137f8d3e7a2d90f8aae5e0e6fe1a5e0). The qualified manager and unit implementation in [#4463](https://github.com/hardimpactdev/orbit/blob/6b96305b02febc1a2d80ccb7034b77935360588b/apps/agent/crates/host/src/unit.rs) is blob `af9d0d156178cdf3e9054b591bb4670425d52e08`.
+
+First author commit `a282c7180766485ffd373646a9693fbb51ac8254`, raw chart blob `aff9d909910069d4a115163eac230b36168fc2d8`. The first executor analysis used the PHP reference commit. Action allowlist blob `aec3d59b7150ed5d7ed63412c2cccde20aa4f755`, host source tree `6726f1a3fce2e70c5f3e8e394bfa544154922557`.
+
+PHP and chart base `0517c52bf0120bfbaa7bc8259ae76aa00abf86a4`. The [public destroy chart](../../../docs/cli/process/destroy.mmd) is **migrated**, blob `f3688ff34ea5eefb0fd3c685154ce8b83d538e0d`. Its tightened migrated chart at `d96e075c4e1d92d8e6d1ac06a9deda5a519e1c92` is blob `c705ac03f3e49f4c026920b25edcbeac78e99a3a`. Its imported draft at `469106b677c7dcb3cc14298efc353231454fe404` is blob `5c7a5aa512b750d4a45b886d5c0448fdc68ab09b`. The current chart includes #3382's scoped cache reset and #3700's orphan container rule. The workflow at the pin is blob `2c6cdcb01ca57de5baedba43138092c91566230d`. The prior fixture `swamp/proof/process.destroy.json` at `4237119bb9305ad940aff9636f25169a4d41c560`, blob `c3489e8479478ea73d0fa7c13788724b22e45e7d`, supplies the loaded-unit setup.

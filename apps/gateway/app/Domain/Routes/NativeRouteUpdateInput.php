@@ -20,9 +20,9 @@ final readonly class NativeRouteUpdateInput
      * @param  array<string,mixed>  $input
      * @return array<string,mixed>
      */
-    public function capture(Route $route, array $input): array
+    public function capture(Route $route, array $input, ?Route $candidate = null): array
     {
-        $candidate = isset($input['candidate_route_id'])
+        $candidate ??= isset($input['candidate_route_id'])
             ? Route::query()->with(['targets.instance.node', 'targets.instance.project'])->findOrFail(ValidatedData::integer($input['candidate_route_id']))
             : clone $route;
         $candidate->forceFill(['publication' => $input['publication'], 'web_root' => $input['web_root']]);

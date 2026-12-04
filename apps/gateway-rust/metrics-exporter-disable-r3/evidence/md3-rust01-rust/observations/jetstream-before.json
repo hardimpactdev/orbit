@@ -1,0 +1,13 @@
+{
+  "ack_floor": {
+    "consumer_seq": 0,
+    "stream_seq": 0
+  },
+  "delivered": {
+    "consumer_seq": 0,
+    "stream_seq": 0
+  },
+  "num_ack_pending": 0,
+  "num_pending": 0,
+  "num_redelivered": 0
+}

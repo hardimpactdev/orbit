@@ -12,6 +12,7 @@ use App\Domain\Instances\InstanceDestroyWorktrees;
 use App\Domain\Instances\InstanceState;
 use App\Domain\Instances\InstanceTransferProcesses;
 use App\Domain\Instances\NativeInstanceTransferIntent;
+use App\Domain\Instances\RustInstanceTransfer;
 use App\Domain\Instances\Transfer\InstanceTransferStatus;
 use App\Domain\Instances\Transfer\InstanceTransferStep;
 use App\Domain\Nodes\RoleName;
@@ -19,6 +20,9 @@ use App\Domain\Nodes\Storage\ManagedCheckoutOverlap;
 use App\Domain\Nodes\Storage\StoragePath;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\OperationIdempotency;
+use App\Domain\Operations\OperationStore;
+use App\Domain\Operations\RoutePublicationHolds;
+use App\Domain\Operations\RouteWriteNodes;
 use App\Domain\Routes\NativeRouteTransferPlan;
 use App\Domain\Routes\NativeRouteTransferPublication;
 use App\Domain\Routes\RoutePlacement;
@@ -26,6 +30,7 @@ use App\Domain\Routes\RouteProvenance;
 use App\Domain\Routes\RouteStateResolver;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Swamp\SwampDispatch;
 use App\Models\Cluster;
 use App\Models\Instance;
 use App\Models\InstanceTransfer;
@@ -73,7 +78,7 @@ final readonly class StartInstanceTransferAction
             $plan = app(NativeInstanceTransferIntent::class)->capture($transfer);
             $publication = app(NativeRouteTransferPublication::class)->capture($routePlan, ValidatedData::object($processes['destination_installations']));
 
-            return $this->operations->execute('instance.transfer', 'instance', $instance->id, $transfer->source_node_id, [
+            $input = [
                 'checkout_warnings' => $admission['checkout_warnings'] ?? [], 'direct_transfer' => $plan, 'route_transfer' => $routePlan, 'process_installations' => $processes,
                 'participant_node_ids' => $routePlan['participant_node_ids'],
                 'environment_fields' => [(string) $source->id => 'source_route_environment', (string) $destination->id => 'destination_route_environment'],
@@ -90,7 +95,22 @@ final readonly class StartInstanceTransferAction
                 'repository' => $instance->project->repositoryUrl(), 'repository_identity' => $instance->project->repository_identity,
                 'initial_step' => $transfer->current_step->value, 'initial_cutover' => $transfer->cutover_at !== null,
                 'initial_completed' => $transfer->completed_at !== null,
-            ], $caller, $requestId);
+            ];
+            $rust = app(RustInstanceTransfer::class);
+            if (! $rust->selected($instance, $input)) {
+                return $this->operations->execute('instance.transfer', 'instance', $instance->id, $transfer->source_node_id, $input, $caller, $requestId);
+            }
+            $operation = $this->operations->execute('instance.transfer', 'instance', $instance->id, $transfer->source_node_id,
+                [...$input, 'rust_transfer_candidate' => true], $caller, $requestId,
+                lockKey: OperationStore::lockKey('instance', $instance->id), start: false);
+            if ($operation->wasRecentlyCreated) {
+                RouteWriteNodes::refuseBesideEngine($operation);
+                if (app(RoutePublicationHolds::class)->admit($operation) && ! $rust->tryBind($operation, $instance)) {
+                    app(SwampDispatch::class)->start($operation);
+                }
+            }
+
+            return $operation;
         });
     }
 

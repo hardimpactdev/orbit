@@ -1,0 +1,15 @@
+# Fixture mechanics for the spike's native Swamp proofs that need the real Node agent's code. Not part of the Gateway.
+[package]
+name = "fx-ufw-fact"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+# The real agent's UFW reader (orbit_agent::facts::ufw_data), the code that produces the `ufw` fact on every Node.
+orbit-agent = { path = "../../../apps/agent" }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+hex = "0.4"

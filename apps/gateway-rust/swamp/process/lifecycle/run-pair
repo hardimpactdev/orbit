@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+base=$1
+[[ $base =~ ^/home/orbit/process-pair-[a-zA-Z0-9]{8}$ ]]
+export FX_ROOT="$base/runs" FX_ARTIFACTS="$base/artifacts"
+export FX_GATEWAY_BIN="$FX_ARTIFACTS/worker"
+cd "$base"
+proof=$(cat "$base/scenario")
+tag=$(printf '%s' "${base##*-}" | tr '[:upper:]' '[:lower:]')
+fx() { "$base/fixture/fx" "$@"; }
+cleanup() {
+    for owner in php rust; do
+        name="pl-$tag-$owner"
+        if [[ -d "$FX_ROOT/$name" ]]; then
+            sudo -n systemctl stop "orbit-$name.scope" 2>/dev/null || true
+            [[ $(fx down "$name") == "down $name left=0" ]] || return 1
+        fi
+        ! sudo -n systemctl is-active --quiet "orbit-$name.scope" || return 1
+    done
+    sudo -n rm -rf -- "$FX_ROOT"
+    test ! -e "$FX_ROOT"
+}
+if [[ ${2:-} == cleanup ]]; then
+    cleanup
+    echo leftovers=0
+    exit
+fi
+if [[ $# -eq 1 ]]; then
+    failed=0
+    for owner in rust php; do
+        bash "$0" "$base" "$owner" || failed=1
+    done
+    [[ $failed == 0 ]]
+python3 - <<'PY'
+import json
+from pathlib import Path
+php, rust = [json.loads(Path(f"{owner}.json").read_text()) for owner in ("php", "rust")]
+assert [row["parity"] for row in php] == [row["parity"] for row in rust]
+print("parity=passed")
+PY
+    exit
+fi
+owner=$2
+[[ $owner == php || $owner == rust ]]
+set -E
+failure() {
+    printf '%s:%s\n' "$phase" "$1" >"$base/failure-$owner"
+    if [[ $phase == *-namespaces ]]; then
+        grep -Ei '^(fx:|mount:|unshare:|systemd-run:|/.*: line )|not permitted|permission denied|not found|failed|invalid|unrecognized' \
+            "$dir/up.log" "$dir/holder.log" "$dir/target/out.log" "$dir/target/manager.log" \
+            >>"$base/failure-$owner" 2>/dev/null || true
+    fi
+    if [[ $phase == *-gateway && -f $dir/control-failure ]]; then
+        cat "$dir/control-failure" >>"$base/failure-$owner"
+        for issue in 'Could not reach swamp-club.com' 'PermissionDenied' 'Address already in use' 'unknown flag' 'Account verification' 'requires a swamp-club.com account' 'InvalidData' 'error: Uncaught' 'error connecting'; do
+            if grep -Fqi -- "$issue" "$dir/swamp.log" "$dir/swamp-worker.log" 2>/dev/null; then
+                printf 'Swamp reported %s\n' "$issue" >>"$base/failure-$owner"
+            fi
+        done
+        if grep -q '^executor-capabilities:' "$dir/control-failure"; then
+            for issue in 'connection refused' 'digest mismatch' 'authorization violation' 'authentication' 'not found' 'permission denied' 'nats bus waits' 'failed' 'no such file' 'invalid'; do
+                if sudo -n grep -Fqi -- "$issue" "$dir/target/executor.log" "$dir/target/out.log" 2>/dev/null; then
+                    printf 'executor reported %s\n' "$issue" >>"$base/failure-$owner"
+                fi
+            done
+            if [[ -f $dir/capability-status ]]; then cat "$dir/capability-status" >>"$base/failure-$owner"; fi
+        fi
+    fi
+    if [[ $phase == *-observe ]]; then
+        grep -E '^(AssertionError|KeyError|ValueError|TypeError|IndexError|subprocess.CalledProcessError)(: |$)' "$dir/observe.log" \
+            | sed -E 's#[A-Za-z0-9_./+=-]{24,}#[redacted]#g' >>"$base/failure-$owner" || true
+        sqlite3 "$dir/gateway.sqlite" \
+            "select kind,status,coalesce(error_code,''),coalesce(json_extract(state,'$.engine.receipt_outcome.failed_step'),'') from operations order by id;" \
+            >>"$base/failure-$owner" || true
+        if [[ $owner == php ]]; then
+            grep -F 'Swamp direct start refused' "$dir/queue.log" \
+                | sed -E 's#[A-Za-z0-9_./+=-]{24,}#[redacted]#g' >>"$base/failure-$owner" || true
+            run=$(sqlite3 "$dir/gateway.sqlite" "select json_extract(state,'$.swamp_run_id') from operations order by id desc limit 1")
+            if [[ $run =~ ^[0-9a-f-]{36}$ ]]; then
+                swamp workflow history get "$run" --repo-dir "$dir/swamp" --json 2>/dev/null |
+                    python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+for job in data.get("jobs", []):
+    for step in job.get("steps", []):
+        if step.get("status") in ("running", "failed"):
+            print("native step", step["name"], step["status"])
+            import re
+            error = step.get("error")
+            if error:
+                details = json.dumps(error)
+                details = re.sub(r"[A-Za-z0-9_./+\-=]{24,}", "[redacted]", details)
+                print("native diagnostic", details[:700])
+' >>"$base/failure-$owner" || true
+            fi
+            if [[ $proof == upgrade ]]; then
+                python3 - "$dir/swamp/.swamp/data" <<'PY' >>"$base/failure-$owner"
+import json
+from pathlib import Path
+import re
+import sys
+
+for raw in sorted(Path(sys.argv[1]).glob("command/shell/*/result/*/raw")):
+    try:
+        result = json.loads(raw.read_text())
+    except (OSError, ValueError):
+        continue
+    for key in ("stderr", "stdout"):
+        for line in str(result.get(key, "")).splitlines():
+            if re.search(r"\berror\b|\bfatal\b|FAILED!|UNREACHABLE!", line, re.I):
+                print(re.sub(r"[A-Za-z0-9_./+\-=]{24,}", "[redacted]", line)[:600])
+PY
+            fi
+            for issue in 'Accepted publickey' 'Connection closed' 'not allowed' 'Permission denied' 'Authentication refused'; do
+                if sudo -n grep -Fqi -- "$issue" "$dir/target/sshd.log" 2>/dev/null; then
+                    printf 'fixture sshd reported %s\n' "$issue" >>"$base/failure-$owner"
+                fi
+            done
+        fi
+    fi
+    if [[ $phase == *-ssh ]]; then
+        grep -Ei 'connection|permission denied|host key|sudo|refused|not allowed' "$dir/ssh-preflight.log" \
+            | sed -E 's#[A-Za-z0-9_./+=-]{24,}#[redacted]#g' >>"$base/failure-$owner" || true
+        sudo -n grep -Ei 'connection|permission denied|refused|not allowed|fatal|error' "$dir/target/sshd.log" \
+            | sed -E 's#[A-Za-z0-9_./+=-]{24,}#[redacted]#g' >>"$base/failure-$owner" || true
+    fi
+    if [[ $phase == *-release-fixture ]]; then
+        grep -Ei 'permission denied|not permitted|not found|failed|invalid|already exists|exec format' "$dir/prepare-release.log" \
+            | sed -E 's#[A-Za-z0-9_./+=-]{24,}#[redacted]#g' >>"$base/failure-$owner" || true
+    fi
+}
+trap 'failure "$LINENO"' ERR
+phase=database-template
+sqlite3 "$FX_ARTIFACTS/gateway.sqlite" 'PRAGMA user_version=0;'
+# fx seeds its disposable database before PHP migrates the real fixture.
+fx_fixtures="$base/fixture/fixtures.sql"
+: >"$fx_fixtures"
+name="pl-$tag-$owner"
+dir="$FX_ROOT/$name"
+phase="$owner-namespaces"
+mkdir -p "$FX_ROOT"
+setup_log="$FX_ROOT/$name-up.log"
+if ! fx up "$name" >"$setup_log" 2>&1; then
+    if [[ -d "$dir" ]]; then mv "$setup_log" "$dir/up.log"; else cat "$setup_log" >"$base/failure-$owner"; fi
+    false
+fi
+rm -f "$setup_log"
+if [[ $owner == php ]]; then
+    phase="$owner-swamp-setup"
+    D=$dir
+    export SWAMP_HOME="$D/swamp-home" SWAMP_CONFIG_DIR=/home/orbit/.config/swamp DENO_DIR="$D/swamp-home/deno-cache"
+    mkdir -p "$SWAMP_HOME"
+    cp -a --reflink=auto /home/orbit/.swamp/{deno,deno-cache} "$SWAMP_HOME/"
+    swamp repo init "$D/swamp" --tool none --no-vault --no-telemetry >"$D/init.log" 2>&1
+    (
+        cd "$D/swamp"
+        cp "$base/stock/workflows"/workflow-operation-process-*.yaml workflows/
+        printf 'trustedCollectives: [swamp, nckrtl]\n' >>.swamp.yaml
+        if [[ $proof == upgrade ]]; then
+            cp -a "$base/stock/"{extensions,ansible,manifest.yaml} .
+            deno_bin=$(find "$SWAMP_HOME/deno" -type f -name deno -perm /100 -print -quit)
+            "$deno_bin" bundle --platform=deno extensions/behaviors/operations/ansible-input/write.ts \
+                --output "$D/ansible-input.bundle.js" >"$D/deno-prime.log" 2>&1
+            rm "$D/ansible-input.bundle.js"
+        else
+            mkdir -p extensions/behaviors/operations
+            cp -a "$base/stock/extensions/behaviors/operations/"* extensions/behaviors/operations/
+            swamp extension pull @swamp/ssh@2026.10.23.1 --yes --json >"$D/ssh-pull.log" 2>&1
+            swamp extension pull @swamp/cfgmgmt@2026.11.01.1 --yes --json >"$D/cfgmgmt-pull.log" 2>&1
+        fi
+        swamp vault create local_encryption orbit-control-inputs --json >"$D/vault.log" 2>&1
+        swamp access token mint gateway --principal user:stock-proof --duration 45m --json >"$D/mint.log" 2>&1
+        swamp access token reveal gateway --yes --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$D/keys/swamp-access"
+        swamp worker token create process-pair --duration 20m --json |
+            python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$D/keys/swamp-enroll"
+    )
+fi
+if [[ $proof == upgrade ]]; then
+    phase="$owner-release-fixture"
+    bash "$base/prepare-target" "$base" "$dir" "$name" >"$dir/prepare-release.log" 2>&1
+fi
+phase="$owner-control-unit"
+fx target "$name" -- systemctl enable --now orbit-process-1-chart-worker.service
+if [[ $owner == php ]]; then
+    phase="$owner-ssh"
+    printf '10.231.0.2 %s\n' "$(cat "$dir/target/host.pub")" >"$dir/known_hosts"
+    fx in "$name" -- ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
+        -o ConnectTimeout=3 -o UserKnownHostsFile="$dir/known_hosts" -i "$dir/keys/fixture-ssh" \
+        orbit@10.231.0.2 /usr/bin/sudo -n /usr/bin/true >"$dir/ssh-preflight.log" 2>&1
+fi
+phase="$owner-gateway"
+fx in "$name" -- "$base/control" "$dir" "$base" "$owner"
+phase="$owner-observe"
+python3 "$base/observe.py" "$base" "$name" "$owner" >"$dir/observe.log" 2>&1

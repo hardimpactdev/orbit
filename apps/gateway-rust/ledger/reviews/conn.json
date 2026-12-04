@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "family": "conn",
+  "status": "approved",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-02T23:06:10Z",
+  "commit": "0fe6fd8ca67710f59630a5ac2e4002abbf8c1eab",
+  "blocking_findings": [],
+  "notes": "Read-only recheck confirmed bounded-history recovery, executor policy boundaries, and receipt and dispatch tests. Both live refusal and recovery pairs passed with zero fixture leftovers."
+}

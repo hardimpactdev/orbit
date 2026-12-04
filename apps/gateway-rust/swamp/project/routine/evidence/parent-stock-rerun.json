@@ -1,0 +1,19 @@
+{
+  "scenario_id": "stock-project-routine",
+  "run_id": "58329bc3-91d7-4fd7-bd2b-8deb00d0f461",
+  "verified_at": "2026-12-02T14:45:09.660Z",
+  "runner": "nested-gateway Swamp as orbit",
+  "gateway_source_commit": "f9f06d2cb1917ed750371897a5805e0af5b797fe",
+  "job": "baseline",
+  "assert_step": "baseline-and-cleanup",
+  "expected": {
+    "stock_php": "passed",
+    "fixture_disposed": true
+  },
+  "observed": {
+    "workflow_status": "succeeded",
+    "stock_php": "passed",
+    "fixture_disposed": true
+  },
+  "php_vs_rust_parity": false
+}

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Domain\DatabaseConnections;
 
+use App\Domain\DatabaseServers\DatabaseDestroySafety;
 use App\Domain\Instances\InstanceState;
 use App\Domain\Shared\ResourceOperationException;
 use App\Models\DatabaseConnection;
@@ -25,6 +26,9 @@ final readonly class DatabaseOwnerAdmission
         }
         // A model resolved before removal or reassignment may have a stale original owner.
         $stored = $pending->exists ? $pending->newQuery()->find($pending->id) : null;
+        foreach (array_unique(array_filter([$stored?->database_server_id, $pending->database_server_id])) as $server) {
+            app(DatabaseDestroySafety::class)->assertNoRustMutation($server);
+        }
         $ids = array_values(array_unique(array_filter([$stored?->owner_instance_id, $pending->owner_instance_id], static fn (?int $id): bool => $id !== null)));
         $owners = Instance::on($pending->getConnectionName())->whereKey($ids)->orderBy('id')->get();
         if ($owners->contains(static fn (Instance $owner): bool => $owner->status === InstanceState::Removing)) {

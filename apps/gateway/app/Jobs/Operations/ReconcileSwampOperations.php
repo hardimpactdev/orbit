@@ -6,8 +6,10 @@ namespace App\Jobs\Operations;
 
 use App\Actions\Operations\ExpireOperationAction;
 use App\Domain\Engine\Engine;
+use App\Domain\Engine\RustLocalOperation;
 use App\Domain\Gateway\GatewayQueue;
 use App\Domain\InstanceMigration\InstanceMigrateProjection;
+use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\NativeRunCancellation;
 use App\Domain\Operations\OperationKinds;
@@ -17,10 +19,14 @@ use App\Domain\Operations\OperationRunBudgets;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\RetiredOperationSettlement;
 use App\Domain\Operations\RoutePublicationHolds;
+use App\Domain\Projects\ProjectRustSettlement;
 use App\Domain\Proof\ProofRunWatch;
 use App\Domain\Proof\ProofWarmPool;
 use App\Domain\Tasks\TaskEnd;
+use App\Domain\Tasks\TaskRustPublish;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Swamp\SwampCommandStep;
+use App\Infrastructure\Swamp\SwampDispatch;
 use App\Infrastructure\Swamp\SwampTerminalOutputUnavailable;
 use App\Infrastructure\Swamp\SwampTerminalReadUnavailable;
 use App\Models\Operation;
@@ -80,6 +86,11 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
             $forward = [];
             foreach (self::open($kinds)->lazyById() as $operation) {
                 $operations++;
+                if (RustLocalOperation::owns($operation)) {
+                    app(RustLocalOperation::class)->recover($operation);
+
+                    continue;
+                }
                 $operation = $this->settle($operation, $step, $expire, $health);
                 if ($cancellation->awaitsForwarding($operation)) {
                     $forward[] = $operation;
@@ -143,7 +154,7 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
     {
         $kinds = array_keys(app(DirectOperation::class)->definitions());
         $operation = $kinds === [] ? null : self::open($kinds, includeReleasedTimeouts: true)->whereKey($operationId)->first();
-        if (! $operation instanceof Operation) {
+        if (! $operation instanceof Operation || RustLocalOperation::owns($operation)) {
             return;
         }
         OperationRunBudgets::duringTick(function () use ($operation, $step, $expire): void {
@@ -249,13 +260,23 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
         if ($selector === null || ! $direct->usesNativeTerminal($operation)) {
             return $expire->execute($operation);
         }
+        if (RustReceiptPlan::nativeMemberPending($operation)) {
+            app(Engine::class)->nudgeIfStalled($operation);
+
+            return $operation->refresh();
+        }
         // An engine Operation has no Swamp run to read (ADR 0271): the engine ends it. Here its run budget is enforced, and an
         // Operation whose start or order was lost before its publish gets a nudge.
         if (Engine::owns($operation)) {
+            if (ExpireOperationAction::awaitsSettlement($operation) && RustInstanceAdmission::completeUnclaimed($operation)) {
+                $expire->releaseUnclaimedComplete($operation->id);
+
+                return $operation->refresh();
+            }
             $deadline = OperationRunBudgets::deadline($operation);
             $expired = $deadline !== null && ! $deadline->isFuture();
             $this->expireAtDeadline($operation, $expired, $expire);
-            if (! $expired || Engine::requiresReceipt($operation)) {
+            if (! $expired || Engine::requiresReceipt($operation) || ProjectRustSettlement::hasCompletedProvider($operation)) {
                 app(Engine::class)->nudgeIfStalled($operation);
             }
 
@@ -273,6 +294,10 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
         }
         if (! isset($operation->state['swamp_run_id'])) {
             $operation = $expire->execute($operation)->refresh();
+            // The handoff can commit before its start job is queued. Only a queued start with no submission can be retried.
+            if ($operation->status === OperationStatus::Queued && $operation->started_at === null && TaskRustPublish::stockStartKey($operation) !== null) {
+                app(SwampDispatch::class)->retry($operation);
+            }
             if ($operation->error_code === 'swamp.start_uncertain' || ExpireOperationAction::needsTerminalReceipt($operation) || InstanceMigrateProjection::unsettled($operation)) {
                 $step->recoverUnbound($operation);
                 $operation->refresh();

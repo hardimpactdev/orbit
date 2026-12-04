@@ -1,0 +1,13 @@
+{
+  "tool": "pest",
+  "result": "failed",
+  "tests": 73,
+  "passed": 72,
+  "assertions": 455,
+  "fail": [
+    {
+      "test": "P\\Tests\\Feature\\Domain\\Processes\\ProcessEngineFlowTest::__pest_evaluable_it_selects_stock_Restart_before_forwarding_when_the_signed_capability_or_host_scope_is_absent with data set \"('docker')\"",
+      "message": "Expected response status code [202] but received 500.\nFailed asserting that 500 is identical to 202.\n\nThe following exception occurred during the last request:\n\nInvalidArgumentException: A Docker process needs an image and command argv. in /home/agent/.t3/userdata/worktrees/workspace/t3-1b44a4b0-05563c99af596d73/apps/gateway/app/Infrastructure/Processes/DockerProcessRenderer.php:55"
+    }
+  ]
+}

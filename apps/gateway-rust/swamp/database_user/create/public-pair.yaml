@@ -1,0 +1,102 @@
+id: 559cf322-9133-429c-8f7f-97954f7d2b86
+name: database-public-pair-user-create
+version: 1
+description: Compare accepted public Operations and host effects with stock and socket-selected PHP admission.
+inputs:
+  type: object
+  properties:
+    helper: {type: string, pattern: '^/home/orbit/mdb-public-[a-f0-9]+/public-pair[.]py$'}
+    endpoint: {type: string, pattern: '^http://10[.]45[.]0[.]1:[0-9]+$'}
+    stock: {type: string, pattern: '^mddb-[a-f0-9]{16}$'}
+    selected: {type: string, pattern: '^mddb-[a-f0-9]{16}$'}
+    port_stock: {type: string, pattern: '^[2-5][0-9]{4}$'}
+    port_selected: {type: string, pattern: '^[2-5][0-9]{4}$'}
+  required: [helper, endpoint, stock, selected, port_stock, port_selected]
+jobs:
+- name: stock
+  steps:
+  - name: exercise
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "public-exercise-" + inputs.stock }}'
+      methodName: execute
+      inputs:
+        env: &stock
+          HELPER: '${{ inputs.helper }}'
+          ENDPOINT: '${{ inputs.endpoint }}'
+          FIXTURE: '${{ inputs.stock }}'
+          PORT: '${{ inputs.port_stock }}'
+        run: 'python3 "$HELPER" user-create stock "$FIXTURE" "$PORT" "$ENDPOINT" exercise'
+  - name: verify-effect
+    dependsOn: [{step: exercise, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.exercise.outputs.stdout.contains(''"verified": true'')'
+      message: The public Operation must succeed and produce the expected independent host effect.
+      severity: high
+- name: selected
+  dependsOn: [{job: stock, condition: {type: succeeded}}]
+  steps:
+  - name: exercise
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "public-exercise-" + inputs.selected }}'
+      methodName: execute
+      inputs:
+        env: &selected
+          HELPER: '${{ inputs.helper }}'
+          ENDPOINT: '${{ inputs.endpoint }}'
+          FIXTURE: '${{ inputs.selected }}'
+          PORT: '${{ inputs.port_selected }}'
+        run: 'python3 "$HELPER" user-create selected "$FIXTURE" "$PORT" "$ENDPOINT" exercise'
+  - name: verify-effect
+    dependsOn: [{step: exercise, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.exercise.outputs.stdout.contains(''"verified": true'')'
+      message: The public Operation must succeed and produce the expected independent host effect.
+      severity: high
+- name: cleanup-stock
+  dependsOn:
+  - {job: stock, condition: &finished_stock {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: selected, condition: *finished_stock}
+  steps:
+  - name: remove
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "public-cleanup-" + inputs.stock }}'
+      methodName: execute
+      inputs:
+        env: *stock
+        run: 'python3 "$HELPER" user-create stock "$FIXTURE" "$PORT" "$ENDPOINT" cleanup'
+  - name: verify-zero-leftovers
+    dependsOn: [{step: remove, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.remove.outputs.stdout.contains(''"leftovers": 0'')'
+      message: The fixture records and host resources must be absent.
+      severity: high
+- name: cleanup-selected
+  dependsOn:
+  - {job: stock, condition: &finished_selected {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: selected, condition: *finished_selected}
+  steps:
+  - name: remove
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "public-cleanup-" + inputs.selected }}'
+      methodName: execute
+      inputs:
+        env: *selected
+        run: 'python3 "$HELPER" user-create selected "$FIXTURE" "$PORT" "$ENDPOINT" cleanup'
+  - name: verify-zero-leftovers
+    dependsOn: [{step: remove, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.remove.outputs.stdout.contains(''"leftovers": 0'')'
+      message: The fixture records and host resources must be absent.
+      severity: high

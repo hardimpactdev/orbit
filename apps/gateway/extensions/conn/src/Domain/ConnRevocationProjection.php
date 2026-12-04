@@ -7,6 +7,7 @@ namespace Orbit\Extensions\Conn\Domain;
 use App\Domain\Operations\DirectOperationProjection;
 use App\Domain\Operations\DirectOperationResultProjection;
 use App\Domain\Operations\OperationStatus;
+use App\Domain\Shared\ResourceOperationException;
 use App\Models\Operation;
 use App\Support\ValidatedData;
 use Illuminate\Support\Carbon;
@@ -26,8 +27,23 @@ final readonly class ConnRevocationProjection implements DirectOperationProjecti
 
     public function apply(Operation $operation, array $data): Operation
     {
-        return DB::transaction(function () use ($operation, $data): Operation {
+        return $this->project($operation, $data, false);
+    }
+
+    /** @param array<string,mixed> $data */
+    public function applyRust(Operation $operation, array $data): Operation
+    {
+        return $this->project($operation, $data, true);
+    }
+
+    /** @param array<string,mixed> $data */
+    private function project(Operation $operation, array $data, bool $rust): Operation
+    {
+        return DB::transaction(function () use ($operation, $data, $rust): Operation {
             $operation->setRawAttributes(Operation::query()->whereKey($operation->id)->lockForUpdate()->firstOrFail()->getAttributes(), true);
+            if (RustConnOperations::owns($operation) !== $rust) {
+                throw new ResourceOperationException('operation.execution_forbidden', 'The revocation receipt has another writer.', 422);
+            }
             $terminal = $operation->status->terminal();
             $raw = ValidatedData::object($data['result'] ?? []);
             $sessions = $this->receipt($raw['session_receipt'] ?? null);

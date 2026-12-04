@@ -1,0 +1,12 @@
+{
+  "scenario_id": "agent-rekey-fresh-attempt",
+  "qualification": "receipt projection, executor primitives and workflow validation",
+  "source_commit": "cb611d77db95d955d77987b8a05bccfdf621302f",
+  "verified_projection_cases": ["success promotes verifier", "failed check keeps verifier", "cancellation before projection keeps verifier"],
+  "handoff_row_retired_at_terminal": true,
+  "executor_identity_network_tests_passed": 9,
+  "paired_workflow_validated": true,
+  "live_operation_parity": false,
+  "swamp_validation_directories_left": 0,
+  "private_systemd_probe_scopes_left": 0
+}

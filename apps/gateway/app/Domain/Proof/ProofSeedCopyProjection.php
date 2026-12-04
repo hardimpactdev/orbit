@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace App\Domain\Proof;
 
+use App\Domain\Engine\EngineRun;
 use App\Domain\Logs\LogRedactor;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Models\Activity;
 use App\Models\Node;
 use App\Models\Operation;
@@ -22,7 +24,7 @@ use Throwable;
  * as its seed; each failed Node keeps its recorded holder and gets the Activity row `instance.seed_copy_failed`. Then the next copy is
  * admitted only for a seed that moved, or for Nodes that no copy has tried at the same seed (ProofSeeds::admitAfter).
  */
-final readonly class ProofSeedCopyProjection implements DirectOperationProjection
+final readonly class ProofSeedCopyProjection implements DirectOperationProjection, DirectOperationReceiptProjection
 {
     public const string Failed = 'instance.seed_copy_failed';
 
@@ -31,6 +33,24 @@ final readonly class ProofSeedCopyProjection implements DirectOperationProjectio
     public function input(Operation $operation): array
     {
         return ['intent' => app(ProofSeeds::class)->intent($operation)];
+    }
+
+    public function applyReceipt(Operation $operation): void
+    {
+        $engine = ValidatedData::object($operation->state['engine'] ?? null);
+        $outcome = ValidatedData::object($engine['receipt_outcome']);
+        $status = ValidatedData::string($outcome['status']);
+        $this->apply($operation, [
+            ...(new EngineRun($operation->id, [], ValidatedData::integer($engine['started_ms']),
+                ValidatedData::integer($engine['finished_ms'])))->times(),
+            'status' => $status,
+            'error_code' => match (true) {
+                $outcome['timed_out'] === true => 'operation.timed_out',
+                $status === 'failed' => self::Failed,
+                default => null,
+            },
+            'result' => ['targets' => $outcome['targets']],
+        ]);
     }
 
     public function apply(Operation $operation, array $data): Operation

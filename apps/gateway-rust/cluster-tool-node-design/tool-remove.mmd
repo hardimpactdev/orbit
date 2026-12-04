@@ -1,0 +1,79 @@
+sequenceDiagram
+  %% PHP reference: 3c2770a9d8422540e6dfd48c8af2491ee4e4cd96. Transport contract: #4490 / ADR 0275.
+  %% status: approved
+  %% command: tool:remove
+  %% kind: tool.remove
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as Target Node<br/>executor
+  CLI->>GW: tool:remove TOOL
+  %%> Input:
+  %%> - DELETE /api/v1/tools/{tool} and its generated MCP tool share active WireGuard and ToolOwning access. Resolve the saved owning Node and normal keyed replay.
+  Note over GW: Validate Tool authority
+  %%> Requirements:
+  %%> - Validate the Node, manager, package, policy, selected Tool, ownership, protection and constraint under the Tool scope. Conn Server membership keeps its record-only external owner and Release Tool dispatch binds tool.release.
+  alt Relinquish membership
+    Note over GW: Delete membership only
+    %%> Result:
+    %%> - Protected, role-owned or unowned Tools relinquish their membership in a recorded successful Operation with execution=membership_only. No live call.
+    GW-->>CLI: 202 Accepted<br/>Membership-only result
+    %%> Result:
+    %%> - Preserve the normal Operation response and keyed replay after the Tool row is gone.
+  else Owned physical package
+    Note over GW: Qualify before effects
+    %%> Requirements:
+    %%> - Require ordinary Linux APT with an active registered manager, no named repository, a literal single package and compatible package and metadata capabilities. Prequalify a narrow single-package transaction shape. Exclude protected, foreign-owned, dependency-changing or unsupported plans and leave stock selection before membership changes.
+    GW->>EN: Bind intent and hold
+    %%> How:
+    %%> - Persist the admitted package, current receipt generation, Node Tool scope, owner and steps together. Cover Node Tool converge and shared APT writers. A keyed replay emits no new work.
+    GW-->>CLI: 202 Accepted<br/>Operation data
+    %%> Result:
+    %%> - Return the admitted Operation with request metadata and the usual poll surface.
+    EN->>N: Read manager and package<br/>ORDERS · two reads
+    %%> How:
+    %%> - Read APT version and installed coordinate/hold in parallel. Package state uses package.read. Manager version needs a bounded typed read matching the stock manager-version field.
+    N-->>EN: Deliver initial evidence
+    %%> Result:
+    %%> - Accept the exact version, installed presence and hold. Read failures prohibit mutation.
+    EN->>N: Read the removal plan<br/>ORDERS · APT plan read
+    %%> Why:
+    %%> - Check the one-package no-change-neighbor removal plan. The stock plan reads after manager and package state, even to decide refusal.
+    N-->>EN: Deliver plan evidence
+    %%> Result:
+    %%> - Gateway chooses the same result and admits a write only when plan and state justify it. The landed mutation has no expected-prior-state field or lock carried across separate requests.
+    opt Physical change required
+      EN->>N: Remove one package<br/>ORDERS · package.ensure
+      %%> On the Node:
+      %%> - Remove precisely the named package, preserving conffiles and other packages. The action rechecks holds. The Gateway still requires the separate stock dependency-plan observation.
+      N-->>EN: Deliver mutation receipt
+      %%> Result:
+      %%> - Correlate the fixed step and saved ownership. Retain the fence while a published result is unknown.
+      EN->>N: Read final package state<br/>ORDERS · package.read
+      %%> Why:
+      %%> - Independently verify absence after a known removal result, including where stock reads after failed removal.
+      N-->>EN: Deliver final evidence
+      %%> Result:
+      %%> - The ordinary mutation uses five signed orders and five results. A determined no-write decision uses three. Receipts and core read replies are counted separately in the brief.
+    end
+    Note over EN: Project and release hold
+    %%> Result:
+    %%> - Release ownership and delete the membership only for a proven removal outcome. On ambiguous dispatch suspend authority, then resume only after authoritative absence of dispatch. Keep a failed membership and remaining package evidence where the stock projection does.
+    %%> - Preserve the admitted owner for queued start, receipt correlation, expiry, cancellation and reconcile. Leave incomplete outcomes fenced until classified.
+    loop Poll until terminal
+      CLI->>GW: operation:show ID
+      %%> Input:
+      %%> - Follow the authorized Operation read.
+      GW-->>CLI: Status and Tool outcome
+      %%> Result:
+      %%> - Preserve stock response fields, skip/refusal codes and observable membership state.
+    end
+  end
+  Note over EN: Preserve stock settlement
+  %%> Result:
+  %%> - Membership-only relinquish stays on the synchronous PHP path. Physical removal requires a separate stock-equivalent dependency plan before the write and a final installed-state read even after a known failure where stock requests one. Timeout, cancellation and late reports retain the admission generation until reconciled.

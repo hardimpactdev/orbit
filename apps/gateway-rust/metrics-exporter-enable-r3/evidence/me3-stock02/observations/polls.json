@@ -1,0 +1,545 @@
+{
+  "cadence_ms": 250,
+  "reads": [
+    {
+      "method": "GET",
+      "path": "/api/v1/operations/1",
+      "http": 200,
+      "body": {
+        "data": {
+          "id": 1,
+          "kind": "metrics.exporter_enable",
+          "target_type": "metrics",
+          "target_id": 2,
+          "input": {
+            "exporter_node_id": 2,
+            "enabled": true,
+            "exporter_address": "127.0.0.2",
+            "metrics_address": null,
+            "runtime": null,
+            "service": null
+          },
+          "status": "queued",
+          "sequence": 1,
+          "current_step": null,
+          "failed_step": null,
+          "error_code": null,
+          "result": null,
+          "cancel_requested": false,
+          "attempts": 0,
+          "triggered_by": "operator",
+          "caller_node_id": null,
+          "caller_node_name": null,
+          "created_at": "2026-12-02T02:17:16+00:00",
+          "started_at": null,
+          "finished_at": null,
+          "poll_after_seconds": 2,
+          "assistance": null,
+          "error": null,
+          "current_step_started_at": null,
+          "current_step_observed_at": null,
+          "steps": [],
+          "overdue_since": null,
+          "hold_wait_reason": null,
+          "ready_at": null
+        },
+        "meta": {
+          "request_id": "b0c63328-bb34-4b7f-a751-e98826257c49"
+        }
+      },
+      "received_ns": 1951314595810650,
+      "duration_ms": 50.874
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/operations/1",
+      "http": 200,
+      "body": {
+        "data": {
+          "id": 1,
+          "kind": "metrics.exporter_enable",
+          "target_type": "metrics",
+          "target_id": 2,
+          "input": {
+            "exporter_node_id": 2,
+            "enabled": true,
+            "exporter_address": "127.0.0.2",
+            "metrics_address": null,
+            "runtime": null,
+            "service": null
+          },
+          "status": "queued",
+          "sequence": 1,
+          "current_step": null,
+          "failed_step": null,
+          "error_code": null,
+          "result": null,
+          "cancel_requested": false,
+          "attempts": 0,
+          "triggered_by": "operator",
+          "caller_node_id": null,
+          "caller_node_name": null,
+          "created_at": "2026-12-02T02:17:16+00:00",
+          "started_at": null,
+          "finished_at": null,
+          "poll_after_seconds": 2,
+          "assistance": null,
+          "error": null,
+          "current_step_started_at": null,
+          "current_step_observed_at": null,
+          "steps": [],
+          "overdue_since": null,
+          "hold_wait_reason": null,
+          "ready_at": null
+        },
+        "meta": {
+          "request_id": "e6c2baba-ccd4-4872-ac2d-989c0bbd1730"
+        }
+      },
+      "received_ns": 1951314872271717,
+      "duration_ms": 26.18
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/operations/1",
+      "http": 200,
+      "body": {
+        "data": {
+          "id": 1,
+          "kind": "metrics.exporter_enable",
+          "target_type": "metrics",
+          "target_id": 2,
+          "input": {
+            "exporter_node_id": 2,
+            "enabled": true,
+            "exporter_address": "127.0.0.2",
+            "metrics_address": null,
+            "runtime": null,
+            "service": null
+          },
+          "status": "queued",
+          "sequence": 1,
+          "current_step": null,
+          "failed_step": null,
+          "error_code": null,
+          "result": null,
+          "cancel_requested": false,
+          "attempts": 0,
+          "triggered_by": "operator",
+          "caller_node_id": null,
+          "caller_node_name": null,
+          "created_at": "2026-12-02T02:17:16+00:00",
+          "started_at": null,
+          "finished_at": null,
+          "poll_after_seconds": 2,
+          "assistance": null,
+          "error": null,
+          "current_step_started_at": null,
+          "current_step_observed_at": null,
+          "steps": [],
+          "overdue_since": null,
+          "hold_wait_reason": null,
+          "ready_at": null
+        },
+        "meta": {
+          "request_id": "08523a8d-40eb-4eb1-8d67-508feae1e17b"
+        }
+      },
+      "received_ns": 1951315162900411,
+      "duration_ms": 40.301
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/operations/1",
+      "http": 200,
+      "body": {
+        "data": {
+          "id": 1,
+          "kind": "metrics.exporter_enable",
+          "target_type": "metrics",
+          "target_id": 2,
+          "input": {
+            "exporter_node_id": 2,
+            "enabled": true,
+            "exporter_address": "127.0.0.2",
+            "metrics_address": null,
+            "runtime": null,
+            "service": null
+          },
+          "status": "running",
+          "sequence": 2,
+          "current_step": null,
+          "failed_step": null,
+          "error_code": null,
+          "result": null,
+          "cancel_requested": false,
+          "attempts": 0,
+          "triggered_by": "operator",
+          "caller_node_id": null,
+          "caller_node_name": null,
+          "created_at": "2026-12-02T02:17:16+00:00",
+          "started_at": "2026-12-02T02:17:17+00:00",
+          "finished_at": null,
+          "poll_after_seconds": 2,
+          "assistance": null,
+          "error": null,
+          "current_step_started_at": null,
+          "current_step_observed_at": null,
+          "steps": [],
+          "overdue_since": null,
+          "hold_wait_reason": null,
+          "ready_at": null
+        },
+        "meta": {
+          "request_id": "9e644764-9ba1-4830-ad3e-654a742ebd93"
+        }
+      },
+      "received_ns": 1951315480295211,
+      "duration_ms": 66.999
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/operations/1",
+      "http": 200,
+      "body": {
+        "data": {
+          "id": 1,
+          "kind": "metrics.exporter_enable",
+          "target_type": "metrics",
+          "target_id": 2,
+          "input": {
+            "exporter_node_id": 2,
+            "enabled": true,
+            "exporter_address": "127.0.0.2",
+            "metrics_address": null,
+            "runtime": null,
+            "service": null
+          },
+          "status": "running",
+          "sequence": 9,
+          "current_step": null,
+          "failed_step": null,
+          "error_code": null,
+          "result": null,
+          "cancel_requested": false,
+          "attempts": 0,
+          "triggered_by": "operator",
+          "caller_node_id": null,
+          "caller_node_name": null,
+          "created_at": "2026-12-02T02:17:16+00:00",
+          "started_at": "2026-12-02T02:17:17+00:00",
+          "finished_at": null,
+          "poll_after_seconds": 2,
+          "assistance": null,
+          "error": null,
+          "current_step_started_at": null,
+          "current_step_observed_at": null,
+          "steps": [
+            {
+              "name": "Check the endpoints",
+              "job": "exporter",
+              "status": "skipped",
+              "started_at": null,
+              "finished_at": null
+            },
+            {
+              "name": "Publish the config",
+              "job": "exporter",
+              "status": "skipped",
+              "started_at": null,
+              "finished_at": null
+            },
+            {
+              "name": "Allow the Metrics Node",
+              "job": "exporter",
+              "status": "skipped",
+              "started_at": null,
+              "finished_at": null
+            },
+            {
+              "name": "Install the exporters",
+              "job": "exporter",
+              "status": "skipped",
+              "started_at": null,
+              "finished_at": null
+            },
+            {
+              "name": "Prove the exporter state",
+              "job": "exporter",
+              "status": "succeeded",
+              "started_at": null,
+              "finished_at": null
+            }
+          ],
+          "overdue_since": null,
+          "hold_wait_reason": null,
+          "ready_at": null
+        },
+        "meta": {
+          "request_id": "8829250b-494d-4114-ad7d-b1d6a35d1010"
+        }
+      },
+      "received_ns": 1951315781920192,
+      "duration_ms": 48.835
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/operations/1",
+      "http": 200,
+      "body": {
+        "data": {
+          "id": 1,
+          "kind": "metrics.exporter_enable",
+          "target_type": "metrics",
+          "target_id": 2,
+          "input": {
+            "exporter_node_id": 2,
+            "enabled": true,
+            "exporter_address": "127.0.0.2",
+            "metrics_address": null,
+            "runtime": null,
+            "service": null
+          },
+          "status": "running",
+          "sequence": 9,
+          "current_step": null,
+          "failed_step": null,
+          "error_code": null,
+          "result": null,
+          "cancel_requested": false,
+          "attempts": 0,
+          "triggered_by": "operator",
+          "caller_node_id": null,
+          "caller_node_name": null,
+          "created_at": "2026-12-02T02:17:16+00:00",
+          "started_at": "2026-12-02T02:17:17+00:00",
+          "finished_at": null,
+          "poll_after_seconds": 2,
+          "assistance": null,
+          "error": null,
+          "current_step_started_at": null,
+          "current_step_observed_at": null,
+          "steps": [
+            {
+              "name": "Check the endpoints",
+              "job": "exporter",
+              "status": "skipped",
+              "started_at": null,
+              "finished_at": null
+            },
+            {
+              "name": "Publish the config",
+              "job": "exporter",
+              "status": "skipped",
+              "started_at": null,
+              "finished_at": null
+            },
+            {
+              "name": "Allow the Metrics Node",
+              "job": "exporter",
+              "status": "skipped",
+              "started_at": null,
+              "finished_at": null
+            },
+            {
+              "name": "Install the exporters",
+              "job": "exporter",
+              "status": "skipped",
+              "started_at": null,
+              "finished_at": null
+            },
+            {
+              "name": "Prove the exporter state",
+              "job": "exporter",
+              "status": "succeeded",
+              "started_at": null,
+              "finished_at": null
+            }
+          ],
+          "overdue_since": null,
+          "hold_wait_reason": null,
+          "ready_at": null
+        },
+        "meta": {
+          "request_id": "d7474d48-047d-4d4a-826e-f187d109b2f0"
+        }
+      },
+      "received_ns": 1951316083129529,
+      "duration_ms": 50.857
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/operations/1",
+      "http": 200,
+      "body": {
+        "data": {
+          "id": 1,
+          "kind": "metrics.exporter_enable",
+          "target_type": "metrics",
+          "target_id": 2,
+          "input": {
+            "exporter_node_id": 2,
+            "enabled": true,
+            "exporter_address": "127.0.0.2",
+            "metrics_address": null,
+            "runtime": null,
+            "service": null
+          },
+          "status": "running",
+          "sequence": 9,
+          "current_step": null,
+          "failed_step": null,
+          "error_code": null,
+          "result": null,
+          "cancel_requested": false,
+          "attempts": 0,
+          "triggered_by": "operator",
+          "caller_node_id": null,
+          "caller_node_name": null,
+          "created_at": "2026-12-02T02:17:16+00:00",
+          "started_at": "2026-12-02T02:17:17+00:00",
+          "finished_at": null,
+          "poll_after_seconds": 2,
+          "assistance": null,
+          "error": null,
+          "current_step_started_at": null,
+          "current_step_observed_at": null,
+          "steps": [
+            {
+              "name": "Check the endpoints",
+              "job": "exporter",
+              "status": "skipped",
+              "started_at": null,
+              "finished_at": null
+            },
+            {
+              "name": "Publish the config",
+              "job": "exporter",
+              "status": "skipped",
+              "started_at": null,
+              "finished_at": null
+            },
+            {
+              "name": "Allow the Metrics Node",
+              "job": "exporter",
+              "status": "skipped",
+              "started_at": null,
+              "finished_at": null
+            },
+            {
+              "name": "Install the exporters",
+              "job": "exporter",
+              "status": "skipped",
+              "started_at": null,
+              "finished_at": null
+            },
+            {
+              "name": "Prove the exporter state",
+              "job": "exporter",
+              "status": "succeeded",
+              "started_at": null,
+              "finished_at": null
+            }
+          ],
+          "overdue_since": null,
+          "hold_wait_reason": null,
+          "ready_at": null
+        },
+        "meta": {
+          "request_id": "d8ba3fd3-39da-4d06-88b0-5d551cad1d49"
+        }
+      },
+      "received_ns": 1951316359654044,
+      "duration_ms": 26.146
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/operations/1",
+      "http": 200,
+      "body": {
+        "data": {
+          "id": 1,
+          "kind": "metrics.exporter_enable",
+          "target_type": "metrics",
+          "target_id": 2,
+          "input": {
+            "exporter_node_id": 2,
+            "enabled": true,
+            "exporter_address": "127.0.0.2",
+            "metrics_address": null,
+            "runtime": null,
+            "service": null
+          },
+          "status": "succeeded",
+          "sequence": 11,
+          "current_step": null,
+          "failed_step": null,
+          "error_code": null,
+          "result": {
+            "node_id": 2,
+            "status": "enabled",
+            "preference_only": true
+          },
+          "cancel_requested": false,
+          "attempts": 0,
+          "triggered_by": "operator",
+          "caller_node_id": null,
+          "caller_node_name": null,
+          "created_at": "2026-12-02T02:17:16+00:00",
+          "started_at": "2026-12-02T02:17:17+00:00",
+          "finished_at": "2026-12-02T02:17:17+00:00",
+          "poll_after_seconds": null,
+          "assistance": null,
+          "error": null,
+          "current_step_started_at": null,
+          "current_step_observed_at": null,
+          "steps": [
+            {
+              "name": "Check the endpoints",
+              "job": "exporter",
+              "status": "skipped",
+              "started_at": null,
+              "finished_at": null
+            },
+            {
+              "name": "Publish the config",
+              "job": "exporter",
+              "status": "skipped",
+              "started_at": null,
+              "finished_at": null
+            },
+            {
+              "name": "Allow the Metrics Node",
+              "job": "exporter",
+              "status": "skipped",
+              "started_at": null,
+              "finished_at": null
+            },
+            {
+              "name": "Install the exporters",
+              "job": "exporter",
+              "status": "skipped",
+              "started_at": null,
+              "finished_at": null
+            },
+            {
+              "name": "Prove the exporter state",
+              "job": "exporter",
+              "status": "succeeded",
+              "started_at": "2026-12-02T02:17:17.816Z",
+              "finished_at": "2026-12-02T02:17:17.822Z"
+            }
+          ],
+          "overdue_since": null,
+          "hold_wait_reason": null,
+          "ready_at": null
+        },
+        "meta": {
+          "request_id": "c0e73793-003d-439c-9d9d-8009cc0baac1"
+        }
+      },
+      "received_ns": 1951316642122303,
+      "duration_ms": 32.078
+    }
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "case_id": "metrics-role-rust-worker-socket",
+  "run_id": "5c09dfdd-1ad4-402c-b336-cb6b9a686fd4",
+  "workflow": "metrics-role-paired",
+  "mode": "rust",
+  "verified_at": "2026-12-02T23:49:35Z",
+  "verdict": "failed",
+  "php_vs_rust_parity": false,
+  "observed": {
+    "pinned_images_pulled": true,
+    "nats_tcp_ready": true,
+    "worker_socket_created": false,
+    "metrics_enable_reached": false,
+    "metrics_disable_reached": false
+  },
+  "socket_review": {
+    "fixture_parent_mode": "0711",
+    "worker_requires_private_parent": true,
+    "corrected_fixture_parent_mode": "0700",
+    "corrected_parent_verified_in_this_run": false
+  },
+  "cleanup": {
+    "product_fixtures_left": 0,
+    "outer_fixtures_left": 0,
+    "matching_cgroups_left": 0
+  }
+}

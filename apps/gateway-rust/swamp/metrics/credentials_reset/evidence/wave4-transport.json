@@ -1,0 +1,34 @@
+{
+  "scenario": "metrics-credentials-reset-transport",
+  "run_id": "5343c2f7-28e0-4b2f-a8b8-c1405b045dac",
+  "completed_at": "2026-12-02T17:36:36.067Z",
+  "wall_ms": 1012,
+  "runner": "nested-gateway Swamp as orbit",
+  "fixture": "metrics-transport-C2T9fhYc",
+  "test_binary_sha256": "cdb0f0ced726c02c396889b7f664a95d6655b6ba3cfcddbf4d5df3c5d35dc8b9",
+  "expected": {
+    "transport_tests_passed": 2,
+    "leftovers": 0
+  },
+  "assertions": {
+    "transport": {
+      "exercise": "succeeded",
+      "verify-http-contract": "succeeded"
+    },
+    "cleanup": {
+      "remove-artifact": "succeeded",
+      "no-leg-state": "succeeded"
+    }
+  },
+  "observations": [
+    "Source-bound loopback connection",
+    "401 before one old-password-guarded PUT",
+    "Confirmed pending admin after lost PUT response",
+    "Redirect left unconfirmed with zero writes"
+  ],
+  "cleanup": {
+    "test_processes": 0,
+    "fixture_tree_present": false
+  },
+  "php_vs_rust_parity": false
+}

@@ -21,6 +21,7 @@ use App\Infrastructure\Executor\ExecutorReply;
 use App\Infrastructure\Executor\ExecutorResultQueue;
 use App\Infrastructure\Executor\ExecutorResults;
 use App\Infrastructure\Executor\ExecutorResultWait;
+use App\Infrastructure\Executor\ExecutorWaitResult;
 use App\Infrastructure\Executor\ExecutorWaitStatus;
 use App\Models\Instance;
 use App\Models\Node;
@@ -29,6 +30,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Route as RoutingRoute;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Testing\Fakes\EventFake;
 use Psr\Log\NullLogger;
@@ -416,6 +418,7 @@ it('keeps generic start and direct Operation paths closed for both executor proo
 
     expect($naming)->toBe([
         'app/Domain/Executor/ExecutorProofOperation.php',
+        'app/Domain/Executor/RustExecutorProof.php',
         'app/Domain/Operations/OperationKinds.php',
         'app/Http/Controllers/Api/NodeExecutorProofController.php',
         'app/Infrastructure/Executor/ExecutorResults.php',
@@ -509,3 +512,37 @@ it('refuses a power proof of another Node or an action outside power before reco
         ->toThrow(InvalidArgumentException::class);
     expect(Operation::query()->where('kind', OperationKinds::ExecutorPowerProof)->count())->toBe(0);
 });
+
+it('binds only the managed fixture to the private executor transitions', function (bool $power): void {
+    $target = $power ? (new Instance)->forceFill(['id' => 42, 'node_id' => $this->node->id]) : null;
+    $http = Http::class;
+    $http::preventStrayRequests();
+    $http::fake([
+        '127.0.0.1/engine/executor-proof/start' => function ($request) use ($http, $power, $target) {
+            $operation = Operation::query()->findOrFail($request['operation']);
+            expect($operation->request_id)->toBe($request['request_id'])
+                ->and($operation->state['executor_proof_owner'])->toBe('rust')
+                ->and($operation->state['executor_proof_socket'])->toBe('/fixture/executor.sock')
+                ->and($operation->state['executor_power_fixture'] ?? null)->toBe($power ? [
+                    'scope' => 'fixture-sleep-one-order', 'node_id' => $this->node->id, 'instance_id' => $target->id,
+                ] : null);
+            $operation->update(['status' => OperationStatus::Running]);
+
+            return $http::response(status: 204);
+        },
+        '127.0.0.1/engine/executor-proof/finish' => function ($request) use ($http) {
+            expect($request['wait']['status'])->toBe('timeout');
+            Operation::query()->findOrFail($request['operation'])->update(['status' => OperationStatus::Failed, 'error_code' => 'executor.proof_timeout']);
+
+            return $http::response(['status' => 'timeout', 'line_json' => null]);
+        },
+    ]);
+
+    $operation = $this->proof->run($this->node, function (Closure $start): Operation {
+        return $start();
+    }, $target, $power ? 'sleep' : 'proof.noop', '/fixture/executor.sock');
+    $this->proof->finish($operation, new ExecutorWaitResult(ExecutorWaitStatus::Timeout, null, 1.0, null));
+    expect($operation->status)->toBe(OperationStatus::Failed)->and($operation->error_code)->toBe('executor.proof_timeout');
+    $http::assertSentCount(2);
+    Event::assertNotDispatched(ExecutorOrderBroadcast::class);
+})->with([false, true]);

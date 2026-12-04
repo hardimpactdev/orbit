@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+[[ $# == 3 && ( $1 == env_import || $1 == run_steps || $1 == sync_environment || $1 == php_index ) && $3 =~ ^p1-[a-f0-9]{16}$ ]]
+phase=$2 fixture=$3
+base=/home/orbit/mig-env-$fixture
+unit=mig-env-$fixture.service
+[[ $(realpath -- "$0") == "$base/driver" && $(id -un) == orbit ]]
+cd "$base"
+[[ $1 == "$(head -n1 case)" ]]
+inside() {
+    local pid
+    pid=$(sudo -n systemctl show -p MainPID --value "$unit")
+    [[ $pid =~ ^[1-9][0-9]*$ ]]
+    sudo -n nsenter -t "$pid" --mount --net -- runuser -u orbit -- "$base/runtime" "$base" "$@"
+}
+stop() {
+    if [[ $(sudo -n systemctl show -p LoadState --value "$unit") != not-found ]]; then
+        sudo -n systemctl stop "$unit"
+        sudo -n systemctl reset-failed "$unit" 2>/dev/null || :
+    fi
+    [[ $(sudo -n systemctl show -p MainPID --value "$unit") == 0 ]]
+    [[ ! -d /sys/fs/cgroup/system.slice/$unit ]]
+}
+case $phase in
+    setup)
+        limit=12min
+        if [[ $1 == php_index ]]; then limit=18min; fi
+        sudo -n systemd-run --quiet --unit="$unit" --property="RuntimeMaxSec=$limit" \
+            --property=TimeoutStopSec=10s --property=StandardOutput=null --property=StandardError=null \
+            unshare --mount --net -- "$base/runtime" "$base" hold
+        for ((i=0;i<140;i++)); do
+            [[ ! -f ready ]] || exit 0
+            sudo -n systemctl is-active --quiet "$unit" || exit 1
+            sleep 1
+        done
+        exit 1
+        ;;
+    act) inside "$phase" >"$phase.out" 2>"$phase.err" ;;
+    observe)
+        inside "$phase" >"$phase.out" 2>"$phase.err"
+        python3 -c 'import json,sys; checks=json.load(sys.stdin)["checks"]; assert checks and all(v is True for v in checks.values())' <observe.out
+        ;;
+    cleanup) stop; touch cleaned ;;
+    diagnostic|evidence)
+        python3 - "$phase" <<'PY'
+import json
+import re
+import sqlite3
+import sys
+from pathlib import Path
+
+def read(name):
+    try:
+        return Path(name).read_text()
+    except (FileNotFoundError, PermissionError):
+        return ""
+
+decoder = json.JSONDecoder()
+runs = []
+raw = read("run.json")
+for match in re.finditer(r"(?m)^\{", raw):
+    try:
+        run, _ = decoder.raw_decode(raw, match.start())
+    except ValueError:
+        continue
+    if re.fullmatch(r"[a-f0-9-]{36}", str(run.get("id"))) and "jobs" in run:
+        runs.append(run)
+
+def facts(run):
+    return {job["name"]: {step["name"]: step["status"] for step in job["steps"]} for job in run["jobs"]}
+
+def index_failure_terms():
+    if not read("case").startswith("php_index\n"):
+        return []
+    qualification = re.findall(r'php_index\.rust_qualification \{"phase":"([a-z_]+)"', read("act.err"))
+    if qualification:
+        return [f"qualification:{phase}" for phase in qualification
+                if phase in ("scope", "worker_or_capabilities", "root_certificate", "private_connection",
+                             "private_response", "input", "target", "manifest", "effects", "node_store", "node_root_ca",
+                             "seed_files", "instruction_folder", "instruction_links", "guest_trust", "guest_nss",
+                             "seed_units", "snapshots", "budget",
+                             "admission_changed")]
+    try:
+        detail = json.loads(read("terminal.json")).get("data", {}).get("error") or {}
+    except (ValueError, AttributeError):
+        return []
+    return re.findall(
+        r"(?i)\b(?:ansible-input|schema|argument|compiled|extension|assets?|worker|permission|unavailable|"
+        r"missing|method|resource|requirements|timeout|registry|cached?|import|sandbox|deno|notification|"
+        r"not found|unexpected|invalid|network|offline|no stderr|no matching|stage|writeInput)\b",
+        str(detail),
+    )
+
+if sys.argv[1] == "diagnostic":
+    operations = []
+    if Path("gateway.sqlite").is_file():
+        with sqlite3.connect("file:gateway.sqlite?mode=ro", uri=True) as db:
+            if db.execute("select 1 from sqlite_master where name='operations'").fetchone():
+                operations = db.execute(
+                    "select id, status, error_code, failed_step, json_extract(state, ?) from operations",
+                    ("$.swamp_run_id",),
+                ).fetchall()
+    diagnostic = {
+        "index_failure_terms": index_failure_terms(),
+        "runs": [{"run_id": run["id"], "status": run["status"], "steps": facts(run)} for run in runs],
+        "operations": operations,
+        "fixture_stage": read("stage").strip(),
+        "error_codes": sorted(set(re.findall(r'"error_code":"([a-z0-9_.]+)"', read("act.err") + read("php.log")))),
+        "diagnostics": {
+            name: sorted(set(re.findall(
+                r"permission denied|not found|operation not permitted|connection refused|unauthorized|"
+                r"unknown option|missing privilege separation directory|SQLSTATE\[[A-Z0-9]+\]|"
+                r"no such file or directory|invalid token|not ready|address already in use|"
+                r"cannot [a-z]+|traceback|typeerror|valueerror|keyerror|jsondecodeerror|runtimeexception|"
+                r"failed to (?:connect|enroll|register)|unrecognized|enrollment failed|authentication failed|"
+                r"worker_capability_missing|engine\.[a-z_]+|authorization violation|no responders|"
+                r"getent failed|unsupported algorithm|handshake|bad file descriptor|no authentication methods|"
+                r"AgentDelivery.php:[0-9]+|CloneStage.php:[0-9]+|InstanceContainer.php:[0-9]+|agent delivery manifest|clone stage file|"
+                r"requirements\.(?:txt|yml)|extensionFile|ModuleNotFound|not registered|unknown behavior|missing behavior|"
+                r"[Nn]ot[Cc]apable|Module not found|module resolution|JSR package|could not resolve|denied env access|"
+                r"Index fixture failed at line [0-9]+|idmap|insufficient (?:disk|storage)|storage pool|no available|volatile\.[a-z_]+|"
+                r"Index query did not resolve the (?:live|seed) fixture symbol|"
+                r"Index seed (?:agent can read|is missing) (?:its pending fingerprint|the cached fingerprint|the built symbol record)|"
+                r"cannot assign requested address|ssh key|host key|eacces|econnreset|disconnect",
+                read(name), re.IGNORECASE)))
+            for name in ("services.err", "migrate.log", "sshd.log", "vault.log", "serve.log",
+                         "worker.log", "token.err", "queue.log", "act.err", "observe.err", "run.err", "ready.err", "engine.log", "executor.log", "nats.log", "holder.err", "consumer.log", "terminal.json", "accepted.json")
+        },
+        "readiness_http_status": read("ready.status").strip(),
+        "http_status": read("accepted.status").strip(),
+        "fixture_checks_failed": sorted(set(re.findall(
+            r"(?m)^fixture-check: ([a-z0-9_]+)$", read("observe.err") + read("act.err")
+        ))),
+        "cleanup_verified": Path("cleaned").is_file(),
+    }
+    print(json.dumps(diagnostic), file=sys.stderr)
+else:
+    run = runs[-1]
+    assert run["status"] == "succeeded"
+    case, owner, _ = read("case").splitlines()
+    job = "empty-setup" if case == "run_steps" else "stock"
+    for job, checks in {job: ["check-setup", "check-act", "check-observe"], "cleanup": ["check-cleanup"]}.items():
+        assert all(facts(run)[job][step] == "succeeded" for step in checks)
+    assert Path("cleaned").is_file()
+    observed = json.loads(read("observe.out"))
+    assert all(value is True for value in observed["checks"].values())
+    print(json.dumps({
+        "scenario_id": {
+            "env_import": "host-env-import-adopts-owned-file",
+            "run_steps": "empty-project-setup",
+            "sync_environment": "development-host-sync-publishes-exact-env",
+            "php_index": "php-index-retakes-same-commit-seed",
+        }[case],
+        "run_id": run["id"],
+        "php_build": read("source-revision").strip(),
+        "owner": owner,
+        **({"php_vs_rust_parity": False} if case in ("sync_environment", "php_index") else {}),
+        **({"rust_source": read("rust-source").strip(),
+            "rust_binary_sha256": read("rust-binary-sha256").strip()} if owner == "rust" else {}),
+        **({"executor_sha256": read("executor-sha256").strip()} if case in ("env_import", "sync_environment", "php_index") and owner == "rust" else {}),
+        "status": run["status"],
+        "steps": facts(run),
+        **observed,
+    }))
+PY
+        ;;
+    *) exit 2 ;;
+esac

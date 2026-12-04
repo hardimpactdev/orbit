@@ -1,0 +1,97 @@
+#!/bin/bash
+set -euo pipefail
+D=$1 T=$1/target
+. "$D/env.sh"
+echo $$ > "$T/pid"
+until test -e "$T/go"; do sleep .05; done
+ip link set lo up
+ip addr add 10.233.0.2/30 dev vt
+ip link set vt up
+mkdir "$T/fs"
+mount -t tmpfs -o mode=0700 caddy-target "$T/fs"
+mkdir "$T/fs"/{upper,work,root}
+M="$T/fs/root"
+mount -t overlay caddy-target -o "lowerdir=/,upperdir=$T/fs/upper,workdir=$T/fs/work" "$M"
+mount --rbind /dev "$M/dev"
+mount -t tmpfs -o mode=1777 caddy-shm "$M/dev/shm"
+for dir in run tmp etc/orbit etc/caddy var/lib/orbit var/lib/caddy home/orbit etc/ssl/certs usr/local/share/ca-certificates; do
+    mount -t tmpfs -o mode=0755 caddy-target "$M/$dir"
+done
+leaf="$M/etc/caddy/orbit-certificates/route-1"
+mkdir -p "$leaf/versions/0000000000000001" "$M/run/sshd" "$M/srv/caddy-a" "$M/srv/caddy-b"
+ln -s versions/0000000000000001 "$leaf/current"
+openssl req -new -nodes -newkey rsa:2048 -subj /CN=site.caddy.test -keyout "$leaf/current/key.pem" -out "$T/leaf.csr" 2>/dev/null
+# Sign with the Gateway fixture key outside the target root.
+openssl x509 -req -in "$T/leaf.csr" -CA "$D/ca/root.pem" -CAkey "$D/ca/root.key" -set_serial 1 -days 3 -extfile <(echo subjectAltName=DNS:site.caddy.test) -out "$leaf/current/cert.pem"
+chgrp caddy "$leaf/current/key.pem"; chmod 0640 "$leaf/current/key.pem"
+chown orbit:orbit "$M/home/orbit"; chown caddy:caddy "$M/var/lib/caddy"
+printf 'Caddy Converge backend A\n' >"$M/srv/caddy-a/index.html"
+printf 'Caddy Converge backend B\n' >"$M/srv/caddy-b/index.html"
+printf '# Seeded by fixture before reference render\n:8443 {\n    respond "boot"\n}\n' >"$M/etc/caddy/Caddyfile"
+chown root:caddy "$M/etc/caddy/Caddyfile"; chmod 0640 "$M/etc/caddy/Caddyfile"
+install -m600 "$D/keys/host" "$M/run/proof-host"
+install -m644 "$D/identity/ssh-identity.pub" "$M/run/proof-authorized"
+cat >"$M/run/sshd-proof.conf" <<'CONF'
+Port 22
+ListenAddress 10.233.0.2
+HostKey /run/proof-host
+AuthorizedKeysFile /run/proof-authorized
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+UsePAM yes
+AllowUsers orbit
+PidFile /run/sshd-proof.pid
+LogLevel VERBOSE
+CONF
+if [[ $OWNER == rust ]]; then
+    mkdir -p "$M/etc/orbit/executor" "$M/var/lib/orbit/executor"
+    install -m755 "$SPIKE_AGENT_BIN" "$M/usr/local/bin/orbit-agent"
+    install -m644 "$D/keys/gateway.pub" "$M/etc/orbit/executor/gateway.pub"
+    printf 'host\nroute\n' >"$M/etc/orbit/executor/enabled"
+    echo 2 >"$M/etc/orbit/executor/node"
+    echo 16 >"$M/etc/orbit/executor/restore-threads"
+    echo '{"url":"nats://10.233.0.1:14222"}' >"$M/etc/orbit/executor/nats.json"
+fi
+cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
+[[ $cg == "/sys/fs/cgroup/system.slice/orbit-$(basename "$D").scope" ]]
+mkdir "$cg/node" "$M/etc/orbit/units"
+cat >"$M/etc/orbit/units/proof.target" <<'UNIT'
+[Unit]
+Description=Caddy proof target manager
+DefaultDependencies=no
+UNIT
+cat >"$M/etc/orbit/units/caddy.service" <<'UNIT'
+[Unit]
+Description=Caddy on the proof fixture
+DefaultDependencies=no
+[Service]
+User=caddy
+Group=caddy
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+StandardOutput=append:/run/caddy-service.log
+StandardError=inherit
+ExecStart=/usr/bin/caddy run --config /etc/caddy/Caddyfile
+ExecReload=/usr/bin/caddy reload --config /etc/caddy/Caddyfile --force
+UNIT
+(
+    echo "$BASHPID" >"$cg/node/cgroup.procs"
+    exec unshare --mount --pid --fork --cgroup --kill-child -- bash -ec '
+        mount --make-rprivate /
+        mount -t proc proc "$1/proc"
+        mount -t sysfs -o ro sysfs "$1/sys"
+        mount -t cgroup2 cgroup2 "$1/sys/fs/cgroup"
+        export container=other SYSTEMD_UNIT_PATH=/etc/orbit/units SYSTEMD_GENERATOR_PATH=/dev/null SYSTEMD_LOG_TARGET=console
+        exec chroot "$1" /lib/systemd/systemd --system --unit=proof.target --show-status=no' _ "$M"
+) >"$T/manager.log" 2>&1 &
+launcher=$!
+for _ in {1..100}; do test -S "$M/run/systemd/private" && break; sleep .1; done
+pgrep -P "$launcher" -x systemd > "$T/manager.pid"
+enter=(nsenter --target "$(cat "$T/manager.pid")" --mount --pid --cgroup --root -- /bin/sh -c 'cd /; exec "$@"' _)
+"${enter[@]}" systemctl start caddy.service
+"${enter[@]}" /usr/sbin/sshd -f /run/sshd-proof.conf -D -e >>"$T/sshd.log" 2>&1 &
+"${enter[@]}" /usr/bin/python3 -m http.server 18081 --bind 127.0.0.1 --directory /srv/caddy-a >>"$T/backend-a.log" 2>&1 &
+"${enter[@]}" /usr/bin/python3 -m http.server 18082 --bind 127.0.0.1 --directory /srv/caddy-b >>"$T/backend-b.log" 2>&1 &
+if [[ $OWNER == rust ]]; then
+    "${enter[@]}" /usr/local/bin/orbit-agent execute serve >"$T/executor.log" 2>&1 &
+fi
+touch "$T/ready"; wait

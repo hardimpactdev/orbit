@@ -1,0 +1,64 @@
+# Sourced by the managed-service proof after the disposable services are ready.
+firewall="/api/v1/nodes/$target/firewall-rules"
+rule='{"port":"49285","protocol":"tcp","source":"10.45.0.1/32"}'
+subscriber="$root/apps/gateway-rust/swamp/broadcast-parity/subscriber.php"
+capture="$proof/recovery"
+install -d -o orbit -g orbit -m 0700 "$capture"
+cache_config firewall
+systemctl restart "$web"
+wait_web
+
+setpriv --reuid=orbit --regid=orbit --init-groups env HOME=/home/orbit "$php" "$subscriber" "$capture" "http://$address:18080" "$address" "$address" /home/orbit/.orbit/ca/root.pem \
+    >"$capture/subscriber.log" 2>&1 &
+subscriber_pid=$!
+for ((attempt=0; attempt<100; attempt++)); do
+    if [[ -f $capture/subscribed-private-orbit ]]; then break; fi
+    kill -0 "$subscriber_pid"
+    sleep 0.1
+done
+test -e "$capture/subscribed-private-orbit"
+test -e "$capture/unauthorized-denied"
+
+started=$(date --iso-8601=seconds)
+systemctl kill --kill-whom=all --signal=STOP orbit-websocket.service
+reverb_paused=1
+expect_status 202 "$firewall/allow" -H 'Content-Type: application/json' --data "$rule"
+operation=$(field data id)
+for ((attempt=0; attempt<100; attempt++)); do
+    if journalctl -u "$worker" --since "$started" -o cat --no-pager | grep -F 'Rust Reverb send failed' >/dev/null; then break; fi
+    sleep 0.2
+done
+journalctl -u "$worker" --since "$started" -o cat --no-pager | grep -F 'Rust Reverb send failed' >/dev/null
+systemctl kill --kill-whom=all --signal=CONT orbit-websocket.service
+reverb_paused=0
+wait_operation "$operation"
+expect_status 200 "/api/v1/operations/$operation"
+test "$(field data status)" = succeeded
+
+systemctl kill --kill-whom=main --signal=STOP "$worker"
+rust_worker_paused=1
+expect_status 202 "$firewall/remove" -H 'Content-Type: application/json' --data "$rule"
+rollback=$(field data id)
+systemctl kill --kill-whom=main --signal=KILL "$worker"
+rust_worker_paused=0
+systemctl start "$worker"
+wait_operation "$rollback"
+for ((attempt=0; attempt<100; attempt++)); do
+    if grep -F '"event":"operation.created"' "$capture/frames.jsonl" 2>/dev/null | grep -F "\\\"id\\\":$rollback," >/dev/null; then break; fi
+    sleep 0.2
+done
+python3 - "$capture/frames.jsonl" "$rollback" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+events = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines()]
+created = [
+    row for row in events
+    if row["event"] == "operation.created"
+    and row["channel"] == "private-orbit"
+    and json.loads(row["data"])["id"] == int(sys.argv[2])
+]
+assert len(created) == 1, len(created)
+PY
+echo 'broadcast-outage=succeeded committed-restart-notice=once unauthorized=denied'

@@ -1,0 +1,9 @@
+#!/bin/bash
+exec sudo -n incus exec nested-gateway -- runuser -u orbit -- sh -ec '
+    cd /home/orbit/ar2-fb8506af-native/repo
+    export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+    export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
+    export TMPDIR=/home/orbit/ar2-fb8506af-native/tmp
+    export XDG_CACHE_HOME=/home/orbit/ar2-fb8506af-native/xdg
+    exec swamp "$@"
+' sh "$@"

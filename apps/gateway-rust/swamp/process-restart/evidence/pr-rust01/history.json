@@ -1,0 +1,645 @@
+{
+  "id": "d935b63b-73e3-4cef-9c4a-6eb908da8c8e",
+  "workflowId": "62ef7c91-d79e-49ce-bbf3-75a23ea58d91",
+  "workflowName": "process-restart",
+  "inputs": {
+    "fixture": "pr-rust01",
+    "owner": "rust",
+    "release": "rust-fc0acb75c6b8-ac3cb949ee51-8033fb0bcb3b"
+  },
+  "status": "succeeded",
+  "jobs": [
+    {
+      "name": "setup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "launch",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T00:48:53.491Z",
+          "completedAt": "2026-12-02T00:49:02.595Z",
+          "duration": 9104,
+          "dataArtifacts": [
+            {
+              "dataId": "2004ce69-7461-426c-8672-3362734929ec",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "pr-launch-pr-rust01",
+                "source": "step-output",
+                "workflow": "process-restart",
+                "workflowId": "62ef7c91-d79e-49ce-bbf3-75a23ea58d91",
+                "workflowRunId": "d935b63b-73e3-4cef-9c4a-6eb908da8c8e",
+                "job": "setup",
+                "step": "launch",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              },
+              "attributes": {
+                "exitCode": 0,
+                "executedAt": "2026-12-02T00:49:02.283Z",
+                "command": "/home/orbit/pr-r2-1b44/proof/run-step \"$N\" \"$O\" \"$R\" setup",
+                "durationMs": 8662,
+                "stdout": "commit=fc0acb75c6b833261df2324a3bb8eb6e240a01a9\ngateway_tree=36cd69af7b7175daa47ecda1bc6073756d2665a5\nsdk_tree=91eb4cf5199ceab2c16861020f374b44fdc13827\n6e50dcee33e0f30aded16f72dd68114e60396b2479eb3cf0073384442b57d46e  ../source.sha256\nbcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d  apps/gateway/public/index.php\n6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-agent\n33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/nats-server\n7465aa43b148402c3b5f6799b144bb7d7f41c3028736e7b7470f16dcae5a4e07  /home/orbit/pr-r2-1b44/proof/restart-r2.mmd\n34f11ff5cd8538878efaf59c6cd8bebf801c35fab30e73b00d8b2dfb3c329201  /home/orbit/pr-r2-1b44/repo/workflows/workflow-process-restart.yaml\nexecutor_artifact={\"binary_source_commit\":\"78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9\",\"sha256\":\"6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca\"}\nready pr-rust01{\"actions\":[\"account.ensure\",\"account.read\",\"ca.trust.ensure\",\"config.apply\",\"conn.pairing.issue\",\"conn.project.ensure\",\"conn.session.issue\",\"dotenv.ensure\",\"file.ensure\",\"file.line.ensure\",\"file.read\",\"hostname.ensure\",\"http.probe\",\"json.ensure\",\"posix.acl.ensure\",\"systemd.unit.ensure\",\"systemd.unit.read\",\"systemd.unit.restart\",\"systemd.unit.signal\"],\"features\":[\"posix.acl.tree\",\"posix.acl.tree_options\",\"posix.acl.tree_hard_links\",\"systemd.unit.strict\",\"systemd.unit.strict_parity\",\"systemd.unit.restart_parity\",\"systemd.unit.read_replay\",\"file.read_content\",\"http.probe.at\",\"http.probe.request\",\"http.probe.prefix\",\"http.probe.body\",\"file.read_at\",\"systemd.unit.read_at\",\"systemd.unit.restart_at\",\"systemd.unit.restart_reset_failed\",\"systemd.unit.signal_at\",\"systemd.unit.ensure_at\",\"file.read_filesystem\",\"file.read_sealed\",\"hostname.ensure_at\",\"systemd.unit.restart_at_nested\"]}\n{\"php_consumer_count\": 1, \"executor_connection_count\": 1, \"executor_ip\": \"10.231.0.2\", \"executor_name\": null}\nphp_front_controller=/home/orbit/pr-r2-1b44/rust-fc0acb75c6b8-ac3cb949ee51-8033fb0bcb3b/php/apps/gateway/public/index.php\nnats 33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  /proc/114/exe\nfpm 2a36e347a080a2bd774ae499ac744e86111899b611c24aaf9e54d6c6b1addab0  /proc/136/exe\nconsumer bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee  /proc/130/exe\nqueue bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee  /proc/131/exe\ntap 01676ba5af0e25c0040711b827dfc0707ad00b2499658b4c007a3fcafcfdbbda  /proc/132/exe\nserver_sha256=ac3cb949ee5157222a42dff55af991dde7b1e93676a3f3ee3e1d16c99ccd39e6 pid=122\nworker_sha256=ac3cb949ee5157222a42dff55af991dde7b1e93676a3f3ee3e1d16c99ccd39e6 pid=123\n6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /proc/14/exe\n6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /usr/local/bin/orbit-agent",
+                "stderr": "Created symlink '/etc/systemd/system/multi-user.target.wants/orbit-process-1-chart-worker.service' → '/etc/systemd/system/orbit-process-1-chart-worker.service'.\nsh: 0: getcwd() failed: No such file or directory"
+              }
+            },
+            {
+              "dataId": "51bd23e1-e147-44a8-b5af-1d440eaa79d6",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "pr-launch-pr-rust01",
+                "source": "step-output",
+                "workflow": "process-restart",
+                "workflowId": "62ef7c91-d79e-49ce-bbf3-75a23ea58d91",
+                "workflowRunId": "d935b63b-73e3-4cef-9c4a-6eb908da8c8e",
+                "job": "setup",
+                "step": "launch",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "ce9617b4-d6f8-43ae-80a2-2eba087c18ff",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "pr-launch-pr-rust01"
+              }
+            },
+            {
+              "dataId": "2a4c0896-8b02-4612-8bf3-9f51190b6e0c",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "pr-launch-pr-rust01"
+              }
+            }
+          ],
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-02T00:49:02.283Z",
+            "command": "/home/orbit/pr-r2-1b44/proof/run-step \"$N\" \"$O\" \"$R\" setup",
+            "durationMs": 8662,
+            "stdout": "commit=fc0acb75c6b833261df2324a3bb8eb6e240a01a9\ngateway_tree=36cd69af7b7175daa47ecda1bc6073756d2665a5\nsdk_tree=91eb4cf5199ceab2c16861020f374b44fdc13827\n6e50dcee33e0f30aded16f72dd68114e60396b2479eb3cf0073384442b57d46e  ../source.sha256\nbcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d  apps/gateway/public/index.php\n6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-agent\n33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/nats-server\n7465aa43b148402c3b5f6799b144bb7d7f41c3028736e7b7470f16dcae5a4e07  /home/orbit/pr-r2-1b44/proof/restart-r2.mmd\n34f11ff5cd8538878efaf59c6cd8bebf801c35fab30e73b00d8b2dfb3c329201  /home/orbit/pr-r2-1b44/repo/workflows/workflow-process-restart.yaml\nexecutor_artifact={\"binary_source_commit\":\"78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9\",\"sha256\":\"6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca\"}\nready pr-rust01{\"actions\":[\"account.ensure\",\"account.read\",\"ca.trust.ensure\",\"config.apply\",\"conn.pairing.issue\",\"conn.project.ensure\",\"conn.session.issue\",\"dotenv.ensure\",\"file.ensure\",\"file.line.ensure\",\"file.read\",\"hostname.ensure\",\"http.probe\",\"json.ensure\",\"posix.acl.ensure\",\"systemd.unit.ensure\",\"systemd.unit.read\",\"systemd.unit.restart\",\"systemd.unit.signal\"],\"features\":[\"posix.acl.tree\",\"posix.acl.tree_options\",\"posix.acl.tree_hard_links\",\"systemd.unit.strict\",\"systemd.unit.strict_parity\",\"systemd.unit.restart_parity\",\"systemd.unit.read_replay\",\"file.read_content\",\"http.probe.at\",\"http.probe.request\",\"http.probe.prefix\",\"http.probe.body\",\"file.read_at\",\"systemd.unit.read_at\",\"systemd.unit.restart_at\",\"systemd.unit.restart_reset_failed\",\"systemd.unit.signal_at\",\"systemd.unit.ensure_at\",\"file.read_filesystem\",\"file.read_sealed\",\"hostname.ensure_at\",\"systemd.unit.restart_at_nested\"]}\n{\"php_consumer_count\": 1, \"executor_connection_count\": 1, \"executor_ip\": \"10.231.0.2\", \"executor_name\": null}\nphp_front_controller=/home/orbit/pr-r2-1b44/rust-fc0acb75c6b8-ac3cb949ee51-8033fb0bcb3b/php/apps/gateway/public/index.php\nnats 33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  /proc/114/exe\nfpm 2a36e347a080a2bd774ae499ac744e86111899b611c24aaf9e54d6c6b1addab0  /proc/136/exe\nconsumer bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee  /proc/130/exe\nqueue bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee  /proc/131/exe\ntap 01676ba5af0e25c0040711b827dfc0707ad00b2499658b4c007a3fcafcfdbbda  /proc/132/exe\nserver_sha256=ac3cb949ee5157222a42dff55af991dde7b1e93676a3f3ee3e1d16c99ccd39e6 pid=122\nworker_sha256=ac3cb949ee5157222a42dff55af991dde7b1e93676a3f3ee3e1d16c99ccd39e6 pid=123\n6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /proc/14/exe\n6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /usr/local/bin/orbit-agent",
+            "stderr": "Created symlink '/etc/systemd/system/multi-user.target.wants/orbit-process-1-chart-worker.service' → '/etc/systemd/system/orbit-process-1-chart-worker.service'.\nsh: 0: getcwd() failed: No such file or directory"
+          }
+        }
+      ],
+      "startedAt": "2026-12-02T00:48:53.488Z",
+      "completedAt": "2026-12-02T00:49:02.620Z",
+      "duration": 9132
+    },
+    {
+      "name": "restart",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "read-before",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T00:49:02.647Z",
+          "completedAt": "2026-12-02T00:49:04.180Z",
+          "duration": 1533,
+          "dataArtifacts": [
+            {
+              "dataId": "187c0b75-fa5d-4a80-b630-36070611f8b3",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "pr-before-pr-rust01",
+                "source": "step-output",
+                "workflow": "process-restart",
+                "workflowId": "62ef7c91-d79e-49ce-bbf3-75a23ea58d91",
+                "workflowRunId": "d935b63b-73e3-4cef-9c4a-6eb908da8c8e",
+                "job": "restart",
+                "step": "read-before",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              },
+              "attributes": {
+                "exitCode": 0,
+                "executedAt": "2026-12-02T00:49:04.017Z",
+                "command": "/home/orbit/pr-r2-1b44/proof/run-step \"$N\" \"$O\" \"$R\" before",
+                "durationMs": 1136,
+                "stdout": "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\nInvocationID=9742faef434a45019d49d45f99d329e0\nMainPID=39\n{\"process_id\": 1, \"node_id\": 2, \"process\": [\"chart-worker\", \"systemd\", \"running\", \"active\", \"app-dev\", \"linux\", \"active\", \"active\"], \"competing_operations\": 0, \"attached_endpoints\": 0, \"attached_routes\": 0}",
+                "stderr": ""
+              }
+            },
+            {
+              "dataId": "8c3c32e7-2ed9-4a18-8405-54ed665bdfdd",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "pr-before-pr-rust01",
+                "source": "step-output",
+                "workflow": "process-restart",
+                "workflowId": "62ef7c91-d79e-49ce-bbf3-75a23ea58d91",
+                "workflowRunId": "d935b63b-73e3-4cef-9c4a-6eb908da8c8e",
+                "job": "restart",
+                "step": "read-before",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "359fca94-0476-4638-a8b2-f8cd666699d0",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "pr-before-pr-rust01"
+              }
+            },
+            {
+              "dataId": "64b1aecc-d84e-4d67-81ee-558372117ddb",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "pr-before-pr-rust01"
+              }
+            }
+          ],
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-02T00:49:04.017Z",
+            "command": "/home/orbit/pr-r2-1b44/proof/run-step \"$N\" \"$O\" \"$R\" before",
+            "durationMs": 1136,
+            "stdout": "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\nInvocationID=9742faef434a45019d49d45f99d329e0\nMainPID=39\n{\"process_id\": 1, \"node_id\": 2, \"process\": [\"chart-worker\", \"systemd\", \"running\", \"active\", \"app-dev\", \"linux\", \"active\", \"active\"], \"competing_operations\": 0, \"attached_endpoints\": 0, \"attached_routes\": 0}",
+            "stderr": ""
+          }
+        },
+        {
+          "name": "eligible-running-unit",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T00:49:04.190Z",
+          "completedAt": "2026-12-02T00:49:04.201Z",
+          "duration": 11,
+          "assertResult": {
+            "passed": true,
+            "expr": "steps[\"read-before\"].outputs.stdout.contains(\"LoadState=loaded\\n\") && steps[\"read-before\"].outputs.stdout.contains(\"ActiveState=active\\n\") && steps[\"read-before\"].outputs.stdout.contains(\"UnitFileState=enabled\\n\") && steps[\"read-before\"].outputs.stdout.matches(\"MainPID=[1-9][0-9]*\\n\") && steps[\"read-before\"].outputs.stdout.matches(\"InvocationID=[0-9a-f]+\\n\") && steps[\"read-before\"].outputs.stdout.contains('\"competing_operations\": 0, \"attached_endpoints\": 0, \"attached_routes\": 0')",
+            "message": "An eligible installed chart-worker must already be running with a main PID and invocation.",
+            "severity": "high"
+          }
+        },
+        {
+          "name": "post-and-poll",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T00:49:04.209Z",
+          "completedAt": "2026-12-02T00:49:11.913Z",
+          "duration": 7704,
+          "dataArtifacts": [
+            {
+              "dataId": "232ba84b-e6bc-4843-bb8e-403164d5f80a",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "pr-public-pr-rust01",
+                "source": "step-output",
+                "workflow": "process-restart",
+                "workflowId": "62ef7c91-d79e-49ce-bbf3-75a23ea58d91",
+                "workflowRunId": "d935b63b-73e3-4cef-9c4a-6eb908da8c8e",
+                "job": "restart",
+                "step": "post-and-poll",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              },
+              "attributes": {
+                "exitCode": 0,
+                "executedAt": "2026-12-02T00:49:11.816Z",
+                "command": "/home/orbit/pr-r2-1b44/proof/run-step \"$N\" \"$O\" \"$R\" act",
+                "durationMs": 7460,
+                "stdout": "{\"http\": 202, \"accepted\": {\"data\": {\"id\": 2, \"kind\": \"process.restart\", \"target_type\": \"process\", \"target_id\": 1, \"input\": {\"process_id\": 1, \"node_id\": 2, \"name\": \"orbit-process-1-chart-worker.service\", \"runtime\": \"systemd\", \"variant\": \"systemd\", \"desired\": \"running\", \"on_demand\": false, \"created\": false, \"preserve_record\": false, \"caller_node_id\": 1, \"vite\": null}, \"status\": \"queued\", \"sequence\": 1, \"current_step\": null, \"failed_step\": null, \"error_code\": null, \"result\": null, \"cancel_requested\": false, \"attempts\": 0, \"triggered_by\": \"operator\", \"caller_node_id\": 1, \"caller_node_name\": null, \"created_at\": \"2026-12-02T00:49:05+00:00\", \"started_at\": null, \"finished_at\": null, \"poll_after_seconds\": 2, \"assistance\": null, \"error\": null, \"current_step_started_at\": null, \"current_step_observed_at\": null, \"ready_at\": null, \"overdue_since\": null, \"hold_wait_reason\": null}, \"meta\": {\"request_id\": \"376a3084-5f07-4a8c-9d5d-abda9a57b782\"}}}\n{\"poll_interval_ms\": 2000, \"limit_ms\": 180000, \"first_terminal\": {\"http\": 200, \"elapsed_ms\": 6096, \"at_ms\": 1796172551607, \"envelope\": {\"data\": {\"id\": 2, \"kind\": \"process.restart\", \"target_type\": \"process\", \"target_id\": 1, \"input\": {\"process_id\": 1, \"node_id\": 2, \"name\": \"orbit-process-1-chart-worker.service\", \"runtime\": \"systemd\", \"variant\": \"systemd\", \"desired\": \"running\", \"on_demand\": false, \"created\": false, \"preserve_record\": false, \"caller_node_id\": 1, \"vite\": null}, \"status\": \"succeeded\", \"sequence\": 8, \"current_step\": null, \"failed_step\": null, \"error_code\": null, \"result\": {\"ready\": true, \"state\": \"active\"}, \"cancel_requested\": false, \"attempts\": 0, \"triggered_by\": \"operator\", \"caller_node_id\": 1, \"caller_node_name\": \"spike-gateway\", \"created_at\": \"2026-12-02T00:49:05+00:00\", \"started_at\": \"2026-12-02T00:49:05+00:00\", \"finished_at\": \"2026-12-02T00:49:09+00:00\", \"poll_after_seconds\": null, \"assistance\": null, \"error\": null, \"current_step_started_at\": null, \"current_step_observed_at\": null, \"steps\": [{\"name\": \"read\", \"job\": \"engine\", \"status\": \"succeeded\", \"started_at\": \"2026-12-02T00:49:05.542Z\", \"finished_at\": \"2026-12-02T00:49:09.652Z\"}, {\"name\": \"restart\", \"job\": \"engine\", \"status\": \"succeeded\", \"started_at\": \"2026-12-02T00:49:09.666Z\", \"finished_at\": \"2026-12-02T00:49:09.795Z\"}], \"overdue_since\": null, \"hold_wait_reason\": null, \"ready_at\": null}, \"meta\": {\"request_id\": \"d52ea55a-9509-42ef-91a5-036c94e88261\"}}}}\n{\"list_http\": 200, \"process\": [{\"id\": 1, \"target_type\": \"node\", \"target_id\": 2, \"name\": \"chart-worker\", \"runtime\": \"systemd\", \"working_directory\": null, \"runtime_config\": {\"command\": [\"/bin/sleep\", \"infinity\"]}, \"restart_policy\": \"unless-stopped\", \"keep_alive\": false, \"desired_state\": \"running\", \"status\": \"active\", \"runtime_status\": \"active\", \"failed_step\": null, \"error_code\": null, \"cpu\": null, \"memory_bytes\": null, \"user\": null, \"restart_on_deploy\": true, \"observed_at\": null, \"runtime_error_code\": null}]}",
+                "stderr": ""
+              }
+            },
+            {
+              "dataId": "09d421c7-844d-4c86-8532-c170e9c66130",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "pr-public-pr-rust01",
+                "source": "step-output",
+                "workflow": "process-restart",
+                "workflowId": "62ef7c91-d79e-49ce-bbf3-75a23ea58d91",
+                "workflowRunId": "d935b63b-73e3-4cef-9c4a-6eb908da8c8e",
+                "job": "restart",
+                "step": "post-and-poll",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "98bd64b3-730a-405a-b85f-d0731c17a474",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "pr-public-pr-rust01"
+              }
+            },
+            {
+              "dataId": "cb23294a-d78b-4fad-ac45-7e21a10fed87",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "pr-public-pr-rust01"
+              }
+            }
+          ],
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-02T00:49:11.816Z",
+            "command": "/home/orbit/pr-r2-1b44/proof/run-step \"$N\" \"$O\" \"$R\" act",
+            "durationMs": 7460,
+            "stdout": "{\"http\": 202, \"accepted\": {\"data\": {\"id\": 2, \"kind\": \"process.restart\", \"target_type\": \"process\", \"target_id\": 1, \"input\": {\"process_id\": 1, \"node_id\": 2, \"name\": \"orbit-process-1-chart-worker.service\", \"runtime\": \"systemd\", \"variant\": \"systemd\", \"desired\": \"running\", \"on_demand\": false, \"created\": false, \"preserve_record\": false, \"caller_node_id\": 1, \"vite\": null}, \"status\": \"queued\", \"sequence\": 1, \"current_step\": null, \"failed_step\": null, \"error_code\": null, \"result\": null, \"cancel_requested\": false, \"attempts\": 0, \"triggered_by\": \"operator\", \"caller_node_id\": 1, \"caller_node_name\": null, \"created_at\": \"2026-12-02T00:49:05+00:00\", \"started_at\": null, \"finished_at\": null, \"poll_after_seconds\": 2, \"assistance\": null, \"error\": null, \"current_step_started_at\": null, \"current_step_observed_at\": null, \"ready_at\": null, \"overdue_since\": null, \"hold_wait_reason\": null}, \"meta\": {\"request_id\": \"376a3084-5f07-4a8c-9d5d-abda9a57b782\"}}}\n{\"poll_interval_ms\": 2000, \"limit_ms\": 180000, \"first_terminal\": {\"http\": 200, \"elapsed_ms\": 6096, \"at_ms\": 1796172551607, \"envelope\": {\"data\": {\"id\": 2, \"kind\": \"process.restart\", \"target_type\": \"process\", \"target_id\": 1, \"input\": {\"process_id\": 1, \"node_id\": 2, \"name\": \"orbit-process-1-chart-worker.service\", \"runtime\": \"systemd\", \"variant\": \"systemd\", \"desired\": \"running\", \"on_demand\": false, \"created\": false, \"preserve_record\": false, \"caller_node_id\": 1, \"vite\": null}, \"status\": \"succeeded\", \"sequence\": 8, \"current_step\": null, \"failed_step\": null, \"error_code\": null, \"result\": {\"ready\": true, \"state\": \"active\"}, \"cancel_requested\": false, \"attempts\": 0, \"triggered_by\": \"operator\", \"caller_node_id\": 1, \"caller_node_name\": \"spike-gateway\", \"created_at\": \"2026-12-02T00:49:05+00:00\", \"started_at\": \"2026-12-02T00:49:05+00:00\", \"finished_at\": \"2026-12-02T00:49:09+00:00\", \"poll_after_seconds\": null, \"assistance\": null, \"error\": null, \"current_step_started_at\": null, \"current_step_observed_at\": null, \"steps\": [{\"name\": \"read\", \"job\": \"engine\", \"status\": \"succeeded\", \"started_at\": \"2026-12-02T00:49:05.542Z\", \"finished_at\": \"2026-12-02T00:49:09.652Z\"}, {\"name\": \"restart\", \"job\": \"engine\", \"status\": \"succeeded\", \"started_at\": \"2026-12-02T00:49:09.666Z\", \"finished_at\": \"2026-12-02T00:49:09.795Z\"}], \"overdue_since\": null, \"hold_wait_reason\": null, \"ready_at\": null}, \"meta\": {\"request_id\": \"d52ea55a-9509-42ef-91a5-036c94e88261\"}}}}\n{\"list_http\": 200, \"process\": [{\"id\": 1, \"target_type\": \"node\", \"target_id\": 2, \"name\": \"chart-worker\", \"runtime\": \"systemd\", \"working_directory\": null, \"runtime_config\": {\"command\": [\"/bin/sleep\", \"infinity\"]}, \"restart_policy\": \"unless-stopped\", \"keep_alive\": false, \"desired_state\": \"running\", \"status\": \"active\", \"runtime_status\": \"active\", \"failed_step\": null, \"error_code\": null, \"cpu\": null, \"memory_bytes\": null, \"user\": null, \"restart_on_deploy\": true, \"observed_at\": null, \"runtime_error_code\": null}]}",
+            "stderr": ""
+          }
+        },
+        {
+          "name": "accepted",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T00:49:11.917Z",
+          "completedAt": "2026-12-02T00:49:11.920Z",
+          "duration": 3,
+          "assertResult": {
+            "passed": true,
+            "expr": "steps[\"post-and-poll\"].outputs.stdout.contains('\"http\": 202, \"accepted\":') && steps[\"post-and-poll\"].outputs.stdout.contains('\"kind\": \"process.restart\"')",
+            "message": "Ordinary public admission must accept process.restart with HTTP 202.",
+            "severity": "high"
+          }
+        },
+        {
+          "name": "terminal-and-listed",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T00:49:11.922Z",
+          "completedAt": "2026-12-02T00:49:11.925Z",
+          "duration": 3,
+          "assertResult": {
+            "passed": true,
+            "expr": "steps[\"post-and-poll\"].outputs.stdout.contains('\"poll_interval_ms\": 2000, \"limit_ms\": 180000') && steps[\"post-and-poll\"].outputs.stdout.contains('\"first_terminal\": {\"http\": 200') && steps[\"post-and-poll\"].outputs.stdout.contains('\"status\": \"succeeded\"') && steps[\"post-and-poll\"].outputs.stdout.contains('\"ready\": true') && steps[\"post-and-poll\"].outputs.stdout.contains('\"state\": \"active\"') && steps[\"post-and-poll\"].outputs.stdout.contains('\"list_http\": 200, \"process\": [{\"id\": 1') && steps[\"post-and-poll\"].outputs.stdout.contains('\"desired_state\": \"running\"') && steps[\"post-and-poll\"].outputs.stdout.contains('\"status\": \"active\"')",
+            "message": "Public polling and Process list must show the completed active, ready transition.",
+            "severity": "high"
+          }
+        },
+        {
+          "name": "read-after",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T00:49:11.927Z",
+          "completedAt": "2026-12-02T00:49:12.394Z",
+          "duration": 467,
+          "dataArtifacts": [
+            {
+              "dataId": "52af6518-c128-4eec-95d7-faa879c98b2b",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "pr-after-pr-rust01",
+                "source": "step-output",
+                "workflow": "process-restart",
+                "workflowId": "62ef7c91-d79e-49ce-bbf3-75a23ea58d91",
+                "workflowRunId": "d935b63b-73e3-4cef-9c4a-6eb908da8c8e",
+                "job": "restart",
+                "step": "read-after",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              },
+              "attributes": {
+                "exitCode": 0,
+                "executedAt": "2026-12-02T00:49:12.256Z",
+                "command": "/home/orbit/pr-r2-1b44/proof/run-step \"$N\" \"$O\" \"$R\" after",
+                "durationMs": 197,
+                "stdout": "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\nInvocationID=de889bc808a04993b4e7262cf4258e7a\nMainPID=60",
+                "stderr": ""
+              }
+            },
+            {
+              "dataId": "23acde2a-8eb8-4c99-89c3-50bee5e9ba59",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "pr-after-pr-rust01",
+                "source": "step-output",
+                "workflow": "process-restart",
+                "workflowId": "62ef7c91-d79e-49ce-bbf3-75a23ea58d91",
+                "workflowRunId": "d935b63b-73e3-4cef-9c4a-6eb908da8c8e",
+                "job": "restart",
+                "step": "read-after",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "4c3766bf-e1b0-4ecf-9978-0d938e92daac",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "pr-after-pr-rust01"
+              }
+            },
+            {
+              "dataId": "cdf39708-6db4-4321-aa7a-70c653d2c70d",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "pr-after-pr-rust01"
+              }
+            }
+          ],
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-02T00:49:12.256Z",
+            "command": "/home/orbit/pr-r2-1b44/proof/run-step \"$N\" \"$O\" \"$R\" after",
+            "durationMs": 197,
+            "stdout": "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\nInvocationID=de889bc808a04993b4e7262cf4258e7a\nMainPID=60",
+            "stderr": ""
+          }
+        },
+        {
+          "name": "active-enabled-replacement",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T00:49:12.399Z",
+          "completedAt": "2026-12-02T00:49:12.410Z",
+          "duration": 11,
+          "assertResult": {
+            "passed": true,
+            "expr": "steps[\"read-after\"].outputs.stdout.contains(\"LoadState=loaded\") && steps[\"read-after\"].outputs.stdout.contains(\"ActiveState=active\") && steps[\"read-after\"].outputs.stdout.contains(\"UnitFileState=enabled\") && steps[\"read-after\"].outputs.stdout.matches(\"MainPID=[1-9][0-9]*\") && steps[\"read-after\"].outputs.stdout.matches(\"InvocationID=[0-9a-f]+\")",
+            "message": "Independent SSH must observe the replacement unit loaded, active and enabled with a PID.",
+            "severity": "high"
+          }
+        },
+        {
+          "name": "correlate",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T00:49:12.415Z",
+          "completedAt": "2026-12-02T00:49:25.272Z",
+          "duration": 12857,
+          "dataArtifacts": [
+            {
+              "dataId": "2936e29b-3bcf-40fa-9b59-b58577555cd9",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "pr-correlate-pr-rust01",
+                "source": "step-output",
+                "workflow": "process-restart",
+                "workflowId": "62ef7c91-d79e-49ce-bbf3-75a23ea58d91",
+                "workflowRunId": "d935b63b-73e3-4cef-9c4a-6eb908da8c8e",
+                "job": "restart",
+                "step": "correlate",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              },
+              "attributes": {
+                "exitCode": 0,
+                "executedAt": "2026-12-02T00:49:25.174Z",
+                "command": "/home/orbit/pr-r2-1b44/proof/run-step \"$N\" \"$O\" \"$R\" collect",
+                "durationMs": 12693,
+                "stdout": "{\"worker_owner\": \"rust\", \"operation\": 2, \"signed_orders\": 2, \"output_receipts\": 2, \"old_invocation_matches\": true, \"replacement_invocation_matches\": true, \"starts\": 1, \"deadlines\": 2, \"duplicate_deliveries\": 0, \"journal_records\": 7, \"fences\": 0}",
+                "stderr": ""
+              }
+            },
+            {
+              "dataId": "66af0d5f-8a91-4e7d-8717-feedd9fabeeb",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "pr-correlate-pr-rust01",
+                "source": "step-output",
+                "workflow": "process-restart",
+                "workflowId": "62ef7c91-d79e-49ce-bbf3-75a23ea58d91",
+                "workflowRunId": "d935b63b-73e3-4cef-9c4a-6eb908da8c8e",
+                "job": "restart",
+                "step": "correlate",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "a5769285-23a3-4546-adf9-ca191f6c6197",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "pr-correlate-pr-rust01"
+              }
+            },
+            {
+              "dataId": "7b991cf3-2e86-47da-ab2a-055c2f30ff6f",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "pr-correlate-pr-rust01"
+              }
+            }
+          ],
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-02T00:49:25.174Z",
+            "command": "/home/orbit/pr-r2-1b44/proof/run-step \"$N\" \"$O\" \"$R\" collect",
+            "durationMs": 12693,
+            "stdout": "{\"worker_owner\": \"rust\", \"operation\": 2, \"signed_orders\": 2, \"output_receipts\": 2, \"old_invocation_matches\": true, \"replacement_invocation_matches\": true, \"starts\": 1, \"deadlines\": 2, \"duplicate_deliveries\": 0, \"journal_records\": 7, \"fences\": 0}",
+            "stderr": ""
+          }
+        },
+        {
+          "name": "signed-orders-and-receipts",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T00:49:25.282Z",
+          "completedAt": "2026-12-02T00:49:25.287Z",
+          "duration": 5,
+          "assertResult": {
+            "passed": true,
+            "expr": "steps.correlate.outputs.stdout.contains('\"worker_owner\": \"' + inputs.owner + '\"') && steps.correlate.outputs.stdout.contains('\"signed_orders\": 2, \"output_receipts\": 2') && steps.correlate.outputs.stdout.contains('\"old_invocation_matches\": true, \"replacement_invocation_matches\": true') && steps.correlate.outputs.stdout.contains('\"starts\": 1, \"deadlines\": 2, \"duplicate_deliveries\": 0') && steps.correlate.outputs.stdout.contains('\"journal_records\": 7, \"fences\": 0')",
+            "message": "Two signed orders and separately verified output receipts must pin and replace the independent SSH invocation.",
+            "severity": "high"
+          }
+        }
+      ],
+      "startedAt": "2026-12-02T00:49:02.639Z",
+      "completedAt": "2026-12-02T00:49:25.290Z",
+      "duration": 22651
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "down",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T00:49:25.292Z",
+          "completedAt": "2026-12-02T00:49:26.226Z",
+          "duration": 934,
+          "dataArtifacts": [
+            {
+              "dataId": "858a560b-cd21-4c1e-9d83-399dc50f21d2",
+              "name": "result",
+              "version": 1,
+              "tags": {
+                "type": "resource",
+                "specName": "result",
+                "modelName": "pr-down-pr-rust01",
+                "source": "step-output",
+                "workflow": "process-restart",
+                "workflowId": "62ef7c91-d79e-49ce-bbf3-75a23ea58d91",
+                "workflowRunId": "d935b63b-73e3-4cef-9c4a-6eb908da8c8e",
+                "job": "cleanup",
+                "step": "down",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "resource"
+              },
+              "attributes": {
+                "exitCode": 0,
+                "executedAt": "2026-12-02T00:49:26.163Z",
+                "command": "/home/orbit/pr-r2-1b44/proof/run-step \"$N\" \"$O\" \"$R\" cleanup",
+                "durationMs": 842,
+                "stdout": "down pr-rust01 left=0 unit=not-found",
+                "stderr": ""
+              }
+            },
+            {
+              "dataId": "aefd4cb8-367c-4f9f-ba88-ac6514ebe9d9",
+              "name": "log",
+              "version": 1,
+              "tags": {
+                "type": "file",
+                "specName": "log",
+                "modelName": "pr-down-pr-rust01",
+                "source": "step-output",
+                "workflow": "process-restart",
+                "workflowId": "62ef7c91-d79e-49ce-bbf3-75a23ea58d91",
+                "workflowRunId": "d935b63b-73e3-4cef-9c4a-6eb908da8c8e",
+                "job": "cleanup",
+                "step": "down",
+                "initiatedBy": "user:nckrtl",
+                "_swamp.kind": "file"
+              }
+            },
+            {
+              "dataId": "5b924b50-9348-445a-9e53-60bd2a0e0625",
+              "name": "report-swamp-method-summary",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "pr-down-pr-rust01"
+              }
+            },
+            {
+              "dataId": "9c5156dc-53ca-41ea-8425-55caba0565b2",
+              "name": "report-swamp-method-summary-json",
+              "version": 1,
+              "tags": {
+                "type": "report",
+                "reportName": "@swamp/method-summary",
+                "reportScope": "method",
+                "modelName": "pr-down-pr-rust01"
+              }
+            }
+          ],
+          "outputs": {
+            "exitCode": 0,
+            "executedAt": "2026-12-02T00:49:26.163Z",
+            "command": "/home/orbit/pr-r2-1b44/proof/run-step \"$N\" \"$O\" \"$R\" cleanup",
+            "durationMs": 842,
+            "stdout": "down pr-rust01 left=0 unit=not-found",
+            "stderr": ""
+          }
+        },
+        {
+          "name": "cleaned",
+          "status": "succeeded",
+          "startedAt": "2026-12-02T00:49:26.234Z",
+          "completedAt": "2026-12-02T00:49:26.258Z",
+          "duration": 24,
+          "assertResult": {
+            "passed": true,
+            "expr": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0 unit=not-found\" || (steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0 unit=fixture-not-created\")",
+            "message": "The disposable unit, private files and namespace must be gone.",
+            "severity": "high"
+          }
+        }
+      ],
+      "startedAt": "2026-12-02T00:49:25.292Z",
+      "completedAt": "2026-12-02T00:49:26.265Z",
+      "duration": 973
+    }
+  ],
+  "startedAt": "2026-12-02T00:48:53.417Z",
+  "completedAt": "2026-12-02T00:49:26.287Z",
+  "duration": 32870,
+  "path": "/home/orbit/pr-r2-1b44/repo/.swamp/workflow-runs/62ef7c91-d79e-49ce-bbf3-75a23ea58d91/workflow-run-d935b63b-73e3-4cef-9c4a-6eb908da8c8e.yaml",
+  "workflowDataArtifacts": [
+    {
+      "dataId": "820e32d7-5665-4d15-8ab6-302ff000fdbc",
+      "name": "report-swamp-workflow-summary",
+      "version": 3,
+      "tags": {
+        "type": "report",
+        "reportName": "@swamp/workflow-summary",
+        "reportScope": "workflow",
+        "modelName": "process-restart"
+      }
+    },
+    {
+      "dataId": "c6e4ae69-794c-414a-85fe-da8fef3a50d6",
+      "name": "report-swamp-workflow-summary-json",
+      "version": 3,
+      "tags": {
+        "type": "report",
+        "reportName": "@swamp/workflow-summary",
+        "reportScope": "workflow",
+        "modelName": "process-restart"
+      }
+    }
+  ],
+  "initiatedBy": "user:nckrtl"
+}

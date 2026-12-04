@@ -82,9 +82,14 @@ final class ValidateRequestBodySize
 
     public static function exceedsLimit(mixed $length): bool
     {
-        $limit = ini_parse_quantity((string) ini_get('post_max_size'));
+        $limit = self::limitBytes();
 
         return $limit > 0 && is_numeric($length) && $length > $limit;
+    }
+
+    public static function limitBytes(): int
+    {
+        return ini_parse_quantity((string) ini_get('post_max_size'));
     }
 
     /**

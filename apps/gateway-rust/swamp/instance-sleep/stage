@@ -1,0 +1,177 @@
+#!/bin/bash
+# Stage exact source, and fixture-only credentials, on the existing Beast nested fleet.
+set -euo pipefail
+umask 077
+source /etc/orbit/instance
+[[ $ORBIT_INSTANCE_ID == 4225 && $ORBIT_NODE == beast ]]
+base=/home/orbit/sleep-r1-f5cbe
+here=$(cd "$(dirname "$0")" && pwd)
+stock=0517c52bf0120bfbaa7bc8259ae76aa00abf86a4
+executor=78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9
+bundle=/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts
+vendor=/home/orbit/fw-proof/routing-normal/php/apps/gateway
+appdev() { sudo -n incus exec nested-app-dev -- "$@"; }
+gateway() { sudo -n incus exec nested-gateway -- "$@"; }
+swamp() {
+    gateway runuser -u orbit -- bash -ec 'cd "$1/repo"; shift; exec swamp "$@"' _ "$base" "$@"
+}
+release() {
+    local commit=$1 name=$2 target=$base/$2
+    appdev mkdir -m 755 "$target" "$target/php"
+    git archive "$commit" apps/gateway packages/php-sdk | appdev tar -xf - -C "$target/php"
+    {
+        printf 'commit=%s\n' "$commit"
+        printf 'gateway_tree=%s\n' "$(git rev-parse "$commit:apps/gateway")"
+        printf 'sdk_tree=%s\n' "$(git rev-parse "$commit:packages/php-sdk")"
+    } | appdev sh -c 'cat >"$1/source"' _ "$target"
+    git archive "$commit" apps/gateway packages/php-sdk |
+        python3 -c 'import hashlib,sys,tarfile
+with tarfile.open(fileobj=sys.stdin.buffer,mode="r|*") as archive:
+    for m in archive:
+        if m.isfile():
+            print(f"{hashlib.file_digest(archive.extractfile(m), "sha256").hexdigest()}  {m.name}")' |
+        appdev sh -c 'cat >"$1/source.sha256"' _ "$target"
+    appdev sh -ec '
+        cd "$1/php"
+        sha256sum --quiet -c ../source.sha256
+        cmp apps/gateway/composer.lock "$2/composer.lock"
+        mkdir apps/gateway/vendor
+        for p in "$2/vendor"/*; do
+            name=${p##*/}
+            case "$name" in composer|autoload.php) cp -a "$p" apps/gateway/vendor/;; *) ln -s "$p" "apps/gateway/vendor/$name";; esac
+        done
+    ' _ "$target" "$base/artifacts/php"
+}
+case "${1:-}" in
+    init)
+        "$here/preflight"
+        appdev mkdir -m 755 "$base"
+        appdev mkdir -m 755 "$base"/{artifacts,proof}
+        appdev mkdir -m 700 "$base"/{runs,evidence}
+        appdev mkdir -m 755 "$base/ssh"
+        gateway runuser -u orbit -- mkdir -m 700 "$base" "$base/ssh"
+        gateway tar -cf - -C "$bundle" orbit-agent nats-server | appdev tar -xf - -C "$base/artifacts"
+        appdev sh -ec '
+            cd "$1"
+            printf "%s  orbit-agent\n%s  nats-server\n" \
+                6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca \
+                33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66 | sha256sum -c
+            chmod 755 orbit-agent nats-server
+            mkdir php reverb
+            printf "%s\n" "$2" >executor-source
+        ' _ "$base/artifacts" "$executor"
+        gateway tar -cf - -C "$vendor" composer.lock vendor | appdev tar -xf - -C "$base/artifacts/php"
+        gateway tar -cf - -C /opt/orbit/websocket app artisan bootstrap/app.php bootstrap/providers.php composer.json composer.lock config routes vendor |
+            appdev tar -xf - -C "$base/artifacts/reverb"
+        appdev sh -ec 'mkdir -p "$1/bootstrap/cache" "$1/storage/logs"; sha256sum "$1/composer.lock"' _ "$base/artifacts/reverb"
+        "$here/stage" stock-tools
+        release "$stock" stock
+        "$here/stage" stock-files
+        gateway runuser -u orbit -- ssh-keygen -q -t ed25519 -N '' -f "$base/ssh/client"
+        gateway cat "$base/ssh/client.pub" | appdev sh -c 'umask 077; printf "restrict " >"$1/authorized_keys"; cat >>"$1/authorized_keys"; chmod 644 "$1/authorized_keys"' _ "$base/ssh"
+        appdev ssh-keygen -q -t ed25519 -N '' -f "$base/ssh/host"
+        { printf '[10.45.0.2]:42337 '; appdev cat "$base/ssh/host.pub"; } |
+            gateway runuser -u orbit -- sh -c 'umask 077; cat >"$1/known-hosts"' _ "$base/ssh"
+        "$here/stage" repo
+        ;;
+    repo)
+        gateway runuser -u orbit -- sh -ec '
+            cd "$1"
+            export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
+            swamp repo init repo --tool none --no-vault --json
+        ' _ "$base"
+        "$here/stage" tools
+        ;;
+    stock-tools)
+        agent_version=$(git show "$executor:apps/agent/Cargo.toml" | sed -n 's/^version = "\([^"]*\)"/\1/p')
+        gateway cat "$bundle/manifest.json" |
+            python3 -c 'import json,sys
+bundle=json.load(sys.stdin)
+assert bundle["binary_source_commit"] == sys.argv[1]
+print(json.dumps({"commit": sys.argv[1], "version": sys.argv[2], "artifacts": {
+    "linux-x86_64": {"sha256": bundle["sha256"]["orbit-agent"], "path": "orbit-agent"}
+}}))
+' "$executor" "$agent_version" |
+            appdev sh -c 'cat >"$1/manifest.json"; sha256sum "$1/manifest.json"' _ "$base/artifacts"
+        gateway tar -chf - -C /usr/bin valkey-server valkey-cli | appdev tar -xf - -C "$base/artifacts"
+        appdev mkdir -p "$base/artifacts/valkey-lib"
+        gateway tar -chf - -C /usr/lib/x86_64-linux-gnu libjemalloc.so.2 | appdev tar -xf - -C "$base/artifacts/valkey-lib"
+        appdev sh -ec '
+            export LD_LIBRARY_PATH="$1/valkey-lib"
+            "$1/valkey-server" --version
+            "$1/valkey-cli" --version
+            sha256sum "$1/valkey-server" "$1/valkey-cli" "$1/valkey-lib/libjemalloc.so.2"
+        ' _ "$base/artifacts"
+        ;;
+    stock-files)
+        git archive "$stock" swamp/ansible/files | appdev tar -xf - -C "$base/stock/php"
+        git archive "$stock" swamp/ansible/files |
+            python3 -c 'import hashlib,sys,tarfile
+with tarfile.open(fileobj=sys.stdin.buffer,mode="r|*") as archive:
+    for m in archive:
+        if m.isfile():
+            print(f"{hashlib.file_digest(archive.extractfile(m), "sha256").hexdigest()}  {m.name}")' |
+            appdev sh -ec 'cd "$1/php"; tee ../stock-files.sha256 | sha256sum --quiet -c -' _ "$base/stock"
+        ;;
+    tools)
+        tar -cf - -C "$here" node-leg node-services observe.py remote reverb.php seed.php stock-peer.php wiretap.php |
+            appdev tar -xf - -C "$base/proof"
+        appdev chmod 755 "$base/proof/remote"
+        tar -cf - -C "$here" ssh-leg | gateway runuser -u orbit -- tar -xf - -C "$base"
+        gateway runuser -u orbit -- mkdir -p "$base/repo/workflows"
+        gateway runuser -u orbit -- sh -c 'cat >"$1/workflows/workflow-instance-sleep-r1.yaml"' _ "$base/repo" <"$here/proof.yaml"
+        ;;
+    candidate)
+        commit=$(git rev-parse "${2:?commit}^{commit}")
+        binary=${3:?binary}
+        name="rust-${commit:0:12}"
+        release "$commit" "$name"
+        digest=$(sha256sum "$binary" | cut -d' ' -f1)
+        appdev sh -ec '
+            cat >"$1/gateway"; chmod 755 "$1/gateway"
+            printf "%s  %s/gateway\n" "$2" "$1" | sha256sum -c
+            printf "%s\n" "$2" >"$1/gateway.sha256"
+        ' _ "$base/$name" "$digest" <"$binary"
+        printf 'candidate=%s sha256=%s\n' "$name" "$digest"
+        ;;
+    listen)
+        appdev sh -ec '
+            test ! -f "$1/sshd.pid"
+            cd "$1"
+            cat >sshd.conf <<CONFIG
+Port 42337
+ListenAddress 10.45.0.2
+HostKey $1/host
+PidFile $1/sshd.pid
+AuthorizedKeysFile $1/authorized_keys
+StrictModes no
+PubkeyAuthentication yes
+UsePAM yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+AllowUsers orbit@10.45.0.1
+ForceCommand $2/proof/remote
+CONFIG
+            /usr/sbin/sshd -t -f "$1/sshd.conf"
+            /usr/sbin/sshd -E "$1/sshd.log" -f "$1/sshd.conf"
+        ' _ "$base/ssh" "$base"
+        ;;
+    stop)
+        appdev sh -ec '
+            test -f "$1/sshd.pid" || exit 0
+            pid=$(cat "$1/sshd.pid")
+            tr "\000" " " <"/proc/$pid/cmdline" | grep -Fq -- "$1/sshd.conf"
+            kill "$pid"
+        ' _ "$base/ssh"
+        ;;
+    swamp)
+        shift
+        gateway runuser -u orbit -- bash -ec '
+            cd "$1/repo"; shift
+            export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
+            exec swamp "$@"
+        ' _ "$base" "$@"
+        ;;
+    *) exit 2 ;;
+esac

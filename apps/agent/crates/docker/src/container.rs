@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
-use crate::api::{Answer, NodeSystem, API_FAILED, TIMEOUT};
 use crate::Failure;
+use crate::api::{API_FAILED, Answer, NodeSystem, TIMEOUT};
 
 /// The socket of a system Docker Engine, used when the input names none.
 pub(crate) const DEFAULT_SOCKET: &str = "/var/run/docker.sock";
@@ -350,8 +350,15 @@ pub fn container_ensure(input: &Value) -> Result<u32, Failure> {
     if input.get("create").is_some() {
         return crate::create::ensure(input);
     }
+    let mut input = input.clone();
+    let expected_id = input
+        .as_object_mut()
+        .and_then(|fields| fields.remove("expected_id"));
     let input: EnsureInput =
-        serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
+        serde_json::from_value(input).map_err(|error| invalid(&error.to_string()))?;
+    if let Some(expected_id) = expected_id {
+        return remove_expected(&input, &expected_id);
+    }
     check(
         input.socket.as_deref(),
         &input.name,
@@ -725,7 +732,7 @@ fn restart_parity(
                 return Err(Failure::new(
                     API_FAILED,
                     format!("POST {url}: HTTP {status}, Location {location}"),
-                ))
+                ));
             }
             Err(failure) => return Err(Failure::new(API_FAILED, failure.detail)),
         }
@@ -807,8 +814,40 @@ pub fn container_read(input: &Value) -> Result<Container, Failure> {
             &input.name,
             input.timeout_seconds,
             &labels,
-        ),
+            MembershipRead::Required,
+        )
+        .and_then(|found| found.ok_or_else(|| Failure::new("docker.container_missing", "absent"))),
     }
+}
+
+/// Reads a named container with the requested labels. Only Docker's 404 establishes absence.
+///
+/// # Errors
+///
+/// Returns a failure for invalid input, an unexpected Docker response, or a reply too large for the relay.
+pub fn container_read_presence(input: &Value) -> Result<Option<Container>, Failure> {
+    let mut input = without_replay(input)?;
+    if input
+        .as_object_mut()
+        .and_then(|fields| fields.remove("presence"))
+        != Some(Value::Bool(true))
+        || input
+            .as_object()
+            .is_some_and(|fields| fields.values().any(Value::is_null))
+    {
+        return Err(invalid("presence"));
+    }
+    let labels = take_labels(&mut input)?.unwrap_or_default();
+    let input: ReadInput =
+        serde_json::from_value(input).map_err(|error| invalid(&error.to_string()))?;
+    target(input.socket.as_deref(), &input.name, input.timeout_seconds)?;
+    read_membership(
+        input.socket.as_deref(),
+        &input.name,
+        input.timeout_seconds,
+        &labels,
+        MembershipRead::Presence,
+    )
 }
 
 /// One read of a container's run by its exact name, within its own `timeout` seconds, as the process family's
@@ -851,6 +890,12 @@ fn run_of(
     )
 }
 
+#[derive(Clone, Copy)]
+enum MembershipRead {
+    Required,
+    Presence,
+}
+
 /// The same read as [`run_of`], also keeping the named labels and the network names. A value that is not copied is not
 /// formatted into the failure. An answer that does not fit one reply fails `docker.output_too_large`.
 fn read_membership(
@@ -858,14 +903,24 @@ fn read_membership(
     name: &str,
     timeout: u64,
     wanted: &[String],
-) -> Result<Container, Failure> {
+    mode: MembershipRead,
+) -> Result<Option<Container>, Failure> {
+    let presence = matches!(mode, MembershipRead::Presence);
     let url = format!("/containers/{name}/json");
-    let fail = |detail: String| Failure::new("docker.container_missing", detail);
+    let code = if presence {
+        API_FAILED
+    } else {
+        "docker.container_missing"
+    };
+    let fail = |detail: String| Failure::new(code, detail);
     let found = match system(socket, timeout).read_fields_when::<MembershipRun>(&url, |status| {
-        (200..400).contains(&status) && status != 204 && status != 304
+        status == 200
+            || (!presence && (200..400).contains(&status) && status != 204 && status != 304)
     }) {
         Ok((_, Some(found))) => found,
+        Ok((404, None)) if presence => return Ok(None),
         Ok((status, None)) => return Err(fail(format!("{url}: HTTP {status}"))),
+        Err(failure) if presence => return Err(failure),
         Err(failure) => return Err(fail(failure.detail)),
     };
     let labels = found
@@ -889,14 +944,17 @@ fn read_membership(
             config,
             image,
         },
-        "docker.container_missing",
+        code,
     )?;
+    if presence && !immutable_id(&container.id) {
+        return Err(fail(format!("{url}: expected a full container ID")));
+    }
     container.labels = Some(named_labels(labels, wanted, &url)?);
     container.networks = Some(network_names(networks, &url)?);
     // A label value or a network name has no input limit. The relay copies at most one reply, and a cut reply is not
     // JSON, so an answer that does not fit fails and nothing of it is returned.
     within_reply(&container, &url)?;
-    Ok(container)
+    Ok(Some(container))
 }
 
 /// Refuses an answer whose JSON, encoded again as the reply's string, does not fit one relay reply
@@ -1148,6 +1206,66 @@ fn inspect(docker: &NodeSystem, name: &str) -> Result<Option<Inspected>, Failure
         ));
     }
     Ok(Some(found))
+}
+
+pub(crate) fn immutable_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A null expected ID asserts absence without deleting anything. A full ID also fences
+/// removal against rename and replacement, and makes a retry verify both selectors.
+fn remove_expected(input: &EnsureInput, expected_id: &Value) -> Result<u32, Failure> {
+    if input.state != State::Absent {
+        return Err(invalid("expected_id requires state absent"));
+    }
+    let expected_id = match expected_id {
+        Value::Null => None,
+        Value::String(id) if immutable_id(id) => Some(id.as_str()),
+        _ => return Err(invalid("expected_id")),
+    };
+    target(input.socket.as_deref(), &input.name, input.timeout_seconds)?;
+    let system = system(input.socket.as_deref(), input.timeout_seconds);
+    let docker = &system;
+    let name = input.name.as_str();
+    let force = input.force;
+    let mismatch = || Failure::new("docker.container_id_mismatch", name);
+    let readback = || Failure::new("docker.readback_mismatch", name);
+    // Docker resolves IDs ahead of names. A 200 for a different name cannot prove absence.
+    let by_name = read(docker, name)?;
+    let changes = match (by_name, expected_id) {
+        (None, _) => 0,
+        (Some(container), Some(id)) if container.id == id => {
+            if container.auto_remove {
+                refuse_auto_remove(name, WhenStopped::Removed)?;
+            }
+            if !matches!(container.status.as_str(), "created" | "exited") && !force {
+                return Err(Failure::new("docker.container_running", name));
+            }
+            let url = format!("/containers/{id}?v=false&force={force}");
+            match docker.request("DELETE", &url)? {
+                Answer { status: 204, .. } => 1,
+                Answer { status: 404, .. } => 0,
+                other => return Err(unexpected(&url, &other)),
+            }
+        }
+        (Some(_), _) => return Err(mismatch()),
+    };
+
+    if let Some(id) = expected_id {
+        let url = format!("/containers/{id}/json");
+        match docker.status("GET", &url)?.0 {
+            404 => {}
+            200 => return Err(readback()),
+            status => return Err(Failure::new(API_FAILED, format!("{url}: HTTP {status}"))),
+        }
+    }
+    if read(docker, name)?.is_some() {
+        return Err(readback());
+    }
+    Ok(changes)
 }
 
 /// A Docker answer this primitive does not accept.

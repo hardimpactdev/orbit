@@ -6,8 +6,13 @@ namespace App\Domain\Operations;
 
 use App\Actions\Instances\StartInstanceRestoreAction;
 use App\Actions\Operations\ExpireOperationAction;
+use App\Domain\InstanceMigration\RustInstanceMigrate;
 use App\Domain\Instances\ClonePublication;
 use App\Domain\Instances\InstanceDestroyKind;
+use App\Domain\Instances\RustInstanceClone;
+use App\Domain\Instances\RustInstanceRestore;
+use App\Domain\Instances\RustInstanceTransfer;
+use App\Domain\Metrics\MetricsRoleInput;
 use App\Domain\Routes\NativeRouteCreatePlan;
 use App\Domain\Routes\RouteUpdateEngineFlow;
 use App\Domain\Shared\ResourceOperationException;
@@ -49,12 +54,12 @@ final class RoutePublicationHolds
     private const array RefreshedKinds = ['instance.create', 'instance.complete', 'instance.clone', 'instance.restore', 'route.create'];
 
     /**
-     * Kinds that are no Route write but publish Caddyfiles the Gateway rendered at their admission: an Ingress move. Admission takes
+     * Kinds outside Route admission that publish Caddyfiles rendered at their admission. Admission takes
      * the Nodes through `holdRun` or refuses; the terminal state frees them, as for a Route write.
      *
      * @var list<string>
      */
-    private const array RunKinds = ['node.role_relocate'];
+    private const array RunKinds = ['analytics.enable', 'node.remove', 'node.role_relocate', 'cluster.router_set', 'metrics.enable', 'metrics.disable'];
 
     /** A timed-out write that Swamp never confirmed stopped gives its Nodes back after this long. */
     private const int UnconfirmedMinutes = 15;
@@ -152,7 +157,7 @@ final class RoutePublicationHolds
      */
     public static function trackedKinds(): array
     {
-        return [...self::Kinds, ...self::StepKinds, ...self::RunKinds];
+        return array_values(array_unique([...self::Kinds, ...self::StepKinds, ...self::RunKinds]));
     }
 
     /**
@@ -183,6 +188,13 @@ final class RoutePublicationHolds
         return $nodes === [] || (! $this->waitingOverlaps($nodes) && $this->acquire($operation->id, $nodes));
     }
 
+    /** @param list<int> $nodes */
+    public function holdsRun(Operation $operation, array $nodes): bool
+    {
+        return DB::table('route_publication_holds')->where('operation_id', $operation->id)
+            ->whereIn('node_id', $nodes)->whereNull('lease_until')->count() === count($nodes);
+    }
+
     /** A Route write that waits for a held Node: native workflows report `waiting` too, and those are not ours. */
     public static function waitsForNodes(Operation $operation): bool
     {
@@ -196,6 +208,9 @@ final class RoutePublicationHolds
      */
     public static function keepsNodes(Operation $operation): bool
     {
+        if (data_get($operation->state, 'engine.receipt_outcome') !== null) {
+            return false;
+        }
         if (ExpireOperationAction::awaitsSettlement($operation)) {
             return true;
         }
@@ -226,7 +241,10 @@ final class RoutePublicationHolds
         if ($owner !== null) {
             return self::nodes($owner);
         }
-        $nodes = [];
+        $nodes = match ($operation->kind) {
+            'metrics.enable', 'metrics.disable' => MetricsRoleInput::publicationNodes($operation->input),
+            default => [],
+        };
         self::collect($operation->input, $nodes);
         // route.create's engine flow reads and writes on every Node of its plan, a VPN Node with DNS work alone included: all of them are held.
         if ($operation->kind === 'route.create' && is_array($operation->input['route_create'] ?? null)) {
@@ -781,6 +799,24 @@ final class RoutePublicationHolds
             }
             try {
                 $this->refreshPublication($operation);
+                if ($operation->kind === RustInstanceClone::Kind && isset($operation->input['rust_clone'])) {
+                    app(RustInstanceClone::class)->promote($operation);
+
+                    continue;
+                }
+                if ($operation->kind === RustInstanceRestore::Kind && isset($operation->input['rust_restore'])) {
+                    app(RustInstanceRestore::class)->promote($operation);
+
+                    continue;
+                }
+                if ($operation->kind === 'instance.migrate' && RustInstanceMigrate::pending($operation)
+                    && app(RustInstanceMigrate::class)->promote($operation)) {
+                    continue;
+                }
+                if ($operation->kind === RustInstanceTransfer::Kind && ($operation->input['rust_transfer_candidate'] ?? false) === true
+                    && app(RustInstanceTransfer::class)->promote($operation)) {
+                    continue;
+                }
             } catch (Throwable $exception) {
                 // A failed render never dispatches a run and gives its Nodes back to the next waiter.
                 app(StartSwampRun::class)->refuse($operation, $exception instanceof ResourceOperationException ? $exception

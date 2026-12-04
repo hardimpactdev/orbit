@@ -327,6 +327,21 @@ it('admits a container rollback only to the stopped old release and refuses olde
         ->and($record->error_code)->toBe('swamp.start_job_failed');
 });
 
+it('refuses the pinned retained rollback when the signed worker is unavailable', function (): void {
+    Queue::fake();
+    Http::fake();
+    $layout = GatewayReleaseLayout::fromConfig();
+    mkdir(dirname($layout->containerInventoryPath()), 0700, true);
+    file_put_contents($layout->containerInventoryPath(), json_encode(['version' => 2, 'live' => ReleaseA, 'old' => ReleaseB, 'host_retired' => true]));
+    config(['orbit.rust_retained_release_sha' => ReleaseB, 'orbit.rust_receipt_plans' => []]);
+
+    expect(fn () => app(AdmitSwampGatewayReleaseAction::class)->rollback(substr(ReleaseB, 0, 12)))
+        ->toThrow(fn (GatewayReleaseException $error) => expect($error->errorCode)->toBe('gateway.release_prepare_failed'))
+        ->and(GatewayRelease::query()->count())->toBe(0)
+        ->and(Operation::query()->where('kind', 'gateway.release')->count())->toBe(0);
+    Http::assertNothingSent();
+});
+
 it('observes the stopped old release that a container Gateway keeps for rollback', function (): void {
     $layout = GatewayReleaseLayout::fromConfig();
     mkdir(dirname($layout->containerInventoryPath()), 0700, true);

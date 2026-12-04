@@ -1,0 +1,112 @@
+name: Rust Gateway checks
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_BUILD_JOBS: "2"
+  RUST_TEST_THREADS: "2"
+
+jobs:
+  fmt:
+    name: Rust Gateway format
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt
+      - name: Check Rust Gateway formatting
+        working-directory: apps/gateway-rust
+        env:
+          RUSTUP_TOOLCHAIN: 1.100.1
+        run: cargo fmt --check
+
+  clippy:
+    name: Rust Gateway Clippy
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-gateway-cargo
+        with:
+          profile: clippy
+      - run: cargo clippy --locked --all-targets -- -D warnings
+        working-directory: apps/gateway-rust
+
+  archive:
+    name: Compile Rust Gateway tests
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-gateway-cargo
+        with:
+          profile: test
+      - uses: ./.github/actions/nextest
+      - name: Compile and archive the tests
+        working-directory: apps/gateway-rust
+        run: time cargo nextest archive --locked --archive-file "$RUNNER_TEMP/rust-gateway-tests.tar.zst"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-gateway-tests
+          path: ${{ runner.temp }}/rust-gateway-tests.tar.zst
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  test:
+    name: Rust Gateway tests (${{ matrix.shard }}/2)
+    needs: archive
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/php
+      - name: Install Gateway launcher and worker test dependencies
+        working-directory: apps/gateway
+        run: |
+          if [ ! -x /usr/bin/setfacl ]; then
+            sudo apt-get update
+            sudo apt-get install -y acl
+          fi
+          env -u COMPOSER_AUTH -u GITHUB_TOKEN -u GH_TOKEN COMPOSER_HOME="$(mktemp -d)" \
+            composer install --no-interaction --prefer-dist --no-scripts
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed
+        with:
+          deno-version: v2.9.8
+      - uses: ./.github/actions/nextest
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rust-gateway-tests
+          path: ${{ runner.temp }}
+      - name: Run archived tests
+        working-directory: apps/gateway-rust
+        run: |
+          time cargo nextest run --archive-file "$RUNNER_TEMP/rust-gateway-tests.tar.zst" \
+            --partition count:${{ matrix.shard }}/2 --test-threads 2 --no-fail-fast
+
+  release:
+    name: Rust Gateway release rehearsal
+    if: github.ref != 'refs/heads/main' && github.event_name != 'merge_group'
+    uses: ./.github/workflows/rust-gateway-binary.yml
+    with:
+      commit: ${{ github.sha }}

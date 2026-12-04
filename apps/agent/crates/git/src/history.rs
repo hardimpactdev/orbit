@@ -27,6 +27,8 @@ struct HistoryInput {
     repository: String,
     #[serde(default, deserialize_with = "crate::given")]
     at: Option<crate::At>,
+    #[serde(default, deserialize_with = "crate::given")]
+    account: Option<crate::HostAccount>,
     /// The read's budget, 1 ms to 10 s: every call is killed at it.
     budget_ms: u64,
     queries: Vec<Query>,
@@ -325,7 +327,7 @@ fn read(
     } else {
         std::time::Instant::now()
     };
-    let system = &system.targeted_since(input.at.as_ref(), Some(input.budget_ms), since)?;
+    let system = &system.checkout_account(input.account.as_ref(), input.at.as_ref())?.targeted_since(input.at.as_ref(), Some(input.budget_ms), since)?;
     // A read that asks `ref`, `common_paths`, `count_set` or `reached` tells a missing repository apart, so a caller can
     // read a missing mirror as holding no ref; every other read fails as before.
     if typed && !present(system, &repository)? {

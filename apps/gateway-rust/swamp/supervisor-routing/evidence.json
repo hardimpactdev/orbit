@@ -1,0 +1,529 @@
+{
+  "instance": {
+    "id": 4225,
+    "node": "beast",
+    "name": "gateway-rust-spike",
+    "guest": "nested-gateway"
+  },
+  "expectations": {
+    "launch": "Ordinary HTTPS ingress, active private units as orbit, engine ready signal, one authenticated PHP connection, executor joined and 8443 initially blocked.",
+    "outage": "Rust start redelivers while stopped; drain Horizon; admit PHP process.start with zero orders; same pending StartAdmittedSwampRun UUID and operation ID on DB 1 before and after graceful Valkey restart; restart Horizon; that exact job and PHP Operation complete; one applied systemd order, one process start; Rust admission remains queued.",
+    "crash": "Suspend the target executor, start Rust for the outstanding admission, observe one order and zero receipts, SIGKILL its worker through systemd, resume target; without another worker start command observe one automatic restart, same Operation and keyed replay, one applied receipt, both ACK backlogs drained, real 8443 HTTP 200.",
+    "rollback": "Stop Rust again and submit ordinary PHP firewall.remove. Horizon completes its second stock start job. One order and one receipt, no 8443 rows, traffic times out, exactly three node Operations, one target service start and no SQLite jobs.",
+    "down": "Remove the owned fixture, verify no process, private data or delegated scope remains."
+  },
+  "runs": [
+    {
+      "id": "cfa5c66d-7378-4016-a652-65b2d84e7a4c",
+      "workflowId": "012a1514-eae0-435b-a825-380003e68f78",
+      "workflowName": "gateway-supervisor-routing",
+      "inputs": {
+        "fixture": "wr-sup3"
+      },
+      "status": "succeeded",
+      "startedAt": "2026-12-01T18:55:37.222Z",
+      "completedAt": "2026-12-01T18:56:07.954Z",
+      "source": "d6ddee897d66b9824a6813aa3e780d866e62ec7f",
+      "archive": "nested-gateway:/home/orbit/supervisor-proof-history/cfa5c66d-7378-4016-a652-65b2d84e7a4c/repo",
+      "history_export_sha256": "37d805b28ca1c01d409c8acb3976e85eea7ae913ffadb4878bdf33da51fed9bd",
+      "counts": {
+        "native_steps": 10,
+        "native_assertions": 5,
+        "jobs": 2,
+        "validation_checks": 16,
+        "validation_warnings": 0
+      },
+      "steps": [
+        {
+          "job": "supervision",
+          "step": "launch",
+          "status": "succeeded",
+          "artifact": {
+            "dataId": "6dc554bf-393f-4731-8919-579979b49c4e",
+            "version": 1
+          },
+          "stdout": [
+            "ready wr-sup3php_entry=/home/orbit/sup-proof/php/apps/gateway/public/index.php firewall_owner=rust",
+            "{\"gateway_subscriptions\": [\"orbit.gw.receipts\", \"orbit.gw.engine\", \"$SYS.REQ.USER.AUTH\"], \"one_php_subscriber\": true, \"unknown_peer\": \"-ERR 'Authorization Violation'\", \"before_http\": [\"000\", 28], \"durables\": {\"gateway-receipts\": {\"num_redelivered\": 0, \"num_ack_pending\": 0, \"ack_floor\": {\"consumer_seq\": 0, \"stream_seq\": 0}, \"delivered\": {\"consumer_seq\": 0, \"stream_seq\": 0}}, \"gateway-engine\": {\"num_redelivered\": 0, \"num_ack_pending\": 0, \"ack_floor\": {\"consumer_seq\": 0, \"stream_seq\": 0}, \"delivered\": {\"consumer_seq\": 0, \"stream_seq\": 0}}}}",
+            "Id=proof-engine.service",
+            "ActiveState=active",
+            "SubState=running",
+            "Type=notify",
+            "Restart=always",
+            "RestartUSec=2s",
+            "MainPID=23",
+            "NRestarts=0",
+            "User=orbit",
+            "",
+            "Id=proof-horizon.service",
+            "ActiveState=active",
+            "SubState=running",
+            "Type=simple",
+            "Restart=always",
+            "RestartUSec=2s",
+            "MainPID=38",
+            "NRestarts=0",
+            "User=orbit",
+            "",
+            "Id=proof-worker.service",
+            "ActiveState=active",
+            "SubState=running",
+            "Type=simple",
+            "Restart=always",
+            "RestartUSec=2s",
+            "MainPID=39",
+            "NRestarts=0",
+            "User=orbit",
+            "",
+            "Id=proof-valkey.service",
+            "ActiveState=active",
+            "SubState=running",
+            "Type=simple",
+            "Restart=always",
+            "RestartUSec=2s",
+            "MainPID=22",
+            "NRestarts=0",
+            "User=orbit",
+            "d6ddee897d66b9824a6813aa3e780d866e62ec7f",
+            "fecd3f713206fe3ad755cbdb825f3ad0113f1841647b6cf2d44eb60b3c9e1265  rust-gateway",
+            "3fea34810d0da7254896106e5be541a9edaf1863f9da1bf8f69ea4c9d791b6f9  repo/workflows/workflow-supervisor.yaml",
+            "687dc02d03b443d8dac0428dd48532813dc824529c3c5da3c68b870860117662  rehearsal/prepare.py",
+            "76c3e3d3dd24537420842438f4fe4a26ef326c16ed600beb8628aeb1f8ad8ee3  rehearsal/run-step",
+            "3583fab0a170b31b08c2318c6b404a5c3b201d34df54971a4aa2bed57b3a4f3a  rehearsal/manager",
+            "69387579f7bb2ffa4f21bad2e7f961d4a1462ce6f69b341b9a4fac41129d0d02  rehearsal/services",
+            "514de1be3f03faa333023568e23297e905f2e3b20e9e84148129ff0c69f7a831  rehearsal/entry",
+            "671791a69c75af6b6208b9699af38db2da4bd99e862ce8c1a4d1fd4e22679f7f  rehearsal/queue-check.py",
+            "4e9e1ebeaeeaf8ad6ef8a5dbe58d01012f7d306f31530cf408badd41694d05ff  worker-routing/control",
+            "aa8aee721045eafcd9ff99f3c961745e73a36abb7b4be1fcc12f2fe78de652b3  worker-routing/manager",
+            "06bcab96eba764a9932e3cae586acfe84280d64c840f09f2a67fcae10f1b3526  worker-routing/probe.py",
+            "d593929f534ec5e5da428f7e85ed467254a12c3ce7555b4f68070b37e15e1554  control",
+            "8f01496ea98a5637d431db1265d9523012a3b893e9987020723de175adc3d5a9  probe.py",
+            "f42c6317c3ef6ecdb1e38d81348ddb3177655280babefda0a81ec0aec1d8723b  routing/start",
+            "6bb8cdecf0b5bfa0dcdc6d2d428bb8540dac153e60eee36a3d34ff0c0763837d  fx",
+            "4e382107391f113eb9287d3a16e9f1807ff82f77ceae8cf59952d1717e6958f3  fixture/holder.sh",
+            "6b708968462d68e57884f9af274a05847dfca8aa5b4c175e06a48e37b7a1d990  fixture/target.sh",
+            "5f183ec5721876f12b4b64a3577c348e3b85989c630bece895a53ff330bd9eec  fixture/fx",
+            "45d18d300f56f0e562233799a6e996e94692758805c63fb40a0c867b9f93bbe7  engine-unit",
+            "bcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d  public/index.php",
+            "53ed6bdd628be3fb37417bdef7596f495f60a5933f086fe8fe7735f6a9ce16b7  app/Infrastructure/Gateway/GatewayQueueRedis.php",
+            "88557d1eae28d72180eea0da6e7538e9bb559de639b202a3f1d94ae44a8018e6  config/queue.php",
+            "0be29555c5e08d5bf182c5e42506090465d851034b9fb31ed6e84d8d52517342  config/horizon.php",
+            "646825a956803b8859e378f2246d815b0a5aba820dfda27f4a608e3f235e5a5a  app/Domain/Engine/Engine.php",
+            "6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  orbit-agent",
+            "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  nats-server",
+            "d028653c1cc116eba612989f533d9afc2df1aca9b6e085e26101a4ef09bf448d  gateway.sqlite"
+          ]
+        },
+        {
+          "job": "supervision",
+          "step": "ready",
+          "status": "succeeded",
+          "assertion": {
+            "passed": true,
+            "expr": "steps.launch.outputs.stdout.contains(\"Type=notify\") && steps.launch.outputs.stdout.contains(\"proof-horizon.service\") && steps.launch.outputs.stdout.contains('\"one_php_subscriber\": true')",
+            "message": "Private systemd must start Horizon and the ready-notifying PHP bus engine.",
+            "severity": "high"
+          }
+        },
+        {
+          "job": "supervision",
+          "step": "outage",
+          "status": "succeeded",
+          "artifact": {
+            "dataId": "8b436057-b06c-4e14-b769-aaad93f1d6a2",
+            "version": 1
+          },
+          "stdout": [
+            "{\"rust\": {\"http\": 202, \"id\": 2, \"kind\": \"firewall.allow\"}, \"rust_owner\": \"rust\", \"redelivery\": {\"num_redelivered\": 1, \"num_ack_pending\": 1, \"ack_floor\": {\"consumer_seq\": 0, \"stream_seq\": 0}, \"delivered\": {\"consumer_seq\": 2, \"stream_seq\": 1, \"last_active\": \"2026-12-01T18:55:43.086035868Z\"}}}",
+            "php_entry=/home/orbit/sup-proof/php/apps/gateway/public/index.php firewall_owner=php",
+            "{\"queued_php\": {\"http\": 202, \"id\": 3, \"kind\": \"process.start\"}, \"orders_while_horizon_stopped\": 0}",
+            "valkey=9.0.4 user=gateway-queue db=1 appendonly=yes maxmemory-policy=noeviction sqlite_jobs=0",
+            "{\"valkey_restart\": \"before\", \"pending_job\": {\"job_id\": \"79f1fc4b-8c84-4e18-b511-8fd5ab655f8a\", \"name\": \"App\\\\Jobs\\\\Operations\\\\StartAdmittedSwampRun\", \"operation\": 3}, \"queue\": \"operation-starts\"}",
+            "valkey_restart_pid=22->148",
+            "valkey=9.0.4 user=gateway-queue db=1 appendonly=yes maxmemory-policy=noeviction sqlite_jobs=0",
+            "{\"valkey_restart\": \"after\", \"pending_job\": {\"job_id\": \"79f1fc4b-8c84-4e18-b511-8fd5ab655f8a\", \"name\": \"App\\\\Jobs\\\\Operations\\\\StartAdmittedSwampRun\", \"operation\": 3}, \"queue\": \"operation-starts\"}",
+            "{\"admission\": {\"http\": 202, \"id\": 3, \"kind\": \"process.start\"}, \"process_owner\": null, \"process\": {\"id\": 3, \"kind\": \"process.start\", \"status\": \"succeeded\", \"error_code\": null, \"result\": {\"ready\": true, \"state\": \"active\"}}, \"firewall\": {\"id\": 2, \"kind\": \"firewall.allow\", \"status\": \"queued\", \"error_code\": null, \"result\": null}, \"process_order\": [{\"operation\": \"3:converge\", \"action\": \"systemd.unit.ensure\", \"target\": \"2:process-1\"}], \"process_receipt\": [{\"operation\": \"3:converge\", \"action\": \"systemd.unit.ensure\", \"target\": \"2:process-1\", \"status\": \"applied\", \"changes\": 2}], \"php_replay\": {\"http\": 202, \"id\": 3, \"kind\": \"process.start\"}}",
+            "valkey=9.0.4 user=gateway-queue db=1 appendonly=yes maxmemory-policy=noeviction sqlite_jobs=0",
+            "{\"completed_jobs\": [{\"job_id\": \"79f1fc4b-8c84-4e18-b511-8fd5ab655f8a\", \"name\": \"App\\\\Jobs\\\\Operations\\\\StartAdmittedSwampRun\", \"operation\": 3}], \"queue\": \"operation-starts\", \"pending\": 0}"
+          ]
+        },
+        {
+          "job": "supervision",
+          "step": "independent",
+          "status": "succeeded",
+          "assertion": {
+            "passed": true,
+            "expr": "steps.outage.outputs.stdout.contains(\"systemd.unit.ensure\") && steps.outage.outputs.stdout.contains(\"maxmemory-policy=noeviction\") && steps.outage.outputs.stdout.contains('\"num_ack_pending\": 1') && steps.outage.outputs.stdout.contains(\"operation-starts\")",
+            "message": "The PHP start must succeed through the Redis-backed worker pool while Rust is unavailable.",
+            "severity": "high"
+          }
+        },
+        {
+          "job": "supervision",
+          "step": "crash",
+          "status": "succeeded",
+          "artifact": {
+            "dataId": "fe8d8379-a0bf-46a1-9953-3ad166306460",
+            "version": 1
+          },
+          "stdout": [
+            "{\"firewall_orders\": [{\"operation\": \"2:ensure-0\", \"action\": \"ufw.ensure_rule\", \"target\": \"2\"}], \"receipts\": 0}",
+            "{\"operation\": {\"id\": 2, \"kind\": \"firewall.allow\", \"status\": \"succeeded\", \"error_code\": null, \"result\": {\"backend\": \"active\"}}, \"replay\": {\"http\": 202, \"id\": 2, \"kind\": \"firewall.allow\"}, \"firewall_order\": [{\"operation\": \"2:ensure-0\", \"action\": \"ufw.ensure_rule\", \"target\": \"2\"}], \"firewall_receipt\": [{\"operation\": \"2:ensure-0\", \"action\": \"ufw.ensure_rule\", \"target\": \"2\", \"status\": \"applied\", \"changes\": 2}], \"after_http\": [\"200\", 0], \"operations\": 2, \"final_durables\": {\"gateway-receipts\": {\"num_redelivered\": 0, \"num_ack_pending\": 0, \"ack_floor\": {\"consumer_seq\": 4, \"stream_seq\": 2, \"last_active\": \"2026-12-01T18:56:04.815157604Z\"}, \"delivered\": {\"consumer_seq\": 4, \"stream_seq\": 2, \"last_active\": \"2026-12-01T18:56:04.784042248Z\"}}, \"gateway-engine\": {\"num_redelivered\": 0, \"num_ack_pending\": 0, \"ack_floor\": {\"consumer_seq\": 22, \"stream_seq\": 2, \"last_active\": \"2026-12-01T18:56:02.144980213Z\"}, \"delivered\": {\"consumer_seq\": 22, \"stream_seq\": 2, \"last_active\": \"2026-12-01T18:56:02.125588524Z\"}}}}",
+            "{\"systemd_restarted_worker\": true, \"before\": {\"Id\": \"proof-worker.service\", \"ActiveState\": \"active\", \"SubState\": \"running\", \"Type\": \"simple\", \"Restart\": \"always\", \"RestartUSec\": \"2s\", \"MainPID\": \"252\", \"NRestarts\": \"0\", \"User\": \"orbit\"}, \"after\": {\"Id\": \"proof-worker.service\", \"ActiveState\": \"active\", \"SubState\": \"running\", \"Type\": \"simple\", \"Restart\": \"always\", \"RestartUSec\": \"2s\", \"MainPID\": \"265\", \"NRestarts\": \"1\", \"User\": \"orbit\"}}"
+          ]
+        },
+        {
+          "job": "supervision",
+          "step": "recovered",
+          "status": "succeeded",
+          "assertion": {
+            "passed": true,
+            "expr": "steps.crash.outputs.stdout.contains('\"systemd_restarted_worker\": true') && steps.crash.outputs.stdout.contains('\"after_http\": [\"200\", 0]') && steps.crash.outputs.stdout.contains('\"operations\": 2')",
+            "message": "Automatic restart must resume the same Rust admission with one applied effect.",
+            "severity": "high"
+          }
+        },
+        {
+          "job": "supervision",
+          "step": "rollback",
+          "status": "succeeded",
+          "artifact": {
+            "dataId": "e5bbaaad-ca53-479a-9947-bcab23ad4da9",
+            "version": 1
+          },
+          "stdout": [
+            "{\"operation\": {\"id\": 4, \"kind\": \"firewall.remove\", \"status\": \"succeeded\", \"error_code\": null, \"result\": {\"backend\": \"absent\"}}, \"owner\": null, \"orders\": [{\"operation\": \"4:ensure-0\", \"action\": \"ufw.ensure_rule\", \"target\": \"2\"}], \"receipts\": [{\"operation\": \"4:ensure-0\", \"action\": \"ufw.ensure_rule\", \"target\": \"2\", \"status\": \"applied\", \"changes\": 2}], \"after_remove_http\": [\"000\", 28], \"operations\": 3, \"rust_ingress\": [[\"POST\", \"/api/v1/nodes/2/firewall-rules/allow\", \"10.231.0.1\", 202]]}",
+            "Status: active",
+            "",
+            "     To                         Action      From",
+            "     --                         ------      ----",
+            "[ 1] 22/tcp                     ALLOW IN    Anywhere                  ",
+            "[ 2] 22/tcp (v6)                ALLOW IN    Anywhere (v6)             ",
+            "valkey=9.0.4 user=gateway-queue db=1 appendonly=yes maxmemory-policy=noeviction sqlite_jobs=0",
+            "{\"completed_jobs\": [{\"job_id\": \"e3b986d2-5bc0-4a0d-ae5e-767337364168\", \"name\": \"App\\\\Jobs\\\\Operations\\\\StartAdmittedSwampRun\", \"operation\": 4}, {\"job_id\": \"79f1fc4b-8c84-4e18-b511-8fd5ab655f8a\", \"name\": \"App\\\\Jobs\\\\Operations\\\\StartAdmittedSwampRun\", \"operation\": 3}], \"queue\": \"operation-starts\", \"pending\": 0}"
+          ]
+        },
+        {
+          "job": "supervision",
+          "step": "removed",
+          "status": "succeeded",
+          "assertion": {
+            "passed": true,
+            "expr": "steps.rollback.outputs.stdout.contains('\"operations\": 3') && steps.rollback.outputs.stdout.contains('\"after_remove_http\": [\"000\", 28]') && steps.rollback.outputs.stdout.contains(\"sqlite_jobs=0\")",
+            "message": "PHP must remove the rule during rollback while the Rust worker remains stopped.",
+            "severity": "high"
+          }
+        },
+        {
+          "job": "cleanup",
+          "step": "down",
+          "status": "succeeded",
+          "artifact": {
+            "dataId": "1cc29ae2-ba9d-4fff-8c37-61e05b76aa11",
+            "version": 1
+          },
+          "stdout": [
+            "down wr-sup3 left=0"
+          ]
+        },
+        {
+          "job": "cleanup",
+          "step": "clean",
+          "status": "succeeded",
+          "assertion": {
+            "passed": true,
+            "expr": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\"",
+            "message": "Check private namespace, scope and fixture cleanup.",
+            "severity": "high"
+          }
+        }
+      ]
+    },
+    {
+      "id": "879eb818-f28f-469e-b67f-ddaa611696b0",
+      "workflowId": "012a1514-eae0-435b-a825-380003e68f78",
+      "workflowName": "gateway-supervisor-routing",
+      "inputs": {
+        "fixture": "wr-sup-final2"
+      },
+      "status": "succeeded",
+      "startedAt": "2026-12-01T19:03:12.845Z",
+      "completedAt": "2026-12-01T19:03:43.394Z",
+      "source": "46688d5f36a575a6aef37711a60bdb46fd0b048a",
+      "archive": "nested-gateway:/home/orbit/supervisor-proof-history/879eb818-f28f-469e-b67f-ddaa611696b0/repo",
+      "history_export_sha256": "4f1b03eb46eb8301bd7a78ad101493abc02a88fbb0c08cbaecb5cccd8a6579c0",
+      "counts": {
+        "native_steps": 10,
+        "native_assertions": 5,
+        "jobs": 2,
+        "validation_checks": 16,
+        "validation_warnings": 0
+      },
+      "steps": [
+        {
+          "job": "supervision",
+          "step": "launch",
+          "status": "succeeded",
+          "artifact": {
+            "dataId": "9f0d13a9-d272-4994-9c3f-f74e1cebce8a",
+            "version": 1
+          },
+          "stdout": [
+            "ready wr-sup-final2",
+            "   INFO  Running migrations.  ",
+            "",
+            "  2027_04_02_000000_create_rust_firewall_notices ................ 10.72ms DONE",
+            "",
+            "php_entry=/home/orbit/sup-proof/php/apps/gateway/public/index.php firewall_owner=rust",
+            "{\"gateway_subscriptions\": [\"orbit.gw.receipts\", \"orbit.gw.engine\", \"$SYS.REQ.USER.AUTH\"], \"one_php_subscriber\": true, \"unknown_peer\": \"-ERR 'Authorization Violation'\", \"before_http\": [\"000\", 28], \"durables\": {\"gateway-receipts\": {\"num_redelivered\": 0, \"num_ack_pending\": 0, \"ack_floor\": {\"consumer_seq\": 0, \"stream_seq\": 0}, \"delivered\": {\"consumer_seq\": 0, \"stream_seq\": 0}}, \"gateway-engine\": {\"num_redelivered\": 0, \"num_ack_pending\": 0, \"ack_floor\": {\"consumer_seq\": 0, \"stream_seq\": 0}, \"delivered\": {\"consumer_seq\": 0, \"stream_seq\": 0}}}}",
+            "Id=proof-engine.service",
+            "ActiveState=active",
+            "SubState=running",
+            "Type=notify",
+            "Restart=always",
+            "RestartUSec=2s",
+            "MainPID=23",
+            "NRestarts=0",
+            "User=orbit",
+            "",
+            "Id=proof-horizon.service",
+            "ActiveState=active",
+            "SubState=running",
+            "Type=simple",
+            "Restart=always",
+            "RestartUSec=2s",
+            "MainPID=38",
+            "NRestarts=0",
+            "User=orbit",
+            "",
+            "Id=proof-worker.service",
+            "ActiveState=active",
+            "SubState=running",
+            "Type=simple",
+            "Restart=always",
+            "RestartUSec=2s",
+            "MainPID=39",
+            "NRestarts=0",
+            "User=orbit",
+            "",
+            "Id=proof-valkey.service",
+            "ActiveState=active",
+            "SubState=running",
+            "Type=simple",
+            "Restart=always",
+            "RestartUSec=2s",
+            "MainPID=22",
+            "NRestarts=0",
+            "User=orbit",
+            "systemd 259 (259.9-0ubuntu0.1)",
+            "Valkey server v=9.0.4 sha=00000000:0 malloc=jemalloc-5.3.0 bits=64 build=256ea4cb0edac842",
+            "PHP 8.5.13 (cli) (built: Nov 18 2026 12:39:09) (NTS)",
+            "a37f481da20c11ba2b5d06fcf549f3a0afdbfd903c7694411295e39f11f34234  /lib/systemd/systemd",
+            "2cad3c3f3d307ff1dd5d5762c7ecc5f719cf8c671a5f4cfd4b8f2878a7888582  /usr/bin/valkey-server",
+            "bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee  /usr/bin/php8.5",
+            "46688d5f36a575a6aef37711a60bdb46fd0b048a",
+            "dde3d7a33d2b54fa80f4303586df6d86b01d932c26da4758caba38f9d4d20bc0  rust-gateway",
+            "3fea34810d0da7254896106e5be541a9edaf1863f9da1bf8f69ea4c9d791b6f9  repo/workflows/workflow-supervisor.yaml",
+            "7a5caee656c59df9efc529cde74eadbb72a322ff4fe1f1bfc2f7571a8a5f6fc3  rehearsal/prepare.py",
+            "47539ae48c1f2d8a43485c13606716c24072ad8ead5ba174227042ccbb441369  rehearsal/run-step",
+            "3583fab0a170b31b08c2318c6b404a5c3b201d34df54971a4aa2bed57b3a4f3a  rehearsal/manager",
+            "69387579f7bb2ffa4f21bad2e7f961d4a1462ce6f69b341b9a4fac41129d0d02  rehearsal/services",
+            "514de1be3f03faa333023568e23297e905f2e3b20e9e84148129ff0c69f7a831  rehearsal/entry",
+            "671791a69c75af6b6208b9699af38db2da4bd99e862ce8c1a4d1fd4e22679f7f  rehearsal/queue-check.py",
+            "599840da639f96d32c0b012f8854e9f3e7013656fddbb44eeadbcd3baff8f26c  worker-routing/control",
+            "aa8aee721045eafcd9ff99f3c961745e73a36abb7b4be1fcc12f2fe78de652b3  worker-routing/manager",
+            "06bcab96eba764a9932e3cae586acfe84280d64c840f09f2a67fcae10f1b3526  worker-routing/probe.py",
+            "d593929f534ec5e5da428f7e85ed467254a12c3ce7555b4f68070b37e15e1554  control",
+            "8f01496ea98a5637d431db1265d9523012a3b893e9987020723de175adc3d5a9  probe.py",
+            "1f4178c29e72f200a63909b499becaa18bc7b399199183c015a3dd9392956225  routing/start",
+            "6bb8cdecf0b5bfa0dcdc6d2d428bb8540dac153e60eee36a3d34ff0c0763837d  fx",
+            "4e382107391f113eb9287d3a16e9f1807ff82f77ceae8cf59952d1717e6958f3  fixture/holder.sh",
+            "6b708968462d68e57884f9af274a05847dfca8aa5b4c175e06a48e37b7a1d990  fixture/target.sh",
+            "5f183ec5721876f12b4b64a3577c348e3b85989c630bece895a53ff330bd9eec  fixture/fx",
+            "45d18d300f56f0e562233799a6e996e94692758805c63fb40a0c867b9f93bbe7  engine-unit",
+            "bcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d  public/index.php",
+            "53ed6bdd628be3fb37417bdef7596f495f60a5933f086fe8fe7735f6a9ce16b7  app/Infrastructure/Gateway/GatewayQueueRedis.php",
+            "88557d1eae28d72180eea0da6e7538e9bb559de639b202a3f1d94ae44a8018e6  config/queue.php",
+            "0be29555c5e08d5bf182c5e42506090465d851034b9fb31ed6e84d8d52517342  config/horizon.php",
+            "646825a956803b8859e378f2246d815b0a5aba820dfda27f4a608e3f235e5a5a  app/Domain/Engine/Engine.php",
+            "f9c67fd01143954362e925d4be49cfb31df41f6a1b5dfed2771342efc7bbfead  database/migrations/2027_04_02_000000_create_rust_firewall_notices.php",
+            "f20705f4858e37ac1f73311ee2bba63558a0b8dc994f5ea4fed2b97d0f434e6a  app/Infrastructure/Engine/RustFirewallNotices.php",
+            "6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  orbit-agent",
+            "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  nats-server",
+            "d028653c1cc116eba612989f533d9afc2df1aca9b6e085e26101a4ef09bf448d  gateway.sqlite"
+          ]
+        },
+        {
+          "job": "supervision",
+          "step": "ready",
+          "status": "succeeded",
+          "assertion": {
+            "passed": true,
+            "expr": "steps.launch.outputs.stdout.contains(\"Type=notify\") && steps.launch.outputs.stdout.contains(\"proof-horizon.service\") && steps.launch.outputs.stdout.contains('\"one_php_subscriber\": true')",
+            "message": "Private systemd must start Horizon and the ready-notifying PHP bus engine.",
+            "severity": "high"
+          }
+        },
+        {
+          "job": "supervision",
+          "step": "outage",
+          "status": "succeeded",
+          "artifact": {
+            "dataId": "94d782e1-96e6-44f0-a235-5c34f11be65d",
+            "version": 1
+          },
+          "stdout": [
+            "{\"rust\": {\"http\": 202, \"id\": 2, \"kind\": \"firewall.allow\"}, \"rust_owner\": \"rust\", \"redelivery\": {\"num_redelivered\": 1, \"num_ack_pending\": 1, \"ack_floor\": {\"consumer_seq\": 0, \"stream_seq\": 0}, \"delivered\": {\"consumer_seq\": 2, \"stream_seq\": 1, \"last_active\": \"2026-12-01T19:03:18.845513637Z\"}}}",
+            "php_entry=/home/orbit/sup-proof/php/apps/gateway/public/index.php firewall_owner=php",
+            "{\"queued_php\": {\"http\": 202, \"id\": 3, \"kind\": \"process.start\"}, \"orders_while_horizon_stopped\": 0}",
+            "valkey=9.0.4 user=gateway-queue db=1 appendonly=yes maxmemory-policy=noeviction sqlite_jobs=0",
+            "{\"valkey_restart\": \"before\", \"pending_job\": {\"job_id\": \"2cb080d9-00d8-4eed-84f7-627c25b2c5cb\", \"name\": \"App\\\\Jobs\\\\Operations\\\\StartAdmittedSwampRun\", \"operation\": 3}, \"queue\": \"operation-starts\"}",
+            "valkey_restart_pid=22->148",
+            "valkey=9.0.4 user=gateway-queue db=1 appendonly=yes maxmemory-policy=noeviction sqlite_jobs=0",
+            "{\"valkey_restart\": \"after\", \"pending_job\": {\"job_id\": \"2cb080d9-00d8-4eed-84f7-627c25b2c5cb\", \"name\": \"App\\\\Jobs\\\\Operations\\\\StartAdmittedSwampRun\", \"operation\": 3}, \"queue\": \"operation-starts\"}",
+            "{\"admission\": {\"http\": 202, \"id\": 3, \"kind\": \"process.start\"}, \"process_owner\": null, \"process\": {\"id\": 3, \"kind\": \"process.start\", \"status\": \"succeeded\", \"error_code\": null, \"result\": {\"ready\": true, \"state\": \"active\"}}, \"firewall\": {\"id\": 2, \"kind\": \"firewall.allow\", \"status\": \"queued\", \"error_code\": null, \"result\": null}, \"process_order\": [{\"operation\": \"3:converge\", \"action\": \"systemd.unit.ensure\", \"target\": \"2:process-1\"}], \"process_receipt\": [{\"operation\": \"3:converge\", \"action\": \"systemd.unit.ensure\", \"target\": \"2:process-1\", \"status\": \"applied\", \"changes\": 2}], \"php_replay\": {\"http\": 202, \"id\": 3, \"kind\": \"process.start\"}}",
+            "valkey=9.0.4 user=gateway-queue db=1 appendonly=yes maxmemory-policy=noeviction sqlite_jobs=0",
+            "{\"completed_jobs\": [{\"job_id\": \"2cb080d9-00d8-4eed-84f7-627c25b2c5cb\", \"name\": \"App\\\\Jobs\\\\Operations\\\\StartAdmittedSwampRun\", \"operation\": 3}], \"queue\": \"operation-starts\", \"pending\": 0}"
+          ]
+        },
+        {
+          "job": "supervision",
+          "step": "independent",
+          "status": "succeeded",
+          "assertion": {
+            "passed": true,
+            "expr": "steps.outage.outputs.stdout.contains(\"systemd.unit.ensure\") && steps.outage.outputs.stdout.contains(\"maxmemory-policy=noeviction\") && steps.outage.outputs.stdout.contains('\"num_ack_pending\": 1') && steps.outage.outputs.stdout.contains(\"operation-starts\")",
+            "message": "The PHP start must succeed through the Redis-backed worker pool while Rust is unavailable.",
+            "severity": "high"
+          }
+        },
+        {
+          "job": "supervision",
+          "step": "crash",
+          "status": "succeeded",
+          "artifact": {
+            "dataId": "46375e6d-19f9-4f5f-ba3f-d3270a5fefd7",
+            "version": 1
+          },
+          "stdout": [
+            "{\"firewall_orders\": [{\"operation\": \"2:ensure-0\", \"action\": \"ufw.ensure_rule\", \"target\": \"2\"}], \"receipts\": 0}",
+            "{\"operation\": {\"id\": 2, \"kind\": \"firewall.allow\", \"status\": \"succeeded\", \"error_code\": null, \"result\": {\"backend\": \"active\"}}, \"replay\": {\"http\": 202, \"id\": 2, \"kind\": \"firewall.allow\"}, \"firewall_order\": [{\"operation\": \"2:ensure-0\", \"action\": \"ufw.ensure_rule\", \"target\": \"2\"}], \"firewall_receipt\": [{\"operation\": \"2:ensure-0\", \"action\": \"ufw.ensure_rule\", \"target\": \"2\", \"status\": \"applied\", \"changes\": 2}], \"after_http\": [\"200\", 0], \"operations\": 2, \"final_durables\": {\"gateway-receipts\": {\"num_redelivered\": 0, \"num_ack_pending\": 0, \"ack_floor\": {\"consumer_seq\": 4, \"stream_seq\": 2, \"last_active\": \"2026-12-01T19:03:39.529846012Z\"}, \"delivered\": {\"consumer_seq\": 4, \"stream_seq\": 2, \"last_active\": \"2026-12-01T19:03:39.498446109Z\"}}, \"gateway-engine\": {\"num_redelivered\": 0, \"num_ack_pending\": 0, \"ack_floor\": {\"consumer_seq\": 21, \"stream_seq\": 2, \"last_active\": \"2026-12-01T19:03:36.94838103Z\"}, \"delivered\": {\"consumer_seq\": 21, \"stream_seq\": 2, \"last_active\": \"2026-12-01T19:03:36.9267505Z\"}}}}",
+            "{\"systemd_restarted_worker\": true, \"before\": {\"Id\": \"proof-worker.service\", \"ActiveState\": \"active\", \"SubState\": \"running\", \"Type\": \"simple\", \"Restart\": \"always\", \"RestartUSec\": \"2s\", \"MainPID\": \"252\", \"NRestarts\": \"0\", \"User\": \"orbit\"}, \"after\": {\"Id\": \"proof-worker.service\", \"ActiveState\": \"active\", \"SubState\": \"running\", \"Type\": \"simple\", \"Restart\": \"always\", \"RestartUSec\": \"2s\", \"MainPID\": \"265\", \"NRestarts\": \"1\", \"User\": \"orbit\"}}"
+          ]
+        },
+        {
+          "job": "supervision",
+          "step": "recovered",
+          "status": "succeeded",
+          "assertion": {
+            "passed": true,
+            "expr": "steps.crash.outputs.stdout.contains('\"systemd_restarted_worker\": true') && steps.crash.outputs.stdout.contains('\"after_http\": [\"200\", 0]') && steps.crash.outputs.stdout.contains('\"operations\": 2')",
+            "message": "Automatic restart must resume the same Rust admission with one applied effect.",
+            "severity": "high"
+          }
+        },
+        {
+          "job": "supervision",
+          "step": "rollback",
+          "status": "succeeded",
+          "artifact": {
+            "dataId": "e7b0972f-a028-40d0-8897-687817462085",
+            "version": 1
+          },
+          "stdout": [
+            "{\"operation\": {\"id\": 4, \"kind\": \"firewall.remove\", \"status\": \"succeeded\", \"error_code\": null, \"result\": {\"backend\": \"absent\"}}, \"owner\": null, \"orders\": [{\"operation\": \"4:ensure-0\", \"action\": \"ufw.ensure_rule\", \"target\": \"2\"}], \"receipts\": [{\"operation\": \"4:ensure-0\", \"action\": \"ufw.ensure_rule\", \"target\": \"2\", \"status\": \"applied\", \"changes\": 2}], \"after_remove_http\": [\"000\", 28], \"operations\": 3, \"rust_ingress\": [[\"POST\", \"/api/v1/nodes/2/firewall-rules/allow\", \"10.231.0.1\", 202]]}",
+            "Status: active",
+            "",
+            "     To                         Action      From",
+            "     --                         ------      ----",
+            "[ 1] 22/tcp                     ALLOW IN    Anywhere                  ",
+            "[ 2] 22/tcp (v6)                ALLOW IN    Anywhere (v6)             ",
+            "valkey=9.0.4 user=gateway-queue db=1 appendonly=yes maxmemory-policy=noeviction sqlite_jobs=0",
+            "{\"completed_jobs\": [{\"job_id\": \"c414dd23-cd55-4a58-bceb-edd832ae1320\", \"name\": \"App\\\\Jobs\\\\Operations\\\\StartAdmittedSwampRun\", \"operation\": 4}, {\"job_id\": \"2cb080d9-00d8-4eed-84f7-627c25b2c5cb\", \"name\": \"App\\\\Jobs\\\\Operations\\\\StartAdmittedSwampRun\", \"operation\": 3}], \"queue\": \"operation-starts\", \"pending\": 0}"
+          ]
+        },
+        {
+          "job": "supervision",
+          "step": "removed",
+          "status": "succeeded",
+          "assertion": {
+            "passed": true,
+            "expr": "steps.rollback.outputs.stdout.contains('\"operations\": 3') && steps.rollback.outputs.stdout.contains('\"after_remove_http\": [\"000\", 28]') && steps.rollback.outputs.stdout.contains(\"sqlite_jobs=0\")",
+            "message": "PHP must remove the rule during rollback while the Rust worker remains stopped.",
+            "severity": "high"
+          }
+        },
+        {
+          "job": "cleanup",
+          "step": "down",
+          "status": "succeeded",
+          "artifact": {
+            "dataId": "9ada1117-b390-47b8-80d1-1a9ee650487a",
+            "version": 1
+          },
+          "stdout": [
+            "down wr-sup-final2 left=0"
+          ]
+        },
+        {
+          "job": "cleanup",
+          "step": "clean",
+          "status": "succeeded",
+          "assertion": {
+            "passed": true,
+            "expr": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\"",
+            "message": "Check private namespace, scope and fixture cleanup.",
+            "severity": "high"
+          }
+        }
+      ]
+    }
+  ],
+  "excluded_trials": [
+    {
+      "id": "2828f7a7-dd63-45f9-b131-ef4f9b226fe5",
+      "reason": "Native behavior shell could not spawn in inherited /root cwd; no fixture started. The runner now enters the native repository as orbit."
+    },
+    {
+      "id": "9e122c41-472d-4a28-8dff-3d94de46f7a7",
+      "reason": "Synthetic ACL disabled default user; Valkey AOF reload on 9.0.4 logged NOPERM on EXEC and lost the queued PHP job. Reproduced in manual wr-supdbg. Stock ValkeyAcl::file enables the password-protected default with all rights. Passed runs use that form and the documented restricted gateway-queue ACL.",
+      "manual_valkey_log": [
+        "148:M 01 Dec 2026 18:54:50.328 # == CRITICAL == This server is sending an error to its AOF-loading-client: '-NOPERM ACLs rules changed between the moment the transaction was accumulated and the EXEC call. This command is no longer allowed for the following reason: no permission to execute the command or subcommand' after processing the command 'exec'",
+        "148:M 01 Dec 2026 18:54:50.328 # == CRITICAL == This server is sending an error to its AOF-loading-client: '-NOPERM ACLs rules changed between the moment the transaction was accumulated and the EXEC call. This command is no longer allowed for the following reason: no permission to execute the command or subcommand' after processing the command 'exec'"
+      ]
+    },
+    {
+      "id": "ef7b2d7b-1a52-496c-9e13-15afa151d2c4",
+      "reason": "Dashboard fixture migrated successfully; tool identity capture invoked systemd by a missing PATH entry before outage rehearsal. Repeated using the actual /lib/systemd/systemd executable."
+    }
+  ],
+  "host_firewall": {
+    "digest_procedure": [
+      "#!/bin/bash",
+      "set -euo pipefail",
+      "for tool in iptables ip6tables; do",
+      "    echo \"$tool=$( \"${tool}-save\" | sed -E '/^# (Generated by|Completed on)/d;s/\\[[0-9]+:[0-9]+\\]/[0:0]/g' | sha256sum | cut -d' ' -f1)\"",
+      "done",
+      "sha256sum /etc/ufw/user{,6}.rules"
+    ],
+    "before": [
+      "iptables=b725cdc4bb7510740dde05542ad22fad8023fd1f6a29d8034ee9d2e7dec1cc0a",
+      "ip6tables=7f121bd59a4dd652ad1ccee032298fe353fe3d1b8de10b091e1acd423e689507",
+      "9fe7beb2c03814c2c257d55e5b4174897b73a6f2d1dec44fb8382b90fbc92c2b  /etc/ufw/user.rules",
+      "cabf9bc262ec1056661aab9a96b672de832209fc2f89c3f1034e517363b97702  /etc/ufw/user6.rules"
+    ],
+    "after_base": [
+      "iptables=b725cdc4bb7510740dde05542ad22fad8023fd1f6a29d8034ee9d2e7dec1cc0a",
+      "ip6tables=7f121bd59a4dd652ad1ccee032298fe353fe3d1b8de10b091e1acd423e689507",
+      "9fe7beb2c03814c2c257d55e5b4174897b73a6f2d1dec44fb8382b90fbc92c2b  /etc/ufw/user.rules",
+      "cabf9bc262ec1056661aab9a96b672de832209fc2f89c3f1034e517363b97702  /etc/ufw/user6.rules"
+    ],
+    "after_final": [
+      "iptables=b725cdc4bb7510740dde05542ad22fad8023fd1f6a29d8034ee9d2e7dec1cc0a",
+      "ip6tables=7f121bd59a4dd652ad1ccee032298fe353fe3d1b8de10b091e1acd423e689507",
+      "9fe7beb2c03814c2c257d55e5b4174897b73a6f2d1dec44fb8382b90fbc92c2b  /etc/ufw/user.rules",
+      "cabf9bc262ec1056661aab9a96b672de832209fc2f89c3f1034e517363b97702  /etc/ufw/user6.rules"
+    ]
+  },
+  "cleanup": "Both accepted fixtures and the two manual preflights were removed. Both Swamp repositories are retained in supervisor-proof-history; staging release, fixture keys, private stores and temporary binary copy were removed."
+}

@@ -1,0 +1,88 @@
+#!/bin/bash
+set -euo pipefail
+B=/home/orbit/ps-stop-0454
+N=$1 leg=$2 revision=$3 action=$4
+[[ $N =~ ^ps-[a-z0-9-]{1,25}$ ]]
+if [[ $leg == php && $revision == stock ]]; then
+    release=$B/stock
+else
+    [[ $leg == rust && $revision =~ ^rust-[a-f0-9]{12}-[a-f0-9]{12}-[a-f0-9]{12}$ ]]
+    release=$B/$revision
+fi
+export FX_ROOT="$B/runs" FX_ARTIFACTS=$(cat "$B/artifacts")
+export PATH="$FX_ARTIFACTS/bin:$PATH" LD_LIBRARY_PATH="$FX_ARTIFACTS/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+D="$FX_ROOT/$N"
+fx() { "$B/fixture/fx" "$@"; }
+ssh_node() {
+    fx in "$N" -- ssh -F /dev/null -p 2222 -o BatchMode=yes -o ConnectTimeout=3 -o IdentitiesOnly=yes         -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$D/known_hosts" -i "$D/keys/fixture-ssh" root@10.231.0.2 "$@"
+}
+unit=orbit-process-1-chart-worker.service
+ssh_show() {
+    ssh_node systemctl show "$unit" -p LoadState -p ActiveState -p UnitFileState -p MainPID -p InvocationID
+}
+case $action in
+    setup)
+        (
+            cd "$release/php"
+            sha256sum -c --quiet ../source.sha256
+            cat ../source
+            sha256sum ../source.sha256 apps/gateway/public/index.php
+        )
+        sha256sum "$FX_ARTIFACTS/orbit-agent" "$FX_ARTIFACTS/nats-server" "$B/proof/stop.mmd"             "$B/repo/workflows/workflow-process-stop.yaml"
+        printf 'executor_artifact='
+        jq -c '{binary_source_commit,sha256:.sha256["orbit-agent"]}' "$FX_ARTIFACTS/manifest.json"
+        fx up "$N"
+        printf '[10.231.0.2]:2222 %s\n' "$(cat "$D/target/host.pub")" >"$D/known_hosts"
+        fx target "$N" -- systemctl enable --now "$unit"
+        fx in "$N" -- "$B/proof/control" "$D" "$B" "$release" "$leg"
+        fx target "$N" -- sh -ec 'pid=$(pidof orbit-agent); test -n "$pid"; sha256sum /proc/"$pid"/exe /usr/local/bin/orbit-agent'
+        ;;
+    before)
+        ssh_show | tee "$D/ssh-before"
+        fx in "$N" -- python3 "$B/proof/probe.py" "$D" before
+        ;;
+    act)
+        fx in "$N" -- python3 "$B/proof/probe.py" "$D" act
+        ;;
+    after)
+        ssh_show | tee "$D/ssh-after"
+        ;;
+    collect)
+        fx target "$N" -- cat /var/lib/orbit/executor/journal >"$D/executor-journal.jsonl"
+        fx in "$N" -- python3 "$B/proof/collect.py" "$D" "$leg"
+        ;;
+    cleanup)
+        # Keep sanitized diagnostics even if setup or an assertion failed.
+        mkdir -p "$B/attempts"
+        evidence="$B/attempts/$N"
+        mkdir -m700 "$evidence"
+        if [[ -d $D ]]; then
+            for file in topology.json setup.json accepted.json polls.json process-list.json ssh-before ssh-after                 delivery.log tap.log executor-journal.jsonl worker.log server.log consumer.log queue.log                 holder.log failed migrate.log config.log routing/fpm.log routing/fpm-access.log routing/caddy-access.jsonl                 target/executor.log target/out.log target/manager.log target/sshd.log comparison.json; do
+                [[ ! -f $D/$file ]] || cp "$D/$file" "$evidence/${file//\//-}"
+            done
+        fi
+        unit_absent=fixture-not-created
+        if [[ -s $D/target/manager.pid ]]; then
+            if ! fx target "$N" -- sh -ec '
+                [ "$1" = orbit-process-1-chart-worker.service ]
+                systemctl disable --now "$1"
+                rm -f "/etc/systemd/system/$1"
+                systemctl daemon-reload
+                test ! -f "/etc/systemd/system/$1"
+                result=$(systemctl show "$1" -p LoadState --value) || test "$result" = not-found
+                test "$result" = not-found
+            ' _ "$unit" >"$evidence/unit-cleanup.log" 2>&1; then
+                unit_absent=verification-failed
+            else
+                unit_absent=not-found
+            fi
+        fi
+        result=$(fx down "$N")
+        [[ $D == "$B/runs/$N" ]]
+        sudo -n rm -rf --one-file-system -- "$D"
+        [[ ! -e $D && ! -d /sys/fs/cgroup/system.slice/orbit-$N.scope ]]
+        printf '%s unit=%s\n' "$result" "$unit_absent"
+        [[ $result == "down $N left=0" && $unit_absent != verification-failed ]]
+        ;;
+    *) exit 2 ;;
+esac

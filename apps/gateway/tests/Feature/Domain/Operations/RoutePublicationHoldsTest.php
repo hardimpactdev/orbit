@@ -5,12 +5,15 @@ declare(strict_types=1);
 use App\Actions\Nodes\AllocateInstanceBridgeAction;
 use App\Actions\Operations\CancelOperationAction;
 use App\Data\Operations\OperationData;
+use App\Domain\Analytics\AnalyticsIntentProjection;
+use App\Domain\Analytics\AnalyticsPublicationHold;
 use App\Domain\Operations\OperationRunBudgets;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Operations\RoutePublicationHolds;
 use App\Domain\Routes\NativeRouteConvergenceProjection;
 use App\Domain\Routes\RoutePublicationSites;
+use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\AppDev\DevelopmentSiteRepository;
 use App\Infrastructure\Caddy\Build\NodeCaddyfileRenderer;
 use App\Infrastructure\Swamp\SwampDispatch;
@@ -95,6 +98,81 @@ it('finds the Nodes that serve the sites at any path of the input, and none for 
     expect(RoutePublicationHolds::nodes($destroy))->toBe([7, 9])
         ->and(RoutePublicationHolds::nodes($deploy))->toBe([]);
 });
+
+it('holds every Analytics publication Node until its operation settles', function (): void {
+    $holds = app(RoutePublicationHolds::class);
+    $active = routeWrite([5]);
+    $analytics = routeWrite([], 'analytics.enable');
+
+    expect($holds->admit($active))->toBeTrue()
+        ->and($holds->holdRun($analytics, [5, 6]))->toBeFalse()
+        ->and(holder(6))->toBeNull();
+
+    finish($active);
+    expect($holds->holdRun($analytics, [5, 6]))->toBeTrue();
+
+    $competing = routeWrite([6]);
+    expect($holds->admit($competing))->toBeFalse()
+        ->and(holder(5))->toBe($analytics->id)
+        ->and(holder(6))->toBe($analytics->id);
+
+    finish($analytics);
+    expect(holder(5))->toBeNull()
+        ->and(holder(6))->toBeNull();
+});
+
+it('projects an Analytics receipt only while it retains the admitted publication hold', function (): void {
+    $analytics = routeWrite([], 'analytics.enable');
+    $time = now()->getTimestampMs();
+    $analytics->update(['target_type' => 'instance', 'lock_key' => 'instance_analytics:'.$analytics->target_id,
+        'input' => ['tracking' => ['caddy_node_ids' => [5]], 'site' => []],
+        'state' => ['swamp_run_id' => 'engine-'.$analytics->id, 'engine' => [
+            'owner' => 'rust', 'receipt_plan' => ['kind' => 'analytics.enable'], 'started_ms' => $time, 'finished_ms' => $time,
+            'receipt_outcome' => ['status' => 'failed', 'failed_step' => 'probe-0'],
+        ]]]);
+    $projection = app(AnalyticsIntentProjection::class);
+
+    expect(fn () => $projection->applyReceipt($analytics))->toThrow(ResourceOperationException::class, 'The Analytics publication no longer holds its admitted Router.');
+    expect($analytics->refresh()->status)->toBe(OperationStatus::Queued);
+
+    app(AnalyticsPublicationHold::class)->acquire($analytics);
+    expect(holder(5))->toBe($analytics->id);
+    $projection->applyReceipt($analytics);
+
+    expect($analytics->refresh()->status)->toBe(OperationStatus::Failed)
+        ->and($analytics->error_code)->toBe('route.probe_failed')
+        ->and($analytics->failed_step)->toBe('Probe the tracking host')
+        ->and(holder(5))->toBeNull();
+    $projection->applyReceipt($analytics);
+});
+
+it('holds the Metrics Gateway and every publishing exporter until settlement', function (string $kind): void {
+    $holds = app(RoutePublicationHolds::class);
+    $operation = routeWrite([], $kind);
+    $operation->update(['input' => [
+        'caddy' => ['node_id' => 3],
+        'fleet' => [
+            ['exporter_node_id' => 2, 'service' => ['caddy' => ['node_id' => 2]]],
+            ['exporter_node_id' => 4, 'service' => ['caddy' => null]],
+        ],
+        'dns' => [['node_id' => 5]],
+    ]]);
+    $nodes = RoutePublicationHolds::nodes($operation);
+    expect($nodes)->toBe([2, 3]);
+
+    $writer = routeWrite([3]);
+    expect($holds->admit($writer))->toBeTrue()
+        ->and($holds->holdRun($operation, $nodes))->toBeFalse()
+        ->and(holder(2))->toBeNull();
+
+    finish($writer);
+    expect($holds->holdRun($operation, $nodes))->toBeTrue()
+        ->and(holder(2))->toBe($operation->id)
+        ->and(holder(3))->toBe($operation->id);
+
+    finish($operation);
+    expect(holder(2))->toBeNull()->and(holder(3))->toBeNull();
+})->with(['metrics.enable', 'metrics.disable']);
 
 it('starts the first write on a Node, makes the second wait, and lets another Node pass', function (): void {
     $holds = app(RoutePublicationHolds::class);

@@ -1,0 +1,116 @@
+{
+  "id": 1,
+  "kind": "metrics.exporter_enable",
+  "target_type": "metrics",
+  "target_id": 2,
+  "node_id": 2,
+  "lock_key": null,
+  "input": {
+    "exporter_node_id": 2,
+    "enabled": true,
+    "ssh_execution": {
+      "control_node_id": 1,
+      "identity_file": "/etc/orbit/swamp-role-worker/ssh-identity",
+      "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEvQ3oW+IMCT4MMaDjcvjAp1YArX1b8/MW+0uvu7ZlzR orbit@nested-gateway",
+      "target": {
+        "name": "target",
+        "node_id": 2,
+        "host": "127.0.0.2",
+        "user": "root",
+        "port": 22,
+        "host_keys": [
+          "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOidq6APP7DWcCaGiLKtOUs/J9v7Ui6j4SpQszkiBKDA"
+        ]
+      }
+    },
+    "exporter_address": "127.0.0.2",
+    "metrics_address": null,
+    "runtime": null,
+    "scrape_wait": [
+      "timeout",
+      "60",
+      "sh",
+      "-c",
+      "until body=$(curl -fs \"$1\") && printf %s \"$body\" | grep -qF -- \"$2\"; do sleep 1; done; printf %s \"$body\"",
+      "scrape-wait",
+      "http://127.0.0.1:9090/api/v1/targets?state=active",
+      "\"127.0.0.2:9100\""
+    ],
+    "service": null
+  },
+  "state": {
+    "swamp_start": {
+      "key": "operation:1",
+      "workflow": "operation-metrics-exporter-enable"
+    },
+    "swamp_run_id": "5c873667-d282-4b5d-9d32-077e07ee83e7",
+    "native_progress": {
+      "run": "5c873667-d282-4b5d-9d32-077e07ee83e7",
+      "seq": 11,
+      "active": [],
+      "steps": {
+        "54892cadb05ea381496068c890371ecfcdebd581afcbed1069604d0e470fd2b4": {
+          "name": "Check the endpoints",
+          "job": "exporter",
+          "status": "skipped",
+          "started_at": null,
+          "finished_at": null
+        },
+        "ab787c76bf6c7d9c4b72f3fd1517152d757a1e40409960e0b2abd106fc6b81f7": {
+          "name": "Publish the config",
+          "job": "exporter",
+          "status": "skipped",
+          "started_at": null,
+          "finished_at": null
+        },
+        "17bc92c37c07e8113ef39975cb13e15fca3fa4a1c828c12b50df2b5d99797310": {
+          "name": "Allow the Metrics Node",
+          "job": "exporter",
+          "status": "skipped",
+          "started_at": null,
+          "finished_at": null
+        },
+        "f9f10bda1ae8f5d57dc12d6cb17b49b8f45e2c0e1f6a29dd87201223b04912d1": {
+          "name": "Install the exporters",
+          "job": "exporter",
+          "status": "skipped",
+          "started_at": null,
+          "finished_at": null
+        },
+        "60d80f7dad5c9480ccfaa7c70bd58af2ed2dc45608d9cedf2a3064d94124f168": {
+          "name": "Prove the exporter state",
+          "job": "exporter",
+          "status": "succeeded",
+          "started_at": "2026-12-02T02:17:17.816Z",
+          "finished_at": "2026-12-02T02:17:17.822Z"
+        }
+      }
+    },
+    "native_failure": null
+  },
+  "result": "{\"node_id\":2,\"status\":\"enabled\",\"preference_only\":true}",
+  "status": "succeeded",
+  "sequence": 11,
+  "current_step": null,
+  "failed_step": null,
+  "error_code": null,
+  "attempts": 0,
+  "worker": null,
+  "triggered_by": "operator",
+  "request_id": "844d3e58-de0b-47fc-ab96-355736be2132",
+  "cancel_requested_at": null,
+  "dispatched_at": "2026-12-02 02:17:17",
+  "started_at": "2026-12-02 02:17:17",
+  "finished_at": "2026-12-02 02:17:17",
+  "created_at": "2026-12-02 02:17:16",
+  "updated_at": "2026-12-02 02:17:18",
+  "idempotency_key": "me3-stock02-exporter-enable",
+  "idempotency_fingerprint": "c7c61e75bf561cba6bc8b07f25242342c8b7bb97d0c9d93f7fd32b0e519f2e10",
+  "executor_result": null,
+  "executor_result_received_us": null,
+  "operation_version": 1,
+  "child_versions": "[]",
+  "parent_operation_id": null,
+  "executor_accepted_us": null,
+  "write_nodes": null
+}

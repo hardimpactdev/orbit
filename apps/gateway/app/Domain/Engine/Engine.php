@@ -5,14 +5,26 @@ declare(strict_types=1);
 namespace App\Domain\Engine;
 
 use App\Domain\Executor\ExecutorOrderSigner;
+use App\Domain\Instances\RustInstanceAdmission;
+use App\Domain\Instances\RustInstanceDestroy;
+use App\Domain\Instances\RustInstanceFleet;
+use App\Domain\Instances\RustInstanceSettlement;
+use App\Domain\Nodes\RustNodeSshPlan;
+use App\Domain\Nodes\RustWorkerKnownHosts;
+use App\Domain\Operations\NativeRunCancellation;
 use App\Domain\Operations\OperationBroadcaster;
+use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Operations\RoutePublicationHolds;
 use App\Domain\Schedules\ScheduleEnableEngineFlow;
 use App\Domain\Tasks\TaskSyncEngineFlow;
+use App\Infrastructure\Engine\RustEngineWorker;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Executor\ExecutorJournalLookup;
 use App\Infrastructure\Swamp\NativeStepFailure;
+use App\Jobs\Operations\PromoteRouteWrites;
+use App\Jobs\Operations\ReconcileSwampOperations;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
 use App\Support\ValidatedData;
@@ -45,7 +57,7 @@ final readonly class Engine
 
     public const string ProjectionStep = 'projection';
 
-    public function __construct(private MachineBus $bus, private EngineKinds $kinds, private OperationStore $operations) {}
+    public function __construct(private MachineBus $bus, private EngineKinds $kinds, private OperationStore $operations, private RustEngineWorker $rustWorker) {}
 
     /**
      * Records the Operation's steps and publishes its start event. A receipt-bound run binds with the steps and its reconciler
@@ -55,7 +67,19 @@ final readonly class Engine
     {
         $definition = $this->kinds->definition($operation->kind);
         $specs = $definition->steps($operation);
-        DB::transaction(function () use ($operation, $specs, $bind): void {
+        $rustSync = $definition instanceof TaskSyncEngineFlow
+            && $bind !== null
+            && config()->boolean('orbit.rust_tasks_sync')
+            && config()->string('orbit.rust_engine_socket') !== '';
+        if ($rustSync) {
+            $definition->publishRustCredential($operation, $this->bus);
+        }
+        $rustPlan = match (true) {
+            $rustSync => TaskSyncEngineFlow::RustPlan,
+            $bind !== null && RustInstanceDestroy::binds($operation) => RustInstanceDestroy::Plan,
+            default => RustHostControl::admittedPlan($operation),
+        };
+        DB::transaction(function () use ($operation, $specs, $bind, $rustPlan): void {
             $bind?->__invoke();
             foreach ($specs as $spec) {
                 OperationEngineStep::query()->firstOrCreate(['operation_id' => $operation->id, 'name' => $spec->name], [
@@ -65,17 +89,26 @@ final readonly class Engine
                 ]);
             }
             $state = $operation->refresh()->state ?? [];
-            $state['engine'] = ['started_ms' => self::nowMs(), 'finished_ms' => null];
+            $state['engine'] = ['started_ms' => self::nowMs(), 'finished_ms' => null,
+                ...($rustPlan !== null ? ['owner' => 'rust', 'plan' => $rustPlan] : [])];
             $this->operations->change($operation, ['state' => $state]);
         });
-        try {
-            $this->bus->publishStart($operation->id);
-        } catch (Throwable $exception) {
-            if (! self::requiresReceipt($operation)) {
-                throw $exception;
+        $publish = function () use ($operation): void {
+            try {
+                $this->bus->publishStart($operation->id);
+            } catch (Throwable $exception) {
+                if (! self::requiresReceipt($operation)) {
+                    throw $exception;
+                }
+                report($exception);
             }
-            report($exception);
+        };
+        if (RustHostControl::owns($operation)) {
+            DB::afterCommit($publish);
+
+            return;
         }
+        $publish();
     }
 
     /**
@@ -87,6 +120,36 @@ final readonly class Engine
     {
         $operation = $event['operation'] ?? null;
         if (is_int($operation) && $operation > 0) {
+            if ($subject === 'orbit.engine.start' && ($event['conn_cancel_promote_routes'] ?? false) === true) {
+                PromoteRouteWrites::dispatch();
+
+                return;
+            }
+            if ($subject === 'orbit.engine.start' && ($event['conn_native_cancel'] ?? false) === true) {
+                $current = Operation::query()->find($operation);
+                if ($current !== null && isset($current->state['native_cancel_requested_at'])) {
+                    app(NativeRunCancellation::class)->forward($current);
+                }
+
+                return;
+            }
+            if ($subject === 'orbit.engine.start' && Operation::query()->whereKey($operation)
+                ->where('kind', OperationKinds::ConnLaunch)
+                ->where(static fn ($query) => $query->whereIn('status', [OperationStatus::Queued, OperationStatus::Waiting])
+                    ->orWhere(static fn ($retry) => $retry->where('status', OperationStatus::Succeeded)->whereNotNull('state->launch_retry_requests->application')))
+                ->exists()) {
+                ReconcileSwampOperations::dispatch();
+
+                return;
+            }
+            if ($this->finishRustProjection($operation)) {
+                return;
+            }
+            if ($this->rustWorker->deliverIfOwned($operation, 'event', ['subject' => $subject, 'operation' => $operation])) {
+                $this->finishRustProjection($operation);
+
+                return;
+            }
             $this->advance($operation, $subject === 'orbit.engine.deadline');
         }
     }
@@ -100,10 +163,27 @@ final readonly class Engine
     {
         $line = ValidatedData::object($receipt['line'] ?? []);
         $node = is_string($receipt['node'] ?? null) && ctype_digit($receipt['node']) ? (int) $receipt['node'] : ($receipt['node'] ?? 0);
-        if (! is_int($node) || preg_match('/\A(\d+):([A-Za-z0-9._-]{1,100})\z/D', self::text($line['operation'] ?? null), $match) !== 1) {
-            return; // Not an engine order's receipt.
+        $identity = self::text($line['operation'] ?? null);
+        if (! is_int($node)) {
+            return;
+        }
+        $messageId = $receipt['message_id'] ?? null;
+        $delivery = ['node' => $node, 'line' => $line, ...(is_string($messageId) ? ['message_id' => $messageId] : [])];
+        // Wake keeps the decimal journal identity used by the same-row native boot.
+        if (preg_match('/\A([1-9][0-9]*)\z/D', $identity, $match) === 1) {
+            $this->rustWorker->deliverIfOwned((int) $match[1], 'receipt', $delivery, kind: 'instance.wake');
+
+            return;
+        }
+        if (preg_match('/\A(\d+):([A-Za-z0-9._-]{1,100})\z/D', $identity, $match) !== 1) {
+            return;
         }
         $operationId = (int) $match[1];
+        if ($this->rustWorker->deliverIfOwned($operationId, 'receipt', $delivery)) {
+            $this->finishRustProjection($operationId);
+
+            return;
+        }
         $repeat = null;
         DB::transaction(function () use ($operationId, $match, $node, $line, &$repeat): void {
             $operation = Operation::query()->whereKey($operationId)->lockForUpdate()->first();
@@ -222,12 +302,34 @@ final readonly class Engine
      */
     public function nudgeIfStalled(Operation $operation): void
     {
+        if (RustEngineWorker::recovers($operation)) {
+            return;
+        }
+
+        $engine = ValidatedData::object($operation->state['engine'] ?? null);
+        if (RustNodeSshPlan::owns($operation) && isset($engine['finished_ms']) && ! $operation->status->terminal()) {
+            $this->finishRustProjection($operation->id);
+
+            return;
+        }
+        if (RustEngineWorker::owns($operation) && ($engine['start_pending'] ?? null) === true
+            && in_array($operation->status, [OperationStatus::Queued, OperationStatus::Running], true)) {
+            try {
+                $this->bus->publishStart($operation->id);
+            } catch (Throwable $exception) {
+                report($exception);
+            }
+
+            return;
+        }
         $now = self::nowMs();
-        $stalled = OperationEngineStep::query()->where('operation_id', $operation->id)
-            ->where(static fn ($query) => $query->where('status', 'pending')
-                ->when(self::requiresReceipt($operation), static fn ($query) => $query->orWhereIn('status', ['done', 'failed']))
-                ->orWhere(static fn ($sent) => $sent->where('status', 'sent')->where('resend_at_ms', '<', $now - self::NudgeGraceMs)))
-            ->exists();
+        $stalled = (RustInstanceAdmission::ownsComplete($operation) && ! $operation->status->terminal()
+                && is_int($engine['finished_ms'] ?? null) && $now >= ($engine['finish_retry_ms'] ?? 0))
+            || OperationEngineStep::query()->where('operation_id', $operation->id)
+                ->where(static fn ($query) => $query->where('status', 'pending')
+                    ->when(self::requiresReceipt($operation) || RustEngineWorker::owns($operation), static fn ($query) => $query->orWhereIn('status', ['done', 'failed']))
+                    ->orWhere(static fn ($sent) => $sent->where('status', 'sent')->where('resend_at_ms', '<', $now - self::NudgeGraceMs)))
+                ->exists();
         if (! $stalled) {
             return;
         }
@@ -296,6 +398,13 @@ final readonly class Engine
 
     public static function requiresReceipt(Operation $operation): bool
     {
+        if (RustReceiptPlan::nativeMember($operation)) {
+            return RustReceiptPlan::nativeMemberPending($operation);
+        }
+        if (RustNodeSshPlan::owns($operation) || RustWorkerKnownHosts::owns($operation) || RustReceiptPlan::owns($operation) || (in_array($operation->kind, ['database.create', 'database.destroy', 'database.import', 'database_server.create', 'database_server.destroy', 'database_user.create'], true) && RustEngineWorker::owns($operation))) {
+            return true;
+        }
+
         return self::owns($operation) && self::receiptBound($operation->kind);
     }
 
@@ -533,6 +642,32 @@ final readonly class Engine
         }
     }
 
+    /** A committed finish can be projected even while the Rust worker is offline. */
+    private function finishRustProjection(int $id): bool
+    {
+        $operation = Operation::query()->whereKey($id)->where('state->engine->owner', 'rust')
+            ->whereNotNull('state->engine->finished_ms')->first();
+        if ($operation === null) {
+            return false;
+        }
+        if (RustNodeSshPlan::owns($operation)) {
+            app(RustNodeSshPlan::class)->settle($id);
+
+            return true;
+        }
+        $receiptProjection = self::requiresReceipt($operation) && (RustHostControl::owns($operation)
+            || RustInstanceDestroy::owns($operation)
+            || ($operation->kind === TaskSyncEngineFlow::Kind && data_get($operation->state, 'engine.plan') === TaskSyncEngineFlow::RustPlan));
+        if (! $receiptProjection && ! RustInstanceAdmission::ownsComplete($operation) && ! RustInstanceFleet::projects($operation)) {
+            return false;
+        }
+        if (! $operation->status->terminal()) {
+            $this->finish($operation, $this->kinds->definition($operation->kind));
+        }
+
+        return true;
+    }
+
     /**
      * Runs the kind's projection of the ended run. A projection that throws is tried again after a growing backoff, by a
      * deadline rather than the message's redelivery, and after FinishAttempts the Operation fails with
@@ -548,7 +683,11 @@ final readonly class Engine
         try {
             // No transaction here: a projection reads the network (a Node, the vault, the bus) before it takes the writer, and
             // commits its terminal result with the writes that depend on it in its own transaction.
-            $definition->finish($operation, $this->run($operation->id));
+            if (RustInstanceAdmission::ownsComplete($operation)) {
+                app(RustInstanceSettlement::class)->apply($operation->id, $operation->kind);
+            } else {
+                $definition->finish($operation, $this->run($operation->id));
+            }
 
             return;
         } catch (Throwable $exception) {

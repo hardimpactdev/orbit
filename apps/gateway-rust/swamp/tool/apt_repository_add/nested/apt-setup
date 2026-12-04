@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Called only from the isolated runtime, after the fixture's HTTPS endpoint is ready.
+set -euo pipefail
+base=$1
+[[ -d /run/router-tool && $(readlink /proc/self/ns/pid) == "$(cat "$base/namespace")" ]]
+for path in /etc/apt /var/lib/apt /var/lib/dpkg /var/cache/apt; do
+    mountpoint -q "$path"
+done
+case $(cat "$base/case") in
+    cluster.router_set) list=proof-system ;;
+    tool.apt_repository_remove) list=orbit-proof ;;
+    tool.apt_repository_add) exec apt-get -o APT::Update::Error-Mode=any update ;;
+    tool.install|tool.remove|tool.update|tool.converge) exec bash "$base/package-setup" "$base" ;;
+    *) exit 0 ;;
+esac
+install -d -m 0755 /etc/apt/keyrings
+install -m 0644 "$base/public/repository.gpg" "/etc/apt/keyrings/$list.gpg"
+cat >"/etc/apt/sources.list.d/$list.sources" <<SOURCE
+Types: deb
+URIs: https://fixture.test/apt
+Suites: resolute
+Components: main
+Architectures: amd64
+Signed-By: /etc/apt/keyrings/$list.gpg
+SOURCE
+chmod 0644 "/etc/apt/sources.list.d/$list.sources"
+if [[ $list == proof-system ]]; then
+    sed 's@/apt$@/apt-extra@' "/etc/apt/sources.list.d/$list.sources" > /etc/apt/sources.list.d/proof-extra.sources
+    chmod 0644 /etc/apt/sources.list.d/proof-extra.sources
+fi
+if [[ $list == orbit-proof ]]; then
+    printf 'Package: *\nPin: origin "fixture.test"\nPin-Priority: 1\n' >/etc/apt/preferences.d/orbit-proof.pref
+    chmod 0644 /etc/apt/{sources.list.d/orbit-proof.sources,preferences.d/orbit-proof.pref}
+    apt-get -o APT::Update::Error-Mode=any update
+fi

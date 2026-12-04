@@ -149,13 +149,17 @@ pub(crate) fn temporary(leaf: &str) -> String {
 impl At {
     /// The container, verified as [the module](self) describes, before any action; else why not.
     pub(crate) fn guest(&self, system: &impl System) -> Result<Guest, String> {
+        self.guest_with(system, |argv| system.run(QUERY_SECONDS, argv))
+    }
+
+    pub(crate) fn guest_with(&self, system: &impl System, query: impl Fn(&[String]) -> Result<String, String>) -> Result<Guest, String> {
         let name = self.name();
-        let info: Value = serde_json::from_str(&system.run(QUERY_SECONDS, &self.info())?).map_err(|error| format!("{name}: {error}"))?;
+        let info: Value = serde_json::from_str(&query(&self.info())?).map_err(|error| format!("{name}: {error}"))?;
         match info.get("type").and_then(Value::as_str) {
             Some("container") => {}
             other => return Err(format!("{name} is not a container: {}", other.unwrap_or("no type"))),
         }
-        let server: Value = serde_json::from_str(&system.run(QUERY_SECONDS, &Self::server())?).map_err(|error| format!("the server: {error}"))?;
+        let server: Value = serde_json::from_str(&query(&Self::server())?).map_err(|error| format!("the server: {error}"))?;
         let environment = server.get("environment");
         let clustered = environment.and_then(|environment| environment.get("server_clustered")).and_then(Value::as_bool).ok_or("the server does not say whether it is clustered")?;
         if clustered {
@@ -164,7 +168,7 @@ impl At {
                 return Err(format!("{name} is not on this server"));
             }
         }
-        let pid = self.pid(system)?;
+        let pid = self.pid(&query)?;
         let process = rustix::fs::open(system.path(&format!("/proc/{pid}")), OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).map_err(|error| format!("/proc/{pid}: {error}"))?;
         let cgroup = self.payload();
         if !payload_cgroup(&bounded_read(&process, "cgroup", CGROUP_BOUND)?, &cgroup) {
@@ -187,8 +191,12 @@ impl At {
     /// folder the process still answers and is still in the instance's payload cgroup. A process that ended answers nothing
     /// there, even when its pid number now names another one.
     pub(crate) fn still(&self, system: &impl System, guest: &Guest) -> Result<(), String> {
+        self.still_with(guest, |argv| system.run(QUERY_SECONDS, argv))
+    }
+
+    pub(crate) fn still_with(&self, guest: &Guest, query: impl Fn(&[String]) -> Result<String, String>) -> Result<(), String> {
         let changed = || "the instance's init changed during the call".to_owned();
-        if self.pid(system)? != guest.pid {
+        if self.pid(&query)? != guest.pid {
             return Err(changed());
         }
         match bounded_read(&guest.process, "cgroup", CGROUP_BOUND) {
@@ -198,8 +206,8 @@ impl At {
     }
 
     /// The init's pid from the instance's state, which must read `Running`.
-    fn pid(&self, system: &impl System) -> Result<u32, String> {
-        let answer = system.run(QUERY_SECONDS, &self.state())?;
+    fn pid(&self, query: &impl Fn(&[String]) -> Result<String, String>) -> Result<u32, String> {
+        let answer = query(&self.state())?;
         self.running(&answer)?;
         let state: Value = serde_json::from_str(&answer).map_err(|error| error.to_string())?;
         state.get("pid").and_then(Value::as_u64).and_then(|pid| u32::try_from(pid).ok()).filter(|pid| *pid > 1).ok_or_else(|| "the state holds no init pid".to_owned())
@@ -247,9 +255,38 @@ pub(crate) fn foreign_uts(namespace: &impl AsFd, own: &std::path::Path) -> Resul
 }
 
 impl Guest {
+    /// Pin the current network namespace through the already verified init.
+    pub(crate) fn network(&self, system: &impl System) -> Result<OwnedFd, String> {
+        let namespace = rustix::fs::openat(
+            &self.process,
+            "ns/net",
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| error.to_string())?;
+        let theirs = rustix::fs::fstat(&namespace).map_err(|error| error.to_string())?;
+        let ours = rustix::fs::stat(system.path("/proc/self/ns/net")).map_err(|error| error.to_string())?;
+        if (theirs.st_dev, theirs.st_ino) == (ours.st_dev, ours.st_ino) {
+            return Err("the network namespace is the executor's own".to_owned());
+        }
+        Ok(namespace)
+    }
+
     /// The init's UTS namespace, pinned at the verification ([`At::guest`]).
     pub(crate) fn uts(&self) -> std::os::fd::BorrowedFd<'_> {
         self.uts.as_fd()
+    }
+
+    /// The init PID, its kernel start time and its UTS namespace during this host boot.
+    pub(crate) fn identity(&self) -> Result<(u32, u64, u64), String> {
+        let stat = bounded_read(&self.process, "stat", 4096)?;
+        // The parenthesized process name may contain spaces and closing parentheses. Field 22 is the start time.
+        let started = stat.rsplit(|byte| *byte == b')').next()
+            .and_then(|fields| std::str::from_utf8(fields).ok())
+            .and_then(|fields| fields.split_ascii_whitespace().nth(19))
+            .and_then(|field| field.parse::<u64>().ok()).ok_or("the init stat holds no start time")?;
+        let uts = rustix::fs::fstat(&self.uts).map_err(|error| error.to_string())?;
+        Ok((self.pid, started, uts.st_ino))
     }
 
     /// Translates the order's numeric guest owner to host ids through the init's `/proc/<pid>/uid_map` and `gid_map`.

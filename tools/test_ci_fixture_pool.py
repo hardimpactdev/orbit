@@ -1,4 +1,4 @@
-"""Fixture matrices share twenty planned shards without admitting fork code or losing units."""
+"""Fixture matrices share a bounded runner pool without admitting fork code or losing units."""
 from pathlib import Path
 import heapq
 import json
@@ -52,6 +52,42 @@ class FixturePoolTest(unittest.TestCase):
         self.assertEqual(['swamp/gap.py'], plan['not_run'][0]['units'])
         self.assertEqual({'swamp/a.py', 'swamp/b.py'}, set(units.planned_units(plan)))
 
+    def test_large_plan_adds_only_the_shards_needed_for_required_units(self):
+        budget = {**BUDGET, 'pr_shards': 1, 'self_hosted_shards': 1, 'runner_shards': 2,
+                  'shard_workers': 1, 'self_hosted_workers': 1, 'capacity_gap': ['swamp/gap.py']}
+        files = [fixture('swamp/a.py', 100, ['swamp/input']),
+                 fixture('swamp/b.py', 100, ['swamp/large']),
+                 fixture('swamp/c.py', 100, ['swamp/large']),
+                 fixture('swamp/native-a.py', 100, ['swamp/input'], self_hosted=True),
+                 fixture('swamp/native-b.py', 100, ['swamp/large'], self_hosted=True),
+                 fixture('swamp/gap.py', 100, ['swamp/input'])]
+        expanded = {**budget, 'max_runner_shards': 6}
+
+        # A normal selection keeps its shards and its handling of a named gap.
+        paths = ['swamp/input']
+        self.assertEqual(planned(paths, files, budget=budget), planned(paths, files, budget=expanded))
+
+        result = planned(['swamp/input', 'swamp/large'], files, budget=expanded)
+        self.assertNotIn('capacity', result)
+        self.assertEqual((3, 2), (len(result['shards']), len(result['self_hosted_shards'])))
+        self.assertCountEqual(units.planned_units(result), [file['file'] for file in files[:-1]])
+        self.assertEqual(['swamp/gap.py'], result['not_run'][0]['units'])
+
+        bounded = planned(['swamp/input', 'swamp/large'], files, budget={**expanded, 'max_runner_shards': 4})
+        self.assertEqual(['swamp/native-b.py'], units.unplaced_units(bounded))
+        self.assertEqual(4, len(bounded['shards']) + len(bounded['self_hosted_shards']))
+        self.assertIn('Required checks will fail', units.plan_summary(bounded, {file['file']: file for file in files}))
+
+    def test_large_plan_limit_must_cover_the_normal_budget_and_fit_the_matrix_limit(self):
+        source = (ROOT / '.github/ci/checks.toml').read_text()
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / 'checks.toml'
+            for value in (28, 257):
+                with self.subTest(value=value):
+                    path.write_text(source.replace('max_runner_shards = 60', f'max_runner_shards = {value}'))
+                    with self.assertRaisesRegex(ValueError, 'max_runner_shards'):
+                        units.configuration(path)
+
     def test_both_nodes_use_shared_labels_and_no_job_installs_hosted_tools(self):
         workflow = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
         job = workflow['jobs']['fixtures']
@@ -71,7 +107,8 @@ class FixturePoolTest(unittest.TestCase):
         # Observed shared runners are a reporting denominator, not a per-run job limit.
         table = tomllib.loads((ROOT / '.github/ci/checks.toml').read_text())
         self.assertEqual(10, table['runner-pool']['slots'])
-        self.assertEqual((21, 20, 10), (budget['runner_shards'], budget['pr_shards'], budget['self_hosted_shards']))
+        self.assertEqual((29, 20, 10), (budget['runner_shards'], budget['pr_shards'], budget['self_hosted_shards']))
+        self.assertEqual(60, budget['max_runner_shards'])
         self.assertEqual(16, budget['spread_shards'])
         self.assertEqual((150, 180, 210, 240), tuple(budget[key] for key in
                          ('shard_seconds', 'unit_ceiling_seconds', 'shard_deadline_seconds', 'shard_ceiling_seconds')))
@@ -83,6 +120,20 @@ class FixturePoolTest(unittest.TestCase):
             self.assertEqual(4, workflow['jobs'][name]['timeout-minutes'])
         self.assertEqual(1.15, table['runner-pool']['slowest_runner_factor'])
         self.assertEqual(130, budget['lane_seconds'])
+
+    def test_migration_inputs_select_their_fixture(self):
+        budget, fixtures, defaults = units.configuration()
+        for path, fixture in {
+            'swamp/extensions/behaviors/operations/node-removal-command/workflows.ts':
+                'swamp/extensions/behaviors/operations/node-removal-command/workflows_test.ts',
+            'swamp/proof/selection.txt': 'swamp/tests/proof_selection_test.ts',
+            'swamp/scripts/gateway-release-web.sh': 'swamp/tests/gateway_release_web_test.ts',
+        }.items():
+            with self.subTest(path=path):
+                plan = units.plan([path], budget, fixtures, defaults)
+                self.assertEqual([], plan['unmapped'])
+                self.assertNotIn('capacity', plan)
+                self.assertIn(fixture, {unit.split('#')[0] for unit in units.planned_units(plan)})
 
     def test_a_lane_that_holds_several_units_is_packed_for_the_slowest_runner(self):
         budget = {**BUDGET, 'shard_workers': 2, 'lane_seconds': 130}

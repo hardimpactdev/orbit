@@ -1,0 +1,11 @@
+{
+  "instance": "mig-conn-shark",
+  "instance_id": 4271,
+  "checked_at": "2026-12-02T21:11:51Z",
+  "case_id": "fixture-sleep-one-order",
+  "outer_kvm_device": false,
+  "nested_gateway_kvm_device": false,
+  "nested_incus_vm_count": 0,
+  "disposable_fixture_created": false,
+  "verdict": "blocked"
+}

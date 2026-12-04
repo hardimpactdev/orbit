@@ -12,6 +12,7 @@ use App\Domain\WebSocket\WebSocketCredentials;
 use App\Infrastructure\Activity\ActivityShutdownFinalizer;
 use App\Infrastructure\AgentView\WebSocketClient;
 use App\Infrastructure\AgentView\WebSocketEndpoint;
+use App\Infrastructure\Engine\RustFirewallNotices;
 use App\Infrastructure\Swamp\SwampConnection;
 use App\Jobs\Operations\StartAdmittedSwampRun;
 use App\Models\Activity;
@@ -292,4 +293,88 @@ it('delivers to the Reverb event dispatcher before attempting JetStream', functi
     });
     app(RecordEventBroadcaster::class)->broadcast(RecordEventType::NodeUpdated, 7, []);
     expect($seen)->toBe([])->and($client->requests)->toHaveKey('orbit.events.node.updated');
+});
+
+it('relays each committed Rust role snapshot once through both Gateway broadcasters', function (): void {
+    $reverb = reverb_recorder();
+    $client = NatsTestClient::install();
+    $node = broadcast_node('role-target', '10.44.0.2');
+    $assignment = ['id' => 17, 'role' => 'agent', 'status' => 'active', 'failed_step' => null, 'error_code' => null];
+    $envelopes = [];
+    Event::listen(RecordBroadcast::class, static function (RecordBroadcast $event) use (&$envelopes): void {
+        $envelopes[] = $event->broadcastWith();
+    });
+
+    foreach ([[true, [$assignment]], [false, []]] as [$primary, $assignments]) {
+        DB::table('rust_firewall_notices')->insert([
+            'type' => 'node.updated', 'fleet' => true,
+            'notice' => json_encode(['id' => $node->id, 'primary_agent' => $primary, 'assignments' => $assignments], JSON_THROW_ON_ERROR),
+        ]);
+    }
+
+    $relay = app(RustFirewallNotices::class);
+    $relay->relay();
+    $relay->relay();
+
+    expect(array_column($reverb->sent, 'type'))->toBe(['node.updated', 'node.updated'])
+        ->and(array_column($reverb->sent, 'channels'))->toBe([['private-orbit'], ['private-orbit']])
+        ->and(array_column(array_column($envelopes, 'data'), 'assignments'))->toBe([[$assignment], []])
+        ->and(array_column(array_column($envelopes, 'data'), 'primary_agent'))->toBe([true, false])
+        ->and(json_decode($client->requests['orbit.events.node.updated']->body, true))->toBe($envelopes[1])
+        ->and(DB::table('rust_firewall_notices')->count())->toBe(0);
+});
+
+it('relays both committed firewall Activity snapshots to Reverb with direct broadcast off', function (): void {
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_direct_broadcast' => false]);
+    $reverb = reverb_recorder();
+    $notice = [
+        'id' => 17, 'request_id' => '11111111-2222-4333-8444-555555555555', 'command' => 'firewall:allow',
+        'status' => 'running', 'caller_node_id' => 1, 'target_node_id' => null, 'error_code' => null,
+        'duration_ms' => null, 'occurred_at' => '2026-01-01T00:00:00+00:00',
+    ];
+    $updated = [...$notice, 'status' => 'succeeded', 'target_node_id' => 2, 'duration_ms' => 10];
+    $snapshots = [];
+    Event::listen(RecordBroadcast::class, static function (RecordBroadcast $event) use (&$snapshots): void {
+        $snapshots[] = $event->data;
+    });
+    foreach (['activity.created' => $notice, 'activity.updated' => $updated] as $type => $data) {
+        DB::table('rust_firewall_notices')->insert([
+            'type' => $type, 'fleet' => true, 'notice' => json_encode($data, JSON_THROW_ON_ERROR),
+        ]);
+    }
+
+    $relay = app(RustFirewallNotices::class);
+    $relay->relay();
+    $relay->relay();
+
+    expect(array_column($reverb->sent, 'type'))->toBe(['activity.created', 'activity.updated'])
+        ->and(array_column($reverb->sent, 'channels'))->toBe([['private-orbit'], ['private-orbit']])
+        ->and($snapshots)->toBe([$notice, $updated])
+        ->and(DB::table('rust_firewall_notices')->count())->toBe(0);
+});
+
+it('stages PHP settlement of a Rust-owned Operation behind committed worker progress', function (): void {
+    config(['orbit.rust_direct_broadcast' => true]);
+    $reverb = reverb_recorder();
+    $operation = new Operation([
+        'kind' => 'analytics.update', 'target_type' => 'node', 'target_id' => 7,
+        'status' => OperationStatus::Succeeded, 'sequence' => 3,
+        'state' => ['engine' => ['owner' => 'rust']],
+    ]);
+    $operation->id = 41;
+    $outbox = DB::table('rust_broadcast_outbox');
+    $outbox->insert(['event' => 'operation.updated', 'channel' => 'operation.41',
+        'snapshot' => json_encode([41, 'analytics.update', 'node', 7, 'running', 2, null], JSON_THROW_ON_ERROR)]);
+
+    DB::beginTransaction();
+    app(OperationBroadcaster::class)->changed($operation, true);
+    DB::rollBack();
+    expect($outbox->count())->toBe(1);
+
+    app(OperationBroadcaster::class)->changed($operation, true);
+    $rows = $outbox->orderBy('id')->get();
+    expect($reverb->sent)->toBe([])
+        ->and($rows->pluck('channel')->all())->toBe(['operation.41', 'operation.41', 'orbit'])
+        ->and($rows->map(fn (object $row): mixed => json_decode($row->snapshot, true, flags: JSON_THROW_ON_ERROR)[5])->all())
+        ->toBe([2, 3, 3]);
 });

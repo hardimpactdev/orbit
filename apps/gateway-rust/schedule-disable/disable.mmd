@@ -1,0 +1,71 @@
+sequenceDiagram
+  %% Node-owned Rust candidate keeps Swamp as the owner of the persisted override and live scheduler.
+  %% Reviewed against NativeSchedules::disable and ScheduleTargetResolver at origin/main f9f06d2cb1.
+  %% status: reviewed
+  %% command: schedule:disable
+  %% kind: schedule.disable
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane R icon=gateway pill=handler tone=purple
+  %% lane SW icon=workflow pill=control tone=green
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant R as Rust Gateway<br/>Node-owned handler
+  participant SW as Swamp serve<br/>trigger control
+  CLI->>GW: schedule:disable SCHEDULE<br/>Schedule UUID
+  %%> Command:
+  %%> - `orbit schedule:disable SCHEDULE`
+  %%> - syntax: `<schedule> [--idempotency-key=KEY] [--json]`
+  %%> Inputs:
+  %%> - The CLI and MCP `schedule-disable` reach the same PHP `POST /api/v1/schedules/{schedule}/disable` with no body fields.
+  Note over GW: Check caller and UUID<br/>Schedule owning Node
+  %%> Requirements:
+  %%> - Authenticate the active WireGuard peer and authorize access to the owning Node, using the Node target or the Instance's current Node. Keep UUID binding and empty-body validation at the public boundary.
+  %%> - A matching authorized keyed replay returns the prior Operation before redoing the effect. A conflicting key keeps its stock refusal.
+  GW->>R: Pass authorized disable<br/>within the public request
+  %%> When:
+  %%> - The opt-in Rust handoff covers Node-owned Schedules. Instance-owned Schedules continue through PHP. PHP retains the ordinary ingress, version selection and response contract.
+  Note over R: Check trigger and target<br/>active native Schedule
+  %%> Requirements:
+  %%> - Require `trigger=swamp` and active lifecycle status. Require an active Linux Node with a WireGuard address and match the recorded host Node. Instance placement and migration checks are handled by PHP on the Instance-owned path.
+  %%> - Capture the public intent from the existing record before changing it, including the prior desired state and the command hash and secret reference.
+  alt Eligible Schedule
+    R->>SW: Remove cron override<br/>workflow.trigger.remove
+    %%> How:
+    %%> - The pinned Swamp CLI sends one authenticated remote control request with `workflowName: schedule-<uuid>`. Swamp owns both the persisted serve override and registration with its live scheduler.
+    %%> - An unkeyed repeat or an active native copy with no published workflow still sends the same remove. The workflow has no built-in schedule to resume.
+    %%> - PHP starts zero disable runs and uses zero signed executor orders and receipts. Swamp continues to own admission of due fires.
+    alt Serve confirms or override absent
+      SW-->>R: Removal accepted<br/>correlated reply or not_found
+      %%> Result:
+      %%> - On ordinary success serve removes the persisted override and unregisters future ticks. An already-started fire can finish and its outcome is still recorded through the existing fire reader.
+      %%> - Keep the existing workflow, vault command copy and Schedule identity. The stock client accepts `not_found` as done and sends no extra readback.
+      Note over R: Record result and state<br/>one Gateway transaction
+      %%> Result:
+      %%> - Record a `succeeded` `schedule.disable` Operation with `result.ready=true`, the owning target and the pre-change intent. Then set `desired_timer_state=disabled` in the same SQLite transaction. The PHP front door emits the Schedule update after the committed response.
+      R-->>GW: Return ended Operation<br/>succeeded · ready=true
+      %%> Returns:
+      %%> - The trigger reply precedes the transaction, and the transaction commits before the response. A terminal Operation exists on the ordinary success path without a queued disable job.
+      GW-->>CLI: HTTP 202 · succeeded<br/>Operation and request ID
+      %%> Returns:
+      %%> - CLI displays the terminal result immediately. MCP wraps the same ended Operation with its standard tool response.
+    else Removal unconfirmed
+      SW--xR: Removal unconfirmed<br/>refusal or missing reply
+      %%> Result:
+      %%> - Connection failure, refusal or an unusable reply leaves the prior recorded state and creates no disable Operation. A lost reply can follow an applied removal.
+      R--xGW: Report control failure<br/>503
+      %%> Returns:
+      %%> - Map the control failure to `swamp.schedule_publish_unavailable` as PHP does.
+      GW--xCLI: Report 503 and retry<br/>swamp.schedule_publish_unavailable
+      %%> Retry:
+      %%> - Repeat the request. If the removal already took effect, the absent override is accepted. A failed Gateway commit after confirmed removal can likewise be retried against the absent override. Its error comes from the record step.
+    end
+  else Eligibility refused
+    R--xGW: Refuse before effects<br/>state or Placement error
+    %%> Result:
+    %%> - A non-active Schedule or any stored `node` or `container` trigger returns `schedule.state_invalid` (409), including retained production host and guest timers. Placement refusals keep their stock codes.
+    GW--xCLI: Return stock refusal<br/>no disable Operation
+    %%> Result:
+    %%> - The refusal precedes Swamp and makes no timer or Schedule change.
+  end

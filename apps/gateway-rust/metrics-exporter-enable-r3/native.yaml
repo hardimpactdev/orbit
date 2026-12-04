@@ -1,0 +1,101 @@
+id: 24c89c18-c4d0-41d8-9ac6-cdc7b381b160
+name: metrics-exporter-enable-r3
+version: 1
+description: Prove exporter-enable-without-metrics-owner against one pinned owner through the ordinary Gateway PUT.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^me3-[a-z0-9-]{1,23}$'}
+    owner: {type: string, enum: [stock, rust]}
+  required: [fixture, owner]
+jobs:
+- name: setup
+  steps:
+  - name: launch
+    task:
+      <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: '${{ "me3-setup-" + inputs.fixture }}'
+      inputs:
+        env: &env {FIXTURE: '${{ inputs.fixture }}', OWNER: '${{ inputs.owner }}'}
+        run: '/home/orbit/metrics-exporter-r3-enable-20dc5e3e/tools/run-step "$FIXTURE" "$OWNER" setup'
+  - name: verified-gateway
+    dependsOn: [{step: launch, condition: &ok {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.launch.outputs.stdout.contains("fixture_releases_verified=yes gateway_ready=yes")'
+      message: The isolated Gateway, queue and observers must use the recorded releases.
+      severity: high
+- name: exporter
+  dependsOn: [{job: setup, condition: *ok}]
+  steps:
+  - name: before
+    task:
+      <<: *command
+      behaviorName: '${{ "me3-before-" + inputs.fixture }}'
+      inputs: {env: *env, run: '/home/orbit/metrics-exporter-r3-enable-20dc5e3e/tools/run-step "$FIXTURE" "$OWNER" before'}
+  - name: eligible-no-metrics-owner
+    dependsOn: [{step: before, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.before.outputs.stdout.contains("preference=disabled managed=yes metrics_assignments=0 role_transitions=0 host_read=yes")'
+      message: The managed Linux target must have an explicit disabled preference and no Metrics assignment or transition.
+      severity: high
+  - name: put-poll-replay
+    dependsOn: [{step: eligible-no-metrics-owner, condition: *ok}]
+    task:
+      <<: *command
+      behaviorName: '${{ "me3-act-" + inputs.fixture }}'
+      inputs: {env: *env, run: '/home/orbit/metrics-exporter-r3-enable-20dc5e3e/tools/run-step "$FIXTURE" "$OWNER" act'}
+  - name: accepted-and-succeeded
+    dependsOn: [{step: put-poll-replay, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps["put-poll-replay"].outputs.stdout.contains("fresh_202=queued full_input=yes authorized_compact=yes terminal=enabled preference_only=yes stable_target=yes keyed_replay=yes")'
+      message: The fresh open receipt, authorized reads and keyed replay retain the same target and settle to the preference-only result.
+      severity: high
+  - name: after
+    dependsOn: [{step: accepted-and-succeeded, condition: *ok}]
+    task:
+      <<: *command
+      behaviorName: '${{ "me3-after-" + inputs.fixture }}'
+      inputs: {env: *env, run: '/home/orbit/metrics-exporter-r3-enable-20dc5e3e/tools/run-step "$FIXTURE" "$OWNER" after'}
+  - name: only-preference-changed
+    dependsOn: [{step: after, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.after.outputs.stdout.contains("preference=enabled metrics_assignments=0 role_transitions=0 host_unchanged=yes")'
+      message: The independently read preference changes and the independently read exporter host state stays identical.
+      severity: high
+  - name: correlate
+    dependsOn: [{step: only-preference-changed, condition: *ok}]
+    task:
+      <<: *command
+      behaviorName: '${{ "me3-correlate-" + inputs.fixture }}'
+      inputs: {env: *env, run: '/home/orbit/metrics-exporter-r3-enable-20dc5e3e/tools/run-step "$FIXTURE" "$OWNER" collect'}
+  - name: notices-and-runtime
+    dependsOn: [{step: correlate, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps.correlate.outputs.stdout.contains("notice_channels=2 notices_redacted=yes signed_orders=0 receipts=0") &&
+        ((inputs.owner == "stock" && steps.correlate.outputs.stdout.contains("native_starts=1 native_terminal_assert=yes native_host_steps=0 engine_starts=0 private_deliveries=0")) ||
+         (inputs.owner == "rust" && steps.correlate.outputs.stdout.contains("native_calls=0 engine_starts=1 private_deliveries=1 private_status=204")))
+      message: The pinned owner must follow its own ordinary runtime path with both redacted notice channels and zero host work.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: setup, condition: &finished {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: exporter, condition: *finished}
+  steps:
+  - name: dispose
+    task:
+      <<: *command
+      behaviorName: '${{ "me3-cleanup-" + inputs.fixture }}'
+      inputs: {env: *env, run: '/home/orbit/metrics-exporter-r3-enable-20dc5e3e/tools/run-step "$FIXTURE" "$OWNER" cleanup'}
+  - name: disposed
+    dependsOn: [{step: dispose, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.dispose.outputs.stdout.contains("fixture_disposed=yes scope_absent=yes namespace_absent=yes")'
+      message: Close the case subscribers and remove the owned scope, network namespace and runtime data.
+      severity: high

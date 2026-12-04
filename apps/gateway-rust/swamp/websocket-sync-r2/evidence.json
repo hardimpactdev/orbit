@@ -1,0 +1,319 @@
+{
+  "case": "sync-confirm-current",
+  "workflow_id": "1c4051a9-604f-47a6-915a-377ab599edc8",
+  "instance": 4225,
+  "instance_name": "gateway-rust-spike",
+  "node": "beast",
+  "native_repository": "/home/orbit/wsr2/repo",
+  "approval_commit": "1cb521c36259c51b1402d4e42b0bc3e070b19b23",
+  "chart_and_brief_commit": "203bb28fe33042eaad341ddf7ce1a2e21a9ff563",
+  "chart_blob": "267e6a3350026dbc9778e5159bc223016199df57",
+  "brief_blob": "cb34b27ab032b56c218bc47d606213d6654d6d01",
+  "stock_source": "0517c52bf0120bfbaa7bc8259ae76aa00abf86a4",
+  "rust_source": "f82dd475ff41554a4fa3d88045277670bdb59ea5",
+  "proof_source": "fabea694433c09f0a15ea83828e0dc5f9dac7dbd",
+  "rust_cargo_lock_blob": "f4c7a18e7345c97d640a8208fc10d4ffc72c4db6",
+  "rust_binary_sha256": "598bb61ae9a445e6df47dd82d2c1779d2e3ee89c24fc31f083fde7d853ae20c0",
+  "rust_build": {
+    "toolchain": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "command": "cargo build --offline --locked --jobs 1",
+    "profile": "dev",
+    "debug_info": 0,
+    "incremental": false
+  },
+  "legs": [
+    {
+      "owner": "stock",
+      "fixture": "ws-sync-s4",
+      "native_run": "97aed020-bc7b-4f02-ae96-3698b72c3bb0",
+      "started_at": "2026-12-02T01:08:39.836Z",
+      "completed_at": "2026-12-02T01:09:50.153Z",
+      "status": "succeeded",
+      "setup": {
+        "job": "setup",
+        "step": "launch",
+        "result_artifact": {
+          "data_id": "e3f4dfd3-79a9-430f-ae4e-63275a824eb5",
+          "version": 1
+        },
+        "observed": [
+          "wireguard_runtime_ready=true operations_queue_ready=true php_consumer_ready=true",
+          "wireguard_handshake=true",
+          "gateway_source=0517c52bf0120bfbaa7bc8259ae76aa00abf86a4",
+          "reverb_source=713bceace83d314cbafc707c341e4f8d5e19c3aa",
+          "swamp 20261114.210101.0-sha.537e03d1",
+          "php=8.5.13",
+          "0171346a3588019a73a0e9d28e64447688ad87261e6eceb49b3febf6bd603da3  /usr/local/bin/swamp",
+          "42095b0882766f171beca7d0c5f7eeb30496a5294bb260fbd80a3202aa937b95  /home/orbit/wsr2/stock/php/apps/gateway/composer.lock",
+          "66f9e9e32f967257fa48075e1ff56d030863e9ddc9d386e8aad8f53ae2ada6d9  /home/orbit/wsr2/reverb/composer.lock",
+          "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/nats-server",
+          "40bf4fd36247ca57e04bc7197d417f2ce1472e5c8192f60cf8ec069eb740c57f  /home/orbit/wsr2/workflow-sync-confirm-current.yaml",
+          "df01e85164af897f127ac21d615f771b18d4be0d1b69b3e54e3d684c88c72209  /home/orbit/wsr2/fx",
+          "1501b01d1db952450f8512cb57ec3be3e58762ef57317afe0137c4da2fac9790  /home/orbit/wsr2/network",
+          "40c41c460dbb11b47ec5a0125ce49853a934c0818313320230726d3b305e3c47  /home/orbit/wsr2/services",
+          "31e87784420e2f05b2bf2c85b92240efcdb51a65704871a8a53b483bc1719bd9  /home/orbit/wsr2/seed.php",
+          "410ca9a6a5ae4bbf11047b12246b79ddfbdf6d97d85915ff0bc8cd47bbb58218  /home/orbit/wsr2/probe.php"
+        ]
+      },
+      "observation": {
+        "job": "observe",
+        "step": "compare",
+        "result_artifact": {
+          "data_id": "35479002-0af7-4a3f-ac83-449ae6d152e8",
+          "version": 1
+        },
+        "assertion_step": "confirmed",
+        "assertion": {
+          "passed": true,
+          "expr": "steps.compare.outputs.stdout.contains(\"public=202 terminal=succeeded backend=applied same_connection=true audit=matched\")",
+          "message": "Expect the same established Reverb socket, accepted report and stock terminal result through public ingress.",
+          "severity": "high"
+        },
+        "observed": {
+          "owner": "stock",
+          "operation": 1,
+          "registry_id": "b20a5f02-a766-4557-9574-38157accfecc",
+          "request_id": "a52e2543-6739-42e9-809f-688a28c0be54",
+          "boot": "6ec3b8d9-fbc4-4773-86da-c81cb12cdd67",
+          "pid": 112,
+          "socket": "979526847.925577724",
+          "before": {
+            "id": "9e1ec55d-9751-4b45-ac1a-ff37f560d202",
+            "boot_id": "6ec3b8d9-fbc4-4773-86da-c81cb12cdd67",
+            "epoch": "e28c8571-f447-4a3a-96c1-96f0e157339c",
+            "applied_revision": 3,
+            "report_sequence": 6,
+            "state": "serving"
+          },
+          "confirming_report": {
+            "runtime": "9e1ec55d-9751-4b45-ac1a-ff37f560d202",
+            "boot": "6ec3b8d9-fbc4-4773-86da-c81cb12cdd67",
+            "epoch": "e28c8571-f447-4a3a-96c1-96f0e157339c",
+            "revision": 3,
+            "seq": 7,
+            "state": "serving",
+            "error": null
+          },
+          "milliseconds_202_to_terminal_read": 5085.6,
+          "http_calls": {
+            "POST /api/v1/websocket-sync 202": 1,
+            "POST /api/v1/broadcasting/auth 200": 1,
+            "GET /api/v1/operations/{id} 200": 6,
+            "GET /api/v1/websocket-registry 304": 1,
+            "PUT /api/v1/websocket-registry/processes/{runtime} 204": 1,
+            "GET /api/v1/websocket-operations/{id} 200": 1
+          },
+          "private_admissions": 0,
+          "queue_jobs_in_window": 0,
+          "reverb_signed_requests": {
+            "fixture HTTP 200": 2,
+            "gateway HTTP 200": 10
+          },
+          "creation_notices": 1,
+          "terminal_fleet_notices": 1,
+          "terminal_operation_notices": 1,
+          "relay_claims": 0,
+          "engine_deliveries": 0,
+          "orders": 0,
+          "receipts": 0,
+          "result": {
+            "outcome": "succeeded",
+            "data": {
+              "backend": "applied"
+            }
+          }
+        },
+        "verdict": "public=202 terminal=succeeded backend=applied same_connection=true audit=matched"
+      },
+      "cleanup": {
+        "job": "cleanup",
+        "step": "down",
+        "result_artifact": {
+          "data_id": "854c5e79-d09e-4c25-9c75-25358091e266",
+          "version": 1
+        },
+        "assertion_step": "cleaned",
+        "assertion": {
+          "passed": true,
+          "expr": "steps.down.outputs.stdout.contains(\"scope_and_files_removed=true\") && steps.down.outputs.stdout.contains(\"fixture_app_removed=true\")",
+          "message": "Expect the fixture app absent, with both private networks and their processes and files removed.",
+          "severity": "high"
+        },
+        "observed": [
+          "baseline_gateway_app_only=true",
+          "scope_and_files_removed=true",
+          "fixture_app_removed=true"
+        ]
+      }
+    },
+    {
+      "owner": "rust",
+      "fixture": "ws-sync-r1",
+      "native_run": "c7b4bd53-409d-4b55-9b55-08361c0b6486",
+      "started_at": "2026-12-02T01:10:06.906Z",
+      "completed_at": "2026-12-02T01:11:50.694Z",
+      "status": "succeeded",
+      "setup": {
+        "job": "setup",
+        "step": "launch",
+        "result_artifact": {
+          "data_id": "ee322631-e047-4a14-9699-295342ce2c73",
+          "version": 1
+        },
+        "observed": [
+          "wireguard_runtime_ready=true operations_queue_ready=true php_consumer_ready=true",
+          "wireguard_handshake=true",
+          "gateway_source=f82dd475ff41554a4fa3d88045277670bdb59ea5",
+          "reverb_source=713bceace83d314cbafc707c341e4f8d5e19c3aa",
+          "swamp 20261114.210101.0-sha.537e03d1",
+          "php=8.5.13",
+          "0171346a3588019a73a0e9d28e64447688ad87261e6eceb49b3febf6bd603da3  /usr/local/bin/swamp",
+          "42095b0882766f171beca7d0c5f7eeb30496a5294bb260fbd80a3202aa937b95  /home/orbit/wsr2/rust/php/apps/gateway/composer.lock",
+          "66f9e9e32f967257fa48075e1ff56d030863e9ddc9d386e8aad8f53ae2ada6d9  /home/orbit/wsr2/reverb/composer.lock",
+          "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/nats-server",
+          "40bf4fd36247ca57e04bc7197d417f2ce1472e5c8192f60cf8ec069eb740c57f  /home/orbit/wsr2/workflow-sync-confirm-current.yaml",
+          "df01e85164af897f127ac21d615f771b18d4be0d1b69b3e54e3d684c88c72209  /home/orbit/wsr2/fx",
+          "1501b01d1db952450f8512cb57ec3be3e58762ef57317afe0137c4da2fac9790  /home/orbit/wsr2/network",
+          "40c41c460dbb11b47ec5a0125ce49853a934c0818313320230726d3b305e3c47  /home/orbit/wsr2/services",
+          "31e87784420e2f05b2bf2c85b92240efcdb51a65704871a8a53b483bc1719bd9  /home/orbit/wsr2/seed.php",
+          "410ca9a6a5ae4bbf11047b12246b79ddfbdf6d97d85915ff0bc8cd47bbb58218  /home/orbit/wsr2/probe.php",
+          "598bb61ae9a445e6df47dd82d2c1779d2e3ee89c24fc31f083fde7d853ae20c0  /home/orbit/wsr2/rust/rust-gateway"
+        ]
+      },
+      "observation": {
+        "job": "observe",
+        "step": "compare",
+        "result_artifact": {
+          "data_id": "8761293a-5b88-4f48-9f50-267779391233",
+          "version": 1
+        },
+        "assertion_step": "confirmed",
+        "assertion": {
+          "passed": true,
+          "expr": "steps.compare.outputs.stdout.contains(\"public=202 terminal=succeeded backend=applied same_connection=true audit=matched\")",
+          "message": "Expect the same established Reverb socket, accepted report and stock terminal result through public ingress.",
+          "severity": "high"
+        },
+        "observed": {
+          "owner": "rust",
+          "operation": 1,
+          "registry_id": "3882ef48-9d52-4f2c-9fe0-f53cbe2033d5",
+          "request_id": "a9378eff-e2d2-485f-9ecf-af59ac22221a",
+          "boot": "2bf7164b-d213-4dd5-bf2e-c6b35025d373",
+          "pid": 118,
+          "socket": "799302797.184802802",
+          "before": {
+            "id": "0742ed20-b99d-4d5a-a200-a559447fdb65",
+            "boot_id": "2bf7164b-d213-4dd5-bf2e-c6b35025d373",
+            "epoch": "311d58ac-861c-4805-a954-403fbe5ad1a8",
+            "applied_revision": 3,
+            "report_sequence": 12,
+            "state": "serving"
+          },
+          "confirming_report": {
+            "runtime": "0742ed20-b99d-4d5a-a200-a559447fdb65",
+            "boot": "2bf7164b-d213-4dd5-bf2e-c6b35025d373",
+            "epoch": "311d58ac-861c-4805-a954-403fbe5ad1a8",
+            "revision": 3,
+            "seq": 13,
+            "state": "serving",
+            "error": null
+          },
+          "milliseconds_202_to_terminal_read": 5111,
+          "http_calls": {
+            "POST /api/v1/websocket-sync 202": 1,
+            "POST /api/v1/broadcasting/auth 200": 1,
+            "GET /api/v1/operations/{id} 200": 6,
+            "GET /api/v1/websocket-registry 304": 1,
+            "PUT /api/v1/websocket-registry/processes/{runtime} 204": 1,
+            "GET /api/v1/websocket-operations/{id} 200": 1
+          },
+          "private_admissions": 1,
+          "queue_jobs_in_window": 0,
+          "reverb_signed_requests": {
+            "fixture HTTP 200": 2,
+            "gateway HTTP 200": 11
+          },
+          "creation_notices": 1,
+          "terminal_fleet_notices": 1,
+          "terminal_operation_notices": 1,
+          "relay_claims": 1,
+          "engine_deliveries": 0,
+          "orders": 0,
+          "receipts": 0,
+          "result": {
+            "outcome": "succeeded",
+            "data": {
+              "backend": "applied"
+            }
+          }
+        },
+        "verdict": "public=202 terminal=succeeded backend=applied same_connection=true audit=matched"
+      },
+      "cleanup": {
+        "job": "cleanup",
+        "step": "down",
+        "result_artifact": {
+          "data_id": "a41b3918-b6bb-41f9-a0eb-d82e73637839",
+          "version": 1
+        },
+        "assertion_step": "cleaned",
+        "assertion": {
+          "passed": true,
+          "expr": "steps.down.outputs.stdout.contains(\"scope_and_files_removed=true\") && steps.down.outputs.stdout.contains(\"fixture_app_removed=true\")",
+          "message": "Expect the fixture app absent, with both private networks and their processes and files removed.",
+          "severity": "high"
+        },
+        "observed": [
+          "baseline_gateway_app_only=true",
+          "scope_and_files_removed=true",
+          "fixture_app_removed=true"
+        ]
+      }
+    }
+  ],
+  "prior_fixture_attempts": [
+    {
+      "native_run": "dfa47dda-fe18-4216-8d0a-4af25873f5b7",
+      "fixture": "ws-sync-s1",
+      "status": "failed",
+      "failed_step": "launch",
+      "reason": "The fixture scheduler had no private Documents runtime state. No Sync POST was admitted.",
+      "result_artifact": {
+        "data_id": "070a0717-7779-4259-9274-b357965f6818",
+        "version": 1
+      },
+      "cleanup_passed": true
+    },
+    {
+      "native_run": "73456dc1-4898-4028-ad8c-065531176657",
+      "fixture": "ws-sync-s2",
+      "status": "failed",
+      "failed_step": "launch",
+      "reason": "The fixture supplied a precreated Documents directory. The Gateway required its own initialization of the directory and lock. No Sync POST was admitted.",
+      "result_artifact": {
+        "data_id": "19002c2f-3d97-47ef-bb52-d31d9d449f42",
+        "version": 1
+      },
+      "cleanup_passed": true
+    },
+    {
+      "native_run": "4d4ad969-6822-46fe-b4e9-415935d341e3",
+      "fixture": "ws-sync-s3",
+      "status": "failed",
+      "failed_step": "compare",
+      "reason": "Stock returned 202 and settled. The original FPM URI measurement saw the rewritten /index.php and failed the public route-count assertion. The corrected probe uses Caddy for public paths and FPM for entry verification.",
+      "result_artifact": {
+        "data_id": "a16d81b3-5ca6-42ae-b05a-173068d14291",
+        "version": 1
+      },
+      "cleanup_passed": true
+    }
+  ],
+  "audit_scope": [
+    "The SQLite trace asserted the exact redacted creation payload, the relay claim after insertion, and the same payload on the authorized fleet channel. The native output records counts and the correlated IDs.",
+    "Gateway-wide signed Reverb HTTP counts include Activity and other record traffic. The subscribed Sync frames separately identify the single creation and both terminal notices.",
+    "The probe compared JetStream order, receipt and engine stream sequences and consumer delivery counters. It checked the Operation record and engine steps for native binding. The fixture isolates Gateway and Reverb traffic and configures no Swamp or Vault endpoints for the product.",
+    "The measured window starts after setup with a live Operations worker. The completed scheduled closer in setup establishes queue readiness. An accepted Reverb report settles the measured Operation in each leg."
+  ]
+}

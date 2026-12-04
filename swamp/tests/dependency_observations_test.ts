@@ -34,10 +34,21 @@ Deno.test("native refresh uses supplied observations and refuses a superseded pu
         };
         await refreshMethod.execute({
             rows: [{ project: original, index, evidence }],
+            result: { project_id: 20 },
         }, f.ctx);
         const current = IndexSchema.parse(f.data.get(key));
         assertEquals(current.batch_pr.status, "absent");
         assert(current.batch_pr.checked_at > index.batch_pr.checked_at);
+        assert(current.publication_id !== index.publication_id);
+        assertEquals(f.data.get("orbit-gateway/refresh-result"), {
+            result: {
+                project_id: 20,
+                findings_refresh: {
+                    status: "refreshed",
+                    revision: current.publication_id,
+                },
+            },
+        });
         let writes = 0;
         await refreshMethod.execute({
             rows: [{

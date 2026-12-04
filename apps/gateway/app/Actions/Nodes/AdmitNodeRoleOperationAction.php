@@ -14,6 +14,7 @@ use App\Domain\Broadcasting\RecordEventBroadcaster;
 use App\Domain\Broadcasting\RecordEventType;
 use App\Domain\Clusters\ClusterRouterOperationLock;
 use App\Domain\Engine\EngineTargetFence;
+use App\Domain\Metrics\MetricsMutationFence;
 use App\Domain\Nodes\ManagedNodeEligibility;
 use App\Domain\Nodes\NativeNodeRoleAddInput;
 use App\Domain\Nodes\NativeNodeRoleRelocateInput;
@@ -32,14 +33,17 @@ use App\Domain\Nodes\NodeRoleValidationException;
 use App\Domain\Nodes\RoleAssignmentException;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Nodes\RoleRegistry;
+use App\Domain\Nodes\RustNodeRoleRelocateAdmission;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Operations\RoutePublicationHolds;
+use App\Domain\Operations\RouteWriteNodes;
 use App\Domain\Processes\ProcessOwnershipClaim;
 use App\Domain\Routes\RouteRemovalGuard;
 use App\Domain\Routes\StaleRouterAssignment;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Swamp\SwampDispatch;
 use App\Models\Node;
 use App\Models\NodeRole;
 use App\Models\Operation;
@@ -71,6 +75,9 @@ final readonly class AdmitNodeRoleOperationAction
 
         return DB::transaction(function () use ($node, $role, $converge, $analytics, $requestId, $duringProvisioning, $kind, $full, $agentClients): Operation {
             $node = Node::query()->lockForUpdate()->findOrFail($node->id);
+            if ($role === RoleName::Metrics) {
+                MetricsMutationFence::assertAvailable();
+            }
             if ($role === RoleName::Database && (! is_string($node->wireguard_ip) || $node->wireguard_ip === '')) {
                 throw new ResourceOperationException('database.wireguard_ip_missing', 'The database role requires its recorded WireGuard address.', 422);
             }
@@ -109,6 +116,8 @@ final readonly class AdmitNodeRoleOperationAction
                 return $operation;
             }
             if ($role === RoleName::Analytics) {
+                EngineTargetFence::processesFree(Process::query()->where('owner_type', Node::class)->where('owner_id', $node->id)
+                    ->where('name', PlausibleProcess::NAME)->pluck('id')->all());
                 app(ProcessOwnershipClaim::class)->forNode($node->id, PlausibleProcess::NAME);
                 $analytics ??= $this->analytics->find($node);
                 if ($analytics === null) {
@@ -173,6 +182,9 @@ final readonly class AdmitNodeRoleOperationAction
 
         $admit = fn (): Operation => DB::transaction(function () use ($node, $role, $purgeData, $offline, $deleted, $requestId): Operation {
             $node = Node::query()->lockForUpdate()->findOrFail($node->id);
+            if ($role === RoleName::Metrics) {
+                MetricsMutationFence::assertAvailable();
+            }
             if ($role === RoleName::Analytics) {
                 // Its cleanup deletes the Plausible Process (NodeRoleRemovalProjection::recordCleanup).
                 EngineTargetFence::processesFree(Process::query()->where('owner_type', Node::class)->where('owner_id', $node->id)
@@ -306,15 +318,29 @@ final readonly class AdmitNodeRoleOperationAction
 
         return DB::transaction(function () use ($target, $role, $force, $from, $requestId): Operation {
             $target = Node::query()->lockForUpdate()->findOrFail($target->id);
+            if ($role === RoleName::Metrics) {
+                MetricsMutationFence::assertAvailable();
+            }
             $prepared = app(NodeRoleRelocateInput::class)->prepare($target, $role, $force, $from);
             $this->guardMutable($target, $role);
             $source = Node::query()->lockForUpdate()->findOrFail($prepared['source']->id);
             $assignment = NodeRole::query()->lockForUpdate()->findOrFail($prepared['assignment']->id);
+            $rust = app(RustNodeRoleRelocateAdmission::class);
+            $elect = $role === RoleName::Ingress && $rust->enabled();
             $operation = $this->operations->execute('node.role_relocate', 'node', $target->id, $target->id,
-                ['node_id' => $target->id, 'role' => $role->value, 'source_node_id' => $source->id], 'operator', $requestId);
+                ['node_id' => $target->id, 'role' => $role->value, 'source_node_id' => $source->id], 'operator', $requestId, start: ! $elect);
             if (! $operation->wasRecentlyCreated) {
                 return $operation;
             }
+            // The run writes Caddyfiles rendered during admission, also when it gives the Ingress back, so no Route write may change them meanwhile.
+            if ($elect) {
+                RouteWriteNodes::refuseBesideEngine($operation);
+            }
+            $heldNodes = $role === RoleName::Ingress ? NativeNodeRoleRelocateInput::heldNodes($target) : [];
+            if ($role === RoleName::Ingress && ! app(RoutePublicationHolds::class)->holdRun($operation, $heldNodes)) {
+                throw new ResourceOperationException('route.publication_held', 'A Route write holds a Node needed for Ingress relocation. Run the move again once it ends.', 409);
+            }
+
             $native = app(NativeNodeRoleRelocateInput::class);
             $before = $native->before($target, $source, $role);
             // A retry finds the assignment on the target already: an earlier run may have switched private DNS.
@@ -330,9 +356,8 @@ final readonly class AdmitNodeRoleOperationAction
             $this->store->change($operation, ['input' => [...$operation->input, 'intent' => $intent,
                 '_relocate' => ['assignment_id' => $assignment->id, 'role' => $role->value,
                     'source_node_id' => $source->id, 'target_node_id' => $target->id, 'retry' => $retry]]]);
-            // The run writes Caddyfiles rendered now, also when it gives the Ingress back, so no Route write may change them meanwhile.
-            if ($role === RoleName::Ingress && ! app(RoutePublicationHolds::class)->holdRun($operation, NativeNodeRoleRelocateInput::heldNodes($target))) {
-                throw new ResourceOperationException('route.publication_held', 'A Route write holds a Node of the Cluster. Run the move again once it ends.', 409);
+            if ($elect && ! $rust->bind($operation, $target, $source, $heldNodes)) {
+                app(SwampDispatch::class)->start($operation);
             }
 
             return $operation;

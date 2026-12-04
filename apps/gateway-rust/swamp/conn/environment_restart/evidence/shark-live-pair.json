@@ -1,0 +1,77 @@
+{
+  "scenario_id": "conn-environment-live-pair",
+  "source_commit": "61b63d74e120f34dbd17e73b290f8512660cceae",
+  "run_id": "b0ab6427-729c-4496-9d88-2156a5a03682",
+  "status": "succeeded",
+  "verified_at": "2026-12-02T22:01:24.991Z",
+  "duration_ms": 44433,
+  "conn_version": "0.7.0",
+  "jobs": [
+    {
+      "name": "compare",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "run",
+          "status": "succeeded",
+          "duration": 44357
+        },
+        {
+          "name": "verify",
+          "status": "succeeded",
+          "duration": 3
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "clear-gateway-copies",
+          "status": "succeeded",
+          "duration": 49
+        }
+      ]
+    }
+  ],
+  "proof": "restart",
+  "observed": [
+    {
+      "owner": "stock",
+      "restart": {
+        "status": "succeeded",
+        "answer": "restarted",
+        "label": "conn-environment.proof",
+        "repeat": "current"
+      },
+      "restart_window_ms": 14444,
+      "operations": {
+        "conn.environment_restart": {
+          "id": 1,
+          "run_id": "d021bc59-42f5-48c1-b879-7eecc4f2fe33"
+        }
+      }
+    },
+    {
+      "owner": "rust",
+      "restart": {
+        "status": "succeeded",
+        "answer": "restarted",
+        "label": "conn-environment.proof",
+        "repeat": "current"
+      },
+      "restart_window_ms": 581,
+      "operations": {
+        "conn.environment_restart": {
+          "id": 1,
+          "run_id": "engine-1",
+          "receipt_action": "systemd.unit.restart",
+          "receipt_status": "done"
+        }
+      }
+    }
+  ],
+  "invocation_changed": true,
+  "fixture_leftovers": 0
+}

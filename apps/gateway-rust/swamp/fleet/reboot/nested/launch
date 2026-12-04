@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+trap 'printf "gateway launch error line %s\n" "$LINENO" >&2' ERR
+umask 077
+base=$1
+export HOME=/home/orbit SWAMP_HOME="$base/swamp-home" SWAMP_CONFIG_DIR="$base/swamp-config"
+export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 DENO_DIR="$SWAMP_HOME/deno-cache"
+mkdir "$SWAMP_CONFIG_DIR" "$base/repo" "$base/keys" "$base/orbit" "$base/driver-repo"
+mkdir "$SWAMP_HOME"
+cp -a --reflink=auto /home/orbit/.swamp/{deno,deno-cache} "$SWAMP_HOME/"
+cd "$base/driver-repo"
+swamp repo init . --tool none --no-vault --no-telemetry >"$base/driver-init.log" 2>&1
+cp "$base/proof.yaml" workflows/workflow-held-fleet-reboot.yaml
+swamp workflow validate held-fleet-reboot --json >"$base/validate.json" 2>&1
+cd "$base/repo"
+swamp repo init . --tool none --no-vault --no-telemetry >"$base/init.log" 2>&1
+cp -a "$base/source/swamp/"{ansible,extensions,manifest.yaml,proof,scripts} .
+for workflow in operation-fleet-reboot fleet-reboot-node task-github-mint; do
+    cp "$base/source/swamp/workflows/workflow-$workflow.yaml" workflows/
+done
+cp -a /home/orbit/orbit/swamp/.swamp/pulled-extensions .swamp/
+sed -i '/^trustedCollectives:/d' .swamp.yaml
+printf 'trustedCollectives: [swamp, nckrtl]\n' >>.swamp.yaml
+cp -a "$base/grants" .
+swamp vault create local_encryption orbit-control-inputs --json >"$base/vault.log" 2>&1
+for name in serve-driver user-run user-read worker-access; do
+    case "$name" in
+      serve-driver) principal=user:nckrtl ;;
+      user-run) principal=user:orbit-gateway ;;
+      user-read) principal=user:orbit-gateway-read ;;
+      worker-access) principal=worker:fleet-reboot ;;
+    esac
+    swamp access token mint "$name" --principal "$principal" --duration 1d --json >>"$base/mint.log" 2>&1
+    swamp access token reveal "$name" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/$name.token"
+done
+swamp worker token create fleet-reboot-worker --duration 1d --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/enrollment.token"
+cd "$base/source/apps/gateway"
+php "$base/bus.php" keys "$base"
+export SWAMP_SERVER_TOKEN_FILE="$base/serve-driver.token"
+timeout --kill-after=5 360 sudo -n unshare --net --mount --pid --fork --mount-proc --kill-child bash -s "$base" <<'INNER'
+set -eu
+base=$1
+mount --make-rprivate /
+readlink /proc/self/ns/net | runuser -u orbit -- tee "$base/net-namespace" >/dev/null
+mount -t tmpfs -o mode=1777 reboot-tmp /tmp
+mount -t tmpfs -o mode=0755 reboot-run /run
+if [[ -d /home/orbit/.ansible ]]; then
+    mount -t tmpfs -o mode=0700,uid="$(id -u orbit)",gid="$(id -g orbit)" reboot-ansible /home/orbit/.ansible
+fi
+mount -t tmpfs -o mode=0755 reboot-etc-orbit /etc/orbit
+install -d -m 0755 /etc/orbit/swamp-role-worker
+install -m 0600 -o orbit -g orbit "$base/id" /etc/orbit/swamp-role-worker/ssh-identity
+install -d -m 0755 -o orbit -g orbit /run/orbit
+printf '127.0.0.1 localhost swamp.orbit\n' >"$base/hosts"
+mount --bind "$base/hosts" /etc/hosts
+ip l set lo up
+timeout 30 bash -c 'until ip link show fleetproof >/dev/null 2>&1; do sleep .1; done'
+ip link set fleetproof up
+ip addr add 192.0.2.1/29 dev fleetproof
+test -z "$(ip route show default)"
+sysctl -qw net.ipv4.ip_unprivileged_port_start=0
+exec runuser -u orbit -- env HOME=/home/orbit SWAMP_HOME="$base/swamp-home" SWAMP_CONFIG_DIR="$base/swamp-config" \
+    SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 \
+    SWAMP_SERVER_TOKEN_FILE="$base/serve-driver.token" DENO_DIR="$base/swamp-home/deno-cache" \
+    PATH="/opt/orbit/ansible/venv/bin:$PATH" bash "$base/runtime" "$base"
+INNER

@@ -17,8 +17,12 @@ use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\InstanceSourceProfileGuard;
 use App\Domain\Instances\InstanceState;
 use App\Domain\Instances\NativeInstanceProvisioningIntent;
+use App\Domain\Instances\RustInstanceClone;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationIdempotency;
+use App\Domain\Operations\OperationStore;
+use App\Domain\Operations\RoutePublicationHolds;
+use App\Domain\Operations\RouteWriteNodes;
 use App\Domain\Processes\ProcessInstanceOperation;
 use App\Domain\Routes\NativeRouteAdmission;
 use App\Domain\Routes\RouteDomain;
@@ -135,6 +139,23 @@ final readonly class StartInstanceCloneAction
             // Production Process and Schedule definitions become records now; the run installs them, enabled but not started.
             $input['members'] = app(ProcessInstanceOperation::class)->capture($target, 'process.install_instance_definitions')['members'];
             $input['schedule_members'] = app(ScheduleInstanceOperation::class)->capture($target)['members'];
+
+            $rust = app(RustInstanceClone::class);
+            if (($capture = $rust->capture($candidate, $target, $input)) !== null) {
+                $bound = [...$input, 'rust_clone' => $capture];
+                if (($steps = $rust->steps($bound)) !== null) {
+                    $operation = $this->operations->execute('instance.clone', 'instance', $target->id, $node->id,
+                        $bound, $caller, $requestId, lockKey: OperationStore::lockKey('instance', $target->id), start: false);
+                    if ($operation->wasRecentlyCreated) {
+                        RouteWriteNodes::refuseBesideEngine($operation);
+                        if (app(RoutePublicationHolds::class)->admit($operation)) {
+                            $rust->bind($operation, $steps);
+                        }
+                    }
+
+                    return $operation;
+                }
+            }
 
             return $this->operations->execute('instance.clone', 'instance', $target->id, $node->id, $input, $caller, $requestId);
         });

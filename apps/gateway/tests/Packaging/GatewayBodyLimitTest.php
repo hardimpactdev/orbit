@@ -28,6 +28,7 @@ it('serves declared and chunked 65 MiB refusals through the packaged FrankenPHP 
         'GATEWAY_PORT' => explode(':', $address)[1], 'GATEWAY_BIND_ADDRESS' => '127.0.0.1',
         'GATEWAY_TRUSTED_PROXY' => '127.0.0.1', 'GATEWAY_ADMIN_SOCKET' => 'admin.sock',
         'APP_ENV' => 'testing', 'APP_KEY' => config('app.key'), 'CACHE_STORE' => 'array',
+        'ORBIT_RUST_FAMILIES' => 'database', 'ORBIT_RUST_SOCKET' => "$dir/backend.sock",
         'GATEWAY_FAST_WORKERS' => '1', 'GATEWAY_API_WORKERS' => '1', 'XDG_CONFIG_HOME' => $dir, 'XDG_DATA_HOME' => $dir,
     ]);
     $curl = ['curl', '--noproxy', '*', '--silent', '--show-error', '--max-time', '3', '-H', 'X-Forwarded-For: 192.0.2.1',
@@ -52,13 +53,13 @@ it('serves declared and chunked 65 MiB refusals through the packaged FrankenPHP 
             // No upload: receiving the final response proves admission used only the headers.
             ['-X', 'POST', '-H', 'Content-Length: 68157440', "http://$address/api/v1/doctor"],
             ['-X', 'PATCH', '-H', 'Transfer-Encoding: chunked', '-T', "$dir/body.json", "http://$address/api/v1/projects/1"],
-            ['-X', 'POST', '-H', 'Transfer-Encoding: chunked', '-T', "$dir/body.json", "http://$address/api/v1/doctor"],
+            ['-X', 'POST', '-H', 'Transfer-Encoding: chunked', '-T', "$dir/body.json", "http://$address/api/v1/database-connections/sample/query"],
         ] as $args) {
             $response = (new Process([...$curl, ...$args]))->mustRun()->getOutput();
             expect($response)->toBe("{\"error\":{\"code\":\"http.413\",\"message\":\"The request body is too large.\",\"details\":{}}}\n413");
         }
         expect($db->query("SELECT command FROM activity_log WHERE status = 'failed' AND error_code = 'http.413' ORDER BY id")->fetchAll(PDO::FETCH_COLUMN))
-            ->toBe(['doctor', 'project:update', 'doctor'])
+            ->toBe(['doctor', 'project:update', 'database:query'])
             ->and($db->query('SELECT COUNT(*) FROM activity_log')->fetchColumn())->toBe(3);
 
         // The same worker must still expose the JSON of the next, admitted chunked request.

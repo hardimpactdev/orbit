@@ -1,0 +1,25 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd -- "$(dirname -- "$0")"
+writer=$(realpath "${1:?pass the built family-local writer}")
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+env -u WRITER ./run >"$work/php.json"
+WRITER="$writer" ./run >"$work/rust.json"
+python3 - "$work" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+
+directory = Path(sys.argv[1])
+php, rust = [json.loads((directory / f"{leg}.json").read_text()) for leg in ("php", "rust")]
+assert php["observed"]["owner"] == "php" and rust["observed"]["owner"] == "rust"
+assert php["fixture_leftovers"] == rust["fixture_leftovers"] == 0
+exclude = {"owner", "started_at", "finished_at", "close_only_rollback_verified", "idle_relay_verified"}
+assert {k: v for k, v in php["observed"].items() if k not in exclude} == {
+    k: v for k, v in rust["observed"].items() if k not in exclude
+}
+print(json.dumps({"case_id": "cluster-router-unset-no-residue", "parity": True,
+                  "php": php, "rust": rust}, indent=2, sort_keys=True))
+PYTHON

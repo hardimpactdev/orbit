@@ -1,0 +1,1580 @@
+id: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+workflowName: process-restart
+status: succeeded
+startedAt: "2026-12-02T00:48:53.417Z"
+completedAt: "2026-12-02T00:49:26.287Z"
+jobs:
+- jobName: setup
+  status: succeeded
+  startedAt: "2026-12-02T00:48:53.488Z"
+  completedAt: "2026-12-02T00:49:02.620Z"
+  steps:
+  - stepName: launch
+    status: succeeded
+    startedAt: "2026-12-02T00:48:53.491Z"
+    completedAt: "2026-12-02T00:49:02.595Z"
+    output:
+      type: model_method
+      model: pr-launch-pr-rust01
+      method: execute
+      resources:
+        result:
+          result:
+            id: 2004ce69-7461-426c-8672-3362734929ec
+            name: result
+            version: 1
+            isLatest: true
+            createdAt: "2026-12-02T00:49:02.470Z"
+            namespace: ""
+            attributes: null
+            tags:
+              type: resource
+              specName: result
+              modelName: pr-launch-pr-rust01
+              source: step-output
+              workflow: process-restart
+              workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+              workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+              job: setup
+              step: launch
+              initiatedBy: "user:nckrtl"
+              _swamp.kind: resource
+            modelName: pr-launch-pr-rust01
+            modelId: 533f01bf-49a0-4c65-99b6-7fb9dd2a29a3
+            modelType: command/shell
+            specName: result
+            dataType: resource
+            contentType: application/json
+            lifetime: infinite
+            garbageCollection: 10
+            lifecycle: active
+            ownerType: model-method
+            streaming: false
+            size: 3423
+            content: null
+            path: ""
+            ownerRef: 533f01bf-49a0-4c65-99b6-7fb9dd2a29a3
+            workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+            workflowName: process-restart
+            jobName: setup
+            stepName: launch
+            source: step-output
+      files:
+        log:
+          log:
+            id: 51bd23e1-e147-44a8-b5af-1d440eaa79d6
+            version: 1
+            createdAt: "2026-12-02T00:49:02.475Z"
+            path: /home/orbit/pr-r2-1b44/repo/.swamp/data/command/shell/533f01bf-49a0-4c65-99b6-7fb9dd2a29a3/log/1/raw
+            size: 3143
+            contentType: text/plain
+      dataArtifacts:
+      - dataId: 2004ce69-7461-426c-8672-3362734929ec
+        name: result
+        version: 1
+        tags:
+          type: resource
+          specName: result
+          modelName: pr-launch-pr-rust01
+          source: step-output
+          workflow: process-restart
+          workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+          workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+          job: setup
+          step: launch
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: resource
+      - dataId: 51bd23e1-e147-44a8-b5af-1d440eaa79d6
+        name: log
+        version: 1
+        tags:
+          type: file
+          specName: log
+          modelName: pr-launch-pr-rust01
+          source: step-output
+          workflow: process-restart
+          workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+          workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+          job: setup
+          step: launch
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: file
+      - dataId: ce9617b4-d6f8-43ae-80a2-2eba087c18ff
+        name: report-swamp-method-summary
+        version: 1
+        tags:
+          type: report
+          reportName: "@swamp/method-summary"
+          reportScope: method
+          modelName: pr-launch-pr-rust01
+      - dataId: 2a4c0896-8b02-4612-8bf3-9f51190b6e0c
+        name: report-swamp-method-summary-json
+        version: 1
+        tags:
+          type: report
+          reportName: "@swamp/method-summary"
+          reportScope: method
+          modelName: pr-launch-pr-rust01
+      dataHandles:
+      - name: result
+        specName: result
+        kind: resource
+        dataId: 2004ce69-7461-426c-8672-3362734929ec
+        version: 1
+        size: 3423
+        tags:
+          type: resource
+          specName: result
+          modelName: pr-launch-pr-rust01
+          source: step-output
+          workflow: process-restart
+          workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+          workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+          job: setup
+          step: launch
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: resource
+        metadata:
+          contentType: application/json
+          lifetime: infinite
+          garbageCollection: 10
+          streaming: false
+          tags:
+            type: resource
+            specName: result
+            modelName: pr-launch-pr-rust01
+            source: step-output
+            workflow: process-restart
+            workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+            workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+            job: setup
+            step: launch
+            initiatedBy: "user:nckrtl"
+            _swamp.kind: resource
+          ownerDefinition:
+            ownerType: model-method
+            ownerRef: 533f01bf-49a0-4c65-99b6-7fb9dd2a29a3
+            workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+            workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+            workflowName: process-restart
+            jobName: setup
+            stepName: launch
+            source: step-output
+        attributes: null
+      - name: log
+        specName: log
+        kind: file
+        dataId: 51bd23e1-e147-44a8-b5af-1d440eaa79d6
+        version: 1
+        size: 3143
+        tags:
+          type: file
+          specName: log
+          modelName: pr-launch-pr-rust01
+          source: step-output
+          workflow: process-restart
+          workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+          workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+          job: setup
+          step: launch
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: file
+        metadata:
+          contentType: text/plain
+          lifetime: infinite
+          garbageCollection: 10
+          streaming: true
+          tags:
+            type: file
+            specName: log
+            modelName: pr-launch-pr-rust01
+            source: step-output
+            workflow: process-restart
+            workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+            workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+            job: setup
+            step: launch
+            initiatedBy: "user:nckrtl"
+            _swamp.kind: file
+          ownerDefinition:
+            ownerType: model-method
+            ownerRef: 533f01bf-49a0-4c65-99b6-7fb9dd2a29a3
+            workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+            workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+            workflowName: process-restart
+            jobName: setup
+            stepName: launch
+            source: step-output
+    dataArtifacts:
+    - dataId: 2004ce69-7461-426c-8672-3362734929ec
+      name: result
+      version: 1
+      tags:
+        type: resource
+        specName: result
+        modelName: pr-launch-pr-rust01
+        source: step-output
+        workflow: process-restart
+        workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+        workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+        job: setup
+        step: launch
+        initiatedBy: "user:nckrtl"
+        _swamp.kind: resource
+    - dataId: 51bd23e1-e147-44a8-b5af-1d440eaa79d6
+      name: log
+      version: 1
+      tags:
+        type: file
+        specName: log
+        modelName: pr-launch-pr-rust01
+        source: step-output
+        workflow: process-restart
+        workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+        workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+        job: setup
+        step: launch
+        initiatedBy: "user:nckrtl"
+        _swamp.kind: file
+    - dataId: ce9617b4-d6f8-43ae-80a2-2eba087c18ff
+      name: report-swamp-method-summary
+      version: 1
+      tags:
+        type: report
+        reportName: "@swamp/method-summary"
+        reportScope: method
+        modelName: pr-launch-pr-rust01
+    - dataId: 2a4c0896-8b02-4612-8bf3-9f51190b6e0c
+      name: report-swamp-method-summary-json
+      version: 1
+      tags:
+        type: report
+        reportName: "@swamp/method-summary"
+        reportScope: method
+        modelName: pr-launch-pr-rust01
+- jobName: restart
+  status: succeeded
+  startedAt: "2026-12-02T00:49:02.639Z"
+  completedAt: "2026-12-02T00:49:25.290Z"
+  steps:
+  - stepName: read-before
+    status: succeeded
+    startedAt: "2026-12-02T00:49:02.647Z"
+    completedAt: "2026-12-02T00:49:04.180Z"
+    output:
+      type: model_method
+      model: pr-before-pr-rust01
+      method: execute
+      resources:
+        result:
+          result:
+            id: 187c0b75-fa5d-4a80-b630-36070611f8b3
+            name: result
+            version: 1
+            isLatest: true
+            createdAt: "2026-12-02T00:49:04.056Z"
+            namespace: ""
+            attributes: null
+            tags:
+              type: resource
+              specName: result
+              modelName: pr-before-pr-rust01
+              source: step-output
+              workflow: process-restart
+              workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+              workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+              job: restart
+              step: read-before
+              initiatedBy: "user:nckrtl"
+              _swamp.kind: resource
+            modelName: pr-before-pr-rust01
+            modelId: 0e2ee10b-a814-4a24-b685-24fd2055f594
+            modelType: command/shell
+            specName: result
+            dataType: resource
+            contentType: application/json
+            lifetime: infinite
+            garbageCollection: 10
+            lifecycle: active
+            ownerType: model-method
+            streaming: false
+            size: 528
+            content: null
+            path: ""
+            ownerRef: 0e2ee10b-a814-4a24-b685-24fd2055f594
+            workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+            workflowName: process-restart
+            jobName: restart
+            stepName: read-before
+            source: step-output
+      files:
+        log:
+          log:
+            id: 8c3c32e7-2ed9-4a18-8405-54ed665bdfdd
+            version: 1
+            createdAt: "2026-12-02T00:49:04.056Z"
+            path: /home/orbit/pr-r2-1b44/repo/.swamp/data/command/shell/0e2ee10b-a814-4a24-b685-24fd2055f594/log/1/raw
+            size: 330
+            contentType: text/plain
+      dataArtifacts:
+      - dataId: 187c0b75-fa5d-4a80-b630-36070611f8b3
+        name: result
+        version: 1
+        tags:
+          type: resource
+          specName: result
+          modelName: pr-before-pr-rust01
+          source: step-output
+          workflow: process-restart
+          workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+          workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+          job: restart
+          step: read-before
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: resource
+      - dataId: 8c3c32e7-2ed9-4a18-8405-54ed665bdfdd
+        name: log
+        version: 1
+        tags:
+          type: file
+          specName: log
+          modelName: pr-before-pr-rust01
+          source: step-output
+          workflow: process-restart
+          workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+          workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+          job: restart
+          step: read-before
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: file
+      - dataId: 359fca94-0476-4638-a8b2-f8cd666699d0
+        name: report-swamp-method-summary
+        version: 1
+        tags:
+          type: report
+          reportName: "@swamp/method-summary"
+          reportScope: method
+          modelName: pr-before-pr-rust01
+      - dataId: 64b1aecc-d84e-4d67-81ee-558372117ddb
+        name: report-swamp-method-summary-json
+        version: 1
+        tags:
+          type: report
+          reportName: "@swamp/method-summary"
+          reportScope: method
+          modelName: pr-before-pr-rust01
+      dataHandles:
+      - name: result
+        specName: result
+        kind: resource
+        dataId: 187c0b75-fa5d-4a80-b630-36070611f8b3
+        version: 1
+        size: 528
+        tags:
+          type: resource
+          specName: result
+          modelName: pr-before-pr-rust01
+          source: step-output
+          workflow: process-restart
+          workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+          workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+          job: restart
+          step: read-before
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: resource
+        metadata:
+          contentType: application/json
+          lifetime: infinite
+          garbageCollection: 10
+          streaming: false
+          tags:
+            type: resource
+            specName: result
+            modelName: pr-before-pr-rust01
+            source: step-output
+            workflow: process-restart
+            workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+            workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+            job: restart
+            step: read-before
+            initiatedBy: "user:nckrtl"
+            _swamp.kind: resource
+          ownerDefinition:
+            ownerType: model-method
+            ownerRef: 0e2ee10b-a814-4a24-b685-24fd2055f594
+            workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+            workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+            workflowName: process-restart
+            jobName: restart
+            stepName: read-before
+            source: step-output
+        attributes: null
+      - name: log
+        specName: log
+        kind: file
+        dataId: 8c3c32e7-2ed9-4a18-8405-54ed665bdfdd
+        version: 1
+        size: 330
+        tags:
+          type: file
+          specName: log
+          modelName: pr-before-pr-rust01
+          source: step-output
+          workflow: process-restart
+          workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+          workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+          job: restart
+          step: read-before
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: file
+        metadata:
+          contentType: text/plain
+          lifetime: infinite
+          garbageCollection: 10
+          streaming: true
+          tags:
+            type: file
+            specName: log
+            modelName: pr-before-pr-rust01
+            source: step-output
+            workflow: process-restart
+            workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+            workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+            job: restart
+            step: read-before
+            initiatedBy: "user:nckrtl"
+            _swamp.kind: file
+          ownerDefinition:
+            ownerType: model-method
+            ownerRef: 0e2ee10b-a814-4a24-b685-24fd2055f594
+            workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+            workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+            workflowName: process-restart
+            jobName: restart
+            stepName: read-before
+            source: step-output
+    dataArtifacts:
+    - dataId: 187c0b75-fa5d-4a80-b630-36070611f8b3
+      name: result
+      version: 1
+      tags:
+        type: resource
+        specName: result
+        modelName: pr-before-pr-rust01
+        source: step-output
+        workflow: process-restart
+        workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+        workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+        job: restart
+        step: read-before
+        initiatedBy: "user:nckrtl"
+        _swamp.kind: resource
+    - dataId: 8c3c32e7-2ed9-4a18-8405-54ed665bdfdd
+      name: log
+      version: 1
+      tags:
+        type: file
+        specName: log
+        modelName: pr-before-pr-rust01
+        source: step-output
+        workflow: process-restart
+        workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+        workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+        job: restart
+        step: read-before
+        initiatedBy: "user:nckrtl"
+        _swamp.kind: file
+    - dataId: 359fca94-0476-4638-a8b2-f8cd666699d0
+      name: report-swamp-method-summary
+      version: 1
+      tags:
+        type: report
+        reportName: "@swamp/method-summary"
+        reportScope: method
+        modelName: pr-before-pr-rust01
+    - dataId: 64b1aecc-d84e-4d67-81ee-558372117ddb
+      name: report-swamp-method-summary-json
+      version: 1
+      tags:
+        type: report
+        reportName: "@swamp/method-summary"
+        reportScope: method
+        modelName: pr-before-pr-rust01
+  - stepName: eligible-running-unit
+    status: succeeded
+    startedAt: "2026-12-02T00:49:04.190Z"
+    completedAt: "2026-12-02T00:49:04.201Z"
+    assertResult:
+      passed: true
+      expr: "steps[\"read-before\"].outputs.stdout.contains(\"LoadState=loaded\\n\") && steps[\"read-before\"].outputs.stdout.contains(\"ActiveState=active\\n\") && steps[\"read-before\"].outputs.stdout.contains(\"UnitFileState=enabled\\n\") && steps[\"read-before\"].outputs.stdout.matches(\"MainPID=[1-9][0-9]*\\n\") && steps[\"read-before\"].outputs.stdout.matches(\"InvocationID=[0-9a-f]+\\n\") && steps[\"read-before\"].outputs.stdout.contains('\"competing_operations\": 0, \"attached_endpoints\": 0, \"attached_routes\": 0')"
+      message: "An eligible installed chart-worker must already be running with a main PID and invocation."
+      severity: high
+  - stepName: post-and-poll
+    status: succeeded
+    startedAt: "2026-12-02T00:49:04.209Z"
+    completedAt: "2026-12-02T00:49:11.913Z"
+    output:
+      type: model_method
+      model: pr-public-pr-rust01
+      method: execute
+      resources:
+        result:
+          result:
+            id: 232ba84b-e6bc-4843-bb8e-403164d5f80a
+            name: result
+            version: 1
+            isLatest: true
+            createdAt: "2026-12-02T00:49:11.872Z"
+            namespace: ""
+            attributes: null
+            tags:
+              type: resource
+              specName: result
+              modelName: pr-public-pr-rust01
+              source: step-output
+              workflow: process-restart
+              workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+              workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+              job: restart
+              step: post-and-poll
+              initiatedBy: "user:nckrtl"
+              _swamp.kind: resource
+            modelName: pr-public-pr-rust01
+            modelId: 82d42db5-de03-4a55-945b-da0b8723a1af
+            modelType: command/shell
+            specName: result
+            dataType: resource
+            contentType: application/json
+            lifetime: infinite
+            garbageCollection: 10
+            lifecycle: active
+            ownerType: model-method
+            streaming: false
+            size: 3416
+            content: null
+            path: ""
+            ownerRef: 82d42db5-de03-4a55-945b-da0b8723a1af
+            workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+            workflowName: process-restart
+            jobName: restart
+            stepName: post-and-poll
+            source: step-output
+      files:
+        log:
+          log:
+            id: 09d421c7-844d-4c86-8532-c170e9c66130
+            version: 1
+            createdAt: "2026-12-02T00:49:11.873Z"
+            path: /home/orbit/pr-r2-1b44/repo/.swamp/data/command/shell/82d42db5-de03-4a55-945b-da0b8723a1af/log/1/raw
+            size: 2912
+            contentType: text/plain
+      dataArtifacts:
+      - dataId: 232ba84b-e6bc-4843-bb8e-403164d5f80a
+        name: result
+        version: 1
+        tags:
+          type: resource
+          specName: result
+          modelName: pr-public-pr-rust01
+          source: step-output
+          workflow: process-restart
+          workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+          workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+          job: restart
+          step: post-and-poll
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: resource
+      - dataId: 09d421c7-844d-4c86-8532-c170e9c66130
+        name: log
+        version: 1
+        tags:
+          type: file
+          specName: log
+          modelName: pr-public-pr-rust01
+          source: step-output
+          workflow: process-restart
+          workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+          workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+          job: restart
+          step: post-and-poll
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: file
+      - dataId: 98bd64b3-730a-405a-b85f-d0731c17a474
+        name: report-swamp-method-summary
+        version: 1
+        tags:
+          type: report
+          reportName: "@swamp/method-summary"
+          reportScope: method
+          modelName: pr-public-pr-rust01
+      - dataId: cb23294a-d78b-4fad-ac45-7e21a10fed87
+        name: report-swamp-method-summary-json
+        version: 1
+        tags:
+          type: report
+          reportName: "@swamp/method-summary"
+          reportScope: method
+          modelName: pr-public-pr-rust01
+      dataHandles:
+      - name: result
+        specName: result
+        kind: resource
+        dataId: 232ba84b-e6bc-4843-bb8e-403164d5f80a
+        version: 1
+        size: 3416
+        tags:
+          type: resource
+          specName: result
+          modelName: pr-public-pr-rust01
+          source: step-output
+          workflow: process-restart
+          workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+          workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+          job: restart
+          step: post-and-poll
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: resource
+        metadata:
+          contentType: application/json
+          lifetime: infinite
+          garbageCollection: 10
+          streaming: false
+          tags:
+            type: resource
+            specName: result
+            modelName: pr-public-pr-rust01
+            source: step-output
+            workflow: process-restart
+            workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+            workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+            job: restart
+            step: post-and-poll
+            initiatedBy: "user:nckrtl"
+            _swamp.kind: resource
+          ownerDefinition:
+            ownerType: model-method
+            ownerRef: 82d42db5-de03-4a55-945b-da0b8723a1af
+            workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+            workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+            workflowName: process-restart
+            jobName: restart
+            stepName: post-and-poll
+            source: step-output
+        attributes: null
+      - name: log
+        specName: log
+        kind: file
+        dataId: 09d421c7-844d-4c86-8532-c170e9c66130
+        version: 1
+        size: 2912
+        tags:
+          type: file
+          specName: log
+          modelName: pr-public-pr-rust01
+          source: step-output
+          workflow: process-restart
+          workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+          workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+          job: restart
+          step: post-and-poll
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: file
+        metadata:
+          contentType: text/plain
+          lifetime: infinite
+          garbageCollection: 10
+          streaming: true
+          tags:
+            type: file
+            specName: log
+            modelName: pr-public-pr-rust01
+            source: step-output
+            workflow: process-restart
+            workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+            workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+            job: restart
+            step: post-and-poll
+            initiatedBy: "user:nckrtl"
+            _swamp.kind: file
+          ownerDefinition:
+            ownerType: model-method
+            ownerRef: 82d42db5-de03-4a55-945b-da0b8723a1af
+            workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+            workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+            workflowName: process-restart
+            jobName: restart
+            stepName: post-and-poll
+            source: step-output
+    dataArtifacts:
+    - dataId: 232ba84b-e6bc-4843-bb8e-403164d5f80a
+      name: result
+      version: 1
+      tags:
+        type: resource
+        specName: result
+        modelName: pr-public-pr-rust01
+        source: step-output
+        workflow: process-restart
+        workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+        workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+        job: restart
+        step: post-and-poll
+        initiatedBy: "user:nckrtl"
+        _swamp.kind: resource
+    - dataId: 09d421c7-844d-4c86-8532-c170e9c66130
+      name: log
+      version: 1
+      tags:
+        type: file
+        specName: log
+        modelName: pr-public-pr-rust01
+        source: step-output
+        workflow: process-restart
+        workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+        workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+        job: restart
+        step: post-and-poll
+        initiatedBy: "user:nckrtl"
+        _swamp.kind: file
+    - dataId: 98bd64b3-730a-405a-b85f-d0731c17a474
+      name: report-swamp-method-summary
+      version: 1
+      tags:
+        type: report
+        reportName: "@swamp/method-summary"
+        reportScope: method
+        modelName: pr-public-pr-rust01
+    - dataId: cb23294a-d78b-4fad-ac45-7e21a10fed87
+      name: report-swamp-method-summary-json
+      version: 1
+      tags:
+        type: report
+        reportName: "@swamp/method-summary"
+        reportScope: method
+        modelName: pr-public-pr-rust01
+  - stepName: accepted
+    status: succeeded
+    startedAt: "2026-12-02T00:49:11.917Z"
+    completedAt: "2026-12-02T00:49:11.920Z"
+    assertResult:
+      passed: true
+      expr: "steps[\"post-and-poll\"].outputs.stdout.contains('\"http\": 202, \"accepted\":') && steps[\"post-and-poll\"].outputs.stdout.contains('\"kind\": \"process.restart\"')"
+      message: "Ordinary public admission must accept process.restart with HTTP 202."
+      severity: high
+  - stepName: terminal-and-listed
+    status: succeeded
+    startedAt: "2026-12-02T00:49:11.922Z"
+    completedAt: "2026-12-02T00:49:11.925Z"
+    assertResult:
+      passed: true
+      expr: "steps[\"post-and-poll\"].outputs.stdout.contains('\"poll_interval_ms\": 2000, \"limit_ms\": 180000') && steps[\"post-and-poll\"].outputs.stdout.contains('\"first_terminal\": {\"http\": 200') && steps[\"post-and-poll\"].outputs.stdout.contains('\"status\": \"succeeded\"') && steps[\"post-and-poll\"].outputs.stdout.contains('\"ready\": true') && steps[\"post-and-poll\"].outputs.stdout.contains('\"state\": \"active\"') && steps[\"post-and-poll\"].outputs.stdout.contains('\"list_http\": 200, \"process\": [{\"id\": 1') && steps[\"post-and-poll\"].outputs.stdout.contains('\"desired_state\": \"running\"') && steps[\"post-and-poll\"].outputs.stdout.contains('\"status\": \"active\"')"
+      message: "Public polling and Process list must show the completed active, ready transition."
+      severity: high
+  - stepName: read-after
+    status: succeeded
+    startedAt: "2026-12-02T00:49:11.927Z"
+    completedAt: "2026-12-02T00:49:12.394Z"
+    output:
+      type: model_method
+      model: pr-after-pr-rust01
+      method: execute
+      resources:
+        result:
+          result:
+            id: 52af6518-c128-4eec-95d7-faa879c98b2b
+            name: result
+            version: 1
+            isLatest: true
+            createdAt: "2026-12-02T00:49:12.321Z"
+            namespace: ""
+            attributes: null
+            tags:
+              type: resource
+              specName: result
+              modelName: pr-after-pr-rust01
+              source: step-output
+              workflow: process-restart
+              workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+              workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+              job: restart
+              step: read-after
+              initiatedBy: "user:nckrtl"
+              _swamp.kind: resource
+            modelName: pr-after-pr-rust01
+            modelId: a338cf25-ebf7-4039-be6f-c90492de5829
+            modelType: command/shell
+            specName: result
+            dataType: resource
+            contentType: application/json
+            lifetime: infinite
+            garbageCollection: 10
+            lifecycle: active
+            ownerType: model-method
+            streaming: false
+            size: 290
+            content: null
+            path: ""
+            ownerRef: a338cf25-ebf7-4039-be6f-c90492de5829
+            workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+            workflowName: process-restart
+            jobName: restart
+            stepName: read-after
+            source: step-output
+      files:
+        log:
+          log:
+            id: 23acde2a-8eb8-4c99-89c3-50bee5e9ba59
+            version: 1
+            createdAt: "2026-12-02T00:49:12.321Z"
+            path: /home/orbit/pr-r2-1b44/repo/.swamp/data/command/shell/a338cf25-ebf7-4039-be6f-c90492de5829/log/1/raw
+            size: 123
+            contentType: text/plain
+      dataArtifacts:
+      - dataId: 52af6518-c128-4eec-95d7-faa879c98b2b
+        name: result
+        version: 1
+        tags:
+          type: resource
+          specName: result
+          modelName: pr-after-pr-rust01
+          source: step-output
+          workflow: process-restart
+          workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+          workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+          job: restart
+          step: read-after
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: resource
+      - dataId: 23acde2a-8eb8-4c99-89c3-50bee5e9ba59
+        name: log
+        version: 1
+        tags:
+          type: file
+          specName: log
+          modelName: pr-after-pr-rust01
+          source: step-output
+          workflow: process-restart
+          workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+          workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+          job: restart
+          step: read-after
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: file
+      - dataId: 4c3766bf-e1b0-4ecf-9978-0d938e92daac
+        name: report-swamp-method-summary
+        version: 1
+        tags:
+          type: report
+          reportName: "@swamp/method-summary"
+          reportScope: method
+          modelName: pr-after-pr-rust01
+      - dataId: cdf39708-6db4-4321-aa7a-70c653d2c70d
+        name: report-swamp-method-summary-json
+        version: 1
+        tags:
+          type: report
+          reportName: "@swamp/method-summary"
+          reportScope: method
+          modelName: pr-after-pr-rust01
+      dataHandles:
+      - name: result
+        specName: result
+        kind: resource
+        dataId: 52af6518-c128-4eec-95d7-faa879c98b2b
+        version: 1
+        size: 290
+        tags:
+          type: resource
+          specName: result
+          modelName: pr-after-pr-rust01
+          source: step-output
+          workflow: process-restart
+          workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+          workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+          job: restart
+          step: read-after
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: resource
+        metadata:
+          contentType: application/json
+          lifetime: infinite
+          garbageCollection: 10
+          streaming: false
+          tags:
+            type: resource
+            specName: result
+            modelName: pr-after-pr-rust01
+            source: step-output
+            workflow: process-restart
+            workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+            workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+            job: restart
+            step: read-after
+            initiatedBy: "user:nckrtl"
+            _swamp.kind: resource
+          ownerDefinition:
+            ownerType: model-method
+            ownerRef: a338cf25-ebf7-4039-be6f-c90492de5829
+            workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+            workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+            workflowName: process-restart
+            jobName: restart
+            stepName: read-after
+            source: step-output
+        attributes: null
+      - name: log
+        specName: log
+        kind: file
+        dataId: 23acde2a-8eb8-4c99-89c3-50bee5e9ba59
+        version: 1
+        size: 123
+        tags:
+          type: file
+          specName: log
+          modelName: pr-after-pr-rust01
+          source: step-output
+          workflow: process-restart
+          workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+          workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+          job: restart
+          step: read-after
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: file
+        metadata:
+          contentType: text/plain
+          lifetime: infinite
+          garbageCollection: 10
+          streaming: true
+          tags:
+            type: file
+            specName: log
+            modelName: pr-after-pr-rust01
+            source: step-output
+            workflow: process-restart
+            workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+            workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+            job: restart
+            step: read-after
+            initiatedBy: "user:nckrtl"
+            _swamp.kind: file
+          ownerDefinition:
+            ownerType: model-method
+            ownerRef: a338cf25-ebf7-4039-be6f-c90492de5829
+            workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+            workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+            workflowName: process-restart
+            jobName: restart
+            stepName: read-after
+            source: step-output
+    dataArtifacts:
+    - dataId: 52af6518-c128-4eec-95d7-faa879c98b2b
+      name: result
+      version: 1
+      tags:
+        type: resource
+        specName: result
+        modelName: pr-after-pr-rust01
+        source: step-output
+        workflow: process-restart
+        workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+        workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+        job: restart
+        step: read-after
+        initiatedBy: "user:nckrtl"
+        _swamp.kind: resource
+    - dataId: 23acde2a-8eb8-4c99-89c3-50bee5e9ba59
+      name: log
+      version: 1
+      tags:
+        type: file
+        specName: log
+        modelName: pr-after-pr-rust01
+        source: step-output
+        workflow: process-restart
+        workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+        workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+        job: restart
+        step: read-after
+        initiatedBy: "user:nckrtl"
+        _swamp.kind: file
+    - dataId: 4c3766bf-e1b0-4ecf-9978-0d938e92daac
+      name: report-swamp-method-summary
+      version: 1
+      tags:
+        type: report
+        reportName: "@swamp/method-summary"
+        reportScope: method
+        modelName: pr-after-pr-rust01
+    - dataId: cdf39708-6db4-4321-aa7a-70c653d2c70d
+      name: report-swamp-method-summary-json
+      version: 1
+      tags:
+        type: report
+        reportName: "@swamp/method-summary"
+        reportScope: method
+        modelName: pr-after-pr-rust01
+  - stepName: active-enabled-replacement
+    status: succeeded
+    startedAt: "2026-12-02T00:49:12.399Z"
+    completedAt: "2026-12-02T00:49:12.410Z"
+    assertResult:
+      passed: true
+      expr: "steps[\"read-after\"].outputs.stdout.contains(\"LoadState=loaded\") && steps[\"read-after\"].outputs.stdout.contains(\"ActiveState=active\") && steps[\"read-after\"].outputs.stdout.contains(\"UnitFileState=enabled\") && steps[\"read-after\"].outputs.stdout.matches(\"MainPID=[1-9][0-9]*\") && steps[\"read-after\"].outputs.stdout.matches(\"InvocationID=[0-9a-f]+\")"
+      message: "Independent SSH must observe the replacement unit loaded, active and enabled with a PID."
+      severity: high
+  - stepName: correlate
+    status: succeeded
+    startedAt: "2026-12-02T00:49:12.415Z"
+    completedAt: "2026-12-02T00:49:25.272Z"
+    output:
+      type: model_method
+      model: pr-correlate-pr-rust01
+      method: execute
+      resources:
+        result:
+          result:
+            id: 2936e29b-3bcf-40fa-9b59-b58577555cd9
+            name: result
+            version: 1
+            isLatest: true
+            createdAt: "2026-12-02T00:49:25.209Z"
+            namespace: ""
+            attributes: null
+            tags:
+              type: resource
+              specName: result
+              modelName: pr-correlate-pr-rust01
+              source: step-output
+              workflow: process-restart
+              workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+              workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+              job: restart
+              step: correlate
+              initiatedBy: "user:nckrtl"
+              _swamp.kind: resource
+            modelName: pr-correlate-pr-rust01
+            modelId: 7f9af783-7f09-4b32-8243-db3a8c0273cc
+            modelType: command/shell
+            specName: result
+            dataType: resource
+            contentType: application/json
+            lifetime: infinite
+            garbageCollection: 10
+            lifecycle: active
+            ownerType: model-method
+            streaming: false
+            size: 445
+            content: null
+            path: ""
+            ownerRef: 7f9af783-7f09-4b32-8243-db3a8c0273cc
+            workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+            workflowName: process-restart
+            jobName: restart
+            stepName: correlate
+            source: step-output
+      files:
+        log:
+          log:
+            id: 66af0d5f-8a91-4e7d-8717-feedd9fabeeb
+            version: 1
+            createdAt: "2026-12-02T00:49:25.212Z"
+            path: /home/orbit/pr-r2-1b44/repo/.swamp/data/command/shell/7f9af783-7f09-4b32-8243-db3a8c0273cc/log/1/raw
+            size: 254
+            contentType: text/plain
+      dataArtifacts:
+      - dataId: 2936e29b-3bcf-40fa-9b59-b58577555cd9
+        name: result
+        version: 1
+        tags:
+          type: resource
+          specName: result
+          modelName: pr-correlate-pr-rust01
+          source: step-output
+          workflow: process-restart
+          workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+          workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+          job: restart
+          step: correlate
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: resource
+      - dataId: 66af0d5f-8a91-4e7d-8717-feedd9fabeeb
+        name: log
+        version: 1
+        tags:
+          type: file
+          specName: log
+          modelName: pr-correlate-pr-rust01
+          source: step-output
+          workflow: process-restart
+          workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+          workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+          job: restart
+          step: correlate
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: file
+      - dataId: a5769285-23a3-4546-adf9-ca191f6c6197
+        name: report-swamp-method-summary
+        version: 1
+        tags:
+          type: report
+          reportName: "@swamp/method-summary"
+          reportScope: method
+          modelName: pr-correlate-pr-rust01
+      - dataId: 7b991cf3-2e86-47da-ab2a-055c2f30ff6f
+        name: report-swamp-method-summary-json
+        version: 1
+        tags:
+          type: report
+          reportName: "@swamp/method-summary"
+          reportScope: method
+          modelName: pr-correlate-pr-rust01
+      dataHandles:
+      - name: result
+        specName: result
+        kind: resource
+        dataId: 2936e29b-3bcf-40fa-9b59-b58577555cd9
+        version: 1
+        size: 445
+        tags:
+          type: resource
+          specName: result
+          modelName: pr-correlate-pr-rust01
+          source: step-output
+          workflow: process-restart
+          workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+          workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+          job: restart
+          step: correlate
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: resource
+        metadata:
+          contentType: application/json
+          lifetime: infinite
+          garbageCollection: 10
+          streaming: false
+          tags:
+            type: resource
+            specName: result
+            modelName: pr-correlate-pr-rust01
+            source: step-output
+            workflow: process-restart
+            workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+            workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+            job: restart
+            step: correlate
+            initiatedBy: "user:nckrtl"
+            _swamp.kind: resource
+          ownerDefinition:
+            ownerType: model-method
+            ownerRef: 7f9af783-7f09-4b32-8243-db3a8c0273cc
+            workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+            workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+            workflowName: process-restart
+            jobName: restart
+            stepName: correlate
+            source: step-output
+        attributes: null
+      - name: log
+        specName: log
+        kind: file
+        dataId: 66af0d5f-8a91-4e7d-8717-feedd9fabeeb
+        version: 1
+        size: 254
+        tags:
+          type: file
+          specName: log
+          modelName: pr-correlate-pr-rust01
+          source: step-output
+          workflow: process-restart
+          workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+          workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+          job: restart
+          step: correlate
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: file
+        metadata:
+          contentType: text/plain
+          lifetime: infinite
+          garbageCollection: 10
+          streaming: true
+          tags:
+            type: file
+            specName: log
+            modelName: pr-correlate-pr-rust01
+            source: step-output
+            workflow: process-restart
+            workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+            workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+            job: restart
+            step: correlate
+            initiatedBy: "user:nckrtl"
+            _swamp.kind: file
+          ownerDefinition:
+            ownerType: model-method
+            ownerRef: 7f9af783-7f09-4b32-8243-db3a8c0273cc
+            workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+            workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+            workflowName: process-restart
+            jobName: restart
+            stepName: correlate
+            source: step-output
+    dataArtifacts:
+    - dataId: 2936e29b-3bcf-40fa-9b59-b58577555cd9
+      name: result
+      version: 1
+      tags:
+        type: resource
+        specName: result
+        modelName: pr-correlate-pr-rust01
+        source: step-output
+        workflow: process-restart
+        workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+        workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+        job: restart
+        step: correlate
+        initiatedBy: "user:nckrtl"
+        _swamp.kind: resource
+    - dataId: 66af0d5f-8a91-4e7d-8717-feedd9fabeeb
+      name: log
+      version: 1
+      tags:
+        type: file
+        specName: log
+        modelName: pr-correlate-pr-rust01
+        source: step-output
+        workflow: process-restart
+        workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+        workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+        job: restart
+        step: correlate
+        initiatedBy: "user:nckrtl"
+        _swamp.kind: file
+    - dataId: a5769285-23a3-4546-adf9-ca191f6c6197
+      name: report-swamp-method-summary
+      version: 1
+      tags:
+        type: report
+        reportName: "@swamp/method-summary"
+        reportScope: method
+        modelName: pr-correlate-pr-rust01
+    - dataId: 7b991cf3-2e86-47da-ab2a-055c2f30ff6f
+      name: report-swamp-method-summary-json
+      version: 1
+      tags:
+        type: report
+        reportName: "@swamp/method-summary"
+        reportScope: method
+        modelName: pr-correlate-pr-rust01
+  - stepName: signed-orders-and-receipts
+    status: succeeded
+    startedAt: "2026-12-02T00:49:25.282Z"
+    completedAt: "2026-12-02T00:49:25.287Z"
+    assertResult:
+      passed: true
+      expr: "steps.correlate.outputs.stdout.contains('\"worker_owner\": \"' + inputs.owner + '\"') && steps.correlate.outputs.stdout.contains('\"signed_orders\": 2, \"output_receipts\": 2') && steps.correlate.outputs.stdout.contains('\"old_invocation_matches\": true, \"replacement_invocation_matches\": true') && steps.correlate.outputs.stdout.contains('\"starts\": 1, \"deadlines\": 2, \"duplicate_deliveries\": 0') && steps.correlate.outputs.stdout.contains('\"journal_records\": 7, \"fences\": 0')"
+      message: "Two signed orders and separately verified output receipts must pin and replace the independent SSH invocation."
+      severity: high
+- jobName: cleanup
+  status: succeeded
+  startedAt: "2026-12-02T00:49:25.292Z"
+  completedAt: "2026-12-02T00:49:26.265Z"
+  steps:
+  - stepName: down
+    status: succeeded
+    startedAt: "2026-12-02T00:49:25.292Z"
+    completedAt: "2026-12-02T00:49:26.226Z"
+    output:
+      type: model_method
+      model: pr-down-pr-rust01
+      method: execute
+      resources:
+        result:
+          result:
+            id: 858a560b-cd21-4c1e-9d83-399dc50f21d2
+            name: result
+            version: 1
+            isLatest: true
+            createdAt: "2026-12-02T00:49:26.187Z"
+            namespace: ""
+            attributes: null
+            tags:
+              type: resource
+              specName: result
+              modelName: pr-down-pr-rust01
+              source: step-output
+              workflow: process-restart
+              workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+              workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+              job: cleanup
+              step: down
+              initiatedBy: "user:nckrtl"
+              _swamp.kind: resource
+            modelName: pr-down-pr-rust01
+            modelId: 080e03c1-b10a-436e-9d43-bdbbf4261f10
+            modelType: command/shell
+            specName: result
+            dataType: resource
+            contentType: application/json
+            lifetime: infinite
+            garbageCollection: 10
+            lifecycle: active
+            ownerType: model-method
+            streaming: false
+            size: 210
+            content: null
+            path: ""
+            ownerRef: 080e03c1-b10a-436e-9d43-bdbbf4261f10
+            workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+            workflowName: process-restart
+            jobName: cleanup
+            stepName: down
+            source: step-output
+      files:
+        log:
+          log:
+            id: aefd4cb8-367c-4f9f-ba88-ac6514ebe9d9
+            version: 1
+            createdAt: "2026-12-02T00:49:26.188Z"
+            path: /home/orbit/pr-r2-1b44/repo/.swamp/data/command/shell/080e03c1-b10a-436e-9d43-bdbbf4261f10/log/1/raw
+            size: 45
+            contentType: text/plain
+      dataArtifacts:
+      - dataId: 858a560b-cd21-4c1e-9d83-399dc50f21d2
+        name: result
+        version: 1
+        tags:
+          type: resource
+          specName: result
+          modelName: pr-down-pr-rust01
+          source: step-output
+          workflow: process-restart
+          workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+          workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+          job: cleanup
+          step: down
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: resource
+      - dataId: aefd4cb8-367c-4f9f-ba88-ac6514ebe9d9
+        name: log
+        version: 1
+        tags:
+          type: file
+          specName: log
+          modelName: pr-down-pr-rust01
+          source: step-output
+          workflow: process-restart
+          workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+          workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+          job: cleanup
+          step: down
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: file
+      - dataId: 5b924b50-9348-445a-9e53-60bd2a0e0625
+        name: report-swamp-method-summary
+        version: 1
+        tags:
+          type: report
+          reportName: "@swamp/method-summary"
+          reportScope: method
+          modelName: pr-down-pr-rust01
+      - dataId: 9c5156dc-53ca-41ea-8425-55caba0565b2
+        name: report-swamp-method-summary-json
+        version: 1
+        tags:
+          type: report
+          reportName: "@swamp/method-summary"
+          reportScope: method
+          modelName: pr-down-pr-rust01
+      dataHandles:
+      - name: result
+        specName: result
+        kind: resource
+        dataId: 858a560b-cd21-4c1e-9d83-399dc50f21d2
+        version: 1
+        size: 210
+        tags:
+          type: resource
+          specName: result
+          modelName: pr-down-pr-rust01
+          source: step-output
+          workflow: process-restart
+          workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+          workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+          job: cleanup
+          step: down
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: resource
+        metadata:
+          contentType: application/json
+          lifetime: infinite
+          garbageCollection: 10
+          streaming: false
+          tags:
+            type: resource
+            specName: result
+            modelName: pr-down-pr-rust01
+            source: step-output
+            workflow: process-restart
+            workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+            workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+            job: cleanup
+            step: down
+            initiatedBy: "user:nckrtl"
+            _swamp.kind: resource
+          ownerDefinition:
+            ownerType: model-method
+            ownerRef: 080e03c1-b10a-436e-9d43-bdbbf4261f10
+            workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+            workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+            workflowName: process-restart
+            jobName: cleanup
+            stepName: down
+            source: step-output
+        attributes: null
+      - name: log
+        specName: log
+        kind: file
+        dataId: aefd4cb8-367c-4f9f-ba88-ac6514ebe9d9
+        version: 1
+        size: 45
+        tags:
+          type: file
+          specName: log
+          modelName: pr-down-pr-rust01
+          source: step-output
+          workflow: process-restart
+          workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+          workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+          job: cleanup
+          step: down
+          initiatedBy: "user:nckrtl"
+          _swamp.kind: file
+        metadata:
+          contentType: text/plain
+          lifetime: infinite
+          garbageCollection: 10
+          streaming: true
+          tags:
+            type: file
+            specName: log
+            modelName: pr-down-pr-rust01
+            source: step-output
+            workflow: process-restart
+            workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+            workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+            job: cleanup
+            step: down
+            initiatedBy: "user:nckrtl"
+            _swamp.kind: file
+          ownerDefinition:
+            ownerType: model-method
+            ownerRef: 080e03c1-b10a-436e-9d43-bdbbf4261f10
+            workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+            workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+            workflowName: process-restart
+            jobName: cleanup
+            stepName: down
+            source: step-output
+    dataArtifacts:
+    - dataId: 858a560b-cd21-4c1e-9d83-399dc50f21d2
+      name: result
+      version: 1
+      tags:
+        type: resource
+        specName: result
+        modelName: pr-down-pr-rust01
+        source: step-output
+        workflow: process-restart
+        workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+        workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+        job: cleanup
+        step: down
+        initiatedBy: "user:nckrtl"
+        _swamp.kind: resource
+    - dataId: aefd4cb8-367c-4f9f-ba88-ac6514ebe9d9
+      name: log
+      version: 1
+      tags:
+        type: file
+        specName: log
+        modelName: pr-down-pr-rust01
+        source: step-output
+        workflow: process-restart
+        workflowId: 62ef7c91-d79e-49ce-bbf3-75a23ea58d91
+        workflowRunId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+        job: cleanup
+        step: down
+        initiatedBy: "user:nckrtl"
+        _swamp.kind: file
+    - dataId: 5b924b50-9348-445a-9e53-60bd2a0e0625
+      name: report-swamp-method-summary
+      version: 1
+      tags:
+        type: report
+        reportName: "@swamp/method-summary"
+        reportScope: method
+        modelName: pr-down-pr-rust01
+    - dataId: 9c5156dc-53ca-41ea-8425-55caba0565b2
+      name: report-swamp-method-summary-json
+      version: 1
+      tags:
+        type: report
+        reportName: "@swamp/method-summary"
+        reportScope: method
+        modelName: pr-down-pr-rust01
+  - stepName: cleaned
+    status: succeeded
+    startedAt: "2026-12-02T00:49:26.234Z"
+    completedAt: "2026-12-02T00:49:26.258Z"
+    assertResult:
+      passed: true
+      expr: "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0 unit=not-found\" || (steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0 unit=fixture-not-created\")"
+      message: "The disposable unit, private files and namespace must be gone."
+      severity: high
+tags: {}
+pid: 712919
+logFile: ".swamp/workflow-runs/62ef7c91-d79e-49ce-bbf3-75a23ea58d91/workflow-run-d935b63b-73e3-4cef-9c4a-6eb908da8c8e.log"
+workflowDataArtifacts:
+- dataId: 820e32d7-5665-4d15-8ab6-302ff000fdbc
+  name: report-swamp-workflow-summary
+  version: 3
+  tags:
+    type: report
+    reportName: "@swamp/workflow-summary"
+    reportScope: workflow
+    modelName: process-restart
+- dataId: c6e4ae69-794c-414a-85fe-da8fef3a50d6
+  name: report-swamp-workflow-summary-json
+  version: 3
+  tags:
+    type: report
+    reportName: "@swamp/workflow-summary"
+    reportScope: workflow
+    modelName: process-restart
+inputs:
+  fixture: pr-rust01
+  owner: rust
+  release: rust-fc0acb75c6b8-ac3cb949ee51-8033fb0bcb3b
+inputsProvenance:
+  whole:
+  - fixture
+  - owner
+  - release
+  ranges: {}
+initiatedBy: "user:nckrtl"
+triggerSource: manual
+stepProgress:
+  completed: 12
+  total: 12
+runPlan:
+  fingerprint: "2d989a3ddada4518563f087575315d106f9240ff238e3961332d1f690ee5b569"
+  evaluatedWorkflowId: d935b63b-73e3-4cef-9c4a-6eb908da8c8e
+  definitionFingerprint: "920ec43faa2128779cd72f602a1110cf77165c43202b2e705db89f1ff3cf9a29"
+persistedInputsProvenance:
+  whole:
+  - fixture
+  - owner
+  - release
+  ranges: {}
+sensitiveFormat: 3

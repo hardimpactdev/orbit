@@ -152,6 +152,27 @@ it('captures base from recorded state, redacts its verifier and dispatches copie
     Process::assertNothingRan();
 });
 
+it('carries the pinned proof executor through a base converge of an agent-only Node', function (): void {
+    ftruncate($this->manifest, 0);
+    rewind($this->manifest);
+    fwrite($this->manifest, json_encode(['commit' => str_repeat('a', 40), 'version' => '0.56.0', 'artifacts' => [
+        'linux-x86_64' => ['sha256' => str_repeat('b', 64), 'url' => 'https://artifacts.example/agent'],
+        'executor-linux-x86_64' => ['sha256' => str_repeat('c', 64), 'url' => 'https://artifacts.example/executor'],
+    ]], JSON_THROW_ON_ERROR));
+    config(['orbit.executor.public_keys' => [base64_encode(str_repeat('k', 32))]]);
+    $this->node->roles()->create(['role' => RoleName::Agent, 'status' => 'active']);
+
+    $this->postJson($this->url, ['base' => true, 'full' => true])->assertAccepted();
+
+    $intent = Operation::query()->sole()->input['_converge']['intent'];
+    expect($intent['executor'])->toMatchArray([
+        'skip' => null,
+        'sha256' => str_repeat('c', 64),
+        'node' => $this->node->id."\n",
+        'enabled' => "firewall\nproof\n",
+    ])->and($intent['roles'])->toBe([])->and($intent['network'])->toBeNull();
+});
+
 it('captures no CLI plan or release dependency for a Node without a CI caller', function (?RoleName $role): void {
     if ($role !== null) {
         $this->node->roles()->create(['role' => $role, 'status' => 'active']);
@@ -427,7 +448,7 @@ it('keeps agent rekey excluded while convergence holds the Node', function (): v
 it('admits a fresh attempt after failure without trusting an earlier footprint digest', function (): void {
     $this->postJson($this->url, ['base' => true])->assertAccepted();
     $operation = Operation::query()->sole();
-    $operation->update(['status' => OperationStatus::Failed, 'lock_key' => null]);
+    app(OperationStore::class)->change($operation, ['status' => OperationStatus::Failed, 'lock_key' => null]);
     $second = app(StartNodeConvergeAction::class)->execute($this->node, true);
     expect($second->id)->not->toBe($operation->id)->and($second->input['_converge']['intent']['agent'])->toBe($operation->input['_converge']['intent']['agent']);
 });
@@ -628,7 +649,7 @@ it('sends the recorded phase digests and clears the record', function (bool $ful
         ->and($first->input['_converge']['held_digests'])->toBe($recorded)
         ->and($this->node->refresh()->converge_digests)->toBeNull();
 
-    $first->update(['status' => OperationStatus::Succeeded, 'lock_key' => null]);
+    app(OperationStore::class)->change($first, ['status' => OperationStatus::Succeeded, 'lock_key' => null]);
     $this->postJson($this->url, ['base' => true])->assertAccepted();
     $second = Operation::query()->whereKeyNot($first->id)->sole();
     expect($second->input['_converge']['intent']['recorded_digests'])->toBe([]);
@@ -660,7 +681,7 @@ it('admits actual Tool intent in a full run without mistaking its own hold for a
     expect($full->input['_converge']['tool_scope'])->toBeTrue()
         ->and(array_column($full->input['_converge']['intent']['tools'], 'id'))->toBe(array_column($tools, 'id'))
         ->and($full->input['_converge']['intent']['tools_seconds'])->toBe(8900)->and($full->input['run_budget_seconds'])->toBe(15600);
-    $full->update(['status' => 'succeeded', 'lock_key' => null]);
+    app(OperationStore::class)->change($full, ['status' => OperationStatus::Succeeded, 'lock_key' => null]);
     $this->postJson($this->url, ['base' => true])->assertAccepted();
     $base = Operation::query()->whereKeyNot($full->id)->sole();
     expect($base->input['_converge']['tool_scope'])->toBeFalse()->and($base->input['_converge']['intent']['tools'])->toBe([]);
@@ -778,7 +799,7 @@ it('keeps the release pending on a deferred T3 receipt and schedules a new role 
     $this->node->roles()->create(['role' => RoleName::AppProd, 'status' => 'active']);
     $this->node->forceFill(['release_inputs' => ['host' => app(ReleaseNodeInputs::class)->host(), 'agent' => app(AgentDelivery::class)->pin($this->node)]])->save();
     $operation = app(StartNodeConvergeAction::class)->execute($this->node, roles: ['app-prod'], release: true);
-    $operation->update(['status' => OperationStatus::Succeeded, 'lock_key' => null, 'finished_at' => now(),
+    app(OperationStore::class)->change($operation, ['status' => OperationStatus::Succeeded, 'lock_key' => null, 'finished_at' => now(),
         'result' => ['t3_restart_deferred' => ['orbit-instances/instance-7']]]);
     $commit = str_repeat('a', 40);
     config(['app.version' => $commit, 'orbit.gateway_checkout' => servingReleaseCheckout($commit)]);
@@ -964,7 +985,7 @@ function succeedDelivery(Node $node): Operation
 {
     $delivery = Operation::query()->where('kind', 'fleet.rollout')->latest('id')->firstOrFail();
     expect($delivery->input['nodes'][0]['node_id'])->toBe($node->id);
-    $delivery->update(['status' => OperationStatus::Succeeded, 'lock_key' => null, 'finished_at' => now(), 'result' => ['nodes' => [[
+    app(OperationStore::class)->change($delivery, ['status' => OperationStatus::Succeeded, 'lock_key' => null, 'finished_at' => now(), 'result' => ['nodes' => [[
         'node_id' => $node->id, 'outcome' => 'converged', 'error_code' => null, 'cli_version' => null,
         'agent_version' => $delivery->input['nodes'][0]['agent']['version'], 'step' => 'verify', 'ok' => true]]]]);
 
@@ -1073,7 +1094,7 @@ it('marks a Node whose role converge failed, never retries it within the pass, a
 /** Ends a converge as its projection does when it succeeds: a full converge records the host digest it captured. */
 function succeedConverge(Operation $converge): void
 {
-    $converge->update(['status' => OperationStatus::Succeeded, 'lock_key' => null, 'finished_at' => now()]);
+    app(OperationStore::class)->change($converge, ['status' => OperationStatus::Succeeded, 'lock_key' => null, 'finished_at' => now()]);
     $host = $converge->input['_converge']['release_inputs']['host'] ?? null;
     if ($host !== null) {
         $node = Node::query()->findOrFail($converge->node_id);

@@ -1,0 +1,214 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+D=$1 owner=$2 action=$3
+B=$(cd "$(dirname "$0")" && pwd)
+G="$B/$owner/php/apps/gateway"
+NATS=/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/nats-server
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
+export HOME="$D" XDG_CACHE_HOME="$D/xdg" XDG_CONFIG_HOME="$D/xdg-config" XDG_DATA_HOME="$D/xdg-data" TMPDIR="$D/tmp" GOMAXPROCS=2
+cd "$G"
+export APP_ENV=production APP_DEBUG=false APP_URL=https://gateway.orbit DB_CONNECTION=sqlite DB_DATABASE="$D/gateway.sqlite"
+export ORBIT_HOME="$D" APP_CONFIG_CACHE="$D/cache/config.php" APP_PACKAGES_CACHE="$D/cache/packages.php" \
+    APP_SERVICES_CACHE="$D/cache/services.php" APP_ROUTES_CACHE="$D/cache/routes.php" APP_EVENTS_CACHE="$D/cache/events.php" \
+    LARAVEL_STORAGE_PATH="$D/storage" CACHE_STORE=file LOG_CHANNEL=stderr ORBIT_GATEWAY_QUEUE_CONNECTION=fixture \
+    ORBIT_GATEWAY_QUEUE_DRIVER=redis ORBIT_NATS_PORT=14222
+unset ORBIT_RUST_WEBSOCKET_ROTATE_SOCKET ORBIT_RUST_ENGINE_SOCKET
+
+launch() {
+    local name=$1
+    shift
+    setsid "$@" </dev/null >"$D/$name.log" 2>&1 &
+    echo $! >"$D/$name.pid"
+}
+until_ready() {
+    local timeout=$1
+    shift
+    local deadline=$((SECONDS + timeout))
+    until "$@"; do
+        (( SECONDS < deadline )) || return 1
+        sleep .2
+    done
+}
+live() { kill -0 "$(cat "$D/$1.pid")"; }
+nats_ready() { curl --noproxy '*' -fsS -o /dev/null http://10.232.0.1:18222/varz 2>/dev/null; }
+queue_ready() {
+    if ! live scheduler || ! live queue; then
+        tail -n 10 "$D"/{queue,scheduler}.log
+        exit 1
+    fi
+    grep -q 'CloseWebSocketOperations.*DONE' "$D/queue.log"
+}
+healthy() { curl --noproxy '*' -fsS --cacert "$D/ca/root.pem" --max-time 2 https://gateway.orbit/up >/dev/null 2>&1; }
+runtime_ready() {
+    sqlite3 -cmd '.timeout 1000' "$DB_DATABASE" "select 1 from websocket_runtimes where state='serving' and boot_id is not null and reported_at > datetime('now','-15 seconds')" | grep -qx 1
+}
+
+if [[ $action == setup ]]; then
+    mkdir -p "$D"/{tmp,cache,ca,nats,reverb/cache,storage/logs,storage/framework/views,storage/framework/cache/data,storage/framework/sessions}
+    openssl rand -base64 32 >"$D/app-key"
+    touch "$DB_DATABASE"
+fi
+export APP_KEY="base64:$(cat "$D/app-key")"
+
+case $action in
+    setup)
+        php artisan migrate --force --no-interaction >"$D/migrate.log" 2>&1 || { tail -n 16 "$D/migrate.log"; exit 1; }
+        php "$B/seed.php" seed "$D"
+        export ORBIT_NATS_SEED
+        ORBIT_NATS_SEED=$(cat "$D/nats-seed")
+        php "$B/seed.php" bus "$D" >"$D/nats.conf"
+        echo 'http: 10.232.0.1:18222' >>"$D/nats.conf"
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=gateway.orbit \
+            -addext 'subjectAltName=DNS:gateway.orbit,DNS:reverb.orbit' -keyout "$D/ca/key" -out "$D/ca/root.pem" 2>/dev/null
+        sqlite3 "$DB_DATABASE" <<'SQL'
+create table rotate_proof_trace (id integer primary key, event text, receipt integer, detail text);
+create trigger rotate_proof_report after update of report_sequence on websocket_runtimes
+when new.report_sequence > old.report_sequence begin
+    insert into rotate_proof_trace(event,detail) values ('report',json_object('runtime',new.id,'boot',new.boot_id,
+        'epoch',new.epoch,'revision',new.applied_revision,'seq',new.report_sequence,'state',new.state,'error',new.error));
+end;
+create trigger rotate_proof_admit after insert on operations when new.kind='websocket.app_rotate' begin
+    insert into rotate_proof_trace(event,receipt,detail) values ('admit',new.id,new.status);
+end;
+create trigger rotate_proof_settle after update of status on operations when new.kind='websocket.app_rotate' and new.status!=old.status begin
+    insert into rotate_proof_trace(event,receipt,detail) values ('settle',new.id,new.status);
+end;
+SQL
+        if [[ $owner == rust ]]; then
+            sqlite3 "$DB_DATABASE" <<'SQL'
+create trigger rotate_proof_notice after insert on rust_firewall_notices when json_extract(new.notice,'$.kind')='websocket.app_rotate' begin
+    insert into rotate_proof_trace(event,receipt,detail) values ('notice',json_extract(new.notice,'$.id'),
+        json_object('type',new.type,'fleet',new.fleet,'notice',json(new.notice)));
+end;
+create trigger rotate_proof_claim after delete on rust_firewall_notices when json_extract(old.notice,'$.kind')='websocket.app_rotate' begin
+    insert into rotate_proof_trace(event,receipt,detail) values ('claim',json_extract(old.notice,'$.id'),old.notice);
+end;
+SQL
+            mkdir "$D/socket"
+            export ORBIT_RUST_WEBSOCKET_ROTATE_SOCKET="$D/socket/s" ORBIT_RUST_ENGINE_SOCKET="$D/socket/e"
+            export SPIKE_WEBSOCKET_SYNC_SOCKET="$ORBIT_RUST_WEBSOCKET_ROTATE_SOCKET" SPIKE_TRACE_FAMILY_INGRESS=1 SPIKE_TRACE_WEBSOCKET_ROTATE_SQL=1 SPIKE_NATIVE_DB="$D/native.sqlite"
+            export TOKIO_WORKER_THREADS=2
+            launch rust env -i PATH="$PATH" HOME="$D" TMPDIR="$D/tmp" XDG_CACHE_HOME="$D/xdg" \
+                DB_DATABASE="$DB_DATABASE" SPIKE_NATIVE_DB="$SPIKE_NATIVE_DB" SPIKE_WEBSOCKET_SYNC_SOCKET="$SPIKE_WEBSOCKET_SYNC_SOCKET" \
+                ORBIT_RUST_ENGINE_SOCKET="$ORBIT_RUST_ENGINE_SOCKET" SPIKE_WEBSOCKET_ROTATE=1 SPIKE_TRACE_FAMILY_INGRESS=1 \
+                SPIKE_TRACE_WEBSOCKET_ROTATE_SQL=1 TOKIO_WORKER_THREADS=2 "$B/rust/rust-gateway" serve
+            until_ready 15 test -S "$SPIKE_WEBSOCKET_SYNC_SOCKET" || { tail -n 12 "$D/rust.log"; exit 1; }
+            python3 - "$(cat "$D/rust.pid")" <<'PYENV'
+from pathlib import Path
+import sys
+entries = Path(f"/proc/{sys.argv[1]}/environ").read_bytes().split(b"\0")
+actual = {entry.split(b"=", 1)[0].decode() for entry in entries if entry}
+expected = {
+    "PATH", "HOME", "TMPDIR", "XDG_CACHE_HOME", "DB_DATABASE", "SPIKE_NATIVE_DB",
+    "SPIKE_WEBSOCKET_SYNC_SOCKET", "ORBIT_RUST_ENGINE_SOCKET", "SPIKE_WEBSOCKET_ROTATE",
+    "SPIKE_TRACE_FAMILY_INGRESS", "SPIKE_TRACE_WEBSOCKET_ROTATE_SQL", "TOKIO_WORKER_THREADS",
+}
+if actual != expected:
+    raise SystemExit("Unexpected variables in Rust process environment")
+print("rust_process_allowlist_verified=true gateway_key_variables_absent=true")
+PYENV
+        fi
+        php artisan config:cache --no-ansi >"$D/config.log" 2>&1
+        launch redis valkey-server --port 16379 --bind 127.0.0.1 --save '' --appendonly no
+        launch nats "$NATS" -c "$D/nats.conf"
+        until_ready 12 nats_ready
+        launch consumer php artisan orbit:engine-consume
+        php artisan project-documents:cleanup:pause --no-ansi >"$D/documents.log" 2>&1 || { tail -n 8 "$D/documents.log"; exit 1; }
+        launch queue php artisan queue:work gateway --queue=operations --sleep=1 --tries=1 --timeout=90 --no-ansi -v
+        launch scheduler php artisan schedule:work --no-ansi
+        cat >"$D/fpm.conf" <<FPM
+[global]
+error_log=$D/fpm-error.log
+[fixture]
+listen=$D/fpm.sock
+pm=static
+pm.max_children=2
+clear_env=no
+php_admin_value[auto_prepend_file]=$B/query-audit.php
+catch_workers_output=yes
+access.log=$D/fpm-access.log
+access.format="%f %m %r %s"
+FPM
+        launch fpm php-fpm8.5 -F -y "$D/fpm.conf"
+        cat >"$D/Gatewayfile" <<CADDY
+{
+    admin off
+    auto_https disable_redirects
+    persist_config off
+}
+https://gateway.orbit {
+    bind 10.232.0.1
+    tls $D/ca/root.pem $D/ca/key
+    log {
+        output file $D/gateway-access.log
+        format filter {
+            wrap json
+            fields {
+                request>uri regexp "\\?.*" ""
+                request>headers delete
+            }
+        }
+    }
+    root * $G/public
+    php_fastcgi unix/$D/fpm.sock
+}
+CADDY
+        launch gateway-caddy caddy run --config "$D/Gatewayfile" --adapter caddyfile
+        until_ready 15 healthy || { tail -n 8 "$D"/{fpm,gateway-caddy}.log; exit 1; }
+        until_ready 15 grep -q 'consuming receipts' "$D/consumer.log" || { tail -n 8 "$D/consumer.log"; exit 1; }
+        ;;
+    reverb)
+        cd "$B/reverb"
+        mkdir -p "$D/reverb/storage/logs"
+        export LARAVEL_STORAGE_PATH="$D/reverb/storage" CACHE_STORE=array APP_CONFIG_CACHE="$D/reverb/cache/config.php" \
+            APP_PACKAGES_CACHE="$D/reverb/cache/packages.php" APP_SERVICES_CACHE="$D/reverb/cache/services.php" \
+            REVERB_REGISTRY_URL=https://gateway.orbit/api/v1/websocket-registry
+        export APP_KEY REVERB_REGISTRY_TOKEN REVERB_PROCESS_ID
+        APP_KEY=$(php -r 'echo json_decode(file_get_contents($argv[1]),true)["reverb_app_key"];' "$D/app.json")
+        REVERB_REGISTRY_TOKEN=$(php -r 'echo json_decode(file_get_contents($argv[1]),true)["token"];' "$D/app.json")
+        REVERB_PROCESS_ID=$(php -r 'echo json_decode(file_get_contents($argv[1]),true)["runtime"];' "$D/app.json")
+        launch reverb php -d "openssl.cafile=$D/ca/root.pem" artisan orbit:reverb:start --host=127.0.0.1 --port=18080
+        cat >"$D/Reverbfile" <<CADDY
+{
+    admin off
+    auto_https disable_redirects
+    persist_config off
+}
+https://reverb.orbit {
+    bind 10.232.0.2
+    tls $D/ca/root.pem $D/ca/key
+    log {
+        output file $D/reverb-access.log
+        format filter {
+            wrap json
+            fields {
+                request>uri regexp "\\?.*" ""
+                request>headers delete
+            }
+        }
+    }
+    reverse_proxy 127.0.0.1:18080
+}
+CADDY
+        launch reverb-caddy caddy run --config "$D/Reverbfile" --adapter caddyfile
+        ;;
+    ready)
+        until_ready 25 runtime_ready || { tail -n 12 "$D"/{reverb,reverb-caddy}.log; exit 1; }
+        until_ready 75 queue_ready || { tail -n 10 "$D"/{queue,scheduler}.log; exit 1; }
+        for service in fpm queue scheduler consumer reverb reverb-caddy; do live "$service"; done
+        echo wireguard_runtime_ready=true operations_queue_ready=true php_consumer_ready=true
+        ;;
+    observe) php "$B/probe.php" "$D" "$owner" "$B/reverb" ;;
+    remove)
+        revision=$(php "$B/seed.php" remove "$D")
+        if [[ -f $D/reverb.pid ]] && live reverb; then
+            removed() {
+                sqlite3 -cmd '.timeout 1000' "$DB_DATABASE" "select 1 from websocket_runtimes where state='serving' and applied_revision=$revision" | grep -qx 1
+            }
+            until_ready 45 removed
+        fi
+        echo baseline_gateway_app_only=true
+        ;;
+    *) exit 2 ;;
+esac

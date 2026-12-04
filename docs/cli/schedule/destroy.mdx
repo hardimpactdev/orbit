@@ -19,6 +19,8 @@ Destroy removes the trigger first, then the Schedule's workflow and record. A fi
 
 Destroying a definition leaves every existing Instance copy in place.
 
+On a running development container, destroy stops the timer and removes its files and record. A service that already started can finish independently.
+
 ## How it works
 
 <div className="flow-at" data-chart="schedule/destroy"></div>

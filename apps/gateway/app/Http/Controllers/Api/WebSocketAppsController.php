@@ -83,7 +83,13 @@ final class WebSocketAppsController extends Controller
             return $operations->execute($registry);
         });
 
-        return response()->json(['data' => OperationData::fromModel($operation)->toArray(), 'meta' => $this->meta($request)], 202);
+        return $this->accepted($request, OperationData::fromModel($operation)->toArray());
+    }
+
+    /** @param array<string, mixed> $data */
+    private function accepted(Request $request, array $data): JsonResponse
+    {
+        return response()->json(['data' => $data, 'meta' => $this->meta($request)], 202);
     }
 
     private function actor(Request $request): Node

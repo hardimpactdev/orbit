@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 namespace App\Domain\Operations;
 
+use App\Domain\Engine\RustLocalOperation;
 use App\Domain\GitHub\NativeGitHubTokenIssuer;
 use App\Domain\Shared\ResourceOperationException;
+use App\Domain\Tasks\TaskRustPublish;
 use App\Models\Operation;
 use App\Support\ValidatedData;
 use Illuminate\Container\Attributes\Tag;
@@ -317,6 +319,11 @@ final readonly class DirectOperation
         return $version === null ? ($this->definitions[$kind] ?? null) : ($this->versions[$kind][$version] ?? null);
     }
 
+    public function startKey(Operation $operation): string
+    {
+        return TaskRustPublish::stockStartKey($operation) ?? 'operation:'.$operation->id;
+    }
+
     /**
      * The workflow that runs this Operation: the one admission recorded in `state.swamp_start`, else the declared one, or for a kind
      * with alternate workflows the one its projection chooses for the admitted intent. Admission records it once; every start, search
@@ -422,7 +429,7 @@ final readonly class DirectOperation
 
     public function usesNativeTerminal(Operation $operation): bool
     {
-        if (! isset($this->definition($operation)['terminal_result'])) {
+        if (RustLocalOperation::owns($operation) || ! isset($this->definition($operation)['terminal_result'])) {
             return false;
         }
         $projection = $this->projection($operation);

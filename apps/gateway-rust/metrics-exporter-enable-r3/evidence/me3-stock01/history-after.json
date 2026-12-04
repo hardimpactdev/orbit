@@ -1,0 +1,25 @@
+{
+  "query": "",
+  "results": [
+    {
+      "runId": "06de285e-3842-4ae8-920f-b1f1942b54c6",
+      "workflowId": "24c89c18-c4d0-41d8-9ac6-cdc7b381b160",
+      "workflowName": "metrics-exporter-enable-r3",
+      "status": "failed",
+      "startedAt": "2026-12-02T02:16:12.567Z",
+      "completedAt": "2026-12-02T02:16:20.041Z",
+      "duration": 7474,
+      "inputs": {
+        "fixture": "me3-stock01",
+        "owner": "stock"
+      },
+      "triggerSource": "manual",
+      "failedStep": "before",
+      "failureReason": "Command exited with code 255",
+      "stepProgress": {
+        "completed": 12,
+        "total": 12
+      }
+    }
+  ]
+}

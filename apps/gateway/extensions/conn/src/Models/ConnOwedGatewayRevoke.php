@@ -8,9 +8,8 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Carbon;
 
 /**
- * The Gateway admin session of an unregistered host server, which the Gateway still owes a revoke on that server
- * ([Unregister a host server](/reference/conn#unregister-a-host-server)), and the labels of the held sessions the server still has,
- * which that session revokes first. No server list reads it.
+ * A Gateway admin session with a pending revoke on its server, along with any held session labels that still need revocation.
+ * See [Unregister a host server](/reference/conn#unregister-a-host-server).
  *
  * @property int $id
  * @property string $environment_id

@@ -1,0 +1,73 @@
+#!/bin/bash
+# Called inside the fixture. The public Gateway and subscribers use private state.
+set -euo pipefail
+umask 077
+D=$1 B=$2 leg=$3
+cd "$B/php/apps/gateway"
+source "$D/env.sh"
+B=$2
+R="$D/routing"
+export ORBIT_ENGINE_KINDS=route.create
+if [[ $leg == rust ]]; then
+    mkdir -m700 "$D/private"
+    export ORBIT_RUST_ENGINE_SOCKET="$D/private/engine.sock" ORBIT_RUST_FAMILIES=route ORBIT_RUST_SOCKET="$D/private/route.sock"
+fi
+mkdir -p "$D/ca"
+openssl req -x509 -newkey rsa:4096 -nodes -days 2 -subj '/CN=Orbit Route R2 proof'     -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign'     -keyout "$D/ca/root.key" -out "$D/ca/root.pem" >/dev/null 2>&1
+ssh-keygen -q -t ed25519 -N '' -f "$D/keys/fixture-ssh"
+php -r 'require "vendor/autoload.php"; use App\Infrastructure\Engine\NatsCredentials as N; $a=N::newSeed(); file_put_contents($argv[1],$a); file_put_contents($argv[2],N::userSeed($a,"gateway"));' "$D/keys/account" "$D/keys/user"
+cat >"$D/worker-env" <<ENV
+export ORBIT_NATS_SEED=\$(cat "$D/keys/account") ORBIT_NATS_PORT=14222 SPIKE_NATS_SEED_FILE="$D/keys/user"
+export ORBIT_ENGINE_KINDS=route.create ORBIT_SWAMP_SSH_PUBLIC_KEY=\$(cat "$D/keys/fixture-ssh.pub")
+ENV
+source "$D/worker-env"
+export ORBIT_AGENT_DELIVERY="$D/delivery.json"
+python3 - "$SPIKE_AGENT_BIN" "$ORBIT_AGENT_DELIVERY" <<'MANIFEST'
+from pathlib import Path
+import json, sys
+agent = Path(sys.argv[1])
+meta = json.loads((agent.parent/'manifest.json').read_text())
+Path(sys.argv[2]).write_text(json.dumps({'commit':meta['binary_source_commit'], 'version':'0.56.0',
+    'artifacts':{'linux-x86_64':{'sha256':meta['sha256']['orbit-agent'], 'path':str(agent)}}}))
+MANIFEST
+python3 - "$D" <<'PY'
+import sqlite3, pathlib, sys
+d=pathlib.Path(sys.argv[1])
+key=(d/'keys/fixture-ssh.pub').read_text().split()[:2]
+with sqlite3.connect(d/'gateway.sqlite') as db:
+    db.execute("update nodes set wireguard_ip='10.231.0.1', user='orbit', ssh_host_key_type=?, ssh_host_key=? where id=1", key)
+    db.execute("update nodes set architecture='x86_64' where id in (1,2)")
+    db.execute("update nodes set tld='create-r2.test', user='orbit', ssh_host_key_type=?, ssh_host_key=? where id=2", key)
+    db.executemany("insert into node_roles(node_id,role,status,created_at,updated_at) values(?,?,'active',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)", [(1,'swamp'),(2,'app-dev')])
+    db.execute("""insert into projects(id,name,slug,repository_url,repository_identity,type,root,code,created_at,updated_at)
+      values(1,'Route create proof','r2-static','https://fixture.invalid/r2-static','fixture.invalid/r2-static','laravel-app','public','RCP',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""")
+    db.execute("""insert into instances(id,project_id,node_id,name,checkout_path,branch,starting_commit,status,provisioning_step,source_is_laravel,development_projection_pending,created_at,updated_at)
+      values(1,1,2,'default','/home/orbit/route-create-proof','main',?,'active','active',0,0,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""", ('1'*40,))
+PY
+"$B/routing/start" "$D" "$B" start
+export HOME=$R APP_ENV=testing APP_DEBUG=false DB_CONNECTION=sqlite DB_DATABASE="$D/gateway.sqlite"
+export APP_KEY="base64:$(cat "$R/app-key")" LARAVEL_STORAGE_PATH="$R/storage" APP_CONFIG_CACHE="$R/cache/config.php" APP_PACKAGES_CACHE="$R/cache/packages.php" APP_SERVICES_CACHE="$R/cache/services.php" APP_ROUTES_CACHE="$R/cache/routes.php" APP_EVENTS_CACHE="$R/cache/events.php"
+export LOG_CHANNEL=stderr CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database ORBIT_DOCUMENT_CLEANUP_RUNTIME="$R/documents" APP_URL=https://10.231.0.1:18443
+launch() { local name=$1; shift; setsid "$@" </dev/null >>"$D/$name.log" 2>&1 & echo $! >"$D/$name.pid"; }
+php artisan migrate --force --no-ansi >/dev/null
+php -r 'require "vendor/autoload.php"; $app=require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); echo App\Infrastructure\Engine\GatewayBus::config();' | sed "s@/var/lib/nats@$D/nats@" >"$D/nats.conf"
+echo 'http: 127.0.0.1:18222' >>"$D/nats.conf"
+launch nats "$SPIKE_NATS_BIN" -c "$D/nats.conf"
+for _ in {1..100}; do curl --noproxy '*' -fsS http://127.0.0.1:18222/varz >/dev/null 2>&1 && break; sleep .1; done
+launch consumer php artisan orbit:engine-consume
+launch queue php artisan queue:work database --queue=operation-starts --sleep=1 --tries=1 --timeout=120
+launch tap "$B/rust-gateway" bus:tap
+if [[ $leg == rust ]]; then launch worker "$B/rust-gateway" engine:worker; fi
+# Use a DNS forwarder in the disposable Gateway namespace. It serves the existing Node TLD, independent of Route creation.
+launch dns sudo -n /usr/sbin/dnsmasq --keep-in-foreground --no-resolv --no-hosts --listen-address=127.0.0.1 --bind-interfaces --address=/create-r2.test/10.231.0.2
+for _ in {1..150}; do
+    if grep -q 'consuming receipts' "$D/consumer.log" && grep -q 'nats bus waits for consumer node-2' "$D/target/executor.log" &&
+        getent ahostsv4 hello.create-r2.test | grep -q '10.231.0.2'; then
+        php artisan orbit:caddy-build spike-fw-target --dry-run --no-ansi >"$D/catalog.Caddyfile"
+        echo 'ready: ordinary PHP ingress, private DNS and executor'
+        exit 0
+    fi
+    sleep .2
+done
+tail -n 12 "$D/consumer.log" "$D/target/executor.log" "$D/dns.log"
+exit 1

@@ -1,0 +1,57 @@
+sequenceDiagram
+  %% Target design: Fleet observer and CLI delivery
+  %% status: draft
+  %% command: POST /api/v1/fleet/rollout
+  %% kind: fleet.rollout
+  autonumber
+  %% lane TR icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=executes tone=purple
+  %% lane N icon=server pill=target tone=amber
+  participant TR as Caller<br/>operator · API
+  participant GW as Gateway<br/>ordinary PHP entry
+  participant EN as Gateway engine<br/>Rust worker
+  participant N as Target Node<br/>signed executor
+  TR->>GW: Request fleet delivery<br/>Node IDs · or release visitor
+  %%> Input:
+  %%> - Require an active WireGuard caller with access to the Gateway. Selected scope is manual observer-only.
+  Note over GW: Freeze pins and Node order<br/>release gate · maintenance fence
+  %%> Requirements:
+  %%> - the serving Node, desired commit, published asset and eligible participants are known
+  GW-->>TR: 202 Accepted<br/>manual Operation ID
+  %%> Result:
+  %%> - The root Operation links the ordered, frozen participants and release commit.
+  GW->>EN: Start the committed plan<br/>immutable owner
+  %%> How:
+  %%> - Recover with the same owner and the committed next child, including after redelivery.
+  loop one admitted Node at a time
+    Note over EN: Gate the Node child<br/>prior results · publication lease
+    %%> When:
+    %%> - A recorded busy deferral allows progress. A failure or missing prior result blocks later host dispatch.
+    EN->>N: Stage the pinned observer<br/>signed digest-pinned download
+    %%> Checks:
+    %%> - Verify root ownership, executable mode and admitted artifact digest.
+    EN->>N: Read the running observer<br/>invocation · executable digest
+    %%> Checks:
+    %%> - Read the loaded executable digest against a stable invocation and process identity.
+    opt disk changed or the running build differs
+      EN->>N: Restart and verify<br/>once per invocation-bound order
+      %%> Result:
+      %%> - Match the new active invocation, installed digest and live digest before advancing.
+    end
+    Note over EN: Commit delivery result<br/>advance after terminal receipt
+    %%> Retry:
+    %%> - An uncertain write keeps its Node lease until journal and live readback settle it.
+  end
+  alt delivery succeeded or deferred
+    EN-->>GW: Project Node outcomes<br/>manual observer-only pass
+    %%> Result:
+    %%> - Keep the ordered stock result. The separate release visitor is responsible for Node converge.
+  else failure, cancel or timeout
+    EN-->>GW: Halt and alert once<br/>later Nodes remain pending
+    %%> Result:
+    %%> - Keep completed child results and deduplicate by Node, commit and fault.
+  end
+  loop until terminal
+    TR->>GW: Read the Operation<br/>operation:show
+  end

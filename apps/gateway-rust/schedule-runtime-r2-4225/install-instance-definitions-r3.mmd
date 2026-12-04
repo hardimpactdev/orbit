@@ -1,0 +1,55 @@
+sequenceDiagram
+  %% Install R3 from R2 89839b0d9c and landed manager contract 6b96305b02. See install-instance-definitions-r3-review.md.
+  %% Phase 1 review against origin/main f9f06d2cb1. See schedule-runtime-r2-4225/phase-1-brief.md for selection gates.
+  %% status: reviewed
+  %% command: internal Schedule definition installation
+  %% kind: schedule.install_instance_definitions
+  autonumber
+  %% lane P icon=gateway pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane R icon=gateway pill=executes tone=purple
+  %% lane N icon=server pill=target tone=amber
+  participant P as Instance owner<br/>Gateway lifecycle
+  participant GW as Gateway<br/>registered wrapper
+  participant R as Rust Gateway<br/>parent owner
+  participant N as Target Node<br/>Linux systemd
+  P->>GW: Call registered wrapper<br/>internal Instance intent
+  %%> Requirements:
+  %%> - Enter through ScheduleInstanceOperation::execute. Match an eligible internal caller and stable placement. The stock wrapper has no ordinary caller at the pin. Clone owns its separate capture and children.
+  GW->>R: Capture ordered members<br/>one lock · one parent
+  %%> How:
+  %%> - Preview stock capture and qualify the matched delivery, file guards and entire member set before effects. Persist one parent and the UUID-ordered plan under the Instance and member fences. Non-empty selection requires expected-absent creation and revision-guarded unlink, which are missing from the landed file action.
+  opt Captured retained members
+    loop Each member in capture order
+      R->>N: Apply guarded unit files<br/>service and timer
+      %%> How:
+      %%> - Read the four exact paths. Write root-owned public units under the owned-revision or absent guard, with no private command in the payload.
+      N-->>R: Confirm both unit writes<br/>matched file receipts
+      %%> Result:
+      %%> - Require exact path, type, digest, owner and mode. Retain the completed steps if a later resource fails.
+      R->>N: Converge systemd manager<br/>two unit names · file nonce
+      %%> How:
+      %%> - Send systemd.manager.ensure with files after both guarded writes. Reuse the persisted nonce and private marker on retry. Match the all-clear manager receipt before converging the timer.
+      R->>N: Stop and disable timer<br/>strict ensure and readback
+      %%> How:
+      %%> - Use strict stopped and disabled convergence with reset_failed. Require the exact timer loaded, inactive and disabled. A reset that leaves it failed refuses.
+      R->>N: Remove obsolete files<br/>guarded exact paths
+      %%> How:
+      %%> - Remove only the two captured legacy paths. Use absence as success and refuse an unowned revision.
+      N-->>R: Verify files and timer<br/>four paths and timer state
+      %%> Result:
+      %%> - Join the matched manager and timer receipts with the four fresh path reads and the exact loaded, inactive, disabled timer read before recording the member verified.
+    end
+  end
+  alt Every member verified
+    R-->>GW: Settle parent once<br/>ready and member fan-out
+    %%> Result:
+    %%> - Activate captured eligible rows in the parent transaction. An empty set settles the same result with zero orders.
+  else Member failed
+    R--xGW: Project parent failure<br/>apply stock member outcome
+    %%> Result:
+    %%> - Keep prior confirmed effects and exact receipts. No child Operation can settle independently. An uncertain step stays fenced.
+  end
+  GW-->>P: Expose parent result<br/>existing Operation state
+  %%> Result:
+  %%> - The lifecycle caller observes the single parent's terminal state. Native cron copies were already active and disabled without publication.

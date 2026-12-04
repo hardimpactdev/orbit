@@ -1,0 +1,77 @@
+sequenceDiagram
+  %% Phase 1 audit at f9f06d2cb1; approval scope is in the adjacent review.
+  %% status: reviewed
+  %% command: instance:mail:update
+  %% kind: instance.mail_update
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=ingress tone=blue
+  %% lane R icon=gateway pill=worker tone=purple
+  %% lane B icon=workflow pill=async tone=green
+  %% lane N icon=server pill=executor tone=amber
+  participant CLI as CLI / MCP<br/>HTTP clients
+  participant GW as Gateway<br/>Laravel API
+  participant R as Rust Gateway<br/>admission · worker
+  participant B as NATS<br/>orders · receipts
+  participant N as app-dev Node<br/>executor · guest
+  CLI->>GW: Update development mail
+  %%> POST /api/v1/instances/{instance}/mail keeps peer auth and the existing owning-Node access at the PHP front door.
+  GW->>R: Admit mail update
+  %%> Lock the active running development container. Select its Mailpit endpoint and pin the guest, mail resources and eligible web and queue units. Persist the idempotent Operation and worker owner before starting work.
+  R-->>GW: Return acceptance
+  %%> The committed Operation is the only durable caller-visible admission.
+  GW-->>CLI: HTTP 202<br/>Operation ID
+  %%> The caller polls the ordinary Operation endpoint.
+  R->>B: Inspect the running guest<br/>units · links · ports
+  %%> Require a running guest and the socket-proxyd binary. Guard the expected unit files first, then inspect current sockets, listeners and effective links on ports 1025 and 2525. Independent unit-file reads can overlap. A failed speculative read must never outrank the stock unit-conflict skip.
+  N-->>R: Guest inspection result
+  %%> Report changed unit files, link and socket drift, or the stock mail_unit_conflict or mail_port_in_use skip. The full listener and effective-unit observation contract is blocked at the pin.
+  alt Named guest skip
+    R->>R: Record named skip
+    %%> Return the specific guest skip immediately. The worker starts no bridge or ACL work, guest writes or mailer edit on this branch.
+  else Inspection passed
+    R->>B: Converge bridge endpoint<br/>blocked at spike pin
+    %%> Read bridge egress before and after the stock additive Mailpit endpoint reconciliation. Preserve shared owners and unrelated entries. The locked bridge endpoint ownership contract remains open.
+    N-->>R: Bridge observations
+    %%> Require success and compare effective rules to account for a change before continuing to the guest ACL.
+    R->>B: Converge guest ACL<br/>read · merge · ETag
+    %%> Read and update the one owned SMTP egress slice if it differs. A whole ACL replace without the observed scoped guard does not satisfy this step.
+    N-->>R: Guest ACL receipt
+    %%> Both network gates must pass before any guest unit file is changed.
+    opt Changed or pending units, or socket drift
+      R->>R: Record pending activation
+      %%> Before the first guest write, durably retain the union of changed and previously pending names, limited to this guest's admitted mail units. Keep the obligation on failure. This row is a worker state transition.
+      R->>B: Write changed unit files<br/>one order per changed file
+      %%> Install only changed unit files. A pending activation alone causes no repeated file write.
+      opt Pending unit activation
+        R->>B: Reload and try-restart<br/>pending services only
+        %%> Reload the guest manager for pending units, then try-restart only pending service names, whether newly changed or carried from a prior attempt. A stopped service stays stopped. The equivalent guest manager and try-restart contracts remain open.
+      end
+      opt Socket links missing
+        R->>B: Enable unlinked sockets<br/>enable --now
+        %%> Enable only sockets whose expected link is missing. Stock may batch unit names. The candidate must count actual typed unit orders independently of this row.
+      end
+      R->>B: Recheck socket readiness
+      %%> Observe the two sockets after reload and any missing-link activation. If any socket is still not ready, start only that socket and recheck. An already-ready socket issues no start.
+      N-->>R: Socket readiness
+      %%> Both sockets must be ready. Only then clear the activation obligation. When initial inspection found links and readiness intact and no activation is pending, the whole install sequence is skipped.
+    end
+    R->>B: Set exact mailer line<br/>blocked at spike pin
+    %%> Apply the exact stock guest .env byte rule after the mail path is ready. file.line.ensure_at targets the guest. Qualify the exact stock selector, duplicate handling and metadata semantics before use.
+    N-->>R: Mailer line receipt
+    %%> Preserve unchanged and changed outcomes and the public line summary. A skipped guest never reaches this edit.
+    opt Mailer line changed
+      R->>B: Refresh selected units<br/>blocked at spike pin
+      %%> Preserve required app-account preparation, best-effort Laravel config clear and per-unit try-restart. The plain restart primitive cannot stand in for try-restart.
+      N-->>R: Refresh receipts
+      %%> Collect one outcome per actual cache action or unit action.
+    end
+  end
+  R->>R: Project mail result
+  %%> Settle the durable Operation after the required receipts. Return mail status, ports and mailer outcome without secrets.
+  Note over R: Settle failure or timeout
+  %%> Honor the captured stock deadline and cancellation policy. Stop scheduling dependent work after failure or cancellation. Reconcile already dispatched work before releasing conflicting-write holds. Preserve the phase-specific result and cleanup obligations.
+  CLI->>GW: Read Operation
+  %%> Follow the same authorized polling path as stock.
+  GW-->>CLI: Succeeded<br/>mail path · line status
+  %%> Preserve the stock result and named skips.

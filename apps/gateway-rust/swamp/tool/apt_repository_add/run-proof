@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Run from a private stage containing two provisioned legs and a validated Swamp repository.
+set -euo pipefail
+umask 077
+cd -- "$(dirname -- "$0")"
+[[ $(id -un) == orbit && $PWD =~ ^/home/orbit/slice-a-stage[.][a-zA-Z0-9]{8}$ ]]
+[[ ${SWAMP_API_KEY_FILE:-} == /home/orbit/.config/swamp/api-key && -s $SWAMP_API_KEY_FILE ]]
+case ${1:-} in
+    cluster.router_set|tool.apt_repository_add|tool.apt_repository_remove|tool.release|tool.install|tool.remove|tool.update|tool.converge) case_id=$1 ;;
+    *) exit 2 ;;
+esac
+php_fixture=$2
+rust_fixture=$3
+[[ $php_fixture != "$rust_fixture" ]]
+for fixture in "$php_fixture" "$rust_fixture"; do
+    [[ $fixture =~ ^slice-a-[a-z0-9][a-z0-9-]{0,32}$ ]]
+done
+cleanup() {
+    local status=$?
+    trap - EXIT
+    for fixture in "$php_fixture" "$rust_fixture"; do
+        if [[ -d fixtures/$fixture ]]; then
+            [[ $(fixtures/"$fixture"/fixture cleanup) == '{"leftovers":0}' ]] || status=1
+        fi
+        [[ ! -e fixtures/$fixture && ! -L fixtures/$fixture ]] || status=1
+    done
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+name=$(printf '%s' "$case_id" | tr '._' '--')-paired
+scenario_input=()
+if [[ $case_id == tool.release ]]; then
+    scenario_input=(--input "scenario=${4:-standard}")
+fi
+if ! swamp workflow run "$name" --repo-dir repo --input "proof_root=$PWD" \
+    "${scenario_input[@]}" --input "php_fixture=$php_fixture" --input "rust_fixture=$rust_fixture" --timeout 22m --json >run.json 2>run.log; then
+    printf 'Swamp did not complete the paired workflow for %s\n' "$case_id" >&2
+    python3 - "$case_id" >&2 <<'PYTHON'
+import json
+import sys
+import uuid
+from pathlib import Path
+
+try:
+    run = json.loads(Path("run.json").read_text())
+    run_id = str(uuid.UUID(run.get("runId") or run["id"]))
+except (OSError, KeyError, TypeError, ValueError):
+    sys.exit(0)
+print(json.dumps({"case": sys.argv[1], "run_id": run_id, "paired": False,
+                  "job": "pair", "assert_step": "parity"}))
+PYTHON
+    exit 1
+fi
+# Check the workflow's always-run cleanup before the EXIT trap can retry it.
+test ! -e "fixtures/$php_fixture"
+test ! -e "fixtures/$rust_fixture"
+swamp data get "$name-exchange" result --repo-dir repo --json >exchange.json 2>exchange.log
+python3 - "$case_id" <<'PY'
+import json
+import sys
+import uuid
+from pathlib import Path
+
+
+def outputs(obj):
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if key == "stdout" and isinstance(value, str):
+                yield value
+            else:
+                yield from outputs(value)
+    elif isinstance(obj, list):
+        for value in obj:
+            yield from outputs(value)
+
+
+case = sys.argv[1]
+run = json.loads(Path("run.json").read_text())
+run_id = uuid.UUID(run.get("runId") or run["id"])
+exchange, = outputs(json.loads(Path("exchange.json").read_text()))
+data = json.loads(exchange)
+assert data["case"] == case and data["paired"] is True
+observed = {}
+oversized = data["php"].get("scenario") == "oversized-plan"
+assert not oversized or case == "tool.remove"
+scenario = data["php"].get("scenario")
+interruption = scenario in ("before-publication", "after-publication")
+assert not interruption or case == "tool.release"
+terminal = "failed" if oversized or interruption else "succeeded"
+for owner in ("php", "rust"):
+    row = data[owner]
+    assert row["owner"] == owner and row["case"] == case and row["http"] == 202
+    assert row["terminal"] == terminal and row["replay"] is True and row["effects_verified"] is True
+    assert type(row["elapsed_seconds"]) in (int, float) and 0 <= row["elapsed_seconds"] < 1000
+    wire = row["wire"]
+    assert set(wire) == {"signed_reads", "signed_orders", "durable_receipts"}
+    assert all(type(count) is int and 0 <= count <= 24 for count in wire.values())
+    observed[owner] = {field: row[field] for field in ("http", "terminal", "replay", "effects_verified", "elapsed_seconds", "wire")}
+    if interruption:
+        assert row["scenario"] == scenario and row["hold_verified"] is True
+        assert row["tree_retained"] == (scenario == "after-publication") and row["archive_leftovers"] == 0
+        assert row["terminal_hold"] is False and row["public_error"] == "tool.release_failed"
+        assert row["tool_status"] == "failed" and row["manager_status"] in ("provisioning", "active")
+        observed[owner].update({field: row[field] for field in (
+            "hold_verified", "tree_retained", "archive_leftovers", "terminal_hold", "public_error",
+            "tool_status", "manager_status",
+        )})
+    if case == "cluster.router_set":
+        assert row["package_versions_before"] == dict.fromkeys(("caddy", "openssl"), "99.0+orbitproof1")
+        assert row["package_versions_after"] == dict.fromkeys(("caddy", "openssl"), "99.0+orbitproof2")
+        assert row["apt_indexes"] == ["apt", "apt-extra"]
+        for field in ("package_versions_before", "package_versions_after", "apt_indexes"):
+            observed[owner][field] = row[field]
+    if oversized:
+        assert row["public_error"] == "tool.removal_plan_unsafe"
+        observed[owner]["public_error"] = row["public_error"]
+        if owner == "rust":
+            assert row["executor_error"] == "apt.plan_too_large"
+            observed[owner]["executor_error"] = row["executor_error"]
+print(json.dumps({
+    "case": case, **({"scenario": scenario} if scenario else {}), "run_id": str(run_id), "job": "pair", "assert_step": "parity",
+    "cleanup_assert_step": "retired", "fixture_leftovers": 0, "observed": observed,
+    "expected": {"http": 202, "terminal": terminal, "replay": True, "effects_verified": True,
+                 **({"hold_verified": True, "tree_retained": scenario == "after-publication",
+                     "archive_leftovers": 0, "terminal_hold": False, "public_error": "tool.release_failed",
+                     "tool_status": "failed"} if interruption else {})},
+}, indent=2))
+PY

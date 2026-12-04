@@ -1,0 +1,160 @@
+{
+  "candidate_sha256": "46e1e6d0f996920c171a52d983e8346936ee77d48ce7b3d621d2e9b8765b168c",
+  "case_id": "analytics-disable-paired",
+  "completed_at": "2026-12-04T00:54:44.947Z",
+  "expected": {
+    "admission": 202,
+    "enabled": false,
+    "native_run_absent": true,
+    "notices": [
+      [
+        "orbit",
+        "queued"
+      ],
+      [
+        "operation.1",
+        "succeeded"
+      ],
+      [
+        "orbit",
+        "succeeded"
+      ]
+    ],
+    "operations": 1,
+    "pending_notices": 0,
+    "read": 200,
+    "replay": 202,
+    "result": {
+      "detached": true,
+      "domain": "previous.example.test",
+      "enabled": false,
+      "ready": true,
+      "timezone": "Europe/Amsterdam"
+    },
+    "retained_routes": 1,
+    "retained_settings": 2,
+    "retained_targets": 1,
+    "same_operation": true,
+    "site_detached": true,
+    "status": "succeeded",
+    "tracking_hosts": [],
+    "version": 1
+  },
+  "jobs": [
+    {
+      "duration": 13972,
+      "name": "paired",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare-gateways",
+          "status": "succeeded"
+        },
+        {
+          "name": "parity",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "duration": 268,
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove-legs",
+          "status": "succeeded"
+        },
+        {
+          "name": "no-leg-state",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "leftovers": 0,
+  "observed": {
+    "php": {
+      "admission": 202,
+      "enabled": false,
+      "gateway_exercise_ms": 1234,
+      "native_run_absent": true,
+      "notices": [
+        [
+          "orbit",
+          "queued"
+        ],
+        [
+          "operation.1",
+          "succeeded"
+        ],
+        [
+          "orbit",
+          "succeeded"
+        ]
+      ],
+      "operations": 1,
+      "pending_notices": 0,
+      "read": 200,
+      "replay": 202,
+      "result": {
+        "detached": true,
+        "domain": "previous.example.test",
+        "enabled": false,
+        "ready": true,
+        "timezone": "Europe/Amsterdam"
+      },
+      "retained_routes": 1,
+      "retained_settings": 2,
+      "retained_targets": 1,
+      "same_operation": true,
+      "site_detached": true,
+      "status": "succeeded",
+      "tracking_hosts": [],
+      "version": 1
+    },
+    "rust": {
+      "admission": 202,
+      "enabled": false,
+      "gateway_exercise_ms": 883,
+      "native_run_absent": true,
+      "notices": [
+        [
+          "orbit",
+          "queued"
+        ],
+        [
+          "operation.1",
+          "succeeded"
+        ],
+        [
+          "orbit",
+          "succeeded"
+        ]
+      ],
+      "operations": 1,
+      "pending_notices": 0,
+      "read": 200,
+      "replay": 202,
+      "result": {
+        "detached": true,
+        "domain": "previous.example.test",
+        "enabled": false,
+        "ready": true,
+        "timezone": "Europe/Amsterdam"
+      },
+      "retained_routes": 1,
+      "retained_settings": 2,
+      "retained_targets": 1,
+      "same_operation": true,
+      "site_detached": true,
+      "status": "succeeded",
+      "tracking_hosts": [],
+      "version": 1
+    }
+  },
+  "outer_fixture_removed": true,
+  "php_vs_rust_parity": true,
+  "run_id": "3e365129-07b7-4eda-b501-4d13136f87e3",
+  "verdict": "passed"
+}

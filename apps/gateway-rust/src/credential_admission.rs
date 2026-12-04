@@ -1,0 +1,579 @@
+//! One closed request envelope for admission on the key-holding worker.
+//! The private worker listener checks the Unix peer UID before this route is reached.
+pub(crate) mod conn;
+pub(crate) mod project_merge;
+
+use std::time::Duration;
+
+use laravel::axum::{
+    Json,
+    extract::rejection::JsonRejection,
+    http::{HeaderMap, StatusCode},
+    response::Response,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::activity_http::{self, Answer};
+use crate::families::conn_tasks::conn::public::relay::Deadline;
+use crate::families::core_ops::vault_public;
+use crate::families::core_ops::{analytics_http, analytics_update, metrics_credential_admission};
+use crate::families::database::{
+    public_create, public_destroy, public_server_create, public_sql, public_update, server_close,
+    server_create, user_create,
+};
+use crate::route_publication::{
+    contributions::{Contributions, MAX_BYTES},
+    dns,
+};
+
+pub(crate) const PATH: &str = "/engine/credential-admission";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Request {
+    pub(crate) request_id: String,
+    pub(crate) caller: i64,
+    pub(crate) replay: Option<Replay>,
+    pub(crate) operation: Operation,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Replay {
+    pub(crate) key: String,
+    pub(crate) fingerprint: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Operation {
+    AnalyticsUpdate {
+        version: String,
+    },
+    MetricsCredentialReset {},
+    CaddyContributions {
+        node: i64,
+    },
+    NodeWorkWaits {
+        nodes: Vec<i64>,
+    },
+    DnsContributions {},
+    WebsocketAppCreate {
+        name: String,
+    },
+    WebsocketAppRotate {
+        name: String,
+    },
+    DatabaseSql {
+        slug: String,
+        connection: i64,
+        input: public_sql::Sql,
+    },
+    Conn {
+        input: conn::Request,
+    },
+    ConnAliasCreate {
+        deadline: Deadline,
+        project_id: i64,
+        body: Vec<u8>,
+    },
+    ConnAliasDestroy {
+        deadline: Deadline,
+        instance_id: i64,
+        acknowledge_unsaved: bool,
+    },
+    ConnEnvironmentRenew {
+        deadline: Deadline,
+        environment_id: String,
+    },
+    ProjectMergeEvidence {
+        project: i64,
+        number: i64,
+        head: String,
+    },
+    DatabaseUserCreate {
+        slug: String,
+        connection: i64,
+        input: user_create::Input,
+    },
+    #[serde(rename = "database_server_close")]
+    ServerClose {
+        slug: String,
+        server: i64,
+    },
+    #[serde(rename = "database_server_destroy")]
+    ServerDestroy {
+        slug: String,
+        server: i64,
+    },
+    DatabaseServerCreate {
+        input: server_create::Input,
+    },
+    DatabaseCreate {
+        fields: serde_json::Map<String, Value>,
+    },
+    DatabaseDestroy {
+        slug: String,
+    },
+    DatabaseUpdate {
+        slug: String,
+        connection: i64,
+        fields: serde_json::Map<String, serde_json::Value>,
+    },
+    Vault {
+        input: vault_public::Admission,
+    },
+}
+
+async fn request_worker(request: &Request) -> Option<reqwest::Response> {
+    let socket = std::env::var_os("ORBIT_RUST_ENGINE_SOCKET").filter(|p| !p.is_empty())?;
+    let client = reqwest::Client::builder()
+        .unix_socket(std::path::PathBuf::from(socket))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(match &request.operation {
+            Operation::ProjectMergeEvidence { .. } => Duration::from_secs(120),
+            Operation::ConnAliasCreate { deadline, .. }
+            | Operation::ConnAliasDestroy { deadline, .. }
+            | Operation::ConnEnvironmentRenew { deadline, .. } => deadline.remaining(),
+            _ => Duration::from_secs(8),
+        })
+        .build()
+        .ok()?;
+    client
+        .post(format!("http://127.0.0.1{PATH}"))
+        .json(request)
+        .send()
+        .await
+        .ok()
+}
+
+#[allow(
+    dead_code,
+    reason = "Shared worker client for Caddy admission families"
+)]
+pub(crate) async fn caddy_contributions(
+    request_id: &str,
+    caller: i64,
+    node: i64,
+) -> laravel::Result<Contributions> {
+    let request = Request {
+        request_id: request_id.to_owned(),
+        caller,
+        replay: None,
+        operation: Operation::CaddyContributions { node },
+    };
+    let bytes = contribution_bytes(&request, contributions_unavailable).await?;
+    Contributions::from_provider(node, &bytes).map_err(|_| contributions_unavailable())
+}
+
+#[allow(dead_code, reason = "Shared worker client for DNS admission families")]
+pub(crate) async fn dns_contributions(
+    request_id: &str,
+    caller: i64,
+) -> laravel::Result<Vec<dns::Hostname>> {
+    let request = Request {
+        request_id: request_id.to_owned(),
+        caller,
+        replay: None,
+        operation: Operation::DnsContributions {},
+    };
+    let bytes = contribution_bytes(&request, || {
+        laravel::abort_with(503, "private_dns.contributions_unavailable")
+    })
+    .await?;
+    dns::decode_contributions(&bytes)
+}
+
+async fn contribution_bytes(
+    request: &Request,
+    unavailable: impl Fn() -> laravel::Error + Copy,
+) -> laravel::Result<Vec<u8>> {
+    let mut response = request_worker(request)
+        .await
+        .filter(|reply| reply.status() == StatusCode::OK)
+        .ok_or_else(unavailable)?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
+        if chunk.len() > MAX_BYTES - bytes.len() {
+            return Err(unavailable());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+fn contributions_unavailable() -> laravel::Error {
+    laravel::abort_with(503, "caddy.contributions_unavailable")
+}
+
+pub(crate) async fn send(request: &Request) -> Option<Answer> {
+    let Some(response) = request_worker(request).await else {
+        eprintln!("Credential admission worker did not answer");
+        return None;
+    };
+    let status = response.status();
+    match response.json().await {
+        Ok(body) => Some((status, body, None)),
+        Err(_) => {
+            eprintln!("Credential admission worker returned an invalid envelope (HTTP {status})");
+            None
+        }
+    }
+}
+
+pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Response {
+    let Ok(Json(request)) = request else {
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let (status, body, _) = invalid();
+        return activity_http::respond(status, &request_id, body);
+    };
+    let valid = uuid::Uuid::parse_str(&request.request_id).is_ok()
+        && request.caller > 0
+        && request.replay.as_ref().is_none_or(|value| {
+            (1..=128).contains(&value.key.len())
+                && value
+                    .key
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
+                && value.fingerprint.len() == 64
+                && value.fingerprint.bytes().all(|c| c.is_ascii_hexdigit())
+        });
+    let conn = matches!(&request.operation, Operation::Conn { .. });
+    let result = if valid {
+        match request.operation {
+            Operation::AnalyticsUpdate { version } if analytics_http::valid_version(&version) => {
+                analytics_update::admit(&version, &request.request_id, request.replay).await
+            }
+            Operation::AnalyticsUpdate { .. } => Ok(invalid()),
+            Operation::MetricsCredentialReset {} => {
+                metrics_credential_admission::commit(&request.request_id, request.replay).await
+            }
+            Operation::CaddyContributions { node } => {
+                if node <= 0 || request.replay.is_some() {
+                    Ok(invalid())
+                } else {
+                    Contributions::read(node)
+                        .await
+                        .and_then(|sites| serde_json::to_value(sites).map_err(Into::into))
+                        .map(|body| (StatusCode::OK, body, None))
+                }
+            }
+            Operation::NodeWorkWaits { nodes } => {
+                if nodes.is_empty()
+                    || nodes.iter().any(|&node| node < 1)
+                    || request.replay.is_some()
+                {
+                    Ok(invalid())
+                } else {
+                    crate::node_work_admission::read_php_waits(&nodes)
+                        .await
+                        .map(|body| (StatusCode::OK, body, None))
+                }
+            }
+            Operation::DnsContributions {} if request.replay.is_none() => dns::read_contributions()
+                .await
+                .and_then(|records| serde_json::to_value(records).map_err(Into::into))
+                .map(|body| (StatusCode::OK, body, None)),
+            Operation::DnsContributions {} => Ok(invalid()),
+            Operation::WebsocketAppCreate { name } => Ok(
+                crate::families::core_ops::websocket_admission::commit_create(
+                    &name,
+                    request.caller,
+                    request.replay,
+                )
+                .await,
+            ),
+            Operation::WebsocketAppRotate { name } => Ok(
+                crate::families::core_ops::websocket_admission::commit_rotate(
+                    &name,
+                    request.caller,
+                    request.replay,
+                )
+                .await,
+            ),
+            Operation::DatabaseSql {
+                slug,
+                connection,
+                input,
+            } => {
+                public_sql::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    slug,
+                    connection,
+                    input,
+                )
+                .await
+            }
+            Operation::Conn { input } => conn::apply(request.caller, request.replay, input).await,
+            Operation::ConnAliasCreate {
+                project_id,
+                body,
+                deadline,
+            } => {
+                crate::families::conn_tasks::conn::public::create_alias::commit(
+                    deadline,
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    project_id,
+                    body,
+                )
+                .await
+            }
+            Operation::ConnAliasDestroy {
+                deadline,
+                instance_id,
+                acknowledge_unsaved,
+            } => {
+                crate::families::conn_tasks::conn::public::destroy_alias::commit(
+                    deadline,
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    instance_id,
+                    acknowledge_unsaved,
+                )
+                .await
+            }
+            Operation::ConnEnvironmentRenew {
+                environment_id,
+                deadline,
+            } => {
+                crate::families::conn_tasks::conn::public::renew::commit(
+                    deadline,
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    &environment_id,
+                )
+                .await
+            }
+            Operation::ProjectMergeEvidence {
+                project,
+                number,
+                head,
+            } => project_merge::evidence(request.caller, project, number, head).await,
+            Operation::DatabaseUserCreate {
+                slug,
+                connection,
+                input,
+            } => {
+                user_create::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    connection,
+                    slug,
+                    input,
+                )
+                .await
+            }
+            Operation::ServerClose { slug, server } => {
+                server_close::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    server,
+                    slug,
+                )
+                .await
+            }
+            Operation::DatabaseServerCreate { input } => {
+                public_server_create::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    &input,
+                )
+                .await
+            }
+            Operation::DatabaseCreate { fields } => {
+                public_create::commit(&request.request_id, request.caller, request.replay, fields)
+                    .await
+            }
+            Operation::DatabaseDestroy { slug } => {
+                public_destroy::commit(&request.request_id, request.caller, request.replay, &slug)
+                    .await
+            }
+            Operation::DatabaseUpdate {
+                slug,
+                connection,
+                fields,
+            } => {
+                public_update::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    slug,
+                    connection,
+                    fields,
+                )
+                .await
+            }
+            Operation::Vault { input } => {
+                vault_public::commit(&request.request_id, request.caller, request.replay, input)
+                    .await
+            }
+            Operation::ServerDestroy { slug, server } => {
+                server_close::destroy(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    server,
+                    slug,
+                )
+                .await
+            }
+        }
+        .unwrap_or_else(|err| {
+            crate::public_http::report_failure(
+                &request.request_id,
+                "credential_admission",
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("operation.admission_unavailable"),
+                Some(&err),
+            );
+            unavailable()
+        })
+    } else {
+        invalid()
+    };
+    let mut response = activity_http::respond(result.0, &request.request_id, result.1);
+    if conn {
+        response.headers_mut().insert(
+            laravel::axum::http::header::CACHE_CONTROL,
+            laravel::axum::http::HeaderValue::from_static("no-store"),
+        );
+    }
+    response
+}
+
+fn invalid() -> Answer {
+    activity_http::error(
+        StatusCode::BAD_REQUEST,
+        "operation.admission_invalid",
+        "The worker admission request is invalid.",
+        json!({}),
+    )
+}
+
+fn unavailable() -> Answer {
+    activity_http::error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "operation.admission_unavailable",
+        "The Gateway could not reach the handler for this family.",
+        json!({}),
+    )
+}
+
+pub(crate) fn untargeted_replay(
+    headers: &HeaderMap,
+    body: &[u8],
+    secrets: &[&str],
+) -> Result<Option<Replay>, Answer> {
+    let mut keys = headers.get_all("idempotency-key").iter();
+    let Some(key) = keys.next() else {
+        return Ok(None);
+    };
+    let Some(key) = key.to_str().ok().filter(|key| {
+        keys.next().is_none()
+            && (1..=128).contains(&key.len())
+            && key
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
+    }) else {
+        return Err(activity_http::error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+            "The request data is invalid.",
+            json!({"Idempotency-Key":["The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -."]}),
+        ));
+    };
+    use sha2::{Digest, Sha256};
+    let body = match crate::public_http::unique_json(body) {
+        Some(mut value) => {
+            if let Some(fields) = value.as_object_mut() {
+                for secret in secrets {
+                    fields.remove(*secret);
+                }
+            }
+            crate::php_json::encode(&canonical(value))
+        }
+        None => format!("invalid-json:{}", hex::encode(Sha256::digest(body))),
+    };
+    // Laravel fingerprints the route parameter array before the canonical input.
+    let fingerprint = hex::encode(Sha256::digest(format!(
+        "{{\"target\":[],\"input\":{}}}",
+        crate::php_json::encode(&json!(body))
+    )));
+    Ok(Some(Replay {
+        key: key.to_owned(),
+        fingerprint,
+    }))
+}
+
+fn canonical(value: Value) -> Value {
+    match value {
+        Value::Array(values) => Value::Array(values.into_iter().map(canonical).collect()),
+        Value::Object(fields) => Value::Object(
+            fields
+                .into_iter()
+                .map(|(key, value)| (key, canonical(value)))
+                .collect::<std::collections::BTreeMap<_, _>>()
+                .into_iter()
+                .collect(),
+        ),
+        value => value,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn caddy_rpc_rejects_bad_nodes_and_operation_replay() {
+        for (node, replay) in [
+            (0, None),
+            (
+                7,
+                Some(Replay {
+                    key: "key".into(),
+                    fingerprint: "a".repeat(64),
+                }),
+            ),
+        ] {
+            let request = Request {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                caller: 1,
+                replay,
+                operation: Operation::CaddyContributions { node },
+            };
+            let encoded = serde_json::to_value(&request).unwrap();
+            assert_eq!(
+                encoded["operation"],
+                json!({"kind":"caddy_contributions","node":node})
+            );
+            assert_eq!(
+                admit(Ok(Json(request))).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+    }
+
+    #[test]
+    fn caddy_reply_requires_the_requested_node_and_a_complete_typed_envelope() {
+        for reply in [
+            br#"{"node_id":8,"sites":[]}"#.as_slice(),
+            br#"{"node_id":7,"error":"provider failed"}"#,
+            br#"{"node_id":7,"sites":null}"#,
+        ] {
+            assert!(Contributions::from_provider(7, reply).is_err());
+        }
+        assert!(Contributions::from_provider(7, br#"{"node_id":7,"sites":[]}"#).is_ok());
+    }
+}

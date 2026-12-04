@@ -42,6 +42,8 @@ With `--domain`, Orbit renders the Caddyfile after setup, while it holds the Rou
 
 The CLI shows one progress display while it inspects the source. A record-only result prints `Instance registered: <name>` with ID, Selected branch and Request ID; a task shows the follow display and its final result. A failed step keeps the checkout and leaves the Instance `reserved` with the failed step and its error code; `operation:show` shows them. Completed work stays in place. Fix the cause and run the same command again: it repairs the Instance, and a different Project, name, root or domain for the same checkout is refused with `instance.registration_conflict`.
 
+When the registration task settles, Orbit publishes one `instance.updated` event with the resulting Instance. Retrying the same admission key returns the existing task. [Record events](/reference/events)
+
 ## How it works
 
 <div className="flow-at" data-chart="instance/register"></div>

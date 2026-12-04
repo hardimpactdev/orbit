@@ -16,13 +16,20 @@
   loop: "{{ exporter.service.downloads }}"
   loop_control: { label: "{{ item.path }}" }
   register: downloads
-- name: Read exporter services
-  ansible.builtin.service_facts:
-- name: Stop disabled exporters
-  ansible.builtin.systemd: { name: "{{ item.service }}", state: stopped, enabled: false }
+- name: Read disabled exporter units
+  ansible.builtin.command:
+    argv: [systemctl, show, --property=LoadState, --value, --, "{{ item.service }}"]
   loop: "{{ exporter.service.units | rejectattr('enabled') | list }}"
   loop_control: { label: "{{ item.service }}" }
-  when: item.service in ansible_facts.services
+  register: exporter_units
+  changed_when: false
+  check_mode: false
+  failed_when: exporter_units.rc != 0 and exporter_units.stdout != 'not-found'
+- name: Stop disabled exporters
+  ansible.builtin.systemd: { name: "{{ item.item.service }}", state: stopped, enabled: false }
+  loop: "{{ exporter_units.results }}"
+  loop_control: { label: "{{ item.item.service }}" }
+  when: item.stdout != 'not-found'
 - name: Make exporter folders
   ansible.builtin.file: { path: "{{ item }}", state: directory, owner: root, group: root, mode: "0755" }
   loop: [/etc/systemd/system/prometheus-node-exporter.service.d, /etc/orbit/service-metrics]
@@ -40,6 +47,9 @@
   ansible.builtin.file: { path: "{{ item.path }}", state: absent }
   loop: "{{ exporter.service.files | selectattr('ensure', 'equalto', 'absent') | list }}"
   loop_control: { label: "{{ item.path }}" }
+  notify: Reload systemd after retiring exporter files
+- name: Apply exporter unit removals before starting services
+  ansible.builtin.meta: flush_handlers
 - name: Start exporters, restarting them when their files changed
   ansible.builtin.systemd:
     name: "{{ item.service }}"

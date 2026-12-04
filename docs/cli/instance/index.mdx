@@ -113,6 +113,8 @@ A task of a Project whose default Instance is a container, or of a nested-fleet 
 
 Conn can also [create a thread clone on a selected branch](/reference/conn#threads-in-an-orbit-project). That optional API selection reserves a branch before creation and freezes its source commit. The CLI keeps its existing create rules.
 
+For a seeded development copy, follow the completion Operation returned by `instance:create` to wait for the Instance to become active. Its create can succeed once the checkout and Conn environment are ready.
+
 ## Related
 
 - [`project`](/cli/project) owns the repository and source defaults that an Instance inherits.

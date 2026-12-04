@@ -6,6 +6,8 @@ use App\Actions\Instances\InstantiateProjectRuntimeDefinitionsAction;
 use App\Actions\Instances\StartDevelopmentInstanceCreateAction;
 use App\Actions\Operations\StartOperationAction;
 use App\Data\Instances\CreateInstanceData;
+use App\Domain\Engine\Engine;
+use App\Domain\Engine\EngineRun;
 use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Instances\ContainerModelRoute;
 use App\Domain\Instances\ContainerProcesses;
@@ -36,11 +38,13 @@ use App\Domain\Operations\OperationVersions;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Swamp\StartSwampRun;
 use App\Jobs\Operations\DispatchExecutorWake;
+use App\Jobs\Operations\ReconcileSwampOperations;
 use App\Models\Activity;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use App\Models\ProcessDefinition;
 use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Database\Events\TransactionCommitting;
@@ -58,7 +62,10 @@ use Orbit\Extensions\Conn\Actions\PublishConnLaunchAction;
 use Orbit\Extensions\Conn\Domain\ConnLaunchChild;
 use Orbit\Extensions\Conn\Domain\ConnLaunchDispatchSource;
 use Orbit\Extensions\Conn\Domain\ConnLaunchInstances;
+use Orbit\Extensions\Conn\Domain\ConnLaunchNativeProjection;
 use Orbit\Extensions\Conn\Domain\ConnLaunchNativeWork;
+use Orbit\Extensions\Conn\Domain\ConnLaunchReceiptPlan;
+use Orbit\Extensions\Conn\Domain\ConnLaunchRustSettlement;
 use Orbit\Extensions\Conn\Domain\ConnLaunchSettlement;
 use Orbit\Extensions\Conn\Domain\ConnLaunchStage;
 use Orbit\Extensions\Conn\Domain\ConnLaunchState;
@@ -295,6 +302,88 @@ beforeEach(function (): void {
     $this->environment->forceFill(['instance_id' => $this->instance->id])->save();
     $this->key = (string) Str::uuid();
     $this->body = launchBody($this->phone, $this->profile);
+});
+
+it('wakes launch reconciliation from the durable engine start event', function (): void {
+    $launch = Operation::query()->create([
+        'kind' => OperationKinds::ConnLaunch, 'target_type' => 'conn_profile', 'target_id' => $this->profile->id,
+        'node_id' => $this->host->id, 'input' => [], 'state' => ['launch_phase' => 'preparing'],
+        'status' => OperationStatus::Queued, 'triggered_by' => 'node:'.$this->phone->id, 'request_id' => (string) Str::uuid(),
+    ]);
+    $engine = app(Engine::class);
+
+    $engine->onEvent('orbit.engine.deadline', ['operation' => $launch->id]);
+    Queue::assertNotPushed(ReconcileSwampOperations::class);
+
+    $engine->onEvent('orbit.engine.start', ['operation' => $launch->id]);
+    Queue::assertPushed(ReconcileSwampOperations::class, 1);
+    expect($launch->refresh()->status)->toBe(OperationStatus::Queued);
+});
+
+it('projects Conn launch receipt failures and retires the sealed step output', function (string $kind, string $fate, string $code): void {
+    $inspect = $kind === OperationKinds::ConnLaunchInspect;
+    $operation = Operation::query()->create(['kind' => $kind, 'target_type' => 'instance', 'target_id' => $this->instance->id,
+        'node_id' => $this->host->id, 'input' => ['intent' => ['action' => $inspect ? 'inspect-launch' : 'launch']],
+        'status' => OperationStatus::Running, 'sequence' => 1, 'attempts' => 0]);
+    $rejectedBinding = in_array($fate, ['wrong action', 'wrong node', 'wrong target'], true);
+    $operation->forceFill(['state' => ['swamp_run_id' => EngineRun::runIdOf($operation->id), 'engine' => [
+        'owner' => 'rust', 'started_ms' => (int) now()->subSecond()->getTimestampMs(), 'finished_ms' => (int) now()->getTimestampMs(),
+        'receipt_plan' => ['kind' => $kind], 'receipt_outcome' => ['status' => $rejectedBinding ? 'succeeded' : 'failed', 'timed_out' => $fate === 'timeout'],
+    ]]])->save();
+    $step = new OperationEngineStep(['operation_id' => $operation->id, 'name' => ConnLaunchReceiptPlan::Step,
+        'action' => $inspect || $fate === 'wrong action' ? ConnLaunchReceiptPlan::Inspect : ConnLaunchReceiptPlan::Send,
+        'node_id' => $fate === 'wrong node' ? $this->otherHost->id : $this->host->id,
+        'target' => (string) ($fate === 'wrong target' ? $this->otherHost->id : $this->host->id),
+        'after' => [], 'budget_ms' => 180000, 'resend_ms' => 10000]);
+    $step->forceFill(['status' => $rejectedBinding ? 'done' : 'failed', 'first_order_expires_ms' => (int) now()->getTimestampMs(),
+        'error_code' => $fate === 'changed' ? 'conn.launch_server_changed' : null,
+        'output' => json_encode(['accepted_at' => now()->toISOString(), 'sealed_catalog' => 'test-only'], JSON_THROW_ON_ERROR)])->save();
+
+    app(ConnLaunchNativeProjection::class)->applyReceipt($operation);
+
+    expect($operation->refresh()->status)->toBe(OperationStatus::Failed)
+        ->and($operation->error_code)->toBe($code)
+        ->and($step->refresh()->output)->toBeNull();
+})->with([
+    [OperationKinds::ConnLaunchInspect, 'workspace', 'conn.launch_workspace_failed'],
+    [OperationKinds::ConnLaunchInspect, 'changed', 'conn.launch_server_changed'],
+    [OperationKinds::ConnLaunchDispatch, 'timeout', 'operation.timed_out'],
+    [OperationKinds::ConnLaunchDispatch, 'unconfirmed', 'conn.launch_first_message_unconfirmed'],
+    [OperationKinds::ConnLaunchDispatch, 'wrong action', 'conn.launch_first_message_unconfirmed'],
+    [OperationKinds::ConnLaunchDispatch, 'wrong node', 'conn.launch_first_message_unconfirmed'],
+    [OperationKinds::ConnLaunchDispatch, 'wrong target', 'conn.launch_first_message_unconfirmed'],
+]);
+
+it('seals only a bounded Conn launch send and uses a digest for the exact recovery read', function (): void {
+    $id = callLaunchApi($this->phone, 'POST', 'conn/launches', $this->body, $this->key)->assertAccepted()->json('data.id');
+    $child = launchFixtureDispatch($id);
+    $parent = Operation::query()->findOrFail($id);
+    $keypair = sodium_crypto_box_keypair();
+    config(['conn_launch.recipients.'.$parent->node_id => base64_encode(sodium_crypto_box_publickey($keypair))]);
+    $plan = app(ConnLaunchReceiptPlan::class);
+    $intent = ConnLaunchIntent::query()->findOrFail($id);
+    $frozen = json_decode($intent->dispatch, true, flags: JSON_THROW_ON_ERROR);
+    $text = $frozen['request']['initialMessage']['text'];
+    $target = ['server' => ['environment_id' => 'fixture-environment']];
+
+    foreach ([false, true] as $recover) {
+        $step = $plan->dispatch($parent, $child->id, $target, $recover);
+        $action = $recover ? ConnLaunchReceiptPlan::Read : ConnLaunchReceiptPlan::Send;
+        expect($step['action'])->toBe($action);
+        $decoded = json_decode(sodium_crypto_box_seal_open(base64_decode($step['input']['sealed']), $keypair), true, flags: JSON_THROW_ON_ERROR);
+        expect($decoded['binding'])->toBe(['action' => $action, 'operation' => $child->id.':handoff',
+            'target' => (string) $parent->node_id, 'incarnation' => $frozen['incarnation']]);
+        if ($recover) {
+            expect($decoded['secret'])->toHaveCount(4)->and($decoded['secret']['message_sha256'])->toBe(hash('sha256', $text));
+        } else {
+            expect($decoded['secret']['initialMessage']['text'])->toBe($text);
+        }
+    }
+
+    $frozen['request']['initialMessage']['text'] = str_repeat('x', 3000);
+    $intent->update(['dispatch' => json_encode($frozen, JSON_THROW_ON_ERROR)]);
+    expect($plan->dispatch($parent, $child->id, $target, false))->toBeNull()
+        ->and($plan->dispatch($parent, $child->id, $target, true)['action'])->toBe(ConnLaunchReceiptPlan::Read);
 });
 
 it('completes a clone launch whose create an automatic role converge was admitted beside at its wait limit', function (bool $convergeEnded): void {
@@ -707,6 +796,58 @@ describe('Conn launch scope', function (): void {
 });
 
 describe('launch control and progress', function (): void {
+    it('sends only exact child settlement facts to the admission-bound Rust worker', function (): void {
+        $endpoint = 'http://127.0.0.1/api/v1/private/conn/launch-settlement';
+        Http::fake([$endpoint => Http::response(['next' => 'publish'])]);
+        $launch = new Operation;
+        $launch->forceFill(['id' => 81, 'state' => ['launch_dispatch_operation_id' => 82,
+            'launch_dispatch_copy_removed' => 82, 'launch_settlement_socket' => '/tmp/pinned-conn.sock']]);
+        $dispatch = new Operation;
+        $dispatch->forceFill(['id' => 82, 'status' => OperationStatus::Succeeded,
+            'state' => ['swamp_run_id' => 'engine-82', 'conn_launch_owner' => 81],
+            'result' => ['accepted_at' => '2026-12-02T21:15:58.000Z']]);
+
+        config(['orbit.rust_conn_operations_socket' => '/tmp/replacement-conn.sock']);
+        expect(ConnLaunchRustSettlement::socketOf($launch))->toBe('/tmp/pinned-conn.sock')
+            ->and(app(ConnLaunchRustSettlement::class)->next($launch, $dispatch, settled: true))->toBe('publish');
+
+        Http::assertSent(static fn ($request): bool => $request->url() === $endpoint && $request->data() === [
+            'expected' => ['parent' => 81, 'child' => 82, 'run' => 'engine-82'],
+            'observed' => ['attempt' => ['parent' => 81, 'child' => 82, 'run' => 'engine-82'], 'accepted_at' => '2026-12-02T21:15:58.000Z'],
+            'child_settled' => true,
+            'copy_retired' => true,
+        ]);
+    });
+
+    it('retires only the copy belonging to the durable dispatch owner before it publishes', function (bool $rust): void {
+        $id = callLaunchApi($this->phone, 'POST', 'conn/launches', $this->body, $this->key)->assertAccepted()->json('data.id');
+        $dispatch = launchFixtureDispatch($id);
+        $launch = Operation::query()->findOrFail($id);
+        $launch->update(['state' => [...$launch->state, 'launch_settlement_socket' => '/tmp/pinned-conn.sock',
+            ...($rust ? [] : ['launch_dispatch_copy_removed' => $dispatch->id])]]);
+        $dispatch->update(['status' => OperationStatus::Succeeded, 'result' => ['accepted_at' => now()->toISOString()],
+            'finished_at' => now(), 'error_code' => null, 'lock_key' => null,
+            'state' => [...$dispatch->state, ...($rust ? ['swamp_run_id' => 'engine-'.$dispatch->id,
+                'engine' => ['owner' => 'rust', 'receipt_plan' => ['kind' => $dispatch->kind, 'steps' => null]]] : [])]]);
+
+        Http::preventStrayRequests();
+        if ($rust) {
+            Http::fake(['http://127.0.0.1/api/v1/private/conn/launch-settlement' => static fn ($request) => Http::response([
+                'next' => $request->data()['copy_retired'] ? 'publish' : 'retire_copy',
+            ])]);
+        }
+        $settlement = app(ConnLaunchSettlement::class);
+        $settlement->advance($launch);
+        if ($rust) {
+            expect($launch->refresh()->state['launch_dispatch_copy_removed'])->toBe($dispatch->id);
+            Http::assertSentCount(2);
+            expect(Http::recorded()->map(static fn (array $exchange): bool => $exchange[0]->data()['copy_retired'])->all())->toBe([false, true]);
+        } else {
+            Http::assertNothingSent();
+        }
+        expect($launch->refresh()->status)->toBe(OperationStatus::Succeeded)
+            ->and(ConnLaunchIntent::query()->whereKey($id)->exists())->toBeFalse();
+    })->with(['stock child selected before commit' => false, 'Rust child' => true]);
     it('rechecks current target and profile access for both controls', function (): void {
         $id = callLaunchApi($this->phone, 'POST', 'conn/launches', $this->body, $this->key)->assertAccepted()->json('data.id');
         $this->desktop->accessibleNodes()->detach($this->host->id);

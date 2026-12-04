@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "family": "vault",
+  "status": "approved",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-03T03:16:33Z",
+  "commit": "ffa5e28948cd6f0b13f83c549e49ad657513bd98",
+  "blocking_findings": [],
+  "notes": [
+    "vault-unsettleable-issued-effect is closed. A definitive negative readback now writes a durable not_applied phase: no new marker after an issued create, an unchanged revision after an issued edit or delete, or the setup probe still present after delete. The worker treats not_applied as settled. The PHP receipt projection accepts it only for failed or cancelled runs, so the Gateway fence and snapshot are released. A cancel or deadline code takes precedence over vault.setup_failed and vault.sync_failed. A readback that itself fails still stays pending, because the outcome is genuinely unknown.",
+    "vault-sync-adoption-and-recreate-parity is closed. A trashed recorded cipher is permanently deleted and then recreated. A missing recorded cipher is recreated, and same-source copies present before the write are excluded from create detection. With no ledger, a live in-scope marker is adopted and force-edited. This matches the stock planSync tests.",
+    "Vault product code is unchanged from remediation commit 35b3b6870f through the reviewed commit. The branch also added an AI Router TCP primitive and its executor registration before the proof pin. The range 33c517d68e..ffa5e28948 changes only evidence and the ledger.",
+    "Paired Swamp run de1439d8-1764-4880-824e-08dbadc4e405 tested setup and sync, with stock Gateway at e39758c985 and the candidate at 33c517d68e. Both owners passed create, edit, trashed-cipher replacement, kept-marker adoption and delete. In the Rust leg, each injected CLI create refusal settled as not_applied, left the inventory unchanged and released the fence. Cleanup reported zero leftovers.",
+    "Teardown run 64d86795-8074-4077-871b-88e8e766fa62 used the same candidate commit and binary hash and matched stock on admission, replay, key conflict, terminal receipt and notices. Zero leftovers.",
+    "The candidate sha256 c40bf7c67caa1b97840967b316e5109116bb80709abfc555a52278b44cea37b5 matches the worker binary on disk, built 2026-12-03T02:50:30Z. A re-review check found no Vault fixture folders or processes left on nested-gateway.",
+    "Tests: cargo test --locked vault passed 10 of 10. VaultRustSetupCustodyTest passed 3 of 3 (succeeded, failed and cancelled).",
+    "Follow-up, not blocking: with no ledger row, Rust refuses vault.effect_ambiguous for several live markers, vault.item_shared for a marker in another collection, and refuses a non-secure-note marker. Stock adopts the first match in each case. The refusal changes nothing and the scope is one Database item, so it does not block, but it is a parity difference worth recording.",
+    "Follow-up, not blocking: an issued edit or delete whose revision changes for another reason stays pending. This is a rare interleaving, and the Rust unit tests cover the helpers while the Swamp proof covers the end-to-end not_applied path."
+  ]
+}

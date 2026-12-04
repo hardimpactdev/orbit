@@ -1,0 +1,24 @@
+{
+  "case_id": "tasks-sync-wave-6b-contract-pair",
+  "fixture_receipts": true,
+  "fixtures_removed": true,
+  "live_executor_receipts": 0,
+  "run": {
+    "completedAt": "2026-12-02T18:12:43.379Z",
+    "id": "a8451d17-987f-4ccb-acbc-8f343c9d7fa8",
+    "jobs": {
+      "contract": {
+        "both-contracts-pass": "succeeded",
+        "php": "succeeded",
+        "rust": "succeeded"
+      }
+    },
+    "startedAt": "2026-12-02T18:12:16.537Z",
+    "status": "succeeded"
+  },
+  "rust_tests": 5,
+  "stock_assertions": 303,
+  "stock_source": "583e98713036fd58d8d999f0d699a3a32fc8e690",
+  "stock_tests": 90,
+  "test_executable_sha256": "17a876f171d00fdc1645378c06ca993c1edfda7edd346a5b0c8115973b12d395"
+}

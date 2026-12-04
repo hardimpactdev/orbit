@@ -8,7 +8,9 @@ use App\Actions\Tasks\ArchiveAgentTranscriptsAction;
 use App\Domain\Instances\InstanceThreadContributions;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Operations\DirectOperationStartRefusal;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\AgentThread;
 use App\Models\Instance;
 use App\Models\Operation;
@@ -22,7 +24,7 @@ use Illuminate\Support\Facades\DB;
  * provider instance, the model and the effort the thread started with, the agent thread's id and the agent's last reply; the transcript
  * stays out of it. The thread's token use is the sum over its provider turns that the result reports; unknown use stays null.
  */
-final readonly class TaskTurnProjection implements DirectOperationProjection, DirectOperationStartRefusal
+final readonly class TaskTurnProjection implements DirectOperationProjection, DirectOperationReceiptProjection, DirectOperationStartRefusal
 {
     /** The most characters of the agent's reply that a turn's result holds. */
     public const int ReplyLimit = 16384;
@@ -49,6 +51,17 @@ final readonly class TaskTurnProjection implements DirectOperationProjection, Di
         'tasks.turn_failed' => 'T3 did not report the run as done or asking for input.',
         'tasks.copy_turn_failed' => 'T3 did not report the turn\'s end.',
     ];
+
+    public function applyReceipt(Operation $operation): void
+    {
+        DB::transaction(function () use ($operation): void {
+            $current = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            if (! $current->status->terminal() && RustReceiptPlan::owns($current)
+                && is_array(data_get($current->state, 'engine.receipt_outcome'))) {
+                $this->apply($current, app(RustTaskTurn::class)->outcome($current));
+            }
+        });
+    }
 
     public function input(Operation $operation): array
     {

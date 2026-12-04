@@ -14,14 +14,15 @@ shard_workers = 2
 unit_ceiling_seconds = 180
 slice_seconds = 60
 slice_startup_seconds = 6
-pr_shards = 20
-# Maximum planned fixture jobs across both classes, independent of available runner slots. The shorter shared lane of
-# [runner-pool] needs two more jobs than the former 18 and 8 for the largest plans of 17 November 2026. #4156's plan, the
-# whole fleet fixture beside the container fixture's mandatory cases, needs one more.
-runner_shards = 21
-# Extra spreading target, not a wave count. Retain jobs needed for admission up to runner_shards.
+pr_shards = 20 # Normal limit for ordinary shards.
+# Normal combined budget for the shared pool of 10 runner slots.
+runner_shards = 29
+# Required units can use more jobs in either class. The migration compared with an older
+# verified base needs up to 51 jobs. Keep the lane limits and deadlines on those jobs.
+max_runner_shards = 60
+# Extra spreading target. Retain any jobs needed for admission above this target.
 spread_shards = 16
-# Tool-dependent shards keep a separate per-class limit and also count against runner_shards.
+# Normal limit for tool-dependent shards, which also count against runner_shards.
 self_hosted_shards = 10
 # Concurrent units in one self-hosted shard. Its runner container shares the Node's memory with proof copies; four
 # Ansible units at once made the cgroup reclaim memory until the heaviest units ran past unit_ceiling_seconds.
@@ -331,6 +332,24 @@ inputs = [
 ]
 cost = 11
 ceiling = 240
+# The Linux release job builds both optimized binaries on a cold cache.
+job_ceilings = { agent-release = 1800 }
+
+[check.rust-gateway]
+inputs = [
+  "apps/gateway-rust/**",
+  "apps/gateway/app/Domain/DatabaseServers/database-import.sh",
+  "apps/agent/Cargo.toml",
+  "apps/agent/crates/executor-core/**",
+  "apps/agent/crates/orbit-nats/**",
+  ".github/workflows/rust-gateway*.yml",
+  ".github/actions/rust-gateway-cargo/**",
+  ".github/actions/nextest/**",
+  "bin/build-rust-gateway",
+]
+# Initial planning estimate. Hosted build and shard timings are recorded in CI.
+cost = 600
+ceiling = 1800
 
 [check.swamp]
 inputs = [
@@ -466,6 +485,10 @@ default = ["docs"]
 inputs = ["apps/e2e/**"]
 default = []
 
+[roots."apps/gateway-rust"]
+inputs = ["apps/gateway-rust/**"]
+default = ["rust-gateway"]
+
 [roots."apps/gateway"]
 inputs = ["apps/gateway/**"]
 default = ["gateway-static"]
@@ -518,6 +541,10 @@ default = ["docs"]
 [roots.".githooks"]
 inputs = [".githooks/**"]
 default = ["docs"]
+
+[roots."spikes"]
+inputs = ["spikes/**"]
+default = []
 
 [roots."swamp"]
 inputs = ["swamp/**"]

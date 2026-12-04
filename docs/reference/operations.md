@@ -2,6 +2,7 @@
 title: "Operations"
 description: "How the Gateway admits, tracks, cancels, and recovers long-running Operations across Swamp, the Gateway engine, the signed executor, and Gateway-local handlers."
 covers:
+  - apps/gateway-rust/src/families/core_ops/metrics_exporter.rs
   - apps/gateway/config/operation_versions.php
   - apps/gateway/app/{Domain/Operations/**,Actions/Operations/**,Data/Operations/**,Http/Requests/Operations/**,Console/Commands/CheckOperationCleanupCommand.php,Console/Commands/RepairOperationFenceCommand.php}
   - apps/gateway/app/{Http/Controllers/Api/OperationsController.php,Models/Operation*.php,Jobs/Operations/**}
@@ -21,6 +22,8 @@ Operations execute on one of four backends depending on kind and configuration:
 - **Gateway engine:** Event-driven state machine over NATS JetStream for kinds enabled in `ORBIT_ENGINE_KINDS` ([Gateway engine](/reference/gateway-engine)).
 - **Signed executor:** Direct WebSocket signed orders for container `instance.sleep` and `instance.wake` ([Executor](/reference/executor#signed-power-delivery)).
 - **Gateway-local:** Coordinators and diagnostics that the Gateway settles directly (`websocket.*`, `proof.run`, `executor.proof`, and record-only `instance.node_service_detach`).
+
+Analytics enable takes an exclusive [Route publication hold](/reference/routes#coordinate-publication) for all Nodes whose Caddyfiles it will render. Admission rolls back if any Node is busy. Terminal settlement releases the hold under the same rules as other Route publishers.
 
 When any Operation (including `instance.deploy`, `instance.start`, and Swamp recovery sleep/wake runs) ends `interrupted` with `executor.result_unknown` under a signed-order fence, the reconcile pass re-reads the Node's executor journal (least-recently-read first, up to 50 per pass). A recorded result or late receipt frees the lock once the Swamp run's native terminal is recorded. An absent record frees the lock only when the Gateway recorded signing time and expiry, its clock is 1 minute past expiry, and the journal proves coverage from 1 minute before signing. The Operation keeps `interrupted`, `executor.result_unknown`, and `finished_at`, recording what settled the fence under `executor_fence_settled`.
 
@@ -82,13 +85,23 @@ Every direct Operation tracks its execution budget from `started_at`. `Operation
 | Explicit kind constants | `proof.run` (`14,700` s + `7,200` s admission), `fleet.reboot` (`10,800` s), `proof.verify` (`7,500` s: each batch inside it has its own deadline, `budget_seconds` in `swamp/proof/batches.yaml`), `instance.migrate` (`5,700` s), `tasks.copy_turn` (`4,680` s), `node.converge` / `cluster.router_*` / `tasks.cancel` / `tasks.maintenance_finish` / `database.import` (`3,900` s), `gateway.release` (`3,600` s), `instance.complete` (`1,800` s), `tool.install` / `tool.update` (`1,500` s), `instance.start` (`1,200` s), `tool.converge` (`1,080` s), `instance.php_index` (`900` s), `fleet.rollout` (`600` s), `instance.wake` (`300` s), `instance.connection_environment` (`180` s), `instance.sleep` (`150` s), and `instance.mail_update` / `instance.node_service_detach` (`120` s) |
 | History-derived fallback | 1.5× the longest succeeded run of that kind over the past 14 days (rounded up to a minute, floor 15 minutes; 30 minutes with no history) |
 
-Unbound admissions with zero attempts have a separate 600-second admission budget.
+Unbound admissions with zero attempts have a separate 600-second admission budget. Rust-owned zero-step `instance.complete` retries keep that admission budget until the worker claims them. A verified pre-claim timeout releases the Instance hold. A timeout after claim keeps the hold until the stale-hold sweep.
+
+[Operations that only store an exporter preference](/reference/gateway-engine#preference-only-metrics-exporter-operations-in-the-development-spike) keep their admission deadline through Rust settlement. Their local successes are excluded from native run budget history.
 
 A `tasks.cancel` that waits for its task copy's `instance.destroy` has no deadline: it is recorded `running` without a lock, and it ends when the destroy ends, succeeded or failed with the destroy's error code. The destroy's budget bounds it, except a [signed clone removal](/reference/gateway-engine#instancedestroy), which stays fenced past its budget until its Node returns the result ([`task:cancel`](/cli/task/cancel)).
 
+The private Rust Metrics exporter preference plan records `operation.timed_out` when its deadline expires before settlement. It has no executor step to cancel.
+
 When a bound Operation reaches its deadline, the reconciler marks it `failed` with `operation.timed_out`, sets `overdue_since` (queuing one `operation:overdue-alert` webhook on `tasks`), and forwards `workflow.cancel` to Swamp. Target holds stay locked until Swamp confirms the bound run is terminal or 60 minutes elapse (`native_terminal_status: unproven`). An Operation that timed out before Swamp bound its start to a run stays in every reconciler pass after its hold is released, until Swamp's lookup by its start key finds the run or verifies that none exists. If a bound run actually completed before its deadline and its terminal history arrives later, the reconciler reopens and projects the true outcome.
 
+Peer configuration writers keep their holds until the Gateway verifies settlement. The 60-minute stale-hold sweep skips those holds.
+
 A run that ended after its deadline stays timed out, but a projection that declares `DirectOperationLateResult` receives the run's terminal result and its verified history once, as the reconciler records that end, so its records keep what the run proved. It also learns when an Operation never ran: a cancel before its run, or a lost start Swamp has no run for. Tool Operations and Tool and Node convergence use it ([Ownership](/reference/tools#ownership)).
+
+A signed worker known-hosts publication keeps its file hold beyond its deadline while a published order is unsettled. The saved owner continues to receive its receipts and releases the hold with the terminal result. Competing worker publications and Node Add admissions return `operation.target_busy` during that window.
+
+The development spike's receipt-bound Process lifecycle and retained Schedule installation plans reserve their targets during PHP admission. Rust records the executor outcome against the admitted steps, and the Gateway applies the domain projection before releasing the reservation. [Receipt-bound Engine plans](/reference/gateway-engine)
 
 A [signed clone removal](/reference/gateway-engine#instancedestroy) does not release its Instance lock on a deadline. After dispatch only an executor result can settle it; the Gateway keeps asking for the result of the same step.
 
@@ -140,7 +153,13 @@ Start endpoints validate access, idempotency, and input, commit a `queued` Opera
 | `validation.failed` | 422 | Malformed `Idempotency-Key` or invalid input |
 | `operation.target_busy` | 409 | Another open Operation holds the target (`details.operation_id` / `operation_ids`) |
 
+For Operation routes served by the public Rust listener, send request fields as a JSON object. Routes that accept form fields also support URL-encoded bodies. Multipart requests and unreadable bodies return HTTP 422 with `validation.failed` before admission, including on held-session GET requests. JSON syntax errors and duplicate top-level keys have distinct validation messages. The PHP relay checks the content type even when PHP-FPM has already consumed the body.
+
+The relay and listener use the PHP pool’s `post_max_size`. An oversized command returns HTTP 413 before content-type validation, including when PHP reports an oversized upload after consuming the multipart POST. Audited commands record one failed Activity with empty input. Conn launch create, cancel and retry retain their Activity exclusion.
+
 ### Retry a start with a key
+
+When a development Gateway switches a family between PHP and Rust, Operations admitted before the switch keep their execution owner and target holds. A keyed retry still returns the original Operation.
 
 Start endpoints accept `Idempotency-Key` (`1`–`128` chars of `A-Za-z0-9._:-`, case-sensitive, scoped per kind; required on automatic deploys and worker starts). Replaying the same key, target, and input returns `202` with the first Operation returned for that key even after it ends; a different target or input returns `409 operation.idempotency_conflict`. For a staged operation such as the Conn Server rollout, a replay still returns the original stage, not the next one. A request whose work runs as another kind, such as the `tool.install` of a `release` Tool that runs as `tool.release`, binds its own kind and key to that Operation, so a replay returns it.
 
@@ -175,14 +194,23 @@ When the `websocket` role is active, subscribe to `private-operation.{id}` (auth
 
 Two special rules protect data integrity:
 
+- **PHP Index before worker claim:** The Gateway can cancel an admitted Rust refresh before any orders are sent. Once claimed, the worker settles in-flight orders and resumes the admitted units before releasing the Instance hold.
 - **Database fill (`server-database-fill`):** Cancellation waits until the fill step finishes (up to its 600-second limit plus 60-second grace) before forwarding cancel so an orphaned dump cannot keep running on the database server.
 - **Started `tasks.publish` push:** Cancellation keeps the task group held until the push records success or failure.
+
+Cancelling a [Tool or first-Router Operation on Rust](/reference/gateway-engine#receipt-bound-tool-and-router-plans) stops new work. The worker reconciles outstanding mutations before it frees the locks. A release can still remove its own staging files during settlement.
+
+Cancelling signed offline Node removal stops dispatch of new steps. The worker settles any outstanding Hub mutation before releasing the peer configuration and DNS publication holds.
+
+Cancelling a signed Conn renewal after issuance waits for the guest receipt. If the Gateway can verify the unused replacement credential, it records a pending revoke and keeps the previous credential active. [Conn renewal](/reference/conn#renewal-of-an-instance-server)
 
 Cancelling a parent Operation cascades to all non-terminal children in the same transaction.
 
 ## How an operation runs
 
-After commit, the Gateway pushes any required execution copies to Swamp's vault and queues a start job on `operation-starts`. When the root run finishes, the event observer queues immediate projection on `operations-prompt` (retried on HTTP 429 after `Retry-After`), while the minute `ReconcileSwampOperations` job on `operations` acts as a safety net. If a run succeeds while its declared end-check step was skipped or failed, the projector fails the Operation immediately with `operation.result_unreadable`.
+Node publication leases keep conflicting Fleet and Node requests from writing to the same Node. A timed-out Operation keeps its lease while a native run or a signed write may still be active.
+
+After commit, the Gateway pushes any required execution copies to Swamp's vault and queues a start job on `operation-starts`. When the root run finishes, the event observer queues immediate projection on `operations-prompt` (retried on HTTP 429 after `Retry-After`), while the minute `ReconcileSwampOperations` job on `operations` acts as a safety net. If a run succeeds while its declared end-check step was skipped or failed, the projector fails the Operation immediately with `operation.result_unreadable`. The projector records missing steps from the verified root history before it publishes the terminal status, including when reconciliation reaches the end before the live progress subscriber does.
 
 ### One Route write per Node
 
@@ -199,7 +227,7 @@ A `route.create` or `route.update` also holds every other Node of its plan, its 
 | `instance_slot` | Older removal of the same Instance slot (`id % 64`) on the Node is open |
 | `share_cap` | Eight shared writers hold one of the Nodes |
 
-Removals share Nodes with other removals and release their Route hold early right after `Withdraw the Route` via `operation:direct:route-release`. A removal whose admission rendered an engine plan (`route_engine`) holds its Nodes alone instead, because the engine writes whole files. Waiting creates, clones, restores, and `route.create` Operations re-capture their Caddyfile from the current catalog when promoted by `PromoteRouteWrites`.
+Removals share Nodes with other removals and release their Route hold early right after `Withdraw the Route` via `operation:direct:route-release`. A removal whose admission rendered an engine plan (`route_engine`) holds its Nodes alone instead, because the engine writes whole files. Waiting creates, clones, restores, and `route.create` Operations re-capture their Caddyfile from the current catalog when promoted by `PromoteRouteWrites`. A waiting receipt-bound restore binds its steps from that refreshed publication only after acquiring the Node holds.
 
 An `instance.register` takes its hold after setup. Its final Route step uses the [current publication plan](/reference/routes#coordinate-publication). The terminal transaction releases the Nodes and records the Route result together.
 
@@ -223,7 +251,7 @@ Native workflows live under `swamp/` and are registered per family in `direct-op
 
 ### Direct Swamp starts
 
-`StartSwampRun` submits `workflow.run` using `ORBIT_SWAMP_RUN_TOKEN` with `orbit_start_key` (`operation:<id>`), a 15-second connect timeout, and a 120-second confirmation budget.
+`StartSwampRun` submits `workflow.run` using `ORBIT_SWAMP_RUN_TOKEN` with `orbit_start_key`, a 15-second connect timeout, and a 120-second confirmation budget. The key is normally `operation:<id>`. A checked task publish that continues through the standard workflow for added docs waivers uses `operation:<id>:publish-waivers` for that second start. This lets recovery find it without matching the completed read run.
 
 Connection failures and serve `not_ready`/`draining` responses re-queue the start on `operation-starts` with exponential backoff (5, 10, 20, 40, then 65 seconds) for up to 420 seconds before failing with `swamp.start_unavailable`, `swamp.vault_sync_unavailable`, or `swamp.start_refused`. Other rejections before the run starts fail immediately with `swamp.start_refused`. If confirmation is lost after sending `workflow.run`, the Operation stays `running` with `swamp.start_uncertain`, and the reconciler looks up the exact run by workflow, identity, and `orbit_start_key` without ever resubmitting.
 

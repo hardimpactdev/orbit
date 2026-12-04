@@ -1,0 +1,70 @@
+# Sourced by run-stock on the outer Instance with its cleanup trap already installed.
+native_source="$here/../../schedule/container-schedule"
+node chmod 0711 "$base"
+node install -d -o orbit -g orbit -m 0700 "$base/native" "$base/native/bin"
+orbit mkdir -p "$gw_base/native/"{bin,product/workflows,config,swamp-home}
+orbit sh -ec 'cp "$SWAMP_API_KEY_FILE" "$1/api-key"; chmod 0600 "$1/api-key"' _ "$gw_base/native"
+orbit cp /home/orbit/.config/swamp/{auth_verified,env_identity_cache,identity,scope_cache}.json "$gw_base/native/config/"
+orbit cp -a /home/orbit/.swamp/{deno,deno-cache} "$gw_base/native/swamp-home/"
+orbit cp -a /home/orbit/orbit/swamp/.swamp/pulled-extensions "$gw_base/native/"
+# Prime imports using the outer Instance's egress. The isolated Swamp worker has no route to registries.
+mkdir "$tmp/deno-cache"
+DENO_DIR="$tmp/deno-cache" deno cache --no-lock --no-config \
+    jsr:@std/path@1.1.4 jsr:@std/path@1/glob-to-regexp jsr:@std/encoding@1.0.10/base64 \
+    jsr:@std/fs@1.0.19/copy jsr:@std/fs@1.0.19/exists jsr:@std/yaml@1.0.12 jsr:@std/yaml@1.0.5 \
+    jsr:@std/yaml@1.0.9 npm:ejs@4.0.1 npm:zod@4.6.7 npm:zod@4.4.3 npm:semver@7.7.2 \
+    >"$tmp/deno-prime.log" 2>&1 || { printf 'Deno import preparation failed\n' >&2; exit 1; }
+tar -cf - -C "$tmp/deno-cache" remote npm |
+    orbit tar -xf - -C "$gw_base/native/swamp-home/deno-cache"
+git archive "$stock" swamp/{ansible,extensions,scripts,proof,manifest.yaml,config/serve-grants.json,config/gateway-workflow-grants.json} |
+    orbit tar -xf - --strip-components=1 -C "$gw_base/native/product"
+# The Gateway includes the guest program's digest in the admitted seed intent.
+git archive "$stock" swamp/scripts/instance_clone_guest.py | node tar -xf - -C "$base/stock"
+for native_workflow in operation-instance-wake operation-instance-deploy-direct; do
+    git show "$stock:swamp/workflows/workflow-$native_workflow.yaml" |
+        orbit sh -ec 'cat >"$1/product/workflows/workflow-$2.yaml"' _ "$gw_base/native" "$native_workflow"
+done
+orbit php -r '
+    require "/home/orbit/orbit/apps/gateway/vendor/autoload.php";
+    foreach ((new App\Infrastructure\GatewayReleases\SwampGrantRenderer)->render($argv[1]."/product") as $path => $data) {
+        $file = $argv[1]."/".$path;
+        if (! is_dir(dirname($file))) { mkdir(dirname($file), 0700, true); }
+        file_put_contents($file, $data);
+    }
+' "$gw_base/native"
+orbit sh -ec 'cat >"$1/prepare"' _ "$gw_base/native" <"$native_source/native-swamp"
+if ! orbit bash "$gw_base/native/prepare" "$gw_base/native"; then
+    orbit sh -ec 'cd "$1"; for f in init.log vault.log *.validation; do
+        if test -f "$f"; then
+            printf "%s: " "$f"; grep -oE "auth_gate_blocked|no_credential|network_unavailable|extension_not_found|[Vv]alidation failed|Permission denied|\"code\": \"[a-z_]+\"" "$f" | sort -u
+        fi
+    done' _ "$gw_base/native" >&2
+    exit 1
+fi
+# These runtime files are read-only source material. Tokens and configuration are minted for this fixture above.
+gw tar -chf - -C /usr/local/bin swamp deno | node tar -xf - -C "$base/native/bin" --no-same-owner
+gw tar -cf - -C /opt/orbit ansible | node tar -xf - -C "$base/native" --no-same-owner
+orbit tar -cf - -C "$gw_base/native" repo config swamp-home api-key driver.token user-run.token user-read.token worker-access.token enrollment.token worker-key worker-key.pub |
+    node tar -xf - -C "$base/native" --no-same-owner
+node chown -R orbit:orbit "$base/native"
+for file in native-services git_http.py native-fixture.php native-reads.php; do
+    node sh -ec 'cat >"$1/$2"' _ "$base/native" "$file" <"$native_source/$file"
+done
+node install -d -m 0700 "$base/native/git"
+node sh -ec '
+    cd "$1"
+    git init -q -b main source
+    git -C source config user.name "Schedule proof"
+    git -C source config user.email schedule-proof@example.test
+    printf "base\n" >source/version
+    printf "#!/bin/sh\ntest \"\$(id -un)\" = www-data && echo schedule-proof >> /var/lib/schedule-proof-fires\n" >source/schedule-proof
+    chmod 0755 source/schedule-proof
+    git -C source add version schedule-proof
+    git -C source commit -qm base
+    git -C source rev-parse HEAD >base-commit
+    git -C source bundle create "$PWD/base.bundle" main
+    printf "deployed\n" >source/version
+    git -C source commit -qam deploy
+    git -C source rev-parse HEAD >deploy-commit
+    git clone -q --bare source git/source.git
+' _ "$base/native"

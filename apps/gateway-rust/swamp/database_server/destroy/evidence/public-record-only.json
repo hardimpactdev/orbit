@@ -1,0 +1,111 @@
+{
+  "case_id": "migration-database-server-destroy-paired",
+  "run_id": "a5434f9c-8dcc-49ee-9d38-dc6d19fbe364",
+  "fixture": "mdbd-010d3b1b3ca31cf2",
+  "status": "succeeded",
+  "duration_ms": 5148,
+  "jobs": [
+    {
+      "name": "stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "candidate",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "parity",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare",
+          "status": "succeeded"
+        },
+        {
+          "name": "verify-parity",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove",
+          "status": "succeeded"
+        },
+        {
+          "name": "zero-leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "observations": {
+    "comparison": {
+      "candidate": {
+        "container_absent": false,
+        "dependent_refused": true,
+        "http": 202,
+        "key_conflict": true,
+        "keyed_replay": true,
+        "kind": "database_server.destroy",
+        "process_absent": false,
+        "record_absent": true,
+        "result": {
+          "backend": "absent"
+        },
+        "status": "succeeded",
+        "volume_retained": false
+      },
+      "database.destroy_unmanaged": {
+        "candidate": {
+          "error_family": "database",
+          "http": 422,
+          "reason": "candidate_scope",
+          "record_absent": false
+        },
+        "matched": false,
+        "stock": {
+          "error_family": null,
+          "http": 200,
+          "reason": null,
+          "record_absent": true
+        }
+      },
+      "matched": true,
+      "scenario": "record",
+      "stock": {
+        "container_absent": false,
+        "dependent_refused": true,
+        "http": 202,
+        "key_conflict": true,
+        "keyed_replay": true,
+        "kind": "database_server.destroy",
+        "process_absent": false,
+        "record_absent": true,
+        "result": {
+          "backend": "absent"
+        },
+        "status": "succeeded",
+        "volume_retained": false
+      }
+    },
+    "cleanup": {
+      "leftovers": 0
+    }
+  }
+}

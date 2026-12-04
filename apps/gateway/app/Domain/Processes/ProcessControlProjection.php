@@ -6,9 +6,11 @@ namespace App\Domain\Processes;
 
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Operations\OperationOutcome;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Routes\CaddyPublicationPlan;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Support\ValidatedData;
@@ -16,13 +18,24 @@ use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
 
 /** Safe admitted input and bounded Process domain projection only. */
-final readonly class ProcessControlProjection implements DirectOperationProjection
+final readonly class ProcessControlProjection implements DirectOperationProjection, DirectOperationReceiptProjection
 {
     public function __construct(private DirectOperation $direct, private ProcessOperationCompletion $completion) {}
 
     public function input(Operation $operation): array
     {
         return app(ProcessLifecycleInput::class)->forOperation($operation);
+    }
+
+    public function applyReceipt(Operation $operation): void
+    {
+        DB::transaction(function () use ($operation): void {
+            $current = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            if (! $current->status->terminal() && RustReceiptPlan::owns($current)
+                && is_array(data_get($current->state, 'engine.receipt_outcome'))) {
+                $this->apply($current, RustProcessLifecycle::outcome($current));
+            }
+        });
     }
 
     /** @param array<string,mixed> $intent

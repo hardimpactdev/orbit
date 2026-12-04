@@ -1,0 +1,59 @@
+set -eu
+root=$1
+umask 022
+source_root=$2
+name=$3
+mkdir -p "$root"/{usr,etc,dev,proc,sys,run,tmp,var,boot,root,home}
+chmod 1777 "$root/tmp"
+for folder in bin sbin lib lib64; do
+    if [[ -L $source_root/$folder ]]; then cp -a "$source_root/$folder" "$root/"; fi
+done
+# Only software from the installed distro. Create accounts and configuration independently.
+for folder in bin sbin lib lib64 libexec share; do
+    if [[ -e $source_root/usr/$folder ]]; then cp -a --reflink=always "$source_root/usr/$folder" "$root/usr/"; fi
+done
+mkdir -p "$root"/{var/lib,var/log,etc/systemd/system/multi-user.target.wants}
+ln -s /usr/lib/systemd/system/multi-user.target "$root/etc/systemd/system/default.target"
+cat >"$root/etc/systemd/system/orbit-agent.service" <<'UNIT'
+[Unit]
+Description=Fleet reboot proof sentinel
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/true
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target
+UNIT
+ln -s ../orbit-agent.service "$root/etc/systemd/system/multi-user.target.wants/orbit-agent.service"
+ln -s /run "$root/var/run"
+printf 'root:x:0:0:root:/root:/bin/bash\norbit:x:1000:1000:orbit:/home/orbit:/bin/bash\nsshd:x:999:999:sshd:/run/sshd:/usr/sbin/nologin\n' >"$root/etc/passwd"
+printf 'root:x:0:\norbit:x:1000:\nsshd:x:999:\n' >"$root/etc/group"
+password_hash=$(openssl rand -hex 32 | openssl passwd -6 -stdin)
+printf 'root:!*:1::::::\norbit:%s:1::::::\n' "$password_hash" >"$root/etc/shadow"
+chmod 0600 "$root/etc/shadow"
+printf 'NAME=Ubuntu\nID=ubuntu\n' >"$root/etc/os-release"
+touch "$root/etc/machine-id"
+mkdir -p "$root/home/orbit" "$root/etc/ssh" "$root/etc/sudoers.d" "$root/etc/pam.d"
+printf 'root ALL=(ALL) ALL\norbit ALL=(ALL) NOPASSWD: ALL\n' >"$root/etc/sudoers"
+chmod 0440 "$root/etc/sudoers"
+chown 1000:1000 "$root/home/orbit"
+printf 'passwd: files\ngroup: files\nshadow: files\nhosts: files\n' >"$root/etc/nsswitch.conf"
+mv "$root/usr/bin/systemctl" "$root/usr/bin/.fleet-proof-systemctl"
+cat >"$root/usr/bin/systemctl" <<'AUDIT'
+#!/usr/bin/bash
+name=${0##*/}
+for argument in "$name" "$@"; do
+    case "$argument" in
+        stop|restart|try-restart|reload-or-restart|isolate|kill|reboot|poweroff|shutdown|halt)
+            printf '%s\n' "$argument" >>/run/fleet-reboot-mutations || :
+            break
+            ;;
+    esac
+done
+exec -a "$name" /usr/bin/.fleet-proof-systemctl "$@"
+AUDIT
+chmod 0755 "$root/usr/bin/systemctl"
+printf 'auth required pam_permit.so\naccount required pam_permit.so\nsession required pam_permit.so\n' >"$root/etc/pam.d/sudo"
+mkdir -p "$root/etc/alternatives"
+ln -s /usr/bin/sudo.ws "$root/etc/alternatives/sudo"
+printf '127.0.0.1 localhost\n127.0.1.1 %s\n' "$name" >"$root/etc/hosts"

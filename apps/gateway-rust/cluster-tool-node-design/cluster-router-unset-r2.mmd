@@ -1,0 +1,50 @@
+sequenceDiagram
+  %% PHP reference: 3c2770a9d8422540e6dfd48c8af2491ee4e4cd96. Transport contract: #4490 / ADR 0275.
+  %% status: approved
+  %% command: cluster:router:unset
+  %% kind: cluster.router_unset
+  %% Optimized R2: dormant no-TLD, Route-free record-only clear.
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane P icon=gateway pill=admission tone=blue
+  %% lane R icon=workflow pill=writer tone=purple
+  participant C as Caller<br/>CLI · MCP · API
+  participant P as PHP Gateway<br/>ordinary HTTPS
+  participant R as Rust writer<br/>Unix socket
+  C->>P: Confirm Router clear<br/>DELETE Cluster Router
+  %%> Input:
+  %%> - PHP keeps active WireGuard and ClusterOwning authorization, strict confirmation, Activity, and the keyed receipt lookup. An existing receipt returns through the public controller contract.
+  Note over P: Take the Cluster flock<br/>same inode and lock order
+  %%> Requirements:
+  %%> - The selected disposable scope binds the Cluster and effective writable Gateway SQLite store. Take the stock Cluster lock with its existing busy refusal. PHP has no open database transaction before transfer.
+  P->>R: Reserve Gateway writer<br/>pass held flock descriptor
+  %%> How:
+  %%> - Send the held descriptor over the owner-only socket. Mark sharing before transfer so PHP closes its descriptor without LOCK_UN. Rust verifies the descriptor, actual retained writable main file and schema, then reserves SQLite with BEGIN IMMEDIATE.
+  R-->>P: Ready for capture<br/>writer reservation held
+  %%> Why:
+  %%> - The reservation stops competing SQLite commits, including writers outside the Cluster flock, before the stock capture takes its read-only WAL snapshot.
+  Note over P: Capture and qualify<br/>stock guards and intent
+  %%> Requirements:
+  %%> - Re-read the current inactive Cluster with null TLD, Route and stale-removal guards, ordered Router assignments, root and participants. Preserve PHP's stock refusals and complete intent.
+  %%> Decides:
+  %%> - Require independent clean fixture resources and zero publication delta, raw Router LAN tuples, and unsettled writers. Empty check_nodes alone is insufficient. A declined reservation rolls back before any stock admission.
+  P->>R: Apply exact Unset<br/>same private reservation
+  %%> Inputs:
+  %%> - Bind the PHP request, exact stock input, admitted version and fingerprint to this reservation. The writer validates the current Cluster, matching assignment IDs and participant shape, and rechecks keyed ownership before effects.
+  Note over R: Commit clear and receipt<br/>one SQLite transaction
+  %%> Result:
+  %%> - Admit the normal Operation, settle sequence 2, delete only the captured Router assignments and commit the ordered notice snapshots together. Zero product Swamp, executor orders, receipts or host reads.
+  %%> Failure:
+  %%> - Once apply can have arrived, Rust settles or rolls back even if the socket closes. Hold the flock until that outcome is durable or the connection is closed and drained. A lost reply leaves recovery to the same keyed receipt.
+  R-->>P: Return committed receipt<br/>new or replay
+  %%> Result:
+  %%> - Return the Operation ID after commit. A matching replay produces no additional Operation, assignment change or notice. PHP retains its lock through the normal exit.
+  Note over P: Read receipt and relay<br/>stock notices and Activity
+  %%> What it does:
+  %%> - Read the committed row from the same Gateway store and relay the queued and terminal notice snapshots through the existing broadcaster. The original PHP request closes Activity once.
+  P-->>C: 202 Accepted<br/>terminal Operation
+  %%> Result:
+  %%> - The full Operation envelope is already succeeded with ready, selected and cleanup_complete all true. The same key returns the original Operation with the current request metadata.
+  Note over P,R: Preserve stock settlement
+  %%> Result:
+  %%> - The R2 eligibility gate requires the stock native plan to have an empty check_nodes set. A substantive withdrawal stays with PHP. A committed clear is terminal in the admission transaction, so cancellation or expiry cannot create a separate worker path. A reservation that has not accepted apply rolls back on timeout or disconnect. A lost reply after apply uses stock keyed replay.

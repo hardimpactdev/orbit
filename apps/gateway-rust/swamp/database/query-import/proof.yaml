@@ -1,0 +1,29 @@
+id: f9886933-0767-4367-89b4-9e495ab9b38c
+name: gateway-database-query-import
+version: 1
+description: Compare managed public database query and stream import across PHP and Rust.
+inputs:
+  type: object
+  properties:
+    gzip_driver: {type: string, enum: [mysql, pgsql], default: mysql}
+jobs:
+- name: parity
+  steps:
+  - name: compare
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: gateway-database-query-import
+      methodName: execute
+      inputs:
+        timeout: 175000
+        env:
+          GZIP_DRIVER: '${{ inputs.gzip_driver }}'
+        run: 'sudo -n /bin/bash /home/orbit/orbit/apps/gateway-rust/swamp/service-packaging/probe database-query-import "$GZIP_DRIVER"'
+  - name: verdict
+    dependsOn: [{step: compare, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.compare.outputs.stdout.contains("database-query-import=matched outage=503 switchback=php") && steps.compare.outputs.stdout.contains("database-reverb=matched")'
+      message: The two public admission paths and live database effects must match.
+      severity: high

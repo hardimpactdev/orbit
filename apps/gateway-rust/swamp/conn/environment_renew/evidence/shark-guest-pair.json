@@ -1,0 +1,19 @@
+{
+  "instance": "mig-conn-shark",
+  "conn_version": "0.7.0",
+  "scenario_id": "conn-environment-renew-guest-pair",
+  "scope": "guest component parity",
+  "verdict": "passed",
+  "fixture_leftovers": 0,
+  "run_id": "8ab561ca-624b-4d28-8de1-2fe4486f80ba",
+  "verified_at": "2026-12-02T21:43:43.984Z",
+  "duration_ms": 15754,
+  "release_archive_sha256": "bfa310147dc9b1b7611a91979066b16865368d8d090e4b99a6fc2764e1f40781",
+  "observations": {
+    "stock_authenticated": true,
+    "signed_authenticated": true,
+    "replay_returned_original_session": true,
+    "old_credential_refused_both_legs": true,
+    "replacement_credential_revoked_both_legs": true
+  }
+}

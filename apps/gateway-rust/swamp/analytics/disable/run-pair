@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+export HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+base=$(cd -- "$(dirname -- "$0")" && pwd)
+[[ $base =~ ^/home/orbit/analytics-disable-[a-zA-Z0-9]{8}$ ]]
+cd "$base"
+
+cleanup() {
+    local pid name leg="$base/legs/rust"
+    for name in rust worker nats; do
+        [[ -f $leg/$name.pid ]] || continue
+        read -r pid <"$leg/$name.pid"
+        if [[ $(readlink "/proc/$pid/cwd" 2>/dev/null || true) == "$leg" ]]; then
+            kill "$pid" 2>/dev/null || true
+            for _ in {1..50}; do
+                [[ $(readlink "/proc/$pid/cwd" 2>/dev/null || true) == "$leg" ]] || break
+                sleep 0.1
+            done
+            [[ $(readlink "/proc/$pid/cwd" 2>/dev/null || true) != "$leg" ]] || return 1
+        fi
+    done
+    rm -rf -- "$base/legs"
+    test ! -e "$base/legs"
+}
+
+if [[ ${1:-} == cleanup ]]; then
+    cleanup
+    echo leftovers=0
+    exit
+fi
+trap cleanup EXIT
+mkdir legs
+for owner in php rust; do
+    mkdir "legs/$owner"
+    (
+        cd "legs/$owner"
+        checkout="$base/$owner/apps/gateway"
+        export APP_ENV=testing APP_DEBUG=false APP_KEY="base64:$(openssl rand -base64 32)"
+        export DB_CONNECTION=sqlite DB_DATABASE="$PWD/gateway.sqlite" ORBIT_HOME="$PWD/orbit-home"
+        export CACHE_STORE=array QUEUE_CONNECTION=sync SESSION_DRIVER=array LOG_CHANNEL=stderr
+        export ORBIT_RUST_ANALYTICS_DISABLE_SOCKET='' BROADCAST_CONNECTION=null
+        mkdir "$ORBIT_HOME"
+        touch "$DB_DATABASE"
+        (cd "$checkout"; php artisan migrate --force --no-interaction) >migrate.log 2>&1 || { tail -15 migrate.log >&2; exit 1; }
+
+        sqlite3 "$DB_DATABASE" <"$base/seed.sql"
+        if [[ $owner == rust ]]; then
+            export ORBIT_RUST_ANALYTICS_DISABLE_SOCKET="$PWD/analytics.sock"
+            export ORBIT_RUST_ENGINE_SOCKET="$PWD/engine.sock"
+            leg=$PWD
+            (cd "$checkout"; php "$base/start-broker.php" "$leg")
+            "$base/nats-server" -c nats.conf >nats.log 2>&1 &
+            broker=$!
+            echo "$broker" >nats.pid
+            ports="nats-server_$broker.ports"
+            for _ in {1..50}; do
+                [[ -s $ports ]] && break
+                sleep 0.1
+            done
+            url=$(php -r 'echo json_decode(file_get_contents($argv[1]), true, flags: JSON_THROW_ON_ERROR)["nats"][0];' "$ports")
+            SPIKE_NATS_SEED_FILE="$PWD/worker.seed" SPIKE_NATS_URL="$url" \
+                SPIKE_NATIVE_DB="$PWD/worker.sqlite" SPIKE_ANALYTICS_DISABLE_GATEWAY="$checkout" \
+                "$base/gateway-rust" engine:worker >worker.log 2>&1 &
+            echo $! >worker.pid
+            for _ in {1..100}; do
+                [[ -S $ORBIT_RUST_ENGINE_SOCKET ]] && break
+                sleep 0.1
+            done
+            test -S "$ORBIT_RUST_ENGINE_SOCKET" || { echo "Analytics worker startup failed" >&2; exit 1; }
+            env -u APP_KEY SPIKE_ANALYTICS_DISABLE_SOCKET="$ORBIT_RUST_ANALYTICS_DISABLE_SOCKET" \
+                SPIKE_NATIVE_DB="$PWD/native.sqlite" SPIKE_TRACE_FAMILY_INGRESS=1 "$base/gateway-rust" serve >rust.log 2>&1 &
+            echo $! >rust.pid
+            for _ in {1..50}; do
+                [[ -S $ORBIT_RUST_ANALYTICS_DISABLE_SOCKET ]] && break
+                sleep 0.1
+            done
+            test -S "$ORBIT_RUST_ANALYTICS_DISABLE_SOCKET" || { tail -12 rust.log >&2; exit 1; }
+        fi
+        started=$(date +%s%N)
+        php "$base/gateway.php" "$checkout" "$owner" >"$base/$owner.json"
+        echo "$owner gateway_ms=$(( ($(date +%s%N) - started) / 1000000 ))"
+        if [[ $owner == rust ]]; then
+            test "$(grep -c 'family-ingress.*202' rust.log)" = 1
+        fi
+    )
+done
+python3 - <<'PY'
+import json
+from pathlib import Path
+php, rust = [json.loads(Path(f"{owner}.json").read_text()) for owner in ("php", "rust")]
+assert php == rust, [key for key in php if php[key] != rust[key]]
+assert php["admission"] == php["replay"] == 202
+assert php["read"] == 200 and php["status"] == "succeeded"
+assert php["same_operation"] and php["native_run_absent"] and php["site_detached"]
+assert php["operations"] == php["version"] == 1
+assert php["result"] == {"ready": True, "enabled": False, "detached": True,
+                        "domain": "previous.example.test", "timezone": "Europe/Amsterdam"}
+assert php["tracking_hosts"] == [] and php["enabled"] is False
+assert php["retained_settings"] == 2 and php["retained_routes"] == 1 and php["retained_targets"] == 1
+assert php["pending_notices"] == 0
+assert php["notices"] == [["orbit", "queued"], ["operation.1", "succeeded"], ["orbit", "succeeded"]]
+print("parity=passed")
+PY

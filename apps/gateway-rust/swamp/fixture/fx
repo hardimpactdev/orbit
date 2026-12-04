@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# The disposable firewall.allow fixture for the native Swamp proofs (see ../README.md). It only does mechanics: it brings one
+# named fixture up or down, runs a step's own command inside its namespaces (`in`, `target`), and drives its processes for
+# the fault cases (`proc`, `barrier`, `publish`). Requests, waits and verdicts belong to the workflow's steps.
+#
+# The artifacts come from FX_ARTIFACTS (default: ../artifacts, as fixture/stage-artifacts.sh lays them out):
+# the Rust Gateway and orbit-agent release binaries, the pinned nats-server, the unpacked ufw/iptables packages, the
+# migrated Gateway schema, the MCP manifest, the target script and jq. Fixtures live under FX_ROOT (default /tmp/fw-proof).
+set -uo pipefail
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+A=${FX_ARTIFACTS:-$(cd "$HERE/.." && pwd)/artifacts}
+ROOT=${FX_ROOT:-/tmp/fw-proof}
+export PATH="$A/bin:$PATH" LD_LIBRARY_PATH="$A/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+out() { printf '%s' "$*"; }
+die() { echo "fx: $*" >&2; exit 1; }
+[[ $# -ge 2 ]] || die "usage: fx COMMAND NAME [ARG...]"
+CMD=$1 NAME=$2; shift 2
+[[ $NAME =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || die "a fixture name is lowercase letters, digits and dashes"
+E=$ROOT/$NAME
+
+holder_pid() { # the fixture's PID 1, seen from outside
+    local pid
+    # As root: a host may hide other users' processes (`hidepid`), and the holder runs as root.
+    for pid in $(sudo -n pgrep -f "fixture/holder.sh $E\$" 2>/dev/null); do
+        [[ $(sudo -n cat /proc/"$pid"/comm 2>/dev/null) == bash ]] && { echo "$pid"; return 0; }
+    done
+    return 1
+}
+need() { [[ -e $E/ready ]] && HPID=$(holder_pid) || die "fixture $NAME is not up"; }
+inside() { sudo -n nsenter --target "$HPID" --net --mount --pid -- "$@"; }
+ctl() { inside env E="$E" bash "$HERE/ctl.sh" "$@"; }
+api() { inside curl -s "$@"; }
+
+case $CMD in
+up)
+    if HPID=$(holder_pid); then die "fixture $NAME is still up"; fi
+    [[ -e $E ]] && mv "$E" "$E.old-$(date +%s)"
+    mkdir -p "$E" && chmod 0711 "$E" || die "cannot make $E"
+    case ${FX_FIREWALL_PARITY_BACKEND:-} in
+        ''|php|rust) ;;
+        *) die "unknown firewall parity backend" ;;
+    esac
+    cp "$A/gateway.sqlite" "$E/gateway.sqlite" && sqlite3 "$E/gateway.sqlite" <"$HERE/fixtures.sql" || die "database"
+    mkdir -m 0700 "$E/keys" "$E/nats"
+    # A test key of this fixture only: the Gateway's libsodium secret key and the public half the executor pins.
+    openssl genpkey -algorithm ED25519 -outform DER -out "$E/keys/gateway.der" 2>/dev/null || die "key"
+    SEED=$(tail -c 32 "$E/keys/gateway.der" | base64 -w0)
+    PUBLIC=$(openssl pkey -inform DER -in "$E/keys/gateway.der" -pubout -outform DER | tail -c 32 | base64 -w0)
+    echo "$PUBLIC" >"$E/keys/gateway.pub"
+    cat >"$E/env.sh" <<ENV
+export DB_DATABASE=$E/gateway.sqlite SPIKE_NATIVE_DB=$E/native.sqlite B=${FX_GATEWAY_BIN:-$A/orbit-gateway}
+export SPIKE_PKG_ROOT=$A/pkg-root SPIKE_NATS_BIN=$A/nats-server SPIKE_AGENT_BIN=$A/orbit-agent SPIKE_TARGET_SCRIPT=$HERE/target.sh
+export SPIKE_HTTP_HOST=127.0.0.1 SPIKE_HTTP_PORT=18431 ORBIT_ENGINE_KINDS=firewall.allow,firewall.deny,firewall.remove
+export FX_FIREWALL_PARITY_BACKEND=${FX_FIREWALL_PARITY_BACKEND:-}
+export ORBIT_HOME=$E
+# The bus of this fixture runs, so the Gateway role intends its NATS port, as PHP decides from a configured seed
+# (GatewayBus::enabled). The spike connects with SPIKE_NATS_URL; this value is read only for that decision.
+export ORBIT_NATS_SEED=fixture-bus-enabled
+export ORBIT_EXECUTOR_SIGNING_KEY=$( (echo "$SEED" | base64 -d; echo "$PUBLIC" | base64 -d) | base64 -w0)
+export SPIKE_NATS_URL=nats://10.231.0.1:14222 SPIKE_MCP_MANIFEST=$A/tools.json
+export AGENT_UID=$(id -u) AGENT_GID=$(id -g) PATH=$PATH:/usr/sbin:/sbin LD_LIBRARY_PATH=$LD_LIBRARY_PATH
+ENV
+    chmod 0600 "$E/env.sh"
+    sudo -n setsid unshare --net --mount --pid --fork --mount-proc bash "$HERE/holder.sh" "$E" </dev/null >"$E/holder.log" 2>&1 &
+    for _ in $(seq 1 900); do
+        [[ -e $E/ready ]] && { out "ready $NAME"; exit 0; }
+        [[ -e $E/failed ]] && die "$(cat "$E/failed")"
+        sleep 0.1
+    done
+    die "fixture $NAME not ready in 90 s" ;;
+down)
+    if HPID=$(holder_pid); then
+        sudo -n kill -KILL "$HPID"
+        for _ in $(seq 1 100); do sudo -n kill -0 "$HPID" 2>/dev/null || break; sleep 0.1; done
+    fi
+    sleep 0.3
+    out "down $NAME left=$(sudo -n pgrep -f "$E( |\$|/)" 2>/dev/null | wc -l)" ;;
+path)
+    out "$E" ;;
+in) # the argv as the fixture's user, inside its harness namespaces (the Gateway's and the bus's network)
+    need; [[ ${1:-} == -- ]] && shift
+    # The fixture's network is private: no proxy of the Swamp host applies inside it.
+    inside setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
+        -u all_proxy PATH="$PATH" LD_LIBRARY_PATH="$LD_LIBRARY_PATH" "$@" ;;
+target) # the argv as root inside the target's own network and mount namespaces, in its root (`ufw status numbered`)
+    need; [[ ${1:-} == -- ]] && shift
+    inside bash -c 'nsenter --target "$(cat "$0/target/pid")" --net --mount chroot "$(cat "$0/target/root")" "${@}"' "$E" "$@" ;;
+report-ufw)
+    need; python3 "$HERE/report-ufw.py" "$HERE/fx" "$NAME" "$A/bin/fx-ufw-fact" "$E/gateway.sqlite" ;;
+proc)
+    need; out "$(ctl "$@")" ;;
+barrier)
+    need; out "$(ctl "barrier-$1" "${2:-}")" ;;
+publish)
+    need; out "$(ctl publish "$1" "$2" "$3")" ;;
+*) die "unknown command $CMD" ;;
+esac

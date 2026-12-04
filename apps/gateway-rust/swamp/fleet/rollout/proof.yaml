@@ -1,0 +1,118 @@
+id: 431da5b3-b455-40d8-a8ab-9c96314d3dc3
+name: observer-delivery-in-order
+version: 1
+description: Paired proof for the ordered observer-only fleet rollout.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^mf-[a-f0-9]{24}$'}
+    driver: {type: string}
+  required: [fixture, driver]
+  additionalProperties: false
+jobs:
+- name: setup
+  steps:
+  - name: create
+    task:
+      <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: '${{ "stock-fleet-rollout-create-" + inputs.fixture }}'
+      inputs:
+        env: &fixture {FIXTURE: '${{ inputs.fixture }}', DRIVER: '${{ inputs.driver }}'}
+        timeout: 120000
+        run: '"$DRIVER" "$FIXTURE" create'
+- name: check
+  dependsOn: [{job: setup, condition: &ok {type: succeeded}}]
+  steps:
+  - name: before
+    task:
+      <<: *command
+      behaviorName: '${{ "stock-fleet-rollout-before-" + inputs.fixture }}'
+      inputs:
+        env: *fixture
+        timeout: 60000
+        run: '"$DRIVER" "$FIXTURE" before'
+  - name: assert-before
+    dependsOn: [{step: before, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        "eligible_observer_only_plan" in steps.before.outputs.stdout.trim().split("\n") &&
+        "stale_then_current" in steps.before.outputs.stdout.trim().split("\n")
+      message: observer-delivery-in-order before observations did not match.
+      severity: high
+  - name: request
+    dependsOn: [{step: assert-before, condition: *ok}]
+    task:
+      <<: *command
+      behaviorName: '${{ "stock-fleet-rollout-request-" + inputs.fixture }}'
+      inputs:
+        env: *fixture
+        timeout: 60000
+        run: '"$DRIVER" "$FIXTURE" request'
+  - name: assert-request
+    dependsOn: [{step: request, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        "http_202" in steps.request.outputs.stdout.trim().split("\n") &&
+        "one_rollout_operation" in steps.request.outputs.stdout.trim().split("\n")
+      message: observer-delivery-in-order request observations did not match.
+      severity: high
+  - name: terminal
+    dependsOn: [{step: assert-request, condition: *ok}]
+    task:
+      <<: *command
+      behaviorName: '${{ "stock-fleet-rollout-terminal-" + inputs.fixture }}'
+      inputs:
+        env: *fixture
+        timeout: 480000
+        run: '"$DRIVER" "$FIXTURE" terminal'
+  - name: assert-terminal
+    dependsOn: [{step: terminal, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        "succeeded" in steps.terminal.outputs.stdout.trim().split("\n") &&
+        "ordered_delivery_results" in steps.terminal.outputs.stdout.trim().split("\n")
+      message: observer-delivery-in-order terminal observations did not match.
+      severity: high
+  - name: observe
+    dependsOn: [{step: assert-terminal, condition: *ok}]
+    task:
+      <<: *command
+      behaviorName: '${{ "stock-fleet-rollout-observe-" + inputs.fixture }}'
+      inputs:
+        env: *fixture
+        timeout: 60000
+        run: '"$DRIVER" "$FIXTURE" observe'
+  - name: assert-observe
+    dependsOn: [{step: observe, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        "disk_and_live_digests_match" in steps.observe.outputs.stdout.trim().split("\n") &&
+        "changed_restarted_once" in steps.observe.outputs.stdout.trim().split("\n") &&
+        "current_invocation_unchanged" in steps.observe.outputs.stdout.trim().split("\n") &&
+        "no_cli_or_converge" in steps.observe.outputs.stdout.trim().split("\n")
+      message: observer-delivery-in-order observe observations did not match.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: setup, condition: &always {type: always}}
+  - {job: check, condition: *always}
+  steps:
+  - name: cleanup
+    task:
+      <<: *command
+      behaviorName: '${{ "stock-fleet-rollout-cleanup-" + inputs.fixture }}'
+      inputs:
+        env: *fixture
+        timeout: 120000
+        run: '"$DRIVER" "$FIXTURE" cleanup'
+  - name: assert-empty
+    dependsOn: [{step: cleanup, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.cleanup.outputs.stdout.trim() == "leftovers=0"'
+      message: Fixture cleanup did not establish zero leftovers.
+      severity: high

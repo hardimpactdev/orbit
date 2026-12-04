@@ -1,0 +1,68 @@
+sequenceDiagram
+  %% Migration scope reviewed against origin/main. See server-create.md.
+  %% status: reviewed
+  %% command: database:server:create
+  %% kind: database_server.create
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane R icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant CLI as CLI / MCP<br/>orbit · API
+  participant GW as Gateway<br/>PHP admission
+  participant R as Rust Gateway<br/>operation worker
+  participant N as Database Node<br/>signed executor
+  CLI->>GW: database:server:create<br/>SLUG --node=NODE --driver=redis
+  %%> Command:
+  %%> - `orbit database:server:create SLUG --node=NODE --driver=redis`
+  %%> - syntax: `orbit database:server:create SLUG --node=NODE --driver=redis`
+  Note over GW: Select and bind plan
+  %%> Requirements:
+  %%> - Select a fresh Valkey Docker Server with a dedicated local volume and eligible private address bindings.
+  %%> - Choose backend and pin spec, Node, port, image and names before reserving Server and Process records.
+  GW-->>CLI: 202 Accepted<br/>OPERATION
+  %%> Result:
+  %%> - Return the committed Operation ID for ordinary polling.
+  GW->>R: Wake bound worker
+  %%> Inputs:
+  %%> - Load the persisted worker owner, target, revision, capabilities and sequence. Use orbit-nats machine types and subject builders.
+  R->>N: Ensure image present<br/>docker.image.ensure
+  %%> How:
+  %%> - Resolve and verify the admitted image by digest. Verify the digest in Docker before creation.
+  R->>N: Ensure dedicated volume<br/>docker.volume.dedicated
+  %%> How:
+  %%> - Use a named local volume with a stock ACL path. Require new or same-attempt ownership labels and attest its mount root.
+  R->>N: Install initial ACL file<br/>valkey.acl_file.create
+  %%> How:
+  %%> - Use the exact volume file, private mode and the sealed default-user credential. Verify the hash-only file before publishing it.
+  R->>N: Provision the container<br/>docker.container.configured.create
+  %%> How:
+  %%> - Use the typed create profile for Valkey, pinned image, mount, ownership and private ports. Start and read back the exact run.
+  R->>N: Read container health<br/>docker.container.configured.health
+  %%> How:
+  %%> - Require the stock healthy observation within 60 seconds for this run with the pinned mount, spec and ports.
+  R->>N: Refuse passwordless access<br/>valkey.endpoint.read
+  R->>N: Check Valkey admin login<br/>valkey.endpoint.authenticate
+  %%> How:
+  %%> - Authenticate with the sealed default credential and require PONG from the bound endpoint. Confirm fresh unauthenticated access is denied.
+  alt Confirmed outcome
+  Note over GW,R: Project terminal result
+  %%> Result:
+  %%> - Commit active Server and Process records with the verified physical identity only after ACL, health and login evidence.
+  else Refusal or uncertain effect
+  Note over GW,R: Settle failure
+  %%> Result:
+  %%> - Project the stock failed step, retaining reservations and exact resource identities for reconciliation.
+  else Cancelled, interrupted or timed out
+  Note over GW,R: Stop issuing orders
+  %%> Result:
+  %%> - Preserve the stock terminal status and any confirmed effects. Hold uncertain resources until the journal settles and the effect is quiescent.
+  end
+  loop Until terminal
+  CLI->>GW: operation:show OPERATION
+  %%> How:
+  %%> - Read the authorized Operation through the normal endpoint.
+  GW-->>CLI: Status and result
+  %%> Returns:
+  %%> - Return its stock public result or bounded error.
+  end

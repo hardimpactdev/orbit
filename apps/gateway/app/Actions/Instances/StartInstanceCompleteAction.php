@@ -9,11 +9,15 @@ use App\Domain\Instances\ContainerProcesses;
 use App\Domain\Instances\InstanceCompleteProjection;
 use App\Domain\Instances\InstanceLifecycleContributions;
 use App\Domain\Instances\InstanceState;
+use App\Domain\Instances\PreparedCompleteServices;
+use App\Domain\Instances\RustInstanceAdmission;
+use App\Domain\Instances\RustInstanceCompleteServices;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Routes\NativeRouteAdmission;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Instance;
 use App\Models\Operation;
 use App\Models\Route;
@@ -41,7 +45,7 @@ final readonly class StartInstanceCompleteAction
             // first completion, which the create's projection admits, keeps the ones its create admitted.
             app(InstantiateProjectRuntimeDefinitionsAction::class)->captureForDevelopment(Instance::query()->lockForUpdate()->findOrFail($instance->id));
 
-            return $this->admit($instance, $caller, $requestId);
+            return $this->admit($instance, $caller, $requestId, publicRetry: true);
         });
     }
 
@@ -49,7 +53,8 @@ final readonly class StartInstanceCompleteAction
      * Admits inside the caller's transaction, so a create's projection can end the create and take the Instance lock for the completion
      * in one commit. A clone that is not `source_resolved` with its starting commit and a registered T3 server is refused.
      */
-    public function admit(Instance $instance, ?string $caller, ?string $requestId): Operation
+    public function admit(Instance $instance, ?string $caller, ?string $requestId, bool $publicRetry = false,
+        ?PreparedCompleteServices $services = null): Operation
     {
         $instance = Instance::query()->with(['node', 'project'])->lockForUpdate()->findOrFail($instance->id);
         $runtime = $instance->runtime()->first();
@@ -72,9 +77,7 @@ final readonly class StartInstanceCompleteAction
             'create_operation_id' => $create->id, 'route_id' => $create->input['route_id'] ?? null,
             'ssh_execution' => $create->input['ssh_execution'],
             // The create's admitted database plan; the Processes as they are now, which the run's input checks again at its start.
-            'direct_provisioning' => ['instance_id' => $instance->id, 'database' => $admitted['database'] ?? null,
-                'server_database' => $admitted['server_database'] ?? null, 'server_valkey' => $admitted['server_valkey'] ?? null,
-                'container' => [...ValidatedData::object($admitted['container']), 'processes' => app(ContainerProcesses::class)->units($instance)]]];
+            'direct_provisioning' => self::provisioning($instance, $admitted)];
         $route = $input['route_id'] === null ? null : Route::query()->findOrFail(ValidatedData::integer($input['route_id']));
         if ($route !== null && ! $route->sites_published) {
             // A Route the create did not publish: its Nodes were held at the create's admission, its publication failed there, or an
@@ -85,8 +88,32 @@ final readonly class StartInstanceCompleteAction
                 preserveEnvironment: true, preparedWorkloads: true)];
         }
 
+        if ($publicRetry && ($rust = app(RustInstanceAdmission::class)->complete($instance, $runtime, $create, $input, $caller, $requestId)) !== null) {
+            return $rust;
+        }
+
+        if (! $publicRetry && $services !== null
+            && app(RustInstanceCompleteServices::class)->stillAdmitted($instance, $runtime, $create, $input, $caller, $services)) {
+            $operation = $this->operations->execute(self::Kind, 'instance', $instance->id, $instance->node_id, $input, $caller, $requestId,
+                lockKey: OperationStore::lockKey('instance', $instance->id), start: false);
+            app(RustReceiptPlan::class)->bind($operation, $services->steps);
+
+            return $operation;
+        }
+
         return $this->operations->execute(self::Kind, 'instance', $instance->id, $instance->node_id, $input, $caller, $requestId,
             lockKey: OperationStore::lockKey('instance', $instance->id));
+    }
+
+    /**
+     * @param  array<string, mixed>  $admitted
+     * @return array<string, mixed>
+     */
+    public static function provisioning(Instance $instance, array $admitted): array
+    {
+        return ['instance_id' => $instance->id, 'database' => $admitted['database'] ?? null,
+            'server_database' => $admitted['server_database'] ?? null, 'server_valkey' => $admitted['server_valkey'] ?? null,
+            'container' => [...ValidatedData::object($admitted['container']), 'processes' => app(ContainerProcesses::class)->units($instance)]];
     }
 
     /**

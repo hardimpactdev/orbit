@@ -1,0 +1,59 @@
+id: f24f5df5-d9ab-4e9b-b02f-db216eee4bf7
+name: stock-fleet-peer-dns
+version: 1
+description: Stock PHP split DNS reconciliation and same-key replay on an isolated WireGuard peer.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^mig-peer-[a-f0-9]{16}$'}
+  required: [fixture]
+  additionalProperties: false
+jobs:
+- name: stock
+  steps:
+  - name: observe
+    task:
+      <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: '${{ "peer-dns-observe-" + inputs.fixture }}'
+      inputs:
+        env: &fixture {FIXTURE: '${{ inputs.fixture }}'}
+        timeout: 440000
+        run: '/home/orbit/"$FIXTURE"/step peer_dns run'
+  - name: check
+    dependsOn: [{step: observe, condition: &ok {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps.observe.outputs.stdout.contains('"http_status":202') &&
+        steps.observe.outputs.stdout.contains('"succeeded":true') &&
+        steps.observe.outputs.stdout.contains('"queued_duplicate_refused":true') &&
+        steps.observe.outputs.stdout.contains('"queued_same_key_same_operation":true') &&
+        steps.observe.outputs.stdout.contains('"terminal_fence_released":true') &&
+        steps.observe.outputs.stdout.contains('"exact_server_and_domains":true') &&
+        steps.observe.outputs.stdout.contains('"stale_hook_and_live_policy":true') &&
+        steps.observe.outputs.stdout.contains('"hook_exact_with_unrelated_bytes_unchanged":true') &&
+        steps.observe.outputs.stdout.contains('"marker_exact_root_0600":true') &&
+        steps.observe.outputs.stdout.contains('"live_per_link_policy":true') &&
+        steps.observe.outputs.stdout.contains('"uncached_private_on_orbit":true') &&
+        steps.observe.outputs.stdout.contains('"uncached_public_on_uplink":true') &&
+        steps.observe.outputs.stdout.contains('"same_key_same_operation":true') &&
+        steps.observe.outputs.stdout.contains('"no_second_run_or_writes":true')
+      message: The stock Operation must converge the exact split policy and replay without new work.
+      severity: high
+- name: cleanup
+  dependsOn: [{job: stock, condition: {type: always}}]
+  steps:
+  - name: remove-fixture
+    task:
+      <<: *command
+      behaviorName: '${{ "peer-dns-cleanup-" + inputs.fixture }}'
+      inputs:
+        env: *fixture
+        run: '/home/orbit/"$FIXTURE"/step peer_dns cleanup'
+  - name: check-cleanup
+    dependsOn: [{step: remove-fixture, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps["remove-fixture"].outputs.stdout.trim() == "leftovers=0"'
+      message: Assert absence of all run-owned resources.
+      severity: high

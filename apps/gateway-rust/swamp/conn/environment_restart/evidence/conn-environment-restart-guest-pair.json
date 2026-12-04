@@ -1,0 +1,21 @@
+{
+  "run_id": "4b551379-adae-488a-b829-407fdc88b630",
+  "case": "conn-environment-restart-guest-pair",
+  "stock": "ansible",
+  "candidate": "signed executor relay",
+  "executor_sha256": "18d088c33be822dac30bbd42e83007781fda6474baeb3560c26e2ef836e97a4a",
+  "conn_version": "0.7.0",
+  "label_source": "fixture unit passes PRETTY_HOSTNAME via --label",
+  "observations": {
+    "idle": "new invocation, same environment identity and correct label",
+    "busy": "same invocation; guarded restart refused changed membership",
+    "unwritten": "same invocation",
+    "replay": "same replacement invocation"
+  },
+  "release_sha256": "3927a4ba0ebc1ab0a15c5fe525c0f1efffce0d951882eb981f0b6ed75a881e3f",
+  "fixture_leftovers": 0,
+  "job": "compare",
+  "assert_step": "verify",
+  "cleanup_step": "remove-guests",
+  "full_gateway_parity": false
+}

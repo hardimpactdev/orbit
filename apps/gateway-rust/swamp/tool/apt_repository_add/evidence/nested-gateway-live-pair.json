@@ -1,0 +1,43 @@
+{
+  "case": "tool.apt_repository_add",
+  "run_id": "8d4ca8aa-67b2-477b-9d02-82fba161896e",
+  "job": "pair",
+  "assert_step": "parity",
+  "cleanup_assert_step": "retired",
+  "fixture_leftovers": 0,
+  "observed": {
+    "php": {
+      "http": 202,
+      "terminal": "succeeded",
+      "replay": true,
+      "effects_verified": true,
+      "elapsed_seconds": 49.008,
+      "wire": {
+        "signed_reads": 0,
+        "signed_orders": 0,
+        "durable_receipts": 0
+      }
+    },
+    "rust": {
+      "http": 202,
+      "terminal": "succeeded",
+      "replay": true,
+      "effects_verified": true,
+      "elapsed_seconds": 5.852,
+      "wire": {
+        "signed_reads": 7,
+        "signed_orders": 4,
+        "durable_receipts": 4
+      }
+    }
+  },
+  "expected": {
+    "http": 202,
+    "terminal": "succeeded",
+    "replay": true,
+    "effects_verified": true
+  },
+  "stock_revision": "3c2770a9d8422540e6dfd48c8af2491ee4e4cd96",
+  "candidate_revision": "7851b710beacbffa4b3881e7c385ec5404d056c2",
+  "stage_leftovers": 0
+}

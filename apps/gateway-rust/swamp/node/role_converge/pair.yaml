@@ -1,0 +1,43 @@
+id: 742434cd-f4c2-4e06-b9c8-1e31b13b8f30
+name: node-role-converge-pair
+version: 1
+description: Compare stock PHP and Rust for node.role_converge and its persisted agent role effects.
+inputs:
+  type: object
+  properties:
+    runner: {type: string}
+  required: [runner]
+jobs:
+  - name: baseline
+    steps:
+      - name: exercise
+        task:
+          <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+          behaviorName: node-role-converge-pair-exercise
+          inputs:
+            env: &env {RUNNER: '${{ inputs.runner }}'}
+            run: 'bash "$RUNNER" pair role_converge'
+      - name: effects
+        dependsOn: [{step: exercise, condition: &ok {type: succeeded}}]
+        task:
+          type: assert
+          expr: 'steps.exercise.outputs.stdout.contains(''"parity":true'')'
+          message: PHP and Rust receipts, replays and persisted effects match.
+          severity: high
+  - name: cleanup
+    dependsOn: [{job: baseline, condition: {type: always}}]
+    steps:
+      - name: retire
+        task:
+          <<: *command
+          behaviorName: node-role-converge-pair-retire
+          inputs:
+            env: *env
+            run: 'bash "$RUNNER" cleanup role_converge'
+      - name: retired
+        dependsOn: [{step: retire, condition: *ok}]
+        task:
+          type: assert
+          expr: 'steps.retire.outputs.stdout.contains(''"leftovers":0'')'
+          message: The disposable fixture directory is absent.
+          severity: high

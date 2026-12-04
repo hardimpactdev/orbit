@@ -26,8 +26,34 @@ final readonly class MetricsFootprint
     /** The folder whose `.prom` files the exporter's textfile collector reads. The `ci-runner` role writes its runner state there. */
     public const string ExporterTextfileDirectory = '/var/lib/prometheus/node-exporter';
 
+    public const string FpmUnit = 'orbit-fpm-exporter.service';
+
+    public const string ZfsTimer = 'orbit-zfs-pools.timer';
+
+    public const string ZfsService = 'orbit-zfs-pools.service';
+
+    public const string ZfsScript = '/etc/orbit/service-metrics/zfs-pools.sh';
+
+    public const string ZfsSamples = self::ExporterTextfileDirectory.'/orbit_zfs_pools.prom';
+
+    public const array ZfsFiles = [
+        '/etc/systemd/system/'.self::ZfsTimer,
+        '/etc/systemd/system/'.self::ZfsService,
+        self::ZfsScript,
+        self::ZfsSamples,
+    ];
+
+    public const array ExporterUnits = [
+        self::ExporterService.'.service', self::CadvisorService.'.service', self::FpmUnit,
+        self::ZfsTimer, self::ZfsService,
+    ];
+
     /** The port Grafana listens on, and the port the Gateway upstream rule opens. */
     public const string PublicationPort = '3000';
+
+    public const string GrafanaPasswordPath = '/etc/orbit/metrics/grafana/admin-password';
+
+    public const array GrafanaPasswordOwner = ['uid' => 472, 'gid' => 472, 'mode' => '0400'];
 
     public const string ExporterFirewallComment = 'orbit:metrics-node-exporter';
 
@@ -38,6 +64,8 @@ final readonly class MetricsFootprint
     public const string WireGuardInterface = 'orbit';
 
     public const string CadvisorBinaryPath = '/usr/local/bin/orbit-cadvisor';
+
+    public const string CadvisorSha256 = '6f258bed28113218c88729634c47ead8d928b81b1504b75fd911b98d29003a87';
 
     public const string CadvisorUnitPath = '/etc/systemd/system/orbit-cadvisor.service';
 

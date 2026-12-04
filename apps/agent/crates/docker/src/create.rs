@@ -587,7 +587,7 @@ fn checked_mounts(mounts: &[MountInput]) -> Result<Vec<Mount>, Failure> {
 }
 
 /// An absolute path with no empty, `.` or `..` segment, and not `/` alone.
-fn path_ok(path: &str) -> bool {
+pub(crate) fn path_ok(path: &str) -> bool {
     path.starts_with('/')
         && path != "/"
         && !path.chars().any(char::is_whitespace)

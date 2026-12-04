@@ -1,0 +1,50 @@
+sequenceDiagram
+  %% Target design: Gateway release of a retained revision
+  %% status: draft
+  %% command: orbit gateway:release:rollback <id> · POST /api/v1/gateway/releases/<id>/rollback
+  %% kind: gateway.release
+  autonumber
+  %% lane TR icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=executes tone=purple
+  %% lane N icon=server pill=target tone=amber
+  participant TR as Caller<br/>operator · API
+  participant GW as Gateway<br/>ordinary PHP entry
+  participant EN as Gateway engine<br/>Rust worker
+  participant N as Target Node<br/>signed executor
+  TR->>GW: Request retained rollback<br/>exact stopped-old release ID
+  %%> Input:
+  %%> - The Gateway resolves the release ID to the exact retained revision and serving host.
+  Note over GW: Admit release and run<br/>serving generation · lease
+  %%> Requirements:
+  %%> - the selected scope is a sealed retained fixture with a pinned incompatible protocol
+  GW-->>TR: 202 Accepted<br/>Gateway release record
+  %%> Result:
+  %%> - The release record links to the admitted Operation in its run phase.
+  GW->>EN: Start the committed check<br/>bound owner · release · Node
+  %%> How:
+  %%> - Keep the recorded owner and match every signed read to the bound host and attempt.
+  EN->>N: Read the release inventory<br/>signed file and Incus reads
+  %%> Checks:
+  %%> - live and old IDs match the admission, no switch journal or reconcile lease, and old is stopped
+  EN->>N: Read protocol markers<br/>two bounded Git blob reads
+  %%> What it does:
+  %%> - inspect the installed controller contract and exact retained commit, beneath the host release fence
+  EN->>N: Confirm stable host state<br/>preparation · old · live
+  %%> Checks:
+  %%> - Confirm no owned preparation cleanup, no activation journal and public health at the prior SHA.
+  alt incompatible retained protocol confirmed
+    EN-->>GW: Fail Build the release<br/>recovery protocol incompatible
+    %%> Result:
+    %%> - Project prepare / gateway.release_recovery_incompatible only from the confirmed refusal. Stock defaults to gateway.release_prepare_failed without its native detail.
+  else identity or receipt remains unresolved
+    EN-->>GW: Keep the recovery fence<br/>settle by live evidence
+    %%> Retry:
+    %%> - Stop new work on cancel or timeout. Reconcile a generation mismatch or missing receipt without manufacturing a refusal.
+  end
+  Note over GW: Keep stock handover<br/>publication · activation child
+  %%> What it does:
+  %%> - retains separate host/container forward modes, retained activation and exact-serving reconciliation
+  loop until terminal
+    TR->>GW: Read the release record<br/>release:show
+  end

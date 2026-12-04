@@ -1,0 +1,166 @@
+{
+  "launcher": [
+    "spikes/laravel-rust-queue/swamp/executor/proof/run-live",
+    "c4710d8cc5",
+    "/home/agent/cargo-target/debug/orbit-gateway-laravel-rust-queue",
+    "/home/agent/cargo-target/debug/orbit-executor"
+  ],
+  "attempts": [
+    {
+      "run_id": "0a4a35ac-b853-48ec-88ee-87c03262fafd",
+      "status": "failed",
+      "duration_ms": 87128,
+      "fixture_leftovers": 0,
+      "failure": {
+        "leg": "php",
+        "service": "reverb",
+        "error": "Class \"Inertia\\ServiceProvider\" not found",
+        "cause": "Gateway provider cache inherited by the distinct Reverb Laravel app",
+        "recovery": "Assign Reverb separate Laravel cache paths."
+      },
+      "provisioning": {
+        "failed_command": "incus init ubuntu-26.04-instance-stock wave8b-733c19771e --no-profiles --storage orbit-instances -c security.idmap.isolated=true -c limits.memory=256MiB -c user.orbit.wave8b=wave8b-733c19771e --project orbit-instances",
+        "error": "Error: yaml: construct errors: line 1: cannot construct !!str `inc sta...` into api.InstancePut",
+        "recovery": "Redirect Incus init stdin from /dev/null so it cannot consume the driver script as YAML.",
+        "successful_command": "incus init orbit-instance wave8b-ba5001d291 --no-profiles --storage orbit-instances -c security.idmap.isolated=true -c limits.memory=256MiB -c user.orbit.wave8b=wave8b-ba5001d291 --project orbit-instances </dev/null",
+        "start_command": "incus start wave8b-ba5001d291 --project orbit-instances </dev/null",
+        "systemd": "running",
+        "interfaces": [
+          "lo"
+        ],
+        "leftovers": 0
+      },
+      "assert_pair": "skipped",
+      "assert_cleanup": "succeeded"
+    },
+    {
+      "run_id": "ae273b27-655a-4c75-9745-8f64f0d93dc1",
+      "status": "failed",
+      "verified_at": "2026-12-02T20:50:55.205Z",
+      "duration_ms": 184028,
+      "fixture_leftovers": 0,
+      "failure": {
+        "phase": "PHP guest readiness",
+        "workflow_timeout_ms": 175000,
+        "diagnostic_command": "sudo -n incus exec nested-app-dev -- incus exec --project orbit-instances wave8b-7696e2535b-php -- systemctl is-system-running </dev/null",
+        "diagnostic_exit": 255,
+        "error": "Error: Failed to retrieve PID of executing child process",
+        "recovery": "Replace repeated two-second Incus exec probes with one bounded systemctl is-system-running --wait command."
+      },
+      "assert_pair": "skipped",
+      "assert_cleanup": "succeeded"
+    },
+    {
+      "run_id": "f9aae805-c54a-409b-9b16-cdea1ef44391",
+      "status": "failed",
+      "verified_at": "2026-12-02T20:54:16.497Z",
+      "duration_ms": 77984,
+      "fixture_leftovers": 0,
+      "failure": {
+        "phase": "PHP guest readiness",
+        "command": "timeout 45 incus exec --project orbit-instances wave8b-16c7460093-php -- systemctl is-system-running --wait </dev/null",
+        "observation": "Incus reported the guest running, but no runtime phase or operation was reached and the workflow exercise failed.",
+        "recovery": "Read PID and loopback-only network state from the Incus API, avoiding nested exec during qualification."
+      },
+      "assert_pair": "skipped",
+      "assert_cleanup": "succeeded"
+    },
+    {
+      "run_id": "8ac23d83-23cd-4165-93ff-ce1c746df3fc",
+      "status": "failed",
+      "verified_at": "2026-12-02T20:55:51.128Z",
+      "duration_ms": 12142,
+      "fixture_leftovers": 0,
+      "failure": {
+        "phase": "PHP guest state lookup",
+        "command": "incus query /1.0/instances/wave8b-466ba0bb07-php/state --project orbit-instances",
+        "error": "Error: --project cannot be used with the query command",
+        "recovery": "Set project=orbit-instances in the request URI."
+      },
+      "assert_pair": "skipped",
+      "assert_cleanup": "succeeded"
+    },
+    {
+      "run_id": "6f945a16-e2f6-4cf8-afbc-187f7a59588f",
+      "status": "failed",
+      "verified_at": "2026-12-02T20:56:36.790Z",
+      "duration_ms": 11000,
+      "fixture_leftovers": 0,
+      "failure": {
+        "phase": "PHP guest state qualification",
+        "command": "jq -cr '(.network // {}) | keys'",
+        "error": "jq is absent from nested-app-dev; command -v jq exited 1.",
+        "recovery": "Parse Incus state with the Node’s installed Python 3."
+      },
+      "assert_pair": "skipped",
+      "assert_cleanup": "succeeded"
+    },
+    {
+      "run_id": "6a2e8423-9f75-461e-92dd-fee70c9b1b31",
+      "status": "failed",
+      "verified_at": "2026-12-02T20:57:25.810Z",
+      "duration_ms": 9178,
+      "fixture_leftovers": 0,
+      "failure": {
+        "phase": "PHP guest state qualification",
+        "command": "jq -cr '(.network // {}) | keys'",
+        "error": "jq is absent from nested-app-dev; command -v jq exited 1.",
+        "recovery": "Parse Incus state with the Node’s installed Python 3."
+      },
+      "assert_pair": "skipped",
+      "assert_cleanup": "succeeded"
+    },
+    {
+      "run_id": "9c51cbc4-574a-475e-bfd9-399f77775f0f",
+      "status": "failed",
+      "verified_at": "2026-12-02T20:58:29.138Z",
+      "duration_ms": 20576,
+      "fixture_leftovers": 0,
+      "failure": {
+        "phase": "PHP operation exercise",
+        "observation": "The app-dev guest passed loopback-only qualification and the Reverb, executor and result listener readiness checks passed. The case exited at the operation assertion; the runtime did not retain the sanitized error in the staging diagnostic."
+      },
+      "assert_pair": "skipped",
+      "assert_cleanup": "succeeded"
+    },
+    {
+      "run_id": "948abfe5-88dc-445d-98ea-533e7a741b60",
+      "status": "failed",
+      "verified_at": "2026-12-02T20:59:33.217Z",
+      "duration_ms": 22217,
+      "fixture_leftovers": 0,
+      "failure": {
+        "phase": "PHP Valkey readiness",
+        "observation": "The loopback TCP readiness probe on port 16379 timed out before executor admission."
+      },
+      "assert_pair": "skipped",
+      "assert_cleanup": "succeeded"
+    },
+    {
+      "run_id": "936211fd-e011-4587-b5c4-7e513aa7b972",
+      "status": "failed",
+      "verified_at": "2026-12-02T21:00:44.581Z",
+      "duration_ms": 20842,
+      "fixture_leftovers": 0,
+      "assert_pair": "skipped",
+      "assert_cleanup": "succeeded",
+      "failure": {
+        "phase": "PHP proof operation",
+        "error": "Operation status=failed error=executor.proof_timeout",
+        "cause": "ManagedNodeEligibility requires a pinned SSH host fingerprint; fixture nodes lacked one, so the listener connected but did not subscribe to the target node.",
+        "recovery": "Pin the fixture SSH host key and fingerprint in the isolated Gateway Node rows."
+      }
+    }
+  ],
+  "proof_command_verify": {
+    "warm_copies": 0,
+    "task_owned_instances": 0,
+    "app_dev_incus_projects": [
+      "default",
+      "orbit-instances"
+    ],
+    "live_runs": 0
+  },
+  "source_commit": "c4710d8cc5b3631a29ee0b07cdb3941bb4c86f82",
+  "scenario_id": "executor-proof-live-pair"
+}

@@ -1,0 +1,118 @@
+id: 41863c02-74ad-410d-a554-a57032161e0d
+name: stock-gateway-release
+version: 1
+description: Paired proof for retained-recovery-protocol-refusal, run once per Gateway owner.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^mf-[a-f0-9]{24}$'}
+  required: [fixture]
+  additionalProperties: false
+jobs:
+- name: setup
+  steps:
+  - name: create
+    task:
+      <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: '${{ "stock-gateway-release-create-" + inputs.fixture }}'
+      inputs:
+        env: &fixture {FIXTURE: '${{ inputs.fixture }}'}
+        timeout: 120000
+        run: '"/home/orbit/mig-gateway-release-$FIXTURE/driver" "$FIXTURE" create'
+- name: check
+  dependsOn: [{job: setup, condition: &ok {type: succeeded}}]
+  steps:
+  - name: before
+    task:
+      <<: *command
+      behaviorName: '${{ "stock-gateway-release-before-" + inputs.fixture }}'
+      inputs:
+        env: *fixture
+        timeout: 60000
+        run: '"/home/orbit/mig-gateway-release-$FIXTURE/driver" "$FIXTURE" before'
+  - name: assert-before
+    dependsOn: [{step: before, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        "retained_incompatible_and_stopped" in steps.before.outputs.stdout.trim().split("\n") &&
+        "live_healthy_and_no_owned_preparation" in steps.before.outputs.stdout.trim().split("\n")
+      message: retained-recovery-protocol-refusal before observations did not match.
+      severity: high
+  - name: request
+    dependsOn: [{step: assert-before, condition: *ok}]
+    task:
+      <<: *command
+      behaviorName: '${{ "stock-gateway-release-request-" + inputs.fixture }}'
+      inputs:
+        env: *fixture
+        timeout: 60000
+        run: '"/home/orbit/mig-gateway-release-$FIXTURE/driver" "$FIXTURE" request'
+  - name: assert-request
+    dependsOn: [{step: request, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        "http_202" in steps.request.outputs.stdout.trim().split("\n") &&
+        "release_record_links_operation" in steps.request.outputs.stdout.trim().split("\n")
+      message: retained-recovery-protocol-refusal request observations did not match.
+      severity: high
+  - name: terminal
+    dependsOn: [{step: assert-request, condition: *ok}]
+    task:
+      <<: *command
+      behaviorName: '${{ "stock-gateway-release-terminal-" + inputs.fixture }}'
+      inputs:
+        env: *fixture
+        timeout: 480000
+        run: '"/home/orbit/mig-gateway-release-$FIXTURE/driver" "$FIXTURE" terminal'
+  - name: assert-terminal
+    dependsOn: [{step: terminal, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        "failed_build_the_release" in steps.terminal.outputs.stdout.trim().split("\n") &&
+        "phase=prepare" in steps.terminal.outputs.stdout.trim().split("\n") &&
+        "code=gateway.release_recovery_incompatible" in steps.terminal.outputs.stdout.trim().split("\n")
+      message: retained-recovery-protocol-refusal terminal observations did not match.
+      severity: high
+  - name: observe
+    dependsOn: [{step: assert-terminal, condition: *ok}]
+    task:
+      <<: *command
+      behaviorName: '${{ "stock-gateway-release-observe-" + inputs.fixture }}'
+      inputs:
+        env: *fixture
+        timeout: 60000
+        run: '"/home/orbit/mig-gateway-release-$FIXTURE/driver" "$FIXTURE" observe'
+  - name: assert-observe
+    dependsOn: [{step: observe, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        "prior_live_sha_and_units_unchanged" in steps.observe.outputs.stdout.trim().split("\n") &&
+        "retained_old_still_stopped" in steps.observe.outputs.stdout.trim().split("\n") &&
+        "no_preparation_or_switch" in steps.observe.outputs.stdout.trim().split("\n") &&
+        "no_activation_publication_migration_token_or_fleet_enqueue" in steps.observe.outputs.stdout.trim().split("\n")
+      message: retained-recovery-protocol-refusal observe observations did not match.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: setup, condition: &always {type: always}}
+  - {job: check, condition: *always}
+  steps:
+  - name: cleanup
+    task:
+      <<: *command
+      behaviorName: '${{ "stock-gateway-release-cleanup-" + inputs.fixture }}'
+      inputs:
+        env: *fixture
+        timeout: 120000
+        run: '"/home/orbit/mig-gateway-release-$FIXTURE/driver" "$FIXTURE" cleanup'
+  - name: assert-empty
+    dependsOn: [{step: cleanup, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.cleanup.outputs.stdout.trim() == "leftovers=0"'
+      message: Fixture cleanup did not establish zero leftovers.
+      severity: high

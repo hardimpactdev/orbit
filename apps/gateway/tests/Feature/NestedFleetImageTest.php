@@ -40,10 +40,10 @@ it('pins the normal image definition and its complete digest', function (): void
     // again from orbit-instance-0139a556d054 and orbit-instance-nested-0ef94d86a37f. The GitHub read token's refresher changed them from
     // orbit-instance-eb38ba07f824 and orbit-instance-nested-44da5f4b694f, and its stand-down on a linked auth.json changed them from
     // orbit-instance-e5c0db9c1824 and orbit-instance-nested-365c1d35964a. The C toolchain that the pinned Rust links with
-    // (`gcc`, `libc6-dev`, `binutils`) changed them from orbit-instance-25768013a3b6 and orbit-instance-nested-b2927fc86ebb.
-    expect($normal['alias'])->toBe('orbit-instance-fcfbc5a76cb2')
+    // (`gcc`, `libc6-dev`, `binutils`) and the network-wait mask both change the image definitions.
+    expect($normal['alias'])->toBe('orbit-instance-37a933e1350b')
         ->and(hash('sha256', json_encode($normal, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR)))
-        ->toBe('1759ff33fcb1509e5314c43088032605a7a6e9739cfded5dc31799d3f67fd2b2');
+        ->toBe('237c9a156bb6187cc57008ff2a52dca160a33edddf492481707c8dc1f56c167d');
 });
 
 it('names the runtime folder\'s trust module in agent\'s NSS store of both images, so Chromium trusts the Orbit root CA', function (): void {
@@ -69,9 +69,16 @@ it('names the runtime folder\'s trust module in agent\'s NSS store of both image
         ->and($normal['browser_trust']['library'])->toBe($part?->trustModule['library'] ?? null);
 });
 
+it('masks the network wait in both Instance images', function (): void {
+    foreach ([null, nestedImageIncus()] as $packages) {
+        expect(InstanceImage::for('10.253.0.1', $packages)['finish'])
+            ->toContain(['systemctl', 'mask', 'systemd-networkd-wait-online.service']);
+    }
+});
+
 it('pins the nested image definition for a planned Node converge', function (): void {
     // The script repair is also in the nested image. This pins the definition a later approved Node converge must build.
-    expect(InstanceImage::for('10.253.0.1', nestedImageIncus())['alias'])->toBe('orbit-instance-nested-c115dd0715e6');
+    expect(InstanceImage::for('10.253.0.1', nestedImageIncus())['alias'])->toBe('orbit-instance-nested-1f7aa87be43d');
 });
 
 it('gives a Node without the switch the same host intent members as before, and a switched-on Node only the nested image more', function (): void {
@@ -118,17 +125,12 @@ it('builds the nested-fleet variant with the pinned inner Incus, agent authority
         ->and($files['/etc/orbit/apparmor-off']['content'])->toBe("N\n")
         // One grant for both images (ADR 0268, amendment): the nested image's is the normal image's shared file.
         ->and($files[InstanceImage::SudoGrant])->toBe(array_column($normal['files'], null, 'path')[InstanceImage::SudoGrant])
-        // The network wait asks only for a route on eth0: the DNS that netplan's wait asks for never comes, and held each start for 120 s.
-        ->and($files[InstanceImage::NestedWaitOnline]['content'])
-        ->toBe("# Managed by Orbit.\n[Service]\nExecStart=\nExecStart=/usr/lib/systemd/systemd-networkd-wait-online --interface=eth0:routable --timeout=30\n")
-        // It sorts after netplan's drop-in, so its ExecStart replaces netplan's.
-        ->and(strcmp(basename(InstanceImage::NestedWaitOnline), '10-netplan.conf'))->toBeGreaterThan(0)
         // A stop of nftables leaves the inner Incus's tables alone.
         ->and($files['/etc/systemd/system/nftables.service.d/90-orbit-own-table.conf']['content'])
         ->toBe("# Managed by Orbit.\n[Service]\nExecStop=\nExecStop=/usr/sbin/nft destroy table inet orbit_agent_guard\n")
         // Every other file and step is the normal image's.
         ->and(array_values(array_diff_key($files, array_flip(['/etc/nftables.conf', '/etc/subuid', '/etc/subgid', '/etc/orbit/apparmor-off',
-            InstanceImage::NestedWaitOnline, '/etc/systemd/system/nftables.service.d/90-orbit-own-table.conf']))))
+            '/etc/systemd/system/nftables.service.d/90-orbit-own-table.conf']))))
         ->toBe(array_values(array_filter($normal['files'], fn (array $file): bool => ! in_array($file['path'], ['/etc/nftables.conf', '/etc/sysctl.d/90-orbit-no-userns.conf'], true))))
         ->and($nested['finish'])->toBe($normal['finish']);
 

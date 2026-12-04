@@ -1,0 +1,16 @@
+{
+  "scenario_id": "node-converge-base-digests-unchanged",
+  "qualification": "stock phase digest materialization",
+  "source_commit": "7d4e4a6d0abb5d18eb2f6f3824b39133fb1219d7",
+  "environment": "private staging on nested-gateway",
+  "fresh_input_expected": [],
+  "fresh_input_observed": [],
+  "replay_expected": ["agent", "software", "roles", "tools", "network"],
+  "replay_observed": ["agent", "software", "roles", "tools", "network"],
+  "changed_cli_expected": ["software", "roles", "tools", "network"],
+  "changed_cli_observed": ["software", "roles", "tools", "network"],
+  "paired_workflow_validated": true,
+  "live_operation_parity": false,
+  "staging_directories_left": 0,
+  "digest_directories_left": 0
+}

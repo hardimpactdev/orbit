@@ -1,0 +1,317 @@
+{
+  "run_id": "01add9c0-2547-47c7-9489-bd41440d956e",
+  "case_id": "schedule-container-controls",
+  "fixture": "ifp-container-native-eeaceb735ddb",
+  "gateway_commit": "738e89154db1f4fb4339a55ff8b30123af120339",
+  "owner": "rust",
+  "executor_sha256": "3912cd717ede3f77f656f945321b6515e1fef365c6ccf4a5911149d75e633b16",
+  "stock_agent_sha256": "de04dee08a8243ddb9bddef596d7d7fb168effd24820a88a6715f4df7f2f2274",
+  "status": "succeeded",
+  "jobs": [
+    {
+      "name": "schedule",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "stage-guest",
+          "status": "succeeded",
+          "duration_ms": 21014,
+          "artifacts": [
+            {
+              "id": "001b6e9e-c3b0-4a11-835c-53d4daf9be23",
+              "name": "result",
+              "version": 1
+            },
+            {
+              "id": "f833f074-7cee-4b19-af23-854dc5a9a531",
+              "name": "log",
+              "version": 1
+            }
+          ]
+        },
+        {
+          "name": "verify-controls",
+          "status": "succeeded",
+          "duration_ms": 127518,
+          "artifacts": [
+            {
+              "id": "db0a0fa5-d8c0-4de2-915c-d34554d833da",
+              "name": "result",
+              "version": 1
+            },
+            {
+              "id": "9c33ecaa-1096-4a9d-8c87-5650728a1f44",
+              "name": "log",
+              "version": 1
+            }
+          ]
+        },
+        {
+          "name": "proof-passed",
+          "status": "succeeded",
+          "duration_ms": 4,
+          "artifacts": []
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove-guest",
+          "status": "succeeded",
+          "duration_ms": 1725,
+          "artifacts": [
+            {
+              "id": "1fb35e2c-1382-4485-b679-3db0b2c81aec",
+              "name": "result",
+              "version": 1
+            },
+            {
+              "id": "5094699d-c4bb-47b3-b655-833abb50382e",
+              "name": "log",
+              "version": 1
+            }
+          ]
+        },
+        {
+          "name": "no-resources",
+          "status": "succeeded",
+          "duration_ms": 2,
+          "artifacts": []
+        }
+      ]
+    }
+  ],
+  "observed": {
+    "B1": {
+      "operation_id": 5,
+      "operation_kind": "instance.wake",
+      "status": "succeeded",
+      "fence_released": true,
+      "power_state": "Running",
+      "timer_states": {
+        "enabled": "active",
+        "disabled": "inactive"
+      },
+      "native": {
+        "run_id": "bfc863cd-9c83-40f4-88ff-95acb07f0897",
+        "workflow": "operation-instance-wake",
+        "status": "succeeded",
+        "steps": [
+          {
+            "job": "wake",
+            "step": "input",
+            "status": "succeeded",
+            "started_at": "2026-12-03T02:59:22.778Z",
+            "completed_at": "2026-12-03T02:59:24.520Z"
+          },
+          {
+            "job": "wake",
+            "step": "Wake the container",
+            "status": "succeeded",
+            "started_at": "2026-12-03T02:59:24.527Z",
+            "completed_at": "2026-12-03T02:59:40.793Z"
+          },
+          {
+            "job": "wake",
+            "step": "result",
+            "status": "succeeded",
+            "started_at": "2026-12-03T02:59:40.795Z",
+            "completed_at": "2026-12-03T02:59:41.195Z"
+          },
+          {
+            "job": "wake",
+            "step": "cleanup",
+            "status": "succeeded",
+            "started_at": "2026-12-03T02:59:41.197Z",
+            "completed_at": "2026-12-03T02:59:41.601Z"
+          }
+        ]
+      },
+      "rust_receipts": [
+        {
+          "step": "check-running",
+          "action": "incus.instance.read",
+          "status": "done",
+          "sent_ms": 1796266782890,
+          "done_ms": 1796266782971,
+          "receipt": {
+            "operation": "5:check-running",
+            "action": "incus.instance.read",
+            "status": "output",
+            "state": "present",
+            "power_state": "Running"
+          },
+          "sends": 1
+        },
+        {
+          "step": "timer-0",
+          "action": "systemd.unit.ensure",
+          "status": "done",
+          "sent_ms": 1796266782973,
+          "done_ms": 1796266783574,
+          "unit": "orbit-schedule-e86c494f-03ee-48b8-a0ac-d8667d39b5b3.timer",
+          "receipt": {
+            "status": "applied",
+            "changes": 2
+          },
+          "sends": 1
+        }
+      ],
+      "sleep": {
+        "id": 4,
+        "status": "succeeded",
+        "outcome": "stopped",
+        "steps": [
+          "timer-0",
+          "manual-0",
+          "timer-1",
+          "manual-1",
+          "power-transition"
+        ]
+      },
+      "wake": "started",
+      "elapsed_calendar_slot": 1796266759,
+      "catchup_invocations": 0
+    },
+    "B2": {
+      "operation_id": 7,
+      "operation_kind": "instance.deploy",
+      "status": "succeeded",
+      "fence_released": true,
+      "power_state": "Running",
+      "timer_states": {
+        "enabled": "active",
+        "disabled": "inactive"
+      },
+      "native": {
+        "run_id": "a6ce9d2e-4c01-4d35-a31a-336af3f154f4",
+        "workflow": "operation-instance-deploy-direct",
+        "status": "succeeded",
+        "steps": [
+          {
+            "job": "deploy",
+            "step": "Write the container intent",
+            "status": "succeeded",
+            "started_at": "2026-12-03T02:59:51.689Z",
+            "completed_at": "2026-12-03T02:59:52.167Z"
+          },
+          {
+            "job": "deploy",
+            "step": "Start the container",
+            "status": "succeeded",
+            "started_at": "2026-12-03T02:59:52.172Z",
+            "completed_at": "2026-12-03T03:00:15.250Z"
+          },
+          {
+            "job": "deploy",
+            "step": "Prepare the container",
+            "status": "succeeded",
+            "started_at": "2026-12-03T03:00:15.272Z",
+            "completed_at": "2026-12-03T03:00:24.116Z"
+          },
+          {
+            "job": "deploy",
+            "step": "Check out in the container",
+            "status": "succeeded",
+            "started_at": "2026-12-03T03:00:24.123Z",
+            "completed_at": "2026-12-03T03:00:29.440Z"
+          },
+          {
+            "job": "deploy",
+            "step": "Run dev deploy steps-0",
+            "status": "succeeded",
+            "started_at": "2026-12-03T03:00:29.462Z",
+            "completed_at": "2026-12-03T03:00:31.140Z"
+          },
+          {
+            "job": "deploy",
+            "step": "Finish the container",
+            "status": "succeeded",
+            "started_at": "2026-12-03T03:00:31.152Z",
+            "completed_at": "2026-12-03T03:00:47.561Z"
+          },
+          {
+            "job": "deploy",
+            "step": "Read the container result",
+            "status": "succeeded",
+            "started_at": "2026-12-03T03:00:47.635Z",
+            "completed_at": "2026-12-03T03:00:48.106Z"
+          },
+          {
+            "job": "deploy",
+            "step": "Remove the run folder",
+            "status": "succeeded",
+            "started_at": "2026-12-03T03:00:48.117Z",
+            "completed_at": "2026-12-03T03:00:48.736Z"
+          }
+        ]
+      },
+      "rust_receipts": [
+        {
+          "step": "check-running",
+          "action": "incus.instance.read",
+          "status": "done",
+          "sent_ms": 1796266849653,
+          "done_ms": 1796266849840,
+          "receipt": {
+            "operation": "7:check-running",
+            "action": "incus.instance.read",
+            "status": "output",
+            "state": "present",
+            "power_state": "Running"
+          },
+          "sends": 1
+        },
+        {
+          "step": "timer-0",
+          "action": "systemd.unit.ensure",
+          "status": "done",
+          "sent_ms": 1796266849843,
+          "done_ms": 1796266850783,
+          "unit": "orbit-schedule-e86c494f-03ee-48b8-a0ac-d8667d39b5b3.timer",
+          "receipt": {
+            "status": "applied",
+            "changes": 2
+          },
+          "sends": 1
+        }
+      ],
+      "sleep": {
+        "id": 6,
+        "status": "succeeded",
+        "outcome": "stopped",
+        "steps": [
+          "timer-0",
+          "manual-0",
+          "timer-1",
+          "manual-1",
+          "power-transition"
+        ]
+      },
+      "checkout_commit": "f9679424e42c903b2459fa21a3dbc56e2b77127e",
+      "deploy_step_commit": "f9679424e42c903b2459fa21a3dbc56e2b77127e",
+      "history": {
+        "id": 1,
+        "status": "succeeded",
+        "commit": "f9679424e42c903b2459fa21a3dbc56e2b77127e",
+        "events": [
+          {
+            "type": "phase",
+            "phase": "before_activation",
+            "step_name": "record-checkout",
+            "status": "succeeded"
+          }
+        ]
+      }
+    }
+  },
+  "cleanup": {
+    "leftovers": 0,
+    "gateway_repo_absent": true,
+    "node_staging_absent": true,
+    "ssh_unit_absent": true
+  }
+}

@@ -41,6 +41,8 @@ abstract readonly class TaskPullRequestProjection implements DirectOperationProj
 
     public function apply(Operation $operation, array $data): Operation
     {
+        $direct = app(DirectOperation::class);
+        $direct->assertRun($operation, ValidatedData::string($data['run_id']));
         $status = OperationStatus::from(ValidatedData::string($data['status']));
         if ($status === OperationStatus::Succeeded) {
             $native = ValidatedData::object($data['result'] ?? []);
@@ -55,7 +57,7 @@ abstract readonly class TaskPullRequestProjection implements DirectOperationProj
         }
         $data['result'] = $result;
 
-        return app(DirectOperation::class)->project($operation, $data, $result);
+        return $direct->project($operation, $data, $result);
     }
 
     /**

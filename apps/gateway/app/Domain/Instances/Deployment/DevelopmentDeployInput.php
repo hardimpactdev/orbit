@@ -80,7 +80,7 @@ final readonly class DevelopmentDeployInput
             'execution_secrets' => $copies];
     }
 
-    private function owner(Operation $operation): Instance
+    public function owner(Operation $operation): Instance
     {
         $instance = Instance::query()->with(['node', 'project'])->findOrFail($operation->target_id);
         $intent = ValidatedData::object($operation->input['deployment']);

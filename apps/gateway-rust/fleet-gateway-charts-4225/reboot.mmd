@@ -1,0 +1,58 @@
+sequenceDiagram
+  %% Target design: Fleet reboot assessment
+  %% status: draft
+  %% command: POST /api/v1/fleet/reboot · scheduled pass
+  %% kind: fleet.reboot
+  autonumber
+  %% lane TR icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=executes tone=purple
+  %% lane N icon=server pill=target tone=amber
+  participant TR as Caller<br/>operator · API
+  participant GW as Gateway<br/>ordinary PHP entry
+  participant EN as Gateway engine<br/>Rust worker
+  participant N as Target Node<br/>signed executor
+  TR->>GW: Request reboot pass<br/>Node IDs · manual or nightly
+  %%> Input:
+  %%> - The scheduled pass enforces the window. An explicit manual call runs at once.
+  Note over GW: Freeze Nodes and holds<br/>serving Node row · exclusion
+  %%> Requirements:
+  %%> - the selected signed scope is an explicit manual set of held, ordinary Linux Nodes
+  GW-->>TR: 202 Accepted<br/>manual Operation ID
+  %%> Result:
+  %%> - The response identifies the admitted root Operation.
+  GW->>EN: Start the committed pass<br/>owner · ordered participant rows
+  %%> How:
+  %%> - Keep the bound worker and ordered child cursor across redelivery.
+  loop one admitted target at a time
+    Note over EN: Gate the Node child<br/>prior observed outcomes
+    %%> When:
+    %%> - A recorded earlier failure stops dispatch. A decided deferral permits it.
+    EN->>N: Read the boot state<br/>boot ID · kernel · marker · units
+    %%> Checks:
+    %%> - Read boot ID with machine.boot.read. Bind the required kernel, marker mtime and failed-unit evidence to that boot.
+    alt reboot marker absent
+      Note over EN: Record not_due<br/>kernel and admitted hold
+      %%> Result:
+      %%> - Preserve the admitted hold even with no marker. No drain is issued.
+    else reboot marker present on held Node
+      Note over EN: Record deferred<br/>operator_hold · boot and due time
+      %%> Result:
+      %%> - Keep the boot baseline and marker time so overdue reporting can run.
+    end
+  end
+  alt all reads classified
+    EN-->>GW: Commit successful pass<br/>ordered outcomes · overdue alerts
+    %%> Result:
+    %%> - Return ordered not_due or deferred rows with the existing alert inputs.
+  else failure, cancel or timeout
+    EN-->>GW: Commit failed pass<br/>known halt or unknown results
+    %%> Result:
+    %%> - a recorded failure blocks later target reads, and an unobserved earlier target remains unknown
+  end
+  Note over GW: Retain stock drain/reboot<br/>CI · Gateway · Swamp confirmation
+  %%> When:
+  %%> - Use stock for due, unheld targets and their CI, control path or Swamp roles.
+  loop until terminal
+    TR->>GW: Read the Operation<br/>operation:show
+  end

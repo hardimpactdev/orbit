@@ -1,0 +1,82 @@
+id: 11053d56-b71b-50ef-9583-60ba362f664e
+name: instance-destroy-stock
+version: 1
+description: Force-destroy a disposable development clone with a private Route and observe its surviving source and sibling.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^mig-[a-f0-9]{24}$'}
+  required: [fixture]
+jobs:
+- name: stock
+  steps:
+  - name: prepare
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "destroy-prepare-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: '/home/orbit/mig-complete-"$FIXTURE"/step destroy prepare'
+  - name: submit
+    dependsOn: [{step: prepare, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "destroy-submit-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: '/home/orbit/mig-complete-"$FIXTURE"/step destroy submit'
+  - name: observe
+    dependsOn: [{step: submit, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "destroy-observe-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: '/home/orbit/mig-complete-"$FIXTURE"/step destroy observe'
+  - name: check
+    dependsOn: [{step: observe, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps.observe.outputs.stdout.contains('"http_status":202') &&
+        steps.observe.outputs.stdout.contains('"succeeded":true') &&
+        steps.observe.outputs.stdout.contains('"receipts_matched":true') &&
+        steps.observe.outputs.stdout.contains('"source_survives":true') &&
+        steps.observe.outputs.stdout.contains('"clone_absent":true') &&
+        steps.observe.outputs.stdout.contains('"owned_resources_absent":true') &&
+        steps.observe.outputs.stdout.contains('"withdrawal_verified":true') &&
+        steps.observe.outputs.stdout.contains('"sibling_serves":true') &&
+        steps.observe.outputs.stdout.contains('"removal_completed":true') &&
+        steps.observe.outputs.stdout.contains('"holds_released":true')
+      message: Stock PHP must admit and settle the Operation with the independently observed fixture effects.
+      severity: high
+- name: cleanup
+  dependsOn: [{job: stock, condition: {type: always}}]
+  steps:
+  - name: remove-fixture
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "destroy-cleanup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: '/home/orbit/mig-complete-"$FIXTURE"/step destroy cleanup'
+  - name: check-cleanup
+    dependsOn: [{step: remove-fixture, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["remove-fixture"].outputs.stdout.contains('"leftovers":0')
+      message: Assert absence of all run-owned resources.
+      severity: high

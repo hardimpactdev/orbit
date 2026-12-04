@@ -701,32 +701,11 @@ class Release:
                 for name in source]
 
     def stop_work(self, machine, names):
-        # Stop the timers first. A fire already in progress must finish before the other
-        # release can enable its timers. Never terminate a running scheduled command.
+        # Close the old triggers before starting any candidate timer. Scheduled services
+        # can finish independently of the release handover.
         timers = [name for name in names if name.endswith(".timer")]
         for name in timers:
             self.units(machine, "disable", "--now", "--", name)
-        for timer in timers:
-            service = timer.removesuffix(".timer") + ".service"
-            deadline = time.monotonic() + 120
-            properties = ("show", "-p", "ActiveState,MainPID,ControlPID", service)
-            while time.monotonic() < deadline:
-                state = dict(line.split("=", 1) for line in self.units(machine, *properties).stdout.splitlines())
-                if state["ActiveState"] not in ("active", "activating", "deactivating", "reloading"):
-                    break
-                # Wait for the observed fire without signaling it. Query its unit again afterwards:
-                # an additional ExecStart or ExecStop can acquire the unit before it becomes inactive.
-                pid = int(state["MainPID"]) or int(state["ControlPID"])
-                if pid <= 0:
-                    raise Refusal("deployment.step_failed: running Schedule has no observable process")
-                args = ["tail", f"--pid={pid}", "--follow", "/dev/null"]
-                remaining = max(0.01, deadline - time.monotonic())
-                if machine == "host":
-                    run(args, timeout=remaining)
-                else:
-                    self.guest(machine, *args, timeout=remaining)
-            else:
-                raise Refusal("deployment.step_failed: a Schedule is still running")
         for name in names:
             if name not in timers and not name.startswith("orbit-schedule-"):
                 self.units(machine, "disable", "--now", "--", name)

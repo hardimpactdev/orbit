@@ -1,0 +1,46 @@
+#!/bin/bash
+set -euo pipefail
+source /etc/orbit/instance
+[[ $ORBIT_INSTANCE_ID == 4225 && $ORBIT_NODE == beast ]]
+handoff=/tmp/route-caddy-4225.I7mw73gg
+ready="$handoff/ready.json"
+B=/home/orbit/rt-set-r2
+module=apps/gateway-rust/src/route_target_set.rs
+read_json() { jq -er "$1 | strings | select(length > 0)" "$2"; }
+gateway_commit=$(read_json .gateway_source "$ready")
+gateway_bin=$(read_json .gateway_executable.path "$ready")
+gateway_sha=$(read_json .gateway_executable.sha256 "$ready")
+executor_commit=$(read_json .executor_source "$ready")
+executor_bin=$(read_json .executor_executable.path "$ready")
+executor_sha=$(read_json .executor_executable.sha256 "$ready")
+target=$(read_json .commit "$handoff/target-source.json")
+[[ $(jq -er .instance "$ready") == "$ORBIT_INSTANCE_ID" ]]
+[[ $(read_json .node "$ready") == "$ORBIT_NODE" ]]
+[[ $(read_json .target_source "$ready") == "$target" ]]
+[[ $(read_json .executor_executable.feature "$ready") == config.caddy_staged_publication ]]
+[[ $(git rev-parse "$gateway_commit:$module") == "$(git hash-object "$module")" ]]
+[[ $(sha256sum "$gateway_bin" | cut -d' ' -f1) == "$gateway_sha" ]]
+[[ $(sha256sum "$executor_bin" | cut -d' ' -f1) == "$executor_sha" ]]
+remote() { incus exec nested-gateway -- runuser -u orbit -- "$@"; }
+remote mkdir -m700 "$B/candidate"
+remote mkdir -m700 -p "$B/candidate/php" "$B/candidate/artifacts"
+git archive "$gateway_commit" apps/gateway packages/php-sdk | remote tar -xf - -C "$B/candidate/php"
+remote sh -c 'umask 077; cat >"$1/rust-gateway"; chmod 700 "$1/rust-gateway"' _ "$B/candidate" <"$gateway_bin"
+remote sh -c 'umask 077; cat >"$1/artifacts/orbit-agent"; chmod 700 "$1/artifacts/orbit-agent"' _ "$B/candidate" <"$executor_bin"
+remote sh -c 'cat >"$1/release.json"' _ "$B/candidate" <"$ready"
+remote bash -euo pipefail -c '
+cd "$1/candidate"
+[[ $(sha256sum rust-gateway | cut -d" " -f1) == "$2" ]]
+[[ $(sha256sum artifacts/orbit-agent | cut -d" " -f1) == "$3" ]]
+stock=$(cat ../artifacts.path)
+for asset in bin lib pkg-root nats-server gateway.sqlite tools.json; do
+    ln -s "$stock/$asset" "artifacts/$asset"
+done
+cmp php/apps/gateway/composer.lock ../php/apps/gateway/composer.lock
+cp -a --reflink=auto ../php/apps/gateway/vendor php/apps/gateway/
+cp -a ../routing .
+cp -a ../proof .
+printf "%s\n" "$PWD/artifacts" >artifacts.path
+printf "%s\n" "$4" >source
+printf "%s\n" "$5" >executor-source
+' _ "$B" "$gateway_sha" "$executor_sha" "$gateway_commit" "$executor_commit"

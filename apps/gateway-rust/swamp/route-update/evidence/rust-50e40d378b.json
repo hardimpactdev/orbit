@@ -1,0 +1,1742 @@
+{
+  "id": "929cf480-adc1-4c77-89f0-7a8f86e6432a",
+  "workflowId": "ddc23ced-03ea-4ef4-8959-e1206f03d782",
+  "workflowName": "route-update-private-hostname-serves-app",
+  "inputs": {
+    "fixture": "ru-rust04",
+    "owner": "rust"
+  },
+  "status": "succeeded",
+  "startedAt": "2026-12-01T21:09:12.807Z",
+  "completedAt": "2026-12-01T21:09:26.961Z",
+  "duration": 14154,
+  "path": "/home/orbit/ru-ad0d0fd9/repo/.swamp/workflow-runs/ddc23ced-03ea-4ef4-8959-e1206f03d782/workflow-run-929cf480-adc1-4c77-89f0-7a8f86e6432a.yaml",
+  "case": "private hostname replacement serves the same app",
+  "instance": {
+    "node": "beast",
+    "name": "gateway-rust-spike",
+    "id": 4225,
+    "fixture_root": "/home/orbit/ru-ad0d0fd9"
+  },
+  "release": {
+    "path": "/home/orbit/ru-ad0d0fd9/releases/50e40d378b",
+    "source": "50e40d378b93f172dcbde2e973e5898fa862db93",
+    "archive": "/tmp/route-r2-50e40d378b/source.tar.gz",
+    "archive_sha256": "c55d5dab0bdeafdae049b930a6025c20cf53339c3be8839c5986cb963eb0fb0d",
+    "staged_git_objects": {
+      "apps/gateway": "9eff45ab63e840896b7750125e58d598664ba0de",
+      "packages/php-sdk": "91eb4cf5199ceab2c16861020f374b44fdc13827",
+      "spikes/laravel-rust-queue/bin/route-update-current.php": "8cd7bc284ac10512fdfb1e0d59bb399d35d6e25f"
+    },
+    "verification": "Recomputed Git tree and blob IDs on the extracted release before copying the existing stock vendor dependencies. Private bind mounts presented the release and executable at the workflow paths. Both live /proc/PID/exe files matched the staged executable.",
+    "executable": "/tmp/route-r2-50e40d378b/gateway",
+    "sha256": "cb24577e8301149634c81afe08013d3af863254d9efffc7fb0856f8e7ef0facc",
+    "running_processes": {
+      "serve": {
+        "pid": 584400,
+        "argv": [
+          "/home/orbit/ru-ad0d0fd9/rust-gateway",
+          "serve"
+        ],
+        "sha256": "cb24577e8301149634c81afe08013d3af863254d9efffc7fb0856f8e7ef0facc"
+      },
+      "engine:worker": {
+        "pid": 584401,
+        "argv": [
+          "/home/orbit/ru-ad0d0fd9/rust-gateway",
+          "engine:worker"
+        ],
+        "sha256": "cb24577e8301149634c81afe08013d3af863254d9efffc7fb0856f8e7ef0facc"
+      }
+    }
+  },
+  "fixture": {
+    "checkout_commit": "6612db13cdd316bf69a07e4739fe6ff2bfb677ce",
+    "stock_php_source": "208bdc5743f1a661642b4154fa3b4159fbc22a69",
+    "approved_chart_blob": "b8f3c4f262c79f8923ee6e84fcaacf9698305db7",
+    "executor_source": "78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9",
+    "tap_source": "55730198ad265c6e93b7dd4e23776ef62cef550b",
+    "sha256": {
+      "fixture/fixtures.sql": "97e5ea4c40ec26c67c90aa7a11706d1c3a90e9aabbe7fb09f80c0d38a368e48d",
+      "fixture/fx": "5f183ec5721876f12b4b64a3577c348e3b85989c630bece895a53ff330bd9eec",
+      "fixture/holder.sh": "33c2878b77397ac2c0e40baeccc22f93c24dec27d7dd411bce447564a697653a",
+      "fixture/lib.sh": "4610b16f6de1d98d892ce8f78005c299ffa9da46faf21b29c1b5afee5243ad03",
+      "fixture/target.sh": "72a95c187257ca79ebe4b2250ef76fc8957df736bd6ea06db633a66d243445ea",
+      "fx": "93a544845c55a006b8f9420647476825968caa967309c0a3dc6d637017e76b1d",
+      "gateway": "3eb2b60bcca6f8a53cc91933b84985b318367d2d6cb332ee6efb2fefc2f6b649",
+      "holder": "33c2878b77397ac2c0e40baeccc22f93c24dec27d7dd411bce447564a697653a",
+      "observe": "febb7a8f2ba7aaebb6a098200afbf376f69f32df67537a3f8b66298676cea184",
+      "target": "72a95c187257ca79ebe4b2250ef76fc8957df736bd6ea06db633a66d243445ea",
+      "seed.sql": "97e5ea4c40ec26c67c90aa7a11706d1c3a90e9aabbe7fb09f80c0d38a368e48d",
+      "save-plan": "a9d0da2671445b2f222b84fedc378251896473b8a9a116ae5da5252e340adb7a",
+      "schema.json": "4c0981b6002edebc51a6753cb497094f7c5eebe7063fe164c30a38bd47d192fe",
+      "repo/workflows/workflow-route-update-private-hostname-serves-app.yaml": "20bfc8966a8cfce9471149e56a8fbb7a23e6de09859f2cb90102d9374826ad4e",
+      "source.rev": "9778d55ac3f63ffafe23778ec2414ccba0c619d36305465517e0d2ac17066023",
+      "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/manifest.json": "8cfd0fb183f547c66e9f4d915e0a3dd3ce5bbac4a2103aa6c7dd4fa54e55c647",
+      "/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/gateway.sqlite": "d028653c1cc116eba612989f533d9afc2df1aca9b6e085e26101a4ef09bf448d"
+    }
+  },
+  "references": {
+    "stock": {
+      "id": "4cad1b99-b694-4e5b-81ca-c4fd05ccabe7",
+      "status": "succeeded",
+      "evidence_sha256": "37bda5e24394b845c951af543d5af0e74cd90fd4b789c2d05abd8172e3a46e46",
+      "worker_inputs_sha256": "b9839e6bc8d27c3087a725c253ba255e680d3d1e96c347ae9803182162155f2b",
+      "input_capture_evidence_sha256": "80e8a1f5c833220cfbc07a98d36845bdbd99ae2280aa792f4850da4a195524ea"
+    },
+    "prior_failed_rust": [
+      "fa15b6ef-1fd9-4d88-b2b8-bd8fda485187",
+      "7af3ac34-3c10-49d2-8697-8eedc8192d11"
+    ],
+    "prior_rust_evidence_sha256": "cd5743ca92aa9cb55827a914d84843015365f6902dd5186063402efe2bbb2785",
+    "earlier_run_of_this_release": {
+      "id": "55994dc3-bf2a-497b-8178-1dedd6d2f97c",
+      "inputs": {
+        "fixture": "ru-rust03",
+        "owner": "rust"
+      },
+      "status": "succeeded",
+      "path": "/home/orbit/ru-ad0d0fd9/repo/.swamp/workflow-runs/ddc23ced-03ea-4ef4-8959-e1206f03d782/workflow-run-55994dc3-bf2a-497b-8178-1dedd6d2f97c.yaml",
+      "collection": "All native assertions passed. The separate journal collector rejected an empty line between records. The complete identity capture is from the subsequent native run recorded here."
+    }
+  },
+  "workflow_validation": {
+    "passed": true,
+    "checks": 22,
+    "warnings": 0
+  },
+  "jobs": {
+    "setup": {
+      "status": "succeeded",
+      "steps": {
+        "launch": {
+          "status": "succeeded",
+          "artifacts": [
+            {
+              "name": "result",
+              "dataId": "ebaa5601-c077-472a-aded-2643548c836a",
+              "version": 1
+            },
+            {
+              "name": "log",
+              "dataId": "d02d12a6-ad2a-4111-8300-7e576ecf74d1",
+              "version": 1
+            },
+            {
+              "name": "report-swamp-method-summary",
+              "dataId": "e1131efa-868c-4263-a8e4-97d9d7b3f7f3",
+              "version": 1
+            },
+            {
+              "name": "report-swamp-method-summary-json",
+              "dataId": "2e73a89e-8d54-43f2-ba54-e4b5d309f041",
+              "version": 1
+            }
+          ],
+          "stdout": [
+            "ready ru-rust04",
+            "   INFO  Running migrations.  ",
+            "  2027_04_02_000000_create_rust_firewall_notices ................ 10.83ms DONE",
+            "  2027_04_02_000001_create_rust_firewall_starts .................. 1.94ms DONE",
+            "   INFO  Configuration cached successfully.  ",
+            "50e40d378b93f172dcbde2e973e5898fa862db93",
+            "700 orbit /home/orbit/ru-ad0d0fd9/runs/ru-rust04/sockets",
+            "600 orbit /home/orbit/ru-ad0d0fd9/runs/ru-rust04/sockets/route.sock",
+            "600 orbit /home/orbit/ru-ad0d0fd9/runs/ru-rust04/sockets/engine.sock",
+            "6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-agent",
+            "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/nats-server",
+            "555fde934423d0ee8e818b7931eeaacf164f0cd894f77666046bf4f2fa5ca97c  /home/orbit/fw-proof/worker-routing/rust-gateway",
+            "bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee  /usr/bin/php",
+            "678ade3bfc088749c81a681adc603333ee0bb023b6a6cfe3c0f58bef8ff854e9  /usr/bin/caddy",
+            "0171346a3588019a73a0e9d28e64447688ad87261e6eceb49b3febf6bd603da3  /usr/local/bin/swamp",
+            "cb24577e8301149634c81afe08013d3af863254d9efffc7fb0856f8e7ef0facc  /home/orbit/ru-ad0d0fd9/rust-gateway"
+          ]
+        }
+      }
+    },
+    "change": {
+      "status": "succeeded",
+      "steps": {
+        "original": {
+          "status": "succeeded",
+          "artifacts": [
+            {
+              "name": "result",
+              "dataId": "286e5d74-e7ea-4e1b-9a6e-2a9c1fd11f21",
+              "version": 1
+            },
+            {
+              "name": "log",
+              "dataId": "9df01c60-2db9-43d3-bedb-f5d22fe70611",
+              "version": 1
+            },
+            {
+              "name": "report-swamp-method-summary",
+              "dataId": "a593b75a-a317-4ad3-b95c-bc095f09b85e",
+              "version": 1
+            },
+            {
+              "name": "report-swamp-method-summary-json",
+              "dataId": "28917671-c1a7-49b0-bf44-819be92dc1c0",
+              "version": 1
+            }
+          ],
+          "stdout": [
+            {
+              "route": {
+                "id": 1,
+                "status": "active",
+                "publication": "private",
+                "provenance": "explicit",
+                "web_root": null,
+                "instance_id": 1
+              },
+              "new_unclaimed": true,
+              "new_ip": "10.232.0.2",
+              "host": "old.ru.test",
+              "ip": "10.232.0.2",
+              "http": 200,
+              "actual": "6adf4a20783f2250ee360203bddad116faf27a09f3e3c0d7c60e7b59824dd9d0",
+              "expected": "6adf4a20783f2250ee360203bddad116faf27a09f3e3c0d7c60e7b59824dd9d0",
+              "exact_bytes": true
+            },
+            "old-only"
+          ]
+        },
+        "serving": {
+          "status": "succeeded",
+          "assert": {
+            "passed": true,
+            "expr": "steps.original.outputs.stdout.contains('old-only') && steps.original.outputs.stdout.contains('\"new_unclaimed\": true') && steps.original.outputs.stdout.contains('\"new_ip\": \"10.232.0.2\"') && steps.original.outputs.stdout.contains('\"ip\": \"10.232.0.2\"') && steps.original.outputs.stdout.contains('\"http\": 200') && steps.original.outputs.stdout.contains('\"exact_bytes\": true') && steps.original.outputs.stdout.contains('\"status\": \"active\"') && steps.original.outputs.stdout.contains('\"publication\": \"private\"') && steps.original.outputs.stdout.contains('\"provenance\": \"explicit\"') && steps.original.outputs.stdout.contains('\"web_root\": null') && steps.original.outputs.stdout.contains('\"instance_id\": 1')",
+            "message": "The private old hostname must already serve the known file and the replacement must be available.",
+            "severity": "high"
+          }
+        },
+        "patch": {
+          "status": "succeeded",
+          "artifacts": [
+            {
+              "name": "result",
+              "dataId": "5220583f-b259-400e-b281-1b1d4d514347",
+              "version": 1
+            },
+            {
+              "name": "log",
+              "dataId": "278519f3-f3fb-4daf-9c83-0aa417eb740c",
+              "version": 1
+            },
+            {
+              "name": "report-swamp-method-summary",
+              "dataId": "a5f42e93-57d1-41aa-b394-e102af9b7be0",
+              "version": 1
+            },
+            {
+              "name": "report-swamp-method-summary-json",
+              "dataId": "e0198dd6-a60e-4287-80a9-2488008488dd",
+              "version": 1
+            }
+          ],
+          "stdout": [
+            {
+              "http": 202,
+              "kind": "route.update",
+              "operation": 1
+            }
+          ]
+        },
+        "accepted": {
+          "status": "succeeded",
+          "assert": {
+            "passed": true,
+            "expr": "steps.patch.outputs.stdout.contains('\"http\": 202') && steps.patch.outputs.stdout.contains('\"kind\": \"route.update\"')",
+            "message": "PATCH must admit route.update.",
+            "severity": "high"
+          }
+        },
+        "poll": {
+          "status": "succeeded",
+          "artifacts": [
+            {
+              "name": "result",
+              "dataId": "09eea087-b181-443c-a6a7-0e2b4f25fce3",
+              "version": 1
+            },
+            {
+              "name": "log",
+              "dataId": "dd524763-2f86-463a-a8c6-ad7b66aedb91",
+              "version": 1
+            },
+            {
+              "name": "report-swamp-method-summary",
+              "dataId": "49ad1087-d768-42b7-8675-1166906889a2",
+              "version": 1
+            },
+            {
+              "name": "report-swamp-method-summary-json",
+              "dataId": "45885cd7-1f96-47c5-9272-d48d9ff57c2a",
+              "version": 1
+            }
+          ],
+          "stdout": [
+            {
+              "http": 200,
+              "kind": "route.update",
+              "status": "succeeded",
+              "result": {
+                "ready": true,
+                "route_id": 2
+              },
+              "failed_step": null,
+              "error": null,
+              "elapsed_ms": 5068.790551,
+              "poll_ms": 100,
+              "operation": 1
+            }
+          ]
+        },
+        "succeeded": {
+          "status": "succeeded",
+          "assert": {
+            "passed": true,
+            "expr": "steps.poll.outputs.stdout.contains('\"status\": \"succeeded\"') && steps.poll.outputs.stdout.contains('\"ready\": true') && steps.poll.outputs.stdout.contains('\"route_id\": 2')",
+            "message": "The replacement Route must become ready within five minutes.",
+            "severity": "high"
+          }
+        },
+        "replacement": {
+          "status": "succeeded",
+          "artifacts": [
+            {
+              "name": "result",
+              "dataId": "37a258c1-025b-49d6-af6e-40168aed3e03",
+              "version": 1
+            },
+            {
+              "name": "log",
+              "dataId": "d7126c16-4ff2-4f80-95d8-7ff4bba28c33",
+              "version": 1
+            },
+            {
+              "name": "report-swamp-method-summary",
+              "dataId": "1e689ce3-0f88-446f-aee1-084239662f7c",
+              "version": 1
+            },
+            {
+              "name": "report-swamp-method-summary-json",
+              "dataId": "5c154626-5a6d-4ea2-8712-63f70ee2dd6d",
+              "version": 1
+            }
+          ],
+          "stdout": [
+            {
+              "route": {
+                "id": 2,
+                "kind": "app",
+                "project_id": 1,
+                "node_id": 2,
+                "cluster_id": null,
+                "generation_basis_node_id": null,
+                "domain": "new.ru.test",
+                "provenance": "explicit",
+                "publication": "private",
+                "status": "active",
+                "failed_step": null,
+                "error_code": null,
+                "replaces_route_id": null,
+                "replaced_by_route_id": null,
+                "replacement_step": null,
+                "target_set_step": null,
+                "target": {
+                  "id": 2,
+                  "instance_id": 1,
+                  "position": 0
+                },
+                "targets": [
+                  {
+                    "id": 2,
+                    "instance_id": 1,
+                    "position": 0
+                  }
+                ],
+                "process_id": null,
+                "upstream": null,
+                "analytics_instance_id": null,
+                "web_root": null
+              },
+              "old_absent": true,
+              "host": "new.ru.test",
+              "ip": "10.232.0.2",
+              "http": 200,
+              "actual": "6adf4a20783f2250ee360203bddad116faf27a09f3e3c0d7c60e7b59824dd9d0",
+              "expected": "6adf4a20783f2250ee360203bddad116faf27a09f3e3c0d7c60e7b59824dd9d0",
+              "exact_bytes": true
+            },
+            "new-only"
+          ]
+        },
+        "serves-app": {
+          "status": "succeeded",
+          "assert": {
+            "passed": true,
+            "expr": "steps.replacement.outputs.stdout.contains('new-only') && steps.replacement.outputs.stdout.contains('\"old_absent\": true') && steps.replacement.outputs.stdout.contains('\"domain\": \"new.ru.test\"') && steps.replacement.outputs.stdout.contains('\"status\": \"active\"') && steps.replacement.outputs.stdout.contains('\"publication\": \"private\"') && steps.replacement.outputs.stdout.contains('\"instance_id\": 1') && steps.replacement.outputs.stdout.contains('\"ip\": \"10.232.0.2\"') && steps.replacement.outputs.stdout.contains('\"http\": 200') && steps.replacement.outputs.stdout.contains('\"exact_bytes\": true')",
+            "message": "The replacement must retain the Instance and serve the exact file over trusted HTTPS.",
+            "severity": "high"
+          }
+        },
+        "counts": {
+          "status": "succeeded",
+          "artifacts": [
+            {
+              "name": "result",
+              "dataId": "65a30673-7b99-4e5c-b6eb-9d37489b8415",
+              "version": 1
+            },
+            {
+              "name": "log",
+              "dataId": "2ac369df-5149-4589-bfdb-9a912c997012",
+              "version": 1
+            },
+            {
+              "name": "report-swamp-method-summary",
+              "dataId": "1ef6959b-4882-4fb7-8ab1-2d9f312f924b",
+              "version": 1
+            },
+            {
+              "name": "report-swamp-method-summary-json",
+              "dataId": "85b0b0a8-f0e5-4d68-b692-f8e0f0fb89ea",
+              "version": 1
+            }
+          ],
+          "stdout": [
+            {
+              "owner": "rust",
+              "operation": 1,
+              "orders": [
+                [
+                  "site-2-account-0",
+                  "account.read"
+                ],
+                [
+                  "site-2-read-trust",
+                  "file.read"
+                ],
+                [
+                  "csr-0",
+                  "tls.ensure_csr"
+                ],
+                [
+                  "csr-1",
+                  "tls.ensure_csr"
+                ],
+                [
+                  "site-2-cert-0",
+                  "file.ensure"
+                ],
+                [
+                  "site-2-current-0",
+                  "file.ensure"
+                ],
+                [
+                  "site-2-folder-0",
+                  "file.ensure"
+                ],
+                [
+                  "site-2-key-0",
+                  "file.ensure"
+                ],
+                [
+                  "site-2-copy-0",
+                  "file.ensure"
+                ],
+                [
+                  "site-2-copylink-0",
+                  "file.ensure"
+                ],
+                [
+                  "site-2-trust",
+                  "ca.trust.ensure"
+                ],
+                [
+                  "site-2-read-caddy",
+                  "file.read"
+                ],
+                [
+                  "site-2-caddy",
+                  "config.apply"
+                ],
+                [
+                  "final-2-cert-1",
+                  "file.ensure"
+                ],
+                [
+                  "final-2-current-1",
+                  "file.ensure"
+                ],
+                [
+                  "final-2-folder-1",
+                  "file.ensure"
+                ],
+                [
+                  "final-2-key-1",
+                  "file.ensure"
+                ],
+                [
+                  "final-2-copy-1",
+                  "file.ensure"
+                ],
+                [
+                  "final-2-copylink-1",
+                  "file.ensure"
+                ],
+                [
+                  "final-2-trust",
+                  "ca.trust.ensure"
+                ],
+                [
+                  "final-2-read-caddy",
+                  "file.read"
+                ],
+                [
+                  "final-2-caddy",
+                  "config.apply"
+                ],
+                [
+                  "withdraw-2-caddy",
+                  "config.apply"
+                ],
+                [
+                  "withdraw-2-leaf-0",
+                  "file.ensure"
+                ],
+                [
+                  "withdraw-2-copy-0",
+                  "file.ensure"
+                ],
+                [
+                  "withdraw-2-check",
+                  "http.probe"
+                ]
+              ],
+              "receipts": [
+                [
+                  "site-2-read-trust",
+                  "output"
+                ],
+                [
+                  "site-2-account-0",
+                  "output"
+                ],
+                [
+                  "csr-0",
+                  "output"
+                ],
+                [
+                  "csr-1",
+                  "output"
+                ],
+                [
+                  "site-2-cert-0",
+                  "applied"
+                ],
+                [
+                  "site-2-current-0",
+                  "applied"
+                ],
+                [
+                  "site-2-folder-0",
+                  "applied"
+                ],
+                [
+                  "site-2-key-0",
+                  "applied"
+                ],
+                [
+                  "site-2-copy-0",
+                  "applied"
+                ],
+                [
+                  "site-2-copylink-0",
+                  "applied"
+                ],
+                [
+                  "site-2-trust",
+                  "applied"
+                ],
+                [
+                  "site-2-read-caddy",
+                  "output"
+                ],
+                [
+                  "site-2-caddy",
+                  "applied"
+                ],
+                [
+                  "final-2-cert-1",
+                  "applied"
+                ],
+                [
+                  "final-2-current-1",
+                  "applied"
+                ],
+                [
+                  "final-2-folder-1",
+                  "applied"
+                ],
+                [
+                  "final-2-key-1",
+                  "applied"
+                ],
+                [
+                  "final-2-copy-1",
+                  "applied"
+                ],
+                [
+                  "final-2-copylink-1",
+                  "applied"
+                ],
+                [
+                  "final-2-trust",
+                  "applied"
+                ],
+                [
+                  "final-2-read-caddy",
+                  "output"
+                ],
+                [
+                  "final-2-caddy",
+                  "applied"
+                ],
+                [
+                  "withdraw-2-caddy",
+                  "applied"
+                ],
+                [
+                  "withdraw-2-leaf-0",
+                  "applied"
+                ],
+                [
+                  "withdraw-2-copy-0",
+                  "applied"
+                ],
+                [
+                  "withdraw-2-check",
+                  "applied"
+                ]
+              ],
+              "by_phase_action": [
+                [
+                  "csr",
+                  "tls.ensure_csr",
+                  2
+                ],
+                [
+                  "final",
+                  "ca.trust.ensure",
+                  1
+                ],
+                [
+                  "final",
+                  "config.apply",
+                  1
+                ],
+                [
+                  "final",
+                  "file.ensure",
+                  6
+                ],
+                [
+                  "final",
+                  "file.read",
+                  1
+                ],
+                [
+                  "site",
+                  "account.read",
+                  1
+                ],
+                [
+                  "site",
+                  "ca.trust.ensure",
+                  1
+                ],
+                [
+                  "site",
+                  "config.apply",
+                  1
+                ],
+                [
+                  "site",
+                  "file.ensure",
+                  6
+                ],
+                [
+                  "site",
+                  "file.read",
+                  2
+                ],
+                [
+                  "withdraw",
+                  "config.apply",
+                  1
+                ],
+                [
+                  "withdraw",
+                  "file.ensure",
+                  2
+                ],
+                [
+                  "withdraw",
+                  "http.probe",
+                  1
+                ]
+              ],
+              "total": 26,
+              "stored_sends": 26,
+              "mismatch": [],
+              "matched": true,
+              "receipts_complete": true
+            }
+          ]
+        },
+        "ownership": {
+          "status": "succeeded",
+          "artifacts": [
+            {
+              "name": "result",
+              "dataId": "e39f1b85-c448-4589-8ef7-be5af5f4f175",
+              "version": 1
+            },
+            {
+              "name": "log",
+              "dataId": "f38308ae-119a-412d-9d69-c017bdd7f290",
+              "version": 1
+            },
+            {
+              "name": "report-swamp-method-summary",
+              "dataId": "92e925ac-0ab4-429f-a820-a0181e77154e",
+              "version": 1
+            },
+            {
+              "name": "report-swamp-method-summary-json",
+              "dataId": "736003ef-fb65-4597-9563-f300f80ff6a4",
+              "version": 1
+            }
+          ],
+          "stdout": [
+            "family-ingress [\"PATCH\",\"/api/v1/routes/1\",\"10.232.0.1\",202]",
+            "PATCH /api/v1/routes/1 202",
+            "GET /api/v1/operations/1 200",
+            "GET /api/v1/routes/2 200"
+          ]
+        },
+        "signed-orders": {
+          "status": "succeeded",
+          "assert": {
+            "passed": true,
+            "expr": "steps.counts.outputs.stdout.contains('\"owner\": \"' + inputs.owner + '\"') && steps.counts.outputs.stdout.contains('\"matched\": true') && steps.counts.outputs.stdout.contains('\"receipts_complete\": true') && steps.counts.outputs.stdout.contains('tls.ensure_csr')",
+            "message": "Actual signed publications and receipts must agree with the selected worker and its stored send counts.",
+            "severity": "high"
+          }
+        }
+      }
+    },
+    "cleanup": {
+      "status": "succeeded",
+      "steps": {
+        "down": {
+          "status": "succeeded",
+          "artifacts": [
+            {
+              "name": "result",
+              "dataId": "eee700b1-8236-4096-a780-4f49402c0b77",
+              "version": 1
+            },
+            {
+              "name": "log",
+              "dataId": "bf60dc48-0109-4e65-bd35-d0f4cbe15dff",
+              "version": 1
+            },
+            {
+              "name": "report-swamp-method-summary",
+              "dataId": "86d96c16-d96d-4b1b-bafc-a0a946fa7554",
+              "version": 1
+            },
+            {
+              "name": "report-swamp-method-summary-json",
+              "dataId": "aa901df6-08b3-4b34-beeb-cfe0c629764e",
+              "version": 1
+            }
+          ],
+          "stdout": [
+            "down ru-rust04 left=0"
+          ]
+        },
+        "released": {
+          "status": "succeeded",
+          "assert": {
+            "passed": true,
+            "expr": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\"",
+            "message": "The run must release its processes, namespaces, private DB, sockets and keys.",
+            "severity": "high"
+          }
+        }
+      }
+    }
+  },
+  "workflow_report_artifacts": [
+    {
+      "name": "report-swamp-workflow-summary",
+      "dataId": "d57af96c-d5d5-4685-8759-334c8f10d470",
+      "version": 17
+    },
+    {
+      "name": "report-swamp-workflow-summary-json",
+      "dataId": "7bc6bc56-9a0f-4b59-98ff-ffac1c23f981",
+      "version": 17
+    }
+  ],
+  "artifacts": {
+    "history_yaml_sha256": "b6908945733fb1ef40db474cf46c631e564263710adecc180221522081a83cfc",
+    "fixture_history": "/home/orbit/ru-ad0d0fd9/history/ru-rust04",
+    "sha256": {
+      "caddy.log": "10eaeab5b23e126c49daa5817b1d2316bf3e14a09e6c605adf443de6178fdacf",
+      "dns.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "executor.log": "94affce48cbf1f1eda1d7019adaac46fa97d8ccd3e2b9243dca3c37720b9ff72",
+      "fpm-access.log": "b1bda66605e49a1d5265116ca8b9ffef524e61135520a3a525880d15fe13adf0",
+      "fpm.log": "6d0c6516d7dea511e084ba82bf1e239cf9e79007b8f16d2de24f2a367d921af0",
+      "holder.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "identities.json": "746a9f34c8f4cc91b51eed9b9209604ddc601723a00601535b8ac678cde19b7d",
+      "manager.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "nats.log": "a87be249aa658ba20ff9cba039497b61036cdf41d427a21e99b9662c88dbd420",
+      "orders.json": "c5b9ffc0f0ea931506bef671de16a72f5e0c71e4171e93665f64641fb673080e",
+      "php-fpm.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "queue.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "rust-api.log": "06587c0c20bd8dc1ba570a69843274df26e82d846b4364ae9c41d1d031e7f23b",
+      "rust-worker.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "steps.csv": "9cf6a0b66ff10f9d12571053ddd5955ce78d2eb9689da68385716a43bed96442",
+      "subscriber.log": "527946e397ed83c491fdb26586783480276d180060978361571d619223dda78c",
+      "target.log": "19896e1003f5175f675d232fc86406f5dee60bb749eba09f651e60899803e19c"
+    },
+    "tap_snapshot_sha256": "aad2d04576dc952538e39467dd77c6bacfbc6411086dc7c1792d882a0613b105",
+    "executor_journal_sha256": "3d393e425f45f573b18b72c38b6161b38bdf97abb96b07bbf4baa60e08cc196c"
+  },
+  "correlation": {
+    "subscriber": "orbit:engine-consume: consuming receipts and engine events",
+    "order_subject": "orbit.node.2.orders",
+    "receipt_subject": "orbit.receipts.2",
+    "signed_orders": 26,
+    "receipts": 26,
+    "gateway_step_rows": 38,
+    "host_sends": 26,
+    "executor_records": 63,
+    "method": "Correlated order nonce, order and receipt Nats-Msg-Id, node, operation:step, action and target with the Gateway step. Executor seen/open/done records have the same nonce, operation, action and target; done outcomes match receipt status. The five fresh reads bypass the executor journal. Body digests hash the decoded tap body as compact sorted-key UTF-8 JSON. Sequences count observed messages on each subject starting at 1."
+  },
+  "steps": [
+    {
+      "id": 1,
+      "name": "current",
+      "node_id": 0,
+      "action": "route.plan_check",
+      "target": "gateway",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 0,
+      "wire_receipts": 0,
+      "executor_records": []
+    },
+    {
+      "id": 2,
+      "name": "site-2-account-0",
+      "node_id": 2,
+      "action": "account.read",
+      "target": "2",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 1,
+      "wire_receipts": 1,
+      "executor_records": [],
+      "operation": "1:site-2-account-0",
+      "order": {
+        "nonce": "90d276c532a76ce52385d0b1753a0c58",
+        "msg_id": "90d276c532a76ce52385d0b1753a0c58",
+        "body_sha256": "bedec90eb60b9db17d7e14b04c20ce472df7e10811271f3e4436bdcc971b336a",
+        "sequence": 1
+      },
+      "receipt": {
+        "msg_id": "90d276c532a76ce52385d0b1753a0c58",
+        "status": "output",
+        "repeat": false,
+        "body_sha256": "06aeb6372eb3177e28c59445ec59c0b058c13b814b423e731f121a86aff0581f",
+        "sequence": 2
+      }
+    },
+    {
+      "id": 3,
+      "name": "site-2-read-trust",
+      "node_id": 2,
+      "action": "file.read",
+      "target": "2",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 1,
+      "wire_receipts": 1,
+      "executor_records": [],
+      "operation": "1:site-2-read-trust",
+      "order": {
+        "nonce": "93d7c37185fd8821dc10af5b734d2b74",
+        "msg_id": "93d7c37185fd8821dc10af5b734d2b74",
+        "body_sha256": "3526b87e29cce2662168bb1bd306f5e5ddb796176651cb3e33122915acd212ef",
+        "sequence": 2
+      },
+      "receipt": {
+        "msg_id": "93d7c37185fd8821dc10af5b734d2b74",
+        "status": "output",
+        "repeat": false,
+        "body_sha256": "85bf50917c2503a88aaeedf0d1881870af4d34d5d140c87c3fdb54fce8b58cdf",
+        "sequence": 1
+      }
+    },
+    {
+      "id": 4,
+      "name": "site-2-accounts",
+      "node_id": 0,
+      "action": "account.check",
+      "target": "gateway",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 0,
+      "wire_receipts": 0,
+      "executor_records": []
+    },
+    {
+      "id": 5,
+      "name": "site-2-trustcheck",
+      "node_id": 0,
+      "action": "trust.check",
+      "target": "gateway",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 0,
+      "wire_receipts": 0,
+      "executor_records": []
+    },
+    {
+      "id": 6,
+      "name": "lasting-2-accounts",
+      "node_id": 0,
+      "action": "account.check",
+      "target": "gateway",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 0,
+      "wire_receipts": 0,
+      "executor_records": []
+    },
+    {
+      "id": 7,
+      "name": "lasting-2-trustcheck",
+      "node_id": 0,
+      "action": "trust.check",
+      "target": "gateway",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 0,
+      "wire_receipts": 0,
+      "executor_records": []
+    },
+    {
+      "id": 8,
+      "name": "csr-0",
+      "node_id": 2,
+      "action": "tls.ensure_csr",
+      "target": "2",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 1,
+      "wire_receipts": 1,
+      "executor_records": [
+        "seen",
+        "open",
+        "done"
+      ],
+      "operation": "1:csr-0",
+      "order": {
+        "nonce": "0bc330adaf8909686b6775fae8e30a70",
+        "msg_id": "0bc330adaf8909686b6775fae8e30a70",
+        "body_sha256": "25816389ca3fda30fcb383e48257dea6b2f3cbba528c36ee1c453691e8bd838f",
+        "sequence": 3
+      },
+      "receipt": {
+        "msg_id": "0bc330adaf8909686b6775fae8e30a70",
+        "status": "output",
+        "repeat": false,
+        "body_sha256": "aa03cb4011d3c6b795df4463dcfe8d7423aadf766e56286729002921ca34287e",
+        "sequence": 3
+      }
+    },
+    {
+      "id": 9,
+      "name": "sign-0",
+      "node_id": 0,
+      "action": "certificate.sign",
+      "target": "gateway",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 0,
+      "wire_receipts": 0,
+      "executor_records": []
+    },
+    {
+      "id": 10,
+      "name": "csr-1",
+      "node_id": 2,
+      "action": "tls.ensure_csr",
+      "target": "2",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 1,
+      "wire_receipts": 1,
+      "executor_records": [
+        "seen",
+        "open",
+        "done"
+      ],
+      "operation": "1:csr-1",
+      "order": {
+        "nonce": "228e33dc5f88058d423c7dcc9a585103",
+        "msg_id": "228e33dc5f88058d423c7dcc9a585103",
+        "body_sha256": "69385a6a1259f5fed5c6bf7d1a4231b4190f175d08f9021bd38d2e9283bf8b5a",
+        "sequence": 4
+      },
+      "receipt": {
+        "msg_id": "228e33dc5f88058d423c7dcc9a585103",
+        "status": "output",
+        "repeat": false,
+        "body_sha256": "0ef8845de2dcb36c34473d624c1dec68ddaaef2632896da977cfd3ba7ae5928b",
+        "sequence": 4
+      }
+    },
+    {
+      "id": 11,
+      "name": "sign-1",
+      "node_id": 0,
+      "action": "certificate.sign",
+      "target": "gateway",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 0,
+      "wire_receipts": 0,
+      "executor_records": []
+    },
+    {
+      "id": 12,
+      "name": "site-2-cert-0",
+      "node_id": 2,
+      "action": "file.ensure",
+      "target": "2",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 1,
+      "wire_receipts": 1,
+      "executor_records": [
+        "seen",
+        "open",
+        "done"
+      ],
+      "operation": "1:site-2-cert-0",
+      "order": {
+        "nonce": "12ecf8e6d2a2933c5b1d9b10b93b5e4b",
+        "msg_id": "12ecf8e6d2a2933c5b1d9b10b93b5e4b",
+        "body_sha256": "dad32e25eb54936ffb9edd399b3d2cae62d5fd478f5d36a1b0c18205b6e4b74b",
+        "sequence": 5
+      },
+      "receipt": {
+        "msg_id": "12ecf8e6d2a2933c5b1d9b10b93b5e4b",
+        "status": "applied",
+        "repeat": false,
+        "body_sha256": "2bb126fa054266d82650ec795e67c690086a14972b622786d9158b9645cd4f64",
+        "sequence": 5
+      }
+    },
+    {
+      "id": 13,
+      "name": "site-2-current-0",
+      "node_id": 2,
+      "action": "file.ensure",
+      "target": "2",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 1,
+      "wire_receipts": 1,
+      "executor_records": [
+        "seen",
+        "open",
+        "done"
+      ],
+      "operation": "1:site-2-current-0",
+      "order": {
+        "nonce": "32b2a77fe47c52e685bc972cf8a957be",
+        "msg_id": "32b2a77fe47c52e685bc972cf8a957be",
+        "body_sha256": "11d3da533e065da66a9a1d5f1f3ed3514f243920504072bec52c3ff0bc637542",
+        "sequence": 6
+      },
+      "receipt": {
+        "msg_id": "32b2a77fe47c52e685bc972cf8a957be",
+        "status": "applied",
+        "repeat": false,
+        "body_sha256": "d337be241545b2d811c9ea1322b846fa817e42c9022de42d890474cd1fa623b6",
+        "sequence": 6
+      }
+    },
+    {
+      "id": 14,
+      "name": "site-2-folder-0",
+      "node_id": 2,
+      "action": "file.ensure",
+      "target": "2",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 1,
+      "wire_receipts": 1,
+      "executor_records": [
+        "seen",
+        "open",
+        "done"
+      ],
+      "operation": "1:site-2-folder-0",
+      "order": {
+        "nonce": "901c1effce3372e77132e47ade174127",
+        "msg_id": "901c1effce3372e77132e47ade174127",
+        "body_sha256": "ca62e581231b17b7b125f5d5993f29eddb49714cbc132b2e0055940ec0051c58",
+        "sequence": 7
+      },
+      "receipt": {
+        "msg_id": "901c1effce3372e77132e47ade174127",
+        "status": "applied",
+        "repeat": false,
+        "body_sha256": "04e2b02bbb2389819e72c027cafb935e72b6e91b9538925a7eeca9b232b092eb",
+        "sequence": 7
+      }
+    },
+    {
+      "id": 15,
+      "name": "site-2-key-0",
+      "node_id": 2,
+      "action": "file.ensure",
+      "target": "2",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 1,
+      "wire_receipts": 1,
+      "executor_records": [
+        "seen",
+        "open",
+        "done"
+      ],
+      "operation": "1:site-2-key-0",
+      "order": {
+        "nonce": "9c738d0ea6212f8b4e8d0a6fff416280",
+        "msg_id": "9c738d0ea6212f8b4e8d0a6fff416280",
+        "body_sha256": "1480fde192d0495cd0ef362ab2222c914658f33f78355cb595964c873c374219",
+        "sequence": 8
+      },
+      "receipt": {
+        "msg_id": "9c738d0ea6212f8b4e8d0a6fff416280",
+        "status": "applied",
+        "repeat": false,
+        "body_sha256": "f4f13acf124b7d404f6544fcf8902ec9c162e2f830c02bc83fceab21eb9b20ee",
+        "sequence": 8
+      }
+    },
+    {
+      "id": 16,
+      "name": "site-2-copy-0",
+      "node_id": 2,
+      "action": "file.ensure",
+      "target": "2",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 1,
+      "wire_receipts": 1,
+      "executor_records": [
+        "seen",
+        "open",
+        "done"
+      ],
+      "operation": "1:site-2-copy-0",
+      "order": {
+        "nonce": "33c3f44a4a265c56bd397b0b56462b26",
+        "msg_id": "33c3f44a4a265c56bd397b0b56462b26",
+        "body_sha256": "3353a495b569059ed5a687ef00bca8a4c078a052cb656433eaf7e23d9cdec3a0",
+        "sequence": 9
+      },
+      "receipt": {
+        "msg_id": "33c3f44a4a265c56bd397b0b56462b26",
+        "status": "applied",
+        "repeat": false,
+        "body_sha256": "eb38a3cab45b365861b7ff6bd5d99464dbee59aeb6cb5c94e5a33237b3d0748b",
+        "sequence": 9
+      }
+    },
+    {
+      "id": 17,
+      "name": "site-2-copylink-0",
+      "node_id": 2,
+      "action": "file.ensure",
+      "target": "2",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 1,
+      "wire_receipts": 1,
+      "executor_records": [
+        "seen",
+        "open",
+        "done"
+      ],
+      "operation": "1:site-2-copylink-0",
+      "order": {
+        "nonce": "f49bba2401d78a6787a27d00979b17e1",
+        "msg_id": "f49bba2401d78a6787a27d00979b17e1",
+        "body_sha256": "3330cd024bcf3b55455ba62862cd5c14e7e1049c49e798229838070ceeb791cd",
+        "sequence": 10
+      },
+      "receipt": {
+        "msg_id": "f49bba2401d78a6787a27d00979b17e1",
+        "status": "applied",
+        "repeat": false,
+        "body_sha256": "ad49185993399e644773772a967a820248e595e93b791236ea2a552a174e5f8b",
+        "sequence": 10
+      }
+    },
+    {
+      "id": 18,
+      "name": "site-2-trust",
+      "node_id": 2,
+      "action": "ca.trust.ensure",
+      "target": "2",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 1,
+      "wire_receipts": 1,
+      "executor_records": [
+        "seen",
+        "open",
+        "done"
+      ],
+      "operation": "1:site-2-trust",
+      "order": {
+        "nonce": "9763a309bb129ba0b55d98032ad9ef5c",
+        "msg_id": "9763a309bb129ba0b55d98032ad9ef5c",
+        "body_sha256": "2074108c3e4331c006c535f66a5ce93723b2ca9149c289e8c3ad5b641a69347d",
+        "sequence": 11
+      },
+      "receipt": {
+        "msg_id": "9763a309bb129ba0b55d98032ad9ef5c",
+        "status": "applied",
+        "repeat": false,
+        "body_sha256": "53ec90983bd17ade5aea02b776ffdfd5b7042aca973c86d18ec1d9278ea3f021",
+        "sequence": 11
+      }
+    },
+    {
+      "id": 19,
+      "name": "site-2-read-caddy",
+      "node_id": 2,
+      "action": "file.read",
+      "target": "2",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 1,
+      "wire_receipts": 1,
+      "executor_records": [],
+      "operation": "1:site-2-read-caddy",
+      "order": {
+        "nonce": "4fb4d17dbfb8f6a86aa58f2569061395",
+        "msg_id": "4fb4d17dbfb8f6a86aa58f2569061395",
+        "body_sha256": "f5362fc0279b02deb9f9999164c09fa6ff6cd4457e21b6243cac01a10160c288",
+        "sequence": 12
+      },
+      "receipt": {
+        "msg_id": "4fb4d17dbfb8f6a86aa58f2569061395",
+        "status": "output",
+        "repeat": false,
+        "body_sha256": "ed61b07d6fb72ec6869ad9f5e7dfcad84da002d1350563cbb14dc26be8f0cab2",
+        "sequence": 12
+      }
+    },
+    {
+      "id": 20,
+      "name": "site-2-unlink-caddy",
+      "node_id": 2,
+      "action": "file.ensure",
+      "target": "2",
+      "status": "done",
+      "sends": 0,
+      "wire_orders": 0,
+      "wire_receipts": 0,
+      "executor_records": [],
+      "output": "not needed"
+    },
+    {
+      "id": 21,
+      "name": "site-2-caddy",
+      "node_id": 2,
+      "action": "config.apply",
+      "target": "2",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 1,
+      "wire_receipts": 1,
+      "executor_records": [
+        "seen",
+        "open",
+        "done"
+      ],
+      "operation": "1:site-2-caddy",
+      "order": {
+        "nonce": "3e5844469cc60d970a961075302980e3",
+        "msg_id": "3e5844469cc60d970a961075302980e3",
+        "body_sha256": "70a3e38f3e9fe8d90844dc6a8b4271ca787628bbed065cc342ad934c93c50dff",
+        "sequence": 13
+      },
+      "receipt": {
+        "msg_id": "3e5844469cc60d970a961075302980e3",
+        "status": "applied",
+        "repeat": false,
+        "body_sha256": "4ecda291ac83074ffa92f82986cbec718869de44630e6a516825870248bdfd30",
+        "sequence": 13
+      }
+    },
+    {
+      "id": 22,
+      "name": "probe-0",
+      "node_id": 0,
+      "action": "route.probe",
+      "target": "gateway",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 0,
+      "wire_receipts": 0,
+      "executor_records": []
+    },
+    {
+      "id": 23,
+      "name": "cutover",
+      "node_id": 0,
+      "action": "route.cutover",
+      "target": "gateway",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 0,
+      "wire_receipts": 0,
+      "executor_records": []
+    },
+    {
+      "id": 24,
+      "name": "final-2-cert-1",
+      "node_id": 2,
+      "action": "file.ensure",
+      "target": "2",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 1,
+      "wire_receipts": 1,
+      "executor_records": [
+        "seen",
+        "open",
+        "done"
+      ],
+      "operation": "1:final-2-cert-1",
+      "order": {
+        "nonce": "f3451dedfb1a8ebb2f9955c853896872",
+        "msg_id": "f3451dedfb1a8ebb2f9955c853896872",
+        "body_sha256": "b3310c1fa8d6049b19830b5f80c783e10a210aaede6acee2247c8887ad007c4f",
+        "sequence": 14
+      },
+      "receipt": {
+        "msg_id": "f3451dedfb1a8ebb2f9955c853896872",
+        "status": "applied",
+        "repeat": false,
+        "body_sha256": "d4016ae5a2be7cb869d2eca013773798375839ce5e90ea6dfd5ba315042d2264",
+        "sequence": 14
+      }
+    },
+    {
+      "id": 25,
+      "name": "final-2-current-1",
+      "node_id": 2,
+      "action": "file.ensure",
+      "target": "2",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 1,
+      "wire_receipts": 1,
+      "executor_records": [
+        "seen",
+        "open",
+        "done"
+      ],
+      "operation": "1:final-2-current-1",
+      "order": {
+        "nonce": "4d8aad7a3a54d345d9cbf77fd8826a4d",
+        "msg_id": "4d8aad7a3a54d345d9cbf77fd8826a4d",
+        "body_sha256": "7988f1cf1878a160c4bc8089ae9e8982a6451c3744623a4b8bc03479ab2031bb",
+        "sequence": 15
+      },
+      "receipt": {
+        "msg_id": "4d8aad7a3a54d345d9cbf77fd8826a4d",
+        "status": "applied",
+        "repeat": false,
+        "body_sha256": "115f1b342b522accd209fafb0048b8432e66d5ae3d61207515c21e01517be0ab",
+        "sequence": 15
+      }
+    },
+    {
+      "id": 26,
+      "name": "final-2-folder-1",
+      "node_id": 2,
+      "action": "file.ensure",
+      "target": "2",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 1,
+      "wire_receipts": 1,
+      "executor_records": [
+        "seen",
+        "open",
+        "done"
+      ],
+      "operation": "1:final-2-folder-1",
+      "order": {
+        "nonce": "207b0402a613d1c38a7dcda8a4351d01",
+        "msg_id": "207b0402a613d1c38a7dcda8a4351d01",
+        "body_sha256": "be93b7d29fd6a91bab6e8d4adae345531ff94fee2f5b7e2c0ca1e97e9f82a348",
+        "sequence": 16
+      },
+      "receipt": {
+        "msg_id": "207b0402a613d1c38a7dcda8a4351d01",
+        "status": "applied",
+        "repeat": false,
+        "body_sha256": "eac1ab7d81e502bdc3111ccf36d816f340c7c7e885bc788730cb7430f0e51433",
+        "sequence": 16
+      }
+    },
+    {
+      "id": 27,
+      "name": "final-2-key-1",
+      "node_id": 2,
+      "action": "file.ensure",
+      "target": "2",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 1,
+      "wire_receipts": 1,
+      "executor_records": [
+        "seen",
+        "open",
+        "done"
+      ],
+      "operation": "1:final-2-key-1",
+      "order": {
+        "nonce": "90d43a627171ca895cc4beef21d92a2e",
+        "msg_id": "90d43a627171ca895cc4beef21d92a2e",
+        "body_sha256": "3937e05d7659f52f13382aaf8749f2adbaf405e9e28c5ad1c8b1e5a3ddafb071",
+        "sequence": 17
+      },
+      "receipt": {
+        "msg_id": "90d43a627171ca895cc4beef21d92a2e",
+        "status": "applied",
+        "repeat": false,
+        "body_sha256": "6d93c6a7543a56836948cc4ece7288514c89da4811ee7e2a8e6414e4b953bba8",
+        "sequence": 17
+      }
+    },
+    {
+      "id": 28,
+      "name": "final-2-copy-1",
+      "node_id": 2,
+      "action": "file.ensure",
+      "target": "2",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 1,
+      "wire_receipts": 1,
+      "executor_records": [
+        "seen",
+        "open",
+        "done"
+      ],
+      "operation": "1:final-2-copy-1",
+      "order": {
+        "nonce": "561b0cdf84898c5c49d4137ca6e48aae",
+        "msg_id": "561b0cdf84898c5c49d4137ca6e48aae",
+        "body_sha256": "6e4529cad5625abc3e4427a4d693248d22b78346bf144aa8015d2ab3cb46a6d6",
+        "sequence": 18
+      },
+      "receipt": {
+        "msg_id": "561b0cdf84898c5c49d4137ca6e48aae",
+        "status": "applied",
+        "repeat": false,
+        "body_sha256": "2ef5123998458057760a7d5a70f9142bd3047ed280e9f1a61f3f11856228f8b2",
+        "sequence": 18
+      }
+    },
+    {
+      "id": 29,
+      "name": "final-2-copylink-1",
+      "node_id": 2,
+      "action": "file.ensure",
+      "target": "2",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 1,
+      "wire_receipts": 1,
+      "executor_records": [
+        "seen",
+        "open",
+        "done"
+      ],
+      "operation": "1:final-2-copylink-1",
+      "order": {
+        "nonce": "505f3e2f30f83c617b379f1526b0cc77",
+        "msg_id": "505f3e2f30f83c617b379f1526b0cc77",
+        "body_sha256": "69c20c191693d49db5efff81312c73bb5b3f70cf448b10e690f65c25f4359530",
+        "sequence": 19
+      },
+      "receipt": {
+        "msg_id": "505f3e2f30f83c617b379f1526b0cc77",
+        "status": "applied",
+        "repeat": false,
+        "body_sha256": "18312c6c965794fb99dbc177a80d923b5ff3c41634ecaf06d49920d6715964d8",
+        "sequence": 19
+      }
+    },
+    {
+      "id": 30,
+      "name": "final-2-trust",
+      "node_id": 2,
+      "action": "ca.trust.ensure",
+      "target": "2",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 1,
+      "wire_receipts": 1,
+      "executor_records": [
+        "seen",
+        "open",
+        "done"
+      ],
+      "operation": "1:final-2-trust",
+      "order": {
+        "nonce": "5fdb414e307ebf306027d7317eed61e7",
+        "msg_id": "5fdb414e307ebf306027d7317eed61e7",
+        "body_sha256": "8f26d67ea4b04c3f7b5a1b578bb52be4c29c58823ab55cd82c2fd7ae913aebc0",
+        "sequence": 20
+      },
+      "receipt": {
+        "msg_id": "5fdb414e307ebf306027d7317eed61e7",
+        "status": "applied",
+        "repeat": false,
+        "body_sha256": "e6182ee7b1becae856daa37fbf3ce27452e4e4457b4143f6d3d5cbf51a5a7904",
+        "sequence": 20
+      }
+    },
+    {
+      "id": 31,
+      "name": "final-2-read-caddy",
+      "node_id": 2,
+      "action": "file.read",
+      "target": "2",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 1,
+      "wire_receipts": 1,
+      "executor_records": [],
+      "operation": "1:final-2-read-caddy",
+      "order": {
+        "nonce": "51e01e92c41307836797536cbeae7a57",
+        "msg_id": "51e01e92c41307836797536cbeae7a57",
+        "body_sha256": "ba4d3d649ef45e7ed7ad7ecaab07011649ee612869f9e6b2850fa8851092bf8b",
+        "sequence": 21
+      },
+      "receipt": {
+        "msg_id": "51e01e92c41307836797536cbeae7a57",
+        "status": "output",
+        "repeat": false,
+        "body_sha256": "1b458d78cf06b73780cd35aa333eaf5bc699852f021027389892ea37ad06dc29",
+        "sequence": 21
+      }
+    },
+    {
+      "id": 32,
+      "name": "final-2-unlink-caddy",
+      "node_id": 2,
+      "action": "file.ensure",
+      "target": "2",
+      "status": "done",
+      "sends": 0,
+      "wire_orders": 0,
+      "wire_receipts": 0,
+      "executor_records": [],
+      "output": "not needed"
+    },
+    {
+      "id": 33,
+      "name": "final-2-caddy",
+      "node_id": 2,
+      "action": "config.apply",
+      "target": "2",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 1,
+      "wire_receipts": 1,
+      "executor_records": [
+        "seen",
+        "open",
+        "done"
+      ],
+      "operation": "1:final-2-caddy",
+      "order": {
+        "nonce": "1d0bf486dd5fd733239099ba5091ed93",
+        "msg_id": "1d0bf486dd5fd733239099ba5091ed93",
+        "body_sha256": "d78efa805610416a609252c58b644746b8ac36b2f78ef0da78f8d4c3c0f11abe",
+        "sequence": 22
+      },
+      "receipt": {
+        "msg_id": "1d0bf486dd5fd733239099ba5091ed93",
+        "status": "applied",
+        "repeat": false,
+        "body_sha256": "25c6f3831f54e82a9b2a5bdb766ad9de41952778b9d4a60a7b8a3e496e0679df",
+        "sequence": 22
+      }
+    },
+    {
+      "id": 34,
+      "name": "withdraw-2-caddy",
+      "node_id": 2,
+      "action": "config.apply",
+      "target": "2",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 1,
+      "wire_receipts": 1,
+      "executor_records": [
+        "seen",
+        "open",
+        "done"
+      ],
+      "operation": "1:withdraw-2-caddy",
+      "order": {
+        "nonce": "a2dac012e26df8e950ee6ee46225c566",
+        "msg_id": "a2dac012e26df8e950ee6ee46225c566",
+        "body_sha256": "8c3ce1620dcbda6b607ccc6a28ff00f383d57b9dfb12ba08e481ede362de7d62",
+        "sequence": 23
+      },
+      "receipt": {
+        "msg_id": "a2dac012e26df8e950ee6ee46225c566",
+        "status": "applied",
+        "repeat": false,
+        "body_sha256": "ee7fcd555effcbc5c49c28e8fa9e06e972fc348f07addecbdd7cfd12ae92d6ea",
+        "sequence": 23
+      }
+    },
+    {
+      "id": 35,
+      "name": "withdraw-2-leaf-0",
+      "node_id": 2,
+      "action": "file.ensure",
+      "target": "2",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 1,
+      "wire_receipts": 1,
+      "executor_records": [
+        "seen",
+        "open",
+        "done"
+      ],
+      "operation": "1:withdraw-2-leaf-0",
+      "order": {
+        "nonce": "06777ad42058467754b5d24eebb099e5",
+        "msg_id": "06777ad42058467754b5d24eebb099e5",
+        "body_sha256": "4e9670edd92ddf5fbe00e09d203ee68d0b208dd6cee0b95d4416b9e7935c3595",
+        "sequence": 24
+      },
+      "receipt": {
+        "msg_id": "06777ad42058467754b5d24eebb099e5",
+        "status": "applied",
+        "repeat": false,
+        "body_sha256": "c340f7b603e9a73dc6f37a89dbeded19a42e7b8ace3bc929249e2f48dff140df",
+        "sequence": 24
+      }
+    },
+    {
+      "id": 36,
+      "name": "withdraw-2-copy-0",
+      "node_id": 2,
+      "action": "file.ensure",
+      "target": "2",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 1,
+      "wire_receipts": 1,
+      "executor_records": [
+        "seen",
+        "open",
+        "done"
+      ],
+      "operation": "1:withdraw-2-copy-0",
+      "order": {
+        "nonce": "f961c09adf1a9c618318786197ce1867",
+        "msg_id": "f961c09adf1a9c618318786197ce1867",
+        "body_sha256": "12d4cd356fc959ecb4d9b00ba24a6e12468e32c6d0ec3c8aafdc18359e5584a9",
+        "sequence": 25
+      },
+      "receipt": {
+        "msg_id": "f961c09adf1a9c618318786197ce1867",
+        "status": "applied",
+        "repeat": false,
+        "body_sha256": "65e7e7a833b144399252faf5d303a0b742e29a31491d19861e4e819d6b072623",
+        "sequence": 25
+      }
+    },
+    {
+      "id": 37,
+      "name": "withdraw-2-check",
+      "node_id": 2,
+      "action": "http.probe",
+      "target": "2",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 1,
+      "wire_receipts": 1,
+      "executor_records": [],
+      "operation": "1:withdraw-2-check",
+      "order": {
+        "nonce": "65407b57eb2fca1767ee9b1502681163",
+        "msg_id": "65407b57eb2fca1767ee9b1502681163",
+        "body_sha256": "581c4bc82dcda094632eb90ab7c93c65cb0c768a6bd8e0234a5003fb370e53c4",
+        "sequence": 26
+      },
+      "receipt": {
+        "msg_id": "65407b57eb2fca1767ee9b1502681163",
+        "status": "applied",
+        "repeat": false,
+        "body_sha256": "a465d52ae600919881bdbab396b6418d37eb59abcfe9b0370e6d6656ab4e3038",
+        "sequence": 26
+      }
+    },
+    {
+      "id": 38,
+      "name": "sibling-2",
+      "node_id": 0,
+      "action": "route.probe",
+      "target": "gateway",
+      "status": "done",
+      "sends": 1,
+      "wire_orders": 0,
+      "wire_receipts": 0,
+      "executor_records": []
+    }
+  ]
+}

@@ -241,6 +241,17 @@ const FEATURES: [Features; 8] = [
 /// Builds the capability report stored in KV `NODES`: enabled actions, which of them accept `<node>:<part>` targets,
 /// the optional inputs its actions take (`features`), version, and kernel clock synchronization state.
 fn capability_report(settings: &Settings) -> serde_json::Value {
+    let mut report = capability_report_with(settings, super::transient_runtime_identity().as_ref());
+    if settings.enabled.allows(orbit_executor_core::action::Action::ConnGuestThreadSend) {
+        if let Some(fingerprint) = super::conn_recipient_fingerprint() {
+            report["features"].as_array_mut().expect("capability features are an array")
+                .push(serde_json::json!(format!("conn.guest_thread.recipient.{fingerprint}")));
+        }
+    }
+    report
+}
+
+fn capability_report_with(settings: &Settings, transient: Option<&(String, String)>) -> serde_json::Value {
     let actions = orbit_executor_core::action::Action::ALL
         .iter()
         .copied()
@@ -264,7 +275,14 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
         .collect();
     // A stable sort: each block keeps its family's order.
     enabled.sort_by_key(|(block, _, _)| *block);
-    let features = enabled.iter().flat_map(|(_, _, features)| features.iter().map(|name| (*name).to_owned())).collect();
+    let mut features: Vec<String> = enabled.iter().flat_map(|(_, _, features)| features.iter().map(|name| (*name).to_owned())).collect();
+    if let Some((catalogue, recipient)) = transient.filter(|_| settings.enabled.allows(orbit_executor_core::action::Action::SystemdTransientExecStart)) {
+        features.extend([
+            "systemd.transient.exec.protected_stdin".to_owned(),
+            format!("systemd.transient.exec.catalogue.{catalogue}"),
+            format!("systemd.transient.exec.recipient.{recipient}"),
+        ]);
+    }
     serde_json::json!(NodeCapabilities {
         actions,
         node_targets,
@@ -315,17 +333,28 @@ impl Job {
             Err(refused) => (with_unverified_identity(refused, &wire), format!("refused-{}", short_digest(&wire))),
             Ok(verified) => {
                 let dedup = verified.nonce().to_string();
-                if let Err(code) = self.fetch_blobs(verified.action(), verified.input()).await {
-                    log(&format!("content of {} unavailable: {code}", verified.operation()));
-                    let line = serde_json::json!({"status": "failed", "code": code, "operation": verified.operation(),
-                        "action": verified.action(), "target": verified.target(), "node_clock_ms": now});
-                    (line, dedup)
+                let blob = if let Some(field) = private_blob_field(verified.action(), verified.input()) {
+                    let left = verified.expires_ms().saturating_sub(server::now_ms());
+                    tokio::time::timeout(Duration::from_millis(left), self.fetch_private_blob(verified.input(), field)).await
+                        .unwrap_or(Err(orbit_executor_core::executor::ORDER_EXPIRED))
+                        .map(Some)
                 } else {
-                    let line = self.run(&message, executor, verified, now, log).await;
-                    // Only the order's own result uses the nonce as its message id. A refusal, such as the replay of a
-                    // redelivered order, must never take that id, or JetStream would drop the real result as a duplicate.
-                    let dedup = if line["status"] == "refused" { format!("refused-{dedup}") } else { dedup };
-                    (line, dedup)
+                    self.fetch_blobs(verified.action(), verified.input()).await.map(|()| None)
+                };
+                match blob {
+                    Err(code) => {
+                        log(&format!("content of {} unavailable: {code}", verified.operation()));
+                        let line = serde_json::json!({"status": "failed", "code": code, "operation": verified.operation(),
+                            "action": verified.action(), "target": verified.target(), "node_clock_ms": now});
+                        (line, dedup)
+                    }
+                    Ok(blob) => {
+                        let line = self.run(&message, executor, verified, now, log, blob).await;
+                        // Only the order's own result uses the nonce as its message id. A refusal, such as the replay of a
+                        // redelivered order, must never take that id, or JetStream would drop the real result as a duplicate.
+                        let dedup = if line["status"] == "refused" { format!("refused-{dedup}") } else { dedup };
+                        (line, dedup)
+                    }
                 }
             }
         };
@@ -379,9 +408,16 @@ impl Job {
         verified: orbit_executor_core::order::VerifiedOrder,
         now: u64,
         log: Log,
+        private_blob: Option<(String, Vec<u8>)>,
     ) -> serde_json::Value {
         let executor = Arc::clone(executor);
-        let mut work = tokio::task::spawn_blocking(move || server::run_line(&executor, &verified, now, log, "nats"));
+        let mut work = tokio::task::spawn_blocking(move || {
+            let run = |started| server::run_line(&executor, &verified, started, log, "nats");
+            match private_blob {
+                Some((digest, bytes)) => orbit_executor_host::NodeSystem::with_private_blob(digest, bytes, || run(server::now_ms())),
+                None => run(now),
+            }
+        });
         let mut progress = tokio::time::interval(PROGRESS_EVERY);
         progress.tick().await;
         loop {
@@ -444,6 +480,20 @@ impl Job {
         }
         Ok(())
     }
+
+    async fn fetch_private_blob(&self, input: &serde_json::Value, field: &str) -> Result<(String, Vec<u8>), &'static str> {
+        let digest = input.pointer(field).and_then(serde_json::Value::as_str)
+            .filter(|value| valid_digest(value)).ok_or("blob.input_invalid")?;
+        let reply = self.client.request(subjects::content_get_subject(&self.node, digest), "".into())
+            .await.map_err(|_| "blob.fetch_failed")?;
+        if reply.status.is_some_and(|status| status != async_nats::StatusCode::OK) {
+            return Err("blob.missing");
+        }
+        if reply.payload.len() > 1024 * 1024 || hex_digest(&reply.payload) != digest {
+            return Err("blob.hash_mismatch");
+        }
+        Ok((digest.to_owned(), reply.payload.to_vec()))
+    }
 }
 
 /// A refusal before verification carries the unverified Operation, action and target when the payload decodes, so the
@@ -472,6 +522,25 @@ fn with_unverified_identity(mut line: serde_json::Value, wire: &[u8]) -> serde_j
 fn prefetched(action: orbit_executor_core::action::Action, input: &serde_json::Value) -> bool {
     use orbit_executor_core::action::Action;
     action != Action::FileRead && (action != Action::GitHistoryRead || !orbit_executor_git::history_shape_refused(input))
+}
+
+fn private_blob_field(action: orbit_executor_core::action::Action, input: &serde_json::Value) -> Option<&'static str> {
+    use orbit_executor_core::action::Action;
+    match action {
+        Action::FileEnsure if input["state"] == "account_file" => Some("/content/blob/sha256"),
+        Action::DotenvEnsure if input.get("content").is_some() => Some("/content/blob/sha256"),
+        Action::DotenvGuestMerge => Some("/content/blob/sha256"),
+        Action::JsonEnsure if input["stopped"] == true && input.get("private_keys").is_some() => {
+            Some("/private_keys/blob/sha256")
+        }
+        Action::FileEnsure if input["state"] == "file" && input["at"].is_object() && input["private"] == true => {
+            Some("/content/blob/sha256")
+        }
+        Action::GitFetch if input.pointer("/source/url/private_credential").is_some() => {
+            Some("/source/url/private_credential/blob/sha256")
+        }
+        _ => None,
+    }
 }
 
 fn collect_blobs(value: &serde_json::Value, digests: &mut Vec<String>) {
@@ -671,17 +740,34 @@ mod tests {
 
     /// A report for a Node whose roles enable `families`, one per line.
     fn report(families: &str) -> serde_json::Value {
+        report_with_transient(families, false)
+    }
+
+    #[expect(clippy::fn_params_excessive_bools, reason = "The fixture selects whether the transient runtime probe succeeds")]
+    fn report_with_transient(families: &str, transient_ready: bool) -> serde_json::Value {
         use orbit_executor_core::action::Enabled;
         use orbit_executor_core::caller::Policy;
         use orbit_executor_core::order::PinnedKeys;
 
-        capability_report(&Settings {
+        let identity = ("a".repeat(64), "b".repeat(64));
+        capability_report_with(&Settings {
             policy: Policy::production(None, PathBuf::from("/usr/local/bin/orbit-agent")),
             // RFC 8032 test vector 1 public key (32 bytes, base64).
             keys: PinnedKeys::parse("11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=").expect("valid key"),
             enabled: Enabled::parse(families).expect("families"),
             node: "7".parse().expect("node"),
-        })
+        }, transient_ready.then_some(&identity))
+    }
+
+    #[test]
+    fn protected_transient_stdin_is_advertised_only_with_host_ready() {
+        let feature = "systemd.transient.exec.protected_stdin";
+        assert!(!names(&report_with_transient("host", false), "features", feature));
+        assert!(!names(&report_with_transient("route", true), "features", feature));
+        assert!(names(&report_with_transient("host", true), "features", feature));
+        let ready = report_with_transient("host", true);
+        assert!(names(&ready, "features", &format!("systemd.transient.exec.catalogue.{}", "a".repeat(64))));
+        assert!(names(&ready, "features", &format!("systemd.transient.exec.recipient.{}", "b".repeat(64))));
     }
 
     /// Whether the report's `list` (`actions`, `node_targets` or `features`) names `name`.
@@ -711,54 +797,147 @@ mod tests {
             "ufw.ensure_rule_tuple",
             "ufw.ensure_rule_fenced",
             "ufw.ensure_rule_placed",
+            "ufw.ensure_rule_untagged_input",
+            "ufw.ensure_rule_interface_ipv4_any",
         ]),
         ("host", &[
             "account.ensure_assigned",
+            "account.ensure_guest_member",
+            "account.read_group",
+            "archive.pack.checkout",
+            "archive.pack.source_identity",
+            "archive.unpack.new.at",
+            "archive.unpack.new.replace_empty",
             "posix.acl.tree",
             "posix.acl.tree_options",
             "posix.acl.tree_hard_links",
             "config.apply_sudoers",
+            "config.caddy_staged_publication",
+            "config.apply_guarded_link",
             "systemd.unit.strict",
             "systemd.unit.strict_parity",
             "systemd.unit.restart_parity",
+            "systemd.unit.restart_guest_guard",
+            "systemd.unit.restart_guest_members",
             "systemd.unit.read_replay",
+            "systemd.unit.read_runtime",
+            "systemd.unit.read_guest_processes",
+            "systemd.unit.read_template",
+            "systemd.unit.read_stability",
+            "file.download.ensure_expected_digest",
+            "systemd.unit.read_guest_diagnostics",
+            "systemd.unit.read_effective",
+            "tcp.listen.read_at",
+            "systemd.unit.read_guest_runtime",
+            "systemd.unit.read_guest_active_services",
             "file.read_content",
+            "file.read_link_revision",
+            "file.read_root",
             "http.probe.at",
+            "http.probe.namespace",
+            "tcp.connect.read_at",
+            "tcp.connect.read_namespace",
+            "http.probe.guest_exec",
+            "http.probe.guest_account",
             "http.probe.request",
             "http.probe.prefix",
             "http.probe.body",
             "http.probe.expect",
+            "http.probe.status_mode",
             "file.read_at",
+            "file.read_guest_prefix",
+            "file.ensure_metadata",
+            "file.ensure.path_guard",
+            "file.sealed.ensure_numeric_owner",
+            "file.private.match_numeric_owner",
+            "postgres.role.create_attempt",
+            "postgres.database.create_attempt",
+            "postgres.database.guard_create_binding",
+            "postgres.role.drop_create_binding",
+            "file.ensure.guest_move",
+            "file.ensure.guest_metadata",
+            "file.ensure.guest_directory_publish_account",
+            "file.ensure.guest_directory_copy",
+            "file.ensure.link_guard",
+            "file.ensure.guest_path_guard",
+            "file.ensure.guest_stopped",
+            "file.ensure.guest_link",
+            "file.ensure.account",
             "systemd.unit.read_at",
             "systemd.unit.restart_at",
             "systemd.unit.restart_reset_failed",
             "systemd.unit.signal_at",
             "file.line.ensure_at",
+            "file.line.ensure_existing",
+            "file.line.ensure_first_key",
+            "file.line.ensure_section_insert",
+            "wireguard.dns_hook.insert",
             "json.ensure_at",
+            "json.ensure_stopped",
             "systemd.unit.ensure_at",
+            "systemd.unit.ensure_activity_at",
+            "systemd.unit.ensure_preserve_enabled",
             "systemd.unit.ensure_reset_failed",
             "systemd.unit.ensure_try_restart",
+            "systemd.unit.ensure_try_restart_at",
             "file.read_filesystem",
             "file.read_sealed",
+            "file.read_sealed_guard",
             "file.read_entries",
+            "file.read_guest_entries",
+            "file.read_resolve",
+            "file.executable.version_typed_probe",
+            "archive.unpack_owner",
+            "file.ensure_expected_link",
+            "file.read.guest_entries",
+            "file.read.guest_line_prefix",
+            "vite.node.guest_proxy",
+            "conn.project.guest",
+            "conn.guest_session.verify",
+            "ca.trust.ensure_guest_bundle",
+            "ca.trust.ensure_guest_nss",
+            "file.ensure.link_at",
+            "file.ensure.private_at",
+            "file.read_entries_at",
+            "file.stat.guest_revision",
+            "file.stat.guest_permissions",
+            "file.stat.guest_metadata",
+            "apt.index_refresh_require_packages",
+            "apt.index_refresh_all_sources",
+            "apt.apply_local_archive",
+            "package.ensure_verify_only",
             "hostname.ensure_at",
             "dotenv.ensure_at",
+            "dotenv.ensure_guest_report",
+            "dotenv.ensure_guest_literal",
             "systemd.unit.restart_at_nested",
             "systemd.manager.ensure_files",
+            "systemd.manager.ensure_force",
+            "systemd.manager.ensure_force_at",
+            "systemd.manager.ensure_environment_at",
         ]),
         ("git", &[
+            "git.host_account",
+            "git.checkout.lock_worktree",
+            "git.checkout.guard_head",
             "git.worktree.renames",
             "git.worktree.counts_only",
+            "git.worktree.others_page",
+            "git.worktree.index_flags",
+            "git.worktree.head_tree",
             "git.worktree.lossy_names",
             "git.worktree.untracked_except",
             "git.worktree.heads_bound",
             "git.worktree.stashes_except",
         ]),
         ("docker", &[
+            "docker.promtool.validate_rules",
             "docker.container.parity",
             "docker.container.restart_parity",
             "docker.container.read_replay",
             "docker.container.create",
+            "docker.container.expected_id",
+            "docker.container.read_presence",
             "docker.container.read_membership",
         ]),
         ("git", &[
@@ -770,19 +949,30 @@ mod tests {
             "git.history.reachable_skip",
             "git.history.reachable_sets",
             "git.fetch.objects_only",
+            "git.bundle.from_guest",
+            "git.ref.push_stable_base",
             "git.at_safe_directory",
             "git.checkout.recreate",
             "git.checkout.clean_excludes",
             "git.worktree.excludes_file",
+            "git.worktree.source_identity",
+            "git.worktree.host_user",
             "git.checkout.detach",
             "git.checkout.worktree",
+            "git.checkout.guarded_rename",
             "git.fetch.init",
+            "git.fetch.host_user",
+            "git.fetch.private_credential",
+            "git.fetch.tracking_heads",
+            "git.checkout.host_user",
             "git.config.file",
+            "git.config.file_origin",
             "git.at_overridden_keys",
         ]),
         ("incus", &[
             "incus.acl.ensure_fenced",
             "incus.device.ensure_fenced",
+            "incus.device.grow_only",
             "incus.volume.ensure_fenced",
             "incus.instance.read_expanded",
             "incus.instance.stop_frozen",
@@ -791,7 +981,11 @@ mod tests {
             "incus.socket_root",
             "incus.instance.unshift",
             "incus.instance.ensure_config",
+            "incus.instance.inherit_snapshot_settings",
             "incus.instance.read_devices",
+            "incus.instance.read_ipv4",
+            "incus.instance.read_last_used_at",
+            "incus.snapshot.ensure_created_at",
             "incus.volume.ensure_take",
             "incus.acl.ensure_etag",
         ]),

@@ -1,0 +1,66 @@
+sequenceDiagram
+  %% Optimized R1. PHP and Existing reference e41b21770bcdcebab1299b8476b61246484a48c5. Ordinary operator apply with no forwarders.
+  %% status: approved
+  %% command: ai-router:task-guard
+  %% kind: ai_router.task_guard
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane SW icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  %% lane P icon=server pill=observer tone=purple
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant SW as AI router work<br/>Gateway worker
+  participant N as Router Node<br/>signed executor
+  participant P as Probe Node<br/>outside task range
+  CLI->>GW: ai-router:task-guard<br/>POST /api/v1/ai-router/task-guard
+  %%> Command:
+  %%> - orbit ai-router:task-guard
+  %%> - syntax: [--remove] [--yes] [--idempotency-key=KEY] [--json]
+  %%> - The public CLI and MCP share this API. A Gateway-local console command can admit directly.
+  Note over GW: Bind guard intent<br/>shared router fence
+  %%> Requirements:
+  %%> - Require authorized Gateway access, a configured router, typed host capabilities and an outside observer.
+  %%> - Render under ai_router_guard:<router ID> from succeeded guard and forwarder state. Bind desired state, digest and private credential epochs to the worker before dispatch.
+  GW-->>CLI: Return 202 Operation<br/>public operator API
+  %%> Result:
+  %%> - HTTP and MCP return the admitted Operation. The console prints the Operation ID.
+  GW->>SW: Deliver bound work<br/>operation ID · stage
+  %%> What it does:
+  %%> - Resolve credentials only for the admitted router slots and choose signed one-resource orders through JetStream ORDERS. The worker accepts matching RECEIPTS before advancing. Check cancellation before issuing them.
+  alt Apply the guard
+    SW->>N: Stage guard resources<br/>sealed slots · validated config
+    %%> What it does:
+    %%> - Stage the two root-only key files, Caddyfile and unit under bound generations. Validate before activation.
+    SW->>N: Activate service policy<br/>systemd · ordered UFW
+    %%> What it does:
+    %%> - Converge exact managed rule order, including stale owned allows. Start the fixed unit with systemd credentials after the deny boundary is established.
+    SW->>N: Read guard state<br/>unit · listener · refusal
+    %%> What it does:
+    %%> - Verify active unit, listener, UFW order, and local outside-source 403 using only the local task slot. Return bounded status.
+  else Remove the guard
+    SW->>N: Withdraw guard resources<br/>rules · unit · key slots
+    %%> What it does:
+    %%> - Clear managed allows and deny, stop and remove the unit, remove its config and private slots, and read back absence.
+  end
+  SW->>P: Observe outside refusal<br/>Node reachable · port denied
+  %%> What it does:
+  %%> - From the qualified source, verify Node reachability and no guard-port response. This observer gets no key.
+  alt All receipts agree
+    SW-->>GW: Record guard outcome<br/>origin · admitted digest
+    %%> Result:
+    %%> - Record the succeeded origin and state under the lock. Applied state changes only with a succeeded Operation.
+  else Failure, cancellation or deadline
+    SW--xGW: Record safe outcome<br/>stage · refusal code
+    %%> Result:
+    %%> - Preserve the last succeeded state. Resolve published stages through matching journal evidence before releasing the fence.
+  end
+  loop Follow Operation
+    CLI->>GW: operation:show ID
+    %%> What it does:
+    %%> - CLI and MCP follow the admitted ID. Release follow-up reads its own admitted ID when routed within that scope.
+    GW-->>CLI: Return terminal status<br/>origin or safe code
+    %%> Result:
+    %%> - The Operator sees the admitted origin on success.
+  end

@@ -1,0 +1,23 @@
+{
+  "assert_step": "baseline-and-cleanup",
+  "assert_step_status": "succeeded",
+  "duration_ms": 59089,
+  "expected": {
+    "fixture_disposed": true,
+    "workflow_status": "succeeded"
+  },
+  "gateway_source_commit": "f9f06d2cb1917ed750371897a5805e0af5b797fe",
+  "job": "baseline",
+  "observed": {
+    "assertions": 51,
+    "fixture_disposed": true,
+    "tests_passed": 24,
+    "workflow_status": "succeeded"
+  },
+  "pest_scope": "Gateway admission action and replay with synthetic GitHub evidence, including moved-head and failed-check refusal.",
+  "php_vs_rust_parity": false,
+  "run_id": "d0acf15a-ed27-4890-a20a-d6937e7ac9ae",
+  "runner": "nested-gateway Swamp",
+  "scenario_id": "stock-project-pr-merge",
+  "verified_at": "2026-12-02T13:33:16.195Z"
+}

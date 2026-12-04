@@ -1,0 +1,13 @@
+file = "swamp/tests/proof_selection_test.ts"
+cost = 2
+cases = [
+  "every rule in swamp/proof/selection.txt parses and every listed command resolves to its cases file",
+  "every Rust Gateway proof mapping in swamp/proof/selection.txt matches real sources and resolves every listed command",
+  "rejects a misspelled command even when sibling commands in the same rule resolve",
+  "rejects a command whose cases file declares a different command name",
+  "rejects a command whose cases file has no runnable cases",
+]
+inputs = [
+  "swamp/proof/selection.txt",
+  "swamp/proof/*/*.cases.yaml",
+]

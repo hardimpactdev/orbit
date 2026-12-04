@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+set -euo pipefail
+trap 'printf "Prepare native Swamp failed at line %s\n" "$LINENO" >&2' ERR
+umask 077
+base=$1
+export SWAMP_HOME="$base/swamp-home" SWAMP_CONFIG_DIR="$base/config"
+export SWAMP_API_KEY_FILE="$base/api-key" SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 SWAMP_NO_INBOX_NOTICE=1
+export DENO_DIR="$SWAMP_HOME/deno-cache"
+export TMPDIR="$base/tmp"
+mkdir -p "$SWAMP_CONFIG_DIR" "$TMPDIR"
+cd "$base"
+swamp repo init repo --tool none --no-vault --no-telemetry --json >init.log 2>&1
+cp -a product/{extensions,ansible,scripts,proof,manifest.yaml,workflows} repo/
+cp -a pulled-extensions repo/.swamp/
+mkdir -p repo/grants
+cp grants/*.yaml repo/grants/
+cd repo
+printf 'trustedCollectives: [swamp, nckrtl]\n' >>.swamp.yaml
+swamp vault create local_encryption orbit-control-inputs --json >../vault.log 2>&1
+for name in driver user-run user-read worker-access; do
+    case "$name" in
+        driver) principal=user:nckrtl ;;
+        user-run) principal=user:orbit-gateway ;;
+        user-read) principal=user:orbit-gateway-read ;;
+        worker-access) principal=worker:container-schedule ;;
+    esac
+    swamp access token mint "$name" --principal "$principal" --duration 1d --json >/dev/null
+    swamp access token reveal "$name" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])'  >"$base/$name.token"
+done
+swamp worker token create container-schedule --duration 1d --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])'  >"$base/enrollment.token"
+ssh-keygen -q -t ed25519 -N '' -f "$base/worker-key"
+for workflow in operation-instance-wake operation-instance-deploy-direct; do
+    swamp workflow validate "$workflow" --json >"$base/$workflow.validation" 2>&1
+done

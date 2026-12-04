@@ -1,0 +1,15 @@
+{
+  "assert_step": "stock-and-cleanup",
+  "case_id": "tasks-cancel-stock-contract",
+  "completed_at": "2026-12-02T13:52:37.489Z",
+  "job": "baseline",
+  "observed": {
+    "fixture_disposed": true,
+    "stock_contract": "passed"
+  },
+  "php_vs_rust_parity": false,
+  "run_id": "4116efdd-9941-416d-a023-70c9e5ff488f",
+  "started_at": "2026-12-02T13:52:27.923Z",
+  "status": "succeeded",
+  "stock_commit": "3c2770a9d8422540e6dfd48c8af2491ee4e4cd96"
+}

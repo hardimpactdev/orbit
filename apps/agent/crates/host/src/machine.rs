@@ -63,18 +63,58 @@ struct Marker {
     boot_id: String,
 }
 
-/// Reads the kernel boot id. The input is `{}`. Changes nothing.
+/// Reads the kernel boot id. The order may omit input or send an empty object. Changes nothing.
 ///
 /// # Errors
 ///
-/// `host.input_invalid` for an input other than an empty object, and `machine.boot_read_failed` when
+/// `host.input_invalid` for fields or another input shape, and `machine.boot_read_failed` when
 /// `/proc/sys/kernel/random/boot_id` is missing, a link, or not one UUID line.
 pub fn boot_read(system: &impl System, input: &serde_json::Value) -> Result<BootId, Failure> {
-    if input.as_object().is_none_or(|fields| !fields.is_empty()) {
+    if !input.is_null() && input.as_object().is_none_or(|fields| !fields.is_empty()) {
         return Err(invalid("input"));
     }
     Ok(BootId {
         boot_id: kernel_boot_id(system, "machine.boot_read_failed")?,
+    })
+}
+
+/// The running kernel release reported by the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KernelRelease {
+    /// The release string from procfs.
+    pub release: String,
+}
+
+/// Reads the running kernel release as one bounded line.
+///
+/// # Errors
+///
+/// Rejects nonempty input and fails when the procfs release is unreadable or malformed.
+pub fn kernel_read(system: &impl System, input: &serde_json::Value) -> Result<KernelRelease, Failure> {
+    if input.as_object().is_none_or(|fields| !fields.is_empty()) {
+        return Err(invalid("input"));
+    }
+
+    let failed = || Failure::new("machine.kernel_read_failed", "running kernel release unavailable");
+    let file = File::options()
+        .read(true)
+        .custom_flags(fs::NOFOLLOW)
+        .open(system.path("/proc/sys/kernel/osrelease"))
+        .map_err(|_| failed())?;
+    let mut bytes = Vec::new();
+    file.take(257)
+        .read_to_end(&mut bytes)
+        .map_err(|_| failed())?;
+    let release = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|line| line.strip_suffix('\n'))
+        .filter(|release| {
+            (1..=255).contains(&release.len()) && release.bytes().all(|byte| byte.is_ascii_graphic())
+        })
+        .ok_or_else(failed)?;
+
+    Ok(KernelRelease {
+        release: release.to_owned(),
     })
 }
 

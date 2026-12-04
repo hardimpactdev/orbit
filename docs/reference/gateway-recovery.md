@@ -8,7 +8,7 @@ covers:
   - apps/gateway/{app/Domain/Gateway/GatewayCacheStore.php,database/migrations/2026_12_03_000000_allow_cold_recipe_image_rebuilds.php,database/migrations/*add_release_inputs_to_nodes.php,resources/sigstore/trusted_root.json}
   - "{apps/gateway/app/Actions/Fleet/*Rollout*.php,apps/gateway/app/Actions/Fleet/AdmitFleetCliAction.php,apps/gateway/app/Actions/Fleet/ContinueReleaseFleetAction.php}"
   - apps/gateway/app/**/GatewayReleases/**
-  - apps/gateway/app/**/*GatewayRelease*.php
+  - "{apps/gateway/app/**/*GatewayRelease*.php,apps/gateway-rust/src/families/instance_fleet/reboot.rs}"
   - apps/gateway/{app/Domain/Nodes/NodeUpdat*.php,app/Data/Nodes/NodeUpdatingData.php,app/Domain/Fleet/**,app/Infrastructure/Fleet/**,app/Data/Fleet/**,config/fleet.php}
 ---
 
@@ -135,6 +135,14 @@ Before each run, `orbit-gateway-scheduler-claim` locks `gateway-scheduler.minute
 - A claim that cannot read or write its state fails the run instead of skipping it.
 
 The claim records the minute the condition saw, not the minute PHP evaluates the schedule in. A run that starts at the end of one minute can still evaluate the next one. Its `check` mode only proves that the claim works as `orbit`.
+
+#### Start the Rust Gateway
+
+Main delivery checks the Rust Gateway build’s commit, target and checksums before adding its binary to the commit-specific web archive. A container release verifies that archive’s digest. The release extracts the binary into `/usr/local/libexec` before publishing the web directory. With Rust families enabled, preparation checks for the signing key and NATS seed. The private candidate waits for `orbit-gateway-rust.service` and `orbit-gateway-rust-worker.service` to report ready before it checks the PHP endpoint. With an empty family list, activation attempts to start both Rust units and logs failures while continuing the PHP release.
+
+The HTTP service validates access to the Gateway SQLite store before binding. The worker also connects to the authenticated machine bus. PHP keeps the durable NATS consumers and delegates deliveries for persisted Rust-owned Operations to the private worker. The worker loads the deployed Laravel configuration and prepares the listener’s settings. Their journals are available through systemd.
+
+`gateway_rust_service_user` selects the engine worker account (default `orbit`). The listener runs as `orbit-gateway-listener` and grants HTTP socket access to FrankenPHP’s `orbit` account. The listener’s mount namespace exposes the Gateway SQLite database, its WAL and shared-memory files, and the worker RPC socket. The worker keeps its seed in its own mode-0700 runtime directory. Both services check the client’s kernel UID. Restarting the managed worker also restarts the listener so its mounts refer to the current files. Keep both units running during a family rollback so the worker can finish accepted Operations. [Gateway environment](/reference/gateway-environment#rust-development-sockets)
 
 #### Hand the scheduler over
 
@@ -266,13 +274,16 @@ Read releases with `orbit gateway:release:list` and `orbit gateway:release:show 
 
 ### Release idle guard
 
-Host PHP-FPM releases wait up to 600 seconds (polling every 5 seconds) for active Operations whose execution input is built after admission. Container Gateway releases allow Operations to continue across cutover.
+Host PHP-FPM releases wait up to 600 seconds (polling every 5 seconds) for active Operations whose execution input is built after admission. Container Gateway releases use the same wait for Operations with inputs that an earlier release cannot safely resume. The candidate runs the check on a forward deploy. The serving release runs it before a rollback changes the Swamp workflows.
 
 | Covered kind | Reason |
 | --- | --- |
 | `instance.create`, `instance.clone`, `instance.deploy*`, `instance.migrate`, `instance.destroy`, `instance.unregister`, `instance.restore` | Build container, environment, teardown, or Process input from serving Gateway code |
 | `instance.mail:update`, `instance.sleep`, `instance.wake`, `instance.complete`, `instance.connection_environment`, `instance.node_service_detach` | Hold active Instance lifecycle or proxy state across cutover |
 | `conn.*`, `process.*` | Build checkout, session, or Process unit state from serving code |
+| `firewall.remove` | Drain older removals that may have recorded separate TCP and UDP `retain` values |
+| `metrics.enable`, `metrics.exporter_enable`, `metrics.exporter_disable` | Validate Prometheus input that includes the ZFS rule file |
+| `node.remove` | Stop the exporter units listed in the admitted footprint |
 
 Kinds with plans fully captured at admission (`route.create`, `route.update`, `route.target_set`, `route.destroy`, `schedule.*`, `instance.env_import`, `proof.*`, `vault.sync`) are excluded. On timeout, stderr lists the blocking Operation IDs with `gateway.release_busy`, the old release stays live, and automatic releases pause.
 
@@ -291,6 +302,8 @@ Swamp serve on the Swamp Node reads `swamp/` from its staging checkout with `--h
 Load runs under `set -euo pipefail`, preserves `swamp` stderr on failure, and never restarts serve or workers. If serve rejects the serve-driver token, Load prints `gateway.release_swamp_token_expired` (start `orbit-swamp-token-renewal.service`, or mint by hand if already expired); if the Swamp Club credential env is missing or broken, it prints `gateway.release_swamp_auth_gate_blocked` (restore `/home/orbit/.config/swamp/env.sh`; [Swamp token renewal](/reference/node-provisioning#swamp-token-renewal)). Any failure pauses the release with `gateway.release_swamp_load_failed` while leaving the old Gateway live.
 
 ### Build and seal a release
+
+Main CI builds the Linux x86_64 Rust Gateway before marking the PHP release commit ready. Download the `rust-gateway-linux-x86_64` artifact from that run, or use the matching GitHub release with [signed checksums](/reference/cli-binaries#provenance). The binary is linked statically with musl and bundled SQLite. Its metadata records the exact source SHA and the shared `0.N.0` release version. A deploy can stage the binary alongside the PHP checkout and configure the private family listener separately.
 
 Admission reads the target commit's pin from `apps/gateway/resources/agent/frozen-manifest.json`, verifies its published manifest, `SHA256SUMS`, and [provenance](#release-provenance) offline in PHP, and fails with `gateway.release_agent_delivery_unavailable` or `gateway.release_provenance_invalid` if invalid.
 
@@ -347,6 +360,12 @@ sudo /usr/local/libexec/orbit-gateway-rollback [<old-id>]
 ```
 
 It runs the container rollback phases directly using Incus and Caddy without touching Swamp or Gateway records. To resume an interrupted container handover or rollback, run `sudo /usr/local/libexec/orbit-gateway-rollback --recover`. Once the Gateway answers again, reconcile Swamp workflows with `orbit gateway:release:deploy <full-sha> --reconcile` (if a reconcile lease is stranded in `/var/lib/orbit/gateway-release-switch/reconcile`, clear it with `sudo /usr/local/libexec/orbit-gateway-release-phase reconcile-end <sha> <operation-id>` after confirming the run stopped).
+
+On an adopted Gateway with an updated dispatcher, Swamp load holds a host publication lease from before checkout through grant writes and reload verification. Offline recovery and retained-release checks wait while that lease exists. If cancellation strands the lease, confirm that the recorded Swamp run and its writers have stopped. Read the Operation ID, SHA, Swamp run ID and serving flag in that order from `/var/lib/orbit/gateway-release-switch/publication`. Then run `sudo /usr/local/libexec/orbit-gateway-release-phase end-load <sha> <operation-id> <run-id> <serving>`. For a serving reconciliation, clear its reconciliation lease afterward.
+
+The load workflow uses the same target check before and after a dispatcher update. The earlier dispatcher checks the target before publication. The updated dispatcher accepts that check from earlier workflows and acquires a publication lease when the load workflow supplies its run ID.
+
+Before replacing the host dispatcher, drain any in-progress load that used only the target check. Its publication can still be running after the check returns.
 
 On a host PHP-FPM Gateway, run:
 
@@ -481,6 +500,8 @@ Extensions can register release follow-up phases beside `fleet` (for example `ai
 
 ### Rollout set and order
 
+Fleet Rollout, Fleet CLI Converge, and Node Converge share a per-Node publication lease. Drain work admitted by the previous Gateway before enabling the lease on a serving Gateway.
+
 `fleet.rollout` includes every `active` managed Linux Node (with a WireGuard address and pinned SSH host key) that holds at least one active role other than `gateway` and a record-only role such as `agent` and is not the serving Gateway host. Roleless and macOS Nodes stay out and update via `orbit self-update`. The serving Gateway joins the verified release pass last for its own agent and workload roles.
 
 Nodes run one at a time in lowest-risk order (a Node with multiple roles joins its highest-risk group, ordered by Node ID inside each group):
@@ -528,9 +549,11 @@ Each Node runs three Ansible phases (`drain`, `reboot`, `check`) from the Swamp 
 
 On a container Gateway, `drain` stops the scheduler timer and a running `schedule:run` in live. The timer stays enabled, so live starts it at boot, and `check` waits for it to be active. A host Gateway drains and checks its `schedule-work` Process unit, or `orbit-gateway-schedule.service` when that Process does not exist. When the pass undoes a drain, it starts the serving container's timer again before it resumes Horizon, so a Horizon that fails to resume leaves the scheduler running.
 
-A failed or unreachable Node (`fleet.node_unreachable`, `fleet.reboot_old_kernel`, `fleet.reboot_units_failed`, `fleet.reboot_lost`, or `fleet.reboot_check_failed`) halts later Nodes and raises `reboot_halted`. If the root run is interrupted without Node evidence, unrecorded Nodes report `unknown` (`run_interrupted`), fail the pass, and require manual verification of stopped runners or scheduled Swamp reboots.
+A failed or unreachable Node (`fleet.node_unreachable`, `fleet.reboot_cut`, `fleet.reboot_drain_failed`, `fleet.reboot_old_kernel`, `fleet.reboot_units_failed`, `fleet.reboot_lost`, or `fleet.reboot_check_failed`) halts later Nodes and raises `reboot_halted`. If the root run is interrupted without Node evidence, unrecorded Nodes report `unknown` (`run_interrupted`), fail the pass, and require manual verification of stopped runners or scheduled Swamp reboots.
 
 Every 5 minutes, the Gateway confirms `scheduled` Swamp Node reboots via agent `metrics` uptime and raises `reboot_unconfirmed` after 30 minutes without a new boot. Doctor reports `node.reboot_due` and raises `reboot_overdue` when a Node stays reboot-due for more than 3 days (even with a reboot hold).
+
+When a peer configuration write times out, its fence stays in place until the bound run settles. Reconcile the existing Operation before admitting another writer on the peer. See [Operation timeouts](/reference/operations).
 
 ### CI jobs lost at the freeze
 

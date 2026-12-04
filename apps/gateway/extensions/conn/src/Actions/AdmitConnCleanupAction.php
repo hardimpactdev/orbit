@@ -16,6 +16,7 @@ use App\Models\Operation;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Orbit\Extensions\Conn\Domain\ConnHeldSessions;
+use Orbit\Extensions\Conn\Domain\RustConnOperations;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
 
 final readonly class AdmitConnCleanupAction
@@ -39,14 +40,20 @@ final readonly class AdmitConnCleanupAction
                 throw new ResourceOperationException('conn.pairing_in_progress', 'A pairing on this server still runs with the earlier session. Clean up after it ends.', 409);
             }
 
+            $rust = app(RustConnOperations::class);
+            $socket = $rust->socket();
             $reference = ['vault' => 'orbit-control-inputs', 'key' => 'conn-pairing-revoke-'.Str::uuid()];
             $operation = $this->operations->execute('conn.gateway_sessions_revoke', 'conn_environment', $environment->id, $gateway,
                 ['conn_environment_id' => $environment->id, 'cleanup_version' => $environment->cleanup_version, 'caller_node_id' => $caller->id,
                     'intent' => ['url' => $environment->url, 'labels' => [RegisterConnEnvironmentAction::GATEWAY_CLIENT_LABEL], 'links' => [], 'revision' => $environment->cleanup_version],
                     'execution_secrets' => ['admin_session' => $reference]], 'operator', null,
-                lockKey: OperationStore::lockKey('conn_environment', $environment->id));
+                lockKey: OperationStore::lockKey('conn_environment', $environment->id), start: $socket === null);
             if ($operation->wasRecentlyCreated) {
-                app(SwampCommandStep::class)->executionCopy($reference['vault'], $reference['key'], $environment->admin_session);
+                if ($socket === null) {
+                    app(SwampCommandStep::class)->executionCopy($reference['vault'], $reference['key'], $environment->admin_session);
+                } else {
+                    $rust->bind($operation, $socket, $environment->admin_session);
+                }
             }
 
             return $operation;

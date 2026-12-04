@@ -1,0 +1,38 @@
+---
+- name: Address the disposable app-dev worker through the stock SSH input
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+    address_group: complete_worker
+    address_identity: "{{ run }}/identity"
+    address_target:
+      host: 10.45.0.2
+      port: "{{ target_port | int }}"
+      user: orbit
+      host_keys: ["{{ lookup('ansible.builtin.file', run ~ '/host.pub') | trim }}"]
+  tasks:
+    - ansible.builtin.import_tasks: address-node.yml
+
+- name: Check that the isolated worker reaches the existing Incus daemon
+  hosts: complete_worker
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Read the scoped host marker
+      ansible.builtin.command: {argv: [cat, /var/lib/orbit/complete-worker]}
+      register: marker_result
+      changed_when: false
+    - name: Read the existing Incus instance names
+      ansible.builtin.command:
+        argv: [incus, --force-local, --project, orbit-instances, list, --format, csv, -c, n]
+      register: incus_result
+      changed_when: false
+    - name: Confirm the worker namespace and unused fixture IDs
+      ansible.builtin.assert:
+        that:
+          - marker_result.stdout == fixture
+          - "'instance-2' in incus_result.stdout_lines"
+          - "'instance-' ~ (high_id | string) not in incus_result.stdout_lines"
+          - "'instance-' ~ ((high_id | int + 1) | string) not in incus_result.stdout_lines"

@@ -1,0 +1,34 @@
+id: 5cdc09b7-1098-4470-be11-2daf54fb1690
+name: project-routine-worker-pair
+version: 1
+description: Compare a fulfilled routine through public Gateway admission and the configured Rust socket.
+inputs:
+  type: object
+  properties:
+    bundle: {type: string}
+    source: {type: string, default: /home/orbit/orbit}
+  required: [bundle]
+  additionalProperties: false
+jobs:
+  - name: compare
+    steps:
+      - name: admit-and-settle
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: project-routine-worker-pair
+          methodName: execute
+          inputs:
+            timeout: 180000
+            env:
+              PROOF_BUNDLE: '${{ inputs.bundle }}'
+              SOURCE_REPO: '${{ inputs.source }}'
+            run: |
+              bash "$PROOF_BUNDLE/run-worker-pair" "$SOURCE_REPO" "$PROOF_BUNDLE"
+      - name: verify-parity-and-cleanup
+        dependsOn: [{step: admit-and-settle, condition: {type: succeeded}}]
+        task:
+          type: assert
+          expr: 'steps["admit-and-settle"].outputs.stdout.contains("routine_parity=passed") && steps["admit-and-settle"].outputs.stdout.contains("leftovers=0")'
+          message: PHP and Rust persisted the same result and the isolated worker and fixture were removed.
+          severity: high

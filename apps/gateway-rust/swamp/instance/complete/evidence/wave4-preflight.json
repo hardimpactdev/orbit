@@ -1,0 +1,38 @@
+{
+  "case_ids": [
+    "instance-complete-no-work-stock",
+    "instance-complete-composed-stock"
+  ],
+  "checked_at": "2026-12-02T23:51:42Z",
+  "source_commit": "315c9db174fa7033dda236ed80b0ef1360859958",
+  "swamp_version": "20261114.210101.0-sha.537e03d1",
+  "native_workflow_validation": "passed",
+  "component_checks": {
+    "gateway_suites": [
+      "CloneCreateHandoverTest.php",
+      "InstanceCompleteTest.php"
+    ],
+    "gateway_tests_passed": 141,
+    "gateway_assertions": 719,
+    "rust_test_filter": "instance_fleet::",
+    "rust_tests_passed": 19,
+    "rust_cases": [
+      "rejects_even_an_already_published_route_and_any_work"
+    ],
+    "gateway_cases": [
+      "keeps the clone for a retry when the completion is cancelled before its run starts",
+      "uses stock pre-run cancellation for an unclaimed R5 operation",
+      "recovers a recorded R5 outcome without step rows and projects a late cancel"
+    ]
+  },
+  "live_preflight": {
+    "stock_ansible_installed": true,
+    "normal_app_dev_image_installed": true,
+    "eligible_shared_non_web_default": false,
+    "fresh_default_bridge_address_occupied": true,
+    "fixture_owned_stock_worker_to_app_dev_placement": false
+  },
+  "live_run_ids": [],
+  "php_vs_rust_parity": false,
+  "leftovers": 0
+}

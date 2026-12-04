@@ -2,7 +2,7 @@
 title: "Database connections"
 description: "The Gateway-owned registry of mysql, pgsql, sqlite, and redis connections, the databases that Instances own, their test databases, and how an operator attaches a connection to an Instance."
 covers:
-  - swamp/workflows/workflow-operation-database-{read,write}.yaml
+  - {swamp/workflows/workflow-operation-database-{read,write}.yaml,apps/gateway-rust/{swamp/database/**,src/families/database/**}}
   - apps/gateway/app/Actions/DatabaseConnections/**
   - apps/gateway/app/Domain/DatabaseConnections/**
   - apps/gateway/app/Infrastructure/DatabaseConnections/**
@@ -15,6 +15,12 @@ covers:
 # Database connections
 
 A Database connection is a Gateway record that describes one database: its driver, where it lives, and how to log in. The Gateway stores passwords encrypted. You can register an existing database, create one on a [Database server](/reference/database-servers), inspect it, and attach it to an Instance. The registry never starts or stops a database server. [`database`](/cli/database) lists the commands.
+
+The [development Gateway engine](/reference/gateway-engine#receipt-bound-database-operations-in-the-development-spike) supports managed Valkey index changes and can admit MySQL and PostgreSQL Database User creation.
+
+PHP keeps list, detail, schema and describe requests. With the database family enabled, Rust admits both read and write SQL queries through one route. The Operation uses the existing Swamp workflow with the database placement and the protected intent recorded at admission.
+
+The Rust query and import routes record a running Activity before reading the request body. Query Activities keep their input empty. Send query and import fields using a supported [Operation request format](/reference/operations#start-an-operation). For a server error, use the request ID to find the redacted diagnostic in the `orbit-gateway-rust` service journal.
 
 ## Drivers and fields
 
@@ -38,6 +44,8 @@ Responses return `id`, `slug`, `driver`, `node_id`, `host`, `lan_host`, `port`, 
 ## API
 
 Registry routes require an access grant to the Gateway Node. A duplicate slug returns `database.slug_conflict` (409), and an unknown slug returns 404.
+
+When registration or update fails field validation, HTTP 422 returns the fields in rule order under `error.details`. Each field lists every distinct validation message in rule order. For example, a port of `-0.5` fails both the integer rule and the minimum of 1.
 
 | Method | Path | Result |
 | --- | --- | --- |
@@ -128,6 +136,8 @@ Orbit prevents the client from interpreting caller SQL:
 - `mysql` reads statements on standard input with `--skip-commands --skip-system-command`. A MySQL client older than 8.4.6 lacks these flags and fails with `database.query_failed`.
 
 Passwords always travel on the first line of standard input into the client's environment and never enter command arguments, files, or logs.
+
+The Rust-routed managed PostgreSQL removal holds the server through receipt settlement. PHP refuses a new attachment or connection identity change while that hold is active.
 
 ## Owned databases
 

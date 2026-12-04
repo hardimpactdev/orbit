@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+trap 'printf "Gateway Release host observation failed at line %s\n" "$LINENO" >&2' ERR
+[[ $EUID == 0 && $1 =~ ^[a-f0-9]{40}$ && $2 =~ ^[a-f0-9]{40}$ ]]
+old=$1 live=$2 phase=$3
+repo=/home/orbit/shared/orbit.git
+inventory=/home/orbit/.orbit/gateway-containers.json
+journal=/var/lib/orbit/gateway-release-switch
+script=swamp/scripts/gateway-release-container.sh
+workflow=swamp/workflows/workflow-production-release-activate.yaml
+jq -e --arg old "$old" --arg live "$live" \
+    '.version == 2 and .old == $old and .live == $live and .host_retired and .earlier == null and .pending == null' "$inventory" >/dev/null
+[[ -z $(find /var/lib/orbit -mindepth 1 ! -path "$journal" ! -path '/var/lib/orbit/executor' ! -path '/var/lib/orbit/executor/*' -print -quit) ]]
+[[ ! -e $journal || -z $(find "$journal" -mindepth 1 -print -quit) ]]
+if [[ $phase == before ]]; then
+    git_cmd=(git -c safe.directory="$repo" -C "$repo")
+    "${git_cmd[@]}" cat-file -e "$old:$script"
+    "${git_cmd[@]}" cat-file -e "$old:$workflow"
+    controller=$("${git_cmd[@]}" show "$old:$script")
+    LC_ALL=C
+    grep -qx '# orbit-gateway-recovery-protocol: 4' <<<"${controller:0:4096}"
+    size=$("${git_cmd[@]}" cat-file -s "$old:$workflow")
+    ((size > 12288 && size <= 16384))
+    expected="gateway.release_recovery_incompatible: $old lacks container rollback protocol 4 or later in $workflow"
+    status=0
+    output=$(/usr/local/libexec/orbit-gateway-release-phase check-recovery "$old" 1 2>&1) || status=$?
+    [[ $status == 1 && $output == "$expected" ]]
+fi
+sha256sum "$inventory"
+incus --force-local --project orbit-releases list --format json |
+    jq -Sce --arg old "gateway-${old:0:12}" --arg live "gateway-${live:0:12}" '
+        sort_by(.name) | select(length == 2 and any(.[]; .name == $live and .status == "Running")
+           and any(.[]; .name == $old and .status == "Stopped" and .config["boot.autostart"] == "false"))
+        | map({name,status,config})'
+incus --force-local --project orbit-releases exec "gateway-${live:0:12}" -- sh -ec '
+    test "$(cat /home/orbit/REVISION)" = "$1"
+    systemctl is-active --quiet orbit-agent.service
+    systemctl show -p InvocationID --value orbit-agent.service
+    test ! -e /run/fleet-reboot-mutations
+' _ "$live"

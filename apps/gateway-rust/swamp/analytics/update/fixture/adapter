@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+bundle=$(cd -- "$(dirname -- "$0")" && pwd -P)
+[[ $bundle =~ ^/home/orbit/analytics-pair-[a-zA-Z0-9]{8}/bundle$ && "$(id -un)" == orbit ]]
+[[ $# == 4 && $2 == analytics-update-already-applied && $3 =~ ^analytics-[a-z0-9]{8}$ ]]
+action=$1 fixture=$3 owner=$4
+[[ $owner == stock-php || $owner == rust ]]
+base="$bundle/runs/$fixture-$owner"
+case "$action" in
+    prepare)
+        mkdir -p "$bundle/runs"
+        mkdir "$base"
+        for item in launch.sh runtime.sh observe.php stack.sh registry.py tls-front.php grants stock-swamp analytics-images analytics-clickhouse docker bus.php; do
+            ln -s "$bundle/$item" "$base/$item"
+        done
+        if [[ $owner == rust ]]; then
+            for item in nats worker agent agent-manifest.json; do
+                ln -s "$bundle/$item" "$base/$item"
+            done
+        fi
+        if [[ $owner == rust && -f $bundle/native-candidate ]]; then
+            touch "$base/native-candidate"
+        fi
+        printf 'analytics-update\n' >"$base/proof"
+        if [[ -d $bundle/reverb ]]; then
+            for item in reverb reverb.sh reverb-subscriber.php broadcast-projector.php; do
+                ln -s "$bundle/$item" "$base/$item"
+            done
+        fi
+        ln -s "$bundle/$owner" "$base/source"
+        printf 'ready %s %s disposable\n' "$fixture" "$owner"
+        ;;
+    observe)
+        if ! bash "$base/launch.sh" "$base" "$owner" >"$base/verdict.json" 2>"$base/observe.log" || [[ ! -s $base/verdict.json ]]; then
+            python3 - "$base" "$bundle/$owner-failure.json" <<'PYTHON'
+import json
+import re
+import sqlite3
+import sys
+from pathlib import Path
+
+base, output = map(Path, sys.argv[1:])
+diagnostics = {}
+db = base / "gateway.sqlite"
+if db.is_file():
+    with sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True) as connection:
+        if connection.execute("select 1 from sqlite_master where name='operations'").fetchone():
+            rows = connection.execute("""
+                select kind, status, error_code, attempts, failed_step, json_type(state, '$.swamp_run_id')
+                from operations where kind = 'analytics.update'
+            """).fetchall()
+            diagnostics["operations"] = [
+                {"kind": kind, "status": status, "attempts": attempts, "bound": run is not None,
+                 "code": code if code and re.fullmatch(r"[a-z_.]{1,60}", code) else None,
+                 "step": step if step and re.fullmatch(r"[a-zA-Z -]{1,50}", step) else None}
+                for kind, status, code, attempts, step, run in rows
+            ]
+        for table in ("jobs", "failed_jobs"):
+            if connection.execute("select name from sqlite_master where name=?", (table,)).fetchone():
+                diagnostics[table] = connection.execute(f"select count(*) from {table}").fetchone()[0]
+for path in sorted([*base.glob("*.log"), *base.glob("source/apps/gateway/storage/logs/*.log")]):
+    try:
+        log = path.read_text(errors="replace")
+    except PermissionError:
+        continue
+    indicators = sorted(set(re.findall(
+        r"AssertionError|RuntimeException|TypeError|Permission denied|Connection refused|"
+        r"Host key verification failed|failed to start containerd|API listen|no space left|read-only file system|extension_not_found|Failed to download|no matching worker|no ready worker|"
+        r"engine[.][a-z_]+|Authorization Violation|(?:analytics runtime|analytics launch) failed at (?:inner )?line [0-9]+|"
+        r"Code: [0-9]+|CANNOT_[A-Z_]+|operation not permitted|cannot allocate memory|not enough threads|"
+        r"analytics (?:fixture|stack): [a-z0-9-]+|PostgreSQL (?:running|exited|created) [0-9]+|ClickHouse (?:running|exited|created) [0-9]+|unexpected admission [0-9]+|terminal status [a-z_]+|timed out|swamp[.][a-z_]+|job (?:due|delayed|reserved|unreserved)|StartAdmittedSwampRun|Failed to connect|Connection timed out|403 Forbidden|401 Unauthorized|open_basedir|SQLSTATE\[[a-zA-Z0-9]+\]",
+        log
+    )))
+    if indicators:
+        diagnostics[path.name] = indicators
+output.write_text(json.dumps(diagnostics), encoding="utf-8")
+PYTHON
+            exit 1
+        fi
+        python3 - "$base/verdict.json" "$bundle/$owner.json" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+
+verdict = json.loads(Path(sys.argv[1]).read_text())
+output = json.dumps(verdict)
+Path(sys.argv[2]).write_text(output)
+print(output)
+PYTHON
+        ;;
+    down)
+        if [[ -f $base/namespace ]]; then
+            namespace=$(<"$base/namespace")
+            [[ $namespace =~ ^pid:\[([0-9]+)\]$ ]]
+            namespace_id=${BASH_REMATCH[1]}
+            for _ in {1..15}; do
+                live_namespaces=$(sudo -n lsns -t pid -n -o NS)
+                if ! grep -Fxq "$namespace_id" <<<"$live_namespaces"; then break; fi
+                sleep 1
+            done
+            if grep -Fxq "$namespace_id" <<<"$live_namespaces"; then exit 1; fi
+        fi
+        sudo -n rm -rf -- "$base"
+        [[ ! -e $base ]]
+        printf 'down %s %s left=0\n' "$fixture" "$owner"
+        ;;
+    *) exit 2 ;;
+esac

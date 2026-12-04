@@ -1,0 +1,138 @@
+{
+  "scenario": "route.caddy_converge",
+  "fixture": "wave4cc02",
+  "run_id": "6646611b-eb35-4775-ba3f-2d39f1b71ae9",
+  "status": "failed",
+  "duration_ms": 31152,
+  "jobs": [
+    {
+      "name": "php",
+      "status": "failed",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "failed",
+          "duration_ms": 30368
+        },
+        {
+          "name": "live result",
+          "status": "skipped",
+          "duration_ms": null
+        }
+      ]
+    },
+    {
+      "name": "rust",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "succeeded",
+          "duration_ms": 10874
+        },
+        {
+          "name": "live result",
+          "status": "succeeded",
+          "duration_ms": 6
+        }
+      ]
+    },
+    {
+      "name": "parity",
+      "status": "skipped",
+      "steps": [
+        {
+          "name": "compare observations",
+          "status": "skipped",
+          "duration_ms": null
+        },
+        {
+          "name": "same live result",
+          "status": "skipped",
+          "duration_ms": null
+        }
+      ]
+    },
+    {
+      "name": "fixture-down",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "down",
+          "status": "succeeded",
+          "duration_ms": 751
+        },
+        {
+          "name": "zero leftovers",
+          "status": "succeeded",
+          "duration_ms": 4
+        }
+      ]
+    }
+  ],
+  "completed_at": "2026-12-02T17:27:39.531Z",
+  "expected": "Both owners produce the same successful Operation and serve backend B over trusted HTTPS.",
+  "observed": {
+    "php": {
+      "failure": "Stock native workflow failed.",
+      "stock_child": {
+        "id": "affe3d00-a3c4-4337-a55b-0cdb6d3cadb0",
+        "status": "failed",
+        "jobs": [
+          {
+            "name": "publication",
+            "status": "failed",
+            "steps": [
+              {
+                "name": "Read the input",
+                "status": "succeeded"
+              },
+              {
+                "name": "Check the connection",
+                "status": "succeeded"
+              },
+              {
+                "name": "Write the Caddyfile",
+                "status": "succeeded"
+              },
+              {
+                "name": "Validate the Caddyfile",
+                "status": "succeeded"
+              },
+              {
+                "name": "Reload Caddy",
+                "status": "succeeded"
+              },
+              {
+                "name": "Check the Caddyfile",
+                "status": "failed"
+              },
+              {
+                "name": "Check the publication",
+                "status": "skipped"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "rust": {
+      "before": "Caddy Converge backend A",
+      "after": "Caddy Converge backend B",
+      "terminal": {
+        "kind": "route.caddy_converge",
+        "status": "succeeded",
+        "error_code": null,
+        "result": {
+          "ready": true,
+          "result": "published",
+          "version": "357bd2996f266278c8abf459d2e0c810"
+        }
+      }
+    }
+  },
+  "cleanup_verified": {
+    "php_leftovers": 0,
+    "rust_leftovers": 0
+  }
+}

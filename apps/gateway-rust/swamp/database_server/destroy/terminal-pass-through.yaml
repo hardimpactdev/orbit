@@ -1,0 +1,69 @@
+id: 96ef3c97-d7c8-42db-9798-8917bdfedb4f
+name: database-server-terminal-pass-through
+version: 1
+description: Compare Valkey server creation, closure and removal through PHP and Rust credential admission.
+inputs:
+  type: object
+  properties:
+    stage: {type: string, pattern: '^/home/orbit/mdbd-[a-f0-9]{16}$'}
+    stock: {type: string}
+    candidate: {type: string}
+    scenario: {type: string, enum: [close-pass-through, connection-create-pass-through, connection-destroy-pass-through, create-pass-through, destroy-pass-through, update-pass-through]}
+  required: [stage, stock, candidate, scenario]
+jobs:
+- name: stock
+  steps:
+  - name: exercise
+    task:
+      <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: database-server-terminal-stock
+      inputs:
+        env: &env {STAGE: '${{ inputs.stage }}', STOCK: '${{ inputs.stock }}', CANDIDATE: '${{ inputs.candidate }}', SCENARIO: '${{ inputs.scenario }}'}
+        run: 'python3 "$STAGE/fixture.py" "$STAGE" "$STOCK" "$CANDIDATE" "$SCENARIO" stock'
+- name: candidate
+  dependsOn: [{job: stock, condition: {type: succeeded}}]
+  steps:
+  - name: exercise
+    task:
+      <<: *command
+      behaviorName: database-server-terminal-candidate
+      inputs:
+        env: *env
+        run: 'python3 "$STAGE/fixture.py" "$STAGE" "$STOCK" "$CANDIDATE" "$SCENARIO" candidate'
+- name: parity
+  dependsOn: [{job: candidate, condition: {type: succeeded}}]
+  steps:
+  - name: compare
+    task:
+      <<: *command
+      behaviorName: database-server-terminal-compare
+      inputs:
+        env: *env
+        run: 'python3 "$STAGE/fixture.py" "$STAGE" "$STOCK" "$CANDIDATE" "$SCENARIO" compare'
+  - name: verify-parity
+    dependsOn: [{step: compare, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.compare.outputs.stdout.contains(''"matched": true'')'
+      message: Both runtimes must settle with identical public results and Valkey host effects.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: stock, condition: &finished {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: candidate, condition: *finished}
+  - {job: parity, condition: *finished}
+  steps:
+  - name: remove
+    task:
+      <<: *command
+      behaviorName: database-server-terminal-cleanup
+      inputs:
+        env: *env
+        run: 'python3 "$STAGE/fixture.py" "$STAGE" "$STOCK" "$CANDIDATE" "$SCENARIO" cleanup'
+  - name: zero-leftovers
+    dependsOn: [{step: remove, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.remove.outputs.stdout.contains(''"leftovers": 0'')'
+      message: Fixture servers, connections, containers and volumes must be gone.
+      severity: high

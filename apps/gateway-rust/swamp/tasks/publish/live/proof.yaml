@@ -1,0 +1,31 @@
+id: d36570da-4c8b-41fd-a004-8d7854bbfe38
+name: tasks-publish-live
+version: 1
+description: Admit and observe a task publication through the ordinary Gateway API.
+inputs:
+  type: object
+  properties:
+    proof_root: {type: string, pattern: '^/home/orbit/tasks-publish-live\.[a-zA-Z0-9]+/(stock|rust)$'}
+  required: [proof_root]
+jobs:
+- name: publish
+  steps:
+  - name: ordinary-publish
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: tasks-publish-live-request
+      methodName: execute
+      inputs:
+        env:
+          PROOF_ROOT: '${{ inputs.proof_root }}'
+        timeout: 235000
+        run: 'python3 "${PROOF_ROOT%/*}/observe.py" "$PROOF_ROOT" 2>"$PROOF_ROOT/observe.log"'
+  - name: public-result-and-signed-effects
+    dependsOn:
+    - {step: ordinary-publish, condition: {type: succeeded}}
+    task:
+      type: assert
+      expr: 'steps["ordinary-publish"].outputs.stdout.contains("publish_live=passed")'
+      message: Publication matched the remote Git head, draft, retirement, and selected execution owner.
+      severity: high

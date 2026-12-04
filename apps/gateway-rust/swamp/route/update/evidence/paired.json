@@ -1,0 +1,150 @@
+{
+  "base_commit": "8978636c765e4e978e27e5445407273aa25b8450",
+  "case_id": "private-development-update",
+  "cleanup": {
+    "php": {
+      "directory_removed": true,
+      "processes": 0,
+      "scope_active": false
+    },
+    "rust": {
+      "directory_removed": true,
+      "processes": 0,
+      "scope_active": false
+    }
+  },
+  "completed_at": "2026-12-03T02:34:25.838Z",
+  "duration_ms": 31695,
+  "executor_sha256": "d27c15dcf00a6c7bfb41b24b78ce8eab4067d94bb42b304611d5ad474f60a539",
+  "expected_php": {
+    "admission": [
+      202,
+      "queued",
+      "route.update"
+    ],
+    "after": "primary fixture bytes",
+    "before": "unserved",
+    "catalog": [
+      {
+        "domain": "new.parity.test",
+        "publication": "private",
+        "status": "active"
+      }
+    ],
+    "sibling_after": "unserved",
+    "sibling_before": "primary fixture bytes",
+    "signed_receipts": true,
+    "terminal": {
+      "error_code": null,
+      "kind": "route.update",
+      "result": {
+        "ready": true,
+        "route_id": 2
+      },
+      "status": "succeeded"
+    }
+  },
+  "jobs": [
+    {
+      "name": "php",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "succeeded"
+        },
+        {
+          "name": "live result",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "rust",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "succeeded"
+        },
+        {
+          "name": "live result",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "parity",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare observations",
+          "status": "succeeded"
+        },
+        {
+          "name": "same live result",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "fixture-down",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "down",
+          "status": "succeeded"
+        },
+        {
+          "name": "zero leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "keyed_replay": {
+    "running": {
+      "http": 202,
+      "same_operation": true
+    },
+    "succeeded": {
+      "http": 202,
+      "same_operation": true
+    }
+  },
+  "observed_rust": {
+    "admission": [
+      202,
+      "queued",
+      "route.update"
+    ],
+    "after": "primary fixture bytes",
+    "before": "unserved",
+    "catalog": [
+      {
+        "domain": "new.parity.test",
+        "publication": "private",
+        "status": "active"
+      }
+    ],
+    "sibling_after": "unserved",
+    "sibling_before": "primary fixture bytes",
+    "signed_receipts": true,
+    "terminal": {
+      "error_code": null,
+      "kind": "route.update",
+      "result": {
+        "ready": true,
+        "route_id": 2
+      },
+      "status": "succeeded"
+    }
+  },
+  "operation": "route.update",
+  "php_vs_rust_parity": true,
+  "run_id": "7154fcfa-c5b7-47b5-b161-b383f391de48",
+  "rust_binary_sha256": "f631188a7ece0d727abc2434277333af5060cd527db2e936eb109602cced58ef",
+  "verdict": "passed",
+  "workflow_path": "spikes/laravel-rust-queue/swamp/route/update/proof.yaml",
+  "workflow_sha256": "0a7265788593fc6f558cb300d0cf074bcbf63b8496035deab602ce539784138d"
+}

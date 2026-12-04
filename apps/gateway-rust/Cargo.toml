@@ -1,0 +1,51 @@
+# Spike: SendOperationOverdueAlert on laravel-rust 0.1.2's native queue (Redis), on a dedicated queue. See README.md.
+[workspace]
+
+[package]
+name = "orbit-gateway"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[dependencies]
+# The executor's own order, rule input and receipt types (the firewall.allow engine spike).
+orbit-executor-core = { path = "../../apps/agent/crates/executor-core" }
+orbit-nats = { path = "../../apps/agent/crates/orbit-nats", default-features = false, features = ["crypto", "nats"] }
+async-nats = { git = "https://github.com/nats-io/nats.rs", rev = "5e7011dcf1afc1062b19fa4e0495506a00eb3eea", default-features = false, features = ["ring", "jetstream", "nkeys", "nuid", "server_2_10", "server_2_11", "server_2_12", "server_2_14"] }
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
+bigdecimal = "0.4"
+curve25519-dalek = { version = "4", default-features = false }
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+futures-util = "0.3"
+getrandom = "0.4"
+laravel-rust = { version = "0.1.2", default-features = false, features = ["redis", "database-sqlite"] }
+laravel-events = { package = "laravel-rust-events", version = "=0.1.2", default-features = false }
+libc = "=0.2.191"
+libsqlite3-sys = { version = "=0.40.0", default-features = false }
+hex = "0.4"
+hmac = { version = "0.13", default-features = false }
+jiff = { version = "=1.0.3", default-features = false, features = ["std"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value", "unbounded_depth", "float_roundtrip", "preserve_order"] }
+sha2 = { version = "0.11", default-features = false }
+tempfile = "3"
+tracing = "0.1"
+tokio = { version = "1", features = ["net", "io-util", "signal", "macros", "process", "sync", "time"] }
+pcre2 = "0.2"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "query", "json"] }
+uuid = { version = "1", features = ["v4"] }
+dotenvy = "0.15"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+
+[dev-dependencies]
+orbit-executor-firewall = { path = "../agent/crates/firewall" }

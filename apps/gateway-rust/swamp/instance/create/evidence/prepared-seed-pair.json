@@ -1,0 +1,702 @@
+{
+  "scenario_id": "development-create-prepared-seed",
+  "verdict": "passed",
+  "php_vs_rust_parity": true,
+  "compared_fields": [
+    "succeeded",
+    "completion_active",
+    "hostname",
+    "checkout_matches_seed",
+    "guest_running",
+    "protected_environment",
+    "conn_environment_live",
+    "conn_project_registered"
+  ],
+  "php": {
+    "scenario_id": "development-create-prepared-seed",
+    "run_id": "6c220d66-fcc8-4039-980c-592b6a646f8a",
+    "elapsed_ms": 30217,
+    "job": "create",
+    "assert_step": "check",
+    "cleanup_job": "cleanup",
+    "cleanup_assert_step": "check-cleanup",
+    "observed": {
+      "operation_id": 1,
+      "succeeded": true,
+      "completion_active": true,
+      "receipt_steps": [
+        {
+          "id": 1,
+          "name": "clone",
+          "action": "instance.clone",
+          "sends": 1,
+          "done_ms": 1796267359583
+        },
+        {
+          "id": 2,
+          "name": "fetch",
+          "action": "instance.fetch_branch",
+          "sends": 1,
+          "done_ms": 1796267358751
+        },
+        {
+          "id": 3,
+          "name": "prepare",
+          "action": "instance.prepare",
+          "sends": 1,
+          "done_ms": 1796267360033
+        },
+        {
+          "id": 4,
+          "name": "start",
+          "action": "instance.start",
+          "sends": 1,
+          "done_ms": 1796267362928
+        },
+        {
+          "id": 5,
+          "name": "checkout",
+          "action": "instance.checkout",
+          "sends": 1,
+          "done_ms": 1796267364487
+        },
+        {
+          "id": 6,
+          "name": "t3",
+          "action": "instance.t3",
+          "sends": 1,
+          "done_ms": 1796267365506
+        }
+      ],
+      "hostname": "copy.create-proof",
+      "instance_id": 1050222397,
+      "guest_name": "instance-1050222397",
+      "checkout_matches_seed": true,
+      "guest_running": true,
+      "protected_environment": true,
+      "conn_environment_live": true,
+      "conn_project_registered": true
+    },
+    "owner": "php",
+    "gateway_base_commit": "845c1e18a23c99ab0b1381820b940e912d9e36b1",
+    "leftovers": 0
+  },
+  "rust": {
+    "scenario_id": "development-create-prepared-seed",
+    "run_id": "398514b1-af45-447a-85ba-8b31d367314c",
+    "elapsed_ms": 35210,
+    "job": "create",
+    "assert_step": "check",
+    "cleanup_job": "cleanup",
+    "cleanup_assert_step": "check-cleanup",
+    "observed": {
+      "operation_id": 1,
+      "succeeded": true,
+      "completion_active": true,
+      "receipt_steps": [
+        {
+          "id": 1,
+          "name": "create-pool",
+          "action": "incus.pool.read",
+          "sends": 1,
+          "done_ms": 1796268125078
+        },
+        {
+          "id": 2,
+          "name": "create-vacant",
+          "action": "incus.instance.read",
+          "sends": 1,
+          "done_ms": 1796268125121
+        },
+        {
+          "id": 3,
+          "name": "create-copy",
+          "action": "incus.instance.ensure",
+          "sends": 1,
+          "done_ms": 1796268129192
+        },
+        {
+          "id": 4,
+          "name": "create-copy-read",
+          "action": "incus.instance.read",
+          "sends": 1,
+          "done_ms": 1796268129229
+        },
+        {
+          "id": 5,
+          "name": "create-manifest",
+          "action": "file.read",
+          "sends": 1,
+          "done_ms": 1796268129317
+        },
+        {
+          "id": 7,
+          "name": "create-acl",
+          "action": "incus.acl.ensure",
+          "sends": 1,
+          "done_ms": 1796268129379
+        },
+        {
+          "id": 8,
+          "name": "create-root",
+          "action": "incus.device.ensure",
+          "sends": 1,
+          "done_ms": 1796268129445
+        },
+        {
+          "id": 9,
+          "name": "create-nic",
+          "action": "incus.device.ensure",
+          "sends": 1,
+          "done_ms": 1796268129514
+        },
+        {
+          "id": 10,
+          "name": "create-proxy",
+          "action": "incus.device.ensure",
+          "sends": 1,
+          "done_ms": 1796268129598
+        },
+        {
+          "id": 11,
+          "name": "create-firewall-0",
+          "action": "ufw.ensure_rule",
+          "sends": 1,
+          "done_ms": 1796268129792
+        },
+        {
+          "id": 12,
+          "name": "create-fetch",
+          "action": "git.fetch",
+          "sends": 1,
+          "done_ms": 1796268129917
+        },
+        {
+          "id": 13,
+          "name": "create-bundle-folder",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268129973
+        },
+        {
+          "id": 14,
+          "name": "create-bundle",
+          "action": "git.bundle.ensure",
+          "sends": 1,
+          "done_ms": 1796268130036
+        },
+        {
+          "id": 15,
+          "name": "create-machine-id",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268130143
+        },
+        {
+          "id": 16,
+          "name": "create-prepare-0",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268130199
+        },
+        {
+          "id": 17,
+          "name": "create-prepare-1",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268130304
+        },
+        {
+          "id": 18,
+          "name": "create-prepare-2",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268130360
+        },
+        {
+          "id": 19,
+          "name": "create-prepare-3",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268130465
+        },
+        {
+          "id": 20,
+          "name": "create-prepare-4",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268130571
+        },
+        {
+          "id": 21,
+          "name": "create-prepare-5",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268130626
+        },
+        {
+          "id": 22,
+          "name": "create-prepare-6",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268130731
+        },
+        {
+          "id": 23,
+          "name": "create-prepare-7",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268130822
+        },
+        {
+          "id": 24,
+          "name": "create-prepare-8",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268130879
+        },
+        {
+          "id": 25,
+          "name": "create-prepare-9",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268130938
+        },
+        {
+          "id": 26,
+          "name": "create-prepare-10",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268131065
+        },
+        {
+          "id": 27,
+          "name": "create-prepare-11",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268131129
+        },
+        {
+          "id": 28,
+          "name": "create-prepare-12",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268131194
+        },
+        {
+          "id": 29,
+          "name": "create-prepare-13",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268131361
+        },
+        {
+          "id": 30,
+          "name": "create-prepare-14",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268131508
+        },
+        {
+          "id": 31,
+          "name": "create-prepare-15",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268131562
+        },
+        {
+          "id": 32,
+          "name": "create-prepare-16",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268131669
+        },
+        {
+          "id": 33,
+          "name": "create-prepare-17",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268131805
+        },
+        {
+          "id": 34,
+          "name": "create-prepare-18",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268131934
+        },
+        {
+          "id": 35,
+          "name": "create-prepare-19",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268132001
+        },
+        {
+          "id": 36,
+          "name": "create-prepare-20",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268132081
+        },
+        {
+          "id": 37,
+          "name": "create-prepare-21",
+          "action": "file.read",
+          "sends": 1,
+          "done_ms": 1796268132145
+        },
+        {
+          "id": 38,
+          "name": "create-prepare-22",
+          "action": "ca.trust.ensure",
+          "sends": 1,
+          "done_ms": 1796268132235
+        },
+        {
+          "id": 39,
+          "name": "create-prepare-23",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268132288
+        },
+        {
+          "id": 40,
+          "name": "create-prepare-24",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268132344
+        },
+        {
+          "id": 41,
+          "name": "create-prepare-25",
+          "action": "ca.trust.ensure",
+          "sends": 1,
+          "done_ms": 1796268132462
+        },
+        {
+          "id": 42,
+          "name": "create-prepare-26",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268132521
+        },
+        {
+          "id": 43,
+          "name": "create-prepare-27",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268132680
+        },
+        {
+          "id": 44,
+          "name": "create-prepare-28",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268132751
+        },
+        {
+          "id": 45,
+          "name": "create-prepare-29",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268132873
+        },
+        {
+          "id": 46,
+          "name": "create-prepare-30",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268132994
+        },
+        {
+          "id": 47,
+          "name": "create-prepare-31",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268133052
+        },
+        {
+          "id": 48,
+          "name": "create-prepare-32",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268133106
+        },
+        {
+          "id": 49,
+          "name": "create-prepare-33",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268133161
+        },
+        {
+          "id": 50,
+          "name": "create-prepare-34",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268133282
+        },
+        {
+          "id": 51,
+          "name": "create-prepare-35",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268133336
+        },
+        {
+          "id": 52,
+          "name": "create-prepare-36",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268133452
+        },
+        {
+          "id": 53,
+          "name": "create-prepare-37",
+          "action": "file.read",
+          "sends": 1,
+          "done_ms": 1796268133505
+        },
+        {
+          "id": 54,
+          "name": "create-prepare-38",
+          "action": "json.ensure",
+          "sends": 1,
+          "done_ms": 1796268133647
+        },
+        {
+          "id": 55,
+          "name": "create-prepare-39",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268133756
+        },
+        {
+          "id": 56,
+          "name": "create-prepare-40",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268133857
+        },
+        {
+          "id": 57,
+          "name": "create-prepare-41",
+          "action": "file.read",
+          "sends": 1,
+          "done_ms": 1796268133917
+        },
+        {
+          "id": 58,
+          "name": "create-prepare-42",
+          "action": "json.ensure",
+          "sends": 1,
+          "done_ms": 1796268134100
+        },
+        {
+          "id": 59,
+          "name": "create-prepare-43",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268134165
+        },
+        {
+          "id": 60,
+          "name": "create-prepare-44",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268134306
+        },
+        {
+          "id": 61,
+          "name": "create-prepare-45",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268134484
+        },
+        {
+          "id": 62,
+          "name": "create-prepare-46",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268134541
+        },
+        {
+          "id": 63,
+          "name": "create-prepare-47",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268134651
+        },
+        {
+          "id": 64,
+          "name": "create-read-prepared",
+          "action": "incus.instance.read",
+          "sends": 1,
+          "done_ms": 1796268134701
+        },
+        {
+          "id": 66,
+          "name": "create-boot",
+          "action": "incus.instance.ensure",
+          "sends": 1,
+          "done_ms": 1796268136689
+        },
+        {
+          "id": 67,
+          "name": "create-read-running",
+          "action": "incus.instance.read",
+          "sends": 1,
+          "done_ms": 1796268136838
+        },
+        {
+          "id": 68,
+          "name": "create-hostname",
+          "action": "hostname.ensure",
+          "sends": 1,
+          "done_ms": 1796268137449
+        },
+        {
+          "id": 69,
+          "name": "create-hosts-read",
+          "action": "file.read",
+          "sends": 1,
+          "done_ms": 1796268137677
+        },
+        {
+          "id": 70,
+          "name": "create-hostname-aliases",
+          "action": "file.line.ensure",
+          "sends": 1,
+          "done_ms": 1796268138063
+        },
+        {
+          "id": 71,
+          "name": "create-private-hosts",
+          "action": "file.line.ensure",
+          "sends": 1,
+          "done_ms": 1796268138220
+        },
+        {
+          "id": 72,
+          "name": "create-bundle-push",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268138387
+        },
+        {
+          "id": 73,
+          "name": "create-bundle-import",
+          "action": "git.fetch",
+          "sends": 1,
+          "done_ms": 1796268139210
+        },
+        {
+          "id": 74,
+          "name": "create-checkout",
+          "action": "git.checkout",
+          "sends": 1,
+          "done_ms": 1796268140077
+        },
+        {
+          "id": 75,
+          "name": "create-worktree",
+          "action": "git.worktree.read",
+          "sends": 1,
+          "done_ms": 1796268140654
+        },
+        {
+          "id": 77,
+          "name": "create-checkout-mark",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268140823
+        },
+        {
+          "id": 78,
+          "name": "create-bundle-remove-guest",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268140917
+        },
+        {
+          "id": 79,
+          "name": "create-bundle-remove-host",
+          "action": "file.ensure",
+          "sends": 1,
+          "done_ms": 1796268140966
+        },
+        {
+          "id": 80,
+          "name": "create-environment-read",
+          "action": "file.read",
+          "sends": 1,
+          "done_ms": 1796268141038
+        },
+        {
+          "id": 81,
+          "name": "create-environment-merge",
+          "action": "dotenv.guest.merge",
+          "sends": 1,
+          "done_ms": 1796268141181
+        },
+        {
+          "id": 82,
+          "name": "create-exclude-env",
+          "action": "file.line.ensure",
+          "sends": 1,
+          "done_ms": 1796268141309
+        },
+        {
+          "id": 83,
+          "name": "create-conn-unit",
+          "action": "systemd.unit.ensure",
+          "sends": 1,
+          "done_ms": 1796268141448
+        },
+        {
+          "id": 84,
+          "name": "create-conn-environment",
+          "action": "http.probe",
+          "sends": 1,
+          "done_ms": 1796268141545
+        },
+        {
+          "id": 85,
+          "name": "create-conn-project",
+          "action": "conn.project.ensure",
+          "sends": 1,
+          "done_ms": 1796268141728
+        },
+        {
+          "id": 86,
+          "name": "create-conn-gateway-session",
+          "action": "conn.guest_session.issue",
+          "sends": 1,
+          "done_ms": 1796268142106
+        },
+        {
+          "id": 87,
+          "name": "create-conn-swamp-session",
+          "action": "conn.guest_session.issue",
+          "sends": 1,
+          "done_ms": 1796268142549
+        }
+      ],
+      "hostname": "copy.create-proof",
+      "instance_id": 1091406426,
+      "guest_name": "instance-1091406426",
+      "checkout_matches_seed": true,
+      "guest_running": true,
+      "protected_environment": true,
+      "conn_environment_live": true,
+      "conn_project_registered": true
+    },
+    "owner": "rust",
+    "gateway_base_commit": "845c1e18a23c99ab0b1381820b940e912d9e36b1",
+    "leftovers": 0,
+    "rust_worker_sha256": "436a9585e3fd285ee486b680e5b5bbfd3a24bf40c6564b9bd4acf7f28e3acfee",
+    "executor_sha256": "203da774e2fdb5e54d33803a50fb4943948fcbd7cb7241a607c78536470eeef7",
+    "nats_sha256": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66"
+  }
+}

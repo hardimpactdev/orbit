@@ -1,0 +1,142 @@
+sequenceDiagram
+  %% Target design: CI Runners R3. PHP owns admission, provider capture, places and the public response.
+  %% status: draft
+  %% command: ci:runners · HTTP read
+  %% kind: ci.runners
+  autonumber
+  %% lane API icon=terminal pill=caller tone=gray
+  %% lane PHP icon=gateway pill=intent tone=blue
+  %% lane GH icon=server pill=target tone=purple
+  %% lane G icon=server pill=target tone=amber
+  %% lane R icon=server pill=executes tone=green
+  %% lane RT icon=server pill=observer tone=amber
+  participant API as Web / API<br/>runner view
+  participant PHP as PHP Gateway<br/>CI collectors
+  participant GH as GitHub<br/>Actions API
+  participant G as Grafana<br/>Prometheus proxy
+  participant R as Rust Gateway<br/>private aggregate
+  participant RT as Reverb<br/>configured notices
+  API->>PHP: Read CI runner view<br/>GET /api/v1/ci/runners
+  %%> Command:
+  %%> - The Web UI reads the same public endpoint as ordinary API clients.
+  Note over PHP: Enter public middleware<br/>request ID · read Activity
+  %%> How:
+  %%> - Assign the request ID and prepare in-memory GET Activity, including the caller lookup.
+  Note over PHP: Authenticate and authorize<br/>active peer · Gateway access
+  %%> Requirements:
+  %%> - Use REMOTE_ADDR to resolve the active WireGuard peer, then apply ServingNode::Gateway through the stock access middleware.
+  alt Gateway access granted
+    Note over PHP: Capture clock and Nodes<br/>one ordered CI Node SELECT
+    %%> How:
+    %%> - Capture response time first. Select by active ci-runner role and order by Node name. Run the jobs collector even for zero Nodes.
+    Note over PHP: Read GitHub answer cache<br/>60-second typed answer
+    %%> Result:
+    %%> - A hit bypasses credentials and upstream calls. On a miss without App credentials cache the inline github.app_missing answer.
+    opt Jobs cache miss with App credentials
+      Note over PHP: Select GitHub repositories<br/>sorted origins · rotate unfinished
+      %%> How:
+      %%> - Retain the collector's own budget and window clocks and the stock GitHub App project-origin query.
+      loop Repository traversal
+        opt First Actions read is reached
+          PHP->>GH: Mint Actions read token<br/>installation GET · token POST
+          %%> How:
+          %%> - Resolve credentials and sign in PHP. The first Actions read can be the workflow list or, with a retained list, its first run list. Reuse this token within the repository. Keep missing installation and partial repository errors distinct.
+        end
+        opt Workflow list cache miss
+          PHP->>GH: List workflows<br/>100 per page
+          %%> How:
+          %%> - A cached workflow list bypasses listing and file checks. Otherwise retain per-workflow verdicts for one hour and positive hints for 49 hours.
+          opt Uncached verdict and budget remains
+            opt First fresh verdict in the repository
+              PHP->>GH: Mint Contents read token<br/>installation GET · token POST
+              %%> How:
+              %%> - Mint this token independently of the Actions token when the stock collector first reaches a fresh verdict.
+            end
+            opt Workflow has a file path
+              PHP->>GH: Read workflow file<br/>Contents API · default branch
+              %%> How:
+              %%> - Apply the stock self-hosted verdict. An unread verdict marks the repository truncated once the budget expires, and an incomplete workflow list stays uncached.
+            end
+          end
+        end
+        opt A workflow was retained
+          PHP->>GH: List workflow runs<br/>48 hours · 100 per page
+          %%> How:
+          %%> - Exclude pull requests and split over-limit ranges at GitHub's 1,000-run cap. Run pages still contribute after the collector budget expires.
+        end
+        opt A run's jobs are uncached and budget remains
+          PHP->>GH: List latest-attempt jobs<br/>100 per page · filter latest
+          %%> How:
+          %%> - Completed run-attempt jobs are kept for 49 hours. Still-running jobs are fetched when reached. Retained jobs remain available after the budget expires.
+        end
+      end
+      Note over PHP: Keep the GitHub answer<br/>ordered jobs · errors · truncation
+      %%> Result:
+      %%> - Normalize, order and cache stock results. Update the unfinished-repository cursor for the next refresh.
+    end
+    opt At least one CI Node
+      Note over PHP: Read runner-state cache<br/>raw Prometheus series · 10 seconds
+      %%> How:
+      %%> - An array hit uses the same parser. An absent CI Node selection skips the entire Prometheus collector.
+      opt Runner-state cache miss
+        Note over PHP: Read Metrics credentials<br/>stored assignment and password
+        %%> Requirements:
+        %%> - Use the unique Metrics assignment and its active Node. Address and UID are local to the PHP client. An unavailable credential yields unavailable runner state.
+        opt Metrics connection usable and UID unknown
+          PHP->>G: Resolve datasource UID<br/>GET /api/datasources
+          %%> How:
+          %%> - Basic-authenticate at the Metrics Node's WireGuard address and take the first Prometheus datasource UID.
+        end
+        opt Metrics address and UID resolved
+          PHP->>G: Query runner state<br/>one proxied instant query
+          %%> Result:
+          %%> - Store a result array, including an empty one. Failed queries or missing result arrays skip the cache write. A thrown proxy query clears the client's address and UID.
+        end
+      end
+      Note over PHP: Normalize runner records<br/>Node · runner · read_ok and time
+      %%> How:
+      %%> - Sort the normalized runners by name. Apply busy flags only to present runner records. Keep observation time and the independent stale and availability outcomes.
+    end
+    Note over PHP: Read recorded proof copies<br/>one ordered nested-copy SELECT
+    %%> How:
+    %%> - Read nested Instance runtimes owned by proof task groups or the warm pool, including qualifying failing and destroying copies. Group the ordered records by Node.
+    Note over PHP: Read stored Metrics facts<br/>one SELECT keyed by Node
+    %%> How:
+    %%> - Run the stock bulk Metrics fact query after copies, even with no selected Nodes.
+    alt Selected request and supported input
+      Note over PHP: Set places and resources<br/>read_ok-gated busy · stock PHP
+      %%> How:
+      %%> - Count true busy flags from the same normalized runner records passed to Rust. Apply stock settings and ProofCopyHosts, including the release hold-file digest and reached role queries. Project a present Metrics fact with the stock agent liveness helper.
+      PHP->>R: Send captured runner view<br/>trusted Unix socket · one request
+      %%> Input:
+      %%> - Carry the captured response clock, ordered Nodes, copies, authoritative places and resources, runner observations, jobs, and inline provider outcomes.
+      Note over R: Group jobs in one pass<br/>exact names · incoming order
+      %%> How:
+      %%> - Keep the first in_progress match and completed statistics per exact name. Reuse those projections across same-name runners on different Nodes. Keep top-level jobs and each Node's runner order.
+      R-->>PHP: Return runner projections<br/>ordered by Node · or typed error
+      %%> Result:
+      %%> - The evaluator uses the copied observations. PHP handles private failures through the selected public error path.
+    else Stock PHP selection
+      Note over PHP: Project the stock view<br/>existing per-runner job scans
+      %%> How:
+      %%> - Run the stock per-Node sequence on the same captured inputs for unselected requests and unsupported observations.
+    end
+    Note over PHP: Serialize public snapshot<br/>data · meta · Cache-Control
+    %%> Result:
+    %%> - Preserve HTTP 200 with inline source errors, timestamps and truncation. Keep the public no-store policy and request ID body/header agreement.
+  else Gateway access refused
+    Note over PHP: Preserve access refusal<br/>stock PHP error envelope
+    %%> Result:
+    %%> - Refused admission reaches neither collector nor the private aggregate.
+  end
+  Note over PHP: Finalize read Activity<br/>stock sampling and failures
+  %%> How:
+  %%> - Persist a sampled success or a failed read under the stock middleware. Count this work apart from the view's queries and provider calls.
+  PHP-->>API: Send the public response
+  %%> Result:
+  %%> - Send the ordinary route result or error with its request-ID header.
+  opt Configured Activity notice delivery
+    PHP->>RT: Deliver Activity notice<br/>after response
+    %%> How:
+    %%> - Keep the configured Activity created notice separate from the runner read.
+  end

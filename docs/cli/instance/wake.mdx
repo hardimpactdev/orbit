@@ -17,6 +17,8 @@ With signed power enabled, the Gateway sends the wake to the Node once, over its
 
 Wake one sleeping development container Instance: a clone, a Project's default, or a nested-fleet Instance. A visit to its Route does the same, so you rarely need this command. Planned: a production Instance's live release container wakes the same way, and Caddy holds its visitor instead of the Gateway ([Production containers](/reference/production-containers#sleep-and-wake)). A deployment of a sleeping Instance wakes it too. After an [automatic deployment](/reference/deployments#automatic-development-defaults), a default may sleep again at the next sweep. A clone or a task copy of an asleep default needs no wake: it copies the default's seed snapshot. [Sleep and wake](/reference/development-containers#sleep-and-wake) explains the lifecycle.
 
+After a managed thaw or cold boot, Orbit re-arms enabled container Schedule timers before settling the Operation. Disabled timers stay inactive, and timer slots missed during sleep stay skipped. [Container timers](/reference/schedules#container-timers)
+
 ## Usage
 
 ```sh
@@ -70,20 +72,23 @@ For a nested-fleet clone:
 
 ### Proposed executor path
 
-On the Gateway engine, the start of a stopped nested-fleet clone reuses the `instance` and `power` primitives of `instance:create`. This design awaits implementation and runtime proof. When the Gateway engine does not admit the whole Operation, it runs the Swamp flow above.
+The stopped nested-fleet start uses the flow above. Its receipt-bound Gateway engine path awaits live proof of the kept-fleet start. Clone images with the older nftables guard use the stock start so it can update the guard before granting the app account access to the shared workspace.
 
 <div className="flow-at" data-chart="instance/container/start-engine"></div>
+
+A signed Wake that finds the container stopped can continue with a boot under the same Operation. The hold stays in place until the boot settles. [Executor receipts](/reference/executor)
 
 ## Errors
 
 | Code | Meaning |
 | --- | --- |
+| `schedule.activation_failed` | An enabled container Schedule timer could not be re-armed after the guest started. |
 | `instance.id_invalid` | The Instance ID is not a positive number. |
 | `operation.kind_unavailable` | The Instance has no container. |
 | `instance.sleep_unsupported` | The Instance is not a development Instance, or it is a nested-fleet default that its last sleep did not freeze. Such a default starts only through its deployment. |
 | `instance.nested_fleet_stopped` | The wake found a nested-fleet container stopped, for example after a host reboot. Nothing booted, and the marker stays. Wake a clone again to start it; deploy a default. |
 | `instance.start_unsupported` | The start of a nested-fleet clone was called for another Instance. |
-| `instance.nested_club_key_missing` | The start of a nested-fleet clone found no Club key on the Gateway. Its inner fleet cannot become ready, so the run did not start. |
+| `instance.nested_club_key_missing` | The Gateway has no Club key for the nested fleet. Orbit refuses the start before booting the clone. |
 | `instance.container_fleet_check_failed`, `instance.container_fleet_resume_failed` | The inner fleet of a nested-fleet clone did not start or did not become ready. The failure's detail says why. |
 | `instance.lifecycle_busy`, `operation.target_busy` | Other lifecycle work runs on the Instance. A Node converge never causes it. |
 | `instance.container_start_failed` | The container or one of its units did not start, or the asleep marker could not be removed. |

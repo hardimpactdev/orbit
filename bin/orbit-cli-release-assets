@@ -7,7 +7,8 @@ usage() {
 Usage:
   bin/orbit-cli-release-assets <version> <artifact-dir> <out-dir> [<agent-dir> <download-url>]
 
-Package the Linux x86_64 and macOS arm64 CLI binaries and sorted SHA256SUMS.
+Package the Linux x86_64 and macOS arm64 CLI binaries, Linux x86_64 Rust
+Gateway and version metadata, and sorted SHA256SUMS.
 With <agent-dir>, the release also carries the agent delivery that the release
 workflow built and combined: the three agent binaries and manifest.json, with
 each binary's URL under <download-url>. Only the release of the commit that
@@ -45,9 +46,9 @@ download_url="${download_url%/}"
 if [ -n "$agent_dir" ]; then
     [ -f "${agent_dir}/manifest.json" ] || fail "agent manifest not found: ${agent_dir}/manifest.json"
     [[ "$download_url" =~ ^https://[^[:space:]]+$ ]] || fail "not an HTTPS download URL: ${download_url}"
-    command -v jq >/dev/null 2>&1 || fail 'jq is required.'
 fi
 
+command -v jq >/dev/null 2>&1 || fail 'jq is required.'
 command -v sha256sum >/dev/null 2>&1 || fail 'sha256sum is required.'
 
 # Leading bytes of each format: the ELF e_machine field or the Mach-O CPU type.
@@ -87,6 +88,19 @@ for target in "${targets[@]}"; do
     check_platform "$source_path" "${target##*:}"
 done
 
+rust_dir="${artifact_dir}/rust-gateway-linux-x86_64"
+rust_binary="orbit-gateway-${version}-linux-x86_64"
+rust_metadata=rust-gateway-version.json
+check_platform "$rust_dir/$rust_binary" linux-x86_64
+jq -e --arg version "$version" --arg binary "$rust_binary" \
+    '.version == $version and .binary == $binary and .target == "x86_64-unknown-linux-musl"' \
+    "$rust_dir/$rust_metadata" >/dev/null || fail "invalid Rust Gateway version metadata"
+(
+    cd -- "$rust_dir"
+    # Check the two expected files without trusting filenames from the build job.
+    sha256sum -- "$rust_binary" "$rust_metadata" | cmp - SHA256SUMS
+) || fail "Rust Gateway files do not match their checksums"
+
 # The agent ships exactly as the release workflow built it: the manifest names each platform once, with its digest.
 if [ -n "$agent_dir" ]; then
     [ "$(jq -r '.artifacts | keys | join(" ")' "${agent_dir}/manifest.json")" = "${agent_platforms[*]}" ] \
@@ -108,6 +122,8 @@ mkdir -p "$out_dir"
 for target in "${targets[@]}"; do
     install -m 0755 "${artifact_dir}/${target%%:*}" "${out_dir}/orbit-${version}-${target##*:}"
 done
+install -m 0755 "$rust_dir/$rust_binary" "$out_dir/$rust_binary"
+install -m 0644 "$rust_dir/$rust_metadata" "$out_dir/$rust_metadata"
 
 if [ -n "$agent_dir" ]; then
     for platform in "${agent_platforms[@]}"; do
@@ -120,7 +136,7 @@ fi
 
 (
     cd "$out_dir"
-    LC_ALL=C sha256sum -- orbit-* | LC_ALL=C sort -k 2 > SHA256SUMS
+    LC_ALL=C sha256sum -- orbit-* "$rust_metadata" | LC_ALL=C sort -k 2 > SHA256SUMS
     sha256sum --check --strict --quiet SHA256SUMS
 )
 

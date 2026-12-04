@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+here=$(realpath "$(dirname "$0")")
+export ORBIT_TASKS_FORGE_FIXTURE=dependency
+exec "$here/../../pr_ready/live/run" "$@"

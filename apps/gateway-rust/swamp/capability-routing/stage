@@ -1,0 +1,20 @@
+#!/bin/bash
+set -euo pipefail
+mode=${1:?stock or candidate}
+binary=${2:?matching fixture binary}
+case $mode in
+    stock) source_sha=589776b56b5e5853f1667364c08dfb16febde56b; hash=fecd3f713206fe3ad755cbdb825f3ad0113f1841647b6cf2d44eb60b3c9e1265;;
+    candidate) source_sha=be997979c9c6b164b1b9840517463c44d27993cb; hash=01676ba5af0e25c0040711b827dfc0707ad00b2499658b4c007a3fcafcfdbbda;;
+    *) exit 2;;
+esac
+source /etc/orbit/instance
+[[ $ORBIT_INSTANCE_ID == 4225 && $ORBIT_NODE == beast ]]
+[[ $(sha256sum "$binary" | cut -d' ' -f1) == "$hash" ]]
+here=$(dirname "$0")
+root=/home/orbit/fw-capability-proof
+remote() { incus exec nested-gateway -- runuser -u orbit -- "$@"; }
+remote mkdir -p "$root"
+remote mkdir -m700 "$root/$mode"
+"$here/../legacy-routing/stage" "$mode" "$source_sha" "$binary" capability
+tar -C "$here" -cf - step probe.py wire.php unit.py workflow.yaml | remote tar -xf - -C "$root/$mode"
+remote bash -eu -c 'cd "$1"; python3 unit.py; cp workflow.yaml ../repo/workflows/workflow-capability.yaml' _ "$root/$mode"

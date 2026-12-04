@@ -35,6 +35,7 @@ enum Answer {
 /// A systemd that answers its script call by call; a call off the script fails the test. It records every call, with its
 /// limit, every note and every wait, in one log.
 struct Script {
+    unit: &'static str,
     root: tempfile::TempDir,
     steps: RefCell<VecDeque<(Vec<String>, Answer)>>,
     log: RefCell<Vec<String>>,
@@ -58,6 +59,7 @@ impl Script {
             .map(|(args, answer)| (args.iter().map(|arg| (*arg).to_owned()).collect(), answer))
             .collect();
         Self {
+            unit: UNIT,
             root: tempfile::tempdir().expect("a scratch root"),
             steps: RefCell::new(steps),
             log: RefCell::default(),
@@ -98,7 +100,7 @@ impl System for Script {
         let asked = argv.get(1..tail).unwrap_or_default().to_vec();
         self.log.borrow_mut().push(format!("{} {}ms", asked.join(" "), limit.as_millis()));
         let step = self.steps.borrow_mut().pop_front();
-        let fixed = argv.first().map(String::as_str) == Some("/usr/bin/systemctl") && argv.get(tail..) == Some(&["--".to_owned(), UNIT.to_owned()][..]);
+        let fixed = argv.first().map(String::as_str) == Some("/usr/bin/systemctl") && argv.get(tail..) == Some(&["--".to_owned(), self.unit.to_owned()][..]);
         let answer = match step {
             Some((expected, answer)) if fixed && expected == asked => answer,
             other => {
@@ -270,9 +272,25 @@ fn read_answers_one_code_per_failure() {
 }
 
 #[test]
+fn read_checks_one_opted_in_host_template_instance() {
+    let mut script = Script::new(vec![shown("loaded", "active", "enabled"), id(A)]);
+    script.unit = "wg-quick@orbit.service";
+    let answer: Value = serde_json::from_str(
+        &unit_read(&script, &json!({"unit": script.unit, "budget_ms": 20_000, "template": true}))
+            .expect("read the concrete template instance"),
+    ).expect("JSON");
+    assert_eq!(answer["active_state"], "active");
+    assert_eq!(answer["unit_file_state"], "enabled");
+    assert_eq!(script.done(), read_log(1));
+}
+
+#[test]
 fn read_refuses_names_and_budgets_outside_their_shape_before_any_call() {
     for input in [
         json!({"unit": "worker@1.service", "budget_ms": 20_000}),
+        json!({"unit": "worker@.service", "budget_ms": 20_000, "template": true}),
+        json!({"unit": "worker@1.service", "budget_ms": 20_000, "template": true, "runtime": true}),
+        json!({"unit": "worker@.service", "budget_ms": 20_000, "template": true, "at": {"instance": {"project": "default", "name": "guest"}}}),
         json!({"unit": "-x.service", "budget_ms": 20_000}),
         json!({"unit": UNIT, "budget_ms": 999}),
         json!({"unit": UNIT, "budget_ms": 300_001}),
@@ -708,4 +726,32 @@ fn parity_refuses_fields_outside_their_shape_before_any_call() {
             "{input}"
         );
     }
+}
+
+#[test]
+#[expect(clippy::similar_names, reason = "The stable and stale fixtures exercise distinct invocation pairs")]
+fn executable_read_hashes_the_main_process_and_rechecks_its_invocation() {
+    let properties = &[
+        "show",
+        "--property=ActiveState",
+        "--property=InvocationID",
+        "--property=MainPID",
+    ][..];
+    let pid = std::process::id();
+    let observation = |id| Answer::Out(format!("ActiveState=active\nInvocationID={id}\nMainPID={pid}\n"));
+    let input = json!({
+        "unit": UNIT, "budget_ms": 10_000, "max_bytes": 268_435_456, "expect_invocation": A
+    });
+    let stable = Script::new(vec![(properties, observation(A)), (properties, observation(A))]);
+    let output: Value = serde_json::from_str(
+        &crate::unit_executable_read(&stable, &input).expect("stable executable"),
+    ).unwrap();
+    let expected = crate::sha256(&std::fs::read("/proc/self/exe").unwrap());
+    assert_eq!(output, json!({"active_state":"active","invocation_id":A,"main_pid":pid,"sha256":expected}));
+
+    let replaced = Script::new(vec![(properties, observation(A)), (properties, observation(B))]);
+    assert_eq!(crate::unit_executable_read(&replaced, &input).unwrap_err().code, "unit.executable_unreadable");
+
+    let stale = Script::new(vec![(properties, observation(B))]);
+    assert_eq!(crate::unit_executable_read(&stale, &input).unwrap_err().code, "unit.executable_unreadable");
 }

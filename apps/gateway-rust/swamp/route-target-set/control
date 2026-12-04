@@ -1,0 +1,124 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+D=$1 B=$2 leg=$3
+source "$D/env.sh"
+B=$2
+R="$D/routing"
+export USER="$(id -un)" LOGNAME="$(id -un)"
+sudo -n /usr/sbin/sysctl -w net.ipv4.ip_unprivileged_port_start=0 >/dev/null
+export ORBIT_ENGINE_KINDS=route.target_set
+export ORBIT_SWAMP_ADDRESS=127.0.0.1 ORBIT_SWAMP_CA_PATH="$D/ca/root.pem"
+if [[ $leg == rust ]]; then
+    mkdir -m700 "$D/private"
+    export ORBIT_RUST_ENGINE_SOCKET="$D/private/engine.sock" ORBIT_RUST_FAMILIES=route ORBIT_RUST_SOCKET="$D/private/route.sock"
+    export ORBIT_RUST_ROUTE_TARGET_SET=true
+    export SPIKE_ROUTE_PHP_ROOT="$B/php/apps/gateway"
+fi
+mkdir -p "$D/ca"
+openssl req -x509 -newkey rsa:4096 -nodes -days 2 -subj '/CN=Orbit Target Set R2 proof' \
+    -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+    -keyout "$D/ca/root.key" -out "$D/ca/root.pem" >/dev/null 2>&1
+chmod 644 "$D/ca/root.pem"
+ssh-keygen -q -t ed25519 -N '' -f "$D/keys/fixture-ssh"
+ssh-keygen -q -t ed25519 -N '' -f "$D/keys/host"
+cd "$B/php/apps/gateway"
+php -r 'require "vendor/autoload.php"; use App\Infrastructure\Engine\NatsCredentials as N; $a=N::newSeed(); file_put_contents($argv[1],$a); file_put_contents($argv[2],N::userSeed($a,"gateway"));' "$D/keys/account" "$D/keys/user"
+openssl rand -hex 32 >"$D/keys/swamp-bearer"
+cat >"$D/worker-env" <<ENV
+export ORBIT_NATS_SEED=\$(cat "$D/keys/account") ORBIT_NATS_PORT=14222 SPIKE_NATS_SEED_FILE="$D/keys/user"
+export ORBIT_ENGINE_KINDS=route.target_set
+export ORBIT_SWAMP_RUN_TOKEN=\$(cat "$D/keys/swamp-bearer") ORBIT_SWAMP_READ_TOKEN=\$(cat "$D/keys/swamp-bearer")
+ENV
+# The public key value contains spaces. Read it directly from the fresh fixture file.
+printf 'export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat %q)"\n' "$D/keys/fixture-ssh.pub" >>"$D/worker-env"
+source "$D/worker-env"
+export ORBIT_AGENT_DELIVERY="$D/delivery.json"
+jq -n --arg hash "$(sha256sum "$SPIKE_AGENT_BIN" | cut -d' ' -f1)" --arg path "$SPIKE_AGENT_BIN" \
+    --arg commit "$(cat "$B/executor-source")" \
+    '{commit:$commit,version:"0.56.0",artifacts:{"linux-x86_64":{sha256:$hash,path:$path}}}' >"$ORBIT_AGENT_DELIVERY"
+sqlite3 "$D/gateway.sqlite" <"$B/proof/seed.sql"
+python3 - "$D" <<'PY'
+import sqlite3, pathlib, sys
+d=pathlib.Path(sys.argv[1])
+key=(d/'keys/host.pub').read_text().split()[:2]
+with sqlite3.connect(d/'gateway.sqlite') as db:
+    db.execute("update nodes set ssh_host_key_type=?, ssh_host_key=? where id in (1,2)", key)
+PY
+launch() { local name=$1; shift; setsid "$@" </dev/null >>"$D/$name.log" 2>&1 & echo "$!" >"$D/$name.pid"; }
+if [[ $leg == php ]]; then
+    sqlite3 "$D/gateway.sqlite" "
+        insert into database_connections (slug,driver,node_id,host,port,created_at,updated_at)
+        values ('route-target-proof','redis',1,'127.0.0.1',16379,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);"
+    export ORBIT_GATEWAY_QUEUE_CONNECTION=route-target-proof ORBIT_GATEWAY_QUEUE_DRIVER=redis
+    launch valkey /usr/bin/valkey-server --bind 127.0.0.1 --port 16379 --save '' --appendonly no --dir "$D"
+    for _ in {1..100}; do
+        if /usr/bin/valkey-cli -p 16379 ping 2>/dev/null | grep -q '^PONG$'; then break; fi
+        sleep .1
+    done
+    /usr/bin/valkey-cli -p 16379 ping | grep -q '^PONG$'
+else
+    export ORBIT_GATEWAY_QUEUE_DRIVER=database
+fi
+launch dns sudo -n /usr/sbin/dnsmasq --keep-in-foreground --no-resolv --no-hosts --listen-address=127.0.0.1 --bind-interfaces \
+    --address=/target-r2.test/10.231.0.2 --address=/gateway.orbit/10.231.0.1 --address=/swamp.orbit/127.0.0.1
+"$B/routing/start" "$D" "$B" start
+export HOME=$R APP_ENV=testing APP_DEBUG=false DB_CONNECTION=sqlite DB_DATABASE="$D/gateway.sqlite"
+export APP_KEY="base64:$(cat "$R/app-key")" LARAVEL_STORAGE_PATH="$R/storage" APP_CONFIG_CACHE="$R/cache/config.php" APP_PACKAGES_CACHE="$R/cache/packages.php" APP_SERVICES_CACHE="$R/cache/services.php" APP_ROUTES_CACHE="$R/cache/routes.php" APP_EVENTS_CACHE="$R/cache/events.php"
+export LOG_CHANNEL=stderr CACHE_STORE=file ORBIT_DOCUMENT_CLEANUP_RUNTIME="$R/documents" APP_URL=https://10.231.0.1:18443
+php artisan migrate --force --no-ansi >/dev/null
+php -r 'require "vendor/autoload.php"; $app=require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); echo App\Infrastructure\Engine\GatewayBus::config();' | sed "s@/var/lib/nats@$D/nats@" >"$D/nats.conf"
+echo 'http: 127.0.0.1:18222' >>"$D/nats.conf"
+launch nats "$SPIKE_NATS_BIN" -c "$D/nats.conf"
+for _ in {1..100}; do curl --noproxy '*' -fsS http://127.0.0.1:18222/varz >/dev/null 2>&1 && break; sleep .1; done
+launch consumer php artisan orbit:engine-consume
+launch queue php artisan queue:work gateway --queue=operation-starts --sleep=1 --tries=1 --timeout=150
+if [[ $leg == rust ]]; then
+    launch worker "$B/rust-gateway" engine:worker
+    launch tap env SPIKE_TAP_SIGNED_ORDERS=1 "$B/rust-gateway" bus:tap
+else
+    mkdir -m 1777 "$D/swamp-tmp"
+    sudo -n mount --bind "$D/swamp-tmp" /tmp
+    sudo -n mount --bind "$D/keys/fixture-ssh" /etc/orbit/swamp-role-worker/ssh-identity
+    sudo -n mount --bind "$D/ca/root.pem" /usr/local/share/ca-certificates/orbit-managed-root-ca.crt
+    export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+    export SWAMP_CONFIG_DIR=/home/orbit/.config/swamp SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
+    export SWAMP_REPO_DIR="$B/php/swamp"
+    export ANSIBLE_LOCAL_TEMP="$D/ansible-local" ANSIBLE_REMOTE_TMP=/tmp/orbit-proof-ansible
+    export SWAMP_HOME="$D/swamp-home" DENO_DIR="$D/swamp-home/deno-cache"
+    mkdir -p "$DENO_DIR"
+    cp -a --reflink=auto "$B/prepared-deno-cache"/{npm,remote} "$DENO_DIR/"
+    launch swamp swamp serve --repo-dir "$SWAMP_REPO_DIR" --host 127.0.0.1 --port 443 --auth-mode none \
+        --cert-file "$R/cert" --key-file "$R/key" --no-schedule --enable-internal-api
+    until curl --noproxy '*' -fsS --max-time 1 --cacert "$D/ca/root.pem" https://swamp.orbit/ready >/dev/null 2>&1; do
+        kill -0 "$(cat "$D/swamp.pid")"
+        sleep .2
+    done
+    swamp worker token create "$(basename "$D")" --duration 30m --server wss://swamp.orbit --ca-cert "$D/ca/root.pem" --json \
+        | jq -er .token >"$D/keys/worker-enrollment"
+    launch swamp-worker swamp worker connect wss://swamp.orbit --label role=swamp --concurrency 4 \
+        --ca-cert "$D/ca/root.pem" --token-file "$D/keys/worker-enrollment" --cache-dir "$D/swamp-worker-cache"
+    for _ in {1..12}; do
+        if swamp worker list --server wss://swamp.orbit --ca-cert "$D/ca/root.pem" --json \
+                | jq -e 'any(..|objects; .labels?.role?=="swamp" and (.status=="connected" or .status=="ready" or .status=="online"))' >/dev/null; then
+            break
+        fi
+        sleep .2
+    done
+    kill -0 "$(cat "$D/swamp-worker.pid")"
+    launch swamp-observer php artisan orbit:agent-view
+    launch reconcile-clock php artisan schedule:work --no-interaction
+    launch reconcile-queue php artisan queue:work gateway --queue=operations-prompt,operations --sleep=1 --tries=1 --timeout=150
+fi
+for _ in {1..150}; do
+    if grep -q 'consuming receipts' "$D/consumer.log" && grep -q 'nats bus waits for consumer node-2' "$D/target/executor.log" &&
+        getent ahostsv4 checkout.target-r2.test | grep -q '10.231.0.2' &&
+        [[ $leg == rust || $(curl --noproxy '*' -sS --max-time 1 --cacert "$D/ca/root.pem" -o /dev/null -w '%{http_code}' https://swamp.orbit/ready 2>/dev/null) == 200 ]]; then
+        php artisan orbit:caddy-build spike-fw-target --dry-run --no-ansi >"$D/prior.Caddyfile"
+        echo 'ready: ordinary PHP ingress, private DNS and executor'
+        exit 0
+    fi
+    sleep .2
+done
+tail -n 12 "$D/consumer.log" "$D/target/executor.log" "$D/dns.log" "$D/swamp.log" 2>/dev/null || true
+exit 1

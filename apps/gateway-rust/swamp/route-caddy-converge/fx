@@ -1,0 +1,55 @@
+#!/bin/bash
+set -euo pipefail
+B=$(dirname "$(realpath "$0")")
+cmd=$1 name=$2
+shift 2
+[[ $name =~ ^cc-(php|rust)-[a-z0-9]{1,14}$ ]]
+D=$B/runs/$name
+holder() {
+    sudo -n pgrep -f "^bash $B/holder $D\$" | head -1
+}
+enter() {
+    sudo -n nsenter --target "$(holder)" --net --mount --pid -- "$@"
+}
+case "$cmd" in
+    up)
+        umask 077
+        mkdir -p "$B/runs"
+        mkdir -m0711 "$D"
+        mkdir -m0700 "$D/keys" "$D/identity"
+        ssh-keygen -q -t ed25519 -N '' -f "$D/identity/ssh-identity"
+        ssh-keygen -q -t ed25519 -N '' -f "$D/keys/host"
+        openssl genpkey -algorithm ED25519 -outform DER -out "$D/keys/gateway.der"
+        openssl pkey -inform DER -in "$D/keys/gateway.der" -pubout -outform DER | tail -c 32 | base64 -w0 >"$D/keys/gateway.pub"
+        printf '\n' >>"$D/keys/gateway.pub"
+        owner=${name#cc-}; owner=${owner%%-*}
+        cat >"$D/env.sh" <<ENV
+export OWNER=$owner AGENT_UID=$(id -u) AGENT_GID=$(id -g)
+export SPIKE_AGENT_BIN=$B/orbit-agent
+export DB_DATABASE=$D/gateway.sqlite ORBIT_HOME=$D
+ENV
+        sudo -n setsid systemd-run --quiet --scope --unit="orbit-$name" -p Delegate=yes unshare --net --mount --pid --fork --mount-proc bash "$B/holder" "$D" </dev/null >"$D/holder.log" 2>&1 &
+        for _ in {1..600}; do
+            if [[ -f $D/ready ]]; then printf 'ready %s\n' "$name"; exit; fi
+            if [[ -f $D/failed ]]; then cat "$D/failed" >&2; exit 1; fi
+            sleep .1
+        done
+        exit 1
+        ;;
+    in)
+        enter setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy "$@" ;;
+    target)
+        enter bash -ec 'd=$1; shift; exec nsenter --target "$(cat "$d/target/manager.pid")" --net --mount --pid --cgroup --root -- /bin/sh -c "cd /; exec \"\$@\"" _ "$@"' _ "$D" "$@" ;;
+    down)
+        if pid=$(holder); then sudo -n kill -KILL "$pid"; fi
+        if sudo -n systemctl is-active --quiet "orbit-$name.scope"; then
+            sudo -n systemctl stop "orbit-$name.scope" 2>/dev/null || ! sudo -n systemctl is-active --quiet "orbit-$name.scope"
+        fi
+        if [[ -d $D ]]; then
+            sudo -n rm -rf -- "$D"
+        fi
+        if holder >/dev/null || sudo -n systemctl is-active --quiet "orbit-$name.scope" || [[ -d $D ]]; then exit 1; fi
+        printf 'left=0\n'
+        ;;
+    *) exit 2 ;;
+esac

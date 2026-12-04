@@ -1,0 +1,19 @@
+{
+  "run_id": "09ad52cb-65df-451e-ad29-0fd7d51a904c",
+  "status": "succeeded",
+  "started_at": "2026-12-02T19:41:16.473Z",
+  "completed_at": "2026-12-02T19:41:22.063Z",
+  "jobs": {
+    "case": {
+      "compare": "succeeded",
+      "verify": "succeeded"
+    },
+    "cleanup": {
+      "remove-runtime": "succeeded"
+    }
+  },
+  "base_commit": "59ea7853b55e",
+  "fixture_leftovers": 0,
+  "live_executor_receipts": 0,
+  "scope": "PHP and Rust Gateway transitions with fixture receipts"
+}

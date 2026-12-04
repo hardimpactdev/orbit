@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+here=$(realpath "$(dirname "$0")")
+repo=$(git -C "$here" rev-parse --show-toplevel)
+stock=$(git -C "$repo" rev-parse "${1:?Pass the stock Gateway commit}^{commit}")
+binary=$(realpath "${2:?Pass the locked Gateway test binary}")
+
+managed() {
+    sudo -n incus exec nested-gateway --cwd /home/orbit -- runuser -u orbit -- env \
+        HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key \
+        SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 "$@"
+}
+fixture=$(managed mktemp -d /home/orbit/tasks-sync.XXXXXXXX)
+cleanup() {
+    local status=$?
+    trap - EXIT
+    managed rm -rf --one-file-system -- "$fixture" && managed test ! -e "$fixture" || status=1
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+stock_root=/home/orbit/orbit
+managed git -C "$stock_root" cat-file -e "$stock^{commit}"
+managed mkdir -p "$fixture/tasks/sync"
+managed swamp repo init "$fixture/repo" --tool none --no-vault --json >&2
+stage() {
+    managed sh -c 'umask 077; cat > "$1"; chmod "$2" "$1"' _ "$fixture/$2" "$3" < "$1"
+}
+stage "$here/../run-stock-contract" tasks/run-stock-contract 700
+stage "$here/run-rust-contract" tasks/sync/run-rust-contract 700
+stage "$here/contract-pair.yaml" repo/workflows/workflow-sync-pair.yaml 600
+stage "$binary" rust-tests 700
+printf 'stock=%s binary_sha256=%s\n' "$stock" "$(sha256sum "$binary" | cut -d' ' -f1)" >&2
+managed swamp workflow validate tasks-sync-contract-pair --repo-dir "$fixture/repo" --json >&2
+managed swamp workflow run tasks-sync-contract-pair --repo-dir "$fixture/repo" --timeout 190s --json \
+    --input "proof_root=$fixture" --input "stock_root=$stock_root" --input "stock_commit=$stock"

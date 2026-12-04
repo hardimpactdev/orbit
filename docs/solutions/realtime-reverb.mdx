@@ -37,6 +37,8 @@ Common failure modes:
 
 Override defaults in Gateway `.env` with `ORBIT_WEBSOCKET_REPOSITORY`, `ORBIT_WEBSOCKET_INSTALL_PATH`, and `ORBIT_WEBSOCKET_PORT` (the pinned server ref comes from the Gateway release).
 
+For a development Gateway using the private Rust listener, check [Rust development admission](/reference/websocket-apps#rust-development-admission) for socket settings. Reverb still reports revision confirmation to the Gateway.
+
 ## Limits
 
 One `websocket` role runs one Reverb server serving multiple [Reverb apps](/reference/websocket-apps). Package upgrades still require an announced reconnect window.

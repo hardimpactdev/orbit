@@ -30,10 +30,9 @@ class CheckTableTest(unittest.TestCase):
                 self.assertIsInstance(check['cost'], int)
                 self.assertGreater(check['cost'], 0)
                 self.assertLessEqual(check['cost'], check['ceiling'])
-                if name == 'web':
-                    self.assertEqual(720, check['ceiling'])
-                    continue
-                self.assertEqual(180 if name in ('gateway-tests', 'docs') else 240 if name in ('gateway-real-clients', 'cli-tests', 'agent') else 120, check['ceiling'])
+                expected = {'docs': 180, 'gateway-tests': 180, 'gateway-real-clients': 240,
+                            'cli-tests': 240, 'agent': 240, 'web': 720, 'rust-gateway': 1800}
+                self.assertEqual(expected.get(name, 120), check['ceiling'])
         for root in self.table['roots'].values():
             self.assertLessEqual(set(root['default']), set(checks))
             self.assertLess(len(root['default']), len(plan.JOBS))
@@ -100,12 +99,17 @@ ROOT = plan.ROOT
 
 # Unconditional infrastructure and policy: explicit exceptions so new jobs cannot evade the table.
 NON_CHECKS = {'ci-policy', 'changes', 'gateway-release', 'required', 'cli-release', 'proof-run', 'proof-eligibility', 'delivery', 'main-required',
-              'main-release-inputs', 'gateway-test-caches', 'web-test-caches', 'agent-test-caches'}
+              'main-release-inputs', 'gateway-test-caches', 'web-test-caches', 'agent-test-caches', 'agent-release-cache'}
 OTHER_DEPENDENCIES = {'required', 'cli-release', 'proof-run', 'delivery', 'main-required', 'main-release-inputs', 'gateway-test-caches', 'web-test-caches',
-                      'agent-test-caches'}
+                      'agent-test-caches', 'agent-release-cache'}
 # Jobs that gate nothing and may pass the 4 minutes of a check: nobody waits for them.
-UNGATED_LIMITS = {'proof-run': 275, 'agent-test-caches': 5}
+UNGATED_LIMITS = {'proof-run': 275, 'agent-test-caches': 5, 'agent-release-cache': 30}
 PROOF_GATE_TIMEOUT = "${{ vars.ORBIT_PROOF_ENABLED == 'true' && github.event_name == 'pull_request' && needs.changes.outputs.proof_run == 'true' && 275 || 2 }}"
+RUST_GATEWAY_JOBS = {
+    'rust-gateway', 'rust-gateway/fmt', 'rust-gateway/clippy', 'rust-gateway/archive',
+    'rust-gateway/test', 'rust-gateway/release', 'rust-gateway/release/build',
+    'main-rust-gateway', 'main-rust-gateway/build',
+}
 FIXTURES_CONDITION = "${{ !inputs.changed-only && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}"
 
 
@@ -131,8 +135,10 @@ def budget_errors(workflows, checks, fixture_budget):
                 if job.get('if') == FIXTURES_CONDITION and workflows['ci.yml']['jobs']['swamp'].get('with', {}).get('changed-only') is True:
                     continue
                 reject(label, 'full fixtures must be unreachable from CI on a pull request')
-            key = {'cli/build': 'cli', 'swamp/shape': 'swamp-shape', 'swamp/lint': 'swamp-shape',
+            key = {'agent-release': 'agent', 'cli/build': 'cli', 'swamp/shape': 'swamp-shape', 'swamp/lint': 'swamp-shape',
                    'swamp/validate': 'swamp-validate', 'swamp/tests': 'swamp-tests'}.get(label, name)
+            if label in RUST_GATEWAY_JOBS:
+                key = 'rust-gateway'
             if caller is None and name in NON_CHECKS:
                 # The policy tests took 73 to 106 seconds on hosted runners (19 November 2026): two minutes cut a passing run.
                 # The job on main that saves the Cargo cache builds from nothing after a compiler change, then saves.
@@ -151,6 +157,8 @@ def budget_errors(workflows, checks, fixture_budget):
             needs = [*inherited, *dependencies(job)]
             if not (caller is None and name in OTHER_DEPENDENCIES):
                 wanted = [] if label in ('changes', 'ci-policy') else ['changes']
+                if label == 'rust-gateway/test':
+                    wanted = ['changes', 'archive']
                 if needs != wanted:
                     reject(label, f'dependencies must be {wanted}, got {needs}')
             if 'uses' in job:
@@ -171,8 +179,9 @@ def budget_errors(workflows, checks, fixture_budget):
             elif type(limit) is not int:
                 reject(label, 'timeout-minutes must be an integer')
             else:
-                if label != 'web' and label not in UNGATED_LIMITS and limit > 4:
-                    reject(label, 'timeout-minutes exceeds 4 minutes')
+                cap = 30 if label in RUST_GATEWAY_JOBS or label == 'agent-release' else 12 if label == 'web' else 4
+                if label not in UNGATED_LIMITS and limit > cap:
+                    reject(label, f'timeout-minutes exceeds {cap} minutes')
                 if expected is not None and limit != expected:
                     reject(label, f'timeout-minutes must equal ceiling rounded up: {expected}, got {limit}')
 
@@ -183,7 +192,7 @@ def budget_errors(workflows, checks, fixture_budget):
 class CiBudgetTest(unittest.TestCase):
     def setUp(self):
         self.workflows = {name: yaml.safe_load((ROOT / '.github/workflows' / name).read_text())
-                          for name in ('ci.yml', 'orbit-cli-binary.yml', 'swamp-shape.yml')}
+                          for name in ('ci.yml', 'orbit-cli-binary.yml', 'swamp-shape.yml', 'rust-gateway.yml', 'rust-gateway-binary.yml')}
         with (ROOT / '.github/ci/checks.toml').open('rb') as source:
             table = tomllib.load(source)
             self.checks = table['check']
@@ -209,6 +218,14 @@ class CiBudgetTest(unittest.TestCase):
                     else:
                         block['timeout-minutes'] = limit
                     self.assert_rejected(changed, label, rule)
+
+    def test_rust_gateway_archive_and_release_budgets_are_checked(self):
+        changed = copy.deepcopy(self.workflows)
+        changed['rust-gateway.yml']['jobs']['test']['needs'] = 'clippy'
+        changed['rust-gateway-binary.yml']['jobs']['build']['timeout-minutes'] = 31
+        self.assert_rejected(changed, 'rust-gateway/test', 'dependencies must be')
+        self.assert_rejected(changed, 'rust-gateway/release/build', 'exceeds 30 minutes')
+        self.assert_rejected(changed, 'main-rust-gateway/build', 'exceeds 30 minutes')
 
     def test_new_jobs_need_table_entries_and_must_not_make_a_chain(self):
         for file, label in (('ci.yml', 'new-check'), ('swamp-shape.yml', 'swamp/new-check')):

@@ -1,0 +1,85 @@
+sequenceDiagram
+  %% Proposed Rust operation. Stock PHP/docs 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4; spike 2a8fecfcc3090e996cd60df88af48b29e6522399.
+  %% Existing (migrated): docs/cli/instance/deploy.mmd @ 59ed4424a5c1c42b5cd0b9d59aee5a3d3ad9b0ef
+  %% Existing (draft): docs/cli/instance/container/deploy-default.mmd @ 5dbcc6ff52518cb22bafd83b387bf4248e50f84f
+  %% Existing (migrated): docs/cli/instance/container/deploy-production.mmd @ b785821b59b1a835bae67cee2ed53f9ef1c132ed
+  %% Existing (draft): docs/cli/instance/container/fleet-refresh.mmd @ 32f75b3bd266b42ba3aa87c3409067ac29800be2
+  %% Review and proposed native case: deploy-review.md
+  %% R1 chart: 8fc4228961332cfaa3296199f4875e1005442c35 at f19ca54f8a88c084b98adc5e66362dea9eff241d
+  %% Phase 1 audit: f9f06d2cb1 (#4490), ADR 0275; scope and remaining contracts in the review.
+  %% status: draft
+  %% command: instance:deploy
+  %% kind: instance.deploy
+  autonumber
+  %% lane CL icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  participant CL as Caller<br/>CLI · MCP
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as Target Node<br/>executor
+  CL->>GW: Deploy the Instance
+  %%> 1. POST /api/v1/instances/{id}/deploy. Active WireGuard peer and Instance-owning Node. Manual pin checks Project repository identity. Automatic POST /deploy/automatic instead requires Gateway Node authority, caller-bound key, commit, writer policy and repository match.
+  GW->>EN: Forward deployment
+  %%> 2. Preserve authenticated caller, optional commit, request fingerprint and actual origin. Internal release refresh uses StartInstanceDeployAction with release=true. Replays return the original Operation. No caller-chosen triggered_by can select release/automatic semantics.
+  Note over EN: Bind target and intent
+  %%> 3. Development requires active app-dev default checkout and settled migration. On container defaults capture source facts and agent folder before transaction, recheck source configuration, validate profile, refresh Process definitions at captured head. Refuse pending default Route projection.
+  Note over EN: Reserve deployment
+  %%> 4. Freeze step digests, branch, Node/platform and budget. Host development uses per-checkout Node flock with no durable Instance lock. Container and AppProd hold instance:<id>. For AppProd check Node/Project/roles, runtime-control writers and active app Routes. Store expected live, SHA, material digest, environment and deployment_id for the running history row.
+  EN-->>GW: Return Operation
+  %%> 5. Bind owner/version before dispatch. Development history is materialized by projection. Production's running history immediately pauses automatic deploy.
+  GW-->>CL: 202 Accepted
+  %%> 6. Return Operation data and meta.request_id. Caller polls independently.
+  GW->>EN: Deliver durable start
+  %%> 7. Rust resolves private execution copies, validates material against snapshot and target. Do not copy credential, .env, Club key or scripts into public history. Preflight every required branch capability.
+  alt development host checkout
+  Note over EN: Gate before fetch<br/>Check the host plan
+  %%> 8. Check the complete plan, including host checkout identity, bounded target-tree read, flock/conflict handling, script execution and final read. Refuse Rust before fetch when its worker, private script transport or Node capabilities are unavailable.
+  opt only with the complete host contract
+  EN->>N: Fetch the branch
+  %%> 9. One git.fetch with private HTTPS credential and the recorded ref. Use the actual fetched commit B. The checkout owner must be the effective account for this host path.
+  EN->>N: Inspect the worktree
+  %%> 10. One git.worktree.read on the admitted home for tracked changes, local branch tip and untracked paths. Refuse dirty or truncated observations. Stock cleanup also needs directory boundaries and ignored entries where present.
+  EN->>N: Check local ancestry
+  %%> 11. One git.history.read on the two observed commits. Require the existing local branch at A to be an ancestor of B. An explicit commit separately needs the first-parent check.
+  Note over EN,N: Read target tree directories
+  %%> 12. One required bounded, lossless read of directories in commit B before planning cleanup. Even a plan that removes nothing needs the target tree. The working directory and history diff cannot answer this read.
+  Note over EN: Plan scoped cleanup
+  %%> 13. Compare entries with the observed target directory set. Preserve the unrelated sentinel. Only a stale path selected by the stock rule may be removed.
+  Note over EN,N: Check the checkout flock
+  %%> 14. Stock probes the admitted home with nonblocking flock, conflict exit 73. The proposal folds the mutation-time lock check into the guarded checkout when the cleanup plan is empty. Success of an earlier probe cannot authorize a later unlocked mutation.
+  opt stale entries only
+  Note over EN,N: Guard each cleanup call
+  %%> 15. For each selected directory, chmod then remove in separate calls. A selected file needs only removal. Each call acquires the same home flock with conflict exit 73. The proposed case has zero such calls.
+  end
+  Note over EN,N: Recreate under checkout flock
+  %%> 16. One checkout at B under the same nonblocking flock, as the checkout owner. Require the recreate behavior and preserve tracked changes and unrelated untracked work.
+  Note over EN,N: Run the Project script
+  %%> 17. Rust requests one bounded native Swamp step using a private vault reference and its own durable run identity. The pinned checkout account reacquires the home flock with conflict exit 73 and verifies branch and commit before execution. Rust consumes only the bound exit result. This case has one required non-Vite step and no OS package requirement.
+  EN->>N: Read final branch and HEAD
+  %%> 18. One fresh git.worktree.read after the last script receipt. Compare the observed branch with the admitted branch and HEAD with B. A mismatch fails the deployment before history can report success.
+  end
+  else development container default
+  EN->>N: Start and prepare default
+  %%> 19. Use pinned lifecycle resume or stopped boot, verify its receipt then guard, units, PHP, fetch/bundle, private access. Proof default obtains its separate seed hold. Verify the source and reject manual rewind; eligible automatic/release already_newer may keep the newer checkout.
+  EN->>N: Check out and run steps
+  %%> 20. Gate OS package work only on an admitted package requirement and eligible manager. Install changed inputs in the guest and run admitted dev commands as agent. Derive skips from recorded dependency digests. Finish Process definitions and removals, optional PHP index and fleet, snapshot and verify seed. Nested failure after checkout can restore last seed and run fleet recovery.
+  else AppProd release
+  EN->>N: Prepare and seal release
+  %%> 21. Check physical placement, ownership, previous live, unique commit and capacity. On first host adoption match and fence the exact serving checkout. Prepare isolated guest, source, environment/shared paths, SQL plan, before steps and disabled candidate workers. Seal artifact and clone candidate.
+  EN->>N: Park and verify candidate
+  %%> 22. Park preparation and verify candidate independently after clone. Require identity/artifact, HEAD, web unit, links, SQL as applicable and three consecutive direct health rounds over all Routes. Both branches settle before handover.
+  EN->>N: Switch serving release
+  %%> 23. Serialize publication on the serving Node. Retain prior upstream and unit policy, publish/validate/reload guarded configuration, stop old work before enabling new Processes/timers, verify public Routes/units before after steps. Drain queued bytes then retire prior live; clear only owned unused artifacts.
+  EN->>N: Read serving ownership
+  %%> 24. After cleanup settles even on failure, read actual selected live/old, Instance, Node, Operation and artifact. Reverse an unverified switch unless a committed legacy adoption requires forward recovery.
+  end
+  N-->>GW: Store observed results
+  %%> 25. Use stored receipts for mutations and correlated direct replies for signed Git reads. Each result opens only the next dependent step. Preserve actual selection and optional step exit codes even when later work fails.
+  GW->>EN: Deliver bound receipts
+  %%> 26. Match the durable step, Node, target, action and expected predecessor. Never certify the release from a success exit without admissible ownership evidence.
+  Note over EN: Record deployment outcome
+  %%> 27. Development records observed seed/branch/history; container already_newer preserves prior seed and members. AppProd validates run identity, expected live and SHA256 artifact before recording production_release, owned keys and history. No proof of new selection gives deployment.selection_unconfirmed on reported success.
+  CL->>GW: Read deploy and history
+  %%> 28. Poll the Operation, then read this Instance's deployment and independently inspect the selected checkout or served release. Seed replication is separate conditional follow-up work.

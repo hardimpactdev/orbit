@@ -1,0 +1,15 @@
+{
+  "ack_floor": {
+    "consumer_seq": 1,
+    "last_active": "2026-12-02T02:34:43.621866009Z",
+    "stream_seq": 1
+  },
+  "delivered": {
+    "consumer_seq": 1,
+    "last_active": "2026-12-02T02:34:43.564425589Z",
+    "stream_seq": 1
+  },
+  "num_ack_pending": 0,
+  "num_pending": 0,
+  "num_redelivered": 0
+}

@@ -1,0 +1,11 @@
+sshd_pid=24
+listener_state
+LISTEN 0      128    10.231.0.2:22 0.0.0.0:*
+network
+[{"ifindex":1,"ifname":"lo","flags":["LOOPBACK","UP","LOWER_UP"],"mtu":65536,"qdisc":"noqueue","operstate":"UNKNOWN","group":"default","txqlen":1000,"addr_info":[{"family":"inet","local":"127.0.0.1","prefixlen":8,"scope":"host","label":"lo","valid_life_time":4294967295,"preferred_life_time":4294967295}]},{"ifindex":2,"link_index":3,"ifname":"md3target","flags":["BROADCAST","MULTICAST","UP","LOWER_UP"],"mtu":1500,"qdisc":"noqueue","operstate":"UP","group":"default","txqlen":1000,"link_netnsid":0,"addr_info":[{"family":"inet","local":"10.231.0.2","prefixlen":30,"scope":"global","label":"md3target","valid_life_time":4294967295,"preferred_life_time":4294967295}]}]
+exporter_package
+state_checksums
+0374e8e1be8c12f7fdd661f851b67387e0fef9e5a7f51f4f67147520fd829f43  canary
+9f121409463868fc2201ccf987cfff6508af1f848dd67b2fbfe9511258de8335  host.pub
+d9ac8110ae70794f7a660d8bc5593b94f157a001df8b1d5c5db49d8a2c0a0668  sshd.conf
+f72a50820be085bc1bcf4e085e911caf122341c168befc16ad2c71461a38e939  sshd.log

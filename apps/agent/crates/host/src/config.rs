@@ -26,7 +26,7 @@ use crate::{absolute, invalid, lock, parse, sha256, strings, BlobRef, Failure, I
 
 static VERSION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9]\.[0-9]{1,2}$").expect("a valid pattern"));
 static SUFFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\.[A-Za-z0-9_-]{1,32}$").expect("a valid pattern"));
-static UNIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9@_.:-]{1,200}\.service$").expect("a valid pattern"));
+pub(crate) static UNIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9@_.:-]{1,200}\.service$").expect("a valid pattern"));
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,6 +36,8 @@ struct Input {
     /// The folder the executor keeps this lock's recovery record in, outside every managed path.
     recovery_dir: String,
     files: Vec<File>,
+    #[serde(default)]
+    guarded_link: Option<GuardedLink>,
     #[serde(default)]
     validators: Vec<Validator>,
     #[serde(default)]
@@ -52,10 +54,55 @@ struct File {
     owner: Owner,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuardedLink {
+    path: String,
+    target: String,
+    from_link_sha256: String,
+    uid: u32,
+    gid: u32,
+}
+
+impl GuardedLink {
+    fn prior(&self, system: &impl System) -> Result<LinkPrior, Failure> {
+        let target = crate::conditional::guarded_link_target(system, &self.path, self.uid, self.gid)?;
+        if target != self.target && sha256(target.as_bytes()) != self.from_link_sha256 {
+            return Err(Failure::new("owned_revision_conflict", "the guarded link target changed"));
+        }
+        Ok(LinkPrior {
+            path: self.path.clone(), before: target, after: self.target.clone(),
+            uid: self.uid, gid: self.gid,
+        })
+    }
+}
+
+/// One owned link in the configuration set, journalled beside the prior file bytes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LinkPrior {
+    path: String,
+    before: String,
+    after: String,
+    uid: u32,
+    gid: u32,
+}
+
+impl LinkPrior {
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "The flags represent independent properties of the request"
+    )]
+    fn replace(&self, system: &impl System, reverse: bool) -> Result<u32, Failure> {
+        let (before, after) = if reverse { (&self.after, &self.before) } else { (&self.before, &self.after) };
+        crate::conditional::replace_link_locked(system, &self.path, after, self.uid, self.gid, &sha256(before.as_bytes()))
+    }
+}
+
 /// A validator from the fixed list. Its command is built here; no part of it is a free string from the order.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
-enum Validator {
+pub(crate) enum Validator {
     /// `caddy validate` of one Caddyfile, as its service user.
     Caddy { config: String, user: String },
     /// `php-fpm<version> -t`, with an optional main configuration and ini scan folders.
@@ -80,14 +127,14 @@ enum Validator {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Unit {
-    unit: String,
-    load: Load,
+pub(crate) struct Unit {
+    pub(crate) unit: String,
+    pub(crate) load: Load,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Load {
+pub(crate) enum Load {
     Reload,
     Restart,
 }
@@ -106,7 +153,7 @@ impl Validator {
         }
     }
 
-    fn argv(&self) -> Option<Vec<String>> {
+    pub(crate) fn argv(&self) -> Option<Vec<String>> {
         match self {
             Self::Caddy { config, user } => {
                 let mut argv = strings(&["/usr/sbin/runuser", "-u", user, "--", "/usr/bin/caddy", "validate", "--config", config]);
@@ -152,16 +199,28 @@ fn bound_detail(detail: &str) -> String {
     bounded
 }
 
-/// Applies the set and answers how many files changed: `0` on a repeat.
+/// Applies a configuration set and counts changed files. With `caddy_publication`, validates the
+/// staged Caddyfile, counts promotions and keeps the validated file installed if reload fails.
 ///
 /// # Errors
 ///
 /// `host.input_invalid` for an input outside the admitted shape, including a validator outside the fixed list;
 /// `host.content_missing` for a blob the executor did not read; `host.lock_busy`, `host.lock_invalid` or
 /// `host.lock_failed` for the lock; `owned_revision_conflict` when a live file holds neither its rendered-from digest nor
-/// the desired bytes; `config.write_failed`, `config.validate_failed` or `config.load_failed`, each after every file is put
-/// back.
+/// the desired bytes; `config.write_failed`, `config.validate_failed` or `config.load_failed`.
+/// The configuration-set form restores the prior state on failure. Staged Caddy publication can
+/// also return `config.verify_failed` if the promoted revision changes across reload.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep validation, execution, and settlement of this primitive together"
+)]
 pub fn config_apply(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
+    if let Some(publication) = input.get("caddy_publication") {
+        if input.as_object().is_none_or(|fields| fields.len() != 1) {
+            return Err(invalid("caddy_publication must be the only input"));
+        }
+        return crate::caddy_publish::apply(system, publication);
+    }
     // The order's identity: the same input is the same order, so a retry of a step finds its own record.
     let order = sha256(&serde_json::to_vec(input).map_err(|error| invalid(&error.to_string()))?);
     let input: Input = parse(input)?;
@@ -171,14 +230,19 @@ pub fn config_apply(system: &impl System, input: &serde_json::Value) -> Result<u
         desired.push((file, file.content.bytes(system)?, file.owner.ids(system, "config.write_failed")?));
     }
     // The same check through links: a folder reached by two names holds the same files.
-    let mut places: Vec<PathBuf> = input.files.iter().map(|file| system.path(&file.path)).chain([system.path(&input.lock)]).map(|path| resolved(&path)).collect();
+    let mut places: Vec<PathBuf> = input.files.iter().map(|file| system.path(&file.path))
+        .chain(input.guarded_link.iter().map(|link| system.path(&link.path))).chain([system.path(&input.lock)]).map(|path| resolved(&path)).collect();
     let named = places.len();
     places.sort_unstable();
     places.dedup();
     if places.len() != named {
         return Err(invalid("two names of one file, or of the lock"));
     }
-    let _lock = lock::exclusive(system, &input.lock, lock::WAIT)?;
+    let _lock = if input.guarded_link.is_some() {
+        lock::checked(system, &input.lock)?
+    } else {
+        lock::exclusive(system, &input.lock, lock::WAIT)?
+    };
 
     // A run under this lock that stopped before its end left its record. A replay of that same order restores the prior
     // state and loads it again in the units the record reached; any other order refuses and touches nothing.
@@ -209,12 +273,20 @@ pub fn config_apply(system: &impl System, input: &serde_json::Value) -> Result<u
         }
         replaced.push((dest, Previous { content: live }));
     }
+    let link = input.guarded_link.as_ref().map(|link| link.prior(system)).transpose()?;
+    let restore = |replaced: &[(PathBuf, Previous)]| -> Result<(), String> {
+        fs::restore(replaced)?;
+        if let Some(link) = &link {
+            link.replace(system, true).map_err(|failure| failure.detail)?;
+        }
+        Ok(())
+    };
     // Validate staged sudoers copies before touching any live path or writing a recovery record.
     validate_sudoers(system, &record, &desired, &input.validators)?;
     // The prior state is on record before the first write, so a replay after a stop restores it, absence and metadata too.
     let paths: Vec<&str> = input.files.iter().map(|file| file.path.as_str()).collect();
-    record.write(&paths, &replaced).map_err(|error| Failure::new("config.write_failed", format!("recovery record: {error}")))?;
-    let undo = |code: &'static str, detail: String, replaced: &[(PathBuf, Previous)]| match fs::restore(replaced) {
+    record.write(&paths, &replaced, link.as_ref()).map_err(|error| Failure::new("config.write_failed", format!("recovery record: {error}")))?;
+    let undo = |code: &'static str, detail: String, replaced: &[(PathBuf, Previous)]| match restore(replaced) {
         Ok(()) => {
             record.drop();
             Failure::new(code, detail)
@@ -241,11 +313,17 @@ pub fn config_apply(system: &impl System, input: &serde_json::Value) -> Result<u
             }
         }
     }
+    if let Some(link) = &link {
+        match link.replace(system, false) {
+            Ok(written) => changes += written,
+            Err(error) => return Err(undo(error.code, error.detail, &replaced)),
+        }
+    }
     // After a unit has loaded the candidate, a failure restores the old files and loads them again in every unit reached.
     // The record goes only once both hold, so a replay finishes a recovery that failed, and no other order is admitted
     // while a reached unit may still serve the candidate.
     let recover_reached = |code: &'static str, detail: String, reached: &[Unit]| {
-        let mut failure = match fs::restore(&replaced) {
+        let mut failure = match restore(&replaced) {
             Ok(()) => Failure::new(code, detail),
             Err(restore) => return Failure::new("config.restore_failed", format!("{detail}; restore: {restore}")),
         };
@@ -285,6 +363,8 @@ struct Record {
 struct Listing {
     order: String,
     priors: Vec<Prior>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guarded_link: Option<LinkPrior>,
     /// How many of the order's units, in order, a load was started in.
     reached: usize,
 }
@@ -325,6 +405,9 @@ impl Record {
             replaced.push((system.path(&prior.path), Previous { content }));
         }
         fs::restore(&replaced).map_err(failed)?;
+        if let Some(link) = &listing.guarded_link {
+            link.replace(system, true).map_err(|error| failed(error.detail))?;
+        }
         for unit in units.iter().take(listing.reached) {
             load(system, unit).map_err(|detail| failed(format!("reload {}: {detail}", unit.unit)))?;
         }
@@ -340,7 +423,7 @@ impl Record {
     }
 
     /// Writes the prior state: each file's bytes first, then the listing that makes the record count.
-    fn write(&self, paths: &[&str], replaced: &[(PathBuf, Previous)]) -> std::io::Result<()> {
+    fn write(&self, paths: &[&str], replaced: &[(PathBuf, Previous)], guarded_link: Option<&LinkPrior>) -> std::io::Result<()> {
         self.prepare()?;
         let mut priors = Vec::new();
         for (index, (path, (_, previous))) in paths.iter().zip(replaced).enumerate() {
@@ -353,7 +436,7 @@ impl Record {
             };
             priors.push(Prior { path: (*path).to_owned(), held, index });
         }
-        self.list(&Listing { order: self.order.clone(), priors, reached: 0 })
+        self.list(&Listing { order: self.order.clone(), priors, guarded_link: guarded_link.cloned(), reached: 0 })
     }
 
     /// Records that a load starts in the first `reached` units.
@@ -910,7 +993,7 @@ fn resolved(path: &std::path::Path) -> PathBuf {
     }
 }
 
-fn load(system: &impl System, unit: &Unit) -> Result<String, String> {
+pub(crate) fn load(system: &impl System, unit: &Unit) -> Result<String, String> {
     let verb = match unit.load {
         Load::Reload => "reload",
         Load::Restart => "restart",
@@ -934,10 +1017,19 @@ fn validate(input: &Input) -> Result<(), Failure> {
     {
         return Err(invalid("files"));
     }
-    let mut paths: Vec<&str> = input.files.iter().map(|file| file.path.as_str()).chain([input.lock.as_str()]).collect();
+    if input.guarded_link.as_ref().is_some_and(|link| {
+        !absolute(&link.path) || link.path.len() > 4096 || inside(&link.path)
+            || link.target.is_empty() || link.target.len() > 4096 || link.target.chars().any(char::is_control)
+            || !DIGEST.is_match(&link.from_link_sha256) || link.uid == u32::MAX || link.gid == u32::MAX
+    }) {
+        return Err(invalid("guarded_link"));
+    }
+    let mut paths: Vec<&str> = input.files.iter().map(|file| file.path.as_str())
+        .chain(input.guarded_link.iter().map(|link| link.path.as_str())).chain([input.lock.as_str()]).collect();
+    let named = paths.len();
     paths.sort_unstable();
     paths.dedup();
-    if paths.len() != input.files.len() + 1 {
+    if paths.len() != named {
         return Err(invalid("a file named twice, or as the lock"));
     }
     if !input.validators.iter().all(Validator::valid)

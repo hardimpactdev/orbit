@@ -1,0 +1,42 @@
+id: 14d9cdea-c76b-475b-9077-40206a50daf2
+name: instance-complete-r5-retry
+version: 1
+description: Submit and observe the owning-Node Complete retry on a live seed clone prepared by the fixture.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^[a-f0-9]{24}$'}
+    owner: {type: string, enum: [php, rust]}
+  required: [fixture, owner]
+jobs:
+- name: retry
+  steps:
+  - name: submit-and-observe
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "complete-r5-retry-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: '/home/orbit/mig-complete-worker-"$FIXTURE"/native-retry "$FIXTURE"'
+  - name: check
+    dependsOn: [{step: submit-and-observe, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["submit-and-observe"].outputs.stdout.contains('"http_status":202') &&
+        steps["submit-and-observe"].outputs.stdout.contains('"status":"succeeded"') &&
+        steps["submit-and-observe"].outputs.stdout.contains('"owner":"' + inputs.owner + '"') &&
+        steps["submit-and-observe"].outputs.stdout.contains('"engine_bound":true') &&
+        steps["submit-and-observe"].outputs.stdout.contains('"same_create":true') &&
+        steps["submit-and-observe"].outputs.stdout.contains('"instance_active":true') &&
+        steps["submit-and-observe"].outputs.stdout.contains('"first_setup_cleared":true') &&
+        steps["submit-and-observe"].outputs.stdout.contains('"ready":true') &&
+        steps["submit-and-observe"].outputs.stdout.contains('"zero_engine_steps":true') &&
+        steps["submit-and-observe"].outputs.stdout.contains('"zero_signed_orders":true') &&
+        steps["submit-and-observe"].outputs.stdout.contains('"zero_receipts":true') &&
+        steps["submit-and-observe"].outputs.stdout.contains('"zero_product_swamp_calls":true')
+      message: Complete must settle through the selected engine without any target work or product workflow.
+      severity: high

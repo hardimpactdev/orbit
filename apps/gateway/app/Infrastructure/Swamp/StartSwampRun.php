@@ -19,6 +19,7 @@ use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Routes\RouteDestroyEngineFlow;
 use App\Domain\Routes\RouteUpdateEngineFlow;
+use App\Domain\Schedules\NativeSchedules;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskSyncEngineFlow;
 use App\Infrastructure\AgentView\WebSocketClient;
@@ -82,6 +83,10 @@ final readonly class StartSwampRun
             if (! $this->begin($operation)) {
                 return;
             }
+            // A removal admitted with deferred cleanup must stop its triggers before submitting any teardown.
+            if ($operation->kind === 'instance.destroy' && ($operation->state['remove_native_schedules_at_start'] ?? false) === true) {
+                app(NativeSchedules::class)->removeForInstances([$operation->target_id]);
+            }
             // Before routing and any credential: a copy's sync never starts beside a confirmed removal of that copy, on either engine.
             TaskSyncEngineFlow::refuseConfirmedRemoval($operation);
             // A kind on the Gateway state machine starts there, not on Swamp (ADR 0271 N4).
@@ -124,7 +129,7 @@ final readonly class StartSwampRun
                 $payload = [
                     'workflowIdOrName' => app(DirectOperation::class)->workflowFor($operation),
                     'inputs' => app(DirectOperation::class)->workflowInputs($operation),
-                    'runtimeTags' => ['orbit_start_key' => 'operation:'.$operation->id],
+                    'runtimeTags' => ['orbit_start_key' => app(DirectOperation::class)->startKey($operation)],
                 ];
                 $phases['inputs_ms'] = $this->milliseconds($started);
 
@@ -186,6 +191,29 @@ final readonly class StartSwampRun
         $phases = [];
 
         return $this->request($this->endpoint(), ['workflowIdOrName' => $workflow, 'inputs' => $inputs], $submitted, $phases)['run_id'];
+    }
+
+    /**
+     * Submit a claimed engine step. A failure before Swamp can have accepted it returns null.
+     *
+     * @param  array<string,mixed>  $inputs
+     */
+    public function submitClaimedStep(string $workflow, array $inputs, string $key): ?string
+    {
+        $submitted = false;
+        $phases = [];
+        try {
+            return $this->request($this->endpoint(), [
+                'workflowIdOrName' => $workflow, 'inputs' => $inputs,
+                'runtimeTags' => ['orbit_start_key' => $key],
+            ], $submitted, $phases)['run_id'];
+        } catch (ResourceOperationException $exception) {
+            if ($submitted) {
+                throw $exception;
+            }
+
+            return null;
+        }
     }
 
     /** The lifecycle transition also prevents a second caller from submitting this intent. */

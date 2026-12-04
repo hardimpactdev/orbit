@@ -70,13 +70,15 @@ class RequiredGateTest(unittest.TestCase):
     def test_agent_lock_changes_reuse_cache_only_with_the_same_toolchain_and_platform(self):
         import re
         import yaml
-        action = yaml.safe_load((ROOT / '.github/actions/agent-cargo-cache/action.yml').read_text())['runs']['steps']
-        restore = next(step for step in action if step.get('uses', '').startswith('actions/cache/restore@'))['with']
+        action = yaml.safe_load((ROOT / '.github/actions/agent-cargo-cache/action.yml').read_text())
+        steps = action['runs']['steps']
+        restore = next(step for step in steps if step.get('uses', '').startswith('actions/cache/restore@'))['with']
         primary = restore['key']
         prefixes = restore['restore-keys'].splitlines()
 
-        def render(template, os='Linux', arch='X64', compiler='rust-A', lock='lock-A'):
-            values = {'runner.os': os, 'runner.arch': arch, 'steps.rust.outputs.version': compiler}
+        def render(template, os='Linux', arch='X64', compiler='rust-A', lock='lock-A', prefix=action['inputs']['key-prefix']['default']):
+            values = {'runner.os': os, 'runner.arch': arch, 'steps.rust.outputs.version': compiler,
+                      'inputs.key-prefix': prefix}
             return re.sub(r'\$\{\{\s*(.*?)\s*\}\}',
                           lambda match: lock if match[1].startswith('hashFiles(') else values[match[1]], template)
 
@@ -85,7 +87,7 @@ class RequiredGateTest(unittest.TestCase):
         self.assertNotEqual(previous, current)
         restore = [render(prefix, lock='lock-B') for prefix in prefixes]
         self.assertTrue(any(previous.startswith(prefix) for prefix in restore), 'lock change loses the warm dependency cache')
-        for changed in ({'os': 'macOS'}, {'arch': 'ARM64'}, {'compiler': 'rust-B'}):
+        for changed in ({'os': 'macOS'}, {'arch': 'ARM64'}, {'compiler': 'rust-B'}, {'prefix': 'agent-release-ci-x86_64-unknown-linux-musl'}):
             with self.subTest(changed=changed):
                 incompatible = render(primary, **changed)
                 self.assertFalse(any(incompatible.startswith(prefix) for prefix in restore))
@@ -123,6 +125,7 @@ class RequiredGateTest(unittest.TestCase):
         self.assertEqual({
             'cargo check --locked --all-targets': "matrix.duty == 'check and lint'",
             'cargo clippy --locked --workspace --all-targets -- -D warnings': "matrix.duty == 'check and lint'",
+            '../../bin/ci-runner-prerequisites dpkg-dev': "matrix.duty == 'test'",
             'scripts/check-crates test --locked': "matrix.duty == 'test'",
         }, commands)
         runtimes = [step for step in agent['steps'] if step.get('uses', '').startswith(
@@ -152,6 +155,34 @@ class RequiredGateTest(unittest.TestCase):
         # The agent job's limit stays; the job on main alone may take the minutes of a build from nothing and its save.
         self.assertEqual(5, warm['timeout-minutes'])
 
+    def test_agent_release_rehearses_delivery_even_on_cache_hits_and_only_main_warms_it(self):
+        import yaml
+        jobs = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())['jobs']
+        release = jobs['agent-release']
+        self.assertEqual(jobs['agent']['if'], release['if'])
+        self.assertEqual('changes', release['needs'])
+        self.assertIn('agent-release', jobs['required']['needs'])
+        uses = './.github/actions/agent-linux-delivery'
+        self.assertIn({'uses': uses}, release['steps'])
+        warm = jobs['agent-release-cache']
+        self.assertEqual(jobs['agent-test-caches']['if'], warm['if'])
+        self.assertIn({'uses': uses, 'with': {'warm-cache': 'true'}}, warm['steps'])
+        self.assertFalse(any('agent-release-cache' in job.get('needs', []) for job in jobs.values()))
+
+        action = yaml.safe_load((ROOT / uses / 'action.yml').read_text())
+        self.assertEqual('false', action['inputs']['warm-cache']['default'])
+        cache, build, clean = action['runs']['steps']
+        self.assertEqual('./.github/actions/agent-cargo-cache', cache['uses'])
+        self.assertEqual({'key-prefix': 'agent-release-ci-x86_64-unknown-linux-musl',
+                          'save': '${{ inputs.warm-cache }}'}, cache['with'])
+        miss = f"steps.{cache['id']}.outputs.cache-hit != 'true'"
+        self.assertEqual(f"inputs.warm-cache != 'true' || {miss}", build['if'])
+        self.assertEqual('apps/agent', build['working-directory'])
+        self.assertEqual('scripts/build-delivery "$RUNNER_TEMP/agent-delivery" --commit "$GITHUB_SHA" '
+                         '--target x86_64-unknown-linux-musl', build['run'].splitlines()[-1])
+        self.assertEqual(f"inputs.warm-cache == 'true' && {miss}", clean['if'])
+        self.assertEqual('cargo clean --locked --workspace --release --target x86_64-unknown-linux-musl', clean['run'])
+
     def test_the_merge_queue_run_is_the_one_run_on_the_tree_that_reaches_main(self):
         import yaml
         caller = (ROOT / '.github/workflows/ci.yml').read_text()
@@ -178,9 +209,57 @@ class RequiredGateTest(unittest.TestCase):
         publish = next(step for step in caller['web']['steps'] if step.get('id') == 'web-artifact')
         self.assertEqual(publish['if'], "github.event_name == 'merge_group'")
         self.assertEqual(publish['with']['name'], 'web-queue-${{ github.run_id }}-${{ github.run_attempt }}')
-        promote = next(step for step in caller['changes']['steps'] if step.get('name') == 'Publish the verified web build for main')
-        self.assertEqual(promote['if'], "steps.reuse.outputs.reuse == 'true'")
+        stage = next(step for step in caller['changes']['steps'] if step.get('name') == 'Stage the verified web build for main')
+        self.assertEqual(stage['if'], "steps.reuse.outputs.reuse == 'true'")
+        self.assertEqual(stage['with']['name'], 'web-verified-${{ github.sha }}')
+        steps = caller['main-required']['steps']
+        prepare = next(step for step in steps if step.get('name') == 'Stage the Rust Gateway in the release archive')
+        promote = next(step for step in steps if step.get('name') == 'Publish the verified Gateway release archive')
+        self.assertLess(steps.index(prepare), steps.index(promote))
         self.assertEqual(promote['with']['name'], 'web-dist-${{ github.sha }}')
+        self.assertTrue(promote['with']['include-hidden-files'])
+
+    def test_release_archive_stages_only_the_matching_verified_rust_binary(self):
+        import hashlib
+        import os
+        import tempfile
+
+        import yaml
+
+        jobs = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())['jobs']
+        step = next(step for step in jobs['main-required']['steps']
+                    if step.get('name') == 'Stage the Rust Gateway in the release archive')
+        with tempfile.TemporaryDirectory() as directory:
+            rust = Path(directory) / 'rust-gateway'
+            release = Path(directory) / 'gateway-release'
+            rust.mkdir()
+            release.mkdir()
+            binary = rust / 'orbit-gateway-0.123.0-linux-x86_64'
+            metadata = rust / 'rust-gateway-version.json'
+            commit = 'a' * 40
+            binary.write_bytes(b'gateway binary')
+            metadata.write_text(json.dumps({
+                'version': '0.123.0', 'target': 'x86_64-unknown-linux-musl', 'binary': binary.name, 'commit': commit,
+            }))
+            (rust / 'SHA256SUMS').write_text(''.join(
+                f'{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n' for path in (binary, metadata)
+            ))
+
+            def stage(sha):
+                return subprocess.run(['bash', '-ec', step['run']],
+                                      env=os.environ | {'GITHUB_SHA': sha, 'RUNNER_TEMP': directory},
+                                      capture_output=True, text=True, check=False)
+
+            destination = release / '.orbit-gateway-rust'
+            self.assertNotEqual(stage('b' * 40).returncode, 0)
+            self.assertFalse(destination.exists())
+            success = stage(commit)
+            self.assertEqual(success.returncode, 0, success.stderr)
+            self.assertEqual(destination.read_bytes(), binary.read_bytes())
+            destination.unlink()
+            binary.write_bytes(b'wrong binary')
+            self.assertNotEqual(stage(commit).returncode, 0)
+            self.assertFalse(destination.exists())
 
     def test_web_tests_gate_the_build_with_locked_browsers(self):
         import yaml

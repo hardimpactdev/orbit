@@ -256,6 +256,22 @@ fn create(state: &mut State, target: &str, body: &Value) -> (u16, Value, Option<
     } else {
         format!("?{raw_query}")
     };
+    let rename = snapshot_segment(collection)
+        .map(|segment| (segment, encode(&encode(name))))
+        .or_else(|| volume_snapshot_segment(collection).map(|segment| (segment, encode(name))));
+    if let Some((segment, name_encoded)) = rename {
+        let prefix = &collection[..collection.len() - segment.len()];
+        let destination = format!("{prefix}{name_encoded}{query}");
+        if state.docs.contains_key(&destination) {
+            return (409, json!({"error": "snapshot exists"}), None);
+        }
+        let Some(mut found) = state.docs.remove(&canonical_target(target)) else {
+            return not_found();
+        };
+        found.body["name"] = json!(name);
+        state.docs.insert(destination, found);
+        return (200, Value::Null, None);
+    }
     // An instance snapshot is stored under the JSON name. The path key is that name encoded twice:
     // Incus unescapes the snapshot segment twice, and the encoded URL is not the snapshot's name.
     let encoded = if instance_snapshot_collection(collection) {
@@ -268,6 +284,10 @@ fn create(state: &mut State, target: &str, body: &Value) -> (u16, Value, Option<
         return (409, json!({"error": "already exists"}), None);
     }
     let mut stored = body.clone();
+    if collection == "/1.0/instances" && body["source"]["type"] == "image" {
+        stored["status"] = json!("Stopped");
+        stored["config"]["volatile.base_image"] = body["source"]["fingerprint"].clone();
+    }
     {
         let object = stored.as_object_mut().expect("an object body");
         object.entry("description").or_insert_with(|| json!(""));
@@ -439,6 +459,13 @@ fn snapshot_segment(path: &str) -> Option<&str> {
         && !segment.is_empty()
         && !segment.contains('/'))
     .then_some(segment)
+}
+
+fn volume_snapshot_segment(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/1.0/storage-pools/")?;
+    let (_, after_pool) = rest.split_once("/volumes/custom/")?;
+    let (_, segment) = after_pool.split_once("/snapshots/")?;
+    (!segment.is_empty() && !segment.contains('/')).then_some(segment)
 }
 
 /// `/1.0/instances/<instance>/snapshots`, the collection a snapshot create posts to.

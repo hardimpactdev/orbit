@@ -375,3 +375,29 @@ fn command_failed(link: &str, verb: &str) -> Failure {
 fn failure(code: &'static str, link: &str, detail: &str) -> Failure {
     Failure::new(code, format!("{link}: {detail}"))
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Query {
+    name: String,
+    link: String,
+}
+
+/// Reports whether resolution of one name used the named link, bypassing the resolver cache.
+///
+/// # Errors
+///
+/// Invalid input or a failed lookup.
+pub fn query_read(system: &impl System, input: &serde_json::Value) -> Result<serde_json::Value, Failure> {
+    let Query { name, link } = parse(input)?;
+    if !routing_domain(&format!("~{name}")) || name == "." || !link_name(&link) {
+        return Err(invalid("resolver query name or link"));
+    }
+    let output = system.run(
+        SECONDS,
+        &crate::strings(&["resolvectl", "query", "--cache=no", "--", &name]),
+    ).map_err(|_| Failure::new("resolved.query_failed", "the uncached lookup failed"))?;
+    let on_link = output.lines().filter_map(|line| line.rsplit_once("-- link: "))
+        .any(|(_, answer_link)| answer_link.trim() == link);
+    Ok(serde_json::json!({"on_link": on_link}))
+}

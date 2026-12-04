@@ -120,6 +120,52 @@ fn a_foreign_record_with_the_same_traffic_refuses_before_any_write_whatever_its_
 }
 
 #[test]
+fn an_exact_untagged_input_rule_converges_and_keeps_a_narrower_rule() {
+    let rule = "### tuple ### allow tcp 3000 0.0.0.0/0 any 10.44.0.1 in";
+    let narrower = with("### tuple ### allow tcp 3000 10.44.0.2 any 10.44.0.1 in_eth0", "operator");
+    let ufw = Records::new(&[&narrower], &[]).then(&[&narrower, rule], &[]).then(&[&narrower], &[]);
+    let mut order = json!({
+        "action": "allow", "route": false, "source": "10.44.0.1", "destination": "any",
+        "port": "3000", "protocol": "tcp", "comment": "", "ensure": "present"
+    });
+    assert_eq!(ensure_rule(&ufw, &order), Ok(1));
+    assert_eq!(ensure_rule(&ufw, &order), Ok(0));
+    order["ensure"] = json!("absent");
+    assert_eq!(ensure_rule(&ufw, &order), Ok(1));
+    assert_eq!(ensure_rule(&ufw, &order), Ok(0));
+    assert_eq!(*ufw.applied.borrow(), [
+        "allow from 10.44.0.1 to any port 3000 proto tcp",
+        "--force delete allow from 10.44.0.1 to any port 3000 proto tcp",
+    ]);
+}
+
+#[test]
+fn an_untagged_input_rule_refuses_a_tagged_counterpart_and_broader_shapes() {
+    let tagged = with("### tuple ### allow tcp 3000 0.0.0.0/0 any 10.44.0.1 in", "operator");
+    let ufw = Records::new(&[&tagged], &[]);
+    let order = json!({
+        "action": "allow", "route": false, "source": "10.44.0.1", "destination": "any",
+        "port": "3000", "protocol": "tcp", "comment": "", "ensure": "absent"
+    });
+    assert_eq!(ensure_rule(&ufw, &order), Err(Failure::from("firewall.rule_foreign")));
+    for (field, value) in [
+        ("source", json!("any")),
+        ("source", json!("10.44.0.0/24")),
+        ("destination", json!("10.44.0.2")),
+        ("action", json!("deny")),
+        ("route", json!(true)),
+        ("interface_in", json!("eth0")),
+        ("protocol", json!("udp")),
+        ("position", json!(1)),
+    ] {
+        let mut malformed = order.clone();
+        malformed[field] = value;
+        assert_eq!(ensure_rule(&ufw, &malformed), Err(Failure::from("firewall.input_invalid")), "{field}");
+    }
+    assert!(ufw.applied.borrow().is_empty());
+}
+
+#[test]
 fn a_route_rule_and_an_input_rule_are_different_traffic() {
     let route = with("### tuple ### route:allow tcp 80 10.44.0.1 any 10.253.0.12 in_br0", "acme:x-12-web");
     let input = with("### tuple ### allow tcp 80 10.44.0.1 any 10.253.0.12 in_br0", "operator");
@@ -1138,4 +1184,48 @@ fn a_v4_rule_past_its_family_is_appended_and_a_v6_rule_appends_after_it() {
         "protocol": "tcp", "comment": "acme:net6", "ensure": "present", "position": 2});
     assert_eq!(ensure_rule(&v6, &input), Ok(1));
     assert_eq!(*v6.applied.borrow(), ["allow in on wg0 from 2001:db8::/64 to any port 8080 proto tcp comment acme:net6"]);
+}
+
+#[test]
+fn an_interface_ipv4_any_rule_converges_replays_and_deletes_only_its_record() {
+    let line = "### tuple ### allow any any 10.253.0.12 any 0.0.0.0/0 in_wg0";
+    let owned = with(line, "acme:members");
+    let v6 = with("### tuple ### allow any any 2001:db8::1 any ::/0 in_wg0", "acme:members-v6");
+    let ufw = Records::new(&[], &[&v6]).then(&[&owned], &[&v6]).then(&[], &[&v6]);
+    let mut input = json!({
+        "action": "allow", "interface_in": "wg0", "source": "any", "destination": "10.253.0.12",
+        "port": "any", "protocol": "any", "comment": "acme:members", "ensure": "present"
+    });
+
+    assert_eq!(ensure_rule(&ufw, &input), Ok(1));
+    assert_eq!(ensure_rule(&ufw, &input), Ok(0));
+    let listed = rule_list(&ufw, &json!({"comment_prefix": "acme:members"})).expect("list");
+    let mut expected = input.clone();
+    expected.as_object_mut().expect("tuple").remove("ensure");
+    expected["route"] = json!(false);
+    assert_eq!(serde_json::to_value(listed).expect("json"), json!({"rules": [
+        expected, {"unaddressable": true, "comment": "acme:members-v6"}
+    ]}));
+    input["ensure"] = json!("absent");
+    assert_eq!(ensure_rule(&ufw, &input), Ok(1));
+    assert_eq!(ensure_rule(&ufw, &input), Ok(0));
+    assert_eq!(*ufw.applied.borrow(), [
+        "allow in on wg0 from any to 10.253.0.12 comment acme:members",
+        "--force delete allow in on wg0 from any to 10.253.0.12",
+    ]);
+    assert_eq!(ufw.records(IpFamily::Six).expect("IPv6 unchanged"), file(&[&v6]));
+
+    let foreign = with(line, "operator");
+    let conflict = Records::new(&[&foreign], &[]);
+    input["ensure"] = json!("present");
+    assert!(ensure_rule(&conflict, &input).is_err());
+    assert!(conflict.applied.borrow().is_empty());
+    let drift = Records::new(&[], &[]).then(&[&foreign], &[]);
+    assert_eq!(ensure_rule(&drift, &input), Err(Failure::from("firewall.verify_failed")));
+
+    for (field, value) in [("destination", "any"), ("destination", "2001:db8::1"), ("protocol", "tcp"), ("port", "443")] {
+        let mut bad = input.clone();
+        bad[field] = json!(value);
+        assert_eq!(ensure_rule(&ufw, &bad), Err(Failure::from("firewall.input_invalid")));
+    }
 }

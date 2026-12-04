@@ -138,6 +138,11 @@ final class RecordEventBroadcaster
                 $this->send(function () use ($connection, $event): void {
                     $this->realtime->configureBroadcasting($connection);
                     event($event);
+                    if (getenv('ORBIT_TRACE_RECORD_BROADCAST') === '1') {
+                        error_log('record-broadcast php '.json_encode([
+                            $event->channel, $event->broadcastAs(), $event->id, $event->data['sequence'] ?? null,
+                        ], JSON_THROW_ON_ERROR));
+                    }
                 }, $context);
 
                 continue;

@@ -1,0 +1,108 @@
+id: ef7ca7b4-f2f5-4afe-b931-984a417b4230
+name: vault-setup-sync-paired
+description: Verify Vault setup and publication of one Database item through the ordinary Gateway.
+version: 1
+tags: {proof: 'vault.setup,vault.sync'}
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^[a-z0-9][a-z0-9-]{0,40}$'}
+    adapter: {type: string, pattern: '^/[^\s]+$'}
+    mode: {type: string, enum: [paired, stock, extended], default: paired}
+  required: [fixture, adapter]
+  additionalProperties: false
+jobs:
+- name: compare
+  steps:
+  - name: setup-and-sync
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "vault-setup-sync-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        timeout: 2120000
+        env: &env
+          ADAPTER: '${{ inputs.adapter }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          CASE: verify-and-sync-vault
+          MODE: '${{ inputs.mode }}'
+        run: |-
+          set -eu
+          umask 077
+          observations=$(mktemp -d)
+          trap 'rm -rf -- "$observations"' EXIT
+          owners=stock-php
+          if [ "$MODE" != stock ]; then owners="stock-php rust"; fi
+          export VAULT_PROOF_MODE="$MODE"
+          for owner in $owners; do
+            ready=$(timeout 120 "$ADAPTER" prepare "$CASE" "$FIXTURE" "$owner")
+            test "$ready" = "ready $FIXTURE $owner disposable"
+            timeout 950 "$ADAPTER" observe "$CASE" "$FIXTURE" "$owner" >"$observations/$owner.json"
+          done
+          python3 - "$observations" $owners <<'PYTHON'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+          from uuid import UUID
+
+          directory = Path(sys.argv[1])
+          owners = sys.argv[2:]
+          for owner in owners:
+              leg = json.loads((directory / f"{owner}.json").read_text())
+              assert leg["owner"] == owner
+              assert leg["setup"] == "configured" and leg["sync"] == "synced"
+              assert leg["probe_leftovers"] == 0 and leg["verified_database_items"] == 1
+              assert leg["released"] is True
+              assert leg["multi_item_reconciliation"] and leg["teardown_deleted"] and leg["teardown_retained"]
+              assert len(leg["broadcasts"]) == 16
+              for run in (leg["setup_run"], leg["sync_run"]):
+                  UUID(run)
+          if os.environ["VAULT_PROOF_MODE"] == "extended":
+              for owner in owners:
+                  leg = json.loads((directory / f"{owner}.json").read_text())
+                  for key in ("edited_existing_cipher", "deleted_existing_cipher", "replaced_trashed_cipher", "adopted_kept_marker"):
+                      assert leg[key] is True
+                  for key in ("edit_run", "replace_run", "adopt_run", "delete_run"):
+                      UUID(leg[key])
+          if len(owners) == 2:
+              stock, rust = [json.loads((directory / f"{owner}.json").read_text()) for owner in owners]
+              assert stock["broadcasts"] == rust["broadcasts"], "Vault Reverb payloads differed"
+          print("paired observations verified" if len(owners) == 2 else "stock observation verified")
+          PYTHON
+  - name: verify-observations
+    dependsOn: [{step: setup-and-sync, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["setup-and-sync"].outputs.stdout.trim() == (inputs.mode != "stock" ? "paired observations verified" : "stock observation verified")'
+      message: Each selected owner must clean up the setup probe, confirm the Database item and release the Vault fence.
+      severity: high
+- name: cleanup
+  dependsOn: [{job: compare, condition: {type: always}}]
+  steps:
+  - name: remove-fixtures
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "vault-setup-sync-cleanup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        timeout: 250000
+        env: *env
+        run: |-
+          set -eu
+          failed=0
+          for owner in rust stock-php; do
+            status=$(timeout 120 "$ADAPTER" down "$CASE" "$FIXTURE" "$owner") || failed=1
+            test "$status" = "down $FIXTURE $owner left=0" || failed=1
+          done
+          test "$failed" = 0
+          printf 'both fixtures left=0'
+  - name: zero-leftovers
+    dependsOn: [{step: remove-fixtures, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["remove-fixtures"].outputs.stdout.trim() == "both fixtures left=0"'
+      severity: high
+      message: Verify teardown even after a partial fixture setup or a failed rotation.

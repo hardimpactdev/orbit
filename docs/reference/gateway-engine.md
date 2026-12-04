@@ -2,9 +2,11 @@
 title: "Gateway engine"
 description: "How the Gateway runs an Operation kind as an event-driven state machine over NATS JetStream, including routing, steps, deadlines, and authentication."
 covers:
-  - apps/gateway/app/{Domain/Engine/**,Infrastructure/Engine/**,Domain/Firewall/FirewallEngineFlow.php,Domain/Routes/RouteEngineFlow.php,Domain/Processes/ProcessControlEngineFlow.php,Domain/Schedules/ScheduleEnableEngineFlow.php,Domain/Instances/{InstanceCreateEngineFlow,InstanceDestroyEngineFlow,InstanceFleetEngineFlow,InstanceFleetOperation}.php,Domain/Tasks/TaskSyncEngineFlow.php}
-  - apps/gateway/app/Console/Commands/{EngineConsumeCommand.php,EngineSetupCommand.php,EngineKeysCommand.php}
-  - apps/gateway/database/migrations/{2027_03_10_000000_create_operation_engine_steps_table,2027_03_21_000000_add_fleet_readiness_to_instance_runtimes}.php
+  - apps/gateway/app/{Domain/Engine/**,Infrastructure/Engine/**,Domain/Firewall/FirewallEngineFlow.php,Domain/Routes/RouteEngineFlow.php,Domain/Processes/ProcessControlEngineFlow.php,Domain/Schedules/ScheduleEnableEngineFlow.php,Domain/Instances/{InstanceCreateEngineFlow,InstanceDestroyEngineFlow,InstanceFleetEngineFlow,InstanceFleetOperation,RustDevelopmentInstanceCreate,RustInstanceAdmission,RustInstanceSettlement}.php,Domain/Tasks/TaskSyncEngineFlow.php}
+  - apps/gateway/app/{Console/Commands/{EngineConsumeCommand.php,EngineSetupCommand.php,EngineKeysCommand.php},Http/Middleware/RouteRustFamily.php}
+  - apps/gateway/database/migrations/{{2027_03_10_000000_create_operation_engine_steps_table,2027_03_21_000000_add_fleet_readiness_to_instance_runtimes,2027_04_03_000003_create_fleet_publication_leases}.php,{2027_04_02_00000{0_create_rust_firewall_notices,1_create_rust_firewall_starts},2027_04_03_000100_create_rust_cluster_router_unset_notices}.php}
+  - apps/gateway-rust/{Cargo.toml,Cargo.lock,src/**/*.rs,src/*.rs}
+  - apps/gateway-rust/swamp/{instance/{run_steps/fixture.php,complete/default-fixture.php},database/destroy/{fixture.py,evidence/signed-managed-pair.json},database/import/evidence/signed-managed-pair.json}
   - apps/agent/contract/fixtures/ufw-ensure-rule-input.json
   - swamp/ansible/tasks/gateway-nats.yml
 ---
@@ -13,7 +15,175 @@ covers:
 
 The Gateway engine runs an Operation as a state machine inside the Gateway. Each step is a typed primitive that the [executor](/reference/executor) runs on its target Node, with NATS JetStream carrying orders, receipts, and engine events ([ADR 0271](/decisions/0271-run-operations-on-a-gateway-state-machine-over-nats)).
 
-Operation kinds move off Swamp one at a time, per Operation. Each Operation runs entirely on the engine or entirely on Swamp, never split across both.
+Operation kinds move off Swamp one at a time. The owner recorded on the Operation controls its transitions. A signed Wake that needs to boot the guest keeps the same Operation through the native boot.
+
+The managed public Rust listener delegates signed executor traffic and PHP providers to the private `engine:worker` Unix socket. The worker holds the executor signing key and NATS credentials. The listener accepts HTTP requests from the FrankenPHP account and uses its own system account to access the mounted SQLite store and worker RPC socket. [Service accounts and sockets](/reference/gateway-recovery#start-the-rust-gateway)
+
+## Preference-only Metrics exporter Operations in the development spike
+
+For the scoped observer-only Fleet Rollout, the Rust worker commits each Node result before dispatching to the next. PHP projects the ordered results and releases the publication lease after settlement.
+
+Set `ORBIT_RUST_METRICS_EXPORTER_PREFERENCE=1` on PHP to enable the candidate. Start the Rust `engine:worker` with the same SQLite database and `ORBIT_RUST_ENGINE_SOCKET` as PHP, and run PHP's `orbit:engine-consume` and scheduled reconciliation. The worker's private `GET /engine/local-plans` confirms it supports the plan and sees the same database file before PHP takes the SQLite writer. PHP rechecks eligibility under that writer. The candidate covers a root exporter request on a managed Linux Node with the opposite preference explicitly stored, zero Metrics assignments and no unfinished Metrics role transition. Other requests use the stock admission and workflow.
+
+PHP writes and reads back the preference and admits a queued Operation in one transaction. It freezes the pre-start deadline, binds the Rust owner and returns the queued 202 snapshot. The binding has zero engine steps. PHP publishes the start after commit and reconciles a lost start with the same JetStream message ID. Cancellation and expiry wake the worker through a separate deadline event.
+
+The worker settles the stored readback. A cancel recorded before the deadline wins. At or after the deadline, an unsettled start times out. An early deadline wake leaves the start pending. Rust records the terminal state, next sequence and both private-channel notices in one transaction. The PHP subscriber acknowledges the delivery after the worker confirms it.
+
+## Read-only macOS enrollment candidate
+
+PHP validates and admits the ordinary queued `node.add` request, binding the worker owner and Node hold before start. The worker scans the bootstrap host key, checks the approved pin, then reads the platform, managed login and tunnel over pinned SSH. These reads use the Swamp identity and send zero executor orders.
+
+The worker records the observation and terminal decision against the Operation. PHP projects that decision through the stock enrollment projection and releases the hold. A cancellation stops pending or in-flight reads. Expiry returns `operation.timed_out`. A first pin can admit a separate known-hosts publication. [Gateway settings](/reference/gateway-environment#rust-development-sockets)
+
+## Receipt-bound Tool and Router plans
+
+`ORBIT_RUST_RECEIPT_PLANS` selects individual Operation kinds for the private Rust worker. Public routes still authorize and admit requests in PHP. Selection requires the worker to share the Gateway SQLite store and the Node to advertise every required action and feature. The Operation retains its recorded worker owner and lock through cancellation, expiry and receipt reconciliation.
+
+When a receipt plan uses multiple Nodes, PHP checks the capabilities of each step's Node and freezes the participating Nodes, step targets and order at admission. Rust sends each step to its recorded Node and checks that Node on the receipt. An expired signed order is recovered from the journal of the Node that received it, using the same operation, step, action and target. The Operation keeps its fence while the outcome is unknown.
+
+The opt-in kinds cover first publication and unused removal of an APT repository, a first install of a bounded pinned release archive, and first-Router preparation for an empty Cluster. APT key retrieval requires an approved HTTPS host in `ORBIT_RUST_TOOL_KEY_HOSTS`.
+
+First-Router preparation selects `cluster.router_set.r2` for the first Router of a no-TLD, Route-free Cluster without an eligible LAN rule. It requires preinstalled Caddy and OpenSSL and a Caddy coordinate already at the required floor. The Node refreshes all configured APT sources and installs the current candidates in one transaction. A successful read-back confirms both packages are installed and Caddy still meets the floor before the Router can be selected. Requests that need the pinned Caddy DEB installed use the stock workflow.
+
+The release plan holds the Node’s release lock until any published write settles. After an interrupted first install, a signed read must confirm the activation link is absent before the worker removes the prepared version folder. A live link keeps its target. The worker retires the staged archive by digest, then the Gateway projects the failed install for a later converge.
+
+The APT Tool plans cover first install at an explicit coordinate, update to an explicit higher coordinate, physical removal of an owned package, and convergence of explicitly selected, owned Tools at exact pins. These plans require an active APT manager and default sources. Convergence qualifies a regular `/etc/apt/sources.list`, an absent source-parts directory and an absent Linux Homebrew prefix. It refreshes the source for each member that needs repair.
+
+Before selecting the Rust owner for an APT mutation, the Gateway requires a signed resolver plan for the requested package alone. An oversized reply (`apt.plan_too_large`) leaves the request with the stock workflow, which applies its usual candidate and removal policy. The signed mutation rechecks the admitted coordinate, hold and resolver scope under the APT frontend lock. The Gateway projects the package state from a separate signed read after the mutation.
+
+The `conn.environment_renew` plan binds the Instance's recorded server program, guest account and environment ID to one signed session issue. The worker recovers a lost reply using the same step identity and executor journal. The Gateway verifies the sealed credential against the admitted server, replaces the stored session for the admitted revision, and then admits cleanup of the older Gateway sessions.
+
+Set `ORBIT_RUST_RECEIPT_PLANS=fleet.peer_dns` to opt in to signed peer DNS reconciliation. PHP admits the same public request, checks the live key, configuration digest, and public resolution, and binds the plan under the peer fence. A per-peer process lock covers remote qualification and synchronous repair. The database records ownership through terminal settlement for admitted Operations. Rust applies the hook, marker, and live policy in order, then checks uncached private and public resolution. PHP projects the same server and domains as stock.
+
+Set `ORBIT_RUST_RECEIPT_PLANS=fleet.cli_converge` and list the qualified Linux CI Node IDs in `ORBIT_RUST_FLEET_CLI_NODES` to opt in to manual Fleet CLI convergence. PHP selects the worker for the whole admitted fleet plan. Every installing Node must advertise executable inspection, guarded link publication, and pinned file download. The worker takes the same per-Node publication lease as Fleet Rollout and Node converge. It verifies the active CLI and the root profile before committing each Node result and releasing its lease. PHP projects the ordered rows from the bound worker.
+
+The scoped Node plans bind the `node:<id>` lock during PHP admission. Rekey sends the private file write and agent restart, then checks the agent and credential independently. Converge binds five reads after every saved mutation-phase digest matches. Both use the stock terminal projection. [Node agent and Converge](/reference/node-agent#agent-secret)
+
+Set `ORBIT_RUST_RECEIPT_PLANS=node.remove` to qualify forced offline removal of a roleless, unpinned peer with a single active VPN Hub that publishes private DNS. PHP checks the removal scope and binds the Hub and DNS holds before dispatch. The worker verifies the admitted WireGuard state before deleting the peer, then verifies the remaining peers and authoritative DNS before PHP projects the stock removal result.
+
+The private worker advertises Metrics role receipt plans as `metrics.enable.r1` and `metrics.disable.r1`. Enable requires a pinned Prometheus image and an enrolled recipient for protected Grafana file delivery. Retain-data removal checks the admitted container identities and observes the retained volumes after removal. The publication hold stays with the Operation through terminal projection. [Docker executor actions](/reference/executor#the-docker-family)
+
+The `analytics.update.r1` receipt plan covers an already-applied Plausible container. PHP takes the Process fence, and the worker verifies the container identity and health before PHP projects the Analytics version.
+
+The `analytics.enable.r1` plan covers one private tracking host on a stable Router with an existing Plausible site. The worker verifies the site and Stats access, signs the admitted certificate request, and applies the Route publication before checking private TLS. PHP projects the published tracking host while the Operation still owns the Route publication hold.
+
+The opt-in `ai_router.task_guard.r1` plan takes the existing Router fence for a first guard install or a removal without forwarders. It requires the managed WireGuard trust baseline, a distinct enrolled Swamp witness, and an executor recipient from `ORBIT_DATABASE_RECIPIENTS` for install. It binds the witness Node to the TCP observations and the Router to the protected credential, service and firewall steps. The worker checks the local refusal with the task credential and checks the outside source from the admitted witness, without placing the credential in public Operation input or observations.
+
+The opt-in `ai_router.model_forwarder.r1` plan uses the same Router fence. First install requires an applied guard generation, an eligible forwarder Node and a distinct outside witness. The worker checks the guard credential slots by digest and installs the forwarder's firewall protections before admitting its source at the guard.
+
+A temporary namespace attached to the admitted bridge observes the relayed HTTP response and the direct connection refusal. The worker checks increases in the exact firewall counters and removes the probe resources before settling. The withdrawal plan applies with the guard off and retains the shared fence until the forwarder resources are absent. [Network observation](/reference/executor#network-observation)
+
+With the `metrics` family selected, the local `metrics.credentials_reset` plan holds the Metrics role fence and promotes the protected credential generation after confirming the new Grafana login. The worker uses the guest’s network route so the Gateway host can translate the source address on WireGuard. The `vault.setup.r1` and `vault.sync.r1` plans require a configured `ORBIT_RUST_VAULT_CLI` and keep the admitted credentials in an encrypted Gateway snapshot. The Vault worker records effect claims before remote writes and settles them before PHP projects the result.
+
+With `vault` enabled in `ORBIT_RUST_FAMILIES`, the public Vault routes admit setup, sync and teardown through the private worker. An accepted Operation records an encrypted execution snapshot and remains queued until the worker confirms its copy in Swamp. The existing native workflow then performs the remote changes. Keep-items teardown clears the local Vault configuration and ledger without contacting Vaultwarden.
+
+
+| Step code | Meaning |
+| --- | --- |
+| `engine.evidence_mismatch` | A signed read returned state that differed from the admitted expectation. |
+| `engine.prerequisite_failed` | The Tool step was skipped after an earlier step for the same package failed. |
+| `engine.order_not_run` | The executor journal proved the published order expired without running. |
+
+## Record-only Router removal
+
+Set `ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET` on the Gateway and the `orbit-node-tool-writer` process. Both use the same canonical SQLite file in WAL mode and the same `ORBIT_HOME` lock directory. Start the writer under the Gateway account after database migration. Selection covers keyed requests for an inactive, Route-free Cluster with a null TLD and one stable Router whose removal requires no Node work.
+
+PHP authenticates the request and hands a duplicate of the held Cluster lock to the writer. Rust reserves the SQLite writer before PHP captures and validates the input. Rust records the terminal Operation, assignment deletion and notice snapshots together. The Gateway's existing subscriber recovers a committed notice batch on its idle tick, including after the writer stops or the setting is removed.
+
+## Receipt-bound Instance plans in the development spike
+
+Create and Migrate place the network wait mask through a guest link order while the guest is stopped. The start order follows that preparation. [Instance guest networking](/reference/development-containers#network)
+
+Set `ORBIT_RUST_RECEIPT_PLANS` to select `instance.seed_copy`, `instance.restore` or `instance.clone` on the private worker. PHP records the admitted Instance, Nodes, Operation version and locks. Seed copy binds the destination listener's certificate and WireGuard address before any copy. Each target gets its own result, and the worker retains the seed hold until outstanding signed mutation receipts settle.
+
+A qualified Clone reads its host candidate, fetches as the production account and checks the application environment before publishing its pending preview. The Gateway delivers the Git credential and environment bytes through the destination Node’s content key. Only the digest enters the signed order, and the Node handles each private payload in memory for that order.
+
+Restore selects the private Route plan with one serving Node and a TLS probe. The worker seals the admin credential to each signed PostgreSQL order for the admitted Docker run. It reads database availability before Route publication, validates the staged Caddyfile as the serving account, and publishes the inode it validated. After the HTTPS probe passes, it clears only the admitted live database names whose OIDs match their journal rows. Set `ORBIT_DATABASE_RECIPIENTS` to enroll the database executor's public key. [PostgreSQL credential enrollment](/reference/gateway-engine#managed-postgresql-removal-in-the-development-spike)
+
+| Step code | Meaning |
+| --- | --- |
+| `engine.receipt_invalid` | A receipt has no result matching its admitted step. |
+| `engine.step_budget_exceeded` | The step ended without a matched receipt within its budget. |
+| `instance.migrate_checkout_binding_invalid` | A checkout migration cannot bind the observed image fingerprint, host inode or archive digest to its next step. |
+| `instance.migrate_guest_boot_timeout` | The guest did not reach systemd readiness before the bootstrap budget expired. |
+| `instance.migrate_restoration_unverified` | The worker could not verify the Route, host Process, or guest cleanup on rollback. |
+| `instance.transfer_workload_preparation_failed` | A Transfer workload preparation step could not establish its admitted account, trust or access evidence. |
+| `instance.seed_evidence_mismatch` | The copy's observed snapshot or device evidence differed from the admitted seed and holder. |
+| `instance.create_evidence_mismatch` | The development copy's observed seed, devices, workspace or live Conn sessions differed from the admitted create. |
+
+The `instance.create` receipt plan covers a new non-web, same-Node development copy from a prepared non-nested default. It checks the copied seed before converging guest files and devices, then starts the verified copy. The worker verifies its branch and commit, merges the private environment and authenticates two independently issued Conn sessions. The stock projection records the workspace baseline and admits the completion Operation.
+
+## Receipt-bound database operations in the development spike
+
+Include `database` in `ORBIT_RUST_FAMILIES` to route managed Valkey index updates and guarded PostgreSQL connection removal to Rust. Table inspection uses PHP. The private Rust listener and worker share the Gateway SQLite store. Each admitted Operation records its Rust owner, its resource fence and its ordered steps before the Gateway publishes the start to NATS.
+
+Add `database_server` to route Valkey default-user closure and Database Server removal through the public Rust listener. The listener authorizes the caller and records Activity. A private worker reads or seals credentials and writes the Operation and native Swamp start together. For a server without a Process, removal deletes the record and settles in the same transaction. The Node retains the data volume.
+
+## Fresh Valkey provisioning in the development spike
+
+Include `database_server` in `ORBIT_RUST_FAMILIES` to route Database Server creation, close and destroy through the Rust Gateway. The worker admits native Swamp execution. PHP serves Database Server lists and details.
+
+The selected handler reserves the Server and Process and holds the Process fence until the signed receipts settle. The worker provisions the dedicated local volume and ACL, starts the configured container, and checks its exact run for health, NOAUTH on a fresh socket and authenticated PONG. The Gateway marks both records active after these receipts. [Configured Docker containers and dedicated volumes](/reference/executor#configured-docker-containers-and-dedicated-volumes)
+
+## Managed PostgreSQL creation in the development spike
+
+The PHP admission route selects the private Rust listener for a request containing only a connection slug and the configured PostgreSQL server slug. The worker holds the server fence, inspects the active Docker run, checks that the owner and database names are free, and creates both on the verified cluster. It seals credentials to the Node executor, applies the database and schema ACLs, and verifies a fresh owner login before activating the connection.
+
+A definitive failure releases the server fence. An uncertain mutation keeps the fence and can resume under the same Operation using the admitted attempt and verified PostgreSQL identities. Recovery keeps the fence if the worker cannot establish that the resources belong to the attempt.
+
+## Managed PostgreSQL removal in the development spike
+
+The `database` entry in `ORBIT_RUST_FAMILIES` selects the private database handler behind the PHP API. A standalone managed PostgreSQL removal holds the server fence and binds the live container, database and owner identities. The database drop journals its connection setting, fences new connections, checks blockers and confirms absence. The role drop follows even after cancellation. A new request can resume role cleanup against the original container run and PostgreSQL identities after a verified database drop.
+
+Removal of a definitively failed create binds the original attempt and carries its signed catalog evidence forward. Before a database committed, Rust verifies its absence and removes only a role with the recorded OID and attempt comment. Once a database committed, the guard checks its recorded OID and the same role identity before removal. The Gateway removes the connection record and publishes the change after the required absence receipts.
+
+Set `ORBIT_DATABASE_RECIPIENTS` to a JSON object mapping Node IDs to their enrolled base64 X25519 public keys. The worker reads the admin credential from the encrypted server record and binds its sealed order input to the signed nonce. See [the executor input contract](/reference/executor#database-actions-bound-to-a-container-run).
+
+## SQL query and database import
+
+The `database` family routes the full SQL query endpoint through Rust. The `database_import` family routes the import endpoint. The Rust listener checks access, validates the request and owns idempotent admission. The private Rust worker reads credentials and commits the protected intent, Operation and native Swamp start together.
+
+The existing database workflows execute on the admitted Node, or on the Swamp Node for external SQL connections. Imports stream plain or gzip dumps on the Database server's Node through the existing MySQL or PostgreSQL client. Operation progress and Activity use the same public channels and payloads throughout settlement.
+
+The private Rust worker can stage execution copies in Swamp over the authenticated vault transport. It reads the current run credential from the Gateway environment file for each copy, so credential renewal takes effect without a restart. The public Rust listener does not receive the credential or the environment file path.
+
+## Project maintenance admission
+
+Add `project` to `ORBIT_RUST_FAMILIES` to send Project maintenance inspect and routine through the Rust Gateway. HTTP and MCP use the same Project binding, Gateway access check, and idempotency key. A retry across either runtime returns the original Operation.
+
+Rust records the Operation and native workflow start together. The Gateway worker dispatches the start and the native workflow still owns execution. The responder records command Activity and publishes the committed Activity and Operation events.
+
+## Task pull request plans
+
+PHP authorizes Task pull requests that target the same repository and binds the Rust worker to the Operation and its group lock. Ready marks an eligible automatic draft ready after reading the admitted head. Merge sends a squash request with the exact admitted head. The worker claims the mutation once, checks the resulting pull request state, and revokes its scoped repository grant before terminal settlement.
+
+A changed head can produce `tasks_pr.head_moved`. A deadline before the mutation claim produces `operation.timed_out`. An accepted mutation that lacks a definitive response still needs authoritative readback.
+
+Dependency merges run the existing dependency policy through a read-only provider. Its scoped read grant is revoked before the worker gets a write grant.
+
+The worker checks the exact base commit again before asking GitHub to squash the admitted head. GitHub enforces the head SHA on the merge request. The worker verifies the result and revokes the write grant before settlement. If GitHub already merged the pull request, the worker settles from its verified receipt without a write grant.
+
+## Conn held-session admission
+
+The `conn` family switch sends held-session requests to Rust. The private credential worker opens a usable session for its caller. The Gateway returns its bearer credential with `Cache-Control: no-store`. If a session is pending, the Gateway returns that Operation. Otherwise Rust records one hold and queues its native start. [Held sessions](/reference/conn#held-sessions)
+
+Rust admits holds on registered host servers while their Gateway admin session is active. Holds on container servers also check the Instance's lifecycle and power state. Rust sends `orbitHeld: true` when issuing the pairing link for a hold or renewal. It recognizes the resulting `orbit-held-session` subject when revoking a previous hold.
+
+## Conn Instance aliases and environment renewal
+
+Enabling the `conn` family sends `conn:instance:create`, `conn:instance:destroy` and `conn:environment:renew` to Rust through the ordinary Gateway and MCP routes. Send the clone name and branch or the destroy consent in the JSON body. Multipart requests are refused. The public listener records Activity and passes the Gateway's remaining admission time to the private worker, which checks the cutoff before committing. A keyed retry keeps its Operation identity when the route switches between PHP and Rust.
+
+Branch lookup uses the Project’s repository read access. A branch conflict includes the holder’s ID and name when the caller can access its Node. All three routes check a stored idempotency key before validating request fields.
+
+Conn destroy commits its removal and queues the Operation before the start worker stops native Schedules. Deploy the matching PHP start worker before enabling the family switch. A Schedule cleanup failure is recorded on the Operation before teardown starts. A predecessor whose Swamp start is in flight keeps its lock until settlement. After the Instance row is deleted, the destroy receipt identifies the serving Node for access checks and keyed replay. Renewal rejects malformed JSON before it admits an Operation.
+
+## Conn environment restart
+
+The development receipt plan for `conn.environment_restart` binds to the admitted Instance lock. It reads the container state, machine-info digest and invocation-bound service membership before publishing the guarded restart. A missing receipt keeps the order identity and lock for recovery. After a confirmed replacement invocation, the engine schedules up to 21 signed label reads and PHP projects the terminal result through the existing Conn contract. [Conn restart](/reference/conn#restart-for-the-machine-name)
+
+## PostgreSQL reader creation in the development spike
+
+The `database_user` entry in `ORBIT_RUST_FAMILIES` selects the public Database User create route. The Rust listener validates MySQL and PostgreSQL requests and calls the private worker to seal the password and commit the Operation. The existing Swamp workflow applies the user permissions and projects the result. Keep the worker available until its admitted Operations drain when switching the route back to PHP.
 
 ## Which kinds run on the engine
 
@@ -79,6 +249,12 @@ No composition has landed yet, so each kind's composed plan still holds main's s
 `instance.fleet` keeps its admission by capability and takes no Project switch. Its composed steps are live, and a Node without their primitives already runs its predating plan ([instance.fleet](#instancefleet)). A Project switch would turn every Project's live fleet wait back to the predating plan by default.
 
 Each flow declares what the engine needs of its kind beside its steps (`EngineDefinition`): whether it is `ReceiptBound`, its `RetiredActions`, and the `FencedSuccess` status of each fenced action it sends. The engine gathers them through `EngineKinds::Definitions`, so a new flow or action edits its own flow and no list in `Engine.php`.
+
+Keyed Route create, update, destroy and target-set requests replay through the PHP Gateway before Rust admission captures a fresh plan. Both open and terminal Operations replay as HTTP 202.
+
+Rust admission can use `route_publication::certificates` and `route_publication::caddy` to capture a Node's current and prospective publication in its writer transaction. The stored Route catalog projects development container sites from the serving bridge address and uses a separate PHP-FPM socket for each secondary production application directory. It carries a Route’s Reverb binding onto its workload, Router and Ingress sites. The renderer checks the Node's publication holds, applies planned role leaf additions and withdrawals to the stored certificate markers in memory, and produces the whole Caddyfile with its version and listener addresses.
+
+Certificate capture reads and hashes the public Orbit root and records the admitted leaf domain, version, and placement. The Gateway signer retains custody of the CA key. The PHP parity fixtures cover role publication, a Cluster Router transition, and a reserved registration Route.
 
 ### route.create
 
@@ -430,6 +606,8 @@ The copy's Node must report these actions: `instance.fetch_branch`, `git.history
 
 An executor without one of the git features, such as the 0.44.0 pin, runs the whole sync on Swamp. The intent must name the group's own running copy on that Node, with its runtime, branch, mirrors and published commits in the flow's shape. Any other intent, a Project that reads with the Gateway's GitHub CLI login, or a Node without one of them runs the whole `operation-task-sync-copy` workflow.
 
+For development with the Rust worker enabled for sync, PHP stages the admitted credential under the target Node's content key. It commits the owner, plan, run ID, receipt-bound steps and Instance fence together before publishing the start event. The Rust worker keeps the fence through the last signed receipt. PHP projects the committed finish and retires the credential. Disabling the setting affects new admissions, so keep the worker available until its open syncs drain. [Gateway settings](/reference/gateway-environment#rust-development-sockets)
+
 | Step | After | What it does |
 | --- | --- | --- |
 | `fetch` | | `instance.fetch_branch` with the default branch into the copy's mirror, with the read token minted at routing. |
@@ -617,7 +795,7 @@ An executor reports `{actions, node_targets, features, version, clock_synchroniz
 
 A failed read of a report on that connection answers no report, as an absent one does. A Gateway step that branches on a feature therefore reads the report with `NodeReadBus::features`. It reads on a connection of its own by a deadline, and tells an unanswered or missing report (null) from one without the feature.
 
-If the Gateway cannot read the bucket (for example during a `nats-server` restart), Operations with Node steps routed through `StartSwampRun` fall back to Swamp and `instance.fleet` checks admit no wait. A zero-step `instance.complete` never reads `KV_NODES`, so with `instance.create` in `ORBIT_ENGINE_KINDS` it still selects the engine and fails through `StartSwampRun` if publishing its start event fails, with no Swamp fallback. An already-admitted `instance.finalize` also bypasses the bucket read and keeps nudging through its sweep until the bus recovers or `operation.timed_out`.
+If the Gateway cannot read the bucket (for example during a `nats-server` restart), Operations with Node steps routed through `StartSwampRun` fall back to Swamp and `instance.fleet` checks admit no wait. A zero-step `instance.complete` never reads `KV_NODES`, so with `instance.create` in `ORBIT_ENGINE_KINDS` it still selects the engine. A failed start publish on the PHP path fails through `StartSwampRun`. The bound Rust path recovers publication from the pending Operation row. An already-admitted `instance.finalize` also bypasses the bucket read and keeps nudging through its sweep until the bus recovers or `operation.timed_out`.
 
 `clock_synchronized` comes from `adjtimex`. Doctor warns `node.clock_unsynchronized` when it is false because clock drift causes the executor to reject signed orders.
 
@@ -645,6 +823,8 @@ A projection does its network work outside the database writer: a Node read, a b
 ### Orders and receipts
 
 Each step is one signed order with `operation` set to `<id>:<step>` and `target` set to the resource being mutated. For `ufw.ensure_rule`, the target is the Node, serializing firewall writes per Node.
+
+A firewall removal stores a boolean `retain` for both the executor order and the Swamp workflow. For an `any` rule with exactly one protocol still needed by Orbit, the saved removal targets the other protocol with `retain: false`. The Operation keeps the original rule ID so completion deletes the operator record.
 
 Engine orders expire 8 seconds after signing, and the executor refuses expiries more than 10 seconds ahead. A `refused` receipt with `expired` or a `failed` receipt with `executor.order_expired` resets the step to pending for resend. Signed removal instead keeps its publication fence and the scheduled retry. A `replayed_nonce` receipt applies the original result when present.
 
@@ -716,6 +896,146 @@ The Gateway creates a Node's `node-<node>` consumer before publishing its first 
 Once its durable consumers exist and its subscriptions were sent, the command sends systemd a ready notice when systemd asked for one. The release container's notify unit uses it, so a start succeeds only once the consumer consumes ([handover](/reference/gateway-recovery#handover-retire-and-preparation)).
 
 Because the PHP client only answers server pings while reading, `EngineBus::client()` pings any connection idle for 10 seconds and replaces it if the ping fails.
+
+### Rust development worker
+
+The shared PHP and Rust deployment keeps the PHP subscription on both machine durables. The standalone Rust consumer uses the same durable names and delivery subjects on its isolated broker.
+
+The private Rust worker recovers stalled Rust-owned firewall and Route engine graphs and host-control plans. It publishes wakeups to the same engine stream after scanning the shared store. PHP continues to enforce Gateway budgets and to recover its engine and native Swamp runs. Changing the enabled families leaves each pending run with its recorded owner.
+
+Add a family to `ORBIT_RUST_FAMILIES` to select the Rust HTTP listener for supported routes. An empty list serves every family in PHP. Existing private adapters, such as `database_user`, keep their PHP admission checks.
+
+For `firewall`, only the public allow, deny and remove POST routes pass through the Unix socket. PHP forwards the request with the original caller's WireGuard address in `X-Orbit-Ingress-Peer`, replacing any client copy. Rust uses the header only on the private listener and performs peer and directed Node access checks, validation, keyed replay and Activity recording.
+
+With direct broadcasting off, PHP’s engine subscriber relays the committed `activity.created` and `activity.updated` notices on `private-orbit`. PHP serves firewall lists and public Operation reads. PHP also adds `X-Orbit-Cli-Version` to eligible firewall write responses using its cached desired fleet state. A capability lookup that times out or disconnects selects the same Swamp plan as a missing capability report.
+
+The Rust firewall, database query and database import handlers save a running Activity when they receive the request headers, before reading the body or admitting an Operation. They finish that row with the sanitized input and request outcome. Database query Activities always store an empty input list to keep SQL out of the audit. The Gateway sweeps running rows after the same age limit it uses for PHP requests and marks them `failed` with `activity.interrupted`.
+
+For a 5xx from those Rust handlers, the `orbit-gateway-rust` service journal records one error with the request ID, route, runtime and status. The record uses typed exception causes and excludes raw messages, SQL and request data.
+
+A failed socket connect returns HTTP 503 `firewall.gateway_unavailable` and records one failed PHP Activity. An ambiguous socket failure returns 503 and leaves Activity ownership with Rust. A connection whose request never reaches the Rust handler may have no Activity. An Operation may already exist if Rust admitted the write before the reply was lost. A client can retry with the same idempotency key and request body across a switchback. Keep the engine worker available until its admitted work settles.
+
+The `route` entry in `ORBIT_RUST_FAMILIES` selects Rust admission and execution for private Route mutations and manual Caddy publication. The handler accepts creation of a new root Route, an in-TLD hostname change of a published root Route, withdrawal of a published secondary Route, and retargeting a published web-root Route between checkouts on the same development Node. For a manual build or a target change, the Node executor must support publishing Caddy from a staged file. Requests outside the selected mutation's scope return HTTP 422. Route reads and target clearing use PHP.
+
+Tool and Cluster writes enter the PHP controllers, which validate the request and admit Operations under the applicable Tool or Cluster hold.
+
+To record changes to the agent role in Rust, include `node_roles` in `ORBIT_RUST_FAMILIES`. PHP checks the directed Node grant, validates the request and resolves keyed replays. The candidate shares the Gateway SQLite writer and the `node:<id>` hold. It records the terminal receipt and snapshots the notices in the transaction that changes the role. Run `orbit:engine-consume` with the Node roles family enabled so the Gateway publishes committed notices through its normal broadcaster.
+
+Set `ORBIT_RUST_ENGINE_SOCKET` to the worker's socket for Operations admitted with `state.engine.owner = rust`. The PHP consumer forwards their events and receipts to that worker and acknowledges each delivery after the worker confirms its transition. The stored owner continues to govern in-flight work after the public family switch changes. The Rust worker reads the Operation kind from its stored row and dispatches to the family’s registered handler. An unregistered Rust-owned kind returns an error so JetStream can retry the delivery. The development worker opens the existing Gateway database and connects to `SPIKE_NATS_URL` using `SPIKE_NATS_SEED_FILE` before binding its socket.
+
+With the `websocket` family enabled, PHP relays app creation, rotation, destruction, and registry sync to the public Rust handlers. Rust verifies the peer and directed Gateway access, and records the request's Activity. For app creation and rotation, the keyless listener sends the validated app name, caller identity, and replay identity to the private worker socket. The worker seals the new credential with Laravel-compatible encryption and commits the app change, registry revision, and Operation in one transaction. PHP's runtime registry snapshot reads the stored credential for Reverb.
+
+An authorized keyed create or rotate retry returns HTTP 202 with the original Operation when the caller, target, and input match, even if the private worker is unavailable. A fresh create or rotate returns HTTP 503 `websocket.gateway_unavailable` if the worker cannot answer.
+
+The Rust private DNS renderer reads Node, role and Route facts through the publication transaction and accepts the current or prospective fleet sites from admission. It renders the dnsmasq records and requester catalog together. The private worker supplies extension hostnames from the Gateway registry before admission opens its writer transaction.
+
+With direct Rust broadcasting enabled, Rust stages `route.created` on Route reservation and `route.updated` on target-set admission. The withdrawal worker snapshots `route.deleted` before deleting the row. The shared outbox publishes these snapshots after the transaction commits.
+
+With `ORBIT_RUST_HOST_CONTROL=true`, PHP can bind the Rust worker for signed start, stop and restart of ordinary Node-owned app-dev systemd Processes, and for the first enable of an active, disabled app-dev host timer with a future one-shot UTC calendar. PHP checks the worker's supported plan and SQLite identity. Admission commits the owner, steps and resource lock together before publishing the start.
+
+Rust dispatches signed steps and records matched receipts. PHP applies the existing completion projection after Rust commits the finish. After the step budget, a deadline can recover a matching terminal executor journal record through the same receipt handler.
+
+With `ORBIT_RUST_DIRECT_BROADCAST=true`, PHP stages Instance records when it settles work owned by Rust. Registration and restore stage `instance.updated`, and removal stages `instance.deleted`. The Instance record and the terminal Operation notices commit with the change in projection order. The Rust worker publishes the committed snapshots on their Reverb channels. Applying the same terminal result again creates no second snapshot.
+
+In the disposable first-pin fixture, PHP admits `node.worker_known_hosts` with a Rust owner, a frozen public pin snapshot and a worker-file hold. The Rust worker stages the bytes and sends a signed file write followed by a signed metadata read. PHP projects readiness after the worker records both receipts and verifies the digest, account IDs and mode. Cancellation or timeout stops new steps. A step that may already have reached the executor keeps the hold until it settles. [Fixture settings](/reference/gateway-environment#node-worker-first-pin-fixture)
+
+### Dedicated Ingress relocation
+
+With `node.role_relocate` in `ORBIT_RUST_RECEIPT_PLANS`, the Gateway can bind the Rust worker for a dedicated Ingress moving between managed Linux Nodes in one Cluster. PHP takes the Cluster and private DNS publication holds before moving the assignment and capturing intent. The worker describes the graph from that capture. PHP checks each serving Node's reported actions and features before storing the worker owner and graph.
+
+The worker probes the captured backends, prepares the target and checks its Router hops and public TLS before publishing private DNS. On the target, the worker waits for the Caddy start job to finish, then checks that the unit is enabled and active.
+
+The worker checks both published files and the DNS socket on each publisher. The 31-second grace starts at the last publisher's verification. Source Caddy withdrawal and firewall cleanup run after that deadline. The Gateway keeps the publication holds through cancellation or timeout until every possible published order has settled. The journal check uses the Node that owned that order. PHP applies the stock terminal projection after the worker saves its outcome.
+
+| Code | Meaning |
+| --- | --- |
+| `engine.receipt_invalid` | A step's reply does not carry the required outcome. |
+| `node.relocation_verification_failed` | The bound relocation manifest or a read-back could not be verified. |
+
+
+With `node.update` in `ORBIT_RUST_RECEIPT_PLANS`, PHP can bind the Rust worker for a standalone explicit apps-root patch on an active managed Linux app-dev Node. PHP qualifies the executor, account and root-owned parent directories. The worker rechecks that evidence, sends a signed directory write and checks the final UID, GID and mode. PHP applies the settings patch and releases the Node hold after settlement.
+
+A Rust receipt plan can choose later steps from the results of earlier ones. PHP binds the worker and resource lock at admission. Rust records each selected step before sending it, and uses the same step identity for any resend. Cancellation or timeout stops new orders while the worker settles any order it may have published. PHP applies the existing result projection before acknowledging the delivery.
+
+The manual development host checkout deploy plan can bind a Rust owner with no database target lock. The Node's worktree flock governs each mutation. The Gateway still records the bound plan and waits for each published order to settle.
+
+#### Task publication receipt plan
+
+The optional task copy publication uses the native read provider for the stock copy and dotenv checks. The provider reports the exact start, head, tree and checked object-set digest after scratch cleanup. The Gateway keeps the task-group fence and provider deadline when binding the signed plan. The Node stages a bundle in private scratch and imports the verified candidate. The worker verifies the scope through the branch lease and base observation, then removes the scratch. The Gateway re-reads the open draft and retires the scoped push grant before terminal settlement.
+
+#### Process lifecycle receipt plans
+
+Select one or more of `process.create`, `process.update` and `process.destroy` through `ORBIT_RUST_RECEIPT_PLANS`. PHP admits eligible Node-owned development systemd Processes under their existing Process lock and records the worker's plan before publishing the start. The worker checks the signed executor receipts and queues the next step from that evidence. PHP applies the existing completion projection once the worker records its outcome.
+
+A stopped create publishes the unit only at a vacant name. Create and update refresh the manager after a changed publication, apply the desired state, and issue an explicit reload for pending activation. Update stats the host root before publication and pins the running unit's invocation before apply. A guarded try-restart acts on that pinned invocation while it remains current.
+
+Destroy stops the unit, removes its file and private directory, and verifies both the unit path and boot link are absent. It reads the full unloaded state twice and clears a failed cache entry only when the first snapshot shows an inert failed unit.
+
+The development fixture also supports `process.install_instance_definitions` in `ORBIT_RUST_RECEIPT_PLANS` with the `operation-instance-register-rust-member` workflow available in its Swamp repository. PHP selects it for a retained host checkout with one new running systemd definition and no other work. The native run requests the captured member by its run and Process IDs. Signed reads verify the Node account and root path, then the worker installs the unit and checks that it is active and disabled. PHP retains the registration run ID and uses the indexed native result to settle the member and Instance.
+
+With `process.upgrade` selected, eligible Node-owned development systemd Processes use signed steps for a checked release upgrade. PHP resolves the GitHub asset and qualifies the release store and its non-root owner before binding the plan. Rust checks the admitted store again, downloads and verifies the archive on the Node, and publishes the checked release to a vacant name.
+
+The worker verifies the current link and reads the service twice at least ten seconds apart after restart. A failed activation triggers the same checks after restoration. Pruning requires another complete store read and a canonical current target. PHP records the installed version only after verified activation.
+
+#### Development container Schedules
+
+With `schedule.container` in `ORBIT_RUST_RECEIPT_PLANS`, the worker accepts development container Schedule plans on a Node with the required Incus and host actions. The Gateway fences the Schedule UUID and binds the written unit paths to its recorded Incus project and instance. The worker first reads the guest's power state and then applies file or timer changes. Manual Run settles once the local one-shot timer is armed. The worker dispatches each bound container Schedule plan through the receipt graph using its stored kind, Schedule fence, and container admission marker.
+
+Managed sleep and wake use the Instance fence for a single receipt graph. Sleep quiesces the local timers before the signed power order. If sleep fails after quiescing a timer, the worker verifies the guest is running before restoring its enabled timer. Wake re-arms only enabled recurring timers after the matching power receipt. When a cold boot, development deploy that starts the guest, or deferred server switch takes the native lifecycle path, its verified result continues under the same Instance fence. The receipt plan checks that the guest is running and re-arms the enabled timers before settling the Operation.
+
+#### Schedule definition installation
+
+With `schedule.install_instance_definitions` in `ORBIT_RUST_RECEIPT_PLANS`, the internal Schedule installation wrapper can bind the Rust worker for a retained AppProd checkout. PHP captures disabled timer members in UUID order and qualifies the worker and executor. The parent holds the Instance and its captured Schedule UUIDs. The worker installs the public unit files, checks manager reload and stopped timer receipts, and verifies the unit digests, ownership, modes and timer state. PHP then settles the parent and projects the same result to its members. The Gateway refuses admission if a unit file or obsolete path holds an unowned revision.
+
+#### Instance admission
+
+With the Instance Rust socket configured, host registration can bind a Rust worker for a request that only needs to protect a shared `.env`. The Node must advertise metadata-only `file.ensure`. The PHP consumer projects the checked result before acknowledging the delivery.
+
+With `instance` enabled, the public Instance routes keep their normal admission checks. Eligible requests bind the Rust worker in the same commit as the Operation. Routed signed Sleep and Wake also check the executor's advertised power action. Host-checkout unregister uses the Rust worker when only the three hibernation files need removal. Empty Project setup runs locally on the worker.
+
+The Finalize candidate uses the private receipt worker for a default branch rename of a Conn reservation. The worker checks the result of the guarded rename before changing guest names. It probes for the new label after SIGHUP and can restart the service when the reload does not produce it. PHP applies the existing reservation settlement and completion handover.
+
+With `instance.php_index` selected in `ORBIT_RUST_RECEIPT_PLANS`, the worker checks the retained seed before the Gateway binds the refresh. It records progress through the fingerprint reads, signed build and snapshot steps. PHP applies the seed result through the existing index refresh settlement.
+
+To retry completion for a prepared clone without a Route, the worker must advertise the R5 plan and open the Gateway's SQLite file. PHP commits the pending start and Instance lock together. Rust commits the checked zero-step outcome, then PHP projects it under the Operation lock and acknowledges delivery after settlement or a scheduled projection retry.
+
+With `instance.complete` in `ORBIT_RUST_RECEIPT_PLANS`, the worker can take an eligible Create handover with one captured Process, a prepared private runtime store and the current guest account. PHP qualifies the checkout and store before binding the signed steps. The worker applies guarded workspace metadata, publishes the unit and reloads the guest manager. PHP settles the verified unit result under the Instance hold.
+
+The `instance` entry in `ORBIT_RUST_FAMILIES` allows plan selection for container Destroy. The background Fleet child of a clone also requires `instance.fleet` in `ORBIT_RUST_RECEIPT_PLANS` and removed from `ORBIT_RUST_EXCLUDED_OPERATIONS`. Destroy covers the admitted container removal graph without an inner volume, protected CI placement, or PHP-FPM pool changes. PHP retains the existing Route withdrawal and removal projections. Fleet matches each polling receipt to the nonce of the reserved attempt using `Nats-Msg-Id`, so a receipt from an earlier poll cannot settle a later poll.
+
+With `instance.sync_environment` in `ORBIT_RUST_RECEIPT_PLANS`, PHP can bind the Rust worker for a development host checkout with a pre-existing environment group and a single `.env` write. The operation must have no testing database or runtime refresh work. The executor fetches the admitted content in memory for the account-scoped write. PHP projects the checked write receipt using the existing environment result contract.
+
+The subscriber forwards the delivering Node, the receipt line and the JetStream message ID separately. For signed power, the worker verifies that the message ID matches the issued attempt. The subscriber projects committed Instance results before acknowledging the delivery. If a signed Wake finds the container stopped, the original Operation keeps its hold and continues on its native boot workflow.
+
+Project admission checks the worker's plan list and the device and inode of its SQLite store before selecting Rust. Detect, Observe and PR merge persist terminal provider evidence before publishing an engine start. A fulfilled Routine can bind to the worker at admission. Removing `project` from `ORBIT_RUST_FAMILIES` restores PHP admission. Keep the engine socket and Rust worker available until the recorded Rust owners settle. [Project worker settings](/reference/gateway-environment#rust-development-sockets)
+
+For Project PR merges, PHP forwards the admission deadline on the private socket. Rust stops waiting for GitHub evidence at that deadline and checks it again before committing the Operation and native start.
+
+The Project Detect and Routine settlement handlers record `operation.timed_out` and release the Operation lock when the bound attempt reaches its deadline. A cancellation recorded before the deadline takes precedence.
+
+When Rust removes a Database Server, it keeps the resource fence until the Rust worker settles it, including after a deadline if the Docker order may already have reached the executor.
+
+With `database` enabled, deleting a registered database connection without a Database Server still uses PHP. PHP checks the removal guards, deletes the connection record and returns it with HTTP 200.
+
+The consumer also relays notices for the private Task cancel writer. It takes the group's execution lock before claiming the committed batch. Each batch holds the creation and completion snapshots and schedules one Task board update. [Gateway settings](/reference/gateway-environment#task-cancel-writer)
+
+The `instance.deploy` receipt plan covers the manual, unpinned host fast-forward with one required non-Vite Project step. Admission writes the Rust owner with no database target hold. The Node takes the checkout flock independently for each guarded cleanup mutation and checkout. Rust verifies the checkout again after the [private script step](/reference/swamp-command-steps#kinds-on-the-gateway-engine) before the Gateway projects seed and history. Stage `instance-deploy-project-script` in the Swamp repository before enabling this receipt plan.
+
+The `instance.rollback` receipt plan selects a retained AppProd guest on an already converted Node. PHP binds the Instance hold, running deployment history and Node-scoped material. Rust owns candidate verification, guarded Caddy and selector publication, worker handover, reversal before verification, and the final independently observed selection. Enable it only on a Node that advertises every required primitive. Supported requests omit database listeners, a separate testing environment and scheduled timers.
+
+#### Node operations using the Swamp SSH identity
+
+PHP binds the target, host pin, deadline and Rust owner before publishing an engine start. The worker runs on the Swamp identity holder and opens a fresh pinned SSH session for each admitted read. PHP projects the committed finish and can recover a finish while the worker is offline. [Gateway settings](/reference/gateway-environment#rust-development-sockets)
+
+For Node 17 base inventory, the worker sends the bound verifier on private stdin to the fixed collector, validates the services receipt and drops the private input. PHP adds Doctor evidence from independently ingested facts. [Rollout base inventory](/reference/rollout-base-inventory)
+
+SSH access convergence holds the managed account's key file across PHP and Rust writers. The Rust worker sends one signed append and checks the resulting access in a separate login. The Gateway records readiness and updates the footprint only after that login succeeds. A cancelled or expired operation with an outstanding append keeps its hold until the executor settles the append.
+
+| Code | Meaning |
+| --- | --- |
+| `node.ssh_access_write_failed` | The key append failed or the executor result did not confirm it. |
+| `node.ssh_access_login_failed` | The fresh pinned login with the Swamp identity failed. |
+| `operation.cancelled` | The operator cancelled the operation before it could project a result. |
 
 ### Where the consumer runs
 

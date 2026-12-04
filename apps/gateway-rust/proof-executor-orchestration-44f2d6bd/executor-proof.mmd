@@ -1,0 +1,38 @@
+sequenceDiagram
+  %% R2 scope. Stock PHP reference 3c2770a9d8422540e6dfd48c8af2491ee4e4cd96.
+  %% status: approved
+  %% command: executor diagnostic / executor_round_trip
+  %% kind: executor.proof
+  autonumber
+  %% lane CL icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane WS icon=server pill=observer tone=purple
+  %% lane OB icon=server pill=target tone=amber
+  %% lane EX icon=server pill=executes tone=green
+  participant CL as Caller<br/>runner or API
+  participant GW as Gateway<br/>owner and waiter
+  participant WS as Reverb<br/>Node presence
+  participant OB as Observer<br/>orbit-agent
+  participant EX as Executor<br/>orbit-executor
+  CL->>GW: Request a Node no-op
+  %%> Compare the managed fixture helper round_trip with count=1 on both legs. The public diagnostic is a separate stock caller: POST an empty body and query from an active WireGuard Node peer with target access and Gateway authority.
+  Note over GW: Admit executor.proof<br/>Node target · action · v1
+  %%> Apply NodeWorkAdmission and record running via OperationStore. The fixture allocates one UUID and no target lock. The selected owner closes this row. There are zero child Operations and zero operation-owned Swamp runs.
+  GW->>WS: Publish one signed order<br/>executor-order
+  %%> Sign proof.noop with the numeric Operation ID and owner Node as both node and target, one fresh nonce and 5 s expiry. Use the existing Ed25519 signer and Reverb event with the existing short-lived credential redaction. Select a stable single serving Reverb on both legs.
+  WS->>OB: Deliver to Node presence
+  %%> The observer relays the same bytes from its own Node channel. A WebSocket move can add publisher attempts in stock and stays outside the single-Reverb comparison.
+  OB->>EX: Relay through local socket
+  %%> The executor checks the local caller, pinned signature, expiry, Node, target and action. The no-op uses the journal and target lock. Stock may return the first result on a fresh order for the same Operation, and can reject a reused nonce.
+  EX-->>OB: Return accepted and done
+  %%> Require one accepted and one matching terminal wire line, and one journalled execution. The no-op changes no Node resource.
+  OB->>GW: Return both reply events
+  %%> The subscriber authenticates the Node member and checks the envelope. ExecutorResults matches the binding and retains the first receipt before queuing the two lines in arrival order. Reject foreign or mismatched results. The reply transport authenticates the sender and correlates payload fields.
+  opt Send fails
+    Note over GW: Abort the open proof
+    %%> Failure to sign or publish aborts any still-open row and preserves a terminal cancellation.
+  end
+  Note over GW: Wait and close once<br/>bound from wait entry
+  %%> Stock waits on Valkey using ORBIT_EXECUTOR_WAIT_MS, default 500 ms. Success needs accepted and matching done. A refusal, timeout or mismatch closes failed. A caught sign, send or wait exception aborts; terminal cancellation wins. An empty wait can coexist with a later receipt; it does not reopen the row. The list expires after 60 s.
+  GW-->>CL: Return verdict and timing
+  %%> Compare the stock helper and one candidate entry through the real signer, Reverb, observer, socket, journal, listener and waiter. Keep the two Operation IDs and redacted per-call counts. The public caller returns HTTP 200 with the Operation summary. The fixture's outer native Swamp run owns the comparison verdict and its fixture cleanup.

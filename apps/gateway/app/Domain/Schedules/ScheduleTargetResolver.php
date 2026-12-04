@@ -55,7 +55,8 @@ final readonly class ScheduleTargetResolver
                 ScheduleTargetType::Node => $this->node(Node::query()->findOrFail($id), lookup: false),
                 ScheduleTargetType::Instance => $this->instance(Instance::query()->with('node')->findOrFail($id), lookup: false),
             };
-            if ($target->container !== null && ! isset($target->container['release']) && ! $allowContainer) {
+            if ($target->container !== null && ! isset($target->container['release']) && ! $allowContainer
+                && ! (RustContainerSchedule::selected() && ($target->instance?->placedOnAppDev() ?? false))) {
                 throw new ResourceOperationException('schedule.target_unsupported',
                     'Creating container Schedules is not available yet; migrated Schedules support list, show and logs.', 409);
             }
@@ -214,12 +215,12 @@ final readonly class ScheduleTargetResolver
 
         $runtime = $instance->runtime()->first();
         if ($runtime !== null && ! InstanceMigration::pending($instance)) {
-            $user = $applicationUser ? 'orbit' : $instance->node->user;
-            if (! in_array($user, ['orbit', 'agent'], true)) {
+            $user = $applicationUser && $instance->placedOnAppDev() ? 'www-data' : ($applicationUser ? 'orbit' : $instance->node->user);
+            if (! in_array($user, ['orbit', 'agent', 'www-data'], true)) {
                 $this->unavailable();
             }
 
-            return new ScheduleTarget(node: $instance->node, user: $user, group: $user, home: '/home/'.$user,
+            return new ScheduleTarget(node: $instance->node, user: $user, group: $user, home: $user === 'www-data' ? '/var/www' : '/home/'.$user,
                 workingDirectory: $instance->source_is_laravel === true ? InstanceContainer::application($instance) : InstanceHostIntent::Workspace,
                 shell: '/bin/bash', loginShell: true, instance: $instance,
                 container: ['project' => $runtime->incus_project, 'name' => $runtime->container_name]);

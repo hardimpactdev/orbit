@@ -73,6 +73,8 @@ To prevent ClickHouse's default system log tables and background merges from exh
 
 ## Publish a tracking host
 
+Analytics enable holds every Node whose tracking Caddyfile it publishes or retires until the operation settles. If a Route publication already holds one of those Nodes, Orbit returns `route.publication_held` and the request can be retried after that publication ends.
+
 A tracking host is a Route of kind `analytics_tracking` belonging to one Instance. Enable it with `orbit instance:analytics:enable <instance>`, which publishes `analytics.<instance domain>` (or up to 10 explicit `--host` values, rejecting IPs and `.orbit` domains), configures the Plausible site, timezone (default `Europe/Amsterdam`), and up to 100 goals (`Goal.CustomEvent`, `Goal.Pageview`, `Goal.Revenue`, with up to 3 `custom_props`), and returns an Operation (202).
 
 Tracking Routes mirror the Instance's authoritative Route (Node-scoped, private Cluster Router, or public Cluster Ingress) and move automatically with Cluster transitions. They proxy only two paths over WireGuard to Plausible and return `404` on everything else so the dashboard stays private:
@@ -83,6 +85,8 @@ Tracking Routes mirror the Instance's authoritative Route (Node-scoped, private 
 | `/api/event` | Plausible event ingestion |
 
 Direct `route:create`, `route:update`, `route:target:set`, `route:target:unset`, `route:converge`, and `route:destroy` refuse `analytics_tracking` Routes (`route.kind_unsupported`, `route.analytics_native_required`, `route.tracking_managed`). Use `orbit instance:analytics:show <instance>` to inspect the CNAME record and script tag, and `orbit instance:analytics:disable <instance> [--yes]` to detach the site and remove tracking Routes while preserving Plausible event history. Disable analytics before destroying an Instance (`analytics.tracking_hosts_exist`).
+
+Disabling an Instance that has a recorded site and no tracking Routes removes the binding in the Gateway and returns an already succeeded Operation. Its result includes the previous site domain and timezone, when recorded.
 
 ### Tracking Operation errors
 

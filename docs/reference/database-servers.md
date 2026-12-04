@@ -20,7 +20,7 @@ A server's `driver` selects the engine: `mysql` runs MySQL, `pgsql` runs Postgre
 
 ## Create a server
 
-`database:server:create` creates the server record and its Docker Process in one command, returning HTTP 202 with an [Operation](/reference/operations). It refuses a server with an unfinished removal (`database.server_removing`) and a Node without a stored SSH host key (`swamp.ssh_target_unavailable`).
+`database:server:create` creates the server record and its Docker Process in one command, returning HTTP 202 with an [Operation](/reference/operations). It refuses a server with an unfinished removal (`database.server_removing`). The stock workflow also requires the Node’s stored SSH host key (`swamp.ssh_target_unavailable`).
 
 ```bash
 orbit database:server:create beast-mysql --node=beast
@@ -34,7 +34,9 @@ orbit database:server:create beast-valkey --node=beast --driver=redis
 | `--tag=TAG` | `8.4` (`mysql`), `18` (`pgsql`), `8.1` (`redis`) | Image tag: `mysql:<tag>`, `postgres:<tag>`, or `valkey/valkey:<tag>`. |
 | `--port=PORT` | `3306` (`mysql`), `5432` (`pgsql`), `6379` (`redis`) | Port published on the Node's WireGuard address and its LAN address when present. |
 
-Every server creation follows the [create flow](https://github.com/hardimpactdev/orbit/blob/main/docs/cli/database/server-create.mmd). Orbit pulls the image, writes the ACL file (Valkey only), starts the container, and waits up to 60 seconds for Docker's TCP health check. It then verifies the admin login over TCP and recreates MySQL or PostgreSQL containers without the first-start password variable. Passwords travel only on standard input and never enter command arguments, workflow inputs, or files on disk.
+In a JSON request to `POST /api/v1/database-servers`, omitting `port` or sending an empty string uses the driver's default port.
+
+Every server creation follows the [create flow](https://github.com/hardimpactdev/orbit/blob/main/docs/cli/database/server-create.mmd). Orbit pulls the image, writes the ACL file (Valkey only), starts the container, and waits up to 60 seconds for Docker's TCP health check. It then verifies the admin login over TCP and recreates MySQL or PostgreSQL containers without the first-start password variable. The stock workflow passes passwords over standard input. The [fresh Valkey development spike](/reference/gateway-engine#fresh-valkey-provisioning-in-the-development-spike) sends its admin credential in sealed executor orders. Plaintext passwords stay out of command arguments, workflow inputs and files on disk.
 
 ### A MySQL server
 
@@ -117,6 +119,10 @@ orbit database:create dlf-leden --server=beast-mysql --instance=60
 Orbit derives the database name from the slug by replacing hyphens with underscores. When needed, it shortens the name with an 8-character hash suffix to fit MySQL grant limits (64 characters for databases, 32 for users) or PostgreSQL's 63-character identifier limit (50 characters for primary names with test pools). Orbit generates the owner password automatically.
 
 Each Instance shares one owner user per server (`<project>_<instance>`), scoped strictly to databases that Instance owns and their test databases. Databases created without `--instance` get their own user named after the database. Orbit refuses existing databases or users owned by someone else with `database.name_conflict` (409), and on MySQL also refuses any name starting with another database's test prefix.
+
+The optional Rust creation path covers a standalone PostgreSQL connection on the selected server and uses the server’s inherited locale. Creation verifies the fresh owner login and serializes conflicting changes on that server. A definitive failure releases the server fence. A failed Rust create that identifies a foreign name prevents removal of that connection and leaves other connections on the server usable.
+
+An ambiguous write resumes under the same admitted creation attempt and keeps the fence until the executor confirms the exact effect. Attempts without a recorded creation identity and those that remain ambiguous after recovery retain the fence for inspection. [Managed PostgreSQL creation](/reference/gateway-engine#managed-postgresql-creation-in-the-development-spike)
 
 Passing `--instance` on MySQL or PostgreSQL also creates `<name>_test` and a parallel test pool `<name>_test_test_1..N` (`--test-processes=N`, default 8, range 1–32), attaches the connection under `DB`, and records the Instance as owner. The pool count is fixed at creation; see [Test databases](/reference/database-connections#test-databases). To have the database ready before Instance setup runs, pass `--database-server` to [`instance:create`](/domains/applications#database-on-a-server) instead.
 
@@ -212,6 +218,8 @@ Admin batches run via `docker exec -i` inside the server container, reading the 
 
 [`database:import`](/cli/database/import) loads a plain or gzipped SQL dump into an empty database on a MySQL or PostgreSQL server as the database's owner, without using the admin password.
 
+The Rust Gateway admits the same MySQL and PostgreSQL plain or gzip imports. It streams the dump through the existing Swamp workflow on the server Node. [SQL query and database import](/reference/gateway-engine#sql-query-and-database-import)
+
 ## Remove a database
 
 `database:destroy` drops the primary database, test database, recorded test pool, and any user created for the connection that no other connection on the server shares. Unrecorded names, admin logins, and system roles are never dropped. Orbit deletes the Gateway record only after every planned object is gone; if a failure interrupts removal, repeat the command to finish.
@@ -223,6 +231,8 @@ Before dropping anything, Orbit checks the complete removal set:
 - **Valkey:** deletes the connection's ACL user with `ACL DELUSER` and runs `ACL SAVE`, leaving keys intact. A connection with no username (logging in as `default`) deletes only the Gateway record.
 
 Any blocker fails the Operation with `database.in_use` (409) without dropping anything; Orbit never force-disconnects clients. Stop clients or remove blocking dependencies and retry. [`instance:destroy`](/reference/instance-removal#replication-slots) also checks PostgreSQL replication slots before admission and refuses with `instance.database_replication_slot`.
+
+The Rust-routed removal of a standalone PostgreSQL database uses a non-forced drop with the database and owner OIDs recorded by the executor. A PostgreSQL session that opens before the drop can still block removal. The connection policy stays as recorded on the server.
 
 ## Remove a server
 

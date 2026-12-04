@@ -65,6 +65,9 @@ final readonly class TaskSyncProjection implements DirectOperationProjection, Di
     public function applyEngine(Operation $operation, EngineRun $run): Operation
     {
         app(DirectOperation::class)->assertRun($operation, $run->runId());
+        if ($run->finishedMs === null || $run->steps === []) {
+            throw new ResourceOperationException('operation.invalid_result', 'The sync engine run has no completed step graph.', 422);
+        }
         $step = $run->failed();
         if ($step === null && $run->succeeded()) {
             $evidence = json_decode((string) $run->output('sync'), true);

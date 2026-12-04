@@ -1,0 +1,56 @@
+sequenceDiagram
+  %% Target design: Conn Server rollout and dry run
+  %% status: draft
+  %% command: POST /api/v1/fleet/conn-server/rollout
+  %% kind: fleet.conn_server_rollout
+  autonumber
+  %% lane TR icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=executes tone=purple
+  %% lane N icon=server pill=target tone=amber
+  participant TR as Caller<br/>operator · API
+  participant GW as Gateway<br/>ordinary PHP entry
+  participant EN as Gateway engine<br/>Rust worker
+  participant N as Target Node<br/>signed executor
+  TR->>GW: Plan Conn Server rollout<br/>scope · explicit dry_run
+  Note over GW: Validate intended release<br/>Tool enrollment · receipts · lock
+  %%> Requirements:
+  %%> - the active WireGuard caller has access to the Gateway
+  GW-->>TR: 202 Accepted<br/>bound Operation ID
+  %%> Result:
+  %%> - Return the admitted Operation ID with stable target and release identities.
+  GW->>EN: Start Linux dry run<br/>frozen target · asset · service
+  %%> When:
+  %%> - Explicit nodes scope, a configured Linux x64 service, and an enrolled signed executor.
+  loop one admitted target at a time
+    EN->>N: Check enrolled deployment<br/>current link · signed unit read
+    %%> Checks:
+    %%> - Read the current link and narrow ExecStart contract from the admitted Node, without service environment.
+    EN->>N: Check staged tarball<br/>digest and exact Linux member
+    %%> Checks:
+    %%> - Compare the pinned digest and exact Linux member before any candidate is accepted.
+    EN->>N: Read direct service health<br/>before version · no redirect
+    %%> Checks:
+    %%> - Require HTTP 200, Conn Server identity and a nonblank observed version.
+    EN->>N: Remove staging paths<br/>verify removal
+    %%> How:
+    %%> - Remove only the attempt-owned archive and directory before committing a checked row.
+    Note over EN: Commit target outcome<br/>advance only after classification
+    %%> How:
+    %%> - Persist the ordinal, Node ID and authenticated receipt outcome before reaching the next Node.
+  end
+  alt dry run proved the target
+    EN-->>GW: Project checked row<br/>observed version from health
+    %%> Result:
+    %%> - Update only the admitted Tool and Node pair when version, mode and checked observation qualify.
+  else failure, cancel or timeout
+    EN-->>GW: Block later targets<br/>failed · not_reached
+    %%> Result:
+    %%> - Report not_reached after a recorded halt. Retain the fence while settling unknown effects.
+  end
+  Note over GW: Keep other stock scopes<br/>apply · canary · withdraw
+  %%> What it does:
+  %%> - retains notices, rollback and Mac launch/TCC on their original owner
+  loop until terminal
+    TR->>GW: Read the Operation<br/>operation:show
+  end

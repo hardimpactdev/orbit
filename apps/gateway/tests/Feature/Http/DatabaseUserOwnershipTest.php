@@ -5,6 +5,7 @@ declare(strict_types=1);
 use App\Actions\DatabaseConnections\DropServerDatabaseAction;
 use App\Domain\DatabaseServers\DatabaseStatements;
 use App\Domain\Nodes\RoleName;
+use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Swamp\SwampDispatch;
 use App\Models\DatabaseConnection;
 use App\Models\DatabaseExecutionIntent;
@@ -14,6 +15,7 @@ use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Process;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Illuminate\Support\Facades\Http;
 
 uses(LazilyRefreshDatabase::class);
 
@@ -126,6 +128,16 @@ it('creates a new user behind the server guard, without the password in the Oper
         ->and($intent->payload['commands']['database-apply']['redactions'])->toBe(['caller-secret-sentinel']);
 })->with(['mysql', 'pgsql']);
 
+it('keeps database user reads on PHP when Rust owns admission', function (): void {
+    config(['orbit.rust_families' => 'database_user', 'orbit.rust_socket' => '/test/database.sock']);
+    Http::fake();
+
+    $this->getJson('/api/v1/database-connections/shop-pgsql/users')
+        ->assertOk()->assertJsonPath('data.0.username', 'shop_move');
+
+    Http::assertNothingSent();
+});
+
 it('updates a user this connection recorded', function (string $driver) use ($create): void {
     $response = $create($driver, 'shop_move')->assertAccepted();
     $operation = Operation::query()->findOrFail($response->json('data.id'));
@@ -200,3 +212,19 @@ it('never drops the admin login that an old record names', function (string $dri
 
     expect($prepared[0]->input['users'])->toBe(['blog_owner', 'blog_move']);
 })->with([['mysql', 'root'], ['pgsql', 'postgres']]);
+
+it('keeps the Rust removal hold on the PHP path and protects the connection identity', function (): void {
+    $connection = DatabaseConnection::query()->where('slug', 'shop-pgsql')->sole();
+    $route = '/api/v1/database-connections/'.$connection->slug;
+    $operation = $this->deleteJson($route)->assertAccepted()->json('data.id');
+    Operation::query()->findOrFail($operation)->forceFill([
+        'lock_key' => 'database_server:'.$connection->database_server_id,
+        'state' => ['engine' => ['owner' => 'rust']],
+    ])->save();
+
+    $this->deleteJson($route)->assertStatus(409)->assertJsonPath('error.code', 'operation.target_busy');
+
+    expect(fn () => $connection->update(['database' => 'replacement']))
+        ->toThrow(ResourceOperationException::class, 'Another Operation owns this target.');
+    expect($connection->fresh()->database)->toBe('shop');
+});

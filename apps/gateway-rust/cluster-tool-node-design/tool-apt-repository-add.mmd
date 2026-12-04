@@ -1,0 +1,60 @@
+sequenceDiagram
+  %% PHP reference: 3c2770a9d8422540e6dfd48c8af2491ee4e4cd96. Transport contract: #4490 / ADR 0275.
+  %% status: approved
+  %% command: tool:apt-repository-add
+  %% kind: tool.apt_repository_add
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as Target Node<br/>executor
+  CLI->>GW: tool:apt-repository-add<br/>NODE · NAME · DEFINITION
+  %%> Input:
+  %%> - POST /api/v1/apt-repositories takes the Node, name and definition or recorded catalog definition. The generated MCP tool and CLI use the active-peer ToolOwning boundary.
+  Note over GW: Validate name and scope
+  %%> Requirements:
+  %%> - Require Tool-managed Linux and valid immutable name, catalog policy, URI/suite distinctness and definition grammar. Freeze the held preference from owned, non-withdrawn members; this fresh slice has none.
+  Note over GW: Qualify before effects
+  %%> Requirements:
+  %%> - Only the named managed paths, approved APT profile and pinned read/write capabilities. Require file metadata and absence of an independent Linux Homebrew prefix with four bounded signed preflight reads. Those reads can overlap. Recheck the plan under the common APT fence.
+  %%> - The three paths must be absent. Verify the candidate key and exact primary fingerprint privately before choosing the writer.
+  GW->>EN: Bind the repository hold
+  %%> How:
+  %%> - Claim the exact repository and APT Tool scope under the bound owner; block all overlapping Tool and Node-converge writers. Save the previous receipt state.
+  GW-->>CLI: 202 Accepted<br/>Operation data
+  %%> Result:
+  %%> - Keep the repository adding/removing until the owner projects the verified result. A keyed replay sends zero new reads and writes.
+  Note over EN: Use verified key material
+  %%> How:
+  %%> - Gateway plans deb822 source and held preferences. Proposed bounded artifact verifier fetches the admitted HTTPS candidate, verifies exactly the pinned primary fingerprint and normalizes its public keyring bytes. No staging file on the target.
+  EN->>N: Publish three files<br/>ORDERS · file.ensure
+  %%> On the Node:
+  %%> - Require absence-guarded creation for each managed leaf. Write held preferences first, then the verified keyring with root owner and mode 0644, then the source with the admitted Signed-By path. Count one order for each path.
+  N-->>EN: Deliver three receipts
+  %%> Result:
+  %%> - Require all recorded steps to settle. A partial failure keeps the record and any verified partial work for recovery.
+  EN->>N: Verify all three paths<br/>ORDERS · three file reads
+  %%> Why:
+  %%> - Read paths independently after the writes. Require exact digest, plain-file type, owner and mode.
+  N-->>EN: Deliver check results
+  %%> Result:
+  %%> - The ordinary path uses four preflight reads, three writes and three end-check reads. The scoped refresh adds one order.
+  EN->>N: Refresh the one source<br/>ORDERS · scoped APT update
+  %%> On the Node:
+  %%> - Proposed one-index refresh with only the exact source, cleanup disabled and error-on-any. The authenticated result must prove a usable index.
+  N-->>EN: Deliver refresh outcome
+  %%> Result:
+  %%> - Bind the refreshed source and its exit to the same hold. A failed refresh keeps a failed repository and may leave the managed files.
+  Note over EN: Project and release
+  %%> Result:
+  %%> - Mark ready only when the exact publication and index are proved. Preserve the safe code and prior owner on proven no dispatch. Keep the saved owner and hold through ambiguous outcomes.
+  CLI->>GW: operation:show ID
+  %%> Input:
+  %%> - Read the authorized terminal result with repository name, status and safe error code.
+  Note over EN: Preserve stock settlement
+  %%> Result:
+  %%> - The PHP report maps key mismatch to tool.repository_key_mismatch and a failed fetch or index read to tool.repository_unavailable. Other publication errors use tool.repository_failed. Terminal timeout updates only the current repository generation. A proven never-ran operation restores the previous generation or deletes the fresh row. Late reports still pass the stock generation guard.

@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Runs in the proof network namespace. Both WireGuard sockets are born here.
+set -euo pipefail
+umask 077
+runtime=$1
+mkdir -p "$runtime"
+ip link set lo up
+unshare --net sleep infinity &
+caller=$!
+cleanup() {
+    ip link del proof-gw 2>/dev/null || true
+    ip link del proof-peer 2>/dev/null || true
+    kill "$caller" 2>/dev/null || true
+    wait "$caller" 2>/dev/null || true
+    rm -f -- "$runtime/gateway.key" "$runtime/caller.key"
+    rmdir "$runtime"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+for ((i=0; i<100; i++)); do
+    [[ -e /proc/$caller/ns/net && $(readlink "/proc/$caller/ns/net") != "$(readlink /proc/self/ns/net)" ]] && break
+    sleep .05
+done
+[[ -e /proc/$caller/ns/net && $(readlink "/proc/$caller/ns/net") != "$(readlink /proc/self/ns/net)" ]]
+ip link add proof-gw type wireguard
+ip link add proof-peer type wireguard
+wg genkey > "$runtime/gateway.key"
+wg genkey > "$runtime/caller.key"
+wg set proof-gw private-key "$runtime/gateway.key" listen-port 51820 peer "$(wg pubkey < "$runtime/caller.key")" allowed-ips 192.0.2.2/32
+wg set proof-peer private-key "$runtime/caller.key" peer "$(wg pubkey < "$runtime/gateway.key")" allowed-ips 192.0.2.1/32 endpoint 127.0.0.1:51820
+rm "$runtime/gateway.key" "$runtime/caller.key"
+ip addr add 192.0.2.1/24 dev proof-gw
+ip link set proof-gw up
+ip link set proof-peer netns "$caller"
+nsenter -t "$caller" -n ip addr add 192.0.2.2/24 dev proof-peer
+nsenter -t "$caller" -n ip link set proof-peer up
+printf '%s\n' "$caller"
+wait "$caller"

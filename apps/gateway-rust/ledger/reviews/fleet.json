@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "family": "fleet",
+  "status": "approved",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-03T02:46:14Z",
+  "commit": "2eb3a283dbdf3fe8d77fdcb5212710311e9e8984",
+  "blocking_findings": [],
+  "notes": "Opus approved all five proven Fleet operations after rechecking Conn Server failure parity, Peer DNS fencing and hook insertion, and the three held Reboot failure outcomes."
+}

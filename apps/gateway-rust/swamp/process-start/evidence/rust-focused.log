@@ -1,0 +1,99 @@
+   Compiling orbit-gateway-laravel-rust-queue v0.0.0 (/home/agent/.t3/userdata/worktrees/workspace/t3-e96c0c0a-9c81cba01f4b1a3d/spikes/laravel-rust-queue)
+warning: variable does not need to be mutable
+   --> src/firewall_remove.rs:323:13
+    |
+323 |         let mut input = intent(&row(4, "any", "10.231.0.1"), 2, 1, false);
+    |             ----^^^^^
+    |             |
+    |             help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: `orbit-gateway-laravel-rust-queue` (bin "orbit-gateway-laravel-rust-queue" test) generated 1 warning (run `cargo fix --bin "orbit-gateway-laravel-rust-queue" -p orbit-gateway-laravel-rust-queue --tests` to apply 1 suggestion)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 12.53s
+     Running unittests src/main.rs (/tmp/route-r2-create-cargo/debug/build/orbit-gateway-laravel-rust-queue/654cd268950978ff/out/orbit_gateway_laravel_rust_queue-654cd268950978ff)
+
+running 81 tests
+test firewall::fingerprint_tests::public_tcp_headers_cannot_set_an_admissions_fingerprint ... ok
+test engine::tests::a_stalled_run_gets_the_event_that_moves_it_and_a_moving_run_none ... ok
+test firewall::tests::ports_and_sources_normalize_as_php ... ok
+test engine::tests::only_a_marked_operation_bound_to_its_own_run_can_advance ... ok
+test firewall::tests::validation_reports_rules_then_normalizers ... ok
+test firewall::fingerprint_tests::the_fingerprint_matches_php ... ok
+test firewall_deny::tests::overlaps_matches_php ... ok
+test firewall_deny::tests::the_deny_fingerprint_names_its_action ... ok
+test firewall_deny::tests::the_guard_refuses_any_overlap_with_a_protected_port ... ok
+test firewall_desired::tests::ai_router_contribution ... ok
+test firewall_desired::tests::analytics_role_rules ... ok
+test firewall_desired::tests::baseline_keeps_recovery_until_a_role_closes_it ... ok
+test firewall_desired::tests::ci_runner_rules_and_seed_listener ... ok
+test firewall_desired::tests::gateway_role_rules ... ok
+test firewall_desired::tests::ingress_role_rules ... ok
+test firewall_desired::tests::instance_bridge_rules ... ok
+test firewall_desired::tests::protected_entries_from_the_catalog ... ok
+test firewall_desired::tests::fleet_marker_paths_and_fleet_node ... ok
+test firewall_desired::tests::metrics_rules ... ok
+test firewall_desired::tests::router_role_rules ... ok
+test firewall_desired::tests::unknown_role_is_php_500 ... ok
+test firewall_desired::tests::vpn_role_rules ... ok
+test firewall_ingress::tests::only_a_keyed_private_handoff_supplies_the_public_requests_fingerprint ... ok
+test firewall_list::tests::bare_orbit_comment_is_no_shared_label ... ok
+test firewall_list::tests::does_not_mix_families_or_same_size_sources ... ok
+test firewall_ingress::tests::private_socket_restarts_after_a_crash_without_replacing_a_live_worker_or_unrelated_file ... ok
+test firewall_list::tests::every_port_of_a_range_before_exact ... ok
+test firewall_list::tests::exact_missing_and_added_by_hand ... ok
+test firewall_list::tests::exact_recorded_rule_is_not_missing ... ok
+test firewall_list::tests::exact_tcp_does_not_hide_udp_drift ... ok
+test firewall_list::tests::exact_tuple_before_label ... ok
+test firewall_list::tests::intended_tuple_exact_without_hiding_same_label_line ... ok
+test firewall_list::tests::keeps_unrelated_rules_in_creation_order ... ok
+test firewall_list::tests::inactive_or_absent_counts_every_rule_missing ... ok
+test firewall_list::tests::label_reused_on_another_port_keeps_both_exact ... ok
+test firewall_list::tests::labelled_range_missing_with_one_port_live ... ok
+test firewall_list::tests::lists_in_ufw_order_without_backend_status ... ok
+test firewall_list::tests::managed_live_matches_and_orbit_lines_only_with_managed ... ok
+test firewall_list::tests::managed_rows_carry_role_and_no_match ... ok
+test firewall_list::tests::node_ids_and_comments ... ok
+test firewall_list::tests::possibly_outdated_only_when_offline ... ok
+test firewall_list::tests::puts_one_address_above_a_cidr_above_anywhere ... ok
+test firewall_list::tests::reads_php_serialized_cache_entries ... ok
+test firewall_list::tests::sha1_matches_php ... ok
+test firewall_list::tests::same_label_drift_projects_onto_the_rule ... ok
+test firewall_list::tests::same_label_other_source_is_drift_not_missing ... ok
+test firewall_list::tests::sits_above_only_when_ports_and_protocols_overlap ... ok
+test firewall_list::tests::unmatched_live_rule_is_unmanaged_and_recorded_missing ... ok
+test firewall_list::tests::unreadable_reports ... ok
+test firewall_remove::tests::a_role_rule_with_the_same_tuple_retains_the_line ... ok
+test firewall_remove::tests::one_match_is_the_rule_none_and_several_refuse ... ok
+test firewall_list::tests::unverifiable_until_reported ... ok
+test firewall_remove::tests::the_fingerprint_matches_php ... ok
+test firewall_remove::tests::the_intent_removes_the_rules_own_lines ... ok
+test firewall_remove::tests::validation_matches_php ... ok
+test firewall_swamp::tests::only_a_capture_for_the_admitted_target_can_supply_ssh ... ok
+test php_json::tests::encodes_like_php_defaults ... ok
+test process_control::tests::only_a_matched_terminal_receipt_settles_a_published_process ... ok
+test process_control::tests::strict_converge_orders_keep_the_plain_final_stop ... ok
+test route_create::tests::keeps_certificate_key_copy_local_and_guards_the_reload ... ok
+test route_create::tests::preflights_are_independent_and_csr_needs_both_checks ... ok
+test route_destroy::tests::captured_stock_plan_builds_the_independent_reads_and_only_one_site ... ok
+test route_destroy::tests::grace_uses_latest_recorded_dns_completion ... ok
+test read_audit::tests::mirrors_php_query_input ... ok
+test route_destroy::tests::dns_application_uses_observed_revisions_and_rejects_foreign_edits ... ok
+test route_destroy::tests::signed_range_read_restarts_when_the_whole_file_digest_changes ... ok
+test engine::tests::route_unlink_reserves_an_order_only_for_a_symlink ... ok
+test route_destroy::tests::only_the_reserved_scope_is_removed_after_account_identity_is_proven ... ok
+test route_update::tests::both_validations_use_their_own_expectations_and_gate_mutation ... ok
+test route_destroy::tests::site_guard_preserves_concurrent_sibling_edits_but_refuses_edits_to_the_withdrawn_block ... ok
+test route_update::tests::caddy_guards_and_live_sibling_selection ... ok
+test route_update::tests::different_accounts_require_distinct_orders ... ok
+test route_update::tests::refuses_nonordinary_or_malformed_plans_before_binding ... ok
+test route_destroy::tests::terminal_rechecks_the_current_target_and_only_deletes_the_secondary ... ok
+test route_update::tests::shared_pool_inputs_are_guarded_and_reload_uses_the_installed_content ... ok
+test route_update::tests::every_selected_host_input_matches_the_stock_signed_payload ... ok
+test sanitizer::tests::normalizes_keys_like_php ... ok
+test sanitizer::tests::redacts_key_value_text ... ok
+test sanitizer::tests::redacts_names_values_and_keeps_public_ones ... ok
+test route_update::tests::reservation_cutover_and_projection_share_the_callers_transaction ... ok
+test route_destroy::tests::unhandled_placement_and_mutation_shapes_are_refused_before_binding ... ok
+
+test result: ok. 81 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s

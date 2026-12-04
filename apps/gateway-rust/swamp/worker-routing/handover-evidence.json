@@ -1,0 +1,417 @@
+{
+  "run_id": "c2dad4c5-ab6c-439b-8b70-e7828fb0b94c",
+  "workflow": "fw-worker-routing",
+  "fixture": "wr-handover7",
+  "status": "succeeded",
+  "started_at": "2026-12-03T07:32:26.387Z",
+  "completed_at": "2026-12-03T07:33:07.743Z",
+  "assertions": [
+    "authenticated",
+    "start-redelivered",
+    "php-independent",
+    "receipt-redelivered",
+    "recovered",
+    "rollback-proved",
+    "php-drain-proved",
+    "process-drain-proved",
+    "process-enable-proved",
+    "recovery-owner-proved",
+    "cleaned"
+  ],
+  "authorization": [
+    {
+      "one_php_subscriber": true,
+      "before_http": [
+        "000",
+        28
+      ]
+    }
+  ],
+  "unrelated_php_process": [
+    {
+      "process_owner": null,
+      "process": {
+        "id": 3,
+        "kind": "process.start",
+        "status": "succeeded",
+        "error_code": null,
+        "result": {
+          "ready": true,
+          "state": "active"
+        }
+      },
+      "process_order": [
+        {
+          "operation": "3:converge",
+          "action": "systemd.unit.ensure",
+          "target": "2:process-1"
+        }
+      ],
+      "process_receipt": [
+        {
+          "operation": "3:converge",
+          "action": "systemd.unit.ensure",
+          "target": "2:process-1",
+          "status": "applied",
+          "changes": 2
+        }
+      ],
+      "php_replay": {
+        "http": 202,
+        "id": 3,
+        "kind": "process.start"
+      }
+    }
+  ],
+  "rust_firewall_rollback": [
+    {
+      "operation": {
+        "id": 2,
+        "kind": "firewall.allow",
+        "status": "succeeded",
+        "error_code": null,
+        "result": {
+          "backend": "active"
+        }
+      },
+      "replay": {
+        "http": 202,
+        "id": 2,
+        "kind": "firewall.allow"
+      },
+      "firewall_order": [
+        {
+          "operation": "2:ensure-0",
+          "action": "ufw.ensure_rule",
+          "target": "2"
+        }
+      ],
+      "firewall_receipt": [
+        {
+          "operation": "2:ensure-0",
+          "action": "ufw.ensure_rule",
+          "target": "2",
+          "status": "applied",
+          "changes": 2
+        }
+      ],
+      "after_http": [
+        "200",
+        0
+      ]
+    }
+  ],
+  "fresh_php_firewall": [
+    {
+      "operation": {
+        "id": 4,
+        "kind": "firewall.remove",
+        "status": "succeeded",
+        "error_code": null,
+        "result": {
+          "backend": "absent"
+        }
+      },
+      "owner": null,
+      "orders": [
+        {
+          "operation": "4:ensure-0",
+          "action": "ufw.ensure_rule",
+          "target": "2"
+        }
+      ],
+      "receipts": [
+        {
+          "operation": "4:ensure-0",
+          "action": "ufw.ensure_rule",
+          "target": "2",
+          "status": "applied",
+          "changes": 2
+        }
+      ],
+      "after_remove_http": [
+        "000",
+        28
+      ]
+    }
+  ],
+  "php_firewall_enable": [
+    {
+      "php_queued": {
+        "id": 5,
+        "kind": "firewall.allow",
+        "status": "queued",
+        "error_code": null,
+        "result": null
+      }
+    },
+    {
+      "php_running": {
+        "id": 5,
+        "kind": "firewall.allow",
+        "status": "running",
+        "error_code": null,
+        "result": null
+      },
+      "orders": [
+        {
+          "operation": "5:ensure-0",
+          "action": "ufw.ensure_rule",
+          "target": "2"
+        }
+      ]
+    },
+    {
+      "php_drained": {
+        "id": 5,
+        "kind": "firewall.allow",
+        "status": "succeeded",
+        "error_code": null,
+        "result": {
+          "backend": "active"
+        }
+      },
+      "replay": {
+        "http": 202,
+        "id": 5,
+        "kind": "firewall.allow"
+      },
+      "orders": [
+        {
+          "operation": "5:ensure-0",
+          "action": "ufw.ensure_rule",
+          "target": "2"
+        }
+      ],
+      "receipts": [
+        {
+          "operation": "5:ensure-0",
+          "action": "ufw.ensure_rule",
+          "target": "2",
+          "status": "applied",
+          "changes": 2
+        }
+      ],
+      "after_http": [
+        "200",
+        0
+      ]
+    }
+  ],
+  "rust_process_rollback": [
+    {
+      "rust_process_queued": {
+        "id": 6,
+        "kind": "process.stop",
+        "status": "queued",
+        "error_code": null,
+        "result": null
+      }
+    },
+    {
+      "rust_process_drained": {
+        "id": 6,
+        "kind": "process.stop",
+        "status": "succeeded",
+        "error_code": null,
+        "result": {
+          "ready": true,
+          "state": "inactive"
+        }
+      },
+      "replay": {
+        "http": 202,
+        "id": 6,
+        "kind": "process.stop"
+      },
+      "orders": [
+        {
+          "operation": "6:converge",
+          "action": "systemd.unit.ensure",
+          "target": "2:process-1"
+        }
+      ],
+      "receipts": [
+        {
+          "operation": "6:converge",
+          "action": "systemd.unit.ensure",
+          "target": "2:process-1",
+          "status": "applied",
+          "changes": 2
+        }
+      ]
+    }
+  ],
+  "php_process_enable": [
+    {
+      "php_process_queued": {
+        "id": 7,
+        "kind": "process.start",
+        "status": "queued",
+        "error_code": null,
+        "result": null
+      }
+    },
+    {
+      "php_process_drained": {
+        "id": 7,
+        "kind": "process.start",
+        "status": "succeeded",
+        "error_code": null,
+        "result": {
+          "ready": true,
+          "state": "active"
+        }
+      },
+      "replay": {
+        "http": 202,
+        "id": 7,
+        "kind": "process.start"
+      },
+      "orders": [
+        {
+          "operation": "7:converge",
+          "action": "systemd.unit.ensure",
+          "target": "2:process-1"
+        }
+      ],
+      "receipts": [
+        {
+          "operation": "7:converge",
+          "action": "systemd.unit.ensure",
+          "target": "2:process-1",
+          "status": "applied",
+          "changes": 2
+        }
+      ]
+    }
+  ],
+  "recovered_unpublished_start": [
+    {
+      "start_missing": {
+        "id": 8,
+        "kind": "firewall.allow",
+        "status": "queued",
+        "error_code": null,
+        "result": null
+      }
+    },
+    {
+      "start_recovered": {
+        "id": 8,
+        "kind": "firewall.allow",
+        "status": "succeeded",
+        "error_code": null,
+        "result": {
+          "backend": "active"
+        }
+      },
+      "replay": {
+        "http": 202,
+        "id": 8,
+        "kind": "firewall.allow"
+      },
+      "orders": [
+        {
+          "operation": "8:ensure-0",
+          "action": "ufw.ensure_rule",
+          "target": "2"
+        }
+      ],
+      "receipts": [
+        {
+          "operation": "8:ensure-0",
+          "action": "ufw.ensure_rule",
+          "target": "2",
+          "status": "applied",
+          "changes": 2
+        }
+      ],
+      "durables": {
+        "gateway-receipts": {
+          "num_redelivered": 0,
+          "num_ack_pending": 0,
+          "ack_floor": {
+            "consumer_seq": 9,
+            "stream_seq": 7,
+            "last_active": "2026-12-03T07:33:06.632530686Z"
+          },
+          "delivered": {
+            "consumer_seq": 9,
+            "stream_seq": 7,
+            "last_active": "2026-12-03T07:33:06.622004735Z"
+          }
+        },
+        "gateway-engine": {
+          "num_redelivered": 0,
+          "num_ack_pending": 0,
+          "ack_floor": {
+            "consumer_seq": 20,
+            "stream_seq": 17,
+            "last_active": "2026-12-03T07:33:06.219386652Z"
+          },
+          "delivered": {
+            "consumer_seq": 20,
+            "stream_seq": 17,
+            "last_active": "2026-12-03T07:33:06.179069975Z"
+          }
+        }
+      },
+      "settled_ids": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ]
+    }
+  ],
+  "steps": {
+    "setup": {
+      "launch": "succeeded"
+    },
+    "rehearsal": {
+      "authenticate": "succeeded",
+      "authenticated": "succeeded",
+      "stop-and-admit": "succeeded",
+      "start-redelivered": "succeeded",
+      "rollback-and-run-php": "succeeded",
+      "php-independent": "succeeded",
+      "send-and-interrupt": "succeeded",
+      "receipt-redelivered": "succeeded",
+      "recover": "succeeded",
+      "recovered": "succeeded",
+      "fresh-php-firewall": "succeeded",
+      "rollback-proved": "succeeded",
+      "enable-with-php-work": "succeeded",
+      "php-drain-proved": "succeeded",
+      "process-rollback": "succeeded",
+      "process-drain-proved": "succeeded",
+      "process-enable": "succeeded",
+      "process-enable-proved": "succeeded",
+      "recover-unpublished-start": "succeeded",
+      "recovery-owner-proved": "succeeded"
+    },
+    "cleanup": {
+      "down": "succeeded",
+      "cleaned": "succeeded"
+    }
+  },
+  "gateway_build_profile": "dev, debug symbols stripped from staged executable",
+  "staged_gateway_sources_sha256": {
+    "app/Actions/Operations/StartOperationAction.php": "994ac42a9923255bb19713408107513de9623391dc9f8f8730ef60541ea8649a",
+    "app/Domain/Engine/Engine.php": "a4619b705baf968df783cc4faf5ff070102a42ddc4ccf0455e4fc777d6d86a2d",
+    "app/Domain/Engine/RustHostControl.php": "5dd39cd54dbcb23f3d0369cc50820bf8bb9ced08de0b2f4c7afce738d23a4aab",
+    "app/Domain/Operations/OperationStore.php": "b953e712bb512781f11a1fe16c1174b9d6c73d3d7ee9331fa7c4e2a0549c3b2c",
+    "app/Http/Middleware/RouteRustFamily.php": "ca0b46d057f283f501262b8caaef0266a0f3d225cb61e7a9f9b9bb9318c66837",
+    "app/Infrastructure/Engine/RustEngineWorker.php": "9cb6504d1ca08747a3816ef91b2b2f899144a869ceddcc3279bd7af98d3dee6e"
+  },
+  "fixture_artifact_sha256": {
+    "rust-gateway": "af859a0e552e76920ad04521f3d01a7f6568e075dbedc3ffb80d932dc8b2e6ec",
+    "orbit-agent": "de04dee08a8243ddb9bddef596d7d7fb168effd24820a88a6715f4df7f2f2274",
+    "nats-server": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66",
+    "gateway.sqlite": "ffc8adc467a208b607b2dfa2306af75a53c3ee138ef98e869f12279488c62b90"
+  }
+}

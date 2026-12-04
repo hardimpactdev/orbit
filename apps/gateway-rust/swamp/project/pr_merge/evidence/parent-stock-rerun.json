@@ -1,0 +1,19 @@
+{
+  "scenario_id": "stock-project-pr-merge",
+  "run_id": "5466a5f0-18df-4d5b-a4cf-4374d75eac6f",
+  "verified_at": "2026-12-02T14:45:09.660Z",
+  "runner": "nested-gateway Swamp as orbit",
+  "gateway_source_commit": "f9f06d2cb1917ed750371897a5805e0af5b797fe",
+  "job": "baseline",
+  "assert_step": "baseline-and-cleanup",
+  "expected": {
+    "stock_php": "passed",
+    "fixture_disposed": true
+  },
+  "observed": {
+    "workflow_status": "succeeded",
+    "stock_php": "passed",
+    "fixture_disposed": true
+  },
+  "php_vs_rust_parity": false
+}

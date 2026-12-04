@@ -1,0 +1,23 @@
+{
+  "assert_step": "both-contracts-pass",
+  "case_id": "tasks-sync-registry-contract-pair",
+  "completed_at": "2026-12-02T14:23:31.946Z",
+  "environment": "nested-gateway",
+  "expected": {
+    "fixture_disposed": true,
+    "php_contract": "passed",
+    "rust_tests_passed": 4
+  },
+  "job": "contract",
+  "observed": {
+    "fixture_disposed": true,
+    "php_contract": "passed",
+    "rust_tests_passed": 4
+  },
+  "php_vs_rust_parity": false,
+  "run_id": "82b35cf6-cc2f-42ec-8797-860864c91b23",
+  "rust_test_executable_sha256": "8ad0c6aa2e7180f9c098599a837cd1a1f6e0fb2f989956b1c075e6d4dc189042",
+  "rust_wiring": "temporary registry and shared receipt-bound engine interfaces",
+  "started_at": "2026-12-02T14:23:12.407Z",
+  "stock_commit": "fdd9c1e3f5b621a8f2f1ea1670d19194f0ac96e5"
+}

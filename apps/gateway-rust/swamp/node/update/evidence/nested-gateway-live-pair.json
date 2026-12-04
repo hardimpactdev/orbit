@@ -1,0 +1,85 @@
+{
+  "case_id": "node-update-explicit-apps-root",
+  "cleanup": {
+    "assert_step": "zero leftovers",
+    "job": "cleanup",
+    "leftovers": 0,
+    "outer_repo_removed": true,
+    "status": "succeeded"
+  },
+  "comparison": {
+    "assert_step": "parity",
+    "job": "compare",
+    "status": "succeeded"
+  },
+  "expected": {
+    "directory": {
+      "gid": 1000,
+      "mode": "0755",
+      "uid": 1000
+    },
+    "http_status": 202,
+    "keyed_replay_same_operation": true,
+    "old_root_sentinel_unchanged": true,
+    "result": {
+      "prepared": true
+    },
+    "settings_match": true,
+    "status": "succeeded"
+  },
+  "observations": {
+    "rust": {
+      "directory": {
+        "gid": 1000,
+        "mode": "0755",
+        "uid": 1000
+      },
+      "http_status": 202,
+      "keyed_replay_same_operation": true,
+      "native_run_id": null,
+      "native_steps": [],
+      "old_root_sentinel_unchanged": true,
+      "result": {
+        "prepared": true
+      },
+      "settings_match": true,
+      "signed_orders": 1,
+      "signed_reads": 7,
+      "signed_receipts": 1,
+      "status": "succeeded",
+      "submit_to_terminal_ms": 3428
+    },
+    "stock_php": {
+      "directory": {
+        "gid": 1000,
+        "mode": "0755",
+        "uid": 1000
+      },
+      "http_status": 202,
+      "keyed_replay_same_operation": true,
+      "native_run_id": "ac1b7bcc-7002-4bee-a3c2-1463d3cfaa16",
+      "native_steps": [
+        "Create the apps folder",
+        "Check owner and mode"
+      ],
+      "old_root_sentinel_unchanged": true,
+      "result": {
+        "prepared": true
+      },
+      "settings_match": true,
+      "signed_orders": 0,
+      "signed_reads": 0,
+      "signed_receipts": 0,
+      "status": "succeeded",
+      "submit_to_terminal_ms": 5823
+    }
+  },
+  "operation": "node.update",
+  "php_vs_rust_parity": true,
+  "run_id": "29ad4967-f9b9-42ca-9349-bc94b3dae08d",
+  "runner": "nested-gateway",
+  "source_commit": "571bec1fb421767cc16701f2f5e36eaf4ed525ab",
+  "status": "succeeded",
+  "verified_at": "2026-12-02T19:19:39Z",
+  "workflow_validated": true
+}

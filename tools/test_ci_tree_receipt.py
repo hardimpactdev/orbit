@@ -320,19 +320,19 @@ class ReceiptTest(unittest.TestCase):
             with self.subTest(env=env), patch.dict(os.environ, env), self.assertRaisesRegex(ValueError, 'only from main CI'):
                 receipt.attempt(Path('unused'))
 
-    def test_real_workflow_reuse_selects_no_tests_and_still_checks_delivery(self):
+    def test_real_workflow_reuse_skips_unselected_tests_and_requires_rust_delivery(self):
         from test_ci_build_plan import plan
         self.assertTrue(plan.select(['tools/a.py'], merge_group=True)['jobs']['web'])
         self.assertFalse(plan.select(['tools/a.py'], pull_request=True)['jobs']['web'])
         select = next(s for s in JOBS['changes']['steps'] if s.get('id') == 'plan')
         with tempfile.TemporaryDirectory() as tmp:
-            env = os.environ | dict(MAIN='true', GITHUB_OUTPUT=tmp + '/output')
+            env = os.environ | dict(MAIN='true', BASE='HEAD', HEAD='HEAD', GITHUB_OUTPUT=tmp + '/output')
             subprocess.run(['bash', '-eu', '-c', select['run']], env=env, cwd=ROOT, check=True)
             outputs = dict(line.split('=', 1) for line in Path(tmp, 'output').read_text().splitlines())
         self.assertFalse(any(json.loads(outputs['jobs']).values()))
         guard = JOBS['delivery']['steps'][0]['run']
-        success = dict(CHANGES='success', REUSE='true')
-        for missing in (None, *success):
+        success = dict(CHANGES='success', REUSE='true', RUST_RELEASE='success', RUST_CHECKS='success', RUST_REQUIRED='true')
+        for missing in (None, 'CHANGES', 'REUSE', 'RUST_RELEASE', 'RUST_CHECKS'):
             failed = {missing: ''} if missing else {}
             with self.subTest(missing=missing):
                 result = subprocess.run(['bash', '-eu', '-c', guard],

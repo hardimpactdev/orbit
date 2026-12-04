@@ -1,0 +1,25 @@
+{
+  "query": "",
+  "results": [
+    {
+      "runId": "9eb02980-34fa-471a-885b-46247df5f3bd",
+      "workflowId": "44b82043-97a3-429b-8842-db8a661cf770",
+      "workflowName": "exporter-disable-without-metrics-owner",
+      "status": "failed",
+      "startedAt": "2026-12-02T02:16:32.687Z",
+      "completedAt": "2026-12-02T02:16:36.963Z",
+      "duration": 4276,
+      "inputs": {
+        "fixture": "md3-stock01",
+        "owner": "stock"
+      },
+      "triggerSource": "manual",
+      "failedStep": "ordinary-delete",
+      "failureReason": "Command exited with code 1",
+      "stepProgress": {
+        "completed": 7,
+        "total": 7
+      }
+    }
+  ]
+}

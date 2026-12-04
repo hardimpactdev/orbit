@@ -1,0 +1,19 @@
+{
+  "executor_receipts": 0,
+  "http_delete": 2,
+  "http_get": 2,
+  "jetstream_acknowledgements": 1,
+  "jetstream_deliveries": 1,
+  "jetstream_publications": 1,
+  "jetstream_redeliveries": 0,
+  "local_compatibility_get_200": 1,
+  "logical_start": 1,
+  "notice_channels": {
+    "private-operation.1": 1,
+    "private-orbit": 2
+  },
+  "notices": 3,
+  "private_event_post_204": 1,
+  "runtime_swamp_calls": 0,
+  "signed_host_orders": 0
+}

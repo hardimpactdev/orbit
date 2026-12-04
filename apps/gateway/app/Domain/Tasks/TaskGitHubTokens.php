@@ -143,6 +143,9 @@ final readonly class TaskGitHubTokens implements NativeGitHubTokenIssuer
     /** @return array<string,array{vault:string,key:string}> */
     private function publish(Operation $operation, Task $group, int $callerNodeId, string $runId): array
     {
+        if (TaskRustPublish::ownsProvider($operation)) {
+            throw $this->forbidden();
+        }
         // A publish holds the token names in its own intent.
         [$name, $references, $members] = match ($operation->kind) {
             'tasks.publish' => [$operation->input['repository'] ?? null, $operation->input['execution_secrets'] ?? null, ['github_token', 'git_authorization']],
@@ -187,6 +190,9 @@ final readonly class TaskGitHubTokens implements NativeGitHubTokenIssuer
                 'write_token' => $write],
             default => throw $this->forbidden(),
         };
+        if (TaskRustDependencyMerge::ownsProvider($operation)) {
+            unset($grants['write_token']);
+        }
         $name = $operation->input['repository'] ?? null;
         $repository = GitHubRepository::fromOrigin($project->repositoryUrl());
         $references = ValidatedData::object($operation->input['execution_secrets'] ?? []);

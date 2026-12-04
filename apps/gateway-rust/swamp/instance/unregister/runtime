@@ -1,0 +1,407 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+base=$(cd "$(dirname "$0")" && pwd)
+state=$base/runtime-state
+case_name=$1
+[[ $base =~ ^/home/orbit/mig-peer-[a-f0-9]{16}$ && $EUID == 0 && $$ == 1 ]]
+progress() { printf '%s\n' "$*" >>"$base/progress"; }
+failure() {
+    progress "runtime failed at line $1 (caller $2)"
+    for log in stock-init.stderr ssh-pull.stderr cfgmgmt-pull.stderr vault.stderr access.stderr access-secret.stderr serve.log token.stderr worker.log ssh-preflight.log peer-dbus.log peer-resolved.log public-dns.log private-dns.log sshd.log migrate.log seed.log queue.log poll.log nats.log consumer.log rust-worker.log executor.log http.log observe.log subscriber.log reverb.log caddy.log; do
+        if [[ -s $state/$log ]]; then
+            local codes
+            codes=$(grep -Eo 'Fixture check failed: [a-zA-Z _]+|Unexpected Gateway status for [a-z/]+|WebSocket connection failed|Could not (open|claim|resolve|configure|encode) Rust [a-zA-Z ]+|Rust (Reverb send|NATS mirror) failed|auth_gate_blocked|no_credential|invalid_version|extension_not_found|not found|Failed to download|no matching worker|no ready worker|tls handshake failed|registered worker|could not enroll|Host key verification failed|Permission denied \(publickey\)|SSH command failed|execution error|[a-z_]+_failed|unreachable|Connection refused|Permission denied|NotFound|Unauthorized|UnauthorizedAccess|Unexpected server response|AccessDenied|Unknown option|Invalid argument|Address already in use|operation not supported|Operation not permitted|kex_exchange_identification|Connection reset by peer|No route to host|Bad owner or permissions|not in the sudoers|a password is required|Account is locked|Could not chdir|client loop|mux_client|Connection closed|Failed to bind|ServiceUnknown|AccessDenied|No such file or directory|InvalidCertificate\([A-Za-z]+\)|UnknownIssuer|NotValidForName|EndEntityUsedAsCa|unable to get local issuer certificate|certificate|SQLSTATE\[[A-Z0-9]+\]|[A-Za-z]+Exception|swamp\.[a-z_]+|operation\.[a-z_]+|engine\.[a-z_]+|peer\.identity_unknown' "$state/$log" | sort -u || true)
+            if [[ -n $codes ]]; then progress "$log: $codes"; fi
+        fi
+    done
+}
+trap 'failure "$LINENO" "${BASH_LINENO[0]:-0}"' ERR
+export HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
+export PATH=/opt/orbit/ansible/venv/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+as_orbit() { runuser -u orbit -- "$@"; }
+launch() { local name=$1; shift; "$@" </dev/null >"$state/$name.log" 2>&1 & }
+registration_replay() {
+    local mcp_body mcp_status
+    mcp_body=$(php -r '
+        $arguments = json_decode($argv[1], true, flags: JSON_THROW_ON_ERROR);
+        $arguments["Idempotency-Key"] = $argv[2];
+        echo json_encode(["jsonrpc" => "2.0", "id" => 1, "method" => "tools/call",
+            "params" => ["name" => "instance-register", "arguments" => $arguments]], JSON_THROW_ON_ERROR);
+    ' "$2" "${base##*/}")
+    mcp_status=$(as_orbit curl --interface "$1" --max-time 30 --silent --show-error \
+        -o "$state/data/mcp-replay.json" -w '%{http_code}' -H 'Content-Type: application/json' \
+        -H 'Accept: application/json' -d "$mcp_body" http://127.0.0.1:8080/mcp)
+    progress "mcp_status=$mcp_status"
+    [[ $mcp_status == 200 ]]
+}
+start_reverb() {
+    progress reverb
+    export NO_PROXY="$NO_PROXY,127.0.0.4,reverb.orbit" no_proxy="$no_proxy,127.0.0.4,reverb.orbit"
+    as_orbit mkdir -m 700 "$state/data/ca" "$state/data/capture"
+    local tls="$state/data/ca"
+    as_orbit openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+        -subj /CN=register-fixture-ca -addext 'basicConstraints=critical,CA:TRUE' \
+        -keyout "$tls/root.key" -out "$tls/root.pem" >/dev/null 2>&1
+    as_orbit openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+        -subj /CN=reverb.orbit -addext 'subjectAltName=DNS:reverb.orbit' \
+        -keyout "$tls/reverb.key" -out "$tls/reverb.csr" >/dev/null 2>&1
+    as_orbit openssl x509 -req -days 1 -copy_extensions copy -CAcreateserial \
+        -in "$tls/reverb.csr" -CA "$tls/root.pem" -CAkey "$tls/root.key" \
+        -out "$tls/reverb.pem" >/dev/null 2>&1
+    as_orbit php "$base/stock.php" websocket
+    cp -a --reflink=auto /opt/orbit/websocket "$state/reverb-app"
+    chown -R orbit:orbit "$state/reverb-app"
+    launch reverb as_orbit bash -ec 'cd "$1"; exec php "$2" "$3"' _ \
+        "$state/reverb-app" "$base/reverb.php" "$state/data/websocket.json"
+    cat >"$state/Caddyfile" <<CADDY
+{
+    admin off
+    auto_https disable_redirects
+}
+https://reverb.orbit {
+    bind 127.0.0.4
+    tls $tls/reverb.pem $tls/reverb.key
+    reverse_proxy 127.0.0.1:18080
+}
+CADDY
+    launch caddy caddy run --config "$state/Caddyfile" --adapter caddyfile
+    for _ in {1..100}; do
+        if curl --silent --max-time 1 --cacert "$state/data/ca/root.pem" \
+            --resolve reverb.orbit:443:127.0.0.4 https://reverb.orbit/ -o /dev/null; then
+            return
+        fi
+        sleep .1
+    done
+    return 1
+}
+subscribe_to_reverb() {
+    launch subscriber as_orbit php "$base/subscriber.php" "$state/data/capture" \
+        http://127.0.0.1:8080 127.0.0.2 127.0.0.4 "$state/data/ca/root.pem" 127.0.0.9
+    for _ in {1..100}; do
+        if [[ -f "$state/data/capture/subscribed-private-orbit" ]]; then
+            return
+        fi
+        sleep .1
+    done
+    return 1
+}
+enable_rust_reverb() {
+    start_reverb
+    export APP_CONFIG_CACHE="$state/data/rust-config.php" ORBIT_RUST_DIRECT_BROADCAST=1
+    export ORBIT_TRACE_RECORD_BROADCAST=1
+    as_orbit php artisan config:cache >"$state/config-cache.log" 2>&1
+    # Resolve the fixture's fixed Reverb tenant once with the production projector.
+    install -o orbit -g orbit -m 0600 /dev/null "$state/data/broadcast-projection.json"
+    as_orbit sh -ec 'php "$1" broadcast-config >"$2"' _ "$base/broadcast-config.php" "$state/data/broadcast-projection.json"
+    rust_broadcast_environment=(
+        ORBIT_RUST_BROADCAST_PROJECTOR="$base/broadcast-projection.php"
+        ORBIT_RUST_BROADCAST_PHP="$(command -v php)"
+    )
+    install -o orbit -g orbit -m 0600 /dev/null "$state/rust-worker.log"
+}
+progress namespace
+mount --make-rprivate /
+mount -t tmpfs -o mode=1777 tmpfs /tmp
+printf 'net %s\nmnt %s\n' "$(readlink /proc/self/ns/net)" "$(readlink /proc/self/ns/mnt)" >"$base/namespace"
+ip link set lo up
+sysctl -qw net.ipv4.ip_unprivileged_port_start=443
+mkdir -m 755 "$state"
+launch egress nsenter --net=/proc/self/fd/8 -- python3 "$base/relay.py" egress "$base/egress.sock" "$base/proxy"
+launch relay python3 "$base/relay.py" ingress "$base/egress.sock" "$base/proxy"
+exec 8<&-
+for _ in {1..50}; do
+    if [[ -S $base/egress.sock ]] && (</dev/tcp/127.0.0.1/18081) 2>/dev/null; then break; fi
+    sleep .1
+done
+[[ -S $base/egress.sock ]]
+export HTTPS_PROXY=http://127.0.0.1:18081 HTTP_PROXY=http://127.0.0.1:18081
+export https_proxy=$HTTPS_PROXY http_proxy=$HTTP_PROXY NO_PROXY=127.0.0.1,127.0.0.2,swamp.orbit no_proxy=127.0.0.1,127.0.0.2,swamp.orbit
+export SWAMP_CONFIG_DIR=$base/config
+mkdir -p "$state/overlay"/{upper,work,root}
+guest=$state/overlay/root
+mount -t overlay overlay -o "lowerdir=/,upperdir=$state/overlay/upper,workdir=$state/overlay/work" "$guest"
+chmod 0755 "$guest"
+mkdir -p "$guest"/{run,dev/shm,tmp,home}
+mount -t tmpfs -o mode=0755 tmpfs "$guest/run"
+mount --bind /proc "$guest/proc"
+mount -t tmpfs -o mode=1777 tmpfs "$guest/dev/shm"
+mount -t tmpfs -o mode=1777 tmpfs "$guest/tmp"
+mount -t tmpfs -o mode=0755 tmpfs "$guest/home"
+mkdir "$guest/home/orbit"
+for device in null urandom; do
+    touch "$guest/dev/$device"
+    mount --bind "/dev/$device" "$guest/dev/$device"
+done
+openssl rand -hex 16 >"$guest/etc/machine-id"
+chroot "$guest" groupadd -f orbit-env
+mkdir -p "$guest/run/sshd" "$guest/home/orbit/proof-apps/fixture/default/public"
+checkout=/home/orbit/proof-apps/fixture/default
+chown -R orbit:orbit "$guest/home/orbit"
+mkdir "$state/keys" "$state/data" "$state/swamp-home"
+chown orbit:orbit "$state/keys" "$state/data" "$state/swamp-home"
+as_orbit ssh-keygen -q -t ed25519 -N '' -f "$state/keys/worker"
+ssh-keygen -q -t ed25519 -N '' -f "$guest/run/host"
+install -m 0644 "$guest/run/host.pub" "$state/data/host.pub"
+install -m 0644 "$state/keys/worker.pub" "$guest/run/authorized"
+mount -t tmpfs -o mode=0700,uid="$(id -u orbit)",gid="$(id -g orbit)" tmpfs /home/orbit/.ssh
+printf '127.0.0.2,10.44.0.2 %s\n' "$(cut -d' ' -f1,2 "$guest/run/host.pub")" > /home/orbit/.ssh/known_hosts
+chown orbit:orbit /home/orbit/.ssh/known_hosts
+mount -t tmpfs -o mode=0755 tmpfs /etc/orbit/swamp-role-worker
+install -o orbit -g orbit -m 0600 "$state/keys/worker" /etc/orbit/swamp-role-worker/ssh-identity
+cat >"$guest/run/sshd.conf" <<'CONF'
+ListenAddress 127.0.0.2
+HostKey /run/host
+AuthorizedKeysFile /run/authorized
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+UsePAM yes
+LogLevel VERBOSE
+PermitRootLogin no
+AllowUsers orbit
+PidFile /run/sshd.pid
+Subsystem sftp internal-sftp
+CONF
+if [[ $case_name == peer_dns* ]]; then
+    # shellcheck source=/dev/null
+    source "$base/dns-fixture"
+    progress peer-dns-setup
+    prepare_peer_dns
+    sed -i 's/127.0.0.2/10.44.0.2/' "$guest/run/sshd.conf"
+    launch sshd peer /usr/sbin/sshd -D -e -f /run/sshd.conf
+else
+    launch sshd chroot "$guest" /usr/sbin/sshd -D -e -f /run/sshd.conf
+fi
+progress ssh-preflight
+ssh_target=127.0.0.2
+if [[ $case_name == peer_dns* ]]; then ssh_target=10.44.0.2; fi
+ssh_ready() {
+    as_orbit timeout 5 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=2 \
+        -i /etc/orbit/swamp-role-worker/ssh-identity "orbit@$ssh_target" /usr/bin/sudo -n /usr/bin/true \
+        >"$state/ssh-preflight.log" 2>&1
+}
+for _ in {1..5}; do
+    if ssh_ready; then break; fi
+    sleep .2
+done
+ssh_ready
+guest_orbit() { chroot "$guest" runuser -u orbit -- "$@"; }
+guest_orbit git -C "$checkout" init -q -b main
+guest_orbit git -C "$checkout" remote add origin https://github.com/example/fixture.git
+env_mode=0644
+if [[ $case_name == register-sync ]]; then env_mode=0600; fi
+guest_orbit sh -ec '
+    cd "$1"
+    printf "tracked\n" > dirty.txt
+    git add dirty.txt
+    GIT_AUTHOR_DATE=2026-01-01T00:00:00Z GIT_COMMITTER_DATE=2026-01-01T00:00:00Z \
+        git -c user.email=fixture@example.test -c user.name=Fixture commit -qm fixture
+    printf "dirty\n" >> dirty.txt
+    printf "APP_NAME=fixture\n" > .env
+    chmod "$2" .env
+    ln .env .env-link
+    php -r '\''(new SQLite3("app.sqlite"))->exec("create table retained (value text)");'\''
+' _ "$checkout" "$env_mode"
+guest_orbit git -C "$checkout" rev-parse HEAD >"$state/data/head"
+chown orbit:orbit "$state/data/head"
+stat -c '%i %u' "$guest$checkout/.env" >"$state/data/env-stat"
+for path in dirty.txt .env app.sqlite; do sha256sum "$guest$checkout/$path"; done >"$state/data/checkout.sha256"
+mkdir -p "$guest/dev/shm/orbit/hibernation" "$guest/data/caddy/orbit/hibernation"
+for path in dev/shm/orbit/hibernation/app-instance-1.awake data/caddy/orbit/hibernation/app-instance-1.{cold,log}; do
+    printf 'fixture\n' >"$guest/$path"
+done
+if [[ $case_name == register-rust || $case_name == unregister-rust || $case_name == peer_dns-rust ]]; then
+    source "$base/rust-runtime"
+    exit
+fi
+progress stock-repo
+export SWAMP_HOME=$state/swamp-home DENO_DIR=$state/swamp-home/deno-cache
+as_orbit cp -a --reflink=auto /home/orbit/.swamp/{deno,deno-cache} "$SWAMP_HOME/"
+cd "$state/data"
+as_orbit swamp repo init stock --tool none --no-vault --json >"$state/stock-init.json" 2>"$state/stock-init.stderr"
+repo=$state/data/stock
+cd "$repo"
+as_orbit cp "$base/source/swamp/workflows/workflow-operation-"*.yaml workflows/
+as_orbit sh -ec 'printf "trustedCollectives: [swamp, nckrtl]\n" >> .swamp.yaml'
+progress stock-extensions
+as_orbit swamp extension pull @swamp/ssh@2026.10.23.1 --yes --json >"$state/ssh-pull.json" 2>"$state/ssh-pull.stderr"
+as_orbit swamp extension pull @swamp/cfgmgmt@2026.11.01.1 --yes --json >"$state/cfgmgmt-pull.json" 2>"$state/cfgmgmt-pull.stderr"
+as_orbit swamp vault create local_encryption orbit-control-inputs --json >"$state/vault.json" 2>"$state/vault.stderr"
+as_orbit openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=Stock-Proof-CA \
+    -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
+    -keyout "$state/keys/ca.key" -out "$state/keys/ca.crt" >/dev/null 2>&1
+as_orbit openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=swamp.orbit \
+    -keyout "$state/keys/tls.key" -out "$state/keys/tls.csr" >/dev/null 2>&1
+printf 'subjectAltName=DNS:swamp.orbit\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n' >"$state/cert-ext"
+chmod 0644 "$state/cert-ext"
+as_orbit openssl x509 -req -in "$state/keys/tls.csr" -CA "$state/keys/ca.crt" -CAkey "$state/keys/ca.key" \
+    -CAcreateserial -out "$state/keys/tls.crt" -days 1 -extfile "$state/cert-ext" >/dev/null 2>&1
+export DENO_CERT=$state/keys/ca.crt NODE_EXTRA_CA_CERTS=$state/keys/ca.crt
+progress stock-access
+as_orbit swamp access token mint gateway --principal user:stock-proof --duration 45m --json >"$state/access.json" 2>"$state/access.stderr"
+as_orbit swamp access token reveal gateway --yes --json >"$state/access-secret.json" 2>"$state/access-secret.stderr"
+php -r '
+    $x=json_decode(file_get_contents($argv[1]),true,512,JSON_THROW_ON_ERROR);
+    echo $x["token"] ?? $x["credential"] ?? $x["value"] ?? throw new RuntimeException("access token missing");
+' "$state/access-secret.json" | as_orbit tee "$state/keys/access-token" >/dev/null
+progress stock-serve
+launch serve as_orbit swamp serve --repo-dir "$repo" --host 127.0.0.1 --port 443 --auth-mode token --admins user:stock-proof --trusted-hosts swamp.orbit --no-schedule \
+    --club-api-key-file "$SWAMP_API_KEY_FILE" --enable-internal-api --cert-file "$state/keys/tls.crt" --key-file "$state/keys/tls.key"
+ready() {
+    curl -fsS --max-time 1 --cacert "$state/keys/ca.crt" --resolve swamp.orbit:443:127.0.0.1 https://swamp.orbit/ready >/dev/null 2>&1
+}
+for _ in {1..100}; do if ready; then break; fi; sleep .2; done
+ready
+progress stock-worker-token
+printf '127.0.0.1 localhost swamp.orbit\n' >"$state/hosts"
+chmod 0644 "$state/hosts"
+mount --bind "$state/hosts" /etc/hosts
+as_orbit swamp worker token create "$case_name" --duration 15m --server wss://swamp.orbit \
+    --ca-cert "$state/keys/ca.crt" --token-file "$state/keys/access-token" --json >"$state/token.json" 2>"$state/token.stderr"
+progress stock-worker
+php -r 'echo json_decode(file_get_contents($argv[1]),true,512,JSON_THROW_ON_ERROR)["token"];' "$state/token.json" |
+    as_orbit tee "$state/keys/enroll-token" >/dev/null
+export ANSIBLE_LOCAL_TEMP=$state/data/ansible ANSIBLE_REMOTE_TMP=/tmp/orbit-proof-ansible
+launch worker as_orbit swamp worker connect wss://swamp.orbit --label role=swamp --concurrency 1 \
+    --ca-cert "$state/keys/ca.crt" --server-token-file "$state/keys/access-token" --token-file "$state/keys/enroll-token" --cache-dir "$state/data/worker"
+progress gateway
+cd "$base/source/apps/gateway"
+export APP_ENV=testing APP_DEBUG=false APP_KEY="base64:$(openssl rand -base64 32)" LOG_CHANNEL=stderr CACHE_STORE=array
+export DB_CONNECTION=sqlite DB_DATABASE=$state/data/gateway.sqlite ORBIT_HOME=$state/data ORBIT_GATEWAY_QUEUE_DRIVER=database
+export ORBIT_SWAMP_ADDRESS=127.0.0.1 ORBIT_SWAMP_CA_PATH=$state/keys/ca.crt
+export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat "$state/keys/worker.pub")"
+export ORBIT_SWAMP_RUN_TOKEN="$(cat "$state/keys/access-token")"
+export ORBIT_SWAMP_READ_TOKEN="$ORBIT_SWAMP_RUN_TOKEN"
+export PROOF_BASE=$base PROOF_CHECKOUT=$checkout PROOF_SCENARIO=$case_name
+progress gateway-database
+as_orbit touch "$DB_DATABASE"
+progress gateway-migrate
+if ! as_orbit php artisan migrate --force --no-interaction >"$state/migrate.log" 2>&1; then
+    failure "$LINENO" 0
+    exit 1
+fi
+progress gateway-seed
+if ! as_orbit php "$base/stock.php" seed >"$state/seed.log" 2>&1; then
+    failure "$LINENO" 0
+    exit 1
+fi
+if [[ $case_name == register || $case_name == unregister ]]; then start_reverb; fi
+progress gateway-http
+launch http as_orbit php -S 127.0.0.1:8080 -t public public/index.php
+start_queue() { launch queue as_orbit php artisan queue:work gateway --queue=operation-starts --sleep=1 --tries=1 --timeout=150; }
+if [[ $case_name != peer_dns ]]; then start_queue; fi
+progress gateway-listening
+for _ in {1..50}; do
+    if curl -sS --max-time 1 -o /dev/null http://127.0.0.1:8080/ 2>/dev/null; then break; fi
+    sleep .2
+done
+if [[ $case_name == register || $case_name == unregister ]]; then subscribe_to_reverb; fi
+progress request
+caller=127.0.0.2
+case $case_name in
+    peer_dns) caller=127.0.0.1; endpoint=fleet/nodes/1/peer-dns; body='{}' ;;
+    unregister) endpoint=instances/1/unregister; body='{}' ;;
+    register|register-sync)
+        endpoint=instances/register
+        body=$(printf '{"project_id":1,"source_path":"%s","setup":false}' "$checkout")
+        ;;
+    *) exit 2 ;;
+esac
+submit() {
+    as_orbit curl --interface "$caller" --max-time 30 --silent --show-error \
+        -o "$1" -w '%{http_code}' -H 'Content-Type: application/json' -H 'Accept: application/json' \
+        -H "Idempotency-Key: ${2:-${base##*/}}" -d "$body" "http://127.0.0.1:8080/api/v1/$endpoint"
+}
+status=$(submit "$state/data/http.json")
+progress "http_status=$status"
+expected_status=202
+if [[ $case_name == register-sync ]]; then expected_status=201; fi
+if [[ $status != "$expected_status" ]]; then
+    php -r '$x=json_decode(file_get_contents($argv[1]),true); echo $x["error"]["code"] ?? "unknown";' "$state/data/http.json" >>"$base/progress"
+    exit 1
+fi
+if [[ $case_name == register-sync ]]; then
+    [[ $(stat -c '%i %u' "$guest$checkout/.env") == "$(cat "$state/data/env-stat")" ]]
+    [[ "$guest$checkout/.env" -ef "$guest$checkout/.env-link" ]]
+    [[ $(stat -c '%a' "$guest$checkout/.env") == 600 ]]
+    sha256sum --quiet -c "$state/data/checkout.sha256"
+    as_orbit php "$base/stock.php" observe >"$base/observed.json" 2>"$state/observe.log"
+    chmod 0644 "$base/observed.json"
+    exit
+fi
+if [[ $case_name == peer_dns ]]; then
+    [[ $(submit "$state/data/queued-replay.json") == 202 ]]
+    [[ $(submit "$state/data/conflict.json" "${base##*/}-different") == 409 ]]
+    as_orbit php "$base/stock.php" verify-queued-fence
+    start_queue
+fi
+poll_status=0
+as_orbit php "$base/stock.php" poll >"$state/poll.log" 2>&1 || poll_status=$?
+as_orbit php "$base/stock.php" diagnostic >>"$base/progress"
+native_id=$(as_orbit php "$base/stock.php" run-id) || exit 1
+as_orbit swamp workflow history get "$native_id" --repo-dir "$repo" --json \
+    >"$state/data/native-history.json" 2>"$state/native-history.stderr"
+chown orbit:orbit "$state/data/native-history.json"
+if ((poll_status)); then
+    cd "$repo"
+    artifact_index=0
+    while IFS= read -r behavior; do
+        [[ $behavior =~ ^[a-z0-9-]+$ ]] || continue
+        artifact_index=$((artifact_index + 1))
+        as_orbit swamp data query "behavior(\"$behavior\") && name == \"result\"" --json \
+            >"$state/data/artifact-$artifact_index.json" 2>/dev/null || rm -f "$state/data/artifact-$artifact_index.json"
+    done < <(php -r '
+        $run=json_decode(file_get_contents($argv[1]),true,512,JSON_THROW_ON_ERROR);
+        foreach ($run["jobs"] as $job) {
+            foreach ($job["steps"] as $step) {
+                if ($step["status"] !== "failed") continue;
+                foreach ($step["dataArtifacts"] ?? [] as $artifact) {
+                    if ($artifact["name"] === "result") echo $artifact["tags"]["modelName"],"\n";
+                }
+            }
+        }
+    ' "$state/data/native-history.json")
+    python3 "$base/native-failure.py" "$state" >>"$base/progress"
+    failure "$LINENO" 0
+    exit 1
+fi
+progress observe
+if [[ $case_name == peer_dns ]]; then
+    observe_peer_dns
+    peer_file_identity >"$state/peer-files.before"
+    [[ $(submit "$state/data/replay.json") == 202 ]]
+    as_orbit php "$base/stock.php" replay
+    peer_file_identity | cmp "$state/peer-files.before" -
+    observe_peer_dns
+    as_orbit swamp workflow history search --workflow operation-fleet-peer-dns --repo-dir "$repo" --json \
+        >"$state/data/native-search.json" 2>"$state/native-search.stderr"
+    chown orbit:orbit "$state/data/native-search.json"
+elif [[ $case_name == unregister ]]; then
+    public_get() {
+        as_orbit curl --interface "$caller" --max-time 10 --silent --show-error \
+            -o "$2" -w '%{http_code}' -H 'Accept: application/json' "http://127.0.0.1:8080/api/v1/$1"
+    }
+    id=$(php -r '
+        $response = json_decode(file_get_contents($argv[1]), true, 512, JSON_THROW_ON_ERROR);
+        $id = $response["data"]["id"] ?? null;
+        if (!is_int($id) || $id <= 0) exit(1);
+        echo $id;
+    ' "$state/data/http.json")
+    [[ $(public_get "operations/$id" "$state/data/public-operation.json") == 200 ]]
+    [[ $(public_get instances/1 "$state/data/public-instance.json") == 404 ]]
+    test ! -e "$guest/dev/shm/orbit/hibernation/app-instance-1.awake"
+    test ! -e "$guest/data/caddy/orbit/hibernation/app-instance-1.cold"
+    test ! -e "$guest/data/caddy/orbit/hibernation/app-instance-1.log"
+else
+    registration_replay "$caller" "$body"
+    env_file=$guest$checkout/.env
+    [[ $(stat -c '%i %u' "$env_file") == "$(cat "$state/data/env-stat")" ]]
+    [[ "$env_file" -ef "$guest$checkout/.env-link" ]]
+    expected_group=$(chroot "$guest" getent group orbit-env | cut -d: -f3)
+    [[ -n $expected_group && $(stat -c '%g %a' "$env_file") == "$expected_group 640" ]]
+fi
+sha256sum --quiet -c "$state/data/checkout.sha256"
+[[ $(guest_orbit git -C "$checkout" rev-parse HEAD) == "$(cat "$state/data/head")" ]]
+as_orbit php "$base/stock.php" observe >"$base/observed.json" 2>"$state/observe.log"
+chmod 0644 "$base/observed.json"

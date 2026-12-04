@@ -215,7 +215,7 @@ final readonly class ConnSessionLifetime
     }
 
     /**
-     * Revokes what an unregistered host server still holds of the Gateway, once the server passes the gate; until then it stays owed.
+     * Revokes a Gateway session with no holder after the server passes the gate. Until then the revoke stays owed.
      * First the held sessions the row names, then the kept admin session itself. When the server is registered again, its current
      * admin session revokes the held sessions, so a cleanup that ended the kept session strands none. No transaction or lock spans a
      * network call: the logout is claimed in one transaction that finds no registered server and no other owed row using the

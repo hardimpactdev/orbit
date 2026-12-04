@@ -1,0 +1,51 @@
+id: 5348ac21-be53-4daf-a370-e42a9b704584
+name: executor-proof-live-pair
+version: 1
+description: Compare PHP and Rust settlement of live signed executor no-ops.
+inputs:
+  type: object
+  properties:
+    bundle: {type: string, pattern: '^/home/orbit/wave8b-[a-f0-9]+$'}
+  required: [bundle]
+  additionalProperties: false
+jobs:
+  - name: compare
+    steps:
+      - name: exercise
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: executor-proof-live-exercise
+          methodName: execute
+          inputs:
+            timeout: 330000
+            env:
+              PROOF_BUNDLE: '${{ inputs.bundle }}'
+            run: bash "$PROOF_BUNDLE/invoke" pair
+      - name: assert-pair
+        dependsOn: [{step: exercise, condition: {type: succeeded}}]
+        task:
+          type: assert
+          expr: 'steps.exercise.outputs.stdout.contains("executor_live_pair=passed")'
+          message: Both Gateway owners must settle the signed no-op and record the executor result.
+          severity: high
+  - name: cleanup
+    dependsOn: [{job: compare, condition: {type: completed}}]
+    steps:
+      - name: remove-guests
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: executor-proof-live-cleanup
+          methodName: execute
+          inputs:
+            env:
+              PROOF_BUNDLE: '${{ inputs.bundle }}'
+            run: bash "$PROOF_BUNDLE/invoke" cleanup
+      - name: assert-cleanup
+        dependsOn: [{step: remove-guests, condition: {type: succeeded}}]
+        task:
+          type: assert
+          expr: 'steps["remove-guests"].outputs.stdout.contains("guest_leftovers=0")'
+          message: Both owned guests must be absent.
+          severity: high

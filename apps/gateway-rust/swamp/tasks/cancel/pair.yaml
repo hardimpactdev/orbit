@@ -1,0 +1,30 @@
+id: 28377e4b-c834-4f4f-8578-64114a1fe89c
+name: tasks-cancel-native-pair
+version: 1
+description: Compare ordinary Task cancel admission and keyed replay through the PHP and Rust writers.
+inputs:
+  type: object
+  properties:
+    proof_root: {type: string, pattern: '^/home/orbit/tasks-cancel\.[a-zA-Z0-9]+$'}
+  required: [proof_root]
+jobs:
+- name: comparison
+  steps:
+  - name: ordinary-cancel-pair
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: tasks-cancel-native-pair
+      methodName: execute
+      inputs:
+        env:
+          PROOF_ROOT: '${{ inputs.proof_root }}'
+        timeout: 175000
+        run: '"$PROOF_ROOT/tools/pair"'
+  - name: settlement-notices-and-cleanup
+    dependsOn: [{step: ordinary-cancel-pair, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["ordinary-cancel-pair"].outputs.stdout.contains("matched_cancel_replay_notices=yes fixture_disposed=yes")'
+      message: Both writers settled the group, replayed the same receipt and emitted the expected notices. Both fixtures were disposed.
+      severity: high

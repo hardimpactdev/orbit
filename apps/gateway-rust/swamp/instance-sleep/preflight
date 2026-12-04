@@ -1,0 +1,46 @@
+#!/bin/bash
+# Host-side checks for the disposable Sleep pair on the already provisioned nested fleet.
+set -euo pipefail
+source /etc/orbit/instance
+[[ $ORBIT_INSTANCE_ID == 4225 && $ORBIT_NODE == beast ]]
+base=2c6260c24ade4b38736d5efa58b4e1716a3cda7d
+stock=0517c52bf0120bfbaa7bc8259ae76aa00abf86a4
+executor=78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9
+capability=2a8fecfcc3090e996cd60df88af48b29e6522399
+chart=35b5391dc7f6eafa62fa89d1a341b903d8817993
+chart_dir=apps/gateway-rust/instance-release-power
+artifacts=/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts
+executor_sha=6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca
+
+[[ $(git rev-parse "$chart:$chart_dir/sleep.mmd") == 1f4bf913cbb5bdd5b3ee7feb230b1a0f511a902d ]]
+[[ $(git rev-parse "$chart:$chart_dir/sleep-review.md") == daf819733f66dcbad8f4061268b6832cac87429d ]]
+git merge-base --is-ancestor "$base" HEAD
+git diff --exit-code "$capability" "$executor" -- apps/agent/crates/{power,executor,executor-core}
+printf 'worktree=%s\nhead=%s\nstock=%s\nstock_gateway_tree=%s\nexecutor=%s\npower_tree=%s\n' \
+    "$(git rev-parse --show-toplevel)" "$(git rev-parse HEAD)" "$stock" "$(git rev-parse "$stock:apps/gateway")" "$executor" \
+    "$(git rev-parse "$executor:apps/agent/crates/power")"
+sudo -n incus exec nested-gateway -- sh -ec '
+    command -v swamp
+    printf "%s  %s/orbit-agent\n" "$2" "$1" | sha256sum -c
+    sha256sum "$1/nats-server"
+    readlink -f /opt/orbit/websocket
+    printf "gateway_namespace=%s\n" "$(readlink /proc/self/ns/net)"
+    for root in /home/orbit/pr-r2-1b44/runs /home/orbit/rt-set-r2/runs; do
+        printf "other_run_paths=%s\n" "$root"
+        find "$root" -mindepth 1 -maxdepth 1 -type d -printf "%f\n"
+    done
+' _ "$artifacts" "$executor_sha"
+sudo -n incus exec nested-app-dev -- sh -ec '
+    test -S /var/lib/incus/unix.socket
+    test "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs
+    image=$(incus image info ubuntu-26.04-instance-stock --project orbit-instances | sed -n "s/^Fingerprint: //p")
+    test "$image" = 0b121a91976b4101a5dabf56cf8198d19fa119e617f235fec562f84e56b55155
+    printf "appdev_namespace=%s\nfixture_image=%s\n" "$(readlink /proc/self/ns/net)" "$image"
+    printf "private_probe_namespace="
+    unshare --net --mount readlink /proc/self/ns/net
+    printf "node_swap_limit=%s\n" "$(cat /sys/fs/cgroup/memory.swap.max)"
+    command -v caddy
+    command -v php
+    incus list --project orbit-instances -f csv -c ns
+'
+printf 'beast_memory_bytes=%s\nbeast_swap_bytes=%s\n' "$(cat /sys/fs/cgroup/memory.current)" "$(cat /sys/fs/cgroup/memory.swap.current)"

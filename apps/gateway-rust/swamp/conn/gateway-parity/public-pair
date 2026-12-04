@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+export HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
+trap 'printf "fixture step failed at line %s\n" "$LINENO" >&2' ERR
+fixture=$1
+
+export APP_ENV=testing APP_DEBUG=false APP_URL=http://gateway.orbit DB_CONNECTION=sqlite DB_URL=
+export CACHE_STORE=array SESSION_DRIVER=array QUEUE_CONNECTION=sync ORBIT_GATEWAY_QUEUE_DRIVER=database LOG_CHANNEL=stderr
+export NO_PROXY=127.0.0.1,127.0.0.2,swamp.orbit no_proxy=127.0.0.1,127.0.0.2,swamp.orbit
+unset ORBIT_RUST_ENGINE_SOCKET SWAMP_SERVE_URL SWAMP_SERVER_URL SWAMP_SERVER_TOKEN
+export ORBIT_SWAMP_ADDRESS=127.0.0.1
+exec 9</home/orbit
+flock -w 20 9
+[[ -z $(ss -H -ltn "sport = :443" | awk '$4 == "127.0.0.1:443"') ]]
+pids=()
+stop() {
+    local pid
+    for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+    for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+    pids=()
+}
+trap stop EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+for owner in stock rust; do
+    echo "leg=$owner" >&2
+    leg="$fixture/runtime/$owner"
+    mkdir -p "$leg"
+    export DB_DATABASE="$leg/gateway.sqlite" ORBIT_HOME="$leg" APP_KEY="base64:$(openssl rand -base64 32)"
+    export APP_CONFIG_CACHE="$leg/config.php" APP_PACKAGES_CACHE="$leg/packages.php" APP_SERVICES_CACHE="$leg/services.php"
+    export ORBIT_RUST_CONN_OPERATIONS_SOCKET=
+    cd "$fixture/$owner/apps/gateway"
+    touch "$DB_DATABASE"
+    php artisan migrate --force --no-interaction >"$leg/migrate.log" 2>&1
+    if [[ -x "$fixture/conn-server" ]]; then
+        provider_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+        printf '%s\n' "$provider_port" >"$leg/port"
+        for session in old admin; do
+            "$fixture/conn-server" auth session issue --base-dir "$leg/conn" \
+                --label 'Orbit Gateway' --ttl 1h --json >"$leg/$session.json" 2>>"$leg/provider.log"
+        done
+        CONN_SERVER_INERT=1 "$fixture/conn-server" serve --base-dir "$leg/conn" \
+            --host 127.0.0.1 --port "$provider_port" --no-browser >"$leg/provider.log" 2>&1 &
+        pids+=("$!")
+        for ((attempt=0; attempt<100; attempt++)); do
+            curl -fsS "http://127.0.0.1:$provider_port/.well-known/t3/environment" >/dev/null 2>&1 && break
+            kill -0 "${pids[-1]}"
+            sleep .05
+        done
+        curl -fsS "http://127.0.0.1:$provider_port/.well-known/t3/environment" >/dev/null
+        for mode in issue redeem; do
+            drop_path=/api/auth/pairing-token
+            [[ $mode == issue ]] || drop_path=/oauth/token
+            python3 "$fixture/drop-pairing-reply.py" "$provider_port" "$leg/dropped-$mode" "$drop_path" \
+                >"$leg/drop-$mode-port" 2>"$leg/drop-$mode.log" &
+            pids+=("$!")
+            for ((attempt=0; attempt<100; attempt++)); do
+                [[ -s "$leg/drop-$mode-port" ]] && break
+                kill -0 "${pids[-1]}"
+                sleep .05
+            done
+            test -s "$leg/drop-$mode-port"
+        done
+    else
+        deno run --no-config --allow-net=127.0.0.1 "$fixture/provider.ts" >"$leg/port" 2>"$leg/provider.log" &
+        pids+=("$!")
+    fi
+    if [[ $owner == stock ]]; then
+        serve="$fixture/serve"
+        export SWAMP_SERVER_TOKEN_FILE="$leg/token" ORBIT_SWAMP_CA_PATH="$leg/ca.pem" SWAMP_CA_CERT="$leg/ca.pem"
+        (
+            openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+                -subj /CN=conn-pair-ca -keyout "$leg/ca.key" -out "$leg/ca.pem"
+            openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+                -subj /CN=swamp.orbit -keyout "$leg/key.pem" -out "$leg/cert.csr"
+            printf 'subjectAltName=DNS:swamp.orbit,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\n' >"$leg/cert.ext"
+            openssl x509 -req -in "$leg/cert.csr" -CA "$leg/ca.pem" -CAkey "$leg/ca.key" \
+                -CAcreateserial -days 1 -extfile "$leg/cert.ext" -out "$leg/cert.pem"
+        ) >"$leg/tls.log" 2>&1
+        swamp serve --repo-dir "$serve" --host 127.0.0.1 --port 443 --trusted-hosts swamp.orbit \
+            --cert-file "$leg/cert.pem" --key-file "$leg/key.pem" --auth-mode token --admins user:fixture \
+            --club-api-key-file "$SWAMP_API_KEY_FILE" --no-schedule >"$leg/serve.log" 2>&1 &
+        pids+=("$!")
+        for ((attempt=0; attempt<100; attempt++)); do
+            curl -fsS --cacert "$leg/ca.pem" https://127.0.0.1/ready >/dev/null 2>&1 && break
+            kill -0 "${pids[-1]}" || { echo "Disposable Swamp serve exited before readiness" >&2; exit 1; }
+            sleep .1
+        done
+        curl -fsS --cacert "$leg/ca.pem" https://127.0.0.1/ready >/dev/null
+        swamp worker connect wss://127.0.0.1 --ca-cert "$leg/ca.pem" --token-file "$leg/enrollment" \
+            --server-token-file "$SWAMP_SERVER_TOKEN_FILE" --label role=swamp --cache-dir "$leg/worker-cache" \
+            >"$leg/worker.log" 2>&1 &
+        pids+=("$!")
+    else
+        export SPIKE_NATIVE_DB="$leg/native.sqlite" ORBIT_RUST_CONN_OPERATIONS_SOCKET="$leg/rust.sock"
+        "$fixture/rust-gateway" serve >"$leg/rust.log" 2>&1 &
+        pids+=("$!")
+        for ((attempt=0; attempt<100; attempt++)); do
+            [[ -S "$ORBIT_RUST_CONN_OPERATIONS_SOCKET" ]] && break
+            kill -0 "${pids[-1]}"
+            sleep .05
+        done
+        test -S "$ORBIT_RUST_CONN_OPERATIONS_SOCKET"
+        if [[ -x "$fixture/nats-server" ]]; then
+            php "$fixture/start-broker.php" "$leg"
+            "$fixture/nats-server" -c "$leg/nats.conf" >"$leg/broker.log" 2>&1 &
+            broker=$!
+            pids+=("$broker")
+            port_file="$leg/nats-server_$broker.ports"
+            timeout 5 bash -c 'until test -s "$1"; do sleep .05; done' _ "$port_file"
+            export SPIKE_NATS_URL SPIKE_NATS_SEED_FILE="$leg/worker.seed"
+            SPIKE_NATS_URL=$(php -r 'echo json_decode(file_get_contents($argv[1]), true, flags: JSON_THROW_ON_ERROR)["nats"][0];' "$port_file")
+            export ORBIT_RUST_ENGINE_SOCKET="$leg/engine.sock" ORBIT_RUST_SOCKET="$leg/public.sock"
+            export ORBIT_RUST_FAMILIES=conn
+            export ORBIT_RUST_EXCLUDED_OPERATIONS=ai_router.task_guard,instance.start,node.add,instance.fleet,conn.session_hold,conn.launch,conn.operation_cancel
+            env -u ORBIT_RUST_CONN_OPERATIONS_SOCKET "$fixture/rust-gateway" engine:worker >"$leg/engine.log" 2>&1 &
+            pids+=("$!")
+            env -u ORBIT_RUST_CONN_OPERATIONS_SOCKET -u APP_KEY -u APP_PREVIOUS_KEYS \
+                ORBIT_RUST_LISTEN_SOCKET="$ORBIT_RUST_SOCKET" SPIKE_NATIVE_DB="$leg/public.sqlite" \
+                "$fixture/rust-gateway" serve >"$leg/listener.log" 2>&1 &
+            pids+=("$!")
+            timeout 5 bash -c 'until test -S "$ORBIT_RUST_ENGINE_SOCKET" && test -S "$ORBIT_RUST_SOCKET"; do sleep .05; done'
+            export CONN_PROOF_PUBLIC_CLEANUP=1
+        fi
+    fi
+    for ((attempt=0; attempt<100; attempt++)); do
+        [[ -s "$leg/port" ]] && break
+        sleep .05
+    done
+    if [[ $owner == stock ]]; then
+        ORBIT_SWAMP_RUN_TOKEN=$(<"$SWAMP_SERVER_TOKEN_FILE") ORBIT_SWAMP_READ_TOKEN=$(<"$SWAMP_SERVER_TOKEN_FILE") \
+            php artisan queue:work gateway --queue=operation-starts --sleep=1 >"$leg/queue.log" 2>&1 &
+    else
+        php artisan queue:work gateway --queue=operation-starts --sleep=1 >"$leg/queue.log" 2>&1 &
+    fi
+    pids+=("$!")
+    gateway_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    gateway="http://127.0.0.1:$gateway_port"
+    gateway_bind=127.0.0.1
+    ingress=()
+    if [[ -n ${CONN_PROOF_CALLER_PID:-} ]]; then
+        gateway_bind=0.0.0.0
+        ingress=("$leg" "$CONN_PROOF_CALLER_PID" "http://192.0.2.1:$gateway_port")
+    fi
+    if [[ $owner == stock ]]; then
+        ORBIT_SWAMP_RUN_TOKEN=$(<"$SWAMP_SERVER_TOKEN_FILE") ORBIT_SWAMP_READ_TOKEN=$(<"$SWAMP_SERVER_TOKEN_FILE") \
+            php -S "$gateway_bind:$gateway_port" -t public public/index.php >"$leg/http.log" 2>&1 &
+    else
+        php -S "$gateway_bind:$gateway_port" -t public public/index.php >"$leg/http.log" 2>&1 &
+    fi
+    pids+=("$!")
+    for ((attempt=0; attempt<100; attempt++)); do
+        curl -fsS "$gateway/up" >/dev/null 2>&1 && break
+        kill -0 "${pids[-1]}"
+        sleep .05
+    done
+    curl -fsS "$gateway/up" >/dev/null
+    if [[ ${CONN_PROOF_PUBLIC_CLEANUP:-} == 1 ]]; then
+        rollback_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+        export CONN_PROOF_SWITCHBACK_URL="http://127.0.0.1:$rollback_port"
+        ORBIT_RUST_FAMILIES= php -S "127.0.0.1:$rollback_port" -t public public/index.php >"$leg/php-switchback.log" 2>&1 &
+        pids+=("$!")
+        timeout 5 bash -c 'until curl -fsS "$CONN_PROOF_SWITCHBACK_URL/up" >/dev/null; do sleep .05; done'
+    fi
+    port=$(head -1 "$leg/port")
+    [[ "$port" =~ ^[0-9]+$ ]]
+    php -d display_errors=0 -d log_errors=0 "$fixture/public-pair.php" "http://127.0.0.1:$port" "$owner" "$gateway" "${ingress[@]}" >"$leg/result.json"
+    stop
+done
+python3 - "$fixture" <<'PYTHON'
+import json
+from pathlib import Path
+import sys
+
+runtime = Path(sys.argv[1]) / "runtime"
+stock, rust = [json.loads((runtime / owner / "result.json").read_text()) for owner in ("stock", "rust")]
+if stock != rust:
+    raise SystemExit("Conn public result mismatch")
+print(json.dumps(stock, sort_keys=True))
+PYTHON
+echo conn_public_pair=passed

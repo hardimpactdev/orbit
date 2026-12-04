@@ -1,0 +1,95 @@
+{
+  "assert_step": "public-result-and-signed-effects",
+  "binary_sha256": {
+    "executor": "fc16d9a3d54910251dd8ff654a7b2b99a712d141b67017e3e17ded92bd39f833",
+    "gh": "2a50166c5728e8fdbe5ea924c008c7ba09b476dfe448f6af17c1b3ecb471a791",
+    "nats-server": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66",
+    "worker": "da80f1e4109ecdeaf5541723fc73241262de0ff18e03106504c85b346280237a"
+  },
+  "case_id": "tasks-publish-live-workflow-refusal",
+  "expected": {
+    "grants_retired": true,
+    "head_updated": false,
+    "result": {
+      "error_code": "tasks.publish_workflow_change",
+      "refused": [
+        ".github/workflows/check.yml"
+      ],
+      "refused_more": 0
+    }
+  },
+  "job": "publish",
+  "observations": {
+    "cleanup": {
+      "leftovers": 0
+    },
+    "rust": {
+      "result": {
+        "native_assert": "Check the base",
+        "native_cleanup": [
+          "Discard the copy scratch",
+          "Remove local scratch"
+        ],
+        "native_jobs": {
+          "cleanup": "failed",
+          "publish": "failed"
+        },
+        "native_workflow": "operation-task-publish-read",
+        "observed": {
+          "grants_retired": true,
+          "head_updated": false,
+          "result": {
+            "error_code": "tasks.publish_workflow_change",
+            "refused": [
+              ".github/workflows/check.yml"
+            ],
+            "refused_more": 0
+          }
+        },
+        "operation": 2,
+        "owner": "rust",
+        "provider_run": "200e6645-4271-41de-8267-588354b61302",
+        "seconds": 69.07,
+        "signed_steps": []
+      },
+      "workflow_run": "0b9e49d8-b0f6-4b2a-94bf-b8102334bbbf"
+    },
+    "stock": {
+      "result": {
+        "native_assert": "Check the base",
+        "native_cleanup": [
+          "Discard the copy scratch",
+          "Remove local scratch"
+        ],
+        "native_jobs": {
+          "cleanup": "failed",
+          "publish": "failed"
+        },
+        "native_workflow": "operation-task-publish",
+        "observed": {
+          "grants_retired": true,
+          "head_updated": false,
+          "result": {
+            "error_code": "tasks.publish_workflow_change",
+            "refused": [
+              ".github/workflows/check.yml"
+            ],
+            "refused_more": 0
+          }
+        },
+        "operation": 2,
+        "owner": "stock",
+        "provider_run": "80c065c6-ee45-4ec9-b08c-7f9c04b6179d",
+        "seconds": 78.07,
+        "signed_steps": []
+      },
+      "workflow_run": "74dd04e5-7efa-4d6f-8a66-ca602809a7a0"
+    }
+  },
+  "run_id": "0b9e49d8-b0f6-4b2a-94bf-b8102334bbbf",
+  "rust_source_commit": "3e47cbd82d491f0978a469751e14023b849cfce5",
+  "scenario": "Refuse a checked copy that changes a workflow under .github/workflows",
+  "source_commit": "8bdee04fc12fdf76f21b43ab64f9602c84177370",
+  "status": "succeeded",
+  "verified_at": "2026-12-03T02:36:40Z"
+}

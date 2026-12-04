@@ -1,0 +1,29 @@
+{
+  "step": "create_fixture",
+  "case_id": "database-write-stock",
+  "cleanup": {
+    "assert_step": "check_no_leftovers",
+    "leftovers": 0,
+    "status": "succeeded"
+  },
+  "completed_at": "2026-12-02T13:27:50.707Z",
+  "duration_ms": 109355,
+  "expected": {
+    "setup": "succeeded",
+    "contract": "succeeded"
+  },
+  "fixture": "p1db-w-48fd6ded0a15",
+  "job": "setup",
+  "observed": {
+    "error_code": "database.server_start_failed",
+    "operation_id": 420,
+    "failed_step": "Start the container",
+    "setup": "failed",
+    "contract": "skipped"
+  },
+  "php_vs_rust_parity": false,
+  "run_id": "27b19356-07df-4e2f-a3ec-1eb5babcd763",
+  "started_at": "2026-12-02T13:26:01.352Z",
+  "verdict": "failed",
+  "workflow": "phase1-database-write-stock"
+}

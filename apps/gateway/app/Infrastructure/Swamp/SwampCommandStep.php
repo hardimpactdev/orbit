@@ -37,6 +37,20 @@ final readonly class SwampCommandStep
 {
     public function __construct(private SwampVaultExecutionCopy $copies, private WebSocketClient $socket) {}
 
+    /** Check the identity actually published by serve before opting into an alternate workflow. */
+    public function hasWorkflow(string $id, string $name): bool
+    {
+        try {
+            $reply = $this->read('workflow.get', ['workflowIdOrName' => $id]);
+        } catch (ResourceOperationException|SwampTerminalReadUnavailable) {
+            return false;
+        }
+        $workflow = $reply['workflow'] ?? $reply['data'] ?? $reply;
+        $workflow = is_array($workflow) ? ($workflow['workflow'] ?? $workflow) : [];
+
+        return is_array($workflow) && ($workflow['id'] ?? null) === $id && ($workflow['name'] ?? null) === $name;
+    }
+
     /** Bind this descriptor with a whole task.inputs.env vault.get expression, never run/argv.
      * @return array{vault:string,key:string}
      */
@@ -45,17 +59,75 @@ final readonly class SwampCommandStep
         return $this->copies->synchronize($vault, $key, $value);
     }
 
+    /** @param array<string,string> $identity */
+    public function findClaimedStep(string $workflow, string $key, array $identity): ?string
+    {
+        $reply = $this->read('workflow.run.search', ['workflow' => $workflow, 'inputs' => $identity,
+            'tags' => ['orbit_start_key' => $key], 'limit' => 2]);
+        $data = $reply['data'] ?? null;
+        $rows = is_array($data) ? ($data['results'] ?? null) : null;
+        if (($reply['total'] ?? null) === 0 && $rows === []) {
+            return null;
+        }
+        $row = is_array($rows) ? ($rows[0] ?? null) : null;
+        $tags = is_array($row) ? ($row['tags'] ?? null) : null;
+        if (($reply['total'] ?? null) !== 1 || ! is_array($rows) || ! array_is_list($rows) || count($rows) !== 1
+            || ! is_array($row) || ($row['workflowName'] ?? null) !== $workflow || isset($row['parentRun'])
+            || ! is_array($tags) || ($tags['orbit_start_key'] ?? null) !== $key
+            || ! is_string($id = $row['runId'] ?? null) || ! Str::isUuid($id)
+            || ! $this->stepIdentity($row, $identity)) {
+            throw $this->unavailable();
+        }
+
+        return $id;
+    }
+
+    /**
+     * @param  array<string,string>  $identity
+     * @return array{exit_code:int}|null
+     */
+    public function claimedStepExit(string $id, array $identity, string $job, string $step): ?array
+    {
+        $run = $this->history($id);
+        if (($run['id'] ?? null) !== $id || isset($run['parentRun']) || ! $this->stepIdentity($run, $identity)) {
+            throw $this->unavailable();
+        }
+        if (in_array($run['status'] ?? null, ['failed', 'cancelled'], true)) {
+            return ['exit_code' => 125];
+        }
+        if (($run['status'] ?? null) !== 'succeeded') {
+            return null;
+        }
+        $terminal = $this->terminalOutput($run, ['job' => $job, 'step' => $step], requireOutput: true);
+        $exit = $terminal['exit_code'] ?? null;
+        if (array_keys($terminal) !== ['exit_code'] || ! is_int($exit) || $exit < 0 || $exit > 255) {
+            throw $this->unavailable();
+        }
+
+        return ['exit_code' => $exit];
+    }
+
+    /** @param array<string,mixed> $run
+     * @param  array<string,string>  $identity
+     */
+    private function stepIdentity(array $run, array $identity): bool
+    {
+        $inputs = $run['inputs'] ?? null;
+
+        return is_array($inputs) && array_all($identity, static fn (string $value, string $field): bool => ($inputs[$field] ?? null) === $value);
+    }
+
     /** One native lookup for a lost start confirmation. Missing evidence never permits resubmission. */
     public function recoverUnbound(Operation $operation): void
     {
         $direct = app(DirectOperation::class);
         $workflow = $direct->workflowFor($operation);
-        $start = ['key' => 'operation:'.$operation->id, 'workflow' => $workflow];
+        if ($workflow === null || ! $direct->usesNativeTerminal($operation)) {
+            return;
+        }
+        $start = ['key' => $direct->startKey($operation), 'workflow' => $workflow];
         $timedOut = ExpireOperationAction::needsTerminalReceipt($operation) || InstanceMigrateProjection::unsettled($operation);
-        if ($workflow === null || ! $direct->usesNativeTerminal($operation) || isset($operation->state['swamp_run_id'])
-            || (isset($operation->state['swamp_start']) && $operation->state['swamp_start'] !== $start)
-            || (! $timedOut && ($operation->status !== OperationStatus::Running || $operation->error_code !== 'swamp.start_uncertain'
-                || ($operation->state['swamp_start'] ?? null) !== $start))) {
+        if (! $this->canRecoverStart($operation, $start, $timedOut)) {
             return;
         }
         $reply = $this->read('workflow.run.search', [...(! $timedOut ? ['workflow' => $workflow] : []),
@@ -64,11 +136,12 @@ final readonly class SwampCommandStep
         $data = $reply['data'] ?? null;
         $rows = is_array($data) ? ($data['results'] ?? null) : null;
         if ($timedOut && ($reply['total'] ?? null) === 0 && $rows === []) {
-            DB::transaction(function () use ($operation): void {
+            DB::transaction(function () use ($operation, $start): void {
                 $current = Operation::query()->lockForUpdate()->findOrFail($operation->id);
-                if ((! ExpireOperationAction::needsTerminalReceipt($current) && ! InstanceMigrateProjection::unsettled($current)) || isset($current->state['swamp_run_id'])
+                if ((! ExpireOperationAction::needsTerminalReceipt($current) && ! InstanceMigrateProjection::unsettled($current))
                     || $current->kind !== $operation->kind || $current->node_id !== $operation->node_id
-                    || ($current->state['swamp_start'] ?? null) !== ($operation->state['swamp_start'] ?? null)) {
+                    || isset($current->state['swamp_start']) !== isset($operation->state['swamp_start'])
+                    || ! $this->canRecoverStart($current, $start, true)) {
                     return;
                 }
                 $timeout = $current->state['native_timeout'] ?? [];
@@ -103,15 +176,26 @@ final readonly class SwampCommandStep
         }
         DB::transaction(function () use ($operation, $runId, $start): void {
             $current = Operation::query()->lockForUpdate()->findOrFail($operation->id);
-            if (isset($current->state['swamp_run_id'])
-                || ((! ExpireOperationAction::needsTerminalReceipt($current) && ! InstanceMigrateProjection::unsettled($current)) && ($current->status !== OperationStatus::Running
-                    || $current->error_code !== 'swamp.start_uncertain' || ($current->state['swamp_start'] ?? null) !== $start))
+            $timedOut = ExpireOperationAction::needsTerminalReceipt($current) || InstanceMigrateProjection::unsettled($current);
+            if (! $this->canRecoverStart($current, $start, $timedOut)
                 || $current->node_id !== $operation->node_id || $current->kind !== $operation->kind) {
                 return;
             }
-            app(OperationStore::class)->change($current, ['dispatched_at' => now(), 'error_code' => (ExpireOperationAction::needsTerminalReceipt($current) || InstanceMigrateProjection::unsettled($current)) ? $current->error_code : null,
+            app(OperationStore::class)->change($current, ['dispatched_at' => now(), 'error_code' => $timedOut ? $current->error_code : null,
                 'state' => [...($current->state ?? []), 'swamp_run_id' => $runId]]);
         });
+    }
+
+    /** @param array{key: string, workflow: string} $start */
+    private function canRecoverStart(Operation $operation, array $start, bool $timedOut): bool
+    {
+        if (isset($operation->state['swamp_run_id']) || (! $timedOut && ($operation->status !== OperationStatus::Running || $operation->error_code !== 'swamp.start_uncertain'))) {
+            return false;
+        }
+        $stored = $operation->state['swamp_start'] ?? null;
+
+        return $stored === null ? $timedOut
+            : is_array($stored) && ($stored['key'] ?? null) === $start['key'] && ($stored['workflow'] ?? null) === $start['workflow'];
     }
 
     /** Called by the shared native terminal subscriber, never by a family step.
@@ -160,6 +244,8 @@ final readonly class SwampCommandStep
 
             return app(ExpireOperationAction::class)->execute($operation);
         }
+        app(NativeRunProgress::class)->recordTerminalHistory($operation->id, $runId, $run);
+        $operation->refresh();
         if ($operation->kind === 'instance.migrate') {
             try {
                 $result = $this->terminalOutput($run, $selector, requireOutput: true);

@@ -7,6 +7,7 @@ covers:
   - apps/gateway/app/Console/Commands/ReapFailedInstanceRemovalsCommand.php
   - apps/gateway/app/{Http/Requests/Instances/RemoveInstanceRequest,Models/InstanceRemoval,Models/InstanceRemovalMember}.php
   - apps/gateway/database/migrations/{2026_12_03_000000_allow_cold_recipe_image_rebuilds,2027_03_01_000000_add_kind_to_instance_removals,2027_03_02_000000_allow_ci_only_proof_copy_removals,2027_03_04_000000_add_reaper_retries_to_instance_removals,2027_03_05_000000_add_start_refusal_to_instance_removals}.php
+  - apps/gateway-rust/swamp/instance/restore/fixture.php
   - apps/cli/app/Commands/Instances/{DestroyInstanceCommand,UnregisterInstanceCommand}.php
   - swamp/{workflows/workflow-operation-instance-destroy.yaml,workflows/workflow-operation-instance-unregister.yaml,ansible/instance-container-destroy.yml}
 ---
@@ -20,6 +21,8 @@ orbit instance:destroy <instance> [--yes] [--force] [--idempotency-key=KEY] [--j
 ```
 
 The CLI requires confirmation (`--yes` in JSON or noninteractive mode). `--force` allows discarding dirty or unpushed work on host checkouts and is required to destroy a non-default container Instance, but never bypasses worktree-dependent checks, replication-slot checks, or branch-mismatch checks. The API returns HTTP 202 with an Operation; reusing an `Idempotency-Key` recovers the same admission after a lost reply.
+
+A completed removal publishes `instance.deleted` with the removed Instance ID. Applying the same terminal receipt again publishes no additional removal event. [Record events](/reference/events)
 
 ## Admission checks
 
@@ -49,7 +52,7 @@ While a task copy's [sync on the engine](/reference/gateway-engine#taskssync) ho
 
 Removal follows the [`instance:destroy` chart](/cli/instance/destroy):
 
-1. **Schedules and work checks:** Admission removes Schedule triggers. For non-forced host checkouts, Orbit fetches origin and refuses dirty or unpushed work (ignoring Orbit-rendered `.env` and `.env.testing`). `gh_cli` Projects require `--force` on host checkouts.
+1. **Schedules and work checks:** The CLI removes Schedule triggers during admission. For non-forced host checkouts, Orbit fetches origin and refuses dirty or unpushed work (ignoring Orbit-rendered `.env` and `.env.testing`). `gh_cli` Projects require `--force` on host checkouts.
 2. **Route withdrawal:** Orbit withdraws the Route (including a sole `pending` or `failed` Route) without a DNS grace wait and releases the Route publication hold as soon as withdrawal succeeds (`route_withdrawn_at`).
 3. **Processes and teardown:** Stops and removes Instance Processes, then runs Project teardown steps on host checkouts (skipped for containers).
 4. **Containers and databases:** Force-stops the container, drops owned databases and Valkey users, deletes SQLite files, and deletes the container and inner volume.
@@ -81,7 +84,7 @@ If admission refuses a reaper retry, Orbit records `start_refusal` and reports `
 
 ## Processes and Schedules
 
-Admission removes native Schedule triggers, and the removal run stops and removes all Instance Processes before dropping databases and source. Database rows stay until the run succeeds.
+The CLI removes native Schedule triggers during admission. A [Conn removal](/reference/conn#remove-an-instance) stops them when the committed Operation starts. The removal run stops and removes all Instance Processes before dropping databases and source. Database rows stay until the run succeeds.
 
 ## Keep unfinished transfer history
 
@@ -97,13 +100,15 @@ orbit instance:unregister [<instance>] [--yes] [--idempotency-key=KEY] [--json]
 
 Orbit refuses with HTTP 409 for container Instances (`instance.unregister_container`) and Instances owning a Database server database (`instance.unregister_owned_database`), and with `operation.kind_unavailable` for production Instances. A failed removal locks its kind (`destroy` vs `unregister`); switching kinds returns `instance.removal_conflict`.
 
+On a development Gateway with the Instance Rust worker enabled, unregister can remove the hibernation files using signed Node orders. This path applies to one host checkout with no Route, Process, Schedule or database work.
+
 ## Removal states and retained history
 
 A removal record is `removing`, `failed`, `completed`, or `abandoned`. Completed removals delete their members; abandoned removals (created only by `instance:restore`) stamp `abandoned_at` on retained members and stay immutable.
 
 ## Restore a failed removal
 
-[`instance:restore`](/cli/instance/restore) abandons a failed host-checkout `destroy` and brings the Instance and its Route back to `active` when no destructive step (source, container, Processes, teardown, or SQLite deletion) ran. It uses a 900-second run budget and holds the Instance and Route locks.
+[`instance:restore`](/cli/instance/restore) abandons a failed host-checkout `destroy` and brings the Instance and its Route back to `active` when no destructive step (source, container, Processes, teardown, or SQLite deletion) ran. It uses a 900-second run budget and holds the Instance and Route locks. A removal that records `instance.removal_incomplete` retains its progress so restore can tell which destructive steps ran.
 
 Orbit refuses restore before changing anything (`instance.restore_unsupported`, `instance.restore_state_invalid`, `instance.restore_already_removed`, `instance.restore_busy`, `instance.restore_source_changed`) if the removal is still running, timed out unconfirmed, or targets a container or non-PostgreSQL server database. Restore is also refused if the removal had saved Schedules or SQLite files, lacks a single retiring Route, or if the checkout or Route changed.
 

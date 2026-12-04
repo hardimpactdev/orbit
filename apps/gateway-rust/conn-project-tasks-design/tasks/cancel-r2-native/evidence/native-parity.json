@@ -1,0 +1,203 @@
+{
+  "source": {
+    "approval": "12b842c4dd7fb9daea7289267f66c4cd5412b331",
+    "chart_commit": "05d1c07ceaf4cb1df303c1cec3ef6a1e8d121ca4",
+    "stock_php": "12e31ef8ce39ace868fe9f44cd52f7fceba54c3a",
+    "implementation": "95cb4c59cf11650b564a2f5da32775e2d35ea2a9",
+    "matched_tree": "743dee087a3fae4678f07d1d638d97a4adb01835",
+    "fixture_commit": "5a215534f8dccc1cf37e425653d9b9a15310a1bf",
+    "chart_blob": "f8af84785fa106b82273d881b551485c1efedcf6",
+    "brief_blob": "fbc002f846830d39d55976e19de3e854056a0b01",
+    "workflow_blob": "2272876558087c45db277e1e96c7bc9929acd582",
+    "staged_source_manifest_sha256": "70240c38ea8ac993ff8750dd636d45db5cf2a57a50c71c519d5be2b43fa541ea",
+    "elf_sha256": "14d5da284c52b9e94c48e31a6f9afcc4a7076fdb8ad9e0b81635dfef3c059e6b",
+    "elf_bytes": 55573056
+  },
+  "native": {
+    "workflow": "e34c6e33-e4e7-49c3-890c-fde868d0ecba",
+    "run": "607ae455-a607-425d-b6f9-872476053ab2",
+    "started_at": "2026-12-02T10:00:03.004Z",
+    "completed_at": "2026-12-02T10:00:11.231Z",
+    "status": "succeeded",
+    "job": "comparison",
+    "pair_step": "ordinary-cancel-pair",
+    "pair_exit": 0,
+    "pair_artifacts": [
+      {
+        "name": "result",
+        "dataId": "e71d58ed-3a41-4dd1-8820-507f13eabe81",
+        "version": 2
+      },
+      {
+        "name": "log",
+        "dataId": "1e8a2f3d-09e6-4da9-aaed-b7decd65797d",
+        "version": 2
+      }
+    ],
+    "assertion": {
+      "step": "settlement-notices-and-cleanup",
+      "status": "succeeded",
+      "completed_at": "2026-12-02T10:00:11.227Z",
+      "observed_stdout_marker": "matched_cancel_replay_notices=yes fixture_disposed=yes"
+    },
+    "workflow_reports": [
+      {
+        "name": "report-swamp-workflow-summary",
+        "dataId": "e78463ad-a397-446a-b0a2-bce52a60353d",
+        "version": 2
+      },
+      {
+        "name": "report-swamp-workflow-summary-json",
+        "dataId": "84176d99-27ba-4e24-96e7-67720cd91795",
+        "version": 2
+      }
+    ],
+    "ordinary_legs": [
+      "stock",
+      "rust"
+    ]
+  },
+  "observation": {
+    "legs": {
+      "stock": {
+        "cancel_request_id": "1c31ca13-286d-4812-b3c9-3b89a29d89e6",
+        "show_request_id": "3bf16833-0159-4e02-8bbc-eb3edee39d41",
+        "replay_request_id": "1bcf814f-baf1-41fe-8889-50a335f360ea",
+        "http_statuses": [
+          202,
+          200,
+          202
+        ],
+        "operation_id": 1,
+        "operation_status": "succeeded",
+        "operation_sequence": 2,
+        "writer_provenance": null,
+        "group_and_children": [
+          "cancelled",
+          "cancelled",
+          "completed"
+        ],
+        "insight_child_count": 2,
+        "empty_worker_and_notice_tables": {
+          "jobs": 0,
+          "operation_engine_steps": 0,
+          "rust_firewall_notices": 0,
+          "task_workspace_operations": 0
+        },
+        "pending_effects": 0
+      },
+      "rust": {
+        "cancel_request_id": "ac13b213-b4e5-48a9-8875-a7092dce08fa",
+        "show_request_id": "c18d77ac-b692-435f-841b-b29700086605",
+        "replay_request_id": "fb5f8b8c-d933-420c-90c4-c22bd5803fbe",
+        "http_statuses": [
+          202,
+          200,
+          202
+        ],
+        "operation_id": 1,
+        "operation_status": "succeeded",
+        "operation_sequence": 2,
+        "writer_provenance": "rust",
+        "group_and_children": [
+          "cancelled",
+          "cancelled",
+          "completed"
+        ],
+        "insight_child_count": 2,
+        "empty_worker_and_notice_tables": {
+          "jobs": 0,
+          "operation_engine_steps": 0,
+          "rust_firewall_notices": 0,
+          "task_workspace_operations": 0
+        },
+        "pending_effects": 0
+      }
+    },
+    "rust_single_transaction_write_order": [
+      "insert into operations ",
+      "insert into rust_firewall_notices ",
+      "update operations set status",
+      "insert into rust_firewall_notices ",
+      "update tasks set taskable_type",
+      "update tasks set status",
+      "insert into rust_task_cancel_effects "
+    ],
+    "rust_private_exchanges": 1,
+    "matching_redacted_notices": [
+      [
+        "orbit",
+        "operation.created",
+        1,
+        {
+          "current_step": null,
+          "id": 1,
+          "kind": "tasks.cancel",
+          "sequence": 1,
+          "status": "queued",
+          "target_id": 1,
+          "target_type": "task_group"
+        }
+      ],
+      [
+        "operation.1",
+        "operation.updated",
+        1,
+        {
+          "current_step": null,
+          "id": 1,
+          "kind": "tasks.cancel",
+          "sequence": 2,
+          "status": "succeeded",
+          "target_id": 1,
+          "target_type": "task_group"
+        }
+      ],
+      [
+        "orbit",
+        "operation.updated",
+        1,
+        {
+          "current_step": null,
+          "id": 1,
+          "kind": "tasks.cancel",
+          "sequence": 2,
+          "status": "succeeded",
+          "target_id": 1,
+          "target_type": "task_group"
+        }
+      ],
+      [
+        "orbit",
+        "task_group.updated",
+        1,
+        {
+          "id": 1,
+          "line_diff": null,
+          "lines_added": null,
+          "lines_deleted": null,
+          "status": "cancelled"
+        }
+      ]
+    ],
+    "notice_capture": "Ordinary PHP broadcaster against the disposable null broadcast connection.",
+    "rust_sql_counts": "SQLite trace callbacks include repeated entries for trigger execution. The ordered outer writes are recorded above.",
+    "offline_comparison": "The comparator reproduced the retained native comparison byte for byte."
+  },
+  "cleanup": {
+    "separate_fixture_files": true,
+    "runtime_directories_absent": true,
+    "port_18468_unbound": true,
+    "native_released_at": "2026-12-02T10:00:33Z"
+  },
+  "prior_failure": {
+    "run": "4f74d60d-a605-4b89-a91d-6f9a56e70af9",
+    "manifest_blob": "0fe21ac96613d5402101fd2f502833db088863c1"
+  },
+  "raw_evidence": {
+    "archive_directory": "/srv/inner-pool/orbit-4225-complete-build.qkrHKx/task-cancel-95cb4c59.TScXXdDi/native-corrective.ImVILDiZ",
+    "sha256_manifest": "5c88b1b5ba3e69126e0461f060fea4be05f73e7320682361c8227f4f583b64f9",
+    "file_count": 62,
+    "retained_remote_fixture": "/home/orbit/task-cancel-r2-05d1c0/evidence.EJH7F38a"
+  }
+}

@@ -1,0 +1,82 @@
+sequenceDiagram
+  %% status: draft
+  %% Phase 1 delegated scope approved in the companion brief.
+  %% command: instance:register
+  %% kind: instance.register
+  %% Proposed Rust path. Existing raw inputs and stock bindings are pinned in register-review.md.
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane A icon=server pill=observer tone=amber
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant A as Node agent<br/>checkout facts
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as app-dev Node<br/>executor
+  A->>GW: Report checkout facts<br/>source · owner · .env
+  %%> Use orbit-nats for the Rust binding. Keep the existing PHP ingress and notices. Qualify an inode-preserving host group/mode action before selecting the shared .env repair.
+  %%> 1. The online Node agent reports this checkout and application on change. Reuse the stored report. Admission does not poll the machine.
+  CLI->>GW: Repair a host checkout<br/>POST /api/v1/instances/register
+  %%> 2. The CLI or instance-register MCP tool sends the caller's project_id and source_path, with the reserved name/root as needed.
+  alt Stage 1 · internal Process installer only
+  Note over GW: PHP owns registration<br/>one dispatcher per member
+  %%> 3. In the Process installer R2, PHP admits the registration and freezes the indexed members. The record-only repair still returns 201. For queued work PHP returns 202 and owns the parent selector and all signed member orders.
+  opt Captured member and supported installer plan
+  GW->>EN: Call private member hooks<br/>capture · render
+  %%> 4. Rust captures eligible definitions in PHP admission and renders the indexed template at parent start. PHP binds the member to the registration and waits for protection and setup.
+  GW->>N: Dispatch the member orders<br/>PHP signs and records receipts
+  %%> 5. PHP alone dispatches the member’s resource orders, passing the NSS result to the rendering hook. A fresh systemd member needs root mount stat before publication and a host manager reload on new unit bytes. Both block this plan at the pin.
+  GW->>EN: Complete indexed member<br/>PHP supplies member outcome
+  %%> 6. Rust completes the captured member from its indexed result. PHP settles the registration and serves the public result.
+  end
+  else Stage 2 · full instance.register migration
+  GW->>EN: Forward caller and intent<br/>authorized app-dev Node
+  %%> 7. In this migration scope only, PHP keeps peer/Node authorization and Rust alone owns register admission and member dispatch. Rust replays a keyed Operation, checks active Linux app-dev placement, managed path, user, repository/layout, reported branch, commit and regular account-owned .env.
+  Note over EN: Match existing record<br/>capture requested effects
+  %%> 8. Recheck Project placement and the existing registered Instance, overlap, name, root, status and any Route ownership in the transaction. Capture setup and member lists only when requested.
+  alt All facts suffice
+  GW-->>CLI: 201 Instance active<br/>registration facts
+  %%> 9. With private/absent .env, empty setup and members, and no domain, activate and broadcast immediately. No queued Operation or signed orders.
+  else Node work needed
+  Note over EN: Gate all selected effects<br/>before binding the Rust owner
+  %%> 10. Protection requires an in-place metadata writer. Check setup, Process and Route contracts only when selected. The proposed 202 proof needs the metadata writer and cannot dispatch at the pin.
+  opt All selected effects supported
+  Note over EN: Bind registration work<br/>existing Instance ID
+  %%> 11. Store source digest, registration ID, captured facts and permitted effects, node admission/version and Rust owner. Keep public replay semantics. Registration supplies no explicit Instance lock key.
+  GW-->>CLI: 202 Accepted<br/>instance.register
+  %%> 12. Return the Operation envelope. The reservation is visible before machine work completes.
+  GW->>EN: Deliver durable start<br/>stored registration owner
+  %%> 13. The durable subscriber forwards the start. Rust renders from the immutable capture, sequences actual steps, signs NATS ORDERS and records correlated Operation, step, Node and order receipts before acknowledgment.
+  opt The reported .env needs protection
+  EN->>N: Protect existing .env<br/>metadata-only change · gap
+  %%> 14. On the caller Node keep the same regular file, bytes and user. Set group orbit-env and mode 0640. Needs an in-place metadata primitive with verified result. An order for a replacement file changes this contract.
+  N-->>EN: Confirm group and mode<br/>correlated RECEIPTS
+  %%> 15. Require successful owner/group/mode convergence before setup, Process work or publication. Keep private bytes off the bus.
+  end
+  opt Captured setup steps
+  EN->>N: Run each admitted step<br/>serial · execution gap
+  %%> 16. Rust owns one indexed result per ordered Project command, directory, account, environment and timeout. Arbitrary admitted setup programs need a defined execution contract.
+  end
+  opt Captured Process members
+  EN->>N: Read member inputs<br/>NSS home · root stat gap
+  %%> 17. After setup, fan out disjoint members. For a fresh systemd member NSS home and per-mount observations can start independently. A root mount read is a gap at the pin.
+  EN->>N: Install and verify member<br/>unit write · manager reload gap
+  %%> 18. Render with the observed account; write the unit, reload changed unit bytes, ensure its boot/running policy and read it back in order. The pin lacks the host manager reload. Rust alone binds each result to its index and verifies a fresh on-demand unit is loaded, active and disabled. A fresh install skips the separate pending restart. Existing start members use their bound path.
+  end
+  opt Reserved domain
+  Note over EN: Take serving-Node holds<br/>after members settle
+  %%> 19. Acquire only for publication against the current catalog. Preserve the register run identity, prepared workload and environment flags.
+  EN->>N: Publish the Route<br/>signed publisher steps
+  %%> 20. Apply the reviewed plan for matching shapes: concurrent NSS and trust reads, Node CSR, Gateway signature, files/trust, guarded Caddy validation and reload, then TLS observation. Each action has its own receipt. General Caddy promotion and same-hostname target-set updates retain their capability gaps.
+  Note over EN: Release publication holds<br/>after publisher ends
+  %%> 21. On completion or publisher failure release the run-owned holds. Preserve the terminal release path if the ordinary release failed.
+  end
+  Note over EN: Project indexed results<br/>facts · members · Route
+  %%> 22. Require every selected index. Record each settled member and the actual Route outcome. On success activate and clear first_setup_pending, on failure retain reserved with step/code for repair. Broadcast the Instance update once.
+  CLI->>GW: Read the registration<br/>operation:show
+  %%> 23. The public read returns the registered facts from admission, including the verified commit, or the failed step and code.
+  end
+  end
+  end

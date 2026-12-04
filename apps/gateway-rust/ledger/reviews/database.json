@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "family": "database",
+  "status": "approved",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-03T00:23:59Z",
+  "commit": "29ffe2e901cc50b174c219f435efa8105061c29f",
+  "blocking_findings": [],
+  "notes": "Read-only recovery re-review (thread 5feb2812 on mig-tasks-sabre) approved both fixes at 1bafa53a8d/5ed91801ab and evidence commit 29ffe2e901: guarded CREATE_RECOVERY and create_binding role/database removal for definitively failed creates, matching executor.md and gateway-engine.md contracts, and all six live paired proofs bound to 5ed91801ab with zero leftovers and zero regressions."
+}

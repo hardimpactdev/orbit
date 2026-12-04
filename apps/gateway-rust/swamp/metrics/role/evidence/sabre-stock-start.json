@@ -1,0 +1,34 @@
+{
+  "case_id": "metrics-role-stock-lifecycle",
+  "run_id": "17879d6b-6f25-4f35-a3b0-3d265991769b",
+  "workflow": "metrics-role-paired",
+  "mode": "stock",
+  "verified_at": "2026-12-02T21:28:13Z",
+  "verdict": "failed",
+  "php_vs_rust_parity": false,
+  "stock_gateway": "e39758c985",
+  "candidate_gateway": "7ad13deeec",
+  "fixture": {
+    "native_swamp_workflow_validated": true,
+    "systemd_and_docker_started": true,
+    "pinned_prometheus_and_grafana_images_pulled": true,
+    "ordinary_gateway_reached": true
+  },
+  "observed": {
+    "metrics.enable": {
+      "http_status": 202,
+      "owner": "stock-php",
+      "terminal_status": "failed",
+      "error_code": "swamp.start_unavailable"
+    },
+    "metrics.disable": {
+      "reached": false
+    },
+    "rust_leg_reached": false
+  },
+  "cleanup": {
+    "product_fixtures_left": 0,
+    "outer_fixtures_left": 0,
+    "matching_cgroups_left": 0
+  }
+}

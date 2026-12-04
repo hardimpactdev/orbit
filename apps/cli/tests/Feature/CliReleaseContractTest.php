@@ -120,6 +120,18 @@ function cli_release_artifacts(): string
     $root = (string) cli_release_temp('orbit-cli-artifacts');
     cli_release_fake_binary($root.'/artifacts/orbit-linux-x64/linux-x64', 'linux-x86_64');
     cli_release_fake_binary($root.'/artifacts/orbit-macos-arm64/mac-arm', 'macos-arm64');
+    $rust = $root.'/artifacts/rust-gateway-linux-x86_64';
+    $rustBinary = 'orbit-gateway-0.4681.0-linux-x86_64';
+    $rustMetadata = 'rust-gateway-version.json';
+    cli_release_fake_binary($rust.'/'.$rustBinary, 'linux-x86_64');
+    File::put($rust.'/'.$rustMetadata, json_encode([
+        'version' => '0.4681.0', 'commit' => str_repeat('a', 40),
+        'target' => 'x86_64-unknown-linux-musl', 'binary' => $rustBinary,
+    ], JSON_THROW_ON_ERROR));
+    File::put($rust.'/SHA256SUMS', implode('', array_map(
+        static fn (string $name): string => hash_file('sha256', $rust.'/'.$name)."  {$name}\n",
+        [$rustBinary, $rustMetadata],
+    )));
     // CI's tested agent delivery, as tools/combine_agent_delivery.py writes it.
     $manifest = ['commit' => str_repeat('a', 40), 'version' => '0.5.0', 'artifacts' => []];
     foreach (['linux-x86_64', 'macos-aarch64', 'macos-x86_64'] as $platform) {
@@ -226,7 +238,7 @@ describe('CLI release version', function (): void {
 });
 
 describe('CLI release assets', function (): void {
-    it('publishes only CLI binaries with sorted SHA256SUMS', function (): void {
+    it('publishes the CLI and Rust Gateway with sorted SHA256SUMS', function (): void {
         $root = cli_release_artifacts();
 
         [$exitCode, , $stderr] = cli_release_assets($root, '0.4681.0');
@@ -234,6 +246,8 @@ describe('CLI release assets', function (): void {
         $names = [
             'orbit-0.4681.0-linux-x86_64',
             'orbit-0.4681.0-macos-arm64',
+            'orbit-gateway-0.4681.0-linux-x86_64',
+            'rust-gateway-version.json',
         ];
         $expectedSums = implode('', array_map(
             static fn (string $name): string => hash_file('sha256', $root.'/release/'.$name)."  {$name}\n",
@@ -249,7 +263,7 @@ describe('CLI release assets', function (): void {
             ->and(fileperms($root.'/release/orbit-0.4681.0-linux-x86_64') & 0777)->toBe(0755);
     });
 
-    it('publishes CLI independently of missing or changed agent artifacts', function (string $fault): void {
+    it('publishes the CLI and Rust Gateway independently of missing or changed agent artifacts', function (string $fault): void {
         $root = cli_release_artifacts();
         match ($fault) {
             'digest' => File::append($root.'/agent-delivery/orbit-agent-linux-x86_64', 'changed'),
@@ -270,17 +284,18 @@ describe('CLI release assets', function (): void {
         [$exitCode, , $stderr] = cli_release_assets($root, '0.4681.0', agent: true);
 
         $agents = ['orbit-agent-linux-x86_64', 'orbit-agent-macos-aarch64', 'orbit-agent-macos-x86_64', 'orbit-executor-linux-x86_64'];
-        $binaries = [...$agents, 'orbit-0.4681.0-linux-x86_64', 'orbit-0.4681.0-macos-arm64'];
-        sort($binaries);
+        $checksummed = [...$agents, 'orbit-0.4681.0-linux-x86_64', 'orbit-0.4681.0-macos-arm64',
+            'orbit-gateway-0.4681.0-linux-x86_64', 'rust-gateway-version.json'];
+        sort($checksummed);
         $files = array_map(basename(...), File::files($root.'/release'));
         sort($files);
         $manifest = json_decode(File::get($root.'/release/manifest.json'), true);
 
         expect($exitCode)->toBe(0, $stderr)
-            ->and($files)->toBe(['SHA256SUMS', 'manifest.json', ...$binaries])
+            ->and($files)->toBe(['SHA256SUMS', 'manifest.json', ...$checksummed])
             ->and(File::get($root.'/release/SHA256SUMS'))->toBe(implode('', array_map(
                 static fn (string $name): string => hash_file('sha256', $root.'/release/'.$name)."  {$name}\n",
-                $binaries,
+                $checksummed,
             )))
             ->and($manifest['commit'])->toBe(str_repeat('a', 40))
             ->and($manifest['artifacts']['macos-aarch64'])->toBe([
@@ -411,7 +426,7 @@ describe('CLI release workflow', function (): void {
         $verification = collect($workflow['jobs']['resolve']['steps'])->firstWhere(
             'name', 'Require exact main delivery evidence',
         );
-        expect($verification['run'])->toBe('python3 bin/ci-delivery verify --sha "$COMMIT" --release')
+        expect($verification['run'])->toBe('python3 bin/ci-delivery verify --sha "$COMMIT" --release --github-output "$GITHUB_OUTPUT"')
             ->and($verification['env']['COMMIT'])->toBe('${{ steps.release.outputs.commit }}')
             ->and($verification['env'])->not->toHaveKey('SOURCE_RUN_ID')
             ->and($verification)->not->toHaveKey('if')
@@ -513,7 +528,7 @@ describe('CLI release workflow', function (): void {
     it('names the missing provenance bundle when the release of the commit exists without it', function (bool $withBundle, int $exitCode, string $output): void {
         $bin = (string) cli_release_temp('orbit-cli-release-bin');
         File::ensureDirectoryExists($bin);
-        $names = ['SHA256SUMS', 'orbit-0.2.0-linux-x86_64', 'orbit-0.2.0-macos-arm64', ...($withBundle ? ['provenance.sigstore.json'] : [])];
+        $names = ['SHA256SUMS', 'orbit-0.2.0-linux-x86_64', 'orbit-0.2.0-macos-arm64', 'orbit-gateway-0.2.0-linux-x86_64', 'rust-gateway-version.json', ...($withBundle ? ['provenance.sigstore.json'] : [])];
         File::put($bin.'/release.json', json_encode(['assets' => array_map(static fn (string $name): array => ['name' => $name], $names)]));
         File::put($bin.'/gh', "#!/bin/sh\ncase \"\$2\" in\n  */releases/tags/*) cat '{$bin}/release.json' ;;\n  *) echo \"\$COMMIT\" ;;\nesac\n");
         chmod($bin.'/gh', 0755);
@@ -541,9 +556,9 @@ describe('CLI release workflow', function (): void {
     it('expects the agent assets only in a release that carries the agent delivery', function (bool $agent, bool $withAgentAssets, int $exitCode): void {
         $bin = (string) cli_release_temp('orbit-cli-release-bin');
         File::ensureDirectoryExists($bin);
-        $names = ['SHA256SUMS', 'provenance.sigstore.json', 'orbit-0.2.0-linux-x86_64', 'orbit-0.2.0-macos-arm64'];
+        $names = ['SHA256SUMS', 'provenance.sigstore.json', 'orbit-0.2.0-linux-x86_64', 'orbit-0.2.0-macos-arm64', 'orbit-gateway-0.2.0-linux-x86_64', 'rust-gateway-version.json'];
         if ($withAgentAssets) {
-            $names = [...$names, 'manifest.json', 'orbit-agent-linux-x86_64', 'orbit-agent-macos-aarch64', 'orbit-agent-macos-x86_64'];
+            $names = [...$names, 'manifest.json', 'orbit-agent-linux-x86_64', 'orbit-agent-macos-aarch64', 'orbit-agent-macos-x86_64', 'orbit-executor-linux-x86_64'];
         }
         File::put($bin.'/release.json', json_encode(['assets' => array_map(static fn (string $name): array => ['name' => $name], $names)]));
         File::put($bin.'/gh', "#!/bin/sh\ncase \"\$2\" in\n  */releases/tags/*) cat '{$bin}/release.json' ;;\n  *) echo \"\$COMMIT\" ;;\nesac\n");

@@ -1,0 +1,27 @@
+{
+  "assert_status": "succeeded",
+  "assert_step": "stock-and-cleanup",
+  "case_id": "tasks-dependency-merge-stock-contract",
+  "duration_ms": 39254,
+  "expected": {
+    "errors": 0,
+    "failures": 0,
+    "fixture_disposed": true,
+    "pest_exit": 0
+  },
+  "fixture_disposed": true,
+  "job": "baseline",
+  "observed": {
+    "assertions": 2,
+    "errors": 0,
+    "failures": 0,
+    "pest_exit": 0,
+    "skipped": 0,
+    "tests": 2
+  },
+  "run_id": "880ec4e2-6978-48ba-abb5-353c0ee20763",
+  "stock_php": "3c2770a9d8422540e6dfd48c8af2491ee4e4cd96",
+  "verdict": "passed",
+  "verified_at": "2026-12-02T13:36:24.542Z",
+  "workflow_id": "f2bc1079-64f0-47fd-a663-fa716767a200"
+}

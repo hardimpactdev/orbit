@@ -1,0 +1,36 @@
+id: 6c71742c-89e2-4551-a263-b215b26d5481
+name: migration-database-public-ingress
+version: 1
+description: Compare rejected database requests through stock PHP and PHP RouteRustFamily on isolated listeners.
+inputs:
+  type: object
+  properties:
+    stock: {type: string}
+    candidate: {type: string}
+    missing_socket: {type: string}
+    slug: {type: string, pattern: '^db-public-[a-f0-9]{16}$'}
+    helper: {type: string}
+  required: [stock, candidate, missing_socket, slug, helper]
+jobs:
+- name: public_ingress
+  steps:
+  - name: compare
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "public-ingress-" + inputs.slug }}'
+      methodName: execute
+      inputs:
+        env:
+          STOCK: '${{ inputs.stock }}'
+          CANDIDATE: '${{ inputs.candidate }}'
+          MISSING_SOCKET: '${{ inputs.missing_socket }}'
+          SLUG: '${{ inputs.slug }}'
+          HELPER: '${{ inputs.helper }}'
+        run: 'python3 "$HELPER" "$STOCK" "$CANDIDATE" "$MISSING_SOCKET" "$SLUG"'
+  - name: compare_responses
+    dependsOn: [{step: compare, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.compare.outputs.stdout.contains("absent-target-rejections=10 forwarded=2")'
+      message: Compare all ten public rejections and require the two forwarded requests to fail closed without a socket.

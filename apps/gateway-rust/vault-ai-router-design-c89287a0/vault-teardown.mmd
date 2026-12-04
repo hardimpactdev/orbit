@@ -1,0 +1,68 @@
+sequenceDiagram
+  %% Optimized R1. PHP and Existing reference e41b21770bcdcebab1299b8476b61246484a48c5. The first comparison takes the keep-items branch.
+  %% status: draft
+  %% command: vault:destroy
+  %% kind: vault.teardown
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane SW icon=workflow pill=executes tone=green
+  %% lane VW icon=server pill=target tone=purple
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant SW as Vault worker<br/>Gateway service
+  participant VW as Vaultwarden<br/>vault.orbit Route
+  CLI->>GW: vault:destroy<br/>--keep-items --yes
+  %%> Command:
+  %%> - orbit vault:destroy --keep-items --yes
+  %%> - syntax: [--keep-items] [--yes] [--idempotency-key=KEY] [--json]
+  %%> - The CLI confirms first. HTTP and MCP send DELETE /api/v1/vault with a strict keep_items boolean.
+  Note over GW: Qualify teardown<br/>Gateway grant · vault lock
+  %%> Requirements:
+  %%> - Authorize the peer and Gateway grant, require the extension, active Gateway and configured Vault, and preserve request idempotency.
+  %%> - Both branches serialize against setup, sync and teardown on vault:<Gateway ID>. A conflicting Operation returns vault.sync_busy.
+  alt Keep the published items
+    Note over GW: Record retention<br/>one SQLite transaction
+    %%> Result:
+    %%> - Record a succeeded vault.teardown with backend=absent, clear the configuration, ledger and verification state, and release the lock atomically.
+    %%> - Commit supplies terminal readback. The worker, queues, credentials in transit and Vaultwarden calls are unnecessary for this branch.
+  else Delete the published items
+    Note over GW: Bind Vault worker<br/>scope · ledger · handle
+    %%> What it does:
+    %%> - Freeze exact scope, ledger and encrypted credential snapshot, and commit the Operation, owner and work together.
+  end
+  GW-->>CLI: 202 Accepted<br/>Operation data
+  %%> Result:
+  %%> - Keep-items already returns a succeeded Operation. The deletion branch returns the asynchronous Operation.
+  opt Deletion is requested
+    GW->>SW: Deliver bound work<br/>operation ID · stage
+    %%> What it does:
+    %%> - Resolve the private handle under the bound worker, validate the Orbit TLS origin and open a bounded private CLI session.
+    SW->>VW: Read exact collection<br/>organization · live · trash
+    %%> Requirements:
+    %%> - Resolve admitted membership and compare protected scope and ledger to the frozen plan.
+    %%> - Reject shared matches before any deletion. Ignore missing IDs and mismatched source or scope.
+    SW->>VW: Delete ledger matches<br/>per-cipher effect
+    %%> What it does:
+    %%> - Journal each exact ID/source match before permanent deletion, with cancellation checked before issuing each deletion.
+    SW->>VW: Confirm cipher absence<br/>fresh live and trash reads
+    %%> Result:
+    %%> - Read exact admitted matches back after deletion, resolve uncertain replies, and close the private session and workspace.
+    alt Every match is absent and cleanup succeeds
+      SW-->>GW: Report verified absence<br/>typed terminal record
+      %%> Result:
+      %%> - Clear configuration and ledger in the same commit that succeeds the Operation.
+    else A phase fails or is stopped
+      SW--xGW: Report proved deletions<br/>safe code · item identities
+      %%> Result:
+      %%> - Keep setup, prune only individually confirmed deletions and record a safe outcome. An unresolved effect retains the fence through reconciliation.
+    end
+  end
+  opt Caller needs terminal status
+    CLI->>GW: operation:show ID
+    %%> What it does:
+    %%> - The CLI can use the terminal 202 payload directly. An asynchronous response is followed until terminal.
+    GW-->>CLI: Return terminal status<br/>succeeded · backend absent
+    %%> Result:
+    %%> - The public result uses the existing bounded Vault result shape.
+  end

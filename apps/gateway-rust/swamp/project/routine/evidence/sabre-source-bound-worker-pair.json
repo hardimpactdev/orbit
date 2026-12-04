@@ -1,0 +1,69 @@
+{
+  "scenario_id": "project-sabre-source-bound-routine-worker-pair",
+  "source_commit": "bda43a3f73a7181b0ef2b603ac60c4c9237953f1",
+  "source_tree": "c427605406b5d2af04e489394de4864cdf30bba4",
+  "rust_worker_sha256": "688305be13c788d1f6a20f7dd85e986c0380b2b87befe60816b9b5f1e2ffbb47",
+  "nats_server_sha256": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66",
+  "stock_selector_source_commit": "f9f06d2cb1917ed750371897a5805e0af5b797fe",
+  "run_id": "483cd4be-34ef-4c6e-abc0-2ea02ca7aaa1",
+  "started_at": "2026-12-02T23:35:04.335Z",
+  "completed_at": "2026-12-02T23:35:12.291Z",
+  "duration_ms": 7956,
+  "job": "compare",
+  "execution_step": "admit-and-settle",
+  "execution_step_duration_ms": 7913,
+  "assert_step": "verify-parity-and-cleanup",
+  "assert_step_status": "succeeded",
+  "php_vs_rust_parity": true,
+  "scope": "Pinned stock Swamp selector capture through PHP projection and keyed public Rust worker admission. Each SQLite receipt records its own run binding and timestamps. The Swamp workflow run ID covers the paired fixture.",
+  "proof_script_sha256": {
+    "spikes/laravel-rust-queue/swamp/project/run-public-pair": "ff7057b5c9599089c923d938c1904a4559331cdff67fad2c367e4767a5594b0f",
+    "spikes/laravel-rust-queue/swamp/project/routine/run-worker-pair": "44814613c6bb0259631f62f105a506810471a409b0a06be33c591d672741e6c7",
+    "spikes/laravel-rust-queue/swamp/project/routine/worker-pair.yaml": "ccf6fd4cb2b08642ccacda52335bb0e609dd21e2918aaf351e31f9997f2ed388",
+    "spikes/laravel-rust-queue/swamp/project/stock-captures.ts": "6e21e49aab4b25c53c16da1776ca108eefe2f582dbc8c551937d57e939a24ef2"
+  },
+  "legs": {
+    "php": {
+      "operation_id": 1,
+      "status": "succeeded",
+      "sequence": 2,
+      "started_at": "2026-12-02 23:35:11",
+      "finished_at": "2026-12-02 23:35:11",
+      "run_binding": "fixture-stock",
+      "result": {
+        "project_id": 32,
+        "key": "32-routine-2026-11-30",
+        "requests": [],
+        "blocked": [],
+        "admitted_group_ids": []
+      }
+    },
+    "rust": {
+      "operation_id": 101,
+      "status": "succeeded",
+      "sequence": 3,
+      "started_at": "2026-12-02 23:35:11",
+      "finished_at": "2026-12-02 23:35:11",
+      "run_binding": "engine-101",
+      "result": {
+        "project_id": 32,
+        "key": "32-routine-2026-11-30",
+        "requests": [],
+        "blocked": [],
+        "admitted_group_ids": []
+      }
+    }
+  },
+  "fulfilled_groups": 1,
+  "operations": 2,
+  "assertions": [
+    "Keyed repeat preserved the Operation ID",
+    "Repeated authenticated start preserved Rust Operation sequence",
+    "The fulfilled group stayed completed and no additional Task groups were admitted"
+  ],
+  "cleanup": {
+    "worker_and_fixture_leftovers": 0,
+    "staging_bundle_removed": true,
+    "disposable_deno_cache_removed": true
+  }
+}

@@ -308,11 +308,41 @@ jobs:
         - swamp-credentials
         - '${{ inputs.intent.sha }}'
         - '${{ string(inputs.operation_id) }}'
+  - name: Wait for active Operations
+    labels: {role: swamp}
+    guard: '${{ steps.exists(k, steps[k].status in ["failed", "cancelled"]) || inputs.kind != "gateway.release" }}'
+    dependsOn: [{step: Renew Swamp tokens, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: '@swamp/ssh'
+      methodName: exec
+      behaviorName: '${{ "release-wait-idle-" + string(inputs.node_id) }}'
+      globalArgs: *ssh
+      inputs:
+        hosts: name:target
+        sudo: true
+        timeoutSec: 660
+        argv:
+        - /usr/bin/timeout
+        - "630"
+        - /bin/sh
+        - -c
+        - |
+          set -eu
+          sha=$1
+          if test "$3" = true; then
+            sha=$(jq -er '.live' /home/orbit/.orbit/gateway-containers.json)
+          fi
+          exec /usr/local/libexec/orbit-production-release-phase gateway wait-idle "$sha" "$2" --input-compatibility
+        - sh
+        - '${{ inputs.intent.sha }}'
+        - '${{ string(inputs.operation_id) }}'
+        - '${{ string(has(inputs.intent.retained) && inputs.intent.retained) }}'
   - name: Load Swamp on Node 209
     labels: {role: swamp}
     writes: true
     guard: '${{ steps.exists(k, steps[k].status in ["failed", "cancelled"]) || inputs.kind != "gateway.release" }}'
-    dependsOn: [{step: Renew Swamp tokens, condition: {type: succeeded}}]
+    dependsOn: [{step: Wait for active Operations, condition: {type: succeeded}}]
     task:
       type: workflow
       workflowIdOrName: operation-gateway-swamp-load

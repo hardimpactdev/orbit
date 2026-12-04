@@ -1,0 +1,46 @@
+id: 02f21b74-0d49-43bd-b7e8-1fd0a03dd78a
+name: schedule-install-paired
+version: 1
+description: Compare PHP and Rust the Schedule installer on independent disposable Gateway and systemd fixtures.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^schedule-pair-[a-zA-Z0-9]{8}$'}
+  required: [fixture]
+jobs:
+- name: paired
+  steps:
+  - name: compare-gateways
+    task:
+      <<: &cmd {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: schedule-install-comparison
+      inputs:
+        env: &env {FIXTURE: '${{ inputs.fixture }}'}
+        run: 'bash /home/orbit/"$FIXTURE"/run-pair /home/orbit/"$FIXTURE"'
+        timeout: 420000
+  - name: parity
+    dependsOn: [{step: compare-gateways, condition: &ok {type: succeeded}}]
+    task:
+      type: assert
+      expr: steps["compare-gateways"].outputs.stdout.contains("parity=passed")
+      severity: high
+      message: Both workers must settle the internal Schedule wrapper and its public Operation reads and the independent systemd observations must agree.
+- name: cleanup
+  dependsOn:
+  - job: paired
+    condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}
+  steps:
+  - name: remove-legs
+    task:
+      <<: *cmd
+      behaviorName: schedule-install-cleanup
+      inputs:
+        env: *env
+        run: 'bash /home/orbit/"$FIXTURE"/run-pair /home/orbit/"$FIXTURE" cleanup'
+  - name: no-leg-state
+    dependsOn: [{step: remove-legs, condition: *ok}]
+    task:
+      type: assert
+      expr: steps["remove-legs"].outputs.stdout.trim() == "leftovers=0"
+      severity: high
+      message: Both disposable namespaces and their private data must be removed.

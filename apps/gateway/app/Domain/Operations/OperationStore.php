@@ -4,13 +4,17 @@ declare(strict_types=1);
 
 namespace App\Domain\Operations;
 
+use App\Domain\Engine\RustHostControl;
+use App\Domain\Fleet\FleetPublicationLease;
 use App\Domain\InstanceMigration\InstanceMigrateProjection;
 use App\Domain\InstanceMigration\InstanceMigration;
 use App\Domain\Instances\Deployment\InstanceDeployExecutionCopies;
 use App\Domain\Instances\InstanceFleetOperation;
 use App\Domain\Instances\Power\ExecutorFence;
 use App\Domain\Nodes\NodeConvergePhaseDigest;
+use App\Domain\Nodes\RustWorkerKnownHosts;
 use App\Domain\Proof\ProofSeeds;
+use App\Domain\Proof\RustProofEvaluator;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskEnd;
 use App\Domain\Tasks\TaskLifecycle;
@@ -35,8 +39,11 @@ final readonly class OperationStore
         return "{$targetType}:{$targetId}";
     }
 
-    /** @param array<string,mixed> $input */
-    public function create(string $kind, string $targetType, int $targetId, ?int $nodeId, array $input, ?string $triggeredBy, ?string $requestId, ?string $lockKey = null, ?Operation $parent = null): Operation
+    /**
+     * @param  array<string,mixed>  $input
+     * @param  array<string,mixed>  $initialState  Trusted caller-owned admission state.
+     */
+    public function create(string $kind, string $targetType, int $targetId, ?int $nodeId, array $input, ?string $triggeredBy, ?string $requestId, ?string $lockKey = null, ?Operation $parent = null, bool $prepareNativeStart = true, array $initialState = [], bool $workerPublication = false, bool $bindRuntimeAtAdmission = false): Operation
     {
         $parent ??= $this->idempotency->parent($kind);
         if ($this->idempotency->key !== null && $this->idempotency->kind !== $kind) {
@@ -51,7 +58,8 @@ final readonly class OperationStore
             throw new ResourceOperationException('operation.node_required', 'A direct Operation requires its admitted root Node.', 422);
         }
         try {
-            $operation = DB::transaction(function () use ($kind, $targetType, $targetId, $nodeId, $input, $triggeredBy, $requestId, $gatewayJob, $lockKey, $parent): Operation {
+            $operation = DB::transaction(function () use ($kind, $targetType, $targetId, $nodeId, $input, $triggeredBy, $requestId, $gatewayJob, $lockKey, $parent, $prepareNativeStart, $initialState, $workerPublication, $bindRuntimeAtAdmission): Operation {
+                RustWorkerKnownHosts::assertWriterAvailable($kind);
                 $beside = app(NodeWorkAdmission::class)->check($kind, $nodeId, $input, $parent?->id);
                 $direct = app(DirectOperation::class);
                 $version = $parent === null ? OperationVersions::admit($kind) : $this->childVersion($parent, $kind, $input);
@@ -66,15 +74,21 @@ final readonly class OperationStore
                     'operation_version' => $version, 'child_versions' => $children, 'parent_operation_id' => $parent?->id,
                     'kind' => $kind, 'idempotency_key' => $this->idempotency->key, 'idempotency_fingerprint' => $this->idempotency->fingerprint,
                     'target_type' => $targetType, 'target_id' => $targetId, 'node_id' => $nodeId, 'lock_key' => $lockKey,
-                    'input' => $input, 'state' => $beside === [] ? [] : ['admitted_beside' => $beside], 'status' => OperationStatus::Queued, 'sequence' => 1, 'attempts' => 0,
+                    'input' => $input, 'state' => [...$initialState, ...($beside === [] ? [] : ['admitted_beside' => $beside]), ...RustProofEvaluator::reportBinding($kind, $version, $parent)], 'status' => OperationStatus::Queued, 'sequence' => 1, 'attempts' => 0,
                     'triggered_by' => $triggeredBy, 'request_id' => $requestId,
                 ]);
+                if (! $workerPublication) {
+                    app(FleetPublicationLease::class)->admit($operation);
+                }
                 // Every Operation under the Node's admission lock may change what a converge phase applied, so the next converge runs every
                 // phase (docs/reference/node-provisioning.md#skip-a-phase-whose-input-did-not-change).
                 if ($lockKey !== null && str_starts_with($lockKey, 'node:')) {
                     app(NodeConvergePhaseDigest::class)->clear((int) substr($lockKey, 5));
                 }
-                if (isset($definition['workflow'])) {
+                if ($bindRuntimeAtAdmission && RustHostControl::bindAtAdmission($operation)) {
+                    return $operation;
+                }
+                if ($prepareNativeStart && isset($definition['workflow'])) {
                     $operation->forceFill(['state' => [...($operation->state ?? []), 'swamp_start' => [
                         'key' => 'operation:'.$operation->id, 'workflow' => app(DirectOperation::class)->workflowFor($operation),
                     ]]])->save();
@@ -196,6 +210,7 @@ final readonly class OperationStore
                 $changes = ExecutorFence::settle($current, $changes);
             }
             $operation->forceFill([...$changes, 'sequence' => $current->sequence + 1])->save();
+            app(FleetPublicationLease::class)->settle($operation);
             if ($operation->kind === InstanceMigration::Kind && ! $current->status->terminal() && $operation->status->terminal()) {
                 app(InstanceMigrateProjection::class)->terminal($operation, $current);
             }
@@ -230,7 +245,7 @@ final readonly class OperationStore
             if (ProofSeeds::claimFreed($current, $operation)) {
                 DB::afterCommit(static fn (): ?Operation => app(ProofSeeds::class)->admit('seed'));
             }
-            if (OperationBroadcaster::usesWakeOutbox($operation)) {
+            if (OperationBroadcaster::stagesProgressInTransaction($operation)) {
                 $this->broadcaster->changed($operation, $before !== $operation->status || $cancelRequested);
             }
 
@@ -239,7 +254,7 @@ final readonly class OperationStore
         if (! $written) {
             return;
         }
-        if (! OperationBroadcaster::usesWakeOutbox($operation)) {
+        if (! OperationBroadcaster::stagesProgressInTransaction($operation)) {
             $this->broadcaster->changed($operation, $before !== $operation->status || $cancelRequested);
         }
         // The terminal state frees the Nodes of a Route write; a timed-out one keeps them until Swamp confirms that its run stopped.

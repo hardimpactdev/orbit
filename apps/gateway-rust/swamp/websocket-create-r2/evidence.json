@@ -1,0 +1,403 @@
+{
+  "case": "app-create-serves-key",
+  "workflow_id": "22466f5c-8e95-47fb-96c8-ff98d6a0a9ce",
+  "instance": 4225,
+  "instance_name": "gateway-rust-spike",
+  "node": "beast",
+  "native_repository": "/home/orbit/wcr2/repo",
+  "approval_commit": "6ee5eeb3b046c71ae6d201102d851e4a2f245b07",
+  "chart_and_brief_commit": "4a752d325abf7bee02ed56f96c3d98d59f960abf",
+  "chart_blob": "f0ec3d4a0e838b288c692dc0ea97a4bf9207ab35",
+  "brief_blob": "8c8d58f85ed9344e1ea10eec053d3c0fbbde9e9c",
+  "stock_source": "0517c52bf0120bfbaa7bc8259ae76aa00abf86a4",
+  "shared_admission_dependency": "c10770b75172abe816cd13df23c397be250261e4",
+  "rust_source": "deb2d59d13ed58e5ff43fb27667823e021324609",
+  "proof_source": "139b94d8dd5103c641931101e5f594dc0253c55e",
+  "rust_cargo_manifest_blob": "f2b9608dd0a7a6ecc51c768ec5a66e94b335941b",
+  "rust_cargo_lock_blob": "f4c7a18e7345c97d640a8208fc10d4ffc72c4db6",
+  "rust_binary_sha256": "55a0f1498d725d2cb9e4b6f121783b48b865a8146a2657cd79df1599db56fc3d",
+  "rust_build": {
+    "toolchain": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "command": "cargo build --offline --locked --jobs 1 --manifest-path apps/gateway-rust/Cargo.toml",
+    "profile": "dev",
+    "debug_info": 0,
+    "incremental": false,
+    "free_mib_before_successful_build": 877,
+    "dependency_cache": "Reused the existing Destroy target in place in the driver-cleared build slot. Only the spike binary was rebuilt.",
+    "destroy_pinned_binary_sha256_after_build": "6cfd37f09412fa11b8efb0d8138526742159105d368c48228a831a4eeec33c13",
+    "pinned_path": "/home/agent/websocket-create-r2/pinned/orbit-gateway-55a0f1498d725d2cb9e4b6f121783b48b865a8146a2657cd79df1599db56fc3d",
+    "prior_attempt": {
+      "source": "ee0d02225670defcbee39b5828c0be6cdfb5da48",
+      "result": "Cargo stopped before linking with E0373. The nested route registration closure needed to own the Create flag."
+    }
+  },
+  "legs": [
+    {
+      "owner": "stock",
+      "fixture": "ws-create-s1",
+      "native_run": "c37f0fd2-117f-47e8-a03a-b4727b8b918a",
+      "started_at": "2026-12-02T02:59:46.977Z",
+      "completed_at": "2026-12-02T03:00:58.357Z",
+      "status": "succeeded",
+      "setup": {
+        "job": "setup",
+        "step": "launch",
+        "result_artifact": {
+          "data_id": "b63d30f3-0802-4ed7-81bf-653dfae07add",
+          "version": 1
+        },
+        "observed": [
+          "wireguard_runtime_ready=true operations_queue_ready=true php_consumer_ready=true",
+          "wireguard_handshake=true",
+          "gateway_source=0517c52bf0120bfbaa7bc8259ae76aa00abf86a4",
+          "reverb_source=713bceace83d314cbafc707c341e4f8d5e19c3aa",
+          "swamp 20261114.210101.0-sha.537e03d1",
+          "php=8.5.13",
+          "0171346a3588019a73a0e9d28e64447688ad87261e6eceb49b3febf6bd603da3  /usr/local/bin/swamp",
+          "42095b0882766f171beca7d0c5f7eeb30496a5294bb260fbd80a3202aa937b95  /home/orbit/wcr2/stock/php/apps/gateway/composer.lock",
+          "66f9e9e32f967257fa48075e1ff56d030863e9ddc9d386e8aad8f53ae2ada6d9  /home/orbit/wcr2/reverb/composer.lock",
+          "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/nats-server",
+          "44005a3e9ba2dc15986fd1e490ae58f3a8e4083e2b62fdba2ff3cd351fe38886  /home/orbit/wcr2/workflow-app-create-serves-key.yaml",
+          "53fa7d22888ce5729f1fd1d549c0b93cd07ad060e82ee322ec6f30511c79426d  /home/orbit/wcr2/fx",
+          "1501b01d1db952450f8512cb57ec3be3e58762ef57317afe0137c4da2fac9790  /home/orbit/wcr2/network",
+          "d54eabc0363f042425012553bc71be5f13c255e9477ca09294ab2b6597d7f63f  /home/orbit/wcr2/services",
+          "c2b2ac1f706864914e78d0ad564ff26c7a8a1db132dc8752d0703d8ad5b17f62  /home/orbit/wcr2/seed.php",
+          "34001a71d2a64817be3e0c4cac0a84e99da17629e98f3cfd70705d3538c024e1  /home/orbit/wcr2/probe.php",
+          "c90d3feb38f75dad1ef874a68f3dbc8d8ea41bb693972a83045b034bf371d4f7  /home/orbit/wcr2/query-audit.php",
+          "37ef400691f4ff62c711982230fba91d27b7e85ab5dcfd4439562669d2e3384a  /home/orbit/wcr2/TargetSocket.php"
+        ]
+      },
+      "observation": {
+        "job": "observe",
+        "step": "compare",
+        "result_artifact": {
+          "data_id": "8806c1db-1920-46fb-9a55-fe0b44a2b817",
+          "version": 1
+        },
+        "assertion_step": "confirmed",
+        "assertion": {
+          "passed": true,
+          "expr": "steps.compare.outputs.stdout.contains(\"public=202 terminal=succeeded backend=applied new_key=signed_event unknown_key=rejected control_same_socket=true audit=matched\")",
+          "message": "Expect signed delivery on the new key and original control socket, the accepted report and the stock terminal result.",
+          "severity": "high"
+        },
+        "verdict": "public=202 terminal=succeeded backend=applied new_key=signed_event unknown_key=rejected control_same_socket=true audit=matched",
+        "observed": {
+          "owner": "stock",
+          "operation": 1,
+          "registry_id": "41a1b001-2ffc-4e3f-93e8-93a339939ad4",
+          "request_id": "5428b867-a0e7-419a-8d6a-d0d87ea3099d",
+          "boot": "b3e02b78-6b3b-4b7d-afb3-c53dddef0c7a",
+          "pid": 113,
+          "new_socket": "480464910.426731788",
+          "control_socket": "292351704.375380786",
+          "unknown_before": {
+            "upgrade": 101,
+            "close": 4001,
+            "pusher_error": 4001
+          },
+          "unknown_after": {
+            "upgrade": 101,
+            "close": 4001,
+            "pusher_error": 4001
+          },
+          "created_app": {
+            "id": 3,
+            "name": "ws-create-s1-target",
+            "app_id": "auaLdRrr6aDLzDhubLAc",
+            "key": "bi8UBDA3LTFUxMFDe5hW",
+            "instance_ids": []
+          },
+          "fresh_attachment_selects": {
+            "php": 1,
+            "rust": 0
+          },
+          "credential_cast_and_redaction_verified": true,
+          "replay": {
+            "http": 202,
+            "id": 1,
+            "registry_id": "41a1b001-2ffc-4e3f-93e8-93a339939ad4",
+            "request_id": "c847bb53-ddef-4b84-a435-e66fea4bd65f",
+            "private_exchanges": 0
+          },
+          "duplicate": {
+            "http": 422,
+            "request_id": "a702fbb4-0431-4ee8-8910-5f967c3b2c2b",
+            "private_exchanges": 0
+          },
+          "before": {
+            "id": "022dca83-dcf1-4a5e-9531-96a48534f4f1",
+            "boot_id": "b3e02b78-6b3b-4b7d-afb3-c53dddef0c7a",
+            "epoch": "63f0ff82-0024-4ba8-84e0-3b491989b289",
+            "applied_revision": 3,
+            "report_sequence": 4,
+            "state": "serving"
+          },
+          "confirming_report": {
+            "runtime": "022dca83-dcf1-4a5e-9531-96a48534f4f1",
+            "boot": "b3e02b78-6b3b-4b7d-afb3-c53dddef0c7a",
+            "epoch": "63f0ff82-0024-4ba8-84e0-3b491989b289",
+            "revision": 4,
+            "seq": 8,
+            "state": "serving",
+            "error": null
+          },
+          "milliseconds_202_to_terminal_read": 20071.5,
+          "http_calls": {
+            "POST /api/v1/websocket-apps 202": 1,
+            "POST /api/v1/broadcasting/auth 200": 1,
+            "GET /api/v1/operations/{id} 200": 21,
+            "PUT /api/v1/websocket-registry/processes/{runtime} 204": 4,
+            "GET /api/v1/websocket-registry 200": 1,
+            "GET /api/v1/websocket-operations/{id} 200": 1,
+            "GET /api/v1/websocket-apps/{name} 200": 1
+          },
+          "private_admissions": 0,
+          "queue_jobs_in_window": 0,
+          "reverb_signed_requests": {
+            "control HTTP 200": 2,
+            "gateway HTTP 200": 11,
+            "target HTTP 200": 1
+          },
+          "creation_notices": 1,
+          "terminal_fleet_notices": 1,
+          "terminal_operation_notices": 1,
+          "relay_claims": 0,
+          "engine_deliveries": 0,
+          "orders": 0,
+          "receipts": 0,
+          "result": {
+            "outcome": "succeeded",
+            "data": {
+              "backend": "applied"
+            }
+          }
+        }
+      },
+      "cleanup": {
+        "job": "cleanup",
+        "step": "down",
+        "result_artifact": {
+          "data_id": "78adc15b-71d2-44e2-9491-6d4cd8d7e548",
+          "version": 1
+        },
+        "assertion_step": "cleaned",
+        "assertion": {
+          "passed": true,
+          "expr": "steps.down.outputs.stdout.contains(\"scope_and_files_removed=true\") && steps.down.outputs.stdout.contains(\"fixture_app_removed=true\")",
+          "message": "Expect the fixture app absent, with both private networks and their processes and files removed.",
+          "severity": "high"
+        },
+        "observed": [
+          "baseline_gateway_app_only=true",
+          "scope_and_files_removed=true",
+          "fixture_app_removed=true"
+        ]
+      }
+    },
+    {
+      "owner": "rust",
+      "fixture": "ws-create-r1",
+      "native_run": "afc744a7-b458-4ddd-8d84-fc9dbc9a5e8f",
+      "started_at": "2026-12-02T03:04:57.130Z",
+      "completed_at": "2026-12-02T03:07:12.487Z",
+      "status": "succeeded",
+      "setup": {
+        "job": "setup",
+        "step": "launch",
+        "result_artifact": {
+          "data_id": "fbed585d-dbc8-4d33-9e54-3ad6a2034982",
+          "version": 1
+        },
+        "observed": [
+          "rust_process_allowlist_verified=true gateway_key_variables_absent=true",
+          "wireguard_runtime_ready=true operations_queue_ready=true php_consumer_ready=true",
+          "wireguard_handshake=true",
+          "gateway_source=deb2d59d13ed58e5ff43fb27667823e021324609",
+          "reverb_source=713bceace83d314cbafc707c341e4f8d5e19c3aa",
+          "swamp 20261114.210101.0-sha.537e03d1",
+          "php=8.5.13",
+          "0171346a3588019a73a0e9d28e64447688ad87261e6eceb49b3febf6bd603da3  /usr/local/bin/swamp",
+          "42095b0882766f171beca7d0c5f7eeb30496a5294bb260fbd80a3202aa937b95  /home/orbit/wcr2/rust/php/apps/gateway/composer.lock",
+          "66f9e9e32f967257fa48075e1ff56d030863e9ddc9d386e8aad8f53ae2ada6d9  /home/orbit/wcr2/reverb/composer.lock",
+          "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/nats-server",
+          "44005a3e9ba2dc15986fd1e490ae58f3a8e4083e2b62fdba2ff3cd351fe38886  /home/orbit/wcr2/workflow-app-create-serves-key.yaml",
+          "53fa7d22888ce5729f1fd1d549c0b93cd07ad060e82ee322ec6f30511c79426d  /home/orbit/wcr2/fx",
+          "1501b01d1db952450f8512cb57ec3be3e58762ef57317afe0137c4da2fac9790  /home/orbit/wcr2/network",
+          "d54eabc0363f042425012553bc71be5f13c255e9477ca09294ab2b6597d7f63f  /home/orbit/wcr2/services",
+          "c2b2ac1f706864914e78d0ad564ff26c7a8a1db132dc8752d0703d8ad5b17f62  /home/orbit/wcr2/seed.php",
+          "34001a71d2a64817be3e0c4cac0a84e99da17629e98f3cfd70705d3538c024e1  /home/orbit/wcr2/probe.php",
+          "c90d3feb38f75dad1ef874a68f3dbc8d8ea41bb693972a83045b034bf371d4f7  /home/orbit/wcr2/query-audit.php",
+          "37ef400691f4ff62c711982230fba91d27b7e85ab5dcfd4439562669d2e3384a  /home/orbit/wcr2/TargetSocket.php",
+          "55a0f1498d725d2cb9e4b6f121783b48b865a8146a2657cd79df1599db56fc3d  /home/orbit/wcr2/rust/rust-gateway"
+        ]
+      },
+      "observation": {
+        "job": "observe",
+        "step": "compare",
+        "result_artifact": {
+          "data_id": "bbb6cb4c-97ad-4ecc-a43b-c0d6234f2871",
+          "version": 1
+        },
+        "assertion_step": "confirmed",
+        "assertion": {
+          "passed": true,
+          "expr": "steps.compare.outputs.stdout.contains(\"public=202 terminal=succeeded backend=applied new_key=signed_event unknown_key=rejected control_same_socket=true audit=matched\")",
+          "message": "Expect signed delivery on the new key and original control socket, the accepted report and the stock terminal result.",
+          "severity": "high"
+        },
+        "verdict": "public=202 terminal=succeeded backend=applied new_key=signed_event unknown_key=rejected control_same_socket=true audit=matched",
+        "observed": {
+          "owner": "rust",
+          "operation": 1,
+          "registry_id": "81512a85-4e99-473d-a054-740901f30ec5",
+          "request_id": "04ca1245-8c0e-4d3d-bf52-a920ea1f6d40",
+          "boot": "f2ab145f-1ce3-4cab-8a56-8e047215e47b",
+          "pid": 125,
+          "new_socket": "979855674.832512126",
+          "control_socket": "874744118.303435843",
+          "unknown_before": {
+            "upgrade": 101,
+            "close": 4001,
+            "pusher_error": 4001
+          },
+          "unknown_after": {
+            "upgrade": 101,
+            "close": 4001,
+            "pusher_error": 4001
+          },
+          "created_app": {
+            "id": 3,
+            "name": "ws-create-r1-target",
+            "app_id": "JUm65hDCOsFL4bBGMFc2",
+            "key": "VIje5dMqwdlt9tQU4l6f",
+            "instance_ids": []
+          },
+          "fresh_attachment_selects": {
+            "php": 0,
+            "rust": 0
+          },
+          "credential_cast_and_redaction_verified": true,
+          "replay": {
+            "http": 202,
+            "id": 1,
+            "registry_id": "81512a85-4e99-473d-a054-740901f30ec5",
+            "request_id": "d1cc7f2e-0e8c-4fcc-9269-43549e74e70a",
+            "private_exchanges": 0
+          },
+          "duplicate": {
+            "http": 422,
+            "request_id": "5029d377-0c7a-4058-b00c-7769097dd269",
+            "private_exchanges": 1
+          },
+          "before": {
+            "id": "597c0be3-18fe-49bf-a3ad-58225580f37f",
+            "boot_id": "f2ab145f-1ce3-4cab-8a56-8e047215e47b",
+            "epoch": "207d6e08-c960-4192-bc44-d2f13fc47880",
+            "applied_revision": 3,
+            "report_sequence": 13,
+            "state": "serving"
+          },
+          "confirming_report": {
+            "runtime": "597c0be3-18fe-49bf-a3ad-58225580f37f",
+            "boot": "f2ab145f-1ce3-4cab-8a56-8e047215e47b",
+            "epoch": "207d6e08-c960-4192-bc44-d2f13fc47880",
+            "revision": 4,
+            "seq": 20,
+            "state": "serving",
+            "error": null
+          },
+          "milliseconds_202_to_terminal_read": 35053,
+          "http_calls": {
+            "POST /api/v1/websocket-apps 202": 1,
+            "POST /api/v1/broadcasting/auth 200": 1,
+            "GET /api/v1/operations/{id} 200": 36,
+            "PUT /api/v1/websocket-registry/processes/{runtime} 204": 7,
+            "GET /api/v1/websocket-registry 200": 1,
+            "GET /api/v1/websocket-operations/{id} 200": 1,
+            "GET /api/v1/websocket-apps/{name} 200": 1
+          },
+          "private_admissions": 1,
+          "queue_jobs_in_window": 0,
+          "reverb_signed_requests": {
+            "control HTTP 200": 2,
+            "gateway HTTP 200": 11,
+            "target HTTP 200": 1
+          },
+          "creation_notices": 1,
+          "terminal_fleet_notices": 1,
+          "terminal_operation_notices": 1,
+          "relay_claims": 1,
+          "engine_deliveries": 0,
+          "orders": 0,
+          "receipts": 0,
+          "result": {
+            "outcome": "succeeded",
+            "data": {
+              "backend": "applied"
+            }
+          }
+        }
+      },
+      "cleanup": {
+        "job": "cleanup",
+        "step": "down",
+        "result_artifact": {
+          "data_id": "51b4a8da-7f4d-4e30-85b3-40218064ac0c",
+          "version": 1
+        },
+        "assertion_step": "cleaned",
+        "assertion": {
+          "passed": true,
+          "expr": "steps.down.outputs.stdout.contains(\"scope_and_files_removed=true\") && steps.down.outputs.stdout.contains(\"fixture_app_removed=true\")",
+          "message": "Expect the fixture app absent, with both private networks and their processes and files removed.",
+          "severity": "high"
+        },
+        "observed": [
+          "baseline_gateway_app_only=true",
+          "scope_and_files_removed=true",
+          "fixture_app_removed=true"
+        ]
+      }
+    }
+  ],
+  "focused": {
+    "pest": {
+      "tool": "pest",
+      "result": "passed",
+      "tests": 16,
+      "passed": 16,
+      "assertions": 127,
+      "duration_ms": 1820
+    },
+    "pint": {
+      "tool": "pint",
+      "result": "passed"
+    },
+    "phpstan": {
+      "tool": "phpstan",
+      "result": "passed",
+      "errors": 0
+    },
+    "private_admission_check": {
+      "binary_sha256": "55a0f1498d725d2cb9e4b6f121783b48b865a8146a2657cd79df1599db56fc3d",
+      "checks": [
+        "Create committed one app, revision, receipt pair and redacted notice with the exact opaque binding",
+        "actor-key, name and fingerprint fences preserved precedence with missing material",
+        "late alias replay rolls back the speculative issue and retains the original registry receipt",
+        "issuance and Gateway failures preserve stock order, and the SQLite version fence rolls back the issue",
+        "reserved and occupied names are checked before the writer reaches the 10,000-app limit",
+        "malformed transport and failed transactions left ciphertext out of responses, diagnostics and the notice"
+      ],
+      "key_environment_guard_verified": true,
+      "disposable_database_removed": true
+    }
+  },
+  "audit_scope": [
+    "The attachment SELECT counts come from PHP QueryExecuted events and the Rust database listener for fresh admission. The extra private exchange for the Rust duplicate-name 422 is listed separately from fresh admission and replay.",
+    "The probe reads the new credential only in memory through the stock Laravel cast, then independently signs an event accepted by Reverb. It checks observed public responses, Activity, notices and logs for the fixture credential and its exact encrypted value.",
+    "Both legs observed one fleet creation notice and one terminal notice on each authorized channel. SQLite tracing compares the redacted snapshot and relay claim with the fleet payload. Gateway-wide signed HTTP counts also include Activity traffic.",
+    "JetStream stream and consumer deltas were zero. The Operation had no native binding or engine steps. The isolated product Gateway has no Swamp or Vault endpoints. The native Swamp driver is separate from product traffic.",
+    "Both legs used the live PHP scheduler. The measured waits include Reverb reconcile and one-second public polling. Each leg starts with a different reconcile phase."
+  ]
+}

@@ -1,0 +1,78 @@
+{
+  "scenario_id": "executor-proof-live-pair",
+  "source_commit": "c4710d8cc5b3631a29ee0b07cdb3941bb4c86f82",
+  "run_id": "822ccafe-8c0b-4c56-804c-bbfaa5446e7b",
+  "status": "succeeded",
+  "verified_at": "2026-12-02T21:02:27.138Z",
+  "duration_ms": 42595,
+  "jobs": [
+    {
+      "name": "compare",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded",
+          "duration": 33080
+        },
+        {
+          "name": "assert-pair",
+          "status": "succeeded",
+          "duration": 8
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove-guests",
+          "status": "succeeded",
+          "duration": 9434
+        },
+        {
+          "name": "assert-cleanup",
+          "status": "succeeded",
+          "duration": 7
+        }
+      ]
+    }
+  ],
+  "observed": [
+    {
+      "owner": "php",
+      "operation": 1,
+      "status": "succeeded",
+      "action": "proof.noop",
+      "receipt": "done"
+    },
+    {
+      "owner": "rust",
+      "operation": 1,
+      "status": "succeeded",
+      "action": "proof.noop",
+      "receipt": "done"
+    }
+  ],
+  "fixture_leftovers": 0,
+  "php_vs_rust_parity": true,
+  "scope": "One signed proof.noop through Reverb, the authorized Gateway subscriber, and dedicated Valkey on each independently keyed app-dev lease. The PHP Gateway sent and waited in both legs; the Rust private coordinator owned admission and settlement in the Rust leg.",
+  "expected": {
+    "status": "succeeded",
+    "action": "proof.noop",
+    "receipt": "done"
+  },
+  "qualification": {
+    "node": "nested-app-dev",
+    "incus_project": "orbit-instances",
+    "loopback_only_guests": 2,
+    "gateway_databases": 2,
+    "executor_signing_identities": 2
+  },
+  "checks": {
+    "root_used_percent": 50,
+    "inner_pool_used_percent": 59,
+    "rust_executor_proof_tests_passed": 4
+  }
+}

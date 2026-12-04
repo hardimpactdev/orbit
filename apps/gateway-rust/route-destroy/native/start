@@ -1,0 +1,54 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+D=$1
+owner=$2
+base=/home/orbit/rd-ef6e
+executor_commit=78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9
+case "$owner" in
+    php) cd "$base/php/apps/gateway" ;;
+    rust)
+        manifest="$base/r3-release.json"
+        bridge=$(jq -er '.bridge' "$manifest")
+        executor_commit=$(jq -er '.executor_commit | select(test("^[a-f0-9]{40}$"))' "$manifest")
+        expected=$(jq -er '.gateway_sha256' "$manifest")
+        actual=$(sha256sum "$bridge/gateway")
+        [[ ${actual%% *} == "$expected" ]]
+        cd "$bridge/apps/gateway"
+        ;;
+    *) exit 2 ;;
+esac
+source "$D/env.sh"
+mkdir -p "$D"/{ca,storage/logs,storage/framework/{cache/data,views,sessions},cache}
+openssl req -x509 -newkey rsa:4096 -nodes -days 2 -subj /CN=rd-proof -addext basicConstraints=critical,CA:TRUE -keyout "$D/keys/ca.key" -out "$D/ca/root.pem" 2>/dev/null
+ssh-keygen -q -t ed25519 -N '' -f "$D/keys/fixture-ssh"
+php -r 'require "vendor/autoload.php"; use App\Infrastructure\Engine\NatsCredentials as N; $a=N::newSeed(); file_put_contents($argv[1],$a); file_put_contents($argv[2],N::userSeed($a,"gateway"));' "$D/keys/account" "$D/keys/user"
+export ORBIT_NATS_SEED="$(cat "$D/keys/account")" ORBIT_NATS_PORT=14222 SPIKE_NATS_SEED_FILE="$D/keys/user"
+export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat "$D/keys/fixture-ssh.pub")" ORBIT_ENGINE_KINDS=route.destroy
+export HOME="$D" APP_ENV=testing APP_DEBUG=false DB_CONNECTION=sqlite DB_DATABASE="$D/gateway.sqlite"
+export APP_KEY="base64:$(openssl rand -base64 32)" LARAVEL_STORAGE_PATH="$D/storage" APP_CONFIG_CACHE="$D/cache/config.php" APP_PACKAGES_CACHE="$D/cache/packages.php" APP_SERVICES_CACHE="$D/cache/services.php" APP_ROUTES_CACHE="$D/cache/routes.php" APP_EVENTS_CACHE="$D/cache/events.php"
+export LOG_CHANNEL=stderr CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database ORBIT_DOCUMENT_CLEANUP_RUNTIME="$D/documents" APP_URL=http://10.231.0.1:18431
+export ORBIT_AGENT_DELIVERY="$D/agent-manifest.json"
+jq -n --arg commit "$executor_commit" --arg hash "$(sha256sum "$SPIKE_AGENT_BIN" | cut -d' ' -f1)" --arg path "$SPIKE_AGENT_BIN" '{commit:$commit,version:"0.56.0",artifacts:{"linux-x86_64":{sha256:$hash,path:$path}}}' >"$ORBIT_AGENT_DELIVERY"
+php artisan migrate --force -q
+php "$base/seed.php"
+php -r 'require "vendor/autoload.php"; $app=require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); echo App\Infrastructure\Engine\GatewayBus::config();' | sed "s@/var/lib/nats@$D/nats@" >"$D/nats.conf"
+launch() { local name=$1; shift; setsid "$@" </dev/null >"$D/$name.log" 2>&1 & }
+launch nats "$SPIKE_NATS_BIN" -c "$D/nats.conf"
+if [[ $owner == rust ]]; then
+    mkdir -m 0700 "$D/sockets"
+    export ORBIT_RUST_FAMILIES=route ORBIT_RUST_SOCKET="$D/sockets/route.sock" ORBIT_RUST_ENGINE_SOCKET="$D/sockets/engine.sock"
+    launch route env SPIKE_ROUTE_SOCKET="$ORBIT_RUST_SOCKET" SPIKE_TRACE_FAMILY_INGRESS=1 "$bridge/gateway" serve
+    launch worker "$bridge/gateway" engine:worker
+    for i in {1..100}; do
+        [[ -S $ORBIT_RUST_SOCKET && -S $ORBIT_RUST_ENGINE_SOCKET ]] && break
+        sleep .1
+    done
+    [[ -S $ORBIT_RUST_SOCKET && -S $ORBIT_RUST_ENGINE_SOCKET ]] || { cat "$D/route.log" "$D/worker.log" >&2; exit 1; }
+fi
+launch engine php artisan orbit:engine-consume
+launch queue php artisan queue:work database --queue=operation-starts --sleep=1 --tries=1 --timeout=120
+launch tap php "$base/observe-bus.php"
+launch http php -S 10.231.0.1:18431 -t public public/index.php
+for i in {1..100}; do if [[ -f $D/observer-ready ]] && grep -q 'consuming receipts' "$D/engine.log" && grep -q 'nats bus waits for consumer node-2' "$D/target/executor.log"; then exit 0; fi; sleep .2; done
+exit 1

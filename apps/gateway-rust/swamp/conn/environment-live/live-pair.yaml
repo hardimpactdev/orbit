@@ -1,0 +1,48 @@
+id: 5a8bf341-4c45-4816-aa73-3781bf06d779
+name: conn-environment-live-pair
+version: 1
+description: Compare stock Swamp and the Rust engine through public Conn renewal and restart routes on disposable Conn 0.7.0 guests.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^/home/orbit/conn-environment-live\.[A-Za-z0-9]+$'}
+  required: [fixture]
+  additionalProperties: false
+jobs:
+  - name: compare
+    steps:
+      - name: run
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: conn-environment-live-run
+          methodName: execute
+          inputs:
+            timeout: 310000
+            env:
+              FIXTURE: '${{ inputs.fixture }}'
+            run: bash "$FIXTURE/gateway-runtime" "$FIXTURE" 2>"$FIXTURE/diagnostic"
+      - name: verify
+        dependsOn: [{step: run, condition: {type: succeeded}}]
+        task:
+          type: assert
+          expr: 'steps.run.outputs.stdout.contains("conn_environment_live=passed")'
+          message: Both owners must replace and revoke the same session scopes and settle exactly one restart.
+          severity: high
+  - name: cleanup
+    dependsOn: [{job: compare, condition: {type: completed}}]
+    steps:
+      - name: clear-gateway-copies
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: conn-environment-live-clear-runtime
+          methodName: execute
+          inputs:
+            env:
+              FIXTURE: '${{ inputs.fixture }}'
+            run: |
+              for secret in signing nats.seed user.token enrollment.token ssh-client tls.key ca.key; do
+                rm -f -- "$FIXTURE/$secret" || exit 1
+              done
+              rm -rf -- "$FIXTURE/worker-identity"

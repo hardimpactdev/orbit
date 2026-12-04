@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+assets=${1:?asset directory from fetch-assets}
+registry="$here/../../../metrics/credentials_reset/nested/registry.py"
+for volume in / /srv/inner-pool; do
+    [[ $(df --output=pcent "$volume" | tail -1 | tr -dc 0-9) -lt 75 ]]
+done
+[[ $(sha256sum <"$assets/docker-29.1.3.tgz" | cut -d' ' -f1) == c019c608ba2bb009dd673f3230e4d743f36a78d36166c6c2444c05d0aa9ff0d9 ]]
+remote() { sudo -n incus exec nested-gateway -- "$@"; }
+[[ $(df --output=pcent /srv/inner-pool | tail -1 | tr -dc 0-9) -lt 65 ]]
+fixture=$(remote mktemp -d /home/orbit/wave1-analytics-XXXXXXXX)
+trap 'remote rm -rf -- "$fixture"; remote test ! -e "$fixture"' EXIT
+remote tar -xzf - -C "$fixture" < "$assets/docker-29.1.3.tgz"
+tar -C "$assets" -cf - analytics-images analytics-clickhouse | remote tar -xf - -C "$fixture"
+remote sh -ec 'umask 077; cat >"$1/registry.py"' _ "$fixture" <"$registry"
+remote sh -ec 'umask 077; cat >"$1/stack.sh"' _ "$fixture" <"$here/stack.sh"
+remote timeout --kill-after=5 240 unshare --net --pid --mount --fork --mount-proc --kill-child bash -se -- "$fixture" <<'INNER'
+set -Eeuo pipefail
+trap 'printf "Analytics fixture failed at line %s\n" "$LINENO" >&2' ERR
+umask 077
+base=$1
+cd "$base"
+export PATH="$base/docker:$PATH" DOCKER_CONFIG="$base/docker-config" DOCKER_HOST=unix:///run/docker.sock
+ip link set lo up
+mount --make-rprivate /
+mount -t tmpfs -o mode=0755 analytics-run /run
+source "$base/stack.sh"
+stop() {
+    docker rm -fv pg clickhouse plausible >/dev/null 2>&1 || true
+    kill "$daemon" "$registry" 2>/dev/null || true
+    wait "$daemon" "$registry" 2>/dev/null || true
+}
+trap stop EXIT
+docker run -d --name plausible --network host --log-driver none --env-file plausible.env --entrypoint /entrypoint.sh "$image" run >/dev/null
+for attempt in {1..80}; do
+    if curl --noproxy '*' -fs http://127.0.0.3:8000/api/health >/dev/null; then break; fi
+    sleep .5
+done
+curl --noproxy '*' -fs http://127.0.0.3:8000/api/health >/dev/null
+docker inspect --format '{{.Config.Image}} {{.State.Status}}' plausible
+docker rm -fv pg clickhouse plausible >/dev/null
+test -z "$(docker ps -aq)"
+test -z "$(docker volume ls -q)"
+INNER

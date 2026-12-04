@@ -6,11 +6,13 @@ namespace Orbit\Extensions\AiRouter\Actions;
 
 use App\Actions\Operations\StartOperationAction;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Node;
 use App\Models\Operation;
 use Illuminate\Support\Facades\DB;
 use Orbit\Extensions\AiRouter\Domain\AiRouterState;
 use Orbit\Extensions\AiRouter\Domain\AiRouterTaskGuard;
+use Orbit\Extensions\AiRouter\Domain\RustAiRouterTaskGuardAdmission;
 
 /**
  * Records the intent of the task VM guard on the router's Node (docs/cli/ai-router/task-guard.mmd): its Caddyfile, its UFW rules and
@@ -30,9 +32,29 @@ final readonly class AdmitAiRouterTaskGuardAction
             $this->state->assertEnabled();
         }
         $node = $this->guard->node() ?? throw new ResourceOperationException('ai_router.disabled', 'The ai-router has no Node.', 409);
+
+        if (in_array(RustAiRouterTaskGuardAdmission::Kind, config()->array('orbit.rust_receipt_plans'), true)) {
+            $rust = DB::transaction(function () use ($node, $remove, $triggeredBy, $requestId): ?Operation {
+                $intent = $this->guard->intent($node, $this->guard->forwarders($node), $remove);
+                $plan = app(RustAiRouterTaskGuardAdmission::class)->plan($node, $intent, $remove);
+                if ($plan === null) {
+                    return null;
+                }
+                $operation = $this->admit($node, $intent, [], $triggeredBy, $requestId, native: false);
+                app(RustReceiptPlan::class)->bindAcrossNodes($operation, $plan['steps'], [$plan['witness']]);
+
+                return $operation;
+            });
+            if ($rust !== null) {
+                return $rust;
+            }
+        }
+
         $secrets = $this->guard->executionSecrets($node);
 
-        return DB::transaction(fn (): Operation => $this->admit($node, $remove, $secrets, $triggeredBy, $requestId));
+        return DB::transaction(fn (): Operation => $this->admit(
+            $node, $this->guard->intent($node, $this->guard->forwarders($node), $remove), $secrets, $triggeredBy, $requestId,
+        ));
     }
 
     /**
@@ -53,7 +75,7 @@ final readonly class AdmitAiRouterTaskGuardAction
         return DB::transaction(function () use ($node, $secrets, $triggeredBy): array {
             $found = $this->look($node);
 
-            return $found['status'] === 'pending' ? [...$found, 'operation_id' => $this->admit($node, false, $secrets, $triggeredBy, null)->id] : $found;
+            return $found['status'] === 'pending' ? [...$found, 'operation_id' => $this->admit($node, $this->guard->intent($node, $this->guard->forwarders($node), false), $secrets, $triggeredBy, null)->id] : $found;
         });
     }
 
@@ -68,16 +90,15 @@ final readonly class AdmitAiRouterTaskGuardAction
         return ['status' => $this->guard->appliedDigest($node) === $digest ? 'current' : 'pending', 'digest' => $digest];
     }
 
-    /** @param array<string, mixed> $secrets */
-    private function admit(Node $node, bool $remove, array $secrets, ?string $triggeredBy, ?string $requestId): Operation
+    /** @param array<string, mixed> $intent
+     * @param  array<string, mixed>  $secrets
+     */
+    private function admit(Node $node, array $intent, array $secrets, ?string $triggeredBy, ?string $requestId, bool $native = true): Operation
     {
-        $intent = $this->guard->intent($node, $this->guard->forwarders($node), $remove);
-
-        return $this->start->execute('ai_router.task_guard', 'node', $node->id, $node->id, [
+        return $this->start->execute(RustAiRouterTaskGuardAdmission::Kind, 'node', $node->id, $node->id, [
             'intent' => $intent,
-            'execution_secrets' => $secrets,
-            // The Gateway keeps it; Swamp gets the intent and the secrets only.
+            ...($native ? ['execution_secrets' => $secrets] : []),
             'guard_digest' => $this->guard->digest($intent),
-        ], $triggeredBy, $requestId, lockKey: $this->guard->lock($node));
+        ], $triggeredBy, $requestId, lockKey: $this->guard->lock($node), start: $native);
     }
 }

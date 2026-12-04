@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+root=$(git -C "$here" rev-parse --show-toplevel)
+cd "$root"
+stock=$(git rev-parse "${1:?stock Gateway commit}^{commit}")
+candidate=$(git rev-parse "${2:?candidate Gateway commit}^{commit}")
+worker=${3:?built Rust worker}
+assets=${4:?asset directory with NATS, Vaultwarden and Bitwarden CLI}
+mode=${5:-pair}
+[[ $mode == pair || $mode == stock-only || $mode == extended ]]
+for volume in / /srv/inner-pool; do
+    used=$(df --output=pcent "$volume" | tail -1 | tr -dc 0-9)
+    if [[ $used -ge 75 ]]; then
+        printf 'Vault proof requires room for two disposable Gateways. %s is %s%% full.\n' "$volume" "$used" >&2
+        exit 1
+    fi
+done
+remote() {
+    sudo -n incus exec nested-gateway \
+        --env "HTTP_PROXY=${HTTP_PROXY:-}" --env "HTTPS_PROXY=${HTTPS_PROXY:-}" \
+        --env "http_proxy=${http_proxy:-}" --env "https_proxy=${https_proxy:-}" \
+        -- runuser -u orbit -- "$@"
+}
+base=$(remote mktemp -d /home/orbit/vault-pair-XXXXXXXX)
+fixture="vault-${base##*-}"
+fixture=${fixture,,}
+cleanup() {
+    if remote test -x "$base/bundle/adapter"; then
+        for owner in stock-php rust; do
+            remote "$base/bundle/adapter" down verify-and-sync-vault "$fixture" "$owner" >/dev/null || return 1
+        done
+    fi
+    remote rm -rf -- "$base"
+    remote test ! -e "$base"
+}
+trap cleanup EXIT
+remote mkdir "$base/bundle" "$base/bundle/stock-php" "$base/bundle/rust" "$base/bundle/grants"
+stage() {
+    remote sh -ec 'umask 077; cat >"$1/$2"' _ "$base/bundle" "$2" <"$1"
+}
+for item in adapter launch.sh runtime.sh observe.php seed.mjs; do stage "$here/$item" "$item"; done
+spike="$root/apps/gateway-rust"
+stage "$spike/swamp/fixture/tls-front.php" tls-front.php
+stage "$spike/swamp/broadcast-parity/subscriber.php" subscriber.php
+stage "$root/swamp/ansible/files/gateway-web/orbit-gateway-rust-start.php" broadcast-projector.php
+remote sh -ec '
+    src=$(readlink -f /opt/orbit/websocket)
+    dst="$1/bundle/reverb"
+    mkdir -p "$dst/bootstrap/cache"
+    for path in vendor artisan app config composer.lock routes; do
+        cp -a --reflink=auto "$src/$path" "$dst/"
+    done
+    cp "$src/bootstrap/app.php" "$dst/bootstrap/"
+    echo "<?php return [];" >"$dst/bootstrap/providers.php"
+    cp "$dst/vendor/laravel/reverb/config/reverb.php" "$dst/config/reverb.php"
+' _ "$base"
+stage "$(command -v node)" node
+stage "$assets/vaultwarden-bin" vaultwarden
+stage "$assets/libmariadb.so.3" libmariadb.so.3
+remote mkdir "$base/bundle/bitwarden" "$base/bundle/stock-swamp"
+tar -C "$assets/bitwarden" -cf - node_modules | remote tar -xf - -C "$base/bundle/bitwarden"
+remote chmod 700 "$base/bundle/adapter" "$base/bundle/node" "$base/bundle/vaultwarden"
+git archive "$stock" apps/gateway packages/php-sdk | remote tar -xf - -C "$base/bundle/stock-php"
+if [[ $mode != stock-only ]]; then
+    stage "$worker" worker
+    [[ $(sha256sum <"$assets/nats-server-v2.15.2-linux-amd64.tar.gz" | cut -d' ' -f1) == 67cb8e10bc6f0c4b47f75a728529a20953dbae2a4f9a4a52ae8517d65ae303ff ]]
+    tar -xOf "$assets/nats-server-v2.15.2-linux-amd64.tar.gz" nats-server-v2.15.2-linux-amd64/nats-server \
+        | remote sh -ec 'umask 077; cat >"$1/bundle/nats"' _ "$base"
+    remote chmod 700 "$base/bundle/worker" "$base/bundle/nats"
+    git archive "$candidate" apps/gateway packages/php-sdk | remote tar -xf - -C "$base/bundle/rust"
+fi
+# The release's generated MCP manifest is ignored by Git and absent from both source archives.
+manifest="$root/apps/gateway/resources/mcp/tools.json"
+test -s "$manifest"
+for owner in stock-php rust; do
+    if [[ $owner == rust && $mode == stock-only ]]; then continue; fi
+    remote sh -ec 'umask 077; mkdir -p "$1"; cat >"$1/tools.json"' _ "$base/bundle/$owner/apps/gateway/resources/mcp" <"$manifest"
+done
+git archive "$stock" swamp/workflows/workflow-operation-vault-{setup,sync,teardown}.yaml swamp/extensions/behaviors/operations/vault-sync     | remote tar -xf - --strip-components=1 -C "$base/bundle/stock-swamp"
+
+grants=$(mktemp -d)
+trap 'rm -rf -- "$grants"; cleanup' EXIT
+mkdir "$grants/config" "$grants/grants"
+for name in serve-grants gateway-workflow-grants; do
+    git show "$stock:swamp/config/$name.json" >"$grants/config/$name.json"
+done
+php -r '
+    require $argv[1]."/apps/gateway/vendor/autoload.php";
+    foreach ((new App\Infrastructure\GatewayReleases\SwampGrantRenderer)->render($argv[2]) as $path => $data) {
+        file_put_contents($argv[2]."/".$path, $data);
+    }
+' "$root" "$grants"
+tar -C "$grants/grants" -cf - . | remote tar -xf - -C "$base/bundle/grants"
+rm -rf -- "$grants"
+trap cleanup EXIT
+remote bash -ec '
+    for owner in stock-php rust; do
+        tree="$1/bundle/$owner"
+        [[ -d "$tree/apps/gateway" ]] || continue
+        cd "$tree/apps/gateway"
+        cmp composer.lock /home/orbit/orbit/apps/gateway/composer.lock
+        cp -a --reflink=auto /home/orbit/orbit/apps/gateway/vendor .
+        ln -s /home/orbit/orbit/packages/php-sdk/vendor "$tree/packages/php-sdk/vendor"
+    done
+' _ "$base"
+
+status=0
+workflow_mode=paired
+if [[ $mode == stock-only ]]; then workflow_mode=stock; fi
+if [[ $mode == extended ]]; then workflow_mode=extended; fi
+remote sh -ec 'umask 077; cat >"$1/paired.yaml"' _ "$base" <"$here/paired.yaml"
+remote bash -ec '
+    base=$1; fixture=$2; name=vault-setup-sync-paired
+    export SWAMP_HOME="$base/runner-home" SWAMP_CONFIG_DIR="$base/runner-config"
+    export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+    export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
+    mkdir "$base/outer" "$SWAMP_CONFIG_DIR"
+    cd "$base/outer"
+    swamp repo init . --tool none --no-vault --no-telemetry >../runner-init.log 2>&1
+    cp ../paired.yaml "workflows/workflow-$name.yaml"
+    swamp workflow validate "$name" --json >../validation.json 2>../validation.log
+    swamp workflow run "$name" --input "fixture=$fixture" --input "adapter=$base/bundle/adapter" --input "mode=$3" --json >../pair.json 2>../pair.log
+' _ "$base" "$fixture" "$workflow_mode" || status=$?
+remote python3 - "$base" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+
+base = Path(sys.argv[1])
+pair = base / "pair.json"
+if not pair.is_file() or not pair.stat().st_size:
+    import re
+    for name in ("runner-init.log", "validation.log", "validation.json", "pair.log"):
+        path = base / name
+        if path.is_file():
+            log = path.read_text(errors="replace")
+            print(json.dumps({name: sorted(set(re.findall(
+                r"error|invalid|missing|timed out|failed|unexpected|connection|permission denied|"
+                r"validation|validation_failed|workflow_not_found|input_validation|HTTP 429",
+                log.lower(),
+            )))}))
+if pair.is_file() and pair.stat().st_size:
+    data = json.loads(pair.read_text())
+    fields = ("runId", "id", "workflowName", "status", "jobs", "steps", "name")
+
+    def summary(value):
+        if isinstance(value, dict):
+            return {key: summary(value[key]) for key in fields if key in value}
+        if isinstance(value, list):
+            return [summary(item) for item in value]
+        return value
+
+    print(json.dumps(summary(data)))
+
+for owner in ("stock-php", "rust"):
+    for suffix in ("", "-failure"):
+        path = base / "bundle" / f"{owner}{suffix}.json"
+        if path.is_file():
+            data = json.loads(path.read_text())
+            if "broadcasts" in data:
+                data["reverb_frames"] = len(data.pop("broadcasts"))
+            print(json.dumps(data))
+PYTHON
+cleanup
+trap - EXIT
+printf 'outer and product fixtures left=0\n'
+exit "$status"

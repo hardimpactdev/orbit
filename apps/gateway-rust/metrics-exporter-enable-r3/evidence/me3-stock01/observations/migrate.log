@@ -1,0 +1,206 @@
+
+   INFO  Preparing database.  
+
+  Creating migration table ...................................... 11.25ms DONE
+
+   INFO  Running migrations.  
+
+  2026_07_26_000000_create_horizon_new_dawn_batch_metadata_table . 0.95ms DONE
+  2026_10_28_205851_create_database_execution_intents_table ...... 0.29ms DONE
+  2026_12_03_000000_allow_cold_recipe_image_rebuilds ........... 133.42ms DONE
+  2026_12_04_000000_add_commit_sha_to_task_checks ................ 1.96ms DONE
+  2026_12_04_000000_seed_schema_baseline_reference_rows .......... 0.17ms DONE
+  2026_12_05_000000_add_handoff_reopen_reason_to_tasks ........... 2.32ms DONE
+  2026_12_06_000000_add_pushed_at_to_task_checks ................. 2.48ms DONE
+  2026_12_07_000000_create_websocket_apps ....................... 24.75ms DONE
+  2026_12_08_000000_create_websocket_registry .................... 6.56ms DONE
+  2026_12_08_000000_remove_tia_baseline_setup_steps .............. 2.62ms DONE
+  2026_12_09_000000_add_public_route_to_websocket_attachments .... 7.87ms DONE
+  2026_12_28_000000_add_operation_idempotency_keys ............... 3.90ms DONE
+  2026_12_29_000000_add_operation_waiting_reads .................. 3.08ms DONE
+  2026_12_29_000000_add_orchestration_to_tasks_table ............. 1.67ms DONE
+  2026_12_30_000000_add_replication_to_database_users ............ 1.54ms DONE
+  2026_12_30_000000_add_test_processes_to_database_connections ... 1.87ms DONE
+  2026_12_31_000000_add_task_vm_publish_error_code ............... 2.80ms DONE
+  2026_12_31_000000_create_instance_path_proxies_table ........... 0.63ms DONE
+  2026_12_31_120012_add_conn_pairing_operation_receipts .......... 8.58ms DONE
+  2027_01_01_000000_allow_public_process_routes .................. 0.49ms DONE
+  2027_01_01_000000_drop_instance_path_proxies_table ............. 0.26ms DONE
+  2027_01_02_000000_add_agent_failed_pin_to_nodes ................ 1.65ms DONE
+  2027_01_03_000000_add_worker_stop_required_to_task_vms_table ... 1.56ms DONE
+  2027_01_04_000000_add_task_insight_fields ...................... 6.29ms DONE
+  2027_01_05_000000_add_caller_node_id_to_instance_deployments ... 1.53ms DONE
+  2027_01_05_000000_retire_native_instance_dependency_inventory .. 7.35ms DONE
+  2027_01_06_000000_add_child_receipts_to_operations ............ 14.34ms DONE
+  2027_01_06_000000_retire_task_tick_orchestration ............... 0.14ms DONE
+  2027_01_06_000001_add_task_vm_stop_confirmation ................ 1.50ms DONE
+  2027_01_06_000002_interrupt_legacy_instance_deployments ........ 4.84ms DONE
+  2027_01_07_000000_add_database_creation_receipts_and_intent_parent  8.40ms DONE
+  2027_01_07_000000_encrypt_node_agent_secret_hashes ............. 0.26ms DONE
+  2027_01_07_000005_add_swamp_intent_to_upcloud_task_vm_image_builds  4.22ms DONE
+  2027_01_08_000000_add_ownership_adoption_to_database_connections  1.50ms DONE
+  2027_01_08_000000_add_task_group_creator_node .................. 1.75ms DONE
+  2027_01_09_120012_add_conn_cleanup_revisions ................... 2.83ms DONE
+  2027_01_09_120013_drop_notification_token_from_websocket_runtimes  6.75ms DONE
+  2027_01_09_120014_allow_prepared_worktree_removal .............. 0.84ms DONE
+  2027_01_09_120015_allow_unknown_database_default_access ........ 6.10ms DONE
+  2027_01_09_120015_remove_operation_kit_storage ................ 66.96ms DONE
+  2027_01_09_120015_retain_complete_instance_removal_routes ..... 34.60ms DONE
+  2027_01_09_120016_add_task_vm_provider_bootstrap ............... 4.96ms DONE
+  2027_01_09_120016_capture_native_instance_removal_sources ...... 4.55ms DONE
+  2027_01_09_120017_add_node_ssh_access_digest ................... 5.71ms DONE
+  2027_01_09_120017_create_apt_repositories_table ............... 14.02ms DONE
+  2027_01_09_120018_add_observation_context_to_problem_collector_state  1.65ms DONE
+  2027_01_09_120019_add_native_task_maintenance_intent ........... 1.64ms DONE
+  2027_01_09_120020_add_sources_to_firewall_rules ................ 1.60ms DONE
+  2027_01_09_120021_create_project_environment_templates ......... 0.48ms DONE
+  2027_01_09_120022_identify_firewall_rules_by_tuple ............ 21.11ms DONE
+  2027_01_09_120022_record_project_source_facts .................. 6.44ms DONE
+  2027_01_10_120000_add_native_trigger_to_schedules .............. 3.37ms DONE
+  2027_01_11_120000_create_node_facts_table ...................... 0.48ms DONE
+  2027_01_12_120000_add_subject_to_node_facts .................... 1.81ms DONE
+  2027_01_13_120000_add_maintenance_to_projects .................. 1.77ms DONE
+  2027_01_13_130000_create_project_inspections_table ............. 0.48ms DONE
+  2027_01_13_140000_record_task_vm_image_fallback ................ 4.95ms DONE
+  2027_01_13_150000_allow_unrouted_registered_instances .......... 0.21ms DONE
+  2027_01_14_120000_drop_project_node_exclusions_table ........... 0.18ms DONE
+  2027_01_15_000000_add_task_vm_slots ............................ 8.55ms DONE
+  2027_01_16_000000_drop_task_vm_slots .......................... 40.60ms DONE
+  2027_01_17_000000_add_review_mode_to_task_groups ............... 1.78ms DONE
+  2027_01_18_000000_create_task_review_rounds_table .............. 0.85ms DONE
+  2027_01_19_000000_add_fix_operations_to_task_review_rounds .... 27.89ms DONE
+  2027_01_20_000000_keep_review_mode_off_subtasks ............... 19.63ms DONE
+  2027_01_21_000000_add_task_vm_slot_project ..................... 6.66ms DONE
+  2027_01_22_000000_create_route_publication_holds_table ......... 0.45ms DONE
+  2027_01_22_000000_run_review_round_as_one_operation ........... 76.88ms DONE
+  2027_01_23_000000_add_lease_to_route_publication_holds ......... 1.80ms DONE
+  2027_01_23_000000_drop_the_project_maintenance_snapshot ........ 0.13ms DONE
+  2027_01_24_000000_add_task_vm_slot_identity .................... 8.43ms DONE
+  2027_01_25_000000_drop_task_vm_slots_setting .................. 11.19ms DONE
+  2027_01_26_000000_retire_ready_task_vm_slots ................... 0.22ms DONE
+  2027_01_27_000000_unbind_groups_from_deleted_workspaces ........ 0.17ms DONE
+  2027_01_28_000000_create_task_group_egress_table ............... 0.51ms DONE
+  2027_01_28_000000_drop_task_vm_model_keys ..................... 16.72ms DONE
+  2027_01_29_000000_drop_old_task_vm_columns .................... 18.32ms DONE
+  2027_01_29_000001_drop_upcloud_task_vm_support ................ 27.58ms DONE
+  2027_01_30_000000_drop_the_package_cache_tables ................ 0.51ms DONE
+  2027_01_31_000000_clear_copied_subtask_token_totals ............ 0.14ms DONE
+  2027_01_31_000000_repair_task_check_start_commits .............. 0.18ms DONE
+  2027_02_01_000000_add_task_vm_capacity_pool .................... 2.79ms DONE
+  2027_02_01_000001_migrate_task_vm_host_pools ................... 0.11ms DONE
+  2027_02_02_000000_add_task_vm_runtime .......................... 3.18ms DONE
+  2027_02_02_000000_drop_node_wireguard_endpoint_override ........ 9.02ms DONE
+  2027_02_02_000001_add_task_idle_save ........................... 3.36ms DONE
+  2027_02_03_000000_create_instance_runtimes ..................... 2.95ms DONE
+  2027_02_03_000001_add_instance_to_conn_environments ............ 8.94ms DONE
+  2027_02_04_000000_add_seed_commit_to_instance_runtimes ......... 1.92ms DONE
+  2027_02_04_000001_add_retained_git_to_instances ................ 3.29ms DONE
+  2027_02_04_000002_add_operation_owner_to_instance_runtimes ..... 1.80ms DONE
+  2027_02_05_000000_add_reboot_hold_to_nodes_table ............... 1.84ms DONE
+  2027_02_05_000001_clear_completed_container_default_projections  0.21ms DONE
+  2027_02_05_000002_clear_completed_container_default_projections_by_route_target  0.17ms DONE
+  2027_02_06_000000_add_image_refresh_hold_to_nodes_table ........ 1.77ms DONE
+  2027_02_06_000000_capture_migrated_process_definitions ......... 8.61ms DONE
+  2027_02_06_000000_create_instance_node_service_targets_table ... 0.69ms DONE
+  2027_02_06_000001_drop_instance_vite_port_uniqueness ........... 0.28ms DONE
+  2027_02_07_000000_allow_abandoned_instance_removals ............ 8.06ms DONE
+  2027_02_07_000001_add_nested_fleet_to_projects ................. 1.79ms DONE
+  2027_02_08_000000_add_node_untouched_to_node_roles_table ....... 1.79ms DONE
+  2027_02_09_000000_add_shared_to_database_connection_targets .... 1.83ms DONE
+  2027_02_10_000000_add_renewal_to_conn_environments ............. 5.13ms DONE
+  2027_02_11_000000_add_route_withdrawn_at_to_instance_removals .. 1.77ms DONE
+  2027_02_11_000000_drop_unread_registration_columns_and_tables  123.33ms DONE
+  2027_02_11_000001_add_workspace_baseline_to_instance_runtimes .. 5.20ms DONE
+  2027_02_12_000000_add_idle_watch_started_at_to_instance_runtimes  2.17ms DONE
+  2027_02_13_000000_add_environment_pending_keys_to_instances .... 1.85ms DONE
+  2027_02_14_000000_add_inner_volume_to_instance_runtimes ........ 2.42ms DONE
+  2027_02_15_000000_add_t3_port_last_to_nodes .................... 2.34ms DONE
+  2027_02_15_000000_create_conn_threads_table .................... 9.39ms DONE
+  2027_02_16_000000_add_idmap_size_to_instance_runtimes .......... 2.59ms DONE
+  2027_02_16_000001_add_id_ranges_to_nodes ....................... 1.73ms DONE
+  2027_02_17_000000_add_held_sessions_to_conn_pairings ........... 6.76ms DONE
+  2027_02_17_000000_add_questions_to_agent_threads ............... 1.76ms DONE
+  2027_02_18_000000_add_inputs_to_project_development_deploy_steps  1.87ms DONE
+  2027_02_18_000000_add_task_copy_agents ........................ 28.73ms DONE
+  2027_02_19_000000_add_task_pr_modes ........................... 11.95ms DONE
+  2027_02_20_000000_create_route_withdrawal_holds_table .......... 0.53ms DONE
+  2027_02_21_000000_add_project_default_auto_deploy .............. 6.58ms DONE
+  2027_02_22_000000_add_container_server ......................... 5.63ms DONE
+  2027_02_23_000000_add_task_copy_key_and_pr_text ............... 13.91ms DONE
+  2027_02_24_000000_drop_task_container_ci_places ................ 0.13ms DONE
+  2027_02_25_000000_create_proof_seeds ........................... 4.53ms DONE
+  2027_02_26_000000_add_ci_bridge_to_nodes ....................... 5.10ms DONE
+  2027_02_26_000001_release_an_unused_instance_bridge ............ 0.19ms DONE
+  2027_02_27_000000_add_seed_sender_id_to_nodes .................. 4.96ms DONE
+  2027_02_27_000000_add_task_copy_correction_check ............... 3.34ms DONE
+  2027_02_28_000000_allow_a_proof_copy_clone_on_its_seed_node .... 0.25ms DONE
+  2027_03_01_000000_add_ci_hold_digest_to_nodes .................. 4.60ms DONE
+  2027_03_01_000000_add_kind_to_instance_removals ................ 6.47ms DONE
+  2027_03_01_000000_drop_vm_era_columns_and_task_vms_setting .... 36.99ms DONE
+  2027_03_01_000001_add_ci_nested_hosting_to_nodes ............... 2.47ms DONE
+  2027_03_02_000000_allow_ci_only_proof_copy_removals ............ 0.99ms DONE
+  2027_03_03_000000_add_best_effort_steps_to_instance_deployments  2.36ms DONE
+  2027_03_03_000000_drop_task_vm_tables .......................... 0.82ms DONE
+  2027_03_04_000000_add_converge_digests_to_nodes ................ 1.75ms DONE
+  2027_03_04_000000_add_copy_create_failure_to_tasks ............. 1.89ms DONE
+  2027_03_04_000000_add_reaper_retries_to_instance_removals ...... 3.28ms DONE
+  2027_03_05_000000_add_release_inputs_to_nodes .................. 1.75ms DONE
+  2027_03_05_000000_add_start_refusal_to_instance_removals ....... 1.75ms DONE
+  2027_03_05_000000_create_proof_warm_copies ..................... 1.15ms DONE
+  2027_03_06_000000_add_executor_result_to_operations ............ 5.77ms DONE
+  2027_03_06_000001_add_confirmation_times_to_node_facts ......... 3.45ms DONE
+  2027_03_07_000000_convert_legacy_problem_evidence .............. 0.24ms DONE
+  2027_03_07_000000_create_conn_launch_intents_table ............. 0.31ms DONE
+  2027_03_08_000000_add_executor_wake_handoffs ................... 2.33ms DONE
+  2027_03_08_000002_add_production_release_to_instances .......... 1.79ms DONE
+  2027_03_08_000003_fence_instance_release_controls .............. 3.45ms DONE
+  2027_03_08_000004_pin_operation_versions ....................... 8.31ms DONE
+  2027_03_08_000005_fence_conn_launch_retries .................... 1.02ms DONE
+  2027_03_08_000006_create_operation_cleanup_tasks ............... 0.84ms DONE
+  2027_03_09_000000_add_agent_thread_external_id_admission ....... 1.83ms DONE
+  2027_03_09_000000_add_event_key_to_conn_profile_bindings ....... 3.42ms DONE
+  2027_03_09_000000_add_executor_acceptance_to_operations ........ 1.77ms DONE
+  2027_03_09_000000_create_conn_managed_targets_tables ........... 1.52ms DONE
+  2027_03_10_000000_create_operation_engine_steps_table .......... 0.53ms DONE
+  2027_03_11_000000_add_converge_digests_full_to_nodes ........... 1.82ms DONE
+  2027_03_11_000000_add_deployed_at_to_tasks ..................... 3.52ms DONE
+  2027_03_11_000001_add_pr_opened_at_to_tasks .................... 2.37ms DONE
+  2027_03_12_000000_create_task_insight_records_and_totals ....... 0.82ms DONE
+  2027_03_13_000000_repair_watched_pr_state_of_completed_groups .. 1.49ms DONE
+  2027_03_14_000000_index_open_operation_reads ................... 0.48ms DONE
+  2027_03_15_000000_rerecord_task_insights_with_unknown_tokens ... 0.12ms DONE
+  2027_03_16_000000_create_task_handoffs ......................... 5.60ms DONE
+  2027_03_17_000000_add_task_check_review_receipt ................ 4.00ms DONE
+  2027_03_18_000000_rerecord_task_insights_with_handoffs ......... 0.14ms DONE
+  2027_03_19_000000_add_on_failure_to_operation_engine_steps ..... 4.25ms DONE
+  2027_03_19_000000_create_process_artifacts ..................... 0.60ms DONE
+  2027_03_20_000000_rerecord_task_insights_with_finding_categories  0.14ms DONE
+  2027_03_21_000000_add_fleet_readiness_to_instance_runtimes .... 11.86ms DONE
+  2027_03_22_000000_create_conn_reservations_table ............... 0.77ms DONE
+  2027_03_22_000001_let_a_reserved_clone_take_its_name ........... 0.18ms DONE
+  2027_03_23_000000_add_primary_agent_to_nodes_table ............. 1.91ms DONE
+  2027_03_23_000000_allow_switching_container_server_to_conn ..... 9.39ms DONE
+  2027_03_23_000000_create_conn_push_tables ...................... 1.10ms DONE
+  2027_03_24_000000_create_conn_push_sends_table ................. 0.62ms DONE
+  2027_03_25_000000_add_generic_projects ........................ 18.51ms DONE
+  2027_03_25_000000_create_conn_owed_gateway_revokes_table ....... 0.34ms DONE
+  2027_03_25_000000_create_conn_server_nodes_table ............... 0.54ms DONE
+  2027_03_26_000000_add_tool_policy .............................. 2.54ms DONE
+  2027_03_26_000000_rename_node_8_conn_server_service ............ 0.13ms DONE
+  2027_03_27_000000_add_conn_host_thread_classification .......... 0.81ms DONE
+  2027_03_27_000000_create_operation_idempotency_aliases_table ... 0.35ms DONE
+  2027_03_27_000000_record_engine_step_publication_and_diagnostic  3.98ms DONE
+  2027_03_27_000001_add_conn_server_withdrawal ................... 2.07ms DONE
+  2027_03_28_000000_add_conn_librarian_start_watermark ........... 0.31ms DONE
+  2027_03_28_000001_record_tool_ownership_and_apt_repository_status  16.30ms DONE
+  2027_03_29_000000_create_routed_client_instances_table ......... 0.47ms DONE
+  2027_03_29_000000_make_node_1842_conn_server_canary ............ 0.10ms DONE
+  2027_03_29_000000_record_operation_write_nodes ................. 7.10ms DONE
+  2027_03_30_000000_add_success_to_operation_engine_steps ........ 2.11ms DONE
+  2027_03_31_000000_add_approval_carry_to_task_checks ............ 5.89ms DONE
+  2027_04_01_000000_add_engine_composed_to_projects .............. 4.02ms DONE
+  2027_04_01_000000_add_github_key_to_instance_runtimes .......... 2.11ms DONE
+  2027_04_01_000001_add_seed_composable_to_instance_runtimes ..... 1.92ms DONE
+  2027_04_02_000000_create_rust_firewall_notices ................. 0.31ms DONE
+  2027_04_02_000001_create_rust_firewall_starts .................. 0.25ms DONE
+

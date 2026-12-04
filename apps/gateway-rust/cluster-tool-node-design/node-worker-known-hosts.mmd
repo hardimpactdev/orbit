@@ -1,0 +1,39 @@
+sequenceDiagram
+  %% Optimized R1. PHP and documentation source e41b21770bcdcebab1299b8476b61246484a48c5.
+  %% status: draft
+  %% command: internal Node pin publication
+  %% kind: node.worker_known_hosts
+  autonumber
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as Swamp Node<br/>host executor
+  Note over GW: Receive a Node pin change
+  %%> When:
+  %%> - Node model creation with a full public pin, or a change to the stored address, key or fingerprint, triggers publication. The directed target grant gates the public first-record API. A pin update returns the Node, and the publication has its own internal identity.
+  Note over GW: Qualify before admission
+  %%> Requirements:
+  %%> - Select a stable active Linux Swamp role owner and its established worker account and home. Require proven managed .ssh ownership and existence, signed file.ensure and file.read, and shared publication fencing. Bootstrap and missing directory use the stock path.
+  GW->>EN: Bind the current snapshot
+  %%> How:
+  %%> - Capture all recorded address/key rows in WireGuard address order, with exactly the stock newline and digest. Bind the worker role generation, file path, parent, snapshot generation and owner. Keep public pin mutation distinct from publication admission.
+  Note over EN: Fence the worker file
+  %%> Requirements:
+  %%> - Fence the path across PHP and Rust publications and role motion. Before publishing, supersede only an unstarted stale snapshot or rerender the latest complete committed pins. Hold a published snapshot through a correlated result before newer bytes can replace it.
+  EN->>N: Publish known hosts<br/>ORDERS · file.ensure
+  %%> On the Node:
+  %%> - Converge one plain file with the exact bytes, fixed worker ownership and mode 0600. This replaces Write known hosts when the parent exists. Blob bytes are public host pins.
+  N-->>EN: Deliver write receipt
+  %%> Result:
+  %%> - Accept a successful changed or unchanged write from this step. On failure stop here.
+  EN->>N: Check live pin digest<br/>ORDERS · file.read
+  %%> Why:
+  %%> - Independently verify the file digest, type, UID, GID and mode. The terminal check is a separate signed order.
+  N-->>EN: Deliver verified digest
+  %%> Result:
+  %%> - Two signed orders and two result receipts on success. A confirmed write failure uses one of each.
+  Note over EN: Project and release<br/>known_hosts_ready · digest
+  %%> Result:
+  %%> - Persist the stock result only for the verified snapshot. On failure preserve the accepted Node pin record. Keep the publication hold through ambiguous delivery and close or retry through the bound owner.

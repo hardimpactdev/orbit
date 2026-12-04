@@ -2,6 +2,8 @@
 
 declare(strict_types=1);
 
+use App\Data\Operations\OperationData;
+use App\Domain\Broadcasting\RecordBroadcast;
 use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Gateway\GatewayQueue;
 use App\Domain\Instances\ContainerModelRoute;
@@ -14,6 +16,7 @@ use App\Domain\Tasks\TaskGroupStatus;
 use App\Infrastructure\AgentView\WebSocketClient;
 use App\Infrastructure\AgentView\WebSocketEndpoint;
 use App\Infrastructure\AgentView\WebSocketException;
+use App\Infrastructure\Swamp\NativeRunProgress;
 use App\Infrastructure\Swamp\SwampConnection;
 use App\Jobs\Operations\ProjectEndedNativeRun;
 use App\Jobs\Operations\ReconcileSwampOperations;
@@ -24,6 +27,7 @@ use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Task;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 
@@ -230,6 +234,80 @@ it('settles a run whose end check is unreadable as the pass does: failed operati
     expect($operation->status)->toBe(OperationStatus::Failed)
         ->and($operation->error_code)->toBe('operation.result_unreadable')
         ->and($operation->lock_key)->toBeNull();
+});
+
+it('publishes the steps from finished history when the minute pass outruns the stream', function (bool $partial): void {
+    $operation = promptPublish();
+    $started = now()->subSeconds(15)->toISOString();
+    $ended = now()->subSeconds(5)->toISOString();
+    $progress = app(NativeRunProgress::class);
+    $firstEvent = ['kind' => 'step_started', 'jobId' => 'cleanup', 'stepId' => 'Revoke the token', 'seq' => 1];
+    if ($partial) {
+        $progress->apply($operation->id, PROMPT_RUN, $firstEvent);
+    }
+    promptSocket(promptHistory($operation, 'operation-task-publish', 'succeeded', [['name' => 'cleanup', 'steps' => [
+        ['name' => 'Revoke the token', 'status' => 'succeeded', 'startedAt' => $started, 'completedAt' => $ended],
+        ['name' => 'Confirm publication', 'status' => 'skipped'],
+    ]]]));
+    $notices = [];
+    Event::listen(RecordBroadcast::class, function (RecordBroadcast $event) use ($operation, $progress, $firstEvent, &$notices): void {
+        if ($event->channel !== "operation.{$operation->id}") {
+            return;
+        }
+        $notices[] = [$event->data['status'], $event->data['sequence'], count(OperationData::summary($operation->refresh())->steps)];
+        if (count($notices) === 1 && $event->data['status'] === 'running') {
+            // A delayed start arrives after the history write but before settlement.
+            $progress->apply($operation->id, PROMPT_RUN, [...$firstEvent, 'seq' => 2]);
+        }
+    });
+    $before = $operation->refresh()->sequence;
+
+    promptPass();
+    $progress->apply($operation->id, PROMPT_RUN, [...$firstEvent, 'kind' => 'step_completed', 'seq' => 3]);
+
+    $steps = OperationData::summary($operation->refresh())->steps;
+    expect($notices)->toBe([['running', $before + 1, 2], ['failed', $before + 2, 2]])
+        ->and($operation->sequence)->toBe($before + 2)
+        ->and($steps[0]->name)->toBe('Revoke the token')
+        ->and($steps[0]->status)->toBe('succeeded')
+        ->and($steps[0]->started_at)->toBe($started)
+        ->and($steps[0]->finished_at)->toBe($ended)
+        ->and($steps[1]->status)->toBe('skipped');
+})->with(['stream never attached' => [false], 'stream partially caught up' => [true]]);
+
+it('keeps indexed progress and fills each item from repeated history steps', function (): void {
+    $operation = promptCloneCreate();
+    swampVaultStandIn();
+    workspaceReader();
+    $history = promptCreateHistory($operation, ready: true);
+    $first = $history['jobs'][0]['steps'][0];
+    $started = now()->subSeconds(15)->toISOString();
+    $between = now()->subSeconds(10)->toISOString();
+    $ended = now()->subSeconds(5)->toISOString();
+    $history['jobs'][0]['steps'] = [
+        [...$first, 'startedAt' => $started, 'completedAt' => $between],
+        [...$first, 'startedAt' => $between, 'completedAt' => $ended],
+    ];
+    promptSocket($history);
+    $progress = app(NativeRunProgress::class);
+    $step = ['jobId' => 'create', 'stepId' => 'finish'];
+    $progress->apply($operation->id, PROMPT_RUN, [...$step, 'kind' => 'step_started', 'forEachIndex' => 0, 'seq' => 1]);
+    $progress->apply($operation->id, PROMPT_RUN, [...$step, 'kind' => 'step_completed', 'seq' => 2]);
+    $progress->apply($operation->id, PROMPT_RUN, [...$step, 'kind' => 'step_started', 'forEachIndex' => 1, 'seq' => 3]);
+    $clearedBeforeSettlement = false;
+    Event::listen(RecordBroadcast::class, function (RecordBroadcast $event) use ($operation, &$clearedBeforeSettlement): void {
+        if ($event->channel === "operation.{$operation->id}" && $event->data['status'] === 'running') {
+            $clearedBeforeSettlement = $operation->refresh()->state['native_progress']['active'] === [];
+        }
+    });
+
+    promptPass();
+
+    $steps = OperationData::summary($operation->refresh())->steps;
+    expect($operation->status)->toBe(OperationStatus::Succeeded)
+        ->and(array_map(fn ($step) => [$step->name, $step->started_at, $step->finished_at], $steps))
+        ->toBe([['finish-0', $started, $between], ['finish-1', $between, $ended]])
+        ->and($clearedBeforeSettlement)->toBeTrue();
 });
 
 it('leaves a failed read for the pass, which projects it', function (): void {

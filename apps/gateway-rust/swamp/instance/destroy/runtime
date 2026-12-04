@@ -1,0 +1,311 @@
+#!/usr/bin/env bash
+# The isolated Gateway, machine bus, Caddy, and worker share a disposable host namespace.
+set -Eeuo pipefail
+umask 077
+base=$(dirname "$(realpath "$0")")
+fixture=${base##*/}
+[[ $base == "/var/lib/$fixture" && $fixture =~ ^mig-[a-f0-9]{24}$ && $(hostname -s) == nested-app-dev && $EUID == 0 ]]
+action=${1:?}
+shift
+source_id=$((1000000000 + 16#${fixture:4:7} * 3))
+clone=$((source_id + 1))
+sibling=$((source_id + 2))
+app="$base/stock/apps/gateway"
+inc() { incus --force-local --project "${1:?}" "${@:2}"; }
+trap 'printf "Runtime failed at line %s\n" "$LINENO" >&2' ERR
+
+app_env() {
+    cd "$app"
+    export APP_ENV=testing APP_DEBUG=false APP_URL=http://127.0.0.1:18082 BROADCAST_CONNECTION=null
+    export DB_CONNECTION=sqlite DB_DATABASE="$base/gateway.sqlite" ORBIT_HOME="$base/home" HOME="$base/home"
+    export LARAVEL_STORAGE_PATH="$base/storage" APP_CONFIG_CACHE="$base/cache/config.php" APP_PACKAGES_CACHE="$base/cache/packages.php"
+    export APP_SERVICES_CACHE="$base/cache/services.php" APP_ROUTES_CACHE="$base/cache/routes.php" APP_EVENTS_CACHE="$base/cache/events.php"
+    export CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database LOG_CHANNEL=stderr
+    export ORBIT_ENGINE_KINDS=instance.destroy ORBIT_DOCUMENT_CLEANUP_RUNTIME=/var/lib/orbit/documents
+    export ORBIT_AGENT_DELIVERY="$base/delivery.json"
+    export ORBIT_SWAMP_ADDRESS=127.0.0.3 ORBIT_SWAMP_CA_PATH="$base/vault-ca.pem"
+    export ORBIT_SWAMP_SSH_PUBLIC_KEY ORBIT_SWAMP_RUN_TOKEN
+    ORBIT_SWAMP_SSH_PUBLIC_KEY=$(cat "$base/host.pub")
+    ORBIT_SWAMP_RUN_TOKEN=$(cat "$base/vault-token")
+    unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+    export APP_KEY
+    APP_KEY=$(cat "$base/app-key")
+    if [[ -f $base/nats-seed ]]; then
+        export ORBIT_NATS_SEED ORBIT_EXECUTOR_SIGNING_KEY
+        ORBIT_NATS_SEED=$(cat "$base/nats-seed")
+        ORBIT_EXECUTOR_SIGNING_KEY=$(cat "$base/signing")
+    fi
+    if [[ $(cat "$base/owner") == rust ]]; then
+        export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock" ORBIT_RUST_FAMILIES=instance ORBIT_RUST_SOCKET="$base/instance.sock"
+        export SPIKE_NATS_SEED_FILE="$base/nats-worker" SPIKE_NATS_URL=nats://127.0.0.1:4222
+    fi
+}
+php_fixture() { php "$base/fixture.php" "$1" "$base" "$fixture" "${@:2}"; }
+owned_paths() {
+    printf '%s\n' "/var/lib/orbit/instance-mail/instance-$clone" "/var/lib/orbit/instance-repositories/$clone.git" \
+        "/var/lib/orbit/instance-repositories/$clone.git.seeding" "/var/tmp/orbit-task-base-$clone" \
+        "/data/caddy/orbit/hibernation/app-instance-$clone.asleep" "/data/caddy/orbit/hibernation/app-instance-$clone.cold" \
+        "/data/caddy/orbit/hibernation/app-instance-$clone.log" "/dev/shm/orbit/hibernation/app-instance-$clone.awake" \
+        "/var/lib/orbit/executor/power/$clone"
+}
+acl_owned() {
+    [[ $(inc default network acl get "instance-$clone" description --property) == "destroy-proof:$fixture" ]]
+}
+acl_exists() {
+    incus --force-local query '/1.0/network-acls?project=default&recursion=1' |
+        python3 -c 'import json,sys; assert type(data := json.load(sys.stdin)) is list; print(any(row["name"] == sys.argv[1] for row in data))' "instance-$clone"
+}
+add_guest_link() {
+    local id=$1 role=$2 address=$3 pid readiness
+    for _ in {1..100}; do
+        readiness=$(timeout 2 incus --force-local --project orbit-instances exec "instance-$id" -- systemctl is-system-running || true)
+        [[ $readiness == running || $readiness == degraded ]] && break
+        sleep .25
+    done
+    [[ $readiness == running || $readiness == degraded ]]
+    pid=$(incus --force-local query "/1.0/instances/instance-$id/state?project=orbit-instances" \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin)["pid"])')
+    [[ $pid =~ ^[1-9][0-9]*$ ]]
+    ip link add "host-$role" type veth peer name "peer-$role"
+    ip link set "peer-$role" netns "$pid"
+    ip addr add 10.253.99.1/32 dev "host-$role"
+    ip link set "host-$role" up
+    ip route add "$address/32" dev "host-$role" src 10.253.99.1
+    nsenter -t "$pid" -n ip link set "peer-$role" name eth0
+    inc orbit-instances exec "instance-$id" -- sh -ec '
+        mkdir -p /run/systemd/network
+        printf "[Match]\nName=eth0\n[Network]\nAddress=%s/32\n[Route]\nDestination=10.253.99.1/32\nScope=link\n" "$3" >/run/systemd/network/00-destroy-proof.network
+        networkctl reload
+        networkctl reconfigure eth0
+        for attempt in $(seq 20); do
+            if ip -4 -o addr show dev eth0 | grep -Fq "$3/32"; then break; fi
+            sleep .25
+        done
+        ip -4 -o addr show dev eth0 | grep -Fq "$3/32"
+        command -v python3 >/dev/null
+        mkdir -p /run/destroy-proof
+        printf "%s\n" "$1:$2" >/run/destroy-proof/index.html
+        systemd-run --quiet --unit=destroy-proof-web python3 -m http.server 8080 --bind "$3" --directory /run/destroy-proof
+    ' _ "$fixture" "$role" "$address"
+}
+wait_for() {
+    for _ in {1..120}; do
+        if "$@" >/dev/null 2>&1; then return; fi
+        sleep .25
+    done
+    printf 'Service readiness failed: %s\n' "$1" >&2
+    return 1
+}
+start() {
+    mkdir -p "$base"/{run,libexec,orbit-user,orbit-data/executor,orbit-etc/executor,caddy,caddy-data,caddy-home,shm,work,tmp,cache,home/ca,storage/framework/cache/data,storage/framework/views,storage/framework/sessions,storage/logs}
+    chmod 755 "$base/run" "$base/caddy"
+    chmod 1777 "$base/tmp"
+    cp -a /etc/ufw "$base/ufw"
+    cp /etc/passwd "$base/passwd"
+    grep -q '^orbit-executor-relay:' "$base/passwd" || printf 'orbit-executor-relay:x:61890:61890::/nonexistent:/usr/sbin/nologin\n' >>"$base/passwd"
+    chown root:caddy "$base/caddy" "$base/caddy-data"
+    chown caddy:caddy "$base/caddy-home"
+    chmod 2775 "$base/caddy-data"
+    cat >"$base/systemctl" <<'SHIM'
+#!/bin/sh
+set -eu
+[ "$#" -eq 2 ] && [ "$1" = reload ] && [ "$2" = caddy.service ]
+exec /usr/bin/caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
+SHIM
+    chmod 755 "$base/systemctl"
+
+    install -m 755 "$base/stock/swamp/ansible/files/instance-container-power.py" "$base/libexec/orbit-instance-power"
+    cat >"$base/systemd-run" <<RUN_HELPER
+#!/bin/bash
+set -euo pipefail
+[[ \$# == 9 && \$1 == --unit=orbit-instance-power-$clone && \$2 == --wait && \$3 == --pipe &&
+   \$4 == --collect && \$5 == --quiet && \$6 == /usr/local/libexec/orbit-instance-power &&
+   \$7 == discard && \$8 == --instance && \$9 == $clone ]]
+# The executor has a private network namespace. The outer broker reaches the real system manager.
+touch "$base/power-request"
+for attempt in {1..500}; do
+    [[ -s "$base/power-status" ]] && break
+    sleep .1
+done
+read -r status <"$base/power-status"
+[[ \$status =~ ^[0-9]{1,3}\$ ]] && (( status <= 255 ))
+cat "$base/power-stdout"
+cat "$base/power-stderr" >&2
+exit "\$status"
+RUN_HELPER
+    chmod 755 "$base/systemd-run"
+
+    mount --make-rprivate /
+    mount --bind "$base/run" /run
+    mount --bind "$base/orbit-etc" /etc/orbit
+    mount --bind "$base/orbit-data" /var/lib/orbit
+    mount --bind "$base/orbit-user" /home/orbit
+    mount --bind "$base/caddy" /etc/caddy
+    mount --bind "$base/caddy-data" /data/caddy
+    mount --bind "$base/caddy-home" /var/lib/caddy
+    mount --bind "$base/shm" /dev/shm
+    mount --bind "$base/work" /var/tmp
+    mount --bind "$base/tmp" /tmp
+    mount --bind "$base/ufw" /etc/ufw
+    mount --bind "$base/passwd" /etc/passwd
+    mount --bind "$base/systemctl" /usr/bin/systemctl
+    mount --bind "$base/systemd-run" /usr/bin/systemd-run
+    mkdir -p /run/lock /data/caddy/orbit/hibernation /dev/shm/orbit/hibernation "/var/lib/orbit/hibernation/instances/$clone"
+    touch "/var/lib/orbit/hibernation/instances/$clone/plan"
+    chown root:caddy /data/caddy/orbit /data/caddy/orbit/hibernation
+    chmod 2775 /data/caddy/orbit /data/caddy/orbit/hibernation
+    ip link set lo up
+    printf '%s\n' "$$" >"$base/service-pid"
+
+    add_guest_link "$clone" clone 10.253.99.3
+    add_guest_link "$sibling" sibling 10.253.99.4
+    wait_for curl --noproxy '*' -fsS --max-time 1 http://10.253.99.3:8080/
+    wait_for curl --noproxy '*' -fsS --max-time 1 http://10.253.99.4:8080/
+
+    # The default-project ACL is globally visible, so admit only an unused name and mark it for exact cleanup.
+    [[ $(acl_exists) == False ]]
+    inc default network acl create "instance-$clone" --description "destroy-proof:$fixture" >/dev/null
+    acl_owned
+    # The UFW files and rules live inside the mounted, network-isolated fixture. Start from a clean configuration.
+    ufw --force reset >/dev/null
+    ufw --force enable >/dev/null
+    ufw allow 65521/tcp comment "orbit:instance-$clone-proof" >/dev/null
+    ufw status numbered | grep -Fq "orbit:instance-$clone-proof"
+    while IFS= read -r path; do
+        # The asleep marker changes live Route behavior. Standard removal asserts absence for it without pre-seeding it.
+        [[ $path != *.asleep ]] || continue
+        mkdir -p -- "$(dirname "$path")"
+        if [[ $path == "/var/lib/orbit/executor/power/$clone" ]]; then
+            mkdir "$path"
+        else
+            touch "$path"
+        fi
+    done < <(owned_paths)
+    for id in "$clone" "$sibling"; do
+        log="/data/caddy/orbit/hibernation/app-instance-$id.log"
+        touch "$log"
+        chown caddy:caddy "$log"
+        chmod 660 "$log"
+    done
+
+    touch "$base/gateway.sqlite"
+    printf 'base64:%s\n' "$(openssl rand -base64 32)" >"$base/app-key"
+    app_env
+    php artisan migrate --force --no-ansi >"$base/migrate.log" 2>&1
+    php_fixture seed >"$base/sites.json"
+    php_fixture keys
+    app_env
+    php_fixture nats-config
+
+    openssl req -x509 -newkey rsa:4096 -nodes -days 1 -subj /CN=Destroy-Proof-CA -addext 'basicConstraints=critical,CA:TRUE' \
+        -keyout "$base/ca.key" -out "$base/home/ca/root.pem" >/dev/null 2>&1
+    for role in clone sibling; do
+        if [[ $role == clone ]]; then id=$clone; domain="$fixture-copy.test"; else id=$sibling; domain="$fixture-sibling.test"; fi
+        directory="/etc/caddy/orbit-certificates/app-instance-$id/current"
+        mkdir -p "$directory"
+        chmod 755 "/etc/caddy/orbit-certificates" "/etc/caddy/orbit-certificates/app-instance-$id" "$directory"
+        openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$domain" \
+            -keyout "$directory/key.pem" -out "$base/site.csr" >/dev/null 2>&1
+        printf 'subjectAltName=DNS:%s\n' "$domain" >"$base/tls-ext"
+        openssl x509 -req -in "$base/site.csr" -CA "$base/home/ca/root.pem" -CAkey "$base/ca.key" \
+            -CAcreateserial -days 1 -extfile "$base/tls-ext" -out "$directory/cert.pem" >/dev/null 2>&1
+        chown root:caddy "$directory/"{key,cert}.pem
+        chmod 640 "$directory/"{key,cert}.pem
+    done
+    mkdir -p "/home/orbit/.orbit/certificates/app-instance-$clone"
+    php_fixture render >/etc/caddy/Caddyfile
+    grep -Fq "$fixture-copy.test" /etc/caddy/Caddyfile
+    grep -Fq "$fixture-sibling.test" /etc/caddy/Caddyfile
+    chown root:caddy /etc/caddy/Caddyfile
+    chmod 640 /etc/caddy/Caddyfile
+    runuser -u caddy -- /usr/bin/caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >"$base/caddy-validation.log" 2>&1
+    cp "$base/public" /etc/orbit/executor/gateway.pub
+    printf 'power\nhost\nincus\nfirewall\n' >/etc/orbit/executor/enabled
+    printf '2\n' >/etc/orbit/executor/node
+    printf '16\n' >/etc/orbit/executor/restore-threads
+    printf '{"url":"nats://127.0.0.2:4222"}\n' >/etc/orbit/executor/nats.json
+
+    declare -A names
+    launch_service() {
+        local name=$1
+        shift
+        "$@" </dev/null >"$base/$name.log" 2>&1 &
+        names[$!]=$name
+    }
+    launch_service vault-relay python3 "$base/swamp-relay.py" inner "$base"
+    wait_for curl --noproxy '*' -fsS --max-time 1 --cacert "$base/vault-ca.pem" --resolve swamp.orbit:443:127.0.0.3 https://swamp.orbit/ready
+    launch_service nats "$base/nats-server" -c "$base/nats.conf"
+    wait_for grep -F 'Server is ready' "$base/nats.log"
+    if [[ $(cat "$base/owner") == rust ]]; then
+        launch_service worker "$base/rust-gateway" engine:worker
+        wait_for test -S "$ORBIT_RUST_ENGINE_SOCKET"
+    fi
+    launch_service consumer php artisan orbit:engine-consume
+    wait_for grep -F 'consuming receipts and engine events' "$base/consumer.log"
+    launch_service node-bus python3 "$base/node-bus.py"
+    launch_service executor "$base/executor" execute serve
+    wait_for test -S /run/orbit-executor.sock
+    wait_for php_fixture ready
+    launch_service api php -S 127.0.0.1:18082 -t public public/index.php
+    wait_for curl --noproxy '*' -fsS --max-time 1 http://127.0.0.1:18082/up
+    launch_service queue php artisan queue:work gateway --queue=operation-starts,operations-prompt,operations,default --sleep=1 --tries=1 --timeout=90
+    launch_service caddy env XDG_DATA_HOME=/data/caddy XDG_CONFIG_HOME=/data/caddy /usr/bin/caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+    wait_for curl --noproxy '*' -fsS --max-time 1 http://127.0.0.1:2019/config/
+    touch "$base/ready"
+    wait -n -p ended || true
+    printf 'Fixture service exited: %s\n' "${names[${ended:-0}]:-unknown}" >&2
+    exit 1
+}
+
+power_broker() {
+    local unit="orbit-instance-power-$clone" status=0
+    [[ $(systemctl show "$unit.service" -p LoadState --value) == not-found ]]
+    touch "$base/power-broker-ready"
+    while [[ ! -e $base/power-request ]]; do sleep .25; done
+    [[ -d $base/orbit-data/hibernation && -d $base/shm/orbit/hibernation && -x $base/libexec/orbit-instance-power ]]
+    systemd-run --unit="$unit" --wait --pipe --collect --quiet \
+        --property="BindPaths=$base/orbit-data/hibernation:/var/lib/orbit/hibernation $base/shm/orbit/hibernation:/dev/shm/orbit/hibernation" \
+        --property="BindReadOnlyPaths=$base/libexec/orbit-instance-power:/usr/local/libexec/orbit-instance-power" \
+        /usr/local/libexec/orbit-instance-power discard --instance "$clone" \
+        >"$base/power-stdout" 2>"$base/power-stderr" || status=$?
+    printf 'Destroy legacy unit exit: %s\n' "$status" >>"$base/services.log"
+    printf '%s\n' "$status" >"$base/power-status.tmp"
+    mv -- "$base/power-status.tmp" "$base/power-status"
+}
+
+case "$action" in
+    launch) exec unshare --net --mount -- "$base/runtime" services ;;
+    services) start ;;
+    power-broker) power_broker ;;
+    inside)
+        pid=$(cat "$base/service-pid")
+        [[ $pid =~ ^[1-9][0-9]*$ ]] && grep -zFxq -- "$base/runtime" "/proc/$pid/cmdline"
+        exec nsenter -t "$pid" -m -n -- "$@"
+        ;;
+    fixture) app_env; php_fixture "$@" ;;
+    withdrawn)
+        ! grep -Fq "$fixture-copy.test" /etc/caddy/Caddyfile || exit 1
+        live=$(curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:2019/config/)
+        ! grep -Fq "$fixture-copy.test" <<<"$live" || exit 1
+        grep -Fq "$fixture-sibling.test" <<<"$live"
+        [[ ! -e /etc/caddy/orbit-certificates/app-instance-$clone && ! -e /home/orbit/.orbit/certificates/app-instance-$clone ]]
+        ;;
+    absent)
+        [[ $# == 1 && $1 == "$clone" ]]
+        [[ $(acl_exists) == False ]]
+        [[ ! -e /var/lib/orbit/hibernation/instances/$clone ]]
+        rules=$(ufw status numbered)
+        ! grep -Fq "orbit:instance-$clone-" <<<"$rules" || exit 1
+        while IFS= read -r path; do
+            [[ ! -e $path && ! -L $path ]] || exit 1
+        done < <(owned_paths)
+        ;;
+    cleanup)
+        if [[ $(acl_exists) == True ]]; then
+            acl_owned
+            inc default network acl delete "instance-$clone" >/dev/null
+        fi
+        [[ $(acl_exists) == False ]]
+        ;;
+    *) exit 2 ;;
+esac

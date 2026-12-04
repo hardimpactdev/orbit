@@ -1,0 +1,126 @@
+id: b714df3c-a59f-4323-bffd-acb95ab9a027
+name: process-stop
+version: 1
+description: Prove the approved control-stop-unit case through the ordinary PHP Gateway.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^ps-[a-z0-9-]{1,25}$'}
+    owner: {type: string, enum: [php, rust]}
+    release: {type: string, pattern: '^(stock|rust-[a-f0-9]{12}-[a-f0-9]{12}-[a-f0-9]{12})$'}
+  required: [fixture, owner, release]
+jobs:
+- name: setup
+  steps:
+  - name: launch
+    task:
+      <<: &cmd {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: '${{ "ps-launch-" + inputs.fixture }}'
+      inputs:
+        env: &env {N: '${{ inputs.fixture }}', O: '${{ inputs.owner }}', R: '${{ inputs.release }}'}
+        run: '/home/orbit/ps-stop-0454/proof/run-step "$N" "$O" "$R" setup'
+- name: stop
+  dependsOn: [{job: setup, condition: &ok {type: succeeded}}]
+  steps:
+  - name: read-before
+    task:
+      <<: *cmd
+      behaviorName: '${{ "ps-before-" + inputs.fixture }}'
+      inputs: {env: *env, run: '/home/orbit/ps-stop-0454/proof/run-step "$N" "$O" "$R" before'}
+  - name: eligible-running-unit
+    dependsOn: [{step: read-before, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["read-before"].outputs.stdout.contains("LoadState=loaded\n") &&
+        steps["read-before"].outputs.stdout.contains("ActiveState=active\n") &&
+        steps["read-before"].outputs.stdout.contains("UnitFileState=enabled\n") &&
+        steps["read-before"].outputs.stdout.matches("(?m)^MainPID=[1-9][0-9]*$") &&
+        steps["read-before"].outputs.stdout.matches("(?m)^InvocationID=[0-9a-f]{32}$") &&
+        steps["read-before"].outputs.stdout.contains('"competing_operations": 0, "attached_endpoints": 0, "attached_routes": 0')
+      message: An eligible installed chart-worker must already be running with a main PID and invocation.
+      severity: high
+  - name: post-and-poll
+    dependsOn: [{step: eligible-running-unit, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "ps-public-" + inputs.fixture }}'
+      inputs: {env: *env, run: '/home/orbit/ps-stop-0454/proof/run-step "$N" "$O" "$R" act'}
+  - name: accepted
+    dependsOn: [{step: post-and-poll, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["post-and-poll"].outputs.stdout.contains('"http": 202, "accepted":') &&
+        steps["post-and-poll"].outputs.stdout.contains('"kind": "process.stop"')
+      message: Ordinary public admission must accept process.stop with HTTP 202.
+      severity: high
+  - name: terminal-and-listed
+    dependsOn: [{step: accepted, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["post-and-poll"].outputs.stdout.contains('"poll_interval_ms": 2000, "limit_ms": 180000') &&
+        steps["post-and-poll"].outputs.stdout.contains('"first_terminal": {"http": 200') &&
+        steps["post-and-poll"].outputs.stdout.contains('"status": "succeeded"') &&
+        steps["post-and-poll"].outputs.stdout.contains('"ready": true') &&
+        steps["post-and-poll"].outputs.stdout.contains('"state": "inactive"') &&
+        steps["post-and-poll"].outputs.stdout.contains('"list_http": 200, "process": [{"id": 1') &&
+        steps["post-and-poll"].outputs.stdout.contains('"desired_state": "stopped"') &&
+        steps["post-and-poll"].outputs.stdout.contains('"status": "active"')
+      message: Public polling and Process list must show the completed inactive, ready transition.
+      severity: high
+  - name: read-after
+    dependsOn: [{step: terminal-and-listed, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "ps-after-" + inputs.fixture }}'
+      inputs: {env: *env, run: '/home/orbit/ps-stop-0454/proof/run-step "$N" "$O" "$R" after'}
+  - name: inactive-disabled-unit
+    dependsOn: [{step: read-after, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["read-after"].outputs.stdout.contains("LoadState=loaded") &&
+        steps["read-after"].outputs.stdout.contains("ActiveState=inactive") &&
+        steps["read-after"].outputs.stdout.contains("UnitFileState=disabled") &&
+        steps["read-after"].outputs.stdout.matches("(?m)^MainPID=0$")
+      message: Independent SSH must observe the still-loaded unit inactive, disabled and without a PID.
+      severity: high
+  - name: correlate
+    dependsOn: [{step: inactive-disabled-unit, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "ps-correlate-" + inputs.fixture }}'
+      inputs: {env: *env, run: '/home/orbit/ps-stop-0454/proof/run-step "$N" "$O" "$R" collect'}
+  - name: signed-order-and-receipt
+    dependsOn: [{step: correlate, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps.correlate.outputs.stdout.contains('"worker_owner": "' + inputs.owner + '"') &&
+        steps.correlate.outputs.stdout.contains('"signature_verified": true, "strict_final_stop": true') &&
+        steps.correlate.outputs.stdout.contains('"signed_orders": 1, "applied_receipts": 1, "changes": 2') &&
+        steps.correlate.outputs.stdout.contains('"starts": 1, "deadlines": 1, "duplicate_deliveries": 0') &&
+        steps.correlate.outputs.stdout.contains('"journal_records": 2, "fences": 0')
+      message: One authenticated signed strict converge and applied receipt must match the public operation and executor journal.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: setup, condition: &finished {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: stop, condition: *finished}
+  steps:
+  - name: down
+    task:
+      <<: *cmd
+      behaviorName: '${{ "ps-down-" + inputs.fixture }}'
+      inputs: {env: *env, run: '/home/orbit/ps-stop-0454/proof/run-step "$N" "$O" "$R" cleanup'}
+  - name: cleaned
+    dependsOn: [{step: down, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps.down.outputs.stdout.trim() == "down " + inputs.fixture + " left=0 unit=not-found" ||
+        (steps.down.outputs.stdout.trim() == "down " + inputs.fixture + " left=0 unit=fixture-not-created")
+      message: The disposable unit, private files and namespace must be gone.
+      severity: high

@@ -1,0 +1,165 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+base=/home/orbit/rt-set-r2
+NAME=$1 leg=$2 step=$3
+[[ $NAME =~ ^wr-rt-[a-z0-9-]{1,14}$ && $leg =~ ^(php|rust)$ ]]
+B="$base"
+if [[ $leg == rust ]]; then B="$base/candidate"; fi
+export FX_ROOT="$base/runs" FX_ARTIFACTS=$(cat "$B/artifacts.path")
+export PATH="$FX_ARTIFACTS/bin:$PATH"
+export LD_LIBRARY_PATH="$FX_ARTIFACTS/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fx() { "$base/fixture/fx" "$@"; }
+D=$(fx path "$NAME")
+evidence="$base/evidence/$NAME"
+api=https://10.231.0.1:18443
+domain=checkout.target-r2.test
+route_id=1
+ca="$D/ca/root.pem"
+api_get() { fx in "$NAME" -- curl --noproxy '*' -fsS --max-time 5 --cacert "$ca" -H 'Accept: application/json' "$@"; }
+route_fact() {
+    local instance=$1
+    jq -e --arg d "$domain" --argjson route "$route_id" --argjson target "$instance" '
+        .data | select(.id==$route and .domain==$d and .publication=="private" and
+            .status=="failed" and .web_root=="public" and .target.instance_id==$target)' "$evidence/route-$instance.json"
+    [[ $(sqlite3 "$D/gateway.sqlite" "select instance_id || ':' || position from route_targets where route_id=$route_id order by position") == "$instance:0" ]]
+    [[ $(sqlite3 "$D/gateway.sqlite" "select sites_published from routes where id=$route_id") == 1 ]]
+}
+https_fact() {
+    local leg_byte=$1 addr facts
+    addr=$(fx in "$NAME" -- getent ahostsv4 "$domain" | awk 'NR==1 {print $1}')
+    [[ $addr == 10.231.0.2 ]]
+    facts=$(fx in "$NAME" -- curl --noproxy '*' --cacert "$ca" --max-time 5 --max-redirs 0 \
+        -sS -H 'Cache-Control: no-cache, no-store' -H 'Pragma: no-cache' -H 'Connection: close' \
+        -o "$evidence/observed-$leg_byte.bin" -w '%{http_code} %{remote_ip} %{num_redirects} %{ssl_verify_result}' \
+        "https://$domain/$NAME.bin")
+    printf "%s\n" "$facts" >"$evidence/https-$leg_byte.facts"
+    [[ $facts == "200 $addr 0 0" ]] || { printf "unexpected HTTPS facts: %s\n" "$facts" >&2; return 1; }
+    cmp "$evidence/expected-$leg_byte.bin" "$evidence/observed-$leg_byte.bin"
+    printf 'https=200 address=%s redirects=0 tls_verify=0 marker=%s\n' "$addr" "$leg_byte"
+    sha256sum "$evidence/observed-$leg_byte.bin"
+}
+case $step in
+    setup)
+        mkdir -p "$evidence"
+        sha256sum "$FX_ARTIFACTS/orbit-agent" "$FX_ARTIFACTS/nats-server" "$base/repo/workflows/workflow-route-target-set-r2.yaml" >"$evidence/staged-hashes"
+        cat "$B/source" >"$evidence/source"
+        if [[ $leg == rust ]]; then
+            cp "$B/release.json" "$evidence/release.json"
+            sha256sum "$B/rust-gateway" >>"$evidence/staged-hashes"
+        fi
+        fx up "$NAME"
+        fx in "$NAME" -- "$base/proof/control" "$D" "$B" "$leg"
+        fx target "$NAME" -- sh -ec '
+            install -d -o orbit -g orbit -m 0700 /home/orbit/.ssh
+            install -o orbit -g orbit -m 0600 /dev/stdin /home/orbit/.ssh/authorized_keys
+            mkdir -p /run/sshd
+            chmod 0711 /home/orbit
+            install -d -o orbit -g orbit -m 0755 /srv/target-r2/a/public /srv/target-r2/b/public
+            chmod 0755 /srv/target-r2 /srv/target-r2/a /srv/target-r2/b
+            install -d -o caddy -g caddy -m 0750 /data/caddy/orbit/hibernation
+            chmod 0755 /data /data/caddy /data/caddy/orbit
+            install -d -m 0755 /dev/shm/orbit /dev/shm/orbit/hibernation
+            touch /dev/shm/orbit/hibernation/app-instance-1.awake /dev/shm/orbit/hibernation/app-instance-2.awake
+            chmod 0644 /dev/shm/orbit/hibernation/app-instance-1.awake /dev/shm/orbit/hibernation/app-instance-2.awake
+        ' <"$D/keys/fixture-ssh.pub"
+        fx target "$NAME" -- sh -ec 'umask 077; cat >/run/proof-ssh-host; /usr/sbin/sshd -h /run/proof-ssh-host -o ListenAddress=10.231.0.2 -o PasswordAuthentication=no -o PermitRootLogin=no -o AllowUsers=orbit' <"$D/keys/host"
+        for byte in a b; do
+            printf 'Route Target Set R2\000checkout %s\r\n' "$byte" >"$evidence/expected-$byte.bin"
+            fx target "$NAME" -- sh -ec 'install -o orbit -g orbit -m 0644 /dev/stdin "$1"' _ "/srv/target-r2/$byte/public/$NAME.bin" <"$evidence/expected-$byte.bin"
+            fx target "$NAME" -- sh -ec 'namei -l "$1"; runuser -u caddy -- sha256sum "$1"' _ "/srv/target-r2/$byte/public/$NAME.bin" >>"$evidence/marker-paths"
+        done
+        cp "$D/prior.Caddyfile" "$evidence/prior.Caddyfile"
+        # The fixture CA signs A's seed leaf here. The serving Node receives only its own leaf and the public root.
+        certdir=$(sed -nE 's#^ +tls ([^ ]*)/cert\.pem .*#\1#p' "$D/prior.Caddyfile" | head -1)
+        [[ $certdir =~ ^/etc/caddy/orbit-certificates/[a-zA-Z0-9./_-]+/current$ ]]
+        fx target "$NAME" -- sh -ec 'scope=${1%/*}; install -d -m 0750 -o root -g caddy "${scope%/*}" "$scope" "$scope/versions" "$scope/versions/0000000000000001"; ln -sT versions/0000000000000001 "$1"; test -L "$1"; openssl req -new -nodes -newkey rsa:2048 -subj /CN=Orbit -keyout "$1/key.pem" 2>/dev/null; chown root:caddy "$1/key.pem"; chmod 0640 "$1/key.pem"' _ "$certdir" >"$D/a.csr"
+        openssl x509 -req -in "$D/a.csr" -CA "$ca" -CAkey "$D/ca/root.key" -set_serial 31 -days 1 \
+            -extfile <(echo "subjectAltName=DNS:$domain") -out "$D/a.pem" 2>/dev/null
+        fx target "$NAME" -- sh -ec 'install -m 0644 /dev/stdin "$1/cert.pem"' _ "$certdir" <"$D/a.pem"
+        fx target "$NAME" -- sh -ec 'install -m 0644 /dev/stdin /usr/local/share/ca-certificates/orbit-managed-root-ca.crt; update-ca-certificates --fresh >/dev/null' <"$ca"
+        fx target "$NAME" -- sh -ec 'cat >/etc/caddy/Caddyfile; runuser -u caddy -- caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile; systemctl reload caddy.service; systemctl is-active --quiet caddy.service' <"$D/prior.Caddyfile"
+        fx target "$NAME" -- sh -ec 'sha256sum /proc/$(pidof orbit-agent)/exe /proc/$(pidof caddy)/exe' >"$evidence/running-node-binaries"
+        fx in "$NAME" -- sh -ec 'for item in "$1/nats.pid" "$1/valkey.pid" "$1/worker.pid" "$1/swamp.pid" "$1/routing/fpm.pid"; do if [ -f "$item" ]; then sha256sum "/proc/$(cat "$item")/exe"; fi; done' _ "$D" >"$evidence/running-control-binaries"
+        echo "fixture=$NAME selected=$leg"
+        ;;
+    before)
+        api_get "$api/api/v1/routes/$route_id" >"$evidence/route-1.json"
+        route_fact 1
+        https_fact a
+        echo 'target=1 position=0 private published failed'
+        ;;
+    put)
+        date +%s%3N >"$evidence/request.ms"
+        fx in "$NAME" -- curl --noproxy '*' -sS --max-time 20 --cacert "$ca" -X PUT \
+            -o "$evidence/accepted.json" -w '%{http_code}' \
+            -H 'Accept: application/json' -H 'Content-Type: application/json' -H "Idempotency-Key: $NAME" \
+            --data '{"instance_id":2}' "$api/api/v1/routes/$route_id/target" >"$evidence/accepted.code"
+        date +%s%3N >"$evidence/accepted.ms"
+        cat "$evidence/accepted.json"
+        [[ $(cat "$evidence/accepted.code") == 202 ]]
+        jq -e '.data.kind=="route.target_set" and (.data.id|type)=="number" and (.meta.request_id|type)=="string"' "$evidence/accepted.json" >/dev/null
+        echo 'http=202 kind=route.target_set'
+        ;;
+    terminal)
+        id=$(jq -er '.data.id' "$evidence/accepted.json")
+        deadline=$((SECONDS + 360))
+        while (( SECONDS < deadline )); do
+            if api_get "$api/api/v1/operations/$id" >"$evidence/poll.json" 2>>"$evidence/poll-errors"; then
+                mv "$evidence/poll.json" "$evidence/terminal.json"
+                status=$(jq -er '.data.status' "$evidence/terminal.json")
+                [[ $status == queued || $status == running || $status == waiting ]] || break
+            else
+                rc=$?
+                [[ $rc == 7 || $rc == 28 ]] || exit "$rc"
+            fi
+            sleep .5
+        done
+        date +%s%3N >"$evidence/terminal.ms"
+        cat "$evidence/terminal.json"
+        sqlite3 -json "$D/gateway.sqlite" "select id,kind,target_id,status,state,error_code,failed_step,input,result from operations where id=$id" >"$evidence/operation.json"
+        jq -e --argjson id "$id" --argjson route "$route_id" '.data.id==$id and .data.kind=="route.target_set" and
+            .data.status=="succeeded" and .data.result.ready==true and .data.result.route_id==$route' "$evidence/terminal.json" >/dev/null
+        if [[ $leg == php ]]; then
+            jq -e '.[0].state|fromjson|(.swamp_run_id|type)=="string" and (.swamp_run_id|startswith("engine-")|not)' "$evidence/operation.json" >/dev/null
+        else
+            jq -e '.[0].state|fromjson|.engine.owner=="rust" and (.swamp_run_id|startswith("engine-"))' "$evidence/operation.json" >/dev/null
+        fi
+        printf 'terminal=succeeded ready=true route_id=%s owner=%s\n' "$route_id" "$leg"
+        ;;
+    after)
+        api_get "$api/api/v1/routes/$route_id" >"$evidence/route-2.json"
+        route_fact 2
+        https_fact b
+        date +%s%3N >"$evidence/served.ms"
+        ! cmp -s "$evidence/observed-a.bin" "$evidence/observed-b.bin"
+        echo 'target=2 position=0 private published failed bytes_changed=yes'
+        printf 'request_to_202_ms=%s accepted_to_terminal_ms=%s terminal_to_b_ms=%s\n' \
+            "$(( $(cat "$evidence/accepted.ms") - $(cat "$evidence/request.ms") ))" \
+            "$(( $(cat "$evidence/terminal.ms") - $(cat "$evidence/accepted.ms") ))" \
+            "$(( $(cat "$evidence/served.ms") - $(cat "$evidence/terminal.ms") ))"
+        ;;
+    cleanup)
+        if [[ -d $D ]]; then
+            mkdir -p "$evidence"
+            if [[ -r "$D/keys/gateway.pub" ]]; then cp "$D/keys/gateway.pub" "$evidence/gateway-order-public-key"; fi
+            fx in "$NAME" -- curl --noproxy '*' -fsS --max-time 2 'http://127.0.0.1:18222/jsz?accounts=true&streams=true&consumers=true' \
+                >"$evidence/jetstream-deliveries.json" 2>"$evidence/jetstream-deliveries.err" || true
+            if [[ -f $D/accepted.json || -f $evidence/accepted.json ]]; then
+                sqlite3 -json "$D/gateway.sqlite" "select * from operation_engine_steps where operation_id in (select id from operations where kind='route.target_set')" >"$evidence/steps.json"
+            fi
+            for log in consumer queue rust worker tap swamp swamp-worker swamp-observer reconcile-clock reconcile-queue valkey routing/fpm-access routing/fpm routing/caddy target/executor target/manager holder dns; do
+                if [[ -f "$D/$log.log" ]]; then cp "$D/$log.log" "$evidence/${log//\//-}.log"; fi
+            done
+        fi
+        if [[ -d $D ]]; then
+            fx target "$NAME" -- sh -c 'cat /data/caddy/orbit/hibernation/app-instance-?.log 2>/dev/null || true' >"$evidence/caddy-access.log" || true
+        fi
+        result=$(fx down "$NAME")
+        printf '%s\n' "$result"
+        [[ $result == "down $NAME left=0" && $D == "$base/runs/$NAME" ]]
+        sudo -n rm -rf --one-file-system -- "$D"
+        [[ ! -e $D && ! -d /sys/fs/cgroup/system.slice/orbit-$NAME.scope ]]
+        ;;
+    *) exit 2 ;;
+esac

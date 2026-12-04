@@ -1,0 +1,46 @@
+id: 2dd380a6-6b4b-4b2a-932c-cbc14e0db0d8
+name: schedule-native-paired
+version: 1
+description: Compare Schedule Create and Destroy across private stock Swamp and native Rust cron owners.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^schedule-pair-[a-zA-Z0-9]{8}$'}
+  required: [fixture]
+jobs:
+- name: paired
+  steps:
+  - name: compare-gateways
+    task:
+      <<: &cmd {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: schedule-native-comparison
+      inputs:
+        env: &env {FIXTURE: '${{ inputs.fixture }}'}
+        run: 'bash /home/orbit/"$FIXTURE"/run-pair /home/orbit/"$FIXTURE"'
+        timeout: 420000
+  - name: parity
+    dependsOn: [{step: compare-gateways, condition: &ok {type: succeeded}}]
+    task:
+      type: assert
+      expr: steps["compare-gateways"].outputs.stdout.contains("parity=passed")
+      severity: high
+      message: Create, replay, conflict and retirement must agree through the ordinary Gateway API.
+- name: cleanup
+  dependsOn:
+  - job: paired
+    condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}
+  steps:
+  - name: remove-legs
+    task:
+      <<: *cmd
+      behaviorName: schedule-native-cleanup
+      inputs:
+        env: *env
+        run: 'bash /home/orbit/"$FIXTURE"/run-pair /home/orbit/"$FIXTURE" cleanup'
+  - name: no-leg-state
+    dependsOn: [{step: remove-legs, condition: *ok}]
+    task:
+      type: assert
+      expr: steps["remove-legs"].outputs.stdout.trim() == "leftovers=0"
+      severity: high
+      message: Both disposable namespaces and their private data must be removed.

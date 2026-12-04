@@ -1,0 +1,7 @@
+worker pid_in_namespace=51 2fb53bbca4573dbb6d757c5cd667ca0d6956a9b1487626865aaa865bec4b8f25  /proc/51/exe
+nats pid_in_namespace=37 33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  /proc/37/exe
+bus pid_in_namespace=47 bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee  /proc/47/exe
+consumer pid_in_namespace=61 bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee  /proc/61/exe
+queue pid_in_namespace=69 bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee  /proc/69/exe
+php pid_in_namespace=70 bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee  /proc/70/exe
+fixture_releases_verified=yes gateway_ready=yes

@@ -1,0 +1,48 @@
+{
+  "scenario_id": "host-checkout-transfers-private-route",
+  "paired": [
+    {
+      "scenario_id": "host-checkout-transfers-private-route",
+      "run_id": "ba813251-963a-4a96-b4e0-703b46cf0349",
+      "owner": "php",
+      "gateway_base_commit": "845c1e18a23c99ab0b1381820b940e912d9e36b1",
+      "elapsed_ms": 80673,
+      "leftovers": 0,
+      "observed": {
+        "operation_id": 1,
+        "placement_transferred": true,
+        "same_instance": true,
+        "same_private_route": true,
+        "instance_lock_released": true,
+        "source_retired": true,
+        "checkout_identity_preserved": true,
+        "untracked_file_preserved": true,
+        "protected_environment": true,
+        "destination_tls_ready": true
+      }
+    },
+    {
+      "scenario_id": "host-checkout-transfers-private-route",
+      "run_id": "7c4c809e-ebfe-429c-84eb-d1365acb0039",
+      "owner": "rust",
+      "gateway_base_commit": "845c1e18a23c99ab0b1381820b940e912d9e36b1",
+      "elapsed_ms": 24027,
+      "leftovers": 0,
+      "observed": {
+        "operation_id": 1,
+        "placement_transferred": true,
+        "same_instance": true,
+        "same_private_route": true,
+        "instance_lock_released": true,
+        "source_retired": true,
+        "checkout_identity_preserved": true,
+        "untracked_file_preserved": true,
+        "protected_environment": true,
+        "destination_tls_ready": true
+      },
+      "rust_worker_sha256": "5db42d3a3243674d9ad4a3b09326ae540db2d6062da6a345d97a50272ffcdd2e",
+      "executor_sha256": "66a8a7f6844b30eb37e6cac90ad9bb0aa8d1d8639b6513f7dabe9a0bb931b2cf",
+      "nats_sha256": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66"
+    }
+  ]
+}

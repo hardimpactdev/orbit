@@ -1,0 +1,60 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+here=$(cd "$(dirname "$0")" && pwd)
+base=/home/orbit/ar2-fb8506af-native
+original=$(realpath "$1")
+out=$(realpath -m "$2")
+fixture=$(jq -er .inputs.fixture "$original/history.json")
+run=$(jq -er .id "$original/history.json")
+[[ $fixture =~ ^ar2-[a-z0-9]{1,14}$ && $run =~ ^[a-f0-9-]{36}$ && $out == /home/agent/analytics-disable-r2/* ]]
+mkdir -m700 "$out"
+remote() { sudo -n incus exec nested-gateway -- runuser -u orbit -- "$@"; }
+
+remote mkdir -m700 "$base/parity-inputs"
+tar -C "$original" -cf - history.json artifacts/stock-admit.json artifacts/rust-admit.json | remote tar -xf - -C "$base/parity-inputs"
+tar -C "$here" -cf - verify-parity.py workflow-analytics-disable-parity.yaml | remote tar -xf - -C "$base/native"
+stock_hash=$(sha256sum "$original/observations/stock/observation.json" | cut -d' ' -f1)
+rust_hash=$(sha256sum "$original/observations/rust/observation.json" | cut -d' ' -f1)
+remote bash -euc '
+    cd "$1"
+    fixture=$2
+    test "$(sha256sum "attempts/$fixture/stock/observation.json" | cut -d" " -f1)" = "$3"
+    test "$(sha256sum "attempts/$fixture/rust/observation.json" | cut -d" " -f1)" = "$4"
+    for leg in stock rust; do
+        test ! -e "attempts/$fixture/$leg/runtime"
+        ! systemctl is-active --quiet "orbit-ar2-fb8506af-$fixture-$leg.scope"
+    done
+    mv parity-inputs/artifacts/*.json parity-inputs/
+    rmdir parity-inputs/artifacts
+    cp native/workflow-analytics-disable-parity.yaml repo/workflows/
+    sha256sum native/verify-parity.py native/workflow-analytics-disable-parity.yaml \
+        parity-inputs/*.json attempts/"$fixture"/cleanup attempts/"$fixture"/{stock,rust}/observation.json \
+        > parity.sha256
+' _ "$base" "$fixture" "$stock_hash" "$rust_hash"
+remote cat "$base/parity.sha256" > "$out/parity.sha256"
+"$here/swamp" workflow validate analytics-disable-native-parity --json > "$out/validation.json"
+
+status=0
+"$here/swamp" workflow run analytics-disable-native-parity --input fixture="$fixture" --input run="$run" --timeout 2m --json \
+    > "$out/run.json" 2> "$out/run.stderr" || status=$?
+printf '%s\n' "$status" > "$out/exit-code"
+id=$(jq -er .id "$out/run.json")
+"$here/swamp" workflow history get "$id" --json > "$out/history.json"
+while IFS=$'\t' read -r behavior artifact version; do
+    "$here/swamp" data query "behavior(\"$behavior\") && name == \"result\"" --json </dev/null |
+        jq --arg id "$artifact" --argjson version "$version" -e \
+            '.results[] | select(.id == $id and .version == $version)' > "$out/compare-artifact.json"
+done < <(jq -r '.jobs[].steps[].dataArtifacts[]? | select(.name=="result") |
+    [.tags.modelName,.dataId,.version] | @tsv' "$out/history.json")
+remote bash -euc '
+    cd "$1"
+    find . -type f \( -name "*$2*" -o -path "*/$2/evaluated-workflow.yaml" \) -print0 |
+        tar --null -cf - -T -
+' _ "$base/repo" "$id" > "$out/raw-native-history.tar"
+tar -tf "$out/raw-native-history.tar" > "$out/raw-history-files"
+if ((status == 0)); then
+    remote cat "$base/attempts/$fixture/comparison.json" > "$out/comparison.json"
+fi
+"$here/swamp" workflow history list --json > "$out/history-after.json"
+exit "$status"

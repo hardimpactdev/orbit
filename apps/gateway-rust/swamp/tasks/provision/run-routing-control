@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+root=${1:?proof root required}
+fixture=$(mktemp -d "$root/runtime.XXXXXXXX")
+port=18469
+url="https://10.45.0.1:$port"
+pids=()
+cleanup() {
+    local status=$?
+    trap - EXIT
+    for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+    for pid in "${pids[@]}"; do wait "$pid" || true; done
+    rm -rf -- "$fixture"
+    [[ ! -e $fixture && -z $(ss -H -ltn "sport = :$port") ]] || exit 1
+    if [[ $status == 0 ]]; then
+        printf 'placement_refusal=matched status=422 operation_delta=0 queue_delta=0 fixture_disposed=yes cancel_unavailable=503\n'
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+[[ $(id -un) == orbit && -z $(ss -H -ltn "sport = :$port") ]]
+
+export CANCEL_GATEWAY="$root/apps/gateway" APP_ENV=testing APP_DEBUG=false APP_URL="$url" DB_CONNECTION=sqlite DB_URL=
+export CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database LOG_CHANNEL=stderr BROADCAST_CONNECTION=null ORBIT_ENGINE_KINDS=
+export ORBIT_SWAMP_RUN_TOKEN= ORBIT_SWAMP_READ_TOKEN=
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+    -subj /CN=task-provision-control -addext subjectAltName=IP:10.45.0.1 \
+    -keyout "$fixture/key" -out "$fixture/cert" 2>"$fixture/tls.log"
+cd "$CANCEL_GATEWAY"
+
+wg_request() {
+    local request_id
+    request_id=$(cat /proc/sys/kernel/random/uuid)
+    ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=3 -o IdentitiesOnly=yes \
+        -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o UserKnownHostsFile=/home/orbit/.orbit/ssh/known_hosts \
+        -i /home/orbit/.orbit/ssh/id_ed25519 orbit@10.45.0.2 \
+        "curl --noproxy '*' --interface orbit -sS --max-time 20 --cacert /dev/stdin -w '\\n%{http_code}\\n' -H 'Accept: application/json' -H 'Content-Type: application/json' -H 'X-Orbit-Request-Id: $request_id' -H 'Idempotency-Key: tasks-routing-control-$1' --data '{}' '$url/api/v1/tasks/$group/$1'" \
+        <"$fixture/cert"
+}
+
+for leg in stock configured; do
+    state="$fixture/$leg"
+    export ORBIT_HOME="$state/home" DB_DATABASE="$state/gateway.sqlite" LARAVEL_STORAGE_PATH="$state/storage"
+    export APP_KEY="base64:$(openssl rand -base64 32)"
+    export APP_CONFIG_CACHE="$state/cache/config.php" APP_PACKAGES_CACHE="$state/cache/packages.php"
+    export APP_SERVICES_CACHE="$state/cache/services.php" APP_ROUTES_CACHE="$state/cache/routes.php" APP_EVENTS_CACHE="$state/cache/events.php"
+    unset ORBIT_RUST_FAMILIES ORBIT_RUST_SOCKET
+    if [[ $leg == configured ]]; then export ORBIT_RUST_FAMILIES=tasks ORBIT_RUST_SOCKET="$state/unavailable.sock"; fi
+    mkdir -p "$state"/{cache,home,storage/{logs,framework/{views,cache/data,sessions}}}
+    touch "$DB_DATABASE"
+    php artisan package:discover --quiet
+    php artisan migrate --force >"$state/migrate.log"
+    php "$root/observe.php" >"$state/seed.json"
+    group=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["group"])' <"$state/seed.json")
+    [[ $group =~ ^[0-9]+$ ]]
+
+    cat >"$state/fpm.conf" <<FPM
+[global]
+pid=$state/fpm.pid
+error_log=$state/fpm.log
+[provision]
+listen=$state/fpm.sock
+pm=static
+pm.max_children=1
+clear_env=no
+FPM
+    cat >"$state/Caddyfile" <<CADDY
+{
+    admin off
+    auto_https disable_redirects
+}
+$url {
+    bind 10.45.0.1
+    tls $fixture/cert $fixture/key
+    root * $CANCEL_GATEWAY/public
+    php_fastcgi unix/$state/fpm.sock
+}
+CADDY
+    php-fpm8.5 -F -y "$state/fpm.conf" >"$state/fpm.out" 2>&1 & pids+=("$!")
+    caddy run --config "$state/Caddyfile" >"$state/caddy.log" 2>&1 & pids+=("$!")
+    for _ in {1..100}; do
+        if curl --noproxy '*' --cacert "$fixture/cert" -fsS --max-time 1 "$url/up" >/dev/null 2>&1; then break; fi
+        sleep .1
+    done
+    wg_request start >"$state/response"
+    if [[ $leg == configured ]]; then
+        wg_request cancel >"$state/unavailable"
+        python3 - "$state/unavailable" <<'PYTHON'
+import json
+import sys
+
+with open(sys.argv[1]) as file:
+    body, status = file.read().strip().rsplit("\n", 1)
+assert status == "503", status
+assert json.loads(body)["error"]["code"] == "tasks.gateway_unavailable"
+PYTHON
+    fi
+    # This request barriers after-response callbacks in the single FPM worker.
+    curl --noproxy '*' --cacert "$fixture/cert" -fsS --max-time 5 "$url/up" >/dev/null
+    python3 - "$DB_DATABASE" "$group" "$state/response" <<'PY' >"$state/refusal.json"
+import json
+import sqlite3
+import sys
+
+with open(sys.argv[3]) as file:
+    body, status = file.read().strip().rsplit("\n", 1)
+assert status == "422", status
+error = json.loads(body)["error"]
+assert error["code"] == "tasks.vm_runtime_removed", error["code"]
+with sqlite3.connect(sys.argv[1]) as db:
+    assert db.execute("select count(*) from operations").fetchone() == (0,)
+    assert db.execute("select count(*) from jobs").fetchone() == (0,)
+    assert db.execute("select status, taskable_id from tasks where id = ?", (sys.argv[2],)).fetchone() == ("todo", None)
+print(json.dumps({key: error[key] for key in ("code", "message")}, sort_keys=True))
+PY
+    kill -TERM "${pids[@]}"
+    for pid in "${pids[@]}"; do wait "$pid" || true; done
+    pids=()
+done
+cmp "$fixture/stock/refusal.json" "$fixture/configured/refusal.json"

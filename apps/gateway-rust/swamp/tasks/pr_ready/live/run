@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+here=$(realpath "$(dirname "$0")")
+root=$(git -C "$here" rev-parse --show-toplevel)
+commit=$(git -C "$root" rev-parse "${1:?Pass the Gateway revision}^{commit}")
+worker=$(realpath "${2:?Pass the Rust Gateway binary}")
+nats=$(realpath "${3:?Pass the NATS binary}")
+gh=$(realpath "${4:?Pass the GitHub CLI binary}")
+mode=${5:-pair}
+[[ $mode == pair || $mode == stock ]]
+fixture=${ORBIT_TASKS_FORGE_FIXTURE:-pull-request}
+case "$fixture" in
+    pull-request) profile=$here ;;
+    dependency) profile="$here/../../dependency_merge/live" ;;
+    *) exit 2 ;;
+esac
+for volume in / /srv/inner-pool; do
+    [[ $(df --output=pcent "$volume" | tail -1 | tr -dc 0-9) -lt 75 ]]
+done
+managed() {
+    incus exec nested-gateway --cwd /home/orbit -- runuser -u orbit -- env HOME=/home/orbit \
+        SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 "$@"
+}
+base=$(managed mktemp -d /home/orbit/tasks-pr-live.XXXXXXXX)
+cleanup() {
+    local status=$?
+    trap - EXIT
+    local namespace live
+    if namespace=$(managed cat "$base/namespace" 2>/dev/null); then
+        if [[ $namespace =~ ^pid:\[([0-9]+)\]$ ]]; then
+            live=$(incus exec nested-gateway -- lsns -t pid -n -o NS) || status=1
+            if grep -Fxq "${BASH_REMATCH[1]}" <<<"$live"; then status=1; fi
+        else
+            status=1
+        fi
+    fi
+    managed rm -rf -- "$base" && managed test ! -e "$base" || status=1
+    if managed test ! -e "$base"; then printf 'staging_bundle_removed=yes\n' >&2; fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+stage() {
+    managed sh -ec 'umask 077; cat >"$1/$2"; chmod "$3" "$1/$2"' _ "$base" "$2" "$3" <"$1"
+}
+git -C "$root" archive "$commit" apps/gateway packages/php-sdk swamp |
+    managed tar -xf - -C "$base"
+managed bash -ec '
+    cd "$1/apps/gateway"
+    cmp composer.lock /home/orbit/orbit/apps/gateway/composer.lock
+    cp -a --reflink=auto /home/orbit/orbit/apps/gateway/vendor .
+    ln -s /home/orbit/orbit/packages/php-sdk/vendor ../../packages/php-sdk/vendor
+' _ "$base"
+stage "$here/../../../project/forge-fixture.py" forge_fixture.py 600
+stage "$here/runtime" runtime 700
+stage "$here/prepare" prepare 700
+if [[ $fixture == dependency ]]; then
+    stage "$profile/../provider.yaml" dependency-provider.yaml 600
+    stage "$profile/dependency-config.php" dependency-config.php 600
+    managed cp "$base/dependency-config.php" "$base/apps/gateway/config/dependency_merge.php"
+fi
+stage "$here/forge.py" pr_forge.py 600
+stage "$profile/forge.py" forge.py 600
+stage "$profile/proof.yaml" proof.yaml 600
+stage "$profile/summary.py" summary.py 600
+stage "$profile/scenario.php" scenario.php 600
+stage "$profile/observe.py" observe.py 600
+stage "$here/../../../fixture/tls-front.php" tls-front.php 600
+# Both socket peers can be returned by one select call. One can close the other before its turn.
+managed sed -i '/        \$data = fread/i\        if (! is_resource($socket)) { continue; }' "$base/tls-front.php"
+stage "$worker" worker 700
+stage "$nats" nats 700
+stage "$gh" gh 700
+managed bash -ec '
+    cd "$1"
+    umask 077
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+        -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+        -subj /CN=project-proof-ca -keyout ca.key -out ca.pem
+    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+        -subj /CN=swamp.orbit -keyout tls.key -out cert.csr
+    printf "subjectAltName=DNS:swamp.orbit,DNS:gateway.orbit,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n" >cert.ext
+    openssl x509 -req -in cert.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 -extfile cert.ext -out cert.pem
+    mkdir cache
+    cp -a /home/orbit/.swamp/deno-cache cache/deno
+    openssl req -new -newkey rsa:2048 -nodes -subj /CN=api.github.com -keyout forge.key -out forge.csr
+    printf "subjectAltName=DNS:api.github.com,DNS:repo.packagist.org\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n" > forge.ext
+    openssl x509 -req -in forge.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 -extfile forge.ext -out forge.crt
+    rm ca.key
+' _ "$base" >/dev/null 2>&1
+if [[ $fixture == dependency ]]; then
+    managed env "DENO_DIR=$base/cache/deno" deno cache \
+        "$base/swamp/extensions/behaviors/operations/dependency-merge/mod.ts" 2>/dev/null
+fi
+if ! managed bash "$base/prepare" "$base" "$fixture"; then
+    managed python3 - "$base" <<'PYTHON_DIAGNOSTIC'
+import json
+from pathlib import Path
+import re
+import sys
+
+for path in sorted(Path(sys.argv[1]).glob("*/*.log")):
+    text = path.read_text(errors="replace")
+    indicators = re.findall(r"Error: [a-zA-Z ]+|missing_deps|method_execution_failed|Unknown behavior|[a-z_]+_failed|error TS[0-9]+|Permission denied", text)
+    if path.name == "index.log":
+        try:
+            error = json.loads(text)
+        except ValueError:
+            pass
+        else:
+            def details(fields):
+                if isinstance(fields, dict):
+                    for key, value in fields.items():
+                        if isinstance(value, str) and key in ("message", "code", "reason", "error"):
+                            print(key, re.sub(r"[a-zA-Z0-9_.-]{24,}", "[redacted]", value)[:500], file=sys.stderr)
+                        elif isinstance(value, (dict, list)):
+                            details(value)
+                elif isinstance(fields, list):
+                    for value in fields:
+                        details(value)
+            details(error)
+    print(path.name, " ".join(sorted(set(indicators))), file=sys.stderr)
+PYTHON_DIAGNOSTIC
+    exit 1
+fi
+printf 'source=%s\n' "$commit" >&2
+sha256sum "$worker" "$nats" "$gh" >&2
+
+incus exec nested-gateway --cwd /home/orbit -- timeout -k 5 400 unshare --net --mount --pid --fork --mount-proc --kill-child bash -euc '
+    mount --make-rprivate /
+    ip link set lo up
+    base=$1
+    readlink /proc/self/ns/pid | runuser -u orbit -- tee "$base/namespace" >/dev/null
+    mount -t tmpfs -o mode=1777,size=128m tmpfs /tmp
+    mount --bind "$base/ca.pem" /usr/local/share/ca-certificates/orbit-managed-root-ca.crt
+    mount --bind "$base/cache" /home/orbit/.cache
+    cp /etc/hosts "$base/hosts"
+    printf "\n127.0.0.2 gateway.orbit\n" >>"$base/hosts"
+    mount --bind "$base/hosts" /etc/hosts
+    setpriv --reuid=orbit --regid=orbit --init-groups --inh-caps=+net_bind_service --ambient-caps=+net_bind_service \
+        env HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 \
+        ORBIT_DEPENDENCY_PROOF_ALREADY_MERGED="$4" bash "$base/runtime" "$base" "$2" "$3"
+' _ "$base" "$mode" "$fixture" "${ORBIT_DEPENDENCY_PROOF_ALREADY_MERGED:-0}"
+
+managed python3 - "$base" "$mode" <<'PYTHON'
+import json
+from pathlib import Path
+import sys
+bundle = Path(sys.argv[1])
+stock = json.loads((bundle / "stock/verdict.json").read_text())
+if sys.argv[2] == "stock":
+    print(json.dumps({"stock": stock}))
+    raise SystemExit
+rust = json.loads((bundle / "rust/verdict.json").read_text())
+assert stock["operations"] == rust["operations"]
+assert stock["independent_forge"] == rust["independent_forge"]
+print(json.dumps({"stock": stock, "rust": rust, "php_vs_rust_parity": True}))
+PYTHON

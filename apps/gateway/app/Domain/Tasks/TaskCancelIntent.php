@@ -11,6 +11,7 @@ use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Tasks\RustTaskCancel;
 use App\Models\Operation;
 use App\Models\Task;
 use Illuminate\Support\Facades\DB;
@@ -27,12 +28,12 @@ final readonly class TaskCancelIntent
     }
 
     /** `$discard`: the caller lets the destroy of a task copy take work that origin lacks, or a copy that cannot be read. */
-    public function start(Task $group, string $caller, ?string $request, bool $discard = false): Operation
+    public function start(Task $group, string $caller, ?string $request, bool $discard = false, ?string $peer = null): Operation
     {
-        return $this->admit($group, $caller, $request, 'tasks.cancel', $discard);
+        return $this->admit($group, $caller, $request, 'tasks.cancel', $discard, $peer);
     }
 
-    private function admit(Task $group, string $caller, ?string $request, string $kind, bool $discard = false): Operation
+    private function admit(Task $group, string $caller, ?string $request, string $kind, bool $discard = false, ?string $peer = null): Operation
     {
         app(RequireTasksExtensionAction::class)->execute();
         if (($replay = $this->keys->replay($kind)) !== null) {
@@ -43,7 +44,7 @@ final readonly class TaskCancelIntent
         $workspace = $kind === 'tasks.cancel' ? TaskInstanceWorkspace::forGroup($group) : null;
         $copy = $workspace === null ? null : ['instance' => $workspace->instance, 'read' => app(TaskEnd::class)->workspace($group, $workspace->instance)];
 
-        return $this->execution->synchronized($group->id, function () use ($group, $caller, $request, $kind, $copy, $discard): Operation {
+        return $this->execution->synchronized($group->id, function () use ($group, $caller, $request, $kind, $copy, $discard, $peer): Operation {
             if (($replay = $this->keys->replay($kind)) !== null) {
                 return $replay;
             }
@@ -68,6 +69,9 @@ final readonly class TaskCancelIntent
                     TaskEnd::assertDiscardable($copy['read'], $discard);
                 } else {
                     self::refuseWorkspace($group);
+                    if ($peer !== null && ($operation = app(RustTaskCancel::class)->admit($group, $caller, $request, $peer)) !== null) {
+                        return $operation;
+                    }
                 }
                 $this->operations->cancelOpen($group);
                 // An ended Operation can still hold the group: a timed-out one whose run nothing has proven ended. The cancel refuses

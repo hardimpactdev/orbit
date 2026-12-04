@@ -1,0 +1,74 @@
+sequenceDiagram
+  %% Phase 1 audit at f9f06d2cb1; approval scope is in the adjacent review.
+  %% status: reviewed
+  %% command: instance:migrate
+  %% kind: instance.migrate
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  %% lane P icon=server pill=executor tone=purple
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as Instance Node<br/>signed executor
+  participant P as Serving Nodes<br/>signed executors
+  CLI->>GW: Migrate a host checkout<br/>instance:migrate · confirm
+  %%> Confirm downtime and retention of the old checkout (--force answers the CLI prompt). POST /api/v1/instances/{instance}/migrate, including through instance-migrate MCP.
+  GW->>EN: Forward authorized move<br/>InstanceOwning
+  %%> The active peer needs the owning Node grant. Replay or lock the Instance. Select active app-dev host checkout, setup complete, non-nested Project. Refuse removal, unfinished transfer, deploy, clone candidate or Process cleanup, unsettled previous migration or retained unresolved reservation.
+  Note over EN: Qualify the migration plan<br/>before guest changes or quiesce
+  %%> Check the whole bound plan on the Instance and serving Nodes before selecting Rust. Require image launch, runtime setup, exact checkout transfer/verification and guarded retirement, recovery and any Route changes. Require the selected default seed or non-default agent/T3 registration path. Missing support leaves the checkout serving.
+  Note over EN: Reserve on the same Node<br/>Instance ID · address · T3 port
+  %%> Capture source, registered units/timers, DB attachments, allowed endpoints and Route before-state. Keep at most the Instance's own active published Route. Non-default needs its Project default on this Node. Reserve runtime and associate its operation_id. Keep host checkout authoritative until physical cutover. Hold affected publication Nodes and defer eligible Schedule fires.
+  EN-->>GW: Return the Operation ID
+  %%> Return the committed admission to its PHP caller. A queued publication waits for its captured Nodes before dispatch.
+  GW-->>CLI: 202 Accepted<br/>data · meta.request_id
+  %%> The HTTP envelope or MCP poll hint identifies this Operation. Execution can start before the response reaches the caller.
+  GW->>EN: Deliver the durable start<br/>subjects::ENGINE_START
+  %%> After commit the existing durable subscriber dispatches by stored worker owner. Rust reloads the bound plan. Gate the entire candidate on every participating Node’s reported actions and features before its first mutation.
+  Note over EN: Bind each signed order<br/>Node · action · target · step
+  %%> For each host call below, use orbit_nats::machine for signed expiring orders and receipts and orbit_nats::subjects for canonical names. Preserve the PHP wire contract. PHP delivers the event to the stored Rust owner. Rust persists the matched Operation:step, Node, action, target and terminal output before advancing dependants or acknowledging. Preserve the journal identity across redelivery.
+  par Live checkout identity
+  EN->>N: Inspect the live checkout<br/>Git · paths · retention boundary
+  %%> Bind source top-level, refs, index/stash/worktree identities, links and retirement boundaries. Validate a coherent source view before using it. Preserve another Instance's common store.
+  and Independent endpoint facts
+  EN->>N: Inspect service endpoints<br/>ports · host reachability
+  %%> Read each admitted host endpoint independently of Git. Join the required facts before preparing the guest. The later guest-side probes verify reachability from the new runtime.
+  end
+  EN->>N: Prepare guest and network<br/>blocked · fresh image launch
+  %%> The pinned Incus action accepts a local snapshot copy, but this path needs a fresh guest from the admitted image. Network setup and guest probes depend on its launch receipt. Apply resource-level disk, network, ACL and endpoint access, then test actual service reachability from the guest. The checkout still serves. A database server stays on its own Node.
+  EN->>N: Prepare guest runtimes<br/>requires guest runtime contract
+  %%> Bind the source read-only while preparing pinned Node runtimes. Verify the private store and runtime version, then remove the mount. A failed preflight or runtime probe precedes quiesce.
+  EN->>N: Recheck and stop writers<br/>after guest and full-plan checks
+  %%> Re-read the mutable source, links, endpoint and retirement guards. Capture timer activation before stopping any writer. Record quiescence, stop/disable captured host units, take down the awake marker. Rust must join the checks before the first stop.
+  EN->>N: Build guest workspace<br/>blocked · exact checkout transfer
+  %%> Populate /srv/workspace as a standalone repository. Carry all local branch and stash objects, index and working state including tracked changes, untracked, ignored and empty directories. Exclude source hooks, alternate stores and worktree registrations from new Git metadata.
+  EN->>N: Compare both copies<br/>requires exact transfer receipt
+  %%> Compare actual refs, HEAD, stash order, index, status and per-file hashes before path rewrites or app start. Verify Git completeness and internal symlinks. Reject broken or escaping targets. Rewrite environment paths and supported links in the guest.
+  EN->>N: Install and verify units<br/>after verified guest copy
+  %%> Apply optional mail after files, recording its warning independently. On a non-default, install the captured agent first. Install carried timer pairs disabled, then start desired app units as www-data. Read every moved running Process, wait the stock five seconds for the set and read the same MainPID/NRestarts active with no job. Each read is separate from the start receipt.
+  alt Default checkout
+  EN->>N: Take the first seed<br/>incus.snapshot.ensure
+  %%> After Process readiness require a creation receipt followed by an independent Incus read of seed-<commit>. Use the landed named snapshot action and verify the seed with incus.instance.read. This case does not consume an existing default seed. Coordinate shared container/seed primitives with the create owner through the parent.
+  else Non-default checkout
+  EN->>N: Start T3 and get sessions<br/>requires bound non-default guest
+  %%> After agent installation and Process readiness, require T3 startup and protected session observations for this guest. Check the environment and both authenticated sessions.
+  Note over EN: Register the guest server<br/>requires migration registration
+  %%> Require distinct sessions, Gateway admin scopes, protected handles and a server result bound to this migration. Registration runs in the worker. The default path skips it.
+  end
+  opt Instance owns a Route
+  EN->>P: Publish the guest target<br/>after seed or registration
+  %%> Join Process readiness with the selected branch's verified seed or registered server. Require the general validated same-hostname publisher for this cutover. Rust composes the prospective Route target and withdraws the checkout pool, orders the affected site/Router changes and checks readiness. Select only admitted publication Nodes. General same-hostname Caddy promotion remains a gap.
+  end
+  EN->>N: Retain the old checkout<br/>blocked · identity-bound retention
+  %%> After readiness and route cutover recheck paths, snapshot and Git registrations. Move the admitted source under its sibling .orbit-retired-git root. For a linked worktree materialize recovery and remove only its verified registration. Keep a default checkout still needed by dependents. Capture retained path/time.
+  N-->>EN: Deliver retirement receipt<br/>moved · commit · retention
+  %%> A late retirement failure leaves the moved container authoritative. Before cutover run the reverse Route if needed, discard only introduced guest resources, restore captured writers and awake marker if quiesced. Require explicit physical restoration evidence before freeing the reservation.
+  Note over EN: Project the bound runtime<br/>moved · ready · restored
+  %%> Lock Instance, runtime and Operation. Validate finish identity, commit and readiness, project Process definitions, Schedules, workspace and rewritten environment. Drop only moved SQLite attachments/unused owned records. Record running runtime and retention, plus the seed for the default or the registered server for a non-default. Keep unresolved reservations and settle unavailable output through the existing deadline rules.
+  Note over EN: Settle failure or timeout
+  %%> Honor the captured stock deadline and cancellation policy. Stop scheduling dependent work after failure or cancellation. Reconcile already dispatched work before releasing conflicting-write holds. Preserve the phase-specific result and cleanup obligations.
+  CLI->>GW: Read the Operation<br/>operation:show ID
+  %%> Poll the ordinary Operation endpoint for this ID. Read the resulting resource or absence as specified in the proposed case.

@@ -13,6 +13,7 @@ use App\Domain\GatewayReleases\GatewayReleaseAutomation;
 use App\Domain\GatewayReleases\GatewayReleaseCommit;
 use App\Domain\GatewayReleases\GatewayReleaseException;
 use App\Domain\GatewayReleases\GatewayReleaseLayout;
+use App\Domain\GatewayReleases\RustRetainedRelease;
 use App\Domain\Nodes\SwampNode;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Gateway\GatewayCommandNode;
@@ -28,6 +29,7 @@ use App\Models\GatewayRelease;
 use App\Models\Node;
 use App\Models\Operation;
 use Illuminate\Support\Facades\Config;
+use Illuminate\Support\Facades\DB;
 use Throwable;
 
 /**
@@ -142,6 +144,28 @@ final readonly class AdmitSwampGatewayReleaseAction
                 && (! $this->layout->usesContainers() || $this->layout->preparedCommit($previous) !== $commit))
                 || ($container && $trigger === 'rollback' && $this->layout->preparedCommit(GatewayReleaseCommit::id($commit)) !== $commit)) {
                 throw new GatewayReleaseException('deploy', 'gateway.release_in_progress', 'The current release changed during admission.', 409);
+            }
+
+            if ($container && $trigger === 'rollback' && Config::string('orbit.rust_retained_release_sha') === $commit) {
+                $worker = app(RustRetainedRelease::class);
+                $intent = $worker->qualify($commit, $previous, $gateway);
+
+                return DB::transaction(function () use ($commit, $previous, $gateway, $worker, $intent): GatewayRelease {
+                    $record = $this->recorder->begin('rollback', $commit, null, true)
+                        ?? throw new GatewayReleaseException('deploy', 'gateway.release_record_failed', 'The release record cannot be written.', 500);
+                    $operation = $this->operations->execute('gateway.release', 'gateway_release', $record->id, $gateway->id, [
+                        'sha' => $commit, 'id' => GatewayReleaseCommit::id($commit), 'target' => 'gateway',
+                        'retained' => true, 'force' => true, 'previous' => $previous, 'retained_refusal' => $intent,
+                    ], 'gateway-release', null, lockKey: 'gateway-release', start: false, workerPublication: true);
+                    $record->forceFill([
+                        'phases' => ['run' => ['operation_id' => $operation->id]],
+                        'sha' => $commit,
+                        'release_id' => GatewayReleaseCommit::id($commit),
+                    ])->save();
+                    $worker->bind($operation);
+
+                    return $record->refresh();
+                });
             }
 
             return $this->admit($commit, $force, $trigger, $previous, $publication, $horizon, $gateway);

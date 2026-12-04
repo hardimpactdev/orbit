@@ -1,0 +1,6 @@
+#!/bin/bash
+set -euo pipefail
+base=/home/orbit/sleep-r1-f5cbe
+read -r fixture owner release step extra <<<"${SSH_ORIGINAL_COMMAND:-}"
+[[ -z $extra && -n $step ]]
+exec sudo -n "$base/proof/node-leg" "$fixture" "$owner" "$release" "$step"

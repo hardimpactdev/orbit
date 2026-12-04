@@ -1,0 +1,175 @@
+{
+  "memory": 0,
+  "storage": 101,
+  "reserved_memory": 0,
+  "reserved_storage": 1342177280,
+  "accounts": 1,
+  "ha_assets": 0,
+  "api": {
+    "level": 5,
+    "total": 7,
+    "errors": 0
+  },
+  "server_id": "NAAU6UMPI3KUJYZGHV7UTQVHC2LJW3VZ3VWOAQV2ACGKRQ3YAILQEZV6",
+  "now": "2026-12-02T02:34:36.590842106Z",
+  "config": {
+    "max_memory": 67108864,
+    "max_storage": 4294967296,
+    "store_dir": "/home/orbit/metrics-exporter-r3-enable-20dc5e3e/runs/me3-rust01/nats/jetstream",
+    "sync_interval": 120000000000,
+    "compress_ok": true,
+    "strict": true
+  },
+  "limits": {
+    "default_max_consumers": 1000
+  },
+  "streams": 5,
+  "consumers": 2,
+  "messages": 1,
+  "bytes": 101,
+  "account_details": [
+    {
+      "name": "ORBIT",
+      "id": "ORBIT",
+      "memory": 0,
+      "storage": 101,
+      "reserved_memory": 18446744073709551615,
+      "reserved_storage": 18446744073709551615,
+      "accounts": 0,
+      "ha_assets": 0,
+      "api": {
+        "level": 0,
+        "total": 7,
+        "errors": 0
+      },
+      "stream_detail": [
+        {
+          "name": "RECEIPTS",
+          "created": "2026-12-02T02:34:34.404795676Z",
+          "cluster": {
+            "leader": "orbit-gateway"
+          },
+          "state": {
+            "messages": 0,
+            "bytes": 0,
+            "first_seq": 0,
+            "first_ts": "0001-01-01T00:00:00Z",
+            "last_seq": 0,
+            "last_ts": "0001-01-01T00:00:00Z",
+            "consumer_count": 1
+          },
+          "consumer_detail": [
+            {
+              "stream_name": "RECEIPTS",
+              "name": "gateway-receipts",
+              "created": "2026-12-02T02:34:34.407154386Z",
+              "delivered": {
+                "consumer_seq": 0,
+                "stream_seq": 0
+              },
+              "ack_floor": {
+                "consumer_seq": 0,
+                "stream_seq": 0
+              },
+              "num_ack_pending": 0,
+              "num_redelivered": 0,
+              "num_waiting": 0,
+              "num_pending": 0,
+              "push_bound": true,
+              "ts": "2026-12-02T02:34:36.59087036Z"
+            }
+          ]
+        },
+        {
+          "name": "ENGINE",
+          "created": "2026-12-02T02:34:34.405354878Z",
+          "cluster": {
+            "leader": "orbit-gateway"
+          },
+          "state": {
+            "messages": 1,
+            "bytes": 101,
+            "first_seq": 1,
+            "first_ts": "2026-12-02T02:34:35.986291825Z",
+            "last_seq": 1,
+            "last_ts": "2026-12-02T02:34:35.986291825Z",
+            "num_subjects": 1,
+            "consumer_count": 1
+          },
+          "consumer_detail": [
+            {
+              "stream_name": "ENGINE",
+              "name": "gateway-engine",
+              "created": "2026-12-02T02:34:34.407790864Z",
+              "delivered": {
+                "consumer_seq": 1,
+                "stream_seq": 1,
+                "last_active": "2026-12-02T02:34:35.986479839Z"
+              },
+              "ack_floor": {
+                "consumer_seq": 1,
+                "stream_seq": 1,
+                "last_active": "2026-12-02T02:34:36.019081Z"
+              },
+              "num_ack_pending": 0,
+              "num_redelivered": 0,
+              "num_waiting": 0,
+              "num_pending": 0,
+              "push_bound": true,
+              "ts": "2026-12-02T02:34:36.590903492Z"
+            }
+          ]
+        },
+        {
+          "name": "KV_CONTENT",
+          "created": "2026-12-02T02:34:34.40591365Z",
+          "cluster": {
+            "leader": "orbit-gateway"
+          },
+          "state": {
+            "messages": 0,
+            "bytes": 0,
+            "first_seq": 0,
+            "first_ts": "0001-01-01T00:00:00Z",
+            "last_seq": 0,
+            "last_ts": "0001-01-01T00:00:00Z",
+            "consumer_count": 0
+          }
+        },
+        {
+          "name": "KV_NODES",
+          "created": "2026-12-02T02:34:34.406400366Z",
+          "cluster": {
+            "leader": "orbit-gateway"
+          },
+          "state": {
+            "messages": 0,
+            "bytes": 0,
+            "first_seq": 0,
+            "first_ts": "0001-01-01T00:00:00Z",
+            "last_seq": 0,
+            "last_ts": "0001-01-01T00:00:00Z",
+            "consumer_count": 0
+          }
+        },
+        {
+          "name": "ORDERS",
+          "created": "2026-12-02T02:34:34.403796214Z",
+          "cluster": {
+            "leader": "orbit-gateway"
+          },
+          "state": {
+            "messages": 0,
+            "bytes": 0,
+            "first_seq": 0,
+            "first_ts": "0001-01-01T00:00:00Z",
+            "last_seq": 0,
+            "last_ts": "0001-01-01T00:00:00Z",
+            "consumer_count": 0
+          }
+        }
+      ]
+    }
+  ],
+  "total": 1
+}

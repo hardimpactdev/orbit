@@ -8,6 +8,8 @@ use App\Data\Schedules\AddScheduleData;
 use App\Domain\Engine\EngineTargetFence;
 use App\Domain\Schedules\DesiredTimerState;
 use App\Domain\Schedules\NativeSchedules;
+use App\Domain\Schedules\RustNativeSchedules;
+use App\Domain\Schedules\RustScheduleCron;
 use App\Domain\Schedules\ScheduleErrorCode;
 use App\Domain\Schedules\ScheduleOperationAdmission;
 use App\Domain\Schedules\ScheduleSpecificationValidator;
@@ -44,13 +46,29 @@ final readonly class CreateScheduleAction
     public function admit(AddScheduleData $data, ?Node $caller = null, ?string $requestId = null): Operation
     {
         $this->validator->validate($data);
-        $this->targets->placement($data->targetType, $data->targetId);
+        $target = $this->targets->placement($data->targetType, $data->targetId);
+        $native = app(RustNativeSchedules::class);
+        if (($operation = $native->create($data, $caller, $requestId)) !== null) {
+            return $operation;
+        }
+        if ($target->container !== null && ($target->instance?->placedOnAppDev() ?? false)) {
+            return DB::transaction(fn (): Operation => $this->admitReserved($data, $native, $caller, $requestId));
+        }
+
+        return $this->admitReserved($data, $native, $caller, $requestId);
+    }
+
+    private function admitReserved(AddScheduleData $data, RustNativeSchedules $native, ?Node $caller, ?string $requestId): Operation
+    {
         ['schedule' => $schedule, 'created' => $created] = $this->reserveAdmission($data);
+        if (RustScheduleCron::owns($schedule)) {
+            return $native->create($data, $caller, $requestId) ?? throw RustScheduleCron::unavailable();
+        }
         if ($schedule->trigger === ScheduleTrigger::Swamp) {
             return app(NativeSchedules::class)->create($schedule, $created, $caller, $requestId);
         }
 
-        return DB::transaction(fn (): Operation => app(ScheduleOperationAdmission::class)->execute($schedule, 'create', caller: $caller, requestId: $requestId, created: $created));
+        return app(ScheduleOperationAdmission::class)->execute($schedule, 'create', caller: $caller, requestId: $requestId, created: $created);
     }
 
     /** @return array{schedule: Schedule, created: bool} */
@@ -71,9 +89,13 @@ final readonly class CreateScheduleAction
                     'target_type' => $data->targetType->storedType(),
                     'target_id' => $data->targetId,
                     'name' => $data->name,
-                    'trigger' => ScheduleTrigger::Swamp,
+                    'trigger' => $target->container !== null && ($target->instance?->placedOnAppDev() ?? false)
+                        ? ScheduleTrigger::Container : ScheduleTrigger::Swamp,
                 ]);
             $created = ! $schedule->exists;
+            if (RustScheduleCron::owns($schedule)) {
+                return ['schedule' => $schedule, 'created' => false];
+            }
             if ($schedule->exists) {
                 // A Schedule an engine run holds is refused before its reservation changes it.
                 EngineTargetFence::free(EngineTargetFence::scheduleKey($schedule->id));

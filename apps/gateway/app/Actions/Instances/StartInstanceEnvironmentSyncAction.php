@@ -10,6 +10,7 @@ use App\Domain\Instances\Environment\ContainerConnectionEnvironment;
 use App\Domain\Instances\Environment\InstanceEnvironmentContextResolver;
 use App\Domain\Instances\Environment\NativeInstanceEnvironmentSync;
 use App\Domain\Instances\Environment\ObservedInstanceEnvironment;
+use App\Domain\Instances\Environment\RustInstanceEnvironmentSync;
 use App\Domain\Instances\InstanceContainer;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\OperationIdempotency;
@@ -60,6 +61,9 @@ final readonly class StartInstanceEnvironmentSyncAction
             if ($target !== null) {
                 $input['production_control'] = $target;
                 $input['force'] = $force;
+            }
+            if (($rust = app(RustInstanceEnvironmentSync::class)->admit($context, $input, $caller, $requestId)) !== null) {
+                return $rust;
             }
 
             return $this->operations->execute('instance.sync_environment', 'instance', $instance->id, $instance->node_id,

@@ -7,6 +7,7 @@ namespace App\Domain\Instances;
 use App\Domain\Engine\Engine;
 use App\Domain\Engine\EngineKinds;
 use App\Domain\Engine\EngineRun;
+use App\Domain\Engine\MachineBus;
 use App\Domain\Instances\Power\InstanceStart;
 use App\Domain\Operations\NativeRunCancellation;
 use App\Domain\Operations\OperationIdempotency;
@@ -83,7 +84,7 @@ final readonly class InstanceFleetOperation implements OperationRecordCoordinato
      * admission leaves the fleet to the completion: the create's result loses `fleet_start`, so the completion, which reads it at its
      * start after this commit, runs `clone-fleet`.
      */
-    public function admit(Operation $create): ?Operation
+    public function admit(Operation $create, bool $rustReady = false): ?Operation
     {
         try {
             // An admission the request did not ask for: it takes no idempotency key of the request.
@@ -93,9 +94,12 @@ final readonly class InstanceFleetOperation implements OperationRecordCoordinato
             if (! app(EngineKinds::class)->routes($draft)) {
                 throw new RuntimeException('The fleet wait\'s plan is no longer admitted on its Node.');
             }
-            $operation = DB::transaction(function () use ($create, $draft): Operation {
+            $operation = DB::transaction(function () use ($create, $draft, $rustReady): Operation {
                 $operation = app(OperationIdempotency::class)->suspended(fn (): Operation => $this->operations->create(
                     self::Kind, 'instance', (int) $create->target_id, $create->node_id, $draft->input, $create->triggered_by, $create->request_id));
+                if ($rustReady) {
+                    app(RustInstanceFleet::class)->bind($operation);
+                }
                 // The fleet is owed until a start proves it ready: a sleep before then makes the next wake start it.
                 InstanceRuntime::query()->where('instance_id', $create->target_id)->update(['fleet_start_pending' => true]);
 
@@ -126,12 +130,20 @@ final readonly class InstanceFleetOperation implements OperationRecordCoordinato
 
                 return null;
             }
+            if (RustInstanceFleet::owns($operation)) {
+                return $operation;
+            }
             $this->operations->change($operation, ['status' => OperationStatus::Running, 'started_at' => now(), 'dispatched_at' => now(),
                 'state' => [...($operation->state ?? []), 'swamp_run_id' => EngineRun::runIdOf($operation->id)]]);
 
             return $operation->refresh();
         });
         if ($operation === null) {
+            return;
+        }
+        if (RustInstanceFleet::owns($operation)) {
+            self::publishRustStart($id);
+
             return;
         }
         try {
@@ -251,7 +263,19 @@ final readonly class InstanceFleetOperation implements OperationRecordCoordinato
             app(OperationStore::class)->change($operation, ['cancel_requested_at' => $operation->cancel_requested_at ?? now()]);
             if (Engine::owns($operation)) {
                 app(NativeRunCancellation::class)->request($operation->refresh());
+            } elseif (RustInstanceFleet::owns($operation)) {
+                DB::afterCommit(static fn () => app(self::class)->start($operation->id));
             }
+        }
+    }
+
+    private static function publishRustStart(int $id): void
+    {
+        try {
+            app(MachineBus::class)->publishStart($id);
+        } catch (Throwable $exception) {
+            // The coordinator sweeps an unclaimed admission through the same start event.
+            report($exception);
         }
     }
 

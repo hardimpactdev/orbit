@@ -1,0 +1,66 @@
+{
+  "case": "tool.release",
+  "scenario": "after-publication",
+  "run_id": "db8a3aa7-bf00-448b-ba03-5bf42a2261ff",
+  "job": "pair",
+  "assert_step": "parity",
+  "cleanup_assert_step": "retired",
+  "fixture_leftovers": 0,
+  "observed": {
+    "php": {
+      "http": 202,
+      "terminal": "failed",
+      "replay": true,
+      "effects_verified": true,
+      "elapsed_seconds": 31.277,
+      "wire": {
+        "signed_reads": 0,
+        "signed_orders": 0,
+        "durable_receipts": 0
+      },
+      "hold_verified": true,
+      "tree_retained": true,
+      "archive_leftovers": 0,
+      "terminal_hold": false,
+      "public_error": "tool.release_failed",
+      "tool_status": "failed",
+      "manager_status": "provisioning"
+    },
+    "rust": {
+      "http": 202,
+      "terminal": "failed",
+      "replay": true,
+      "effects_verified": true,
+      "elapsed_seconds": 10.206,
+      "wire": {
+        "signed_reads": 6,
+        "signed_orders": 6,
+        "durable_receipts": 6
+      },
+      "hold_verified": true,
+      "tree_retained": true,
+      "archive_leftovers": 0,
+      "terminal_hold": false,
+      "public_error": "tool.release_failed",
+      "tool_status": "failed",
+      "manager_status": "provisioning"
+    }
+  },
+  "expected": {
+    "http": 202,
+    "terminal": "failed",
+    "replay": true,
+    "effects_verified": true,
+    "hold_verified": true,
+    "tree_retained": true,
+    "archive_leftovers": 0,
+    "terminal_hold": false,
+    "public_error": "tool.release_failed",
+    "tool_status": "failed"
+  },
+  "scenario_id": "release-tool-after-publication",
+  "stock_revision": "3c2770a9d8422540e6dfd48c8af2491ee4e4cd96",
+  "candidate_revision": "9197fc9feaafce9e0ee6998fe8002388eb3bb1b4",
+  "stage_leftovers": 0,
+  "verified_at": "2026-12-02T23:06:35Z"
+}

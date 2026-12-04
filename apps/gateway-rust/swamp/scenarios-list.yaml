@@ -1,0 +1,355 @@
+# Native Swamp proof cases for firewall:list on the Rust Gateway spike.
+#
+# All 22 standalone cases passed one at a time on Instance 4225. See evidence/list-r1.json for the native runs,
+# expected expressions, observed outputs, binary, read boundary and cleanup. The lead owns the 23rd family proof.
+# The list-managed result covers its role fixture. The checkout chart names task VM image peers, which the PHP
+# catalog does not implement. The Rust catalog follows PHP. No image-peer behavior is counted as proved.
+#
+# Pins:
+#   - PHP reference: commit d6351f88a2763491e96999043ffe971983e2f827.
+#   - Reviewed chart: blob f6abb00e09effe92314ebc088b567eb9a5e4cf3d.
+#
+# Read boundary (every case):
+#   - The run starts no Operation and makes no bus call: the tap shows no order, receipt or engine event.
+#   - It enqueues nothing, starts no Swamp run, and sends no request to an agent or Node.
+#   - It changes nothing in operations, firewall_rules, operation_engine_steps or node_facts, nor on the target's ufw.
+#   - Only the read's own activity row may appear: always for a failed read, and for the sampled successful one
+#     (RecordCommandActivity).
+#
+# Driver and checks:
+#   - Native Swamp drives each case, and the fixture is swamp/fixture/fx.
+#   - A decisive check is a step's own `curl` of the public API through `fx in`, or a JSON-RPC `tools/call firewall-list`
+#     to /mcp, asserted in a `type: assert` step.
+#   - `http` gives the expected status, then fields. `mcp` gives the isError flag, then the tool text.
+#   - The CLI is not exercised: it is a client of the API, and its table rendering is anchored to
+#     apps/cli/app/Commands/Firewall/ListFirewallRulesCommand.php only.
+#
+# Fixture inputs: rows in fixture/fixtures.sql (Nodes 1–5, access grants, rules, roles) plus per-case seeds.
+#   - The `ufw` facts, with observed_at, are seeded rows in node_facts.
+#   - The workflow seeds the Gateway's AgentStateView file cache for the offline/online comparison.
+php_anchors:
+  route: apps/gateway/routes/api/firewall.php (GET firewall-rules, name firewall:list, RequireActiveWireGuardPeer + RequireNodeAccess)
+  controller: apps/gateway/app/Http/Controllers/Api/FirewallRulesController.php::index (ServingNode::Collection)
+  request: apps/gateway/app/Http/Requests/Firewall/ListFirewallRulesRequest.php
+  action: apps/gateway/app/Actions/Firewall/ListFirewallRulesAction.php
+  managed: apps/gateway/app/Actions/Firewall/ListManagedFirewallRulesAction.php, app/Infrastructure/Firewall/NodeFirewallDesiredRules.php
+  live: apps/gateway/app/Actions/Firewall/ListLiveFirewallRulesAction.php, app/Domain/Firewall/LiveFirewallSnapshot.php
+  order: apps/gateway/app/Domain/Firewall/FirewallRuleOrder.php
+  access: apps/gateway/app/Domain/Nodes/NodeAccessAuthorizer.php (accessibleNodeIds, allows, hasAnyAccess)
+  liveness: apps/gateway/app/Domain/NodeFacts/NodeAgentLiveness.php
+  row: apps/gateway/app/Data/Firewall/FirewallRuleData.php (backend_status removed in the list)
+  mcp: >-
+    apps/gateway/resources/mcp/tools.json (firewall-list; query_inputs node, managed, live)
+  cli: apps/cli/app/Commands/Firewall/ListFirewallRulesCommand.php
+  fact_input: apps/gateway/routes/api/agent.php (agent:facts), app/Domain/NodeFacts/NodeFactKind.php (ufw)
+  tests:
+    - apps/gateway/tests/Feature/Http/FirewallRulesListTest.php
+    - apps/gateway/tests/Feature/Actions/Firewall/ListFirewallRulesActionTest.php
+    - apps/gateway/tests/Unit/Domain/Firewall/FirewallRuleOrderTest.php
+    - apps/gateway/tests/Unit/Domain/Firewall/LiveFirewallSnapshotTest.php
+    - apps/gateway/tests/Feature/Http/CollectionAccessContractTest.php
+
+cases:
+  # --- scope and access
+  - id: list-granted-default
+    expect: >-
+      Without node, the response lists exactly the Nodes the caller has grants to, ordered by Node ID. Each has
+      node_id, node and rules; there is no managed or live key.
+    fixture: >-
+      caller Node 1 without the gateway role and with grants to 2 and 5; rules on 2, 5 and 4
+    http: >-
+      200; data[*].node_id == [2, 5]; data[0] has no managed or live key
+    mcp: >-
+      false; the tool text's data equals the HTTP data
+    php: >-
+      FirewallRulesListTest "lists the rules of the Nodes the caller may address"
+    needs: [a caller Node without the gateway role]
+  - id: list-all-gateway-authority
+    expect: >-
+      The Gateway's own Node, or the remembered serving host, lists every Node.
+    fixture: >-
+      caller Node 1 with the gateway role (as in fixtures.sql)
+    http: >-
+      200; data[*].node_id == [1, 2, 3, 4, 5]
+    mcp: >-
+      false; the same node_ids
+    php: >-
+      NodeAccessAuthorizer::accessibleNodeIds
+  - id: list-one-node
+    expect: >-
+      node=N limits the read to that one Node.
+    fixture: >-
+      grant to 2
+    http: >-
+      GET ?node=2 → 200; one entry, node_id 2
+    mcp: >-
+      arguments {node: 2} → the same single entry
+    php: >-
+      FirewallRulesListTest "lists one Node with Orbit rules and the live comparison when asked"
+  - id: list-node-denied
+    expect: >-
+      A Node without a grant is refused before any row is read.
+    fixture: >-
+      caller 4 (127.0.0.2) with a grant to 3 only
+    http: >-
+      GET ?node=2 → 403 node_access.required; details.serving_node {id 2, name}
+    mcp: >-
+      true; {"status":403,"error":{"code":"node_access.required"…}}
+    php: >-
+      FirewallRulesListTest "refuses a Node the caller has no access grant to"
+    needs: [a grant from 4 to 3]
+  - id: list-no-grant
+    expect: >-
+      A caller with no grant at all is refused by the collection access check.
+    fixture: >-
+      caller 4 without grants (as in fixtures.sql)
+    http: >-
+      403 node_access.required, serving_node null
+    mcp: >-
+      true; status 403
+    php: >-
+      FirewallRulesListTest "refuses a caller with no access grant at all"; RequireNodeAccess (ServingNode::Collection)
+  - id: list-peer-unknown
+    expect: >-
+      A source that is not an active Node is refused.
+    fixture: >-
+      a request from an address no Node has
+    http: >-
+      403 peer.identity_unknown
+    mcp: >-
+      the MCP endpoint refuses before JSON-RPC with HTTP 403, as the spike's MCP does for every tool
+    php: >-
+      RequireActiveWireGuardPeer
+
+  # --- input errors
+  - id: list-node-invalid
+    expect: >-
+      A node that is not a positive integer is refused.
+    fixture: >-
+      none
+    http: >-
+      ?node=abc, ?node=0 and ?node= → 422 firewall.node_id_invalid
+    mcp: >-
+      the input schema says integer ≥ 1. A string reaching the API gets the same 422 as an error result
+    php: >-
+      FirewallRulesListTest "refuses a --node that is not a positive integer" (text, zero, empty)
+  - id: list-node-unknown
+    expect: >-
+      A node ID that no Node has is a 404.
+    fixture: >-
+      none
+    http: >-
+      ?node=999 → 404 http.404
+    mcp: >-
+      true; status 404
+    php: >-
+      FirewallRulesController::index (Node::findOrFail before the grant check)
+    docs_mismatch: >-
+      list.mdx lists only node_id_invalid and node_access.required as errors
+  - id: list-flag-invalid
+    expect: >-
+      managed or live that is not a boolean fails validation.
+    fixture: >-
+      none
+    http: >-
+      ?managed=maybe → 422 validation.failed, details.managed
+    mcp: >-
+      the input schema says boolean
+    php: >-
+      ListFirewallRulesRequest::rules
+    docs_mismatch: >-
+      undocumented in list.mdx
+
+  # --- shapes and order
+  - id: list-empty
+    expect: >-
+      A granted Node with no recorded rule is listed with rules [].
+    fixture: >-
+      grant to 3 (darwin, no rules)
+    http: >-
+      ?node=3 → 200; data[0].rules == []
+    mcp: >-
+      false; the same
+    php: >-
+      ListFirewallRulesAction::forNode
+  - id: list-ufw-order
+    expect: >-
+      Rules are in the order UFW checks them. A narrower overlapping rule sits above a broader one; the others
+      stay in creation order.
+    fixture: >-
+      on Node 2, created in order 8443/tcp any, 8443/tcp 10.231.0.0/24, 8443/tcp 10.231.0.1, then 9000/tcp any
+    http: >-
+      data[0].rules[*].source for port 8443 == [10.231.0.1, 10.231.0.0/24, any]; 9000 keeps its place
+    mcp: >-
+      the same order
+    php: >-
+      FirewallRuleOrderTest "puts one address above a CIDR above anywhere on the same port"
+  - id: list-row-fields
+    expect: >-
+      Each row has id, node_id, node, label (null shown as null), action, source, protocol (any for both),
+      port, status, failed_step and error_code, and no backend_status.
+    fixture: >-
+      a failed rule with failed_step ensure-0 and error_code firewall.backend_inactive; a removing rule; an
+      unlabeled any-protocol rule
+    http: >-
+      the failed row carries both failure fields; the removing row has status removing; no row has backend_status
+    mcp: >-
+      the same rows
+    php: >-
+      FirewallRuleData; ListFirewallRulesAction (unset backend_status)
+
+  # --- managed and live
+  - id: list-managed
+    expect: >-
+      managed=1 adds the `orbit:` rows from the desired catalog, each with name, role, action, source,
+      destination, port, protocol and interface. There is no match without live.
+    fixture: >-
+      Node 2 with an active role
+    http: >-
+      data[0].managed[*].name contains orbit:wireguard-members; no managed row has a match
+    mcp: >-
+      false; the same managed names
+    php: >-
+      FirewallRulesListTest (managed names contain orbit:wireguard-members); ListFirewallRulesActionTest "adds the orbit: rules with their role when asked"
+    needs: [a Rust port of NodeFirewallDesiredRules, with the role catalog, Metrics, Instance bridge and task VM peers; a role row]
+  - id: list-live-unverifiable
+    expect: >-
+      live=1 without a ufw fact marks every rule unverifiable. live has backend_status unverifiable and
+      observed_at null.
+    fixture: >-
+      Node 2 with rules and no node_facts row of kind ufw
+    http: >-
+      rules[*].match all unverifiable; live.backend_status unverifiable
+    mcp: >-
+      the same
+    php: >-
+      ListFirewallRulesActionTest "marks every rule unverifiable until the agent reports UFW"
+  - id: list-live-exact-missing-unmanaged
+    expect: >-
+      Against an active ufw fact, a recorded rule is exact or missing. A live line nothing explains is in
+      live.unmatched as unmanaged.
+    fixture: >-
+      a ufw fact (installed and enabled) with one line matching rule A, no line for rule B, and one line
+      added by hand
+    http: >-
+      A exact; B missing; live.unmatched has one unmanaged row; observed_at equals the seeded time
+    mcp: >-
+      the same
+    php: >-
+      ListFirewallRulesActionTest "matches the rules with the UFW report: exact, missing and a rule added by hand"
+    needs: [a seeded ufw fact]
+  - id: list-live-label-drift
+    expect: >-
+      Exact tuples win before labels. A same-label line with another source makes the rule drift; a label reused
+      on another port leaves exact rules exact.
+    fixture: >-
+      two ufw facts, one per variant
+    http: >-
+      case a, both recorded rules exact; case b, the recorded rule drift and not missing
+    mcp: >-
+      the same
+    php: >-
+      ListFirewallRulesActionTest lines 97 and 115; LiveFirewallSnapshotTest "matches an exact tuple before falling back to the label"
+    needs: [a seeded ufw fact]
+  - id: list-live-inactive-absent
+    expect: >-
+      A fact with enabled false gives backend inactive, and installed false gives absent. Either way every rule
+      is missing.
+    fixture: >-
+      the two facts in turn
+    http: >-
+      live.backend_status inactive, then absent; every rules[*].match missing
+    mcp: >-
+      the same
+    php: >-
+      ListFirewallRulesActionTest "counts every rule as missing while UFW is off"; ListLiveFirewallRulesAction (installed false → absent)
+    docs_mismatch: >-
+      list.mdx names three backend values; the code also returns unverifiable
+  - id: list-live-non-linux
+    expect: >-
+      A non-Linux Node is unverifiable whatever its facts are.
+    fixture: >-
+      Node 3 (darwin) with a rule
+    http: >-
+      live.backend_status unverifiable; its rules unverifiable
+    mcp: >-
+      the same
+    php: >-
+      ListLiveFirewallRulesAction (platform check)
+  - id: list-live-agent-offline
+    expect: >-
+      An agent last seen past the fresh window is offline since a time. Its Node has live.possibly_outdated true;
+      the other Nodes do not. The exit is still 200.
+    fixture: >-
+      agent state seeds of Node 2 offline and Node 5 online
+    http: >-
+      Node 2 agent {state offline, since …} and possibly_outdated true; Node 5 false
+    mcp: >-
+      the same
+    php: >-
+      NodeAgentLiveness; ListFirewallRulesAction (possibly_outdated only for Offline)
+    needs: [AgentStateView seeding, or a Rust reader of the same cache]
+  - id: list-managed-live-combined
+    expect: >-
+      With managed=1 and live=1, managed rows get a match, and an `orbit:` live line nothing explains appears
+      in unmatched. Without managed, orbit: lines are left out of unmatched.
+    fixture: >-
+      a ufw fact with an orbit:wireguard-members line, a stray orbit: line and an operator line
+    http: >-
+      managed[*].match present; the stray orbit: line is in unmatched only with managed=1
+    mcp: >-
+      the same
+    php: >-
+      ListFirewallRulesAction (unmatched filter on the orbit: comment)
+    needs: [the managed port above; a seeded ufw fact]
+
+  # --- invariants
+  - id: list-read-only
+    expect: >-
+      A list of every flag combination changes no Gateway state, sends nothing on the bus and does not touch the
+      target.
+    fixture: >-
+      any state from the cases above
+    http: >-
+      before and after, the counts and digests of operations, firewall_rules, operation_engine_steps and node_facts
+      are equal; the tap has no new order, receipt or engine event; the target's ufw rows are equal; activity_log has
+      at most one row per read
+    mcp: >-
+      the same, for one tools/call
+    php: >-
+      the chart's read boundary; RecordCommandActivity (sampled reads)
+  - id: list-http-mcp-parity
+    expect: >-
+      The MCP firewall-list tool sends the same query as the API and returns its JSON. An error comes back as an
+      isError result with {"status", ...envelope}.
+    fixture: >-
+      any
+    http: >-
+      GET ?node=2&managed=1&live=1
+    mcp: >-
+      tools/call {node: 2, managed: true, live: true}; the text's data equals the HTTP data (meta.request_id differs).
+      A refusal is isError true with the same error code
+    php: >-
+      resources/mcp/tools.json (firewall-list); app/Http/Mcp/ApiDispatcher.php (http_build_query: booleans become 1/0)
+
+  # --- cross-family acceptance
+  - id: family-allow-deny-remove-list
+    counted: >-
+      Counted as 1 of the 23. It is runnable only once deny and remove are built in the Rust spike, and their
+      draft charts (8c9aeda534, 9d7f79b3f7) await review. Until then it stays planned, even if list passes.
+    expect: >-
+      Through the public API on one isolated fixture, each list reflects the step before it.
+      allow 8443/tcp from 10.231.0.1 → list has it, status active.
+      deny 9000/tcp any → list has both, the deny with action deny and status active.
+      remove 8443/tcp from 10.231.0.1 → list has only the deny.
+      With live=1 after each step, the agent's next ufw report decides the match.
+    fixture: >-
+      a fresh fixture; the target's real ufw; a ufw fact produced by the real agent's UFW reader after each change
+    http: >-
+      each Operation reaches its terminal state; the list after each step has the expected rows and statuses; with
+      live=1 each listed rule is exact once a fresh report is in
+    mcp: >-
+      firewall-list after each step equals the HTTP list
+    php: >-
+      FirewallAllowTest, the deny and remove tests, FirewallRulesListTest
+    needs: [Rust deny and remove (after their reviews); a fixture mechanic that produces a real ufw fact from the target, since the spike's target runs only the executor and no observing agent]

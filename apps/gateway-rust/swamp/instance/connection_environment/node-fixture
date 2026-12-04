@@ -1,0 +1,175 @@
+#!/usr/bin/env bash
+# One running container with an eligible web unit and a real Laravel configuration cache.
+set -Eeuo pipefail
+umask 077
+trap 'printf "Node fixture %s failed at line %s\n" "${1:-unknown}" "$LINENO" >&2' ERR
+base=$(dirname "$(realpath "$0")")
+fixture=${base##*/}
+[[ $EUID == 0 && $fixture =~ ^p1-[a-f0-9]{16}$ && $base == "/var/lib/mig-detach/$fixture" ]]
+id=$((1000000000 + 16#${fixture:3:7}))
+guest="instance-$id"
+project=orbit-instances
+owner="connection-proof:$fixture"
+web=orbit-frankenphp.service
+path="/1.0/instances/$guest?project=$project"
+acl_path="/1.0/network-acls/$guest?project=default"
+php=/opt/orbit-runtime/current/php/8.5/bin/php
+inc() { incus --force-local --project "${1:?}" "${@:2}"; }
+inside() { inc "$project" exec "$guest" -- "$@"; }
+exists() { incus --force-local query "$1" >/dev/null 2>&1; }
+
+case "${1:?}" in
+    prepare)
+        printf 'environment-seed\n' >"$base/node-stage"
+        ! exists "$path"
+        ! exists "$acl_path"
+        test -s "$base/vendor.tar"
+        read -r expected
+        [[ $expected =~ ^[0-9a-f]{32}$ ]]
+        printf '%s\n' "$expected" >"$base/value"
+        test -x "$php"
+        inc default network acl create "$guest" --description "$owner" >/dev/null
+        image=0b121a91976b4101a5dabf56cf8198d19fa119e617f235fec562f84e56b55155
+        inc "$project" init "$image" "$guest" --no-profiles --storage orbit-instances \
+            -c "user.migration-fixture=$owner" -c boot.autostart=false -c security.idmap.isolated=true >/dev/null
+        inc "$project" config device add "$guest" runtime disk source=/opt/orbit-runtime path=/opt/orbit-runtime readonly=true >/dev/null
+        inc "$project" start "$guest"
+        for attempt in {1..120}; do
+            state=$(inside systemctl is-system-running 2>/dev/null || :)
+            [[ $state != running && $state != degraded ]] || break
+            sleep .25
+        done
+        [[ $state == running || $state == degraded ]]
+        for utility in getfacl setfacl; do
+            if ! inside test -x "/usr/bin/$utility"; then
+                inc "$project" file push --uid 0 --gid 0 --mode 0755 "/usr/bin/$utility" "$guest/usr/bin/$utility"
+            fi
+            inside "$utility" --version >/dev/null
+        done
+        inside sh -ec '
+            id -u agent >/dev/null 2>&1 || useradd -u 2750 -M agent
+            usermod -a -G www-data agent
+            getent passwd orbit >/dev/null && exit 1
+            getent group work >/dev/null && exit 1
+            install -d -o www-data -g www-data -m 0750 /srv/workspace /srv/workspace/bootstrap /srv/workspace/bootstrap/cache
+            cd /srv/workspace
+            install -d -o www-data -g www-data -m 0750 storage storage/framework \
+                storage/framework/cache storage/framework/cache/data storage/framework/views \
+                storage/framework/sessions storage/logs
+        '
+        inside runuser -u www-data -- tar --extract --no-same-owner --directory /srv/workspace <"$base/vendor.tar"
+        inside runuser -u www-data -- test -r /srv/workspace/vendor/autoload.php
+        inside test -x "$php"
+        inc "$project" file push --uid 33 --gid 33 --mode 0640 - "$guest/srv/workspace/.env" <<'ENV'
+PROOF_CONNECTION="before"
+HAND_WRITTEN="preserve exactly"
+ENV
+        if [[ -f $base/editor.py ]]; then
+            printf 'PRECHECK="old"\n' |
+                inc "$project" file push --uid 33 --gid 33 --mode 0640 - "$guest/srv/workspace/editor-precheck"
+            python3 -B - "$base/editor.py" "$project" "$guest" <<'PY'
+import importlib.util
+import subprocess
+import sys
+
+file, project, guest = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("stock_editor_fixture_preflight", file)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+path = "/srv/workspace/editor-precheck"
+temporary = "/srv/workspace/.env.orbit-keys"
+command = ["incus", "--project", project]
+try:
+    result = module.apply(command + ["exec", guest, "--"], path, temporary,
+                          command + ["file", "delete", "--force", guest + temporary],
+                          {"PRECHECK": 'PRECHECK="updated"'})
+    assert result["status"] == "changed"
+except subprocess.CalledProcessError as error:
+    known = {"getfacl", "tar", "sh", "mv", "cat", "delete"}
+    fields = [word for word in error.cmd if word in known]
+    sys.exit("Stock editor prerequisite failed: " + ",".join(fields))
+except (OSError, ValueError):
+    sys.exit("Stock editor preflight could not preserve metadata")
+PY
+            inside rm -f /srv/workspace/editor-precheck
+        fi
+        inc "$project" file push --uid 33 --gid 33 --mode 0644 - "$guest/srv/workspace/composer.json" <<'JSON'
+{"extra":{"laravel":{"dont-discover":["*"]}}}
+JSON
+        inc "$project" file push --uid 33 --gid 33 --mode 0644 - "$guest/srv/workspace/bootstrap/app.php" <<'PHP'
+<?php
+return Illuminate\Foundation\Application::configure(basePath: dirname(__DIR__))->withExceptions()->create();
+PHP
+        inc "$project" file push --uid 33 --gid 33 --mode 0644 - "$guest/srv/workspace/artisan" <<'PHP'
+<?php
+require __DIR__.'/vendor/autoload.php';
+$app = require __DIR__.'/bootstrap/app.php';
+exit($app->handleCommand(new Symfony\Component\Console\Input\ArgvInput()));
+PHP
+        inc "$project" file push --uid 0 --gid 0 --mode 0644 - "$guest/etc/systemd/system/$web" <<'UNIT'
+[Unit]
+Description=Fixture application process
+[Service]
+User=www-data
+Group=www-data
+ExecStart=/usr/bin/sleep infinity
+[Install]
+WantedBy=multi-user.target
+UNIT
+        inside systemctl daemon-reload
+        inside systemctl enable --now "$web" >/dev/null 2>&1
+        inside systemctl show -p InvocationID --value "$web" >"$base/before-invocation"
+        inside sh -ec '
+            touch -t 202001020304 /srv/workspace/.env
+            stat -c "%u:%g:%a:%Y" /srv/workspace/.env
+        ' >"$base/file-metadata"
+        printf 'laravel-cache-preflight\n' >"$base/node-stage"
+        inside runuser -u www-data -- test -w /srv/workspace/bootstrap/cache
+        inside sh -ec '
+            cd /srv/workspace
+            runuser -u www-data -- "$1" artisan config:cache >/dev/null 2>&1
+            test -f bootstrap/cache/config.php
+            runuser -u www-data -- "$1" artisan config:clear >/dev/null 2>&1
+            test ! -e bootstrap/cache/config.php
+            runuser -u www-data -- "$1" artisan config:cache >/dev/null 2>&1
+            test -f bootstrap/cache/config.php
+        ' _ "$php"
+        python3 -c 'import json,sys; print(json.dumps(dict(id=int(sys.argv[1]),guest=sys.argv[2],project=sys.argv[3])))' "$id" "$guest" "$project"
+        ;;
+    observe|observe-refresh)
+        if [[ $1 == observe ]]; then
+            inside cat /srv/workspace/.env | python3 -c '
+import pathlib, sys
+value = pathlib.Path(sys.argv[1]).read_bytes().strip()
+actual = sys.stdin.buffer.read()
+expected = b"PROOF_CONNECTION=\"" + value + b"\"\nHAND_WRITTEN=\"preserve exactly\"\n"
+if actual != expected:
+    print("Connection fixture exact .env mismatch: untouched=%s expected_value_present=%s lines=%d" % (
+        b"PROOF_CONNECTION=\"before\"\n" in actual, value in actual, len(actual.splitlines())), file=sys.stderr)
+    sys.exit(1)
+' "$base/value"
+        fi
+        inside stat -c '%u:%g:%a:%Y' /srv/workspace/.env | cmp -s "$base/file-metadata"
+        inside test ! -e /srv/workspace/bootstrap/cache/config.php
+        inside systemctl is-active --quiet "$web"
+        invocation=$(inside systemctl show -p InvocationID --value "$web")
+        [[ -n $invocation && $invocation != "$(cat "$base/before-invocation")" ]]
+        inside test ! -e /srv/workspace/.env.orbit-keys
+        printf '{"exact_bytes_and_metadata":true,"application_cache_cleared":true,"active_web_unit_replaced":true,"guest_staging_absent":true}\n'
+        ;;
+    cleanup)
+        if exists "$path"; then
+            [[ $(inc "$project" config get "$guest" user.migration-fixture) == "$owner" ]]
+            inc "$project" delete "$guest" --force >/dev/null
+        fi
+        if exists "$acl_path"; then
+            [[ $(inc default network acl get "$guest" description --property) == "$owner" ]]
+            inc default network acl delete "$guest" >/dev/null
+        fi
+        ! exists "$path"
+        ! exists "$acl_path"
+        ! inc "$project" storage volume list orbit-instances -c n --format csv | grep -Fxq "$guest"
+        printf '{"leftovers":0}\n'
+        ;;
+    *) exit 2 ;;
+esac

@@ -4,10 +4,14 @@ declare(strict_types=1);
 
 namespace App\Actions\Operations;
 
+use App\Domain\Engine\Engine;
+use App\Domain\Engine\RustLocalOperation;
 use App\Domain\Instances\DevelopmentInstanceCreateProjection;
 use App\Domain\Instances\InstanceCompleteProjection;
 use App\Domain\Instances\Power\ExecutorFence;
 use App\Domain\Instances\Power\ExecutorWake;
+use App\Domain\Instances\RustInstanceAdmission;
+use App\Domain\Instances\RustPhpIndex;
 use App\Domain\Nodes\NodeRoleRelocateProjection;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationLateResult;
@@ -16,6 +20,7 @@ use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Operations\RetiredOperationSettlement;
+use App\Domain\Projects\ProjectRustSettlement;
 use App\Domain\Proof\ProofRunSettlement;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskEnd;
@@ -38,7 +43,7 @@ final readonly class CancelOperationAction
         DB::transaction(function () use ($operation): void {
             $operation->setRawAttributes(Operation::query()->whereKey($operation->id)->lockForUpdate()->firstOrFail()->getAttributes(), true);
             abort_if(in_array($operation->kind, OperationKinds::PrivateConnKinds, true), 404);
-            if ($operation->status->terminal()) {
+            if ($operation->status->terminal() || ProjectRustSettlement::hasCompletedProvider($operation)) {
                 return;
             }
             if (ExecutorFence::holds($operation)) {
@@ -50,7 +55,9 @@ final readonly class CancelOperationAction
                     details: ['operation_id' => $operation->result['destroy_operation_id'] ?? null]);
             }
             if (in_array($operation->status, [OperationStatus::Queued, OperationStatus::Running, OperationStatus::Waiting], true)
-                && ! isset($operation->state['swamp_run_id']) && ($operation->attempts === 0 || (ExecutorWake::owns($operation) && ! isset($operation->state[ExecutorWake::PublishedAt])))
+                && (RustInstanceAdmission::completeUnclaimed($operation) || RustPhpIndex::unclaimed($operation)
+                    || (! isset($operation->state['swamp_run_id']) && ($operation->attempts === 0
+                        || (ExecutorWake::owns($operation) && ! isset($operation->state[ExecutorWake::PublishedAt])))))
                 && ! ($operation->status === OperationStatus::Running && isset($operation->state['swamp_start']))) {
                 $provisioning = $operation->kind === 'instance.create'
                     ? ValidatedData::object($operation->input['direct_provisioning'] ?? []) : [];
@@ -75,10 +82,16 @@ final readonly class CancelOperationAction
                 }
             } elseif ($operation->cancel_requested_at === null) {
                 $this->store->change($operation, ['cancel_requested_at' => now()]);
+                if (RustLocalOperation::owns($operation)) {
+                    DB::afterCommit(static fn () => app(Engine::class)->cancel($operation));
+                }
             }
         });
 
         $operation->refresh();
+        if (RustLocalOperation::owns($operation)) {
+            return $operation;
+        }
         // A kind that left the registry has no run to stop and no reconciler read: the request ends it here.
         if (! $operation->status->terminal() && RetiredOperationSettlement::retired($operation)) {
             return app(RetiredOperationSettlement::class)->settle($operation);

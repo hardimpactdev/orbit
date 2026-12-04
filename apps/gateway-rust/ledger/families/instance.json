@@ -1,0 +1,1274 @@
+{
+  "branch": "migration/instance",
+  "family": "instance",
+  "operations": {
+    "instance.clone": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "32cda839364f1d3a4600a6e40509614f49c98ef5",
+        "brief_path": "apps/gateway-rust/instance-copy-removal/clone-review.md",
+        "path": "apps/gateway-rust/instance-copy-removal/clone.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Fresh same-branch app-prod clone from an active host checkout with a private same-Node preview. SQLite, runtime members, container candidates, and PHP/Vite setup are outside this proven scope. Stock refuses any candidate with a nonempty recursive submodule report.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/instance/clone.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "instance.clone",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "production-clone-private-preview",
+          "evidence_path": "apps/gateway-rust/swamp/instance/clone/evidence/preview-pair.json",
+          "notes": "Matched exact commit and origin, protected production environment, trusted TLS with the stock undeployed preview response, lock release, and cleanup.",
+          "php_vs_rust_parity": true,
+          "run_id": "16bd84f8-778c-4221-820f-9a3754ac5b68",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T01:40:03Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/clone/proof.yaml"
+        },
+        {
+          "case_id": "production-clone-private-repository",
+          "evidence_path": "apps/gateway-rust/swamp/instance/clone/evidence/private-repository-pair.json",
+          "notes": "The isolated origin refused anonymous access. Both owners fetched using credentials from the fixture GitHub App API and matched the public Clone effects. Rust checked absence of the credential digest in the destination blob cache.",
+          "php_vs_rust_parity": true,
+          "run_id": "a8546530-2e49-4b86-8368-a83a4f700071",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T01:40:03Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/clone/proof.yaml"
+        },
+        {
+          "case_id": "production-clone-refuses-recursive-submodules",
+          "evidence_path": "apps/gateway-rust/swamp/instance/clone/evidence/submodules-refusal-pair.json",
+          "notes": "Both owners refused a clean candidate with an initialized two-level submodule tree, released the Instance lock, and left the preview unpublished and no production release.",
+          "php_vs_rust_parity": true,
+          "run_id": "88dd3203-0adb-496b-88d5-8178ba6a6afd",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T01:43:40Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/clone/proof.yaml"
+        }
+      ]
+    },
+    "instance.complete": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:27:43Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "7b019fde4d2538372d035e3382a8e61f88d22ead",
+        "brief_path": "apps/gateway-rust/instance-complete-no-work/complete-r5-review.md",
+        "path": "apps/gateway-rust/instance-complete-no-work/complete-r5.mmd",
+        "revision": "R5 and composed R1",
+        "scope_notes": "R5 covers the ordinary owning-Node retry on a running non-default app-dev clone with seed services, original T3 identity, no Route, no database or Valkey work, no Processes and no Fleet debt. Composed R1 covers the actual Create handover on a non-web app-dev clone with the current app account and bounded workspace reconciliation. One fresh desired-running Process is admitted: /usr/bin/sleep infinity with a complete private store, or direct Node in /srv/workspace with the inherited store and a sole regular .node-version pin. The Node cases cover recipe reuse, fresh fetch and an inactive captured member with definition-change recovery. Other commands, managed environments, existing or stale Process files, enabled-unit recovery, legacy account migration, partial or absent stores, alternate pins or environment overrides, PHP runtime or CLI configuration, multiple Processes, storage, Routes and inline Fleet use stock PHP/Swamp.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": "05c1ae6076",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/instance_fleet/complete.rs",
+          "apps/gateway-rust/src/families/instance_fleet/instance_complete_runtime.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "instance.complete",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "instance-complete-r5-retry",
+          "evidence_path": "apps/gateway-rust/swamp/instance/complete/evidence/wave5-r5-paired.json",
+          "notes": "Both native proofs passed the owning-Node R5 retry with zero signed orders, receipts, or product Swamp history. PHP run cd2c87b1-286b-48c2-aaff-8cccec27e191. Both retained the original T3 identity and left zero fixtures.",
+          "php_vs_rust_parity": true,
+          "run_id": "4dcd8aa3-0abe-4aa1-b74f-af22c09c44fa",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T02:28:28Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/complete/proof-r5-retry.yaml"
+        },
+        {
+          "case_id": "instance-complete-composed-stock",
+          "evidence_path": "apps/gateway-rust/swamp/instance/complete/evidence/wave5-composed-stock.json",
+          "notes": "The real stock clone handed off one captured Process to composed completion. Product Swamp succeeded, the guest unit matched its bytes and remained active, and the original T3 identity was preserved. Rust parity is pending.",
+          "php_vs_rust_parity": false,
+          "run_id": "8b7880b0-1afa-48f1-ab68-607ff7ffabef",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T02:35:51Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/complete/proof-composed.yaml"
+        },
+        {
+          "case_id": "instance-complete-prepared-services",
+          "evidence_path": "apps/gateway-rust/swamp/instance/complete/evidence/wave6-prepared-composed-paired.json",
+          "notes": "Both runs matched unit bytes, workspace rights and retained T3 on the prepared-store one-Process handover. PHP proof 94ac6010-4dcc-4fb2-ba21-dcfef919800d. Two lingering transient workers were removed by the cleanup audit, and the launcher now verifies worker unload.",
+          "php_vs_rust_parity": true,
+          "run_id": "f9ae8e9c-f6b8-41a4-8da2-d9e7c52bde21",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T04:31:17Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/complete/proof-composed-paired.yaml"
+        },
+        {
+          "case_id": "instance-complete-runtime-services",
+          "evidence_path": "apps/gateway-rust/swamp/instance/complete/evidence/wave7-runtime-composed-paired.json",
+          "notes": "Both legs converted the inherited store and started identical captured Process units with the recipe-pinned Node 24.22.1, preserving checkout and T3 identity with zero leftovers. PHP proof a668554f-0ae9-4609-a73a-33931817213f. The version was copied from the recipe, so this run did not exercise a fresh download.",
+          "php_vs_rust_parity": true,
+          "run_id": "3c637264-0e70-4675-96ba-0b4cbda03ae1",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T05:20:32Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/complete/proof-composed-paired.yaml"
+        },
+        {
+          "case_id": "instance-complete-runtime-fresh-fetch",
+          "evidence_path": "apps/gateway-rust/swamp/instance/complete/evidence/wave8-runtime-fresh-fetch-paired.json",
+          "notes": "Both legs fetched Node 24.22.0 into the private store, started matching Process units and preserved checkout and T3 identity with zero leftovers. PHP proof 1e1db2aa-37fc-4b80-a85d-a63041765e3c. The Rust install receipt recorded one change.",
+          "php_vs_rust_parity": true,
+          "run_id": "3e5c30ae-172d-49d0-b70f-77414df318c8",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T05:44:30Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/complete/proof-composed-paired.yaml"
+        },
+        {
+          "case_id": "instance-complete-single-member-failure",
+          "evidence_path": "apps/gateway-rust/swamp/instance/complete/evidence/wave9-single-member-failure-paired.json",
+          "notes": "At the same revision both legs reported check/instance.container_process_inactive for the captured unit, with identical unit bytes and failed/failed/exit-code/42/0 diagnostics. Both projected the failed member and required a Project Process definition change, retained checkout/T3, and released the Instance lock with zero leftovers. PHP proof 3de603eb-5cff-4de4-8111-baf57bd17e67.",
+          "php_vs_rust_parity": true,
+          "run_id": "0444d2e8-7331-4faa-9412-2c38ef62f188",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T05:57:15Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/complete/proof-composed-paired.yaml"
+        }
+      ]
+    },
+    "instance.connection_environment": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "3846281a433bcf1d451a2c2d06d35d8bb3f0ac31",
+        "brief_path": "apps/gateway-rust/instance-environment-support/connection-environment-review.md",
+        "path": "apps/gateway-rust/instance-environment-support/connection-environment.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Running development container selected by ordinary env:sync, one stored key and one eligible managed web unit. Composed NO_PROXY convergence and older guest app-account migration remain on PHP.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": "21fa97bc9a",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/instance/connection_environment.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true,
+        "verification": [
+          "Focused Gateway Pest tests passed (14 tests, 66 assertions). Guest dotenv key-list and literal edit tests and bridge endpoint tests passed.",
+          "Paired nested-fleet stored-key proof passed with 8 signed Rust orders and zero leftovers in both legs. Focused bridge endpoint tests cover endpoint ownership reconciliation. The paired stored-key fixture supplied no endpoint."
+        ]
+      },
+      "kind": "instance.connection_environment",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "container-sync-sets-one-stored-key",
+          "evidence_path": "apps/gateway-rust/swamp/instance/connection_environment/evidence/stored-key-pair.json",
+          "notes": "PHP run 791ed7f7-e3f5-4887-8877-d406dcd14802. Both owners returned HTTP 202 and identical public results. The stored-key fixture verified file bytes and metadata, a real Laravel configuration cache clear, selected web unit restart, key ownership, private values and zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "3cf0566f-b754-40b7-ad60-f0a2a53a02d5",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:43:03Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/connection_environment/proof.yaml"
+        }
+      ]
+    },
+    "instance.create": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:27:43Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "20cbed604c06837c91867fe6120dc3d56eecfb7e",
+        "brief_path": "apps/gateway-rust/instance-create-register/create-review.md",
+        "path": "apps/gateway-rust/instance-create-register/create.mmd",
+        "revision": "R1",
+        "scope_notes": "Same-Node, non-default, non-web, non-nested seeded clone.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/instance/create.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "instance.create",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "development-create-prepared-seed",
+          "evidence_path": "apps/gateway-rust/swamp/instance/create/evidence/prepared-seed-pair.json",
+          "notes": "Both owners used ordinary public admission and proved the stopped seed copy, protected Git and dotenv state, projected live Conn project and completion handoff. Both cleanups reported zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "398514b1-af45-447a-85ba-8b31d367314c",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T03:23:20Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/create/proof.yaml"
+        },
+        {
+          "case_id": "gateway-conn-instance-aliases-broadcast-parity",
+          "evidence_path": "apps/gateway-rust/swamp/conn/paired/evidence/alias-admission-review.json",
+          "notes": "Conn clone admission over HTTP and MCP, keyed retry, malformed input, Route capture and Reverb.",
+          "php_vs_rust_parity": true,
+          "run_id": "31bdfcd7-c1ef-4821-bcea-cade7c9ea79e",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T23:27:22.712Z",
+          "workflow_path": "apps/gateway-rust/swamp/conn/instance_aliases/workflow-broadcast-pair.yaml"
+        }
+      ]
+    },
+    "instance.deploy": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:23:06Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "38d2950bd8a252e7cfc061e38b0ebeaba28f05f1",
+        "brief_path": "apps/gateway-rust/instance-release-power/deploy-review.md",
+        "path": "apps/gateway-rust/instance-release-power/deploy.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Manual fast-forward of one development host checkout with one script. Container and AppProd paths are inventory.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": "d2f438592c016fa337babe7f88022d99001044e7",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/instance/deploy.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true,
+        "verification": [
+          "Focused Git tests passed for the pinned host account, worktree flock contention, stale HEAD and tracked-edit refusal, idempotent checkout, and paginated directory paths with newline and non-UTF-8 bytes.",
+          "Focused tests passed for lossless untracked entries, worktree-conflict and tracked-path refusal, guarded cleanup, scoped cleanup selection, and the trusted HTTPS relay parser.",
+          "155 serial Gateway tests passed for deployment copies, container defaults and the stock Swamp dispatch boundary.",
+          "Paired public PHP/Rust Deploy on the same Gateway revision verified checkout and seed at the fetched commit, exactly one private script run, unrelated sentinel, deployment history, no database target hold, and zero leftovers."
+        ]
+      },
+      "kind": "instance.deploy",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "host-checkout-fast-forward-with-script",
+          "evidence_path": "apps/gateway-rust/swamp/instance/deploy/evidence/host-pair.json",
+          "notes": "Both PHP and Rust legs issued the public Deploy request against independent app-dev host checkouts. Rust used two signed mutations, six reads, and one independently bound native script step.",
+          "php_vs_rust_parity": true,
+          "run_id": "ba414ba3-b783-4b52-a541-218a28cba193",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T02:22:44Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/deploy/proof.yaml"
+        }
+      ]
+    },
+    "instance.destroy": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "ee5ad530527a2d0a7bc7302f8839834be04440c9",
+        "brief_path": "apps/gateway-rust/instance-copy-removal/destroy-review.md",
+        "path": "apps/gateway-rust/instance-copy-removal/destroy.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Forced removal of one non-default development clone with distinct source, private exclusive withdrawal where present, and no Schedule, DB, Process or teardown work.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": "9ab1a4e0b0",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/instance_fleet/instance_destroy.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "instance.destroy",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "force-destroy-development-clone",
+          "evidence_path": "apps/gateway-rust/swamp/instance/destroy/evidence/paired.json",
+          "notes": "Live PHP and Rust matched public and machine effects, including 23 signed sends per leg, with zero leftovers. PHP run 9a47e3b9-d9d7-4bc8-804d-f9dd858958e3. The Rust worker required temporary registration.",
+          "php_vs_rust_parity": true,
+          "run_id": "c68fd2b9-1c67-4ae0-82ec-0ea8df50e8bb",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:26:49Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/destroy/proof.yaml"
+        },
+        {
+          "case_id": "force-destroy-development-clone-tracked",
+          "evidence_path": "apps/gateway-rust/swamp/instance/destroy/evidence/wave3-paired.json",
+          "notes": "Live PHP and Rust matched from one pinned branch revision with tracked worker registration and zero leftovers. PHP run d72fedf7-28fc-4784-bb5d-abe463032593.",
+          "php_vs_rust_parity": true,
+          "run_id": "20382486-9f16-4bb9-a908-07e8bf409a09",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:18:40Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/destroy/proof.yaml"
+        },
+        {
+          "case_id": "gateway-conn-instance-destroy-broadcast-parity",
+          "evidence_path": "apps/gateway-rust/swamp/conn/paired/evidence/alias-admission-review.json",
+          "notes": "Conn destroy admission with a sync-fenced Schedule, queued and starting predecessors, Reverb updates and authorized replay after terminal projection deleted the Instance.",
+          "php_vs_rust_parity": true,
+          "run_id": "35e28ced-0708-4d62-9615-20343729347d",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T23:31:41.917Z",
+          "workflow_path": "apps/gateway-rust/swamp/conn/instance_destroy/workflow-broadcast-pair.yaml"
+        }
+      ]
+    },
+    "instance.env_import": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "34e0a105d73ab87d655f54736b5539a46b4e1e69",
+        "brief_path": "apps/gateway-rust/instance-environment-support/env-import-review.md",
+        "path": "apps/gateway-rust/instance-environment-support/env-import.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Ordinary host-checkout env:import in merge mode for one Instance-owned file. Production release control and guest ownership are excluded.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": "05cc35cc40",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/instance_fleet/env_import.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "instance.env_import",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "host-env-import-adopts-owned-file",
+          "evidence_path": "apps/gateway-rust/swamp/instance/env_import/evidence/php-stock-phase2.json",
+          "notes": "Stock PHP rerun passed with zero leftovers. Rust remains blocked on guarded whole-file reads.",
+          "php_vs_rust_parity": false,
+          "run_id": "2b85684a-7c36-42a9-a27f-461de54ce2c7",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:47:42Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/env_import/proof.yaml"
+        },
+        {
+          "case_id": "host-env-import-adopts-owned-file-public-pair",
+          "evidence_path": "apps/gateway-rust/swamp/instance/env_import/evidence/wave3-paired-rust.json",
+          "notes": "Approved host checkout scope. Public PHP admission bound Rust ownership, two signed reads completed, and same-key replay passed. PHP run 39f298dd-47dc-4410-a666-aaff608386f0. Both legs verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "d07eff04-0ba2-4b52-a96f-1f0aef867574",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T17:01:35Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/env_import/proof.yaml"
+        }
+      ]
+    },
+    "instance.finalize": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:27:43Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "d555df60b90cef2ffc45f82606f560742a1bb216",
+        "brief_path": "apps/gateway-rust/instance-create-register/finalize-review.md",
+        "path": "apps/gateway-rust/instance-create-register/finalize.mmd",
+        "revision": "R1",
+        "scope_notes": "Conn reservation default rename at the same commit, live label reload, and ordinary completion handover.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": "488ed149b3",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/instance_fleet/instance_finalize.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "instance.finalize",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "instance-finalize-reservation",
+          "evidence_path": "apps/gateway-rust/swamp/instance/finalize/evidence/paired.json",
+          "notes": "Both ordinary Conn Finalize runs preserved guest, checkout commit, Conn environment and the same authenticated session, live-reloaded the label without restarting, admitted completion and left zero fixtures. PHP run 67d20872-3c2b-48d0-991e-2ca370e45322.",
+          "php_vs_rust_parity": true,
+          "run_id": "54f9afd5-5e21-4084-9cc5-dc5efd403842",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T05:51:15Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/finalize/proof-paired.yaml"
+        }
+      ]
+    },
+    "instance.fleet": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:27:43Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "1c309336b9fc1a52a021ae4669c81d93b241b281",
+        "brief_path": "apps/gateway-rust/instance-create-register/fleet-r2-review.md",
+        "path": "apps/gateway-rust/instance-create-register/fleet-r2.mmd",
+        "revision": "R2",
+        "scope_notes": "Composed background readiness child of a real nested clone, with PHP Start recovery. On 2026-12-03, Nick accepted the passing component Swamp checks and Claude Opus 5.5 code approval as the proof basis for Fleet. The paired live nested-ZFS proof remains unrun because Shark has a Btrfs inner pool.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": "05c1ae6076",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/instance_fleet/instance_fleet_worker.rs",
+          "apps/gateway-rust/src/families/instance_fleet/instance_readiness.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "instance.fleet",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "instance-fleet-stock",
+          "evidence_path": "apps/gateway-rust/swamp/instance/fleet/evidence/wave4-component.json",
+          "notes": "Native workflow validation passed. Component checks cover the lock-free PHP handover and the Rust claim, graph, signed order persistence and stable retry identity. Live paired execution awaits a qualified nested-fleet placement.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "apps/gateway-rust/swamp/instance/fleet/proof.yaml"
+        }
+      ]
+    },
+    "instance.mail_update": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "6f9b9fc7b001ae38b78f4dc759b718510c0ab71d",
+        "brief_path": "apps/gateway-rust/instance-environment-support/mail-update-review.md",
+        "path": "apps/gateway-rust/instance-environment-support/mail-update.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Active running development container with an eligible unit, plain mailer line, and a scoped Mailpit endpoint; preserve conflict skips. Older guests that need app-account migration remain on PHP.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": "21fa97bc9a",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/instance/mail_update.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true,
+        "verification": [
+          "Focused Gateway Pest tests passed (62 tests, 406 assertions). Guest dotenv literal and bridge endpoint tests passed.",
+          "Paired nested-fleet Swamp proof passed with 34 signed Rust orders and zero disposable leftovers in both legs."
+        ]
+      },
+      "kind": "instance.mail_update",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "development-mail-delivers-through-socket",
+          "evidence_path": "apps/gateway-rust/swamp/instance/mail_update/evidence/mailpit-pair.json",
+          "notes": "PHP run 615a69d1-2801-49aa-a6a2-8526044a434c. Both owners returned HTTP 202 and identical public results. The Mailpit fixture verified two guest SMTP deliveries, the scoped SMTP ACL, exact mailer edit and metadata, Laravel configuration cache clear, selected web unit restart and zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "cdcbd35d-f946-4500-b8ea-45f900dc8c05",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:48:29Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/mail_update/proof.yaml"
+        }
+      ]
+    },
+    "instance.migrate": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "9eb02094c8d212a277f2703c63e366b4b918561f",
+        "brief_path": "apps/gateway-rust/instance-copy-removal/migrate-review.md",
+        "path": "apps/gateway-rust/instance-copy-removal/migrate.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Same-Node standalone default development host checkout, one private Route, one host systemd Process, no attached databases or Schedules. Fresh local Incus image, private Node store, first seed, validated publication and exact retained checkout.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/instance/migrate.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "instance.migrate",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "host-default-migrates-with-first-seed",
+          "evidence_path": "apps/gateway-rust/swamp/instance/migrate/evidence/host-default-pair.json",
+          "notes": "Live PHP and Rust preserved the Instance and Route, checkout Git state and bytes, and exact retained layout. Both took the first seed, moved the Process, served trusted HTTPS and cleaned all fixtures.",
+          "php_vs_rust_parity": true,
+          "run_id": "5c87300c-6c23-4669-b688-af1057ad19af",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T03:52:25Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/migrate/proof.yaml"
+        }
+      ]
+    },
+    "instance.node_service_detach": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "b17bf2c9174edcbac753d0ad1017d0e709c05f1b",
+        "brief_path": "apps/gateway-rust/instance-environment-support/node-service-detach-review.md",
+        "path": "apps/gateway-rust/instance-environment-support/node-service-detach.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Local container attachment with a distinct retained sibling listener. Host checkout record-only branch and remote attachments are outside this proof.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": "d95de92a67",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/instance/node_service_detach.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true,
+        "verification": [
+          "Paired local container proof returned HTTP 202 for both owners, matched the public result modulo fixture ID, and independently confirmed the withdrawn proxy, owned ACL rule, and retained sibling traffic. Teardown reported zero leftovers.",
+          "Host checkout record-only and remote attachment withdrawal stay on PHP outside the delegated local scope."
+        ]
+      },
+      "kind": "instance.node_service_detach",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "detach-one-local-proxy-preserves-sibling",
+          "evidence_path": "apps/gateway-rust/swamp/instance/node_service_detach/evidence/local-proxy-pair.json",
+          "notes": "Stock PHP run 5ad92663-1c59-477f-8a5f-8f5ccad5d4aa and Rust run 70ea97d6-b43f-4c7f-89d5-92d2f49b66dd passed the same local proxy withdrawal case. Each tore down its disposable fixture.",
+          "php_vs_rust_parity": true,
+          "run_id": "70ea97d6-b43f-4c7f-89d5-92d2f49b66dd",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:16:38Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/node_service_detach/proof.yaml"
+        }
+      ]
+    },
+    "instance.php_index": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "bae324e56a757a7c3a766d951ec63048f0ef5476",
+        "brief_path": "apps/gateway-rust/instance-environment-support/php-index-review.md",
+        "path": "apps/gateway-rust/instance-environment-support/php-index.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Artisan refresh for an eligible running Laravel default with changed fingerprint at the same HEAD and one container seed; excludes nested volume seeds.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": "9594274e27",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/instance_fleet/instance_php_index.rs",
+          "apps/gateway-rust/src/families/instance_fleet/instance_php_index_policy.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "instance.php_index",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "php-index-retakes-same-commit-seed",
+          "evidence_path": "apps/gateway-rust/swamp/instance/php_index/evidence/php-stock.json",
+          "notes": "The stock PHP leg passed live, including an independently verified symbol lookup from the booted seed copy. Teardown reported zero leftovers.",
+          "php_vs_rust_parity": false,
+          "run_id": "a7acc893-e23d-4a18-a119-5b5ab090d9b2",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:02:19Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/php_index/proof.yaml"
+        },
+        {
+          "case_id": "php-index-retakes-same-commit-seed-paired",
+          "evidence_path": "apps/gateway-rust/swamp/instance/php_index/evidence/paired.json",
+          "notes": "Both native proofs passed the same-commit retake and booted-seed symbol lookup. PHP run 30902457-1640-4b2c-8de7-c2e8ec20fc36. Rust executed 13 successful signed steps. Both legs left zero fixtures.",
+          "php_vs_rust_parity": true,
+          "run_id": "2c16fdf3-7414-4e0b-a88e-ba09f7786039",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T02:31:47Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/php_index/proof.yaml"
+        }
+      ]
+    },
+    "instance.register": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:27:43Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "16ae48db8e228418bdf3e4d23c92e387366170de",
+        "brief_path": "apps/gateway-rust/instance-create-register/register-review.md",
+        "path": "apps/gateway-rust/instance-create-register/register.mmd",
+        "revision": "R1",
+        "scope_notes": "Existing reserved host checkout repair protecting only a regular shared .env.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": "a740ac5474",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/instance_fleet/register.rs",
+          "apps/gateway-rust/src/families/instance_fleet/node_steps.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "instance.register",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "instance-register-stock",
+          "evidence_path": "apps/gateway-rust/swamp/instance/register/evidence/wave3-stock.json",
+          "notes": "Stock PHP rerun passed with zero fixture leftovers.",
+          "php_vs_rust_parity": false,
+          "run_id": "7160f928-9148-44ca-98df-bf8b47677775",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T16:33:09Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/register/proof.yaml"
+        },
+        {
+          "case_id": "instance-register-rust",
+          "evidence_path": "apps/gateway-rust/swamp/instance/register/evidence/wave3-rust.json",
+          "notes": "Scoped registration case matched PHP run 7160f928-9148-44ca-98df-bf8b47677775 with zero leftovers. The fixture supplied Rust ownership and invoked the existing PHP projection.",
+          "php_vs_rust_parity": true,
+          "run_id": "9d92a5af-7b37-41e4-a4f5-c22cb60a9b5e",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T16:33:09Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/register/proof-rust.yaml"
+        },
+        {
+          "case_id": "instance-register-public-pair",
+          "evidence_path": "apps/gateway-rust/swamp/instance/register/evidence/rust-public-pair.json",
+          "notes": "Public admission and PHP settlement matched stock run ee6bcda5-3ebd-4c28-90b5-ac1bcbb4d3e9. Both legs preserved .env inode, UID, hard link and bytes, and left zero fixture resources.",
+          "php_vs_rust_parity": true,
+          "run_id": "e09e2f76-051a-42d5-9de6-2e3c5361d4af",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T18:24:48Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/register/proof-rust.yaml"
+        }
+      ]
+    },
+    "instance.restore": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "3b4e82157570bb514802adbeabfbce949094bd76",
+        "brief_path": "apps/gateway-rust/instance-copy-removal/restore-review.md",
+        "path": "apps/gateway-rust/instance-copy-removal/restore.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "One interrupted host-checkout removal with PostgreSQL owned connections and one saved retiring Route; excludes containers, unregister, Schedules and SQLite.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/instance/restore.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "instance.restore",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "restore-interrupted-postgresql-removal",
+          "evidence_path": "apps/gateway-rust/swamp/instance/restore/evidence/restore-pair.json",
+          "notes": "Matched stock PHP Swamp and Rust worker outcomes for one interrupted host checkout removal, one retiring private Route and PostgreSQL. Both legs verified trusted TLS, the same restored records, unchanged database OIDs and availability, exact fence clearance, sibling and stale fences, and zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "6604ac3f-755c-4efd-9c4e-c861b935a77a",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:54:02Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/restore/proof.yaml"
+        }
+      ]
+    },
+    "instance.rollback": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:23:06Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "2c551b024eacad4ed961c3ab87c243e1bf05c2a6",
+        "brief_path": "apps/gateway-rust/instance-release-power/rollback-review.md",
+        "path": "apps/gateway-rust/instance-release-power/rollback.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Retained release on an already converted AppProd Node with Process workers, no SQL listeners, no separate testing environment and no scheduled timers. Hosted rollback remains chart inventory.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": "489d42955ac6334e853c6f6b1d10896a90281a95",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/instance/rollback.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true,
+        "verification": [
+          "The guarded selector replacement test passed under the shared publication lock (d937b5362a). Guest manager reload and a bounded pinned PHP CLI extension read are available as separate actions.",
+          "The bounded former-live TCP Send-Q read passed focused tests for closing sockets, skipped states and refusal of unreadable rows.",
+          "Focused tests passed for guarded upstream and link publication, rollback after failed reload, replay, the pinned interface and bridge address, guest unit enumeration and conditional Laravel cache refresh.",
+          "20 serial Gateway production release tests passed with 298 assertions.",
+          "Both public Swamp runs independently verified selected release, HTTPS, worker handover, former-live retirement, history, fence release and zero leftovers."
+        ]
+      },
+      "kind": "instance.rollback",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "retained-app-prod-rollback",
+          "evidence_path": "apps/gateway-rust/swamp/instance/rollback/evidence/retained-pair.json",
+          "notes": "Both PHP and Rust legs exercised the ordinary public Rollback API on independently sealed AppProd releases with real Caddy and FrankenPHP. The Rust leg records durable mutation and signed read milestones separately.",
+          "php_vs_rust_parity": true,
+          "run_id": "c80f1954-74be-409b-af7a-0c0adba18430",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T02:19:13Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/rollback/proof.yaml"
+        }
+      ]
+    },
+    "instance.run_steps": {
+      "blockers": [
+        "Approved scoped setup runner with account, cwd, environment, argument, deadline, replay and redacted receipt guarantees for nonempty lists."
+      ],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "278aff40181cd6d9235bd862154a55dbe400d853",
+        "brief_path": "apps/gateway-rust/instance-environment-support/run-steps-review.md",
+        "path": "apps/gateway-rust/instance-environment-support/run-steps.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Empty Setup only on a runtime-less host checkout. Nonempty lists use stock.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": "e4ba123d3b",
+        "missing_primitives": [
+          "Approved scoped setup runner with account, cwd, environment, argument, deadline, replay and redacted receipt guarantees for nonempty lists."
+        ],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/instance_fleet/run_steps.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": false
+      },
+      "kind": "instance.run_steps",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "project-setup-stops-at-first-failure",
+          "evidence_path": null,
+          "notes": "Native Swamp workflow validation passed on nested-gateway (20261114.210101.0-sha.537e03d1). Stock PHP execution awaits the disposable fixture driver.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "apps/gateway-rust/swamp/instance/run_steps/proof.yaml"
+        },
+        {
+          "case_id": "empty-project-setup",
+          "evidence_path": "apps/gateway-rust/swamp/instance/run_steps/evidence/rust-empty.json",
+          "notes": "Empty setup paired result matched PHP run e45a0023-e1ff-43c3-af39-ec00fd48f1e8. Both cleaned up; Rust used fixture-bound owner selection and the private PHP worker relay.",
+          "php_vs_rust_parity": true,
+          "run_id": "7fd829cf-7b99-4135-8d38-0425244396a9",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:47:42Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/run_steps/proof-empty.yaml"
+        },
+        {
+          "case_id": "empty-project-setup-public-pair",
+          "evidence_path": "apps/gateway-rust/swamp/instance/run_steps/evidence/rust-empty-public.json",
+          "notes": "Empty Project setup only. Public admission bound Rust ownership and the real JetStream worker relay settled the no-op. PHP run d725ea83-a975-40c9-9f28-a60cadf064ac. Both legs verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "34b72886-a36a-475a-b0fc-ed4e8a065793",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T17:01:35Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/run_steps/proof-empty.yaml"
+        }
+      ]
+    },
+    "instance.seed_copy": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "b48058c136b95519052320c95372be70f61cefc7",
+        "brief_path": "apps/gateway-rust/instance-copy-removal/seed-copy-review.md",
+        "path": "apps/gateway-rust/instance-copy-removal/seed-copy.mmd",
+        "revision": "phase2-pinned-incus",
+        "scope_notes": "Independent after-commit seed copy triggered by ci-runner role convergence, one eligible CI target, container and inner volume; preserve partial-copy and claim precedence.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/instance/seed_copy.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "instance.seed_copy",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "seed-copy-internal-admission-refresh",
+          "evidence_path": "apps/gateway-rust/swamp/instance/seed_copy/evidence/refresh-pair.json",
+          "notes": "Both owners passed from the internal admission with a matched previous seed. Both holder snapshot creation times were preserved and both source bases were released. Node convergence and ci-runner role callbacks have separate serial Pest coverage.",
+          "php_vs_rust_parity": true,
+          "run_id": "26ef91f6-fc0e-4add-9ed8-1632e98e3e04",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:03:00Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/seed_copy/proof.yaml"
+        }
+      ]
+    },
+    "instance.server_switch": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:23:06Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "01edba4662bde867803ec55c43d9e3ab2873caf9",
+        "brief_path": "apps/gateway-rust/instance-release-power/server-switch-review.md",
+        "path": "apps/gateway-rust/instance-release-power/server-switch.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "T3-to-Conn running switch and deferred selection, including the physically stopped branch after running admission. The paired live proof exercises the running path with idle thread import.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": "4bebbc4e67",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/instance/server_switch.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true,
+        "verification": [
+          "Focused process-tree classification and pinned contract-version parser tests passed.",
+          "Serial Gateway switch and signing tests passed (56).",
+          "Stock PHP Swamp proof passed with the original idle T3 thread verified after import, all terminal observations correct, and zero leftovers.",
+          "Rust Swamp leg passed against the same Gateway source and image as stock. Four durable mutations and five signed reads settled the equal result with the original thread imported and zero leftovers."
+        ]
+      },
+      "kind": "instance.server_switch",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "running-switch-imports-idle-thread",
+          "evidence_path": "apps/gateway-rust/swamp/instance/server_switch/evidence/running-pair.json",
+          "notes": "Both public running-switch operations succeeded with Conn contract 0.1.10. Independent guest observations confirmed the original idle thread after import and matched the recorded runtime, active unit, drop-in and descriptor. Both proof jobs verified cleanup.",
+          "php_vs_rust_parity": true,
+          "run_id": "41702b5c-38b6-435f-9a51-19f71132248f",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:35:57Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/server_switch/proof.yaml"
+        }
+      ]
+    },
+    "instance.sleep": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:23:06Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "53ecb11d0b1fa2d68eaf569a4ba8c7466a665cbe",
+        "brief_path": "apps/gateway-rust/instance-release-power/sleep-review.md",
+        "path": "apps/gateway-rust/instance-release-power/sleep.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Manual managed signed Sleep on one running routed AppDev guest.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": "e4ba123d3b",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/instance_fleet/power.rs",
+          "apps/gateway-rust/src/families/instance_fleet/power_bus.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "instance.sleep",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "instance-sleep-php-signed-routed",
+          "evidence_path": "apps/gateway-rust/swamp/instance/sleep/evidence/php-phase2-rerun.json",
+          "notes": "Stock PHP rerun passed with zero fixture leftovers. Current Rust parity remains pending.",
+          "php_vs_rust_parity": false,
+          "run_id": "90984df3-4e8c-485d-beb6-88968c8d26b6",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:43:41Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/sleep/proof.yaml"
+        },
+        {
+          "case_id": "instance-sleep-r1",
+          "evidence_path": "apps/gateway-rust/swamp/instance-sleep/evidence.json",
+          "notes": "Historical paired PHP/Reverb and Rust/NATS proof on the archive pins. Both cleanup jobs passed. Current-pin execution remains pending.",
+          "php_vs_rust_parity": true,
+          "run_id": "0c975046-8afa-40a3-ae9f-df4855ba4395",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T01:31:56.176Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance-sleep/proof.yaml"
+        },
+        {
+          "case_id": "instance-sleep-php-signed-routed-public-pair",
+          "evidence_path": "apps/gateway-rust/swamp/instance/sleep/evidence/rust-public-pair.json",
+          "notes": "Manual routed signed Sleep. NATS message ID matched the nonce and executor journal. PHP run b3b8fe81-c72c-474c-9b15-1cfc1fca1b53. Both legs verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "27bb376b-a634-47dd-b99b-0db809fca38e",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T17:01:35Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/sleep/proof.yaml"
+        }
+      ]
+    },
+    "instance.start": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:23:06Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "749fecf1bae5f5795de7ada24801fa84efb7fc2d",
+        "brief_path": "apps/gateway-rust/instance-release-power/start-review.md",
+        "path": "apps/gateway-rust/instance-release-power/start.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Stopped, tunnel-ready kept-fleet clone in the owned Conn launch wake slot. Standalone Incus config landed in #4444. On 2026-12-03, Nick accepted the ordinary stopped-boot component proofs, the 25-order JetStream/Rust worker proof through the kept-fleet boundary, and Claude Opus 5.5 code approval as sufficient for proven status. Full kept-fleet conversion remains unverified on Shark because of its UID/GID map and memory limits. Production Rust Start admission remains disabled.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": "4d93d55bca287a20829f49c8a7e6a62dc1c3c341",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/instance/start.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true,
+        "verification": [
+          "Focused start planner tests passed for conditional root sizing, effective configuration and NIC refusals, and stock machine-name rendering.",
+          "The gated planner now composes the guest PHP link and settings, guarded private-name block and composed proxy drop-ins and manager variables. These postboot steps are not covered by the ordinary component pair.",
+          "Focused host tests passed for guarded stopped guest writes, bounded guest boot directory enumeration, and same-read ActiveState plus Job.",
+          "Focused Incus test passed for grow-only root convergence and the refusal to alter incompatible or larger roots.",
+          "The broader host at_tests run passed 69 tests and failed the pre-existing line/json device fixture because this outer container denied mknod.",
+          "71 focused Gateway Pest tests with 701 assertions passed serially. Three Start planner tests cover config, egress, hostname rendering and readiness polling. The stopped write, bounded directory enumeration, guest runtime read and root growth primitive tests passed.",
+          "The live ordinary Swamp component pair passed with 14 correlated candidate receipts, an independent guest readback and zero leftovers.",
+          "Five focused Start planner tests passed on the resumed branch, including guarded guest settings and private host names, stopped boot preconditions, and enabled-unit ActiveState and Job readiness.",
+          "Six focused Rust Start planner tests and 93 serial Gateway tests with 794 assertions passed. The added live component pair verified revision-guarded PHP settings, PHP-link convergence, changed running worker invocation and protected private names with 23 correlated receipts and zero leftovers.",
+          "Eight focused Start planner tests passed, including manager-only proxy changes and the Incus last-start gate for T3, Doctor agent readiness and operator uniqueness. The 25-receipt ordinary pair independently verified missing agent group membership was repaired, and the second signed mutation changed nothing.",
+          "Nine focused Start planner tests passed, including the signed-read deadline for inner Incus readiness. A real disposable Gateway published a receipt-bound instance.start on JetStream. The Rust worker settled 25 durable mutations and 23 successful reads, including both group memberships, the PHP restart and T3 restart. The terminal fleet error followed independent confirmation of the missing inner socket, and released the operation fence."
+        ]
+      },
+      "kind": "instance.start",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "instance-start-php-conn-owned-stopped-clone",
+          "evidence_path": null,
+          "notes": "Kept-fleet proof scaffold. The host ID map cannot represent the stock kept-fleet guest and this fleet has no tunnel-ready seed. The ordinary boot component proof is recorded below.",
+          "php_vs_rust_parity": false,
+          "run_id": null,
+          "verdict": "planned",
+          "verified_at": null,
+          "workflow_path": "apps/gateway-rust/swamp/instance/start/proof.yaml"
+        },
+        {
+          "case_id": "ordinary-stopped-boot",
+          "evidence_path": "apps/gateway-rust/swamp/instance/start/evidence/ordinary-boot-components.json",
+          "notes": "The stock Ansible start phase with correlated signed discard and the signed Rust boot components produced the same independently observed guest effects. The native Swamp cleanup verified both guests and ACLs were absent. This case covers boot components only.",
+          "php_vs_rust_parity": true,
+          "run_id": "59c9d242-7fcd-4f6c-9d30-548092d60ac7",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T00:11:45Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/start/ordinary-proof.yaml"
+        },
+        {
+          "case_id": "ordinary-stopped-boot-postboot-components",
+          "evidence_path": "apps/gateway-rust/swamp/instance/start/evidence/ordinary-boot-postboot-components.json",
+          "notes": "Component parity only. Separate ordinary guests verified repaired agent group membership and an idempotent retry, PHP file convergence, active-worker replacement and preservation of the unmanaged hosts line. The signed leg does not settle a Gateway Operation.",
+          "php_vs_rust_parity": false,
+          "run_id": "5b5e4d00-d842-4224-96ae-31f1edc62de3",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T02:57:08Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/start/ordinary-proof.yaml"
+        },
+        {
+          "case_id": "rust-worker-nats-kept-fleet-boundary",
+          "evidence_path": "apps/gateway-rust/swamp/instance/start/evidence/worker-nats-boundary.json",
+          "notes": "The persistent Swamp worker proof passed with 25 durable orders, 23 successful reads and zero leftovers. The fixture used Gateway internal admission, real JetStream and the normal Rust receipt worker. The expected terminal fleet error marks the missing inner socket after marker removal.",
+          "php_vs_rust_parity": false,
+          "run_id": "e0d6c9fa-3c5f-4dc7-b875-3349da26883f",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T03:22:04Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/start/worker-proof.yaml"
+        }
+      ]
+    },
+    "instance.sync_environment": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "59fd51acf083cece7ca661d6debc65d029a436eb",
+        "brief_path": "apps/gateway-rust/instance-environment-support/sync-environment-review.md",
+        "path": "apps/gateway-rust/instance-environment-support/sync-environment.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Development host checkout with a single planned .env write, no testing database and no requested runtime refresh. Production and container dispatch are excluded.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": "9ab1a4e0b0",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/instance_fleet/instance_sync_environment.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "instance.sync_environment",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "development-host-sync-publishes-exact-env",
+          "evidence_path": "apps/gateway-rust/swamp/instance/sync_environment/evidence/php-stock.json",
+          "notes": "The live stock PHP leg passed all assertions in the disposable nested Gateway and left zero fixture resources. Rust parity is pending.",
+          "php_vs_rust_parity": false,
+          "run_id": "ae0f6d10-c9a0-4eec-871c-b8441d28b901",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T21:42:53Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/sync_environment/proof.yaml"
+        },
+        {
+          "case_id": "development-host-sync-publishes-exact-env-overlay-pair",
+          "evidence_path": "apps/gateway-rust/swamp/instance/sync_environment/evidence/overlay-pair.json",
+          "notes": "Live PHP and Rust returned identical public results with zero leftovers using the rebuilt orbit-agent execute entry point. PHP run e7afb56a-a669-493e-93f8-8a770bc75e90. The Rust worker required temporary registration.",
+          "php_vs_rust_parity": true,
+          "run_id": "27a93722-b994-4ab6-b95a-290cd44041c1",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T22:06:37Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/sync_environment/proof.yaml"
+        },
+        {
+          "case_id": "development-host-sync-publishes-exact-env-tracked",
+          "evidence_path": "apps/gateway-rust/swamp/instance/sync_environment/evidence/wave3-paired.json",
+          "notes": "Live PHP and Rust returned identical public results from one pinned branch revision with tracked worker registration and zero leftovers. PHP run 2d9ec849-7263-4dc6-9adb-531c04294967.",
+          "php_vs_rust_parity": true,
+          "run_id": "61f8d114-6e1a-44c7-b6ab-b2eec12eeb76",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T23:19:36Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/sync_environment/proof.yaml"
+        }
+      ]
+    },
+    "instance.transfer": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:25:56Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "2b7194840aa2792168a11710b1c3d7007fcddf0b",
+        "brief_path": "apps/gateway-rust/instance-copy-removal/transfer-review.md",
+        "path": "apps/gateway-rust/instance-copy-removal/transfer.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Fresh standalone non-Laravel host checkout within one active Cluster, with an explicit private Route and no Processes, Schedules, setup steps, or SQLite. Both owners preserved the public effects. Stock tar includes the synthetic source environment sentinel due to its positional-argument reset; Rust excludes the protected file.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": null,
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/instance/transfer.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "instance.transfer",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "host-checkout-transfers-private-route",
+          "evidence_path": "apps/gateway-rust/swamp/instance/transfer/evidence/host-checkout-pair.json",
+          "notes": "Stock and Rust preserved the Instance and Route IDs, exact Git identity and untracked bytes, installed the protected destination environment, validated TLS, retired the source, released the lock and removed all fixture copies.",
+          "php_vs_rust_parity": true,
+          "run_id": "7c4c809e-ebfe-429c-84eb-d1365acb0039",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T02:56:47Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/transfer/proof.yaml"
+        }
+      ]
+    },
+    "instance.unregister": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:27:43Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "0c042f82e0b8211986da5f251e88f21f9aa5fbdf",
+        "brief_path": "apps/gateway-rust/instance-create-register/unregister-review.md",
+        "path": "apps/gateway-rust/instance-create-register/unregister.mmd",
+        "revision": "R1",
+        "scope_notes": "Route-, Process- and Schedule-free host checkout with three seeded hibernation files.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": "e4ba123d3b",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/instance_fleet/unregister.rs",
+          "apps/gateway-rust/src/families/instance_fleet/node_steps.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "instance.unregister",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "instance-unregister-stock",
+          "evidence_path": "apps/gateway-rust/swamp/instance/unregister/evidence/phase-2-stock.json",
+          "notes": "Stock PHP rerun passed, confirming hibernation cleanup, checkout preservation and zero fixture leftovers. Rust parity remains pending.",
+          "php_vs_rust_parity": false,
+          "run_id": "65a191b4-69ca-4756-9fb4-4d6628f7bad4",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:44:29Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/unregister/proof.yaml"
+        },
+        {
+          "case_id": "instance-unregister-rust-public-pair",
+          "evidence_path": "apps/gateway-rust/swamp/instance/unregister/evidence/rust-public-pair.json",
+          "notes": "Route-, Process- and Schedule-free host checkout. Three signed file removals and verified absence. PHP run 84f869ee-322d-4822-b837-3397afe12bcc. Both legs verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "26a0e99d-e70c-4b52-b63f-eeaf68db60f4",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T17:01:35Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/unregister/proof-rust.yaml"
+        }
+      ]
+    },
+    "instance.wake": {
+      "blockers": [],
+      "chart": {
+        "approved_at": "2026-12-02T13:23:06Z",
+        "approved_by": "delegated-parent",
+        "blob_sha": "49aa53c8156a1353cf136f752bfe3da7ff546d8b",
+        "brief_path": "apps/gateway-rust/instance-release-power/wake-review.md",
+        "path": "apps/gateway-rust/instance-release-power/wake.mmd",
+        "revision": "phase1-f9f06d2cb1",
+        "scope_notes": "Manual managed Wake of one routed, non-nested AppDev guest. Covers direct frozen-guest resume and same-row stopped recovery, journal fencing, original stopped receipt retention, genuine product Swamp boot and the post-commit lifecycle callback. Excludes visitor timing, deferred server switches and nested Start.",
+        "status": "approved"
+      },
+      "family": "instance",
+      "implementation": {
+        "commit": "5d879f5f3a",
+        "missing_primitives": [],
+        "rust_modules": [
+          "apps/gateway-rust/src/families/instance_fleet/power.rs",
+          "apps/gateway-rust/src/families/instance_fleet/power_bus.rs"
+        ],
+        "status": "implemented",
+        "uses_laravel_rust_012": true,
+        "uses_orbit_nats": true
+      },
+      "kind": "instance.wake",
+      "stage": "proven",
+      "swamp_proofs": [
+        {
+          "case_id": "instance-wake-php-frozen-web",
+          "evidence_path": "apps/gateway-rust/swamp/instance/wake/evidence/php-phase2-rerun.json",
+          "notes": "Stock PHP rerun passed with zero fixture leftovers. Current Rust parity remains pending.",
+          "php_vs_rust_parity": false,
+          "run_id": "cb9bf5d7-d1bc-477d-900f-f89f58d6e049",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T14:43:41Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/wake/proof.yaml"
+        },
+        {
+          "case_id": "instance-wake-php-frozen-web-public-pair",
+          "evidence_path": "apps/gateway-rust/swamp/instance/wake/evidence/rust-public-pair.json",
+          "notes": "Direct frozen-web Wake only. Same guest init, HTTPS route, and follow-up delivery. Stopped native boot remains unproven. PHP run c81f17f7-e40c-4b8a-82ea-3eda21829b7c. Both legs verified zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "00bfdb8b-7833-4c99-9b94-232c8b48963c",
+          "verdict": "passed",
+          "verified_at": "2026-12-02T17:01:35Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/wake/proof.yaml"
+        },
+        {
+          "case_id": "instance-wake-stopped-web",
+          "evidence_path": "apps/gateway-rust/swamp/instance/wake/evidence/stopped-public-pair.json",
+          "notes": "Both owners kept the original Wake Operation and stopped receipt through the real product Swamp boot. PHP proof 58abe930-1cd6-4db5-873d-a2818b30df68. Both verified a fresh guest init and service invocation, a healthy trusted HTTPS route, the callback after commit and zero leftovers.",
+          "php_vs_rust_parity": true,
+          "run_id": "9fe7c6f5-21c2-45d1-a750-3c817b03f647",
+          "verdict": "passed",
+          "verified_at": "2026-12-03T07:18:03Z",
+          "workflow_path": "apps/gateway-rust/swamp/instance/wake/proof-stopped.yaml"
+        }
+      ]
+    }
+  },
+  "owner_instance": "mig-instance-shark",
+  "schema_version": 1,
+  "updated_at": "2026-12-02T23:02:19Z"
+}

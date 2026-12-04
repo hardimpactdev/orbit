@@ -1,0 +1,90 @@
+{
+  "case": "tool.release",
+  "run_id": "f9f37e82-f43f-4fe1-9c86-2cb12dff540d",
+  "paired": false,
+  "job": "pair",
+  "assert_step": "parity",
+  "stock_revision": "3c2770a9d8422540e6dfd48c8af2491ee4e4cd96",
+  "candidate_revision": "7851b710beacbffa4b3881e7c385ec5404d056c2",
+  "observed": {
+    "php": {
+      "case": "tool.release",
+      "owner": "php",
+      "http": 202,
+      "terminal": "succeeded",
+      "replay": true,
+      "effects_verified": true,
+      "wire": {
+        "signed_reads": 0,
+        "signed_orders": 0,
+        "durable_receipts": 0
+      },
+      "elapsed_seconds": 14.184
+    },
+    "rust": {
+      "admitted": true,
+      "status": "failed",
+      "owner": "rust",
+      "steps": [
+        {
+          "name": "check-link",
+          "status": "done",
+          "sends": 1
+        },
+        {
+          "name": "stage-archive",
+          "status": "done",
+          "sends": 1
+        },
+        {
+          "name": "unpack",
+          "status": "failed",
+          "sends": 1
+        },
+        {
+          "name": "check-binary",
+          "status": "pending",
+          "sends": 0
+        },
+        {
+          "name": "mark-version",
+          "status": "pending",
+          "sends": 0
+        },
+        {
+          "name": "mark-binary",
+          "status": "pending",
+          "sends": 0
+        },
+        {
+          "name": "publish-link",
+          "status": "pending",
+          "sends": 0
+        },
+        {
+          "name": "verify-link",
+          "status": "pending",
+          "sends": 0
+        },
+        {
+          "name": "retire-archive",
+          "status": "done",
+          "sends": 1
+        },
+        {
+          "name": "retire-unpublished-tree",
+          "status": "pending",
+          "sends": 0
+        }
+      ],
+      "failure": "The executor refused the archive unpack input."
+    }
+  },
+  "expected": {
+    "http": 202,
+    "terminal": "succeeded",
+    "replay": true,
+    "effects_verified": true
+  },
+  "stage_leftovers": 0
+}

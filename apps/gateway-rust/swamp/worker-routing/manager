@@ -1,0 +1,39 @@
+#!/bin/bash
+# A private system manager for one proof unit. The executor sees its socket inside the target overlay.
+set -euo pipefail
+T=$1 M=$2
+cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
+[[ $cg == /sys/fs/cgroup/system.slice/orbit-wr-*.scope ]]
+mkdir "$cg/target-manager"
+units=$M/etc/orbit/worker-proof/units
+mkdir -p "$units" "$M/sys/fs/cgroup"
+cat >"$units/multi-user.target" <<'UNIT'
+[Unit]
+Description=Worker proof target
+DefaultDependencies=no
+UNIT
+cat >"$units/orbit-process-1-worker.service" <<'UNIT'
+[Unit]
+Description=Worker proof control
+DefaultDependencies=no
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo running >> /run/proof-service-starts'
+[Install]
+WantedBy=multi-user.target
+UNIT
+(
+    echo "$BASHPID" >"$cg/target-manager/cgroup.procs"
+    exec unshare --mount --pid --fork --cgroup --kill-child -- bash -ec '
+        mount --make-rprivate /
+        mount -t proc proc "$1/proc"
+        mount -t sysfs -o ro sysfs "$1/sys"
+        mount -t cgroup2 cgroup2 "$1/sys/fs/cgroup"
+        export container=other SYSTEMD_UNIT_PATH=/etc/orbit/worker-proof/units:/etc/systemd/system SYSTEMD_GENERATOR_PATH=/dev/null SYSTEMD_LOG_TARGET=console SYSTEMD_LOG_COLOR=0 SYSTEMD_LOG_TIME=0
+        exec chroot "$1" /lib/systemd/systemd --system --unit=multi-user.target --show-status=no
+    ' _ "$M"
+) >>"$T/manager.log" 2>&1 &
+for i in {1..100}; do test -S "$M/run/systemd/private" && break; sleep .1; done
+test -S "$M/run/systemd/private" || { cat "$T/manager.log"; exit 1; }
+pgrep -P "$!" -x systemd >"$T/manager.pid"

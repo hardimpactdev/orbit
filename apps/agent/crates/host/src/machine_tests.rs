@@ -32,6 +32,7 @@ struct Host {
     marker_at_sync: RefCell<Option<Vec<u8>>>,
     reboots: RefCell<Vec<RebootCall>>,
     fail_reboot: Cell<bool>,
+    listing: RefCell<Option<Result<super::Exit, String>>>,
 }
 
 impl Host {
@@ -42,6 +43,7 @@ impl Host {
             marker_at_sync: RefCell::default(),
             reboots: RefCell::default(),
             fail_reboot: Cell::new(false),
+            listing: RefCell::default(),
         };
         let boot = host.path(BOOT_ID);
         fs::create_dir_all(boot.parent().expect("proc")).expect("proc");
@@ -66,6 +68,14 @@ impl System for Host {
 
     fn status(&self, _seconds: u32, argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {
         Err(format!("unexpected command {argv:?}"))
+    }
+
+#[expect(clippy::panic_in_result_fn, reason = "This fake checks the exact read command and limits in the test")]
+    fn exec_bounded(&self, seconds: u32, argv: &[String], limit: usize) -> Result<super::Exit, String> {
+        assert_eq!(seconds, 4);
+        assert_eq!(limit, 64 * 1024);
+        assert_eq!(argv, ["/usr/bin/systemctl", "--system", "list-units", "--state=failed", "--plain", "--full", "--no-legend", "--no-pager"]);
+        self.listing.borrow_mut().take().expect("expected failed-unit read")
     }
 
     fn change(&self, seconds: u32, argv: &[String]) -> Result<String, String> {
@@ -123,6 +133,7 @@ fn boot_read_returns_the_kernel_boot_id() {
         }
     );
     assert_eq!(fs::read(&path).expect("unchanged"), before);
+    assert_eq!(boot_read(&host, &json!(null)).expect("omitted input"), BootId { boot_id: BOOT.to_owned() });
     assert!(host.reboots.borrow().is_empty(), "a read runs no command");
     assert!(host.syncs.borrow().is_empty(), "a read syncs nothing");
     assert_eq!(
@@ -140,6 +151,31 @@ fn boot_read_returns_the_kernel_boot_id() {
         boot_read(&host, &json!({})).expect_err("shape").code,
         "machine.boot_read_failed"
     );
+}
+
+#[test]
+fn kernel_read_requires_one_bounded_release_line() {
+    let host = Host::with_boot();
+    let path = host.path("/proc/sys/kernel/osrelease");
+    fs::write(&path, b"6.14.0-42-generic\n").expect("release fixture");
+    assert_eq!(
+        super::kernel_read(&host, &json!({})).expect("read").release,
+        "6.14.0-42-generic"
+    );
+    assert_eq!(
+        super::kernel_read(&host, &json!({"path": "/elsewhere"}))
+            .expect_err("fixed source")
+            .code,
+        "host.input_invalid"
+    );
+    for malformed in [b"6.14\nextra\n".as_slice(), &vec![b'a'; 257]] {
+        fs::write(&path, malformed).expect("malformed fixture");
+        assert_eq!(
+            super::kernel_read(&host, &json!({})).expect_err("malformed").code,
+            "machine.kernel_read_failed"
+        );
+    }
+    assert!(host.reboots.borrow().is_empty());
 }
 
 #[test]
@@ -319,5 +355,45 @@ fn the_reboot_receipt_is_not_an_empty_success() {
     assert_eq!(
         again,
         json!({"state": "already_requested", "boot_id": BOOT})
+    );
+}
+
+#[test]
+fn file_stat_distinguishes_absence_from_unavailable_metadata() {
+    use std::fs::FileTimes;
+    use std::time::UNIX_EPOCH;
+
+    let host = Host::with_boot();
+    let input = json!({"path": MARKER});
+    assert_eq!(super::file_stat(&host, &input), Ok(super::FileStat::Absent));
+    fs::create_dir(host.path("/var")).unwrap();
+    std::os::unix::fs::symlink("../run", host.path("/var/run")).unwrap();
+    let alias = json!({"path": "/var/run/reboot-marker"});
+    assert_eq!(super::file_stat(&host, &alias), Ok(super::FileStat::Absent));
+    let file = fs::File::create(host.marker()).unwrap();
+    file.set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1_750_000_000))).unwrap();
+    assert_eq!(super::file_stat(&host, &input), Ok(super::FileStat::Present { mtime_unix_seconds: 1_750_000_000 }));
+    assert_eq!(super::file_stat(&host, &alias), super::file_stat(&host, &input));
+    fs::remove_file(host.marker()).unwrap();
+    std::os::unix::fs::symlink("missing", host.marker()).unwrap();
+    assert_eq!(super::file_stat(&host, &input).unwrap_err().code, "file.stat_failed");
+    assert_eq!(super::file_stat(&host, &json!({"path": "/missing/marker"})).unwrap_err().code, "file.stat_failed");
+    assert_eq!(super::file_stat(&host, &json!({"path": "/run/../marker"})).unwrap_err().code, "host.input_invalid");
+}
+
+#[test]
+fn failed_unit_read_refuses_timeout_and_capture_failure() {
+    let host = Host::with_boot();
+    let input = json!({"timeout_seconds": 4});
+    for exit in [
+        Ok(super::Exit { code: Some(124), ..super::Exit::default() }),
+        Err("stdout limit exceeded".to_owned()),
+    ] {
+        host.listing.replace(Some(exit));
+        assert_eq!(super::unit_failed_list(&host, &input).unwrap_err().code, "systemd.unit_failed_list_failed");
+    }
+    assert_eq!(
+        super::unit_failed_list(&host, &json!({"timeout_seconds": 0})).unwrap_err().code,
+        "host.input_invalid",
     );
 }

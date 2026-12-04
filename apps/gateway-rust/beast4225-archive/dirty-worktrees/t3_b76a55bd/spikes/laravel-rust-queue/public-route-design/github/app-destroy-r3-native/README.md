@@ -1,0 +1,11 @@
+# GitHub App Destroy R3 native comparison
+
+Use the single synthetic comparison in the [approved R3 brief](../app-destroy-r3.md). The existing Swamp runner has one staged workflow, `github-app-destroy-r3-pair`, in its private repository on `nested-gateway`. The scope runs one ordinary `orbit github:app:destroy --yes --json` from the matched CLI and one independent stock Show per backend. The two legs use separate SQLite files and process lifetimes. The fixture reserves port 18469 and removes both runtimes and its ephemeral caller profile on exit.
+
+## Shared writer integration
+
+The operation-local PHP adapter expects the shared `WritableGatewaySqlite` binding to return decimal `device` and `inode` strings from the effective write PDO, or a qualification refusal. It sends `app_id`, `device` and `inode` over the owner-only listener with the regular private peer and request headers. Mount `github_app_destroy::from_gateway` at `POST /api/v1/private/github/app/destroy` on the shared writer listener only. The handler expects the retained writer's identity-checked `immediate` operation to invoke its callback after `BEGIN IMMEDIATE`, return after commit, and roll back a callback refusal. Agree the exported names and environment keys with Documents before wiring the module and packaging either runtime. The fixture currently names the proposed writer settings `SPIKE_SETTINGS_WRITER_SOCKET` and `ORBIT_RUST_SETTINGS_WRITER_STORE`.
+
+After the shared contract is integrated and the compiler is released, compose the fixture release with stock `12e31ef8ce39ace868fe9f44cd52f7fceba54c3a`. Stage the matched executable and the exact stock PHP, candidate PHP, CLI and SDK with `stage RELEASE_TREE PINNED_ELF FIXTURE_COMMIT`. Validate the workflow beside the staged checksum manifests. Run it once after the native reservation is released.
+
+The fixture captures the normal HTTP and CLI outputs, the opened file identities, settings statement counts, the key decrypt, transaction boundaries, private exchange, Activity and notices, and SQLite snapshots. The Show settings reads are recorded separately. Ordinary retry goes through credential admission and is covered by the focused PHP check. The fixture uses no GitHub credentials or provider traffic and covers just the approved single-writer shape.

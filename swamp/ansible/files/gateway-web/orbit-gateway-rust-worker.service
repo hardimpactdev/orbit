@@ -1,0 +1,25 @@
+[Unit]
+Description=Orbit Gateway Rust engine worker
+After=network-online.target
+Wants=network-online.target orbit-gateway-rust.service
+
+[Service]
+Type=notify
+TimeoutStartSec=60
+User=orbit
+WorkingDirectory=/home/orbit/orbit/apps/gateway
+Environment=ORBIT_RUST_PHP_USER=orbit
+Environment=ORBIT_RUST_LISTENER_USER=orbit-gateway-listener
+Environment=ORBIT_HOME=/home/orbit/.orbit
+RuntimeDirectory=orbit-gateway-rust-worker
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=restart
+UMask=0077
+NoNewPrivileges=yes
+ExecStart=/opt/orbit-runtime/current/php/8.5/bin/php /usr/local/libexec/orbit-gateway-rust-start.php engine:worker
+ExecStartPost=/opt/orbit-runtime/current/php/8.5/bin/php /usr/local/libexec/orbit-gateway-rust-start.php listener-config
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target

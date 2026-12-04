@@ -69,10 +69,9 @@ function proofKey(string $secretPath, string $envPath): array
 }
 
 /**
- * The executor install of each named Node (`{role: node id}`), as NodeExecutorInput plans a converge's, with no machine bus: null for a
- * Node whose roles enable no family.
+ * Plan the pinned executor for each named nested Linux Node (`{role: node id}`) without a machine bus.
  *
- * @return array{nodes: array<string, array<string, mixed>|null>}
+ * @return array{nodes: array<string, array<string, mixed>>}
  */
 function proofInstall(string $secretPath, array $input): array
 {
@@ -85,7 +84,7 @@ function proofInstall(string $secretPath, array $input): array
         $roles = array_values($node->roles()->get()->map(static fn (NodeRole $assignment) => $assignment->role)->all());
         $intent = NodeExecutorInput::intent((string) $node->id, $node->user, 'executor-'.AgentDelivery::key($node), $roles,
             $delivery->artifacts(), [$public], $delivery->version());
-        $nodes[(string) $role] = $intent === null ? null : [...$intent, 'bus_url' => null, 'bus_path' => NodeBusAccess::Path,
+        $nodes[(string) $role] = [...$intent, 'bus_url' => null, 'bus_path' => NodeBusAccess::Path,
             'bus_guard' => null, 'bus_guard_path' => NodeBusAccess::GuardPath];
     }
 
@@ -181,6 +180,20 @@ function proofPublish(string $secretPath, array $input): array
     });
 }
 
+/** Only the leased fixture launchers set the owner and private worker socket. */
+function managedProofSocket(string $ownerSetting): ?string
+{
+    if (getenv($ownerSetting) !== 'rust') {
+        return null;
+    }
+    $socket = config()->string('orbit.rust_engine_socket');
+    if (! str_starts_with($socket, '/')) {
+        throw new RuntimeException('Managed executor proof needs its private worker socket.');
+    }
+
+    return $socket;
+}
+
 /**
  * `count` round trips, one after another, on the waiting request's path (ADR 0266 "The path"): each records an `executor.proof`
  * Operation, signs and publishes its order, and waits with ExecutorResultWait within ORBIT_EXECUTOR_WAIT_MS. `latency_ms` runs from
@@ -195,6 +208,11 @@ function proofRoundTrip(array $input): array
     $proof = app(ExecutorProofOperation::class);
     $count = max(1, min(50, (int) ($input['count'] ?? 1)));
 
+    $socket = managedProofSocket('ORBIT_FIXTURE_EXECUTOR_PROOF_OWNER');
+    if ($socket !== null && $count !== 1) {
+        throw new InvalidArgumentException('A managed executor proof admits one no-op.');
+    }
+
     return $proof->run($node, function (Closure $start) use ($proof, $count): array {
         $trips = [];
         for ($index = 0; $index < $count; $index++) {
@@ -208,7 +226,7 @@ function proofRoundTrip(array $input): array
         }
 
         return ['wait_ms' => (int) round(ExecutorResultWait::boundSeconds() * 1000), 'round_trips' => $trips];
-    });
+    }, managedSocket: $socket);
 }
 
 /**
@@ -291,7 +309,7 @@ function proofPower(array $input): array
 
         return ['operation' => (string) $operation->id, 'instance' => $instance->id, 'instance_name' => $instance->name, 'latency_ms' => $latency] + waited($result)
             + ['recorded' => $operation->refresh()->executor_result, 'operation_status' => $operation->status->value];
-    }, $instance, $action);
+    }, $instance, $action, managedProofSocket('ORBIT_FIXTURE_EXECUTOR_POWER_PROOF_OWNER'));
 }
 
 if (realpath($_SERVER['SCRIPT_FILENAME']) === __FILE__) {

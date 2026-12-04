@@ -19,6 +19,8 @@ Every development container sleeps the same way: a clone, its Project's default,
 
 **This command does not check T3.** If an agent turn runs in the Instance, the freeze holds it, and a model provider may drop its connection during a long sleep. T3 continues the turn when the Instance wakes. The result says `t3_turn: not_checked`. The [idle sleep](/reference/development-containers#sleep-and-wake) after an idle hour does check T3 first, never cuts a turn, and admits the same Operation; its result says `t3_turn: idle`. An Instance without a T3 server, such as a default, has no turn to check: either result says `t3_turn: no_server`. It never puts an Instance to sleep before it has watched it for one idle window, and never one that uses a Node service.
 
+With container Schedules, Orbit first stops the timers and confirms they are inactive inside the guest. The signed sleep follows under the same Instance fence. If sleep stops the guest, the timers stay quiesced until the next successful boot. The transition leaves any Schedule service that is already running alone. [Container timers](/reference/schedules#container-timers)
+
 ## Usage
 
 ```sh
@@ -53,6 +55,8 @@ The command uses [signed power routing](/reference/executor#signed-power-deliver
 A sleep, the idle sleep included, never waits for or is refused by a role converge on its Node ([Operations](/reference/operations)).
 
 A sleep cancels a nested clone's open fleet wait (`instance.fleet`), but keeps its recorded fleet. A clone whose fleet no start has proved ready still owes it, so its next wake starts the fleet ([A clone starts its fleet](/reference/development-containers#a-clone-starts-its-fleet)).
+
+A signed Sleep keeps its Instance hold when the Gateway cannot confirm the order's result. The executor journal can settle that hold after delivery recovers. [Executor receipts](/reference/executor)
 
 ## Errors
 

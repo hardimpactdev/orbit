@@ -7,9 +7,9 @@ covers:
   - apps/gateway/database/migrations/{2026_12_03_000000_allow_cold_recipe_image_rebuilds,2027_02_06_000000_create_instance_node_service_targets_table,2027_03_19_000000_create_process_artifacts}.php
   - apps/gateway/{app/Infrastructure/Processes/{RemoteProcessRuntimeManager,SystemdProcessRenderer,DockerProcessRenderer,NativeProcessAdmissionLock,NativeProcessRuntimeLease,SshProcessUserResolver,ContainerProcessInspection}.php,resources/processes/container-process-read.py}
   - apps/gateway/app/Http/{Controllers/Api/ProcessesController,Requests/Processes/*}.php
-  - apps/gateway/app/Actions/Instances/InstantiateProjectRuntimeDefinitionsAction.php
-  - apps/gateway/app/Http/{Controllers/Api/ProjectRuntimeDefinitionsController,Requests/ProjectDefinitions/*}.php
+  - apps/gateway/app/{Actions/Instances/InstantiateProjectRuntimeDefinitionsAction,Http/{Controllers/Api/ProjectRuntimeDefinitionsController,Requests/ProjectDefinitions/*}}.php
   - apps/gateway/app/Models/{Process,ProcessArtifact,ProcessDefinition,ScheduleDefinition}.php
+  - apps/gateway-rust/swamp/process/upgrade/{observe.py,evidence/*.json}
 ---
 
 # Processes and schedules
@@ -23,6 +23,8 @@ Each Process belongs to either an Instance or a Node:
 - **Instance Process:** serves one Instance using its derived Node, systemd user, and working directory (Docker keeps `WORKDIR`). [Instance removal](/reference/instance-removal) cleans it up.
 - **Container Instance Process:** runs inside the [Instance container](/reference/development-containers#processes) as `www-data:www-data` with home `/var/www` (or `Group=<user>` and `HOME=/home/orbit` in production containers). [`process:destroy --instance`](/cli/process/destroy#a-process-in-an-instance-container) removes unowned container Processes.
 - **Node Process:** serves the Node itself as the Node's managed user or `user`. It never reads an Instance `.env` and blocks Node removal (`node.has_processes`).
+
+Instance transfer captures the Process batch for both placements. It checks the recorded source and prospective destination against the frozen batch before rendering the destination service definition. The source and destination retain the same Process IDs. [Instance transfer](/reference/instance-transfer)
 
 `process:create` and `process:list` take one owner (`--instance`, `--node`, or `--project` for a definition). Update, start, stop, restart, logs, and destroy take the Process ID.
 
@@ -132,6 +134,10 @@ A systemd Process running a downloaded GitHub release can carry a release artifa
 
 The Process executable must run `<folder>/current/<binary>` with releases stored under `<folder>/releases/<version>/` and no other Process on the Node sharing `<folder>`.
 
+The development receipt plan for an eligible host systemd Process checks the downloaded archive, publishes the staged release at a vacant name, and observes the restarted service twice before pruning. A verified switch back reports `process.upgrade_rolled_back` and keeps the recorded installed version. [Process upgrade receipt plan](/reference/gateway-engine#process-lifecycle-receipt-plans)
+
+A version check on the receipt plan uses one of four fixed invocations: `--version`, `-V`, `version` or `--help`. A release configured with another argument list uses the stock upgrade path.
+
 | Request | Result |
 | --- | --- |
 | `GET /api/v1/processes` | Lists Processes on reachable Nodes (`target_type` and `target_id` filter to one owner), including desired state, runtime status, `keep_alive`, `restart_on_deploy`, `cpu`, and `memory_bytes`. |
@@ -154,6 +160,8 @@ A Gateway release container runs the Gateway's scheduler as a systemd timer that
 `process.restart` of the same shapes runs as two orders: a read of the run in place (`systemd.unit.read`, `docker.container.read`, whose first answer the executor journals and replays), then the parity restart bound to that run (`systemd.unit.restart`, `docker.container.restart`). A lost receipt never restarts the Process twice. A Node whose agent does not report both actions, the read's replay feature and the restart's parity feature keeps the Swamp workflow ([process.restart](/reference/gateway-engine#processrestart)).
 
 The process family's own actions (`process.ensure_state`, `process.read_instance`, `process.restart`) are deleted. A step an Operation bound to one before that release fails without an order, and the Operation records the failure a base run recorded for that phase.
+
+The development Gateway can select signed executor steps for a new stopped Node-owned systemd Process, an argv-only edit of an active and running Node-owned unit with no required mounts, or removal of an active and running Node-owned unit. The create and update scopes use ordinary units without managed private environment. Requests outside these scopes use the native workflows. [Process lifecycle receipt plans](/reference/gateway-engine#process-lifecycle-receipt-plans)
 
 ### Update in place
 

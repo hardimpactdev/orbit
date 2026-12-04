@@ -15,6 +15,7 @@ use App\Domain\Instances\InstancePhpVersionCatalog;
 use App\Domain\Instances\InstancePlacement;
 use App\Domain\Instances\InstanceState;
 use App\Domain\Instances\RegistrationFacts;
+use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\NodeFacts\NodeAgentLiveness;
 use App\Domain\NodeFacts\NodeAgentState;
 use App\Domain\NodeFacts\NodeFactKind;
@@ -23,7 +24,9 @@ use App\Domain\Nodes\Storage\ManagedCheckoutOverlap;
 use App\Domain\Nodes\Storage\NodeSettingsNormalizer;
 use App\Domain\Nodes\Storage\StoragePath;
 use App\Domain\Operations\OperationIdempotency;
+use App\Domain\Operations\OperationStore;
 use App\Domain\Processes\ProcessInstanceOperation;
+use App\Domain\Processes\RustProcessInstallMember;
 use App\Domain\Projects\LifecyclePhase;
 use App\Domain\Routes\NativeRouteAdmission;
 use App\Domain\Routes\RouteDomain;
@@ -139,7 +142,7 @@ final readonly class RegisterInstanceAction
                 wakePreparedWorkloads: ($data->runSetup || $instance->registration_completed_at === null)
                     && ! $instance->processes()->whereNotIn('id', array_column($members, 'id'))->exists());
 
-            return $this->operations->execute('instance.register', 'instance', $instance->id, $caller->id, [
+            $input = [
                 'instance_id' => $instance->id, 'project_id' => $project->id, 'node_id' => $caller->id,
                 'repository' => $project->repositoryUrl(), 'repository_identity' => $project->repository_identity,
                 'checkout' => $instance->checkout_path, 'application' => $instance->applicationDirectory(),
@@ -149,7 +152,16 @@ final readonly class RegisterInstanceAction
                 'source_digest' => $instance->registration_source_digest, 'ssh_execution' => app(SwampSshExecutionInput::class)->forNode($caller),
                 'facts' => $facts, 'protect_environment' => $protectEnvironment, 'run_setup' => $data->runSetup, 'setup' => $setup, 'members' => $members,
                 'route_id' => $route?->id, ...$routeInput,
-            ], 'operator', $requestId);
+            ];
+
+            $member = app(RustProcessInstallMember::class)->select($instance, $input);
+            if ($member !== null) {
+                return $this->operations->execute('instance.register', 'instance', $instance->id, $caller->id,
+                    [...$input, 'rust_process_member' => $member], 'operator', $requestId, lockKey: OperationStore::lockKey('process', $member));
+            }
+
+            return app(RustInstanceAdmission::class)->register($instance, $input, $requestId)
+                ?? $this->operations->execute('instance.register', 'instance', $instance->id, $caller->id, $input, 'operator', $requestId);
         });
         if ($result instanceof Instance) {
             $this->broadcaster->broadcast(RecordEventType::InstanceUpdated, $result->id,

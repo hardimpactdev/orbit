@@ -1,0 +1,71 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+proof=$(cd "$(dirname "$0")" && pwd)
+root=$(git -C "$proof" rev-parse --show-toplevel)
+job=$(realpath "${1:?owner-only disk-backed job directory}")
+elf=$(realpath "${2:?pinned release executable}")
+[[ $(stat -c '%u:%a' "$job") == "$(id -u):700" ]]
+scratch=$(mktemp -d "$job/r.XXXXXXXX")
+export UNSET_GATEWAY="$root/apps/gateway"
+export UNSET_EVIDENCE
+UNSET_EVIDENCE=$(mktemp -d "$job/regression-evidence.XXXXXXXX")
+pid=
+cleanup() {
+    if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+    rm -rf --one-file-system -- "$scratch"
+}
+trap cleanup EXIT
+printf 'evidence=%s\n' "$UNSET_EVIDENCE"
+mkdir -p "$scratch"/{keys,php-cache,home,s,storage/logs,storage/framework/{views,cache/data,sessions}}
+touch "$scratch/gateway.sqlite"
+export LARAVEL_STORAGE_PATH="$scratch/storage"
+export APP_ENV=testing APP_DEBUG=false APP_KEY="base64:$(openssl rand -base64 32)" CACHE_STORE=array DB_URL= DB_DATABASE="$scratch/gateway.sqlite" ORBIT_HOME="$scratch/home" BROADCAST_CONNECTION=null ORBIT_GATEWAY_QUEUE_DRIVER=database
+export APP_CONFIG_CACHE="$scratch/php-cache/config.php" APP_PACKAGES_CACHE="$scratch/php-cache/packages.php"
+export APP_SERVICES_CACHE="$scratch/php-cache/services.php" APP_ROUTES_CACHE="$scratch/php-cache/routes.php" APP_EVENTS_CACHE="$scratch/php-cache/events.php"
+export ORBIT_AGENT_DELIVERY="$UNSET_GATEWAY/resources/agent/frozen-manifest.json"
+export ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET="$scratch/s/w"
+export ORBIT_RUST_CLUSTER_ROUTER_UNSET_STORE
+ORBIT_RUST_CLUSTER_ROUTER_UNSET_STORE=$(stat -c '%d:%i' "$DB_DATABASE")
+export ORBIT_RUST_CLUSTER_ROUTER_UNSET_SCOPE_FILE="$scratch/scope.json"
+test "${#ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET}" -lt 108
+printf '%s\n' '{"cluster_id":1,"assignment_id":4,"exclusive_fixture":true,"managed_resources_clean":true}' >"$ORBIT_RUST_CLUSTER_ROUTER_UNSET_SCOPE_FILE"
+(
+    cd "$UNSET_GATEWAY"
+    php artisan package:discover --quiet
+    php artisan migrate --force >"$UNSET_EVIDENCE/migrate.log"
+)
+for name in gateway router neighbor worker; do
+    ssh-keygen -q -t ed25519 -N '' -f "$scratch/keys/$name"
+    wg genkey | wg pubkey >"$scratch/keys/$name.wgpub"
+done
+export ORBIT_SWAMP_SSH_PUBLIC_KEY
+ORBIT_SWAMP_SSH_PUBLIC_KEY=$(cat "$scratch/keys/worker.pub")
+python3 - "$scratch" <<'PY' | php "$proof/observe.php" seed
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+keys = Path(sys.argv[1]) / 'keys'
+out = {}
+for name in ('gateway', 'router', 'neighbor'):
+    public = keys / f'{name}.pub'
+    out[name] = {
+        'host_key': public.read_text().strip(),
+        'fingerprint': subprocess.check_output(['ssh-keygen', '-lf', public], text=True).split()[1],
+        'wireguard': (keys / f'{name}.wgpub').read_text().strip(),
+    }
+print(json.dumps(out))
+PY
+SPIKE_NATIVE_DB="$scratch/native.sqlite" TOKIO_WORKER_THREADS=2 "$elf" serve >"$UNSET_EVIDENCE/writer.log" 2>&1 &
+pid=$!
+for _ in {1..100}; do test ! -S "$ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET" || break; sleep .1; done
+test -S "$ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET"
+php "$proof/reservation.php" disconnect | tee "$UNSET_EVIDENCE/reservation-disconnect.json"
+php "$proof/reservation.php" timeout | tee "$UNSET_EVIDENCE/reservation-timeout.json"
+request() { php "$proof/observe.php" request "$2" "$3" >"$UNSET_EVIDENCE/$1.json" 2>"$UNSET_EVIDENCE/$1.stderr"; }
+request clear f36336a8-2e96-41da-be23-7ad0114b59f6 '{"force":true}'
+request replay 15fd2b73-2ef2-4880-94c7-8fd99ea98443 '{"force":true}'
+request conflict 1380884c-82c8-42b9-84c0-94788c640934 '{"force":false}'
+python3 "$proof/assert-regression.py" "$UNSET_EVIDENCE" "$DB_DATABASE" | tee "$UNSET_EVIDENCE/assertions.json"

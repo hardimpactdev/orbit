@@ -1,0 +1,290 @@
+#!/usr/bin/env bash
+# The Gateway, stock Swamp worker, Caddy and executor share an isolated network and filesystem view.
+set -Eeuo pipefail
+umask 077
+fixture=${1:?}
+phase=${2:?}
+[[ $EUID == 0 && $(hostname -s) == nested-app-dev && $fixture =~ ^p1-[a-f0-9]{16}$ ]]
+base="/var/tmp/mig-restore-$fixture"
+app="$base/source/apps/gateway"
+product="$base/source/swamp"
+domain="restore-$fixture.test"
+cd "$base"
+owner=$(cat owner)
+[[ $owner == php || $owner == rust ]]
+trap 'printf "Runtime failed at line %s\n" "$LINENO" >&2' ERR
+
+app_env() {
+    cd "$app"
+    export HOME="$base/home" ORBIT_HOME="$base/home" APP_ENV=local APP_DEBUG=false APP_URL=https://gateway.orbit
+    export APP_KEY="$(cat "$base/keys/laravel")" DB_CONNECTION=sqlite DB_DATABASE="$base/gateway.sqlite"
+    export LARAVEL_STORAGE_PATH="$base/storage" CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database BROADCAST_CONNECTION=null LOG_CHANNEL=stderr
+    export ORBIT_AGENT_DELIVERY="$base/delivery.json"
+    export ORBIT_GATEWAY_CHECKOUT="$app" ORBIT_SWAMP_ADDRESS=127.0.0.1 ORBIT_SWAMP_CA_PATH="$base/home/ca/root.pem"
+    export ORBIT_SWAMP_RUN_TOKEN="$(cat "$base/keys/swamp-api")"
+    export ORBIT_SWAMP_READ_TOKEN="$ORBIT_SWAMP_RUN_TOKEN"
+    export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat "$base/keys/identity.pub")"
+    export ORBIT_ENGINE_KINDS= ORBIT_NATS_SEED=
+    if [[ $owner == rust && -f $base/keys/executor-key ]]; then
+        export ORBIT_NATS_SEED="$(cat "$base/keys/nats-account")"
+        export ORBIT_EXECUTOR_SIGNING_KEY="$(cat "$base/keys/executor-key")"
+        export ORBIT_DATABASE_RECIPIENTS="$(cat "$base/keys/database-recipients")"
+        export ORBIT_RUST_ENGINE_SOCKET="$base/engine.sock" ORBIT_RUST_FAMILIES=instance ORBIT_RUST_SOCKET="$base/engine.sock"
+        export ORBIT_RUST_RECEIPT_PLANS=instance.restore
+        export SPIKE_NATS_SEED_FILE="$base/keys/nats-worker" SPIKE_NATS_URL=nats://127.0.0.1:4222
+    fi
+    export SHELL=/usr/bin/bash USER=root LOGNAME=root
+    export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 DENO_DIR="$base/deno"
+    export SWAMP_HOME="$base/swamp-home" SWAMP_CONFIG_DIR="$base/swamp-config" ANSIBLE_HOME="$base/ansible-home"
+    if [[ $owner == php ]]; then
+        export SWAMP_API_KEY_FILE="/run/mig-restore-club-$fixture/swamp-club-api-key"
+    fi
+    unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+}
+php_fixture() { php "$base/fixture.php" "$1" "$base" "$fixture"; }
+licensed_swamp() {
+    local proxy=http://127.0.0.1:38081
+    if [[ $1 == worker && $2 == connect ]]; then proxy=; fi
+    exec setpriv --reuid=orbit --regid=orbit --init-groups --inh-caps +net_bind_service --ambient-caps +net_bind_service \
+        env HOME=/home/orbit USER=orbit LOGNAME=orbit HTTPS_PROXY="$proxy" https_proxy="$proxy" \
+        NO_PROXY=127.0.0.1,127.0.0.2,127.0.0.3,swamp.orbit,gateway.orbit \
+        no_proxy=127.0.0.1,127.0.0.2,127.0.0.3,swamp.orbit,gateway.orbit SWAMP_HOME="$base/swamp-user/home" SWAMP_CONFIG_DIR="$base/swamp-user/config" \
+        ANSIBLE_HOME="$base/swamp-user/ansible" "$base/swamp" "$@"
+}
+
+api() { curl --noproxy '*' -fsS --max-time 10 -H 'Accept: application/json' "$@"; }
+wait_for() {
+    for ((attempt=0;attempt<120;attempt++)); do
+        if "$@" >/dev/null 2>&1; then return; fi
+        sleep .25
+    done
+    printf 'Service readiness failed: %s\n' "$1" >&2
+    return 1
+}
+
+mount_fixture() {
+    mkdir -p "$base"/{run,tmp,orbit-user,orbit-data,orbit-etc,caddy,caddy-data,shm,work,trust,ssl,home/ca,storage,logs}
+    chmod 755 "$base/run" "$base/caddy" "$base/orbit-user" "$base/orbit-etc" "$base/trust" "$base/ssl"
+    chmod 1777 "$base/tmp" "$base/shm"
+    mount --make-rprivate /
+    # Capture the daemon socket in the namespace before hiding the host's runtime directory.
+    touch "$base/run/docker.sock"
+    mount --bind /run/docker.sock "$base/run/docker.sock"
+    touch "$base/run/caddy-real"
+    mount --bind /usr/bin/caddy "$base/run/caddy-real"
+    if [[ $owner == php ]]; then
+        mount --bind "$base/opt-orbit" /opt/orbit
+        club="mig-restore-club-$fixture"
+        mkdir "$base/run/$club"
+        mount --bind "/run/$club" "$base/run/$club"
+    fi
+    mount --rbind "$base/run" /run
+    mount --bind "$base/tmp" /tmp
+    mount --bind "$base/orbit-etc" /etc/orbit
+    mount --bind "$base/orbit-data" /var/lib/orbit
+    mount --bind "$base/orbit-user" /home/orbit
+    chown orbit:orbit /home/orbit
+    mount --bind "$base/caddy" /etc/caddy
+    mount --bind "$base/caddy-data" /data/caddy
+    install -d -o caddy -g caddy -m 750 "$base/caddy-home"
+    mount --bind "$base/caddy-home" /var/lib/caddy
+    mount --bind "$base/shm" /dev/shm
+    install -m 644 /etc/ssl/certs/ca-certificates.crt "$base/ssl/ca-certificates.crt"
+    mount --bind "$base/trust" /usr/local/share/ca-certificates
+    mount --bind "$base/ssl" /etc/ssl/certs
+    printf '127.0.0.1 localhost swamp.orbit\n127.0.0.2 %s\n127.0.0.3 gateway.orbit\n' "$domain" >"$base/hosts"
+    chmod 644 "$base/hosts"
+    mount --bind "$base/hosts" /etc/hosts
+    cat >"$base/systemctl" <<'SHIM'
+#!/usr/bin/env sh
+set -eu
+[ "$#" -eq 2 ] && [ "$1" = reload ]
+case "$2" in caddy|caddy.service) ;; *) exit 1 ;; esac
+exec /usr/bin/caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
+SHIM
+    chmod 755 "$base/systemctl"
+    mount --bind "$base/systemctl" /usr/bin/systemctl
+    cat >"$base/caddy-command" <<'SHIM'
+#!/usr/bin/env bash
+if [[ $1 == validate ]]; then
+    exec /run/caddy-real "$@" 2> >(tee -a /data/caddy/validation.log >&2)
+fi
+exec /run/caddy-real "$@"
+SHIM
+    chmod 755 "$base/caddy-command"
+    mount --bind "$base/caddy-command" /usr/bin/caddy
+    mkdir -p /run/{lock,sshd} /etc/orbit/swamp-role-worker
+    install -d -m 700 /run/orbit
+    install -d -o root -g caddy -m 750 /etc/caddy/orbit-certificates
+    install -d -o caddy -g caddy -m 750 /data/caddy /data/caddy/orbit /data/caddy/orbit/hibernation
+    install -d -m 755 /dev/shm/orbit /dev/shm/orbit/hibernation
+    ip link set lo up
+    printf '%s\n' "$$" >"$base/service-pid"
+}
+
+serve() {
+    mount_fixture
+    install -d -o orbit -g orbit -m 755 /home/orbit/apps
+    install -d -o orbit -g orbit -m 700 /home/orbit/.ssh
+    install -o orbit -g orbit -m 600 "$base/keys/identity.pub" /home/orbit/.ssh/authorized_keys
+    chmod 755 /etc/orbit/swamp-role-worker
+    install -o orbit -g orbit -m 600 "$base/keys/identity" /etc/orbit/swamp-role-worker/ssh-identity
+    checkout="/home/orbit/apps/restore-$fixture"
+    origin="https://example.invalid/restore-$fixture.git"
+    runuser -u orbit -- git init -q -b main "$checkout"
+    runuser -u orbit -- mkdir "$checkout/public"
+    printf 'restore fixture %s\n' "$fixture" >"$checkout/public/index.html"
+    chown orbit:orbit "$checkout/public/index.html"
+    chmod 644 "$checkout/public/index.html"
+    runuser -u orbit -- git -C "$checkout" add public/index.html
+    runuser -u orbit -- git -C "$checkout" -c user.email=proof@example.invalid -c user.name='Restore proof' commit -qm fixture
+    runuser -u orbit -- git -C "$checkout" remote add origin "$origin"
+    head=$(runuser -u orbit -- git -C "$checkout" rev-parse HEAD)
+    printf '{"path":"%s","origin":"%s","head":"%s"}\n' "$checkout" "$origin" "$head" >"$base/checkout.json"
+    app_env
+    touch "$base/gateway.sqlite"
+    php artisan migrate --force --no-interaction
+    php_fixture seed >"$base/seed.json"
+    php_fixture checkout
+    "$base/postgres-fixture" setup "$base"
+
+    declare -A services
+    start() {
+        local service=$1
+        shift
+        "$@" </dev/null >"$base/logs/$service.log" 2>&1 &
+        services[$!]=$service
+    }
+    start ssh bash -c 'umask 022; exec /usr/sbin/sshd "$@"' _ -D -e -f /dev/null -h "$base/keys/host" -o ListenAddress=127.0.0.1 -o ListenAddress=127.0.0.2 \
+        -o AuthorizedKeysFile=.ssh/authorized_keys -o PasswordAuthentication=no -o PermitRootLogin=no \
+        -o AllowUsers=orbit -o UsePAM=yes -o 'Subsystem=sftp internal-sftp'
+    cat >"$base/gateway.Caddyfile" <<CADDY
+{
+    admin off
+    auto_https disable_redirects
+}
+https://gateway.orbit {
+    bind 127.0.0.3
+    tls $base/keys/swamp-tls.pem $base/keys/swamp-tls.key
+    reverse_proxy 127.0.0.1:18431
+}
+CADDY
+    if [[ $owner == php ]]; then
+        cat >>"$base/gateway.Caddyfile" <<CADDY
+https://swamp.orbit {
+    bind 127.0.0.1
+    tls $base/keys/swamp-tls.pem $base/keys/swamp-tls.key
+    reverse_proxy 127.0.0.1:9418
+}
+CADDY
+    fi
+    # Swamp and the Gateway callback use distinct 127/8 addresses on the private loopback.
+    install -m 644 "$base/home/ca/root.pem" /usr/local/share/ca-certificates/orbit-managed-root-ca.crt
+    printf '{\n admin 127.0.0.1:2019\n auto_https disable_redirects\n}\n' >/etc/caddy/Caddyfile
+    chown root:caddy /etc/caddy/Caddyfile
+    chmod 640 /etc/caddy/Caddyfile
+    if [[ $owner == rust ]]; then
+        php_fixture keys
+        app_env
+        php_fixture nats
+        install -d -m 700 /etc/orbit/executor /var/lib/orbit/executor
+        install -m 600 "$base/keys/executor-public" /etc/orbit/executor/gateway.pub
+        install -m 600 "$base/keys/database.key" /etc/orbit/executor/database.key
+        printf 'host\ndocker\nroute\n' >/etc/orbit/executor/enabled
+        printf '2\n' >/etc/orbit/executor/node
+        printf '16\n' >/etc/orbit/executor/restore-threads
+        printf '{"url":"nats://127.0.0.2:4222"}\n' >/etc/orbit/executor/nats.json
+        start nats "$base/nats-server" -c "$base/nats.conf"
+        wait_for grep -F 'Server is ready' "$base/logs/nats.log"
+        start rust "$base/rust-gateway" engine:worker
+        wait_for test -S "$ORBIT_RUST_ENGINE_SOCKET"
+        start consumer php artisan orbit:engine-consume
+        wait_for grep -F 'consuming receipts and engine events' "$base/logs/consumer.log"
+        start node-bus python3 "$base/node-bus.py"
+        start executor bash -c 'umask 022; exec "$1" serve' _ "$base/executor"
+        wait_for test -S /run/orbit-executor.sock
+        wait_for php_fixture report
+    else
+        chmod 711 "$base" "$base/source"
+        chmod 755 "$base/swamp"
+        install -d -o orbit -g orbit -m 700 "$base/swamp-user" "$base/worker-cache"
+        sed -i "s/^repoId:.*/repoId: $(cat /proc/sys/kernel/random/uuid)/" "$product/.swamp.yaml"
+        chown -R orbit:orbit "$product" "$base/deno"
+        runuser -u orbit -- test -r "$SWAMP_API_KEY_FILE"
+        cd "$product"
+        start egress python3 "$base/egress.py" inside "$base/egress.sock"
+        wait_for curl --noproxy "" -fsS --max-time 4 --proxy http://127.0.0.1:38081 https://swamp-club.com/
+        (licensed_swamp vault create local_encryption orbit-control-inputs --json) >/dev/null
+        (licensed_swamp access token mint gateway --principal "user:mig-restore-$fixture" --duration 20m --json) >/dev/null
+        (licensed_swamp access token reveal gateway --yes --json) |
+            python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("token") or d.get("credential") or d["value"])' >"$base/keys/swamp-api"
+        (licensed_swamp worker token create "mig-restore-$fixture" --duration 20m --json) |
+            python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/keys/swamp-worker"
+        for name in swamp-api swamp-worker; do
+            install -o orbit -g orbit -m 600 "$base/keys/$name" "$base/swamp-user/$name"
+        done
+        start serve licensed_swamp serve --host 127.0.0.1 --port 9418 --auth-mode token --admins "user:mig-restore-$fixture" \
+            --no-schedule --enable-internal-api --trusted-hosts swamp.orbit
+        wait_for api http://127.0.0.1:9418/ready
+        start worker licensed_swamp worker connect ws://127.0.0.1:9418 --label role=swamp --concurrency 1 \
+            --token-file "$base/swamp-user/swamp-worker" --server-token-file "$base/swamp-user/swamp-api" \
+            --cache-dir "$base/worker-cache"
+        wait_for grep -F 'Enrolled' "$base/logs/worker.log"
+        app_env
+    fi
+    cd "$app"
+    start api php -S 127.0.0.1:18431 -t public public/index.php
+    start gateway-tls /usr/bin/caddy run --config "$base/gateway.Caddyfile" --adapter caddyfile
+    start caddy env XDG_DATA_HOME=/data/caddy XDG_CONFIG_HOME=/data/caddy /usr/bin/caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+    wait_for api http://127.0.0.1:18431/up
+    wait_for api http://127.0.0.1:2019/config/
+
+    touch "$base/ready"
+    wait -n -p ended || :
+    printf 'Fixture service exited: %s\n' "${services[${ended:-0}]:-unknown}" >&2
+    exit 1
+}
+
+case "$phase" in
+    services) serve ;;
+    act)
+        app_env
+        php_fixture checkout
+        id=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["instance"])' <"$base/seed.json")
+        status=$(curl --noproxy '*' -sS --max-time 10 -H 'Accept: application/json' \
+            -H 'Content-Type: application/json' --data '{}' \
+            -o "$base/accepted.json" -w '%{http_code}' "http://127.0.0.1:18431/api/v1/instances/$id/restore")
+        [[ $status == 202 ]]
+        operation=$(python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; assert d["kind"]=="instance.restore"; print(d["id"])' <"$base/accepted.json")
+        if [[ $owner == php ]]; then
+            php artisan queue:work gateway --queue=operation-starts --stop-when-empty --sleep=0 --tries=1 --timeout=150
+        fi
+        for ((attempt=0;attempt<180;attempt++)); do
+            if [[ $owner == php ]]; then php_fixture settle; fi
+            api "http://127.0.0.1:18431/api/v1/operations/$operation" >"$base/terminal.json"
+            status=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["status"])' <"$base/terminal.json")
+            case "$status" in
+                succeeded) exit 0 ;;
+                running|waiting|queued) sleep 1 ;;
+                *) exit 1 ;;
+            esac
+        done
+        exit 1
+        ;;
+    observe)
+        app_env
+        php_fixture observe >"$base/result.json"
+        "$base/postgres-fixture" observe "$base" >"$base/database.json"
+        content=$(api --cacert "$base/home/ca/root.pem" --resolve "$domain:443:127.0.0.2" "https://$domain/")
+        [[ $content == "restore fixture $fixture" ]]
+        grep -Fq "$domain" /etc/caddy/Caddyfile
+        python3 -c '
+            import json, sys
+            from pathlib import Path
+            base = Path(sys.argv[1])
+            data = json.loads((base / "result.json").read_text()) | json.loads((base / "database.json").read_text())
+            print(json.dumps(data | {"tls_site_served": True}))
+        ' "$base"
+        ;;
+    *) exit 2 ;;
+esac

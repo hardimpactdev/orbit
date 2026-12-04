@@ -1,0 +1,33 @@
+{
+  "workflow": "analytics-enable-gateway-paired",
+  "scenario_id": "analytics-enable-existing-site-private-tracking",
+  "run_id": "949ec5dd-8e14-4ede-85b0-1db5f1c5d709",
+  "status": "failed",
+  "verified_at": "2026-12-02T23:01:53Z",
+  "stock_gateway_commit": "e39758c985e89f384508d2c7f698201e7c6c6f79",
+  "candidate_gateway_commit": "14b68bdc1874b83a27f4ae2675cce0717e03c4ac",
+  "job": "compare",
+  "step": "observe-publication",
+  "expected": "Both ordinary Gateways publish the same private tracking host and return matching settled Operations.",
+  "observations": {
+    "stock-php": {
+      "provider_seeded": true,
+      "gateway_database_seeded": true,
+      "pinned_ssh_readiness": true,
+      "private_swamp_websocket_ready": true,
+      "php_fpm_started": true,
+      "failed_check": "gateway-up-readiness",
+      "observed_error": "Gateway /up readiness exceeded its timeout.",
+      "ordinary_admission_reached": false
+    },
+    "rust": {
+      "ordinary_admission_reached": false,
+      "leg_started": false
+    }
+  },
+  "cleanup": {
+    "status": "verified",
+    "outer_and_product_fixtures_left": 0
+  },
+  "php_vs_rust_parity": false
+}

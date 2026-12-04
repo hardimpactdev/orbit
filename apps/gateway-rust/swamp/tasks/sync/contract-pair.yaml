@@ -1,0 +1,47 @@
+id: 20daa06b-149f-40c4-99f4-197e7373a23d
+name: tasks-sync-contract-pair
+version: 1
+description: Exercise the PHP stock sync contract and the Rust transition fixtures in the nested Gateway.
+inputs:
+  type: object
+  properties:
+    proof_root: {type: string, pattern: '^/home/orbit/tasks-sync\.[a-zA-Z0-9]+$'}
+    stock_root: {type: string, pattern: '^/[a-zA-Z0-9_./-]+$'}
+    stock_commit: {type: string, pattern: '^[a-f0-9]{40}$'}
+  required: [proof_root, stock_root, stock_commit]
+jobs:
+- name: contract
+  steps:
+  - name: php
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: tasks-sync-contract-php
+      methodName: execute
+      inputs:
+        env:
+          PROOF_ROOT: '${{ inputs.proof_root }}'
+          STOCK_ROOT: '${{ inputs.stock_root }}'
+          STOCK_COMMIT: '${{ inputs.stock_commit }}'
+        timeout: 175000
+        run: '"$PROOF_ROOT/tasks/run-stock-contract" sync "$STOCK_ROOT" "$STOCK_COMMIT"'
+  - name: rust
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: tasks-sync-contract-rust
+      methodName: execute
+      inputs:
+        env:
+          PROOF_ROOT: '${{ inputs.proof_root }}'
+        timeout: 15000
+        run: '"$PROOF_ROOT/tasks/sync/run-rust-contract" "$PROOF_ROOT"'
+  - name: both-contracts-pass
+    dependsOn:
+    - {step: php, condition: {type: succeeded}}
+    - {step: rust, condition: {type: succeeded}}
+    task:
+      type: assert
+      expr: 'steps.php.outputs.stdout.contains("stock_contract=passed operation=sync source=" + inputs.stock_commit) && steps.php.outputs.stdout.contains("fixture_disposed=yes") && steps.rust.outputs.stdout.contains("rust_contract=passed tests=5 fixture_disposed=yes")'
+      message: Both runtimes must pass their sync contract fixtures and clean up.
+      severity: high

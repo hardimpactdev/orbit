@@ -1,0 +1,28 @@
+# Route Destroy R3 clarification for Nick
+
+**Draft, pending an individual decision.** The driver agreed with the safety ordering in R3 commit `7d2990589ce3c88a48f229fcde3b509b2b605514`, chart blob `a500399bd0ac86fa0251c5084ec11e678ad51341` and brief blob `099269cfbc20f92f5a3600234beeb3bea852d7ce`. Those files are preserved. The [clarified chart](destroy-r3-clarified.mmd) in this commit is blob `7e9eceac03f6d413104033dd9883f75bf12958f9`. Nick's run 50 approval and both passing native legs remain attached to R2.
+
+## Runtime checks
+
+Drop R3's signed Caddy account lookup and signed installed-file read after lock release. Keep the serving account lookup for leaf cleanup, the fresh revision and content reads, the signed publication, and the separate live Caddy admin check before leaf cleanup. Keep the Route and participating Node holds through terminal projection, including the sibling TLS probe and final detachability check.
+
+- At executor `a480e428beb03835de3d681f02a8a8ac810271df`, `Owner::ids` resolves the named owner through `getent passwd root` and the named group through `getent group caddy`, taking field three from each. It parses `0640` as octal. The publisher applies those IDs to the candidate and validates using `runuser -u caddy`. This directly tests whether the service identity can validate the staged configuration. It does not impose that the caddy user's primary group is the named caddy group. Manual Converge's `caddy_gid` check in Gateway `d0a2934bf28d722808c30be1155b13c3febd7812` is part of that flow's readback contract.
+- The staged apply checks candidate and installed inode, regular-file digest, UID, GID and mode. Its installed check happens after reload under the publication lock. A second signed read after release samples a later instant and could catch an intervening external write, but supplies no atomic guarantee through cleanup or projection. No such later disk snapshot is required by the pinned PHP engine Destroy. Stock Swamp does check the final file content and `root:caddy 0640` in `workflow-route-remove-check.yaml`; the staged runtime retains those properties at successful publication, and the revised proof observes them independently after completion.
+- The passing stock PHP packet asserts public 202 and terminal success, DNS withdrawal, live admin absence, leaf absence, Route 404, withdrawn-site TLS behavior at the original address, and surviving sibling HTTPS content. It has no Caddy primary-group or post-release signed metadata assertion. Keep the live probe because successful service reload and installed bytes alone cannot demonstrate that the live configuration omits the selected hostname. [Stock packet](evidence/php-04.json) · [Rust packet](evidence/rust-50e40d37.json)
+
+R3 rows 11 and 21 move out of the runtime. In the clarification, row 19 publishes and row 20 probes live absence, then rows 21–24 clean up leaves, probe the sibling and project the outcome. The static success path goes from 27 to 25 numbered rows, counting one public poll exchange. Safety ordering, monotonic holds and failure scope carry over from [R3](review-r3.md). Validation failure leaves the live entry intact. Reload failure retains the validated file and fences off leaf cleanup. Whole-file removal, unproven symlink targets and pool changes remain outside the slice.
+
+## Counts and proof
+
+| Path | Durable orders / matched receipts | Signed core range reads |
+| --- | --- | --- |
+| R2 stock PHP, observed | 9 / 9 | 1 |
+| R2 Rust, observed | 9 / 9 | 1 |
+| Initial R3, planned | 11 / 11 | 1 for the preserved fixture bytes |
+| Clarified R3, planned | 9 / 9 | 1 for the preserved fixture bytes |
+
+The clarified nine are one serving account lookup, two DNS reads, one DNS apply, one Caddy entry read, one staged apply, one live admin probe and two leaf removals. This assumes one VPN Node, ordinary files, success on first dispatch and both dedicated leaves. Retries and conditional DNS unlinks can change counts. The signed core reads are separate from ORDERS and RECEIPTS.
+
+At the pinned executor, `host/src/read.rs` limits `content.length` to 1–32,768 bytes. Both PHP `CaddyfileContentRead::RangeBytes` and Rust `read_caddy` request 32,768 bytes per chunk and stop once the returned size and assembled digest agree. For a stable nonempty regular file of `B` bytes with no missed replies, the count is `ceil(B / 32768)`. The preserved exploratory [stock input](tests/stock-input.json) (blob `9e01db985f1409a4451264a1df33be75921360f3`) contains **1,936 UTF-8 bytes** in `route_guards.2.caddy_content`, SHA-256 `101778fa10bcc6713e42df878300e90cd7a834683274c97d9f48f2dc6964ab90`. That is a measured fixture input, not a byte count recovered from either passing wire packet. The packets establish one observed core request each; the requested 32,768-byte length is a capacity, not the reply size. An R3 run must report its actual file length and wire counts.
+
+Use the same isolated public comparison described in R3. In the external observer, check the installed regular-file digest, owner, named group and mode, and record the caddy account's primary group separately. Compare the on-disk group to the named caddy group's GID; primary-group equality is a fixture observation. Keep those observations out of the Operation order and receipt count. Correlate the signed publication and live-absence receipts and require both before leaf orders. Preserve the final DNS receipt deadline, public terminal results and cleanup checks. The shared Converge and Target Set results remain separate evidence. No R3 implementation or native comparison was started.

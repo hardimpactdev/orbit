@@ -14,12 +14,13 @@ use std::os::unix::fs::MetadataExt as _;
 use std::sync::LazyLock;
 
 use regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 use crate::at::{self, At};
 use crate::fs;
 use crate::guest::Opened as Inode;
-use crate::{absolute, invalid, parse, Failure, Ids, System, NAME};
+use crate::{absolute, bounded, invalid, parse, BlobRef, Failure, Ids, System, NAME};
 
 static KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$").expect("a valid pattern"));
 
@@ -41,6 +42,35 @@ struct Input {
 struct Pair {
     key: String,
     value: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConnectionLines {
+    lines: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LiteralExchange {
+    key: String,
+    replacements: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ParityInput {
+    path: String,
+    content: Option<BlobRef>,
+    literal_exchange: Option<LiteralExchange>,
+}
+
+#[derive(Default, Serialize)]
+struct KeyChanges {
+    written: Vec<String>,
+    added: Vec<String>,
+    kept: Vec<String>,
+    unchanged: Vec<String>,
 }
 
 /// One assignment's first and last line, as phpdotenv groups a multiline value into one entry.
@@ -117,6 +147,99 @@ pub fn dotenv_ensure(system: &impl System, input: &serde_json::Value) -> Result<
     }
 }
 
+/// Edits one guest dotenv file using private rendered lines or an exact literal exchange.
+/// Replies contain key names, line numbers and edit status. Values remain in the guest file.
+///
+/// # Errors
+///
+/// The request is malformed, the guest or file cannot be verified, or the edit cannot be applied safely.
+pub fn dotenv_ensure_report(system: &impl System, raw: &Value) -> Result<Value, Failure> {
+    let (body, at) = at::take(raw)?;
+    let input: ParityInput = parse(&body)?;
+    let at = at.ok_or_else(|| invalid("a guest is required"))?;
+    if !bounded(&input.path) || input.content.is_some() == input.literal_exchange.is_some() {
+        return Err(invalid("dotenv edit"));
+    }
+    let pairs = input.content.as_ref().map(|reference| {
+        let bytes = reference.private_bytes(system)
+            .map_err(|error| Failure::new(error.code, "private dotenv input unavailable"))?;
+        let payload: ConnectionLines = serde_json::from_slice(&bytes).map_err(|_| invalid("dotenv lines"))?;
+        if !(1..=128).contains(&payload.lines.len()) {
+            return Err(invalid("dotenv lines"));
+        }
+        payload.lines.into_iter().map(|(key, line)| {
+            let value = line.strip_prefix(&key).and_then(|tail| tail.strip_prefix('='))
+                .filter(|value| !value.contains(['\n', '\r', '\0']))
+                .filter(|_| KEY.is_match(&key)
+                    && key.bytes().next().is_some_and(|byte| byte.is_ascii_uppercase())
+                    && key.bytes().all(|byte| !byte.is_ascii_lowercase()))
+                .ok_or_else(|| invalid("dotenv lines"))?.to_owned();
+            Ok(Pair { key, value })
+        }).collect::<Result<Vec<_>, _>>()
+    }).transpose()?;
+    if let Some(exchange) = &input.literal_exchange {
+        if !KEY.is_match(&exchange.key) || !(1..=8).contains(&exchange.replacements.len())
+            || exchange.replacements.iter().any(|(old, new)| {
+                old == new || [old, new].into_iter().any(|line| {
+                    line.len() > 256 || line.contains(['\n', '\r', '\0'])
+                        || !line.strip_prefix(&exchange.key).is_some_and(|tail| tail.starts_with('='))
+                })
+            })
+        {
+            return Err(invalid("literal dotenv exchange"));
+        }
+    }
+
+    let failed = || Failure::new("env.configuration_invalid", "cannot safely edit the named guest dotenv file");
+    let query = |argv: &[String]| At::query_local(system, std::time::Duration::from_secs(10), argv);
+    let guest = at.guest_with(system, query).map_err(|_| failed())?;
+    let still = || at.still_with(&guest, query).map_err(|_| failed());
+    let (parent, leaf) = crate::guest::split(&input.path).ok_or_else(failed)?;
+    let entry = guest
+        .entry_across_mounts(&input.path)
+        .map_err(|_| failed())?;
+    let regular = if let Some(entry) = entry {
+        let stat = rustix::fs::fstat(&entry).map_err(|_| failed())?;
+        rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::RegularFile
+    } else {
+        still()?;
+        return if input.literal_exchange.is_some() {
+            Ok(json!({"status": "not_present"}))
+        } else {
+            Err(failed())
+        };
+    };
+    if !regular {
+        still()?;
+        return if input.literal_exchange.is_some() { Ok(json!({"status": "left_as_written", "lines": []})) } else { Err(failed()) };
+    }
+    let folder = guest.folder(parent).map_err(|_| failed())?.ok_or_else(failed)?;
+    let held = hold(system, &guest, &folder, leaf, &input.path).map_err(|_| failed())?;
+    let (content, report) = if let Some(pairs) = pairs {
+        let mut changes = KeyChanges::default();
+        let content = edited_keys(&held.bytes, &pairs, &mut changes)
+            .map_err(|detail| Failure::new("env.configuration_invalid", detail))?;
+        (content, json!({"status": if changes.written.is_empty() && changes.added.is_empty() { "unchanged" } else { "changed" },
+            "written": changes.written, "added": changes.added, "kept": changes.kept, "unchanged": changes.unchanged}))
+    } else {
+        let literal = input.literal_exchange.as_ref().ok_or_else(failed)?;
+        literal_edit(&held.bytes, literal)
+    };
+    if let Some(content) = content {
+        let name = crate::guest::temporary(leaf);
+        still()?;
+        crate::guest::stage(system, &folder, &name, &content,
+            Ids { uid: held.host_uid, gid: held.host_gid, mode: held.mode },
+            held.attributes.get(crate::acl::ACCESS).map(Vec::as_slice))
+            .map_err(|_| failed())?;
+        let _cleanup = Unlink { folder: &folder, name: name.clone(), remove: true };
+        placed(system, &guest, &folder, GuestFile { parent, leaf, path: &input.path, preserve_times: true }, &name, &held, &content)
+            .map_err(|_| failed())?;
+    }
+    still()?;
+    Ok(report)
+}
+
 /// The file on the Node.
 fn dotenv_node(system: &impl System, input: &Input) -> Result<u32, Failure> {
     let failed = |detail: String| Failure::new("dotenv.ensure_failed", detail);
@@ -171,6 +294,7 @@ fn dotenv_at(system: &impl System, input: &Input, at: &At) -> Result<u32, Failur
             parent,
             leaf,
             path: &input.path,
+            preserve_times: false,
         },
         &held,
         &content,
@@ -332,6 +456,7 @@ struct GuestFile<'a> {
     parent: &'a str,
     leaf: &'a str,
     path: &'a str,
+    preserve_times: bool,
 }
 
 /// Removes `name` from `folder` when dropped, so a hard link does not stay behind. Armed only after that link exists.
@@ -421,6 +546,15 @@ fn placed(
         return Err(format!("{}: the staged file does not match", place.path));
     }
     retain(system, copy.file.as_fd(), &held.attributes, held.mode)?;
+    if place.preserve_times {
+        let held = rustix::fs::fstat(&held.file).map_err(|error| error.to_string())?;
+        let times = rustix::fs::Timestamps {
+            last_access: rustix::fs::Timespec { tv_sec: held.st_atime, tv_nsec: i64::try_from(held.st_atime_nsec).map_err(|error| error.to_string())? },
+            last_modification: rustix::fs::Timespec { tv_sec: held.st_mtime, tv_nsec: i64::try_from(held.st_mtime_nsec).map_err(|error| error.to_string())? },
+        };
+        rustix::fs::futimens(&copy.file, &times).map_err(|error| error.to_string())?;
+        rustix::fs::fsync(&copy.file).map_err(|error| error.to_string())?;
+    }
     if !same_identity(folder, name, copy.dev, copy.ino)? {
         return Err(format!("{}: the staged file does not match", place.path));
     }
@@ -581,6 +715,10 @@ fn revised(text: &str, values: &[Pair]) -> Option<String> {
 /// text holds an unescaped `${` stays. Every ordinary duplicate is replaced. Every byte that is not one of those lines stays,
 /// including its line ending. A bare carriage return, an unclosed multiline value, or a multiline value of a named key fails.
 fn edited(data: &[u8], values: &[Pair]) -> Result<Option<Vec<u8>>, String> {
+    edited_keys(data, values, &mut KeyChanges::default())
+}
+
+fn edited_keys(data: &[u8], values: &[Pair], changes: &mut KeyChanges) -> Result<Option<Vec<u8>>, String> {
     if bare_cr(data) {
         return Err("line endings".to_owned());
     }
@@ -593,14 +731,17 @@ fn edited(data: &[u8], values: &[Pair]) -> Result<Option<Vec<u8>>, String> {
         let rendered = format!("{}={}", pair.key, pair.value).into_bytes();
         let Some(spans) = found.get(pair.key.as_bytes()) else {
             appended.push(rendered);
+            changes.added.push(pair.key.clone());
             continue;
         };
         if spans.iter().any(|span| referenced(&lines, span)) {
+            changes.kept.push(pair.key.clone());
             continue;
         }
         if let Some(span) = spans.iter().find(|span| span.start != span.end) {
             return Err(format!("line {}", span.start + 1));
         }
+        let mut replaced = false;
         for span in spans {
             let mut next = Vec::new();
             if span.start == 0 && lines[0].starts_with(BOM) {
@@ -612,7 +753,13 @@ fn edited(data: &[u8], values: &[Pair]) -> Result<Option<Vec<u8>>, String> {
             }
             if lines[span.start] != next {
                 lines[span.start] = next;
+                replaced = true;
             }
+        }
+        if replaced {
+            changes.written.push(pair.key.clone());
+        } else {
+            changes.unchanged.push(pair.key.clone());
         }
     }
     if !appended.is_empty() {
@@ -631,6 +778,70 @@ fn edited(data: &[u8], values: &[Pair]) -> Result<Option<Vec<u8>>, String> {
         out.extend_from_slice(line);
     }
     Ok((out != data).then_some(out))
+}
+
+fn literal_edit(data: &[u8], input: &LiteralExchange) -> (Option<Vec<u8>>, Value) {
+    let key = input.key.as_bytes();
+    let mut lines: Vec<&[u8]> = data.split(|byte| *byte == b'\n').collect();
+    let mut numbers = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let mut rest = *line;
+        while let Some(at) = rest.windows(key.len()).position(|candidate| candidate == key) {
+            numbers.push(index + 1);
+            rest = &rest[at + key.len()..];
+        }
+    }
+    let [number] = numbers.as_slice() else {
+        return (None, if numbers.is_empty() { json!({"status": "not_present"}) }
+            else { json!({"status": "left_as_written", "lines": numbers}) });
+    };
+    let index = number - 1;
+    if let Some(guard_line) = lines[..index].iter().enumerate()
+        .find_map(|(index, line)| (!simple_prefix(line, index == 0)).then_some(index + 1))
+    {
+        return (None, json!({"status": "left_as_written", "lines": numbers, "guard_line": guard_line}));
+    }
+    let line = lines[index];
+    let body = if index + 1 < lines.len() { line.strip_suffix(b"\r").unwrap_or(line) } else { line };
+    if input.replacements.values().any(|line| line.as_bytes() == body) {
+        return (None, json!({"status": "already_desired"}));
+    }
+    let Some(next) = input.replacements.iter().find_map(|(old, new)| (old.as_bytes() == body).then_some(new)) else {
+        return (None, json!({"status": "left_as_written", "lines": numbers}));
+    };
+    let next = [next.as_bytes(), &line[body.len()..]].concat();
+    lines[index] = &next;
+    (Some(lines.join(&b'\n')), json!({"status": "changed", "lines": numbers}))
+}
+
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "The flags represent independent properties of the request"
+)]
+fn simple_prefix(raw: &[u8], first: bool) -> bool {
+    static ASSIGNMENT: LazyLock<regex::bytes::Regex> = LazyLock::new(||
+        regex::bytes::Regex::new(r"(?-u)^[A-Za-z_][A-Za-z0-9_.]*=(.*)$").expect("dotenv prefix assignment"));
+    let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+    if line.contains(&b'\r') {
+        return false;
+    }
+    let line = if first { line.strip_prefix(BOM).unwrap_or(line) } else { line };
+    let trimmed = line.trim_ascii_start();
+    if line.iter().all(|byte| matches!(byte, b' ' | b'\t'))
+        || (trimmed.first() == Some(&b'#') && line[..line.len() - trimmed.len()].iter().all(|byte| matches!(byte, b' ' | b'\t'))
+            && !trimmed.iter().any(|byte| matches!(byte, b'\'' | b'"' | b'\\')))
+    {
+        return true;
+    }
+    let Some(value) = ASSIGNMENT.captures(line).and_then(|captures| captures.get(1)).map(|value| value.as_bytes()) else {
+        return false;
+    };
+    if !value.iter().any(|byte| matches!(byte, b'\'' | b'"' | b'\\' | b'#' | 0x0b) || byte.is_ascii_whitespace()) {
+        return true;
+    }
+    let [quote @ (b'\'' | b'"'), inside @ .., close] = value else { return false; };
+    quote == close && !inside.contains(quote) && !inside.contains(&b'\\')
+        && (*quote != b'\'' || !inside.windows(2).any(|pair| pair == b"=\""))
 }
 
 /// A carriage return that is not the start of a CRLF pair: this editor accepts LF and CRLF files only.
@@ -770,7 +981,8 @@ thread_local! {
 
 #[cfg(test)]
 mod edit_tests {
-    use super::Pair;
+    use super::{KeyChanges, LiteralExchange, Pair, edited_keys, literal_edit};
+    use serde_json::json;
 
     fn pairs(values: &[(&str, &str)]) -> Vec<Pair> {
         values.iter().map(|(key, value)| Pair { key: (*key).to_owned(), value: (*value).to_owned() }).collect()
@@ -803,6 +1015,32 @@ mod edit_tests {
         assert_eq!(super::edited(odd, &pairs(&[("DB_HOST", "new")])).expect("bytes").as_deref(), Some(&b"# \xff\nDB_HOST=new\n"[..]));
         let order = pairs(&[("NEW", "n"), ("APP", "a")]);
         assert_eq!(super::edited(b"Z=1", &order).expect("append").as_deref(), Some(&b"Z=1\nAPP=a\nNEW=n\n"[..]));
+    }
+
+    #[test]
+    fn connection_receipt_identifies_each_key_without_its_value() {
+        let mut changes = KeyChanges::default();
+        let values = pairs(&[("OLD", "new"), ("NEW", "private"), ("KEEP", "not-used"), ("SAME", "same")]);
+        let bytes = b"OLD=before\nOLD=second\nKEEP=${VAR}\nSAME=same\n";
+        assert_eq!(edited_keys(bytes, &values, &mut changes).unwrap().unwrap(),
+            b"OLD=new\nOLD=new\nKEEP=${VAR}\nSAME=same\nNEW=private\n");
+        assert_eq!(serde_json::to_value(changes).unwrap(),
+            json!({"written":["OLD"],"added":["NEW"],"kept":["KEEP"],"unchanged":["SAME"]}));
+    }
+
+    #[test]
+    fn literal_exchange_requires_one_complete_assignment_after_a_safe_prefix() {
+        let exchange = LiteralExchange {
+            key: "MODE".into(),
+            replacements: [("MODE=old".into(), "MODE=new".into()), ("MODE='old'".into(), "MODE='new'".into())].into(),
+        };
+        assert_eq!(literal_edit(b"SAFE=\"quoted value\"\r\nMODE='old'\r\nKEEP=\xff", &exchange),
+            (Some(b"SAFE=\"quoted value\"\r\nMODE='new'\r\nKEEP=\xff".to_vec()), json!({"status":"changed","lines":[2]})));
+        assert_eq!(literal_edit(b"MODE=old\n# another MODE\n", &exchange),
+            (None, json!({"status":"left_as_written","lines":[1,2]})));
+        assert_eq!(literal_edit(b"FOREIGN=\"open\nMODE=old\n", &exchange),
+            (None, json!({"status":"left_as_written","lines":[2],"guard_line":1})));
+        assert_eq!(literal_edit(b"MODE=new\n", &exchange), (None, json!({"status":"already_desired"})));
     }
 }
 

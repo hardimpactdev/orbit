@@ -1,0 +1,62 @@
+{
+  "case_id": "instance-unregister-rust",
+  "source_commit": "c7a76ef18f887bc87d143e8745ba87e02bec0514",
+  "run_id": "26a0e99d-e70c-4b52-b63f-eeaf68db60f4",
+  "status": "succeeded",
+  "duration_ms": 19425,
+  "jobs": [
+    {
+      "name": "stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "succeeded",
+          "duration": 16000
+        },
+        {
+          "name": "check",
+          "status": "succeeded",
+          "duration": 9
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove-fixture",
+          "status": "succeeded",
+          "duration": 3339
+        },
+        {
+          "name": "check-cleanup",
+          "status": "succeeded",
+          "duration": 4
+        }
+      ]
+    }
+  ],
+  "observed": {
+    "http_status": 202,
+    "succeeded": true,
+    "operation_id": 1,
+    "stock_run_id": "engine-1",
+    "rust_worker": true,
+    "three_machine_steps_once": true,
+    "native_run_count": 0,
+    "public_operation_correct": true,
+    "public_instance_missing": true,
+    "removed_instance": true,
+    "three_hibernation_files_absent": true,
+    "checkout_retained": true,
+    "head_unchanged": true,
+    "dirty_file_unchanged": true,
+    "env_unchanged": true,
+    "sqlite_unchanged": true
+  },
+  "leftovers": 0,
+  "rust_gateway_sha256": "150c1618542b095d7d7297697a9c613a14c3a7be6d39e18e8318a0d6ebfdf048",
+  "executor_sha256": "12cf6c62d0551047d94c6de2cb663367cef5abc7c8b29d833302faaa622334ce"
+}

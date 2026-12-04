@@ -1,0 +1,151 @@
+{
+  "run_id": "b3d80366-71b6-4c9b-9174-b44ccc006d3d",
+  "workflow": "analytics-update-paired",
+  "stock_gateway_commit": "4cdfacc79d",
+  "candidate_gateway_commit": "57dd5e157d8186a77e1f2de40991073ffbdfc4ff",
+  "status": "succeeded",
+  "comparison": "Authorized Reverb subscriber, HTTP lifecycle and keyed MCP replay. Generated notice fields and runtime-specific step names are normalized. Sequence order is checked per channel.",
+  "stock_workflow_run_id": "9fa815d0-a760-4cb8-8625-20268cb86c38",
+  "rust_operation_run_id": "engine-1",
+  "checks": [
+    "ordinary Gateway admission",
+    "one redacted Activity",
+    "same idempotency receipt over HTTP and MCP",
+    "terminal version and released fence",
+    "unchanged live Plausible container",
+    "private-orbit and private-operation lifecycle parity",
+    "two signed Rust executor steps",
+    "zero leftovers"
+  ],
+  "http_and_mcp_reverb_lifecycle": {
+    "http": [
+      [
+        "private-orbit",
+        "activity.created",
+        {
+          "id": null,
+          "request_id": null,
+          "command": "analytics:update",
+          "status": "running",
+          "caller_node_id": 1,
+          "target_node_id": null,
+          "error_code": null,
+          "duration_ms": null,
+          "occurred_at": null
+        }
+      ],
+      [
+        "private-orbit",
+        "operation.created",
+        {
+          "id": 1,
+          "kind": "analytics.update",
+          "target_type": "node",
+          "target_id": 1,
+          "status": "queued",
+          "sequence": null,
+          "current_step": null
+        }
+      ],
+      [
+        "private-orbit",
+        "activity.updated",
+        {
+          "id": null,
+          "request_id": null,
+          "command": "analytics:update",
+          "status": "succeeded",
+          "caller_node_id": 1,
+          "target_node_id": null,
+          "error_code": null,
+          "duration_ms": null,
+          "occurred_at": null
+        }
+      ],
+      [
+        "private-operation.1",
+        "operation.updated",
+        {
+          "id": 1,
+          "kind": "analytics.update",
+          "target_type": "node",
+          "target_id": 1,
+          "status": "running",
+          "sequence": null,
+          "current_step": null
+        }
+      ],
+      [
+        "private-orbit",
+        "operation.updated",
+        {
+          "id": 1,
+          "kind": "analytics.update",
+          "target_type": "node",
+          "target_id": 1,
+          "status": "running",
+          "sequence": null,
+          "current_step": null
+        }
+      ],
+      [
+        "private-operation.1",
+        "operation.updated",
+        {
+          "id": 1,
+          "kind": "analytics.update",
+          "target_type": "node",
+          "target_id": 1,
+          "status": "succeeded",
+          "sequence": null,
+          "current_step": null
+        }
+      ],
+      [
+        "private-orbit",
+        "operation.updated",
+        {
+          "id": 1,
+          "kind": "analytics.update",
+          "target_type": "node",
+          "target_id": 1,
+          "status": "succeeded",
+          "sequence": null,
+          "current_step": null
+        }
+      ]
+    ],
+    "mcp": [
+      [
+        "private-orbit",
+        "activity.created",
+        {
+          "id": null,
+          "request_id": null,
+          "command": "analytics:update",
+          "status": "running",
+          "caller_node_id": 1,
+          "target_node_id": null,
+          "error_code": null,
+          "duration_ms": null,
+          "occurred_at": null
+        }
+      ],
+      [
+        "private-orbit",
+        "activity.updated",
+        {
+          "id": null,
+          "request_id": null,
+          "command": "analytics:update",
+          "status": "succeeded",
+          "caller_node_id": 1,
+          "target_node_id": null,
+          "error_code": null,
+          "duration_ms": null,
+          "occurred_at": null
+        }
+      ]
+    ]
+  }
+}

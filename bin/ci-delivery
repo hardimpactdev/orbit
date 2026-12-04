@@ -33,9 +33,10 @@ def validate(needs):
     selected = json.loads(needs['changes']['outputs']['jobs'])
     selected['proof-run'] = os.environ['PROOF_REQUIRED'] == 'true'
     selected['gateway-release'] = needs['changes']['outputs']['gateway_release'] == 'true'
-    expected = (set(needs) - {'changes'}) | {'proof-run'}
+    expected = (set(needs) - {'changes', 'agent-release'}) | {'proof-run'}
     if set(selected) != expected or any(type(value) is not bool for value in selected.values()):
         sys.exit('Incomplete build selections')
+    selected['agent-release'] = selected['agent']
     pending = {}
     # A selected proof always gates this result: proof is the test of a changed operation (ADR 0262).
     if selected['proof-run'] and os.environ['FORK_PROOF'] != 'true':
@@ -203,6 +204,7 @@ def main():
     parser.add_argument('command', choices=['verify'])
     parser.add_argument('--sha', required=True)
     parser.add_argument('--release', action='store_true', help='Also require Gateway release inputs of the same run')
+    parser.add_argument('--github-output', type=Path, help='Write the verified source run ID')
     args = parser.parse_args()
     github = GitHub(os.environ['GITHUB_REPOSITORY'])
     try:
@@ -210,6 +212,9 @@ def main():
             raise ValueError('Pass a full commit SHA')
         run, jobs = delivery_evidence(github, args.sha, os.environ.get('SOURCE_RUN_ID'), args.release)
         write_summary(release_summary(run, jobs))
+        if args.github_output:
+            with args.github_output.open('a') as output:
+                print(f'run_id={run["id"]}', file=output)
     except (ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         write_summary(f'CI delivery verification failed: {error}')
         sys.exit(str(error))

@@ -1,0 +1,96 @@
+{
+  "case_id": "metrics-role-paired-caddy-observer",
+  "run_id": "c13352ac-4a12-49c5-b7bb-616661a8a18e",
+  "workflow": "metrics-role-paired",
+  "mode": "paired",
+  "verified_at": "2026-12-03T01:52:19Z",
+  "verdict": "failed",
+  "php_vs_rust_parity": false,
+  "stock_gateway": "e39758c985",
+  "observed": {
+    "stock-php": {
+      "metrics.enable": {
+        "run_id": "66231b91-8c76-468e-b978-7a69c0fa001c",
+        "terminal_ms": 107788,
+        "host_engine_steps": 0,
+        "http_status": 202,
+        "terminal_status": "succeeded",
+        "same_receipt": true,
+        "fences_released": true,
+        "grafana_login": true,
+        "prometheus_ready": true,
+        "exporters_ready": true,
+        "https_verified": true,
+        "owned_containers": 2,
+        "owned_volumes": 2
+      },
+      "metrics.disable": {
+        "run_id": "c50ca9c2-9290-49ca-8548-1e162c9706de",
+        "terminal_ms": 42716,
+        "host_engine_steps": 0,
+        "http_status": 202,
+        "terminal_status": "succeeded",
+        "same_receipt": true,
+        "fences_released": true,
+        "owned_containers": 0,
+        "owned_volumes": 2,
+        "retained_sentinels": 2,
+        "protected_credential_retained": true,
+        "configuration_absent": true,
+        "metrics_certificate_absent": true,
+        "legacy_site_substring_assertion": false,
+        "unrelated_retained": true,
+        "firewall_cleared": true,
+        "exporter_removed": true,
+        "exporter_directories_retained": true
+      }
+    },
+    "rust": {
+      "metrics.enable": {
+        "run_id": "engine-1",
+        "terminal_ms": 33300,
+        "host_engine_steps": 58,
+        "http_status": 202,
+        "terminal_status": "succeeded",
+        "same_receipt": true,
+        "fences_released": true,
+        "grafana_login": true,
+        "prometheus_ready": true,
+        "exporters_ready": true,
+        "https_verified": true,
+        "owned_containers": 2,
+        "owned_volumes": 2
+      },
+      "metrics.disable": {
+        "run_id": "engine-2",
+        "terminal_ms": 8880,
+        "host_engine_steps": 48,
+        "http_status": 202,
+        "terminal_status": "succeeded",
+        "same_receipt": true,
+        "fences_released": true,
+        "owned_containers": 0,
+        "owned_volumes": 2,
+        "retained_sentinels": 2,
+        "protected_credential_retained": true,
+        "configuration_absent": true,
+        "metrics_certificate_absent": true,
+        "legacy_site_substring_assertion": false,
+        "unrelated_retained": true,
+        "firewall_cleared": true,
+        "exporter_removed": true,
+        "exporter_directories_retained": true
+      }
+    }
+  },
+  "failed_assertion": {
+    "name": "site_withdrawn",
+    "cause": "The Gateway Caddy block always references metrics.orbit in its Grafana proxy settings, even when the dedicated Metrics host is absent. The legacy observer used unscoped substring matching.",
+    "corrected_observer": "Adapt Caddy and check the exact host matcher before enable, after enable, and after disable. Verify the baseline Caddyfile, failed Metrics TLS handshake, and healthy Gateway after disable."
+  },
+  "cleanup": {
+    "product_fixtures_left": 0,
+    "outer_fixtures_left": 0,
+    "matching_cgroups_left": 0
+  }
+}

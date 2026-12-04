@@ -1,0 +1,78 @@
+{
+  "case_id": "force-destroy-development-clone",
+  "php_vs_rust_parity": true,
+  "leftovers": 0,
+  "php": {
+    "case_id": "instance-destroy-stock",
+    "run_id": "9a47e3b9-d9d7-4bc8-804d-f9dd858958e3",
+    "verdict": "passed",
+    "job": "stock",
+    "assert_step": "check",
+    "cleanup_job": "cleanup",
+    "cleanup_assert_step": "check-cleanup",
+    "leftovers": 0,
+    "php_vs_rust_parity": false,
+    "observed": {
+      "receipts_matched": true,
+      "source_survives": true,
+      "clone_absent": true,
+      "withdrawal_verified": true,
+      "sibling_serves": true,
+      "removal_completed": true,
+      "holds_released": true,
+      "owned_resources_absent": true,
+      "http_status": 202,
+      "succeeded": true,
+      "operation_id": 1,
+      "elapsed_ms": 7760
+    },
+    "owner": "php",
+    "gateway_base_commit": "845c1e18a23c99ab0b1381820b940e912d9e36b1",
+    "executor_sha256": "1f85ad4d735737c57ab6a5d00eb55fb22363d6e1baadf4631cedd01b472f87a4",
+    "nats_sha256": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66"
+  },
+  "rust": {
+    "case_id": "instance-destroy-stock",
+    "run_id": "c68fd2b9-1c67-4ae0-82ec-0ea8df50e8bb",
+    "verdict": "passed",
+    "job": "stock",
+    "assert_step": "check",
+    "cleanup_job": "cleanup",
+    "cleanup_assert_step": "check-cleanup",
+    "leftovers": 0,
+    "php_vs_rust_parity": false,
+    "observed": {
+      "receipts_matched": true,
+      "source_survives": true,
+      "clone_absent": true,
+      "withdrawal_verified": true,
+      "sibling_serves": true,
+      "removal_completed": true,
+      "holds_released": true,
+      "owned_resources_absent": true,
+      "http_status": 202,
+      "succeeded": true,
+      "operation_id": 1,
+      "elapsed_ms": 7544
+    },
+    "owner": "rust",
+    "gateway_base_commit": "845c1e18a23c99ab0b1381820b940e912d9e36b1",
+    "executor_sha256": "1f85ad4d735737c57ab6a5d00eb55fb22363d6e1baadf4631cedd01b472f87a4",
+    "nats_sha256": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66",
+    "rust_worker_sha256": "8f914be51167fa1503e1de37899eaabcb6f522889a8aa7c7a03c181ad71cfc15"
+  },
+  "registration": {
+    "mode": "temporary-source-overlay",
+    "operation_worker_source": "11e34c4059",
+    "required_tracked_paths": [
+      "spikes/laravel-rust-queue/src/families/instance_fleet/mod.rs",
+      "spikes/laravel-rust-queue/src/engine_worker.rs"
+    ]
+  },
+  "scope": {
+    "swamp_runner": "nested-gateway",
+    "disposable_vault": "nested-gateway",
+    "isolated_gateway_and_executor": "nested-app-dev",
+    "signed_orders_per_leg": 23
+  }
+}

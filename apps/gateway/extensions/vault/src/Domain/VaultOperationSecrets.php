@@ -22,9 +22,19 @@ final readonly class VaultOperationSecrets implements OperationSecretSource
     public function __construct(private SettingRepository $settings) {}
 
     /** @param array<string, mixed> $configuration */
-    public function store(Operation $operation, #[SensitiveParameter] array $configuration): void
+    public function store(Operation $operation, #[SensitiveParameter] array $configuration): string
     {
-        $this->settings->put($this->scope(), $this->key($operation), json_encode($configuration, JSON_THROW_ON_ERROR), SettingValueProtection::Secret);
+        $row = $this->settings->put($this->scope(), $this->key($operation), json_encode($configuration, JSON_THROW_ON_ERROR), SettingValueProtection::Secret);
+
+        return hash('sha256', ValidatedData::string($row->value));
+    }
+
+    public function protectedRevision(Operation $operation): ?string
+    {
+        $value = Setting::query()->where('scope_type', SettingScopeType::Gateway)->where('scope_id', 0)
+            ->where('key', $this->key($operation))->where('is_secret', true)->value('value');
+
+        return is_string($value) ? hash('sha256', $value) : null;
     }
 
     public function name(): string

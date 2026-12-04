@@ -1,0 +1,129 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+base=$(cd "$(dirname "$0")/.." && pwd)
+[[ $base == /home/orbit/github-app-show-r3-b25a62 && $(id -un) == orbit ]]
+port=18466
+url="https://10.45.0.1:$port"
+[[ -z $(ss -H -ltn "sport = :$port") ]]
+cd "$base"
+sha256sum --quiet -c sources.sha256
+
+case_dir=$(mktemp -d "$base/run.XXXXXXXX")
+evidence=$(mktemp -d "$base/evidence.XXXXXXXX")
+pids=()
+stop_leg() {
+    local pid
+    for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+    for pid in "${pids[@]}"; do wait "$pid" || true; done
+    pids=()
+}
+cleanup() {
+    local result=$?
+    trap - EXIT
+    stop_leg
+    if [[ -n $(ss -H -ltn "sport = :$port") ]]; then result=1; fi
+    if ! rm -rf --one-file-system -- "$case_dir" || [[ -e $case_dir ]]; then result=1; fi
+    if [[ $result == 0 ]]; then
+        printf 'fixture_disposed=yes listener_gone=yes\n' | tee "$evidence/cleanup"
+        cat "$evidence/comparison.json"
+    fi
+    printf 'evidence_dir=%s\n' "$evidence"
+    exit "$result"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+cp "$base/sources.json" "$base/sources.sha256" "$evidence/"
+
+export APP_ENV=testing APP_DEBUG=false APP_URL="$url" APP_KEY="base64:$(openssl rand -base64 32)"
+export DB_CONNECTION=sqlite DB_URL= CACHE_STORE=array ORBIT_GATEWAY_QUEUE_DRIVER=database
+export LOG_CHANNEL=stderr BROADCAST_CONNECTION=null ORBIT_ENGINE_KINDS= ORBIT_RUST_ENGINE_SOCKET=
+export ORBIT_SWAMP_RUN_TOKEN= ORBIT_SWAMP_READ_TOKEN=
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+    -subj /CN=github-app-show-r3 -addext subjectAltName=IP:10.45.0.1 \
+    -keyout "$case_dir/key" -out "$case_dir/cert" 2>"$evidence/tls.log"
+
+for owner in stock rust; do
+    export GITHUB_SHOW_FIXTURE_GATEWAY="$base/$owner/apps/gateway"
+    export GITHUB_SHOW_FIXTURE_LOGS="$evidence/$owner"
+    leg="$case_dir/$owner"
+    mkdir -p "$leg"/{cache,home,reader,tmp} "$leg"/storage/{logs,framework/{views,cache/data,sessions}} "$GITHUB_SHOW_FIXTURE_LOGS"
+    export ORBIT_HOME="$leg/home" DB_DATABASE="$leg/gateway.sqlite" LARAVEL_STORAGE_PATH="$leg/storage"
+    export APP_CONFIG_CACHE="$leg/cache/config.php" APP_PACKAGES_CACHE="$leg/cache/packages.php"
+    export APP_SERVICES_CACHE="$leg/cache/services.php" APP_ROUTES_CACHE="$leg/cache/routes.php" APP_EVENTS_CACHE="$leg/cache/events.php"
+    export ORBIT_RUST_GITHUB_APP_SHOW_SOCKET=
+    touch "$DB_DATABASE"
+    cd "$GITHUB_SHOW_FIXTURE_GATEWAY"
+    php artisan migrate --force >"$GITHUB_SHOW_FIXTURE_LOGS/migrate.log"
+    php "$base/tools/observe.php" seed
+    php "$base/tools/observe.php" snapshot >"$GITHUB_SHOW_FIXTURE_LOGS/before.json"
+    php artisan package:discover --quiet
+    mv "$APP_PACKAGES_CACHE" "$leg/cache/original-packages.php"
+    cat > "$APP_PACKAGES_CACHE" <<'PHP'
+<?php
+$packages = require __DIR__.'/original-packages.php';
+if (class_exists(GitHubShowEvidenceObserver::class, false)) {
+    $packages['fixture/github-app-show-r3'] = ['providers' => [GitHubShowEvidenceObserver::class]];
+}
+return $packages;
+PHP
+
+    if [[ $owner == rust ]]; then
+        ORBIT_RUST_GITHUB_APP_SHOW_SOCKET="$leg/reader/show.sock"
+        env -i PATH="$PATH" HOME="$leg/home" TMPDIR="$leg/tmp" \
+            SPIKE_GITHUB_APP_SHOW_SOCKET="$ORBIT_RUST_GITHUB_APP_SHOW_SOCKET" SPIKE_NATIVE_DB="$leg/native.sqlite" \
+            SPIKE_TRACE_FAMILY_INGRESS=1 TOKIO_WORKER_THREADS=2 "$base/rust-gateway" serve >"$GITHUB_SHOW_FIXTURE_LOGS/rust.log" 2>&1 &
+        pids+=("$!")
+        for _ in {1..100}; do if [[ -S $ORBIT_RUST_GITHUB_APP_SHOW_SOCKET ]]; then break; fi; sleep .1; done
+        [[ $(stat -c '%a' "$leg/reader") == 700 ]]
+        [[ -S $ORBIT_RUST_GITHUB_APP_SHOW_SOCKET && $(stat -c '%a' "$ORBIT_RUST_GITHUB_APP_SHOW_SOCKET") == 600 ]]
+    fi
+
+    sha256sum public/index.php | cut -d' ' -f1 >"$GITHUB_SHOW_FIXTURE_LOGS/front.sha256"
+    cat >"$leg/fpm.conf" <<FPM
+[global]
+pid=$leg/fpm.pid
+error_log=$GITHUB_SHOW_FIXTURE_LOGS/fpm.log
+[show]
+listen=$leg/fpm.sock
+pm=static
+pm.max_children=1
+clear_env=no
+catch_workers_output=yes
+php_admin_value[auto_prepend_file]=$base/tools/observe.php
+FPM
+    cat >"$leg/Caddyfile" <<CADDY
+{
+    admin off
+    auto_https disable_redirects
+    persist_config off
+}
+$url {
+    bind 10.45.0.1
+    tls $case_dir/cert $case_dir/key
+    root * $GITHUB_SHOW_FIXTURE_GATEWAY/public
+    php_fastcgi unix/$leg/fpm.sock
+}
+CADDY
+    php-fpm8.5 -F -y "$leg/fpm.conf" >"$GITHUB_SHOW_FIXTURE_LOGS/fpm.out" 2>&1 &
+    pids+=("$!")
+    caddy run --config "$leg/Caddyfile" >"$GITHUB_SHOW_FIXTURE_LOGS/caddy.log" 2>&1 &
+    pids+=("$!")
+    for _ in {1..100}; do if curl --noproxy '*' --cacert "$case_dir/cert" -fsS --max-time 1 "$url/up" >/dev/null 2>&1; then break; fi; sleep .1; done
+    curl --noproxy '*' --cacert "$case_dir/cert" -fsS --max-time 1 "$url/up" >/dev/null
+
+    request_id=$(cat /proc/sys/kernel/random/uuid)
+    printf '%s\n' "$request_id" >"$GITHUB_SHOW_FIXTURE_LOGS/request-id"
+    ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=3 -o IdentitiesOnly=yes \
+        -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o UserKnownHostsFile=/home/orbit/.orbit/ssh/known_hosts \
+        -i /home/orbit/.orbit/ssh/id_ed25519 orbit@10.45.0.2 \
+        "curl --noproxy '*' --interface orbit --http1.1 -sS --max-time 10 --cacert /dev/stdin -D - -w '%{stderr}%{time_total}\\n' -H 'X-Orbit-Request-Id: $request_id' '$url/api/v1/github/app'" \
+        <"$case_dir/cert" >"$GITHUB_SHOW_FIXTURE_LOGS/response.http" 2>"$GITHUB_SHOW_FIXTURE_LOGS/duration"
+    stop_leg
+    test ! -S "$leg/fpm.sock"
+    php "$base/tools/observe.php" snapshot >"$GITHUB_SHOW_FIXTURE_LOGS/after.json"
+done
+
+python3 "$base/tools/compare.py" "$evidence" >"$evidence/comparison.json"

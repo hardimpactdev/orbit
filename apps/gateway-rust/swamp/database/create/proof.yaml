@@ -1,0 +1,86 @@
+id: 28a6fd72-549d-43ca-abc9-1b9824540942
+name: mig-database-create-stock
+version: 1
+description: Prove database.create on nested PHP and optionally prove the isolated Rust admission gate.
+inputs:
+  type: object
+  properties:
+    candidate: {type: string, enum: ["true", "false"], default: "false"}
+    fixture: {type: string, pattern: '^mdb-[a-f0-9]{12}$'}
+    port: {type: string, pattern: '^[2-5][0-9]{4}$'}
+  required: [fixture, port]
+jobs:
+- name: setup
+  steps:
+  - name: provision
+    task:
+      <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: 'mdb-create-setup'
+      inputs:
+        env: &env {FIXTURE: '${{ inputs.fixture }}', PORT: '${{ inputs.port }}'}
+        run: 'python3 "$HOME/$FIXTURE/create/stock.py" create "$FIXTURE" "$PORT" setup'
+- name: candidate
+  dependsOn: [{job: setup, condition: &ok {type: succeeded}}]
+  steps:
+  - name: probe
+    task:
+      <<: *command
+      behaviorName: 'mdb-create-candidate'
+      inputs:
+        env:
+          <<: *env
+          WITH_CANDIDATE: '${{ inputs.candidate }}'
+        run: 'if [ "$WITH_CANDIDATE" = true ]; then python3 "$HOME/$FIXTURE/create/stock.py" create "$FIXTURE" "$PORT" candidate; else test "$WITH_CANDIDATE" = false; fi'
+  - name: refusal-without-effects
+    dependsOn: [{step: probe, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        inputs.candidate == "false" ||
+        (steps.probe.outputs.stdout.contains("\"executor_refused\": true") &&
+        steps.probe.outputs.stdout.contains("\"sqlite_unchanged\": true") &&
+        steps.probe.outputs.stdout.contains("\"postgres_unchanged\": true"))
+      message: The Rust request must reach the admission gate and refuse without effects.
+      severity: high
+- name: exercise
+  dependsOn: [{job: candidate, condition: *ok}]
+  steps:
+  - name: probe
+    task:
+      <<: *command
+      behaviorName: 'mdb-create-exercise'
+      inputs:
+        env: *env
+        run: 'python3 "$HOME/$FIXTURE/create/stock.py" create "$FIXTURE" "$PORT" exercise'
+  - name: stock-result
+    dependsOn: [{step: probe, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps.probe.outputs.stdout.contains("\"owner_login\": true") && steps.probe.outputs.stdout.contains("\"owner_and_acls\": true") &&
+        steps.probe.outputs.stdout.contains("\"sibling_unchanged\": true") &&
+        (inputs.candidate == "false" ||
+        (steps.probe.outputs.stdout.contains("\"stock_intent_replayed\": true") &&
+        steps.probe.outputs.stdout.contains("\"idempotency_conflict\": true")))
+      message: The stock Gateway result and PostgreSQL state must match the case.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: setup, condition: &finished {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: candidate, condition: *finished}
+  - {job: exercise, condition: *finished}
+  steps:
+  - name: remove
+    task:
+      <<: *command
+      behaviorName: 'mdb-create-cleanup'
+      inputs:
+        env: *env
+        run: 'python3 "$HOME/$FIXTURE/create/stock.py" create "$FIXTURE" "$PORT" cleanup'
+  - name: zero-leftovers
+    dependsOn: [{step: remove, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.remove.outputs.stdout.contains("\"left\": 0")'
+      message: The fixture database server, container, volume, connections and dump must be gone.
+      severity: high

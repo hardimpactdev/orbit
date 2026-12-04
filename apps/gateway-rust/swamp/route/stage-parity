@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Stage a new Route proof bundle from a private stage-parity Firewall bundle.
+set -euo pipefail
+
+name=${1:?usage: stage-parity ROUTE_BUNDLE FIREWALL_BUNDLE EXECUTOR_BINARY}
+source_name=${2:?private Firewall bundle}
+executor=$(realpath "${3:?matching orbit-agent binary}")
+[[ $name =~ ^[a-z0-9][a-z0-9-]{0,30}$ && $source_name =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]]
+checkout=$(git rev-parse --show-toplevel)
+spike="$checkout/apps/gateway-rust"
+bundle="/home/orbit/$name"
+run() {
+    incus exec nested-gateway -- runuser -u orbit -- env HOME=/home/orbit \
+        SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key "$@"
+}
+put() { run bash -ec 'cat >"$1"' _ "$1" <"$2"; }
+
+run mkdir -m700 "$bundle"
+run cp -a --reflink=auto "/home/orbit/$source_name/artifacts" "$bundle/"
+put "$bundle/artifacts/orbit-agent" "$executor"
+run chmod 755 "$bundle/artifacts/orbit-agent"
+tar -C "$spike/swamp" -cf - fixture route | run tar -xf - -C "$bundle"
+git -C "$checkout" archive HEAD apps/gateway packages/php-sdk | run tar -xf - -C "$bundle/artifacts/php" \
+    --exclude='*.env*' --exclude='apps/gateway/storage' --exclude='apps/gateway/bootstrap/cache/*.php'
+run mkdir -p "$bundle/artifacts/php/apps/gateway/resources/mcp"
+put "$bundle/artifacts/php/apps/gateway/resources/mcp/tools.json" "$checkout/apps/gateway/resources/mcp/tools.json"
+put "$bundle/route/route-update-current.php" "$spike/bin/route-update-current.php"
+run python3 - "$bundle" <<'PY'
+from pathlib import Path
+import shutil
+import sys
+
+bundle = Path(sys.argv[1])
+for filename in ('holder.sh', 'target.sh'):
+    shutil.copyfile(bundle / 'route' / filename, bundle / 'fixture' / filename)
+fx = bundle / 'fixture/fx'
+script = fx.read_text()
+edits = {
+    'export ORBIT_HOME=$E': '''export ORBIT_HOME=$E
+export FX_ROUTE_PARITY_CASE=${FX_ROUTE_PARITY_CASE:?}''',
+    'sudo -n setsid unshare': 'sudo -n setsid systemd-run --quiet --scope --unit="orbit-$NAME" -p Delegate=yes unshare',
+    'nsenter --target "$(cat "$0/target/pid")" --net --mount chroot "$(cat "$0/target/root")"': (
+        'nsenter --target "$(cat "$0/target/manager.pid")" --net --mount --pid --cgroup --root --wdns=/ --'
+    ),
+}
+for original, replacement in edits.items():
+    assert script.count(original) == 1, original
+    script = script.replace(original, replacement)
+fx.write_text(script)
+PY
+run bash -ec 'cd "$1"; swamp repo init "$1/repo" --no-vault --tool none --json' _ "$bundle"
+for operation in create update destroy; do
+    if [[ -f $spike/swamp/route/$operation/proof.yaml ]]; then
+        put "$bundle/repo/workflows/workflow-core-route-$operation-paired.yaml" "$spike/swamp/route/$operation/proof.yaml"
+    fi
+done

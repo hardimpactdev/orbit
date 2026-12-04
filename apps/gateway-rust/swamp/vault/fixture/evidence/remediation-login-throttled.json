@@ -1,0 +1,277 @@
+{
+  "case_id": "vault-private-collection-effect-remediation",
+  "verified_at": "2026-12-03T02:49:41.321Z",
+  "candidate_gateway_commit": "f9ed29c8092dee9204f07c43d87f2c2e381be2f5",
+  "candidate_worker_commit": "35b3b6870fe5794f1bc9044062f8c2222b6df6d3",
+  "candidate_sha256": "f631188a7ece0d727abc2434277333af5060cd527db2e936eb109602cced58ef",
+  "stock_gateway_commit": "e39758c985e89f384508d2c7f698201e7c6c6f79",
+  "run": {
+    "id": "c1b639f7-422d-4510-8c33-6ebdbf74fd5c",
+    "workflowName": "vault-setup-sync-paired",
+    "status": "failed",
+    "jobs": [
+      {
+        "status": "failed",
+        "steps": [
+          {
+            "status": "failed",
+            "name": "setup-and-sync"
+          },
+          {
+            "status": "skipped",
+            "name": "verify-observations"
+          }
+        ],
+        "name": "compare"
+      },
+      {
+        "status": "succeeded",
+        "steps": [
+          {
+            "status": "succeeded",
+            "name": "remove-fixtures"
+          },
+          {
+            "status": "succeeded",
+            "name": "zero-leftovers"
+          }
+        ],
+        "name": "cleanup"
+      }
+    ]
+  },
+  "stock": {
+    "owner": "stock-php",
+    "setup_run": "9e8a2c70-7ddb-439d-9891-88e91a9a605f",
+    "sync_run": "a2d48059-a3c7-4c79-ac8a-7a8cbd00f2fb",
+    "setup": "configured",
+    "sync": "synced",
+    "edit_run": "3200f299-892d-4621-93b3-5beffb9308e9",
+    "edited_existing_cipher": true,
+    "replace_run": "ad95f699-b17f-4d3d-8570-b2ed7f7d8833",
+    "replaced_trashed_cipher": true,
+    "adopt_run": "f8243946-42b8-4e99-8383-d9bddae59be5",
+    "adopted_kept_marker": true,
+    "fault_runs": [],
+    "delete_run": "8f8be26b-4614-43f4-9d61-ed44dd605c14",
+    "deleted_existing_cipher": true,
+    "probe_leftovers": 0,
+    "verified_database_items": 1,
+    "released": true
+  },
+  "rust": {
+    "operations": [
+      {
+        "id": 1,
+        "kind": "vault.setup",
+        "status": "failed",
+        "attempts": 0,
+        "bound": true,
+        "code": "vault.setup_failed",
+        "step": null
+      },
+      {
+        "id": 2,
+        "kind": "vault.setup",
+        "status": "succeeded",
+        "attempts": 0,
+        "bound": true,
+        "code": null,
+        "step": null
+      },
+      {
+        "id": 3,
+        "kind": "vault.sync",
+        "status": "failed",
+        "attempts": 0,
+        "bound": true,
+        "code": "vault.sync_failed",
+        "step": null
+      },
+      {
+        "id": 4,
+        "kind": "vault.sync",
+        "status": "succeeded",
+        "attempts": 0,
+        "bound": true,
+        "code": null,
+        "step": null
+      },
+      {
+        "id": 5,
+        "kind": "vault.sync",
+        "status": "succeeded",
+        "attempts": 0,
+        "bound": true,
+        "code": null,
+        "step": null
+      },
+      {
+        "id": 6,
+        "kind": "vault.sync",
+        "status": "failed",
+        "attempts": 0,
+        "bound": true,
+        "code": "vault.login_failed",
+        "step": null
+      }
+    ],
+    "jobs": 0,
+    "failed_jobs": 0,
+    "last_cli_phases": [
+      "sync",
+      "list",
+      "list",
+      "edit",
+      "sync",
+      "list",
+      "list",
+      "logout",
+      "--version",
+      "config",
+      "login",
+      "logout"
+    ],
+    "vault_http": [
+      {
+        "phase": "login",
+        "status": 200
+      },
+      {
+        "phase": "sync",
+        "status": 200
+      },
+      {
+        "phase": "login",
+        "status": 200
+      },
+      {
+        "phase": "sync",
+        "status": 200
+      },
+      {
+        "phase": "login",
+        "status": 200
+      },
+      {
+        "phase": "sync",
+        "status": 200
+      },
+      {
+        "phase": "login",
+        "status": 200
+      },
+      {
+        "phase": "sync",
+        "status": 200
+      },
+      {
+        "phase": "login",
+        "status": 200
+      },
+      {
+        "phase": "sync",
+        "status": 200
+      },
+      {
+        "phase": "login",
+        "status": 200
+      },
+      {
+        "phase": "sync",
+        "status": 200
+      },
+      {
+        "phase": "login",
+        "status": 200
+      },
+      {
+        "phase": "sync",
+        "status": 200
+      },
+      {
+        "phase": "login",
+        "status": 200
+      },
+      {
+        "phase": "sync",
+        "status": 200
+      },
+      {
+        "phase": "login",
+        "status": 200
+      },
+      {
+        "phase": "sync",
+        "status": 200
+      },
+      {
+        "phase": "login",
+        "status": 200
+      },
+      {
+        "phase": "sync",
+        "status": 200
+      },
+      {
+        "phase": "login",
+        "status": 200
+      },
+      {
+        "phase": "sync",
+        "status": 200
+      },
+      {
+        "phase": "login",
+        "status": 200
+      },
+      {
+        "phase": "sync",
+        "status": 200
+      },
+      {
+        "phase": "login",
+        "status": 200
+      },
+      {
+        "phase": "sync",
+        "status": 200
+      },
+      {
+        "phase": "login",
+        "status": 200
+      },
+      {
+        "phase": "sync",
+        "status": 200
+      },
+      {
+        "phase": "login",
+        "status": 429
+      }
+    ],
+    "caddy.log": [
+      "swamp.orbit"
+    ],
+    "observe.log": [
+      "vault fixture: trashed-replacement-terminal",
+      "vault launch failed at line 29",
+      "vault runtime failed at line 144"
+    ],
+    "laravel.log": [
+      "RuntimeException",
+      "engine.rust_delivery_unconfirmed"
+    ]
+  },
+  "diagnosis": {
+    "candidate_operation": 6,
+    "successful_prior_logins": 14,
+    "refused_login_status": 429,
+    "rate_limit_scope": "disposable Vaultwarden only"
+  },
+  "cleanup": {
+    "outer_and_product_fixtures_left": 0
+  },
+  "verdict": "failed",
+  "php_vs_rust_parity": false
+}

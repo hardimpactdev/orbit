@@ -1,0 +1,126 @@
+{
+  "case_id": "migration-managed-database-import-paired",
+  "run_id": "e7e193ff-592d-4d5b-967d-6fb6bc50ebe5",
+  "fixture": "mdbd-5502af4f26f45150",
+  "status": "succeeded",
+  "duration_ms": 238734,
+  "jobs": [
+    {
+      "name": "stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "candidate",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "parity",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare",
+          "status": "succeeded"
+        },
+        {
+          "name": "verify-parity",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove",
+          "status": "succeeded"
+        },
+        {
+          "name": "zero-leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "observations": {
+    "comparison": {
+      "matched": true,
+      "php": {
+        "elapsed_ms": [
+          17274
+        ],
+        "observed": {
+          "directive_refused_before_effect": true,
+          "dump_unchanged": true,
+          "http": 202,
+          "nonempty_refused": true,
+          "replay": true,
+          "result": {
+            "bytes_read": 1024,
+            "exit_code": 0,
+            "tables": 1
+          },
+          "rows": [
+            7,
+            11
+          ],
+          "sibling_unchanged": true,
+          "status": "succeeded"
+        },
+        "operations": [
+          797,
+          798,
+          799
+        ]
+      },
+      "rust": {
+        "elapsed_ms": [
+          7471
+        ],
+        "observed": {
+          "directive_refused_before_effect": true,
+          "dump_unchanged": true,
+          "http": 202,
+          "nonempty_refused": true,
+          "replay": true,
+          "result": {
+            "bytes_read": 1024,
+            "exit_code": 0,
+            "tables": 1
+          },
+          "rows": [
+            7,
+            11
+          ],
+          "sibling_unchanged": true,
+          "status": "succeeded"
+        },
+        "operations": [
+          803,
+          804,
+          805
+        ]
+      },
+      "signed_rust_actions": [
+        "docker.container.read",
+        "postgres.database.guard",
+        "postgres.plain.load"
+      ]
+    },
+    "cleanup": {
+      "leftovers": 0
+    }
+  }
+}

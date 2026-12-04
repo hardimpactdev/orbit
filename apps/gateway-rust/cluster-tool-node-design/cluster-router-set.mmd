@@ -1,0 +1,69 @@
+sequenceDiagram
+  %% PHP reference: 3c2770a9d8422540e6dfd48c8af2491ee4e4cd96. Transport contract: #4490 / ADR 0275.
+  %% status: approved
+  %% command: cluster:router:set
+  %% kind: cluster.router_set
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  %% lane X icon=server pill=executor tone=purple
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as Router Node<br/>candidate executor
+  participant X as Peer Nodes<br/>serving executors
+  CLI->>GW: cluster:router:set ID NODE
+  %%> Input:
+  %%> - PUT /api/v1/clusters/{cluster}/router/{node} uses the directed candidate grant after active WireGuard authentication, also for the generated MCP tool.
+  Note over GW: Qualify before effects
+  %%> Requirements:
+  %%> - Under the Cluster admission owner, require active Linux membership and exact participants. Refuse stale removal and unfinished competing replacements. First-Router slice requires no Routes, old assignment, DNS delta or eligible LAN tuple.
+  GW->>EN: Bind Router and holds
+  %%> How:
+  %%> - Freeze candidate, before snapshot, complete Route/DNS participants and phase plan before assignment creation or host writes. Share exclusion with Route publishers and stale role removal. Keep current Router active through cutover.
+  GW-->>CLI: 202 Accepted<br/>Operation data
+  %%> Result:
+  %%> - Ordinary keyed replay returns the prior receipt without dispatch. An already active candidate still has a stock Operation. Only the first-Router fixture qualifies for the proposed path.
+  EN->>N: Read account and release<br/>ORDERS · two reads
+  %%> How:
+  %%> - Replace getent plus id -gn with account.read and OS release with a bounded file read. These two observations are independent.
+  EN->>N: Refresh and prove packages<br/>ORDERS · five exchanges
+  %%> On the Node:
+  %%> - One APT refresh, one landed package.ensure per exact caddy and openssl version, and a separate typed read for each. The independent package read is still missing. Only eligible single-resource package behavior qualifies. Never downgrade Caddy.
+  EN->>N: Stage pinned Caddy DEB<br/>ORDERS · file.ensure
+  %%> On the Node:
+  %%> - Verify the approved artifact digest in its delivery owner and publish the admitted cache file. Require Caddy already at its floor after the baseline. A needed DEB install requires separate transaction parity.
+  EN->>N: Check LAN rules<br/>ORDERS · two read checks
+  %%> Why:
+  %%> - Observe the role LAN plan before and after its empty apply set. The first-Router fixture has no eligible source tuple. Require the exact UFW backend to answer.
+  N-->>EN: Return prepared Router
+  %%> Result:
+  %%> - Ten signed exchanges on the selected preparation path: six reads and four mutations. Later phases need their own complete capability coverage before eligibility.
+  opt Published Routes and replacement
+    EN->>N: Prepare leaves and LAN<br/>CSR · firewall orders
+    %%> How:
+    %%> - Per admitted leaf, generate its key and CSR on its Node and sign only the CSR at Gateway. Reconcile admitted concrete LAN tuples before serving. Hold Route Nodes around the publication.
+    EN->>X: Publish sites and trust<br/>staged Route publisher
+    %%> How:
+    %%> - Use the current shared owned publisher and guarded Caddy composition. Preserve separately counted certificates, Caddyfile and trust resources.
+    EN->>N: Probe every workload<br/>independent SNI checks
+    %%> Why:
+    %%> - From candidate to recorded workload address, require the matching hostname and Orbit CA trust. DNS selection waits for every probe.
+    EN->>X: Select Router in DNS<br/>publish and wait TTL
+    %%> How:
+    %%> - Apply exact private record/catalog deltas with the existing DNS owner and independent end checks; retain the captured 31-second grace only when DNS changes.
+    EN->>X: Retire the old Router<br/>guarded cleanup
+    %%> On the Node:
+    %%> - Hold retired participants, withdraw their guarded sites and now-unused LAN rules, remove only approved certificate scopes and prove each removal.
+  end
+  Note over EN: Project and release
+  %%> Result:
+  %%> - Complete the candidate and retire old assignments after verified effects. Before selection, restore only known before state still owned by this attempt. After selection, keep the candidate serving and retain unfinished cleanup for retry.
+  CLI->>GW: operation:show ID
+  %%> Input:
+  %%> - The usual authorized poll returns ready, selected, cleanup_complete or safe failed phase and recovery status.
+  Note over EN: Preserve stock settlement
+  %%> Result:
+  %%> - Stock admission calls StartOperationAction::execute in the transaction, then captures and persists the native plan before commit. Invalid membership, stale removal, competing replacements and capture failures refuse or roll back admission. Stock returns the ordinary Operation even if the candidate is already active. Preserve the exact phase failure codes and restored/selected fields. Unknown dispatch, cancellation or expiry must retain the bound owner and settle through the durable Operation contract before any retry.

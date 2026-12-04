@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::{manager_ensure, unit_ensure, unit_ensure_answer, Exit, System};
+use crate::{manager_ensure, unit_ensure, unit_ensure_answer, unit_read, Exit, System};
 
 /// One unit as `systemctl show` reports it, the verbs that fail, every `systemctl` argv it was given with its time limit, and
 /// a clock that each call moves by its cost, up to the call's time limit.
@@ -130,6 +130,7 @@ impl Units {
         }
     }
 
+#[expect(clippy::too_many_lines, reason = "The fake covers each systemctl verb used by the tests")]
     fn answer(&self, argv: &[String]) -> Result<String, String> {
         self.calls.borrow_mut().push(argv.to_vec());
         if argv[0] != "/usr/bin/systemctl" {
@@ -158,7 +159,11 @@ impl Units {
                 // Both argv forms: one `--property=A,B` or one `--property=A` per property.
                 let asked = |name: &str| argv.iter().filter_map(|arg| arg.strip_prefix("--property=")).any(|list| list.split(',').any(|part| part == name));
                 let next = self.next_elapse.borrow().map(|next| ("NextElapseUSecRealtime", next));
-                let properties = [("LoadState", *self.load.borrow()), ("ActiveState", active), ("SubState", sub), ("UnitFileState", *self.file.borrow())];
+                let properties = [
+                    ("LoadState", *self.load.borrow()), ("ActiveState", active), ("SubState", sub),
+                    ("UnitFileState", *self.file.borrow()), ("MainPID", "0"), ("ControlPID", "0"),
+                    ("ControlGroup", ""), ("Job", ""), ("NRestarts", "0"),
+                ];
                 let back = |(name, value): (&'static str, &'static str)| {
                     let changed = self.back.borrow().iter().find(|(changed, _)| *changed == name).map(|(_, value)| *value);
                     (name, changed.filter(|_| self.reads.get() > 1).unwrap_or(value))
@@ -666,6 +671,129 @@ fn the_manager_reloads_once_and_a_repeat_does_not() {
     assert_eq!(manager_ensure(&units, &input), Ok(0));
     assert_eq!(units.changes(), Vec::<String>::new());
     assert_eq!(starts(&units), Vec::<String>::new());
+}
+
+#[test]
+fn forced_manager_reload_runs_on_a_clean_manager_and_reports_failure() {
+    let units = Units::new("loaded", "inactive", "disabled");
+    let input = json!({"reloaded": true, "budget_ms": 5000, "force": true});
+    assert_eq!(manager_ensure(&units, &input), Ok(1));
+    assert_eq!(*units.calls.borrow(), [["/usr/bin/systemctl", "daemon-reload"]]);
+    assert_eq!(*units.limits.borrow(), [Duration::from_secs(5)]);
+    units.reload_fails.set(true);
+    assert_eq!(manager_ensure(&units, &input).unwrap_err().code, "manager.ensure_failed");
+    assert_eq!(units.calls.borrow().len(), 2);
+}
+
+#[test]
+fn forced_manager_reload_refuses_non_explicit_and_combined_requests() {
+    let units = Units::new("loaded", "inactive", "disabled");
+    for input in [
+        json!({"reloaded": true, "budget_ms": 5000, "force": false}),
+        json!({"reloaded": true, "budget_ms": 5000, "force": null}),
+        json!({"reloaded": true, "budget_ms": 5000, "force": "true"}),
+        json!({"reloaded": true, "budget_ms": 5000, "force": true, "files": {"nonce": NONCE, "marker": "/run/reload-nonce", "units": ["web.service"]}}),
+        json!([true, 5000, null, true]),
+    ] {
+        assert_eq!(manager_ensure(&units, &input).unwrap_err().code, "host.input_invalid", "{input}");
+    }
+    assert!(units.calls.borrow().is_empty());
+}
+
+#[test]
+fn runtime_read_observes_unloaded_cache_and_then_reads_again() {
+    let units = Units::new("not-found", "failed", "");
+    let input = json!({"unit": "web.service", "budget_ms": 5000, "runtime": true});
+    let read = || serde_json::from_str::<Value>(&unit_read(&units, &input).unwrap()).unwrap();
+    assert_eq!(read(), json!({
+        "load_state": "not-found", "active_state": "failed", "sub_state": "failed",
+        "unit_file_state": "", "main_pid": 0, "control_pid": 0, "control_group": "", "job": "",
+    }));
+    *units.active.borrow_mut() = "inactive";
+    assert_eq!(read(), json!({
+        "load_state": "not-found", "active_state": "inactive", "sub_state": "dead",
+        "unit_file_state": "", "main_pid": 0, "control_pid": 0, "control_group": "", "job": "",
+    }));
+    assert_eq!(
+        *units.calls.borrow(),
+        [["/usr/bin/systemctl", "show", "--property=LoadState,ActiveState,SubState,UnitFileState,MainPID,ControlPID,ControlGroup,Job", "--", "web.service"]; 2],
+    );
+    assert_eq!(*units.limits.borrow(), [Duration::from_secs(5); 2]);
+}
+
+#[test]
+fn runtime_read_requires_every_property_and_a_successful_call() {
+    let input = json!({"unit": "web.service", "budget_ms": 5000, "runtime": true});
+    for property in ["LoadState", "ActiveState", "SubState", "UnitFileState", "MainPID", "ControlPID", "ControlGroup", "Job"] {
+        let units = Units::new("not-found", "inactive", "");
+        units.omit.borrow_mut().push((property, 0));
+        assert_eq!(unit_read(&units, &input).unwrap_err().code, "unit.read_failed", "{property}");
+    }
+    let units = Units::new("not-found", "inactive", "");
+    units.fail_reads_after.set(Some(1));
+    assert!(unit_read(&units, &input).is_ok());
+    assert_eq!(unit_read(&units, &input).unwrap_err().code, "unit.read_failed");
+    let units = Units::new("not-found", "inactive", "");
+    for input in [
+        json!({"unit": "web.service", "budget_ms": 5000, "runtime": false}),
+        json!({"unit": "web.service", "budget_ms": 5000, "runtime": null}),
+        json!(["web.service", 5000, true]),
+    ] {
+        assert_eq!(unit_read(&units, &input).unwrap_err().code, "host.input_invalid", "{input}");
+    }
+    assert!(units.calls.borrow().is_empty());
+}
+
+#[test]
+fn runtime_read_preserves_live_pids_cgroup_and_job() {
+    let units = Units::new("not-found", "failed", "");
+    let input = json!({"unit": "web.service", "budget_ms": 5000, "runtime": true});
+    assert!(unit_read(&units, &input).is_ok());
+    units.back.borrow_mut().extend([
+        ("MainPID", "341"),
+        ("ControlPID", "342"),
+        ("ControlGroup", "/system.slice/web.service"),
+        ("Job", "82"),
+    ]);
+    let observed: Value = serde_json::from_str(&unit_read(&units, &input).unwrap()).unwrap();
+    assert_eq!(observed["main_pid"], 341);
+    assert_eq!(observed["control_pid"], 342);
+    assert_eq!(observed["control_group"], "/system.slice/web.service");
+    assert_eq!(observed["job"], "82");
+
+    units.back.borrow_mut().insert(0, ("MainPID", "-1"));
+    assert_eq!(unit_read(&units, &input).unwrap_err().code, "unit.read_failed");
+}
+
+#[test]
+fn stability_reads_are_independent_and_require_a_complete_host_service_answer() {
+    let input = json!({"unit": "web.service", "budget_ms": 5000, "stability": true});
+    let units = Units::new("loaded", "active", "enabled");
+    units.back.borrow_mut().extend([("NRestarts", "1"), ("ActiveState", "inactive")]);
+    assert_eq!(serde_json::from_str::<Value>(&unit_read(&units, &input).unwrap()).unwrap(),
+        json!({"active_state":"active", "n_restarts":0}));
+    assert_eq!(serde_json::from_str::<Value>(&unit_read(&units, &input).unwrap()).unwrap(),
+        json!({"active_state":"inactive", "n_restarts":1}));
+    assert_eq!(*units.calls.borrow(),
+        [["/usr/bin/systemctl", "show", "--property=LoadState,ActiveState,NRestarts", "--", "web.service"]; 2]);
+    for property in ["LoadState", "ActiveState", "NRestarts"] {
+        let incomplete = Units::new("loaded", "active", "enabled");
+        incomplete.omit.borrow_mut().push((property, 0));
+        assert_eq!(unit_read(&incomplete, &input).unwrap_err().code, "unit.read_failed");
+    }
+    let missing = Units::new("not-found", "inactive", "");
+    assert_eq!(unit_read(&missing, &input).unwrap_err().code, "unit.missing");
+    for input in [
+        json!({"unit": "web.timer", "budget_ms": 5000, "stability": true}),
+        json!({"unit": "web.service", "budget_ms": 5000, "stability": true, "runtime": true}),
+        json!({"unit": "web.service", "budget_ms": 5000, "stability": null}),
+        json!({"unit": "web.service", "budget_ms": 5000, "stability": false}),
+        json!({"unit": "web.service", "budget_ms": 5000, "stability": true, "at": {"instance": {"project": "test", "name": "guest"}}}),
+    ] {
+        let units = Units::new("loaded", "active", "enabled");
+        assert_eq!(unit_read(&units, &input).unwrap_err().code, "host.input_invalid");
+        assert!(units.calls.borrow().is_empty());
+    }
 }
 
 #[test]

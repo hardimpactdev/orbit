@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+# Build the isolated Linux host used by the stock task guard Operation.
+set -euo pipefail
+umask 077
+action=$1
+fixture=$2
+[[ $fixture =~ ^[a-f0-9]{24}$ ]]
+guest=mig-finalize-router-$fixture
+network=gd${fixture:0:12}
+scratch=/tmp/$guest
+remote=/var/tmp/$guest
+image=
+node() { incus exec nested-app-dev -- "$@"; }
+router() { sudo -n incus exec "$guest" -- "$@"; }
+if [[ $action == cleanup ]]; then
+    if [[ -f $scratch/owns-guest ]] && incus info "$guest" >/dev/null 2>&1; then
+        sudo -n incus delete "$guest" --force >/dev/null
+    fi
+    if [[ -f $scratch/owns-network ]] && incus network show "$network" >/dev/null 2>&1; then
+        sudo -n incus network delete "$network" >/dev/null
+    fi
+    if [[ -f $scratch/owns-image ]]; then
+        image=$(cat "$scratch/owns-image")
+        [[ $image =~ ^[a-f0-9]{64}$ ]]
+        sudo -n incus image delete "$image" >/dev/null
+    fi
+    if incus info "$guest" >/dev/null 2>&1 || incus network show "$network" >/dev/null 2>&1; then exit 1; fi
+    if [[ -n $image ]] && incus image info "$image" >/dev/null 2>&1; then exit 1; fi
+    if node test -d "$remote"; then node rm -rf -- "$remote"; fi
+    node test ! -e "$remote"
+    if [[ -d $scratch ]]; then rm -rf -- "$scratch"; fi
+    test ! -e "$scratch"
+    exit
+fi
+if [[ $action == inspect ]]; then
+    [[ -f $scratch/owns-guest ]]
+    router sh -ec '
+        [ ! -d /etc/orbit/ai-router-guard ] || printf "%s\n" "Guard directory present."
+        if [ -f /etc/orbit/ai-router-guard/task.key ] && [ -f /etc/orbit/ai-router-guard/anchor.key ]; then
+            printf "%s\n" "Both guard credentials installed."
+        fi
+        [ ! -f /etc/orbit/ai-router-guard/Caddyfile ] || printf "%s\n" "Guard Caddyfile present."
+        systemctl show orbit-ai-router-guard.service -p LoadState -p ActiveState -p SubState -p ExecMainStatus
+        ufw status numbered | grep -oE "orbit:ai-router-[a-z-]+" | sort -u || :
+        journalctl -u orbit-ai-router-guard.service -n 25 -o cat --no-pager |
+            grep -oiE "permission denied|address already in use|failed to parse|failed to start|no such file|error" | sort -u || :
+    '
+    exit
+fi
+if [[ $action == upstream ]]; then
+    [[ -f $scratch/owns-guest ]]
+    python3 -c '
+import json, sys
+try:
+    payload = json.load(sys.stdin)
+    assert payload["server"] == {"host": "127.0.0.1", "port": 8317}
+    assert len(payload["access"]["api-keys"]) == 1
+except (AssertionError, KeyError, TypeError, ValueError):
+    print("The fixture Gateway did not emit valid isolated router configuration.", file=sys.stderr)
+    sys.exit(1)
+print(json.dumps(payload))
+' > "$scratch/validated-config"
+    router sh -ec '
+        umask 077
+        cat >/etc/finalize-proof-router.yaml
+        install -d -m 0700 /var/lib/finalize-proof-router
+        systemd-run --quiet --unit=finalize-proof-router \
+            /usr/local/bin/cli-proxy-api -local-model -config /etc/finalize-proof-router.yaml
+    ' < "$scratch/validated-config"
+    for _ in {1..40}; do
+        if router ss -ltn 'sport = :8317' | grep -q '127.0.0.1:8317'; then
+            router python3 -c '
+import json, sys, urllib.request, urllib.error
+try:
+    key, = json.load(sys.stdin)["access"]["api-keys"]
+    request = urllib.request.Request("http://127.0.0.1:8317/v1/models", headers={"Authorization": "Bearer " + key})
+    with urllib.request.urlopen(request, timeout=5) as response:
+        assert response.status == 200 and isinstance(json.load(response).get("data"), list)
+except urllib.error.HTTPError as error:
+    print("Fixture CLIProxyAPI returned HTTP", error.code, file=sys.stderr)
+    sys.exit(1)
+except (AssertionError, KeyError, ValueError, OSError):
+    print("Fixture CLIProxyAPI did not verify its model catalog endpoint.", file=sys.stderr)
+    sys.exit(1)
+' < "$scratch/validated-config"
+            rm -f -- "$scratch/validated-config"
+            exit
+        fi
+        sleep .25
+    done
+    router systemctl show finalize-proof-router.service -p ActiveState -p SubState -p ExecMainStatus
+    router journalctl -u finalize-proof-router.service -n 25 -o cat --no-pager |
+        grep -oiE 'invalid config|failed to load|permission denied|address already in use|failed to parse|failed to start|no such file|unexpected end|panic|error' | sort -u >&2 || :
+    exit 1
+fi
+[[ $action == prepare && $# == 2 ]]
+mkdir -m 700 "$scratch"
+cat > "$scratch/authorized.pub"
+grep -Eq '^ssh-ed25519 [A-Za-z0-9+/=]+( |$)' "$scratch/authorized.pub"
+ssh-keygen -l -f "$scratch/authorized.pub" >/dev/null
+! incus info "$guest" >/dev/null 2>&1
+node mkdir -m 700 "$remote"
+source_image=$(node incus --project orbit-instances image info orbit-instance | awk '/^Fingerprint: /{print $2}')
+[[ $source_image =~ ^[a-f0-9]{64}$ ]]
+if ! incus image info "$source_image" >/dev/null 2>&1; then
+    node incus --project orbit-instances image export "$source_image" "$remote/root" >/dev/null
+    node tar -cf - -C "$remote" . | tar -xf - -C "$scratch"
+    shopt -s nullglob
+    archives=("$scratch"/root*)
+    [[ ${#archives[@]} -ge 1 && ${#archives[@]} -le 2 ]]
+    sudo -n incus image import "${archives[@]}" >/dev/null
+    incus image info "$source_image" >/dev/null
+    printf '%s\n' "$source_image" >"$scratch/owns-image"
+    rm -f -- "${archives[@]}"
+fi
+node rm -rf -- "$remote"
+release=8.1.12
+curl -fsSL --max-time 60 \
+    "https://github.com/router-for-me/CLIProxyAPI/releases/download/v$release/CLIProxyAPI_${release}_linux_amd64.tar.gz" \
+    -o "$scratch/router-release.tar.gz"
+printf '%s  %s\n' 0632a5ddb077b2ed2e8be4545a555407d2117da2e976dd80ec200116817e42ec "$scratch/router-release.tar.gz" | sha256sum --check --status
+tar -xf "$scratch/router-release.tar.gz" -C "$scratch" cli-proxy-api
+address=10.231.251.2
+client=10.231.251.3
+! incus network show "$network" >/dev/null 2>&1
+sudo -n incus network create "$network" ipv4.address=10.231.251.1/24 ipv4.nat=false ipv6.address=none dns.mode=none >/dev/null
+touch "$scratch/owns-network"
+touch "$scratch/owns-guest"
+sudo -n incus init "$source_image" "$guest" --no-profiles --storage inner --network "$network" >/dev/null
+sudo -n incus config device set "$guest" eth0 name=orbit "ipv4.address=$address"
+proxy=${HTTPS_PROXY:-${https_proxy:-}}
+[[ $proxy =~ ^http://([[:alnum:].-]+:[0-9]+)/?$ ]]
+sudo -n incus config device add "$guest" proof-egress proxy bind=instance listen=tcp:127.0.0.1:38081 \
+    "connect=tcp:${BASH_REMATCH[1]}" >/dev/null
+sudo -n incus start "$guest"
+for _ in {1..15}; do
+    if router test -e /run/systemd/private; then break; fi
+    sleep 1
+done
+router test -e /run/systemd/private
+router ip addr replace "$address/24" dev orbit
+router ip link set orbit up
+router bash -se <<'SETUP'
+set -eu
+printf '#!/bin/sh\nexit 101\n' >/usr/sbin/policy-rc.d
+chmod 0755 /usr/sbin/policy-rc.d
+opts=(-o Acquire::http::Proxy=http://127.0.0.1:38081 -o Acquire::https::Proxy=http://127.0.0.1:38081 -o Acquire::Retries=0)
+export DEBIAN_FRONTEND=noninteractive
+apt-get "${opts[@]}" update > /tmp/guard-apt.log 2>&1 && \
+    apt-get "${opts[@]}" install -y --no-install-recommends openssh-server ufw sudo >> /tmp/guard-apt.log 2>&1 || {
+    grep -oE '(^E: [A-Za-z ]+|404 Not Found|403 Forbidden|Connection refused|Could not connect|Temporary failure)' /tmp/guard-apt.log | sort -u >&2 || :
+    exit 1
+}
+getent passwd orbit >/dev/null || useradd -m -s /bin/bash orbit
+printf 'orbit ALL=(ALL) NOPASSWD:ALL\n' >/etc/sudoers.d/finalize-guard-proof
+chmod 0440 /etc/sudoers.d/finalize-guard-proof
+install -d -m 0700 -o orbit -g orbit /home/orbit/.ssh
+mkdir -p /run/sshd
+/usr/sbin/sshd -t
+ufw allow in on orbit to any port 22 proto tcp >/dev/null
+ufw --force enable >/dev/null
+systemctl start ssh.service
+SETUP
+router sh -ec '
+    cat > /home/orbit/.ssh/authorized_keys
+    chown orbit:orbit /home/orbit/.ssh/authorized_keys
+    chmod 600 /home/orbit/.ssh/authorized_keys
+' < "$scratch/authorized.pub"
+node cat /usr/bin/caddy | router sh -ec 'cat >/usr/bin/caddy; chmod 755 /usr/bin/caddy'
+test "$(node sha256sum /usr/bin/caddy)" = "$(router sha256sum /usr/bin/caddy)"
+router sh -ec 'cat >/usr/local/bin/cli-proxy-api; chmod 755 /usr/local/bin/cli-proxy-api' <"$scratch/cli-proxy-api"
+router cat /etc/ssh/ssh_host_ed25519_key.pub >"$scratch/host.pub"
+printf '%s %s\n' "$address" "$client"

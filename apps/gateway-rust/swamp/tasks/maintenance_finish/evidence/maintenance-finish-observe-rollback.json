@@ -1,0 +1,26 @@
+{
+  "assert_step": "stock-and-cleanup",
+  "case_id": "tasks-maintenance-finish-observe-rollback",
+  "completed_at": "2026-12-02T14:51:15.368Z",
+  "environment": "nested-gateway",
+  "expected": {
+    "duplicate_finish_delta": 0,
+    "enclosing_rollback_reverted_finish_and_watch": true,
+    "fixture_disposed": true,
+    "merged_and_closed_cases_passed": true
+  },
+  "fixture_sha256": "5a26cc5b4f60033b0a71d554262aeeb574a7f090f8e166b221c4a915e5046c2a",
+  "job": "baseline",
+  "observed": {
+    "duplicate_finish_delta": 0,
+    "enclosing_rollback_reverted_finish_and_watch": true,
+    "fixture_disposed": true,
+    "merged_and_closed_cases_passed": true
+  },
+  "php_vs_rust_parity": false,
+  "run_id": "2b1f52f1-bc62-4eaa-a2b4-8d7bd44ac159",
+  "staging_disposed": true,
+  "started_at": "2026-12-02T14:51:01.530Z",
+  "stock_commit": "e456184dbbac21d5fd595a1214862652c88ce1ea",
+  "workflow_sha256": "8bb89a683b21d1b63587a71b361b8b2e0edcb8e3433a8ead7890c1c4c8afdc19"
+}

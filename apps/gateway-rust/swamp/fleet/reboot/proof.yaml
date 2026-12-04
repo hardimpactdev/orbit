@@ -1,0 +1,117 @@
+id: f5eb854e-0b51-4953-99e3-50a879a63037
+name: held-fleet-reboot
+version: 1
+description: Assess a due and an absent reboot marker on two held ordinary Linux Nodes.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^mf-[a-f0-9]{24}$'}
+    driver: {type: string, pattern: '^/home/orbit/mf-[a-f0-9]{24}/driver$'}
+  required: [fixture, driver]
+  additionalProperties: false
+jobs:
+- name: setup
+  steps:
+  - name: create
+    task:
+      <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: '${{ "stock-fleet-reboot-create-" + inputs.fixture }}'
+      inputs:
+        env: &fixture {FIXTURE: '${{ inputs.fixture }}', DRIVER: '${{ inputs.driver }}'}
+        timeout: 120000
+        run: '"$DRIVER" "$FIXTURE" create'
+- name: check
+  dependsOn: [{job: setup, condition: &ok {type: succeeded}}]
+  steps:
+  - name: before
+    task:
+      <<: *command
+      behaviorName: '${{ "stock-fleet-reboot-before-" + inputs.fixture }}'
+      inputs:
+        env: *fixture
+        timeout: 60000
+        run: '"$DRIVER" "$FIXTURE" before'
+  - name: assert-before
+    dependsOn: [{step: before, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        "held_ordinary_nodes" in steps.before.outputs.stdout.trim().split("\n") &&
+        "due_and_absent_markers" in steps.before.outputs.stdout.trim().split("\n")
+      message: held-boot-assessment before observations did not match.
+      severity: high
+  - name: request
+    dependsOn: [{step: assert-before, condition: *ok}]
+    task:
+      <<: *command
+      behaviorName: '${{ "stock-fleet-reboot-request-" + inputs.fixture }}'
+      inputs:
+        env: *fixture
+        timeout: 60000
+        run: '"$DRIVER" "$FIXTURE" request'
+  - name: assert-request
+    dependsOn: [{step: request, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        "http_202" in steps.request.outputs.stdout.trim().split("\n") &&
+        "one_manual_reboot_operation" in steps.request.outputs.stdout.trim().split("\n")
+      message: held-boot-assessment request observations did not match.
+      severity: high
+  - name: terminal
+    dependsOn: [{step: assert-request, condition: *ok}]
+    task:
+      <<: *command
+      behaviorName: '${{ "stock-fleet-reboot-terminal-" + inputs.fixture }}'
+      inputs:
+        env: *fixture
+        timeout: 480000
+        run: '"$DRIVER" "$FIXTURE" terminal'
+  - name: assert-terminal
+    dependsOn: [{step: terminal, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        "succeeded" in steps.terminal.outputs.stdout.trim().split("\n") &&
+        "ordered_deferred_and_not_due" in steps.terminal.outputs.stdout.trim().split("\n") &&
+        "operator_hold_due_time_matches" in steps.terminal.outputs.stdout.trim().split("\n")
+      message: held-boot-assessment terminal observations did not match.
+      severity: high
+  - name: observe
+    dependsOn: [{step: assert-terminal, condition: *ok}]
+    task:
+      <<: *command
+      behaviorName: '${{ "stock-fleet-reboot-observe-" + inputs.fixture }}'
+      inputs:
+        env: *fixture
+        timeout: 60000
+        run: '"$DRIVER" "$FIXTURE" observe'
+  - name: assert-observe
+    dependsOn: [{step: observe, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        "boot_kernel_and_units_unchanged" in steps.observe.outputs.stdout.trim().split("\n") &&
+        "no_drain_or_reboot" in steps.observe.outputs.stdout.trim().split("\n")
+      message: held-boot-assessment observe observations did not match.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: setup, condition: &always {type: always}}
+  - {job: check, condition: *always}
+  steps:
+  - name: cleanup
+    task:
+      <<: *command
+      behaviorName: '${{ "stock-fleet-reboot-cleanup-" + inputs.fixture }}'
+      inputs:
+        env: *fixture
+        timeout: 120000
+        run: '"$DRIVER" "$FIXTURE" cleanup'
+  - name: assert-empty
+    dependsOn: [{step: cleanup, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.cleanup.outputs.stdout.trim() == "leftovers=0"'
+      message: Fixture cleanup did not establish zero leftovers.
+      severity: high

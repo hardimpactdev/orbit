@@ -14,7 +14,7 @@ covers:
 
 # Tools
 
-A Tool is an optional package that the Gateway manages on one Node, identified by `(node, manager, package)`. Orbit registers only packages you ask it to install or adopt. Discovery (`tool:scan`) reports installed packages without taking ownership. [`tool`](/cli/tool) lists the commands.
+A Tool is an optional package that the Gateway manages on one Node, identified by `(node, manager, package)`. Orbit registers only packages you ask it to install or adopt. Discovery (`tool:scan`) reports installed packages without taking ownership. [`tool`](/cli/tool) lists the commands. The Gateway checks the caller’s access to the owning Node before admitting a Tool write through the API or MCP.
 
 ## Package ownership
 
@@ -114,7 +114,7 @@ Unsupported platform/manager pairs return `tool.manager_unsupported` (422); abse
 
 Linux Tool Manager setup installs only the missing OS prerequisites of its manager, such as Homebrew's `build-essential procps curl file git ca-certificates`, with `apt-get install --no-upgrade`. A prerequisite installed at any version counts as present. Installed prerequisites are never upgraded, and held packages never move. apt may still upgrade an unheld dependency that a missing prerequisite needs.
 
-Linux `apt` installs and updates wait up to 300 seconds for busy dpkg locks (`-o DPkg::Lock::Timeout=300`); `apt-get update` and `dpkg --remove` fail immediately if locked. Linux `vp` launchers in `/usr/local/bin` export `VP_HOME` for the resolved store.
+Stock Linux `apt` installs and updates wait up to 300 seconds for busy dpkg locks (`-o DPkg::Lock::Timeout=300`). Stock `apt-get update` and `dpkg --remove` fail immediately when locked. The [Rust worker](/reference/gateway-engine#receipt-bound-tool-and-router-plans) checks the admitted package state under the APT frontend lock before changing the package. Linux `vp` launchers in `/usr/local/bin` export `VP_HOME` for the resolved store.
 
 ### Release Tools
 
@@ -122,7 +122,11 @@ A `release` Tool installs a CLI from a checksummed tarball of the recipe's agent
 
 The phase downloads the pinned tarball and checks the pin's SHA-256 or SHA-512 before it unpacks anything (`tool.release_checksum_mismatch`). It unpacks into a new version folder under `/opt/orbit-clients/<package>`, checks the binary (`tool.release_layout_mismatch`), and moves a new link onto `/opt/orbit-clients/bin/<bin>` with one rename. A link that already points at the pinned version is `unchanged`.
 
-Any failure removes the new folder and keeps the old link. A start Swamp refuses runs nothing on the Node: the Tool fails with `swamp.start_refused`, like a failed phase. A removal drops the link and the version folders. `tool:converge` hands a release Tool that failed its install or update, or links another version than it desires, to the same phase. Package discovery and inventory scans leave release Tools out: only their phase reads the linked version.
+Orbit holds the release lock while publication settles. After a failed install, Orbit removes the new version folder once it confirms the link is absent or points elsewhere. A first install that already published its link keeps the linked folder and that binary. A failed update restores the previous link before retiring the new folder.
+
+A start Swamp refuses runs nothing on the Node: the Tool fails with `swamp.start_refused`, like a failed phase. A removal drops the link and the version folders. `tool:converge` hands a release Tool that failed its install or update, or links another version than it desires, to the same phase. Package discovery and inventory scans leave release Tools out: only their phase reads the linked version.
+
+The [receipt-bound release plan](/reference/gateway-engine#receipt-bound-tool-and-router-plans) can own the first installation of a pinned archive on an eligible Linux Node with established release directories.
 
 ### Host Conn Server membership
 
@@ -253,6 +257,8 @@ One URI and suite belongs to one repository per Node: apt stops every read when 
 `tool:install`, `tool:adopt`, and `tool:update` take `repository` as the name of a repository of that Node. They refuse `tool.repository_missing` (422) when it does not exist and `tool.repository_not_ready` (409) when it is not ready. A Tool write never publishes or changes a repository. It writes only the per-package preference: the held one before its package write, then the confirmed one that adds the package once Orbit verified it from the repository. A Tool keeps the repository it references; change it by removing and installing the Tool again (`tool.repository_conflict`). Only an admitted install, adoption, update or convergence sets the reference; no package receipt or observation, on time or late, changes it.
 
 `tool:apt-repository-remove` refuses with `tool.repository_in_use` while any Tool references the repository, then removes its source, keyring, and preference.
+
+The Gateway checks the managed source, preferences and keyring before admitting a repository Operation to the [Rust worker](/reference/gateway-engine#receipt-bound-tool-and-router-plans). A removal that finds unexpected file contents or metadata refuses with `tool.repository_conflict`.
 
 Only the newest Operation admitted to publish or remove a repository decides its state. An add, a removal, and each convergence that publishes it take that place at admission. A report of older work read later changes nothing.
 

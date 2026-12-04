@@ -8,13 +8,39 @@ covers:
   - apps/gateway/{app/Infrastructure/AgentCommands/**,database/migrations/2027_01_02_000000_add_agent_failed_pin_to_nodes.php}
   - apps/gateway/app/{Http/Controllers/Api/AgentRealtimeController,Actions/Gateway/BootstrapGatewayAction}.php
   - {apps/gateway/app/Http/Middleware/RequireNodeAgentSecret.php,swamp/workflows/workflow-operation-node-agent-rekey.yaml}
-  - apps/gateway/app/{Domain/Nodes/{NodeAgentRekey*,NodeConverge*},Actions/Nodes/StartNodeConvergeAction,Console/Commands/RekeyNodeAgentCommand}.php
-  - apps/gateway/{database/migrations/{2026_12_03_000000_allow_cold_recipe_image_rebuilds,2027_01_11_120000_create_node_facts_table}.php,app/Models/NodeFact.php,app/Data/Nodes/NodeAgentData.php,app/Domain/NodeFacts/**,app/Actions/NodeFacts/**}
+  - apps/gateway/app/{Domain/Nodes/{NodeAgentRekey*,NodeConverge*,RustNodeAgentRekey,RustNodeBaseConverge},Actions/Nodes/StartNodeConvergeAction,Console/Commands/RekeyNodeAgentCommand}.php
+  - apps/gateway/{database/migrations/{2026_12_03_000000_allow_cold_recipe_image_rebuilds,2027_01_11_120000_create_node_facts_table,2027_04_03_000003_create_node_agent_rekey_transfers}.php,app/Models/NodeFact.php,app/Data/Nodes/NodeAgentData.php,app/Domain/NodeFacts/**,app/Actions/NodeFacts/**}
 ---
 
 # Node agent
 
-The agent binary also serves signed executor orders in a separate service mode. It verifies those orders with the pinned Gateway keys in the shared `orbit-nats` crate. [Executor actions](/reference/executor#action-primitives), including `incus.instance.ensure`, `config.apply`, a task copy's `git.fetch` and the read-only `instance.work_read` [signed read](/reference/executor#signed-reads), are not observer commands.
+The agent binary also serves signed executor orders in a separate service mode. It verifies those orders with the pinned Gateway keys in the shared `orbit-nats` crate. [Executor actions](/reference/executor#action-primitives), including `incus.instance.ensure`, `config.apply`, a task copy's `git.fetch` and the read-only `instance.work_read` [signed read](/reference/executor#signed-reads), are not observer commands. The signed host action interface also supports [conditional APT changes](/reference/executor#conditional-apt-change), [APT observations and conditional file actions](/reference/executor#conditional-files-and-apt-observations) and [host identity and network checks](/reference/executor#host-identity-and-network-checks). The WireGuard peer action can guard the live peer revision and reconcile the interface port and firewall mark in the same order.
+
+The Git capability report includes `git.bundle.from_guest` for bounded guest exports and `git.ref.push_stable_base` for the expected-base read and private credential input. The Gateway checks both before selecting signed Task publication.
+
+The Gateway selects the [receipt-bound Tool and Router plans](/reference/gateway-engine#receipt-bound-tool-and-router-plans) only for Nodes whose executor reports the actions and optional inputs each plan uses. A Conn Server dry run also needs the Node system bus to expose systemd’s loaded service command to the executor. See [the ExecStart read contract](/reference/executor#systemdunitread-and-restart-parity).
+
+The executor can check the first rule of a guest nftables output chain and add a local guest account to a supplementary group. It verifies the named account and group's numeric IDs before changing membership. [Action primitives](/reference/executor#action-primitives)
+
+The executor's authenticated PostgreSQL and Valkey actions connect inside the named Docker run. They use a separate Node encryption key for inbound credentials. The Gateway signing key verifies order authority. The Valkey endpoint probe checks Docker's published TCP binding for the named run and sends PING over a fresh unauthenticated socket. [Database actions bound to a container run](/reference/executor#database-actions-bound-to-a-container-run)
+
+Fresh Valkey provisioning requires the Docker and host actions for a dedicated volume, exclusive ACL creation, configured container health and both published endpoint checks. The Node reports each action in its executor capabilities. [Fresh Valkey provisioning](/reference/gateway-engine#fresh-valkey-provisioning-in-the-development-spike)
+
+The opt-in Instance restore uses the enrolled database executor for an availability read and a separate journal update. The seed copy uses the Incus executor on the sending and receiving Nodes. [Database and Incus executor contracts](/reference/executor#action-primitives)
+
+Managed PostgreSQL removal requires `postgres.database.guard`, `postgres.database.drop` and `postgres.role.drop` from the host family, and a Docker family report that supports journaled container inspection with labels. Provision the executor recipient key before selecting the Rust handler. The host family reports `postgres.role.read` for preflight of a named role in the inspected PostgreSQL run.
+
+For PostgreSQL reader creation, the host family also reports guarded role creation, credential assignment, ACL reads and grants, and fresh SCRAM login attestation. The executor checks the container PID and start time around these calls and suppresses PostgreSQL statement and parameter logging during credential assignment. [Database actions bound to a container run](/reference/executor#database-actions-bound-to-a-container-run)
+
+Managed PostgreSQL creation also needs the database read and create actions and the ACL restriction action. The executor verifies the inspected container run, cluster identity and resource OIDs before applying database and schema permissions. The Incus family reports the bounded guest service start, read and stop actions for an identified guest generation and systemd invocation. [Executor action contracts](/reference/executor#primitives)
+
+Managed PostgreSQL create recovery requires both `postgres.role.create_attempt` and `postgres.database.create_attempt` in the Node capability report. The executor checks the attempt and exact ownership before accepting a prior write as part of the current Operation.
+
+A host executor reporting `config.caddy_staged_publication` can validate a staged Caddyfile, promote it under a revision guard, and reload the named service. [Staged Caddy publication](/reference/executor#staged-caddy-publication)
+
+The stopped-copy executor reapplies the guest network wait mask during seed preparation. Existing cached seeds therefore get the mask before the copy boots. [Instance guest networking](/reference/development-containers#network)
+
+The machine executor supports guarded sealed file ranges on the Node. The order names the expected numeric UID and whole-file size limit, and the executor checks both before it reads the file. See [guarded sealed reads](/reference/executor#row-2-options).
 
 `orbit-agent` is a Rust binary installed on managed Linux Nodes. It operates in four modes:
 
@@ -68,7 +94,7 @@ Agent 0.51.0 adds incus, git and discard inputs and removes the old Process and 
 
 Agent `0.52.0` adds `content` to `file.read`: a byte range of the file (1 to 32768 bytes) with the whole file's `sha256` and `size`. The agent reports `file.read_content` with the host family, so family gates are unchanged.
 
-Agent `0.53.0` gives `ufw.ensure_rule` a full tuple owned by its exact comment (feature `ufw.ensure_rule_tuple`) and a receipt fence (feature `ufw.ensure_rule_fenced`), and adds the read-only `ufw.rule.list`. Both are in the known firewall family, so family gates are unchanged.
+Agent `0.16.0` introduces `ufw.ensure_rule` in the [firewall family](/reference/executor#the-firewall-family). Agent `0.53.0` adds the read-only `ufw.rule.list` action and extends `ufw.ensure_rule` with a full tuple owned by its exact comment (feature `ufw.ensure_rule_tuple`) and a receipt fence (feature `ufw.ensure_rule_fenced`).
 
 Agent `0.54.0` gives `git.history.read`'s `reachable` query `not_remotes` (feature `git.history.reachable_not_remotes`), `skip` paging with `next_skip` (feature `git.history.reachable_skip`), and `tips_refs` with blob lists for `tips` and `not` (feature `git.history.reachable_sets`). All are in the known git family, so family gates are unchanged.
 
@@ -84,11 +110,47 @@ Agent `0.40.0` adds `incus.acl.ensure`, `incus.device.ensure` and `incus.volume.
 
 The pinned executor has the host catalogue primitives `config.apply`, `file.ensure` (with a host-side `source_path`), `dotenv.ensure`, `posix.acl.ensure`, `ca.trust.ensure`, `systemd.unit.ensure` and `http.probe`.
 
+An executor that supports the dedicated Ingress relocation inputs reports `http.probe.status_mode` for HTTP status modes, `ufw.ensure_rule_interface_ipv4_any` for the member trust rule and `apt.apply_local_archive` for a signed local Debian package pin. [Executor action contracts](/reference/executor#primitives)
+
+A Docker-enabled executor that supports guarded removal lists `docker.container.read_presence` and `docker.container.expected_id` in its capability report. The Gateway uses those capabilities to confirm absence and bind deletion to an immutable container ID. See [the Docker family](/reference/executor#the-docker-family).
+
+A Node reports `directory.publish_if_absent` when its executor can publish a prepared directory without replacing an occupied destination. [Conditional file contracts](/reference/executor#conditional-files-and-apt-observations)
+
+The `file.executable.version_typed_probe` capability identifies a Node that can check a pinned executable with one of its fixed version probes. [Executable version checks](/reference/executor#conditional-files-and-apt-observations)
+
+For guarded unit installation and removal on the Node, check the capability report for `file.ensure.path_guard`, `file.read_root`, `systemd.manager.ensure_force` and `systemd.unit.read_runtime`. The report identifies support for these options on the selected Node. Reading a concrete host template instance requires the reported `systemd.unit.read_template` feature. [Host action contracts](/reference/executor#the-host-family)
+
+The transient execution actions check the boot and launch identity of one systemd service. The executor advertises `systemd.transient.exec.protected_stdin` when the selected Node has a valid local profile catalogue and recipient key. [Transient service start and stop](/reference/executor#transient-service-start-and-stop)
+
 The observer listens on no network port. To build and test the agent workspace, see [Bun and Rust projects](/reference/bun-and-rust-projects#node-agent).
+
+Check a Node's report for the action or feature you need. Look for `file.download.ensure` to download a file and verify its digest, or `git.blob.read` to read part of a file at a specific commit. The `file.line.ensure_existing` feature lets you replace a line in a named section after checking the file's digest. The `file.line.ensure_first_key` feature replaces the first matching row or prepends a missing row under the same digest guard.
+
+The `wireguard.link.read` action reports the administrative link state, installed public key, listen port and firewall mark. The `dns.private.query` action reports the private resolver’s response code and authoritative flag alongside the exact-address check. The `machine.kernel.read` action reports the running kernel release. Look for `systemd.unit.ensure_try_restart_at` to try-restart the observed service invocation inside a running guest. [Executor action contracts](/reference/executor#primitives)
+
+The Instance executor bounds graceful container shutdown and forces a still-running guest off if the grace period expires. Its checkout action waits for guest exec before running Git. [Executor action contracts](/reference/executor#the-incus-family)
+
+Host checkout cleanup uses `git.worktree.others_page` to observe ignored paths and directory boundaries. Each `git.cleanup_entry` order changes one untracked entry under the worktree lock.
+
+The host executor advertises `file.stat` for a file’s modification time and `systemd.unit.failed_list` for the local system manager’s failed units. See [bounded host reads](/reference/executor#bounded-host-reads).
+
+Check for `phpactor.index.ensure` to build an index under a non-root account in a local guest. The `file.read.guest_entries` feature lists a single guest directory or returns a symlink target for the named path. See [executor action contracts](/reference/executor#primitives).
+
+Check for `file.stat.guest_permissions` to observe ownership, mode and ACL presence for a guest path. The Git executor advertises `git.worktree.index_flags` so the Gateway can check whether index flags hide tracked changes before recording a seed as clean. See [bounded host reads](/reference/executor#bounded-host-reads) and [Git worktree counts](/reference/executor#the-git-family).
+
+The `systemd.manager.ensure_force_at` capability enables an explicit reload of the manager in a running local guest. See [the systemd manager](/reference/executor#the-systemd-manager).
+
+Check for `git.checkout.guarded_rename` to move a guest branch under Git's native locks. The executor verifies the guest identity and its helper binary before running the helper as the workspace account. See [the Git family](/reference/executor#the-git-family).
+
+The executor can issue a local guest server session with a recipient-bound receipt, including from the read-only agent folder of an unshifted guest. With `systemd.unit.read_guest_processes`, it reports the active invocation and process membership of a local guest unit. A guarded restart can require that invocation and the exact membership the Gateway observed. The host family reports these through its [action and feature lists](/reference/executor#the-host-family).
+
+A Node that advertises `program.version.read` can read an executable's version from a verified read-only guest mount as the named account. The Gateway uses the reported version to check the pinned server during a live switch.
 
 ## Where it runs
 
 The Gateway installs the observer on every active managed Linux Node with a WireGuard address and pinned SSH host key. Only those Nodes hold an agent secret.
+
+When the Gateway repairs DNS on a WireGuard peer, it takes the peer fence before calling the native command. See [Repair one peer](/reference/private-dns#repair-one-peer).
 
 macOS Nodes have no observer service, agent secret, or LaunchAgent; macOS releases ship command-mode binaries only (`macos-aarch64`, `macos-x86_64`).
 
@@ -231,7 +293,7 @@ The observer connects directly to the Gateway's WireGuard IP (`https://gateway.o
 2. Connects to Reverb on port 443 with `TCP_NODELAY`, authenticates both channels via `POST /api/v1/agent/broadcasting/auth`, and publishes its initial snapshot.
 3. Forwards server `executor-order` events on `presence-node.{id}` verbatim to `/run/orbit-executor.sock` and returns each reply line as `client-executor-result`.
 
-All agent endpoints require an active WireGuard peer and valid bearer secret (`peer.identity_unknown`, `agent.secret_required`, `agent.secret_invalid`, `agent.node_ineligible`, `agent.channel_forbidden`, `realtime.not_configured`, `realtime.not_serving`). Reconnects use jittered exponential backoff capped at 30 seconds. An exclusive lock on `/etc/orbit/agent` ensures only one observer runs per Node inside `orbit-agent.service`.
+All agent endpoints require an active WireGuard peer and valid bearer secret (`peer.identity_unknown`, `agent.secret_required`, `agent.secret_invalid`, `agent.node_ineligible`, `agent.channel_forbidden`, `realtime.not_configured`, `realtime.not_serving`). Reconnects use jittered exponential backoff capped at 30 seconds. An exclusive lock on `/etc/orbit/agent` ensures only one observer runs per Node inside `orbit-agent.service`. The executor locks the existing secret file during a guarded rekey, so the observer can keep running until the new credential is ready for its restart.
 
 ## Agent secret
 
@@ -243,7 +305,11 @@ Standalone `node:converge` verifies the secret against the stored hash and never
 php artisan orbit:node-agent-rekey <node-id> [--attempt=N]
 ```
 
-This writes the new secret via Swamp (`node.agent_rekey`), restarts `orbit-agent.service`, verifies the SHA-256 on disk, and only then updates the stored verifier. `--attempt` defaults to `1` and forms the Operation idempotency key (`node-agent-rekey-<node-id>-<attempt>`): reusing a Node ID and attempt number returns the existing Operation without generating a new secret, so increment `--attempt` for every new rotation or retry after a failed attempt.
+This starts `node.agent_rekey`, which writes the new secret, restarts `orbit-agent.service`, verifies the SHA-256 on disk, and only then updates the stored verifier. `--attempt` defaults to `1` and forms the Operation idempotency key (`node-agent-rekey-<node-id>-<attempt>`): reusing a Node ID and attempt number returns the existing Operation without generating a new secret, so increment `--attempt` for every new rotation or retry after a failed attempt.
+
+The Rust receipt plan for rekey is opt-in. The Gateway needs the public key for the Node's independent executor recipient in `ORBIT_NODE_AGENT_REKEY_RECIPIENTS`, keyed by Node ID. Install the recipient’s private key at `/etc/orbit/executor/agent-rekey.key` on the Node with owner `root:root` and mode `0600`. Verify independent recovery before selecting the plan. A failure after the file write keeps the Gateway's previous verifier. Restore the matching Node credential over the independent recovery channel before retrying.
+
+The manual base Converge receipt plan is also opt-in. The Gateway compares all five saved mutation-phase digests using the configured stock Swamp bundle (`ORBIT_NODE_CONVERGE_BUNDLE`). The plan requires a pinned CLI and agent and independently reads the platform, agent binary, agent unit, CLI link and CLI target. A failed end check fails the Operation even when the mutation phases were unchanged.
 
 ## Gateway view
 
@@ -296,7 +362,7 @@ The systemd unit runs as `root` with `NoNewPrivileges=yes`, `ProtectSystem=stric
 
 Run the Rust workspace checks (`cargo test`, `cargo clippy`) as a normal user; see [Bun and Rust projects](/reference/bun-and-rust-projects#node-agent).
 
-GitHub Actions builds the test profile without debug information to leave room for tests, Clippy, and cache saving in the four-minute agent job. Debug assertions, local builds, and release profiles stay unchanged.
+Pull requests and merge queue runs that select the agent checks also build the static Linux agent and executor with the release workflow’s `scripts/build-delivery` command. The four-minute lint and test jobs run in parallel with this delivery build. CI omits debug information from the test profile and keeps debug assertions enabled.
 
 ## Releases
 

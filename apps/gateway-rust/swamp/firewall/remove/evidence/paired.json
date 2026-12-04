@@ -1,0 +1,194 @@
+{
+  "base_commit": "c24cce19dfcb57dec6a673694ccd22b71355a360",
+  "case_id": "remove-http-paired",
+  "cleanup": {
+    "php": {
+      "directory_removed": true,
+      "processes": 0
+    },
+    "rust": {
+      "directory_removed": true,
+      "processes": 0
+    }
+  },
+  "duration_ms": 19991,
+  "executor_sha256": "d27c15dcf00a6c7bfb41b24b78ce8eab4067d94bb42b304611d5ad474f60a539",
+  "expected": {
+    "admission": [
+      202,
+      "queued",
+      "firewall.remove"
+    ],
+    "after": [
+      "000:28",
+      "000:28"
+    ],
+    "before": [
+      "200:0",
+      "000:28"
+    ],
+    "bus": {
+      "changes": 1,
+      "nonce_matches": true,
+      "orders": [
+        [
+          "ufw.ensure_rule",
+          {
+            "action": "allow",
+            "comment": "orbit parity",
+            "ensure": "absent",
+            "port": "8443",
+            "protocol": "tcp",
+            "retain": false,
+            "source": "10.231.0.1"
+          }
+        ]
+      ],
+      "receipts": 1,
+      "status": "applied"
+    },
+    "record": [],
+    "rows": [
+      "8443/tcp DENY IN Anywhere",
+      "22/tcp ALLOW IN Anywhere",
+      "8443/tcp (v6) DENY IN Anywhere (v6)",
+      "22/tcp (v6) ALLOW IN Anywhere (v6)"
+    ],
+    "terminal": {
+      "error_code": null,
+      "kind": "firewall.remove",
+      "result": {
+        "backend": "absent"
+      },
+      "status": "succeeded",
+      "steps": [
+        [
+          "ensure-0",
+          "succeeded"
+        ]
+      ]
+    }
+  },
+  "jobs": [
+    {
+      "name": "php",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "succeeded"
+        },
+        {
+          "name": "live result",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "rust",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "succeeded"
+        },
+        {
+          "name": "live result",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "parity",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare observations",
+          "status": "succeeded"
+        },
+        {
+          "name": "same live result",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "fixture-down",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "down",
+          "status": "succeeded"
+        },
+        {
+          "name": "zero leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "observed": {
+    "admission": [
+      202,
+      "queued",
+      "firewall.remove"
+    ],
+    "after": [
+      "000:28",
+      "000:28"
+    ],
+    "before": [
+      "200:0",
+      "000:28"
+    ],
+    "bus": {
+      "changes": 1,
+      "nonce_matches": true,
+      "orders": [
+        [
+          "ufw.ensure_rule",
+          {
+            "action": "allow",
+            "comment": "orbit parity",
+            "ensure": "absent",
+            "port": "8443",
+            "protocol": "tcp",
+            "retain": false,
+            "source": "10.231.0.1"
+          }
+        ]
+      ],
+      "receipts": 1,
+      "status": "applied"
+    },
+    "record": [],
+    "rows": [
+      "8443/tcp DENY IN Anywhere",
+      "22/tcp ALLOW IN Anywhere",
+      "8443/tcp (v6) DENY IN Anywhere (v6)",
+      "22/tcp (v6) ALLOW IN Anywhere (v6)"
+    ],
+    "terminal": {
+      "error_code": null,
+      "kind": "firewall.remove",
+      "result": {
+        "backend": "absent"
+      },
+      "status": "succeeded",
+      "steps": [
+        [
+          "ensure-0",
+          "succeeded"
+        ]
+      ]
+    }
+  },
+  "operation": "firewall.remove",
+  "php_vs_rust_parity": true,
+  "run_id": "5a373cc0-9178-4681-b535-f0e215bfadef",
+  "rust_binary_sha256": "f631188a7ece0d727abc2434277333af5060cd527db2e936eb109602cced58ef",
+  "verdict": "passed",
+  "verified_at": "2026-12-03T02:13:13.546Z",
+  "workflow_path": "spikes/laravel-rust-queue/swamp/firewall/remove/proof.yaml",
+  "workflow_sha256": "e9beef5a23391ed53e5094f171ceb0929a3b3f7d1264053deb544a9eecdc3ca3"
+}

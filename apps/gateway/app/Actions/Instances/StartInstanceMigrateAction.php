@@ -12,6 +12,7 @@ use App\Domain\InstanceMigration\InstanceMigration;
 use App\Domain\InstanceMigration\InstanceMigrationRoute;
 use App\Domain\InstanceMigration\MigratedProcessDefinitions;
 use App\Domain\InstanceMigration\MigrateSchedules;
+use App\Domain\InstanceMigration\RustInstanceMigrate;
 use App\Domain\Instances\ContainerProcesses;
 use App\Domain\Instances\DefaultInstanceName;
 use App\Domain\Instances\InstanceContainer;
@@ -22,10 +23,14 @@ use App\Domain\Instances\InstancePlacement;
 use App\Domain\Instances\InstanceState;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStatus;
+use App\Domain\Operations\OperationStore;
+use App\Domain\Operations\RoutePublicationHolds;
+use App\Domain\Operations\RouteWriteNodes;
 use App\Domain\Routes\RouteStatus;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\SourceControl\ApplicationDirectory;
+use App\Infrastructure\Swamp\SwampDispatch;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
 use App\Infrastructure\WireGuard\PeerDnsPolicy;
 use App\Models\DatabaseConnection;
@@ -139,7 +144,11 @@ final readonly class StartInstanceMigrateAction
                 $environmentTargets[] = ['host' => ValidatedData::string($name['name']), 'port' => ValidatedData::integer($name['port'])];
             }
             $reach = array_map($this->endpoint(...), $databases['servers']);
-            $publication = $route === null || $before === null ? null : $this->routes->capture($instance, $route, $runtime, $before);
+            $rust = app(RustInstanceMigrate::class);
+            $publication = $route === null || $before === null ? null : $this->routes->capture(
+                $instance, $route, $runtime, $before, $rust->selected($instance, $route, $hadReservation));
+            $caddy = $publication['rust_caddy'] ?? null;
+            unset($publication['rust_caddy']);
 
             $operation = $this->operations->execute(InstanceMigration::Kind, 'instance', $instance->id, $node->id, [
                 'instance_id' => $instance->id, 'project_id' => $instance->project_id, 'node_id' => $node->id,
@@ -161,8 +170,15 @@ final readonly class StartInstanceMigrateAction
                 ],
                 'container' => $container,
                 ...($default === null ? [] : ['model_route' => app(InstanceModelRoute::class)->status()]),
-            ], $caller, $requestId);
+            ], $caller, $requestId, lockKey: $caddy === null ? null : OperationStore::lockKey('instance', $instance->id), start: $caddy === null);
             $runtime->update(['operation_id' => $operation->id]);
+            if ($caddy !== null && $operation->wasRecentlyCreated) {
+                RouteWriteNodes::refuseBesideEngine($operation);
+                $rust->stagePublication($operation, $caddy);
+                if (app(RoutePublicationHolds::class)->admit($operation) && ! $rust->tryBind($operation)) {
+                    app(SwampDispatch::class)->start($operation);
+                }
+            }
 
             return $operation;
         });

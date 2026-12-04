@@ -1,5 +1,5 @@
 //! `file.line.ensure`: one line, or one block of lines between a begin and an end marker, in one existing file, present or
-//! absent. Every other byte of the file stays as it is: its lines, their order, their whitespace and the final newline.
+//! absent. The default selectors preserve all other bytes. The first-key selector uses LF when it rewrites a file.
 //! Written with `file.ensure`'s guards: the file opens without following a link, `from_sha256` guards it, the new bytes
 //! go beside it with the old owner, mode and access list and move in place only while the old file is still as read, the
 //! folder is synced, and the file is read back.
@@ -81,6 +81,9 @@ struct Input {
     /// A line's first field, split on spaces and tabs, such as `127.0.1.1` or `hosts:`.
     key: Option<String>,
     block: Option<Block>,
+    existing: Option<Existing>,
+    /// The first whitespace-delimited field to replace, or prepend when missing.
+    first_key: Option<String>,
     /// When set, the live file must still hold this digest, or already the result, else nothing changes.
     from_sha256: Option<String>,
 }
@@ -94,6 +97,15 @@ struct Block {
     lines: Option<Vec<String>>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Existing {
+    section: String,
+    prefix: String,
+    #[serde(default)]
+    insert_if_missing: bool,
+}
+
 /// What the order names in the file, checked.
 #[derive(Debug, PartialEq, Eq)]
 enum Target<'a> {
@@ -101,6 +113,8 @@ enum Target<'a> {
     Line(&'a str),
     /// The line whose first field is the key; `None` to remove every such line.
     Keyed(&'a str, Option<&'a str>),
+    FirstKey(&'a str, &'a str),
+    Existing { section: &'a str, prefix: &'a str, line: &'a str, insert_if_missing: bool },
     /// The block between the markers; `None` to remove it.
     Block(&'a str, &'a str, Option<&'a [String]>),
 }
@@ -241,6 +255,36 @@ fn target(input: &Input) -> Result<Target<'_>, Failure> {
         return Err(invalid("file line"));
     }
     let present = input.state == State::Present;
+    if let Some(first_key) = input.first_key.as_deref() {
+        let line = input.line.as_deref().ok_or_else(|| invalid("first keyed line"))?;
+        if present
+            && input.key.is_none()
+            && input.block.is_none()
+            && input.existing.is_none()
+            && input.from_sha256.is_some()
+            && marker(line)
+            && line.split_whitespace().next() == Some(first_key)
+        {
+            return Ok(Target::FirstKey(first_key, line));
+        }
+        return Err(invalid("first keyed line"));
+    }
+    if let Some(Existing { section, prefix, insert_if_missing }) = &input.existing {
+        let line = input.line.as_deref().ok_or_else(|| invalid("existing section line"))?;
+        if present
+            && input.key.is_none()
+            && input.block.is_none()
+            && input.from_sha256.is_some()
+            && marker(section)
+            && !section.contains(['[', ']'])
+            && marker(prefix)
+            && marker(line)
+            && line.starts_with(prefix)
+        {
+            return Ok(Target::Existing { section, prefix, line, insert_if_missing: *insert_if_missing });
+        }
+        return Err(invalid("existing section line"));
+    }
     match (input.line.as_deref(), input.key.as_deref(), &input.block) {
         (Some(line), None, None) if marker(line) => Ok(Target::Line(line)),
         (Some(line), Some(key), None) if present && marker(line) && field(line.as_bytes()) == Some(key.as_bytes()) => Ok(Target::Keyed(key, Some(line))),
@@ -311,8 +355,9 @@ fn field(line: &[u8]) -> Option<&[u8]> {
     line.split(|byte| matches!(byte, b' ' | b'\t')).find(|part| !part.is_empty())
 }
 
-/// The file's bytes with the target in its state, or `None` when it holds already. Every line the target does not name
-/// keeps its bytes and its line ending. An error names why the file does not say where the target is.
+/// The file's bytes with the target in its state, or `None` when it holds already. An error names why the file
+/// does not say where the target is.
+#[expect(clippy::too_many_lines, reason = "Preserve the line and block cases in one renderer")]
 fn render(current: &[u8], target: &Target<'_>, state: State) -> Result<Option<Vec<u8>>, &'static str> {
     // Each line with its own `\n`; the last one may have none.
     let lines: Vec<&[u8]> = current.split_inclusive(|byte| *byte == b'\n').collect();
@@ -346,6 +391,59 @@ fn render(current: &[u8], target: &Target<'_>, state: State) -> Result<Option<Ve
                 (None, []) => return Ok(None),
                 (None, named) => out = join(&without(&lines, named)),
             }
+        }
+        Target::FirstKey(key, line) => {
+            let current = std::str::from_utf8(current).map_err(|_| "first keyed line requires UTF-8")?;
+            let mut rows: Vec<&str> = current.lines().collect();
+            if let Some(first) = rows.iter_mut().find(|row| row.split_whitespace().next() == Some(key)) {
+                if *first == line {
+                    return Ok(None);
+                }
+                *first = line;
+            } else {
+                rows.insert(0, line);
+            }
+            out = rows.join("\n").into_bytes();
+            out.push(b'\n');
+        }
+        Target::Existing { section, prefix, line, insert_if_missing } => {
+            let mut in_section = false;
+            let mut section_index = None;
+            let mut found = None;
+            for (index, bytes) in lines.iter().enumerate() {
+                let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+                let header = body.trim_ascii();
+                if let Some(header) = header.strip_prefix(b"[") {
+                    in_section = header.strip_suffix(b"]") == Some(section.as_bytes());
+                    if in_section && section_index.replace(index).is_some() {
+                        return Err("the section is named twice");
+                    }
+                } else if in_section && body.starts_with(prefix.as_bytes()) && found.replace(index).is_some() {
+                    return Err("more than one line has the prefix");
+                }
+            }
+            let index = match found {
+                Some(index) => index,
+                None if insert_if_missing => {
+                    let header = section_index.ok_or("the named section is missing")?;
+                    let split = lines[..=header].iter().map(|line| line.len()).sum();
+                    let mut out = appended(&current[..split], &[line]);
+                    out.extend_from_slice(&current[split..]);
+                    return Ok(Some(out));
+                }
+                None => return Err("the existing section line is missing"),
+            };
+            let ending: &[u8] = if lines[index].ends_with(b"\r\n") {
+                b"\r\n"
+            } else if lines[index].ends_with(b"\n") {
+                b"\n"
+            } else {
+                b""
+            };
+            let replaced = [line.as_bytes(), ending].concat();
+            let mut parts = lines;
+            parts[index] = &replaced;
+            out = join(&parts);
         }
         Target::Block(begin, end, body) => {
             let at = |marker: &str| -> Vec<usize> { (0..lines.len()).filter(|index| text(lines[*index]) == marker.as_bytes()).collect() };
@@ -397,4 +495,79 @@ fn appended(current: &[u8], added: &[&str]) -> Vec<u8> {
         out.push(b'\n');
     }
     out
+}
+
+#[cfg(test)]
+mod existing_tests {
+    use super::*;
+
+    #[test]
+    fn guarded_section_insert_keeps_the_peer_section_and_other_hooks() {
+        let target = Target::Existing {
+            section: "Interface",
+            prefix: "PostUp = managed ",
+            line: "PostUp = managed new",
+            insert_if_missing: true,
+        };
+        let current = b"[Interface]\nPostUp = other\n[Peer]\nPostUp = managed peer";
+        let expected = b"[Interface]\nPostUp = managed new\nPostUp = other\n[Peer]\nPostUp = managed peer";
+        assert_eq!(render(current, &target, State::Present).unwrap().as_deref(), Some(expected.as_slice()));
+        assert_eq!(render(expected, &target, State::Present), Ok(None));
+        assert!(render(b"[Peer]\nPostUp = managed peer", &target, State::Present).is_err());
+    }
+
+    #[test]
+    fn guarded_existing_line_matches_only_one_hook_in_the_named_section() {
+        let current = b"[Interface]\nPostUp = managed old\nPostUp = other\n[Peer]\nPostUp = managed peer";
+        let input: Input = serde_json::from_value(serde_json::json!({
+            "path": "/config",
+            "state": "present",
+            "line": "PostUp = managed new",
+            "existing": {"section": "Interface", "prefix": "PostUp = managed "},
+            "from_sha256": sha256(current),
+        })).unwrap();
+        let selector = target(&input).unwrap();
+        let expected = b"[Interface]\nPostUp = managed new\nPostUp = other\n[Peer]\nPostUp = managed peer";
+        assert_eq!(render(current, &selector, State::Present).unwrap().as_deref(), Some(expected.as_slice()));
+        assert_eq!(render(expected, &selector, State::Present).unwrap(), None);
+        assert!(render(b"[Interface]\nPostUp = other", &selector, State::Present).is_err());
+        assert!(render(b"[Interface]\nPostUp = managed a\nPostUp = managed b", &selector, State::Present).is_err());
+        assert!(render(b"[Interface]\nPostUp = managed a\n[Interface]", &selector, State::Present).is_err());
+    }
+}
+
+#[cfg(test)]
+mod first_key_tests {
+    use super::*;
+
+    #[test]
+    fn guarded_first_key_replaces_only_the_first_match_or_prepends() {
+        let current = b"127.0.0.1 localhost\r\n  127.0.1.1 old\r\n127.0.1.1 later";
+        let line = "127.0.1.1\tnew";
+        let mut order = serde_json::json!({
+            "path": "/etc/hosts",
+            "state": "present",
+            "line": line,
+            "first_key": "127.0.1.1",
+            "from_sha256": sha256(current),
+        });
+        let input: Input = parse(&order).expect("input");
+        let target = target(&input).expect("selector");
+        let expected = b"127.0.0.1 localhost\n127.0.1.1\tnew\n127.0.1.1 later\n";
+        assert_eq!(
+            render(current, &target, State::Present).expect("replace").as_deref(),
+            Some(expected.as_slice())
+        );
+        assert_eq!(render(expected, &target, State::Present), Ok(None));
+        assert_eq!(render(b"127.0.0.1 localhost\r\n127.0.1.1\tnew", &target, State::Present), Ok(None));
+        assert_eq!(
+            render(b"127.0.0.1 localhost", &target, State::Present)
+                .expect("prepend")
+                .as_deref(),
+            Some(b"127.0.1.1\tnew\n127.0.0.1 localhost\n".as_slice())
+        );
+        order.as_object_mut().expect("object").remove("from_sha256");
+        let unguarded: Input = parse(&order).expect("input");
+        assert!(super::target(&unguarded).is_err());
+    }
 }

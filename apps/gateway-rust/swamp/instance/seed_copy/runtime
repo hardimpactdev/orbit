@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# Serve the unchanged production workflow and reconcile its outcome in a private Gateway.
+set -euo pipefail
+umask 077
+fixture=${1:?}
+phase=${2:?}
+[[ $fixture =~ ^p1-[a-f0-9]{16}$ && $(hostname -s) == nested-gateway ]]
+base="/home/orbit/mig-seed-copy-$fixture"
+cd "$base"
+
+export HOME=/home/orbit SHELL=/usr/bin/bash USER=orbit LOGNAME=orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+export SWAMP_HOME="$base/swamp-home" SWAMP_CONFIG_DIR="$base/swamp-config" DENO_DIR="$base/deno"
+export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
+product="$base/source/swamp"
+app="$base/source/apps/gateway"
+principal="user:mig-seed-copy-$fixture"
+owner=$(cat owner)
+[[ $owner == php || $owner == rust ]]
+app_host=127.0.0.1
+if [[ $owner == rust ]]; then app_host=10.45.0.1; fi
+api() { curl --noproxy '*' -fsS --max-time 10 "$@"; }
+
+case "$phase" in
+    provision)
+        cd "$product"
+        sed -i "s/^repoId:.*/repoId: $(cat /proc/sys/kernel/random/uuid)/" .swamp.yaml
+        swamp vault create local_encryption orbit-control-inputs --json >/dev/null
+        swamp access token mint gateway --principal "$principal" --duration 25m --json >/dev/null
+        swamp access token reveal gateway --yes --json |
+            python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("token") or d.get("credential") or d["value"])' >"$base/keys/api"
+        swamp worker token create "mig-seed-copy-$fixture" --duration 25m --json |
+            python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/keys/worker"
+        exit 0
+        ;;
+    hold)
+        [[ $EUID == 0 ]]
+        mount --make-rprivate /
+        install -d -o orbit -g orbit -m 0700 "$base/private-tmp"
+        mount --bind "$base/private-tmp" /tmp
+        mount --bind "$base/keys/identity" /etc/orbit/swamp-role-worker/ssh-identity
+        printf '127.0.0.1 localhost swamp.orbit\n' >"$base/hosts"
+        chmod 644 "$base/hosts"
+        mount --bind "$base/hosts" /etc/hosts
+        exec setpriv --reuid=orbit --regid=orbit --init-groups --inh-caps +net_bind_service --ambient-caps +net_bind_service -- "$base/runtime" "$fixture" services
+        ;;
+esac
+
+[[ $(id -un) == orbit ]]
+export APP_ENV=local APP_DEBUG=false APP_KEY="$(cat keys/laravel)" APP_URL="http://$app_host:18431"
+export DB_CONNECTION=sqlite DB_DATABASE="$base/gateway.sqlite" LARAVEL_STORAGE_PATH="$base/storage"
+export ORBIT_GATEWAY_CHECKOUT="$app" ORBIT_HOME="$base/orbit-home"
+export CACHE_STORE=file LOG_CHANNEL=stderr LOG_LEVEL=info
+export BROADCAST_CONNECTION=null ORBIT_GATEWAY_QUEUE_DRIVER=database ORBIT_NATS_SEED=
+export ORBIT_SWAMP_ADDRESS=127.0.0.1 ORBIT_SWAMP_CA_PATH="$base/keys/ca.pem"
+export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat keys/identity.pub)"
+export ORBIT_SWAMP_RUN_TOKEN="$(cat keys/api)" ORBIT_SWAMP_READ_TOKEN="$(cat keys/api)"
+export ANSIBLE_HOME="$base/ansible-home"
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+
+if [[ $owner == rust ]]; then
+    source "$base/rust-bus"
+    if [[ $phase != services ]]; then seed_copy_bus_env; fi
+fi
+
+php_fixture() { php "$base/fixture.php" "$base" "$1" "$fixture"; }
+
+case "$phase" in
+    services)
+        echo database >stage
+        mkdir -m 700 orbit-home storage
+        touch gateway.sqlite
+        cd "$app"
+        php artisan migrate --force --no-interaction
+        php_fixture seed
+        if [[ $owner == rust ]]; then seed_copy_bus; fi
+        cd "$product"
+        echo serve >"$base/stage"
+        swamp serve --host 127.0.0.1 --port 443 --auth-mode token --admins "$principal" --cert-file "$base/keys/tls.pem" \
+            --key-file "$base/keys/tls.key" --no-schedule --enable-internal-api --trusted-hosts swamp.orbit >"$base/serve.log" 2>&1 &
+        serve=$!
+        for ((try=0;try<100;try++)); do
+            kill -0 "$serve"
+            if api --cacert "$base/keys/ca.pem" https://swamp.orbit/ready >/dev/null 2>&1; then break; fi
+            sleep .2
+        done
+        api --cacert "$base/keys/ca.pem" https://swamp.orbit/ready >/dev/null
+        echo worker >"$base/stage"
+        swamp worker connect wss://swamp.orbit --label role=swamp --concurrency 1 --ca-cert "$base/keys/ca.pem" \
+            --token-file "$base/keys/worker" --server-token-file "$base/keys/api" \
+            --cache-dir "$base/worker-cache" >"$base/worker.log" 2>&1 &
+        worker=$!
+        cd "$app"
+        if [[ $owner == php ]]; then
+            php artisan queue:work gateway --queue=operation-starts --sleep=1 --tries=1 --timeout=150 >"$base/queue.log" 2>&1 &
+        fi
+        php -S "$app_host:18431" -t public public/index.php >"$base/php.log" 2>&1 &
+        for ((try=0;try<60;try++)); do
+            kill -0 "$worker"
+            if grep -Fq 'Enrolled' "$base/worker.log" && api "$APP_URL/up" >/dev/null; then
+                touch "$base/ready"
+                wait -n
+                exit 1
+            fi
+            sleep 1
+        done
+        exit 1
+        ;;
+    act)
+        echo admission >stage
+        if [[ $owner == rust ]]; then
+            echo capabilities >stage
+            for ((try=0;try<60;try++)); do
+                if php "$base/rust-bus.php" "$base" report "$fixture"; then break; fi
+                sleep .5
+            done
+            php "$base/rust-bus.php" "$base" report "$fixture"
+        fi
+        echo admission >stage
+        operation=$(php_fixture admit)
+        [[ $operation =~ ^[1-9][0-9]*$ ]]
+        echo settlement >stage
+        for ((try=0;try<240;try++)); do
+            if [[ $owner == php ]]; then php_fixture settle; fi
+            api "$APP_URL/api/v1/operations/$operation" >terminal.json
+            status=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["status"])' <terminal.json)
+            case "$status" in
+                succeeded) exit 0 ;;
+                queued|running|waiting) sleep 1 ;;
+                *) exit 1 ;;
+            esac
+        done
+        exit 1
+        ;;
+    observe) php_fixture observe ;;
+    *) exit 2 ;;
+esac

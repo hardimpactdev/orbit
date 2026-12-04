@@ -1,0 +1,78 @@
+id: 9f04d044-25b2-5fc4-8535-6daa546cfe2b
+name: instance-create-proof
+version: 2
+description: Check one same-Node development seed copy through ordinary public admission.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^p1-[a-f0-9]{16}$'}
+  required: [fixture]
+jobs:
+- name: create
+  steps:
+  - name: setup
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "create-setup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: '/home/orbit/mig-create-"$FIXTURE"/driver setup "$FIXTURE"'
+  - name: act
+    dependsOn: [{step: setup, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "create-act-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: '/home/orbit/mig-create-"$FIXTURE"/driver act "$FIXTURE"'
+  - name: observe
+    dependsOn: [{step: act, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "create-observe-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: '/home/orbit/mig-create-"$FIXTURE"/driver observe "$FIXTURE"'
+  - name: check
+    dependsOn: [{step: observe, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps.observe.outputs.stdout.contains('"succeeded":true') &&
+        steps.observe.outputs.stdout.contains('"guest_running":true') &&
+        steps.observe.outputs.stdout.contains('"checkout_matches_seed":true') &&
+        steps.observe.outputs.stdout.contains('"protected_environment":true') &&
+        steps.observe.outputs.stdout.contains('"conn_environment_live":true') &&
+        steps.observe.outputs.stdout.contains('"conn_project_registered":true') &&
+        steps.observe.outputs.stdout.contains('"completion_active":true')
+      message: The admitted seed copy has its checkout, private environment and live Conn registration.
+      severity: high
+- name: cleanup
+  dependsOn: [{job: create, condition: {type: always}}]
+  steps:
+  - name: remove-fixture
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "create-cleanup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: '/home/orbit/mig-create-"$FIXTURE"/driver cleanup "$FIXTURE"'
+  - name: check-cleanup
+    dependsOn: [{step: remove-fixture, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: steps["remove-fixture"].outputs.stdout.contains('"leftovers":0')
+      message: The seed, target and fixture services are gone.
+      severity: high

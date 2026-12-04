@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Run the same persistent Swamp case for equivalent disposable PHP and Rust fixtures.
+set -euo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+repo=$(git -C "$here" rev-parse --show-toplevel)
+: "${MIG_DESTROY_NATS:?Path to the pinned nats-server binary}"
+: "${MIG_DESTROY_EXECUTOR:?Path to the rebuilt orbit-agent binary}"
+owner=${1:-pair}
+[[ $owner =~ ^(php|rust|pair)$ ]]
+if [[ $owner != php ]]; then
+    : "${MIG_DESTROY_RUST:?Path to the registered Rust Gateway binary}"
+fi
+for path in / /srv/inner-pool; do
+    df -P "$path" | awk 'NR == 2 { sub(/%/, "", $5); exit !($5 + 0 < 75) }'
+done
+bundle=$(mktemp -d /home/agent/instance-destroy-bundle-XXXXXXXX)
+trap 'rm -rf -- "$bundle"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mkdir "$bundle/stock"
+revision=$(git -C "$repo" rev-parse --verify "${MIG_GATEWAY_REVISION:-HEAD}^{commit}")
+git -C "$repo" archive "$revision" apps/gateway packages/php-sdk swamp/ansible/files |
+    tar -xf - -C "$bundle/stock"
+cp -a --reflink=auto "$repo/apps/gateway/vendor" "$bundle/stock/apps/gateway/vendor"
+install -m 700 "$here/"{driver,runtime,incus-fixture} "$bundle"
+install -m 600 "$here/fixture.php" "$here/swamp-relay.py" "$here/../sleep/node-bus.py" "$bundle"
+install -m 755 "$MIG_DESTROY_NATS" "$bundle/nats-server"
+install -m 755 "$MIG_DESTROY_EXECUTOR" "$bundle/executor"
+sha=$(sha256sum "$bundle/executor" | cut -d ' ' -f1)
+jq -n --arg sha "$sha" --arg commit "$revision" '
+    {commit:$commit,version:"0.1.0",artifacts:{"linux-x86_64":{sha256:$sha,path:"executor"}}}
+' >"$bundle/delivery.json"
+export MIG_DESTROY_NODE_BUNDLE="$bundle"
+
+run() {
+    local leg=$1
+    printf '%s\n' "$leg" >"$bundle/owner"
+    local executor_hash nats_hash worker_hash=''
+    executor_hash=$(sha256sum "$bundle/executor" | cut -d ' ' -f1)
+    nats_hash=$(sha256sum "$bundle/nats-server" | cut -d ' ' -f1)
+    if [[ $leg == rust ]]; then
+        worker_hash=$(sha256sum "$bundle/rust-gateway" | cut -d ' ' -f1)
+    fi
+    "$here/../complete/run-stock" destroy "$here/gateway-driver" "$here/node-transport" |
+        jq -ce --arg owner "$leg" --arg revision "$revision" --arg executor "$executor_hash" --arg nats "$nats_hash" --arg worker "$worker_hash" \
+            '. + {owner:$owner,gateway_base_commit:$revision,executor_sha256:$executor,nats_sha256:$nats}
+             + (if $worker == "" then {} else {rust_worker_sha256:$worker} end)'
+}
+
+if [[ $owner == php || $owner == pair ]]; then
+    stock=$(run php)
+    if [[ $owner == php ]]; then
+        printf '%s\n' "$stock"
+        exit 0
+    fi
+fi
+install -m 755 "$MIG_DESTROY_RUST" "$bundle/rust-gateway"
+rust=$(run rust)
+if [[ $owner == rust ]]; then
+    printf '%s\n' "$rust"
+    exit 0
+fi
+jq -ce -n --argjson php "$stock" --argjson rust "$rust" '
+    select($php.verdict == "passed" and $rust.verdict == "passed" and $php.leftovers == 0 and $rust.leftovers == 0) |
+    select(($php.observed | del(.elapsed_ms, .operation_id)) == ($rust.observed | del(.elapsed_ms, .operation_id))) |
+    {case_id:"force-destroy-development-clone",php_vs_rust_parity:true,leftovers:0,php:$php,rust:$rust}
+'

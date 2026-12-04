@@ -1,0 +1,129 @@
+{
+  "case_id": "migration-managed-database-destroy-paired",
+  "run_id": "87459549-96df-410a-948c-f19f373fe79e",
+  "fixture": "mdbd-5cd3cd6350e783d7",
+  "status": "succeeded",
+  "duration_ms": 187753,
+  "jobs": [
+    {
+      "name": "stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "candidate",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "parity",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare",
+          "status": "succeeded"
+        },
+        {
+          "name": "verify-parity",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove",
+          "status": "succeeded"
+        },
+        {
+          "name": "zero-leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "observations": {
+    "comparison": {
+      "matched": true,
+      "php": {
+        "elapsed_ms": [
+          9012,
+          13479
+        ],
+        "observed": {
+          "blocked": {
+            "http": 202,
+            "replay": true,
+            "result": {
+              "error_code": "database.in_use"
+            },
+            "status": "failed"
+          },
+          "removed": {
+            "http": 202,
+            "replay": true,
+            "result": {
+              "backend": "absent"
+            },
+            "status": "succeeded"
+          },
+          "sibling_unchanged": true
+        },
+        "operations": [
+          783,
+          784
+        ]
+      },
+      "rust": {
+        "elapsed_ms": [
+          4411,
+          11982
+        ],
+        "observed": {
+          "blocked": {
+            "http": 202,
+            "replay": true,
+            "result": {
+              "error_code": "database.in_use"
+            },
+            "status": "failed"
+          },
+          "removed": {
+            "http": 202,
+            "replay": true,
+            "result": {
+              "backend": "absent"
+            },
+            "status": "succeeded"
+          },
+          "sibling_unchanged": true
+        },
+        "operations": [
+          788,
+          789
+        ]
+      },
+      "signed_rust_actions": [
+        "docker.container.read",
+        "postgres.database.guard",
+        "postgres.database.drop",
+        "postgres.role.drop"
+      ]
+    },
+    "cleanup": {
+      "leftovers": 0
+    }
+  }
+}

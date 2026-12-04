@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "family": "database_server",
+  "status": "approved",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-02T23:59:03Z",
+  "commit": "923143e3025d4a88bb0cf897d11e826cb6b41eb7",
+  "blocking_findings": [],
+  "notes": "Re-review confirmed PHP reads and safe pre-admission fallback for create, close and destroy. All three live pairs matched with zero leftovers. The already-closed PATCH settled in PHP."
+}

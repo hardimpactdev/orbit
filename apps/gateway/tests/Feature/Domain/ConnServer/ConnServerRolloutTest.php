@@ -8,6 +8,7 @@ use App\Domain\ConnServer\ConnServerRollout;
 use App\Domain\ConnServer\ConnServerRolloutProjection;
 use App\Domain\Doctor\DoctorFamily;
 use App\Domain\Doctor\FactDoctor;
+use App\Domain\Engine\EngineRun;
 use App\Domain\GatewayReleases\GatewayReleaseInventory;
 use App\Domain\GatewayReleases\GatewayReleaseObserver;
 use App\Domain\Nodes\RoleName;
@@ -22,6 +23,7 @@ use App\Jobs\Operations\StartAdmittedSwampRun;
 use App\Models\ConnServerNode;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use App\Models\Tool;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\File;
@@ -856,4 +858,67 @@ it('returns the retry of a canary-only fleet check for its attempt after a follo
     expect($rollout->admit(true, 'fleet', retryOperationId: $check->id)->id)->toBe($retry->id);
     finishConnRollout($retry, 'succeeded', [['node_id' => $canary->id, 'outcome' => 'checked']]);
     expect($rollout->admit(true, 'fleet', retryOperationId: $check->id)->id)->toBe($retry->id);
+});
+
+it('settles a checked Rust dry run and records the observed version separately from the pin', function (): void {
+    $node = connServerNode('conn-linux', 61, ['platform' => 'linux', 'path' => '/opt/conn/current', 'service' => 'conn.service']);
+    $node->update(['platform' => 'linux', 'architecture' => 'x86_64']);
+    $tool = enrollConnServer($node);
+    $run = app(ConnServerRollout::class)->admit(true, 'nodes', [$node->id]);
+    $now = now()->getTimestampMs();
+    $run->update(['state' => [
+        'swamp_run_id' => EngineRun::runIdOf($run->id),
+        'engine' => ['owner' => 'rust', 'started_ms' => $now, 'finished_ms' => $now,
+            'receipt_outcome' => ['status' => 'succeeded']],
+    ]]);
+    foreach (['health' => ['http.probe', '0.5.1'], 'verify-absence' => ['file.read', null]] as $phase => [$action, $output]) {
+        OperationEngineStep::query()->create([
+            'operation_id' => $run->id, 'name' => $node->id.'-'.$phase, 'node_id' => $node->id,
+            'action' => $action, 'target' => (string) $node->id, 'after' => [],
+            'status' => 'done', 'budget_ms' => 1000, 'resend_ms' => 1000, 'output' => $output,
+        ]);
+    }
+
+    app(ConnServerRolloutProjection::class)->applyReceipt($run);
+
+    expect($run->fresh()->result)->toBe(['version' => '0.5.2', 'dry_run' => true,
+        'nodes' => [['node_id' => $node->id, 'outcome' => 'checked', 'observed_version' => '0.5.1']], 'error_code' => null])
+        ->and($tool->fresh()->installed_version)->toBe('0.5.1');
+});
+
+it('projects a failed pinned download and the later checked Node', function (): void {
+    $nodes = [];
+    foreach ([61, 62] as $address) {
+        $node = connServerNode('conn-'.$address, $address, ['platform' => 'linux', 'path' => '/opt/conn/current', 'service' => 'conn.service']);
+        $node->update(['platform' => 'linux', 'architecture' => 'x86_64']);
+        $tool = enrollConnServer($node);
+        $nodes[] = $node->id;
+    }
+    [$first, $later] = $nodes;
+    $run = app(ConnServerRollout::class)->admit(true, 'nodes', $nodes);
+    $now = now()->getTimestampMs();
+    $run->update(['state' => [
+        'swamp_run_id' => EngineRun::runIdOf($run->id),
+        'engine' => ['owner' => 'rust', 'started_ms' => $now, 'finished_ms' => $now, 'receipt_outcome' => ['status' => 'failed']],
+    ]]);
+    foreach ([
+        [$first, 'current', 'file.read', null, null],
+        [$first, 'download', 'file.download.ensure', null, 'file.download_digest_mismatch'],
+        [$later, 'health', 'http.probe', '0.5.1', null],
+        [$later, 'verify-absence', 'file.read', null, null],
+    ] as [$id, $phase, $action, $output, $error]) {
+        OperationEngineStep::query()->create([
+            'operation_id' => $run->id, 'name' => $id.'-'.$phase, 'node_id' => $id,
+            'action' => $action, 'target' => (string) $id, 'after' => [], 'sends' => 1,
+            'status' => $error === null ? 'done' : 'failed', 'budget_ms' => 1000, 'resend_ms' => 1000,
+            'output' => $output, 'error_code' => $error,
+        ]);
+    }
+
+    app(ConnServerRolloutProjection::class)->applyReceipt($run);
+
+    expect($run->fresh()->result['nodes'])->toBe([
+        ['node_id' => $first, 'outcome' => 'failed', 'reason' => 'conn_server.hash_mismatch', 'rolled_back' => false],
+        ['node_id' => $later, 'outcome' => 'checked', 'observed_version' => '0.5.1'],
+    ])->and($tool->fresh()->installed_version)->toBe('0.5.1');
 });

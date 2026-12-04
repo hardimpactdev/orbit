@@ -6,12 +6,19 @@ namespace App\Console\Commands;
 
 use App\Domain\Engine\Engine;
 use App\Domain\Engine\NodeBusAccess;
+use App\Domain\Operations\RustGatewayRouting;
+use App\Domain\Schedules\RustScheduleDue;
 use App\Infrastructure\Engine\EngineBus;
 use App\Infrastructure\Engine\GatewayBus;
+use App\Infrastructure\Engine\RustFirewallNotices;
+use App\Infrastructure\Engine\RustFirewallStarts;
+use App\Infrastructure\Engine\RustRouterUnsetNotices;
+use App\Infrastructure\Tasks\RustTaskCancelEffects;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Process;
 use Symfony\Component\Process\Exception\ProcessStartFailedException;
 use Symfony\Component\Process\Process as Worker;
+use Throwable;
 
 /**
  * The state machine's one long-running process (ADR 0271): it applies receipts, start events and deadlines as JetStream
@@ -24,7 +31,7 @@ final class EngineConsumeCommand extends Command
 
     protected $description = 'Apply executor receipts and state machine events from NATS JetStream';
 
-    public function handle(EngineBus $bus, Engine $engine): never
+    public function handle(EngineBus $bus, Engine $engine, RustFirewallNotices $notices, RustFirewallStarts $starts): never
     {
         if ($this->option('nats-clients')) {
             $bus->serveClientConsumers();
@@ -44,6 +51,14 @@ final class EngineConsumeCommand extends Command
             }
         };
         $maintainClientConsumers();
+        $rustEngine = config()->string('orbit.rust_engine_socket') !== '';
+        $cron = $rustEngine && config()->string('orbit.schedule_material_key_file') !== '' ? app(RustScheduleDue::class) : null;
+        $relayTasks = config()->string('task_cancel.rust_socket') !== '';
+        $relayNotices = $relayTasks || $rustEngine
+            || RustGatewayRouting::socket('vault') !== ''
+            || RustGatewayRouting::socket('node_roles') !== ''
+            || config()->string('orbit.rust_analytics_disable_socket') !== '';
+        $nextRustTick = 0;
         $this->line('orbit:engine-consume: consuming receipts and engine events');
         $bus->consume(
             static fn (array $receipt) => $engine->onReceipt($receipt),
@@ -55,7 +70,29 @@ final class EngineConsumeCommand extends Command
                     Process::run(['systemd-notify', '--ready', '--pid='.getmypid()]);
                 }
             },
-            $maintainClientConsumers,
+            static function () use ($maintainClientConsumers, $notices, $starts, $cron, $rustEngine, $relayNotices, $relayTasks, &$nextRustTick): void {
+                $maintainClientConsumers();
+                if (hrtime(true) < $nextRustTick) {
+                    return;
+                }
+                $nextRustTick = hrtime(true) + 250_000_000;
+                try {
+                    app(RustRouterUnsetNotices::class)->relay();
+                    if ($relayNotices) {
+                        $notices->relay();
+                    }
+                    if ($relayTasks) {
+                        app(RustTaskCancelEffects::class)->relay();
+                    }
+                    if ($rustEngine) {
+                        $starts->dispatch();
+                    }
+                    $cron?->dispatch();
+                } catch (Throwable $exception) {
+                    report($exception);
+                    $nextRustTick = hrtime(true) + 1_000_000_000;
+                }
+            },
         );
     }
 }

@@ -1,0 +1,123 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+export PATH="/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/bin:/usr/sbin:$PATH"
+export LD_LIBRARY_PATH="/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+B=$(dirname "$(realpath "$0")")
+N=$1 O=$2 step=$3
+[[ $N =~ ^cc-(php|rust)-[a-z0-9]{1,14}$ && $N == cc-"$O"-* ]]
+D=$B/runs/$N
+P=$D/evidence
+fx() { "$B/fx" "$1" "$N" "${@:2}"; }
+artisan() { fx in "$B/gateway" "$D" artisan orbit:caddy-build "$@"; }
+https() {
+    local expected=$1
+    fx in curl --noproxy '*' --silent --show-error --max-time 10 --cacert "$D/ca/root.pem" \
+        --output "$P/https-$expected.body" --write-out 'https=%{http_code} address=%{remote_ip} redirects=%{num_redirects} tls_verify=%{ssl_verify_result}\n' \
+        https://site.caddy.test/ | tee "$P/https-$expected.metrics" || return 1
+    cmp "$P/https-$expected.body" <(printf 'Caddy Converge backend %s\n' "$expected") || return 1
+    grep -Fxq 'https=200 address=10.233.0.2 redirects=0 tls_verify=0' "$P/https-$expected.metrics" || return 1
+    printf 'marker=%s sha256=%s\n' "$expected" "$(sha256sum "$P/https-$expected.body" | cut -d' ' -f1)"
+}
+case "$step" in
+    setup)
+        fx up
+        mkdir "$P"
+        fx in "$B/gateway" "$D" start >"$P/gateway-setup.log" 2>&1 || { tail -20 "$P/gateway-setup.log" >&2; exit 1; }
+        if [[ $O == rust ]]; then
+            fx in "$B/gateway" "$D" "$B/bus-evidence.php" >"$P/executor-capabilities.json"
+            jq -e '.features | index("config.caddy_staged_publication")' "$P/executor-capabilities.json" >/dev/null
+            fx target sha256sum /usr/local/bin/orbit-agent >"$P/running-executor.sha256"
+            sha256sum "$B/rust-gateway" >"$P/running-gateway.sha256"
+        fi
+        printf 'gateway=ready owner=%s\n' "$O"
+        ;;
+    before)
+        artisan cc-target --dry-run >"$P/before.caddy"
+        fx target /bin/sh -ec 'cat >/etc/caddy/Caddyfile' <"$P/before.caddy"
+        fx target /usr/sbin/runuser -u caddy -- /usr/bin/caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >"$P/seed-validation.log" 2>&1 || { cat "$P/seed-validation.log" >&2; exit 1; }
+        fx target /usr/bin/systemctl restart caddy.service
+        for _ in {1..100}; do
+            if fx target curl --noproxy '*' -fsS http://127.0.0.1:2019/config/ >/dev/null 2>&1; then break; fi
+            sleep .1
+        done
+        if ! https A; then
+            fx target systemctl status caddy.service --no-pager >"$P/caddy-status.log" 2>&1 || true
+            fx target cat /run/caddy-service.log >"$P/caddy-service.log" 2>&1 || true
+            tail -15 "$P/caddy-status.log" "$P/caddy-service.log" >&2
+            exit 1
+        fi
+        # The catalog alone changes between the two dry runs.
+        fx in sqlite3 "$D/gateway.sqlite" "update route_custom_proxies set upstream='http://127.0.0.1:18082' where route_id=1 and upstream='http://127.0.0.1:18081';"
+        artisan cc-target --dry-run >"$P/desired.caddy"
+        sha256sum "$P/desired.caddy" | cut -d' ' -f1 >"$P/desired.sha256"
+        fx target sha256sum /etc/caddy/Caddyfile | cut -d' ' -f1 >"$P/live-before.sha256"
+        fx target stat -c '%F %U:%G %a %i' /etc/caddy/Caddyfile >"$P/live-before.stat"
+        grep -Eq '^regular file root:caddy 640 [0-9]+$' "$P/live-before.stat"
+        if cmp -s "$P/desired.sha256" "$P/live-before.sha256"; then exit 1; fi
+        grep -Fq '127.0.0.1:18081' "$P/before.caddy"
+        grep -Fq '127.0.0.1:18082' "$P/desired.caddy"
+        fx target systemctl show caddy.service -p ExecReload --value >"$P/reload-before"
+        https A
+        printf 'regular=true catalog=B live=A revision=changed\n'
+        ;;
+    act)
+        fx in python3 "$B/poll.py" "$D" "$B/gateway" "$O" ;;
+    after)
+        fx target sha256sum /etc/caddy/Caddyfile | cut -d' ' -f1 >"$P/live-after.sha256"
+        cmp "$P/desired.sha256" "$P/live-after.sha256"
+        fx target stat -c '%F %U:%G %a %i' /etc/caddy/Caddyfile >"$P/live-after.stat"
+        grep -Eq '^regular file root:caddy 640 [0-9]+$' "$P/live-after.stat"
+        if cmp -s "$P/live-before.stat" "$P/live-after.stat"; then exit 1; fi
+        fx target systemctl show caddy.service -p ExecReload --value >"$P/reload-after"
+        grep -Fq 'status=0' "$P/reload-after"
+        if cmp -s "$P/reload-before" "$P/reload-after"; then exit 1; fi
+        https B
+        printf 'metadata=root:caddy:0640 digest=expected inode=promoted reload=observed\n'
+        ;;
+    count)
+        id=$(cat "$P/operation-id")
+        [[ $id =~ ^[0-9]+$ ]]
+        sqlite3 -json "$D/gateway.sqlite" "select id,kind,target_type,target_id,node_id,operation_version,status,state,triggered_by,result from operations where id=$id" >"$P/operation.json"
+        jq -e '.[0] | .node_id==2 and .target_id==2 and .target_type=="node_route_projection" and .triggered_by=="console"' "$P/operation.json" >/dev/null
+        if [[ $O == rust ]]; then
+            cp "$D/tap.log" "$P/bus.jsonl"
+            cp "$D/keys/gateway.pub" "$P/gateway-signing-public"
+            php "$B/verify-orders.php" "$P/bus.jsonl" "$P/gateway-signing-public" "$id"
+            sqlite3 -json "$D/gateway.sqlite" "select name,action,target,node_id,status,sends,late,first_sent_ms,done_ms,output from operation_engine_steps where operation_id=$id order by id" >"$P/steps.json"
+            jq -e 'map(select(.node_id==2 and .sends==1 and .status=="done")) | length==4' "$P/steps.json" >/dev/null
+            fx in curl --noproxy '*' -fsS 'http://127.0.0.1:18222/jsz?accounts=true&streams=true&consumers=true' >"$P/jetstream.json"
+        else
+            child=$(jq -er '.[0].state | fromjson | .swamp_run_id' "$P/operation.json")
+            [[ $child =~ ^[0-9a-f-]{36}$ ]]
+            export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 SWAMP_NO_INBOX_NOTICE=1
+            (cd "$D/serve-repo"; swamp workflow history get "$child" --json) >"$P/stock-child.json" 2>"$P/stock-child.err"
+            jq -e '[.jobs[] | select(.name=="publication") | .steps[] | select(.status=="succeeded") | .name] |
+              index("Check the connection") != null and index("Write the Caddyfile") != null and index("Validate the Caddyfile") != null
+              and index("Reload Caddy") != null and index("Check the Caddyfile") != null' "$P/stock-child.json" >/dev/null
+            printf 'stock_node_dispatches=5 ssh=4 cfgmgmt=1\n'
+        fi
+        ;;
+    cleanup)
+        if [[ -d $D ]]; then
+            mkdir -p "$B/history/$N"
+            [[ ! -d $P ]] || cp -a "$P/." "$B/history/$N/"
+            for log in holder target front php-fpm tap target/sshd target/manager target/backend-a target/backend-b target/executor rust-worker rust-server subscriber; do
+                if [[ -f $D/$log.log ]]; then
+                    cp "$D/$log.log" "$B/history/$N/${log//\//-}.log"
+                fi
+            done
+            if [[ $O == php && -f $P/operation-id && -d $D/serve-repo ]]; then
+                run=$(sqlite3 "$D/gateway.sqlite" "select json_extract(state,'$.swamp_run_id') from operations where id=$(cat "$P/operation-id")")
+                if [[ $run =~ ^[0-9a-f-]{36}$ ]]; then
+                    export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 SWAMP_NO_INBOX_NOTICE=1
+                    (cd "$D/serve-repo"; swamp workflow history get "$run" --json) >"$B/history/$N/stock-child.json" 2>"$B/history/$N/stock-child.err" || true
+                fi
+                for file in starts.log serve.log swamp-worker.log; do
+                    grep -Ei 'route.caddy|error|fail|warn' "$D/$file" | sed -E 's/(Bearer |[Tt]oken[=:] ?)[A-Za-z0-9._-]+/\1[redacted]/g' >"$B/history/$N/$file" || true
+                done
+            fi
+        fi
+        fx down ;;
+    *) exit 2 ;;
+esac

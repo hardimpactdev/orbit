@@ -1,0 +1,153 @@
+{
+  "case_id": "vault-private-collection-effect-remediation",
+  "verified_at": "2026-12-03T02:34:39.852Z",
+  "stock_gateway_commit": "e39758c985e89f384508d2c7f698201e7c6c6f79",
+  "candidate_gateway_commit": "8978636c765e4e978e27e5445407273aa25b8450",
+  "candidate_worker_commit": "35b3b6870fe5794f1bc9044062f8c2222b6df6d3",
+  "candidate_sha256": "f631188a7ece0d727abc2434277333af5060cd527db2e936eb109602cced58ef",
+  "run": {
+    "id": "1e77d76f-49c0-4161-a300-4f7d967a6afe",
+    "workflowName": "vault-setup-sync-paired",
+    "status": "failed",
+    "jobs": [
+      {
+        "status": "failed",
+        "steps": [
+          {
+            "status": "failed",
+            "name": "setup-and-sync"
+          },
+          {
+            "status": "skipped",
+            "name": "verify-observations"
+          }
+        ],
+        "name": "compare"
+      },
+      {
+        "status": "succeeded",
+        "steps": [
+          {
+            "status": "succeeded",
+            "name": "remove-fixtures"
+          },
+          {
+            "status": "succeeded",
+            "name": "zero-leftovers"
+          }
+        ],
+        "name": "cleanup"
+      }
+    ]
+  },
+  "stock": {
+    "owner": "stock-php",
+    "setup_run": "17b03b29-6ea2-4f1e-9c0e-ddb133d4718c",
+    "sync_run": "fd6ad825-e65c-4fc2-86a5-ff314fa538c2",
+    "setup": "configured",
+    "sync": "synced",
+    "edit_run": "95b2a167-72f7-4cce-add3-8ee997e61aba",
+    "edited_existing_cipher": true,
+    "replace_run": "eb9ff836-fd47-4450-9bb7-319747eca74d",
+    "replaced_trashed_cipher": true,
+    "adopt_run": "27245d47-07a8-4b7c-baac-5b2e39ad11ce",
+    "adopted_kept_marker": true,
+    "fault_runs": [],
+    "delete_run": "78536e6d-4ec7-4eb0-9cc0-aa598e760b28",
+    "deleted_existing_cipher": true,
+    "probe_leftovers": 0,
+    "verified_database_items": 1,
+    "released": true
+  },
+  "rust": {
+    "operations": [
+      {
+        "id": 1,
+        "kind": "vault.setup",
+        "status": "failed",
+        "attempts": 0,
+        "bound": true,
+        "code": "vault.setup_failed",
+        "step": null
+      },
+      {
+        "id": 2,
+        "kind": "vault.setup",
+        "status": "succeeded",
+        "attempts": 0,
+        "bound": true,
+        "code": null,
+        "step": null
+      },
+      {
+        "id": 3,
+        "kind": "vault.sync",
+        "status": "failed",
+        "attempts": 0,
+        "bound": true,
+        "code": "vault.sync_failed",
+        "step": null
+      },
+      {
+        "id": 4,
+        "kind": "vault.sync",
+        "status": "succeeded",
+        "attempts": 0,
+        "bound": true,
+        "code": null,
+        "step": null
+      },
+      {
+        "id": 5,
+        "kind": "vault.sync",
+        "status": "succeeded",
+        "attempts": 0,
+        "bound": true,
+        "code": null,
+        "step": null
+      },
+      {
+        "id": 6,
+        "kind": "vault.sync",
+        "status": "failed",
+        "attempts": 0,
+        "bound": true,
+        "code": "vault.login_failed",
+        "step": null
+      }
+    ],
+    "jobs": 0,
+    "failed_jobs": 0,
+    "last_cli_phases": [
+      "sync",
+      "list",
+      "list",
+      "edit",
+      "sync",
+      "list",
+      "list",
+      "logout",
+      "--version",
+      "config",
+      "login",
+      "logout"
+    ],
+    "caddy.log": [
+      "swamp.orbit"
+    ],
+    "observe.log": [
+      "vault fixture: trashed-replacement-terminal",
+      "vault launch failed at line 29",
+      "vault runtime failed at line 125"
+    ],
+    "laravel.log": [
+      "RuntimeException",
+      "engine.rust_delivery_unconfirmed"
+    ]
+  },
+  "cleanup": {
+    "outer_and_product_fixtures_left": 0
+  },
+  "php_vs_rust_parity": false,
+  "verdict": "failed"
+}

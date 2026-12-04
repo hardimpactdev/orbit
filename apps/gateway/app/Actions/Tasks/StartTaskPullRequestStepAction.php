@@ -17,6 +17,7 @@ use App\Domain\Tasks\TaskOperations;
 use App\Domain\Tasks\TaskPullRequestEvidence;
 use App\Domain\Tasks\TaskPullRequestMergeQueueReconciler;
 use App\Domain\Tasks\TaskPullRequestTarget;
+use App\Domain\Tasks\TaskRustForge;
 use App\Models\Operation;
 use App\Models\Task;
 use App\Models\TaskPullRequestMergeQueue;
@@ -37,6 +38,7 @@ final readonly class StartTaskPullRequestStepAction
         private TaskOperations $groups,
         private TaskPullRequestEvidence $evidence,
         private TaskPullRequestMergeQueueReconciler $mergeQueue,
+        private TaskRustForge $forge,
     ) {}
 
     public function ready(Task $group, string $head, string $mode, string $caller, string $request): Operation
@@ -54,7 +56,7 @@ final readonly class StartTaskPullRequestStepAction
 
     /**
      * @param  Closure(): TaskPullRequestTarget  $read
-     * @param  array<string, mixed>  $extra
+     * @param  array{head_sha:string, mode?:string, reviewer?:string}  $extra
      */
     private function admit(string $kind, Task $group, string $head, string $prefix, string $caller, string $request, Closure $read, array $extra): Operation
     {
@@ -86,6 +88,9 @@ final readonly class StartTaskPullRequestStepAction
                 ...($kind === OperationKinds::TasksPrMerge ? ['merge_mode' => $target->mergeMode, 'base_ref' => $target->pull->baseRef] : []),
                 'node_id' => SwampNode::id(),
             ];
+            if ($target->mergeMode === 'squash' && $this->forge->selects($kind, $group, $target, $extra['mode'] ?? null)) {
+                return DB::transaction(fn (): Operation => $this->forge->admit($kind, $group, $target, $intent, $caller, $request));
+            }
             // Only the vault key name is admitted. The step mints its token when it runs ({@see TaskGitHubTokens}).
             $secrets = ['write_token' => ['vault' => 'orbit-control-inputs', 'key' => $prefix.'-write-'.Str::uuid()]];
 

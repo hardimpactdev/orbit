@@ -47,10 +47,14 @@ Each GitHub release publishes these platform binaries, checksums, and provenance
 | `orbit-executor-linux-x86_64` | [Executor](/reference/executor) for Linux x86_64 (agent releases only) | Hosted `ubuntu-26.04` |
 | `orbit-agent-macos-aarch64`, `orbit-agent-macos-x86_64` | Agents for macOS (agent releases only) | Hosted `macos-15` |
 | `manifest.json` | Agent delivery manifest (agent releases only) | Publish job |
-| `SHA256SUMS` | Sorted `sha256sum` digests for all binaries | Publish job |
+| `orbit-gateway-0.N.0-linux-x86_64` | Static Linux x86_64 Rust Gateway | Main CI on `ubuntu-26.04` |
+| `rust-gateway-version.json` | Rust Gateway version, source commit, target and binary filename | Main CI |
+| `SHA256SUMS` | Sorted SHA-256 digests for the binaries and Rust Gateway version metadata | Publish job |
 | `provenance.sigstore.json` | [Sigstore SLSA v1 provenance](#provenance) | Publish job |
 
 Each CLI binary bundles a static PHP 8.5 runtime with `orbit.phar` using PHPacker.
+
+The publish job downloads the Rust Gateway files from the verified main CI run for the release commit. The same run makes those files available to the [Gateway release](/reference/gateway-recovery#build-and-seal-a-release). The Rust executable reports its release version with `--version`.
 
 ### Agent build cache
 

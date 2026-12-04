@@ -1,0 +1,31 @@
+id: 115646af-ab01-414a-899d-a1b1b1efbe12
+name: conn-environment-renew-guest-pair
+version: 1
+description: Compare stock guest issuance with a signed, replayed guest issue on disposable Conn Server containers.
+inputs:
+  type: object
+  properties:
+    bundle: {type: string}
+  required: [bundle]
+  additionalProperties: false
+jobs:
+  - name: compare
+    steps:
+      - name: issue-in-real-guests
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: conn-renew-guest-pair
+          methodName: execute
+          inputs:
+            timeout: 175000
+            env:
+              PROOF_BUNDLE: '${{ inputs.bundle }}'
+            run: bash "$PROOF_BUNDLE/invoke" pair
+      - name: verify-guest-results-and-cleanup
+        dependsOn: [{step: issue-in-real-guests, condition: {type: succeeded}}]
+        task:
+          type: assert
+          expr: 'steps["issue-in-real-guests"].outputs.stdout.contains("guest_pair=passed") && steps["issue-in-real-guests"].outputs.stdout.contains("guest_leftovers=0")'
+          message: Both guest credentials authenticated, a signed replay returned the same session, and both guests were removed.
+          severity: high

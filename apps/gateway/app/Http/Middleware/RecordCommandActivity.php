@@ -18,11 +18,13 @@ use App\Domain\Nodes\RoleName;
 use App\Domain\Processes\ProcessOperationException;
 use App\Domain\Routes\RouteDomain;
 use App\Domain\Schedules\ScheduleTargetType;
+use App\Domain\Shared\ResourceOperationException;
 use App\Domain\SourceControl\GitBranchName;
 use App\Domain\Tasks\TaskAgent;
 use App\Domain\Tools\ToolOperationException;
 use App\Http\Requests\Nodes\RemoveNodeRoleInputParser;
 use App\Http\Requests\TopLevelJsonObjectInspector;
+use App\Http\Responses\ApiErrorResponse;
 use App\Http\Responses\RendersApiError;
 use App\Infrastructure\Activity\ActivityShutdownFinalizer;
 use App\Infrastructure\Activity\CommandActivityInputSanitizer;
@@ -96,6 +98,40 @@ final readonly class RecordCommandActivity
     private function record(Request $request, Closure $next, Closure $endDeadline): Response
     {
         $startedAt = microtime(true);
+        $backend = RouteRustFamily::publicBackend($request);
+        if ($backend !== null) {
+            try {
+                $response = app(RouteRustFamily::class)->passThrough($request, $backend['family'], $backend['socket']);
+            } catch (ResourceOperationException $exception) {
+                // A spent command deadline refuses the request before the socket dispatch.
+                $this->fail($this->start($request), $request, $exception, $startedAt);
+
+                throw $exception;
+            }
+
+            if ($request->attributes->getBoolean('orbit.audit_relay_failure')) {
+                $activity = $this->start($request);
+                $route = $request->route();
+                $selector = $route instanceof Route ? $route->parameter('node') : null;
+                if ($route instanceof Route && $activity->caller_node_id !== null && is_string($selector) && ctype_digit($selector)) {
+                    $node = Node::query()->find($selector);
+                    if ($node instanceof Node) {
+                        $route->setParameter('node', $node);
+                    }
+                }
+                if ($route instanceof Route && $activity->caller_node_id !== null && $route->named('conn:instance:create', 'conn:environment:renew')) {
+                    try {
+                        app('router')->substituteImplicitBindings($route);
+                    } catch (ModelNotFoundException) {
+                        // An unavailable backend can also receive a selector with no matching model.
+                    }
+                }
+                $this->complete($activity, $request, $response, $startedAt);
+            }
+
+            return $response;
+        }
+
         $activity = $this->start($request);
         // A persisted `running` row is ended at shutdown if a fatal error stops the request first.
         $shutdown = $activity->exists ? ActivityShutdownFinalizer::arm($activity) : null;
@@ -155,6 +191,19 @@ final readonly class RecordCommandActivity
         return $response;
     }
 
+    /** @param array<string,list<string>> $details */
+    public function refuseBody(Request $request, string $code, string $message, array $details, int $status): Response
+    {
+        $request->attributes->set('orbit.error_code', $code);
+        $response = ApiErrorResponse::make($request, $code, $message, $details, $status);
+        $route = $request->route();
+        if ($route instanceof Route && ! in_array(self::class, $route->excludedMiddleware(), true)) {
+            $this->recordBodyRefusal($request, $code, requireActivePeer: false);
+        }
+
+        return $response;
+    }
+
     private function start(Request $request): Activity
     {
         $attributes = [...$this->attributes($request), 'status' => 'running'];
@@ -169,15 +218,20 @@ final readonly class RecordCommandActivity
 
     public function recordOversized(Request $request): void
     {
+        $this->recordBodyRefusal($request, 'http.413', requireActivePeer: true);
+    }
+
+    private function recordBodyRefusal(Request $request, string $code, bool $requireActivePeer): void
+    {
         $startedAt = microtime(true);
-        $attributes = $this->attributes($request, oversized: true);
-        if ($attributes['caller_node_id'] !== null) {
-            Activity::query()->create([...$attributes, 'status' => 'failed', 'error_code' => 'http.413', 'duration_ms' => $this->duration($startedAt)]);
+        $attributes = $this->attributes($request, includeInput: false);
+        if (! $requireActivePeer || $attributes['caller_node_id'] !== null) {
+            Activity::query()->create([...$attributes, 'status' => 'failed', 'error_code' => $code, 'duration_ms' => $this->duration($startedAt)]);
         }
     }
 
     /** @return array<string, mixed> */
-    private function attributes(Request $request, bool $oversized = false): array
+    private function attributes(Request $request, bool $includeInput = true): array
     {
         $requestId = $request->attributes->get('orbit.request_id');
         $route = $request->route();
@@ -195,7 +249,7 @@ final readonly class RecordCommandActivity
             'event' => 'command',
             'properties' => [
                 ...($toolCommand ? [] : ['method' => $request->method(), 'path' => $request->path()]),
-                'input' => $toolCommand || $oversized ? [] : $this->activityInput($request),
+                'input' => ! $includeInput || $toolCommand ? [] : $this->activityInput($request),
             ],
             'request_id' => is_string($requestId) ? $requestId : '',
             'command' => is_string($command) ? $command : 'unknown',

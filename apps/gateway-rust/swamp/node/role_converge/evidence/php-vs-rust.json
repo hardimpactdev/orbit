@@ -1,0 +1,205 @@
+{
+  "baseline": {
+    "assert_step": "effects",
+    "job": "baseline",
+    "status": "succeeded"
+  },
+  "case_id": "node-role-converge-pair",
+  "cleanup": {
+    "assert_step": "retired",
+    "job": "cleanup",
+    "leftovers": 0,
+    "status": "succeeded"
+  },
+  "completed_at": "2026-12-02T14:14:56.400Z",
+  "duration_ms": 119447,
+  "effects": [
+    {
+      "before": {
+        "assignment": {
+          "id": 2,
+          "status": "active"
+        },
+        "clients": [
+          "claude"
+        ],
+        "id": 2,
+        "primary_agent": false
+      },
+      "engine_steps": 0,
+      "expected": {
+        "assignment": {
+          "id": 2,
+          "status": "active"
+        },
+        "clients": [
+          "codex"
+        ],
+        "id": 2,
+        "primary_agent": false
+      },
+      "fingerprint_matches": true,
+      "http": 202,
+      "key_conflict": true,
+      "neighbor_unchanged": true,
+      "observed": {
+        "assignment": {
+          "id": 2,
+          "status": "active"
+        },
+        "clients": [
+          "codex"
+        ],
+        "id": 2,
+        "primary_agent": false
+      },
+      "operation_id": 1,
+      "php_elapsed_ms": 615,
+      "product_swamp_run": false,
+      "queued_jobs": 0,
+      "receipt": {
+        "assistance": null,
+        "attempts": 0,
+        "caller_node_id": null,
+        "caller_node_name": null,
+        "cancel_requested": false,
+        "current_step": null,
+        "current_step_observed_at": null,
+        "current_step_started_at": null,
+        "error": null,
+        "error_code": null,
+        "failed_step": null,
+        "hold_wait_reason": null,
+        "id": 1,
+        "input": {
+          "clients": [
+            "codex"
+          ],
+          "converge": true,
+          "node_id": 2,
+          "role": "agent"
+        },
+        "kind": "node.role_converge",
+        "overdue_since": null,
+        "poll_after_seconds": null,
+        "ready_at": null,
+        "result": {
+          "clients": [
+            "codex"
+          ],
+          "node_id": 2,
+          "role": "agent"
+        },
+        "sequence": 2,
+        "status": "succeeded",
+        "target_id": 2,
+        "target_type": "node",
+        "triggered_by": "operator"
+      },
+      "replay": true,
+      "result": {
+        "clients": [
+          "codex"
+        ],
+        "node_id": 2,
+        "role": "agent"
+      },
+      "rust_elapsed_ms": 229,
+      "terminal": "succeeded"
+    },
+    {
+      "before": {
+        "assignment": {
+          "id": 2,
+          "status": "active"
+        },
+        "clients": [
+          "codex"
+        ],
+        "id": 2,
+        "primary_agent": false
+      },
+      "engine_steps": 0,
+      "expected": {
+        "assignment": {
+          "id": 2,
+          "status": "active"
+        },
+        "clients": null,
+        "id": 2,
+        "primary_agent": false
+      },
+      "fingerprint_matches": true,
+      "http": 202,
+      "key_conflict": true,
+      "neighbor_unchanged": true,
+      "observed": {
+        "assignment": {
+          "id": 2,
+          "status": "active"
+        },
+        "clients": null,
+        "id": 2,
+        "primary_agent": false
+      },
+      "operation_id": 2,
+      "php_elapsed_ms": 1892,
+      "product_swamp_run": false,
+      "queued_jobs": 0,
+      "receipt": {
+        "assistance": null,
+        "attempts": 0,
+        "caller_node_id": null,
+        "caller_node_name": null,
+        "cancel_requested": false,
+        "current_step": null,
+        "current_step_observed_at": null,
+        "current_step_started_at": null,
+        "error": null,
+        "error_code": null,
+        "failed_step": null,
+        "hold_wait_reason": null,
+        "id": 2,
+        "input": {
+          "clients": [],
+          "converge": true,
+          "node_id": 2,
+          "role": "agent"
+        },
+        "kind": "node.role_converge",
+        "overdue_since": null,
+        "poll_after_seconds": null,
+        "ready_at": null,
+        "result": {
+          "clients": [],
+          "node_id": 2,
+          "role": "agent"
+        },
+        "sequence": 2,
+        "status": "succeeded",
+        "target_id": 2,
+        "target_type": "node",
+        "triggered_by": "operator"
+      },
+      "replay": true,
+      "result": {
+        "clients": [],
+        "node_id": 2,
+        "role": "agent"
+      },
+      "rust_elapsed_ms": 869,
+      "terminal": "succeeded"
+    }
+  ],
+  "instance": "mig-node-tool",
+  "operation": "node.role_converge",
+  "php_owner": "stock",
+  "php_vs_rust_parity": true,
+  "run_id": "ebcc6f56-5cfd-45c8-a737-6772d7f2f63c",
+  "runner": "nested-gateway",
+  "rust_source_commit": "d0879ef60e3fa6d3da63f3a9d0454fc963fc88ab",
+  "source_commit": "f9f06d2cb1917ed750371897a5805e0af5b797fe",
+  "started_at": "2026-12-02T14:12:56.953Z",
+  "status": "succeeded",
+  "workflow_id": "742434cd-f4c2-4e06-b9c8-1e31b13b8f30"
+}

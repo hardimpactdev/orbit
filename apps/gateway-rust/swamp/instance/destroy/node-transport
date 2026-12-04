@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# Called by complete/run-stock while it owns the outer fleet lock.
+set -euo pipefail
+umask 077
+
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+action=${1:?}
+fixture=${2:?}
+gateway_base=${3:?}
+[[ $fixture =~ ^mig-[a-f0-9]{24}$ && $gateway_base == "/home/orbit/mig-complete-$fixture" ]]
+base="/var/lib/$fixture"
+unit="$fixture-ssh.service"
+vault_unit="$fixture-vault.service"
+vault_relay_unit="$fixture-vault-relay.service"
+port=$((30000 + 16#${fixture:4:4} % 25000))
+node() { sudo -n incus exec nested-app-dev -- "$@"; }
+gateway() { sudo -n incus exec nested-gateway -- "$@"; }
+orbit() { gateway runuser -u orbit -- "$@"; }
+
+case "$action" in
+  prepare)
+    bundle=${MIG_DESTROY_NODE_BUNDLE:?Supply the node fixture bundle directory}
+    [[ -x $bundle/driver && -x $bundle/incus-fixture && -f $bundle/swamp-relay.py ]]
+    node df -P / | awk 'NR == 2 { sub(/%/, "", $5); exit !($5 + 0 < 75) }'
+    node mkdir -m 700 "$base"
+    orbit touch "$gateway_base/node-owned"
+    tar -cf - -C "$bundle" . | node tar -xf - --no-same-owner --no-overwrite-dir -C "$base"
+    orbit sh -ec 'umask 077; cat >"$1/swamp-vault"; chmod 700 "$1/swamp-vault"' _ "$gateway_base" <"$here/swamp-vault"
+    orbit "$gateway_base/swamp-vault" prepare "$gateway_base" "$port"
+    orbit touch "$gateway_base/vault-owned"
+    gateway systemd-run --quiet --uid=orbit --unit="$vault_unit" --property=RuntimeMaxSec=25min \
+      "$gateway_base/swamp-vault" serve "$gateway_base" "$port"
+    for _ in {1..120}; do
+      if orbit "$gateway_base/swamp-vault" ready "$gateway_base" "$port" 2>/dev/null; then break; fi
+      gateway systemctl is-active --quiet "$vault_unit"
+      sleep .25
+    done
+    orbit "$gateway_base/swamp-vault" ready "$gateway_base" "$port" 2>/dev/null
+    orbit cat "$gateway_base/vault-keys/ca.pem" | node sh -ec 'umask 077; cat >"$1/vault-ca.pem"' _ "$base"
+    orbit cat "$gateway_base/vault-keys/access" | node sh -ec 'umask 077; cat >"$1/vault-token"' _ "$base"
+    printf '%s\n' "$port" | node sh -ec 'umask 077; cat >"$1/vault-port"' _ "$base"
+    node systemd-run --quiet --unit="$vault_relay_unit" --property=RuntimeMaxSec=25min /usr/bin/python3 "$base/swamp-relay.py" outer "$base"
+    for _ in {1..20}; do
+      if node test -S "$base/vault-relay.sock"; then break; fi
+      node systemctl is-active --quiet "$vault_relay_unit"
+      sleep .25
+    done
+    node test -S "$base/vault-relay.sock"
+    node ssh-keygen -q -t ed25519 -N '' -f "$base/host"
+    orbit ssh-keygen -q -t ed25519 -N '' -f "$gateway_base/client"
+    orbit cat "$gateway_base/client.pub" | node sh -ec '
+      umask 077
+      printf "restrict " > "$1/authorized_keys"
+      cat >> "$1/authorized_keys"
+    ' _ "$base"
+    { printf '[10.45.0.2]:%s ' "$port"; node cat "$base/host.pub"; } |
+      orbit sh -ec 'umask 077; cat > "$1/known_hosts"' _ "$gateway_base"
+    printf '%s\n' "$port" | orbit sh -ec 'cat > "$1/port"' _ "$gateway_base"
+    node sh -ec 'umask 077; cat > "$1/sshd.conf"' _ "$base" <<CONFIG
+Port $port
+ListenAddress 10.45.0.2
+HostKey $base/host
+PidFile $base/sshd.pid
+AuthorizedKeysFile $base/authorized_keys
+PubkeyAuthentication yes
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AllowUsers root@10.45.0.1
+DisableForwarding yes
+ForceCommand $base/driver
+CONFIG
+    node /usr/sbin/sshd -t -f "$base/sshd.conf"
+    node systemd-run --quiet --unit="$unit" --property=RuntimeMaxSec=25min \
+      /usr/sbin/sshd -D -f "$base/sshd.conf" -E "$base/sshd.log"
+    for _ in {1..20}; do
+      if orbit "$gateway_base/fleet-driver" destroy ping "$fixture" 2>/dev/null | grep -Fxq '"ready"'; then
+        exit 0
+      fi
+      sleep .25
+    done
+    printf 'Could not reach the disposable Destroy driver for %s\n' "$fixture" >&2
+    exit 1
+    ;;
+  cleanup)
+    if orbit test -f "$gateway_base/vault-owned"; then
+      if [[ $(gateway systemctl show "$vault_unit" -p LoadState --value) != not-found ]]; then
+        gateway systemctl stop "$vault_unit"
+        gateway systemctl reset-failed "$vault_unit" 2>/dev/null || true
+      fi
+      [[ $(gateway systemctl show "$vault_unit" -p LoadState --value) == not-found ]]
+      orbit rm -- "$gateway_base/vault-owned"
+    fi
+    if ! orbit test -f "$gateway_base/node-owned"; then
+      exit 0
+    fi
+    if [[ ${MIG_INSTANCE_PROOF_STATUS:-0} != 0 ]]; then
+      node bash -ec '
+        cd "$1"
+        for log in services.log driver.log; do
+          if [[ -f $log ]]; then
+            grep -xE "(Runtime failed at line [0-9]+|Service readiness failed: [a-z_-]+|Fixture service exited: [a-z_-]+|Driver failed at line [0-9]+|DELETE admission failed: [1-5][0-9]{2} [a-z_.]+|Destroy state: [a-z0-9._-]+ [a-z0-9._-]+ [a-z0-9._-]+ sent [0-9]+ done [0-9]+|Destroy step: [a-z0-9._-]+ [a-z0-9._-]+ [a-z0-9._-]+|Destroy detail category: [0-9]+|Destroy legacy unit exit: [0-9]+|Destroy discard: [a-zA-Z0-9._:;()=<> ,!-]{1,280})" "$log" || true
+          fi
+        done
+        for log in api.log queue.log consumer.log; do
+          if [[ -f $log ]]; then
+            grep -oE "(App\\[A-Za-z\\]+Exception|[A-Za-z]+Exception|TypeError|ErrorException|Invalid Instance removal member contract|SQLSTATE\[[A-Z0-9]+\]|/app/[A-Za-z0-9_/-]+\.php:[0-9]+)" "$log" |
+              sed -n "1,24p" || true
+          fi
+        done
+        if [[ -f executor.log ]]; then
+          grep -oE "(Failed to connect to bus|No such file or directory|Operation not permitted|Permission denied|legacy discard did not report a terminal result|orbit-instance-power: Refused|Unit has failed|Failed to start transient service|setpriv: bad capability string|Unit name already in use)" executor.log |
+            sed -n "1,12p" || true
+        fi
+      ' _ "$base" >&2
+    fi
+    if [[ $(node systemctl show "$vault_relay_unit" -p LoadState --value) != not-found ]]; then
+      node systemctl stop "$vault_relay_unit"
+      node systemctl reset-failed "$vault_relay_unit" 2>/dev/null || true
+    fi
+    [[ $(node systemctl show "$vault_relay_unit" -p LoadState --value) == not-found ]]
+    if [[ $(node systemctl show "$unit" -p LoadState --value) != not-found ]]; then
+      node systemctl stop "$unit"
+      node systemctl reset-failed "$unit" 2>/dev/null || true
+    fi
+    [[ $(node systemctl show "$unit" -p LoadState --value) == not-found ]]
+    if node test -x "$base/driver"; then
+      node "$base/driver" destroy cleanup "$fixture" 2>/dev/null | jq -e '.leftovers == 0' >/dev/null
+    elif node test -x "$base/incus-fixture"; then
+      node "$base/incus-fixture" cleanup "$fixture" 2>/dev/null | jq -e '.leftovers == 0' >/dev/null
+    fi
+    node rm -rf -- "$base"
+    node test ! -e "$base"
+    orbit rm -- "$gateway_base/node-owned"
+    ;;
+  *) exit 2 ;;
+esac

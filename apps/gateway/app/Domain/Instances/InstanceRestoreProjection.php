@@ -4,13 +4,12 @@ declare(strict_types=1);
 
 namespace App\Domain\Instances;
 
-use App\Data\Instances\InstanceData;
-use App\Domain\Broadcasting\RecordEventBroadcaster;
-use App\Domain\Broadcasting\RecordEventType;
 use App\Domain\DatabaseConnections\DatabaseDriver;
 use App\Domain\DatabaseServers\DatabaseStatements;
+use App\Domain\Engine\EngineRun;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Operations\NativeFailedStep;
 use App\Domain\Routes\RouteExecutionProof;
 use App\Domain\Routes\RouteStatus;
@@ -23,16 +22,17 @@ use App\Models\Instance;
 use App\Models\InstanceRemoval;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use App\Models\Route;
 use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
 
 /** The `operation-instance-restore` input, and the one transaction that records a restored Instance. */
-final readonly class InstanceRestoreProjection implements DirectOperationProjection
+final readonly class InstanceRestoreProjection implements DirectOperationProjection, DirectOperationReceiptProjection
 {
     public const string ExecutionCopy = '^instance-restore-[1-9][0-9]*-[1-9][0-9]*-(check|clear)$';
 
-    public function __construct(private DirectOperation $direct, private RecordEventBroadcaster $broadcaster) {}
+    public function __construct(private DirectOperation $direct, private InstanceRecordBroadcaster $broadcaster) {}
 
     public function input(Operation $operation): array
     {
@@ -57,6 +57,48 @@ final readonly class InstanceRestoreProjection implements DirectOperationProject
 
         return ['intent' => ['instance_id' => $input['instance_id'], 'servers' => $servers, 'route_create' => $input['route_create'],
             'route_secrets' => $input['route_secrets']], 'execution_secrets' => $copies];
+    }
+
+    public function applyReceipt(Operation $operation): void
+    {
+        DB::transaction(function () use ($operation): void {
+            $operation = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            if ($operation->status->terminal()) {
+                return;
+            }
+            $engine = ValidatedData::object($operation->state['engine'] ?? null);
+            $outcome = ValidatedData::object($engine['receipt_outcome']);
+            $status = ValidatedData::string($outcome['status']);
+            $data = [
+                ...(new EngineRun($operation->id, [], ValidatedData::integer($engine['started_ms']),
+                    ValidatedData::integer($engine['finished_ms'])))->times(),
+                'status' => $status,
+            ];
+            $steps = OperationEngineStep::query()->where('operation_id', $operation->id);
+            if ($status === 'succeeded') {
+                if (! (clone $steps)->where('name', 'probe-0')->where('status', 'done')->exists()
+                    || (clone $steps)->where('status', '!=', 'done')->exists()) {
+                    throw new ResourceOperationException('operation.result_invalid', 'The restore receipts are incomplete.', 422);
+                }
+                $data['result'] = ['steps' => ['Republish the Route' => ['status' => 'succeeded']]];
+            } elseif (($outcome['timed_out'] ?? false) === true) {
+                $data['error_code'] = 'operation.timed_out';
+            } elseif ($status === 'failed') {
+                $name = ValidatedData::string($outcome['failed_step']);
+                $code = $steps->where('name', $name)->where('status', 'failed')->value('error_code');
+                $label = match (true) {
+                    str_starts_with($name, 'clear-') => 'Clear the fence journal',
+                    str_starts_with($name, 'inspect-'), str_starts_with($name, 'availability-'), $name === 'check-databases' => 'Check the databases',
+                    default => 'Republish the Route',
+                };
+                $data['failure'] = ['failed_step' => $label, 'detail' => match ($code) {
+                    'instance.restore_database_missing', 'postgres.database_missing' => 'instance.restore_database_missing',
+                    'instance.restore_database_closed', 'postgres.database_closed' => 'instance.restore_database_closed',
+                    default => '',
+                }];
+            }
+            $this->apply($operation, $data);
+        });
     }
 
     public function apply(Operation $operation, array $data): Operation
@@ -124,7 +166,6 @@ final readonly class InstanceRestoreProjection implements DirectOperationProject
         $removal->update(['status' => InstanceRemovalStatus::Abandoned, 'current_step' => null, 'failed_step' => null, 'error_code' => null]);
         $route->update(['status' => RouteStatus::Active, 'sites_published' => true, 'failed_step' => null, 'error_code' => null]);
         $instance->update(['status' => InstanceState::Active]);
-        $this->broadcaster->broadcast(RecordEventType::InstanceUpdated, $instance->id,
-            InstanceData::fromModel($instance->load(['project', 'node', 'routes.targets']))->toArray());
+        $this->broadcaster->updated($instance, data_get($operation->state, 'engine.owner') === 'rust');
     }
 }

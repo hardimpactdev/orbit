@@ -1,0 +1,98 @@
+sequenceDiagram
+  %% Optimized R2 target for one manual managed frozen web Wake. Rust admission is blocked at both runtime pins.
+  %% Existing (draft): docs/cli/instance/wake.mmd @ 8378639e77b9273a92b03fd8e6b26418e0603afd
+  %% Stock PHP/docs 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4. Spike 2a8fecfcc3090e996cd60df88af48b29e6522399. Worker comparison 12e31ef8ce39ace868fe9f44cd52f7fceba54c3a.
+  %% R1 at 55293c2e308daf3796dd75a141396c9757b9fe22. Chart ea7162fd6c73814652159f43a742a0dfdf8ac024. Brief 1ac9f3a9d498d159cc6213ca91469d38656cd501.
+  %% Sources, runtime gaps, stage accounting and planned comparison in wake-review.md.
+  %% Phase 1 audit: f9f06d2cb1 (#4490), ADR 0275; scope and remaining contracts in the review.
+  %% status: draft
+  %% command: instance:wake
+  %% kind: instance.wake
+  autonumber
+  %% lane CL icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane SW icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=executor tone=amber
+  participant CL as Caller<br/>Orbit CLI
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant SW as Swamp<br/>product recovery
+  participant N as Target Node<br/>executor and guest
+  CL->>GW: orbit instance:wake ID
+  %%> Command:
+  %%> - 1. Manual POST /api/v1/instances/{id}/wake. Authenticate the active peer and check Instance-owning Node access. Keep request ID, idempotency key and fingerprint.
+  GW->>EN: Admit managed frozen Wake<br/>target · blocked at pins
+  %%> Requirements:
+  %%> - 2. Select true Wake for this non-nested development web container. A kept-fleet clone owing start takes instance.start. A deferred switch takes the full stock workflow. Select Rust only when the direct path, journal, recovery stage and hooks below are available.
+  Note over EN: Bind owner and hold
+  %%> What it does:
+  %%> - 3. Replay or join the existing row under its owner. On creation recheck runtime, active lifecycle and busy Processes under lock. Bind kind/version, Node and power capability, target, container, web, marker, producing signed sleep and instance:<id>. Reserve the stock boot intent on this row. One worker owns issuance and projection from admission.
+  EN-->>GW: Return the Operation
+  %%> Result:
+  %%> - 4. Commit owner and durable start before delivery. No parent or child for this manual request. Stock PHP sets wake_executor, completion=pending and saves the native start before its after-commit dispatch.
+  GW-->>CL: 202 Accepted
+  %%> Result:
+  %%> - 5. Return the Operation and request ID. The caller can poll as soon as it has the ID.
+  GW->>EN: Deliver durable start
+  %%> What it does:
+  %%> - 6. The PHP durable subscriber forwards to the bound Rust worker. Claim once. Persist step, original hold, signing identity, nonce, expiry and publication time before send. ACK delivery after durable handling. A lost publish acknowledgement still leaves an issued order.
+  EN->>N: Resume the web container<br/>signed wake · ORDERS
+  %%> On the Node:
+  %%> - 7. Check signature, Node, target, expiry and first journal outcome. For frozen, validate boot/init/mappings, restore bounded pages, thaw and close recorded limits. Running skips restore. For web, require HTTP below 500 within 30 s before removing the marker. If Incus now says stopped, discard stale freeze data and return failed / instance.container_stopped.
+  alt terminal receipt arrives
+    N-->>GW: Store the receipt<br/>RECEIPTS
+    %%> Result:
+    %%> - 8. Executor waits for storage at orbit_nats::subjects::node_receipts before ACKing the order. The subject authenticates the Node. Bind the issued attempt and original operation/action/target. A replay can carry its first outcome. Acceptance, a bare replay or a duplicate cannot replace that outcome.
+    GW->>EN: Deliver matching receipt
+    %%> Result:
+    %%> - 9. Rust records the first terminal line, delivery route and time on the Wake. ACK only after the resulting transition or durable next stage commits. The stock WebSocket path records in SQL before notifying waiters.
+  else no terminal result by six seconds from publication
+    EN->>N: Read the owning journal
+    %%> Retry:
+    %%> - 10. Read the bound key, Node clock, accept-record marker and service start. Stock uses a bounded SSH read. A done record goes through the same receipt verifier. Seen/open or pre-expiry absence waits. Running rereads after 1 s in the first 30 s, then 10 s.
+    Note over EN: Resolve or keep the fence
+    %%> Result:
+    %%> - 11. Proven absence after Node expiry within 24 h retention fails and unlocks (executor.not_accepted or executor.publish_failed). Unreadable or unprovable ends interrupted / executor.result_unknown under the original hold. Reconcile again. A late first result re-enters the branches below on the same row. Only a proven absence or an authoritative result permits settlement.
+  end
+  opt authoritative result available, including late delivery
+    alt done or partial
+      %% path: main
+      Note over EN: Commit running and pending
+      %%> Result:
+      %%> - 12. In one transaction record running, succeeded, signed result and finish, clear the target hold and persist wake_executor_follow_up=pending. The public end can precede callback delivery.
+      EN->>GW: Deliver successful wake<br/>post-commit hook
+      %%> What it does:
+      %%> - 13. A recoverable, Operation-keyed PHP handoff runs ProjectExecutorWake semantics. Claim pending or expired queued lease. Verify succeeded Wake and undelivered receipt. Invoke projectWake on an existing target. Retry enqueue or unfinished callbacks under the per-Operation hook lock.
+      Note over GW: Settle eligible callbacks
+      %%> Result:
+      %%> - 14. With Conn enabled and a mapped environment, try due admin renewal. With a future admin session, renew due authorized held sessions, advance owed revoke/cleanup, then migrate eligible dated sessions on a supported server. After callbacks return (or target is gone), persist projected=true and delivered. Notices have their own outbox.
+    else failed wake with instance.container_stopped
+      %% path: stopped
+      EN->>GW: Queue bound boot stage<br/>required · absent at pins
+      %%> Requirements:
+      %%> - 15. Rust must commit the same queued Wake, first stopped receipt, original instance hold and recoverable stage intent before ACKing its receipt. Stock ExecutorWake::recoverInSwamp restores swamp_start and calls SwampDispatch::retry after commit. Its start job skips a Rust owner.
+      GW->>SW: Start the bound wake run<br/>operation-instance-wake
+      %%> What it does:
+      %%> - 16. Required stage consumer ACKs only a durable claim and recoverable start obligation. Bind the real run ID to this stage, distinct from engine-<id>. Stock claims the queued row, tags operation:<id> and binds the returned run ID. Reconcile an uncertain submission before retry. No second Wake or instance.start.
+      SW->>GW: Request signed relay order<br/>bound run · phase power
+      %%> Requirements:
+      %%> - 17. Only the Swamp peer with the bound running stage and no pending cancel may request the admitted action. A cancel after the stopped receipt can reach the native run while the target hold stays attached. Before issuance a cancel suppresses publishing. After issuance, cancellation alone cannot establish absence or release an unresolved fence. Sign fresh for the SAME Node, wire Operation, wake and Instance. Record signing bounds. A new nonce must still address the original journal entry.
+      SW->>N: Wake the container<br/>Ansible · tags start
+      %%> On the Node:
+      %%> - 18. Relay on stdin. Verify terminal/first result, then reread Incus. For an eligible stopped container apply config/network and hostname guards, boot, check enabled boot units active with empty Job, check web, remove marker and verify the configured server where present. Keep the native failure and reached state.
+      SW-->>GW: Return boot evidence<br/>bound run · wake/result
+      %%> Result:
+      %%> - 19. Read the real run terminal status and declared result, including wake=started and any readiness failure. The first signed stopped receipt remains authoritative. Its arrival alone never proves boot.
+      GW->>EN: Deliver bound stage end
+      %%> Result:
+      %%> - 20. Rust checks stage/run identity and evidence before committing the verdict and ACKing. Success requires successful run and verified started. A failed boot retains its first receipt and known error, then releases. A failed instance.t3_unready after boot can record running. On success project a reported server version, then the wake callbacks as InstanceWake::ended does. Resolve uncertain native end under the hold.
+    else other terminal refusal or failure
+      Note over EN: Fail and release the hold
+      %%> Result:
+      %%> - 21. Preserve the authoritative failure code and executor line. A web probe failure leaves the recorded power state as before. No boot stage or success callback.
+    end
+  end
+  CL->>GW: operation:show ID
+  %%> Result:
+  %%> - 22. Poll from acceptance through the first public terminal observation. Independently read runtime, target hold, journal, marker and init. Probe the trusted site after marker removal so the comparison cannot trigger a visitor Wake. Check the subsequent hook receipt separately. A public interrupted result can still hold the Instance and later settle on this ID.

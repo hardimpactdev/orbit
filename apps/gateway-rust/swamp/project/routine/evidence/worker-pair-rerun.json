@@ -1,0 +1,27 @@
+{
+  "scenario_id": "project-routine-fulfilled-worker-pair-rerun",
+  "runner": "nested-gateway Swamp as orbit",
+  "run_id": "d4c5f3df-2aa3-4d80-a69e-6966e6e46790",
+  "job": "compare",
+  "assert_step": "verify-parity-and-cleanup",
+  "assert_step_status": "succeeded",
+  "verified_at": "2026-12-02T16:04:27.293Z",
+  "duration_ms": 3997,
+  "rust_settlement_blob": "c10a797ea400a526ba0f1731fcdbe649bd6c4db3",
+  "rust_worker_sha256": "61b6de20d7eaf81cf18d8790782237da9b794c98bcd7dde7e1b67a3b8db4473b",
+  "expected": {
+    "cases": [
+      "fulfilled_keyed_routine"
+    ],
+    "worker_and_fixture_leftovers": 0
+  },
+  "observed": {
+    "passed_cases": [
+      "fulfilled_keyed_routine"
+    ],
+    "worker_and_fixture_leftovers": 0,
+    "staging_bundle_removed": true
+  },
+  "php_vs_rust_parity": true,
+  "scope": "Keyed PHP API admission, stock Swamp selector and projection, and Rust worker with matching terminal SQLite result and idempotent replay. The fixture supplies the native run binding and the engine event. The public Project family socket is unset."
+}

@@ -1,0 +1,57 @@
+sequenceDiagram
+  %% Phase 1 audit at f9f06d2cb1; approval scope is in the adjacent review.
+  %% status: reviewed
+  %% command: env:sync · container connection keys
+  %% kind: instance.connection_environment
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=ingress tone=blue
+  %% lane R icon=gateway pill=worker tone=purple
+  %% lane B icon=workflow pill=async tone=green
+  %% lane N icon=server pill=executor tone=amber
+  participant CLI as CLI / MCP<br/>HTTP clients
+  participant GW as Gateway<br/>Laravel API
+  participant R as Rust Gateway<br/>admission · worker
+  participant B as NATS<br/>orders · receipts
+  participant N as app-dev Node<br/>executor · guest
+  CLI->>GW: Sync container keys<br/>env:sync
+  %%> The public PHP /environment/sync route authenticates and checks the owning Node. A container runtime row selects this kind and re-scopes the idempotency key.
+  GW->>R: Admit connection sync
+  %%> Lock the active running Instance. Refuse unfinished lifecycle or Process work. Capture the admitted key names, network plan and refresh units. Bind the Operation and durable worker owner.
+  R-->>GW: Committed Operation
+  %%> Return the same accepted Operation. A stopped guest stays stopped.
+  GW-->>CLI: HTTP 202<br/>Operation ID
+  %%> Keep polling the ordinary authorized Operation endpoint.
+  par Guest state
+    R->>B: Sign Incus read
+    %%> Ask incus.instance.read for the admitted guest's identity and state. No file or network changes until the guest and plan match.
+    N-->>R: Running guest receipt
+    %%> Correlate the Node, Operation, step and observed Instance.
+  and Network rules
+    R->>B: Read owned rule scope<br/>incus.acl.read
+    %%> Obtain the currently held ACL revision and relevant UFW rules if network changes are planned. Use incus.acl.read and preserve unrelated rules in the replacement guarded by incus.acl.ensure_etag. Firewall observation and per-tuple writes are existing primitives.
+    N-->>R: Rule observations
+    %%> Preserve foreign ACL rows and any rule or endpoint still needed by another attachment.
+  end
+  R->>B: Reconcile owned paths<br/>orders per resource
+  %%> Plan one guarded Incus ACL change, bridge endpoint ownership updates, UFW tuple orders and guarded private name or NO_PROXY files as required. The shared bridge-owner withdrawal still requires a contract. A diagram row is not a call count.
+  N-->>R: Network receipts
+  %%> Only continue from the required receipts. With no keys to write, the stock operation still reconciles paths.
+  R->>B: Merge keys in place<br/>blocked at pin
+  %%> Keep values private. dotenv.ensure_at targets the guest. The stock all-occurrence, reference, multiline and byte-preservation rules still require qualification. A sealed read with guarded whole-file replacement also lacks the guest metadata-preserving writer contract.
+  N-->>R: Key outcome receipt
+  %%> Record written, added, kept and unchanged key names. A refused file leaves the wait list intact.
+  opt File changed
+    R->>B: Refresh running units<br/>blocked at pin
+    %%> Keep the app-account preparation if required, best-effort Laravel config clear and try-restart for each selected running unit. A plain restart can start an inactive unit. The stock config action and running-only unit mutation require separate support.
+    N-->>R: Refresh receipts
+    %%> Track effects per admitted unit. Do not report a unit restart from file change alone.
+  end
+  R->>R: Project owned keys
+  %%> Settle the durable result. Mark the successful key outcomes and clear the corresponding admitted env:update wait entries using the stock rules.
+  Note over R: Settle failure or timeout
+  %%> Honor the captured stock deadline and cancellation policy. Stop scheduling dependent work after failure or cancellation. Reconcile already dispatched work before releasing conflicting-write holds. Preserve the phase-specific result and cleanup obligations.
+  CLI->>GW: Read Operation
+  %%> Fetch the terminal result with the original caller's access.
+  GW-->>CLI: Succeeded<br/>names · network · units
+  %%> Match the public projection and disclose no environment values.

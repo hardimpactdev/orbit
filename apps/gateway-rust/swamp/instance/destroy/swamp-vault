@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Runs on nested-gateway as orbit. The fixture token stays in a private file.
+set -euo pipefail
+umask 077
+action=${1:?}
+base=${2:?}
+port=${3:?}
+[[ $base =~ ^/home/orbit/mig-complete-mig-[a-f0-9]{24}$ && $port =~ ^[0-9]{5}$ && $port -ge 30000 && $port -lt 55000 ]]
+[[ $(id -un) == orbit && $(hostname -s) == nested-gateway ]]
+fixture=${base##*mig-complete-}
+product="$base/product"
+keys="$base/vault-keys"
+export HOME=/home/orbit
+export SWAMP_HOME="$base/swamp" SWAMP_CONFIG_DIR="$base/config"
+export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+export HTTPS_PROXY=http://127.0.0.1:38081 https_proxy=http://127.0.0.1:38081
+export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
+swamp() { /usr/local/bin/swamp "$@"; }
+
+case "$action" in
+    prepare)
+        mkdir -m700 "$keys"
+        cd "$base"
+        swamp repo init "$product" --tool none --no-vault --json >"$keys/init.log" 2>&1
+        cd "$product"
+        swamp vault create local_encryption orbit-control-inputs --json >"$keys/vault.log" 2>&1
+        swamp access token mint gateway --principal "user:$fixture" --duration 25m --json >/dev/null 2>/dev/null
+        swamp access token reveal gateway --yes --json 2>/dev/null |
+            python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("token") or d.get("credential") or d["value"])' >"$keys/access"
+        chmod 600 "$keys/access"
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=Destroy-Vault-CA \
+            -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+            -keyout "$keys/ca.key" -out "$keys/ca.pem" >/dev/null 2>&1
+        openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=swamp.orbit \
+            -keyout "$keys/tls.key" -out "$keys/tls.csr" >/dev/null 2>&1
+        printf '%s\n' 'subjectAltName=DNS:swamp.orbit' 'basicConstraints=critical,CA:FALSE' 'extendedKeyUsage=serverAuth' >"$keys/tls.ext"
+        openssl x509 -req -in "$keys/tls.csr" -CA "$keys/ca.pem" -CAkey "$keys/ca.key" \
+            -set_serial 1 -days 1 -extfile "$keys/tls.ext" -out "$keys/tls.pem" >/dev/null 2>&1
+        ;;
+    serve)
+        cd "$product"
+        exec /usr/local/bin/swamp serve --host 10.45.0.1 --port "$port" --auth-mode token --admins "user:$fixture" \
+            --cert-file "$keys/tls.pem" --key-file "$keys/tls.key" --no-schedule --enable-internal-api \
+            --trusted-hosts swamp.orbit --club-api-key-file "$SWAMP_API_KEY_FILE" >"$keys/serve.log" 2>&1
+        ;;
+    ready)
+        curl --noproxy '*' -fsS --max-time 1 --cacert "$keys/ca.pem" --resolve "swamp.orbit:$port:10.45.0.1" \
+            "https://swamp.orbit:$port/ready" >/dev/null
+        ;;
+    *) exit 2 ;;
+esac

@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+case_name=${MIG_FIXTURE_CASE:-env_import}
+owner=${MIG_FIXTURE_OWNER:-php}
+case "$case_name:$owner" in
+    env_import:php|env_import:rust) workflow=php-stock-env-import; proof="$here/proof.yaml" ;;
+    run_steps:php|run_steps:rust) workflow=instance-empty-setup; proof="$here/../run_steps/proof-empty.yaml" ;;
+    sync_environment:php|sync_environment:rust) workflow=php-stock-sync-environment; proof="$here/../sync_environment/proof.yaml" ;;
+    php_index:php|php_index:rust) workflow=php-stock-php-index; proof="$here/../php_index/proof.yaml" ;;
+    *) exit 2 ;;
+esac
+revision=$(git rev-parse --verify "${MIG_GATEWAY_REVISION:-HEAD}^{commit}")
+exec 9>/run/lock/mig-instance-fleet-proof.lock
+flock -w 600 9 || { echo "Timed out waiting for the outer fleet lock" >&2; exit 1; }
+df -P / /srv/inner-pool | awk 'NR > 1 { sub(/%/, "", $5); if ($5 + 0 >= 75) exit 1 }'
+remote() { sudo -n incus exec nested-gateway -- "$@"; }
+orbit() {
+    remote runuser -u orbit -- env HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key \
+        HTTPS_PROXY=http://127.0.0.1:38081 https_proxy=http://127.0.0.1:38081 \
+        SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 CARGO_TARGET_DIR=/home/agent/cargo-target "$@"
+}
+fixture=p1-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+base=/home/orbit/mig-env-$fixture
+unit=mig-env-$fixture.service
+orbit df -P /home/orbit | awk 'NR == 2 { sub(/%/, "", $5); exit !($5 + 0 < 75) }'
+orbit mkdir -m 700 "$base"
+relay=
+cleanup() {
+    local status=$?
+    trap - EXIT
+    if ! remote sh -ec '
+        if [ "$(systemctl show -p LoadState --value "$1")" != not-found ]; then
+            systemctl stop "$1"
+            systemctl reset-failed "$1" 2>/dev/null || :
+        fi
+        test "$(systemctl show -p MainPID --value "$1")" = 0
+        test ! -d "/sys/fs/cgroup/system.slice/$1"
+    ' _ "$unit"; then
+        printf 'Teardown verification failed for %s\n' "$fixture" >&2
+        status=1
+    fi
+    if [[ $case_name != php_index ]] || "$here/../php_index/transport" cleanup "$fixture" "$base"; then
+        remote sh -ec 'rm -rf -- "$1"; test ! -e "$1"' _ "$base" || status=1
+    else
+        printf 'Node teardown verification failed for %s\n' "$fixture" >&2
+        status=1
+    fi
+    if [[ -n $relay ]]; then
+        sudo -n incus config device remove nested-gateway "$relay" >/dev/null || status=1
+    fi
+    if [[ $status == 0 && -n ${summary:-} ]]; then
+        python3 -c 'import json,sys; print(json.dumps({**json.loads(sys.argv[1]), "leftovers": 0}, indent=2))' "$summary"
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+proxy=${HTTPS_PROXY:-${https_proxy:-}}
+if [[ ! $proxy =~ ^http://([[:alnum:].-]+:[0-9]+)/?$ ]]; then
+    printf '%s\n' 'The Orbit egress proxy must be a plain HTTP host and port.' >&2
+    exit 1
+fi
+sudo -n incus config device add nested-gateway "$fixture-egress" proxy bind=instance \
+    listen=tcp:127.0.0.1:38081 "connect=tcp:${BASH_REMATCH[1]}" >/dev/null
+relay=$fixture-egress
+tar -C "$here" -cf - driver runtime fixture.php rust-runtime | orbit tar -xf - -C "$base"
+orbit tee "$base/proof.yaml" <"$proof" >/dev/null
+printf '%s\n' "$case_name" "$owner" "$workflow" | orbit tee "$base/case" >/dev/null
+if [[ $case_name == run_steps ]]; then
+    orbit tee "$base/setup-fixture.php" <"$here/../run_steps/fixture.php" >/dev/null
+elif [[ $case_name == sync_environment ]]; then
+    orbit tee "$base/sync-fixture.php" <"$here/../sync_environment/fixture.php" >/dev/null
+elif [[ $case_name == php_index ]]; then
+    orbit tee "$base/index-fixture.php" <"$here/../php_index/fixture.php" >/dev/null
+    if [[ ${MIG_INDEX_PAIRED:-0} == 1 ]]; then orbit touch "$base/index-paired"; fi
+fi
+if [[ $owner == rust ]]; then
+    orbit tee "$base/rust-gateway" <"${MIG_RUST_BINARY:?}" >/dev/null
+    orbit chmod 700 "$base/rust-gateway"
+    printf '%s\n' "$revision" | orbit tee "$base/rust-source" >/dev/null
+    sha256sum "${MIG_RUST_BINARY:?}" | cut -d ' ' -f1 | orbit tee "$base/rust-binary-sha256" >/dev/null
+    orbit tee "$base/nats-server" <"${MIG_NATS_BINARY:?}" >/dev/null
+    orbit chmod 700 "$base/nats-server"
+fi
+orbit bash -euo pipefail -c '
+    cd "$1"
+    export SWAMP_HOME="$1/swamp-home" SWAMP_CONFIG_DIR="$1/swamp-config" DENO_DIR="$1/deno"
+    export HTTPS_PROXY=http://127.0.0.1:38081 https_proxy=http://127.0.0.1:38081
+    mkdir repo
+    swamp repo init repo --tool none --no-vault --json >init.out 2>init.err
+    cp proof.yaml repo/workflows/workflow-stock.yaml
+    cd repo
+    swamp workflow validate "$2" --json >../validate.out 2>../validate.err
+' _ "$base" "$workflow" || { echo 'Swamp initialization or validation failed' >&2; exit 1; }
+orbit mkdir "$base/source"
+git archive "$revision" apps/gateway packages/php-sdk swamp/.swamp.yaml     swamp/workflows/workflow-operation-instance-env-import.yaml     swamp/workflows/workflow-operation-instance-setup-direct.yaml     swamp/workflows/workflow-operation-instance-environment.yaml     swamp/extensions/behaviors/operations/instance-env-import | orbit tar -xf - -C "$base/source"
+if [[ $case_name == php_index ]]; then
+    git archive "$revision" swamp |
+        orbit tar -xf - -C "$base/source"
+fi
+orbit bash -euo pipefail -c '
+    base=$1; revision=$2; case_name=$3
+    cd /home/orbit/orbit
+    for package in apps/gateway packages/php-sdk; do
+        cmp "$base/source/$package/composer.lock" "$package/composer.lock"
+    done
+    for package in apps/gateway packages/php-sdk; do
+        cp -a --reflink=auto "$package/vendor" "$base/source/$package/"
+    done
+    mkdir -p "$base/deno" "$base/source/swamp/extensions/models/ssh"
+    cp -a --reflink=auto /home/orbit/.swamp/deno-cache/{npm,remote} "$base/deno/"
+    cp -a --reflink=auto swamp/.swamp/pulled-extensions/@swamp/ssh/models/. "$base/source/swamp/extensions/models/ssh/"
+    if [[ $case_name == sync_environment ]]; then
+        mkdir -p "$base/source/swamp/extensions/models/cfgmgmt"
+        cp -a --reflink=auto swamp/.swamp/pulled-extensions/@swamp/cfgmgmt/models/. "$base/source/swamp/extensions/models/cfgmgmt/"
+    fi
+    printf "%s\n" "$revision" >"$base/source-revision"
+' _ "$base" "$revision" "$case_name" || { echo 'Stock source staging failed' >&2; exit 1; }
+if [[ ( $case_name == env_import || $case_name == sync_environment ) && $owner == rust ]]; then
+    orbit tee "$base/executor" <"${MIG_EXECUTOR_BINARY:?}" >/dev/null
+    orbit chmod 700 "$base/executor"
+    sha256sum "${MIG_EXECUTOR_BINARY:?}" | cut -d ' ' -f1 | orbit tee "$base/executor-sha256" >/dev/null
+fi
+orbit timeout -k 5 90 "$base/runtime" "$base" provision || {
+    orbit "$base/driver" "$case_name" diagnostic "$fixture"
+    exit 1
+}
+if [[ $case_name == php_index ]]; then
+    "$here/../php_index/transport" prepare "$fixture" "$base" "$revision"
+    if [[ $owner == rust ]]; then
+        "$here/../php_index/transport" stage-executor "$fixture" "$base" "${MIG_EXECUTOR_BINARY:?}"
+        sha256sum "$MIG_EXECUTOR_BINARY" | cut -d ' ' -f1 | orbit tee "$base/executor-sha256" >/dev/null
+    fi
+fi
+status=0
+workflow_limit=12m
+if [[ $case_name == php_index ]]; then workflow_limit=18m; fi
+orbit bash -ec '
+    cd "$1/repo"
+    export SWAMP_HOME="$1/swamp-home" SWAMP_CONFIG_DIR="$1/swamp-config" DENO_DIR="$1/deno"
+    export HTTPS_PROXY=http://127.0.0.1:38081 https_proxy=http://127.0.0.1:38081
+    swamp workflow run "$3" --input "fixture=$2" --skip-reports --timeout "$4" --json >../run.json 2>../run.err
+' _ "$base" "$fixture" "$workflow" "$workflow_limit" || status=$?
+orbit "$base/driver" "$case_name" diagnostic "$fixture"
+(( status == 0 )) || exit "$status"
+summary=$(orbit "$base/driver" "$case_name" evidence "$fixture")

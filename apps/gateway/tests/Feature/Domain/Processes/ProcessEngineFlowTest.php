@@ -26,6 +26,9 @@ use App\Domain\Processes\ProcessControlEngineFlow;
 use App\Domain\Processes\ProcessControlProjection;
 use App\Domain\Processes\ProcessOperationAdmission;
 use App\Domain\Processes\ProcessTarget;
+use App\Domain\Processes\ProcessUpgradeProjection;
+use App\Domain\Processes\RustProcessLifecycle;
+use App\Domain\Processes\RustProcessUpgrade;
 use App\Domain\Processes\VpDevPreset;
 use App\Domain\Projects\ProjectType;
 use App\Domain\Schedules\ScheduleTargetType;
@@ -431,7 +434,7 @@ it('enables the process family on app-dev only, from the agent that knows it', f
 
     expect($intent('0.31.0', RoleName::AppDev)['enabled'])->toBe("firewall\ninstance\npower\nprocess\nproof\nroute\n")
         ->and($intent('0.30.0', RoleName::AppDev)['enabled'])->toBe("firewall\ninstance\npower\nproof\nroute\n")
-        ->and($intent('0.31.0', RoleName::AppProd))->toBeNull();
+        ->and($intent('0.31.0', RoleName::AppProd)['enabled'])->toBe("firewall\nproof\n");
 });
 
 it('binds the run with its Process lock and fences competing Operations on both engines until a terminal receipt', function (): void {
@@ -1145,3 +1148,116 @@ function processBoundBeforeRelease(Operation $operation, array $rows = []): void
             'after' => $after, 'budget_ms' => $budget, 'resend_ms' => $resend, 'on_failure' => false, 'optional' => false, ...($rows[$name] ?? [])]);
     }
 }
+
+it('projects an admitted Rust update outcome once and clears the activation fence', function (): void {
+    $process = ($this->process)(['/usr/bin/sleep', '60']);
+    $hash = hash('sha256', 'new unit bytes');
+    $process->forceFill(['status' => LifecycleStatus::Provisioning, 'desired_state' => 'running',
+        'systemd_activation_pending' => true])->save();
+    $operation = ($this->operation)($process, 'process.update', ['desired' => 'running', 'content_hash' => $hash]);
+    $operation->forceFill(['status' => OperationStatus::Running, 'lock_key' => 'process:'.$process->id,
+        'state' => ['swamp_run_id' => EngineRun::runIdOf($operation->id), 'engine' => [
+            'owner' => 'rust', 'receipt_plan' => ['kind' => 'process.update'],
+            'started_ms' => 1_000, 'finished_ms' => 2_000, 'receipt_outcome' => ['status' => 'succeeded'],
+        ]],
+    ])->save();
+
+    $projection = app(ProcessControlProjection::class);
+    $projection->applyReceipt($operation);
+    $sequence = $operation->fresh()->sequence;
+    $projection->applyReceipt($operation);
+
+    $operation->refresh();
+    $process->refresh();
+    expect($operation->status)->toBe(OperationStatus::Succeeded)
+        ->and($operation->result)->toBe(['ready' => true, 'state' => 'active'])
+        ->and($operation->lock_key)->toBeNull()
+        ->and($operation->sequence)->toBe($sequence)
+        ->and($process->status)->toBe(LifecycleStatus::Active)
+        ->and($process->systemd_activation_hash)->toBe($hash)
+        ->and($process->systemd_activation_pending)->toBeFalse();
+});
+
+it('keeps the Process row when Rust cannot verify removal', function (): void {
+    $process = ($this->process)(['/usr/bin/sleep', '60']);
+    $process->update(['status' => LifecycleStatus::Removing]);
+    $operation = ($this->operation)($process, 'process.destroy');
+    $operation->forceFill(['status' => OperationStatus::Running, 'lock_key' => 'process:'.$process->id,
+        'state' => ['swamp_run_id' => EngineRun::runIdOf($operation->id), 'engine' => [
+            'owner' => 'rust', 'receipt_plan' => ['kind' => 'process.destroy'],
+            'started_ms' => 1_000, 'finished_ms' => 2_000,
+            'receipt_outcome' => ['status' => 'failed', 'failed_step' => 'verify-unloaded-unit'],
+        ]],
+    ])->save();
+
+    app(ProcessControlProjection::class)->applyReceipt($operation);
+
+    expect($operation->fresh())->status->toBe(OperationStatus::Failed)->error_code->toBe('operation.native_failed')
+        ->failed_step->toBe('Check the unit')->lock_key->toBeNull()
+        ->and($process->fresh())->status->toBe(LifecycleStatus::Removing)->error_code->toBe('operation.native_failed');
+});
+
+it('projects the Rust upgrade verdict and preserves the Process across safe failures', function (
+    array $outcome, array $steps, OperationStatus $status, ?string $code, array $result, LifecycleStatus $processStatus,
+): void {
+    $process = ($this->process)();
+    $operation = ($this->operation)($process, 'process.upgrade', [
+        'version' => '1.1', 'rust_before' => '1.0', 'rust_prune' => ['0.7', '0.8'], 'sha256' => str_repeat('a', 64),
+    ]);
+    $operation->forceFill(['status' => OperationStatus::Running, 'lock_key' => 'process:'.$process->id,
+        'state' => ['swamp_run_id' => EngineRun::runIdOf($operation->id), 'engine' => [
+            'owner' => 'rust', 'receipt_plan' => ['kind' => 'process.upgrade'],
+            'started_ms' => 1000, 'finished_ms' => 2000, 'receipt_outcome' => $outcome,
+        ]],
+    ])->save();
+    foreach ($steps as $name => $attributes) {
+        OperationEngineStep::query()->create(['operation_id' => $operation->id, 'name' => $name, 'node_id' => $this->node->id,
+            'action' => 'file.read', 'target' => (string) $this->node->id, 'after' => [], 'budget_ms' => 1000, 'resend_ms' => 1000,
+            ...$attributes,
+        ]);
+    }
+
+    app(ProcessUpgradeProjection::class)->applyReceipt($operation);
+
+    expect($operation->fresh())->status->toBe($status)->error_code->toBe($code)->result->toBe($result)->lock_key->toBeNull()
+        ->and($process->fresh())->status->toBe($processStatus);
+})->with([
+    'rollback verified' => [['status' => 'failed', 'failed_step' => 'verify-stability'],
+        ['switch-current' => ['first_order_expires_ms' => 1500], 'restore-verify-stability' => ['status' => 'done']],
+        OperationStatus::Failed, 'process.upgrade_rolled_back',
+        ['before' => '1.0', 'after' => '1.0', 'outcome' => 'rolled_back', 'pruned' => [], 'error_code' => 'process.upgrade_rolled_back'], LifecycleStatus::Active],
+    'rollback unverified' => [['status' => 'failed', 'failed_step' => 'verify-stability'],
+        ['switch-current' => ['first_order_expires_ms' => 1500]], OperationStatus::Failed, 'process.rollback_failed',
+        ['error_code' => 'process.rollback_failed'], LifecycleStatus::Failed],
+    'invalid layout' => [['status' => 'failed', 'failed_step' => 'pin-current'], [], OperationStatus::Failed,
+        'process.artifact_layout_invalid', ['error_code' => 'process.artifact_layout_invalid'], LifecycleStatus::Active],
+    'invalid artifact' => [['status' => 'failed', 'failed_step' => 'read-binary'], ['unpack-archive' => ['status' => 'done']], OperationStatus::Failed,
+        'process.artifact_invalid', ['error_code' => 'process.artifact_invalid'], LifecycleStatus::Active],
+    'cancelled before switch' => [['status' => 'cancelled'], [], OperationStatus::Cancelled, null, [], LifecycleStatus::Active],
+    'timeout before switch' => [['status' => 'failed', 'timed_out' => true], [], OperationStatus::Failed,
+        'operation.timed_out', ['error_code' => 'operation.timed_out'], LifecycleStatus::Active],
+    'partial prune after verification' => [['status' => 'failed', 'failed_step' => 'verify-pruned-1'],
+        ['verify-stability' => ['status' => 'done'], 'verify-pruned-0' => ['status' => 'done']], OperationStatus::Succeeded, null,
+        ['before' => '1.0', 'after' => '1.1', 'outcome' => 'upgraded', 'pruned' => ['0.7']], LifecycleStatus::Active],
+]);
+
+it('preserves the create and update activation boundaries in the Rust plans', function (): void {
+    $unit = 'orbit-process-1-web.service';
+    $create = RustProcessLifecycle::install('process.create', $unit, 1, 'unit fixture');
+    expect($create['publish-unit']['input']['expect_absent'])->toBeTrue()
+        ->and($create['activate-unit-file']['input']['force'])->toBeTrue()
+        ->and($create['verify-unit']['expect'])->toBe(['load_state' => 'loaded', 'active_state' => 'inactive', 'unit_file_state' => 'disabled']);
+    $update = RustProcessLifecycle::install('process.update', $unit, 1, 'unit fixture');
+    expect($update['check-mount']['input']['path'])->toBe('/')
+        ->and($update['activate-unit-file']['input']['force'])->toBeTrue()
+        ->and($update['restart-pinned-run']['input_from'])->toBe(['step' => 'pin-invocation', 'field' => 'invocation_id', 'target' => 'from_invocation'])
+        ->and($update['verify-unit']['expect'])->toBe(['load_state' => 'loaded', 'active_state' => 'active', 'unit_file_state' => 'enabled']);
+});
+
+it('keeps upgrade commands with custom argv on the stock owner', function (): void {
+    config(['orbit.rust_receipt_plans' => ['process.upgrade']]);
+    $process = ($this->process)();
+    expect(app(RustProcessUpgrade::class)->select($process, [
+        'node_id' => $this->node->id, 'asset' => 'tool.tar.gz', 'version_args' => ['version', '--json'],
+    ]))->toBeNull();
+});

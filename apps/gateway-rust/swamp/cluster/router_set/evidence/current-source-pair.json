@@ -1,0 +1,69 @@
+{
+  "assert_step": "parity",
+  "candidate_gateway_source": "7366c6ea8baa55725ba4716a54db2da6f3cade4f",
+  "case": "cluster.router_set",
+  "cleanup_assert_step": "retired",
+  "executor_sha256": "0edd6cc94e9feec746b2f0de5ef49bf0157bc31090dbfd00aad6e668bc7e3b6b",
+  "expected": {
+    "effects_verified": true,
+    "http": 202,
+    "replay": true,
+    "terminal": "succeeded"
+  },
+  "fixture_leftovers": 0,
+  "job": "pair",
+  "observed": {
+    "php": {
+      "apt_indexes": [
+        "apt",
+        "apt-extra"
+      ],
+      "effects_verified": true,
+      "elapsed_seconds": 67.02,
+      "http": 202,
+      "package_versions_after": {
+        "caddy": "99.0+orbitproof2",
+        "openssl": "99.0+orbitproof2"
+      },
+      "package_versions_before": {
+        "caddy": "99.0+orbitproof1",
+        "openssl": "99.0+orbitproof1"
+      },
+      "replay": true,
+      "terminal": "succeeded",
+      "wire": {
+        "durable_receipts": 0,
+        "signed_orders": 0,
+        "signed_reads": 0
+      }
+    },
+    "rust": {
+      "apt_indexes": [
+        "apt",
+        "apt-extra"
+      ],
+      "effects_verified": true,
+      "elapsed_seconds": 6.657,
+      "http": 202,
+      "package_versions_after": {
+        "caddy": "99.0+orbitproof2",
+        "openssl": "99.0+orbitproof2"
+      },
+      "package_versions_before": {
+        "caddy": "99.0+orbitproof1",
+        "openssl": "99.0+orbitproof1"
+      },
+      "replay": true,
+      "terminal": "succeeded",
+      "wire": {
+        "durable_receipts": 3,
+        "signed_orders": 3,
+        "signed_reads": 7
+      }
+    }
+  },
+  "outer_stage_leftovers": 0,
+  "run_id": "1895283b-2571-40ef-8181-83d015bcce6b",
+  "stock_gateway_source": "3c2770a9d8422540e6dfd48c8af2491ee4e4cd96",
+  "worker_sha256": "d36bd8dee2d25dab1ae92e4d17c82162587e43bb955e5a1cff9a533866295045"
+}

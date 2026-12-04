@@ -1,0 +1,87 @@
+id: bd08dd9a-e8fd-549a-ae44-964dc806e572
+name: instance-complete-no-work-stock
+version: 1
+description: Ordinary owning-Node public no-work POST on a retained non-nested clone, with zero signed orders and zero product Swamp calls.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^mig-[a-f0-9]{24}$'}
+  required: [fixture]
+jobs:
+- name: stock
+  steps:
+  - name: prepare
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "complete-no-work-prepare-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: '/home/orbit/mig-complete-"$FIXTURE"/step complete-no-work prepare'
+  - name: submit
+    dependsOn: [{step: prepare, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "complete-no-work-submit-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: '/home/orbit/mig-complete-"$FIXTURE"/step complete-no-work submit'
+  - name: observe
+    dependsOn: [{step: submit, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "complete-no-work-observe-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: '/home/orbit/mig-complete-"$FIXTURE"/step complete-no-work observe'
+  - name: check
+    dependsOn: [{step: observe, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps.observe.outputs.stdout.contains('"http_status":202') &&
+        steps.observe.outputs.stdout.contains('"succeeded":true') &&
+        steps.observe.outputs.stdout.contains('"original_create_ended":true') &&
+        steps.observe.outputs.stdout.contains('"services_seed":true') &&
+        steps.observe.outputs.stdout.contains('"no_fleet_debt":true') &&
+        steps.observe.outputs.stdout.contains('"instance_active":true') &&
+        steps.observe.outputs.stdout.contains('"first_setup_cleared":true') &&
+        steps.observe.outputs.stdout.contains('"ready":true') &&
+        steps.observe.outputs.stdout.contains('"checkout_unchanged":true') &&
+        steps.observe.outputs.stdout.contains('"original_t3_live":true') &&
+        steps.observe.outputs.stdout.contains('"engine_start_delivered":true') &&
+        steps.observe.outputs.stdout.contains('"zero_engine_steps":true') &&
+        steps.observe.outputs.stdout.contains('"zero_signed_orders":true') &&
+        steps.observe.outputs.stdout.contains('"zero_receipts":true') &&
+        steps.observe.outputs.stdout.contains('"zero_product_swamp_calls":true')
+      message: Stock PHP must admit and settle the Operation with the independently observed fixture effects.
+      severity: high
+- name: cleanup
+  dependsOn: [{job: stock, condition: {type: always}}]
+  steps:
+  - name: remove-fixture
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "complete-no-work-cleanup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: '/home/orbit/mig-complete-"$FIXTURE"/step complete-no-work cleanup'
+  - name: check-cleanup
+    dependsOn: [{step: remove-fixture, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["remove-fixture"].outputs.stdout.contains('"leftovers":0')
+      message: Assert absence of all run-owned resources.
+      severity: high

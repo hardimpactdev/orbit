@@ -34,6 +34,7 @@ use Illuminate\Http\Client\Factory as HttpFactory;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Bus;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
@@ -41,6 +42,7 @@ use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
 use Orbit\Extensions\Conn\Actions\AdmitConnSessionHoldAction;
+use Orbit\Extensions\Conn\Actions\IssueConnPairingAction;
 use Orbit\Extensions\Conn\Actions\RegisterConnEnvironmentAction;
 use Orbit\Extensions\Conn\Actions\RevokeConnPairingsAction;
 use Orbit\Extensions\Conn\Actions\UnregisterConnEnvironmentAction;
@@ -56,6 +58,7 @@ use Orbit\Extensions\Conn\Domain\ConnOwedWork;
 use Orbit\Extensions\Conn\Domain\ConnRevocationProjection;
 use Orbit\Extensions\Conn\Domain\ConnSessionHoldProjection;
 use Orbit\Extensions\Conn\Domain\ConnSessionLifetime;
+use Orbit\Extensions\Conn\Domain\RustConnOperations;
 use Orbit\Extensions\Conn\Domain\T3AdminSession;
 use Orbit\Extensions\Conn\Domain\T3EnvironmentDescriptor;
 use Orbit\Extensions\Conn\Domain\T3ServerClient;
@@ -1379,6 +1382,71 @@ describe('until-revoked lifetimes, with the hourly tick disabled', function (): 
         expect(ConnOwedGatewayRevoke::query()->count())->toBe(0);
     });
 });
+
+it('projects an admitted Rust :dataset through the stock held-session writer', function (bool $renew): void {
+    config(['orbit.rust_conn_operations_socket' => '/fixture/conn.sock']);
+    $caller = $this->phone;
+    $environment = $this->environment;
+    if (! $caller instanceof Node || ! $environment instanceof ConnEnvironment) {
+        throw new RuntimeException('Expected a caller and a registered environment.');
+    }
+
+    $admission = app(AdmitConnSessionHoldAction::class);
+    $previous = $renew
+        ? ConnPairing::query()->create(['node_id' => $caller->id, 'conn_environment_id' => $environment->id,
+            'held' => true, 'client_label' => 'previous hold', 'session' => 'fixture-previous-session', 'session_expires_at' => now()->addDays(3650)])
+        : null;
+    $operation = $previous === null
+        ? $admission->hold($caller, $environment)
+        : $admission->renew($previous, forProvenanceUpgrade: true);
+    if (! $operation instanceof Operation) {
+        throw new RuntimeException('Expected an admitted Rust hold.');
+    }
+
+    $label = ConnPairing::query()->findOrFail($operation->target_id)->client_label;
+    $owner = ['operation_id' => $operation->id, 'environment_id' => $environment->id,
+        'pairing_id' => $operation->target_id, 'caller_node_id' => $caller->id];
+    $receipt = Arr::except(heldReceipt($operation), ['session_ref', 'link_ref']);
+    $receipt['private_result'] = Crypt::encryptString(json_encode([
+        'owner' => $owner, 'purpose' => 'held_session', 'registered_url' => $environment->url,
+        'link_id' => $receipt['pairing_link_id'], 'link_expires_at' => $receipt['link_expires_at'], 'credential' => 'fixture-held-session',
+    ], JSON_THROW_ON_ERROR));
+    Http::preventStrayRequests();
+    Http::fake([
+        '*/terminal-attempt' => Http::sequence()->pushStatus(409)->push([
+            'operation_id' => $operation->id, 'run_id' => $operation->state['swamp_run_id'], 'status' => 'succeeded',
+            'started_at' => now()->toISOString(), 'private_receipt' => $receipt,
+        ]),
+        '*/session-hold/link' => function (Request $request) use ($owner, $label) {
+            expect($request['owner'])->toBe($owner)
+                ->and($request['server']['admin_session'])->toBe('private-admin-fix-login')
+                ->and($request['label'])->toBe($label)
+                ->and($request['scopes'])->toBe(IssueConnPairingAction::Scopes)
+                ->and($request['session_ttl'])->toBe(ConnSessionLifetime::UntilRevoked)
+                ->and($request['orbit_held'])->toBeTrue();
+
+            return Http::response(['private_result' => 'encrypted-fixture-link']);
+        },
+        '*/session-hold/redeem' => function (Request $request) {
+            expect($request['private_link'])->toBe('encrypted-fixture-link');
+
+            return Http::response([]);
+        },
+        '*/retire-attempts' => Http::response(status: 204),
+    ]);
+
+    app(RustConnOperations::class)->run($operation->id);
+
+    expect($operation->refresh()->status)->toBe(OperationStatus::Succeeded)
+        ->and(ConnPairing::query()->findOrFail($operation->target_id)->session)->toBe('fixture-held-session')
+        ->and($operation->result)->not->toHaveKey('private_result')
+        ->and($this->vault->sent)->toBe([]);
+    if ($previous !== null) {
+        expect($previous->refresh()->withdrawn_at)->not->toBeNull()
+            ->and(revokes()[0]->input['pairing_ids'])->toBe([$previous->id]);
+    }
+    Http::assertSentCount(5);
+})->with(['hold' => false, 'provenance renewal' => true]);
 
 /** The calls an owed revoke made after the gate, each with the session it named. */
 function owedCalls(ArrayObject $seen): array

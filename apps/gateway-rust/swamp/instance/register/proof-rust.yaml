@@ -1,0 +1,70 @@
+id: ffcec195-c776-4e15-8d5f-08af504d34fc
+name: instance-register-rust
+version: 1
+description: Existing reserved host checkout repair protecting only a regular shared .env.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^mig-peer-[a-f0-9]{16}$'}
+  required: [fixture]
+jobs:
+- name: rust
+  steps:
+  - name: observe
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "register-observe-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        timeout: 440000
+        run: '/home/orbit/"$FIXTURE"/step register-rust run'
+  - name: check
+    dependsOn: [{step: observe, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps.observe.outputs.stdout.contains('"http_status":202') &&
+        steps.observe.outputs.stdout.contains('"succeeded":true') &&
+        steps.observe.outputs.stdout.contains('"rust_worker":true') &&
+        steps.observe.outputs.stdout.contains('"mcp_replayed_http_operation":true') &&
+        steps.observe.outputs.stdout.contains('"one_activity_per_request":true') &&
+        steps.observe.outputs.stdout.contains('"instance_record_reverb_parity":true') &&
+        steps.observe.outputs.stdout.contains('"rust_published_instance_record":true') &&
+        steps.observe.outputs.stdout.contains('"protect_step_applied":true') &&
+        steps.observe.outputs.stdout.contains('"same_reserved_instance":true') &&
+        steps.observe.outputs.stdout.contains('"registered":true') &&
+        steps.observe.outputs.stdout.contains('"commit_matches":true') &&
+        steps.observe.outputs.stdout.contains('"instance_active":true') &&
+        steps.observe.outputs.stdout.contains('"first_setup_cleared":true') &&
+        steps.observe.outputs.stdout.contains('"env_inode_unchanged":true') &&
+        steps.observe.outputs.stdout.contains('"env_owner_unchanged":true') &&
+        steps.observe.outputs.stdout.contains('"env_hard_link_unchanged":true') &&
+        steps.observe.outputs.stdout.contains('"env_bytes_unchanged":true') &&
+        steps.observe.outputs.stdout.contains('"env_group_and_mode_correct":true') &&
+        steps.observe.outputs.stdout.contains('"no_route_or_process_created":true')
+      message: The Rust worker must settle the admitted environment protection with the independently observed fixture effects.
+      severity: high
+- name: cleanup
+  dependsOn: [{job: rust, condition: {type: always}}]
+  steps:
+  - name: remove-fixture
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "register-cleanup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        env:
+          FIXTURE: '${{ inputs.fixture }}'
+        run: '/home/orbit/"$FIXTURE"/step register-rust cleanup'
+  - name: check-cleanup
+    dependsOn: [{step: remove-fixture, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["remove-fixture"].outputs.stdout.trim() == "leftovers=0"
+      message: Assert absence of all run-owned resources.
+      severity: high

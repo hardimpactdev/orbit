@@ -1,0 +1,62 @@
+sequenceDiagram
+  %% Target design: Fleet CLI convergence
+  %% status: draft
+  %% command: POST /api/v1/fleet/cli/converge
+  %% kind: fleet.cli_converge
+  autonumber
+  %% lane TR icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=executes tone=purple
+  %% lane N icon=server pill=target tone=amber
+  participant TR as Caller<br/>operator · API
+  participant GW as Gateway<br/>ordinary PHP entry
+  participant EN as Gateway engine<br/>Rust worker
+  participant N as Target Node<br/>signed executor
+  TR->>GW: Converge fleet CLI<br/>optional Node IDs
+  %%> Requirements:
+  %%> - the active WireGuard caller has access to the serving Gateway
+  Note over GW: Freeze the ordered plan<br/>members · CI eligibility · pin
+  %%> Requirements:
+  %%> - Explicit excluded IDs refuse. Unrequired CLI gets its existing skip reason.
+  %%> Result:
+  %%> - bind participant IDs, per-Node asset and public profile, owner and operation version
+  GW-->>TR: 202 Accepted<br/>Operation ID
+  %%> Result:
+  %%> - Replay returns the bound Operation and leaves its participant list intact.
+  GW->>EN: Start the committed plan<br/>retain the bound owner
+  %%> How:
+  %%> - Persist the root owner, child order and artifact pin before any host dispatch.
+  loop one admitted Node at a time
+    Note over EN: Gate the Node child<br/>prior results · publication fence
+    %%> What it does:
+    %%> - record skips and planning errors without host work
+    EN->>N: Read the installed CLI<br/>version and self-update help
+    %%> What it does:
+    %%> - Use fixed probes under the admitted user. Apply the stock version and help decision in the Gateway.
+    opt the pinned build must be installed
+      EN->>N: Stage the pinned binary<br/>signed file and candidate probe
+      %%> Checks:
+      %%> - The signed download verifies digest and mode. The candidate must report the pinned version.
+      EN->>N: Publish the CLI link<br/>atomic guarded replacement
+      %%> Checks:
+      %%> - Compare the previous target or absence and verify the link and invoked version.
+    end
+    EN->>N: Apply root profile<br/>directory then file · verify state
+    %%> What it does:
+    %%> - Write the public configuration to the admitted root path and verify bytes and permissions.
+    Note over EN: Commit the Node outcome<br/>release the publication fence
+    %%> Result:
+    %%> - Report converged for binary or profile changes, and unchanged on a verified match.
+  end
+  alt completed or deferred Nodes
+    EN-->>GW: Commit successful result<br/>ordered Nodes and error_code
+    %%> Result:
+    %%> - Project the shared finish shape and retain the recorded skip reasons.
+  else failure, cancel or timeout
+    EN-->>GW: Project the failed pass<br/>untouched later Nodes stay pending
+    %%> Result:
+    %%> - A successful link switch can remain after a profile failure. Classify any unknown receipt before releasing the fence.
+  end
+  loop until terminal
+    TR->>GW: Read the Operation<br/>operation:show
+  end

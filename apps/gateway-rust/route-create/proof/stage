@@ -1,0 +1,30 @@
+#!/bin/bash
+set -euo pipefail
+source /etc/orbit/instance
+[[ $ORBIT_INSTANCE_ID == 4225 && $ORBIT_NODE == beast ]]
+B=/home/orbit/rc-r2
+R=$(git rev-parse "${1:?source revision}^{commit}")
+A=/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts
+S=apps/gateway-rust
+here=$(cd "$(dirname "$0")" && pwd)
+remote() { incus exec nested-gateway -- runuser -u orbit -- "$@"; }
+remote mkdir -m700 "$B"
+remote mkdir "$B/php" "$B/proof"
+git archive "$R" apps/gateway packages/php-sdk | remote tar -xf - -C "$B/php"
+git archive "$R:$S/swamp" worker-routing fixture routing/start | remote tar -xf - -C "$B"
+tar -C "$here" -cf - control prepare.py run-step proof.yaml | remote tar -xf - -C "$B/proof"
+remote sh -c 'cat > "$1/rust-gateway" && chmod 700 "$1/rust-gateway"' _ "$B" < "${2:?tap binary}"
+remote bash -euo pipefail -c '
+cd "$1"
+archive=/home/orbit/fw-proof/routing-normal/php/apps/gateway
+cmp php/apps/gateway/composer.lock "$archive/composer.lock"
+cp -a --reflink=auto "$archive/vendor" php/apps/gateway/
+export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
+swamp repo init repo --tool none --no-vault --json
+cp worker-routing/manager .
+python3 worker-routing/prepare.py "$1"
+python3 proof/prepare.py "$1"
+cp proof/proof.yaml repo/workflows/workflow-route-create-r2.yaml
+printf "%s\n" "$2" > source
+printf "%s\n" "$3" > artifacts
+' _ "$B" "$R" "$A"

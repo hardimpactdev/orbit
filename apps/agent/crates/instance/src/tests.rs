@@ -52,6 +52,11 @@ impl System for Fake {
             call.clone(),
             stdin.map(|bytes| String::from_utf8_lossy(bytes).into_owned()),
         ));
+        if call.contains("path=/etc/systemd/system/systemd-networkd-wait-online.service")
+            && !self.answers.iter().any(|(part, _)| part.contains("systemd-networkd-wait-online.service"))
+        {
+            return Ok(if call.contains("--write-out") { "200|symlink|0777|0" } else { "/dev/null" }.into());
+        }
         self.answers
             .iter()
             .find(|(part, _)| call.contains(part.as_str()))
@@ -341,6 +346,24 @@ fn a_running_copy_is_left_alone() {
 }
 
 #[test]
+fn prepare_masks_the_waiter_on_a_stopped_copy_from_an_old_seed() {
+    let absent = Fake::new(&[
+        ("query /1.0/instances/instance-12?", Ok(stopped())),
+        ("path=/etc/systemd/system/systemd-networkd-wait-online.service", Ok(json!("404 "))),
+        ("file pull instance-12/etc/orbit/seed-manifest.json", Ok(json!({"units": []}))),
+    ]);
+    prepare(&absent, &prepare_input(&json!([]))).expect("prepare old seed");
+    let already_masked = Fake::new(&[
+        ("query /1.0/instances/instance-12?", Ok(stopped())),
+        ("file pull instance-12/etc/orbit/seed-manifest.json", Ok(json!({"units": []}))),
+    ]);
+    prepare(&already_masked, &prepare_input(&json!([]))).expect("prepare masked seed");
+    let mask = "--project orbit-instances file create --type=symlink --force instance-12/etc/systemd/system/systemd-networkd-wait-online.service /dev/null";
+    assert!(absent.calls().iter().any(|call| call == mask));
+    assert!(!already_masked.calls().iter().any(|call| call == mask));
+}
+
+#[test]
 fn a_stopped_copy_loses_the_seeds_units_and_gets_its_machine_id_and_files() {
     let fake = Fake::new(&[
         ("query /1.0/instances/instance-12?", Ok(stopped())),
@@ -398,7 +421,7 @@ fn a_stopped_copy_loses_the_seeds_units_and_gets_its_machine_id_and_files() {
     assert_eq!(named("instance-12/etc/orbit/instance").0, "--project orbit-instances file push --create-dirs --uid 0 --gid 0 --mode 0644 - instance-12/etc/orbit/instance");
     assert_eq!(named("model.env").1.as_deref(), Some("blob ab12"));
     assert_eq!(
-        named("--type=symlink").0,
+        named("file create --type=symlink --force instance-12/home/agent/.claude").0,
         "--project orbit-instances file create --type=symlink --force instance-12/home/agent/.claude/CLAUDE.md /home/agent/.config/orbit/agent/AGENTS.md"
     );
     assert_eq!(
@@ -442,7 +465,7 @@ fn a_seed_with_its_manifest_skips_what_it_holds_and_names_the_units_to_remove() 
     let calls = fake.calls();
     // No folder listing: the manifest names the units, and the copy's own Process 7 stays.
     assert!(
-        !calls.iter().any(|call| call.contains("/files?project=")),
+        !calls.iter().any(|call| call.contains("/files?project=") && !call.contains("systemd-networkd-wait-online.service")),
         "{calls:?}"
     );
     assert!(calls.iter().any(|call| call == "--project orbit-instances file delete instance-12/etc/systemd/system/multi-user.target.wants/orbit-process-3.service"));
@@ -595,6 +618,14 @@ fn checkout_input() -> Value {
     json!({"project": "orbit-instances", "name": "instance-12", "instance_id": 12, "workspace": "/srv/workspace", "branch": "feature/x",
         "expected_commit": "a".repeat(40), "environment_file": "/srv/workspace/.env", "group": 2760,
         "environment": {"blob": {"sha256": "env"}}, "merge": {"own": ["APP_URL"], "drop": [], "guard": []}})
+}
+
+#[test]
+fn checkout_refuses_an_unready_guest_before_any_git_command() {
+    let fake = Fake::new(&[("/usr/bin/true", Err("Instance is not running"))]);
+    let failure = crate::checkout::wait_for_guest(&fake, "orbit-instances", "instance-12", || {}).expect_err("not ready");
+    assert_eq!(failure.code, "instance.container_checkout_not_ready");
+    assert_eq!(fake.calls(), vec!["--project orbit-instances exec instance-12 -- /usr/bin/true"; 10]);
 }
 
 #[test]
@@ -1337,6 +1368,16 @@ fn a_failed_creates_copy_stops_and_stays() {
             Ok(0)
         );
     }
+}
+
+#[test]
+fn a_failed_graceful_cli_stop_falls_back_to_force() {
+    let fake = Fake::new(&[
+        ("query /1.0/instances/instance-12?", Ok(json!({"status": "Running"}))),
+        ("stop --timeout", Err("shutdown timed out")),
+    ]);
+    assert_eq!(stop(&fake, &json!({"project": "orbit-instances", "name": "instance-12"})), Ok(1));
+    assert_eq!(fake.calls().last().map(String::as_str), Some("--project orbit-instances stop --force instance-12"));
 }
 
 fn nested_start(copy: &Value, volume: &Value) -> Fake {

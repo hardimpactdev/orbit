@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{invalid, parse, strings, Failure, System};
 
@@ -34,6 +34,8 @@ enum Input {
 struct Present {
     package: String,
     version: String,
+    #[serde(default)]
+    verify_only: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -43,10 +45,49 @@ struct Absent {
 }
 
 /// The installed package, from the rows `dpkg-query` answered.
-struct Installed {
-    version: String,
+pub(crate) struct Installed {
+    pub(crate) version: String,
     /// Any installed row is `hold ok installed`.
+    pub(crate) held: bool,
+}
+
+/// The package database observation for one package name.
+#[derive(Debug, Serialize)]
+pub struct PackageRead {
+    present: bool,
+    coordinate: Option<String>,
     held: bool,
+}
+
+/// Reads the installed Debian coordinate and hold state for one package.
+///
+/// # Errors
+///
+/// Invalid input or an ambiguous or unreadable package record.
+pub fn package_read(
+    system: &impl System,
+    input: &serde_json::Value,
+) -> Result<PackageRead, Failure> {
+    if !input.is_object() {
+        return Err(invalid("input"));
+    }
+    let Absent { package } = parse(input).map_err(|_| invalid("input"))?;
+    if !package_ok(&package) {
+        return Err(invalid("package"));
+    }
+    let failed = || Failure::new("package.read_failed", "package database read failed");
+    let installed = read(system, &package).map_err(|_| failed())?;
+    if installed
+        .as_ref()
+        .is_some_and(|row| !version_ok(&row.version))
+    {
+        return Err(failed());
+    }
+    Ok(PackageRead {
+        present: installed.is_some(),
+        held: installed.as_ref().is_some_and(|row| row.held),
+        coordinate: installed.map(|row| row.version),
+    })
 }
 
 /// Converges one Debian package to the order's exact version, or to absent, and answers how many changes it made.
@@ -72,7 +113,7 @@ pub fn package_ensure(system: &impl System, input: &serde_json::Value) -> Result
             if !package_ok(&wanted.package) || !version_ok(&wanted.version) {
                 return Err(invalid("package"));
             }
-            present(system, &wanted.package, &wanted.version)
+            present(system, &wanted.package, &wanted.version, wanted.verify_only)
         }
         Input::Absent(wanted) => {
             if !package_ok(&wanted.package) {
@@ -83,9 +124,19 @@ pub fn package_ensure(system: &impl System, input: &serde_json::Value) -> Result
     }
 }
 
-fn present(system: &impl System, package: &str, version: &str) -> Result<u32, Failure> {
+#[expect(clippy::fn_params_excessive_bools, reason = "The verify-only flag is the admitted package request field")]
+fn present(
+    system: &impl System,
+    package: &str,
+    version: &str,
+    verify_only: bool,
+) -> Result<u32, Failure> {
     match read(system, package)? {
         Some(installed) if installed.version == version => Ok(0),
+        _ if verify_only => Err(Failure::new(
+            "package.version_mismatch",
+            "The installed coordinate changed",
+        )),
         Some(installed) if installed.held => {
             let found = installed.version;
             Err(Failure::new(
@@ -144,7 +195,7 @@ fn absent(system: &impl System, package: &str) -> Result<u32, Failure> {
 }
 
 /// The installed version, or `None` when the package is not installed. Configuration files left behind count as absent.
-fn read(system: &impl System, package: &str) -> Result<Option<Installed>, Failure> {
+pub(crate) fn read(system: &impl System, package: &str) -> Result<Option<Installed>, Failure> {
     let absent = format!("dpkg-query: no packages found matching {package}");
     match system.run_clean(QUERY, &query_argv(package)) {
         Ok(stdout) => parse_rows(package, &stdout),
@@ -229,7 +280,11 @@ fn versions_differ() -> Result<(), Failure> {
 }
 
 /// Whether `apt-cache madison` lists this exact version in some archive.
-fn pin_available(system: &impl System, package: &str, version: &str) -> Result<bool, Failure> {
+pub(crate) fn pin_available(
+    system: &impl System,
+    package: &str,
+    version: &str,
+) -> Result<bool, Failure> {
     let stdout = system
         .run_clean(QUERY, &madison_argv(package))
         .map_err(|detail| {
@@ -315,7 +370,7 @@ fn other_inst(rest: &str, package: &str) -> Result<Option<String>, Failure> {
 }
 
 /// The package in an `Inst` or `Remv` token, without an architecture qualifier.
-fn plan_name(token: &str) -> Result<&str, Failure> {
+pub(crate) fn plan_name(token: &str) -> Result<&str, Failure> {
     match token.split_once(':') {
         Some((name, arch)) if !name.is_empty() && !arch.is_empty() => Ok(name),
         Some(_) => Err(Failure::new(
@@ -358,11 +413,16 @@ fn madison_argv(package: &str) -> Vec<String> {
     ])
 }
 
-/// Whether this `apt-get` call simulates the transaction or applies it. The argument list is otherwise the same.
+/// Simulate the guarded install, apply it, or report a plan that also includes potential removals.
 #[derive(Clone, Copy)]
 enum Apt {
     Simulate,
+    Plan,
     Install,
+}
+
+pub(crate) fn plan_install_argv(package: &str, version: &str) -> Vec<String> {
+    apt_argv(package, version, Apt::Plan)
 }
 
 fn apt_argv(package: &str, version: &str, mode: Apt) -> Vec<String> {
@@ -379,17 +439,14 @@ fn apt_argv(package: &str, version: &str, mode: Apt) -> Vec<String> {
         "-o",
         "Dpkg::Options::=--force-confold",
     ]);
-    if matches!(mode, Apt::Simulate) {
+    if !matches!(mode, Apt::Install) {
         argv.push("--simulate".to_owned());
     }
-    argv.extend(strings(&[
-        "install",
-        "--yes",
-        "--no-install-recommends",
-        "--no-remove",
-        "--allow-downgrades",
-        "--",
-    ]));
+    argv.extend(strings(&["install", "--yes", "--no-install-recommends"]));
+    if !matches!(mode, Apt::Plan) {
+        argv.push("--no-remove".to_owned());
+    }
+    argv.extend(strings(&["--allow-downgrades", "--"]));
     argv.push(pin);
     argv
 }
@@ -407,7 +464,7 @@ fn remove_argv(package: &str) -> Vec<String> {
 }
 
 /// A Debian package name: a lower-case letter or digit, then those or `+`, `-` and `.`, 2 to 255 characters.
-fn package_ok(name: &str) -> bool {
+pub(crate) fn package_ok(name: &str) -> bool {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -422,7 +479,7 @@ fn package_ok(name: &str) -> bool {
 }
 
 /// One Debian version, compared as text: an optional epoch, then an upstream version that starts with a digit.
-fn version_ok(value: &str) -> bool {
+pub(crate) fn version_ok(value: &str) -> bool {
     if value.is_empty() || value.len() > 255 {
         return false;
     }

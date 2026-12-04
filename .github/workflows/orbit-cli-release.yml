@@ -38,6 +38,7 @@ jobs:
       agent: ${{ steps.agent.outputs.build }}
       agent_source: ${{ steps.agent.outputs.source }}
       publish: ${{ steps.existing.outputs.publish }}
+      source_run: ${{ steps.delivery.outputs.run_id }}
     steps:
       - name: Check out main with full history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -65,10 +66,11 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Require exact main delivery evidence
+        id: delivery
         env:
           GH_TOKEN: ${{ github.token }}
           COMMIT: ${{ steps.release.outputs.commit }}
-        run: python3 bin/ci-delivery verify --sha "$COMMIT" --release
+        run: python3 bin/ci-delivery verify --sha "$COMMIT" --release --github-output "$GITHUB_OUTPUT"
 
       # A release carries an agent delivery when the agent source changed since the previous release, so a change
       # that was not itself released still ships in the next release. The Gateway keeps installing its pin until a
@@ -123,9 +125,9 @@ jobs:
             exit 0
           fi
           tagged="$(gh api "repos/${REPOSITORY}/git/ref/tags/${TAG}" --jq .object.sha)"
-          names=(SHA256SUMS provenance.sigstore.json "orbit-${VERSION}-linux-x86_64" "orbit-${VERSION}-macos-arm64")
+          names=("orbit-gateway-${VERSION}-linux-x86_64" rust-gateway-version.json SHA256SUMS provenance.sigstore.json "orbit-${VERSION}-linux-x86_64" "orbit-${VERSION}-macos-arm64")
           if [ "$AGENT" = true ]; then
-            names+=(manifest.json orbit-agent-linux-x86_64 orbit-agent-macos-aarch64 orbit-agent-macos-x86_64)
+            names+=(manifest.json orbit-executor-linux-x86_64 orbit-agent-linux-x86_64 orbit-agent-macos-aarch64 orbit-agent-macos-x86_64)
           fi
           expected="$(printf '%s\n' "${names[@]}" | LC_ALL=C sort)"
           assets="$(jq -r '.assets[].name' <<< "$release" | LC_ALL=C sort)"
@@ -324,6 +326,14 @@ jobs:
           pattern: orbit-*
           path: artifacts
 
+      - name: Download the Rust Gateway
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rust-gateway-linux-x86_64
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.resolve.outputs.source_run }}
+          path: artifacts/rust-gateway-linux-x86_64
+
       - name: Download the agent parts
         if: needs.resolve.outputs.agent == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -343,6 +353,7 @@ jobs:
             agent=(agent-delivery "https://github.com/${REPOSITORY}/releases/download/${TAG}")
           fi
           bin/orbit-cli-release-assets "$VERSION" artifacts release "${agent[@]}"
+          jq -e --arg commit "$COMMIT" '.commit == $commit' release/rust-gateway-version.json >/dev/null
 
       # Sigstore signs every release file with this workflow's identity on main; the Gateway verifies the
       # bundle before it installs an agent or names a CLI digest (docs/reference/cli-binaries.md#provenance).

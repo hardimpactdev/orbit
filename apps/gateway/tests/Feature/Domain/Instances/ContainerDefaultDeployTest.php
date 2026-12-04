@@ -34,12 +34,14 @@ use App\Domain\Processes\ProcessOperationAdmission;
 use App\Domain\Projects\ProjectSourceAccess;
 use App\Domain\Projects\ProjectSourceReader;
 use App\Domain\Projects\ProjectType;
+use App\Domain\Schedules\ContainerSchedulePower;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\SourceControl\GitRepositoryIdentity;
 use App\Infrastructure\Activity\CommandActivityInputSanitizer;
 use App\Infrastructure\AgentView\WebSocketClient;
 use App\Infrastructure\AgentView\WebSocketEndpoint;
+use App\Infrastructure\Engine\RustReceiptSettlement;
 use App\Infrastructure\Executor\ExecutorJournalLookup;
 use App\Infrastructure\Executor\ExecutorReply;
 use App\Infrastructure\Executor\ExecutorResultQueue;
@@ -64,6 +66,7 @@ use App\Models\ProcessDefinition;
 use App\Models\Project;
 use App\Models\ProjectDevelopmentDeployStep;
 use App\Models\Route;
+use App\Models\Schedule;
 use App\Support\ValidatedData;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Carbon;
@@ -348,21 +351,22 @@ it('records a container deployment with the Operation\'s start, end and duration
         ['interrupted', 'not_run', 'not_run', 'not_run']],
 ]);
 
-it('records a running container but no seed when a deployment fails after the container started', function (): void {
+it('records a running container but no seed when a deployment fails after the container started', function (string $code): void {
     $instance = deployDefault(container: true);
     $operation = Operation::query()->create(['kind' => 'instance.deploy', 'target_type' => 'instance', 'target_id' => $instance->id, 'node_id' => $instance->node_id,
         'status' => OperationStatus::Running, 'input' => ['deployment' => app(InstanceDeploymentIntent::class)->snapshot($instance)], 'state' => ['swamp_run_id' => 'run-1']]);
 
     app(InstanceDeployProjection::class)->apply($operation, ['status' => 'failed', 'run_id' => 'run-1', 'started_at' => now()->toIso8601String(),
-        'finished_at' => now()->toIso8601String(), 'result' => ['steps' => [ContainerDeployOutcome::ResultStep => ['stdout' => '{"error_code":"deployment.checkout_dirty"}']],
+        'finished_at' => now()->toIso8601String(), 'result' => ['steps' => [ContainerDeployOutcome::ResultStep => ['stdout' => json_encode(['error_code' => $code], JSON_THROW_ON_ERROR)]],
             'summary' => ['failed_steps' => ['Check out in the container']]]]);
 
     $runtime = InstanceRuntime::query()->where('instance_id', $instance->id)->firstOrFail();
     expect($runtime->power_state)->toBe(InstanceRuntimePowerState::Running)
         ->and($runtime->seed_commit)->toBeNull()
         ->and($runtime->seed_taken_at)->toBeNull()
-        ->and($operation->refresh()->error_code)->toBe('deployment.checkout_dirty');
-});
+        ->and($operation->refresh()->error_code)->toBe($code)
+        ->and($operation->status)->toBe(OperationStatus::Failed);
+})->with(['deployment.checkout_dirty', 'instance.container_checkout_not_ready']);
 
 it('fails a deployment whose seed hold stayed busy with instance.seed_hold_timeout, after the start and the probe', function (): void {
     $instance = deployDefault(container: true);
@@ -453,6 +457,47 @@ it('records on each retake whether the seed is composable, as the seed writer re
         // A retake whose writer reports nothing leaves the new seed unknown, not the old seed's fact.
         ->and($retake([]))->toBeNull();
 });
+
+it('re-arms enabled container timers when deployment starts a quiesced guest', function (string $status, ?string $error): void {
+    $instance = deployDefault(container: true);
+    Schedule::query()->create([
+        'target_type' => $instance->getMorphClass(), 'target_id' => $instance->id, 'host_node_id' => $instance->node_id,
+        'calendar' => '*-*-* *:*:00', 'command' => 'true', 'timeout_seconds' => 60, 'status' => 'active',
+        'trigger' => 'container', 'name' => 'timer', 'desired_timer_state' => 'enabled',
+    ]);
+    Operation::query()->create(['kind' => 'instance.sleep', 'target_type' => 'instance', 'target_id' => $instance->id,
+        'node_id' => $instance->node_id, 'status' => OperationStatus::Succeeded,
+        'input' => ['signed_power' => true, 'container_schedule_power' => true], 'result' => ['sleep' => 'stopped']]);
+    $deploy = Operation::query()->create(['kind' => 'instance.deploy', 'target_type' => 'instance', 'target_id' => $instance->id,
+        'node_id' => $instance->node_id, 'status' => OperationStatus::Running, 'lock_key' => 'instance:'.$instance->id,
+        'input' => ['deployment' => app(InstanceDeploymentIntent::class)->snapshot($instance)], 'state' => ['swamp_run_id' => 'run-1']]);
+    $result = app(InstanceDeployProjection::class)->apply($deploy, [
+        'status' => 'succeeded', 'run_id' => 'run-1', 'started_at' => now()->toIso8601String(), 'finished_at' => now()->toIso8601String(),
+        'result' => ['steps' => ['Read the container result' => ['stdout' => json_encode(['commit' => str_repeat('c', 40)], JSON_THROW_ON_ERROR)]],
+            'summary' => ['failed_steps' => []]],
+    ]);
+    expect(fn () => app(InstanceDeployProjection::class)->apply($deploy, ['run_id' => 'different-run']))
+        ->toThrow(ResourceOperationException::class, 'This status belongs to another Swamp run.');
+    $state = $result->state;
+    expect($result->status)->toBe(OperationStatus::Running)
+        ->and(array_keys($state['engine']['receipt_plan']['steps']))->toBe(['check-running', 'timer-0']);
+    $state['engine']['finished_ms'] = now()->getTimestampMs();
+    $state['engine']['receipt_outcome'] = ['status' => $status];
+    $result->update(['state' => $state]);
+    app(RustReceiptSettlement::class)->apply($result->id);
+    expect($result->refresh()->status->value)->toBe($status)
+        ->and($result->error_code)->toBe($error)
+        ->and($result->lock_key)->toBeNull()
+        ->and($instance->deployments()->latest('id')->firstOrFail()->status)->toBe($status);
+    if ($status === 'succeeded') {
+        $wake = Operation::query()->create(['kind' => 'instance.wake', 'target_type' => 'instance', 'target_id' => $instance->id,
+            'node_id' => $instance->node_id, 'status' => OperationStatus::Running, 'lock_key' => 'instance:'.$instance->id, 'input' => []]);
+        expect(app(ContainerSchedulePower::class)->continueBoot($wake, []))->toBeFalse();
+    }
+})->with([
+    'success' => ['succeeded', null],
+    'executor refusal' => ['failed', 'schedule.activation_failed'],
+]);
 
 it('records the seed commit and a running container after a deployment passes, and leaves the checkout seed alone', function (): void {
     $instance = deployDefault(container: true);

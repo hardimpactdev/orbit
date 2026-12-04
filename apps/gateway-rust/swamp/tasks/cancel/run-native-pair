@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+stock=$(git rev-parse "${1:?stock commit required}^{commit}")
+candidate=$(git rev-parse "${2:?candidate commit required}^{commit}")
+binary=$(realpath "${3:?candidate executable required}")
+test -x "$binary"
+spike=apps/gateway-rust
+gateway=apps/gateway
+for path in app/Infrastructure/Tasks/RustTaskCancel.php resources/tasks/cancel-qualification.sql; do
+    if ! git cat-file -e "$candidate:$gateway/$path"; then
+        printf 'Candidate is missing %s\n' "$gateway/$path" >&2
+        exit 1
+    fi
+done
+
+remote() {
+    incus exec nested-gateway --cwd /home/orbit -- runuser -u orbit -- env \
+        HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key \
+        SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 "$@"
+}
+
+fixture=$(remote mktemp -d /home/orbit/tasks-cancel.XXXXXXXX)
+cleanup() {
+    local status=$?
+    trap - EXIT
+    if remote rm -rf -- "$fixture" && remote test ! -e "$fixture"; then
+        printf 'staging_disposed=yes\n'
+    else
+        status=1
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+remote mkdir "$fixture"/{stock,rust,tools,repo}
+git archive "$stock" "$gateway" packages/php-sdk | remote tar -xf - -C "$fixture/stock"
+git archive "$candidate" "$gateway" packages/php-sdk | remote tar -xf - -C "$fixture/rust"
+tools="$spike/conn-project-tasks-design/tasks/cancel-r2-native"
+git archive "$candidate" "$tools"/{pair,compare.py,observe.php,snapshot.py} |
+    remote tar -xf - --strip-components=5 -C "$fixture/tools"
+remote tee "$fixture/rust-gateway" < "$binary" >/dev/null
+remote chmod 0500 "$fixture/rust-gateway"
+remote chmod 0500 "$fixture/tools/pair"
+binary_sha=$(sha256sum "$binary")
+remote bash -euc '
+    cd "$1"
+    printf "%s  rust-gateway\n" "$2" > executable.sha256
+    dependency=/home/orbit/orbit/apps/gateway
+    for leg in stock rust; do
+        gw=$leg/apps/gateway
+        cmp "$gw/composer.lock" "$dependency/composer.lock"
+        mkdir "$gw/vendor"
+        for entry in "$dependency"/vendor/*; do
+            case "${entry##*/}" in
+                composer|autoload.php) cp -a "$entry" "$gw/vendor/" ;;
+                *) ln -s "$entry" "$gw/vendor/" ;;
+            esac
+        done
+    done
+    printf "stock=%s\ncandidate=%s\n" "$3" "$4" > sources
+    sha256sum sources tools/{pair,compare.py,observe.php,snapshot.py} > sources.sha256
+    cd repo
+    swamp repo init . --tool none --no-vault >/dev/null
+' bash "$fixture" "${binary_sha%% *}" "$stock" "$candidate"
+git show "$candidate:$spike/swamp/tasks/cancel/pair.yaml" |
+    remote tee "$fixture/repo/workflows/workflow-cancel-pair.yaml" >/dev/null
+printf 'stock=%s candidate=%s executable_sha256=%s\n' "$stock" "$candidate" "${binary_sha%% *}"
+remote bash -euc '
+    cd "$1/repo"
+    swamp workflow validate tasks-cancel-native-pair --json >/dev/null
+    swamp workflow run tasks-cancel-native-pair --input "proof_root=$1" --json --timeout 190s > run.json || status=$?
+    if [[ -s run.json ]]; then
+        python3 -c "import json; d=json.load(open(\"run.json\")); print(json.dumps({k:d[k] for k in (\"id\",\"status\",\"startedAt\",\"completedAt\")}))"
+    fi
+    if [[ ${status:-0} == 0 ]]; then
+        cat "$1/summary.json"
+    else
+        if [[ -s "$1/failure" ]]; then cat "$1/failure" >&2; fi
+    fi
+    exit "${status:-0}"
+' bash "$fixture"

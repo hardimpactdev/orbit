@@ -558,7 +558,8 @@ impl<S: System> Reader<'_, S> {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let mut lost = if tips.is_empty() {
+        // Each excluded tip excludes its entire history.
+        let mut lost = if tips.iter().all(|tip| negative.binary_search(tip).is_ok()) {
             BTreeSet::new()
         } else {
             self.unreachable(target, &tips, &negative)?

@@ -1,0 +1,302 @@
+# Sourced by the managed-service proof after the disposable services are ready.
+firewall="/api/v1/nodes/$target/firewall-rules"
+rule='{"port":"49286","protocol":"tcp","source":"10.45.0.1/32"}'
+subscriber="$root/apps/gateway-rust/swamp/broadcast-parity/subscriber.php"
+
+wait_file() {
+    for ((attempt=0; attempt<100; attempt++)); do
+        if [[ -e $1 ]]; then return; fi
+        kill -0 "$subscriber_pid" 2>/dev/null || { echo 'Subscriber stopped' >&2; return 1; }
+        sleep 0.1
+    done
+    echo "Missing subscriber marker ${1##*/}" >&2
+    return 1
+}
+
+submit() {
+    python3 - "$address" "$firewall/$verb" "$key" "$request_id" "$rule" "$proof/reply" \
+        >>"$capture/responses" <<'PYTHON'
+from http.client import HTTPConnection
+from pathlib import Path
+import sys
+import time
+
+host, path, key, request, rule, reply = sys.argv[1:]
+client = HTTPConnection(host, 18080, timeout=4)
+client.request("POST", path, rule, {
+    "Accept": "application/json",
+    "Content-Type": "application/json",
+    "Idempotency-Key": key,
+    "X-Orbit-Request-Id": request,
+})
+response = client.getresponse()
+body = response.read()
+received = time.time_ns() // 1000
+assert response.status == 202, (path, response.status)
+print(request, received)
+Path(reply).write_bytes(body)
+client.close()
+PYTHON
+}
+
+if [[ $mode == broadcast-parity ]]; then
+as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" <<'PHP'
+<?php
+require 'vendor/autoload.php';
+$app = require 'bootstrap/app.php';
+$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+$bus = $app->make(App\Infrastructure\Engine\EngineBus::class);
+$bus->ensureNode(3);
+for ($attempt = 0; $attempt < 120; $attempt++) {
+    if (in_array('ufw.ensure_rule', $bus->nodeActions(3), true)) {
+        exit(0);
+    }
+    usleep(250_000);
+}
+fwrite(STDERR, "Node 3 did not report ufw.ensure_rule.\n");
+exit(1);
+PHP
+
+fi
+
+merge=0
+if [[ $mode == broadcast-project-merge ]]; then merge=1; fi
+if [[ $mode == broadcast-conn-cleanup || $mode == broadcast-conn-pairing-create || $mode == broadcast-conn-pairing-revoke ]]; then
+    conn_fixture="$root/apps/gateway-rust/swamp/conn/session_cleanup/fixture.php"
+    project=$(as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" "$conn_fixture" setup "$proof/cleanup-fixture.json" "$address")
+    cleanup_conn_session() {
+        as_gateway env APP_CONFIG_CACHE="$proof/config.php" "$php" "$conn_fixture" cleanup "$proof/cleanup-fixture.json"
+    }
+else
+project=$(as_gateway env APP_CONFIG_CACHE="$proof/config.php" PROJECT_MERGE_PARITY="$merge" "$php" <<'PHP'
+<?php
+require 'vendor/autoload.php';
+$app = require 'bootstrap/app.php';
+$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+App\Domain\Nodes\SwampNode::id();
+$merge = getenv('PROJECT_MERGE_PARITY') === '1';
+$project = App\Models\Project::query()->create([
+    'name' => 'Broadcast parity', 'slug' => 'broadcast-parity',
+    'repository_url' => $merge ? 'https://github.com/nckrtl/launch.git' : 'https://github.com/example/orbit-broadcast-parity',
+    'default_branch' => 'main', 'task_check' => 'check', 'root' => '.', 'maintenance' => true,
+    ...($merge ? ['source_access' => 'github_app', 'review_and_merge' => true, 'merge_check' => 'Required checks'] : []),
+]);
+echo $project->id;
+PHP
+)
+test "$project" -gt 0
+
+cleanup_project() {
+    as_gateway env APP_CONFIG_CACHE="$proof/config.php" ORBIT_PROOF_PROJECT="$project" "$php" <<'PHP'
+<?php
+require 'vendor/autoload.php';
+$app = require 'bootstrap/app.php';
+$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+$id = (int) getenv('ORBIT_PROOF_PROJECT');
+Illuminate\Support\Facades\DB::transaction(static function () use ($id): void {
+    App\Models\Operation::query()->where('target_type', 'project')->where('target_id', $id)->delete();
+    App\Models\Project::query()->whereKey($id)->delete();
+});
+PHP
+}
+
+fi
+
+capture_project() {
+    local action request key operation body prior_key prior_id path
+    local actions=(inspect routine)
+    if [[ $merge == 1 ]]; then actions=(merge); fi
+    if [[ $mode == broadcast-conn-cleanup ]]; then actions=(cleanup); fi
+    if [[ $mode == broadcast-conn-pairing-create ]]; then actions=(pairing-create); fi
+    if [[ $mode == broadcast-conn-pairing-revoke ]]; then actions=(pairing-revoke); fi
+    for action in "${actions[@]}"; do
+        body='{}'
+        path="/api/v1/projects/$project/maintenance/$action"
+        if [[ $action == inspect ]]; then body='{"open":false}'; fi
+        if [[ $action == merge ]]; then
+            body='{"pull_request":42,"head_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}'
+            path="/api/v1/projects/$project/pr-merge"
+        fi
+        if [[ $action == cleanup ]]; then path="/api/v1/conn/environments/$project/sessions/cleanup"; fi
+        if [[ $action == pairing-create ]]; then path="/api/v1/conn/environments/$project/pairings"; fi
+        if [[ $action == pairing-revoke ]]; then path="/api/v1/conn/environments/$project/pairings/revoke"; fi
+        key=$(cat /proc/sys/kernel/random/uuid)
+        request=$(cat /proc/sys/kernel/random/uuid)
+        expect_status 202 "$path" \
+            -H 'Content-Type: application/json' -H "Idempotency-Key: $key" \
+            -H "X-Orbit-Request-Id: $request" --data "$body"
+        operation=$(field data id)
+        local target_field=-
+        if [[ $action == pairing-create ]]; then target_field=$(field data target_id); fi
+        printf '%s %s %s %s %s\n' "$action" no "$request" "$operation" "$target_field" >>"$capture/projects"
+        request=$(python3 "$root/apps/gateway-rust/swamp/broadcast-parity/project-replay.py" "$address" "$project" "$action" "$key" "$operation")
+        printf '%s %s %s %s\n' "$action" yes "$request" "$operation" >>"$capture/projects"
+        local replay_file="$proof/project/$action.previous"
+        if [[ -s $replay_file ]]; then
+            read -r prior_key prior_id <"$replay_file"
+            request=$(python3 "$root/apps/gateway-rust/swamp/broadcast-parity/project-replay.py" "$address" "$project" "$action" "$prior_key" "$prior_id")
+            printf '%s %s\n' "$request" "$prior_id" >>"$capture/project-cross-owner"
+        fi
+        printf '%s %s\n' "$key" "$operation" >"$replay_file"
+        if [[ $action == merge || $action == cleanup || $action == pairing-revoke ]]; then
+            # Keep admitted rows for cross-owner replay while allowing the next isolated admission.
+            as_gateway python3 - "$operation" <<'PYTHON'
+import sqlite3
+import sys
+with sqlite3.connect("/home/orbit/.orbit/gateway.sqlite") as db:
+    changed = db.execute("UPDATE operations SET lock_key = NULL WHERE id = ? AND kind IN ('project.pr_merge', 'conn.gateway_sessions_revoke', 'conn.pairing_revoke') AND status = 'queued'", (int(sys.argv[1]),))
+    assert changed.rowcount == 1
+PYTHON
+        fi
+    done
+}
+
+capture_leg() {
+    local replicate=$1 leg=$2 verb key request_id id
+    local capture="$proof/$replicate/$leg"
+    operation=
+    rollback=
+    install -d -o orbit -g orbit -m 0700 "$capture"
+    if [[ $leg == rust ]]; then
+        cache_config firewall,project
+    else
+        cache_config ''
+    fi
+    systemctl restart "$web"
+    wait_web
+    setpriv --reuid=orbit --regid=orbit --init-groups env HOME=/home/orbit "$php" "$subscriber" "$capture" "http://$address:18080" "$address" "$address" /home/orbit/.orbit/ca/root.pem \
+        >"$capture/subscriber.log" 2>&1 &
+    subscriber_pid=$!
+    wait_file "$capture/subscribed-private-orbit"
+    test -e "$capture/unauthorized-denied"
+
+    for verb in allow remove deny remove; do
+        systemctl kill --kill-whom=all --signal=STOP "$engine"
+        engine_paused=1
+        key=$(cat /proc/sys/kernel/random/uuid)
+        request_id=$(cat /proc/sys/kernel/random/uuid)
+        printf '%s\n' "$request_id" >>"$capture/requests"
+        submit
+        id=$(field data id)
+        if [[ $verb != remove ]]; then
+            operation=$id
+            rollback=
+        fi
+        printf '%s\n' "$id" >>"$capture/ids"
+        touch "$capture/watch-$id"
+        wait_file "$capture/subscribed-private-operation.$id"
+        if [[ $leg == php ]]; then
+            as_gateway env APP_CONFIG_CACHE="$proof/config.php" ORBIT_TRACE_RECORD_BROADCAST=1 \
+                "$php" artisan queue:work gateway --queue=operation-starts --once --no-interaction \
+                >>"$capture/php-queue.log" 2>&1
+        fi
+        python3 - "$id" "$leg" >>"$capture/ownership" <<'PYTHON'
+import json
+import sqlite3
+import sys
+import time
+
+operation, runtime = sys.argv[1:]
+with sqlite3.connect("file:/home/orbit/.orbit/gateway.sqlite?mode=ro", uri=True) as db:
+    for _ in range(50 if runtime == "php" else 1):
+        state = json.loads(db.execute("SELECT state FROM operations WHERE id = ?", (operation,)).fetchone()[0])
+        if "swamp_run_id" in state:
+            break
+        time.sleep(0.1)
+assert state["swamp_run_id"] == f"engine-{operation}", state.get("swamp_run_id")
+owner = state.get("engine", {}).get("owner", "php")
+assert owner == runtime, (operation, owner, runtime)
+print(f"operation={operation} owner={owner} run={state['swamp_run_id']}")
+PYTHON
+        systemctl kill --kill-whom=all --signal=CONT "$engine"
+        engine_paused=0
+        wait_operation "$id"
+        if [[ $verb == remove ]]; then rollback=$id; fi
+        python3 - "$proof/reply" >>"$capture/final.jsonl" <<'PYTHON'
+import json
+import sys
+
+with open(sys.argv[1]) as response:
+    print(json.dumps(json.load(response)["data"]))
+PYTHON
+        # Replay the same idempotency key after settlement.
+        request_id=$(cat /proc/sys/kernel/random/uuid)
+        printf '%s\n' "$request_id" >>"$capture/requests"
+        submit
+        test "$(field data id)" = "$id"
+    done
+    if [[ $replicate == 3 && $leg == rust ]]; then
+        python3 "$root/apps/gateway-rust/swamp/broadcast-parity/rollback.py" "$address" "$target" "$capture"
+    fi
+    sleep 2
+    kill "$subscriber_pid"
+    wait "$subscriber_pid" || true
+    subscriber_pid=
+    cat "$capture/ownership"
+}
+
+capture_project_leg() {
+    local replicate=$1 leg=$2
+    local capture="$proof/project/$replicate/$leg"
+    install -d -o orbit -g orbit -m 0700 "$capture"
+    if [[ $leg == php ]]; then
+        cache_config ''
+    elif [[ $mode == broadcast-conn-cleanup || $mode == broadcast-conn-pairing-create || $mode == broadcast-conn-pairing-revoke ]]; then
+        cache_config conn
+    else
+        cache_config project
+    fi
+    systemctl restart "$web"
+    wait_web
+    setpriv --reuid=orbit --regid=orbit --init-groups env HOME=/home/orbit "$php" "$subscriber" "$capture" "http://$address:18080" "$address" "$address" /home/orbit/.orbit/ca/root.pem \
+        >"$capture/subscriber.log" 2>&1 &
+    subscriber_pid=$!
+    wait_file "$capture/subscribed-private-orbit"
+    test -e "$capture/unauthorized-denied"
+    capture_project
+    sleep 2
+    kill "$subscriber_pid"
+    wait "$subscriber_pid" || true
+    subscriber_pid=
+}
+
+systemctl kill --kill-whom=all --signal=STOP orbit-gateway-horizon.service
+horizon_paused=1
+if [[ $mode == broadcast-conn-cleanup || $mode == broadcast-conn-pairing-create || $mode == broadcast-conn-pairing-revoke ]]; then
+    systemctl kill --kill-whom=all --signal=STOP orbit-gateway-schedule.service
+    schedule_paused=1
+fi
+
+if [[ $mode == broadcast-parity ]]; then
+    for replicate in 1 2 3; do
+        mkdir "$proof/$replicate"
+        capture_leg "$replicate" php
+        capture_leg "$replicate" rust
+    done
+fi
+
+for replicate in 1 2 3; do
+    capture_project_leg "$replicate" php
+    capture_project_leg "$replicate" rust
+done
+
+journalctl --sync
+journalctl -u "$web" -u "$engine" -u "$api" -u "$worker" --since "$proof_started" -o cat --no-pager |
+        python3 -c '
+import json
+import sys
+for line in sys.stdin:
+    if line.startswith("{"):
+        line = json.loads(line).get("msg", "")
+    if line.startswith("record-broadcast "):
+        print(line.rstrip())
+' >"$proof/publishers"
+
+if [[ $mode == broadcast-parity ]]; then
+    for queue_log in "$proof"/[123]/php/php-queue.log; do
+        sed -n '/^record-broadcast /p' "$queue_log" >>"$proof/publishers"
+    done
+    python3 "$root/apps/gateway-rust/swamp/broadcast-parity/compare.py" "$proof"
+else
+    python3 "$root/apps/gateway-rust/swamp/broadcast-parity/compare.py" "$proof" "$mode"
+fi

@@ -1,0 +1,66 @@
+{
+  "scenario_id": "recall-outage-wait-online",
+  "case": "host-default-migrates-with-first-seed",
+  "fix_commit": "567a86e73f8170adbe39615cbf5977abc3da583c",
+  "rust_checkout_overlay": true,
+  "checks": {
+    "systemd_load_state": "masked",
+    "mask_target": "/dev/null",
+    "network_online_deadline_seconds": 30
+  },
+  "paired": [
+    {
+      "scenario_id": "host-default-migrates-with-first-seed",
+      "run_id": "f73a3463-ec10-4df8-bc96-3c282bb25de5",
+      "owner": "php",
+      "gateway_base_commit": "567a86e73f8170adbe39615cbf5977abc3da583c",
+      "elapsed_ms": 139836,
+      "leftovers": 0,
+      "observed": {
+        "operation_id": 1,
+        "engine_owner_checked": true,
+        "same_instance": true,
+        "seed_commit_matches": true,
+        "route_retained": true,
+        "project": "orbit-instances",
+        "guest": "instance-1",
+        "git_preserved": true,
+        "source_retained": true,
+        "retained_layout_checked": true,
+        "process_started": true,
+        "host_process_retired": true,
+        "tls_ready": true,
+        "incus_seed_matches_verified_head": true,
+        "network_wait_masked": true,
+        "network_online_within_30s": true
+      }
+    },
+    {
+      "owner": "rust",
+      "run_id": "b8d7969e-443c-4d80-993f-0607ea9e4230",
+      "gateway_base_commit": "845c1e18a23c99ab0b1381820b940e912d9e36b1",
+      "elapsed_ms": 95738,
+      "leftovers": 0,
+      "observed": {
+        "operation_id": 1,
+        "engine_owner_checked": true,
+        "same_instance": true,
+        "seed_commit_matches": true,
+        "route_retained": true,
+        "project": "orbit-instances",
+        "guest": "instance-1",
+        "git_preserved": true,
+        "source_retained": true,
+        "retained_layout_checked": true,
+        "process_started": true,
+        "host_process_retired": true,
+        "tls_ready": true,
+        "incus_seed_matches_verified_head": true,
+        "network_wait_masked": true,
+        "network_online_within_30s": true
+      },
+      "rust_worker_sha256": "770cf16f4096f808a9deff7a6c0670a88823d9c7e78cc6f92f656adaeeb14004",
+      "executor_sha256": "325bbe439dfbe8c7fc3eaef3fee0a6631df28bf294153b85a85eea97422247c9"
+    }
+  ]
+}

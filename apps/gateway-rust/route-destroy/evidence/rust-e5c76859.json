@@ -1,0 +1,836 @@
+{
+  "bridge_commit": "e5c768591c8ba14e8f0d2dea5135e0daa6ce2d9a",
+  "proof_checkout": "1727442b17a2a812c9485cd2822533f8bf85b450",
+  "release_sha256": "036714a561a27db2206c4ea33cc40402f199e187a6e1d3499c0424c9d0f31594",
+  "workflow_sha256": "164ff8c2b667f605bf6b23a68bf8521d63e419772a37b2211e13351209af297a",
+  "launcher_sha256": "3c673117487521d5f47ccf08343b0bdaf6f6c0f3e2a83d062bd0445ca30a79e5",
+  "stock_reference": "php-04.json",
+  "runs": [
+    {
+      "id": "dba3bf36-c0aa-466a-9bf7-80c0a6c378bf",
+      "workflowId": "83866ddd-7a8a-41f3-935e-fc78e38b781d",
+      "workflowName": "withdraw-existing-secondary",
+      "inputs": {
+        "fixture": "rd-rust-bridge",
+        "owner": "rust",
+        "route": 2,
+        "instance": 1,
+        "selected": "secondary.withdraw.test",
+        "sibling": "sibling.withdraw.test",
+        "address": "10.231.0.2",
+        "marker": "/marker.txt",
+        "selectedBytes": "secondary-content",
+        "siblingBytes": "sibling-content"
+      },
+      "status": "failed",
+      "startedAt": "2026-12-01T20:49:20.903Z",
+      "completedAt": "2026-12-01T20:50:07.190Z",
+      "public_admission": {
+        "http": "202",
+        "id": 2,
+        "kind": "route.destroy",
+        "target_type": "route",
+        "target_id": 2
+      },
+      "public_terminal": {
+        "id": 2,
+        "kind": "route.destroy",
+        "status": "succeeded",
+        "target_id": 2,
+        "result": {
+          "ready": true,
+          "route_id": 2,
+          "retained_on_nodes": []
+        }
+      },
+      "ingress_trace": "family-ingress [\"DELETE\",\"/api/v1/routes/2\",\"10.231.0.1\",202]",
+      "measurement": {
+        "operation": 2,
+        "owner": "rust",
+        "run": "engine-2",
+        "accepted_ms": 1796158172882,
+        "finished_ms": 1796158205567,
+        "elapsed_ms": 32685,
+        "dns_to_withdraw_ms": 31188,
+        "orders": [
+          {
+            "channel": "orders",
+            "subject": "orbit.node.2.orders",
+            "signed": true,
+            "action": "account.read",
+            "operation": "2:account-2",
+            "node": "2",
+            "path": null,
+            "range": null,
+            "at_ms": 1796158172901
+          },
+          {
+            "channel": "orders",
+            "subject": "orbit.node.2.orders",
+            "signed": true,
+            "action": "file.read",
+            "operation": "2:dnsread-0-records",
+            "node": "2",
+            "path": "/etc/dnsmasq.d/orbit-records.conf",
+            "range": null,
+            "at_ms": 1796158172908
+          },
+          {
+            "channel": "orders",
+            "subject": "orbit.node.2.orders",
+            "signed": true,
+            "action": "file.read",
+            "operation": "2:dnsread-0-catalog",
+            "node": "2",
+            "path": "/var/lib/orbit/private-dns/catalog.json",
+            "range": null,
+            "at_ms": 1796158172908
+          },
+          {
+            "channel": "orders",
+            "subject": "orbit.node.2.orders",
+            "signed": true,
+            "action": "config.apply",
+            "operation": "2:dns-0",
+            "node": "2",
+            "path": null,
+            "range": null,
+            "at_ms": 1796158173872
+          },
+          {
+            "channel": "orders",
+            "subject": "orbit.node.2.orders",
+            "signed": true,
+            "action": "file.read",
+            "operation": "2:caddyread-2",
+            "node": "2",
+            "path": "/etc/caddy/Caddyfile",
+            "range": null,
+            "at_ms": 1796158205042
+          },
+          {
+            "channel": "orders",
+            "subject": "orbit.node.2.orders",
+            "signed": true,
+            "action": "config.apply",
+            "operation": "2:withdraw-2",
+            "node": "2",
+            "path": null,
+            "range": null,
+            "at_ms": 1796158205171
+          },
+          {
+            "channel": "orders",
+            "subject": "orbit.node.2.orders",
+            "signed": true,
+            "action": "http.probe",
+            "operation": "2:poll-2",
+            "node": "2",
+            "path": null,
+            "range": null,
+            "at_ms": 1796158205398
+          },
+          {
+            "channel": "orders",
+            "subject": "orbit.node.2.orders",
+            "signed": true,
+            "action": "file.ensure",
+            "operation": "2:leaf-2-0",
+            "node": "2",
+            "path": "/etc/caddy/orbit-certificates/route-2",
+            "range": null,
+            "at_ms": 1796158205470
+          },
+          {
+            "channel": "orders",
+            "subject": "orbit.node.2.orders",
+            "signed": true,
+            "action": "file.ensure",
+            "operation": "2:leafhome-2-0",
+            "node": "2",
+            "path": "/home/orbit/.orbit/certificates/route-2",
+            "range": null,
+            "at_ms": 1796158205472
+          }
+        ],
+        "signed_order_count": 9,
+        "signed_core_reads": [
+          {
+            "channel": "reads",
+            "subject": "orbit.node.2.reads",
+            "signed": true,
+            "action": "file.read",
+            "operation": "2:guard-read",
+            "node": "2",
+            "path": "/etc/caddy/Caddyfile",
+            "range": {
+              "offset": 0,
+              "length": 32768
+            },
+            "at_ms": 1796158205104
+          }
+        ],
+        "receipts": [
+          {
+            "channel": "receipts",
+            "subject": "orbit.receipts.2",
+            "operation": "2:dnsread-0-records",
+            "action": "file.read",
+            "status": "output",
+            "at_ms": 1796158173712
+          },
+          {
+            "channel": "receipts",
+            "subject": "orbit.receipts.2",
+            "operation": "2:dnsread-0-catalog",
+            "action": "file.read",
+            "status": "output",
+            "at_ms": 1796158173717
+          },
+          {
+            "channel": "receipts",
+            "subject": "orbit.receipts.2",
+            "operation": "2:account-2",
+            "action": "account.read",
+            "status": "output",
+            "at_ms": 1796158173729
+          },
+          {
+            "channel": "receipts",
+            "subject": "orbit.receipts.2",
+            "operation": "2:dns-0",
+            "action": "config.apply",
+            "status": "applied",
+            "changes": 2,
+            "at_ms": 1796158173982
+          },
+          {
+            "channel": "receipts",
+            "subject": "orbit.receipts.2",
+            "operation": "2:caddyread-2",
+            "action": "file.read",
+            "status": "output",
+            "at_ms": 1796158205045
+          },
+          {
+            "channel": "receipts",
+            "subject": "orbit.receipts.2",
+            "operation": "2:withdraw-2",
+            "action": "config.apply",
+            "status": "applied",
+            "changes": 1,
+            "at_ms": 1796158205352
+          },
+          {
+            "channel": "receipts",
+            "subject": "orbit.receipts.2",
+            "operation": "2:poll-2",
+            "action": "http.probe",
+            "status": "applied",
+            "changes": 0,
+            "at_ms": 1796158205426
+          },
+          {
+            "channel": "receipts",
+            "subject": "orbit.receipts.2",
+            "operation": "2:leaf-2-0",
+            "action": "file.ensure",
+            "status": "applied",
+            "changes": 1,
+            "at_ms": 1796158205472
+          },
+          {
+            "channel": "receipts",
+            "subject": "orbit.receipts.2",
+            "operation": "2:leafhome-2-0",
+            "action": "file.ensure",
+            "status": "applied",
+            "changes": 1,
+            "at_ms": 1796158205476
+          }
+        ],
+        "steps": [
+          {
+            "name": "account-2",
+            "node_id": 2,
+            "action": "account.read",
+            "sends": 1,
+            "first_sent_ms": 1796158172886,
+            "done_ms": 1796158173807,
+            "status": "done"
+          },
+          {
+            "name": "identity-2",
+            "node_id": 0,
+            "action": "route.guard",
+            "sends": 1,
+            "first_sent_ms": 1796158173815,
+            "done_ms": 1796158173824,
+            "status": "done"
+          },
+          {
+            "name": "dnsread-0-records",
+            "node_id": 2,
+            "action": "file.read",
+            "sends": 1,
+            "first_sent_ms": 1796158172886,
+            "done_ms": 1796158173717,
+            "status": "done"
+          },
+          {
+            "name": "dnsunlink-0-records",
+            "node_id": 2,
+            "action": "file.ensure",
+            "sends": 1,
+            "first_sent_ms": 1796158173829,
+            "done_ms": 1796158173835,
+            "status": "done"
+          },
+          {
+            "name": "dnsread-0-catalog",
+            "node_id": 2,
+            "action": "file.read",
+            "sends": 1,
+            "first_sent_ms": 1796158172886,
+            "done_ms": 1796158173741,
+            "status": "done"
+          },
+          {
+            "name": "dnsunlink-0-catalog",
+            "node_id": 2,
+            "action": "file.ensure",
+            "sends": 1,
+            "first_sent_ms": 1796158173829,
+            "done_ms": 1796158173853,
+            "status": "done"
+          },
+          {
+            "name": "dns-0",
+            "node_id": 2,
+            "action": "config.apply",
+            "sends": 1,
+            "first_sent_ms": 1796158173861,
+            "done_ms": 1796158173983,
+            "status": "done"
+          },
+          {
+            "name": "grace",
+            "node_id": 0,
+            "action": "route.dns_grace",
+            "sends": 2,
+            "first_sent_ms": 1796158173989,
+            "done_ms": 1796158205014,
+            "status": "done"
+          },
+          {
+            "name": "caddyread-2",
+            "node_id": 2,
+            "action": "file.read",
+            "sends": 1,
+            "first_sent_ms": 1796158205019,
+            "done_ms": 1796158205047,
+            "status": "done"
+          },
+          {
+            "name": "guard-2",
+            "node_id": 0,
+            "action": "route.guard",
+            "sends": 1,
+            "first_sent_ms": 1796158205095,
+            "done_ms": 1796158205106,
+            "status": "done"
+          },
+          {
+            "name": "caddyunlink-2",
+            "node_id": 2,
+            "action": "file.ensure",
+            "sends": 1,
+            "first_sent_ms": 1796158205111,
+            "done_ms": 1796158205117,
+            "status": "done"
+          },
+          {
+            "name": "withdraw-2",
+            "node_id": 2,
+            "action": "config.apply",
+            "sends": 1,
+            "first_sent_ms": 1796158205122,
+            "done_ms": 1796158205356,
+            "status": "done"
+          },
+          {
+            "name": "poll-2",
+            "node_id": 2,
+            "action": "http.probe",
+            "sends": 1,
+            "first_sent_ms": 1796158205362,
+            "done_ms": 1796158205429,
+            "status": "done"
+          },
+          {
+            "name": "leaf-2-0",
+            "node_id": 2,
+            "action": "file.ensure",
+            "sends": 1,
+            "first_sent_ms": 1796158205435,
+            "done_ms": 1796158205477,
+            "status": "done"
+          },
+          {
+            "name": "leafhome-2-0",
+            "node_id": 2,
+            "action": "file.ensure",
+            "sends": 1,
+            "first_sent_ms": 1796158205435,
+            "done_ms": 1796158205505,
+            "status": "done"
+          },
+          {
+            "name": "sibling-2",
+            "node_id": 0,
+            "action": "route.probe",
+            "sends": 1,
+            "first_sent_ms": 1796158205511,
+            "done_ms": 1796158205560,
+            "status": "done"
+          }
+        ]
+      },
+      "journal_host_sends": 12,
+      "journal_mismatches": [
+        "dnsunlink-0-records",
+        "dnsunlink-0-catalog",
+        "caddyunlink-2"
+      ],
+      "native_error": "Traceback (most recent call last):\n  File \"/home/orbit/rd-ef6e/metrics.py\", line 41, in <module>\n    assert len(signed) == step[\"sends\"] and all(o[\"action\"] == step[\"action\"] for o in signed)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError",
+      "result_artifact": {
+        "dataId": "20289998-65be-4428-97af-7290f243bfdd",
+        "version": 1
+      },
+      "native_jobs": {
+        "setup": "succeeded",
+        "before": "succeeded",
+        "destroy": "failed",
+        "after": "skipped",
+        "cleanup": "succeeded"
+      },
+      "before_observation": "route=2|secondary.withdraw.test|2|1|private|active\nsecondary.withdraw.test=secondary-content|200|10.231.0.2|exit=0\nsibling.withdraw.test=sibling-content|200|10.231.0.2|exit=0\n;; Got answer:\n;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 23432\n;; flags: qr aa rd; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 0\n;; WARNING: recursion requested but not available\n\n;; ANSWER SECTION:\nsecondary.withdraw.test. 30\tIN\tA\t10.231.0.2\nlive=1\n/etc/caddy/orbit-certificates/route-2=present\n/home/orbit/.orbit/certificates/route-2=present",
+      "cleanup": "down rd-dba3bf36-c0aa-466a-9bf7-80c0a6c378bf left=0"
+    },
+    {
+      "id": "422e6d8d-75c4-4336-8ea2-17bce7c5bdb1",
+      "workflowId": "83866ddd-7a8a-41f3-935e-fc78e38b781d",
+      "workflowName": "withdraw-existing-secondary",
+      "inputs": {
+        "fixture": "rd-rust-repeat",
+        "owner": "rust",
+        "route": 2,
+        "instance": 1,
+        "selected": "secondary.withdraw.test",
+        "sibling": "sibling.withdraw.test",
+        "address": "10.231.0.2",
+        "marker": "/marker.txt",
+        "selectedBytes": "secondary-content",
+        "siblingBytes": "sibling-content"
+      },
+      "status": "failed",
+      "startedAt": "2026-12-01T20:51:28.105Z",
+      "completedAt": "2026-12-01T20:52:14.409Z",
+      "public_admission": {
+        "http": "202",
+        "id": 2,
+        "kind": "route.destroy",
+        "target_type": "route",
+        "target_id": 2
+      },
+      "public_terminal": {
+        "id": 2,
+        "kind": "route.destroy",
+        "status": "succeeded",
+        "target_id": 2,
+        "result": {
+          "ready": true,
+          "route_id": 2,
+          "retained_on_nodes": []
+        }
+      },
+      "ingress_trace": "family-ingress [\"DELETE\",\"/api/v1/routes/2\",\"10.231.0.1\",202]",
+      "measurement": {
+        "operation": 2,
+        "owner": "rust",
+        "run": "engine-2",
+        "accepted_ms": 1796158296941,
+        "finished_ms": 1796158331451,
+        "elapsed_ms": 34510,
+        "dns_to_withdraw_ms": 31187,
+        "orders": [
+          {
+            "channel": "orders",
+            "subject": "orbit.node.2.orders",
+            "signed": true,
+            "action": "account.read",
+            "operation": "2:account-2",
+            "node": "2",
+            "path": null,
+            "range": null,
+            "at_ms": 1796158296990
+          },
+          {
+            "channel": "orders",
+            "subject": "orbit.node.2.orders",
+            "signed": true,
+            "action": "file.read",
+            "operation": "2:dnsread-0-records",
+            "node": "2",
+            "path": "/etc/dnsmasq.d/orbit-records.conf",
+            "range": null,
+            "at_ms": 1796158296994
+          },
+          {
+            "channel": "orders",
+            "subject": "orbit.node.2.orders",
+            "signed": true,
+            "action": "file.read",
+            "operation": "2:dnsread-0-catalog",
+            "node": "2",
+            "path": "/var/lib/orbit/private-dns/catalog.json",
+            "range": null,
+            "at_ms": 1796158296995
+          },
+          {
+            "channel": "orders",
+            "subject": "orbit.node.2.orders",
+            "signed": true,
+            "action": "config.apply",
+            "operation": "2:dns-0",
+            "node": "2",
+            "path": null,
+            "range": null,
+            "at_ms": 1796158299905
+          },
+          {
+            "channel": "orders",
+            "subject": "orbit.node.2.orders",
+            "signed": true,
+            "action": "file.read",
+            "operation": "2:caddyread-2",
+            "node": "2",
+            "path": "/etc/caddy/Caddyfile",
+            "range": null,
+            "at_ms": 1796158331113
+          },
+          {
+            "channel": "orders",
+            "subject": "orbit.node.2.orders",
+            "signed": true,
+            "action": "config.apply",
+            "operation": "2:withdraw-2",
+            "node": "2",
+            "path": null,
+            "range": null,
+            "at_ms": 1796158331164
+          },
+          {
+            "channel": "orders",
+            "subject": "orbit.node.2.orders",
+            "signed": true,
+            "action": "http.probe",
+            "operation": "2:poll-2",
+            "node": "2",
+            "path": null,
+            "range": null,
+            "at_ms": 1796158331346
+          },
+          {
+            "channel": "orders",
+            "subject": "orbit.node.2.orders",
+            "signed": true,
+            "action": "file.ensure",
+            "operation": "2:leaf-2-0",
+            "node": "2",
+            "path": "/etc/caddy/orbit-certificates/route-2",
+            "range": null,
+            "at_ms": 1796158331386
+          },
+          {
+            "channel": "orders",
+            "subject": "orbit.node.2.orders",
+            "signed": true,
+            "action": "file.ensure",
+            "operation": "2:leafhome-2-0",
+            "node": "2",
+            "path": "/home/orbit/.orbit/certificates/route-2",
+            "range": null,
+            "at_ms": 1796158331386
+          }
+        ],
+        "signed_order_count": 9,
+        "signed_core_reads": [
+          {
+            "channel": "reads",
+            "subject": "orbit.node.2.reads",
+            "signed": true,
+            "action": "file.read",
+            "operation": "2:guard-read",
+            "node": "2",
+            "path": "/etc/caddy/Caddyfile",
+            "range": {
+              "offset": 0,
+              "length": 32768
+            },
+            "at_ms": 1796158331131
+          }
+        ],
+        "receipts": [
+          {
+            "channel": "receipts",
+            "subject": "orbit.receipts.2",
+            "operation": "2:dnsread-0-records",
+            "action": "file.read",
+            "status": "output",
+            "at_ms": 1796158299725
+          },
+          {
+            "channel": "receipts",
+            "subject": "orbit.receipts.2",
+            "operation": "2:dnsread-0-catalog",
+            "action": "file.read",
+            "status": "output",
+            "at_ms": 1796158299728
+          },
+          {
+            "channel": "receipts",
+            "subject": "orbit.receipts.2",
+            "operation": "2:account-2",
+            "action": "account.read",
+            "status": "output",
+            "at_ms": 1796158299730
+          },
+          {
+            "channel": "receipts",
+            "subject": "orbit.receipts.2",
+            "operation": "2:dns-0",
+            "action": "config.apply",
+            "status": "applied",
+            "changes": 2,
+            "at_ms": 1796158299972
+          },
+          {
+            "channel": "receipts",
+            "subject": "orbit.receipts.2",
+            "operation": "2:caddyread-2",
+            "action": "file.read",
+            "status": "output",
+            "at_ms": 1796158331115
+          },
+          {
+            "channel": "receipts",
+            "subject": "orbit.receipts.2",
+            "operation": "2:withdraw-2",
+            "action": "config.apply",
+            "status": "applied",
+            "changes": 1,
+            "at_ms": 1796158331271
+          },
+          {
+            "channel": "receipts",
+            "subject": "orbit.receipts.2",
+            "operation": "2:poll-2",
+            "action": "http.probe",
+            "status": "applied",
+            "changes": 0,
+            "at_ms": 1796158331368
+          },
+          {
+            "channel": "receipts",
+            "subject": "orbit.receipts.2",
+            "operation": "2:leaf-2-0",
+            "action": "file.ensure",
+            "status": "applied",
+            "changes": 1,
+            "at_ms": 1796158331390
+          },
+          {
+            "channel": "receipts",
+            "subject": "orbit.receipts.2",
+            "operation": "2:leafhome-2-0",
+            "action": "file.ensure",
+            "status": "applied",
+            "changes": 1,
+            "at_ms": 1796158331392
+          }
+        ],
+        "steps": [
+          {
+            "name": "account-2",
+            "node_id": 2,
+            "action": "account.read",
+            "sends": 1,
+            "first_sent_ms": 1796158296963,
+            "done_ms": 1796158299815,
+            "status": "done"
+          },
+          {
+            "name": "identity-2",
+            "node_id": 0,
+            "action": "route.guard",
+            "sends": 1,
+            "first_sent_ms": 1796158299855,
+            "done_ms": 1796158299861,
+            "status": "done"
+          },
+          {
+            "name": "dnsread-0-records",
+            "node_id": 2,
+            "action": "file.read",
+            "sends": 1,
+            "first_sent_ms": 1796158296963,
+            "done_ms": 1796158299728,
+            "status": "done"
+          },
+          {
+            "name": "dnsunlink-0-records",
+            "node_id": 2,
+            "action": "file.ensure",
+            "sends": 1,
+            "first_sent_ms": 1796158299867,
+            "done_ms": 1796158299889,
+            "status": "done"
+          },
+          {
+            "name": "dnsread-0-catalog",
+            "node_id": 2,
+            "action": "file.read",
+            "sends": 1,
+            "first_sent_ms": 1796158296963,
+            "done_ms": 1796158299803,
+            "status": "done"
+          },
+          {
+            "name": "dnsunlink-0-catalog",
+            "node_id": 2,
+            "action": "file.ensure",
+            "sends": 1,
+            "first_sent_ms": 1796158299867,
+            "done_ms": 1796158299893,
+            "status": "done"
+          },
+          {
+            "name": "dns-0",
+            "node_id": 2,
+            "action": "config.apply",
+            "sends": 1,
+            "first_sent_ms": 1796158299898,
+            "done_ms": 1796158299977,
+            "status": "done"
+          },
+          {
+            "name": "grace",
+            "node_id": 0,
+            "action": "route.dns_grace",
+            "sends": 2,
+            "first_sent_ms": 1796158300017,
+            "done_ms": 1796158331049,
+            "status": "done"
+          },
+          {
+            "name": "caddyread-2",
+            "node_id": 2,
+            "action": "file.read",
+            "sends": 1,
+            "first_sent_ms": 1796158331090,
+            "done_ms": 1796158331116,
+            "status": "done"
+          },
+          {
+            "name": "guard-2",
+            "node_id": 0,
+            "action": "route.guard",
+            "sends": 1,
+            "first_sent_ms": 1796158331121,
+            "done_ms": 1796158331132,
+            "status": "done"
+          },
+          {
+            "name": "caddyunlink-2",
+            "node_id": 2,
+            "action": "file.ensure",
+            "sends": 1,
+            "first_sent_ms": 1796158331136,
+            "done_ms": 1796158331142,
+            "status": "done"
+          },
+          {
+            "name": "withdraw-2",
+            "node_id": 2,
+            "action": "config.apply",
+            "sends": 1,
+            "first_sent_ms": 1796158331147,
+            "done_ms": 1796158331273,
+            "status": "done"
+          },
+          {
+            "name": "poll-2",
+            "node_id": 2,
+            "action": "http.probe",
+            "sends": 1,
+            "first_sent_ms": 1796158331319,
+            "done_ms": 1796158331370,
+            "status": "done"
+          },
+          {
+            "name": "leaf-2-0",
+            "node_id": 2,
+            "action": "file.ensure",
+            "sends": 1,
+            "first_sent_ms": 1796158331375,
+            "done_ms": 1796158331394,
+            "status": "done"
+          },
+          {
+            "name": "leafhome-2-0",
+            "node_id": 2,
+            "action": "file.ensure",
+            "sends": 1,
+            "first_sent_ms": 1796158331375,
+            "done_ms": 1796158331406,
+            "status": "done"
+          },
+          {
+            "name": "sibling-2",
+            "node_id": 0,
+            "action": "route.probe",
+            "sends": 1,
+            "first_sent_ms": 1796158331411,
+            "done_ms": 1796158331425,
+            "status": "done"
+          }
+        ]
+      },
+      "journal_host_sends": 12,
+      "journal_mismatches": [
+        "dnsunlink-0-records",
+        "dnsunlink-0-catalog",
+        "caddyunlink-2"
+      ],
+      "native_error": "Traceback (most recent call last):\n  File \"/home/orbit/rd-ef6e/metrics.py\", line 41, in <module>\n    assert len(signed) == step[\"sends\"] and all(o[\"action\"] == step[\"action\"] for o in signed)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError",
+      "result_artifact": {
+        "dataId": "87832725-79d9-4831-aa2f-07f32da8b496",
+        "version": 1
+      },
+      "native_jobs": {
+        "setup": "succeeded",
+        "before": "succeeded",
+        "destroy": "failed",
+        "after": "skipped",
+        "cleanup": "succeeded"
+      },
+      "before_observation": "route=2|secondary.withdraw.test|2|1|private|active\nsecondary.withdraw.test=secondary-content|200|10.231.0.2|exit=0\nsibling.withdraw.test=sibling-content|200|10.231.0.2|exit=0\n;; Got answer:\n;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 25080\n;; flags: qr aa rd; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 0\n;; WARNING: recursion requested but not available\n\n;; ANSWER SECTION:\nsecondary.withdraw.test. 30\tIN\tA\t10.231.0.2\nlive=1\n/etc/caddy/orbit-certificates/route-2=present\n/home/orbit/.orbit/certificates/route-2=present",
+      "cleanup": "down rd-422e6d8d-75c4-4336-8ea2-17bce7c5bdb1 left=0",
+      "cleanup_time_after_observation": {
+        "source": "Unchanged after.observe shell command run immediately before fixture teardown because the native after job was skipped.",
+        "output": "route_http=404\n* Added secondary.withdraw.test:443:10.231.0.2 to DNS cache\n* Hostname secondary.withdraw.test was found in DNS cache\n*   Trying 10.231.0.2:443...\n* ALPN: curl offers h2,http/1.1\n} [5 bytes data]\n* TLSv1.3 (OUT), TLS handshake, Client hello (1):\n} [1578 bytes data]\n* SSL Trust Anchors:\n*   CAfile: /home/orbit/rd-ef6e/runs/rd-422e6d8d-75c4-4336-8ea2-17bce7c5bdb1/ca/root.pem\n*   CApath: /etc/ssl/certs\n{ [5 bytes data]\n* TLSv1.3 (IN), TLS alert, internal error (592):\n{ [2 bytes data]\n* TLS connect error: error:0A000438:SSL routines::tlsv1 alert internal error\n* closing connection #0\ncurl: (35) TLS connect error: error:0A000438:SSL routines::tlsv1 alert internal error\nsecondary.withdraw.test=|000||exit=35\nsibling.withdraw.test=sibling-content|200|10.231.0.2|exit=0\n;; Got answer:\n;; ->>HEADER<<- opcode: QUERY, status: NXDOMAIN, id: 17792\n;; flags: qr rd ra; QUERY: 1, ANSWER: 0, AUTHORITY: 0, ADDITIONAL: 1\n\n;; OPT PSEUDOSECTION:\n; EDNS: version: 0, flags:; udp: 1232\nlive=0\nsh: 0: getcwd() failed: No such file or directory\n/etc/caddy/orbit-certificates/route-2=absent\nsh: 0: getcwd() failed: No such file or directory\n/home/orbit/.orbit/certificates/route-2=absent\n"
+      }
+    }
+  ]
+}

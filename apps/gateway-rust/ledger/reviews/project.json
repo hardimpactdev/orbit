@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "family": "project",
+  "status": "approved",
+  "reviewer": "claude-opus-5-5",
+  "reviewed_at": "2026-12-02T22:40:21Z",
+  "commit": "d1bb99ec43ee78d3cf0b652c92faf0e747082041",
+  "blocking_findings": [],
+  "notes": [
+    "implementation.commit (ca3955c0bb..., abbreviated 4510badcb4) and evidence source_commit (ca3955c0bb..., 8f1848f475...) are not reachable in the repository; point them at reachable migration/tasks commits.",
+    "project.observe Rust modules changed in 7c7628022c (22:18Z) after its last Project proof (20:03Z); covered by tasks.maintenance_finish chart R2 and the tasks-maintenance-finish-live pair (22:20Z). Add that proof as a cross-reference on project.observe.",
+    "project.routine has no native-Swamp pair; its newest pair hands the JetStream start to PHP by hand. Acceptable because Routine has no provider or forge effects.",
+    "project-native-forge-pair-* entries use the production workflow YAML as workflow_path and native run IDs; the real runner is swamp/project/live/run.",
+    "uses_orbit_nats is false, but settlement depends on the MachineBus JetStream start.",
+    "ProjectPullRequestMergeProjection now turns a confirmed merge after a squash timeout into success even with Rust disabled. This is in the chart's readback scope but changes stock behaviour from origin/main."
+  ]
+}

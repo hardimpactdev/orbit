@@ -1,0 +1,113 @@
+{
+  "case_id": "migration-database-create-signed",
+  "run_id": "79642eaa-5343-4d7d-9518-b0983058141c",
+  "status": "succeeded",
+  "duration_ms": 93806,
+  "fixture": "database-create.1YvRVBUI",
+  "binaries_sha256": {
+    "worker": "8c686b1819776197bfc5c422b406bb102fd82ea4ccfbb19a806e73f29db7675c",
+    "executor": "9996e39724cc56596c2b8537dbcab3a8707d9b10e377b127991d79ae377ea060",
+    "nats": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66"
+  },
+  "jobs": [
+    {
+      "name": "stock",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "candidate",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "exercise",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "parity",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare",
+          "status": "succeeded"
+        },
+        {
+          "name": "verify-parity",
+          "status": "succeeded"
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "remove",
+          "status": "succeeded"
+        },
+        {
+          "name": "zero-leftovers",
+          "status": "succeeded"
+        }
+      ]
+    }
+  ],
+  "observations": {
+    "comparison": {
+      "matched": true,
+      "php": {
+        "elapsed_ms": 5630,
+        "observed": {
+          "http": 202,
+          "idempotent": true,
+          "owner_and_acls": true,
+          "owner_login": true,
+          "result": {
+            "backend": "active"
+          },
+          "sibling_unchanged": true
+        },
+        "operation": 403
+      },
+      "rust": {
+        "elapsed_ms": 8132,
+        "observed": {
+          "http": 202,
+          "idempotent": true,
+          "owner_and_acls": true,
+          "owner_login": true,
+          "result": {
+            "backend": "active"
+          },
+          "sibling_unchanged": true
+        },
+        "operation": 407
+      },
+      "signed_rust_actions": [
+        "docker.container.read",
+        "postgres.role.read",
+        "postgres.database.read",
+        "postgres.role.create",
+        "postgres.role.credential.ensure",
+        "postgres.database.create",
+        "postgres.acl.restrict",
+        "postgres.acl.restrict",
+        "postgres.acl.restrict",
+        "postgres.login.read"
+      ]
+    },
+    "cleanup": {
+      "leftovers": 0
+    }
+  },
+  "php_vs_rust_parity": true,
+  "proof_staging_removed": true,
+  "postgres_image_id": "sha256:01c78036d447e5d6f8584585bcdabd3a81602e60af045456ee8c3c35bcd6aa55"
+}

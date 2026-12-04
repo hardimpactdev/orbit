@@ -1,0 +1,183 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd -- "$(dirname -- "$0")"
+base=$PWD
+
+if [[ ${1:-} == down ]]; then
+    # The private PID namespace kills all descendants when its init exits.
+    if [[ -f live ]]; then
+        pid=$(cat live)
+        if kill -0 "$pid" 2>/dev/null; then
+            # A stale PID may have been reused. Signal only our namespace launcher.
+            if grep -Fzxq -- "$base/scenario" "/proc/$pid/cmdline" 2>/dev/null; then
+                kill -KILL "$pid" 2>/dev/null || true
+                for attempt in {1..50}; do
+                    kill -0 "$pid" 2>/dev/null || break
+                    sleep .1
+                done
+            fi
+            ! kill -0 "$pid" 2>/dev/null
+        fi
+        rm -- live
+    fi
+    rm -rf -- source
+    test ! -e source
+    printf '%s\n' 'fixture removed'
+    exit
+fi
+
+if [[ ${1:-} != isolated ]]; then
+    unshare --user --map-root-user --net --pid --fork --kill-child --mount-proc \
+        "$base/scenario" isolated >"$base/scenario.stdout" 2>"$base/scenario.stderr" &
+    child=$!
+    printf '%s\n' "$child" >live
+    trap 'kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true' EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    wait "$child"
+    trap - EXIT
+    printf '%s\n' 'router unset observations verified'
+    exit
+fi
+
+stage=bootstrap
+trap 'rc=$?; if (( rc )); then printf "%s\n" "$stage" >"$base/failure-stage"; fi' EXIT
+export ORBIT_HOME="$base/source/home" TMPDIR="$base/source/tmp"
+export UNSET_GATEWAY="$base/source/apps/gateway" UNSET_EVIDENCE="$base/source/observations"
+mkdir -p "$ORBIT_HOME" "$TMPDIR" "$UNSET_EVIDENCE"
+cd "$UNSET_GATEWAY"
+touch "$ORBIT_HOME/gateway.sqlite"
+ssh-keygen -q -t ed25519 -N '' -f "$ORBIT_HOME/worker"
+export APP_ENV=local APP_DEBUG=false APP_URL=http://10.247.45.1:18443
+export APP_KEY="base64:$(openssl rand -base64 32)" DB_CONNECTION=sqlite DB_DATABASE="$ORBIT_HOME/gateway.sqlite"
+export BROADCAST_CONNECTION=null CACHE_STORE=file SESSION_DRIVER=array ORBIT_GATEWAY_QUEUE_DRIVER=database LOG_CHANNEL=stderr
+export ORBIT_AGENT_DELIVERY="$PWD/resources/agent/frozen-manifest.json"
+export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat "$ORBIT_HOME/worker.pub")"
+php artisan package:discover --quiet
+php artisan migrate --force --quiet
+owner=php
+if [[ -x "$base/writer" ]]; then
+    stage=writer
+    owner=rust
+    mkdir -m 700 "$ORBIT_HOME/writer"
+    export ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET="$ORBIT_HOME/writer/owner.sock"
+    "$base/writer" &
+    writer_pid=$!
+    for attempt in {1..30}; do
+        [[ ! -S "$ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET" ]] || break
+        kill -0 "$writer_pid"
+        sleep .1
+    done
+    [[ -S "$ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET" ]]
+fi
+export UNSET_OWNER="$owner"
+
+
+stage=network
+# The caller namespace shares the private user namespace and has no default route.
+unshare --net sleep infinity &
+peer=$!
+until [[ "$(readlink "/proc/$peer/ns/net")" != "$(readlink /proc/self/ns/net)" ]]; do sleep .05; done
+caller() { nsenter --target "$peer" --net -- "$@"; }
+ip link add proof-host type veth peer name proof-client
+ip link set proof-client netns "$peer"
+ip addr add 10.247.44.1/24 dev proof-host
+ip link set proof-host up
+caller ip addr add 10.247.44.2/24 dev proof-client
+caller ip link set proof-client up
+ip link set lo up
+caller ip link set lo up
+wg genkey >"$ORBIT_HOME/server.key"
+wg genkey >"$ORBIT_HOME/caller.key"
+server_pub=$(wg pubkey <"$ORBIT_HOME/server.key")
+caller_pub=$(wg pubkey <"$ORBIT_HOME/caller.key")
+ip link add orbit type wireguard
+caller ip link add orbit type wireguard
+ip addr add 10.247.45.1/24 dev orbit
+caller ip addr add 10.247.45.2/24 dev orbit
+wg set orbit private-key "$ORBIT_HOME/server.key" listen-port 51839 peer "$caller_pub" allowed-ips 10.247.45.2/32
+caller wg set orbit private-key "$ORBIT_HOME/caller.key" peer "$server_pub" allowed-ips 10.247.45.1/32 endpoint 10.247.44.1:51839
+ip link set orbit up
+caller ip link set orbit up
+test -z "$(ip route show default)"
+test -z "$(caller ip route show default)"
+
+stage=seed
+python3 - "$ORBIT_HOME/worker.pub" "$server_pub" "$caller_pub" <<'PY' | php "$base/observe.php" seed
+import json
+import sys
+from pathlib import Path
+key = Path(sys.argv[1]).read_text().strip()
+print(json.dumps({role: {"host_key": key, "fingerprint": "fixture-" + role, "wireguard": pub}
+                  for role, pub in zip(("gateway", "router", "neighbor"), (*sys.argv[2:], None))}))
+PY
+if [[ $owner == rust ]]; then
+    stage=reservation
+    python3 "$base/reservation.py"
+    printf '1\n' >"$UNSET_EVIDENCE/reservation-checked"
+fi
+# Preserve the archived seed and install an observer which only listens to events.
+mv bootstrap/cache/packages.php bootstrap/cache/stock-packages.php
+cat >bootstrap/cache/packages.php <<'PHP'
+<?php
+$packages = require __DIR__.'/stock-packages.php';
+$packages['proof/router-unset'] = ['providers' => [RouterUnsetProbe::class]];
+return $packages;
+PHP
+stage=http
+php -d "auto_prepend_file=$base/observe.php" -S 10.247.45.1:18443 -t public public/index.php &
+http() { caller curl --noproxy '*' --interface orbit -sS --max-time 5 "$@"; }
+for attempt in {1..20}; do
+    if http -f -o /dev/null "$APP_URL/up" 2>/dev/null; then break; fi
+    sleep .2
+done
+http -f -o /dev/null "$APP_URL/up"
+wg show orbit latest-handshakes | awk '$2 > 0 {ok=1} END {exit !ok}'
+capture() {
+    ip -j -4 addr show
+    ip -j -4 route show
+    caller ip -j -4 addr show
+    caller ip -j -4 route show
+    for field in public-key listen-port peers allowed-ips; do
+        wg show orbit "$field"
+    done
+    for field in public-key peers allowed-ips; do
+        caller wg show orbit "$field"
+    done
+}
+capture >"$UNSET_EVIDENCE/network-before"
+python3 "$base/snapshot.py" "$DB_DATABASE" >"$UNSET_EVIDENCE/before.json"
+for request in clear replay; do
+    http -o "$UNSET_EVIDENCE/$request.json" -w '%{http_code}' -X DELETE \
+        -H 'Accept: application/json' -H 'Content-Type: application/json' \
+        -H 'Idempotency-Key: router-unset-stock' --data '{"force":true}' \
+        "$APP_URL/api/v1/clusters/1/router" >"$UNSET_EVIDENCE/$request.status"
+done
+if [[ $owner == rust ]]; then
+    stage=idle-relay
+    kill "$writer_pid"
+    wait "$writer_pid" || true
+    unset ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET
+    test ! -e "$UNSET_EVIDENCE/notices.jsonl"
+    python3 - "$DB_DATABASE" <<'PYSQL'
+import sqlite3
+import sys
+with sqlite3.connect(sys.argv[1]) as db:
+    assert db.execute("SELECT COUNT(*) FROM rust_cluster_router_unset_notices").fetchone() == (1,)
+    assert db.execute("SELECT COUNT(*) FROM rust_firewall_notices").fetchone() == (2,)
+PYSQL
+    php "$base/observe.php" bus
+    export ORBIT_NATS_SEED="$(cat "$base/nats.seed")"
+    "$base/nats" -c "$base/nats.conf" >"$base/nats.log" 2>&1 &
+    export UNSET_NATS_LOG="$base/nats.log"
+    timeout 10 bash -c 'until grep -q "Server is ready" "$UNSET_NATS_LOG"; do sleep .1; done'
+    php -d "auto_prepend_file=$base/observe.php" artisan orbit:engine-consume >"$base/consumer.log" 2>&1 &
+    export UNSET_NOTICE_LOG="$UNSET_EVIDENCE/notices.jsonl"
+    timeout 12 bash -c 'until [[ -f $UNSET_NOTICE_LOG && $(wc -l < "$UNSET_NOTICE_LOG") -ge 3 ]]; do sleep .1; done'
+    printf '1\n' >"$UNSET_EVIDENCE/idle-relay-checked"
+fi
+capture >"$UNSET_EVIDENCE/network-after"
+python3 "$base/snapshot.py" "$DB_DATABASE" >"$UNSET_EVIDENCE/after.json"
+stage=assertions
+python3 "$base/check.py" "$UNSET_EVIDENCE" >"$base/effects.json"

@@ -29,6 +29,12 @@ struct ReadInput {
     unit: String,
     /// How long each `systemctl show` may take.
     budget_ms: u64,
+    #[serde(default)]
+    processes: bool,
+    #[serde(default)]
+    template: bool,
+    #[serde(default)]
+    diagnostics: bool,
 }
 
 /// The input without its `replay`, which only the named field `"replay": "first"` sets: the executor's journal reads it from
@@ -189,19 +195,73 @@ fn describe(unit: &str, shown: &Shown, invocation: &str) -> String {
 /// Reads one plain unit and changes nothing: the read `process.read_instance` pins. Answers `{"load_state",
 /// "active_state", "unit_file_state", "invocation_id"}`, the invocation empty while the unit runs none. With `at`, the unit
 /// inside that instance: `incus query` reads its state first, within the budget, and never starts it.
+/// With `template: true`, reads one concrete template instance.
+/// With `runtime: true`, one `show` returns the load, active, sub and boot states, both PIDs, cgroup and job
+/// even for an unloaded unit. Every property must be present.
+/// With `stability: true`, one host service observation returns `active_state` and `n_restarts`.
+/// With `diagnostics: true`, read the service's guest-side state, result, exit status, and restart count.
 ///
 /// # Errors
 ///
 /// `host.input_invalid` for a unit name, budget or `at` outside the admitted shape, `unit.read_failed` for a failed `show` or
 /// one that leaves a property out, or with `at` an instance that is not running or whose state does not read, and
-/// `unit.missing` for a unit systemd has not loaded.
+/// `unit.missing` for a unit systemd has not loaded on a read without `runtime`.
 pub fn unit_read(system: &impl System, input: &Value) -> Result<String, Failure> {
-    let (input, at) = crate::at::take(&without_replay(input)?)?;
+    if input.as_array().is_some_and(|fields| fields.len() > 2) {
+        return Err(invalid("unit read"));
+    }
+    let (mut input, at) = crate::at::take(&without_replay(input)?)?;
+    if input.get("active_services").is_some() {
+        return active_services(system, at.as_ref(), &input);
+    }
+    let runtime = match input.as_object_mut().and_then(|fields| fields.remove("runtime")) {
+        None => false,
+        Some(Value::Bool(true)) => true,
+        Some(_) => return Err(invalid("runtime: true")),
+    };
+    let effective = match input.as_object_mut().and_then(|fields| fields.remove("effective")) {
+        None => false,
+        Some(Value::Bool(true)) => true,
+        Some(_) => return Err(invalid("effective: true")),
+    };
+    let stability = match input.as_object_mut().and_then(|fields| fields.remove("stability")) {
+        None => false,
+        Some(Value::Bool(true)) if at.is_none() && !runtime => true,
+        Some(_) => return Err(invalid("stability: true, on the host without runtime")),
+    };
     let input: ReadInput = parse(&input)?;
-    if !crate::unit_once::plain(&input.unit)
-        || !(MIN_CALL_MS..=MAX_CALL_MS).contains(&input.budget_ms)
-    {
+    let valid_name = if input.template {
+        !runtime && !input.processes && crate::unit_once::template_instance(&input.unit)
+    } else {
+        crate::unit_once::plain(&input.unit)
+    };
+    if !valid_name || !(MIN_CALL_MS..=MAX_CALL_MS).contains(&input.budget_ms) {
         return Err(invalid("unit"));
+    }
+    if input.diagnostics && (at.is_none() || !input.unit.ends_with(".service") || input.processes || runtime) {
+        return Err(invalid("diagnostics requires one guest service"));
+    }
+    if runtime && input.processes {
+        return Err(invalid("runtime and processes cannot combine"));
+    }
+    if effective {
+        if runtime || input.processes || !input.unit.ends_with(".service") && !input.unit.ends_with(".socket") {
+            return Err(invalid("effective service or socket read"));
+        }
+        return effective_snapshot(system, at.as_ref(), &input);
+    }
+    if runtime {
+        return runtime_snapshot(system, at.as_ref(), &input);
+    }
+    if stability {
+        if !input.unit.ends_with(".service") {
+            return Err(invalid("stability requires a service unit"));
+        }
+        return stability_snapshot(system, &input);
+    }
+    if input.processes {
+        let at = at.as_ref().ok_or_else(|| invalid("processes requires a local guest"))?;
+        return crate::unit_once::guest_processes(system, &input.unit, input.budget_ms, at);
     }
     if let Some(at) = &at {
         let limit = Duration::from_millis(input.budget_ms);
@@ -215,6 +275,9 @@ pub fn unit_read(system: &impl System, input: &Value) -> Result<String, Failure>
         }
         at.running(&String::from_utf8_lossy(&exit.stdout))
             .map_err(failed)?;
+    }
+    if input.diagnostics {
+        return diagnostic_snapshot(system, at.as_ref(), &input);
     }
     let (shown, id) = invocation(
         system,
@@ -230,6 +293,199 @@ pub fn unit_read(system: &impl System, input: &Value) -> Result<String, Failure>
         ));
     }
     Ok(serde_json::json!({"load_state": shown.load, "active_state": shown.active, "unit_file_state": shown.file, "invocation_id": id}).to_string())
+}
+
+fn diagnostic_snapshot(system: &impl System, at: Option<&At>, input: &ReadInput) -> Result<String, Failure> {
+    let code = "unit.read_failed";
+    let shown = systemctl(system, at, &input.unit, input.budget_ms, &[
+        "show", "--property=ActiveState,SubState,Result,ExecMainStatus,NRestarts",
+    ], code)?;
+    let property = |name| runtime_property(&shown, &input.unit, name);
+    let integer = |name| {
+        property(name)?.parse::<i32>().ok().filter(|value| *value >= 0)
+            .ok_or_else(|| Failure::new(code, format!("{}: systemd gave an invalid {name}", input.unit)))
+    };
+    Ok(serde_json::json!({
+        "active_state": property("ActiveState")?,
+        "sub_state": property("SubState")?,
+        "result": property("Result")?,
+        "exec_main_status": integer("ExecMainStatus")?,
+        "n_restarts": integer("NRestarts")?,
+    }).to_string())
+}
+
+fn runtime_property<'a>(shown: &'a str, unit: &str, name: &str) -> Result<&'a str, Failure> {
+    let mut values = shown.lines().filter_map(|line| {
+        let (property, value) = line.split_once('=')?;
+        (property == name).then_some(value)
+    });
+    match (values.next(), values.next()) {
+        (Some(value), None) => Ok(value),
+        _ => Err(Failure::new("unit.read_failed", format!("{unit}: systemd must answer {name} once"))),
+    }
+}
+
+fn stability_snapshot(system: &impl System, input: &ReadInput) -> Result<String, Failure> {
+    let code = "unit.read_failed";
+    let shown = systemctl(system, None, &input.unit, input.budget_ms,
+        &["show", "--property=LoadState,ActiveState,NRestarts"], code)?;
+    let get = |name| runtime_property(&shown, &input.unit, name);
+    if get("LoadState")? != "loaded" {
+        return Err(Failure::new("unit.missing", format!("{}: systemd has not loaded this service", input.unit)));
+    }
+    let restarts = get("NRestarts")?.parse::<u64>()
+        .map_err(|_| Failure::new(code, format!("{}: systemd gave an invalid NRestarts", input.unit)))?;
+    Ok(serde_json::json!({"active_state": get("ActiveState")?, "n_restarts": restarts}).to_string())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActiveServicesInput {
+    active_services: String,
+    budget_ms: u64,
+}
+
+fn active_services(system: &impl System, at: Option<&At>, input: &Value) -> Result<String, Failure> {
+    let input: ActiveServicesInput = parse(input)?;
+    let prefix = input.active_services.strip_suffix("*.service").ok_or_else(|| invalid("active_services pattern"))?;
+    if prefix.is_empty() || prefix.len() > 128 || !prefix.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+        || !(1000..=10000).contains(&input.budget_ms) {
+        return Err(invalid("active_services pattern and budget_ms"));
+    }
+    let at = at.ok_or_else(|| invalid("active_services requires a local guest"))?;
+    let limit = Duration::from_millis(input.budget_ms);
+    let argv = strings(&[
+        SYSTEMCTL, "--system", "list-units", "--type=service", "--state=active",
+        "--plain", "--full", "--no-legend", "--no-pager", "--", &input.active_services,
+    ]);
+    let failed = || {
+        Failure::new(
+            "unit.read_failed",
+            "cannot read a complete active service listing",
+        )
+    };
+    let exit = system
+        .exec_bounded(
+            u32::try_from(input.budget_ms.div_ceil(1000)).map_err(|_| failed())?,
+            &at.exec_local(limit, &argv),
+            16 * 1024,
+        )
+        .map_err(|_| failed())?;
+    if exit.code != Some(0) {
+        return Err(failed());
+    }
+    let units = parse_active_services(&exit.stdout, prefix).ok_or_else(failed)?;
+    Ok(serde_json::json!({"units": units}).to_string())
+}
+
+fn parse_active_services<'a>(stdout: &'a [u8], prefix: &str) -> Option<Vec<&'a str>> {
+    let text = std::str::from_utf8(stdout).ok()?;
+    if !text.is_empty() && !text.ends_with('\n') {
+        return None;
+    }
+    let mut units = Vec::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let mut columns = line.split_ascii_whitespace();
+        let name = columns.next()?;
+        if units.len() == 64 || !name.starts_with(prefix)
+            || !crate::unit_once::concrete_service(name)
+            || columns.next()? != "loaded" || columns.next()? != "active" || columns.next().is_none() {
+            return None;
+        }
+        units.push(name);
+    }
+    units.sort_unstable();
+    units.dedup();
+    Some(units)
+}
+
+#[cfg(test)]
+#[test]
+fn active_services_requires_a_complete_loaded_active_service_listing() {
+    let valid = b"app-worker.service loaded active running Worker\napp-web.service loaded active exited Web\n";
+    assert_eq!(parse_active_services(valid, "app-").unwrap(), ["app-web.service", "app-worker.service"]);
+    assert!(parse_active_services(valid, "other-").is_none());
+    assert!(parse_active_services(&valid[..valid.len() - 1], "app-").is_none());
+    assert!(parse_active_services(b"app-web.service loaded failed failed Web\n", "app-").is_none());
+}
+
+fn effective_snapshot(system: &impl System, at: Option<&At>, input: &ReadInput) -> Result<String, Failure> {
+    let code = "unit.read_failed";
+    let limit = Duration::from_millis(input.budget_ms);
+    let failed = || Failure::new(code, "cannot read the named unit's effective properties");
+    let args = strings(&[
+        SYSTEMCTL, "show",
+        "--property=LoadState,ActiveState,SubState,UnitFileState,InvocationID,Job,Result,FragmentPath,DropInPaths,Listen",
+        "--", &input.unit,
+    ]);
+    let command_args = if let Some(at) = at {
+        at.running(&At::query_local(system, limit, &at.state()).map_err(|_| failed())?)
+            .map_err(|_| failed())?;
+        at.exec_local(limit, &args)
+    } else {
+        args
+    };
+    let seconds = u32::try_from(input.budget_ms.div_ceil(1000)).map_err(|_| failed())?;
+    let output = system
+        .exec_bounded(seconds, &command_args, 8192)
+        .map_err(|_| failed())?;
+    if output.code != Some(0) {
+        return Err(failed());
+    }
+    let output = std::str::from_utf8(&output.stdout).map_err(|_| failed())?;
+    let properties = [
+        ("LoadState", "load_state"), ("ActiveState", "active_state"), ("SubState", "sub_state"),
+        ("UnitFileState", "unit_file_state"), ("InvocationID", "invocation_id"),
+        ("Job", "job"), ("Result", "result"), ("FragmentPath", "fragment_path"),
+        ("DropInPaths", "drop_in_paths"), ("Listen", "listen"),
+    ];
+    let mut answer = serde_json::Map::new();
+    for (property, key) in properties {
+        let mut values = output.lines().filter_map(|line| {
+            let (field, value) = line.split_once('=')?;
+            (field == property).then_some(value)
+        });
+        let value = match (values.next(), values.next()) {
+            (Some(value), None) => value,
+            (None, None) if matches!(property, "Listen" | "Result") => "",
+            _ => return Err(failed()),
+        };
+        answer.insert(key.to_owned(), value.into());
+    }
+    Ok(Value::Object(answer).to_string())
+}
+
+/// One fresh read of a unit's runtime properties, including those of a unit systemd no longer loads.
+/// The caller binds independent observations to separate steps.
+fn runtime_snapshot(system: &impl System, at: Option<&At>, input: &ReadInput) -> Result<String, Failure> {
+    let code = "unit.read_failed";
+    let shown = systemctl(
+        system,
+        at,
+        &input.unit,
+        input.budget_ms,
+        &[
+            "show",
+            "--property=LoadState,ActiveState,SubState,UnitFileState,MainPID,ControlPID,ControlGroup,Job",
+        ],
+        code,
+    )?;
+    let get = |name| runtime_property(&shown, &input.unit, name);
+    let pid = |name| {
+        get(name)?.parse::<u32>().map_err(|_| {
+            Failure::new(code, format!("{}: systemd gave an invalid {name}", input.unit))
+        })
+    };
+    Ok(serde_json::json!({
+        "load_state": get("LoadState")?,
+        "active_state": get("ActiveState")?,
+        "sub_state": get("SubState")?,
+        "unit_file_state": get("UnitFileState")?,
+        "main_pid": pid("MainPID")?,
+        "control_pid": pid("ControlPID")?,
+        "control_group": get("ControlGroup")?,
+        "job": get("Job")?,
+    }).to_string())
 }
 
 /// Whether the parity fields are in their admitted shape.

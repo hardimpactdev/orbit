@@ -1,0 +1,34 @@
+sequenceDiagram
+  %% Design reference e41b21770bcdcebab1299b8476b61246484a48c5. See the paired brief for exact source blobs.
+  %% Phase 1 stock review at 3c2770a9d8422540e6dfd48c8af2491ee4e4cd96.
+  %% status: draft
+  %% command: task:pr-ready
+  %% kind: tasks.pr_ready
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=executes tone=purple
+  %% lane GH icon=server pill=target tone=amber
+  participant CLI as Caller<br/>HTTP / MCP
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>Durable worker
+  participant GH as GitHub<br/>App installation
+  CLI->>GW: Ready the Task PR
+  %%> Command:
+  %%> - POST /api/v1/tasks/{task}/pr-ready with exact head, mode=automatic and key.
+  GW->>GH: Read the candidate gate
+  %%> Requirements:
+  %%> - Under TaskExecutionLock, reject competing group work. Require an open external group and matching watched PR at the exact head with its configured merge check passed.
+  Note over GW: Bind the provider step
+  %%> How:
+  %%> - Pin repo, number, SHA and mode with the task_group fence. Select eligibility before write token mint or native enqueue.
+  GW-->>CLI: 202 · Operation
+  EN->>GH: Read then ready the PR
+  %%> How:
+  %%> - Use one scoped lease, repeat the open/draft/head check, then issue a typed mark-ready mutation only while it is a draft.
+  EN->>GH: Read back and revoke
+  %%> Retry:
+  %%> - Read draft, SHA, number and reviewers. Revoke the lease after settlement. An uncertain mutation must be read back before retry.
+  Note over GW: Project the ready result
+  %%> Result:
+  %%> - Project the terminal receipt. Manual mode stays with its stock review request.

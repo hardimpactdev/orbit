@@ -17,6 +17,7 @@ use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Processes\DockerProcessRenderer;
 use App\Infrastructure\Processes\SystemdProcessRenderer;
 use App\Models\Node;
@@ -33,12 +34,13 @@ final readonly class ProcessOperationAdmission
     public function __construct(private StartOperationAction $operations, private ProcessTargetResolver $targets, private SystemdProcessRenderer $systemd, private DockerProcessRenderer $docker) {}
 
     /** `$namedInstanceId` is the Instance the caller named for a destroy; a container Process is removed only with its own. */
-    public function execute(Process $process, string $verb, bool $created = false, bool $preserveRecord = false, ?Node $caller = null, ?string $requestId = null, ?int $namedInstanceId = null): Operation
+    public function execute(Process $process, string $verb, bool $created = false, bool $preserveRecord = false, ?Node $caller = null, ?string $requestId = null, ?int $namedInstanceId = null, bool $commandUpdate = false): Operation
     {
-        return DB::transaction(function () use ($process, $verb, $created, $preserveRecord, $caller, $requestId, $namedInstanceId): Operation {
+        return DB::transaction(function () use ($process, $verb, $created, $preserveRecord, $caller, $requestId, $namedInstanceId, $commandUpdate): Operation {
             self::assertNotUpgrading($process);
             // A Process an engine run holds stays fenced until its terminal receipt (docs/cli/process/engine/start.mmd).
-            EngineTargetFence::free(OperationStore::lockKey('process', $process->id));
+            $lock = OperationStore::lockKey('process', $process->id);
+            EngineTargetFence::free($lock);
             if (in_array($verb, ['start', 'stop', 'restart'], true) && $process->status === LifecycleStatus::Removing
                 && $this->targets->forInspection($process)->container !== null) {
                 // Its definition is gone; the default's next deployment removes it (docs/reference/development-containers.md#processes).
@@ -53,7 +55,14 @@ final readonly class ProcessOperationAdmission
                 $input['activation_pending'] = $process->systemd_activation_pending || $process->systemd_activation_hash !== $input['content_hash'];
             }
             $nodeId = ValidatedData::integer($input['node_id']);
-            $operation = $this->operations->execute('process.'.$verb, 'process', $process->id, $nodeId, $input, 'operator', $requestId);
+            $kind = 'process.'.$verb;
+            $steps = app(RustProcessLifecycle::class)->steps($kind, $process, $input, $commandUpdate);
+            $operation = $this->operations->execute($kind, 'process', $process->id, $nodeId, $input, 'operator', $requestId,
+                lockKey: $steps === [] ? null : $lock, start: $steps === []);
+            if ($steps !== [] && $operation->wasRecentlyCreated) {
+                EngineTargetFence::alone($operation);
+                app(RustReceiptPlan::class)->bind($operation, $steps);
+            }
             $process->update(['status' => $verb === 'destroy' ? LifecycleStatus::Removing : LifecycleStatus::Provisioning, 'failed_step' => null, 'error_code' => null]);
 
             return $operation;

@@ -1,0 +1,233 @@
+[
+  {
+    "branch": "spike/route-create-chart",
+    "head": "0e26ca9a821ff4ca5bd2fdf39aaf9f3cf72ef3f2",
+    "worktree": "/srv/workspace",
+    "rel": "spikes/laravel-rust-queue/swamp/fixture/php-route.php",
+    "arc": "dirty/spike_route-create-chart/spikes/laravel-rust-queue/swamp/fixture/php-route.php"
+  },
+  {
+    "branch": "t3/4d971468",
+    "head": "a5ae83794f2928981af6e93f751721aced51578d",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-4d971468-e4cf1f4052763791",
+    "rel": "spikes/laravel-rust-queue/fleet-gateway-charts-4225/cli-converge-skip.md",
+    "arc": "dirty/t3_4d971468/spikes/laravel-rust-queue/fleet-gateway-charts-4225/cli-converge-skip.md"
+  },
+  {
+    "branch": "t3/4d971468",
+    "head": "a5ae83794f2928981af6e93f751721aced51578d",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-4d971468-e4cf1f4052763791",
+    "rel": "spikes/laravel-rust-queue/fleet-gateway-charts-4225/cli-converge-skip.mmd",
+    "arc": "dirty/t3_4d971468/spikes/laravel-rust-queue/fleet-gateway-charts-4225/cli-converge-skip.mmd"
+  },
+  {
+    "branch": "t3/5387844a",
+    "head": "8466474b00a6bbce248790b8f7a0e2f2a4ca1786",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-5387844a-40b2a2ecd5ded615",
+    "rel": "apps/gateway/app/Domain/Engine/Engine.php",
+    "arc": "dirty/t3_5387844a/apps/gateway/app/Domain/Engine/Engine.php"
+  },
+  {
+    "branch": "t3/5387844a",
+    "head": "8466474b00a6bbce248790b8f7a0e2f2a4ca1786",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-5387844a-40b2a2ecd5ded615",
+    "rel": "apps/gateway/app/Domain/Engine/RustLocalOperation.php",
+    "arc": "dirty/t3_5387844a/apps/gateway/app/Domain/Engine/RustLocalOperation.php"
+  },
+  {
+    "branch": "t3/5387844a",
+    "head": "8466474b00a6bbce248790b8f7a0e2f2a4ca1786",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-5387844a-40b2a2ecd5ded615",
+    "rel": "apps/gateway/app/Domain/Operations/OperationRunBudgets.php",
+    "arc": "dirty/t3_5387844a/apps/gateway/app/Domain/Operations/OperationRunBudgets.php"
+  },
+  {
+    "branch": "t3/5387844a",
+    "head": "8466474b00a6bbce248790b8f7a0e2f2a4ca1786",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-5387844a-40b2a2ecd5ded615",
+    "rel": "apps/gateway/app/Domain/Projects/ProjectMaintenanceIntent.php",
+    "arc": "dirty/t3_5387844a/apps/gateway/app/Domain/Projects/ProjectMaintenanceIntent.php"
+  },
+  {
+    "branch": "t3/5387844a",
+    "head": "8466474b00a6bbce248790b8f7a0e2f2a4ca1786",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-5387844a-40b2a2ecd5ded615",
+    "rel": "apps/gateway/app/Http/Controllers/Api/ProjectMaintenanceController.php",
+    "arc": "dirty/t3_5387844a/apps/gateway/app/Http/Controllers/Api/ProjectMaintenanceController.php"
+  },
+  {
+    "branch": "t3/5387844a",
+    "head": "8466474b00a6bbce248790b8f7a0e2f2a4ca1786",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-5387844a-40b2a2ecd5ded615",
+    "rel": "apps/gateway/config/orbit.php",
+    "arc": "dirty/t3_5387844a/apps/gateway/config/orbit.php"
+  },
+  {
+    "branch": "t3/58a07c63",
+    "head": "2ac867c463274abae68fc39cc60ec32bec6c9143",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-58a07c63-48a83a331de3e376",
+    "rel": "apps/gateway/app/Domain/Engine/Engine.php",
+    "arc": "dirty/t3_58a07c63/apps/gateway/app/Domain/Engine/Engine.php"
+  },
+  {
+    "branch": "t3/58a07c63",
+    "head": "2ac867c463274abae68fc39cc60ec32bec6c9143",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-58a07c63-48a83a331de3e376",
+    "rel": "apps/gateway/app/Domain/Routes/NativeRouteAdmission.php",
+    "arc": "dirty/t3_58a07c63/apps/gateway/app/Domain/Routes/NativeRouteAdmission.php"
+  },
+  {
+    "branch": "t3/58a07c63",
+    "head": "2ac867c463274abae68fc39cc60ec32bec6c9143",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-58a07c63-48a83a331de3e376",
+    "rel": "apps/gateway/app/Http/Middleware/RouteRustFamily.php",
+    "arc": "dirty/t3_58a07c63/apps/gateway/app/Http/Middleware/RouteRustFamily.php"
+  },
+  {
+    "branch": "t3/58a07c63",
+    "head": "2ac867c463274abae68fc39cc60ec32bec6c9143",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-58a07c63-48a83a331de3e376",
+    "rel": "apps/gateway/app/Infrastructure/Routes/RustRouteCreatePlan.php",
+    "arc": "dirty/t3_58a07c63/apps/gateway/app/Infrastructure/Routes/RustRouteCreatePlan.php"
+  },
+  {
+    "branch": "t3/58a07c63",
+    "head": "2ac867c463274abae68fc39cc60ec32bec6c9143",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-58a07c63-48a83a331de3e376",
+    "rel": "apps/gateway/config/orbit.php",
+    "arc": "dirty/t3_58a07c63/apps/gateway/config/orbit.php"
+  },
+  {
+    "branch": "t3/58a07c63",
+    "head": "2ac867c463274abae68fc39cc60ec32bec6c9143",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-58a07c63-48a83a331de3e376",
+    "rel": "spikes/laravel-rust-queue/src/engine.rs",
+    "arc": "dirty/t3_58a07c63/spikes/laravel-rust-queue/src/engine.rs"
+  },
+  {
+    "branch": "t3/58a07c63",
+    "head": "2ac867c463274abae68fc39cc60ec32bec6c9143",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-58a07c63-48a83a331de3e376",
+    "rel": "spikes/laravel-rust-queue/src/route_create.rs",
+    "arc": "dirty/t3_58a07c63/spikes/laravel-rust-queue/src/route_create.rs"
+  },
+  {
+    "branch": "t3/58a07c63",
+    "head": "2ac867c463274abae68fc39cc60ec32bec6c9143",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-58a07c63-48a83a331de3e376",
+    "rel": "spikes/laravel-rust-queue/src/route_engine.rs",
+    "arc": "dirty/t3_58a07c63/spikes/laravel-rust-queue/src/route_engine.rs"
+  },
+  {
+    "branch": "t3/58a07c63",
+    "head": "2ac867c463274abae68fc39cc60ec32bec6c9143",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-58a07c63-48a83a331de3e376",
+    "rel": "spikes/laravel-rust-queue/src/route_ingress.rs",
+    "arc": "dirty/t3_58a07c63/spikes/laravel-rust-queue/src/route_ingress.rs"
+  },
+  {
+    "branch": "t3/b76a55bd",
+    "head": "6c46467e09359bbe8580d6ce7adcdcb7c3fd0e7b",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-b76a55bd-3a7a25b470c44f2c",
+    "rel": "apps/gateway/app/Actions/GitHub/DestroyGitHubAppAction.php",
+    "arc": "dirty/t3_b76a55bd/apps/gateway/app/Actions/GitHub/DestroyGitHubAppAction.php"
+  },
+  {
+    "branch": "t3/b76a55bd",
+    "head": "6c46467e09359bbe8580d6ce7adcdcb7c3fd0e7b",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-b76a55bd-3a7a25b470c44f2c",
+    "rel": "apps/gateway/app/Domain/GitHub/GitHubAppStore.php",
+    "arc": "dirty/t3_b76a55bd/apps/gateway/app/Domain/GitHub/GitHubAppStore.php"
+  },
+  {
+    "branch": "t3/b76a55bd",
+    "head": "6c46467e09359bbe8580d6ce7adcdcb7c3fd0e7b",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-b76a55bd-3a7a25b470c44f2c",
+    "rel": "apps/gateway/app/Domain/Settings/SettingRepository.php",
+    "arc": "dirty/t3_b76a55bd/apps/gateway/app/Domain/Settings/SettingRepository.php"
+  },
+  {
+    "branch": "t3/b76a55bd",
+    "head": "6c46467e09359bbe8580d6ce7adcdcb7c3fd0e7b",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-b76a55bd-3a7a25b470c44f2c",
+    "rel": "apps/gateway/app/Http/Controllers/Api/GitHubAppController.php",
+    "arc": "dirty/t3_b76a55bd/apps/gateway/app/Http/Controllers/Api/GitHubAppController.php"
+  },
+  {
+    "branch": "t3/b76a55bd",
+    "head": "6c46467e09359bbe8580d6ce7adcdcb7c3fd0e7b",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-b76a55bd-3a7a25b470c44f2c",
+    "rel": "apps/gateway/config/orbit.php",
+    "arc": "dirty/t3_b76a55bd/apps/gateway/config/orbit.php"
+  },
+  {
+    "branch": "t3/b76a55bd",
+    "head": "6c46467e09359bbe8580d6ce7adcdcb7c3fd0e7b",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-b76a55bd-3a7a25b470c44f2c",
+    "rel": "apps/gateway/app/Infrastructure/GitHub/RustGitHubAppDestroy.php",
+    "arc": "dirty/t3_b76a55bd/apps/gateway/app/Infrastructure/GitHub/RustGitHubAppDestroy.php"
+  },
+  {
+    "branch": "t3/b76a55bd",
+    "head": "6c46467e09359bbe8580d6ce7adcdcb7c3fd0e7b",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-b76a55bd-3a7a25b470c44f2c",
+    "rel": "apps/gateway/tests/Feature/Http/GitHubAppDestroyTest.php",
+    "arc": "dirty/t3_b76a55bd/apps/gateway/tests/Feature/Http/GitHubAppDestroyTest.php"
+  },
+  {
+    "branch": "t3/b76a55bd",
+    "head": "6c46467e09359bbe8580d6ce7adcdcb7c3fd0e7b",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-b76a55bd-3a7a25b470c44f2c",
+    "rel": "spikes/laravel-rust-queue/public-route-design/github/app-destroy-r3-native/README.md",
+    "arc": "dirty/t3_b76a55bd/spikes/laravel-rust-queue/public-route-design/github/app-destroy-r3-native/README.md"
+  },
+  {
+    "branch": "t3/b76a55bd",
+    "head": "6c46467e09359bbe8580d6ce7adcdcb7c3fd0e7b",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-b76a55bd-3a7a25b470c44f2c",
+    "rel": "spikes/laravel-rust-queue/public-route-design/github/app-destroy-r3-native/compare.py",
+    "arc": "dirty/t3_b76a55bd/spikes/laravel-rust-queue/public-route-design/github/app-destroy-r3-native/compare.py"
+  },
+  {
+    "branch": "t3/b76a55bd",
+    "head": "6c46467e09359bbe8580d6ce7adcdcb7c3fd0e7b",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-b76a55bd-3a7a25b470c44f2c",
+    "rel": "spikes/laravel-rust-queue/public-route-design/github/app-destroy-r3-native/observe.php",
+    "arc": "dirty/t3_b76a55bd/spikes/laravel-rust-queue/public-route-design/github/app-destroy-r3-native/observe.php"
+  },
+  {
+    "branch": "t3/b76a55bd",
+    "head": "6c46467e09359bbe8580d6ce7adcdcb7c3fd0e7b",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-b76a55bd-3a7a25b470c44f2c",
+    "rel": "spikes/laravel-rust-queue/public-route-design/github/app-destroy-r3-native/pair",
+    "arc": "dirty/t3_b76a55bd/spikes/laravel-rust-queue/public-route-design/github/app-destroy-r3-native/pair"
+  },
+  {
+    "branch": "t3/b76a55bd",
+    "head": "6c46467e09359bbe8580d6ce7adcdcb7c3fd0e7b",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-b76a55bd-3a7a25b470c44f2c",
+    "rel": "spikes/laravel-rust-queue/public-route-design/github/app-destroy-r3-native/snapshot.py",
+    "arc": "dirty/t3_b76a55bd/spikes/laravel-rust-queue/public-route-design/github/app-destroy-r3-native/snapshot.py"
+  },
+  {
+    "branch": "t3/b76a55bd",
+    "head": "6c46467e09359bbe8580d6ce7adcdcb7c3fd0e7b",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-b76a55bd-3a7a25b470c44f2c",
+    "rel": "spikes/laravel-rust-queue/public-route-design/github/app-destroy-r3-native/stage",
+    "arc": "dirty/t3_b76a55bd/spikes/laravel-rust-queue/public-route-design/github/app-destroy-r3-native/stage"
+  },
+  {
+    "branch": "t3/b76a55bd",
+    "head": "6c46467e09359bbe8580d6ce7adcdcb7c3fd0e7b",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-b76a55bd-3a7a25b470c44f2c",
+    "rel": "spikes/laravel-rust-queue/public-route-design/github/app-destroy-r3-native/workflow.yaml",
+    "arc": "dirty/t3_b76a55bd/spikes/laravel-rust-queue/public-route-design/github/app-destroy-r3-native/workflow.yaml"
+  },
+  {
+    "branch": "t3/b76a55bd",
+    "head": "6c46467e09359bbe8580d6ce7adcdcb7c3fd0e7b",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-b76a55bd-3a7a25b470c44f2c",
+    "rel": "spikes/laravel-rust-queue/src/github_app_destroy.rs",
+    "arc": "dirty/t3_b76a55bd/spikes/laravel-rust-queue/src/github_app_destroy.rs"
+  }
+]

@@ -87,6 +87,17 @@ it('signs an Incus instance read for the Node, its project and name from the Gat
         ->and($payload)->toMatchArray(['action' => 'incus.instance.read', 'node' => '7', 'target' => '7', 'operation' => 'read:7']);
 });
 
+it('signs a live WireGuard link read for the serving Node', function (): void {
+    [$secret, $public] = executor_test_keypair();
+    $input = ['interface' => 'wg0'];
+    $order = (new ExecutorOrderSigner($secret))->signRead(7, 'wireguard.link.read', '7', $input);
+    [$payload, $bytes, $signature] = executor_split($order->wire);
+
+    expect(sodium_crypto_sign_verify_detached($signature, $bytes, $public))->toBeTrue()
+        ->and($payload)->toMatchArray(['action' => 'wireguard.link.read', 'node' => '7', 'target' => '7', 'operation' => 'read:7'])
+        ->and($payload['input'])->toBe($input);
+});
+
 it('signs an Incus volume list for the Node, its project, pool and name prefix from the Gateway (ADR 0271 N3)', function (): void {
     [$secret, $public] = executor_test_keypair();
     $order = (new ExecutorOrderSigner($secret))->signRead(7, 'incus.volume.list', '7', ['project' => 'orbit-instances', 'pool' => 'orbit-instances', 'name_prefix' => 'spare-inner-12-', 'timeout_ms' => 3000]);
@@ -94,6 +105,39 @@ it('signs an Incus volume list for the Node, its project, pool and name prefix f
 
     expect(sodium_crypto_sign_verify_detached($signature, $bytes, $public))->toBeTrue()
         ->and($payload)->toMatchArray(['action' => 'incus.volume.list', 'node' => '7', 'target' => '7', 'operation' => 'read:7']);
+});
+
+it('signs the guest session terms and exact Incus target for the serving Node', function (): void {
+    [$secret, $public] = executor_test_keypair();
+    $signer = new ExecutorOrderSigner($secret);
+    $input = [
+        'at' => ['instance' => ['project' => 'copies', 'name' => 'copy-1']],
+        'binary' => '/opt/conn-server',
+        'home' => '/home/agent',
+        'uid' => 1000,
+        'gid' => 1000,
+        'environment_id' => 'env-1',
+        'session' => ['label' => 'Gateway', 'subject' => 'renew-42', 'scopes' => ['access:read'], 'ttl' => '30d',
+            'seal_to' => $signer->sealRecipient()],
+    ];
+    $order = $signer->signStep(executor_operation(), 7, 'issue', 'conn.guest_session.issue', '7', $input);
+    [$payload, $bytes, $signature] = executor_split($order->wire);
+
+    expect(sodium_crypto_sign_verify_detached($signature, $bytes, $public))->toBeTrue()
+        ->and($payload)->toMatchArray(['action' => 'conn.guest_session.issue', 'node' => '7', 'target' => '7', 'operation' => '42:issue'])
+        ->and($payload['input'])->toBe($input);
+});
+
+it('signs the prior APT coordinate, hold and desired change for one Node', function (): void {
+    [$secret, $public] = executor_test_keypair();
+    $input = ['package' => 'tree', 'expected' => ['coordinate' => '2.1.1-2', 'held' => false],
+        'desired' => ['state' => 'absent']];
+    $order = (new ExecutorOrderSigner($secret))->signStep(executor_operation(), 7, 'remove', 'apt.apply', '7', $input);
+    [$payload, $bytes, $signature] = executor_split($order->wire);
+
+    expect(sodium_crypto_sign_verify_detached($signature, $bytes, $public))->toBeTrue()
+        ->and($payload)->toMatchArray(['action' => 'apt.apply', 'node' => '7', 'target' => '7', 'operation' => '42:remove'])
+        ->and($payload['input'])->toBe($input);
 });
 
 it('gives every order a new nonce', function (): void {
@@ -241,3 +285,35 @@ it('signs sleep and discard on Instance targets', function (string $action): voi
     expect($payload)->toMatchArray(['action' => $action, 'target' => '23'])
         ->and(sodium_crypto_sign_verify_detached($signature, $bytes, $public))->toBeTrue();
 })->with(['sleep', 'wake', 'discard']);
+
+it('signs the held reboot assessment reads for the selected Node', function (string $action, array $input): void {
+    [$secret, $public] = executor_test_keypair();
+    $order = (new ExecutorOrderSigner($secret))->signRead(7, $action, '7', $input);
+    [$payload, $bytes, $signature] = executor_split($order->wire);
+
+    expect(sodium_crypto_sign_verify_detached($signature, $bytes, $public))->toBeTrue()
+        ->and($payload)->toMatchArray(['action' => $action, 'node' => '7', 'target' => '7', 'input' => $input]);
+})->with([
+    'marker time' => ['file.stat', ['path' => '/var/run/reboot-required']],
+    'failed units' => ['systemd.unit.failed_list', ['timeout_seconds' => 4]],
+]);
+
+it('signs the Ingress probe status mode and IPv4 interface rule with their routing terms intact', function (): void {
+    [$secret, $public] = executor_test_keypair();
+    $signer = new ExecutorOrderSigner($secret);
+    $probe = ['url' => 'https://ingress.example/', 'budget_ms' => 2000, 'method' => 'HEAD',
+        'status' => 'non5xx', 'resolve' => 'ingress.example:443:192.0.2.10', 'ca' => '/etc/ssl/certs/orbit.pem'];
+    $rule = ['action' => 'allow', 'interface_in' => 'orbit', 'source' => 'any', 'destination' => '10.253.0.12',
+        'port' => 'any', 'protocol' => 'any', 'comment' => 'orbit:wireguard-members', 'ensure' => 'present'];
+
+    foreach ([
+        [$signer->signRead(12, 'http.probe', '12', $probe), 'http.probe', 'read:12', $probe],
+        [$signer->signStep(executor_operation(), 12, 'target-member-trust', 'ufw.ensure_rule', '12', $rule),
+            'ufw.ensure_rule', '42:target-member-trust', $rule],
+    ] as [$order, $action, $operation, $input]) {
+        [$payload, $bytes, $signature] = executor_split($order->wire);
+        expect(sodium_crypto_sign_verify_detached($signature, $bytes, $public))->toBeTrue()
+            ->and($payload)->toMatchArray(['action' => $action, 'node' => '12', 'target' => '12', 'operation' => $operation])
+            ->and($payload['input'])->toBe($input);
+    }
+});

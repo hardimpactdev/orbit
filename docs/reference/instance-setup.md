@@ -73,6 +73,10 @@ orbit instance:setup <instance> [--idempotency-key=KEY] [--json]
 
 Setup also runs during host-checkout `instance:create` retries and `instance:register --setup` (never during `instance:clone`). Commands run in order via `bash -eu` from the repository root as the Node's managed user (exporting `VP_HOME` when a Vite+ store is configured), stopping at the first failure. Stdout is discarded; on failure, Orbit keeps up to 4 KiB of redacted stderr in `error.detail`.
 
+The development spike can run a qualified host checkout's captured Process installation through signed executor steps. The Instance registration still owns setup and final projection. [Process lifecycle receipt plans](/reference/gateway-engine#process-lifecycle-receipt-plans)
+
+Adopting a host checkout can still require environment protection with setup skipped. For a regular shared `.env` owned by the Node account, registration sets group `orbit-env` and mode `0640` while preserving the original file and its hard links.
+
 Setup steps receive these environment variables:
 
 | Variable | Value |
@@ -83,6 +87,10 @@ Setup steps receive these environment variables:
 | `ORBIT_SEED_COMMIT` | Last [deployed commit](/reference/deployments#development-defaults) of `default` (empty if undeployed). |
 
 For routed Laravel checkouts, `.env` (with `APP_URL`, `APP_KEY`, and `APP_NAME`) is already written before setup runs. If a setup step fails during `instance:create`, Orbit retains the unfinished Instance and source so you can fix the step and retry `instance:create` or discard it with [`instance:destroy`](/reference/instance-removal). Container Instances configure `Orbit Agent <agent@orbit.local>` as the default Git identity when unset, and check required Processes at clone registration (`instance.container_process_inactive`).
+
+Running an empty Project setup list records a successful Operation and clears the pending setup state. No setup command runs on the Node.
+
+A seeded development copy starts from the default's completed deployment. It can start on another eligible Node that holds the default's current seed. It verifies the workspace and registers the clone's own Conn environment before its create succeeds. The completion Operation handles the copy's final setup and activation.
 
 ## Deadlines
 

@@ -27,12 +27,14 @@ mod club;
 mod env;
 mod fetch;
 mod fleet;
+mod guest_process;
 mod names;
 mod prepare;
 mod shift;
 mod start;
 mod stop;
 mod t3;
+mod t3_thread;
 mod work;
 #[cfg(test)]
 mod tests;
@@ -41,11 +43,15 @@ pub use checkout::checkout;
 pub use club::club_key;
 pub use fetch::fetch_branch;
 pub use fleet::fleet_ready;
+pub use guest_process::{
+    read as guest_process_read, start as guest_process_start, stop as guest_process_stop,
+};
 pub use names::names;
 pub use prepare::prepare;
 pub use start::start;
 pub use stop::stop;
 pub use t3::t3;
+pub use t3_thread::{read as t3_thread_read, send as t3_thread_send, stop as t3_thread_stop};
 pub use work::work_read;
 
 use std::collections::BTreeMap;

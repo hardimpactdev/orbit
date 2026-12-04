@@ -1,0 +1,95 @@
+sequenceDiagram
+  %% Target design: Documents Enable R3. PHP admits the command and Rust writes the qualified Gateway setting.
+  %% status: draft
+  %% command: extension:enable
+  %% kind: extension.enable
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane PHP icon=gateway pill=intent tone=blue
+  %% lane R icon=server pill=executes tone=green
+  %% lane RT icon=server pill=observer tone=amber
+  participant CLI as CLI / API<br/>orbit · clients
+  participant PHP as PHP Gateway<br/>extension settings
+  participant R as Rust Gateway<br/>private writer
+  participant RT as Reverb<br/>configured notices
+  CLI->>PHP: Enable Documents<br/>POST /extensions/SLUG/enable
+  %%> Command:
+  %%> - orbit extension:enable documents --json targets POST /api/v1/extensions/documents/enable.
+  Note over PHP: Start POST Activity<br/>request ID · running record
+  %%> How:
+  %%> - Keep the ordinary PHP caller lookup, request-ID handling and Activity insert separate from the settings write.
+  Note over PHP: Authenticate and authorize<br/>active peer · Gateway access
+  %%> Requirements:
+  %%> - Resolve the active WireGuard peer from REMOTE_ADDR and apply RequireNodeAccess with ServingNode::Gateway.
+  alt Admission and slug validation succeed
+    Note over PHP: Resolve the provider<br/>stock slug validation
+    %%> How:
+    %%> - Validate the route slug against the running registry and resolve the registered provider. Select only the matched Documents contract for Rust.
+    Note over PHP: Check needs and run hook<br/>Documents inherits empty defaults
+    %%> How:
+    %%> - Check declared dependencies and call the enable hook before the setting write, even on repeat. Documents has no dependencies or hook work and needs zero dependency or prior-enabled reads.
+    alt Selected Documents write
+      Note over PHP: Verify the actual PDO file<br/>main path · device · inode
+      %%> Requirements:
+      %%> - Derive main from PRAGMA database_list on Setting's effective SQLite write PDO. Check the stable regular file against the configured path, release pin and open descriptor. Count the identity probe separately.
+      alt PHP file identity qualified
+        PHP->>R: Send typed Enable command<br/>trusted Unix socket · one request
+        %%> Input:
+        %%> - PHP supplies its derived device and inode, authenticated peer and request ID on the private Documents route. The command fixes the setting identity and value.
+        Note over R: Compare file identity<br/>retained writable gateway handle
+        %%> Requirements:
+        %%> - Qualify the actually opened main file before serving. Compare the trusted request identity in memory before BEGIN or settings SQL.
+        alt Writer identity matches
+          Note over R: Begin and select setting<br/>BEGIN IMMEDIATE · one SELECT
+          %%> How:
+          %%> - On the same retained handle, select the exact Gateway setting with bound identity fields. Keep protected values opaque and apply stock dirty-field rules.
+          alt Setting row absent
+            Note over R: Insert enabled setting<br/>auto ID · both UTC timestamps
+            %%> Result:
+            %%> - Insert text '1' and clear protection. Use the same timestamp for created_at and updated_at and let SQLite allocate the ID.
+          else Present row has dirty fields
+            Note over R: Update by existing ID<br/>changed values · updated_at rule
+            %%> Result:
+            %%> - Set only dirty switch fields and updated_at when it differs at stock precision. Preserve ID and created_at. Protected rows follow the same write rule without decryption.
+          else Already plain and enabled
+            Note over R: Keep the enabled row<br/>zero settings writes
+            %%> Result:
+            %%> - Keep the row, ID, both timestamps and sequence unchanged on ordinary repeat.
+          end
+          Note over R: Finish the transaction<br/>commit or selected error
+          %%> Result:
+          %%> - Commit the known outcome, including a no-change repeat. Roll back an active failed transaction when possible. Keep transaction control apart from settings reads and writes.
+        else Identity rejected
+          Note over R: Reject before transaction<br/>zero settings SQL
+          %%> Result:
+          %%> - Return a typed identity error. The writer has entered no transaction.
+        end
+        R-->>PHP: Acknowledge the outcome<br/>only after commit · or error
+        %%> Result:
+        %%> - A matching post-commit acknowledgment establishes success. A lost, invalid or ambiguous response fails through PHP. An ordinary repeat observes the same stock rules.
+      else PHP file identity refused
+        Note over PHP: Preserve selected error<br/>zero exchanges · zero settings SQL
+        %%> Result:
+        %%> - File qualification failure reaches no private writer.
+      end
+    else Stock PHP selection
+      Note over PHP: Use stock Eloquent store<br/>identity SELECT · dirty save
+      %%> How:
+      %%> - Other providers and an unselected Documents request keep the stock hook and updateOrCreate path. An absent row inserts once, an off row updates by ID, and an enabled plain repeat skips UPDATE.
+    end
+  else Admission or validation refused
+    Note over PHP: Keep ordinary refusal<br/>stock status and error
+    %%> Result:
+    %%> - Refused admission or an invalid slug reaches no provider hook or settings writer.
+  end
+  Note over PHP: Set response and Activity<br/>result or ordinary error
+  %%> How:
+  %%> - Return success as HTTP 200 with data.name, data.enabled and meta.request_id. Save the normal succeeded or failed Activity update independently.
+  PHP-->>CLI: Send public response<br/>X-Orbit-Request-Id
+  %%> Result:
+  %%> - On success the request ID agrees with the body. The CLI resets local discovery, prints name and enabled for JSON, and exits zero.
+  opt Configured record notices
+    PHP->>RT: Deliver configured notices<br/>after the response
+    %%> How:
+    %%> - Ordinary Activity notices keep their existing delivery. A stock provider hook may stage its own notice. Documents stages none.
+  end

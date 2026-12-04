@@ -7,6 +7,10 @@ declare(strict_types=1);
  * reads these values; every default lives here.
  */
 return [
+    'rust_report_evaluators' => [
+        'proof_verify' => env('ORBIT_RUST_PROOF_VERIFY_EVALUATOR'),
+        'proof_command' => env('ORBIT_RUST_PROOF_COMMAND_EVALUATOR'),
+    ],
     // Whether a selected proof starts a run. On by default, as in production. Set ORBIT_PROOF_RUN_EXECUTION=false (or off, no, 0) and
     // proof:run checks the commit and selects the cases, then refuses with proof.execution_disabled and starts nothing.
     'execution' => filter_var(env('ORBIT_PROOF_RUN_EXECUTION', true), FILTER_VALIDATE_BOOL),

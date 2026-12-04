@@ -1,0 +1,53 @@
+sequenceDiagram
+  %% Superseded design: Peer DNS reconciliation (see peer-dns-r2.mmd)
+  %% status: draft
+  %% command: POST /api/v1/fleet/nodes/<node>/peer-dns · orbit:peer-dns-reconcile
+  %% kind: fleet.peer_dns
+  autonumber
+  %% lane TR icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=executes tone=purple
+  %% lane N icon=server pill=target tone=amber
+  participant TR as Caller<br/>operator · API
+  participant GW as Gateway<br/>ordinary PHP entry
+  participant EN as Gateway engine<br/>Rust worker
+  participant N as Target Node<br/>signed executor
+  TR->>GW: Reconcile peer DNS<br/>bodyless POST or explicit sweep
+  %%> Requirements:
+  %%> - active WireGuard caller with access to the Node, or local Gateway maintenance
+  Note over GW: Render and admit<br/>one managed peer per Operation
+  %%> Result:
+  %%> - bind Node ID, public key, policy digest, Operation version and peer writer fence
+  GW-->>TR: 202 Accepted<br/>Operation ID · sweep prints IDs
+  %%> Result:
+  %%> - HTTP exposes one Operation ID. The explicit local sweep can admit multiple independent peers.
+  GW->>EN: Publish committed start<br/>resume the same owner
+  %%> Retry:
+  %%> - Redelivery uses the original binding, and cannot change worker ownership.
+  EN->>N: Check peer identity<br/>signed WireGuard and file reads
+  %%> Requirements:
+  %%> - live key matches, the managed hook exists, the uplink works and no peer recovery is pending
+  EN->>N: Keep the boot hook<br/>one guarded configuration line
+  %%> What it does:
+  %%> - replace the managed PostUp in Interface without exposing the private key
+  EN->>N: Keep the DNS marker<br/>file.ensure · root:root 0600
+  %%> Checks:
+  %%> - Read digest, root ownership and 0600 mode after applying exact marker bytes.
+  EN->>N: Converge resolver policy<br/>DNS · domains · DefaultRoute=no
+  %%> Checks:
+  %%> - Verify the live values and confirm the independent uplink resolver is still available.
+  EN->>N: Verify split resolution<br/>uncached names · signed reads
+  %%> Checks:
+  %%> - gateway.orbit answers through orbit and example.com answers outside orbit
+  alt live checks pass
+    EN-->>GW: Commit succeeded<br/>server and domains
+    %%> Result:
+    %%> - Only a successful probe allows the policy digest to count for a future sweep.
+  else a step fails or remains unconfirmed
+    EN-->>GW: Record the bound outcome<br/>stop dependent steps
+    %%> Result:
+    %%> - retain known changes and the actual failure or interruption
+  end
+  loop until terminal
+    TR->>GW: Read the Operation<br/>operation:show
+  end

@@ -1,0 +1,155 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+base=$(cd "$(dirname "$0")/.." && pwd)
+[[ $base == /home/orbit/ci-runners-r3-8d011a && $(id -un) == orbit ]]
+port=18465
+url="https://10.45.0.1:$port"
+[[ -z $(ss -H -ltn "sport = :$port") ]]
+cd "$base"
+sha256sum --quiet -c sources.sha256
+
+case_dir=$(mktemp -d "$base/run.XXXXXXXX")
+evidence=$(mktemp -d "$base/evidence.XXXXXXXX")
+pids=()
+
+caller() {
+    ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=3 -o IdentitiesOnly=yes \
+        -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o UserKnownHostsFile=/home/orbit/.orbit/ssh/known_hosts \
+        -i /home/orbit/.orbit/ssh/id_ed25519 orbit@10.45.0.2 "$@"
+}
+
+stop_leg() {
+    local pid
+    for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+    for pid in "${pids[@]}"; do wait "$pid" || true; done
+    pids=()
+}
+
+cleanup() {
+    local result=$?
+    trap - EXIT
+    stop_leg
+    if [[ -n $(ss -H -ltn "sport = :$port") ]]; then result=1; fi
+    if ! rm -rf --one-file-system -- "$case_dir" || [[ -e $case_dir ]]; then result=1; fi
+    printf 'runtime_dir_gone=%s listener_gone=%s\n' \
+        "$([[ ! -e $case_dir ]] && printf yes || printf no)" "$([[ -z $(ss -H -ltn "sport = :$port") ]] && printf yes || printf no)" | tee "$evidence/cleanup"
+    if [[ $result == 0 ]]; then cat "$evidence/comparison.json"; fi
+    printf 'evidence_dir=%s\n' "$evidence"
+    exit "$result"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+cp "$base/sources.json" "$base/sources.sha256" "$evidence/"
+caller 'ip -4 route get 10.45.0.1' >"$evidence/peer-route"
+grep -Eq 'dev orbit src 10\.45\.0\.2\b' "$evidence/peer-route"
+export APP_ENV=testing APP_DEBUG=false APP_URL="$url" APP_KEY="base64:$(openssl rand -base64 32)"
+export DB_CONNECTION=sqlite DB_URL= CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database
+export LOG_CHANNEL=stderr BROADCAST_CONNECTION=null ORBIT_ENGINE_KINDS= ORBIT_RUST_ENGINE_SOCKET=
+export ORBIT_SWAMP_RUN_TOKEN= ORBIT_SWAMP_READ_TOKEN=
+export ORBIT_RUST_FAMILIES= ORBIT_RUST_EXTENSION_READ_SOCKET= ORBIT_RUST_DOCTOR_ROLE_SOCKET=
+unset SPIKE_ACTIVITY_SOCKET SPIKE_FIREWALL_SOCKET SPIKE_ROUTE_SOCKET SPIKE_EXTENSION_READ_SOCKET SPIKE_DOCTOR_ROLE_SOCKET SPIKE_CI_RUNNERS_SOCKET
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+    -subj /CN=ci-runners-r3 -addext subjectAltName=IP:10.45.0.1 \
+    -keyout "$case_dir/key" -out "$case_dir/cert" 2>"$evidence/tls.log"
+
+for owner in stock rust; do
+    leg="$case_dir/$owner"
+    export CI_FIXTURE_GATEWAY="$base/$owner/apps/gateway" CI_FIXTURE_LOGS="$evidence/$owner"
+    mkdir -p "$CI_FIXTURE_LOGS" "$leg"/{cache,home,reader,storage/{logs,framework/{views,cache/data,sessions}}}
+    export ORBIT_HOME="$leg/home" DB_DATABASE="$leg/gateway.sqlite" LARAVEL_STORAGE_PATH="$leg/storage"
+    touch "$DB_DATABASE"
+    export APP_CONFIG_CACHE="$leg/cache/config.php" APP_PACKAGES_CACHE="$leg/cache/packages.php"
+    export APP_SERVICES_CACHE="$leg/cache/services.php" APP_ROUTES_CACHE="$leg/cache/routes.php" APP_EVENTS_CACHE="$leg/cache/events.php"
+    export ORBIT_RUST_CI_RUNNERS_SOCKET=
+    cd "$CI_FIXTURE_GATEWAY"
+    php artisan package:discover --quiet
+    mv "$APP_PACKAGES_CACHE" "$leg/cache/original-packages.php"
+    cat > "$APP_PACKAGES_CACHE" <<'PHP'
+<?php
+$packages = require __DIR__.'/original-packages.php';
+if (class_exists(CiRunnersObserver::class, false)) {
+    $packages['fixture/ci-runners-r3'] = ['providers' => [CiRunnersObserver::class]];
+}
+return $packages;
+PHP
+    php artisan migrate --force >"$CI_FIXTURE_LOGS/migrate.log"
+    php "$base/tools/observe.php" seed
+    php "$base/tools/observe.php" before >"$CI_FIXTURE_LOGS/before.json"
+    printf 'migrated=yes seeded=yes\n' >"$CI_FIXTURE_LOGS/stage"
+
+    if [[ $owner == rust ]]; then
+        export ORBIT_RUST_CI_RUNNERS_SOCKET="$leg/reader/ci.sock"
+        DB_DATABASE="$leg/reader/unopened-gateway.sqlite" SPIKE_NATIVE_DB="$leg/reader/unopened-native.sqlite" \
+            SPIKE_CI_RUNNERS_SOCKET="$ORBIT_RUST_CI_RUNNERS_SOCKET" SPIKE_TRACE_CI_RUNNERS=1 TOKIO_WORKER_THREADS=2 \
+            "$base/rust-gateway" serve >"$CI_FIXTURE_LOGS/rust.log" 2>&1 &
+        rust_pid=$!
+        pids+=("$rust_pid")
+        for _ in {1..100}; do if [[ -S $ORBIT_RUST_CI_RUNNERS_SOCKET ]]; then break; fi; sleep .1; done
+        [[ $(stat -c '%a' "$leg/reader") == 700 ]]
+        [[ -S $ORBIT_RUST_CI_RUNNERS_SOCKET && $(stat -c '%a' "$ORBIT_RUST_CI_RUNNERS_SOCKET") == 600 ]]
+        printf 'private_dir=0700 private_socket=0600\n' >>"$CI_FIXTURE_LOGS/stage"
+    fi
+
+    cat >"$leg/fpm.conf" <<FPM
+[global]
+pid=$leg/fpm.pid
+error_log=$CI_FIXTURE_LOGS/fpm.log
+[ci-runners]
+listen=$leg/fpm.sock
+pm=static
+pm.max_children=1
+clear_env=no
+catch_workers_output=yes
+php_admin_value[auto_prepend_file]=$base/tools/observe.php
+FPM
+    cat >"$leg/Caddyfile" <<CADDY
+{
+    admin off
+    auto_https disable_redirects
+}
+$url {
+    bind 10.45.0.1
+    tls $case_dir/cert $case_dir/key
+    root * $CI_FIXTURE_GATEWAY/public
+    php_fastcgi unix/$leg/fpm.sock
+}
+CADDY
+    php-fpm8.5 -F -y "$leg/fpm.conf" >"$CI_FIXTURE_LOGS/fpm.out" 2>&1 &
+    pids+=("$!")
+    caddy run --config "$leg/Caddyfile" >"$CI_FIXTURE_LOGS/caddy.log" 2>&1 &
+    pids+=("$!")
+    ready=no
+    for _ in {1..100}; do
+        if curl --noproxy '*' --cacert "$case_dir/cert" -fsS --max-time 1 "$url/up" >/dev/null 2>&1; then ready=yes; break; fi
+        sleep .1
+    done
+    [[ $ready == yes ]]
+    printf 'gateway_ready=yes\n' >>"$CI_FIXTURE_LOGS/stage"
+
+    request_id=$(cat /proc/sys/kernel/random/uuid)
+    printf '%s\n' "$request_id" >"$CI_FIXTURE_LOGS/request-id"
+    status=0
+    caller "curl --noproxy '*' --interface orbit --http1.1 -sS --max-time 25 --cacert /dev/stdin -D - -w '%{stderr}%{time_total}\\n' -H 'X-Orbit-Request-Id: $request_id' '$url/api/v1/ci/runners'" \
+        <"$case_dir/cert" >"$CI_FIXTURE_LOGS/response.http" 2>"$CI_FIXTURE_LOGS/duration" || status=$?
+    printf 'curl_exit=%s\n' "$status" >>"$CI_FIXTURE_LOGS/stage"
+    for _ in {1..100}; do
+        if [[ -s $CI_FIXTURE_LOGS/notices.jsonl ]]; then break; fi
+        sleep .05
+    done
+    if [[ $owner == rust ]]; then
+        ls -l "/proc/$rust_pid/fd" >"$CI_FIXTURE_LOGS/reader-fds"
+        [[ ! -e $leg/reader/unopened-gateway.sqlite && ! -e $leg/reader/unopened-native.sqlite ]]
+    fi
+    stop_leg
+    [[ ! -S $leg/fpm.sock && -z $(ss -H -ltn "sport = :$port") ]]
+    php "$base/tools/observe.php" after >"$CI_FIXTURE_LOGS/after.json"
+    rm -rf --one-file-system -- "$leg"
+    [[ ! -e $leg ]]
+    printf 'leg_removed=yes listener_gone=yes\n' >"$CI_FIXTURE_LOGS/cleanup"
+done
+
+python3 "$base/tools/compare.py" "$evidence" >"$evidence/comparison.json"

@@ -19,6 +19,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
 use Orbit\Extensions\Conn\Models\ConnPairing;
+use SensitiveParameter;
 use Throwable;
 
 /**
@@ -85,17 +86,34 @@ final readonly class ConnSessionHoldProjection implements DirectOperationProject
 
     public function apply(Operation $operation, array $data): Operation
     {
+        return $this->project($operation, $data, null, false);
+    }
+
+    /** @param array<string,mixed> $data */
+    public function applyRust(Operation $operation, array $data, #[SensitiveParameter] ?string $session): Operation
+    {
+        return $this->project($operation, $data, $session, true);
+    }
+
+    /** @param array<string,mixed> $data */
+    private function project(Operation $operation, array $data, #[SensitiveParameter] ?string $session, bool $rust): Operation
+    {
+        if (RustConnOperations::owns($operation) !== $rust) {
+            throw new ResourceOperationException('operation.execution_forbidden', 'The held receipt has another writer.', 422);
+        }
         $status = ValidatedData::string($data['status']);
         $captured = ValidatedData::object($data['result'] ?? []);
         $raw = $status === 'succeeded' ? ValidatedData::object(json_decode(ValidatedData::string(ValidatedData::object($data['result'] ?? [])['held_receipt'] ?? '{}'), true, flags: JSON_THROW_ON_ERROR)) : [];
         $keys = [];
-        $session = null;
         $replay = $operation->fresh()?->status->terminal() ?? true;
         if ($status === 'succeeded' && ! $replay) {
-            $keys = $this->keys($operation, $raw);
-            // The vault read is network I/O, so it stays outside the result transaction.
-            $session = $this->vault->readSecret('orbit-control-inputs', $keys[0]);
-            if ($session === '' || strlen($session) > 16384) {
+            $this->assertHeldReceipt($operation, $raw);
+            if (! $rust) {
+                $keys = $this->keys($operation, $raw);
+                // The vault read is network I/O, so it stays outside the result transaction.
+                $session = $this->vault->readSecret('orbit-control-inputs', $keys[0]);
+            }
+            if ($session === null || $session === '' || strlen($session) > 16384) {
                 throw new ResourceOperationException('operation.result_invalid', 'The held session is missing from the vault.', 422);
             }
         }
@@ -150,7 +168,7 @@ final readonly class ConnSessionHoldProjection implements DirectOperationProject
         // The admin session's execution copy, a minted link and a stored session live for this run only, on every terminal path. The
         // session key is the link key's sibling, so a run that failed after it stored the session leaves nothing; a missing key is done.
         $copy = ValidatedData::object(ValidatedData::object($operation->input['execution_secrets'] ?? [])['admin_session'] ?? []);
-        if (! $replay && in_array($status, ['succeeded', 'failed', 'interrupted', 'cancelled'], true)) {
+        if (! $rust && ! $replay && in_array($status, ['succeeded', 'failed', 'interrupted', 'cancelled'], true)) {
             $link = $captured['link_key'] ?? null;
             if (is_string($link) && preg_match(sprintf(self::KeyPattern, 'link-link', $operation->target_id, 'credential'), $link) === 1) {
                 $keys[] = $link;
@@ -176,6 +194,16 @@ final readonly class ConnSessionHoldProjection implements DirectOperationProject
         return $projected;
     }
 
+    /** @param array<string,mixed> $raw */
+    private function assertHeldReceipt(Operation $operation, array $raw): void
+    {
+        if (($raw['backend'] ?? null) !== 'held' || ($raw['pairing_id'] ?? null) !== $operation->target_id
+            || ! is_string($raw['pairing_link_id'] ?? null) || ! is_string($raw['link_expires_at'] ?? null)
+            || ! is_string($raw['session_expires_at'] ?? null)) {
+            throw new ResourceOperationException('operation.result_invalid', 'The held session report does not match its intent.', 422);
+        }
+    }
+
     /**
      * @param  array<string,mixed>  $raw
      * @return array{0: string, 1: string} the session key, then the link key
@@ -185,9 +213,7 @@ final readonly class ConnSessionHoldProjection implements DirectOperationProject
         $pairing = $operation->target_id;
         $session = ValidatedData::object($raw['session_ref'] ?? []);
         $link = ValidatedData::object($raw['link_ref'] ?? []);
-        if (($raw['backend'] ?? null) !== 'held' || ($raw['pairing_id'] ?? null) !== $pairing || ! is_string($raw['pairing_link_id'] ?? null)
-            || ! is_string($raw['link_expires_at'] ?? null) || ! is_string($raw['session_expires_at'] ?? null)
-            || ($session['vault'] ?? null) !== 'orbit-control-inputs' || ($link['vault'] ?? null) !== 'orbit-control-inputs'
+        if (($session['vault'] ?? null) !== 'orbit-control-inputs' || ($link['vault'] ?? null) !== 'orbit-control-inputs'
             || ! is_string($session['key'] ?? null) || preg_match(sprintf(self::KeyPattern, 'hold-held', $pairing, 'access_token'), $session['key']) !== 1
             || ! is_string($link['key'] ?? null) || preg_match(sprintf(self::KeyPattern, 'link-link', $pairing, 'credential'), $link['key']) !== 1) {
             throw new ResourceOperationException('operation.result_invalid', 'The held session report does not match its intent.', 422);

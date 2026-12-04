@@ -1,0 +1,34 @@
+# Install the supplied fixture leaves and Caddyfile inside the target manager.
+set -euo pipefail
+cd /
+test -S /run/systemd/private
+prior=$(mktemp -d /run/route-prior.XXXXXXXX)
+trap 'rm -rf -- "$prior"' EXIT
+tar -xf - -C "$prior"
+install -d -m750 -o root -g caddy /etc/caddy/orbit-certificates
+shopt -s nullglob
+for leaf in "$prior"/*/; do
+    scope=$(basename "$leaf")
+    root="/etc/caddy/orbit-certificates/$scope"
+    dir="$root/versions/proof"
+    install -d -m750 -o root -g caddy "$root" "$root/versions" "$dir"
+    install -m640 -o root -g caddy "$leaf/key.pem" "$dir/key.pem"
+    install -m644 "$leaf/cert.pem" "$dir/cert.pem"
+    ln -s versions/proof "$root/current"
+    home="/home/orbit/.orbit/certificates/$scope"
+    install -d -m700 -o orbit -g orbit "$home" "$home/versions" "$home/versions/proof"
+    install -m600 -o orbit -g orbit "$leaf/key.pem" "$home/versions/proof/key.pem"
+    install -m644 -o orbit -g orbit "$leaf/cert.pem" "$home/versions/proof/cert.pem"
+    ln -s versions/proof "$home/current"
+    chown -h orbit:orbit "$home/current"
+done
+install -m640 -o root -g caddy "$prior/Caddyfile" /etc/caddy/Caddyfile
+if ! systemctl reload caddy.service; then
+    if runuser -u caddy -- caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile 2>"$prior/caddy-validate.log"; then
+        printf 'route fixture: caddy-reload-failed\n' >&2
+    else
+        printf 'route fixture: caddy-validation-failed\n' >&2
+        grep -Eio 'permission denied|no such file or directory|address already in use|unknown directive' "$prior/caddy-validate.log" >&2 || true
+    fi
+    exit 1
+fi

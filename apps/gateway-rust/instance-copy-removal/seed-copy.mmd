@@ -1,0 +1,70 @@
+sequenceDiagram
+  %% Phase 1 audit at f9f06d2cb1; approval scope is in the adjacent review.
+  %% status: reviewed
+  %% command: none · ci-runner role convergence
+  %% kind: instance.seed_copy
+  autonumber
+  %% lane PR icon=workflow pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane S icon=server pill=executor tone=amber
+  %% lane CI icon=server pill=executor tone=purple
+  participant PR as Role converge<br/>PHP projection
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant S as Source Node<br/>signed executor
+  participant CI as CI Nodes<br/>signed executors
+  PR->>GW: Converge ci-runner role<br/>record listener and proof places
+  %%> The public node:role:add NODE ci-runner --converge enters node.role_converge for an existing role under the Node grant and shared role lock. Its stock run is operation-node-role-add. Its PHP projection records listener trust and place capacity, marks the proven assignment active, then invokes ProofSeeds::admit('node_role', node: converged) after commit.
+  GW->>EN: Admit internal seed copy<br/>trigger node_role · named CI Node
+  %%> PHP invokes the selected private admission in the real callback. No public seed-copy POST or CLI/MCP tool. Its source is the active proof Project default in orbit-instances-nested with seed_commit and seed_taken_at. Admission is best effort. The caller does not wait for the copy.
+  Note over EN: Bind exact seed and cohort<br/>commit · taken_at · targets
+  %%> Select behind Nodes offering proof places, excluding the sender, whose listener trusts this sender. Prioritize the named Node before the budget cap, sort selected IDs, then recheck source identity and eligibility under the default Instance row lock. release_base requires the whole behind set.
+  Note over EN: Qualify the whole cohort<br/>source and every bound target
+  %%> Check the reported actions and features for both sides of each transfer before binding Rust. Include listener identity, TLS-bound remote, push/refresh for each applicable half, conditional renames and release deletes when reachable. Missing support on any participant excludes the whole plan before any remote setup or push.
+  Note over EN: Take the default seed hold<br/>instance_seed:ID
+  %%> Refuse a deploy's waiting or held claim or an open copy's lock. Record an independent Operation, target default Instance, root source Node, triggered_by=node_role, null request/parent for this callback. Bind one Rust plan with a budget of 900 + 2500 × target count seconds.
+  GW->>EN: Deliver the durable start<br/>subjects::ENGINE_START
+  %%> After commit the existing durable subscriber dispatches by stored worker owner. Rust reloads the bound plan. Gate the entire candidate on every participating Node’s reported actions and features before its first mutation.
+  Note over EN: Bind each signed order<br/>Node · action · target · step
+  %%> For each host call below, use orbit_nats::machine for signed expiring orders and receipts and orbit_nats::subjects for canonical names. Preserve the PHP wire contract. PHP delivers the event to the stored Rust owner. Rust persists the matched Operation:step, Node, action, target and terminal output before advancing dependants or acknowledging. Preserve the journal identity across redelivery.
+  EN->>S: Read source base snapshots<br/>pinned · incus.instance.read
+  %%> Read the nested source once for this bound seed and cohort. Require the admitted seed's snapshot. Its base name determines whether to inspect target holders for a matching previous seed.
+  EN->>CI: Verify listener identity<br/>incus.listener.read
+  %%> Observe every target's actual configured listener address and public server certificate over the authenticated executor channel.
+  loop Independent target plans
+  EN->>S: Verify the remote pin<br/>incus.remote.read
+  %%> Require the whole cohort to support the bound actions before the first write. The source probes each target over WireGuard with the observed certificate as its TLS trust root and the local Incus client identity. The probe and each push use private temporary client configuration.
+  opt Source has a base
+  EN->>CI: Read holder snapshots<br/>pinned · incus.instance.read
+  %%> A missing holder has no prior snapshot to rename.
+  opt Source has an inner volume
+  EN->>CI: Read volume snapshots<br/>pinned · incus.volume.read
+  %%> Read each applicable proof-seed-inner on its bound pool independently of the holder instance. Compare snapshot names for each half separately.
+  end
+  end
+  opt Matching previous snapshot and base name absent
+  EN->>CI: Rename matched snapshots<br/>one order per snapshot
+  %%> For each matching half require a named rename preserving creation time. Join the source base and that target's inventory before renaming. A fresh holder needs no rename.
+  end
+  opt Source has an inner volume
+  EN->>S: Push inner volume first<br/>incus.volume.push
+  %%> After remote pinning and applicable renames, push the volume to this target's pool/project. Bound retry to the stock freeze contention. Await the volume receipt before pushing the holder that references it.
+  end
+  EN->>S: Push stopped holder copy<br/>incus.instance.push
+  %%> Push the container to proof-seed on the pinned remote with the static address removed, the common ACL and any inner-pool mapped to proof-seed-inner. Keep the holder stopped.
+  EN->>CI: Verify the copied seed<br/>pinned · separate reads per half
+  %%> After a completed copy, read the holder and any inner volume independently. Both applicable lists must contain seed-<commit> before recording this target as passed.
+  end
+  opt Release authorized and all targets passed
+  EN->>S: Recheck source snapshots<br/>pinned · one read per owner
+  %%> Read the source instance and applicable volume separately. Require the admitted seed still present by name on the source instance. Select each named base from its own fresh inventory.
+  EN->>S: Release eligible bases<br/>one snapshot order per owner
+  %%> Use incus.snapshot.ensure or incus.volume.snapshot.ensure with state absent for each selected source base. Await the applicable deletes. A failed target prevents release.
+  end
+  Note over EN: Project each target once<br/>proof_seeds · failed Activity
+  %%> Under the copy Operation lock upsert surviving passed Nodes with holder, commit, taken_at and this ID. Failed or missing outputs retain any previous proof_seeds row. The physical holder can already be partially refreshed, for example when the volume push succeeded and the container push failed. Store passed and failed lists. Free the hold. After commit record redacted per-failure Activities and request admitAfter for a moved seed or untried Nodes.
+  Note over EN: Settle failure or timeout
+  %%> Honor the captured cohort budget and cancellation policy. Reconcile already dispatched pushes before releasing the seed-copy lock and preserve confirmed per-target results.
+  EN-->>GW: Expose copy Operation<br/>its own ID and seed rows
+  %%> Ordinary Operation reads and the current proof-place view observe the result. Correlate to the triggering role run by callback, Node, target set and seed identity. The role and copy have distinct terminal states.

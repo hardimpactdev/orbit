@@ -1,0 +1,30 @@
+{
+  "case_id": "role-relocate-dedicated-ingress-paired",
+  "base_commit": "bd4b7a11ed011696b5359749bdd4c51f9dd82c6e",
+  "implementation_commit": "b86c4fac039dacbfbd2cd56be73ee8f31038fce1",
+  "host_lock": "/srv/workspace/.git/wave12-nested-gateway.lock",
+  "build_profile": "debug",
+  "builds_sha256": {
+    "orbit-agent": "5016d5db328b37f7c16a556f9a5a87a532a66f023e8406b06c61309aacef146f",
+    "orbit-gateway-laravel-rust-queue": "32dea49394f95b7b98e8dcdefec0e937da332a86accea577ca85bbfcb248446e"
+  },
+  "focused_checks": {
+    "http_probe": 24,
+    "ufw_rule_with_gateway_fixture": 56,
+    "ufw_receipt_fence": 1,
+    "executor_capability_bus": 23,
+    "apt_apply": 6,
+    "relocation_rust": 11,
+    "stock_php_capture_accepted_by_rust_graph": true,
+    "serial_php_signing_and_relocation": 74
+  },
+  "nested_swamp": {
+    "workflow": "paired.yaml",
+    "validated": true,
+    "validation_workspace_leftovers": 0,
+    "live_pair_run": false,
+    "live_fixture_adapter": "pending",
+    "inner_pool_percent_after_validation": 57,
+    "root_percent_after_validation": 46
+  }
+}

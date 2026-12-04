@@ -16,6 +16,7 @@ use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Orbit\Extensions\Conn\Domain\ConnHeldSessions;
+use Orbit\Extensions\Conn\Domain\RustConnOperations;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
 use Orbit\Extensions\Conn\Models\ConnPairing;
 
@@ -67,6 +68,8 @@ final readonly class RevokeConnPairingsAction
                     }
                 }
             }
+            $rust = app(RustConnOperations::class);
+            $socket = $rust->socket();
             $reference = ['vault' => 'orbit-control-inputs', 'key' => 'conn-pairing-revoke-'.Str::uuid()];
             $operation = $this->operations->execute('conn.pairing_revoke', 'conn_pairing_node', $node->id, $gateway,
                 ['conn_environment_id' => $environment->id, 'pairing_ids' => $pairings->pluck('id')->all(),
@@ -82,9 +85,13 @@ final readonly class RevokeConnPairingsAction
                                 ...$pairing->held ? ['held' => true] : [],
                             ])->values()->all(),
                         'links' => $pairings->pluck('pairing_link_id')->filter()->values()->all()],
-                    'execution_secrets' => ['admin_session' => $reference]], 'operator', null, lockKey: OperationStore::lockKey('conn_environment', $environment->id));
+                    'execution_secrets' => ['admin_session' => $reference]], 'operator', null, lockKey: OperationStore::lockKey('conn_environment', $environment->id), start: $socket === null);
             if ($operation->wasRecentlyCreated) {
-                app(SwampCommandStep::class)->executionCopy($reference['vault'], $reference['key'], $environment->admin_session);
+                if ($socket === null) {
+                    app(SwampCommandStep::class)->executionCopy($reference['vault'], $reference['key'], $environment->admin_session);
+                } else {
+                    $rust->bind($operation, $socket, $environment->admin_session);
+                }
             }
 
             return $operation;

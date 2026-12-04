@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=${1:?proof root required}
+fixture=$(mktemp -d)
+cleanup() {
+    local status=$?
+    trap - EXIT
+    rm -rf -- "$fixture"
+    [[ ! -e $fixture ]] || exit 1
+    if [[ $status == 0 ]]; then
+        printf 'rust_contract=passed tests=5 fixture_disposed=yes\n'
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+mkdir "$fixture/home" "$fixture/tmp"
+env -i "PATH=$PATH" "HOME=$fixture/home" "TMPDIR=$fixture/tmp" \
+    timeout --kill-after=1s 10s "$root/rust-tests" \
+    families::conn_tasks::tasks_sync::tests:: --test-threads=2 > "$fixture/test.log" 2>&1
+grep -q '^test result: ok\. 5 passed; 0 failed;' "$fixture/test.log"

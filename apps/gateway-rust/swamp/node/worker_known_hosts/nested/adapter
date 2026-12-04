@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+bundle=$(cd -- "$(dirname -- "$0")" && pwd -P)
+[[ $bundle =~ ^/home/orbit/firstpin-[a-zA-Z0-9]+/bundle$ && "$(id -un)" == orbit ]]
+[[ $# == 4 && $2 == "$(<"$bundle/scenario")" && $3 =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]]
+action=$1 fixture=$3 owner=$4
+[[ $owner == stock-php || $owner == rust ]]
+printf '%s\n' "$action" >>"$bundle/$owner-phases"
+base="$bundle/runs/$fixture-$owner"
+case "$action" in
+    prepare)
+        mkdir -p "$bundle/runs" && mkdir "$base"
+        for item in source grants; do cp -a --reflink=auto "$bundle/$item" "$base/"; done
+        for item in launch.sh runtime.sh seed.php bus.php scope.py observe.py delivery.php tls-front.php workflow.yaml agent-manifest.json agent nats worker proof; do
+            ln -s "$bundle/$item" "$base/$item"
+        done
+        for item in hub.sh hub.php setup.sh swamp target.sh cli cli-manifest.json digests.php converge-setup.sh stage-converge-bundle.sh; do
+            if [[ $item == swamp && -d $bundle/swamp ]]; then
+                ln -s "$bundle/swamp" "$base/product"
+            elif [[ -e $bundle/$item ]]; then
+                ln -s "$bundle/$item" "$base/$item"
+            fi
+        done
+        (cd "$base/source/apps/gateway"; cmp composer.lock /home/orbit/orbit/apps/gateway/composer.lock)
+        printf 'prepared\n' >>"$bundle/$owner-phases"
+        printf 'ready %s %s disposable\n' "$fixture" "$owner"
+        ;;
+    observe)
+        if ! bash "$base/launch.sh" "$base" "$owner" >"$base/verdict.json" 2>"$base/observe.log" || [[ ! -s $base/verdict.json ]]; then
+            python3 - "$base" "$bundle/$owner-failure.json" <<'PYTHON'
+import json
+import re
+import sqlite3
+import sys
+from pathlib import Path
+
+base, output = map(Path, sys.argv[1:])
+diagnostics = {}
+for path in sorted([*base.glob("*.log"), base / "verdict.json"]):
+    try:
+        log = path.read_text(errors="replace")
+    except PermissionError:
+        continue
+    indicators = sorted(set(re.findall(
+        r"orbit-agent: (?:refusing to start outside orbit-agent.service|No such file or directory|I/O error|Failed to connect to socket|[^\n]*org.freedesktop.systemd1[^\n]*)|"
+        r"AssertionError|RuntimeException|TypeError|KeyError|ValueError|Permission denied(?: \(publickey\))?|Connection refused|"
+        r"Host key verification failed|Authentication refused|Bad owner or permissions|sudo: a password is required|Accepted publickey|extension_not_found|Failed to download|no matching worker|no ready worker|"
+        r"Document cleanup state is unavailable|engine[.][a-z_]+|node[.]base_inventory_[a-z_]+|Authorization Violation|"
+        r"NotFound|extensionFile|CompileError|connection closed|node[.]ssh_access_[a-z_]+|"
+        r"(?:runtime|launch) error at line [0-9]+|observe[.]py\", line [0-9]+|no-engine-capability-report|guard-failed|private-serve-exited|timed out|curl: \(22\) The requested URL returned error: [0-9]+", log
+    )))
+    if indicators:
+        diagnostics[path.name] = indicators
+if (base / "hub.sh").exists():
+    indicators = re.compile(
+        r"(?i)SSL(?:CertVerification)?Error|CertificateError|TimeoutError|ConnectionResetError|"
+        r"ConnectionRefusedError|RemoteDisconnected|JSONDecodeError|Network is unreachable|"
+        r"Address already in use|connection timed out|failed to listen|curl: \(\d+\)|"
+        r"wave14_http_status=[0-9]{3}(?: code=[a-z_.]+)?"
+    )
+    for path in base.glob("*.log"):
+        try:
+            matches = sorted(set(indicators.findall(path.read_text(errors="replace"))))
+        except PermissionError:
+            continue
+        if matches:
+            diagnostics.setdefault(path.name, []).extend(matches)
+if ((base / "setup.sh").exists() or (base / "target.sh").exists()) and (base / "gateway.sqlite").is_file():
+    try:
+        with sqlite3.connect(base / "gateway.sqlite") as db:
+            rows = db.execute("select status,error_code,failed_step from operations").fetchall()
+            if (base / "target.sh").exists():
+                diagnostics["steps"] = db.execute(
+                    "select name,status,error_code from operation_engine_steps"
+                ).fetchall()
+        diagnostics["operations"] = [
+            [item if item is None or re.fullmatch(r"[a-zA-Z0-9._ -]{1,100}", item) else "redacted"
+             for item in row] for row in rows
+        ]
+    except sqlite3.Error:
+        pass
+if (base / "native-diagnostics.json").is_file():
+    diagnostics["native"] = json.loads((base / "native-diagnostics.json").read_text())
+output.write_text(json.dumps(diagnostics))
+PYTHON
+            exit 1
+        fi
+        python3 - "$base/verdict.json" "$bundle/$owner.json" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+
+verdict_path = Path(sys.argv[1])
+base = verdict_path.parent
+verdict = json.loads(verdict_path.read_text())
+if (base / "proof").read_text().strip() == "update":
+    fields = ("owner", "status", "http_status", "result", "native_run_id", "native_steps",
+              "replay_same_operation", "settings_match", "mode", "uid", "gid", "signed_orders",
+              "signed_receipts", "signed_reads", "terminal_ms")
+elif (base / "proof").read_text().strip() in {"base_inventory", "ssh_access_converge"}:
+    fields = ("owner", "status", "http_status", "native_run_id", "native_job", "native_steps",
+              "replay_same_operation", "observations", "signed_orders", "signed_receipts", "terminal_ms")
+    if (base / "proof").read_text().strip() == "base_inventory":
+        fields += ("verifier_retired_at_terminal",)
+elif (base / "proof").read_text().strip() in {"add", "agent_rekey", "converge", "remove"}:
+    fields = tuple(verdict)
+else:
+    fields = ("owner", "status", "http_status", "native_run_id", "native_steps", "native_job", "native_steps_succeeded",
+          "replay_same_operation", "snapshot_matches", "worker_file_matches", "fresh_pinned_login",
+          "signed_orders", "signed_receipts", "terminal_ms")
+Path(sys.argv[2]).write_text(json.dumps({field: verdict[field] for field in fields}))
+print(json.dumps(verdict))
+PYTHON
+        ;;
+    down)
+        if [[ -f $base/namespace ]]; then
+            namespace=$(<"$base/namespace")
+            [[ $namespace =~ ^pid:\[([0-9]+)\]$ ]]
+            namespace_id=${BASH_REMATCH[1]}
+            for _ in {1..15}; do
+                live_namespaces=$(sudo -n lsns -t pid -n -o NS)
+                if ! grep -Fxq "$namespace_id" <<<"$live_namespaces"; then break; fi
+                sleep 1
+            done
+            if grep -Fxq "$namespace_id" <<<"$live_namespaces"; then exit 1; fi
+        fi
+        rm -rf -- "$base"
+        [[ ! -e $base ]]
+        printf 'down %s %s left=0\n' "$fixture" "$owner"
+        ;;
+    *) exit 2 ;;
+esac

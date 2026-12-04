@@ -20,6 +20,13 @@ enum Ops {
     Hang,
 }
 
+#[derive(PartialEq, Eq)]
+enum TransitionFault {
+    None,
+    StartDropsConfig,
+    GracefulStopTimesOut,
+}
+
 struct State {
     /// `(project, name)` to `(status, recorded source)`.
     instances: BTreeMap<(String, String), (String, Option<String>)>,
@@ -42,8 +49,7 @@ struct State {
     patch_ignored: bool,
     /// The `If-Match` of each `PATCH`.
     if_match: Vec<Option<String>>,
-    /// A start drops the instance's own configuration keys, so only the final read-back can see it.
-    start_drops_config: bool,
+    transition_fault: TransitionFault,
     /// Storage pool names to their metadata.
     pools: BTreeMap<String, Value>,
     /// An instance name and the number of its reads still answered: the read after them finds it gone.
@@ -87,7 +93,7 @@ impl Fake {
             config: BTreeMap::new(),
             patch_ignored: false,
             if_match: Vec::new(),
-            start_drops_config: false,
+            transition_fault: TransitionFault::None,
             pools: BTreeMap::new(),
             vanish: None,
             barrier: None,
@@ -327,6 +333,7 @@ fn strings(config: &Value) -> BTreeMap<String, String> {
         .collect()
 }
 
+#[expect(clippy::too_many_lines, reason = "The fixture implements the Incus requests used by the instance tests")]
 fn answer(state: &mut State, method: &str, target: &str, body: &Value, if_match: Option<&str>) -> (u16, Value) {
     state.requests.push(format!("{method} {target} {body}"));
     if let Some(reply) = before(state, method, target) {
@@ -360,7 +367,8 @@ fn answer(state: &mut State, method: &str, target: &str, body: &Value, if_match:
             )
         }
         ("GET", ["instances", "seed", "snapshots", "base"]) if project == "seeds" => {
-            sync(&json!({"name": "base"}))
+            sync(&json!({"name": "base", "profiles": ["base-profile", "extra-profile"],
+                "config": {"security.idmap.isolated": "true"}}))
         }
         ("GET", ["instances", _, "snapshots", _]) => error(404, "Not Found"),
         ("GET", ["instances", name]) => match state.instances.get(&(project, (*name).to_owned())) {
@@ -388,6 +396,9 @@ fn answer(state: &mut State, method: &str, target: &str, body: &Value, if_match:
             accepted
         }
         ("PUT", ["instances", name, "state"]) => {
+            if body["action"] == "stop" && body["force"] == false && state.transition_fault == TransitionFault::GracefulStopTimesOut {
+                return error(500, "graceful shutdown timed out");
+            }
             let key = (project, (*name).to_owned());
             let status = if body["action"] == "start" {
                 "Running"
@@ -395,7 +406,7 @@ fn answer(state: &mut State, method: &str, target: &str, body: &Value, if_match:
                 "Stopped"
             };
             state.pending = Some(Box::new(move |state: &mut State| {
-                if status == "Running" && state.start_drops_config { state.config.remove(&key.1); }
+                if status == "Running" && state.transition_fault == TransitionFault::StartDropsConfig { state.config.remove(&key.1); }
                 if status == "Stopped" && state.ephemeral.contains(&key.1) {
                     state.instances.remove(&key);
                 } else if let Some(found) = state.instances.get_mut(&key) {
@@ -504,6 +515,19 @@ fn starts_and_stops_an_existing_instance() {
             && changing[1].contains(r#""timeout":"#),
         "{changing:?}"
     );
+}
+
+#[test]
+fn a_graceful_stop_timeout_forces_the_instance_off() {
+    let fake = Fake::new();
+    fake.with("throwaway", "copy-1", "Running", None);
+    fake.state.lock().expect("state").transition_fault = TransitionFault::GracefulStopTimesOut;
+    assert_eq!(instance_ensure(&fake.order(&json!({"state": "stopped"}))), Ok(1));
+    assert_eq!(fake.status("throwaway", "copy-1").as_deref(), Some("Stopped"));
+    let requests = fake.changing();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].contains(r#""force":false"#));
+    assert!(requests[1].contains(r#""force":true"#));
 }
 
 #[test]
@@ -1029,6 +1053,21 @@ fn without_config_a_copy_sends_the_same_requests_as_before() {
 }
 
 #[test]
+fn copy_inherits_exact_snapshot_profiles_and_isolation() {
+    let fake = Fake::new();
+    let mut order = copy_order(&fake, "stopped");
+    order.as_object_mut().unwrap().remove("profiles");
+    order["inherit_snapshot_settings"] = json!(true);
+
+    assert_eq!(instance_ensure(&order), Ok(1));
+    let requests = fake.requests();
+    let copy = requests.iter().find_map(|line| line.strip_prefix("POST /1.0/instances?project=throwaway ")).unwrap();
+    let body: Value = serde_json::from_str(copy).unwrap();
+    assert_eq!(body["profiles"], json!(["base-profile", "extra-profile"]));
+    assert_eq!(body["config"]["security.idmap.isolated"], "true");
+}
+
+#[test]
 fn config_is_set_in_the_copys_create_and_a_repeat_changes_nothing() {
     let fake = Fake::new();
     let config = json!({"limits.cpu": "2", "limits.memory": "4GiB", "boot.autostart": "false"});
@@ -1257,13 +1296,13 @@ fn config_refuses_an_unknown_key() {
 #[test]
 fn config_lost_by_the_start_fails_the_final_read_back() {
     let fake = Fake::new();
-    fake.state.lock().expect("state").start_drops_config = true;
+    fake.state.lock().expect("state").transition_fault = TransitionFault::StartDropsConfig;
     assert_eq!(
         instance_ensure(&config_order(&fake, "running", &json!({"limits.cpu": "2"}))).map_err(|failure| failure.code),
         Err("incus.readback_mismatch")
     );
     // Without config the same start reads back as ordered.
     let fake = Fake::new();
-    fake.state.lock().expect("state").start_drops_config = true;
+    fake.state.lock().expect("state").transition_fault = TransitionFault::StartDropsConfig;
     assert_eq!(instance_ensure(&copy_order(&fake, "running")), Ok(2));
 }

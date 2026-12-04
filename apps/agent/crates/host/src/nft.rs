@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -23,6 +24,75 @@ const MAX_RULES: usize = 32;
 const MAX_MATCHES: usize = 8;
 const MAX_COUNTERS: usize = 256;
 const GETENT: &str = "/usr/bin/getent";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestChain {
+    at: crate::at::At,
+    table: String,
+    chain: String,
+    base: String,
+    first_rule: String,
+}
+
+/// Checks a guest inet chain's base policy and first rule, without returning the other rule text.
+///
+/// # Errors
+///
+/// Refuses invalid names or multiline expectations. A failed or truncated nftables read fails
+/// the order, with no command output in the diagnostic.
+pub fn nft_chain_read(system: &impl System, input: &Value) -> Result<Value, Failure> {
+    if !crate::at::objects(input, &[&["at"], &["at", "instance"]]) {
+        return Err(invalid("guest chain"));
+    }
+    let input: GuestChain = crate::parse(input)?;
+    let line = |value: &str| !value.is_empty() && value.len() <= 512
+        && value.bytes().all(|byte| (b' '..=b'~').contains(&byte));
+    if !input.at.valid() || !ident(&input.table) || !ident(&input.chain) || !line(&input.base) || !line(&input.first_rule) {
+        return Err(invalid("guest chain"));
+    }
+    let args = strings(&[
+        "/usr/sbin/nft", "--numeric", "--numeric-priority", "list", "chain", "inet", &input.table, &input.chain,
+    ]);
+    let failed = || {
+        Failure::new(
+            "nft.chain_read_failed",
+            "guest nftables chain could not be read",
+        )
+    };
+    let command_args = input.at.exec_local(Duration::from_secs(5), &args);
+    let result = system
+        .exec_bounded(5, &command_args, 16 * 1024)
+        .map_err(|_| failed())?;
+    if result.code != Some(0) || !result.stdout.ends_with(b"}\n") {
+        return Err(failed());
+    }
+    let text = std::str::from_utf8(&result.stdout).map_err(|_| failed())?;
+    Ok(serde_json::json!({"matched": guest_chain_matches(text, &input)}))
+}
+
+fn guest_chain_matches(text: &str, input: &GuestChain) -> bool {
+    let mut lines = text.lines().map(str::trim);
+    lines.next() == Some(format!("table inet {} {{", input.table).as_str())
+        && lines.next() == Some(format!("chain {} {{", input.chain).as_str())
+        && lines.next() == Some(input.base.as_str())
+        && lines.next() == Some(input.first_rule.as_str())
+}
+
+#[cfg(test)]
+#[test]
+fn guest_chain_requires_the_guard_to_be_first_in_the_expected_base_chain() {
+    let input: GuestChain = crate::parse(&serde_json::json!({
+        "at": {"instance": {"project": "default", "name": "fixture"}},
+        "table": "test_guard", "chain": "output",
+        "base": "type filter hook output priority 0; policy accept;",
+        "first_rule": "ip daddr 192.0.2.1 meta skuid 33 drop",
+    })).unwrap();
+    let yes = "table inet test_guard {\n chain output {\n type filter hook output priority 0; policy accept;\n ip daddr 192.0.2.1 meta skuid 33 drop\n }\n}\n";
+    assert!(guest_chain_matches(yes, &input));
+    assert!(!guest_chain_matches(&yes.replace("hook output", "hook input"), &input));
+    assert!(!guest_chain_matches(&yes.replace("\n ip", "\n accept\n ip"), &input));
+}
 
 /// Anonymous counters on the rules of one table, in chain order and then rule order.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]

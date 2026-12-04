@@ -8,6 +8,7 @@ use App\Domain\Operations\OperationStatus;
 use App\Models\Operation;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\Config;
+use Illuminate\Support\Facades\DB;
 use Orbit\Extensions\Vault\Domain\DatabaseCredentialCatalog;
 use Orbit\Extensions\Vault\Domain\VaultException;
 use Orbit\Extensions\Vault\Domain\VaultSettings;
@@ -22,6 +23,13 @@ final readonly class SyncVaultAction
 
     public function execute(string $trigger = 'operator'): Operation
     {
+        $local = $this->operations->supportsLocal('sync');
+
+        return DB::transaction(fn (): Operation => $this->admit($trigger, $local));
+    }
+
+    private function admit(string $trigger, bool $local): Operation
+    {
         $configuration = $this->settings->configuration() ?? throw new VaultException('vault.not_configured', 'Vaultwarden is not set up. Run vault:setup first.', 409);
         $wanted = [];
         foreach ($this->catalog->build()['items'] as $item) {
@@ -29,10 +37,15 @@ final readonly class SyncVaultAction
                 'cipher' => ['name' => $item->cipher->name, 'notes' => $item->cipher->notes, 'fields' => $item->cipher->fields]];
         }
 
+        $ledger = VaultItem::query()->orderBy('id')->get(['source', 'cipher_id', 'revision_date', 'fingerprint'])
+            ->map(static fn (VaultItem $item): array => ['source' => $item->source, 'cipher_id' => $item->cipher_id,
+                'revision_date' => $item->revision_date, 'fingerprint' => $item->fingerprint])->all();
+
         return $this->operations->execute('sync', [
             ...$configuration->toStoredArray(), 'wanted' => $wanted,
-            'ledger' => VaultItem::query()->orderBy('id')->get(['source', 'cipher_id', 'revision_date', 'fingerprint'])->toArray(),
-        ], $trigger);
+            'ledger' => $ledger,
+        ], $trigger, $local && count($wanted) <= 1 && count($ledger) <= 1
+            && ($wanted === [] || $ledger === [] || $wanted[0]['source'] === $ledger[0]['source']));
     }
 
     /** A tick records at most one intent and skips an unchanged collection between hourly checks. */

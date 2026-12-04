@@ -3,7 +3,7 @@
 //!
 //! An order in main's shape (a positional array, or an object with only `url`, `budget_ms`, `contains` and `lacks`) runs
 //! main's command line and wait, byte for byte. An object with any other option is a request: curl's final status must be
-//! 2xx, or the status the order names, read with a fixed `--write-out`, and the state reads and curl share one deadline.
+//! 2xx, or match the exact status or status mode named in the order. The state reads and curl share one deadline.
 //!
 //! With `at`, the Node's own `curl` reads the answer inside the network namespace of one Incus instance on it, entered with
 //! `nsenter --net=/proc/<pid>/ns/net`: nothing runs inside the instance. The pid is the instance's init, from the Incus API's
@@ -11,6 +11,7 @@
 //! reads may have named another process's namespace, so that answer is a miss.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::os::fd::AsRawFd as _;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -82,6 +83,13 @@ struct Request {
     prefix: Option<String>,
     /// The Incus instance whose network namespace the read runs in.
     at: Option<At>,
+    /// A named private network namespace pinned to its admitted owner and identity.
+    namespace: Option<crate::netns::NamespacePin>,
+    /// Run a plain loopback GET with the guest's own curl through Incus.
+    #[serde(default)]
+    guest_exec: bool,
+    /// Run a public loopback GET as this numeric guest account.
+    account: Option<GuestAccount>,
     method: Option<Method>,
     /// What a `POST` sends, on curl's standard input.
     body: Option<String>,
@@ -93,12 +101,33 @@ struct Request {
     /// `body`: the answer that meets the expectation returns `{"body"}`.
     answer: Option<Answer>,
     /// The final status the answer must have. Omitted, curl `--fail` requires a 2xx.
-    status: Option<u16>,
+    status: Option<ExpectedStatus>,
     /// A PEM file of CAs curl trusts for this read. Hostname checking stays on.
     ca: Option<String>,
     /// `host:port:address` for curl `--resolve`. The host and port are the URL's destination.
     /// The TLS host check stays on.
     resolve: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(untagged)]
+enum ExpectedStatus {
+    Exact(u16),
+    Mode(StatusMode),
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StatusMode {
+    Any,
+    Non5xx,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestAccount {
+    uid: u32,
+    gid: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -204,7 +233,7 @@ fn admitted(url: &str, budget_ms: u64, texts: &[&String]) -> bool {
 /// and each header is an object. serde's derive also fills a struct from a positional array, reads `null` as an omitted
 /// option, and an enum from a one-key object.
 fn shaped(input: &Value) -> bool {
-    crate::at::objects(input, &[&["at"], &["at", "instance"]])
+    crate::at::objects(input, &[&["at"], &["at", "instance"], &["namespace"], &["account"]])
         && TEXTS
             .iter()
             .all(|key| input.get(key).is_none_or(Value::is_string))
@@ -213,7 +242,7 @@ fn shaped(input: &Value) -> bool {
             .all(|key| input.get(*key).is_none_or(Value::is_string))
         && input
             .get("status")
-            .is_none_or(|status| status.as_u64().is_some())
+            .is_none_or(|status| status.is_u64() || status.is_string())
         && input.get("headers").is_none_or(|headers| {
             headers
                 .as_array()
@@ -237,10 +266,29 @@ impl Request {
             .chain(&self.prefix)
             .collect();
         admitted(&self.url, self.budget_ms, &texts)
+            && self
+                .namespace
+                .as_ref()
+                .is_none_or(|pin| self.at.is_none() && pin.valid())
             && self.at.as_ref().is_none_or(|at| {
                 crate::at::instance_name(&at.instance.name)
                     && crate::at::project_name(&at.instance.project)
                     && !at.instance.project.contains('\0')
+            })
+            && (!self.guest_exec || self.guest_get())
+            && self.account.as_ref().is_none_or(|_| {
+                self.at.is_some() && !self.guest_exec
+                    && self.method.is_none_or(|method| method == Method::Get)
+                    && self.headers.is_empty()
+                    && self.ca.is_none()
+                    && self.resolve.is_none()
+                    && !self.insecure
+                    && self.url.strip_prefix("http://127.0.0.1:").is_some_and(|rest| {
+                        rest.split_once('/').is_some_and(|(port, _)| {
+                            port.bytes().all(|byte| byte.is_ascii_digit())
+                                && port.parse::<u16>().is_ok_and(|port| port > 0)
+                        })
+                    })
             })
             && self
                 .body
@@ -250,7 +298,10 @@ impl Request {
             && self.headers.iter().all(header)
             && self
                 .status
-                .is_none_or(|status| (100..=599).contains(&status))
+                .is_none_or(|status| match status {
+                    ExpectedStatus::Exact(code) => (100..=599).contains(&code),
+                    ExpectedStatus::Mode(_) => true,
+                })
             && self.ca.as_ref().is_none_or(|path| {
                 // `--cacert` with `--insecure` does not trust that CA: curl skips certificate and hostname checks.
                 !self.insecure && crate::absolute(path) && crate::bounded(path)
@@ -259,6 +310,21 @@ impl Request {
                 .resolve
                 .as_ref()
                 .is_none_or(|spec| resolve_matches(&self.url, spec))
+    }
+
+    fn guest_get(&self) -> bool {
+        self.at.is_some()
+            && matches!(self.method, None | Some(Method::Get))
+            && self.body.is_none()
+            && self.headers.is_empty()
+            && self.ca.is_none()
+            && self.resolve.is_none()
+            && !self.insecure
+            && self
+                .url
+                .strip_prefix("http://127.0.0.1:")
+                .and_then(|path| path.split_once('/'))
+                .is_some_and(|(port, _)| port.parse::<u16>().is_ok_and(|port| port != 0))
     }
 
     fn met(&self, body: &[u8]) -> bool {
@@ -271,29 +337,48 @@ impl Request {
     }
 
     /// curl's command line: the fixed flags, then the request's own.
-    fn argv(&self, pid: Option<u32>, seconds: &str) -> Vec<String> {
+    fn argv(&self, pid: Option<u32>, seconds: &str, limit: u32) -> Vec<String> {
         let mut argv = Vec::new();
-        if let Some(pid) = pid {
+        if let Some(at) = self.at.as_ref().filter(|_| self.guest_exec) {
+            argv.extend(strings(&[
+                INCUS,
+                "--project",
+                &at.instance.project,
+                "exec",
+                "--disable-stdin",
+                &at.instance.name,
+                "--",
+                "/usr/bin/env",
+                "-i",
+                CURL,
+            ]));
+        } else if let Some(pid) = pid.filter(|_| self.account.is_none()) {
             argv.extend([
                 NSENTER.to_owned(),
                 format!("--net=/proc/{pid}/ns/net"),
                 "--".to_owned(),
             ]);
         }
-        argv.push(CURL.to_owned());
+        if !self.guest_exec {
+            argv.push(CURL.to_owned());
+        }
         argv.extend(strings(&CURL_FIRST));
         argv.extend(strings(&["--globoff", "--silent", "--show-error"]));
         if self.status.is_none() {
             argv.push("--fail".to_owned());
         }
-        argv.extend(strings(&[
-            "--max-redirs",
-            "0",
-            "--max-filesize",
-            &MAX_FILESIZE.to_string(),
-            "--write-out",
-            STATUS,
-        ]));
+        argv.extend(strings(&["--max-redirs", "0"]));
+        if matches!(self.status, Some(ExpectedStatus::Mode(_)))
+            && self.answer.is_none()
+            && self.prefix.is_none()
+            && self.contains.is_empty()
+            && self.lacks.is_empty()
+        {
+            argv.extend(strings(&["--output", "/dev/null"]));
+        } else {
+            argv.extend(strings(&["--max-filesize", &MAX_FILESIZE.to_string()]));
+        }
+        argv.extend(strings(&["--write-out", STATUS]));
         if pid.is_some() {
             argv.extend(strings(&["--noproxy", "*"]));
         }
@@ -320,6 +405,10 @@ impl Request {
             argv.extend(strings(&["--data-binary", "@-"]));
         }
         argv.extend(strings(&["--max-time", seconds, "--", &self.url]));
+        if let Some((at, account)) = self.at.as_ref().zip(self.account.as_ref()) {
+            return crate::at::At::named(&at.instance.project, &at.instance.name)
+                .exec_account(Duration::from_secs(u64::from(limit)), account.uid, account.gid, &argv);
+        }
         argv
     }
 }
@@ -481,6 +570,11 @@ fn read(system: &impl System, request: &Request, deadline: Instant) -> Result<Ve
         }
         None => None,
     };
+    let namespace = request
+        .namespace
+        .as_ref()
+        .map(|pin| pin.open(system))
+        .transpose()?;
     let left = deadline.saturating_duration_since(system.now());
     if left.as_millis() == 0 {
         return Err(unmet("the budget ended before the read"));
@@ -491,8 +585,23 @@ fn read(system: &impl System, request: &Request, deadline: Instant) -> Result<Ve
         .saturating_add(2);
     let stdin = (request.method == Some(Method::Post))
         .then(|| request.body.as_deref().unwrap_or_default().as_bytes());
+    let mut argv = request.argv(pid, &seconds, outer);
+    if let Some(namespace) = &namespace {
+        argv.splice(
+            0..0,
+            [
+                NSENTER.to_owned(),
+                format!(
+                    "--net=/proc/{}/fd/{}",
+                    std::process::id(),
+                    namespace.as_raw_fd()
+                ),
+                "--".to_owned(),
+            ],
+        );
+    }
     let (code, mut out) = system
-        .status_input(outer, &request.argv(pid, &seconds), stdin)
+        .status_input(outer, &argv, stdin)
         .map_err(|_| unmet("no successful answer"))?;
     // curl's exit 63: `--max-filesize` stopped the body, with or without a `Content-Length`.
     if code == Some(CURL_FILESIZE_EXCEEDED) {
@@ -510,11 +619,7 @@ fn read(system: &impl System, request: &Request, deadline: Instant) -> Result<Ve
         out.clear();
     }
     if !final_status(request, &status) {
-        let detail = match request.status {
-            Some(expected) => format!("the final status is not {expected}"),
-            None => "the final status is not 2xx".to_owned(),
-        };
-        return Err(unmet(&detail));
+        return Err(unmet("the final status does not meet the expectation"));
     }
     if !request.met(&out) {
         return Err(unmet("the answer does not meet the expectation"));
@@ -524,6 +629,9 @@ fn read(system: &impl System, request: &Request, deadline: Instant) -> Result<Ve
             return Err(unmet("the instance's process changed during the read"));
         }
     }
+    if let Some(pin) = &request.namespace {
+        pin.still(system)?;
+    }
     // An answer whose checks end after the budget meets nothing: the wait is bounded by the budget.
     if system.now() > deadline {
         return Err(unmet("the answer came after the budget"));
@@ -531,13 +639,74 @@ fn read(system: &impl System, request: &Request, deadline: Instant) -> Result<Ve
     Ok(out)
 }
 
-/// The final status is the expected one, or a 2xx when the order names none.
-fn final_status(request: &Request, status: &[u8]) -> bool {
-    let digits = status.len() == STATUS_DIGITS && status.iter().all(u8::is_ascii_digit);
-    match request.status {
-        Some(expected) => digits && status == expected.to_string().as_bytes(),
-        None => digits && status >= b"200" && status <= b"299",
+#[cfg(test)]
+mod guest_exec_tests {
+    use serde_json::{json, Value};
+
+    use super::Request;
+
+    #[test]
+    fn guest_exec_probes_the_named_guests_loopback_get_without_a_shell() {
+        let admitted = json!({
+            "url": "http://127.0.0.1:3773/.well-known/t3/environment",
+            "budget_ms": 1500,
+            "at": {"instance": {"project": "p1", "name": "guest"}},
+            "guest_exec": true,
+            "answer": "body",
+        });
+        let request: Request = serde_json::from_value(admitted.clone()).unwrap();
+        assert!(request.valid());
+        let argv = request.argv(Some(42), "1.5", 2);
+        assert_eq!(
+            &argv[..10],
+            [
+                "/usr/bin/incus",
+                "--project",
+                "p1",
+                "exec",
+                "--disable-stdin",
+                "guest",
+                "--",
+                "/usr/bin/env",
+                "-i",
+                "/usr/bin/curl"
+            ]
+        );
+        assert!(argv.windows(2).any(|pair| pair == ["--noproxy", "*"]));
+        assert_eq!(
+            argv.last(),
+            Some(&admitted["url"].as_str().unwrap().to_owned())
+        );
+        for (field, invalid) in [
+            ("url", json!("http://10.44.0.2:3773/")),
+            ("url", json!("http://127.0.0.1:0/")),
+            ("method", json!("POST")),
+            (
+                "headers",
+                json!([{"name":"Authorization","value":"placeholder"}]),
+            ),
+            ("at", Value::Null),
+        ] {
+            let mut input = admitted.clone();
+            input[field] = invalid;
+            let request: Request = serde_json::from_value(input).unwrap();
+            assert!(!request.valid(), "{field}");
+        }
     }
+}
+
+/// Match the final HTTP status emitted by curl. A transport failure's 000 never matches.
+fn final_status(request: &Request, status: &[u8]) -> bool {
+    if status.len() != STATUS_DIGITS || !status.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let (low, high): (&[u8], &[u8]) = match request.status {
+        Some(ExpectedStatus::Exact(expected)) => return status == expected.to_string().as_bytes(),
+        Some(ExpectedStatus::Mode(StatusMode::Any)) => (b"100", b"599"),
+        Some(ExpectedStatus::Mode(StatusMode::Non5xx)) => (b"100", b"499"),
+        None => (b"200", b"299"),
+    };
+    (low..=high).contains(&status)
 }
 
 /// Whether `spec` is a `--resolve` pin curl will use for `url`.
@@ -831,3 +1000,37 @@ const CURL_FILESIZE_EXCEEDED: i32 = 63;
 
 /// The digits `--write-out %{http_code}` appends.
 const STATUS_DIGITS: usize = 3;
+
+#[cfg(test)]
+mod guest_account_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn guest_account_reads_loopback_as_the_admitted_numeric_identity() {
+        let request = json!({
+            "at":{"instance":{"project":"copies","name":"instance-9"}},
+            "account":{"uid":2750,"gid":2750},
+            "url":"http://127.0.0.1:3773/.well-known/t3/environment",
+            "budget_ms":3000,"answer":"body"
+        });
+        let decode = |row: &Value| serde_json::from_value::<Request>(row.clone()).unwrap();
+        let admitted = decode(&request);
+        assert!(admitted.valid());
+        let argv = admitted.argv(Some(42), "2.900", 4);
+        assert_eq!(argv[0], INCUS);
+        assert!(argv.windows(4).any(|fields| fields == ["--user", "2750", "--group", "2750"]));
+        assert!(argv.windows(2).any(|fields| fields == ["--noproxy", "*"]));
+        assert!(argv.iter().all(|arg| arg != NSENTER));
+
+        for url in [
+            "http://127.0.0.1:3773@example.test/",
+            "http://127.0.0.1:0/",
+            "https://127.0.0.1:3773/",
+        ] {
+            let mut refused = request.clone();
+            refused["url"] = json!(url);
+            assert!(!decode(&refused).valid());
+        }
+    }
+}

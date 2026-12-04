@@ -1,0 +1,67 @@
+{
+  "candidate_binary_sha256": "693642ba408a129b23e87aa4988e95f59c436b76bebdacd022f2c9c9a438fcd9",
+  "candidate_source": "e456184dbbac21d5fd595a1214862652c88ce1ea",
+  "case_id": "executor-gateway-transition-parity",
+  "fixture_directory_removed": true,
+  "observed": [
+    {
+      "accepted": true,
+      "kind": "executor.proof",
+      "settlement_error": null,
+      "status": "succeeded",
+      "wait": "done"
+    },
+    {
+      "accepted": false,
+      "kind": "executor.proof",
+      "settlement_error": "executor.proof_not_accepted",
+      "status": "failed",
+      "wait": "done"
+    },
+    {
+      "accepted": true,
+      "kind": "executor.proof",
+      "settlement_error": "executor.proof_timeout",
+      "status": "failed",
+      "wait": "timeout"
+    },
+    {
+      "accepted": true,
+      "kind": "executor.power_proof",
+      "settlement_error": null,
+      "status": "succeeded",
+      "wait": "partial"
+    },
+    {
+      "accepted": true,
+      "kind": "executor.power_proof",
+      "settlement_error": "executor.proof_timeout",
+      "status": "failed",
+      "wait": "timeout"
+    }
+  ],
+  "run": {
+    "completedAt": "2026-12-02T14:47:29.648Z",
+    "duration": 10769,
+    "id": "561fc5f4-e2e4-4aa5-b95c-c26458cecad5",
+    "status": "succeeded",
+    "steps": {
+      "case/compare": {
+        "duration_ms": 9758,
+        "status": "succeeded"
+      },
+      "case/verify": {
+        "duration_ms": 28,
+        "status": "succeeded"
+      },
+      "cleanup/remove-runtime": {
+        "duration_ms": 772,
+        "status": "succeeded"
+      }
+    },
+    "workflowId": "98a5ca50-8561-46cf-a419-0c763cedad33"
+  },
+  "scope": "Gateway SQLite and Unix socket settlement on simulated waiter results",
+  "stock_php": "3c2770a9d8422540e6dfd48c8af2491ee4e4cd96",
+  "temporary_registration": true
+}

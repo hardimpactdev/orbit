@@ -1,0 +1,28 @@
+{
+  "scenario_id": "tasks-provision-routing-control",
+  "source_sha": "b958583b5455e5272f57ad9a28483300fc85a80a",
+  "run_id": "77c2d48a-428f-4e83-932f-fbb108a0050c",
+  "started_at": "2026-12-02T21:38:21.124Z",
+  "verified_at": "2026-12-02T21:38:28.903Z",
+  "duration_ms": 7779,
+  "job": "comparison",
+  "assert_step": "refusal-and-cleanup",
+  "expected": {
+    "provision_http_status": 422,
+    "cancel_unavailable_http_status": 503,
+    "operation_delta": 0,
+    "queue_delta": 0,
+    "fixture_disposed": true,
+    "staging_disposed": true
+  },
+  "observed": {
+    "provision_http_status": 422,
+    "cancel_unavailable_http_status": 503,
+    "operation_delta": 0,
+    "queue_delta": 0,
+    "fixture_disposed": true,
+    "staging_disposed": true
+  },
+  "php_vs_rust_parity": false,
+  "verdict": "passed"
+}

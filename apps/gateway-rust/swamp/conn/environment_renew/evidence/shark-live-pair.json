@@ -1,0 +1,93 @@
+{
+  "scenario_id": "conn-environment-live-pair",
+  "source_commit": "9b5bff59522cabfdb8730da7a4ab9583afa5e89b",
+  "run_id": "62f87fa4-b0c9-4f97-8393-f56d5d95993f",
+  "status": "succeeded",
+  "verified_at": "2026-12-02T21:56:24.067Z",
+  "duration_ms": 43301,
+  "conn_version": "0.7.0",
+  "jobs": [
+    {
+      "name": "compare",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "run",
+          "status": "succeeded",
+          "duration": 43215
+        },
+        {
+          "name": "verify",
+          "status": "succeeded",
+          "duration": 3
+        }
+      ]
+    },
+    {
+      "name": "cleanup",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "clear-gateway-copies",
+          "status": "succeeded",
+          "duration": 54
+        }
+      ]
+    }
+  ],
+  "proof": "renew",
+  "observed": [
+    {
+      "owner": "stock",
+      "renewal": {
+        "status": "succeeded",
+        "replacement_authenticated": true,
+        "old_credential_revoked": true,
+        "redacted_public_result": true,
+        "effective_scopes": [
+          "access:read",
+          "access:write",
+          "orchestration:operate",
+          "orchestration:read",
+          "relay:read",
+          "relay:write",
+          "terminal:operate"
+        ]
+      },
+      "operations": {
+        "conn.environment_renew": {
+          "id": 1,
+          "run_id": "e1c587c0-de62-4af5-9d6b-ad1b8641d97e"
+        }
+      }
+    },
+    {
+      "owner": "rust",
+      "renewal": {
+        "status": "succeeded",
+        "replacement_authenticated": true,
+        "old_credential_revoked": true,
+        "redacted_public_result": true,
+        "effective_scopes": [
+          "access:read",
+          "access:write",
+          "orchestration:operate",
+          "orchestration:read",
+          "relay:read",
+          "relay:write",
+          "terminal:operate"
+        ]
+      },
+      "operations": {
+        "conn.environment_renew": {
+          "id": 1,
+          "run_id": "engine-1",
+          "receipt_action": "conn.guest_session.issue",
+          "receipt_status": "done"
+        }
+      }
+    }
+  ],
+  "invocation_changed": false,
+  "fixture_leftovers": 0
+}

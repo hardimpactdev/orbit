@@ -1,0 +1,69 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+B=$(dirname "$0") N=$1 timing=$2 phase=$3
+[[ $N =~ ^wr-cap-[a-z0-9]{1,10}$ && $timing =~ ^(queued|bound)$ ]]
+cd "$B"; D=$(./fx path "$N"); out=$B/results/$N
+inside() { ./fx in "$N" -- "$@"; }
+target() { ./fx target "$N" -- "$@"; }
+fingerprints() {
+    for command in iptables-save ip6tables-save; do
+        sudo -n "$command" | sed -E '/^#/d; s/\[[0-9]+:[0-9]+\]//g' | sha256sum
+    done
+    sudo -n find /etc/ufw /usr/sbin/ufw -type f -exec sha256sum {} + | LC_ALL=C sort | sha256sum
+}
+identity() {
+    target sh -ec '
+        cat /etc/orbit/executor/node
+        readlink /proc/self/ns/net
+        sha256sum /usr/local/bin/orbit-agent /etc/orbit/executor/gateway.pub
+        systemctl is-active orbit-executor.service'
+}
+probe() { inside python3 "$B/probe.py" "$D" "$B" "$timing" "$phase"; }
+case $phase in
+legacy)
+    test ! -e "$D"; mkdir -p "$B/results"; mkdir "$out"
+    fingerprints >"$out/host-before"
+    ./fx up "$N"
+    inside "$B/control" "$D" "$B" init
+    identity >"$out/node-before"
+    target cat /etc/orbit/executor/enabled >"$out/enabled-before"
+    [[ $(cat "$out/enabled-before") == host ]]
+    target systemctl show -p MainPID --value orbit-executor.service >"$out/pid-before"
+    target ufw status numbered >"$out/rules-before"
+    ! grep -q '8443/tcp' "$out/rules-before" || exit 1
+    probe
+    ;;
+upgrade)
+    target sh -eu -c '
+        test "$(cat /etc/orbit/executor/enabled)" = host
+        printf "host\nfirewall\n" >/etc/orbit/executor/enabled.new
+        chmod 644 /etc/orbit/executor/enabled.new
+        mv /etc/orbit/executor/enabled.new /etc/orbit/executor/enabled
+        systemctl restart orbit-executor.service'
+    identity >"$out/node-after"; cmp "$out/node-before" "$out/node-after"
+    target cat /etc/orbit/executor/enabled >"$out/enabled-after"
+    target systemctl show -p MainPID --value orbit-executor.service >"$out/pid-after"
+    [[ $(cat "$out/pid-before") != 0 && $(cat "$out/pid-after") != 0 && $(cat "$out/pid-before") != "$(cat "$out/pid-after")" ]]
+    probe
+    target ufw status numbered >"$out/rules-open"
+    [[ $(grep -c '8443/tcp' "$out/rules-open") == 2 ]]
+    ;;
+fresh)
+    probe
+    target ufw status numbered >"$out/rules-closed"
+    ! grep -q '8443/tcp' "$out/rules-closed" || exit 1
+    sha256sum rust-gateway php/apps/gateway/public/index.php workflow.yaml probe.py wire.php step
+    ;;
+cleanup)
+    test -f "$out/host-before"
+    for file in case.json wire.jsonl allow-history.json; do
+        [[ ! -e "$D/$file" ]] || cp "$D/$file" "$out/"
+    done
+    result=$(./fx down "$N"); echo "$result"; [[ $result == "down $N left=0" ]]
+    sudo -n rm -rf --one-file-system -- "$D"
+    test ! -e "$D"; test ! -d "/sys/fs/cgroup/system.slice/orbit-$N.scope"
+    fingerprints >"$out/host-after"; cmp "$out/host-before" "$out/host-after"
+    echo 'host unchanged and fixture removed'
+    ;;
+esac

@@ -1,0 +1,43 @@
+sequenceDiagram
+  %% Peer DNS reconciliation R2 · Wave 5
+  %% status: draft
+  %% command: POST /api/v1/fleet/nodes/<node>/peer-dns · orbit:peer-dns-reconcile
+  %% kind: fleet.peer_dns
+  autonumber
+  %% lane TR icon=terminal pill=caller tone=gray
+  %% lane GW icon=server pill=intent tone=blue
+  %% lane EN icon=workflow pill=executes tone=purple
+  %% lane N icon=server pill=target tone=amber
+  participant TR as Caller<br/>operator · API
+  participant GW as Gateway<br/>ordinary PHP entry
+  participant EN as Gateway engine<br/>Rust worker
+  participant N as Target Node<br/>signed executor
+  TR->>GW: Reconcile peer DNS<br/>bodyless POST or explicit sweep
+  Note over GW: Replay the same key<br/>refuse an overlapping peer writer
+  %%> Requirements:
+  %%> - Active WireGuard caller with access to the Node, or local Gateway maintenance.
+  %%> - The fence covers stock DNS, network converge, removal and Gateway-initiated native repair.
+  GW->>N: Verify eligible signed target<br/>live link · file digest · public resolution
+  %%> Requirements:
+  %%> - The selected worker shares the Gateway SQLite file and the Node reports all required actions.
+  %%> - Match the admitted public key and require a public answer outside orbit.
+  Note over GW: Bind intent and owner<br/>use stock outside the signed scope
+  GW-->>TR: 202 Accepted<br/>Operation ID · sweep prints IDs
+  GW->>EN: Publish committed start<br/>resume the recorded owner on retries
+  EN->>N: Keep the boot hook<br/>wireguard.dns_hook.ensure
+  %%> Requirements:
+  %%> - Hold the peer writer lock, refuse pending recovery and check the live key.
+  %%> - Replace exactly one managed PostUp in Interface under the admitted digest.
+  EN->>N: Keep the DNS marker<br/>file.ensure · root:root 0600
+  EN->>N: Ensure the resolver link<br/>resolved.link.ensure
+  EN->>N: Verify split resolution<br/>two uncached resolved.query.read calls
+  %%> Checks:
+  %%> - gateway.orbit answers through orbit and example.com answers outside orbit.
+  alt All steps settle successfully
+    EN-->>GW: Commit succeeded<br/>server and domains
+  else Failed, cancelled or past deadline
+    EN-->>GW: Record the bound outcome<br/>settle any uncertain write under the fence
+  end
+  loop until terminal
+    TR->>GW: Read the Operation<br/>operation:show
+  end

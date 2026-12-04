@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+trap 'printf "Runtime failed at line %s\n" "$LINENO" >&2' ERR
+umask 077
+phase=${1:?}
+fixture=${2:?}
+[[ $EUID == 0 && $fixture =~ ^p1-[a-f0-9]{16}$ && $(hostname -s) == "$fixture-gateway" ]]
+base="/var/tmp/mig-transfer-$fixture"
+app="$base/source/apps/gateway"
+product="$base/source/swamp"
+owner=$(cat "$base/owner")
+cd "$app"
+export APP_ENV=local APP_URL=https://gateway.orbit APP_KEY="$(cat "$base/keys/laravel")"
+export DB_CONNECTION=sqlite DB_DATABASE="$base/gateway.sqlite"
+export HOME="$base/home" ORBIT_HOME="$base/home" LARAVEL_STORAGE_PATH="$base/storage"
+export CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database BROADCAST_CONNECTION=null LOG_CHANNEL=stderr
+export ORBIT_AGENT_DELIVERY="$base/delivery.json" ORBIT_GATEWAY_CHECKOUT="$app"
+export ORBIT_ENGINE_KINDS= ORBIT_NATS_SEED=
+export ORBIT_SWAMP_ADDRESS=127.0.0.1 ORBIT_SWAMP_CA_PATH="$base/home/ca/root.pem"
+export ORBIT_SWAMP_SSH_PUBLIC_KEY="$(cat /etc/orbit/swamp-role-worker/ssh-identity.pub)"
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+
+swamp_fixture() {
+    local proxy=http://127.0.0.1:38081
+    if [[ $1 == worker && $2 == connect ]]; then proxy=; fi
+    runuser -u orbit -- env HOME=/home/orbit HTTPS_PROXY="$proxy" https_proxy="$proxy" \
+        NO_PROXY=127.0.0.1,10.237.27.2,gateway.orbit,swamp.orbit no_proxy=127.0.0.1,10.237.27.2,gateway.orbit,swamp.orbit \
+        SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 \
+        SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/club/swamp-club-api-key \
+        SWAMP_HOME="$base/swamp-user/home" SWAMP_CONFIG_DIR="$base/swamp-user/config" \
+        ANSIBLE_HOME="$base/swamp-user/ansible" DENO_DIR="$base/deno" /usr/local/bin/swamp "$@"
+}
+php_fixture() { php "$base/fixture.php" "$1" "$base" "$fixture"; }
+api() { curl --noproxy '*' -fsS --max-time 10 -H 'Accept: application/json' "$@"; }
+wait_for() {
+    for ((attempt=0;attempt<120;attempt++)); do
+        if "$@" >/dev/null 2>&1; then return; fi
+        sleep .25
+    done
+    printf 'Transfer readiness failed: %s\n' "$1" >&2
+    return 1
+}
+start() {
+    local service=$1
+    shift
+    "$@" </dev/null >"$base/logs/$service.log" 2>&1 &
+}
+
+if [[ $owner == rust ]]; then
+    source "$base/rust-bus"
+    if [[ $phase != services ]]; then transfer_bus_env; fi
+fi
+
+case "$phase" in
+    services)
+        chmod 711 "$base" "$base/source"
+        install -d -o orbit -g orbit -m 700 "$base/swamp-user" "$base/worker-cache"
+        install -d -o root -g root -m 700 "$base/logs" /run/orbit
+        # The copied Gateway can boot units that initialize this directory
+        # as www-data. The fixture queue and scheduler state use root.
+        rm -rf -- /run/orbit/project-documents
+        if [[ $owner == rust ]]; then
+            start_transfer_bus
+        else
+            cd "$product"
+            sed -i "s/^repoId:.*/repoId: $(cat /proc/sys/kernel/random/uuid)/" .swamp.yaml
+            chown -R orbit:orbit "$product" "$base/deno"
+            swamp_fixture vault create local_encryption orbit-control-inputs --json >/dev/null
+            swamp_fixture access token mint gateway --principal "user:mig-transfer-$fixture" --duration 20m --json >/dev/null
+            swamp_fixture access token reveal gateway --yes --json |
+                python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("token") or d.get("credential") or d["value"])' >"$base/keys/swamp-api"
+            swamp_fixture worker token create "mig-transfer-$fixture" --duration 20m --json |
+                python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/keys/swamp-worker"
+            for name in swamp-api swamp-worker; do
+                install -o orbit -g orbit -m 600 "$base/keys/$name" "$base/swamp-user/$name"
+            done
+            start serve swamp_fixture serve --host 127.0.0.1 --port 9418 --auth-mode token --admins "user:mig-transfer-$fixture" \
+                --no-schedule --enable-internal-api --trusted-hosts swamp.orbit
+            wait_for api http://127.0.0.1:9418/ready
+            start worker swamp_fixture worker connect ws://127.0.0.1:9418 --label role=swamp --concurrency 1 \
+                --token-file "$base/swamp-user/swamp-worker" --server-token-file "$base/swamp-user/swamp-api" --cache-dir "$base/worker-cache"
+            wait_for grep -F 'Enrolled' "$base/logs/worker.log"
+            export ORBIT_SWAMP_RUN_TOKEN="$(cat "$base/keys/swamp-api")"
+            export ORBIT_SWAMP_READ_TOKEN="$ORBIT_SWAMP_RUN_TOKEN"
+        fi
+        cd "$app"
+        start api php -S 10.237.27.2:18431 -t public public/index.php
+        wait_for api http://10.237.27.2:18431/up
+        start tls /usr/bin/caddy run --config "$base/gateway.Caddyfile" --adapter caddyfile
+        wait_for api --cacert "$base/home/ca/root.pem" https://gateway.orbit/up
+        if [[ $owner == php ]]; then
+            wait_for api --cacert "$base/home/ca/root.pem" https://swamp.orbit/ready
+        fi
+        touch "$base/ready"
+        wait -n
+        exit 1
+        ;;
+    act)
+        if [[ $owner == php ]]; then
+            export ORBIT_SWAMP_RUN_TOKEN="$(cat "$base/keys/swamp-api")"
+            export ORBIT_SWAMP_READ_TOKEN="$ORBIT_SWAMP_RUN_TOKEN"
+        fi
+        id=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["instance"])' <"$base/seed.json")
+        status=$(curl --noproxy '*' -sS --max-time 15 -H 'Accept: application/json' -H 'Content-Type: application/json' \
+            --data '{"node_id":3}' -o "$base/accepted.json" -w '%{http_code}' "http://10.237.27.2:18431/api/v1/instances/$id/transfer")
+        [[ $status == 202 ]]
+        operation=$(python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; assert d["kind"]=="instance.transfer"; print(d["id"])' <"$base/accepted.json")
+        queue_status=0
+        php_fixture queue || queue_status=$?
+        if ((queue_status != 0)); then
+            api "http://10.237.27.2:18431/api/v1/operations/$operation" >"$base/terminal.json" || :
+            exit "$queue_status"
+        fi
+        for ((attempt=0;attempt<240;attempt++)); do
+            php_fixture settle
+            api "http://10.237.27.2:18431/api/v1/operations/$operation" >"$base/terminal.json"
+            status=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["status"])' <"$base/terminal.json")
+            case "$status" in
+                succeeded) exit 0 ;;
+                running|waiting|queued) sleep 1 ;;
+                *) exit 1 ;;
+            esac
+        done
+        exit 1
+        ;;
+    observe) php_fixture observe ;;
+    *) exit 2 ;;
+esac

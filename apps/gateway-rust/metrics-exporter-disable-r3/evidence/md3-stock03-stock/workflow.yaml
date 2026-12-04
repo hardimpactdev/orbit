@@ -1,0 +1,70 @@
+id: 44b82043-97a3-429b-8842-db8a661cf770
+name: exporter-disable-without-metrics-owner
+version: 1
+description: Prove the pinned ordinary root Metrics exporter DELETE with an explicit enabled preference and no Metrics role.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^md3-[a-z0-9]{1,14}$'}
+    owner: {type: string, enum: [stock, rust]}
+  required: [fixture, owner]
+jobs:
+- name: setup
+  steps:
+  - name: verify
+    task:
+      <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: '${{ "md3-verify-" + inputs.fixture + "-" + inputs.owner }}'
+      inputs:
+        env: &env {FIXTURE: '${{ inputs.fixture }}', OWNER: '${{ inputs.owner }}'}
+        run: '/home/orbit/metrics-exporter-r3-disable-81337f55/proof/run-step "$FIXTURE" "$OWNER" verify'
+  - name: release-and-scope
+    dependsOn: [{step: verify, condition: &ok {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.verify.outputs.stdout.contains("release_verified=yes fixture_absent=yes")'
+      message: Release source and the private scope are verified.
+      severity: high
+- name: case
+  dependsOn: [{job: setup, condition: *ok}]
+  steps:
+  - name: ordinary-delete
+    task:
+      <<: *command
+      behaviorName: '${{ "md3-delete-" + inputs.fixture + "-" + inputs.owner }}'
+      inputs:
+        env: *env
+        run: '/home/orbit/metrics-exporter-r3-disable-81337f55/proof/run-step "$FIXTURE" "$OWNER" run'
+  - name: public-receipt-and-effects
+    dependsOn: [{step: ordinary-delete, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps["ordinary-delete"].outputs.stdout.contains("open_202=yes canonical_input=yes compact_get=yes stable_target=yes replayed_without_start=yes preference_only=yes preference_restored=yes redacted_both_channels=yes") && steps["ordinary-delete"].outputs.stdout.contains("host_unchanged=yes sshd_host_key_verified=yes")'
+      message: The ordinary DELETE and replay preserve the public contract and change only the preference.
+      severity: high
+  - name: execution-owner
+    dependsOn: [{step: public-receipt-and-effects, condition: *ok}]
+    task:
+      type: assert
+      expr: 'inputs.owner == "stock" && steps["ordinary-delete"].outputs.stdout.contains("stock_workflow_start=1 registered_terminal_found=yes host_work=0")'
+      message: The ordinary stock Gateway starts the pinned native workflow and projects its registered terminal assertion with zero host work.
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: setup, condition: &finished {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: case, condition: *finished}
+  steps:
+  - name: dispose
+    task:
+      <<: *command
+      behaviorName: '${{ "md3-cleanup-" + inputs.fixture + "-" + inputs.owner }}'
+      inputs:
+        env: *env
+        run: '/home/orbit/metrics-exporter-r3-disable-81337f55/proof/run-step "$FIXTURE" "$OWNER" cleanup'
+  - name: disposed
+    dependsOn: [{step: dispose, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.dispose.outputs.stdout.contains("runtime_absent=yes scope_absent=yes namespaces_absent=yes")'
+      message: The owned fixture runtime, scope and namespaces are gone.
+      severity: high

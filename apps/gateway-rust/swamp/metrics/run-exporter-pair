@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+export HOME=/home/orbit SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+base=$(cd -- "$(dirname -- "$0")" && pwd)
+[[ $base =~ ^/home/orbit/metrics-exporter-(enable|disable)-[a-zA-Z0-9]{8}$ ]]
+cd "$base"
+
+cleanup() {
+    local pid file leg
+    shopt -s nullglob
+    for file in "$base"/legs/*/*.pid; do
+        leg=${file%/*}
+        read -r pid <"$file"
+        if [[ $(readlink "/proc/$pid/cwd" 2>/dev/null || true) == "$leg" ]]; then
+            kill "$pid" 2>/dev/null || true
+            for _ in {1..50}; do
+                [[ $(readlink "/proc/$pid/cwd" 2>/dev/null || true) == "$leg" ]] || break
+                sleep 0.1
+            done
+            [[ $(readlink "/proc/$pid/cwd" 2>/dev/null || true) != "$leg" ]] || return 1
+        fi
+    done
+    rm -rf -- "$base/legs"
+    test ! -e "$base/legs"
+}
+
+if [[ ${1:-} == cleanup ]]; then
+    cleanup
+    echo leftovers=0
+    exit
+fi
+trap cleanup EXIT
+mkdir legs
+case "${base##*/}" in
+    metrics-exporter-enable-*) operation=enable ;;
+    metrics-exporter-disable-*) operation=disable ;;
+esac
+export ORBIT_SWAMP_ADDRESS=127.0.0.1
+addr=$ORBIT_SWAMP_ADDRESS
+exec 9</home/orbit
+flock -w 20 9
+for owner in php rust; do
+    mkdir "legs/$owner"
+    (
+        cd "legs/$owner"
+        checkout="$base/$owner/apps/gateway"
+        export APP_ENV=testing APP_DEBUG=false APP_KEY="base64:$(openssl rand -base64 32)"
+        export DB_CONNECTION=sqlite DB_DATABASE="$PWD/gateway.sqlite" ORBIT_HOME="$PWD/orbit-home"
+        export CACHE_STORE=array QUEUE_CONNECTION=sync ORBIT_GATEWAY_QUEUE_DRIVER=database SESSION_DRIVER=array LOG_CHANNEL=stderr
+        export ORBIT_RUST_ENGINE_SOCKET='' ORBIT_RUST_METRICS_EXPORTER_PREFERENCE=false BROADCAST_CONNECTION=null
+        unset ORBIT_NATS_SEED ORBIT_ENGINE_KINDS SWAMP_SERVE_URL SWAMP_SERVER_URL SWAMP_SERVER_TOKEN
+        ssh-keygen -q -t ed25519 -N '' -f fixture-ssh
+        export ORBIT_SWAMP_SSH_PUBLIC_KEY
+        ORBIT_SWAMP_SSH_PUBLIC_KEY=$(cat fixture-ssh.pub)
+        mkdir "$ORBIT_HOME"
+        touch "$DB_DATABASE"
+        (cd "$checkout"; php artisan migrate --force --no-interaction) >migrate.log 2>&1 || { tail -15 migrate.log >&2; exit 1; }
+        php "$base/gateway.php" "$checkout" seed "$operation"
+        if [[ $owner == php ]]; then
+            export ORBIT_SWAMP_CA_PATH="$PWD/ca.pem" SWAMP_CA_CERT="$PWD/ca.pem" SWAMP_SERVER_TOKEN_FILE="$PWD/token"
+            swamp repo init serve --tool none --no-vault --no-telemetry >init.log 2>&1
+            cp "$base"/product-workflows/*.yaml serve/workflows/
+            swamp access token mint fixture --repo-dir serve --principal user:fixture --no-telemetry >mint.log 2>&1
+            swamp access token reveal fixture --repo-dir serve --json --no-telemetry |
+              python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$SWAMP_SERVER_TOKEN_FILE"
+            (
+              openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=fixture-ca -keyout ca.key -out ca.pem
+              openssl req -new -newkey rsa:2048 -nodes -subj /CN=swamp.orbit -keyout key.pem -out cert.csr
+              printf 'subjectAltName=DNS:swamp.orbit,IP:%s\nbasicConstraints=critical,CA:FALSE\n' "$addr" >cert.ext
+              openssl x509 -req -in cert.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 -extfile cert.ext -out cert.pem
+            ) >tls.log 2>&1
+            swamp serve --repo-dir serve --host "$addr" --port 443 --trusted-hosts swamp.orbit \
+              --cert-file "$PWD/cert.pem" --key-file "$PWD/key.pem" --auth-mode token --admins user:fixture --no-telemetry >serve.log 2>&1 &
+            echo $! >serve.pid
+            export SWAMP_SERVE_URL="wss://$addr"
+            for _ in {1..80}; do
+              curl --noproxy '*' -sf --cacert ca.pem "https://$addr/ready" >/dev/null && break
+              sleep 0.25
+            done
+            curl --noproxy '*' -sf --cacert ca.pem "https://$addr/ready" >/dev/null || { tail -15 serve.log >&2; exit 1; }
+            export ORBIT_SWAMP_RUN_TOKEN
+            read -r ORBIT_SWAMP_RUN_TOKEN <"$SWAMP_SERVER_TOKEN_FILE"
+            export ORBIT_SWAMP_READ_TOKEN="$ORBIT_SWAMP_RUN_TOKEN"
+            php "$checkout/artisan" queue:work gateway --queue=operation-starts,operations-prompt,operations --sleep=1 >queue.log 2>&1 &
+            echo $! >queue.pid
+        else
+            export ORBIT_NATS_PORT
+            ORBIT_NATS_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+            php "$base/gateway.php" "$checkout" bus "$operation"
+            export ORBIT_NATS_SEED
+            read -r ORBIT_NATS_SEED <account.seed
+            php "$base/gateway.php" "$checkout" config "$operation" >nats.conf
+            "$base/nats-server" -c nats.conf >nats.log 2>&1 &
+            echo $! >nats.pid
+            for _ in {1..50}; do
+                grep -q 'Server is ready' nats.log && break
+                sleep 0.1
+            done
+            grep -q 'Server is ready' nats.log
+            export ORBIT_RUST_ENGINE_SOCKET="$PWD/engine.sock" ORBIT_RUST_METRICS_EXPORTER_PREFERENCE=true
+            SPIKE_NATIVE_DB="$PWD/native.sqlite" SPIKE_NATS_URL="nats://127.0.0.1:$ORBIT_NATS_PORT" \
+                SPIKE_NATS_SEED_FILE="$PWD/gateway.seed" "$base/gateway-rust" engine:worker >rust.log 2>&1 &
+            echo $! >rust.pid
+            for _ in {1..50}; do
+                [[ -S $ORBIT_RUST_ENGINE_SOCKET ]] && break
+                sleep 0.1
+            done
+            test -S "$ORBIT_RUST_ENGINE_SOCKET"
+            php "$checkout/artisan" orbit:engine-consume >consumer.log 2>&1 &
+            echo $! >consumer.pid
+            for _ in {1..50}; do
+                grep -q 'consuming receipts' consumer.log && break
+                sleep 0.1
+            done
+            grep -q 'consuming receipts' consumer.log
+        fi
+        started=$(date +%s%N)
+        if ! php "$base/gateway.php" "$checkout" "$owner" "$operation" >"$base/$owner.json" 2>gateway.log; then
+            grep -E '^(Unexpected admission|Terminal status|Metrics proof failed)' gateway.log >&2 || true
+            exit 1
+        fi
+        echo "$owner gateway_ms=$(( ($(date +%s%N) - started) / 1000000 ))"
+    )
+done
+python3 - "$operation" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+php, rust = [json.loads(Path(f"{owner}.json").read_text()) for owner in ("php", "rust")]
+assert php.pop("runtime") == "swamp"
+assert rust.pop("runtime") == "rust"
+assert php == rust, [key for key in php if php[key] != rust[key]]
+preference = sys.argv[1] + "d"
+assert php == {
+    "admission": 202, "initial_status": "queued", "read": 200, "status": "succeeded",
+    "replay": 202, "same_operation": True, "operations": 1, "engine_steps": 0,
+    "preference": preference,
+    "result": {"node_id": 2, "status": preference, "preference_only": True},
+}
+print("parity=passed")
+PYTHON

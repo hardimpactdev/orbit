@@ -1,0 +1,34 @@
+#!/bin/bash
+# Stage a committed candidate in the nested Gateway using the existing disposable worker fixture inputs.
+set -euo pipefail
+revision=$(git rev-parse "${1:?candidate revision}^{commit}")
+binary=${2:?built orbit-gateway binary}
+B=/home/orbit/fw-proof/pass-through
+S=apps/gateway-rust/swamp
+run() { incus exec nested-gateway -- runuser -u orbit -- "$@"; }
+
+test -r "$binary"
+test -r apps/gateway/resources/mcp/tools.json
+run bash -ec '
+mkdir -p "$1"; cd "$1"
+test ! -d runs || test -z "$(ls -A runs)"
+export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
+test -d repo/workflows || swamp repo init "$1/repo" --no-vault --tool none --json
+test -d php || cp -a --reflink=auto ../worker-routing/php .
+' _ "$B"
+git archive "$revision" apps/gateway packages/php-sdk | run tar -C "$B/php" -xf -
+tar -cf - apps/gateway/resources/mcp/tools.json | run tar -C "$B/php" -xf -
+git archive "$revision:$S" routing/{start,probe.py,workflow-pass-through.yaml} fixture | run tar -C "$B" -xf -
+git archive "$revision:$S/worker-routing" control fx manager prepare.py workflow-fw-worker-routing.yaml | run tar -C "$B" -xf -
+run bash -ec '
+cd "$1"
+sed -i "s@/home/orbit/fw-proof/worker-routing@$1@g" fx workflow-fw-worker-routing.yaml
+cp routing/workflow-pass-through.yaml workflow-fw-worker-routing.yaml repo/workflows/
+chmod +x control fx manager routing/start fixture/fx
+python3 prepare.py "$1"
+printf "%s\n" "$2" > source
+cd php/apps/gateway
+composer dump-autoload --optimize --no-scripts --no-interaction
+' _ "$B" "$revision"
+incus file push "$binary" "nested-gateway$B/rust-gateway.next" --mode 0755
+incus exec nested-gateway -- mv -f "$B/rust-gateway.next" "$B/rust-gateway"

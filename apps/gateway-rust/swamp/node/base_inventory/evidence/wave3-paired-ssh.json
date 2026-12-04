@@ -1,0 +1,29 @@
+{
+  "assert_step": "transport parity",
+  "case_id": "node-wave3-paired-ssh-fixture",
+  "cleanup_assert_step": "zero leftovers",
+  "collector_sha256": "602ea76363c2d9344221c23ec1e7ee33413c63ccabab9e4c349d9f5b0c580417",
+  "elapsed_seconds": 10,
+  "enrollment_peer": "synthetic Darwin responses on Linux loopback",
+  "fixture_leftovers": 0,
+  "fixture_secret_unchanged": true,
+  "host_key_mismatch_rejected": true,
+  "job": "paired-ssh",
+  "nested_registry": {
+    "active_macos_nodes": 0,
+    "node_17_records": 0
+  },
+  "normalized_collector_results_equal": true,
+  "operation_parity": false,
+  "private_material_absent_from_stdout": true,
+  "private_secret_match": true,
+  "runner": "nested-gateway",
+  "rust_collector_executions": 1,
+  "rust_source_commit": "60841b7bf58f46ae449ec72870f0ebdb3317d1e0",
+  "source": "3c2770a9d8422540e6dfd48c8af2491ee4e4cd96",
+  "ssh_read_sequence_verified": true,
+  "status": "succeeded",
+  "stock_collector_executions": 1,
+  "swamp_run_id": "877a83d3-5b09-4260-bf60-544ebe5ffa54",
+  "verified_at": "2026-12-02T14:38:43Z"
+}

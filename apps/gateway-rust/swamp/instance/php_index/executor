@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+base=${1:?}
+port=${2:?}
+[[ $EUID == 0 && $(hostname -s) == nested-app-dev && $base =~ ^/var/lib/php-index-p1-[a-f0-9]{16}$ && $port =~ ^[0-9]{5}$ ]]
+mount --make-rprivate /
+mount -t tmpfs -o mode=0755 php-index-fixture /etc/orbit
+mount -t tmpfs -o mode=0700 php-index-fixture /var/lib/orbit
+mount -t tmpfs -o mode=0755 php-index-fixture /run
+install -d -m 0700 /etc/orbit/{executor,agent} /var/lib/orbit/executor
+install -m 0600 "$base/executor.pub" /etc/orbit/executor/gateway.pub
+install -m 0600 "$base/gateway-ca.pem" /etc/orbit/agent/ca.pem
+printf '%s\n' host git incus >/etc/orbit/executor/enabled
+printf '2\n' >/etc/orbit/executor/node
+printf '16\n' >/etc/orbit/executor/restore-threads
+printf '{"url":"nats://10.45.0.1:%s"}\n' "$port" >/etc/orbit/executor/nats.json
+exec "$base/orbit-agent" execute serve

@@ -1,0 +1,77 @@
+#!/bin/bash
+set -euo pipefail
+root=/home/orbit/pcs
+fixture=$1 leg=$2 step=$3
+[[ $fixture =~ ^wr-ps-[a-z0-9-]{1,14}$ && $leg =~ ^(php|rust)$ ]]
+release=$root/$leg
+export FX_ROOT="$root/runs" FX_ARTIFACTS=/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts FX_GATEWAY_BIN="$release/gateway"
+export PATH="$FX_ARTIFACTS/bin:$PATH"
+export LD_LIBRARY_PATH="$FX_ARTIFACTS/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fx() { "$root/fixture/fx" "$@"; }
+D=$(fx path "$fixture")
+unit=orbit-process-1-chart-worker.service
+case $step in
+    setup)
+        fx up "$fixture"
+        echo
+        fx in "$fixture" -- "$root/proof/control" "$D" "$release" "$leg"
+        fx target "$fixture" -- bash -ec '
+            install -d -m 0755 /run/sshd
+            install -m 0600 "$1/keys/host-ssh" /etc/orbit/start-proof-host-key
+            install -m 0644 "$1/keys/fixture-ssh.pub" /etc/orbit/start-proof-authorized
+            /usr/sbin/sshd -f /dev/null -h /etc/orbit/start-proof-host-key -E /run/start-proof-sshd.log \
+                -o ListenAddress=10.231.0.2 -o AuthorizedKeysFile=/etc/orbit/start-proof-authorized \
+                -o AllowUsers=root -o PermitRootLogin=prohibit-password -o UsePAM=no -o AuthenticationMethods=publickey -o PidFile=/run/start-proof-sshd.pid
+        ' _ "$D"
+        fx target "$fixture" -- sh -ec 'pid=$(pidof orbit-agent); test -n "$pid"; sha256sum /proc/"$pid"/exe /usr/local/bin/orbit-agent'
+        cat "$release/source"
+        cmp "$root/proof/workflow.yaml" "$root/repo/workflows/workflow-process-start-r1.yaml"
+        sha256sum "$root/proof/"{control,observe.py,delivery.php,prepare.py,run-step}
+        sha256sum "$release/gateway" "$FX_ARTIFACTS/orbit-agent" "$FX_ARTIFACTS/nats-server" "$root/proof/workflow.yaml"
+        fx in "$fixture" -- python3 "$root/proof/observe.py" "$D" "$leg" auth
+        ;;
+    before|after)
+        fx in "$fixture" -- ssh -F /dev/null -T -o BatchMode=yes -o ConnectTimeout=3 -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$D/keys/known_hosts" -i "$D/keys/fixture-ssh" \
+            root@10.231.0.2 "systemctl show '$unit' -p LoadState -p ActiveState -p UnitFileState -p MainPID -p InvocationID" \
+            >"$D/$step.txt"
+        cat "$D/$step.txt"
+        fx in "$fixture" -- python3 "$root/proof/observe.py" "$D" "$leg" "$step"
+        ;;
+    deliveries)
+        if [[ -s $D/operation ]]; then
+            fx target "$fixture" -- cat /var/lib/orbit/executor/journal >"$D/executor-journal.jsonl"
+        fi
+        fx in "$fixture" -- python3 "$root/proof/observe.py" "$D" "$leg" "$step"
+        ;;
+    act)
+        fx in "$fixture" -- python3 "$root/proof/observe.py" "$D" "$leg" "$step"
+        ;;
+    cleanup)
+        test "$D" = "$root/runs/$fixture"
+        mkdir -p "$root/attempts"
+        evidence="$root/attempts/$fixture"
+        mkdir -m700 "$evidence"
+        for file in before.txt after.txt operation tap.log delivery.log executor-journal.jsonl worker.log consumer.log queue.log holder.log failed routing/rust.log routing/fpm.log routing/fpm-access.log routing/caddy.log target/executor.log target/manager.log; do
+            [[ ! -f $D/$file ]] || cp "$D/$file" "$evidence/${file//\//-}"
+        done
+        if [[ -s $D/target/manager.pid ]]; then
+            fx target "$fixture" -- bash -ec '
+                systemctl disable --now "$1"
+                rm -f -- "/etc/systemd/system/$1"
+                systemctl daemon-reload
+                state=$(systemctl show "$1" -p LoadState --value || :)
+                test "$state" = not-found
+                echo unit=not-found
+            ' _ "$unit" || unit_failed=1
+        fi
+        result=$(fx down "$fixture")
+        test "$result" = "down $fixture left=0"
+        sudo -n rm -rf --one-file-system -- "$D"
+        test ! -e "$D"
+        test ! -d "/sys/fs/cgroup/system.slice/orbit-$fixture.scope"
+        echo "$result"
+        test "${unit_failed:-0}" = 0
+        ;;
+    *) exit 2;;
+esac

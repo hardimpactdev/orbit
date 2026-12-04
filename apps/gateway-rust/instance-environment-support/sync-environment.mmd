@@ -1,0 +1,55 @@
+sequenceDiagram
+  %% Phase 1 audit at f9f06d2cb1; approval scope is in the adjacent review.
+  %% status: reviewed
+  %% command: env:sync · development host checkout
+  %% kind: instance.sync_environment
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=ingress tone=blue
+  %% lane R icon=gateway pill=worker tone=purple
+  %% lane B icon=workflow pill=async tone=green
+  %% lane N icon=server pill=executor tone=amber
+  participant CLI as CLI / MCP<br/>HTTP clients
+  participant GW as Gateway<br/>Laravel API
+  participant R as Rust Gateway<br/>admission · worker
+  participant B as NATS<br/>orders · receipts
+  participant N as Instance Node<br/>Orbit executor
+  CLI->>GW: Sync environment<br/>env:sync
+  %%> POST /api/v1/instances/{instance}/environment/sync. PHP keeps peer authentication and checks access to the owning Node. With a runtime row the same entry selects instance.connection_environment.
+  GW->>R: Admit host environment
+  %%> Admit a host checkout on an active app-dev Node. Under the existing Instance lock, check stored configuration, observed keys and force policy. Pin the rendered file digests, target, key names and worker owner in one durable Operation.
+  R-->>GW: Return acceptance
+  %%> Return the committed Operation. The chart's fixture is a development checkout with one file and an installed orbit-env group.
+  GW-->>CLI: HTTP 202<br/>Operation ID
+  %%> Expose the same status, result and polling route as PHP.
+  R->>R: Recheck and render<br/>exact file bytes
+  %%> Revalidate the pinned environment plan against the current context. Resolve template references and reproduce the sorted quoted file and digest. Keep material out of public Operation state and logs.
+  par Group prerequisite
+    R->>B: Ensure system group<br/>account.ensure · group
+    %%> The stock workflow ensures orbit-env on every attempt. Require a typed Node action that resolves the exact group through NSS, creates the admitted system group if missing and reads it back. The landed account.ensure group state resolves and rechecks NSS internally. The receipt returns a change count, so establish numeric identity independently for matching readback.
+    N-->>R: Group identity receipt
+    %%> Proposed contract. Use the confirmed group identity for the writer and final read. A missing or unverified group prevents dispatch.
+  and Writer prerequisite
+    R->>R: Require scoped writer<br/>blocked even with group
+    %%> Require account-equivalent path access and link behavior for this checkout, or verify a concrete equivalent. The pinned privileged file.ensure does not enforce the stock write as the Instance account. Block before content upload and before either file write on every target, including the prepared fixture.
+  end
+  R->>B: Publish private content<br/>one blob per file
+  %%> Proposed transport, subject to a custody and retention decision. If accepted, the Node-scoped EngineContent path carries the bytes and the signed order names only the digest. A preinstalled group alone does not permit the upload.
+  R->>B: Sign constrained write<br/>one order per file
+  %%> Proposed contract. Require the Instance account's write access, exact 0640 mode, confirmed orbit-env identity and stock link behavior. A planned testing file is its own order after the same prerequisites.
+  B->>N: Apply owned file
+  %%> Apply only through the approved constrained writer. The pinned privileged guarded rename is a different authorization boundary and cannot satisfy this step by itself.
+  N-->>R: Write receipts<br/>correlated over NATS
+  %%> Record applied or unchanged per file and the matching order identities. An unsuccessful write cannot update owned key names.
+  R->>B: Sign file.read<br/>metadata per file
+  %%> A separate metadata-only receipt verifies digest, UID, group and mode without returning any values. Keep it until the writer proves a matching postcondition in its own receipt. Every read depends on its corresponding write receipt.
+  N-->>R: File observations<br/>hash · owner · mode
+  %%> Confirm the exact admitted digest, mode and group. The chosen development case performs no runtime refresh.
+  R->>R: Project sync result
+  %%> Commit the stock changed and testing outcomes and mark the admitted key names as owned. Clear pending runtime metadata where the stock projection does.
+  Note over R: Settle failure or timeout
+  %%> Honor the captured stock deadline and cancellation policy. Stop scheduling dependent work after failure or cancellation. Reconcile already dispatched work before releasing conflicting-write holds. Preserve the phase-specific result and cleanup obligations.
+  CLI->>GW: Read Operation
+  %%> Use the ordinary Operation endpoint with the original caller's access.
+  GW-->>CLI: Succeeded<br/>key names and status
+  %%> Return only the public summary. Rendered values stay private.

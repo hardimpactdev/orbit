@@ -619,6 +619,16 @@
     server_drop_in: "{{ (container.clone.files | selectattr('path', 'equalto', '/etc/systemd/system/t3.service.d/20-orbit-server.conf') | list)[0] }}"
   changed_when: true
 
+# Cached images and seed snapshots can predate the mask. Install it while the guest is stopped.
+- name: Mask the network wait before boot
+  tags: [container, clone, start]
+  when: phase in ['container', 'clone', 'start'] and (container_read.rc != 0 or (container_read.stdout | from_json).status == 'Stopped')
+  ansible.builtin.command:
+    argv: >-
+      {{ incus_project + ['file', 'create', '--type=symlink', '--force',
+          container.name ~ '/etc/systemd/system/systemd-networkd-wait-online.service', '/dev/null'] }}
+  changed_when: true
+
 - name: Start the container
   tags: [container, clone, start]
   when: phase in ['container', 'clone', 'start'] and (container_read.rc != 0 or (container_read.stdout | from_json).status != 'Running')
@@ -834,8 +844,19 @@
 - name: Stop the container
   tags: [stop]
   when: phase == 'stop' and container_read.rc == 0 and (container_read.stdout | from_json).status == 'Running'
-  ansible.builtin.command: { argv: "{{ incus_project + ['stop', '--timeout', '30', container.name] }}" }
-  changed_when: true
+  block: &bounded_container_stop
+    - name: Give the container 30 seconds to stop
+      ansible.builtin.command: { argv: "{{ ['timeout', '-k', '2', '32'] + incus_project + ['stop', '--timeout', '30', container.name] }}" }
+      changed_when: true
+  rescue: &force_container_stop
+    - name: Read the container after graceful shutdown failed
+      ansible.builtin.command: { argv: "{{ ['timeout', '-k', '2', '5', 'incus', 'query', '--', '/1.0/instances/' ~ container.name ~ '?project=' ~ container.project] }}" }
+      register: stop_readback
+      changed_when: false
+    - name: Force the container off if it is still running
+      when: (stop_readback.stdout | from_json).status != 'Stopped'
+      ansible.builtin.command: { argv: "{{ ['timeout', '-k', '2', '15'] + incus_project + ['stop', '--force', container.name] }}" }
+      changed_when: true
 
 # The branch comes from a mirror on the Node: a container cannot reach GitHub, and the read token never enters it.
 - name: Fetch the branch on the Node
@@ -1169,6 +1190,18 @@
   vars:
     target: "{{ container.commit if container.commit is not none else 'refs/remotes/origin/' ~ container.branch }}"
   block:
+    - name: Wait for the container to accept commands before checkout
+      block:
+        - name: Probe guest exec
+          ansible.builtin.command: { argv: "{{ ['timeout', '-k', '1', '2'] + as_root + ['/usr/bin/true'] }}" }
+          register: checkout_guest_ready
+          until: checkout_guest_ready.rc == 0
+          retries: 9
+          delay: 1
+          changed_when: false
+      rescue:
+        - name: Report the checkout readiness timeout
+          ansible.builtin.fail: { msg: instance.container_checkout_not_ready }
     - name: Fetch the bundle
       ansible.builtin.command:
         argv: "{{ in_workspace + ['fetch', '--quiet', container_bundle, '+refs/heads/' ~ container.branch ~ ':refs/remotes/origin/' ~ container.branch] }}"
@@ -1234,7 +1267,8 @@
           else 'failed: ' ~ (workspace_repack.stderr | default('') | trim)[-400:] }}
   always:
     - name: Remove the bundle in the container
-      ansible.builtin.command: { argv: "{{ as_root + ['rm', '-f', '--', container_bundle] }}" }
+      when: (checkout_guest_ready.rc | default(1)) == 0
+      ansible.builtin.command: { argv: "{{ ['timeout', '-k', '1', '10'] + as_root + ['rm', '-f', '--', container_bundle] }}" }
       changed_when: false
 
 # A default's tree keeps no untracked file that Git does not ignore, so its seed is clean and a task copy's clean finds nothing: a
@@ -1886,8 +1920,8 @@
       changed_when: false
     - name: Stop the container
       when: (restore_read.stdout | from_json).status == 'Running'
-      ansible.builtin.command: { argv: "{{ incus_project + ['stop', '--timeout', '30', container.name] }}" }
-      changed_when: true
+      block: *bounded_container_stop
+      rescue: *force_container_stop
     - name: Restore the container to the newest seed
       ansible.builtin.command: { argv: "{{ incus_project + ['snapshot', 'restore', container.name, restore_seed] }}" }
       changed_when: true

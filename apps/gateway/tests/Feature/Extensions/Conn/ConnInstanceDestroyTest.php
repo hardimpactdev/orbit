@@ -5,6 +5,7 @@ declare(strict_types=1);
 use App\Actions\Instances\StartInstanceDestroyAction;
 use App\Actions\Operations\CancelOperationAction;
 use App\Domain\Certificates\LeafCertificateSigner;
+use App\Domain\Engine\Engine;
 use App\Domain\Engine\NodeReadBus;
 use App\Domain\Executor\SignedExecutorOrder;
 use App\Domain\Extensions\ExtensionStore;
@@ -13,6 +14,7 @@ use App\Domain\Instances\DevelopmentInstanceDestroyProjection;
 use App\Domain\Instances\DirectInstanceDestroyIntent;
 use App\Domain\Instances\InstanceCompleteProjection;
 use App\Domain\Instances\InstanceContainer;
+use App\Domain\Instances\InstanceDestroyReplicationSlots;
 use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\InstanceState;
 use App\Domain\Operations\NativeRunCancellation;
@@ -31,6 +33,7 @@ use App\Domain\Schedules\ScheduleRuntimeAccountResolver;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\AgentView\WebSocketClient;
 use App\Infrastructure\AgentView\WebSocketEndpoint;
+use App\Infrastructure\AgentView\WebSocketException;
 use App\Infrastructure\Caddy\Build\NodeCaddyfileRenderer;
 use App\Infrastructure\Caddy\Build\NodeCaddySiteSource;
 use App\Infrastructure\Processes\CommandResult;
@@ -40,6 +43,7 @@ use App\Infrastructure\Ssh\SshConnection;
 use App\Infrastructure\Ssh\SshExecutor;
 use App\Infrastructure\Ssh\SshKeyProvider;
 use App\Infrastructure\Swamp\NativeRunProgress;
+use App\Infrastructure\Swamp\StartSwampRun;
 use App\Infrastructure\Swamp\SwampDispatch;
 use App\Jobs\Operations\ReconcileSwampOperations;
 use App\Models\DatabaseConnection;
@@ -87,6 +91,8 @@ beforeEach(function (): void {
 
         public bool $scheduleRemovalFails = false;
 
+        public bool $confirmCancellation = false;
+
         public ?Closure $onTriggerRemoval = null;
 
         private array $last = [];
@@ -112,6 +118,14 @@ beforeEach(function (): void {
         {
             if ($this->scheduleRemovalFails && $this->last['type'] === 'workflow.trigger.remove') {
                 return [['id' => $this->last['id'], 'type' => 'error', 'error' => ['code' => 'fixture_unavailable']]];
+            }
+            if ($this->last['type'] === 'workflow.trigger.remove') {
+                return [['id' => $this->last['id'], 'type' => 'workflow.trigger.remove', 'payload' => ['data' => []]]];
+            }
+            if ($this->confirmCancellation && $this->last['type'] === 'workflow.cancel') {
+                return [['id' => $this->last['id'], 'type' => 'workflow.cancel', 'payload' => ['data' => [
+                    'runId' => $this->last['payload']['runId'], 'status' => 'cancellation_requested',
+                ]]]];
             }
             if ($this->last['type'] !== 'vault.put') {
                 return [['id' => $this->last['id'], 'type' => 'error', 'error' => ['code' => 'not_found']]];
@@ -227,6 +241,22 @@ function connRemovalRead(Operation $operation): TestResponse
 {
     return test()->withServerVariables(['REMOTE_ADDR' => test()->phone->wireguard_ip])
         ->getJson('/api/v1/conn/operations/'.$operation->id);
+}
+
+function connRemovalDuringPreflight(bool $conn, Closure $change): void
+{
+    if (! $conn) {
+        test()->socket->onTriggerRemoval = $change;
+
+        return;
+    }
+    $slots = app(InstanceDestroyReplicationSlots::class);
+    $spy = Mockery::mock($slots);
+    $spy->shouldReceive('assertNone')->once()->andReturnUsing(static function (array $input) use ($slots, $change): void {
+        $slots->assertNone($input);
+        $change();
+    });
+    app()->instance(InstanceDestroyReplicationSlots::class, $spy);
 }
 
 function connRemovalSucceed(Operation $operation): void
@@ -619,7 +649,7 @@ it('accepts a Conn destroy at once while an automatic role converge runs on the 
     $response = connRemovalCall($instance->id, ['acknowledge_unsaved' => true])->assertAccepted()
         ->assertJsonPath('data.kind', 'instance.destroy');
     $operation = Operation::query()->findOrFail($response->json('data.id'));
-    expect(array_column(array_slice($this->socket->messages, $start), 'type'))->toContain('workflow.trigger.remove')
+    expect(array_column(array_slice($this->socket->messages, $start), 'type'))->not->toContain('workflow.trigger.remove')
         ->and($operation->status)->toBe(OperationStatus::Queued)
         ->and(InstanceRemoval::query()->whereKey($operation->input['removal_id'])->exists())->toBeTrue()
         ->and($instance->refresh()->status)->toBe(InstanceState::Removing);
@@ -768,14 +798,36 @@ it('requires a key and a strict JSON acknowledgement', function (): void {
     expect(connRemovalStored())->toBe($before);
 });
 
-it('keeps the existing Schedule outage boundary for the CLI engine and Conn', function (bool $conn): void {
+it('keeps an admitted Conn destroy when the workflow deletion times out after trigger removal', function (): void {
+    $instance = connRemovalClone();
+    connRemovalResources($instance);
+    $frames = [];
+    $this->socket->onSend = static function (array $message) use (&$frames): void {
+        $frames[] = $message['type'];
+        if ($message['type'] === 'workflow.delete') {
+            throw new WebSocketException('Schedule reply timed out.');
+        }
+    };
+    $id = connRemovalCall($instance->id, ['acknowledge_unsaved' => true])->assertAccepted()->json('data.id');
+    $operation = Operation::query()->findOrFail($id);
+    expect($frames)->not->toContain('workflow.trigger.remove')
+        ->and($instance->refresh()->status)->toBe(InstanceState::Removing);
+    expect(fn () => app(StartSwampRun::class)->start($operation))->toThrow(ResourceOperationException::class);
+    expect($frames)->toContain('workflow.trigger.remove', 'workflow.delete')->not->toContain('workflow.run')
+        ->and($operation->refresh()->status)->toBe(OperationStatus::Failed)
+        ->and($operation->error_code)->toBe('swamp.schedule_publish_unavailable')
+        ->and(Schedule::query()->where('target_id', $instance->id)->value('error_code'))->toBe($operation->error_code);
+    connRemovalCall($instance->id, ['acknowledge_unsaved' => true])->assertAccepted()
+        ->assertJsonPath('data.id', $id)->assertJsonPath('data.status', 'failed');
+});
+
+it('keeps the existing Schedule outage boundary for the CLI engine', function (): void {
     $instance = connRemovalClone();
     connRemovalResources($instance);
     $before = connRemovalStored();
     $this->socket->scheduleRemovalFails = true;
-    $response = $conn ? connRemovalCall($instance->id, ['acknowledge_unsaved' => true])
-        : $this->withServerVariables(['REMOTE_ADDR' => $this->phone->wireguard_ip])
-            ->deleteJson('/api/v1/instances/'.$instance->id, ['force' => true]);
+    $response = $this->withServerVariables(['REMOTE_ADDR' => $this->phone->wireguard_ip])
+        ->deleteJson('/api/v1/instances/'.$instance->id, ['force' => true]);
     $response->assertStatus(503)->assertJsonPath('error.code', 'swamp.schedule_publish_unavailable');
     $after = connRemovalStored();
     // Main changes only Schedule failure evidence, with no removal intent or Operation.
@@ -785,7 +837,7 @@ it('keeps the existing Schedule outage boundary for the CLI engine and Conn', fu
         ->and(Route::query()->where('domain', 'feature.fixture.test')->value('status'))->toBe(RouteStatus::Active)
         ->and(Route::query()->where('domain', 'feature.fixture.test')->value('sites_published'))->toBeTrue()
         ->and(Schedule::query()->where('target_id', $instance->id)->value('error_code'))->toBe('swamp.schedule_publish_unavailable');
-})->with(['CLI' => [false], 'Conn' => [true]]);
+});
 
 it('refuses missing null and non-boolean consent in a JSON object without effects', function (string $content): void {
     $instance = connRemovalClone();
@@ -902,8 +954,12 @@ it('keeps the normal destroy effects and final state with a discarded dry run an
     $response->assertAccepted()->assertJsonPath('data.kind', 'instance.destroy')->assertJsonPath('data.input.force', true);
     $operation = Operation::query()->findOrFail($response->json('data.id'));
     $frames = array_slice($this->socket->messages, $start);
-    expect(array_column(array_slice($frames, 0, 3), 'type'))->toBe(['workflow.trigger.remove', 'workflow.delete', 'vault.delete'])
-        ->and($instance->refresh()->status)->toBe(InstanceState::Removing)
+    if ($conn) {
+        expect(array_column($frames, 'type'))->not->toContain('workflow.trigger.remove');
+    } else {
+        expect(array_column(array_slice($frames, 0, 3), 'type'))->toBe(['workflow.trigger.remove', 'workflow.delete', 'vault.delete']);
+    }
+    expect($instance->refresh()->status)->toBe(InstanceState::Removing)
         ->and(Route::query()->where('domain', 'feature.fixture.test')->value('status'))->toBe(RouteStatus::Retiring)
         ->and($operation->input['native_destroy']['execution_secrets'])->toBe([])
         ->and($operation->input['direct_destroy']['database']['intent_id'])->toBeInt();
@@ -917,40 +973,44 @@ it('keeps the normal destroy effects and final state with a discarded dry run an
         ->and($operation->refresh()->status->value)->toBe('succeeded');
 })->with(['CLI' => [false], 'Conn' => [true]]);
 
-it('refuses an outside attachment made during Schedule removal for both callers', function (bool $conn): void {
+it('refuses an outside attachment made after preflight for both callers', function (bool $conn): void {
     $instance = connRemovalClone();
     connRemovalResources($instance);
     $database = DatabaseConnection::query()->where('owner_instance_id', $instance->id)->sole();
     $before = connRemovalStored();
-    $this->socket->onTriggerRemoval = function () use ($database): void {
+    connRemovalDuringPreflight($conn, function () use ($database): void {
         DatabaseConnectionTarget::query()->create(['database_connection_id' => $database->id,
             'instance_id' => $this->default->id, 'prefix' => 'DB', 'network' => 'private']);
-    };
+    });
     $response = $conn ? connRemovalCall($instance->id, ['acknowledge_unsaved' => true])
         : $this->withServerVariables(['REMOTE_ADDR' => $this->phone->wireguard_ip])
             ->deleteJson('/api/v1/instances/'.$instance->id, ['force' => true]);
     $response->assertConflict()->assertJsonPath('error.code', 'database.connection_attached');
     $after = connRemovalStored();
-    $before['schedules'] = $after['schedules'];
+    if (! $conn) {
+        $before['schedules'] = $after['schedules'];
+    }
     $before['database_connection_targets'] = $after['database_connection_targets'];
     expect($after)->toBe($before)
         ->and($instance->refresh()->status)->toBe(InstanceState::Active)
         ->and(Route::query()->where('domain', 'feature.fixture.test')->value('status'))->toBe(RouteStatus::Active)
         ->and(DatabaseConnectionTarget::query()->where('database_connection_id', $database->id)->where('instance_id', $this->default->id)->exists())->toBeTrue()
-        ->and(Schedule::query()->where('target_id', $instance->id)->value('status')->value)->toBe('removing')
-        ->and(array_column(array_slice($this->socket->messages, -3), 'type'))->toBe(['workflow.trigger.remove', 'workflow.delete', 'vault.delete']);
+        ->and(Schedule::query()->where('target_id', $instance->id)->value('status')->value)->toBe($conn ? 'active' : 'removing');
+    if (! $conn) {
+        expect(array_column(array_slice($this->socket->messages, -3), 'type'))->toBe(['workflow.trigger.remove', 'workflow.delete', 'vault.delete']);
+    }
 })->with(['CLI' => [false], 'Conn' => [true]]);
 
-it('includes a VPN Node activated during Schedule removal in fresh admission for both callers', function (bool $conn): void {
+it('includes a VPN Node activated after preflight in fresh admission for both callers', function (bool $conn): void {
     $instance = connRemovalClone();
     connRemovalResources($instance);
     $dns = Node::withoutEvents(fn (): Node => Node::query()->create(['name' => 'fixture-late-dns', 'status' => 'active',
         'platform' => 'linux', 'wireguard_ip' => '10.44.0.95', 'public_ssh_host' => '10.44.0.95', 'user' => 'orbit',
         'ssh_host_key_type' => 'ssh-ed25519', 'ssh_host_key' => 'fixture-public-key']));
     $role = $dns->roles()->create(['role' => 'vpn', 'status' => 'provisioning']);
-    $this->socket->onTriggerRemoval = static function () use ($role): void {
+    connRemovalDuringPreflight($conn, static function () use ($role): void {
         $role->update(['status' => 'active']);
-    };
+    });
     $response = $conn ? connRemovalCall($instance->id, ['acknowledge_unsaved' => true])
         : $this->withServerVariables(['REMOTE_ADDR' => $this->phone->wireguard_ip])
             ->deleteJson('/api/v1/instances/'.$instance->id, ['force' => true]);
@@ -1348,6 +1408,22 @@ function connSwampCancels(): array
 }
 
 describe('the Conn cancel', function (): void {
+    it('forwards a native cancellation recorded by the Rust listener', function (): void {
+        $this->socket->confirmCancellation = true;
+        [, $create] = connCancelCreate();
+        $create->update([
+            'state' => [...($create->state ?? []), 'native_cancel_requested_at' => now()->toISOString()],
+            'cancel_requested_at' => now(),
+        ]);
+
+        app(Engine::class)->onEvent('orbit.engine.start', [
+            'operation' => $create->id, 'conn_native_cancel' => true,
+        ]);
+
+        expect(connSwampCancels())->toBe(['workflow.cancel'])
+            ->and($create->refresh()->state['native_cancel_confirmed_at'] ?? null)->not->toBeNull();
+    });
+
     it('ends the caller\'s own create that has not started at once, and keeps the reserved clone for a retry', function (): void {
         [$instance, $create] = connCancelCreate('queued');
 

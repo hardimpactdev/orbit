@@ -368,9 +368,11 @@ export function nodeRemovalWorkflow(): ReturnType<typeof workflow> {
     const online = `(${reachable})`;
     const linux = `(${online} && inputs.intent.platform == "linux")`;
     const one = `${linux} ? [{"ssh": inputs.intent.ssh}] : []`;
+    const units =
+        '("units" in inputs.intent.footprints ? inputs.intent.footprints.units : ["orbit-agent.service","prometheus-node-exporter.service","orbit-cadvisor.service","orbit-fpm-exporter.service"])';
     const items = (field: string) =>
         field === "stop_units"
-            ? `${linux} ? ["orbit-agent.service","prometheus-node-exporter.service","orbit-cadvisor.service","orbit-fpm-exporter.service"].map(u,{"ssh":inputs.intent.ssh,"input":{"unit":u}}) : []`
+            ? `${linux} ? ${units}.map(u,{"ssh":inputs.intent.ssh,"input":{"unit":u}}) : []`
             : field === "files" || field === "directories"
             ? `${linux} ? inputs.intent.footprints.${field} : []`
             : field === "reload_units"
@@ -540,22 +542,36 @@ export function generatedRemovalWorkflows() {
     return [
         roleRemovalWorkflow(),
         nodeRemovalWorkflow(),
-    ].map((value) => ({
-        path: new URL(
-            "../../../../workflows/workflow-" + value.name + ".yaml",
-            import.meta.url,
-        ),
-        text:
-            "# deno-fmt-ignore-file\n# Generated from node-removal-command/workflows.ts\n" +
-            stringify(value, { flowLevel: 5, lineWidth: -1 }).replace(
-                /    kind:\n      type: string\n      enum:\n((?:        - [\w.]+\n)+)/,
-                (_match, kinds: string) =>
-                    "    kind: {type: string, enum: [" +
-                    kinds.trim().split("\n").map((kind) => kind.trim().slice(2))
-                        .join(", ") +
-                    "]}\n",
+    ].map((value) => {
+        let departingUnitsAnchored = false;
+        return {
+            path: new URL(
+                "../../../../workflows/workflow-" + value.name + ".yaml",
+                import.meta.url,
             ),
-    }));
+            text:
+                "# deno-fmt-ignore-file\n# Generated from node-removal-command/workflows.ts\n" +
+                stringify(value, { flowLevel: 5, lineWidth: -1 }).replace(
+                    /    kind:\n      type: string\n      enum:\n((?:        - [\w.]+\n)+)/,
+                    (_match, kinds: string) =>
+                        "    kind: {type: string, enum: [" +
+                        kinds.trim().split("\n").map((kind) =>
+                            kind.trim().slice(2)
+                        )
+                            .join(", ") +
+                        "]}\n",
+                ).replace(
+                    /forEach: (\{item: action, in: .*inputs\.intent\.footprints\.units.*\})/g,
+                    (_match, forEach: string) => {
+                        if (departingUnitsAnchored) {
+                            return "forEach: *departing_units";
+                        }
+                        departingUnitsAnchored = true;
+                        return "forEach: &departing_units " + forEach;
+                    },
+                ),
+        };
+    });
 }
 if (import.meta.main) {
     for (const file of generatedRemovalWorkflows()) {

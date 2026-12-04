@@ -1,0 +1,23 @@
+#!/bin/bash
+set -euo pipefail
+case "$1" in
+    executor-proof-4225-10ca914a-php) bridge=ep10ca-p ;;
+    executor-proof-4225-10ca914a-rust) bridge=ep10ca-r ;;
+    *) exit 64 ;;
+esac
+state=$(dirname "$(realpath "$0")")
+[[ $(<"$state/project-created") == "$1" && $(<"$state/bridge-created") == "$bridge" ]]
+if incus project list --format json | jq -e --arg p "$1" 'any(.[]; .name == $p)' >/dev/null; then
+    guests=$(incus --project "$1" list --format json)
+    jq -e --arg p "$1" 'all(.[]; .name == ($p + "-gateway") or .name == ($p + "-target"))' <<<"$guests" >/dev/null
+    for role in gateway target; do
+        if jq -e --arg guest "$1-$role" 'any(.[]; .name == $guest)' <<<"$guests" >/dev/null; then
+            incus --project "$1" delete "$1-$role" --force
+        fi
+    done
+    incus project delete "$1"
+fi
+if ip link show "$bridge" >/dev/null 2>&1; then
+    [[ -z $(ip -o link show master "$bridge") ]]
+    sudo -n ip link delete "$bridge" type bridge
+fi

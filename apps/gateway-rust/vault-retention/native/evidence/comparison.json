@@ -1,0 +1,229 @@
+{
+  "design": {
+    "brief_blob": "671264163d0ccb4c0f6b467dbdff15f9e239047a",
+    "chart_blob": "ea814c588b80f445321cdf1011de9b8e041deb1a",
+    "commit": "35d5f5eb84d7ee7a4dd52020535f64494cf7dbbd"
+  },
+  "direct_http_proof": {
+    "commit": "085b8926425b79d8ce7bea21a7941fa87865b0fb",
+    "evidence_blob": "55190a97297c48ce4c672fbd96316a745faef010"
+  },
+  "legs": [
+    {
+      "cleanup": "cleanup=vphp01 runtime_absent=yes scope_absent=yes namespace_absent=yes",
+      "cli_history_sha256": "c878d014727035636fde2f00a430208ffd1df98eaa6c1fe3147e267ecbb4a1dd",
+      "evaluated_workflow_sha256": "3fd93a8e4e2032ab20fc7beefac70fa4ed56a5c02a62376af64edf668065a535",
+      "fixture": "vphp01",
+      "gateway_tree": "9eff45ab63e840896b7750125e58d598664ba0de",
+      "jobs": [
+        {
+          "name": "setup",
+          "status": "succeeded",
+          "steps": [
+            {
+              "name": "verify-fixture",
+              "result": {
+                "file": "php/setup-verify-fixture-result.json",
+                "id": "48068be3-02b0-41e7-9742-fe79b80497dd",
+                "model_id": "37680bb2-721f-429f-96f2-ba0ab563ce66",
+                "sha256": "5e12ae5d2caa35bb19478d103fc1c52df12fd6947eccb528682205c8420e502e",
+                "version": 1
+              },
+              "status": "succeeded"
+            },
+            {
+              "name": "source-and-tools-pinned",
+              "status": "succeeded"
+            }
+          ]
+        },
+        {
+          "name": "retention",
+          "status": "succeeded",
+          "steps": [
+            {
+              "name": "observe-and-delete",
+              "result": {
+                "file": "php/retention-observe-and-delete-result.json",
+                "id": "6ee740c4-08b0-4711-94f7-d30d0e20e37d",
+                "model_id": "089c52fc-1ca6-4660-a33f-78486207209e",
+                "sha256": "b664f32a18d9015b7c0a8302517bc460830a9e74f32ee744903671c2894b721d",
+                "version": 1
+              },
+              "status": "succeeded"
+            },
+            {
+              "name": "compare-observations",
+              "result": {
+                "file": "php/retention-compare-observations-result.json",
+                "id": "0755da2a-45a7-4215-aa76-a5e580baf6f9",
+                "model_id": "f600f027-96e1-49c8-9d02-b3c50414d173",
+                "sha256": "a5d0dbe7f2abe5f978134f3ea96df2856a331f929057b23ea22db331bf390686",
+                "version": 1
+              },
+              "status": "succeeded"
+            },
+            {
+              "name": "terminal-202-and-keyed-replay",
+              "status": "succeeded"
+            },
+            {
+              "name": "item-retained-and-local-state-cleared",
+              "status": "succeeded"
+            },
+            {
+              "name": "owner-notices-and-no-remote-work",
+              "status": "succeeded"
+            }
+          ]
+        },
+        {
+          "name": "cleanup",
+          "status": "succeeded",
+          "steps": [
+            {
+              "name": "dispose-fixture",
+              "result": {
+                "file": "php/cleanup-dispose-fixture-result.json",
+                "id": "acccfafc-1cd1-49a6-9a55-e0b62f9dd4f5",
+                "model_id": "a7233bfc-41b2-4a96-9f7f-59d1357e861d",
+                "sha256": "723e1cdc10f1f2aa5ec0d2bc4daa4e366e6896462d1f4ab2c2ba2d1c529c4421",
+                "version": 1
+              },
+              "status": "succeeded"
+            },
+            {
+              "name": "fixture-gone",
+              "status": "succeeded"
+            }
+          ]
+        }
+      ],
+      "native_history_sha256": "7e9a6796e5b272cf50c319094acff2ac06a17bf3d47415ce73565c01bf5ed4e2",
+      "observation_sha256": "10259374c3851fbf7073ef21993a7130876f9121eea74c407661cb50c3c75dd3",
+      "owner": "php",
+      "run_id": "86e9a089-d914-4a5e-b9d4-6a04480c645f",
+      "sdk_tree": "91eb4cf5199ceab2c16861020f374b44fdc13827",
+      "source_archive_sha256": "e5235b0e1ac80f887c7b7483746a4c27642093413c92f7bbd9ec086c8b913843",
+      "source_commit": "e41b21770bcdcebab1299b8476b61246484a48c5",
+      "source_manifest_sha256": "960b38d8f0649af3a97988a0917677b51ae0f70edd138dda5551521925e11cf0",
+      "status": "succeeded"
+    },
+    {
+      "cleanup": "cleanup=vrust01 runtime_absent=yes scope_absent=yes namespace_absent=yes",
+      "cli_history_sha256": "fa09c8e674668e8a5982a1888bbc7c977ae3108f60f10561b830ae431d6187ca",
+      "evaluated_workflow_sha256": "1206ffb99a75ed416f398bc30898afcd4b60db416da8498c60ca0ca8fda4de90",
+      "fixture": "vrust01",
+      "gateway_tree": "4adc809207b1cba3ca4b3a3cfd98747e13370944",
+      "jobs": [
+        {
+          "name": "setup",
+          "status": "succeeded",
+          "steps": [
+            {
+              "name": "verify-fixture",
+              "result": {
+                "file": "rust/setup-verify-fixture-result.json",
+                "id": "164ccb2e-801d-4c89-83cb-8e3d8a0bdf87",
+                "model_id": "a7234172-1d23-49a3-aa02-f550f3f6fccd",
+                "sha256": "e8beb8c796f80efe4795cea5941065f1d189dbbe6eaed7246c031aadb41ded61",
+                "version": 1
+              },
+              "status": "succeeded"
+            },
+            {
+              "name": "source-and-tools-pinned",
+              "status": "succeeded"
+            }
+          ]
+        },
+        {
+          "name": "retention",
+          "status": "succeeded",
+          "steps": [
+            {
+              "name": "observe-and-delete",
+              "result": {
+                "file": "rust/retention-observe-and-delete-result.json",
+                "id": "77e4795f-f60e-418e-a3b6-ac66a1cf49aa",
+                "model_id": "e1fb11fe-ceae-46d1-939d-90b59cf7c315",
+                "sha256": "7c29879e01eb7e4c9c1d0833b81a3d456e82b061d098afe6a3f6ac92682126ed",
+                "version": 1
+              },
+              "status": "succeeded"
+            },
+            {
+              "name": "compare-observations",
+              "result": {
+                "file": "rust/retention-compare-observations-result.json",
+                "id": "d9cbc052-7c57-4450-b371-c8facfae08c4",
+                "model_id": "a8f6d6c3-14ca-4317-ad0b-ed6d25204a9d",
+                "sha256": "ac92eb326135fd099fa316e4d1e8f1e2a3446376828930f2b0182ae144e7e68c",
+                "version": 1
+              },
+              "status": "succeeded"
+            },
+            {
+              "name": "terminal-202-and-keyed-replay",
+              "status": "succeeded"
+            },
+            {
+              "name": "item-retained-and-local-state-cleared",
+              "status": "succeeded"
+            },
+            {
+              "name": "owner-notices-and-no-remote-work",
+              "status": "succeeded"
+            }
+          ]
+        },
+        {
+          "name": "cleanup",
+          "status": "succeeded",
+          "steps": [
+            {
+              "name": "dispose-fixture",
+              "result": {
+                "file": "rust/cleanup-dispose-fixture-result.json",
+                "id": "82e70040-48fc-4ebc-88e3-e48d6539142a",
+                "model_id": "6dea60f5-9f70-4973-9bbc-6b28ad3ead68",
+                "sha256": "b3b593e72095afd98015a911e6a117b3377af24376aa74cdd07d935f16a11a8a",
+                "version": 1
+              },
+              "status": "succeeded"
+            },
+            {
+              "name": "fixture-gone",
+              "status": "succeeded"
+            }
+          ]
+        }
+      ],
+      "native_history_sha256": "43fcd942393010d34e38c7adfe2dc2a40a84b05e1f47279fadaf6a57ea3104e4",
+      "observation_sha256": "a9feb16b497e957d5c8994c026910f243f560dbf8e1c0f620c9db5220fcc8f26",
+      "owner": "rust",
+      "run_id": "9fc394ba-1b0a-47f5-a7ce-cb7d35085e54",
+      "sdk_tree": "91eb4cf5199ceab2c16861020f374b44fdc13827",
+      "source_archive_sha256": "bb57eb3626d44f40757efa7abc103e10f53da173a5c034ab1e9cfcdb38aea414",
+      "source_commit": "af927a7b686d6c4ea130398b3432e08fc1b03589",
+      "source_manifest_sha256": "216f7e5c96e56135f26211814115f10ec1dd4d24013e9fe4b4f199e4d7792795",
+      "status": "succeeded"
+    }
+  ],
+  "matched": {
+    "exact_keyed_replay": true,
+    "local_cleanup": true,
+    "notices": true,
+    "operation_data_except_timestamps": true,
+    "retained_item_revision_per_leg": true,
+    "zero_gateway_outbound_ip_connections_and_machine_orders": true
+  },
+  "native_jobs_and_steps": "Swamp 20261114.210101.0 identifies jobs and steps by their names within the run ID. Native result artifacts also identify the command model, artifact UUID and version.",
+  "pinned_candidate_sha256": "163ad51ea898ee042ea87226d06f9c61d1708cb4ada4d3e65e6956ada9c4ca36",
+  "runner": "Beast 4225 nested-gateway",
+  "scenario": "retain-published-vault-items",
+  "source_approval": "ef29a3012ea70e875e04401604d8a5a2eab45796",
+  "swamp_runner_user": "orbit",
+  "workflow_id": "2a0d8c6b-5db0-4dcf-b24a-11900c6edc81",
+  "workflow_sha256": "06669805f8acf990881413c63cbe3604d8af278197f47a4530afe9254e2933b9"
+}

@@ -2252,6 +2252,25 @@ fn at() -> serde_json::Value {
 }
 
 #[test]
+fn global_identity_read_reports_one_key_without_exposing_its_value() {
+    let order = json!({"at": at(), "key": "user.name"});
+    for (status, value, present) in [(0, "One Identity\n", true), (0, " \n", false), (1, "", false)] {
+        let system = recording(&[
+            ("/state?project=orbit-instances", Some(0), r#"{"status":"Running"}"#, ""),
+            ("getent passwd -- agent", Some(0), "agent:x:2750:2750::/home/agent:/bin/bash\n", ""),
+            ("config --global --get -- user.name", Some(status), value, ""),
+        ]);
+        let result = crate::config::config_read(&system, &order).unwrap();
+        assert_eq!(json!(result), json!({"present": present}));
+    }
+
+    let system = recording(&[]);
+    let unsupported = json!({"at": at(), "key": "credential.helper"});
+    assert_eq!(code(crate::config::config_read(&system, &unsupported)), "git.input_invalid");
+    assert!(system.script.unwrap().calls.lock().unwrap().is_empty());
+}
+
+#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "one recorded read, its every call checked"
@@ -5884,6 +5903,87 @@ fn counted_json(s: &Scratch, tree: &Path, renames: Option<bool>) -> serde_json::
     serde_json::to_value(worktree_read(&s.system, &input).expect("read")).expect("json")
 }
 
+#[test]
+fn source_identity_matches_origin_without_disclosing_it_and_counts_gitlinks() {
+    let s = scratch();
+    let (tree, first, _) = work(&s);
+    let read = || {
+        let input = json!({
+            "worktree": tree,
+            "counts_only": true,
+            "source_identity": "github.com/Example/Repo",
+        });
+        serde_json::to_value(worktree_read(&s.system, &input).expect("read")).expect("json")
+    };
+
+    assert_eq!(read()["origin_matches"], false);
+    git(
+        &tree,
+        &["remote", "add", "origin", "git@GitHub.com:Example/Repo.git"],
+    );
+    let observed = read();
+    assert_eq!(observed["origin_matches"], true);
+    assert_eq!(observed["has_gitlinks"], false);
+
+    git(
+        &tree,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://git:fixture-private@github.com/Example/Repo.git",
+        ],
+    );
+    git(
+        &tree,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{first},sub"),
+        ],
+    );
+    let observed = read();
+    assert_eq!(observed["origin_matches"], false);
+    assert_eq!(observed["has_gitlinks"], true);
+    assert!(!observed.to_string().contains("fixture-private"));
+    assert!(!observed.to_string().contains("github.com"));
+    assert!(!counted_json(&s, &tree, None)
+        .as_object()
+        .unwrap()
+        .contains_key("origin_matches"));
+}
+
+#[test]
+fn file_origin_initializes_as_the_owner_and_refuses_a_different_origin() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let s = scratch();
+    let (tree, _, _) = work(&s);
+    let config = tree.join(".git/config");
+    let metadata = std::fs::metadata(&config).expect("config metadata");
+    if metadata.uid() == 0 || metadata.gid() == 0 {
+        return;
+    }
+    let url = "https://example.test/repo.git";
+    let mut input = json!({
+        "scope": "file",
+        "file": config,
+        "key": "remote.origin.url",
+        "state": "present",
+        "keep_existing": true,
+        "values": [url],
+        "user": {"uid": metadata.uid(), "gid": metadata.gid()},
+    });
+    let changes = |input| config_ensure(&s.system, input).expect("origin").changes;
+    assert_eq!(changes(&input), 1);
+    assert_eq!(changes(&input), 0);
+    assert_eq!(git(&tree, &["config", "--get", "remote.origin.url"]), url);
+    input["values"][0] = json!("https://example.test/different.git");
+    assert_eq!(code(config_ensure(&s.system, &input)), "git.config_failed");
+    assert_eq!(git(&tree, &["config", "--get", "remote.origin.url"]), url);
+}
+
 /// What main's `tasks.sync` reads of a copy (`kept` and `work` in `instance/src/sync.rs`), with its own Git commands: the
 /// top folder, the short branch name, `HEAD`, the porcelain v1 counts and the stash reflog's length.
 fn main_sync(tree: &Path) -> serde_json::Value {
@@ -6027,6 +6127,23 @@ fn counts_only_gives_the_branch_as_main_abbreviates_it_beside_a_tag_of_its_name(
     assert_eq!(read["branch_exists"], json!(true));
     assert_eq!(read["head"], json!(second));
     assert_eq!(sync_facts(&read), main_sync(&tree));
+}
+
+#[test]
+fn head_tree_with_counts_binds_the_tree_to_the_observed_head_without_writing_the_index() {
+    let s = scratch();
+    let (tree, _, head) = work(&s);
+    let index = tree.join(".git/index");
+    let before = std::fs::read(&index).expect("index");
+    let answer = serde_json::to_value(worktree_read(
+        &s.system,
+        &json!({"worktree": tree, "counts_only": true, "head_tree": true}),
+    ).expect("read")).expect("serialize");
+    assert_eq!(answer["head"], head);
+    assert_eq!(answer["head_tree"], git(&tree, &["rev-parse", "HEAD^{tree}"]));
+    assert_eq!(std::fs::read(&index).expect("index"), before);
+    assert!(!counted_json(&s, &tree, Some(true)).as_object().unwrap().contains_key("head_tree"));
+    assert!(worktree_read(&s.system, &json!({"worktree": tree, "head_tree": true})).is_err());
 }
 
 #[test]
@@ -6568,6 +6685,67 @@ fn blob_of(s: &Scratch, value: &serde_json::Value) -> serde_json::Value {
         });
     std::fs::write(s.at("blobs").join(&sha256), bytes).expect("blob");
     json!({"blob": {"sha256": sha256}})
+}
+
+#[test]
+fn guarded_push_refuses_a_non_fast_forward_before_transport() {
+    use sha2::Digest as _;
+
+    let s = scratch();
+    let (tree, first, second) = work(&s);
+    let credential = b"https://fixture:synthetic@push.example.invalid\n";
+    let sha256 = format!("{:x}", sha2::Sha256::digest(credential));
+    std::fs::write(s.at("blobs").join(&sha256), credential).expect("fixture credential");
+    let mut input = json!({
+        "repository":tree, "url":"https://push.example.invalid/fixture.git", "ref":"refs/heads/task-1",
+        "head":first, "expected_remote":second, "credential":{"blob":{"sha256":sha256}}, "budget_ms":2000,
+        "start":first, "objects_sha256":"0".repeat(64),
+    });
+    assert_eq!(
+        code(crate::ref_push(&s.system, &input)),
+        "git.push_not_fast_forward"
+    );
+    input["head"] = json!(second);
+    input["expected_remote"] = json!(first);
+    assert_eq!(
+        code(crate::ref_push(&s.system, &input)),
+        "git.push_object_set_mismatch"
+    );
+    input["ref"] = json!("refs/tags/task-1");
+    assert_eq!(code(crate::ref_push(&s.system, &input)), "git.input_invalid");
+}
+
+#[test]
+fn guarded_push_does_not_send_when_the_remote_base_changed() {
+    use sha2::Digest as _;
+
+    let mut s = scratch();
+    let (tree, first, second) = work(&s);
+    let credential = b"https://fixture:synthetic@push.example.invalid\n";
+    let sha256 = format!("{:x}", sha2::Sha256::digest(credential));
+    std::fs::write(s.at("blobs").join(&sha256), credential).expect("fixture credential");
+    let range = format!("{first}..{second}");
+    let objects = git(&tree, &["rev-list", "--objects", "--no-object-names", &range]);
+    let ids = objects.lines().collect::<std::collections::BTreeSet<_>>();
+    let mut digest = sha2::Sha256::new();
+    for id in ids {
+        digest.update(id);
+        digest.update(b"\n");
+    }
+    s.system.script = Some(Script {
+        rules: vec![("ls-remote --refs -- https://push.example.invalid/fixture.git refs/heads/main".into(),
+            Some(0), format!("{second}\trefs/heads/main\n"), String::new())],
+        real: Some(vec![]),
+        ..Script::default()
+    });
+    let input = json!({
+        "repository":tree, "url":"https://push.example.invalid/fixture.git", "ref":"refs/heads/task-1",
+        "head":second, "expected_remote":first, "credential":{"blob":{"sha256":sha256}}, "budget_ms":2000,
+        "start":first, "objects_sha256":format!("{:x}", digest.finalize()),
+        "stable_base":{"ref":"refs/heads/main","commit":first},
+    });
+    assert_eq!(code(crate::ref_push(&s.system, &input)), "git.push_base_changed");
+    assert!(calls(&s.system).iter().all(|argv| !argv.iter().any(|arg| arg == "push")));
 }
 
 #[test]
@@ -8131,4 +8309,193 @@ fn count_set_answers_a_count_past_32_bits_in_full_and_count_stays_32_bit() {
         serde_json::to_value(history::Answer::Count(u32::MAX)).expect("json"),
         json!(4_294_967_295_u32)
     );
+}
+
+#[test]
+fn blob_read_ignores_replace_refs_and_reads_only_the_requested_range() {
+    let s = scratch();
+    let (tree, first, second) = work(&s);
+    git(&tree, &["replace", &first, &second]);
+    let input = |revision: &str, file: &str| json!({
+        "repository": tree,
+        "commit": revision,
+        "path": file,
+        "offset": 1,
+        "max_bytes": 2,
+        "budget_ms": 10_000,
+    });
+
+    let blob = blob_read(&s.system, &input(&first, "a.txt")).expect("immutable blob");
+    let blob = serde_json::to_value(blob).expect("serializable evidence");
+    assert_eq!(blob["text"], "ne");
+    assert_eq!(blob["size"], 4);
+    assert_eq!(blob["sha256"], "2c8b08da5ce60398e1f19af0e5dccc744df274b826abe585eaba68c525434806");
+    assert!(blob_read(&s.system, &input("HEAD", "a.txt")).is_err());
+    assert!(blob_read(&s.system, &input(&first, "../a.txt")).is_err());
+    assert!(blob_read(&s.system, &input(&first, "missing")).is_err());
+}
+
+#[test]
+fn commit_tree_pages_preserve_non_utf8_and_line_breaks_in_directories() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let s = scratch();
+    let (tree, _, _) = work(&s);
+    for bytes in [b"new\nline".as_slice(), b"raw-\xff".as_slice()] {
+        let path = tree.join(std::ffi::OsStr::from_bytes(bytes));
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("tracked"), "tracked").unwrap();
+    }
+    git(&tree, &["add", "-A"]);
+    git(&tree, &["commit", "--quiet", "-m", "paths"]);
+    let head = git(&tree, &["rev-parse", "HEAD"]);
+    let input = |skip| json!({"repository": tree, "commit": head, "budget_ms": 5000, "limit": 1, "skip": skip});
+    let first = serde_json::to_value(tree_read(&s.system, &input(0)).unwrap()).unwrap();
+    let second = serde_json::to_value(tree_read(&s.system, &input(1)).unwrap()).unwrap();
+    assert_eq!(first, json!({"directories_hex": ["6e65770a6c696e65"], "next_skip": 1}));
+    assert_eq!(second, json!({"directories_hex": ["7261772dff"], "next_skip": null}));
+}
+
+#[test]
+fn host_checkout_pins_the_account_and_refuses_a_held_worktree_lock() {
+    use std::os::fd::AsRawFd as _;
+
+    let s = scratch();
+    let (tree, first, before) = work(&s);
+    // SAFETY: this reads the current effective uid without changing it.
+    let uid = unsafe { libc::geteuid() };
+    assert_ne!(uid, 0, "run the checkout identity tests as a non-root account");
+    let passwd = Command::new(GETENT).args(["passwd", &uid.to_string()]).output().unwrap();
+    assert!(passwd.status.success());
+    let passwd = String::from_utf8(passwd.stdout).unwrap();
+    let fields = passwd.trim_end_matches('\n').split(':').collect::<Vec<_>>();
+    let mut order = json!({
+        "worktree": tree, "branch": "deployment", "start": first,
+        "account": {"name": fields[0], "uid": uid, "gid": fields[3].parse::<u32>().unwrap(), "home": fields[5]},
+        "lock_worktree": true,
+    });
+    let hold = std::fs::File::open(&tree).unwrap();
+    // SAFETY: the live directory descriptor belongs to this test.
+    assert_eq!(unsafe { libc::flock(hold.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+    assert_eq!(code(checkout(&s.system, &order)), "git.checkout_busy");
+    assert_eq!(git(&tree, &["rev-parse", "HEAD"]), before);
+    drop(hold);
+
+    let stored_home = order["account"]["home"].clone();
+    order["account"]["home"] = json!("/does-not-match");
+    assert_eq!(code(checkout(&s.system, &order)), "git.account_changed");
+    assert_eq!(git(&tree, &["rev-parse", "HEAD"]), before);
+
+    order["account"]["home"] = stored_home;
+    let current_branch = git(&tree, &["branch", "--show-current"]);
+    order["recreate"] = json!(true);
+    order["from_checkout"] = json!({"branch": current_branch, "head": first});
+    assert_eq!(code(checkout(&s.system, &order)), "git.checkout_changed");
+    order["from_checkout"]["head"] = json!(before);
+    std::fs::write(tree.join("a.txt"), "a local change\n").unwrap();
+    assert_eq!(code(checkout(&s.system, &order)), "git.checkout_changed");
+    assert_eq!(git(&tree, &["rev-parse", "HEAD"]), before);
+    git(&tree, &["restore", "--", "a.txt"]);
+
+    let done = checkout(&s.system, &order).unwrap();
+    assert_eq!(done.head.as_deref(), Some(first.as_str()));
+    assert_eq!(checkout(&s.system, &order).unwrap().changes, 0);
+}
+
+#[test]
+fn untracked_directory_pages_include_ignored_entries_and_preserve_original_bytes() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let s = scratch();
+    let (tree, _, _) = work(&s);
+    // SAFETY: geteuid reads the effective user ID of this test process.
+    let uid = unsafe { libc::geteuid() };
+    let account = Command::new(GETENT)
+        .args(["passwd", &uid.to_string()])
+        .output()
+        .unwrap();
+    assert!(account.status.success());
+    let account = String::from_utf8(account.stdout).unwrap();
+    let fields = account.trim_end_matches('\n').split(':').collect::<Vec<_>>();
+    std::fs::write(tree.join(".git/info/exclude"), "ignored/\n").unwrap();
+    std::fs::create_dir(tree.join("ignored")).unwrap();
+    std::fs::write(tree.join("ignored/file"), "ignored").unwrap();
+    std::fs::write(tree.join(std::ffi::OsStr::from_bytes(b"raw\n\xff")), "").unwrap();
+    let order = |skip| json!({
+        "worktree": tree, "budget_ms": 5000,
+        "account": {"name": fields[0], "uid": fields[2].parse::<u32>().unwrap(), "gid": fields[3].parse::<u32>().unwrap(), "home": fields[5]},
+        "others_page": {"skip": skip, "limit": 1}
+    });
+    let page = |skip| serde_json::to_value(worktree_read(&s.system, &order(skip)).unwrap()).unwrap();
+    assert_eq!(page(0), json!({"state": "others", "entries_hex": ["69676e6f7265642f"], "next_skip": 1}));
+    assert_eq!(page(1), json!({"state": "others", "entries_hex": ["7261770aff"], "next_skip": null}));
+    assert_eq!(page(2), json!({"state": "others", "entries_hex": [], "next_skip": null}));
+}
+
+#[test]
+fn guarded_cleanup_applies_only_to_the_observed_untracked_entry() {
+    use std::os::{fd::AsRawFd as _, unix::{ffi::OsStrExt as _, fs::PermissionsExt as _}};
+
+    let s = scratch();
+    let (tree, _, head) = work(&s);
+    // SAFETY: geteuid reads the effective user ID of this test process.
+    let uid = unsafe { libc::geteuid() };
+    let account = Command::new(GETENT)
+        .args(["passwd", &uid.to_string()])
+        .output()
+        .unwrap();
+    let account = String::from_utf8(account.stdout).unwrap();
+    let fields = account.trim_end_matches('\n').split(':').collect::<Vec<_>>();
+    let branch = git(&tree, &["branch", "--show-current"]);
+    std::fs::create_dir(tree.join("nested")).unwrap();
+    std::fs::write(tree.join("nested/retained"), "tracked").unwrap();
+    git(&tree, &["add", "nested/retained"]);
+    git(&tree, &["commit", "--quiet", "-m", "retained"]);
+    let directory = tree.join("nested").join(std::ffi::OsStr::from_bytes(b"old\xff"));
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::write(directory.join("cache"), "cache").unwrap();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500)).unwrap();
+    std::fs::write(tree.join("sentinel"), "unrelated").unwrap();
+    let mut order = json!({
+        "worktree": tree, "branch": branch, "head": head,
+        "account": {"name": fields[0], "uid": fields[2].parse::<u32>().unwrap(), "gid": fields[3].parse::<u32>().unwrap(), "home": fields[5]},
+        "entry_hex": "6e65737465642f6f6c64ff2f", "change": "make_writable",
+    });
+    let directory_lock = std::fs::File::open(&tree).unwrap();
+    // SAFETY: this locks the directory opened by the test.
+    assert_eq!(unsafe { libc::flock(directory_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+    assert_eq!(code(cleanup_entry(&s.system, &order)), "git.checkout_busy");
+    drop(directory_lock);
+    assert_eq!(code(cleanup_entry(&s.system, &order)), "git.checkout_changed");
+    order["head"] = json!(git(&tree, &["rev-parse", "HEAD"]));
+    assert!(cleanup_entry(&s.system, &order).is_ok());
+    assert_eq!(std::fs::metadata(&directory).unwrap().permissions().mode() & 0o777, 0o700);
+    order["change"] = json!("remove");
+    assert!(cleanup_entry(&s.system, &order).is_ok());
+    assert!(!directory.exists());
+    assert_eq!(serde_json::to_value(cleanup_entry(&s.system, &order).unwrap()).unwrap(), json!({"changes": 0}));
+    order["entry_hex"] = json!("6e65737465642f72657461696e6564");
+    assert_eq!(code(cleanup_entry(&s.system, &order)), "git.checkout_changed");
+    assert!(tree.join("nested/retained").is_file());
+    assert!(tree.join("sentinel").is_file());
+}
+
+#[test]
+fn counts_only_reports_hidden_index_flags_when_asked() {
+    let s = scratch();
+    let (tree, _, _) = work(&s);
+    let input = json!({"worktree": tree, "counts_only": true, "index_flags": true});
+    let read = || serde_json::to_value(worktree_read(&s.system, &input).unwrap()).unwrap();
+
+    assert_eq!(read()["hidden_index_flags"], false);
+    for (set, clear) in [
+        ("--skip-worktree", "--no-skip-worktree"),
+        ("--assume-unchanged", "--no-assume-unchanged"),
+    ] {
+        git(&tree, &["update-index", set, "--", "a.txt"]);
+        assert_eq!(read()["hidden_index_flags"], true, "{set}");
+        git(&tree, &["update-index", clear, "--", "a.txt"]);
+    }
+    assert_eq!(read()["hidden_index_flags"], false);
+    assert!(counted_json(&s, &tree, None).get("hidden_index_flags").is_none());
+    assert!(worktree_read(&s.system, &json!({"worktree": tree, "index_flags": true})).is_err());
 }

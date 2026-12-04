@@ -1,0 +1,73 @@
+{
+  "instance": 4225,
+  "source": "50e40d378b93f172dcbde2e973e5898fa862db93",
+  "source_archive_sha256": "c55d5dab0bdeafdae049b930a6025c20cf53339c3be8839c5986cb963eb0fb0d",
+  "shared_server_worker_sha256": "cb24577e8301149634c81afe08013d3af863254d9efffc7fb0856f8e7ef0facc",
+  "build_command": "cargo build --offline --locked --release --bin orbit-gateway-laravel-rust-queue",
+  "rust_unit_tests_passed": 79,
+  "route.update": {
+    "case": "route-update-private-hostname-serves-app",
+    "branch": "t3/ad0d0fd9",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-ad0d0fd9-8ebbc444c3ce9781",
+    "evidence_commit": "b1138c597bef3fa3ee33718b5d3975cb669c7303",
+    "approved_chart_blob": "b8f3c4f262c79f8923ee6e84fcaacf9698305db7",
+    "workflow_sha256": "20bfc8966a8cfce9471149e56a8fbb7a23e6de09859f2cb90102d9374826ad4e",
+    "rust": {
+      "run": "929cf480-adc1-4c77-89f0-7a8f86e6432a",
+      "status": "succeeded",
+      "evidence_path": "spikes/laravel-rust-queue/swamp/route-update/evidence/rust-50e40d378b.json",
+      "evidence_blob": "2765dfb05cacb611ddd4301c0cf9159e5dceae5b",
+      "signed_durable_orders": 26,
+      "matched_durable_receipts": 26,
+      "zero_send_steps": ["site-2-unlink-caddy", "final-2-unlink-caddy"],
+      "accepted_to_first_terminal_poll_ms": 5068.790551
+    },
+    "php": {
+      "source": "208bdc5743f1a661642b4154fa3b4159fbc22a69",
+      "run": "4cad1b99-b694-4e5b-81ca-c4fd05ccabe7",
+      "status": "succeeded",
+      "evidence_path": "spikes/laravel-rust-queue/swamp/route-update/evidence/stock.json",
+      "evidence_blob": "b1b61f2b7a13bd3cfbea9373d4a63cc6ae2df624",
+      "signed_durable_orders": 28,
+      "matched_durable_receipts": 28,
+      "accepted_to_first_terminal_poll_ms": 5374.178295
+    },
+    "poll_interval_ms": 100,
+    "https_marker_sha256": "6adf4a20783f2250ee360203bddad116faf27a09f3e3c0d7c60e7b59824dd9d0",
+    "earlier_failed_runs": ["fa15b6ef-1fd9-4d88-b2b8-bd8fda485187", "7af3ac34-3c10-49d2-8697-8eedc8192d11"]
+  },
+  "route.destroy": {
+    "case": "withdraw-existing-secondary",
+    "branch": "t3/ef6e61eb",
+    "worktree": "/home/agent/.t3/userdata/worktrees/workspace/t3-ef6e61eb-5ff73832cf61e9d0",
+    "evidence_commit": "e053c797cc7cb622545925ce2e6824656a736271",
+    "approved_chart_blob": "172c267871738ef82aad026335b71c05d7506879",
+    "workflow_sha256": "164ff8c2b667f605bf6b23a68bf8521d63e419772a37b2211e13351209af297a",
+    "rust": {
+      "run": "dc520e7e-c470-49b9-b64c-ad3c669400ea",
+      "status": "succeeded",
+      "evidence_path": "spikes/laravel-rust-queue/route-destroy/evidence/rust-50e40d37.json",
+      "evidence_blob": "829e2949dfb1bca1e46ad6ae08d213d0ca4d4ed5",
+      "signed_durable_orders": 9,
+      "matched_durable_receipts": 9,
+      "separate_signed_core_reads": 1,
+      "zero_send_steps": ["dnsunlink-0-records", "dnsunlink-0-catalog", "caddyunlink-2"],
+      "accepted_to_engine_finish_ms": 35855,
+      "accepted_to_first_terminal_poll_ms": 37894,
+      "dns_journal_done_to_withdraw_order_ms": 32010
+    },
+    "php": {
+      "source": "1b722c5208cca736f087c5debd99b9423fa1c1be",
+      "run": "49499526-8627-4900-8039-13f4acc4446a",
+      "status": "succeeded",
+      "evidence_path": "spikes/laravel-rust-queue/route-destroy/evidence/php-04.json",
+      "evidence_blob": "86ce033687738f3e4167be851cd3bf5836fe0d79",
+      "signed_durable_orders": 9,
+      "matched_durable_receipts": 9,
+      "separate_signed_core_reads": 1,
+      "accepted_to_engine_finish_ms": 34084,
+      "dns_journal_done_to_withdraw_order_ms": 31481
+    },
+    "earlier_failed_runs": ["dba3bf36-c0aa-466a-9bf7-80c0a6c378bf", "422e6d8d-75c4-4336-8ea2-17bce7c5bdb1"]
+  }
+}

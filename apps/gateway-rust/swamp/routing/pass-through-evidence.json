@@ -1,0 +1,389 @@
+{
+  "implementation": "9f7acdf2dbd168d81342f1834fa30fb2d1de1acf",
+  "listener": "ORBIT_RUST_LISTEN_SOCKET",
+  "runs": {
+    "firewall-pass-through": {
+      "run_id": "75bab24b-ade3-4146-9350-38244001e9e5",
+      "inputs": {
+        "fixture": "wr-pt-head"
+      },
+      "steps": {
+        "setup": {
+          "launch": "succeeded"
+        },
+        "routing": {
+          "public": "succeeded",
+          "verified": "succeeded"
+        },
+        "cleanup": {
+          "down": "succeeded"
+        }
+      }
+    },
+    "fw-worker-routing": {
+      "run_id": "667ae6fe-b8c3-4ef3-9742-9f7b603a99f5",
+      "inputs": {
+        "fixture": "wr-pt-owner4"
+      },
+      "steps": {
+        "setup": {
+          "launch": "succeeded"
+        },
+        "rehearsal": {
+          "authenticate": "succeeded",
+          "authenticated": "succeeded",
+          "stop-and-admit": "succeeded",
+          "start-redelivered": "succeeded",
+          "rollback-and-run-php": "succeeded",
+          "php-independent": "succeeded",
+          "send-and-interrupt": "succeeded",
+          "receipt-redelivered": "succeeded",
+          "recover": "succeeded",
+          "recovered": "succeeded",
+          "fresh-php-firewall": "succeeded",
+          "rollback-proved": "succeeded",
+          "enable-with-php-work": "succeeded",
+          "php-drain-proved": "succeeded",
+          "process-rollback": "succeeded",
+          "process-drain-proved": "succeeded",
+          "process-enable": "succeeded",
+          "process-enable-proved": "succeeded",
+          "recover-unpublished-start": "succeeded",
+          "recovery-owner-proved": "succeeded"
+        },
+        "cleanup": {
+          "down": "succeeded",
+          "cleaned": "succeeded"
+        }
+      }
+    },
+    "dashboard-routing": {
+      "run_id": "3536f912-3470-4438-b996-c9973ff38737",
+      "inputs": {
+        "release": "rust",
+        "fixture": "wr-dash-pt6"
+      },
+      "steps": {
+        "setup": {
+          "launch": "succeeded"
+        },
+        "observe": {
+          "allow": "succeeded",
+          "allow-verified": "succeeded",
+          "remove": "succeeded",
+          "remove-verified": "succeeded"
+        },
+        "cleanup": {
+          "down": "succeeded",
+          "cleaned": "succeeded"
+        }
+      }
+    },
+    "legacy-routing": {
+      "run_id": "47ead7de-9b76-46b4-9130-046acb34f465",
+      "inputs": {
+        "release": "candidate",
+        "name": "wr-legacy-pt6"
+      },
+      "steps": {
+        "public": {
+          "rehearse": "succeeded",
+          "verified": "succeeded"
+        }
+      }
+    }
+  },
+  "sha256": {
+    "rust-gateway": "f552bbace45d4a01142b75ad05db4c23d7c1384cd95e54fef82050c96dc16703",
+    "probe.py": "98d9cb5db8e32e109dea54e604baaec5b4c69ce326669648e552ec7e7b091af0",
+    "RouteRustFamily.php": "25c6fb1163333d8e8010152dd769b31370e673915fd5a3680c0a9e8906286c30"
+  },
+  "routing_checks": [
+    {
+      "surface": "http",
+      "passed": 4,
+      "evidence": [
+        {
+          "verb": "allow",
+          "operation": 2,
+          "rust_trace": [
+            "POST",
+            "/api/v1/nodes/%32/firewall-rules/allow",
+            "10.231.0.1",
+            202
+          ],
+          "operation_delta": 1,
+          "audit_delta": 1,
+          "execution": {
+            "status": "succeeded",
+            "step": "2:ensure-0",
+            "orders": 1,
+            "action": "ufw.ensure_rule",
+            "receipts": 1,
+            "receipt_status": "applied",
+            "changes": 2
+          }
+        },
+        {
+          "verb": "deny",
+          "operation": 3,
+          "rust_trace": [
+            "POST",
+            "/api/v1/nodes/2/firewall-rules/deny",
+            "10.231.0.1",
+            202
+          ],
+          "operation_delta": 1,
+          "audit_delta": 1,
+          "execution": {
+            "status": "succeeded",
+            "step": "3:ensure-0",
+            "orders": 1,
+            "action": "ufw.ensure_rule",
+            "receipts": 1,
+            "receipt_status": "applied",
+            "changes": 2
+          }
+        },
+        {
+          "verb": "list",
+          "operation": null,
+          "rust_trace": null,
+          "operation_delta": 0,
+          "audit_delta": 1,
+          "execution": null
+        },
+        {
+          "verb": "remove",
+          "operation": 4,
+          "rust_trace": [
+            "POST",
+            "/api/v1/nodes/2/firewall-rules/remove",
+            "10.231.0.1",
+            202
+          ],
+          "operation_delta": 1,
+          "audit_delta": 1,
+          "execution": {
+            "status": "succeeded",
+            "step": "4:ensure-0",
+            "orders": 1,
+            "action": "ufw.ensure_rule",
+            "receipts": 1,
+            "receipt_status": "applied",
+            "changes": 2
+          }
+        }
+      ]
+    },
+    {
+      "surface": "mcp",
+      "passed": 4,
+      "evidence": [
+        {
+          "verb": "allow",
+          "operation": 5,
+          "rust_trace": [
+            "POST",
+            "/api/v1/nodes/2/firewall-rules/allow",
+            "10.231.0.1",
+            202
+          ],
+          "operation_delta": 1,
+          "audit_delta": 1,
+          "execution": {
+            "status": "succeeded",
+            "step": "5:ensure-0",
+            "orders": 1,
+            "action": "ufw.ensure_rule",
+            "receipts": 1,
+            "receipt_status": "applied",
+            "changes": 2
+          }
+        },
+        {
+          "verb": "deny",
+          "operation": 6,
+          "rust_trace": [
+            "POST",
+            "/api/v1/nodes/2/firewall-rules/deny",
+            "10.231.0.1",
+            202
+          ],
+          "operation_delta": 1,
+          "audit_delta": 1,
+          "execution": {
+            "status": "succeeded",
+            "step": "6:ensure-0",
+            "orders": 1,
+            "action": "ufw.ensure_rule",
+            "receipts": 1,
+            "receipt_status": "applied",
+            "changes": 2
+          }
+        },
+        {
+          "verb": "list",
+          "operation": null,
+          "rust_trace": null,
+          "operation_delta": 0,
+          "audit_delta": 0,
+          "execution": null
+        },
+        {
+          "verb": "remove",
+          "operation": 7,
+          "rust_trace": [
+            "POST",
+            "/api/v1/nodes/2/firewall-rules/remove",
+            "10.231.0.1",
+            202
+          ],
+          "operation_delta": 1,
+          "audit_delta": 1,
+          "execution": {
+            "status": "succeeded",
+            "step": "7:ensure-0",
+            "orders": 1,
+            "action": "ufw.ensure_rule",
+            "receipts": 1,
+            "receipt_status": "applied",
+            "changes": 2
+          }
+        }
+      ]
+    },
+    {
+      "surface": "search",
+      "passed": 4,
+      "evidence": [
+        {
+          "verb": "allow",
+          "operation": 8,
+          "rust_trace": [
+            "POST",
+            "/api/v1/nodes/2/firewall-rules/allow",
+            "10.231.0.1",
+            202
+          ],
+          "operation_delta": 1,
+          "audit_delta": 1,
+          "execution": {
+            "status": "succeeded",
+            "step": "8:ensure-0",
+            "orders": 1,
+            "action": "ufw.ensure_rule",
+            "receipts": 1,
+            "receipt_status": "applied",
+            "changes": 2
+          }
+        },
+        {
+          "verb": "deny",
+          "operation": 9,
+          "rust_trace": [
+            "POST",
+            "/api/v1/nodes/2/firewall-rules/deny",
+            "10.231.0.1",
+            202
+          ],
+          "operation_delta": 1,
+          "audit_delta": 1,
+          "execution": {
+            "status": "succeeded",
+            "step": "9:ensure-0",
+            "orders": 1,
+            "action": "ufw.ensure_rule",
+            "receipts": 1,
+            "receipt_status": "applied",
+            "changes": 2
+          }
+        },
+        {
+          "verb": "list",
+          "operation": null,
+          "rust_trace": null,
+          "operation_delta": 0,
+          "audit_delta": 0,
+          "execution": null
+        },
+        {
+          "verb": "remove",
+          "operation": 10,
+          "rust_trace": [
+            "POST",
+            "/api/v1/nodes/2/firewall-rules/remove",
+            "10.231.0.1",
+            202
+          ],
+          "operation_delta": 1,
+          "audit_delta": 1,
+          "execution": {
+            "status": "succeeded",
+            "step": "10:ensure-0",
+            "orders": 1,
+            "action": "ufw.ensure_rule",
+            "receipts": 1,
+            "receipt_status": "applied",
+            "changes": 2
+          }
+        }
+      ]
+    },
+    {
+      "surface": "controls",
+      "passed": 7,
+      "tools": [
+        "firewall-allow",
+        "firewall-deny",
+        "firewall-list",
+        "firewall-remove"
+      ],
+      "directed_denial": "403 node_access.required",
+      "spoofed_peer_denial": "403 peer.identity_unknown",
+      "rust_traces_for_denials": [
+        [
+          "POST",
+          "/api/v1/nodes/2/firewall-rules/allow",
+          "127.0.0.2",
+          403
+        ],
+        [
+          "POST",
+          "/api/v1/nodes/2/firewall-rules/allow",
+          "127.0.0.9",
+          403
+        ],
+        [
+          "POST",
+          "/api/v1/nodes/2/firewall-rules/allow",
+          "127.0.0.3",
+          403
+        ],
+        [
+          "POST",
+          "/api/v1/nodes/2/firewall-rules/allow",
+          "10.231.0.1",
+          422
+        ]
+      ],
+      "tcp_spoof_denied": true,
+      "mixed_search": [
+        "firewall-list",
+        "operation-show"
+      ],
+      "rust_unavailable": 503,
+      "delayed_reply": {
+        "step": "11:ensure-0",
+        "orders": 1,
+        "action": "ufw.ensure_rule",
+        "receipts": 1,
+        "receipt_status": "applied",
+        "changes": 2
+      },
+      "php_operation_available": 2,
+      "replay_id": 2,
+      "operation_delta": 1
+    }
+  ]
+}

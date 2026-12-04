@@ -3,9 +3,11 @@
 declare(strict_types=1);
 
 use App\Domain\Nodes\RoleName;
+use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationRequestFingerprint;
 use App\Domain\Tasks\TaskExtensionState;
 use App\Domain\Tasks\TaskGroupStatus;
+use App\Domain\Tasks\TaskProvisionIntent;
 use App\Domain\Tasks\TaskStatus;
 use App\Http\Requests\Operations\StartsOperation;
 use App\Models\AgentThread;
@@ -258,4 +260,19 @@ it('reads the pull request filter through the URL indexes', function (): void {
 
     expect($plan)->toContain('USING INDEX tasks_pr_url_lower_index')->toContain('USING INDEX tasks_watched_pr_url_lower_index')
         ->not->toContain('SCAN tasks');
+});
+
+it('replays the transferred provision key before consulting current placement', function (): void {
+    $fingerprint = str_repeat('b', 64);
+    $prior = Operation::query()->create([
+        'kind' => 'instance.create', 'target_type' => 'instance', 'target_id' => 999,
+        'status' => 'succeeded', 'idempotency_key' => 'task-start-replay',
+        'idempotency_fingerprint' => $fingerprint, 'input' => [],
+    ]);
+
+    $replayed = app(OperationIdempotency::class)->under('tasks.provision', 'task-start-replay', $fingerprint,
+        fn (): Operation => app(TaskProvisionIntent::class)->start($this->parent, 'fixture', null));
+
+    expect($replayed->id)->toBe($prior->id)
+        ->and(Operation::query()->where('kind', 'instance.create')->count())->toBe(1);
 });

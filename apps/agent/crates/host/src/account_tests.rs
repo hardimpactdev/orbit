@@ -807,6 +807,28 @@ fn account_ensure_refuses_to_renumber_a_standalone_group_with_supplementary_memb
 }
 
 #[test]
+fn account_read_resolves_a_standalone_group_without_an_account() {
+    let db = Db::new();
+    db.write("group", &["env:x:2002:"]);
+    assert_eq!(
+        account_read(&db, &json!({"group": "env"})).expect("read group"),
+        Account::Group { group: "env".into(), gid: 2002 }
+    );
+    assert_eq!(
+        account_read(&db, &json!({"group": "missing"})).expect("absent group"),
+        Account::Absent
+    );
+    for input in [
+        json!({"group": "env", "user": "root"}),
+        json!({"group": "--help"}),
+        json!({"group": null}),
+    ] {
+        assert_eq!(account_read(&db, &input).unwrap_err().code, "host.input_invalid");
+    }
+    assert!(db.changed.borrow().is_empty());
+}
+
+#[test]
 fn account_ensure_takes_a_hidden_uid_or_gid_holder_as_unresolved_never_free() {
     let db = Db::new();
     db.write("group", &["root:x:0:", "other:x:2005:"]);

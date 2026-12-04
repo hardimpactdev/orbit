@@ -1,0 +1,69 @@
+sequenceDiagram
+  %% Target design: GitHub App Show R3. Reuse the admitted PHP credentials and project redacted state privately.
+  %% status: draft
+  %% command: github:app:show
+  %% kind: github.app_show
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane PHP icon=gateway pill=intent tone=blue
+  %% lane R icon=server pill=executes tone=green
+  participant CLI as CLI / API<br/>orbit · clients
+  participant PHP as PHP Gateway<br/>App settings
+  participant R as Rust Gateway<br/>private projection
+  CLI->>PHP: github:app:show<br/>--json
+  %%> Command:
+  %%> - orbit github:app:show --json
+  %%> - syntax: github:app:show [--json]
+  %%> - The SDK sends GET /api/v1/github/app.
+  Note over PHP: Start GET Activity<br/>request ID · caller lookup
+  %%> How:
+  %%> - Use the ordinary PHP request ID and Activity wrapper. Keep the read Activity in memory until completion or failure.
+  Note over PHP: Authenticate and authorize<br/>active peer · Gateway access
+  %%> Requirements:
+  %%> - RequireActiveWireGuardPeer resolves the active peer from REMOTE_ADDR. RequireNodeAccess applies ServingNode::Gateway.
+  %%> - An admitted request with Show selection disabled takes the existing PHP action.
+  opt Admitted peer and Show selection enabled
+    Note over PHP: Read credentials once<br/>App metadata, then key
+    %%> How:
+    %%> - Decode the metadata before reading the private key. A null decode still reaches the key read. An earlier settings or decrypt exception exits through PHP.
+    %%> - Retain the credential object or explicit null in this request, including the first admitted nullable App ID.
+    opt Credential result is null
+      Note over PHP: Read pending registration<br/>decode and check DTO fields
+      %%> How:
+      %%> - Use the stock settings decoder and registration DTO. A valid stored registration admits pending even past its expiry.
+    end
+    alt Registered or pending
+      Note over PHP: Read and match observation<br/>one exact-key settings SELECT
+      %%> How:
+      %%> - Compare the decoded App ID with the admitted ID using PHP strict equality. Pending null can match missing or null. A null or rejected observation yields empty unknown state.
+      %%> - Reuse the first credential result here and in the view. Ordinary registered Show goes from seven settings SELECTs and three key decryptions to three SELECTs and one key decryption.
+      Note over PHP: Resolve observation time<br/>parse first · PHP cutoff
+      %%> How:
+      %%> - For a matching string timestamp, parse with CarbonImmutable and capture the five-minute cutoff at the stock decision point. Keep both instants to microseconds and retain the original string.
+      Note over PHP: Validate installation rows<br/>stock row checks · source order
+      %%> How:
+      %%> - Run ValidatedData::object in incoming order and reindex the outer collection as stock does. Timestamp errors precede row errors. Gate the exchange on canonical rows with exactly the five public fields.
+      alt Canonical projection
+        PHP->>R: Send redacted projection<br/>one trusted Unix request
+        %%> Input:
+        %%> - Send the server-observed peer and request ID, redacted App fields with the PHP settings URL or the pending flag, ordered public rows, and timestamp and cutoff inputs where present.
+        R-->>PHP: Return public App data<br/>strictly newer means current
+        %%> Result:
+        %%> - The projector returns the ordered public fields. Equality is stale. Absent string time is unknown. The private handler uses only the typed payload.
+      else PHP projection
+        Note over PHP: Assemble the PHP view<br/>validated fields · same result
+        %%> How:
+        %%> - Preserve the ordinary PHP projection for validated noncanonical rows. Use the already admitted credential result and observation on this branch. Other routes keep their shared store projection.
+      end
+    else Missing credentials and registration
+      Note over PHP: Return missing App error<br/>github.app_missing · HTTP 404
+      %%> Result:
+      %%> - Use the stock message and error envelope. This branch exits before observation or private projection.
+    end
+  end
+  Note over PHP: Finish GET Activity<br/>stock sampling and notices
+  %%> How:
+  %%> - PHP keeps its ordinary success sampling and failure persistence. Configured record notices deliver after the response, independently of settings reads and the projector.
+  PHP-->>CLI: Send public response<br/>HTTP · X-Orbit-Request-Id
+  %%> Result:
+  %%> - Return the ordinary PHP refusal or failure, or HTTP 200 with data and meta.request_id. The successful header and body share the request ID.

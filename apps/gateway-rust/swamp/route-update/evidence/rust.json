@@ -1,0 +1,584 @@
+{
+  "workflowId": "ddc23ced-03ea-4ef4-8959-e1206f03d782",
+  "workflowName": "route-update-private-hostname-serves-app",
+  "id": "7af3ac34-3c10-49d2-8697-8eedc8192d11",
+  "inputs": {
+    "fixture": "ru-rust02",
+    "owner": "rust"
+  },
+  "status": "failed",
+  "startedAt": "2026-12-01T20:54:30.475Z",
+  "completedAt": "2026-12-01T20:54:43.546Z",
+  "case": "private hostname replacement serves the same app",
+  "bridge_commit": "bf119550fa7be8ff9ec9b6fc23ed2b74248d39eb",
+  "php_gateway_tree": "9eff45ab63e840896b7750125e58d598664ba0de",
+  "php_sdk_tree": "91eb4cf5199ceab2c16861020f374b44fdc13827",
+  "guard_blob": "8cd7bc284ac10512fdfb1e0d59bb399d35d6e25f",
+  "verified_staged_blobs": 4563,
+  "rust_binary_sha256": "2f5209aee69884046cbc2d73675711fc7ac7929ea3576f8e88d658723a9722b9",
+  "workflow_sha256": "20bfc8966a8cfce9471149e56a8fbb7a23e6de09859f2cb90102d9374826ad4e",
+  "validation": {
+    "passed": true,
+    "warnings": 0
+  },
+  "jobs": {
+    "setup": {
+      "status": "succeeded",
+      "steps": {
+        "launch": {
+          "status": "succeeded",
+          "observed": [
+            "ready ru-rust02",
+            "   INFO  Running migrations.  ",
+            "  2027_04_02_000000_create_rust_firewall_notices ............... 182.34ms DONE",
+            "  2027_04_02_000001_create_rust_firewall_starts .................. 3.00ms DONE",
+            "   INFO  Configuration cached successfully.  ",
+            "bf119550fa7be8ff9ec9b6fc23ed2b74248d39eb",
+            "700 orbit /home/orbit/ru-ad0d0fd9/runs/ru-rust02/sockets",
+            "600 orbit /home/orbit/ru-ad0d0fd9/runs/ru-rust02/sockets/route.sock",
+            "600 orbit /home/orbit/ru-ad0d0fd9/runs/ru-rust02/sockets/engine.sock",
+            "6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/orbit-agent",
+            "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/nats-server",
+            "555fde934423d0ee8e818b7931eeaacf164f0cd894f77666046bf4f2fa5ca97c  /home/orbit/fw-proof/worker-routing/rust-gateway",
+            "bf7107bb7d648da60b1f444c8295f7c84e9df2299f79216693f20b610c8ab1ee  /usr/bin/php",
+            "678ade3bfc088749c81a681adc603333ee0bb023b6a6cfe3c0f58bef8ff854e9  /usr/bin/caddy",
+            "0171346a3588019a73a0e9d28e64447688ad87261e6eceb49b3febf6bd603da3  /usr/local/bin/swamp",
+            "2f5209aee69884046cbc2d73675711fc7ac7929ea3576f8e88d658723a9722b9  /home/orbit/ru-ad0d0fd9/rust-gateway"
+          ]
+        }
+      }
+    },
+    "change": {
+      "status": "failed",
+      "steps": {
+        "original": {
+          "status": "succeeded",
+          "observed": [
+            {
+              "route": {
+                "id": 1,
+                "status": "active",
+                "publication": "private",
+                "provenance": "explicit",
+                "web_root": null,
+                "instance_id": 1
+              },
+              "new_unclaimed": true,
+              "new_ip": "10.232.0.2",
+              "host": "old.ru.test",
+              "ip": "10.232.0.2",
+              "http": 200,
+              "actual": "6adf4a20783f2250ee360203bddad116faf27a09f3e3c0d7c60e7b59824dd9d0",
+              "expected": "6adf4a20783f2250ee360203bddad116faf27a09f3e3c0d7c60e7b59824dd9d0",
+              "exact_bytes": true
+            },
+            "old-only"
+          ]
+        },
+        "serving": {
+          "status": "succeeded",
+          "passed": true,
+          "expr": "steps.original.outputs.stdout.contains('old-only') && steps.original.outputs.stdout.contains('\"new_unclaimed\": true') && steps.original.outputs.stdout.contains('\"new_ip\": \"10.232.0.2\"') && steps.original.outputs.stdout.contains('\"ip\": \"10.232.0.2\"') && steps.original.outputs.stdout.contains('\"http\": 200') && steps.original.outputs.stdout.contains('\"exact_bytes\": true') && steps.original.outputs.stdout.contains('\"status\": \"active\"') && steps.original.outputs.stdout.contains('\"publication\": \"private\"') && steps.original.outputs.stdout.contains('\"provenance\": \"explicit\"') && steps.original.outputs.stdout.contains('\"web_root\": null') && steps.original.outputs.stdout.contains('\"instance_id\": 1')",
+          "message": "The private old hostname must already serve the known file and the replacement must be available.",
+          "severity": "high"
+        },
+        "patch": {
+          "status": "succeeded",
+          "observed": [
+            {
+              "http": 202,
+              "kind": "route.update",
+              "operation": 1
+            }
+          ]
+        },
+        "accepted": {
+          "status": "succeeded",
+          "passed": true,
+          "expr": "steps.patch.outputs.stdout.contains('\"http\": 202') && steps.patch.outputs.stdout.contains('\"kind\": \"route.update\"')",
+          "message": "PATCH must admit route.update.",
+          "severity": "high"
+        },
+        "poll": {
+          "status": "succeeded",
+          "observed": [
+            {
+              "http": 200,
+              "kind": "route.update",
+              "status": "succeeded",
+              "result": {
+                "ready": true,
+                "route_id": 2
+              },
+              "failed_step": null,
+              "error": null,
+              "elapsed_ms": 4771.225432,
+              "poll_ms": 100,
+              "operation": 1
+            }
+          ]
+        },
+        "succeeded": {
+          "status": "succeeded",
+          "passed": true,
+          "expr": "steps.poll.outputs.stdout.contains('\"status\": \"succeeded\"') && steps.poll.outputs.stdout.contains('\"ready\": true') && steps.poll.outputs.stdout.contains('\"route_id\": 2')",
+          "message": "The replacement Route must become ready within five minutes.",
+          "severity": "high"
+        },
+        "replacement": {
+          "status": "succeeded",
+          "observed": [
+            {
+              "route": {
+                "id": 2,
+                "kind": "app",
+                "project_id": 1,
+                "node_id": 2,
+                "cluster_id": null,
+                "generation_basis_node_id": null,
+                "domain": "new.ru.test",
+                "provenance": "explicit",
+                "publication": "private",
+                "status": "active",
+                "failed_step": null,
+                "error_code": null,
+                "replaces_route_id": null,
+                "replaced_by_route_id": null,
+                "replacement_step": null,
+                "target_set_step": null,
+                "target": {
+                  "id": 2,
+                  "instance_id": 1,
+                  "position": 0
+                },
+                "targets": [
+                  {
+                    "id": 2,
+                    "instance_id": 1,
+                    "position": 0
+                  }
+                ],
+                "process_id": null,
+                "upstream": null,
+                "analytics_instance_id": null,
+                "web_root": null
+              },
+              "old_absent": true,
+              "host": "new.ru.test",
+              "ip": "10.232.0.2",
+              "http": 200,
+              "actual": "6adf4a20783f2250ee360203bddad116faf27a09f3e3c0d7c60e7b59824dd9d0",
+              "expected": "6adf4a20783f2250ee360203bddad116faf27a09f3e3c0d7c60e7b59824dd9d0",
+              "exact_bytes": true
+            },
+            "new-only"
+          ]
+        },
+        "serves-app": {
+          "status": "succeeded",
+          "passed": true,
+          "expr": "steps.replacement.outputs.stdout.contains('new-only') && steps.replacement.outputs.stdout.contains('\"old_absent\": true') && steps.replacement.outputs.stdout.contains('\"domain\": \"new.ru.test\"') && steps.replacement.outputs.stdout.contains('\"status\": \"active\"') && steps.replacement.outputs.stdout.contains('\"publication\": \"private\"') && steps.replacement.outputs.stdout.contains('\"instance_id\": 1') && steps.replacement.outputs.stdout.contains('\"ip\": \"10.232.0.2\"') && steps.replacement.outputs.stdout.contains('\"http\": 200') && steps.replacement.outputs.stdout.contains('\"exact_bytes\": true')",
+          "message": "The replacement must retain the Instance and serve the exact file over trusted HTTPS.",
+          "severity": "high"
+        },
+        "counts": {
+          "status": "succeeded",
+          "observed": [
+            {
+              "owner": "rust",
+              "operation": 1,
+              "orders": [
+                [
+                  "site-2-account-0",
+                  "account.read"
+                ],
+                [
+                  "site-2-read-trust",
+                  "file.read"
+                ],
+                [
+                  "csr-0",
+                  "tls.ensure_csr"
+                ],
+                [
+                  "csr-1",
+                  "tls.ensure_csr"
+                ],
+                [
+                  "site-2-cert-0",
+                  "file.ensure"
+                ],
+                [
+                  "site-2-current-0",
+                  "file.ensure"
+                ],
+                [
+                  "site-2-folder-0",
+                  "file.ensure"
+                ],
+                [
+                  "site-2-key-0",
+                  "file.ensure"
+                ],
+                [
+                  "site-2-copy-0",
+                  "file.ensure"
+                ],
+                [
+                  "site-2-copylink-0",
+                  "file.ensure"
+                ],
+                [
+                  "site-2-trust",
+                  "ca.trust.ensure"
+                ],
+                [
+                  "site-2-read-caddy",
+                  "file.read"
+                ],
+                [
+                  "site-2-caddy",
+                  "config.apply"
+                ],
+                [
+                  "final-2-cert-1",
+                  "file.ensure"
+                ],
+                [
+                  "final-2-current-1",
+                  "file.ensure"
+                ],
+                [
+                  "final-2-folder-1",
+                  "file.ensure"
+                ],
+                [
+                  "final-2-key-1",
+                  "file.ensure"
+                ],
+                [
+                  "final-2-copy-1",
+                  "file.ensure"
+                ],
+                [
+                  "final-2-copylink-1",
+                  "file.ensure"
+                ],
+                [
+                  "final-2-trust",
+                  "ca.trust.ensure"
+                ],
+                [
+                  "final-2-read-caddy",
+                  "file.read"
+                ],
+                [
+                  "final-2-caddy",
+                  "config.apply"
+                ],
+                [
+                  "withdraw-2-caddy",
+                  "config.apply"
+                ],
+                [
+                  "withdraw-2-leaf-0",
+                  "file.ensure"
+                ],
+                [
+                  "withdraw-2-copy-0",
+                  "file.ensure"
+                ],
+                [
+                  "withdraw-2-check",
+                  "http.probe"
+                ]
+              ],
+              "receipts": [
+                [
+                  "site-2-read-trust",
+                  "output"
+                ],
+                [
+                  "site-2-account-0",
+                  "output"
+                ],
+                [
+                  "csr-0",
+                  "output"
+                ],
+                [
+                  "csr-1",
+                  "output"
+                ],
+                [
+                  "site-2-cert-0",
+                  "applied"
+                ],
+                [
+                  "site-2-current-0",
+                  "applied"
+                ],
+                [
+                  "site-2-folder-0",
+                  "applied"
+                ],
+                [
+                  "site-2-key-0",
+                  "applied"
+                ],
+                [
+                  "site-2-copy-0",
+                  "applied"
+                ],
+                [
+                  "site-2-copylink-0",
+                  "applied"
+                ],
+                [
+                  "site-2-trust",
+                  "applied"
+                ],
+                [
+                  "site-2-read-caddy",
+                  "output"
+                ],
+                [
+                  "site-2-caddy",
+                  "applied"
+                ],
+                [
+                  "final-2-cert-1",
+                  "applied"
+                ],
+                [
+                  "final-2-current-1",
+                  "applied"
+                ],
+                [
+                  "final-2-folder-1",
+                  "applied"
+                ],
+                [
+                  "final-2-key-1",
+                  "applied"
+                ],
+                [
+                  "final-2-copy-1",
+                  "applied"
+                ],
+                [
+                  "final-2-copylink-1",
+                  "applied"
+                ],
+                [
+                  "final-2-trust",
+                  "applied"
+                ],
+                [
+                  "final-2-read-caddy",
+                  "output"
+                ],
+                [
+                  "final-2-caddy",
+                  "applied"
+                ],
+                [
+                  "withdraw-2-caddy",
+                  "applied"
+                ],
+                [
+                  "withdraw-2-leaf-0",
+                  "applied"
+                ],
+                [
+                  "withdraw-2-copy-0",
+                  "applied"
+                ],
+                [
+                  "withdraw-2-check",
+                  "applied"
+                ]
+              ],
+              "by_phase_action": [
+                [
+                  "csr",
+                  "tls.ensure_csr",
+                  2
+                ],
+                [
+                  "final",
+                  "ca.trust.ensure",
+                  1
+                ],
+                [
+                  "final",
+                  "config.apply",
+                  1
+                ],
+                [
+                  "final",
+                  "file.ensure",
+                  6
+                ],
+                [
+                  "final",
+                  "file.read",
+                  1
+                ],
+                [
+                  "site",
+                  "account.read",
+                  1
+                ],
+                [
+                  "site",
+                  "ca.trust.ensure",
+                  1
+                ],
+                [
+                  "site",
+                  "config.apply",
+                  1
+                ],
+                [
+                  "site",
+                  "file.ensure",
+                  6
+                ],
+                [
+                  "site",
+                  "file.read",
+                  2
+                ],
+                [
+                  "withdraw",
+                  "config.apply",
+                  1
+                ],
+                [
+                  "withdraw",
+                  "file.ensure",
+                  2
+                ],
+                [
+                  "withdraw",
+                  "http.probe",
+                  1
+                ]
+              ],
+              "total": 26,
+              "stored_sends": 28,
+              "mismatch": [
+                {
+                  "step": "site-2-unlink-caddy",
+                  "action": "file.ensure",
+                  "stored": 1,
+                  "observed": 0
+                },
+                {
+                  "step": "final-2-unlink-caddy",
+                  "action": "file.ensure",
+                  "stored": 1,
+                  "observed": 0
+                }
+              ],
+              "matched": false,
+              "receipts_complete": true
+            }
+          ]
+        },
+        "ownership": {
+          "status": "succeeded",
+          "observed": [
+            "family-ingress [\"PATCH\",\"/api/v1/routes/1\",\"10.232.0.1\",202]",
+            "PATCH /api/v1/routes/1 202",
+            "GET /api/v1/operations/1 200",
+            "GET /api/v1/routes/2 200"
+          ]
+        },
+        "signed-orders": {
+          "status": "failed",
+          "passed": false,
+          "expr": "steps.counts.outputs.stdout.contains('\"owner\": \"' + inputs.owner + '\"') && steps.counts.outputs.stdout.contains('\"matched\": true') && steps.counts.outputs.stdout.contains('\"receipts_complete\": true') && steps.counts.outputs.stdout.contains('tls.ensure_csr')",
+          "message": "Actual signed publications and receipts must agree with the selected worker and its stored send counts.",
+          "severity": "high"
+        }
+      }
+    },
+    "cleanup": {
+      "status": "succeeded",
+      "steps": {
+        "down": {
+          "status": "succeeded",
+          "observed": [
+            "down ru-rust02 left=0"
+          ]
+        },
+        "released": {
+          "status": "succeeded",
+          "passed": true,
+          "expr": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\"",
+          "message": "The run must release its processes, namespaces, private DB, sockets and keys.",
+          "severity": "high"
+        }
+      }
+    }
+  },
+  "stored_host_sends": 28,
+  "guard_and_unpublished_steps": [
+    {
+      "name": "current",
+      "node_id": "0",
+      "action": "route.plan_check",
+      "status": "done",
+      "sends": "1",
+      "error_code": "",
+      "skipped_reason": ""
+    },
+    {
+      "name": "site-2-unlink-caddy",
+      "node_id": "2",
+      "action": "file.ensure",
+      "status": "done",
+      "sends": "1",
+      "error_code": "",
+      "skipped_reason": "not needed"
+    },
+    {
+      "name": "final-2-unlink-caddy",
+      "node_id": "2",
+      "action": "file.ensure",
+      "status": "done",
+      "sends": "1",
+      "error_code": "",
+      "skipped_reason": "not needed"
+    }
+  ],
+  "first_run": {
+    "id": "fa15b6ef-1fd9-4d88-b2b8-bd8fda485187",
+    "fixture": "ru-rust01",
+    "status": "failed",
+    "failed_steps": [
+      "change/ownership",
+      "change/signed-orders"
+    ],
+    "public_terminal": {
+      "http": 200,
+      "kind": "route.update",
+      "status": "succeeded",
+      "result": {
+        "ready": true,
+        "route_id": 2
+      },
+      "failed_step": null,
+      "error": null,
+      "elapsed_ms": 5285.592545,
+      "poll_ms": 100,
+      "operation": 1
+    },
+    "actual_signed_orders": 26,
+    "receipts": 26,
+    "cleanup": "down ru-rust01 left=0",
+    "ownership_diagnostic": "FPM access log used the rewritten script URI /index.php. The repeat logs the original REQUEST_URI."
+  }
+}

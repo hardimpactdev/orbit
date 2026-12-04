@@ -447,8 +447,9 @@ mod tests {
             std::fs::remove_dir_all(&dir).unwrap();
             assert!(
                 output.status.success(),
-                "{}\n{}",
+                "{}\n{}\n{}",
                 output.status,
+                String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
             assert_eq!(config, "port: 8317\n");

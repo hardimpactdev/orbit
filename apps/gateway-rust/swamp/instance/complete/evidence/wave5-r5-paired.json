@@ -1,0 +1,102 @@
+{
+  "case_id": "instance-complete-r5-retry",
+  "workflow_path": "spikes/laravel-rust-queue/swamp/instance/complete/proof-r5-retry.yaml",
+  "proof_job": "retry",
+  "proof_assert_step": "check",
+  "php_vs_rust_parity": true,
+  "leftovers": 0,
+  "rust_source_commit": "9594274e27",
+  "rust_worker_sha256": "2f9279e9c7a07df5b0b1fd1a6506e21dcf39aae81a40b0154b0eba7c99481a3e",
+  "php": {
+    "stock_revision": "ff488082b06f6fc2031e239b047131c9d5a1e810",
+    "worker_ssh_passed": true,
+    "shared_instance_present": true,
+    "first_unused_fixture_id": 1218433314,
+    "leftovers": 0,
+    "default_create": {
+      "status": "succeeded",
+      "error_code": null,
+      "run_id": "e80be199-d91d-4c47-9a23-683e672be7b2",
+      "failed_step": null,
+      "instance_id": 1218433314,
+      "operation_id": 1
+    },
+    "default_deploy": {
+      "status": "succeeded",
+      "error_code": null,
+      "run_id": "37de31ce-2818-4c5a-a4ae-896398e2d5ab",
+      "failed_step": null,
+      "instance_id": 1218433314,
+      "operation_id": 2
+    },
+    "clone_preparation": {
+      "clone_id": 1218433315,
+      "completion_id": 4,
+      "t3_port": 3800
+    },
+    "r5_retry": {
+      "status": "succeeded",
+      "engine_bound": true,
+      "zero_engine_steps": true,
+      "same_create": true,
+      "instance_active": true,
+      "first_setup_cleared": true,
+      "ready": true,
+      "zero_product_swamp_calls": true,
+      "owner": "php",
+      "operation_id": 5,
+      "http_status": 202,
+      "zero_signed_orders": true,
+      "zero_receipts": true,
+      "run_id": "cd2c87b1-286b-48c2-aaff-8cccec27e191",
+      "checkout_unchanged": true,
+      "original_t3_live": true
+    }
+  },
+  "rust": {
+    "stock_revision": "ff488082b06f6fc2031e239b047131c9d5a1e810",
+    "worker_ssh_passed": true,
+    "shared_instance_present": true,
+    "first_unused_fixture_id": 1626421460,
+    "leftovers": 0,
+    "default_create": {
+      "status": "succeeded",
+      "error_code": null,
+      "run_id": "b42a39da-47ec-44e3-bb8c-e6216fc3542a",
+      "failed_step": null,
+      "instance_id": 1626421460,
+      "operation_id": 1
+    },
+    "default_deploy": {
+      "status": "succeeded",
+      "error_code": null,
+      "run_id": "3c4dbd31-6a1e-411c-bdbd-28f72b13fa98",
+      "failed_step": null,
+      "instance_id": 1626421460,
+      "operation_id": 2
+    },
+    "clone_preparation": {
+      "clone_id": 1626421461,
+      "completion_id": 4,
+      "t3_port": 3800
+    },
+    "r5_retry": {
+      "status": "succeeded",
+      "engine_bound": true,
+      "zero_engine_steps": true,
+      "same_create": true,
+      "instance_active": true,
+      "first_setup_cleared": true,
+      "ready": true,
+      "zero_product_swamp_calls": true,
+      "owner": "rust",
+      "operation_id": 5,
+      "http_status": 202,
+      "zero_signed_orders": true,
+      "zero_receipts": true,
+      "run_id": "4dcd8aa3-0abe-4aa1-b74f-af22c09c44fa",
+      "checkout_unchanged": true,
+      "original_t3_live": true
+    }
+  }
+}

@@ -26,8 +26,11 @@ final readonly class VaultSettings
 
     public function configuration(): ?VaultConfiguration
     {
-        $stored = $this->settings->get($this->scope(), self::Configuration);
+        return $this->decodeConfiguration($this->settings->get($this->scope(), self::Configuration));
+    }
 
+    private function decodeConfiguration(?string $stored): ?VaultConfiguration
+    {
         if ($stored === null) {
             return null;
         }

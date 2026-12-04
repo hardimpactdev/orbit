@@ -8,6 +8,7 @@ use App\Domain\Projects\DevelopmentDeployStep;
 use App\Domain\Projects\ProjectDevelopmentDeployStepStore;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Swamp\SwampCommandStep;
+use App\Infrastructure\Swamp\SwampScheduleWorkflows;
 use App\Models\Operation;
 use App\Models\Project;
 use App\Support\ValidatedData;
@@ -42,10 +43,20 @@ final readonly class DevelopmentDeploySteps
         }
         $copies = [];
         foreach ($this->steps->ordered($project) as $index => $command) {
-            $copies['step_'.$index] = $this->copies->executionCopy('orbit-control-inputs', 'development-deploy-operation-'.$operation->id.'-step-'.$index, $command->command);
+            $copies['step_'.$index] = $this->copies->executionCopy('orbit-control-inputs', self::key($operation, $index), $command->command);
         }
 
         return $copies;
+    }
+
+    public function forget(Operation $operation, int $index): void
+    {
+        app(SwampScheduleWorkflows::class)->deleteSecret('orbit-control-inputs', self::key($operation, $index));
+    }
+
+    private static function key(Operation $operation, int $index): string
+    {
+        return 'development-deploy-operation-'.$operation->id.'-step-'.$index;
     }
 
     private function changed(): ResourceOperationException

@@ -202,6 +202,8 @@ or release. Dynamic paths, other files, unrelated descriptors, sleeps and retry
 loops remain findings. Naming a tool in a comment grants no exception. Python
 heredocs use this AST rule once rather than a second shell-token lock count.
 
+A frozen comparison that predates the UFW path change applies the merged main patch to that analyzer entry before scanning. The comparison keeps its own remaining rules and baseline limits.
+
 The parameterized PHP/FPM transaction also qualifies when its tracked sibling
 scripts prove the complete source contract. The Host constructor fixes the root
 to `/run/lock` and root uid/gid to zero. The Runtime constructor validates the

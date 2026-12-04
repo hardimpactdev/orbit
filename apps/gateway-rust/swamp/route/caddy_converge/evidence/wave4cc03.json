@@ -1,0 +1,114 @@
+{
+  "scenario": "route.caddy_converge",
+  "fixture": "wave4cc03",
+  "run_id": "a626aae2-0f3f-419b-95c3-0fcc9cd68a2b",
+  "status": "succeeded",
+  "duration_ms": 31267,
+  "jobs": [
+    {
+      "name": "php",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "succeeded",
+          "duration_ms": 30361
+        },
+        {
+          "name": "live result",
+          "status": "succeeded",
+          "duration_ms": 4
+        }
+      ]
+    },
+    {
+      "name": "rust",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "observe",
+          "status": "succeeded",
+          "duration_ms": 12130
+        },
+        {
+          "name": "live result",
+          "status": "succeeded",
+          "duration_ms": 6
+        }
+      ]
+    },
+    {
+      "name": "parity",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "compare observations",
+          "status": "succeeded",
+          "duration_ms": 110
+        },
+        {
+          "name": "same live result",
+          "status": "succeeded",
+          "duration_ms": 2
+        }
+      ]
+    },
+    {
+      "name": "fixture-down",
+      "status": "succeeded",
+      "steps": [
+        {
+          "name": "down",
+          "status": "succeeded",
+          "duration_ms": 762
+        },
+        {
+          "name": "zero leftovers",
+          "status": "succeeded",
+          "duration_ms": 2
+        }
+      ]
+    }
+  ],
+  "completed_at": "2026-12-02T17:29:13.121Z",
+  "expected": "Both owners produce the same successful Operation and serve backend B over trusted HTTPS.",
+  "observed": {
+    "php": {
+      "before": "Caddy Converge backend A",
+      "after": "Caddy Converge backend B",
+      "terminal": {
+        "kind": "route.caddy_converge",
+        "status": "succeeded",
+        "error_code": null,
+        "result": {
+          "ready": true,
+          "result": "published",
+          "version": "357bd2996f266278c8abf459d2e0c810"
+        }
+      }
+    },
+    "rust": {
+      "before": "Caddy Converge backend A",
+      "after": "Caddy Converge backend B",
+      "terminal": {
+        "kind": "route.caddy_converge",
+        "status": "succeeded",
+        "error_code": null,
+        "result": {
+          "ready": true,
+          "result": "published",
+          "version": "357bd2996f266278c8abf459d2e0c810"
+        }
+      }
+    }
+  },
+  "assertion": {
+    "job": "parity",
+    "step": "same live result",
+    "verdict": "passed"
+  },
+  "cleanup_verified": {
+    "php_leftovers": 0,
+    "rust_leftovers": 0
+  }
+}

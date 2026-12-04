@@ -3,7 +3,8 @@
 //!
 //! The primitive writes and deletes one shape: an `allow` (plain or `route`) or a `deny` that is not a `route` rule, with
 //! exact interfaces, one address, one canonical CIDR or `any` on each side, `tcp` or `udp`, one destination port and the
-//! exact comment. A `position` places that one rule at ufw's logical number. The `ufw insert` argument is the stored
+//! exact comment. A named inbound interface and IPv4 destination also admit any port and protocol. A `position` places
+//! that one rule at ufw's logical number. The `ufw insert` argument is the stored
 //! position `set_rule` walks, and only a number `get_rules_count` admits before that walk.
 //! It reads ufw's own records, the `### tuple ###` lines of
 //! `/etc/ufw/user.rules` and `/etc/ufw/user6.rules`, which exist whether or not the
@@ -42,9 +43,9 @@ pub struct Tuple {
     pub source: String,
     /// `any`, one address, or one canonical CIDR.
     pub destination: String,
-    /// One destination port.
+    /// One destination port, or `any` on an interface-scoped IPv4 rule.
     pub port: String,
-    /// `tcp` or `udp`.
+    /// `tcp` or `udp`, or `any` with port `any`.
     pub protocol: String,
     /// The exact comment, from the order.
     pub comment: String,
@@ -230,10 +231,33 @@ fn valid(tuple: &Tuple) -> bool {
         && position_ok(tuple)
         && tuple.interface_in.as_deref().map_or(true, interface_shape)
         && tuple.interface_out.as_deref().map_or(true, |out| tuple.route && tuple.interface_in.is_some() && interface_shape(out))
-        && port_shape(&tuple.port)
-        && matches!(tuple.protocol.as_str(), "tcp" | "udp")
-        && exact_comment(&tuple.comment)
+        && (port_shape(&tuple.port) && matches!(tuple.protocol.as_str(), "tcp" | "udp")
+            || interface_ipv4_any(tuple))
+        && (exact_comment(&tuple.comment) || untagged_input(tuple))
         && families(tuple, BOTH).is_some()
+}
+
+/// All ports and protocols on a named inbound interface and a specific IPv4 destination.
+fn interface_ipv4_any(tuple: &Tuple) -> bool {
+    !tuple.route
+        && tuple.interface_in.is_some()
+        && tuple.port == "any"
+        && tuple.protocol == "any"
+        && matches!(address(&tuple.destination), Some(Side::Address(IpFamily::Four)))
+        && matches!(address(&tuple.source), Some(Side::Any | Side::Address(IpFamily::Four) | Side::Network(IpFamily::Four)))
+}
+
+/// An exact legacy inbound allow that has no comment, interface, or destination narrowing.
+fn untagged_input(tuple: &Tuple) -> bool {
+    tuple.comment.is_empty()
+        && tuple.action == "allow"
+        && !tuple.route
+        && tuple.interface_in.is_none()
+        && tuple.interface_out.is_none()
+        && tuple.destination == "any"
+        && tuple.position.is_none()
+        && tuple.protocol == "tcp"
+        && matches!(address(&tuple.source), Some(Side::Address(IpFamily::Four)))
 }
 
 /// The words after `ufw` that add or delete the rule's record of one family, without the comment. A side that is `any` of a
@@ -257,7 +281,9 @@ fn spec(tuple: &Tuple, family: IpFamily) -> Vec<String> {
         words.extend(["out".to_owned(), "on".to_owned(), interface.clone()]);
     }
     words.extend(["from".to_owned(), side(&tuple.source), "to".to_owned(), side(&tuple.destination)]);
-    words.extend(["port".to_owned(), tuple.port.clone(), "proto".to_owned(), tuple.protocol.clone()]);
+    if tuple.port != "any" {
+        words.extend(["port".to_owned(), tuple.port.clone(), "proto".to_owned(), tuple.protocol.clone()]);
+    }
     words
 }
 
@@ -407,10 +433,12 @@ fn owned(input: Input) -> Result<(Tuple, bool), Refusal> {
     Ok((tuple, input.ensure == "absent"))
 }
 
-/// The words that delete the rule's record of one family. The specification names that rule, not its index.
+/// The words that delete the rule's record of one family. The stored tuple establishes ownership before deletion.
 fn delete_args(tuple: &Tuple, family: IpFamily) -> Vec<String> {
     let mut words = spec(tuple, family);
-    words.extend(["comment".to_owned(), tuple.comment.clone()]);
+    if tuple.port != "any" && !tuple.comment.is_empty() {
+        words.extend(["comment".to_owned(), tuple.comment.clone()]);
+    }
     let (scope, rule) = words
         .split_first()
         .filter(|(first, _)| *first == "route")
@@ -425,7 +453,9 @@ fn add_args(tuple: &Tuple, family: IpFamily, insert: Option<u32>) -> Vec<String>
         words.extend(["insert".to_owned(), position.to_string()]);
     }
     words.extend(spec(tuple, family));
-    words.extend(["comment".to_owned(), tuple.comment.clone()]);
+    if !tuple.comment.is_empty() {
+        words.extend(["comment".to_owned(), tuple.comment.clone()]);
+    }
     words
 }
 

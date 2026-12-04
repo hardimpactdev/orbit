@@ -1,0 +1,21 @@
+{
+  "scenario_id": "conn-environment-renew-guest-pair",
+  "run_id": "8b4cbe90-219f-4fd5-a4d7-fd9a7d925a34",
+  "verified_at": "2026-12-02T20:42:32.837Z",
+  "duration_ms": 73083,
+  "job": "compare",
+  "assert_step": "verify-guest-results-and-cleanup",
+  "assert_step_status": "succeeded",
+  "observed": {
+    "stock_authenticated": true,
+    "signed_authenticated": true,
+    "replay_returns_original_session": true,
+    "old_session_revoked_both_legs": true,
+    "old_credential_refused_both_legs": true,
+    "replacement_credential_revoked_both_legs": true
+  },
+  "release_sha256": "bfa310147dc9b1b7611a91979066b16865368d8d090e4b99a6fc2764e1f40781",
+  "fixture_leftovers": 0,
+  "source": "665356872eb04c431510e28ee5f149a565748406",
+  "executor_sha256": "45ca6e055d7a6306ed2bdbf6250f02a21786975ee314cecb85ee2d292403d995"
+}

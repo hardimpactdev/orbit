@@ -25,6 +25,7 @@ use App\Domain\Instances\InstanceState;
 use App\Domain\Instances\NativeInstanceProvisioningIntent;
 use App\Domain\Instances\OwnedDatabaseSlug;
 use App\Domain\Instances\PhpSymbolIndex;
+use App\Domain\Instances\RustDevelopmentInstanceCreate;
 use App\Domain\Nodes\Storage\NodeSettingsNormalizer;
 use App\Domain\Nodes\Storage\StoragePath;
 use App\Domain\Operations\OperationIdempotency;
@@ -267,6 +268,19 @@ final readonly class StartDevelopmentInstanceCreateAction
                 // beside the copy, within the same 30 minutes.
                 $input['run_budget_seconds'] = 1800 + array_sum(array_column($steps, 'timeout_seconds')) + ($server === null || $source instanceof Instance ? 0 : 180)
                     + PhpSymbolIndex::runSeconds($containerIntent);
+
+                if ($source instanceof Instance) {
+                    $rust = app(RustDevelopmentInstanceCreate::class);
+                    if (($bound = $rust->capture($instance, $source, $input)) !== null) {
+                        $operation = $this->operations->execute('instance.create', 'instance', $instance->id, $node->id, $bound['input'], $caller, $requestId,
+                            lockKey: OperationStore::lockKey('instance', $instance->id), start: false);
+                        if ($operation->wasRecentlyCreated) {
+                            $rust->bind($operation, $bound['steps']);
+                        }
+
+                        return $operation;
+                    }
+                }
 
                 return $this->operations->execute('instance.create', 'instance', $instance->id, $node->id, $input, $caller, $requestId, lockKey: OperationStore::lockKey('instance', $instance->id));
             }
