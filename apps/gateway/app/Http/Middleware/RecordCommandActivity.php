@@ -108,7 +108,7 @@ final readonly class RecordCommandActivity
                 throw $exception;
             }
 
-            if ($request->attributes->getBoolean('orbit.audit_connect_failure')) {
+            if ($request->attributes->getBoolean('orbit.audit_relay_failure')) {
                 $activity = $this->start($request);
                 $route = $request->route();
                 $selector = $route instanceof Route ? $route->parameter('node') : null;
@@ -116,6 +116,13 @@ final readonly class RecordCommandActivity
                     $node = Node::query()->find($selector);
                     if ($node instanceof Node) {
                         $route->setParameter('node', $node);
+                    }
+                }
+                if ($route instanceof Route && $activity->caller_node_id !== null && $route->named('conn:instance:create', 'conn:environment:renew')) {
+                    try {
+                        app('router')->substituteImplicitBindings($route);
+                    } catch (ModelNotFoundException) {
+                        // An unavailable backend can also receive a selector with no matching model.
                     }
                 }
                 $this->complete($activity, $request, $response, $startedAt);

@@ -917,12 +917,21 @@ fn guest_metadata_changes_only_the_observed_inode_and_preserves_its_content() {
         "from_revision": original["revision"]});
     assert_eq!(crate::file_ensure(&guest, &order).unwrap(), 1);
     assert_eq!(std::fs::read(&path).unwrap(), b"fixture");
-    assert_eq!(path.metadata().unwrap().ino(), before.ino());
-    assert_eq!(crate::file_ensure(&guest, &order).unwrap_err().code, "owned_revision_conflict");
+    let after = path.metadata().unwrap();
+    assert_eq!(after.ino(), before.ino());
 
     let updated = read("/srv/source");
     assert_eq!(updated["mode"], "0610");
     order["from_revision"] = updated["revision"].clone();
+    // Two changes can share a filesystem clock tick. Supply a distinct ctime on the same inode.
+    let mut stale = order.clone();
+    stale["from_revision"]["ctime_nanoseconds"] = json!(after.ctime_nsec() ^ 1);
+    for mode in [&updated["mode"], &original["mode"]] {
+        stale["mode"] = mode.clone();
+        let error = crate::file_ensure(&guest, &stale).expect_err("stale ctime");
+        assert_eq!(error.code, "owned_revision_conflict");
+    }
+    assert_eq!(path.metadata().unwrap().mode(), after.mode());
     assert_eq!(crate::file_ensure(&guest, &order).unwrap(), 0);
 
     std::fs::hard_link(&path, guest.guest("/srv/hard")).unwrap();

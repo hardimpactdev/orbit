@@ -52,7 +52,7 @@ While a task copy's [sync on the engine](/reference/gateway-engine#taskssync) ho
 
 Removal follows the [`instance:destroy` chart](/cli/instance/destroy):
 
-1. **Schedules and work checks:** Admission removes Schedule triggers. For non-forced host checkouts, Orbit fetches origin and refuses dirty or unpushed work (ignoring Orbit-rendered `.env` and `.env.testing`). `gh_cli` Projects require `--force` on host checkouts.
+1. **Schedules and work checks:** The CLI removes Schedule triggers during admission. For non-forced host checkouts, Orbit fetches origin and refuses dirty or unpushed work (ignoring Orbit-rendered `.env` and `.env.testing`). `gh_cli` Projects require `--force` on host checkouts.
 2. **Route withdrawal:** Orbit withdraws the Route (including a sole `pending` or `failed` Route) without a DNS grace wait and releases the Route publication hold as soon as withdrawal succeeds (`route_withdrawn_at`).
 3. **Processes and teardown:** Stops and removes Instance Processes, then runs Project teardown steps on host checkouts (skipped for containers).
 4. **Containers and databases:** Force-stops the container, drops owned databases and Valkey users, deletes SQLite files, and deletes the container and inner volume.
@@ -82,7 +82,7 @@ If admission refuses a reaper retry, Orbit records `start_refusal` and reports `
 
 ## Processes and Schedules
 
-Admission removes native Schedule triggers, and the removal run stops and removes all Instance Processes before dropping databases and source. Database rows stay until the run succeeds.
+The CLI removes native Schedule triggers during admission. A [Conn removal](/reference/conn#remove-an-instance) stops them when the committed Operation starts. The removal run stops and removes all Instance Processes before dropping databases and source. Database rows stay until the run succeeds.
 
 ## Keep unfinished transfer history
 

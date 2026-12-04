@@ -1,5 +1,5 @@
 use laravel::routing::Routing;
-mod conn;
+pub(crate) mod conn;
 pub(crate) use conn::public::enabled as conn_enabled;
 #[allow(
     unused_imports,
