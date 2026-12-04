@@ -175,6 +175,7 @@ $guard = json_decode($depRaw, flags: JSON_THROW_ON_ERROR);
 if ($guard->error->details != new stdClass) {
     throw new RuntimeException('Dependent guard details must be an empty JSON object.');
 }
+$guardBytes = $depRaw;
 if (getenv('ORBIT_RUST_FAMILIES') === 'process') {
     // Exercise the guard on the private socket too, while the public stop remains on PHP.
     $curl = curl_init("http://127.0.0.1/api/v1/processes/{$guardedProc->id}/stop");
@@ -184,10 +185,9 @@ if (getenv('ORBIT_RUST_FAMILIES') === 'process') {
         CURLOPT_HTTPHEADER => ['Content-Type: application/json', 'X-Orbit-Ingress-Peer: 127.0.0.1'],
         CURLOPT_PROXY => '', CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 15,
     ]);
-    $raw = curl_exec($curl);
-    if (! is_string($raw) || curl_getinfo($curl, CURLINFO_RESPONSE_CODE) !== $depStatus
-        || json_decode($raw, flags: JSON_THROW_ON_ERROR) != $guard) {
-        throw new RuntimeException('Rust and PHP returned different dependent guard JSON.');
+    $guardBytes = curl_exec($curl);
+    if (curl_getinfo($curl, CURLINFO_RESPONSE_CODE) !== $depStatus || $guardBytes !== $depRaw) {
+        throw new RuntimeException('Rust and PHP returned different dependent guard bytes.');
     }
 }
 
@@ -260,7 +260,7 @@ echo json_encode([
     'mcp_replay' => true,
     'dependent_guard' => [
         'status' => $depStatus,
-        'raw_json' => $depRaw,
+        'raw_json' => $guardBytes,
     ],
     'operation' => $opOut,
     'input' => $opInput,

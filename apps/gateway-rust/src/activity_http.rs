@@ -13,7 +13,7 @@
 //! crate::read_audit (RecordCommandActivity for reads). Not reproduced (see README): GuardBrowserOrigins, AnnounceDesiredCliVersion, encrypted settings, and PHP's JSON escaping flags.
 
 use laravel::axum::extract::{ConnectInfo, Path, RawQuery};
-use laravel::axum::http::{HeaderMap, HeaderValue, StatusCode};
+use laravel::axum::http::{HeaderMap, HeaderValue, StatusCode, header::CONTENT_TYPE};
 use laravel::axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
@@ -37,7 +37,17 @@ pub fn respond(status: StatusCode, request_id: &str, mut body: Value) -> Respons
     {
         *details = json!({});
     }
-    let mut response = (status, laravel::axum::Json(body)).into_response();
+    let mut response = if body.get("error").is_some() {
+        // Laravel uses json_encode's default escapes on public error envelopes.
+        (
+            status,
+            [(CONTENT_TYPE, "application/json")],
+            crate::php_json::encode(&body),
+        )
+            .into_response()
+    } else {
+        (status, laravel::axum::Json(body)).into_response()
+    };
     if let Ok(value) = HeaderValue::from_str(request_id) {
         response.headers_mut().insert("x-orbit-request-id", value);
     }
