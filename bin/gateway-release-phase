@@ -99,13 +99,6 @@ case "$phase" in
     exit 0
     ;;
 esac
-# The old check did not keep a lease. Reject old workflow definitions on
-# an adopted host once this dispatcher is installed.
-if [[ $phase == check-load ]]; then
-  echo 'Install the Gateway load workflow that holds a publication lease' >&2
-  exit 1
-fi
-
 # Hold publication across the remote checkout, grants and reload. The
 # workflow run ID prevents a second run of the same Operation releasing it.
 if [[ $phase == begin-load || $phase == end-load ]]; then
@@ -148,7 +141,7 @@ if [[ -f $lease ]]; then
   case "$phase" in
     reconcile-idle|reconcile-begin|reconcile-verify|swamp-credentials)
       [[ $(cat "$lease") == "$operation $sha" ]] || { echo 'Another reconciliation owns the lease' >&2; exit 1; } ;;
-    switch|recover|build|build-checked)
+    switch|recover|build|build-checked|check-load)
       echo 'The serving workflows are being reconciled. See gateway-recovery for interrupted runs.' >&2; exit 1 ;;
   esac
 fi
@@ -159,9 +152,9 @@ case "$phase" in
     echo 'gateway.release_phase_retired: roll back to the stopped old release through the journaled switch, or finish it with --recover' >&2
     exit 1
     ;;
-  reconcile-begin|reconcile-idle|reconcile-verify|build|build-checked|check-recovery|begin-load)
+  reconcile-begin|reconcile-idle|reconcile-verify|build|build-checked|check-recovery|check-load|begin-load)
     [[ ! -e $journal/operation ]] || { echo 'Finish the interrupted Gateway handover with --recover first' >&2; exit 1; }
-    check_recovery
+    if [[ $phase != check-load || -f $inventory ]]; then check_recovery; fi
     ;;
   switch|recover|start-horizon|quiesce|retire)
     check_recovery
@@ -195,7 +188,7 @@ if [[ $phase == begin-load ]]; then
   sync -f "$journal"
   exit 0
 fi
-if [[ $phase == check-recovery || $phase == prune || $phase == prune-pending ]]; then exit 0; fi
+if [[ $phase == check-recovery || $phase == check-load || $phase == prune || $phase == prune-pending ]]; then exit 0; fi
 # Reconcile the exact serving container through its existing read-only checks.
 # Never resume, build or hand over a release when the caller asks to recover definitions.
 if [[ $phase == reconcile-idle || $phase == reconcile-begin || $phase == reconcile-verify ]]; then
