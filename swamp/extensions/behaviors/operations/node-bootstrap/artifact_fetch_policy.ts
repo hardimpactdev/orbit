@@ -5,7 +5,7 @@ import transportExitCodes from "../../../../ansible/transport-exit-codes.json" w
 
 const Result = z.object({ exitCode: z.number().int().nullable() });
 const Input = z.object({ result: Result.nullable() });
-// curl: proxy/DNS, connect, partial transfer, HTTP, timeout, TLS, empty reply, send/receive.
+// curl: proxy/DNS, connect, HTTP/2 framing (16), partial transfer, HTTP, timeout, TLS, empty reply, send/receive, HTTP/2 stream (92).
 const TransportFailures = new Set(transportExitCodes);
 /** Official SSH supplies the process exit code; local I/O and size errors never permit fallback. */
 export function classifyFetchFailure(result: z.infer<typeof Result> | null) {

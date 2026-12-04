@@ -9,6 +9,8 @@ for (
         ["timeout", 28],
         ["TLS connection", 35],
         ["receive failure", 56],
+        ["HTTP/2 framing error", 16],
+        ["HTTP/2 stream error", 92],
     ] as const
 ) {
     Deno.test(`${reason} permits the upstream candidate`, () => {

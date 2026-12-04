@@ -33,11 +33,26 @@
       loop_control: { label: "{{ item.name }}" }
     - name: Fetch the pinned artifacts
       orbit_artifact:
-        urls: ["{{ item.url }}"]
+        # The part's mirrors first, then the pin's own URL: a transport failure falls through to the next, a wrong digest stops the part.
+        urls: "{{ (item.mirrors | default([])) + [item.url] }}"
+        # The part's `max_seconds` is its whole budget, which the runs of this task share: each gets an equal part, and its candidates share that.
+        max_seconds: "{{ ((item.max_seconds | default(folder_fetch_seconds)) / (folder_fetch_retries + 1)) | int }}"
         dest: "/var/cache/orbit/instance-folders/{{ item.sha256 | default(item.sha512) }}"
         sha256: "{{ item.sha256 | default(omit) }}"
         sha512: "{{ item.sha512 | default(omit) }}"
         transport_exit_codes: "{{ lookup('ansible.builtin.file', playbook_dir + '/transport-exit-codes.json') | from_json }}"
+      register: folder_fetched
+      vars:
+        folder_fetch_retries: 3
+        folder_fetch_delay: 5
+        # A part without `max_seconds` has this many seconds in all.
+        folder_fetch_seconds: 600
+      # The tool's own retry (swamp/docs/swamp-shape.md, rule 6): the module keeps the bytes of a transport failure, and the next
+      # attempt resumes them. It stops at once for a failure that cannot pass, such as a 404, a wrong digest or a full disk. The worst
+      # case of a part is its budget and the delays between its attempts, which the roles phase (1800 seconds on an Instance host) must hold.
+      retries: "{{ folder_fetch_retries }}"
+      delay: "{{ folder_fetch_delay }}"
+      until: folder_fetched is not failed or not (folder_fetched.retryable | default(false))
       loop: "{{ folder.parts }}"
       loop_control: { label: "{{ item.name }} {{ item.version }}" }
     - name: Unpack the artifacts
