@@ -157,28 +157,6 @@ final readonly class RecordCommandActivity
 
     private function start(Request $request): Activity
     {
-        $attributes = [...$this->attributes($request), 'status' => 'running'];
-
-        // A read is written once, when it ends, and only if it fails or is the sampled one.
-        if ($this->isRead($request)) {
-            return new Activity([...$attributes, 'created_at' => Carbon::now()]);
-        }
-
-        return Activity::query()->create($attributes);
-    }
-
-    public function recordOversized(Request $request): void
-    {
-        $startedAt = microtime(true);
-        $attributes = $this->attributes($request, oversized: true);
-        if ($attributes['caller_node_id'] !== null) {
-            Activity::query()->create([...$attributes, 'status' => 'failed', 'error_code' => 'http.413', 'duration_ms' => $this->duration($startedAt)]);
-        }
-    }
-
-    /** @return array<string, mixed> */
-    private function attributes(Request $request, bool $oversized = false): array
-    {
         $requestId = $request->attributes->get('orbit.request_id');
         $route = $request->route();
         if (! $route instanceof Route) {
@@ -189,19 +167,27 @@ final readonly class RecordCommandActivity
 
         $toolCommand = str_starts_with((string) $command, 'tool:');
 
-        return [
+        $attributes = [
             'log_name' => 'commands',
             'description' => is_string($command) ? $command : 'unknown',
             'event' => 'command',
             'properties' => [
                 ...($toolCommand ? [] : ['method' => $request->method(), 'path' => $request->path()]),
-                'input' => $toolCommand || $oversized ? [] : $this->activityInput($request),
+                'input' => $toolCommand ? [] : $this->activityInput($request),
             ],
             'request_id' => is_string($requestId) ? $requestId : '',
             'command' => is_string($command) ? $command : 'unknown',
             'caller_node_id' => $this->callerNodeId($callerIp),
             'caller_ip' => $callerIp,
+            'status' => 'running',
         ];
+
+        // A read is written once, when it ends, and only if it fails or is the sampled one.
+        if ($this->isRead($request)) {
+            return new Activity([...$attributes, 'created_at' => Carbon::now()]);
+        }
+
+        return Activity::query()->create($attributes);
     }
 
     private function isRead(Request $request): bool
