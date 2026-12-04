@@ -462,7 +462,7 @@ async fn analytics_disable_asks_the_worker_without_spawning_php_from_serve() {
     std::fs::write(dir.join("bin/analytics-disable-r2-plan.php"),
         r#"<?php echo json_encode(['decision'=>'refuse','status'=>409,'error'=>['code'=>getenv('PLANNER_DECISION')]]);"#).unwrap();
 
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = std::env::current_dir().unwrap();
     assert!(
         Command::new("php")
             .current_dir(root.join("../gateway"))

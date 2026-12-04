@@ -66,7 +66,7 @@ function pcntl_exec($file, $argv, $env) {
     }
     exit($argv === ['serve'] && isset($env['ORBIT_RUST_LISTEN_SOCKET'], $env['ORBIT_RUST_ENGINE_SOCKET']) ? 0 : 6);
 }"#).unwrap();
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = std::env::current_dir().unwrap();
     let launcher = root.join("../../swamp/ansible/files/gateway-web/orbit-gateway-rust-start.php");
     let store = dir.path().join("gateway.sqlite");
     for name in [

@@ -80,6 +80,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/php
+      - name: Install Gateway launcher and worker test dependencies
+        working-directory: apps/gateway
+        run: |
+          if [ ! -x /usr/bin/setfacl ]; then
+            sudo apt-get update
+            sudo apt-get install -y acl
+          fi
+          env -u COMPOSER_AUTH -u GITHUB_TOKEN -u GH_TOKEN COMPOSER_HOME="$(mktemp -d)" \
+            composer install --no-interaction --prefer-dist --no-scripts
       - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed
         with:
           deno-version: v2.9.8
