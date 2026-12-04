@@ -5,7 +5,7 @@ set -euo pipefail
 http=/run/orbit-gateway-rust/http.sock
 worker=/run/orbit-gateway-rust-worker
 listener=$(systemctl show -p User --value orbit-gateway-rust.service)
-php=$(systemctl show -p User --value orbit-gateway-rust-worker.service)
+php=$(systemctl show -p User --value orbit-gateway-web.service)
 pid=$(systemctl show -p MainPID --value orbit-gateway-rust.service)
 test -s "$worker/nats.seed"
 if runuser -u "$listener" -- test -r "$worker/nats.seed"; then
@@ -14,6 +14,7 @@ if runuser -u "$listener" -- test -r "$worker/nats.seed"; then
 fi
 test "$listener" = orbit-gateway-listener
 test "$(stat -c '%U' "/proc/$pid")" = "$listener"
+grep -zFxq 'DB_DATABASE=/run/orbit-gateway-db/gateway.sqlite' "/proc/$pid/environ"
 test ! -e "${http%/*}/nats.seed"
 test "$(stat -c '%a:%U' "${http%/*}")" = "710:$listener"
 test "$(stat -c '%a:%U' "$http")" = "660:$listener"

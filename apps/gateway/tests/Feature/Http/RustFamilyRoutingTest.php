@@ -27,6 +27,7 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Route;
+use Symfony\Component\HttpFoundation\File\UploadedFile;
 
 uses(LazilyRefreshDatabase::class);
 
@@ -636,22 +637,25 @@ it('refuses multipart at the relay even after PHP consumes the bytes', function 
         ->and($activity->properties['input'])->toBe([])->and(Operation::query()->exists())->toBeFalse();
 })->with(['', "--example\r\nmalformed"]);
 
-it('records a single failed Activity before rejecting a Rust request above the PHP size limit', function (bool $framed): void {
+it('records a single failed Activity before rejecting a Rust request above the PHP size limit', function (array $server, string $body, array $files): void {
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
     Http::fake();
-    $limit = ini_parse_quantity((string) ini_get('post_max_size'));
-    $server = ['CONTENT_TYPE' => 'application/json'];
-    if ($framed) {
-        $server['CONTENT_LENGTH'] = (string) ($limit + 1);
-    }
-    $this->call('POST', $this->allow, server: $server, content: $framed ? '' : str_repeat(' ', $limit + 1))
+    $this->call('POST', $this->allow, files: $files, server: $server, content: $body)
         ->assertStatus(413)->assertJsonPath('error.code', 'gateway.unhandled');
     Http::assertNothingSent();
     $activity = Activity::query()->sole();
     expect($activity->command)->toBe('firewall:allow')->and($activity->status)->toBe('failed')
         ->and($activity->error_code)->toBe('gateway.unhandled')->and($activity->properties['input'])->toBe([])
         ->and(Operation::query()->exists())->toBeFalse();
-})->with([true, false]);
+})->with(function (): Generator {
+    $oversize = ini_parse_quantity((string) ini_get('post_max_size')) + 1;
+    yield 'declared length' => [['CONTENT_TYPE' => 'application/json', 'CONTENT_LENGTH' => (string) $oversize], '', []];
+    yield 'raw body' => [['CONTENT_TYPE' => 'application/json'], str_repeat(' ', $oversize), []];
+    yield 'consumed multipart POST without a length' => [
+        ['CONTENT_TYPE' => 'multipart/form-data; boundary=example'], '',
+        ['attachments' => [new UploadedFile('', 'upload.bin', error: UPLOAD_ERR_INI_SIZE)]],
+    ];
+});
 
 it('relays a body above two MiB with the active PHP limit and matched command', function (): void {
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
