@@ -43,23 +43,7 @@ impl Target<'_> {
                 let Some(kind) = input_type(kind) else {
                     return Ok(None);
                 };
-                // Request::integer casts numeric prefixes, including decimal and exponent forms.
-                let id = match value {
-                    Value::String(text) => {
-                        db.query("select cast(cast(? as numeric) as integer)")
-                            .bind(text)
-                            .scalar::<i64>()
-                            .await?
-                    }
-                    Value::Number(number) => number
-                        .as_i64()
-                        .or_else(|| number.as_f64().map(|n| n as i64)),
-                    Value::Bool(v) => Some(i64::from(*v)),
-                    Value::Array(values) => Some(i64::from(!values.is_empty())),
-                    Value::Object(values) => Some(i64::from(!values.is_empty())),
-                    Value::Null => None,
-                };
-                id.map(|id| (kind.to_owned(), id))
+                Some((kind.to_owned(), crate::public_http::request_integer(value)))
             }
             Self::ScheduleCreate(fields) => input_type(&fields["target_type"])
                 .zip(fields["target_id"].as_i64().filter(|id| *id > 0))

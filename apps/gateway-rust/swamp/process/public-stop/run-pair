@@ -97,7 +97,8 @@ for owner in php rust; do
     grep -q '"mcp_replay": true' result.json
 
     if [[ $owner == rust ]]; then
-      grep -q 'family-ingress \["POST","/api/v1/processes/1/stop","127.0.0.1",202\]' gateway.log
+      grep -Fq 'family-ingress ["POST","/api/v1/processes/2/stop","127.0.0.1",409]' gateway.log
+      if grep -Fq '/api/v1/processes/1/stop' gateway.log; then exit 1; fi
       kill "$(cat gateway.pid)" && wait "$(cat gateway.pid)" || true
       php "$base/gateway.php" "$checkout" down
       unset ORBIT_RUST_FAMILIES ORBIT_RUST_SOCKET

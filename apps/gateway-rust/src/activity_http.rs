@@ -30,7 +30,13 @@ pub fn request_id(headers: &HeaderMap) -> String {
     valid.map_or_else(|| uuid::Uuid::new_v4().to_string(), |_| sent.to_owned())
 }
 
-pub fn respond(status: StatusCode, request_id: &str, body: Value) -> Response {
+pub fn respond(status: StatusCode, request_id: &str, mut body: Value) -> Response {
+    // Qualifier replies bypass Laravel's NormalizeErrorDetails middleware.
+    if let Some(details) = body.pointer_mut("/error/details")
+        && details.as_array().is_some_and(Vec::is_empty)
+    {
+        *details = json!({});
+    }
     let mut response = (status, laravel::axum::Json(body)).into_response();
     if let Ok(value) = HeaderValue::from_str(request_id) {
         response.headers_mut().insert("x-orbit-request-id", value);

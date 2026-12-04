@@ -4,10 +4,13 @@ declare(strict_types=1);
 
 use App\Infrastructure\Engine\NatsCredentials;
 use App\Models\Activity;
+use App\Models\Instance;
 use App\Models\Node;
 use App\Models\NodeRole;
 use App\Models\Operation;
 use App\Models\Process;
+use App\Models\Project;
+use App\Models\Route;
 use Illuminate\Contracts\Console\Kernel as ConsoleKernel;
 use Illuminate\Contracts\Http\Kernel;
 use Illuminate\Http\Request;
@@ -78,6 +81,30 @@ $systemdPayload = [
     'restart_policy' => 'never',
     'start' => false,
 ];
+if ($mode === 'route-domain') {
+    $project = Project::withoutEvents(fn () => Project::query()->create([
+        'slug' => 'process-route', 'code' => 'PRT', 'name' => 'Process Route',
+        'repository_url' => 'https://example.invalid/process-route.git', 'default_branch' => 'main',
+    ]));
+    $instance = Instance::withoutEvents(fn () => Instance::query()->forceCreate([
+        'project_id' => $project->id, 'node_id' => $node->id, 'name' => 'default', 'branch' => 'main',
+        'status' => 'active', 'provisioning_step' => 'active', 'checkout_path' => '/home/orbit/process-route',
+    ]));
+    $route = Route::query()->create([
+        'project_id' => $project->id, 'node_id' => $node->id, 'domain' => 'process-route.test',
+        'provenance' => 'explicit', 'publication' => 'private', 'status' => 'pending',
+    ]);
+    $instance->routes()->attach($route->id, ['position' => 0]);
+    $route->update(['status' => 'active']);
+    $payload = [...$systemdPayload, 'name' => 'by-domain', 'target_type' => 'instance', 'target_id' => $route->domain];
+    [$status, $body] = callApi($kernel, 'POST', '/api/v1/processes', 'domain-create', json_encode($payload, JSON_THROW_ON_ERROR));
+    if ($status !== 202 || Operation::query()->findOrFail($body['data']['id'])->node_id !== $node->id
+        || Process::query()->where('name', 'by-domain')->sole()->owner_id !== $instance->id) {
+        throw new RuntimeException('Development domain admission failed with HTTP '.$status.' '.($body['error']['code'] ?? ''));
+    }
+    echo "domain=passed\n";
+    exit;
+}
 $dockerPayload = [
     'target_type' => 'node',
     'target_id' => $node->id,

@@ -55,7 +55,6 @@ final readonly class RouteRustFamily
             'schedule:disable' => ['schedule', 'schedule.disable'],
             'schedule:run' => ['schedule', 'schedule.run'],
             'process:create' => ['process', 'process.create'],
-            'process:stop' => ['process', 'process.stop'],
             'process:upgrade' => ['process', 'process.upgrade'],
             'firewall:allow' => ['firewall', 'firewall.allow'],
             'firewall:deny' => ['firewall', 'firewall.deny'],
@@ -175,9 +174,14 @@ final readonly class RouteRustFamily
         $target = $request->getRequestUri();
         try {
             $timeout = $this->forwardTimeout($request);
-            if ($request->routeIs('project:pr-merge', 'process:upgrade')) {
+            $header = match ($request->route()?->getName()) {
+                'project:pr-merge' => 'X-Orbit-Merge-Deadline-Ms',
+                'process:upgrade' => 'X-Orbit-Upgrade-Deadline-Ms',
+                'process:destroy' => 'X-Orbit-Destroy-Deadline-Ms',
+                default => null,
+            };
+            if ($header !== null) {
                 // Both listeners run on the Gateway. Leave time to finish the Activity and return the response.
-                $header = $request->routeIs('process:upgrade') ? 'X-Orbit-Upgrade-Deadline-Ms' : 'X-Orbit-Merge-Deadline-Ms';
                 $headers[$header] = (string) (int) ((microtime(true) + $timeout - 0.25) * 1000);
             }
             $upstream = Http::withoutRedirecting()->connectTimeout(1)->timeout($timeout)

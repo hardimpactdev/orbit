@@ -80,7 +80,6 @@ $payload = [
     'name' => 'create-proof',
     'calendar' => '0 0 1 1 *',
     'command' => "printf '$secret'",
-    'timeout_seconds' => 120,
     'start' => true,
 ];
 $json = json_encode($payload, JSON_THROW_ON_ERROR);
@@ -105,7 +104,7 @@ if ($mode === 'disable' || $mode === 'recreate') {
     $schedule = Schedule::query()->where('name', 'create-proof')->sole();
     [$status, $body] = $mode === 'disable'
         ? callApi($kernel, 'POST', "/api/v1/schedules/{$schedule->id}/disable", 'race-disable')
-        : callApi($kernel, 'POST', '/api/v1/schedules', 'race-create', $json);
+        : callApi($kernel, 'POST', '/api/v1/schedules?timeout_seconds=60', 'race-create', $json);
     if ($status !== 202 || $schedule->fresh()->desired_timer_state->value !== 'disabled') {
         throw new RuntimeException("Concurrent $mode failed with HTTP $status");
     }
@@ -146,13 +145,21 @@ foreach ([
     }
 }
 
-[$admission, $body, $admitRequest] = callApi($kernel, 'POST', '/api/v1/schedules', 'schedule-create-proof', $json);
+[$admission, $body, $admitRequest] = callApi($kernel, 'POST', '/api/v1/schedules?timeout_seconds=60', 'schedule-create-proof', $json);
 if ($admission !== 202) {
     throw new RuntimeException('Unexpected admission '.$admission.' '.($body['error']['code'] ?? '').' '.($body['error']['message'] ?? ''));
 }
 $activity = Activity::query()->where('request_id', $admitRequest)->sole();
+$schedule = Schedule::query()->where('name', 'create-proof')->sole();
+if ($schedule->timeout_seconds !== 60) {
+    throw new RuntimeException('Schedule create lost the query timeout.');
+}
+$identity = ['id' => $schedule->id, 'target_type' => 'node', 'target_id' => $node->id];
+if ($activity->properties->get('schedule') != $identity) {
+    throw new RuntimeException('Schedule create Activity lost the Schedule identity.');
+}
 $op = $body['data'];
-[$replay, $again] = callApi($kernel, 'POST', '/api/v1/schedules', 'schedule-create-proof', $json);
+[$replay, $again] = callApi($kernel, 'POST', '/api/v1/schedules?timeout_seconds=60', 'schedule-create-proof', $json);
 $mcp = Request::create('/mcp', 'POST', server: [
     'REMOTE_ADDR' => '127.0.0.1',
     'HTTP_ACCEPT' => 'application/json',

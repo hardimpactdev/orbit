@@ -5,6 +5,8 @@ declare(strict_types=1);
 use App\Console\Commands\EngineProcessCreateTargetCommand;
 use App\Console\Commands\EngineProcessUpdateTargetCommand;
 use App\Domain\Nodes\RoleName;
+use App\Domain\Processes\ProcessOperationException;
+use App\Domain\Processes\ProcessRuntimeManager;
 use App\Models\Node;
 use App\Models\Process;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
@@ -117,3 +119,34 @@ it('preserves query parameters and urlencoded fields when qualifying Process upd
         ->and($formOutcome['body']['update_attributes']['restart_policy'])->toBe('on-failure');
     $this->assertDatabaseCount('operations', 0);
 });
+
+it('returns the public release check failure from the Process qualifier', function (bool $update): void {
+    $node = Node::withoutEvents(fn (): Node => Node::query()->create([
+        'name' => 'process-node', 'status' => 'active', 'platform' => 'linux',
+        'wireguard_ip' => '10.44.0.9', 'public_ssh_host' => '10.44.0.9', 'user' => 'orbit',
+    ]));
+    $node->roles()->create(['role' => RoleName::AppDev, 'status' => 'active']);
+    $body = [
+        'target_type' => 'node', 'target_id' => $node->id, 'name' => 'worker',
+        'runtime' => 'systemd', 'command' => ['/bin/true'],
+    ];
+    $envelope = ['caller_node_id' => $node->id];
+    if ($update) {
+        $process = Process::query()->create([
+            'owner_type' => Node::class, 'owner_id' => $node->id, 'name' => 'worker',
+            'runtime' => 'systemd', 'runtime_config' => ['command' => ['/bin/true']],
+            'restart_policy' => 'never', 'desired_state' => 'running', 'status' => 'active',
+        ]);
+        $envelope['process_id'] = $process->id;
+        $body = ['restart_policy' => 'always'];
+    }
+    $envelope['raw_body'] = json_encode($body, JSON_THROW_ON_ERROR);
+    $failure = new ProcessOperationException('start', 'process.start_failed', 'The release check failed.');
+    $this->mock(ProcessRuntimeManager::class)->expects('assertCanStart')->andThrow($failure);
+    $command = $update ? EngineProcessUpdateTargetCommand::class : EngineProcessCreateTargetCommand::class;
+    $reply = app()->call([app($command), 'evaluate'], ['raw' => json_encode($envelope, JSON_THROW_ON_ERROR)]);
+    $expected = $failure->render(request());
+    expect($reply['status'])->toBe(502)
+        ->and($reply['body'])->toEqual($expected->getData());
+    $this->assertDatabaseCount('operations', 0);
+})->with(['create' => false, 'update' => true]);

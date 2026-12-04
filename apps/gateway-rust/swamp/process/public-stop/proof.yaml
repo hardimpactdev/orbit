@@ -1,6 +1,6 @@
 id: 2f8b4c93-6d15-4a72-8e41-5c9d2f1a7b03
 name: process-stop-paired
-description: Prove public Rust Process stop against PHP with HTTP, MCP, dependent-endpoint guard, refusals, replay, 503 and switchback.
+description: Compare PHP stop with Process routing enabled and disabled, including restart lease contention, dependent guard JSON, HTTP and MCP replay, and Rust downtime.
 version: 1
 tags: {proof: process.stop}
 inputs:

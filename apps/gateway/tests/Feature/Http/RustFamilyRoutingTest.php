@@ -18,6 +18,7 @@ use App\Models\DatabaseServer;
 use App\Models\FirewallRule;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Models\Process;
 use GuzzleHttp\Promise\PromiseInterface;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Http\Client\ConnectionException;
@@ -117,23 +118,25 @@ it('forwards public Process update unchanged while leaving Process start and res
     expect(Activity::query()->where('command', 'process:update')->count())->toBe(0);
 });
 
-it('forwards public Process stop unchanged with zero PHP Activities', function (): void {
+it('refuses stop while PHP holds the Process runtime lease with Process routing enabled', function (): void {
     config(['orbit.rust_families' => 'process', 'orbit.rust_socket' => '/test/backend.sock']);
-    Http::fake(['http://127.0.0.1/api/v1/processes/7/stop' => Http::response(['data' => ['id' => 97]], 202)]);
-
-    $this->call('POST', '/api/v1/processes/7/stop', server: [
-        'REMOTE_ADDR' => $this->caller->wireguard_ip,
-        'HTTP_ACCEPT' => 'application/json',
-        'CONTENT_TYPE' => 'application/json',
-        'HTTP_IDEMPOTENCY_KEY' => 'process-stop-1',
-    ], content: '{}')->assertAccepted()->assertJsonPath('data.id', 97);
-
-    Http::assertSent(fn (Request $request): bool => $request->method() === 'POST'
-        && $request->url() === 'http://127.0.0.1/api/v1/processes/7/stop'
-        && $request->hasHeader('Idempotency-Key', 'process-stop-1')
-        && ! $request->hasHeader('X-Orbit-Ingress-Fingerprint')
-        && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
-    expect(Activity::query()->where('command', 'process:stop')->count())->toBe(0);
+    Http::fake();
+    $process = Process::query()->create([
+        'owner_type' => Node::class, 'owner_id' => $this->target->id, 'name' => 'worker',
+        'runtime' => 'systemd', 'runtime_config' => ['command' => ['/bin/true']],
+        'restart_policy' => 'never', 'desired_state' => 'running', 'status' => 'active',
+    ]);
+    $lock = Cache::lock("orbit:process-runtime:{$this->target->id}:{$process->id}", 3600);
+    expect($lock->get())->toBeTrue();
+    try {
+        $this->postJson("/api/v1/processes/{$process->id}/stop")->assertStatus(502)
+            ->assertJsonPath('error.code', 'process.runtime_lock_failed')
+            ->assertJsonPath('error.details.step', 'lock-runtime');
+    } finally {
+        $lock->release();
+    }
+    Http::assertNothingSent();
+    $this->assertDatabaseCount('operations', 0);
 });
 
 it('forwards public Process upgrade unchanged with zero PHP Activities', function (): void {
@@ -171,14 +174,18 @@ it('forwards public Process destroy unchanged with zero PHP Activities', functio
     config(['orbit.rust_families' => 'process', 'orbit.rust_socket' => '/test/backend.sock']);
     Http::fake(['http://127.0.0.1/api/v1/processes/7' => Http::response(['data' => ['id' => 99]], 202)]);
 
+    $started = (int) (microtime(true) * 1000);
     $this->call('DELETE', '/api/v1/processes/7', server: [
         'REMOTE_ADDR' => $this->caller->wireguard_ip,
         'HTTP_ACCEPT' => 'application/json',
         'HTTP_IDEMPOTENCY_KEY' => 'process-destroy-1',
+        'HTTP_X_ORBIT_DESTROY_DEADLINE_MS' => '1',
     ])->assertAccepted()->assertJsonPath('data.id', 99);
 
     Http::assertSent(fn (Request $request): bool => $request->method() === 'DELETE'
         && $request->url() === 'http://127.0.0.1/api/v1/processes/7'
+        && (int) ($request->header('X-Orbit-Destroy-Deadline-Ms')[0] ?? 0) >= $started + 14000
+        && (int) $request->header('X-Orbit-Destroy-Deadline-Ms')[0] < (int) (microtime(true) * 1000) + 15000
         && $request->hasHeader('Idempotency-Key', 'process-destroy-1')
         && ! $request->hasHeader('X-Orbit-Ingress-Fingerprint')
         && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);

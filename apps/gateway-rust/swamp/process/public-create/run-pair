@@ -143,6 +143,11 @@ for owner in php rust; do
       env -u ORBIT_RUST_FAMILIES -u ORBIT_RUST_SOCKET php "$base/gateway.php" "$checkout" cross-replay | grep -Fx 'cross-replay=passed'
     fi
     prove_forms
+    if [[ $owner == php ]]; then
+      env -u ORBIT_RUST_FAMILIES -u ORBIT_RUST_SOCKET php "$base/gateway.php" "$checkout" route-domain
+    else
+      php "$base/gateway.php" "$checkout" route-domain
+    fi
     grep -q '"mcp_replay": true' result.json
 
     if [[ $owner == rust ]]; then

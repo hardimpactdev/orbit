@@ -49,7 +49,7 @@ pub async fn check(
         StatusCode::CONFLICT,
         "process.node_service_endpoint_in_use",
         &message,
-        json!([]),
+        json!({}),
     )))
 }
 
@@ -84,6 +84,7 @@ mod tests {
             let mut tx = db.begin().await?;
             let denied = check(&mut tx, 3, "mail", true).await?.unwrap_err();
             assert_eq!(denied.0, StatusCode::CONFLICT);
+            assert_eq!(denied.1["error"]["details"], json!({}));
             assert_eq!(denied.2, Some("process.node_service_endpoint_in_use"));
             assert_eq!(
                 denied.1["error"]["message"],

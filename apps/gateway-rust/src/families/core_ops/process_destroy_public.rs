@@ -105,6 +105,11 @@ async fn public_admit(
     request: &str,
     subject: &mut Option<Subject>,
 ) -> laravel::Result<Answer> {
+    let deadline = public_http::admission_deadline(
+        headers,
+        "x-orbit-destroy-deadline-ms",
+        std::time::Duration::from_secs(15),
+    );
     let caller = match active_peer(peer).await? {
         Ok(caller) => caller,
         Err(answer) => return Ok(answer),
@@ -149,18 +154,19 @@ async fn public_admit(
     if let Some(bound) = ActivityTarget::Process(raw_id).subject().await {
         *subject = Some(bound);
     }
-    if let Err(answer) = removal_guard::check_via_worker(process_id).await {
-        return Ok(answer);
-    }
-
-    let target = match destroy_target::fetch(process_id, named_instance_id, caller.id).await {
-        Ok(target) => target,
-        Err(answer) => return Ok(answer),
+    let qualification = async {
+        removal_guard::check_via_worker(process_id).await?;
+        destroy_target::fetch(process_id, named_instance_id, caller.id).await
+    };
+    let target = match tokio::time::timeout_at(deadline, qualification).await {
+        Ok(Ok(target)) => target,
+        Ok(Err(answer)) => return Ok(answer),
+        Err(_) => return Ok(destroy_target::unavailable()),
     };
     let key = identity
         .as_ref()
         .map(|value| (value.key.as_str(), value.fingerprint.as_str()));
-    commit_destroy(process_id, target, caller.id, key, request).await
+    commit_destroy(process_id, target, caller.id, key, request, deadline).await
 }
 
 async fn commit_destroy(
@@ -169,6 +175,7 @@ async fn commit_destroy(
     caller_id: i64,
     key: Option<(&str, &str)>,
     request: &str,
+    deadline: tokio::time::Instant,
 ) -> laravel::Result<Answer> {
     let db = gateway_db()?;
     let mut tx = db.begin().await?;
@@ -278,9 +285,12 @@ async fn commit_destroy(
     .await?;
 
     let data = operation_data(&mut tx, op, false).await?;
+    if tokio::time::Instant::now() >= deadline {
+        return Ok(destroy_target::unavailable());
+    }
     tx.commit().await?;
     if publish_engine {
-        crate::engine_worker::request_start(op).await;
+        let _ = tokio::time::timeout_at(deadline, crate::engine_worker::request_start(op)).await;
     }
     Ok(accepted(data, request))
 }

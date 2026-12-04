@@ -28,7 +28,7 @@ pub fn empty(bytes: &[u8]) -> Result<(), Answer> {
     strict_body(bytes, &[], true).map(|_| ())
 }
 
-pub fn create(bytes: &[u8]) -> Result<Create, Answer> {
+pub fn create(bytes: &[u8], input: &Value) -> Result<Create, Answer> {
     let fields = strict_body(
         bytes,
         &[
@@ -43,21 +43,20 @@ pub fn create(bytes: &[u8]) -> Result<Create, Answer> {
         false,
     )?;
     let mut errors = Map::new();
-    let target = match fields.get("target_type") {
-        Some(Value::String(value)) if value == "node" => Target::Node,
-        Some(Value::String(value)) if value == "instance" => Target::Instance,
-        value => {
-            let message = if missing(value) {
-                "The target type field is required."
-            } else {
-                "The selected target type is invalid."
-            };
-            errors.insert("target_type".into(), serde_json::json!([message]));
-            Target::Node
-        }
-    };
-    let target_id = integer(&fields, "target_id", None, i64::MAX, &mut errors);
-    let name = text(&fields, "name", 63, &mut errors, |value| {
+    let raw_target = fields.get("target_type");
+    if !matches!(
+        raw_target.and_then(Value::as_str),
+        Some("node" | "instance")
+    ) {
+        let message = if missing(raw_target) {
+            "The target type field is required."
+        } else {
+            "The selected target type is invalid."
+        };
+        errors.insert("target_type".into(), serde_json::json!([message]));
+    }
+    integer(&fields, "target_id", true, i64::MAX, &mut errors);
+    text(&fields, "name", 63, &mut errors, |value| {
         value.split('-').all(|segment| {
             !segment.is_empty()
                 && segment
@@ -65,13 +64,13 @@ pub fn create(bytes: &[u8]) -> Result<Create, Answer> {
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
         })
     });
-    let calendar = text(&fields, "calendar", 255, &mut errors, |value| {
+    text(&fields, "calendar", 255, &mut errors, |value| {
         value.bytes().all(|b| (b' '..=b'~').contains(&b))
     });
-    let command = text(&fields, "command", 4096, &mut errors, |value| {
+    text(&fields, "command", 4096, &mut errors, |value| {
         !value.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n'))
     });
-    let timeout_seconds = integer(&fields, "timeout_seconds", Some(3600), 86_400, &mut errors);
+    integer(&fields, "timeout_seconds", false, 86_400, &mut errors);
     let start = match fields.get("start") {
         None => true,
         Some(Value::Bool(value)) => *value,
@@ -91,15 +90,42 @@ pub fn create(bytes: &[u8]) -> Result<Create, Answer> {
             Value::Object(errors),
         ));
     }
+    // StoreScheduleRequest validates the raw body, then reads its payload from Laravel input.
+    // Only start comes directly from validated data.
+    let target = match input["target_type"].as_str() {
+        Some("instance") => Target::Instance,
+        Some("node") => Target::Node,
+        _ => return Err(invalid_payload()),
+    };
     Ok(Create {
         target,
-        target_id,
-        name,
-        calendar,
-        command,
-        timeout_seconds,
+        target_id: crate::public_http::request_integer(&input["target_id"]),
+        name: request_string(&input["name"])?,
+        calendar: request_string(&input["calendar"])?,
+        command: request_string(&input["command"])?,
+        timeout_seconds: input
+            .get("timeout_seconds")
+            .map_or(3600, crate::public_http::request_integer),
         start,
     })
+}
+
+// Query and form fields are strings, nested arrays, or null after Laravel's request middleware.
+fn request_string(value: &Value) -> Result<String, Answer> {
+    match value {
+        Value::String(s) => Ok(s.clone()),
+        Value::Null => Ok(String::new()),
+        _ => Err(invalid_payload()),
+    }
+}
+
+fn invalid_payload() -> Answer {
+    error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "gateway.unhandled",
+        "The gateway could not complete the request.",
+        serde_json::json!({}),
+    )
 }
 
 fn missing(value: Option<&Value>) -> bool {
@@ -114,7 +140,7 @@ fn text(
     limit: usize,
     errors: &mut Map<String, Value>,
     valid: impl FnOnce(&str) -> bool,
-) -> String {
+) {
     let field = fields.get(name);
     let value = field.and_then(Value::as_str);
     let mut messages = Vec::new();
@@ -135,25 +161,22 @@ fn text(
     if !messages.is_empty() {
         errors.insert(name.to_owned(), serde_json::json!(messages));
     }
-    value.unwrap_or_default().trim().to_owned()
 }
 
 fn integer(
     fields: &Map<String, Value>,
     name: &str,
-    default: Option<i64>,
+    required: bool,
     max: i64,
     errors: &mut Map<String, Value>,
-) -> i64 {
+) {
     let field = fields.get(name);
-    if let Some(default) = default
-        && field.is_none()
-    {
-        return default;
+    if !required && field.is_none() {
+        return;
     }
     let attribute = name.replace('_', " ");
     let mut messages = Vec::new();
-    if default.is_none() && missing(field) {
+    if required && missing(field) {
         messages.push(format!("The {attribute} field is required."));
     } else {
         let numeric = field.and_then(|value| {
@@ -179,7 +202,6 @@ fn integer(
     if !messages.is_empty() {
         errors.insert(name.to_owned(), serde_json::json!(messages));
     }
-    field.and_then(Value::as_i64).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -189,7 +211,7 @@ mod tests {
     #[test]
     fn schedule_create_preserves_command_and_applies_defaults() {
         let input = br#"{"target_type":"node","target_id":3,"name":"daily-job","calendar":"daily","command":"echo  hello"}"#;
-        let create = create(input).unwrap();
+        let create = create(input, &serde_json::from_slice(input).unwrap()).unwrap();
         assert!(create.target == Target::Node);
         assert_eq!(create.target_id, 3);
         assert_eq!(create.command, "echo  hello");
@@ -202,7 +224,9 @@ mod tests {
         assert!(empty(b"[]").is_ok());
         assert!(empty(br#"{"extra":true}"#).is_err());
         let input = br#"{"target_type":"node","target_id":"3","name":"daily-job","calendar":"daily","command":"echo hello","start":1}"#;
-        let (_, body, _) = create(input).err().unwrap();
+        let (_, body, _) = create(input, &serde_json::from_slice(input).unwrap())
+            .err()
+            .unwrap();
         assert_eq!(
             body["error"]["details"]["target_id"][0],
             "The target_id field must be an integer."

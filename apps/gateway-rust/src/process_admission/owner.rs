@@ -102,7 +102,8 @@ pub async fn serving_node_for_create(
                  from instances i
                  join node_roles r on r.node_id = i.node_id
                    and r.role = 'app-dev' and r.status = 'active'
-                 join routes rt on rt.instance_id = i.id and rt.domain = ?
+                 join route_targets t on t.instance_id = i.id
+                 join routes rt on rt.id = t.route_id and rt.domain = ?
                  limit 2",
             )
             .bind(selector)
@@ -236,6 +237,13 @@ mod tests {
                 "create table processes (id integer primary key,owner_type text,owner_id integer)",
                 "create table instances (id integer,node_id integer)",
                 "create table nodes (id integer,name text)",
+                "create table node_roles (node_id integer,role text,status text)",
+                "create table routes (id integer,domain text)",
+                "create table route_targets (route_id integer, instance_id integer)",
+                "insert into routes values (1,'test.dev'),(2,'shared.dev')",
+                "insert into node_roles values (2,'app-dev','active'),(1,'app-dev','failed')",
+                "insert into instances values (6,1),(7,2)",
+                "insert into route_targets values (1,5),(1,6),(2,5),(2,7)",
                 "create table operations (kind text,idempotency_key text,node_id integer,input text)",
                 "insert into nodes values (1,'first'), (2,'second')",
                 "insert into instances values (5,2)",
@@ -245,6 +253,12 @@ mod tests {
                 db.query(sql).statement().await?;
             }
             let mut tx = db.begin().await?;
+            let selector = |domain| json!({"target_type":"instance","target_id":domain});
+            let (node, id) = serving_node_for_create(&mut tx, &selector("test.dev")).await?.unwrap().unwrap();
+            assert_eq!((node.id, id), (2, Some(5)));
+            for (domain, status) in [("shared.dev", StatusCode::CONFLICT), ("missing.dev", StatusCode::NOT_FOUND)] {
+                assert_eq!(serving_node_for_create(&mut tx, &selector(domain)).await?.err().unwrap().0, status);
+            }
             assert_eq!(serving_node(&mut tx, 6, None).await?.unwrap().id, 2);
             assert_eq!(serving_node(&mut tx, 10, None).await?.unwrap().id, 2);
             assert_eq!(serving_node(&mut tx, 7, None).await?.unwrap().id, 1);

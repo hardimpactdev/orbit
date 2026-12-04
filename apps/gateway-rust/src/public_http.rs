@@ -120,6 +120,40 @@ impl PublicInput {
     }
 }
 
+/// Laravel's non-strict Request::integer casts a leading PHP numeric string.
+pub(crate) fn request_integer(value: &Value) -> i64 {
+    match value {
+        Value::String(text) => {
+            static NUMBER: std::sync::LazyLock<pcre2::bytes::Regex> =
+                std::sync::LazyLock::new(|| {
+                    pcre2::bytes::Regex::new(
+                        r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?",
+                    )
+                    .unwrap()
+                });
+            let text = text.trim_start();
+            let Some(number) = NUMBER.find(text.as_bytes()).ok().flatten() else {
+                return 0;
+            };
+            let prefix = &text[..number.end()];
+            prefix.parse::<i64>().unwrap_or_else(|_| {
+                prefix
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite())
+                    .unwrap_or_default() as i64
+            })
+        }
+        Value::Number(n) => n
+            .as_i64()
+            .unwrap_or_else(|| n.as_f64().unwrap_or_default() as i64),
+        Value::Bool(v) => i64::from(*v),
+        Value::Array(values) => i64::from(!values.is_empty()),
+        Value::Object(values) => i64::from(!values.is_empty()),
+        Value::Null => 0,
+    }
+}
+
 fn clean(value: &mut Value) {
     match value {
         Value::Array(values) => values.iter_mut().for_each(clean),
@@ -511,6 +545,11 @@ impl CommandAudit {
 
     pub fn record_input(&mut self, fields: &Value) {
         self.properties["input"] = audit_input(fields);
+    }
+
+    pub(crate) fn record_schedule(&mut self, id: String, target_type: &str, target_id: i64) {
+        self.properties["schedule"] =
+            json!({"id":id,"target_type":target_type,"target_id":target_id});
     }
 
     pub async fn finish(self, node: Option<i64>, status: u16, body: &Value) -> laravel::Result<()> {

@@ -15,6 +15,7 @@ use App\Domain\Operations\OperationStore;
 use App\Domain\Operations\OperationVersions;
 use App\Domain\Processes\ContainerProcessChange;
 use App\Domain\Processes\ProcessOperationAdmission;
+use App\Domain\Processes\ProcessOperationException;
 use App\Domain\Processes\ProcessRuntime;
 use App\Domain\Processes\ProcessRuntimeManager;
 use App\Domain\Processes\ProcessSpecification;
@@ -154,7 +155,7 @@ final class EngineProcessCreateTargetCommand extends Command
                 $exception->errors(),
                 422,
             );
-        } catch (ResourceOperationException $exception) {
+        } catch (ResourceOperationException|ProcessOperationException $exception) {
             $response = $exception->render($request);
         }
 

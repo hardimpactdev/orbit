@@ -166,13 +166,13 @@ async fn keyless_control_listener_returns_php_receipts_and_records_the_owner() {
     sqlx::raw_sql(r"
         create table processes (id integer primary key,owner_type text,owner_id integer);
         create table instances (id integer primary key,node_id integer);
-        create table schedules (id text primary key,target_type text,target_id integer);
+        create table schedules (id text primary key,target_type text,target_id integer,name text);
         create table node_roles (node_id integer, role text,status text);
         create table operation_idempotency_aliases (operation_id integer,kind text,key text,fingerprint text);
         insert into node_roles values (1,'gateway','active');
         insert into instances values (9,1);
         insert into processes values (4,'instance',9);
-        insert into schedules values ('55555555-5555-4555-8555-555555555555','instance',9);
+        insert into schedules values ('55555555-5555-4555-8555-555555555555','instance',9,'daily');
         alter table operations add column idempotency_key text;
         alter table operations add column idempotency_fingerprint text;
         alter table operations add column input text;
@@ -239,7 +239,9 @@ async fn keyless_control_listener_returns_php_receipts_and_records_the_owner() {
             json!({"schedule":schedule}),
         ),
     ] {
-        let body = if kind.ends_with(".create") {
+        let body = if kind == "schedule.create" {
+            r#"{"name":"daily","target_id":9,"target_type":"instance"}"#
+        } else if kind.ends_with(".create") {
             r#"{"target_id":9,"target_type":"instance"}"#
         } else {
             "{}"
@@ -274,6 +276,19 @@ async fn keyless_control_listener_returns_php_receipts_and_records_the_owner() {
             (Some("instance".into()), Some(9), Some(1))
         };
         assert_eq!(subject, expected, "{kind}");
+        if kind == "schedule.create" {
+            let properties: String =
+                sqlx::query_scalar("select properties from activity_log where request_id=?")
+                    .bind(request_id.to_string())
+                    .fetch_one(&mut gateway.db)
+                    .await
+                    .unwrap();
+            let properties: serde_json::Value = serde_json::from_str(&properties).unwrap();
+            assert_eq!(
+                properties["schedule"],
+                json!({"id":schedule,"target_type":"instance","target_id":9})
+            );
+        }
     }
 }
 
@@ -456,6 +471,126 @@ async fn process_update_forwards_query_string_to_target_qualifier() {
     let mut reply = String::new();
     client.read_to_string(&mut reply).await.unwrap();
     assert!(reply.starts_with("HTTP/1.1 422"), "{reply}");
+}
+
+#[tokio::test]
+async fn schedule_create_validates_the_body_and_reads_timeout_from_laravel_input() {
+    use laravel::axum::{Json, Router, http::StatusCode, routing::post};
+    use serde_json::{Value, json};
+    let mut gateway = Gateway::start().await;
+    sqlx::raw_sql(
+        "create table node_roles (node_id integer, role text,status text);
+        insert into node_roles values (1,'gateway','active');",
+    )
+    .execute(&mut gateway.db)
+    .await
+    .unwrap();
+    let worker = tokio::net::UnixListener::bind(gateway.dir.path().join("evidence.sock")).unwrap();
+    let app = Router::new().route(
+        "/engine/schedule/create-target",
+        post(async |Json(query): Json<Value>| {
+            (
+                StatusCode::CONFLICT,
+                Json(json!({"timeout":query["timeout_seconds"],"start":query["start"],"name":query["name"]})),
+            )
+        }),
+    );
+    tokio::spawn(async move { laravel::axum::serve(worker, app).await.unwrap() });
+    let base = json!({"target_type":"node","target_id":1,"name":"daily","calendar":"daily","command":"date"});
+    for (body_timeout, expected) in [(None, 60), (Some(90), 90)] {
+        let mut body = base.clone();
+        if let Some(timeout) = body_timeout {
+            body["timeout_seconds"] = json!(timeout);
+        }
+        let bytes = body.to_string();
+        let mut client = gateway
+            .request(
+                "/api/v1/schedules?timeout_seconds=60&start=0",
+                "127.0.0.1",
+                bytes.len(),
+            )
+            .await;
+        client.write_all(bytes.as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).await.unwrap();
+        assert!(reply.starts_with("HTTP/1.1 409"), "{reply}");
+        let echoed: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(
+            echoed,
+            json!({"timeout":expected,"start":true,"name":"daily"})
+        );
+    }
+    let bytes = base.to_string();
+    let mut client = gateway.connect().await;
+    client.write_all(format!(
+        "POST /api/v1/schedules?target_type=node&target_id=1&name=from-query&calendar=daily&command=date&timeout_seconds=1e2 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nX-Orbit-Ingress-Peer: 127.0.0.1\r\nConnection: close\r\n\r\n{bytes}",bytes.len()
+    ).as_bytes()).await.unwrap();
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).await.unwrap();
+    assert!(reply.starts_with("HTTP/1.1 409"), "{reply}");
+    let echoed: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(
+        echoed,
+        json!({"timeout":100,"start":true,"name":"from-query"})
+    );
+}
+
+#[tokio::test]
+async fn process_destroy_uses_one_relay_deadline_for_both_worker_calls() {
+    use laravel::axum::{Json, Router, routing::post};
+    let mut gateway = Gateway::start().await;
+    sqlx::raw_sql(
+        r"create table processes (id integer primary key,owner_type text,owner_id integer);
+        create table instances (id integer primary key,node_id integer);
+        create table node_roles (node_id integer, role text,status text);
+        insert into processes values (4,'App\Models\Node',1);
+        insert into node_roles values (1,'gateway','active');",
+    )
+    .execute(&mut gateway.db)
+    .await
+    .unwrap();
+    let worker = tokio::net::UnixListener::bind(gateway.dir.path().join("evidence.sock")).unwrap();
+    let (observed, mut calls) = tokio::sync::mpsc::channel(1);
+    let app = Router::new()
+        .route(
+            "/engine/process/removal-guard",
+            post(async || {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Json(serde_json::json!({"allowed":true}))
+            }),
+        )
+        .route(
+            "/engine/process/destroy-target",
+            post(async move || {
+                observed.send(()).await.unwrap();
+                std::future::pending::<()>().await
+            }),
+        );
+    tokio::spawn(async move { laravel::axum::serve(worker, app).await.unwrap() });
+    let mut client = gateway.connect().await;
+    let cutoff = (std::time::SystemTime::now() + Duration::from_secs(2))
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    client.write_all(format!("DELETE /api/v1/processes/4 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Orbit-Ingress-Peer: 127.0.0.1\r\nX-Orbit-Destroy-Deadline-Ms: {cutoff}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut reply = String::new();
+    tokio::time::timeout(Duration::from_secs(3), client.read_to_string(&mut reply))
+        .await
+        .expect("destroy qualification outlived the caller")
+        .unwrap();
+    assert!(reply.starts_with("HTTP/1.1 503"), "{reply}");
+    assert!(reply.contains("process.target_unavailable"));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from operations")
+            .fetch_one(&mut gateway.db)
+            .await
+            .unwrap(),
+        0
+    );
 }
 
 #[tokio::test]

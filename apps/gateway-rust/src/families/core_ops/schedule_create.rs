@@ -23,7 +23,7 @@ use crate::{
     credential_admission::{self, Operation, Replay, Request},
     firewall::operation_data,
     firewall_notices::committed_operation,
-    public_http::{self, CommandAudit, strict_body},
+    public_http::{self, CommandAudit, PublicInput, strict_body},
     schedule_admission::{
         self, container, container_operation,
         create_target::{self, Target},
@@ -78,8 +78,10 @@ pub(super) async fn public_create(
             json!({}),
         )
     };
-    let activity_fields = activity_input(&bytes);
-    let audit = match CommandAudit::start(COMMAND, &request, peer, &uri, &activity_fields).await {
+    let input = PublicInput::from_http(&headers, &uri, bytes);
+    let activity_fields = activity_input(&input.bytes);
+    let mut audit = match CommandAudit::start(COMMAND, &request, peer, &uri, &activity_fields).await
+    {
         Ok(audit) => audit,
         Err(failure) => {
             public_http::report_failure(
@@ -92,12 +94,10 @@ pub(super) async fn public_create(
             return respond(status, &request, internal().1);
         }
     };
-    let subject = ActivityTarget::ScheduleCreate(
-        &public_http::PublicInput::from_http(&headers, &uri, bytes.clone()).fields,
-    )
-    .subject()
-    .await;
-    let (status, body, _) = match public_admit(peer, &headers, &bytes, &request).await {
+    let subject = ActivityTarget::ScheduleCreate(&input.fields)
+        .subject()
+        .await;
+    let (status, body, _) = match public_admit(peer, &headers, &input, &request).await {
         Ok(answer) => answer,
         Err(failure) => {
             public_http::report_failure(
@@ -110,6 +110,9 @@ pub(super) async fn public_create(
             internal()
         }
     };
+    if record_schedule(&mut audit, &input.fields).await.is_err() {
+        tracing::error!("Schedule create Activity identity lookup failed");
+    }
     if audit
         .finish_subject(subject, status.as_u16(), &body)
         .await
@@ -118,6 +121,33 @@ pub(super) async fn public_create(
         tracing::error!("Schedule create Activity completion failed");
     }
     respond(status, &request, body)
+}
+
+/// Resolve after admission so a newly created Schedule and a replay name the same row.
+async fn record_schedule(audit: &mut CommandAudit, fields: &Value) -> laravel::Result<()> {
+    let (Some(kind), Some(target), Some(name)) = (
+        fields["target_type"].as_str(),
+        fields["target_id"].as_i64(),
+        fields["name"].as_str(),
+    ) else {
+        return Ok(());
+    };
+    let stored = match kind {
+        "instance" => "instance",
+        "node" => r"App\Models\Node",
+        _ => return Ok(()),
+    };
+    if let Some(id) = gateway_db()?
+        .query("select id from schedules where target_type=? and target_id=? and name=? limit 1")
+        .bind(stored)
+        .bind(target)
+        .bind(name)
+        .scalar::<String>()
+        .await?
+    {
+        audit.record_schedule(id, kind, target);
+    }
+    Ok(())
 }
 
 /// Match RecordCommandActivity::scheduleInput: never retain command or calendar.
@@ -177,7 +207,7 @@ fn activity_input(bytes: &[u8]) -> Value {
 async fn public_admit(
     peer: SocketAddr,
     headers: &HeaderMap,
-    bytes: &Bytes,
+    input: &PublicInput,
     request: &str,
 ) -> laravel::Result<Answer> {
     let caller = match active_peer(peer).await? {
@@ -187,15 +217,25 @@ async fn public_admit(
     if let Err(answer) = super::reject_multipart(headers) {
         return Ok(answer);
     }
-    // Schedule validation reads the raw JSON body regardless of its media type.
-    let target_fields = serde_json::from_slice(bytes).unwrap_or(Value::Null);
+    let create = schedule_admission::request::create(&input.bytes, &input.fields);
+    // Laravel casts the payload target ID after it validates the raw body.
+    // Authorize that ID before a keyed replay as well as a fresh admission.
+    let target = create.as_ref().map(
+        |create| json!({"target_type": input.fields["target_type"], "target_id": create.target_id}),
+    );
     let mut tx = gateway_db()?.begin().await?;
-    if let Err(answer) =
-        schedule_admission::check(&mut tx, &caller, None, None, &target_fields).await?
+    if let Err(answer) = schedule_admission::check(
+        &mut tx,
+        &caller,
+        None,
+        None,
+        target.as_ref().unwrap_or(&input.fields),
+    )
+    .await?
     {
         return Ok(answer);
     }
-    let identity = match public_http::operation_identity(headers, bytes, &json!([])) {
+    let identity = match public_http::operation_identity(headers, &input.bytes, &json!([])) {
         Ok(identity) => identity,
         Err(answer) => return Ok(answer),
     };
@@ -207,7 +247,7 @@ async fn public_admit(
     }
     tx.commit().await?;
 
-    let create = match schedule_admission::request::create(bytes) {
+    let create = match create {
         Ok(create) => create,
         Err(answer) => return Ok(answer),
     };

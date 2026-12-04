@@ -14,6 +14,7 @@ use App\Models\Project;
 use Illuminate\Contracts\Console\Kernel as ConsoleKernel;
 use Illuminate\Contracts\Http\Kernel;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 
 [$script, $checkout, $mode] = $argv;
 chdir($checkout);
@@ -116,7 +117,7 @@ function callApi(Kernel $kernel, string $method, string $url, ?string $key = nul
         throw new RuntimeException('Non-JSON response '.$response->getStatusCode().': '.substr($response->getContent(), 0, 500));
     }
 
-    return [$response->getStatusCode(), $decoded, $response->headers->get('X-Orbit-Request-Id')];
+    return [$response->getStatusCode(), $decoded, $response->headers->get('X-Orbit-Request-Id'), $response->getContent()];
 }
 
 $freeProc = Process::query()->where('name', 'stop-free')->sole();
@@ -135,8 +136,7 @@ if ($mode === 'cross-replay') {
 
 if (in_array($mode, ['down', 'rollback'], true)) {
     [$status, $response, $requestId] = callApi($kernel, 'POST', "/api/v1/processes/{$freeProc->id}/stop", 'process-stop-'.$mode);
-    $expected = $mode === 'down' ? 503 : 202;
-    if ($status !== $expected || ($mode === 'down' && ($response['error']['code'] ?? null) !== 'process.gateway_unavailable')) {
+    if ($status !== 202) {
         throw new RuntimeException('Unexpected '.$mode.' status '.$status.' '.($response['error']['code'] ?? ''));
     }
     if (Activity::query()->where('request_id', $requestId)->where('command', 'process:stop')->count() !== 1) {
@@ -163,12 +163,46 @@ if (Activity::query()->where('request_id', $valReq)->where('command', 'process:s
 }
 
 // 2. Dependent Instance service endpoint guard (409 process.node_service_endpoint_in_use).
-[$depStatus, $depBody, $depReq] = callApi($kernel, 'POST', "/api/v1/processes/{$guardedProc->id}/stop", 'process-stop-guarded');
+[$depStatus, $depBody, $depReq, $depRaw] = callApi($kernel, 'POST', "/api/v1/processes/{$guardedProc->id}/stop", 'process-stop-guarded');
 if ($depStatus !== 409 || ($depBody['error']['code'] ?? null) !== 'process.node_service_endpoint_in_use') {
     throw new RuntimeException('Unexpected dependent guard '.$depStatus.' '.($depBody['error']['code'] ?? ''));
 }
 if (Activity::query()->where('request_id', $depReq)->where('command', 'process:stop')->count() !== 1) {
     throw new RuntimeException('Dependent guard Activity count differed.');
+}
+
+$guard = json_decode($depRaw, flags: JSON_THROW_ON_ERROR);
+if ($guard->error->details != new stdClass) {
+    throw new RuntimeException('Dependent guard details must be an empty JSON object.');
+}
+if (getenv('ORBIT_RUST_FAMILIES') === 'process') {
+    // Exercise the guard on the private socket too, while the public stop remains on PHP.
+    $curl = curl_init("http://127.0.0.1/api/v1/processes/{$guardedProc->id}/stop");
+    curl_setopt_array($curl, [
+        CURLOPT_UNIX_SOCKET_PATH => getenv('ORBIT_RUST_SOCKET'),
+        CURLOPT_POSTFIELDS => '{}',
+        CURLOPT_HTTPHEADER => ['Content-Type: application/json', 'X-Orbit-Ingress-Peer: 127.0.0.1'],
+        CURLOPT_PROXY => '', CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 15,
+    ]);
+    $raw = curl_exec($curl);
+    if (! is_string($raw) || curl_getinfo($curl, CURLINFO_RESPONSE_CODE) !== $depStatus
+        || json_decode($raw, flags: JSON_THROW_ON_ERROR) != $guard) {
+        throw new RuntimeException('Rust and PHP returned different dependent guard JSON.');
+    }
+}
+
+$lock = Cache::lock("orbit:process-runtime:{$freeProc->owner_id}:{$freeProc->id}", 3600);
+if (! $lock->get()) {
+    throw new RuntimeException('Could not hold the restart lease.');
+}
+try {
+    [$busy, $refusal] = callApi($kernel, 'POST', "/api/v1/processes/{$freeProc->id}/stop");
+    if ($busy !== 502 || $refusal['error']['code'] !== 'process.runtime_lock_failed'
+        || $refusal['error']['details']['step'] !== 'lock-runtime' || Operation::query()->exists()) {
+        throw new RuntimeException('Stop crossed the synchronous runtime lease.');
+    }
+} finally {
+    $lock->release();
 }
 
 // 3. Admit stop on free Process, verify HTTP replay & MCP replay.
@@ -226,7 +260,7 @@ echo json_encode([
     'mcp_replay' => true,
     'dependent_guard' => [
         'status' => $depStatus,
-        'error' => $depBody['error'],
+        'raw_json' => $depRaw,
     ],
     'operation' => $opOut,
     'input' => $opInput,

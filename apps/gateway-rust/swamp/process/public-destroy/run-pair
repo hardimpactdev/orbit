@@ -64,12 +64,22 @@ for owner in php rust; do
         python3 -c 'import os,socket; socket.create_connection(("127.0.0.1",int(os.environ["NATS_FIXTURE_PORT"])),0.2).close()' 2>/dev/null && break
         sleep 0.1
       done
+      cat >admission-php <<'SH'
+#!/bin/bash
+set -eu
+if [[ $2 == node-work-waits && -e $ORBIT_HOME/delay-admission ]]; then
+  touch "$ORBIT_HOME/admission-waiting"
+  sleep 2.1
+fi
+exec php "$@"
+SH
+      chmod 700 admission-php
       (
         cd "$checkout"
         exec env -u ORBIT_RUST_LISTEN_SOCKET \
           ORBIT_RUST_PROVIDER_PHP="$(command -v php)" \
           ORBIT_RUST_CADDY_PROVIDER="$base/provider.php" \
-          ORBIT_RUST_CADDY_PHP="$(command -v php)" \
+          ORBIT_RUST_CADDY_PHP="$base/legs/$owner/admission-php" \
           SPIKE_NATIVE_DB="$PWD/native.sqlite" \
           SPIKE_NATS_URL="nats://127.0.0.1:$NATS_FIXTURE_PORT" \
           SPIKE_NATS_SEED_FILE="$base/legs/$owner/worker.seed" \

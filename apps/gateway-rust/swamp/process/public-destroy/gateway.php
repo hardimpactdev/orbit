@@ -104,7 +104,7 @@ function callApi(Kernel $kernel, string $method, string $url, ?string $key = nul
         throw new RuntimeException('Non-JSON response '.$response->getStatusCode().': '.substr($response->getContent(), 0, 500));
     }
 
-    return [$response->getStatusCode(), $decoded, $response->headers->get('X-Orbit-Request-Id')];
+    return [$response->getStatusCode(), $decoded, $response->headers->get('X-Orbit-Request-Id'), $response->getContent()];
 }
 
 $freeProc = Process::query()->where('name', 'destroy-free')->first();
@@ -138,12 +138,39 @@ foreach ([
 }
 
 // 2. Installed ProcessRemovalGuard denial (AI Router collector) — byte-equal to PHP, 1 Activity!
-[$guardStatus, $guardBody, $guardReq] = callApi($kernel, 'DELETE', "/api/v1/processes/{$collectorProc->id}", 'process-destroy-collector');
+[$guardStatus, $guardBody, $guardReq, $guardRaw] = callApi($kernel, 'DELETE', "/api/v1/processes/{$collectorProc->id}", 'process-destroy-collector');
 if ($guardStatus !== 409 || ($guardBody['error']['code'] ?? null) !== 'process.required_by_ai_router') {
     throw new RuntimeException('Unexpected guard denial '.$guardStatus.' '.($guardBody['error']['code'] ?? ''));
 }
 if (Activity::query()->where('request_id', $guardReq)->where('command', 'process:destroy')->count() !== 1) {
     throw new RuntimeException('Guard denial Activity count differed.');
+}
+
+if (getenv('ORBIT_RUST_FAMILIES') === 'process') {
+    // Let qualification succeed, then hold the Node wait check past the cutoff inside the admission writer.
+    $directory = getenv('ORBIT_HOME');
+    $before = Operation::query()->count();
+    touch($directory.'/delay-admission');
+    $deadline = (int) (microtime(true) * 1000) + 1800;
+    $curl = curl_init("http://127.0.0.1/api/v1/processes/{$freeProc->id}");
+    curl_setopt_array($curl, [
+        CURLOPT_UNIX_SOCKET_PATH => getenv('ORBIT_RUST_SOCKET'),
+        CURLOPT_CUSTOMREQUEST => 'DELETE', CURLOPT_HTTPHEADER => [
+            'X-Orbit-Ingress-Peer: 127.0.0.1', 'X-Orbit-Destroy-Deadline-Ms: '.$deadline,
+            'Idempotency-Key: destroy-expired',
+        ],
+        CURLOPT_PROXY => '', CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 8,
+    ]);
+    $raw = curl_exec($curl);
+    unlink($directory.'/delay-admission');
+    if (! is_string($raw) || curl_getinfo($curl, CURLINFO_RESPONSE_CODE) !== 503
+        || json_decode($raw, flags: JSON_THROW_ON_ERROR)->error->code !== 'process.target_unavailable'
+        || ! is_file($directory.'/admission-waiting') || Operation::query()->count() !== $before
+        || $freeProc->fresh()->status->value !== 'active') {
+        throw new RuntimeException(sprintf('Expired destroy returned %d (%s), wait reached %d, Operations %d -> %d, Process status %s.',
+            curl_getinfo($curl, CURLINFO_RESPONSE_CODE), is_string($raw) ? (json_decode($raw)->error->code ?? 'none') : 'none',
+            is_file($directory.'/admission-waiting'), $before, Operation::query()->count(), $freeProc->fresh()->status->value));
+    }
 }
 
 // 3. Admit destroy on free Process, verify HTTP replay & MCP replay.
@@ -213,7 +240,7 @@ echo json_encode([
     'fresh_after_delete' => $afterMissing,
     'guard_denial' => [
         'status' => $guardStatus,
-        'error' => $guardBody['error'],
+        'error' => json_decode($guardRaw, flags: JSON_THROW_ON_ERROR)->error,
     ],
     'process_status_after_admit' => $statusAfterAdmit,
     'operation' => $opOut,
