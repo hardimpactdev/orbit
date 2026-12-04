@@ -3,8 +3,8 @@ use std::net::SocketAddr;
 
 use laravel::axum::{
     body::Bytes,
-    extract::{ConnectInfo, Path},
-    http::{HeaderMap, StatusCode, Uri},
+    extract::{ConnectInfo, FromRequest, Path, Request},
+    http::StatusCode,
     response::Response,
 };
 use laravel::db::AnyTransaction;
@@ -138,58 +138,62 @@ pub(super) async fn predecessor(
 pub(super) async fn cancel(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(selector): Path<String>,
-    uri: Uri,
-    headers: HeaderMap,
-    content: Bytes,
+    request: Request,
 ) -> Response {
-    let request_id = request_id(&headers);
+    let request_id = request_id(request.headers());
     let response_id = request_id.clone();
     laravel::task::spawn(async move {
-        let input = match PublicInput::from_http(&headers, &uri, content.clone()) {
-            Ok(input) => input,
-            Err(answer) => {
-                return CommandAudit::refuse_unparsed(
-                    COMMAND,
-                    &request_id,
-                    peer,
-                    &laravel::axum::http::Method::POST,
-                    &uri,
-                    answer,
-                )
-                .await;
-            }
+        let headers = request.headers().clone();
+        let uri = request.uri().clone();
+        // Commit the running Activity before waiting for the body or starting admission.
+        let Ok(mut audit) = CommandAudit::start(COMMAND, &request_id, peer, &uri, &json!({})).await
+        else {
+            let answer = unhandled();
+            return respond(answer.0, &request_id, answer.1);
         };
         let mut subject = None;
         let mut wake = None;
-        let answer = match CommandAudit::start(COMMAND, &request_id, peer, &uri, &input.fields)
+        // RequireActiveWireGuardPeer and RequireNodeAccess answer before the body is read or parsed (#4583), so an
+        // unknown peer or a Node without access never learns about a body error. Multipart and the size limit still
+        // apply to the callers that pass.
+        let denied = authorized(peer, &selector, &mut subject)
             .await
-        {
-            Ok(audit) => {
-                let answer = admit(
+            .unwrap_or_else(|_| Some(unhandled()));
+        let answer = match denied {
+            Some(answer) => answer,
+            None => {
+                let content = match Bytes::from_request(request, &()).await {
+                    Ok(content) => content,
+                    Err(rejection) => return audit.refuse_extraction(&request_id, rejection).await,
+                };
+                let input = match PublicInput::from_http(&headers, &uri, content) {
+                    Ok(input) => input,
+                    Err(answer) => return audit.refuse_input(&request_id, answer).await,
+                };
+                audit.record_input(&input.fields);
+                admit(
                     peer,
                     &selector,
-                    &content,
+                    &input.bytes,
                     &request_id,
                     &mut subject,
                     &mut wake,
                 )
                 .await
-                .unwrap_or_else(|_| unhandled());
-                if audit
-                    .finish_subject(
-                        subject.map(|(id, node)| ("App\\Models\\Operation", id, node)),
-                        answer.0.as_u16(),
-                        &answer.1,
-                    )
-                    .await
-                    .is_err()
-                {
-                    tracing::error!(%request_id, "Conn cancellation Activity completion failed");
-                }
-                answer
+                .unwrap_or_else(|_| unhandled())
             }
-            Err(_) => unhandled(),
         };
+        if audit
+            .finish_subject(
+                subject.map(|(id, node)| ("App\\Models\\Operation", id, node)),
+                answer.0.as_u16(),
+                &answer.1,
+            )
+            .await
+            .is_err()
+        {
+            tracing::error!(%request_id, "Conn cancellation Activity completion failed");
+        }
         if let Some((id, kind)) = wake {
             drop(laravel::task::spawn(
                 async move { publish_wake(id, kind).await },
@@ -202,6 +206,65 @@ pub(super) async fn cancel(
         let answer = unhandled();
         respond(answer.0, &response_id, answer.1)
     })
+}
+
+/// The access answer before the body: None when the caller may cancel, else the answer to return. `admit` repeats the
+/// check under the Operation lock.
+async fn authorized(
+    peer: SocketAddr,
+    selector: &str,
+    subject: &mut Option<(i64, Option<i64>)>,
+) -> laravel::Result<Option<Answer>> {
+    let caller = match active_peer(peer).await? {
+        Ok(caller) => caller,
+        Err(answer) => return Ok(Some(answer)),
+    };
+    let Some(id) = selector.parse::<i64>().ok().filter(|id| *id > 0) else {
+        return Ok(Some(super::missing()));
+    };
+    let mut tx = gateway_db()?.begin().await?;
+    let answer = guard(&mut tx, &caller, id, subject).await?.err();
+    tx.rollback().await?;
+    Ok(answer)
+}
+
+/// The Operation, then RequireNodeAccess with ServingNode::OperationOwning.
+async fn guard(
+    tx: &mut AnyTransaction<'_>,
+    caller: &crate::activity_http::NodeRow,
+    id: i64,
+    subject: &mut Option<(i64, Option<i64>)>,
+) -> laravel::Result<Result<Operation, Answer>> {
+    let Some(row) = load_operation(tx, id).await? else {
+        return Ok(Err(super::missing()));
+    };
+    if row.kind == "instance.create"
+        && tx
+            .query("select 1 from instances where id = ? and task_workspace_owner_id is not null")
+            .bind(row.target_id)
+            .scalar::<i64>()
+            .await?
+            .is_some()
+    {
+        return Ok(Err(super::missing()));
+    }
+    *subject = Some((id, row.node_id));
+    if !OWNED_KINDS.contains(&row.kind.as_str()) {
+        // PHP forwards only the kinds above; another kind here is a routing fault, never a cancel to answer.
+        return Ok(Err(unhandled()));
+    }
+    let requester = Requester {
+        kind: &row.kind,
+        target_type: &row.target_type,
+        target_id: row.target_id,
+        triggered_by: row.triggered_by.as_deref(),
+        input: &row.input,
+        state: row.state.as_deref(),
+    };
+    if let Some(denied) = owning_access(caller, row.node_id, &requester, true).await? {
+        return Ok(Err(denied));
+    }
+    Ok(Ok(row))
 }
 
 async fn admit(
@@ -222,36 +285,10 @@ async fn admit(
 
     let mut tx = gateway_db()?.begin().await?;
     crate::engine::claim(&mut tx, id).await?;
-    let Some(row) = load_operation(&mut tx, id).await? else {
-        return Ok(super::missing());
+    let row = match guard(&mut tx, &caller, id, subject).await? {
+        Ok(row) => row,
+        Err(answer) => return Ok(answer),
     };
-    if row.kind == "instance.create"
-        && tx
-            .query("select 1 from instances where id = ? and task_workspace_owner_id is not null")
-            .bind(row.target_id)
-            .scalar::<i64>()
-            .await?
-            .is_some()
-    {
-        return Ok(super::missing());
-    }
-    *subject = Some((id, row.node_id));
-    if !OWNED_KINDS.contains(&row.kind.as_str()) {
-        // PHP forwards only the kinds above; another kind here is a routing fault, never a cancel to answer.
-        return Ok(unhandled());
-    }
-    // RequireNodeAccess with ServingNode::OperationOwning, then the form request: the access answer comes first.
-    let requester = Requester {
-        kind: &row.kind,
-        target_type: &row.target_type,
-        target_id: row.target_id,
-        triggered_by: row.triggered_by.as_deref(),
-        input: &row.input,
-        state: row.state.as_deref(),
-    };
-    if let Some(denied) = owning_access(&caller, row.node_id, &requester, true).await? {
-        return Ok(denied);
-    }
     if !valid_body(content) {
         return Ok(error(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -518,6 +555,92 @@ mod tests {
                 .await
                 .assert_ok()
                 .assert_json_path("data.status", "cancelled");
+            Ok(())
+        }).await
+    }
+
+    #[tokio::test]
+    async fn access_denials_come_before_body_errors() -> laravel::Result<()> {
+        use laravel::testing::MakesHttpRequests;
+
+        let file = tempfile::NamedTempFile::new()?;
+        let app = application(&file);
+        app.scope(async || {
+            let db = gateway_db()?;
+            for statement in [
+                "create table nodes (id integer primary key, name text, wireguard_ip text, status text)",
+                "insert into nodes values (1,'caller','127.0.0.1','inactive'), (2,'gateway','10.6.0.1','active')",
+                "create table node_roles (node_id integer, role text, status text)",
+                "insert into node_roles values (2,'gateway','active')",
+                "create table node_access (consumer_node_id integer, serving_node_id integer)",
+                "create table settings (scope_type text, scope_id integer, key text, value text, is_secret integer)",
+                "create table activity_log (id integer primary key, log_name text, description text, event text,
+                    properties text, request_id text, command text, caller_node_id integer, caller_ip text, status text,
+                    created_at text, updated_at text, duration_ms integer, error_code text, subject_type text,
+                    subject_id integer, target_node_id integer)",
+                "create table instances (id integer primary key, task_workspace_owner_id integer)",
+                "insert into instances values (10,null)",
+                "create table operations (id integer primary key, kind text, target_type text, target_id integer,
+                    node_id integer, operation_version integer, parent_operation_id integer, triggered_by text,
+                    input text, state text, status text, sequence integer, attempts integer, started_at text,
+                    cancel_requested_at text, error_code text, executor_result text, result text, finished_at text,
+                    current_step text, failed_step text, lock_key text, created_at text, updated_at text)",
+                "insert into operations (id,kind,target_type,target_id,node_id,operation_version,input,status,sequence,attempts)
+                    values (8,'instance.create','instance',10,2,1,'{}','queued',1,0)",
+                "create table route_publication_holds (operation_id integer)",
+                "create table route_withdrawal_holds (operation_id integer)",
+                "create table rust_firewall_starts (operation_id integer)",
+            ] {
+                db.query(statement).statement().await?;
+            }
+            let malformed = async || {
+                app.post("/api/v1/operations/8/cancel")
+                    .header("content-type", "application/json")
+                    .body("{")
+                    .await
+            };
+            let multipart = async || {
+                app.post("/api/v1/operations/8/cancel")
+                    .header("content-type", "multipart/form-data; boundary=x")
+                    .body("--x--\r\n")
+                    .await
+            };
+
+            // An inactive peer gets its identity refusal, never the body error.
+            for response in [malformed().await, multipart().await] {
+                response
+                    .assert_status(403)
+                    .assert_json_path("error.code", "peer.identity_unknown");
+            }
+
+            // An active Node without access to the serving Node gets the access refusal.
+            db.query("update nodes set status = 'active' where id = 1").statement().await?;
+            for response in [malformed().await, multipart().await] {
+                response
+                    .assert_status(403)
+                    .assert_json_path("error.code", "node_access.required")
+                    .assert_json_path("error.details.serving_node.id", 2);
+            }
+
+            // With access, the body is read and refused.
+            db.query("insert into node_access values (1,2)").statement().await?;
+            malformed()
+                .await
+                .assert_status(422)
+                .assert_json_path("error.code", "validation.failed")
+                .assert_json_path("error.details.body.0", "The request body must be a valid JSON object.");
+            multipart()
+                .await
+                .assert_status(422)
+                .assert_json_path("error.details.body.0", "The request content type is unsupported.");
+            app.post("/api/v1/operations/8/cancel")
+                .json(json!({"reason": "x"}))
+                .await
+                .assert_status(422)
+                .assert_json_path("error.details.body.0", "The request body must be an empty JSON object.");
+            assert_eq!(db.query("select count(*) from operations where id = 8 and status = 'queued'
+                and sequence = 1 and cancel_requested_at is null").scalar::<i64>().await?, Some(1));
+            assert_eq!(db.query("select count(*) from activity_log where status = 'running'").scalar::<i64>().await?, Some(0));
             Ok(())
         }).await
     }

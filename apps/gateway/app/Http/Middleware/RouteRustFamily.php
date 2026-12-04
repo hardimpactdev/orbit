@@ -34,6 +34,7 @@ use Closure;
 use GuzzleHttp\Exception\ConnectTimeoutException;
 use GuzzleHttp\Handler\CurlHandler;
 use GuzzleHttp\TransferStats;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\RequestException;
 use Illuminate\Http\Request;
@@ -175,8 +176,37 @@ final readonly class RouteRustFamily
 
     public static function payloadTooLarge(Request $request): Response
     {
-        return app(RecordCommandActivity::class)->refuseBody($request, 'gateway.unhandled',
+        return self::cancelAccessDenial($request) ?? app(RecordCommandActivity::class)->refuseBody($request, 'gateway.unhandled',
             'The gateway could not complete the request.', [], 413);
+    }
+
+    /**
+     * A Rust-owned `operation:cancel` admits in Rust, but PHP refuses multipart and oversized bodies before forwarding. Run the
+     * route's own RequireActiveWireGuardPeer and RequireNodeAccess first, so an unknown peer or a Node without access gets its
+     * denial and never a body error. Null when the caller passes, or for any other route.
+     */
+    private static function cancelAccessDenial(Request $request): ?Response
+    {
+        $route = $request->route();
+        if (! $route instanceof Route || ! $route->named('operation:cancel')) {
+            return null;
+        }
+
+        $passed = new Response;
+        try {
+            $response = app(RequireActiveWireGuardPeer::class)->handle($request, static function (Request $request) use ($route, $passed): Response {
+                app('router')->substituteImplicitBindings($route);
+
+                return app(RequireNodeAccess::class)->handle($request, static fn (): Response => $passed);
+            });
+        } catch (ModelNotFoundException) {
+            return null;
+        }
+        if ($response === $passed) {
+            return null;
+        }
+
+        return app(RecordCommandActivity::class)->refuseAccess($request, $response);
     }
 
     public function passThrough(Request $request, string $family, string $socket): Response
@@ -194,7 +224,7 @@ final readonly class RouteRustFamily
                     }
                 }
 
-                return app(RecordCommandActivity::class)->refuseBody($request, 'validation.failed',
+                return self::cancelAccessDenial($request) ?? app(RecordCommandActivity::class)->refuseBody($request, 'validation.failed',
                     'The request data is invalid.', ['body' => ['The request content type is unsupported.']], 422);
             }
         }

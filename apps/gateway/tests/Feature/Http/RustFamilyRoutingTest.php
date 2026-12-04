@@ -661,6 +661,44 @@ it('answers the PHP 404 for a cancel of an Operation that does not exist', funct
     Http::assertNothingSent();
 });
 
+it('answers the access denial before refusing the body of a Rust-owned cancel', function (string $caller, ?string $code, array $server, string $body, int $status, string $bodyCode): void {
+    config(['orbit.rust_families' => 'conn', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake();
+    $serving = match ($caller) {
+        'no access' => Node::withoutEvents(fn (): Node => Node::query()->create([
+            'name' => 'serving', 'platform' => 'linux', 'status' => 'active', 'wireguard_ip' => '10.44.0.3', 'public_ssh_host' => '10.44.0.3', 'user' => 'orbit',
+        ])),
+        default => $this->target,
+    };
+    $operation = Operation::query()->forceCreate(['kind' => 'conn.pairing_create', 'target_type' => 'conn_pairing', 'target_id' => 7,
+        'node_id' => $serving->id, 'input' => [], 'state' => [], 'status' => 'running', 'sequence' => 1, 'attempts' => 1]);
+    if ($caller === 'inactive peer') {
+        $this->caller->forceFill(['status' => 'provisioning'])->saveQuietly();
+    }
+
+    $response = $this->call('POST', '/api/v1/operations/'.$operation->id.'/cancel', server: [...$server, 'HTTP_ACCEPT' => 'application/json'], content: $body);
+
+    if ($code === null) {
+        $response->assertStatus($status)->assertJsonPath('error.code', $bodyCode);
+    } else {
+        $response->assertForbidden()->assertJsonPath('error.code', $code);
+    }
+    Http::assertNothingSent();
+    $activity = Activity::query()->sole();
+    expect($activity->command)->toBe('operation:cancel')->and($activity->status)->toBe('failed')
+        ->and($activity->error_code)->toBe($code ?? $bodyCode)
+        ->and($operation->refresh()->cancel_requested_at)->toBeNull();
+})->with([
+    'inactive peer' => ['inactive peer', 'peer.identity_unknown'],
+    'Node without access' => ['no access', 'node_access.required'],
+    'authorized caller' => ['authorized', null],
+])->with(function (): Generator {
+    yield 'multipart' => [['CONTENT_TYPE' => 'multipart/form-data; boundary=example'], "--example\r\nmalformed", 422, 'validation.failed'];
+    yield 'declared oversized length' => [
+        ['CONTENT_TYPE' => 'application/json', 'CONTENT_LENGTH' => (string) (ini_parse_quantity((string) ini_get('post_max_size')) + 1)], '', 413, 'gateway.unhandled',
+    ];
+});
+
 it('refuses multipart at the relay even after PHP consumes the bytes', function (string $body): void {
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_socket' => '/test/backend.sock']);
     Http::fake();
