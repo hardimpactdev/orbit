@@ -609,6 +609,8 @@ The boot installs the recorded server drop-in before the container starts. Orbit
 
 Proof batches reset a nested-fleet copy back to its clean `base` snapshot via `proof-fleet-restore`.
 
+The stop, the restore of `base`, the clear of the stale network pid files and the recovery after a failure are one shared callable, `swamp/ansible/instance_fleet_reset.py`. The Ansible reset (`instance-fleet-reset.yml`) calls it on the copy's Node through `incus exec` into the copy. The standalone proof job calls the whole reset inside the copy ([The proof job](/reference/verification-cases#the-proof-job)).
+
 ### Refresh after a release
 
 After a verified Gateway release settles `fleet: current`, `php artisan gateway:refresh-nested-fleets` refreshes nested-fleet defaults and retakes their seeds across three merged Ansible container steps (`Start the container` running `start` and `probe` in 180 s, `Prepare the container` running `php`, `fleet_start`, `seed`, and `fetch` in 920 s, and `Finish the container` in 4,500 s).
