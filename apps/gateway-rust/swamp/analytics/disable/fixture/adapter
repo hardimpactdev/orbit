@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+bundle=$(cd -- "$(dirname -- "$0")" && pwd -P)
+[[ $bundle =~ ^/home/orbit/analytics-disable-[A-Za-z0-9]{8}/bundle$ && "$(id -un)" == orbit ]]
+[[ $# == 3 && $2 =~ ^disable-[a-z0-9]{8}$ && ($3 == stock-php || $3 == rust) ]]
+fixture=$2 owner=$3 outer=${bundle%/bundle}
+[[ ${outer##*-} && ${fixture#disable-} == "$(tr '[:upper:]' '[:lower:]' <<<"${outer##*-}")" ]]
+base="$outer/legs/$owner"
+case "$1" in
+    prepare)
+        mkdir -p "$outer/legs"
+        mkdir "$base"
+        ln -s "$outer/$owner" "$base/source"
+        printf 'ready %s %s\n' "$fixture" "$owner"
+        ;;
+    observe)
+        if ! bash "$bundle/launch.sh" "$base" "$owner" "$bundle" >"$base/verdict.json" 2>"$base/observe.log" || [[ ! -s $base/verdict.json ]]; then
+            python3 - "$base" "$bundle/$owner-failure.json" <<'PYTHON'
+import json
+import re
+import sqlite3
+import sys
+from pathlib import Path
+
+base, output = map(Path, sys.argv[1:])
+diagnostics = {}
+app_logs = base / "source/apps/gateway/storage/logs"
+for path in sorted([*base.glob("*.log"), *app_logs.glob("laravel*.log")]):
+    try:
+        log = path.read_text(errors="replace")
+    except PermissionError:
+        continue
+    safe = re.findall(
+        r"analytics (?:fixture: [a-z0-9_.-]+|launch line [0-9]+|runtime line [0-9]+)|"
+        r"operation\.(?:native_failed|timed_out)|swamp\.(?:start_(?:unavailable|uncertain|job_failed|rejected)|vault_sync_unavailable)|"
+        r"Gateway Reverb subscriber failed \([A-Za-z\\]+, status [0-9]+, line [0-9]+\)|"
+        r'family-ingress \["DELETE","/api/v1/instances/[0-9]+/analytics","[0-9.]+",[0-9]{3}\]|'
+        r"PHP Fatal error: [^\n]{1,140}|PHP Parse error: [^\n]{1,140}|AssertionError[^\n]{0,140}|"
+        r"Permission denied|Connection refused|configuration failed|config is not valid JSON|"
+        r"SSL certificate problem|SSL_ERROR_SYSCALL|TLS connect error|tls: internal error|"
+        r"subject name does not match|could not resolve host|connection reset by peer|"
+        r"unable to get local issuer certificate|File not found|primary script unknown|"
+        r"Failed to connect|no matching worker|no ready worker|"
+        r"Host key verification failed|Connection closed|bad ownership or modes|a password is required|"
+        r"not found|exit code [0-9]+|timed out|mount point busy|address already in use|"
+        r'"stage":"(?:connect|submit|receive)"',
+        log,
+        flags=re.IGNORECASE,
+    )
+    if safe:
+        diagnostics[path.name] = sorted(set(safe))
+    if path.name in ("rust.log", "rust-listener.log"):
+        typed = []
+        for line in log.splitlines():
+            if not line.startswith("<3>{"):
+                continue
+            try:
+                entry = json.loads(line[3:])
+            except ValueError:
+                continue
+            if entry.get("route") != "instance:analytics:disable":
+                continue
+            typed.append({key: entry[key] for key in ("status", "code", "error_type", "origin", "error_chain")})
+        if typed:
+            diagnostics[path.name + "-typed"] = typed
+
+database = base / "gateway.sqlite"
+if database.is_file():
+    identifier = lambda value: value is None or re.fullmatch(r"[a-z0-9._-]{1,120}", value)
+    connection = sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)
+    operations = connection.execute(
+        "select id, status, error_code, failed_step from operations where kind = 'analytics.disable' order by id"
+    )
+    for operation_id, status, error, failed_step in operations:
+        if not identifier(status) or not identifier(error):
+            continue
+        diagnostics.setdefault("operations", []).append({
+            "id": operation_id, "status": status, "error": error,
+            "failed_step": failed_step if failed_step is None or re.fullmatch(r"[A-Za-z0-9 ,-]{1,120}", failed_step) else None,
+        })
+output.write_text(json.dumps(diagnostics))
+PYTHON
+            exit 1
+        fi
+        python3 - "$owner" "$base/verdict.json" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+
+result = json.loads(Path(sys.argv[2]).read_text())
+sys.exit(result["owner"] != sys.argv[1] or result["status"] != "succeeded")
+PYTHON
+        cp "$base/verdict.json" "$bundle/$owner.json"
+        cat "$bundle/$owner.json"
+        ;;
+    down)
+        parent=$(sed -n 's/^0:://p' /proc/self/cgroup)
+        group="/sys/fs/cgroup${parent%/}/${outer##*/}-$owner"
+        if [[ -d $group ]]; then
+            sudo -n sh -ec 'printf 1 >"$1/cgroup.kill"' _ "$group"
+            for attempt in {1..20}; do
+                sudo -n find "$group" -depth -type d -exec rmdir {} + 2>/dev/null || true
+                if [[ ! -d $group ]]; then break; fi
+                sleep .2
+            done
+            test ! -d "$group"
+        fi
+        if [[ -f $base/namespace ]]; then
+            namespace=$(<"$base/namespace")
+            [[ $namespace =~ ^pid:\[([0-9]+)\]$ ]]
+            number=${BASH_REMATCH[1]}
+            if sudo -n lsns -t pid -n -o NS | grep -Fxq "$number"; then exit 1; fi
+        fi
+        if [[ -f $base/data-mountpoint-created && -e /data ]]; then
+            sudo -n rmdir -- /data
+        fi
+        if [[ -d $base ]]; then sudo -n rm -rf -- "$base"; fi
+        test ! -e "$base"
+        printf 'down %s %s left=0\n' "$fixture" "$owner"
+        ;;
+    *) exit 2 ;;
+esac

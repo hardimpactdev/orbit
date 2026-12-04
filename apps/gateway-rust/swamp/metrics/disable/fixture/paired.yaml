@@ -1,0 +1,130 @@
+id: 9f41b2c7-3d8a-4e11-a6c5-2b8e0f7d4a31
+name: metrics-disable-gateway-paired
+description: Disable Metrics through both ordinary Gateway owners over HTTP and MCP and compare host state, Activity, and Reverb parity.
+version: 1
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^disable-[a-z0-9]{8}$'}
+    adapter: {type: string, pattern: '^/[^\s]+$'}
+    mode: {type: string, enum: [paired, stock, rust], default: paired}
+  required: [fixture, adapter]
+  additionalProperties: false
+jobs:
+- name: compare
+  steps:
+  - name: observe-disable
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "metrics-disable-gateway-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        timeout: 1450000
+        env: &env
+          ADAPTER: '${{ inputs.adapter }}'
+          FIXTURE: '${{ inputs.fixture }}'
+          MODE: '${{ inputs.mode }}'
+        run: |-
+          set -eu
+          umask 077
+          observations=$(mktemp -d)
+          trap 'rm -rf -- "$observations"' EXIT
+          owners=stock-php
+          case "$MODE" in
+              paired) owners="stock-php rust" ;;
+              rust) owners=rust ;;
+          esac
+          for owner in $owners; do
+            test "$(timeout 120 "$ADAPTER" prepare "$FIXTURE" "$owner")" = "ready $FIXTURE $owner"
+            timeout 680 "$ADAPTER" observe "$FIXTURE" "$owner" >"$observations/$owner.json"
+            test "$(timeout 30 "$ADAPTER" down "$FIXTURE" "$owner")" = "down $FIXTURE $owner left=0"
+          done
+          python3 - "$observations" $owners <<'PYTHON'
+          import json
+          import sys
+          from pathlib import Path
+          from re import fullmatch
+          from uuid import UUID
+
+          base = Path(sys.argv[1])
+          owners = sys.argv[2:]
+          comparable = []
+          for owner in owners:
+              leg = json.loads((base / f"{owner}.json").read_text())
+              assert leg["owner"] == owner
+              assert leg["http_status"] == 202 and leg["status"] == "succeeded"
+              assert leg["result"]["status"] == "removed"
+              assert leg["result"]["ready"] is True
+              for check in ("same_receipt", "fences_released", "public_outputs_redacted"):
+                  assert leg[check] is True
+              assert leg["terminal_ms"] > 0
+              if owner == "stock-php":
+                  UUID(leg["run_id"])
+                  assert leg["host_engine_steps"] == 0
+              else:
+                  assert leg["run_id"].startswith("engine-")
+                  assert leg["host_engine_steps"] > 0
+              assert leg["host"] == {
+                  "owned_containers": 0, "owned_volumes": 2, "retained_sentinels": 2,
+                  "protected_credential_retained": True, "configuration_absent": True,
+                  "metrics_certificate_absent": True, "site_withdrawn": True, "metrics_tls_withdrawn": True,
+                  "caddy_restored": True, "gateway_still_served": True, "unrelated_retained": True,
+                  "firewall_cleared": True, "exporter_removed": True, "exporter_directories_retained": True,
+              }
+              common = [
+                  "peer-10.44.0.3", "peer-10.44.0.5", "peer-10.44.0.6", "mcp-peer-access",
+                  "http-invalid-force", "http-purge-without-force", "http-invalid-body",
+                  "http-force-required", "http-start", "http-replay", "mcp-replay",
+                  "mcp-search-replay", "http-conflict",
+              ]
+              not_assigned = leg["reverb"]["activity"]["http-not-assigned"]
+              assert not_assigned[0] == ["activity.created", {"command": "metrics:disable", "status": "running", "caller_node_id": 1, "target_node_id": None, "error_code": None}]
+              assert not_assigned[1] == ["activity.updated", {"command": "metrics:disable", "status": "failed", "caller_node_id": 1, "target_node_id": None, "error_code": "node.role_conflict" if owner == "rust" else "validation.failed"}]
+              comparable.append((
+                  leg["result"],
+                  leg["host"],
+                  leg["reverb"]["operation"],
+                  [leg["reverb"]["activity"][label] for label in common],
+              ))
+          assert all(result == comparable[0] for result in comparable)
+          digests = [json.loads((base / f"{owner}.json").read_text())["extension_site_sha256"] for owner in owners]
+          assert all(fullmatch("[a-f0-9]{64}", digest) for digest in digests)
+          assert len(set(digests)) == 1, "PHP and Rust workers published different extension sites"
+          print("verified " + ("paired" if len(owners) == 2 else "stock" if owners == ["stock-php"] else "rust") + " Metrics disable")
+          PYTHON
+  - name: verify-comparison
+    dependsOn: [{step: observe-disable, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["observe-disable"].outputs.stdout.trim() == ("verified " + inputs.mode + " Metrics disable")'
+      message: Each owner must disable Metrics with matching host state, Activity, Reverb, and preserved extension sites.
+      severity: high
+- name: cleanup
+  dependsOn: [{job: compare, condition: {type: always}}]
+  steps:
+  - name: verify-empty
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "metrics-disable-gateway-cleanup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        timeout: 90000
+        env: *env
+        run: |-
+          set -eu
+          failed=0
+          for owner in rust stock-php; do
+            status=$(timeout 30 "$ADAPTER" down "$FIXTURE" "$owner") || failed=1
+            test "$status" = "down $FIXTURE $owner left=0" || failed=1
+          done
+          test "$failed" = 0
+          printf 'both fixtures left=0'
+  - name: zero-leftovers
+    dependsOn: [{step: verify-empty, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps["verify-empty"].outputs.stdout.trim() == "both fixtures left=0"'
+      message: Each owner must leave an empty, stopped fixture.
+      severity: high

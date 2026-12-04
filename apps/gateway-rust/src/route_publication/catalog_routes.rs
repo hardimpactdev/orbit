@@ -24,8 +24,15 @@ pub(crate) async fn capture(
     tx: &mut AnyTransaction<'_>,
     node_id: i64,
 ) -> laravel::Result<Vec<RouteSite>> {
+    capture_scope(tx, Some(node_id)).await
+}
+
+pub(super) async fn capture_scope(
+    tx: &mut AnyTransaction<'_>,
+    node_id: Option<i64>,
+) -> laravel::Result<Vec<RouteSite>> {
     let mut sites = Vec::new();
-    for route in discover_route_ids(tx, Some(node_id)).await? {
+    for route in discover_route_ids(tx, node_id).await? {
         let kind = tx
             .query("select kind from routes where id=?")
             .bind(route)
@@ -46,7 +53,7 @@ pub(crate) async fn capture(
         let standalone = tx
             .query(
                 "select id from routes where id=? and kind='app' and publication='private'
-                 and status='active' and sites_published=1 and node_id=?
+                 and status='active' and sites_published=1 and node_id=coalesce(?,node_id)
                  and cluster_id is null and transition_node_id is null
                  and transition_cluster_id is null and replaces_route_id is null
                  and replaced_by_route_id is null",

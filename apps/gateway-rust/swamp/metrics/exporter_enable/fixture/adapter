@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+bundle=$(cd -- "$(dirname -- "$0")" && pwd -P)
+[[ $bundle =~ ^/home/orbit/metrics-expen-[A-Za-z0-9]{8}/bundle$ && "$(id -un)" == orbit ]]
+[[ $# == 3 && $2 =~ ^exporter-enable-[a-z0-9]{8}$ && ($3 == stock-php || $3 == rust) ]]
+fixture=$2 owner=$3 outer=${bundle%/bundle}
+[[ ${outer##*-} && ${fixture#exporter-enable-} == "$(tr '[:upper:]' '[:lower:]' <<<"${outer##*-}")" ]]
+base="$outer/legs/$owner"
+case "$1" in
+    prepare)
+        mkdir -p "$outer/legs"
+        mkdir "$base"
+        ln -s "$outer/$owner" "$base/source"
+        printf 'ready %s %s\n' "$fixture" "$owner"
+        ;;
+    observe)
+        if ! bash "$bundle/launch.sh" "$base" "$owner" "$bundle" >"$base/verdict.json" 2>"$base/observe.log" || [[ ! -s $base/verdict.json ]]; then
+            python3 - "$base" "$bundle/$owner-failure.json" <<'PYTHON'
+import json
+import re
+import sys
+from pathlib import Path
+
+base, output = map(Path, sys.argv[1:])
+diagnostics = {}
+app_logs = base / "source/apps/gateway/storage/logs"
+for path in sorted([*base.glob("*.log"), *app_logs.glob("laravel*.log")]):
+    try:
+        log = path.read_text(errors="replace")
+    except PermissionError:
+        continue
+    safe = re.findall(
+        r"metrics (?:fixture: [a-z0-9_.:-]+|launch line [0-9]+|runtime line [0-9]+)|"
+        r"Gateway Reverb subscriber failed \([^)]+\)|"
+        r"operation\.(?:native_failed|timed_out)|swamp\.(?:start_(?:unavailable|uncertain|job_failed|rejected)|vault_sync_unavailable)|"
+        r"Permission denied|Connection refused|configuration failed|SSL certificate problem|Failed to connect|"
+        r"private Gateway listener|unable to open database file|no such table|not found|exit code [0-9]+|timed out",
+        log,
+        flags=re.IGNORECASE,
+    )
+    if safe:
+        diagnostics[path.name] = sorted(set(safe))
+output.write_text(json.dumps(diagnostics))
+PYTHON
+            exit 1
+        fi
+        python3 - "$base/verdict.json" "$owner" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+
+result = json.loads(Path(sys.argv[1]).read_text())
+assert result["owner"] == sys.argv[2]
+assert result["status"] == "succeeded"
+PYTHON
+        cp "$base/verdict.json" "$bundle/$owner.json"
+        cat "$bundle/$owner.json"
+        ;;
+    down)
+        parent=$(sed -n 's/^0:://p' /proc/self/cgroup)
+        group="/sys/fs/cgroup${parent%/}/${outer##*/}-$owner"
+        if [[ -d $group ]]; then
+            sudo -n sh -ec 'printf 1 >"$1/cgroup.kill"' _ "$group"
+            for attempt in {1..20}; do
+                sudo -n find "$group" -depth -type d -exec rmdir {} + 2>/dev/null || true
+                if [[ ! -d $group ]]; then break; fi
+                sleep .2
+            done
+            test ! -d "$group"
+        fi
+        if [[ -f $base/namespace ]]; then
+            namespace=$(<"$base/namespace")
+            [[ $namespace =~ ^pid:\[([0-9]+)\]$ ]]
+            number=${BASH_REMATCH[1]}
+            if sudo -n lsns -t pid -n -o NS | grep -Fxq "$number"; then exit 1; fi
+        fi
+        if [[ -d $base ]]; then sudo -n rm -rf -- "$base"; fi
+        test ! -e "$base"
+        printf 'down %s %s left=0\n' "$fixture" "$owner"
+        ;;
+    *) exit 2 ;;
+esac

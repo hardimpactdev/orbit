@@ -309,6 +309,7 @@ try {
         $environment['ORBIT_RUST_BROADCAST_PHP'] = PHP_BINARY;
     }
     $layout = $app->make(GatewayReleaseLayout::class);
+    $environment['ORBIT_HOME'] = config()->string('orbit.home');
     $environment['SPIKE_ANALYTICS_DISABLE_GATEWAY'] = $app->basePath();
     $environment['ORBIT_RUST_CADDY_PROVIDER'] = __FILE__;
     $environment['ORBIT_RUST_CADDY_PHP'] = PHP_BINARY;
@@ -319,6 +320,8 @@ try {
     $environment['ORBIT_SWAMP_CA_PATH'] = config()->string('swamp.ca_path');
     $environment['ORBIT_ANALYTICS_PLAUSIBLE_VERSION'] = config()->string('orbit.analytics.plausible_version');
     $environment['ORBIT_RUST_RECEIPT_PLANS'] = implode(',', config()->array('orbit.rust_receipt_plans'));
+    $environment['ORBIT_RUST_METRICS_EXPORTER_PREFERENCE'] = config()->boolean('orbit.rust_metrics_exporter_preference') ? 'true' : 'false';
+    $environment['ORBIT_DATABASE_RECIPIENTS'] = json_encode(config('metrics.executor_recipients') ?: new stdClass, JSON_THROW_ON_ERROR);
     $environment['ORBIT_AGENT_DELIVERY'] = config()->string('orbit.agent.delivery');
     $environment['ORBIT_GATEWAY_CHECKOUT'] = config()->string('orbit.gateway_checkout');
     $environment['ORBIT_GATEWAY_WEB'] = config()->string('orbit.gateway_web');

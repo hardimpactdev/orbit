@@ -1,8 +1,9 @@
+use super::publication_http::{Action, Admission};
 use std::net::SocketAddr;
 
 use laravel::axum::{
     body::Bytes,
-    extract::ConnectInfo,
+    extract::{ConnectInfo, Path, Request as HttpRequest},
     http::{HeaderMap, StatusCode, Uri},
     response::Response,
 };
@@ -158,4 +159,219 @@ async fn prepare(
             json!({}),
         )
     }))
+}
+
+pub(super) async fn enable(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(instance): Path<String>,
+    request: HttpRequest,
+) -> Response {
+    Action::AnalyticsEnable(instance).serve(peer, request).await
+}
+
+#[derive(laravel::db::FromRow)]
+struct AnalyticsInstance {
+    id: i64,
+    node_id: i64,
+    source_layout: String,
+    branch_override: Option<String>,
+}
+
+async fn resolve_instance_caller(
+    peer: SocketAddr,
+    selector: &str,
+    audit: &mut CommandAudit,
+) -> laravel::Result<Result<(activity_http::NodeRow, AnalyticsInstance), Answer>> {
+    let caller = match activity_http::active_peer(peer).await? {
+        Ok(caller) => caller,
+        Err(answer) => return Ok(Err(answer)),
+    };
+    let missing = || {
+        error(
+            StatusCode::NOT_FOUND,
+            "http.404",
+            "Resource not found.",
+            json!({}),
+        )
+    };
+    if selector.is_empty() || !selector.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Ok(Err(missing()));
+    }
+    let Ok(instance) = selector.parse::<i64>() else {
+        return Ok(Err(missing()));
+    };
+    let db = gateway_db()?;
+    let Some(target) = db
+        .query("select id,node_id,source_layout,branch_override from instances where id=?")
+        .bind(instance)
+        .select_one_as::<AnalyticsInstance>()
+        .await?
+    else {
+        return Ok(Err(missing()));
+    };
+    audit.record_instance(
+        target.id,
+        target.node_id,
+        &target.source_layout,
+        target.branch_override.as_deref(),
+    );
+    let Some(serving) = db
+        .query("select id,name from nodes where id=?")
+        .bind(target.node_id)
+        .select_one_as::<activity_http::NodeRow>()
+        .await?
+    else {
+        return Ok(Err(missing()));
+    };
+    if !activity_http::allows_serving(caller.id, serving.id).await? {
+        return Ok(Err(error(
+            StatusCode::FORBIDDEN,
+            "node_access.required",
+            "Node access is required.",
+            json!({"consumer_node":{"id":caller.id,"name":caller.name},
+                   "serving_node":{"id":serving.id,"name":serving.name}}),
+        )));
+    }
+    Ok(Ok((caller, target)))
+}
+
+pub(super) async fn prepare_enable(
+    admission: Admission<'_>,
+    selector: &str,
+    audit: &mut CommandAudit,
+) -> laravel::Result<Answer> {
+    let (peer, request_id, deadline) = (admission.peer, admission.id, admission.deadline);
+    let (caller, target) = match resolve_instance_caller(peer, selector, audit).await? {
+        Ok(pair) => pair,
+        Err(answer) => return Ok(answer),
+    };
+    let instance = target.id;
+    let (input, replay) = match admission
+        .input("analytics.enable", &json!({"instance":instance}))
+        .await?
+    {
+        Ok(input) => input,
+        Err(answer) => return Ok(answer),
+    };
+    let input =
+        match super::analytics_admission::input::enable(&input.bytes, Some(&input.fields["goals"]))
+        {
+            Ok(input) => input,
+            Err(answer) => return Ok(answer),
+        };
+    let unavailable = || {
+        error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "analytics.gateway_unavailable",
+            "The Gateway could not reach the handler for this family.",
+            json!({}),
+        )
+    };
+    let (nodes, needs_dns) =
+        super::analytics_admission::admit_enable::requirements(instance).await?;
+    let Ok(caddy) = super::analytics_admission::publication::contributions_from_worker(
+        request_id, caller.id, nodes,
+    )
+    .await
+    else {
+        return Ok(unavailable());
+    };
+    let dns = if needs_dns {
+        let Ok(hostnames) = credential_admission::dns_contributions(request_id, caller.id).await
+        else {
+            return Ok(unavailable());
+        };
+        Some(hostnames)
+    } else {
+        None
+    };
+    Ok(credential_admission::send(&Request {
+        request_id: request_id.to_owned(),
+        caller: caller.id,
+        replay,
+        operation: Operation::AnalyticsEnable {
+            payload: super::analytics_admission::admit_enable::Request {
+                deadline,
+                instance,
+                instance_node: target.node_id,
+                input,
+                caddy: caddy.into_iter().collect(),
+                dns,
+            },
+        },
+    })
+    .await
+    .unwrap_or_else(unavailable))
+}
+
+pub(super) async fn disable(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(instance): Path<String>,
+    request: HttpRequest,
+) -> Response {
+    Action::AnalyticsDisable(instance)
+        .serve(peer, request)
+        .await
+}
+
+pub(super) async fn prepare_disable(
+    admission: Admission<'_>,
+    selector: &str,
+    audit: &mut CommandAudit,
+) -> laravel::Result<Answer> {
+    let (peer, request_id, deadline) = (admission.peer, admission.id, admission.deadline);
+    let (caller, target) = match resolve_instance_caller(peer, selector, audit).await? {
+        Ok(pair) => pair,
+        Err(answer) => return Ok(answer),
+    };
+    let instance = target.id;
+    let (_, replay) = match admission
+        .input("analytics.disable", &json!({"instance":instance}))
+        .await?
+    {
+        Ok(input) => input,
+        Err(answer) => return Ok(answer),
+    };
+    let unavailable = || {
+        error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "analytics.gateway_unavailable",
+            "The Gateway could not reach the handler for this family.",
+            json!({}),
+        )
+    };
+    let (nodes, needs_dns) =
+        super::analytics_admission::admit_disable::requirements(instance).await?;
+    let Ok(caddy) = super::analytics_admission::publication::contributions_from_worker(
+        request_id, caller.id, nodes,
+    )
+    .await
+    else {
+        return Ok(unavailable());
+    };
+    let dns = if needs_dns {
+        let Ok(hostnames) = credential_admission::dns_contributions(request_id, caller.id).await
+        else {
+            return Ok(unavailable());
+        };
+        Some(hostnames)
+    } else {
+        None
+    };
+    Ok(credential_admission::send(&Request {
+        request_id: request_id.to_owned(),
+        caller: caller.id,
+        replay,
+        operation: Operation::AnalyticsDisable {
+            payload: super::analytics_admission::admit_disable::Request {
+                deadline,
+                instance,
+                instance_node: target.node_id,
+                caddy: caddy.into_iter().collect(),
+                dns,
+            },
+        },
+    })
+    .await
+    .unwrap_or_else(unavailable))
 }

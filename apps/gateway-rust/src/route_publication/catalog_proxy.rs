@@ -19,7 +19,7 @@ struct StoredProxy {
 pub(super) async fn capture(
     tx: &mut AnyTransaction<'_>,
     route: i64,
-    node: i64,
+    node: Option<i64>,
 ) -> laravel::Result<Option<RouteSite>> {
     let stored = tx.query(
         "select r.domain,r.publication,r.node_id,n.wireguard_ip,p.upstream,
@@ -34,12 +34,17 @@ pub(super) async fn capture(
     if stored.publication == "public" {
         return public_site(tx, route, node, stored.domain).await;
     }
+    let Some(host) = stored
+        .node_id
+        .filter(|id| node.is_none_or(|node| node == *id))
+    else {
+        return Ok(None);
+    };
     let Some(value) = stored.upstream.filter(|_| {
-        stored.node_id == Some(node)
-            && stored
-                .wireguard_ip
-                .as_deref()
-                .is_some_and(|wireguard| !wireguard.is_empty())
+        stored
+            .wireguard_ip
+            .as_deref()
+            .is_some_and(|wireguard| !wireguard.is_empty())
     }) else {
         return Ok(None);
     };
@@ -47,7 +52,7 @@ pub(super) async fn capture(
     let (local_http_upstream, managed_tls_upstream) =
         proxy_upstreams(&value, stored.trusted_peer.as_deref())?;
     Ok(Some(RouteSite {
-        node_id: node,
+        node_id: host,
         domain: stored.domain,
         certificate_scope: Some(scope.clone()),
         scope,
@@ -59,6 +64,7 @@ pub(super) async fn capture(
 
 #[derive(laravel::db::FromRow)]
 struct PublishedProcess {
+    ingress_id: i64,
     ingress_lan: Option<String>,
     service_wireguard: Option<String>,
     service_lan: Option<String>,
@@ -70,11 +76,11 @@ struct PublishedProcess {
 async fn public_site(
     tx: &mut AnyTransaction<'_>,
     route: i64,
-    node: i64,
+    node: Option<i64>,
     domain: String,
 ) -> laravel::Result<Option<RouteSite>> {
     let source = tx.query(
-        r"select ingress.lan_ip as ingress_lan, service.wireguard_ip as service_wireguard,
+        r"select ingress.id as ingress_id,ingress.lan_ip as ingress_lan, service.wireguard_ip as service_wireguard,
             service.lan_ip as service_lan,service.platform,process.runtime, process.runtime_config
          from routes r join route_custom_proxies proxy on proxy.route_id=r.id
          join processes process on process.id=proxy.process_id and process.owner_type='App\Models\Node'
@@ -82,7 +88,7 @@ async fn public_site(
          join nodes ingress on ingress.id=(select role.node_id from node_roles role where role.cluster_id=r.cluster_id
             and role.role='ingress' and (role.status in ('active','provisioning')
                 or (role.status='failed' and role.failed_step like 'converge:%')) order by role.id limit 1)
-         where r.id=? and r.node_id is null and r.status in ('active','activating') and ingress.id=?
+         where r.id=? and r.node_id is null and r.status in ('active','activating') and ingress.id=coalesce(?,ingress.id)
             and ingress.status='active' and r.replacement_step in ('public-activated','ingress-firewall','cleanup')",
     ).bind(route).bind(node).select_one_as::<PublishedProcess>().await?;
     source
@@ -91,7 +97,7 @@ async fn public_site(
                 .map_err(|_| invalid("route.upstream_unresolved"))?;
             let upstream = published_listener(&source, &config)?;
             Ok(RouteSite {
-                node_id: node,
+                node_id: source.ingress_id,
                 domain,
                 scope: format!("route-{route}-ingress"),
                 public_listener: true,
@@ -182,6 +188,7 @@ mod tests {
     #[test]
     fn public_proxy_uses_the_single_tcp_listener_on_the_selected_network() -> laravel::Result<()> {
         let mut process = PublishedProcess {
+            ingress_id: 1,
             ingress_lan: Some("192.0.2.10".to_owned()),
             service_wireguard: Some("10.44.0.5".to_owned()),
             service_lan: Some("192.0.2.5".to_owned()),

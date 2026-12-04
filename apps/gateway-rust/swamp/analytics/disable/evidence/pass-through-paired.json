@@ -1,0 +1,144 @@
+{
+  "run_id": "7b74bab9-3d99-4c87-ae0a-176e6683cdf1",
+  "status": "succeeded",
+  "workflow": "analytics-disable-gateway-paired",
+  "stock_commit": "612c134218",
+  "candidate_snapshot": "674c594904e42b97bb16a91c547c9a9b0651a6b4",
+  "stock_php": {
+    "operation_run_id": "d7146b6e-9c82-4ee2-95a2-0015232d28f4",
+    "terminal_ms": 12535,
+    "engine_steps": 0
+  },
+  "rust": {
+    "operation_run_id": "fdb1b34f-82bb-4ef2-8298-c17d6ef5cd0a",
+    "terminal_ms": 15220,
+    "engine_steps": 0,
+    "listener_outage": {
+      "HTTP": 503,
+      "MCP": "analytics.gateway_unavailable"
+    },
+    "switchback": "same Operation after PHP-FPM reload"
+  },
+  "result": {
+    "ready": true,
+    "enabled": false,
+    "detached": true,
+    "domain": "shop.fixture.test",
+    "timezone": "Europe/Amsterdam"
+  },
+  "record_only_result": {
+    "ready": true,
+    "enabled": false,
+    "detached": true,
+    "domain": "detached.fixture.test",
+    "timezone": "Europe/Amsterdam"
+  },
+  "reverb": {
+    "operation_lifecycle": [
+      "queued",
+      "running",
+      "succeeded"
+    ],
+    "record_only_lifecycle": [
+      "queued",
+      "succeeded"
+    ],
+    "common_activity_cases": 12,
+    "rust_activity_cases": 15,
+    "one_activity_per_dispatched_api_request": true,
+    "private_operation_terminal": true
+  },
+  "private_dns": {
+    "before": {
+      "records_sha256": "7882dc6ee75029983090c0697b55b5e84015abcde1c4fde712e87739ba06322d",
+      "catalog_sha256": "e1e2de7ef21647b78a3fad1da525458ef08738b6f9b9d1607edb046826f09722"
+    },
+    "after": {
+      "records_sha256": "02024407aeaeb71820602d61c5cd4d9931ebe80bd9d7616f79abf4699ab202a6",
+      "catalog_sha256": "113e71ba3c85f52757bdc593c5b8ad394dfe7cd1a2a14be9d4c15d008f2b5eac"
+    }
+  },
+  "extension_site_sha256": "8cac895054dd0314c3b0886a48b82a1ed6367670b18384a0426ab2aa1ba0d131",
+  "credential_redaction": true,
+  "fixtures_left": 0,
+  "review_fixes": {
+    "run_id": "8eb5d97a-54ec-4b51-912b-85ed5318ba2f",
+    "status": "succeeded",
+    "stock-php": {
+      "run_id": "21102689-e3b6-4055-980c-6ebb0d1c2eab",
+      "terminal_ms": 86107,
+      "engine_steps": 0,
+      "reverb_operation": [
+        "queued",
+        "running",
+        "succeeded"
+      ]
+    },
+    "rust": {
+      "run_id": "9d0ee74c-e188-4aa1-9071-b540aede0049",
+      "terminal_ms": 40382,
+      "engine_steps": 0,
+      "reverb_operation": [
+        "queued",
+        "running",
+        "succeeded"
+      ]
+    },
+    "result": {
+      "ready": true,
+      "enabled": false,
+      "detached": true,
+      "domain": "shop.fixture.test",
+      "timezone": "Europe/Amsterdam"
+    },
+    "dns_record_and_catalog_sha256_before_after": [
+      [
+        "7882dc6ee75029983090c0697b55b5e84015abcde1c4fde712e87739ba06322d",
+        "e1e2de7ef21647b78a3fad1da525458ef08738b6f9b9d1607edb046826f09722"
+      ],
+      [
+        "02024407aeaeb71820602d61c5cd4d9931ebe80bd9d7616f79abf4699ab202a6",
+        "113e71ba3c85f52757bdc593c5b8ad394dfe7cd1a2a14be9d4c15d008f2b5eac"
+      ]
+    ],
+    "leftovers": 0,
+    "stock_commit": "6a8b9ef96aab3be401497b5e47b2b84b687d4b7a",
+    "candidate_commit": "6bf91d3dbe5bd6300763276394188a56cd5c3a72",
+    "rust_binary_sha256": "2e3fd33547c6bd34146d69fee7d43f8f4b4714729de3def4be3a4be2f3bc990d"
+  },
+  "final_review": {
+    "stock_commit": "5b831221aaa06199f30e987db601970675cd6e03",
+    "candidate_commit": "544d5c6fb9f9b387b42281fe130af5ddd35a003c",
+    "rust_binary_sha256": "b4e07c814cf69ac1743b388437ba2c5eb701f50be84b4d6153cd649e1e78bd02",
+    "run_id": "2104bcca-4f5f-4422-bae2-91afc97a71e1",
+    "status": "succeeded",
+    "result": {
+      "ready": true,
+      "enabled": false,
+      "detached": true,
+      "domain": "shop.fixture.test",
+      "timezone": "Europe/Amsterdam"
+    },
+    "stock-php": {
+      "run_id": "bcc9c8ab-7d36-4486-894f-6bcecbac8829",
+      "terminal_ms": 12243,
+      "engine_steps": 0,
+      "reverb_operation": [
+        "queued",
+        "running",
+        "succeeded"
+      ]
+    },
+    "rust": {
+      "run_id": "1bebff87-a33f-4819-bb83-e05d0a73159a",
+      "terminal_ms": 16376,
+      "engine_steps": 0,
+      "reverb_operation": [
+        "queued",
+        "running",
+        "succeeded"
+      ]
+    },
+    "leftovers": 0
+  }
+}

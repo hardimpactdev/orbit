@@ -345,6 +345,8 @@ Converge the swamp role on the Swamp Node before the first Gateway release that 
 
 `orbit-node-*` worker tokens and `orbit-worker-issuer` are out of scope: no placement targets a per-Node worker, and nothing uses the issuer. The Gateway's own tokens renew from the Gateway ([Renew the Swamp read and run tokens](/reference/gateway-environment#renew-the-swamp-read-and-run-tokens)); it starts this service through `/usr/local/lib/orbit-swamp/gateway-token renew-node` over its managed SSH.
 
+The Gateway Rust worker uses the released Gateway checkout, web root, and agent delivery manifest when it prepares Analytics publication. It reads extension private hostnames through the Gateway registry. [Gateway engine](/reference/gateway-engine#rust-development-worker)
+
 For Rust-native execution copies, the private Gateway worker reads the current Swamp run token from the Gateway environment file. A renewed token takes effect on the next copy without restarting the worker. [Gateway engine](/reference/gateway-engine#sql-query-and-database-import)
 
 ### Caddy reloads

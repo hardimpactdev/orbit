@@ -7,7 +7,7 @@ inputs:
   properties:
     fixture: {type: string, pattern: '^enable-[a-z0-9]{8}$'}
     adapter: {type: string, pattern: '^/[^\s]+$'}
-    mode: {type: string, enum: [paired, stock], default: paired}
+    mode: {type: string, enum: [paired, stock, rust], default: paired}
   required: [fixture, adapter]
   additionalProperties: false
 jobs:
@@ -31,7 +31,10 @@ jobs:
           observations=$(mktemp -d)
           trap 'rm -rf -- "$observations"' EXIT
           owners=stock-php
-          if [ "$MODE" = paired ]; then owners="stock-php rust"; fi
+          case "$MODE" in
+              paired) owners="stock-php rust" ;;
+              rust) owners=rust ;;
+          esac
           for owner in $owners; do
             test "$(timeout 120 "$ADAPTER" prepare "$FIXTURE" "$owner")" = "ready $FIXTURE $owner"
             timeout 580 "$ADAPTER" observe "$FIXTURE" "$owner" >"$observations/$owner.json"
@@ -56,19 +59,18 @@ jobs:
                             "original_route_unchanged", "public_outputs_redacted"):
                   assert leg[check] is True
               assert leg["terminal_ms"] > 0
-              if owner == "stock-php":
-                  UUID(leg["run_id"])
-                  assert leg["engine_steps"] == 0
-              else:
-                  assert leg["run_id"].startswith("engine-")
-                  assert leg["engine_steps"] > 0
-              comparable.append((leg["result"], leg["tracking_script_sha256"]))
+              UUID(leg["run_id"])
+              assert leg["engine_steps"] == 0
+              common = ["peer-10.44.0.3", "peer-10.44.0.5", "peer-10.44.0.6", "mcp-peer-access",
+                        "http-invalid", "http-invalid-secret", "mcp-invalid", "http-start", "http-replay", "mcp-replay", "mcp-search-replay", "empty-json-start"]
+              comparable.append((leg["result"], leg["tracking_script_sha256"], leg["dns"], leg["reverb"]["operation"],
+                                 [leg["reverb"]["activity"][label] for label in common]))
           assert all(result == comparable[0] for result in comparable)
           from re import fullmatch
           digests = [json.loads((base / f"{owner}.json").read_text())["extension_site_sha256"] for owner in owners]
           assert all(fullmatch("[a-f0-9]{64}", digest) for digest in digests)
           assert len(set(digests)) == 1, "PHP and Rust workers published different extension sites"
-          print("verified " + ("paired" if len(owners) == 2 else "stock") + " Analytics publication")
+          print("verified " + ("paired" if len(owners) == 2 else "stock" if owners == ["stock-php"] else "rust") + " Analytics publication")
           PYTHON
   - name: verify-comparison
     dependsOn: [{step: observe-publication, condition: {type: succeeded}}]

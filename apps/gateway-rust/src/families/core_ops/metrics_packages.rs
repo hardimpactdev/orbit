@@ -54,20 +54,25 @@ async fn coordinates(node: i64, versions: &BTreeMap<&str, String>) -> Option<()>
     a.and(b).and(c)
 }
 
-pub(crate) async fn qualify(
-    Json(request): Json<Request>,
-) -> Result<Json<BTreeMap<&'static str, String>>, StatusCode> {
+pub(crate) async fn versions(node: i64) -> Option<BTreeMap<&'static str, String>> {
     let versions = std::env::var("ORBIT_RUST_METRICS_PACKAGE_VERSIONS")
         .ok()
         .and_then(|raw| pins(&raw))
-        .filter(|_| request.node > 0)
-        .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
-    tokio::time::timeout(Duration::from_secs(4), coordinates(request.node, &versions))
+        .filter(|_| node > 0)?;
+    tokio::time::timeout(Duration::from_secs(4), coordinates(node, &versions))
         .await
         .ok()
-        .flatten()
-        .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
-    Ok(Json(versions))
+        .flatten()?;
+    Some(versions)
+}
+
+pub(crate) async fn qualify(
+    Json(request): Json<Request>,
+) -> Result<Json<BTreeMap<&'static str, String>>, StatusCode> {
+    versions(request.node)
+        .await
+        .map(Json)
+        .ok_or(StatusCode::UNPROCESSABLE_ENTITY)
 }
 
 #[cfg(test)]

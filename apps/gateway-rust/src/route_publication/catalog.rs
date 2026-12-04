@@ -397,7 +397,7 @@ mod tests {
             let mut tx = db.begin().await?;
             let catalog = StoredCatalog::from_sources(&mut tx, 10, config, contributions).await?;
             let before = catalog.render(&[], &catalog.certificates)?;
-            let tracking = super::super::catalog_tracking::capture(&mut tx, 22, 10).await?;
+            let tracking = super::super::catalog_tracking::capture(&mut tx, 22, Some(10)).await?;
             let after = catalog.render(&tracking, &catalog.certificates)?;
             let before = before["content"].as_str().unwrap();
             let after = after["content"].as_str().unwrap();

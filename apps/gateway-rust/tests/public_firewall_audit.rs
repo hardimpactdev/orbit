@@ -787,3 +787,222 @@ async fn conn_instance_aliases_and_renew_refuse_unreadable_bodies() {
         assert_refused_input("POST", path, "text/plain", b"x").await;
     }
 }
+
+#[tokio::test]
+async fn a_bodyless_delete_with_an_empty_fpm_media_type_reaches_peer_validation() {
+    let gateway = Gateway::start().await;
+    for content_type in ["", "Content-Type: \r\n"] {
+        let mut client = gateway.connect().await;
+        let request = format!(
+            "DELETE /api/v1/metrics/exporters/1 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Orbit-Ingress-Peer: 192.0.2.1\r\n{content_type}Content-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 403 ") && response.contains("peer.identity_unknown"),
+            "{response}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn empty_json_analytics_enable_reaches_instance_resolution() {
+    let mut gateway = Gateway::start().await;
+    sqlx::query("CREATE TABLE instances (id INTEGER, node_id INTEGER, source_layout TEXT, branch_override TEXT)")
+        .execute(&mut gateway.db).await.unwrap();
+    let mut client = gateway
+        .request("/api/v1/instances/99/analytics", "127.0.0.1", 0)
+        .await;
+    let mut response = String::new();
+    client.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 404 "), "{response}");
+}
+
+#[tokio::test]
+async fn publication_checks_retry_conflicts_before_json_shape() {
+    let mut gateway = Gateway::start().await;
+    sqlx::raw_sql("CREATE TABLE node_roles (node_id INTEGER, role TEXT, status TEXT);
+        INSERT INTO node_roles VALUES (1,'gateway','active');
+        ALTER TABLE operations ADD COLUMN idempotency_key TEXT;
+        ALTER TABLE operations ADD COLUMN idempotency_fingerprint TEXT;
+        CREATE TABLE operation_idempotency_aliases (operation_id INTEGER, kind TEXT, key TEXT, fingerprint TEXT);
+        INSERT INTO operations (kind,idempotency_key,idempotency_fingerprint) VALUES ('metrics.enable','prior','original');")
+        .execute(&mut gateway.db).await.unwrap();
+    for (key, status, code) in [
+        ("prior", 409, "operation.idempotency_conflict"),
+        ("fresh", 422, "validation.failed"),
+    ] {
+        let mut client = gateway.connect().await;
+        let request = format!(
+            "POST /api/v1/metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 3\r\nIdempotency-Key: {key}\r\nX-Orbit-Ingress-Peer: 127.0.0.1\r\nConnection: close\r\n\r\n[1]"
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")) && response.contains(code),
+            "{response}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn analytics_and_metrics_refuse_multipart_before_admission() {
+    let mut gateway = Gateway::start().await;
+    sqlx::raw_sql(
+        "CREATE TABLE node_roles (node_id INTEGER, role TEXT, status TEXT);
+         INSERT INTO node_roles VALUES (1,'gateway','active');
+         CREATE TABLE instances (id INTEGER, node_id INTEGER, source_layout TEXT, branch_override TEXT);
+         INSERT INTO instances VALUES (1,1,'checkout',NULL);
+         ALTER TABLE nodes ADD COLUMN architecture TEXT DEFAULT 'x86_64';
+         ALTER TABLE nodes ADD COLUMN user TEXT DEFAULT 'orbit';
+         ALTER TABLE nodes ADD COLUMN ssh_host_fingerprint TEXT;",
+    )
+    .execute(&mut gateway.db)
+    .await
+    .unwrap();
+
+    let mut requests = 0;
+    for (method, path) in [
+        ("POST", "/api/v1/instances/1/analytics"),
+        ("DELETE", "/api/v1/instances/1/analytics"),
+        ("POST", "/api/v1/metrics"),
+        ("DELETE", "/api/v1/metrics"),
+        ("PUT", "/api/v1/metrics/exporters/1"),
+        ("DELETE", "/api/v1/metrics/exporters/1"),
+    ] {
+        for (media, body, length, expected) in [
+            ("multipart/form-data; boundary=fixture", "", 0, 422),
+            (
+                "multipart/form-data; boundary=fixture",
+                "--fixture--",
+                11,
+                422,
+            ),
+            ("application/json", "{", 1, 422),
+            ("application/json", "", 3 * 1024 * 1024, 413),
+        ] {
+            let mut client = gateway.connect().await;
+            // The common front door checks declared lengths. Chunking exercises the
+            // handler's own body read and Activity completion on a streaming rejection.
+            let framing = if expected == 413 {
+                "X-Orbit-Ingress-Body-Limit: 2097152\r\nTransfer-Encoding: chunked".into()
+            } else {
+                format!("Content-Length: {length}")
+            };
+            let request = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Orbit-Ingress-Peer: 127.0.0.1\r\n\
+                 Content-Type: {media}\r\n{framing}\r\nConnection: close\r\n\r\n{body}"
+            );
+            client.write_all(request.as_bytes()).await.unwrap();
+            let (reader, mut writer) = client.into_split();
+            if expected == 413 {
+                tokio::spawn(async move {
+                    let chunk = [b' '; 65536];
+                    for _ in 0..length / chunk.len() {
+                        if writer.write_all(b"10000\r\n").await.is_err()
+                            || writer.write_all(&chunk).await.is_err()
+                            || writer.write_all(b"\r\n").await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                    let _ = writer.write_all(b"0\r\n\r\n").await;
+                });
+            }
+            let mut status_line = String::new();
+            let mut reader = tokio::io::BufReader::new(reader);
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut status_line),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(
+                status_line.starts_with(&format!("HTTP/1.1 {expected} ")),
+                "{method} {path} {media} {length}: {status_line}"
+            );
+            requests += 1;
+        }
+    }
+    // Also refuse a keyed non-empty multipart body (e.g. caller-submitted goals) before replay or admission.
+    let body = "--fixture\r\nContent-Disposition: form-data; name=\"goals[0][goal_type]\"\r\n\r\nGoal.Pageview\r\n--fixture--\r\n";
+    let mut client = gateway.connect().await;
+    let request = format!(
+        "POST /api/v1/instances/1/analytics HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Orbit-Ingress-Peer: 127.0.0.1\r\n\
+         Idempotency-Key: multipart-goals\r\nContent-Type: MULTIPART/FORM-DATA; boundary=fixture\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(3), client.read_to_string(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(response.starts_with("HTTP/1.1 422 "));
+    let (_, body) = response.split_once("\r\n\r\n").unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(body).unwrap(),
+        serde_json::json!({"error": {"code": "validation.failed", "message": "The request data is invalid.", "details": {"body": ["The request content type is unsupported."]}}})
+    );
+    requests += 1;
+    let counts: (i64,i64,i64) = sqlx::query_as("SELECT (SELECT count(*) FROM operations), count(*), count(CASE WHEN status='failed' THEN 1 END) FROM activity_log")
+        .fetch_one(&mut gateway.db).await.unwrap();
+    assert_eq!(counts, (0, requests, requests));
+}
+
+#[tokio::test]
+async fn analytics_audits_before_receiving_the_body() {
+    assert_activity_after_kill("/api/v1/instances/1/analytics", "instance:analytics:enable").await;
+}
+
+#[tokio::test]
+async fn metrics_fetches_two_nodes_concurrently_within_the_relay_deadline() {
+    let mut gateway = Gateway::start().await;
+    sqlx::raw_sql(
+        "CREATE TABLE node_roles (id INTEGER,node_id INTEGER,role TEXT,status TEXT,failed_step TEXT);
+         INSERT INTO node_roles VALUES (1,1,'gateway','active',NULL),(2,2,'app-dev','active',NULL);
+         ALTER TABLE nodes ADD COLUMN architecture TEXT DEFAULT 'x86_64';
+         ALTER TABLE nodes ADD COLUMN user TEXT DEFAULT 'orbit';
+         ALTER TABLE nodes ADD COLUMN ssh_host_fingerprint TEXT DEFAULT 'fixture';
+         INSERT INTO nodes (id,name,wireguard_ip,status,platform) VALUES (2,'app','10.44.0.2','active','linux');"
+    ).execute(&mut gateway.db).await.unwrap();
+    let worker = tokio::net::UnixListener::bind(gateway.dir.path().join("evidence.sock")).unwrap();
+    let mut client = gateway.connect().await;
+    let cutoff = (std::time::SystemTime::now() + Duration::from_secs(2))
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let body = r#"{"node_id":1}"#;
+    client.write_all(format!(
+        "POST /api/v1/metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Orbit-Ingress-Peer: 127.0.0.1\r\nX-Orbit-Admission-Deadline-Ms: {cutoff}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()
+    ).as_bytes()).await.unwrap();
+    let mut sockets = Vec::new();
+    for _ in 0..2 {
+        sockets.push(
+            tokio::time::timeout(Duration::from_secs(3), worker.accept())
+                .await
+                .expect("both requests must arrive before either provider replies")
+                .unwrap()
+                .0,
+        );
+    }
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(3), client.read_to_string(&mut response))
+        .await
+        .expect("refusal at the PHP cutoff")
+        .unwrap();
+    assert!(
+        response.starts_with("HTTP/1.1 503 ") && response.contains("metrics.gateway_unavailable")
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM operations")
+            .fetch_one(&mut gateway.db)
+            .await
+            .unwrap(),
+        0
+    );
+}

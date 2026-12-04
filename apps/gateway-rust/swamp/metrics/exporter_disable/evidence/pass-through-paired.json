@@ -1,0 +1,116 @@
+{
+  "workflow": "metrics-exporter-disable-gateway-paired",
+  "run_id": "4e629735-0754-4eaa-8a89-dc07f3e27c45",
+  "status": "succeeded",
+  "stock_commit": "612c134218",
+  "candidate_commit": "fa9c79c35b",
+  "stock_php": {
+    "owner": "stock-php",
+    "http_status": 202,
+    "status": "succeeded",
+    "result": {
+      "node_id": 2,
+      "status": "disabled",
+      "preference_only": true
+    },
+    "preference": "disabled",
+    "run_id": "0a81fd49-7b2a-403a-ac82-2f45724e7965",
+    "host_engine_steps": 0,
+    "same_receipt": true,
+    "public_outputs_redacted": true,
+    "reverb_operation": ["queued", "running", "succeeded"],
+    "reverb_activity_count": 15,
+    "terminal_ms": 1497
+  },
+  "rust": {
+    "owner": "rust",
+    "http_status": 202,
+    "status": "succeeded",
+    "result": {
+      "node_id": 2,
+      "status": "disabled",
+      "preference_only": true
+    },
+    "preference": "disabled",
+    "run_id": "engine-1",
+    "host_engine_steps": 0,
+    "same_receipt": true,
+    "public_outputs_redacted": true,
+    "reverb_operation": ["queued", "succeeded"],
+    "reverb_activity_count": 18,
+    "listener_outage": {
+      "http_status": 503,
+      "http_code": "metrics.gateway_unavailable",
+      "mcp_code": "metrics.gateway_unavailable",
+      "activities_per_request": 1
+    },
+    "php_switchback_replay": true,
+    "terminal_ms": 1608
+  },
+  "leftovers": 0,
+  "review_fixes": {
+    "run_id": "4d26d67b-76de-4d51-9694-693e20e20e0e",
+    "status": "succeeded",
+    "stock-php": {
+      "run_id": "a2f288f4-5e90-4d0a-81b2-4903a54e82ae",
+      "terminal_ms": 4427,
+      "host_engine_steps": 0,
+      "reverb_operation": [
+        "queued",
+        "running",
+        "succeeded"
+      ]
+    },
+    "rust": {
+      "run_id": "engine-1",
+      "terminal_ms": 2784,
+      "host_engine_steps": 0,
+      "reverb_operation": [
+        "queued",
+        "succeeded"
+      ]
+    },
+    "result": {
+      "node_id": 2,
+      "status": "disabled",
+      "preference_only": true
+    },
+    "leftovers": 0,
+    "stock_commit": "6a8b9ef96aab3be401497b5e47b2b84b687d4b7a",
+    "candidate_commit": "6bf91d3dbe5bd6300763276394188a56cd5c3a72",
+    "rust_binary_sha256": "2e3fd33547c6bd34146d69fee7d43f8f4b4714729de3def4be3a4be2f3bc990d"
+  },
+  "final_review": {
+    "stock_commit": "5b831221aaa06199f30e987db601970675cd6e03",
+    "candidate_commit": "544d5c6fb9f9b387b42281fe130af5ddd35a003c",
+    "rust_binary_sha256": "b4e07c814cf69ac1743b388437ba2c5eb701f50be84b4d6153cd649e1e78bd02",
+    "run_id": "7393d586-4a89-4645-9298-526f8cb723d6",
+    "status": "succeeded",
+    "result": {
+      "node_id": 2,
+      "status": "disabled",
+      "preference_only": true
+    },
+    "stock-php": {
+      "run_id": "8a3ea712-8478-4e80-b51b-655db3317c6e",
+      "terminal_ms": 1414,
+      "host_engine_steps": 0,
+      "reverb_operation": [
+        "queued",
+        "running",
+        "succeeded"
+      ]
+    },
+    "rust": {
+      "run_id": "engine-1",
+      "terminal_ms": 1673,
+      "host_engine_steps": 0,
+      "reverb_operation": [
+        "queued",
+        "running",
+        "succeeded"
+      ]
+    },
+    "leftovers": 0
+  }
+}

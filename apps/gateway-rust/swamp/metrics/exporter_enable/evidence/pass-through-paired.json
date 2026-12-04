@@ -1,0 +1,173 @@
+{
+  "workflow": "metrics-exporter-enable-gateway-paired",
+  "run_id": "561ca36c-1bfa-447d-a385-0b2cdba9b9e5",
+  "status": "succeeded",
+  "stock_commit": "612c134218",
+  "candidate_commit": "9821053c6c",
+  "stock_php": {
+    "owner": "stock-php",
+    "http_status": 202,
+    "status": "succeeded",
+    "result": {
+      "node_id": 2,
+      "status": "enabled",
+      "preference_only": true
+    },
+    "preference": "enabled",
+    "run_id": "c09fffb9-057b-4067-ba9c-c8b6de7edb29",
+    "host_engine_steps": 0,
+    "same_receipt": true,
+    "public_outputs_redacted": true,
+    "reverb_operation": ["queued", "running", "succeeded"],
+    "reverb_activity_count": 14,
+    "terminal_ms": 2722
+  },
+  "rust": {
+    "owner": "rust",
+    "http_status": 202,
+    "status": "succeeded",
+    "result": {
+      "node_id": 2,
+      "status": "enabled",
+      "preference_only": true
+    },
+    "preference": "enabled",
+    "run_id": "engine-1",
+    "host_engine_steps": 0,
+    "same_receipt": true,
+    "public_outputs_redacted": true,
+    "reverb_operation": ["queued", "succeeded"],
+    "reverb_activity_count": 17,
+    "listener_outage": {
+      "http_status": 503,
+      "http_code": "metrics.gateway_unavailable",
+      "mcp_code": "metrics.gateway_unavailable",
+      "activities_per_request": 1
+    },
+    "php_switchback_replay": true,
+    "terminal_ms": 1591
+  },
+  "leftovers": 0,
+  "review_fixes": {
+    "run_id": "da3fd3fe-7021-4e85-899e-09830bf8073f",
+    "status": "failed",
+    "following_retry": {
+      "run_id": null,
+      "status": "staging_failed",
+      "stage": "Incus lost its event connection while staging, before Swamp issued a run ID. Verified fixture cleanup afterward."
+    },
+    "stock_commit": "6a8b9ef96aab3be401497b5e47b2b84b687d4b7a",
+    "candidate_commit": "6bf91d3dbe5bd6300763276394188a56cd5c3a72",
+    "rust_binary_sha256": "2e3fd33547c6bd34146d69fee7d43f8f4b4714729de3def4be3a4be2f3bc990d",
+    "stage": "The stock fixture failed readiness. A subsequent retry lost its Incus connection during staging, before Swamp issued a run ID.",
+    "earlier_success_after_review": {
+      "run_id": "61dde1f8-4d31-4be9-9175-f4d8d6399ff3",
+      "status": "succeeded",
+      "stock-php": {
+        "run_id": "0d1f71b0-13f7-4e8b-93d4-644815897386",
+        "terminal_ms": 1270,
+        "host_engine_steps": 0,
+        "reverb_operation": [
+          "queued",
+          "running",
+          "succeeded"
+        ]
+      },
+      "rust": {
+        "run_id": "engine-1",
+        "terminal_ms": 1738,
+        "host_engine_steps": 0,
+        "reverb_operation": [
+          "queued",
+          "succeeded"
+        ]
+      },
+      "result": {
+        "node_id": 2,
+        "status": "enabled",
+        "preference_only": true
+      },
+      "leftovers": 0,
+      "candidate_commit": "935035e0ca26b2ebff05b1466de1717b3e5951b8"
+    }
+  },
+  "migration_base_retry": {
+    "stock_commit": "a7091e6ab556a7713e589434308111990e34fe98",
+    "candidate_commit": "c4ef964f0f849872447385497651b5055e4731ac",
+    "rust_binary_sha256": "7530b9fa3a8d02b1d9e4f9b5a9ec41852335578b470665bbc4d313f9410f1625",
+    "run_id": "e5897d48-d049-4590-a94d-d04cea19cbd9",
+    "status": "succeeded",
+    "result": {
+      "node_id": 2,
+      "status": "enabled",
+      "preference_only": true
+    },
+    "stock-php": {
+      "run_id": "45cae163-960c-4179-ad3a-59c5788d76ae",
+      "terminal_ms": 2172,
+      "host_engine_steps": 0
+    },
+    "rust": {
+      "run_id": "engine-1",
+      "terminal_ms": 2368,
+      "host_engine_steps": 0
+    },
+    "leftovers": 0
+  },
+  "shared_front_door_retry": {
+    "stock_commit": "6f75490c18944f8f81a71baa49409b85140e045c",
+    "candidate_commit": "903640a9cbe0c117c2a0b70a03155c3145a37c53",
+    "rust_binary_sha256": "bf0cac560685d38ab6c75baf80b48ff986a87ef69dd96d16d0cab24f694d6eda",
+    "run_id": "cecb0387-a2b1-4cba-982a-e75523c9c69b",
+    "status": "succeeded",
+    "result": {
+      "node_id": 2,
+      "status": "enabled",
+      "preference_only": true
+    },
+    "stock-php": {
+      "run_id": "bc4a164a-1bc4-48c5-a981-560abe37a485",
+      "terminal_ms": 1340,
+      "host_engine_steps": 0
+    },
+    "rust": {
+      "run_id": "engine-1",
+      "terminal_ms": 1660,
+      "host_engine_steps": 0
+    },
+    "leftovers": 0
+  },
+  "final_review": {
+    "stock_commit": "5b831221aaa06199f30e987db601970675cd6e03",
+    "candidate_commit": "544d5c6fb9f9b387b42281fe130af5ddd35a003c",
+    "rust_binary_sha256": "b4e07c814cf69ac1743b388437ba2c5eb701f50be84b4d6153cd649e1e78bd02",
+    "run_id": "77c14e36-123d-4297-a346-d40bb0ed2491",
+    "status": "succeeded",
+    "result": {
+      "node_id": 2,
+      "status": "enabled",
+      "preference_only": true
+    },
+    "stock-php": {
+      "run_id": "25e890c4-e770-4fda-9365-f656f9d4d0de",
+      "terminal_ms": 1350,
+      "host_engine_steps": 0,
+      "reverb_operation": [
+        "queued",
+        "running",
+        "succeeded"
+      ]
+    },
+    "rust": {
+      "run_id": "engine-1",
+      "terminal_ms": 1617,
+      "host_engine_steps": 0,
+      "reverb_operation": [
+        "queued",
+        "running",
+        "succeeded"
+      ]
+    },
+    "leftovers": 0
+  }
+}

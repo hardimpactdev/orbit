@@ -75,7 +75,11 @@ pub struct PublicInput {
 
 impl PublicInput {
     pub fn from_http(headers: &HeaderMap, uri: &Uri, bytes: Bytes) -> Result<Self, Answer> {
-        let mut fields = parse_body(headers, &bytes)?;
+        Self::from_media(&media_type(headers)?, uri, bytes)
+    }
+
+    pub(crate) fn from_media(media: &str, uri: &Uri, bytes: Bytes) -> Result<Self, Answer> {
+        let mut fields = parse_fields(media, &bytes)?;
         if let Value::Object(query) =
             crate::read_audit::query_values(uri.query()).map_err(|reason| {
                 error(
@@ -98,15 +102,8 @@ impl PublicInput {
 
 /// Parse the formats the public Gateway can forward losslessly. PHP may consume
 /// multipart bytes before forwarding, so even an empty multipart body is refused.
-pub(crate) fn parse_body(headers: &HeaderMap, bytes: &[u8]) -> Result<Map<String, Value>, Answer> {
-    let invalid = |message: &str| {
-        error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "validation.failed",
-            "The request data is invalid.",
-            json!({"body": [message]}),
-        )
-    };
+pub(crate) fn media_type(headers: &HeaderMap) -> Result<String, Answer> {
+    let invalid = |message: &str| validation_error("body", message);
     let mut types = headers.get_all("content-type").iter();
     let media = types
         .next()
@@ -122,6 +119,15 @@ pub(crate) fn parse_body(headers: &HeaderMap, bytes: &[u8]) -> Result<Map<String
     if types.next().is_some() || media.starts_with("multipart/") {
         return Err(invalid("The request content type is unsupported."));
     }
+    Ok(media)
+}
+
+pub(crate) fn parse_body(headers: &HeaderMap, bytes: &[u8]) -> Result<Map<String, Value>, Answer> {
+    parse_fields(&media_type(headers)?, bytes)
+}
+
+fn parse_fields(media: &str, bytes: &[u8]) -> Result<Map<String, Value>, Answer> {
+    let invalid = |message: &str| validation_error("body", message);
     if bytes.is_empty() {
         return Ok(Map::new());
     }
@@ -420,6 +426,14 @@ pub async fn stage_native_start(
     Ok(())
 }
 
+pub async fn stage_ordered_native_start(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    id: i64,
+    workflow: &str,
+) -> laravel::Result<()> {
+    stage_native_start(tx, id, &json!({"swamp_start":{"workflow": workflow, "key":format!("operation:{id}"),"broadcast":"rust"}})).await
+}
+
 pub fn payload_too_large() -> Answer {
     error(
         StatusCode::PAYLOAD_TOO_LARGE,
@@ -481,6 +495,7 @@ pub struct CommandAudit {
     id: i64,
     started: Instant,
     properties: Value,
+    instance: Option<(i64, i64)>,
 }
 
 fn audit_input(fields: &Value) -> Value {
@@ -534,11 +549,24 @@ impl CommandAudit {
             id,
             started,
             properties,
+            instance: None,
         })
     }
 
     pub fn record_input(&mut self, fields: &Value) {
         self.properties["input"] = audit_input(fields);
+    }
+
+    pub fn record_instance(
+        &mut self,
+        id: i64,
+        node: i64,
+        source_layout: &str,
+        branch_override: Option<&str>,
+    ) {
+        self.instance = Some((id, node));
+        self.properties["source_layout"] = json!(source_layout);
+        self.properties["branch_override"] = json!(branch_override);
     }
 
     pub async fn refuse_extraction(
@@ -589,8 +617,11 @@ impl CommandAudit {
     }
 
     pub async fn finish(self, node: Option<i64>, status: u16, body: &Value) -> laravel::Result<()> {
-        self.finish_subject(node.map(|id| ("App\\Models\\Node", id, node)), status, body)
-            .await
+        let subject = match self.instance {
+            Some((instance, node)) => Some(("instance", instance, Some(node))),
+            None => node.map(|id| ("App\\Models\\Node", id, Some(id))),
+        };
+        self.finish_subject(subject, status, body).await
     }
 
     pub async fn finish_subject(
@@ -631,6 +662,44 @@ impl CommandAudit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn native_publication_workflows_use_the_admission_broadcaster() -> laravel::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let url = format!("sqlite://{}", file.path().display());
+        let app = laravel::Application::configure()
+            .with_config(move |config, _| {
+                config.database.add_connection(
+                    "gateway",
+                    laravel::config::database::ConnectionConfig::new(url),
+                );
+            })
+            .create();
+        app.scope(async || {
+            let mut tx = gateway_db()?.begin().await?;
+            tx.query("create table operations (id integer primary key,state text)")
+                .statement()
+                .await?;
+            tx.query("create table rust_firewall_starts (operation_id integer)")
+                .statement()
+                .await?;
+            tx.query("insert into operations values (1,'{}')")
+                .statement()
+                .await?;
+            stage_ordered_native_start(&mut tx, 1, "native").await?;
+            let state = tx
+                .query("select state from operations join rust_firewall_starts on operation_id=id")
+                .scalar::<String>()
+                .await?
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&state)?,
+                json!({"swamp_start":{"workflow":"native","key":"operation:1","broadcast":"rust"}})
+            );
+            Ok(())
+        })
+        .await
+    }
 
     #[test]
     fn caller_bound_fingerprint_matches_php_field_order() {

@@ -383,11 +383,25 @@ async fn original_peer(mut request: Request, next: Next) -> Result<Response, Sta
         );
     let public_database_connection = std::env::var_os("ORBIT_RUST_LISTEN_SOCKET").is_some()
         && public_database_connection_write(request.method(), path);
-    let public_analytics_metrics = request.method() == laravel::axum::http::Method::POST
+    let public_analytics_metrics = (request.method() == laravel::axum::http::Method::POST
         && matches!(
             path,
-            "/api/v1/metrics/credentials/reset" | "/api/v1/analytics/update"
-        );
+            "/api/v1/metrics" | "/api/v1/metrics/credentials/reset" | "/api/v1/analytics/update"
+        ))
+        || (request.method() == laravel::axum::http::Method::DELETE && path == "/api/v1/metrics")
+        || (matches!(
+            *request.method(),
+            laravel::axum::http::Method::PUT | laravel::axum::http::Method::DELETE
+        ) && path
+            .strip_prefix("/api/v1/metrics/exporters/")
+            .is_some_and(|node| !node.is_empty() && !node.contains('/')))
+        || (matches!(
+            *request.method(),
+            laravel::axum::http::Method::POST | laravel::axum::http::Method::DELETE
+        ) && path
+            .strip_prefix("/api/v1/instances/")
+            .and_then(|path| path.split_once('/'))
+            .is_some_and(|(instance, action)| !instance.is_empty() && action == "analytics"));
     let public_conn_held_session = matches!(
         *request.method(),
         laravel::axum::http::Method::GET | laravel::axum::http::Method::HEAD

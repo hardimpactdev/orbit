@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+root=$(git -C "$here" rev-parse --show-toplevel)
+stock=$(git -C "$root" rev-parse "${1:?stock Gateway commit}^{commit}")
+candidate=$(git -C "$root" rev-parse "${2:?candidate Gateway commit}^{commit}")
+agent=${3:?built orbit-agent}
+worker=${4:?built Rust worker}
+assets=${5:?offline NATS assets}
+mode=${6:-paired}
+[[ $mode == paired || $mode == stock || $mode == rust ]]
+for path in / /srv/inner-pool; do
+    [[ $(df --output=pcent "$path" | tail -1 | tr -dc 0-9) -lt 65 ]]
+done
+[[ $(sha256sum <"$assets/nats-server-v2.15.2-linux-amd64.tar.gz" | cut -d' ' -f1) == 67cb8e10bc6f0c4b47f75a728529a20953dbae2a4f9a4a52ae8517d65ae303ff ]]
+remote() {
+    sudo -n incus exec nested-gateway \
+        --env "HTTP_PROXY=${HTTP_PROXY:-}" --env "HTTPS_PROXY=${HTTPS_PROXY:-}" \
+        --env "http_proxy=${http_proxy:-}" --env "https_proxy=${https_proxy:-}" \
+        -- runuser -u orbit -- "$@"
+}
+base=$(remote mktemp -d /home/orbit/analytics-disable-XXXXXXXX)
+fixture="disable-${base##*-}"
+fixture=${fixture,,}
+grants=$(mktemp -d)
+cleanup() {
+    rm -rf -- "$grants"
+    if remote test -x "$base/bundle/adapter"; then
+        for owner in stock-php rust; do
+            remote "$base/bundle/adapter" down "$fixture" "$owner" >/dev/null || return 1
+        done
+    fi
+    remote rm -rf -- "$base"
+    remote test ! -e "$base"
+}
+trap cleanup EXIT
+remote mkdir "$base/bundle" "$base/stock-php" "$base/rust" "$base/bundle/grants"
+stage() {
+    remote sh -ec 'umask 077; cat >"$1/$2"' _ "$base/bundle" "$2" <"$1"
+}
+for file in adapter namespace.sh runtime.sh observe.php; do stage "$here/$file" "$file"; done
+stage "$here/../../enable/fixture/launch.sh" launch.sh
+stage "$root/swamp/ansible/files/gateway-web/orbit-gateway-rust-start.php" extension-provider.php
+spike="$root/apps/gateway-rust"
+stage "$spike/swamp/fixture/tls-front.php" tls-front.php
+stage "$spike/swamp/metrics/credentials_reset/nested/reverb.sh" reverb.sh
+stage "$spike/swamp/metrics/credentials_reset/reverb-subscriber.php" reverb-subscriber.php
+stage "$spike/swamp/dashboard-routing/stage-reverb" stage-reverb
+remote bash "$base/bundle/stage-reverb" "$base/bundle" >/dev/null
+remote chmod 700 "$base/bundle/adapter"
+stage "$agent" agent
+remote chmod 700 "$base/bundle/agent"
+agent_digest=$(sha256sum <"$agent" | cut -d' ' -f1)
+printf '{"commit":"%s","version":"0.56.0","artifacts":{"linux-x86_64":{"sha256":"%s","path":"agent"}}}\n' "$candidate" "$agent_digest" \
+    | remote sh -ec 'umask 077; cat >"$1/bundle/agent-manifest.json"' _ "$base"
+if [[ $mode != stock ]]; then
+    stage "$worker" worker
+    tar -xOf "$assets/nats-server-v2.15.2-linux-amd64.tar.gz" nats-server-v2.15.2-linux-amd64/nats-server \
+        | remote sh -ec 'umask 077; cat >"$1/bundle/nats"' _ "$base"
+    remote chmod 700 "$base/bundle/"{worker,nats}
+    git -C "$root" archive "$candidate" apps/gateway packages/php-sdk | remote tar -xf - -C "$base/rust"
+fi
+git -C "$root" archive "$stock" swamp/workflows swamp/extensions swamp/config swamp/ansible \
+    swamp/manifest.yaml swamp/proof swamp/scripts | remote tar -xf - -C "$base/bundle"
+git -C "$root" archive "$stock" apps/gateway packages/php-sdk | remote tar -xf - -C "$base/stock-php"
+
+remote bash -ec '
+    for owner in stock-php rust; do
+        if [[ ($owner == rust && $2 == stock) || ($owner == stock-php && $2 == rust) ]]; then continue; fi
+        tree="$1/$owner"
+        cd "$tree/apps/gateway"
+        cmp composer.lock /home/orbit/orbit/apps/gateway/composer.lock
+        cp -a --reflink=auto /home/orbit/orbit/apps/gateway/vendor .
+        mkdir -p resources/mcp
+        cp /home/orbit/orbit/apps/gateway/resources/mcp/tools.json resources/mcp/tools.json
+        ln -s /home/orbit/orbit/packages/php-sdk/vendor "$tree/packages/php-sdk/vendor"
+    done
+' _ "$base" "$mode"
+
+mkdir "$grants/grants" "$grants/config"
+for name in serve-grants gateway-workflow-grants; do
+    git -C "$root" show "$stock:swamp/config/$name.json" >"$grants/config/$name.json"
+done
+php -r '
+    require $argv[1]."/apps/gateway/vendor/autoload.php";
+    foreach ((new App\Infrastructure\GatewayReleases\SwampGrantRenderer)->render($argv[2]) as $path => $data) {
+        file_put_contents($argv[2]."/".$path, $data);
+    }
+' "$root" "$grants"
+tar -C "$grants/grants" -cf - . | remote tar -xf - -C "$base/bundle/grants"
+remote sh -ec 'umask 077; cat >"$1/paired.yaml"' _ "$base" <"$here/paired.yaml"
+status=0
+remote bash -ec '
+    base=$1; fixture=$2; name=analytics-disable-gateway-paired
+    export SWAMP_HOME="$base/runner-home" SWAMP_CONFIG_DIR="$base/runner-config"
+    export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+    export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
+    mkdir "$base/outer" "$SWAMP_CONFIG_DIR"
+    if [[ -r /home/orbit/.config/swamp/auth_verified.json ]]; then
+        cp /home/orbit/.config/swamp/auth_verified.json "$SWAMP_CONFIG_DIR/"
+    fi
+    cd "$base/outer"
+    swamp repo init . --tool none --no-vault --no-telemetry >../runner-init.log 2>&1
+    cp ../paired.yaml "workflows/workflow-$name.yaml"
+    swamp workflow validate "$name" --json >../validation.json 2>../validation.log
+    swamp workflow run "$name" --input "fixture=$fixture" --input "adapter=$base/bundle/adapter" --input "mode=$3" --json >../pair.json 2>../pair.log
+' _ "$base" "$fixture" "$mode" || status=$?
+remote python3 - "$base" <<'PYTHON'
+import json
+import re
+import sys
+from pathlib import Path
+
+base = Path(sys.argv[1])
+run = base / "pair.json"
+if run.is_file() and run.stat().st_size:
+    data = json.loads(run.read_text())
+    print(json.dumps({"run_id": data.get("runId") or data.get("id"), "workflow": data.get("workflowName"), "status": data.get("status")}))
+else:
+    for name in ("runner-init.log", "validation.log", "validation.json", "pair.log"):
+        path = base / name
+        if path.is_file():
+            pattern = r"unexpected|invalid|missing|timed out|failed|validation_failed|workflow_not_found"
+            print(json.dumps({name: sorted(set(re.findall(pattern, path.read_text(errors="replace").lower())))}))
+for owner in ("stock-php", "rust"):
+    for suffix in ("", "-failure"):
+        path = base / "bundle" / f"{owner}{suffix}.json"
+        if path.is_file():
+            print(json.dumps(json.loads(path.read_text())))
+PYTHON
+cleanup
+trap - EXIT
+printf 'outer and product fixtures left=0\n'
+exit "$status"

@@ -9,7 +9,7 @@ agent=${3:?built orbit-agent}
 worker=${4:?built Rust worker}
 assets=${5:?offline Docker, NATS and registry assets}
 mode=${6:-paired}
-[[ $mode == paired || $mode == stock ]]
+[[ $mode == paired || $mode == stock || $mode == rust ]]
 for path in / /srv/inner-pool; do
     [[ $(df --output=pcent "$path" | tail -1 | tr -dc 0-9) -lt 65 ]]
 done
@@ -42,14 +42,21 @@ stage() {
 }
 for file in adapter launch.sh namespace.sh runtime.sh observe.php provider.exs; do stage "$here/$file" "$file"; done
 stage "$here/../../update/fixture/stack.sh" stack.sh
+stage "$root/swamp/ansible/files/gateway-web/orbit-gateway-rust-start.php" extension-provider.php
 stage "$here/../../../metrics/credentials_reset/nested/registry.py" registry.py
+spike="$root/apps/gateway-rust"
+stage "$spike/swamp/fixture/tls-front.php" tls-front.php
+stage "$spike/swamp/metrics/credentials_reset/nested/reverb.sh" reverb.sh
+stage "$spike/swamp/metrics/credentials_reset/reverb-subscriber.php" reverb-subscriber.php
+stage "$spike/swamp/dashboard-routing/stage-reverb" stage-reverb
+remote bash "$base/bundle/stage-reverb" "$base/bundle" >/dev/null
 remote chmod 700 "$base/bundle/adapter"
 stage "$agent" agent
 remote chmod 700 "$base/bundle/agent"
 agent_digest=$(sha256sum <"$agent" | cut -d' ' -f1)
 printf '{"commit":"%s","version":"0.56.0","artifacts":{"linux-x86_64":{"sha256":"%s","path":"agent"}}}\n' "$candidate" "$agent_digest" \
     | remote sh -ec 'umask 077; cat >"$1/bundle/agent-manifest.json"' _ "$base"
-if [[ $mode == paired ]]; then
+if [[ $mode != stock ]]; then
     stage "$worker" worker
     tar -xOf "$assets/nats-server-v2.15.2-linux-amd64.tar.gz" nats-server-v2.15.2-linux-amd64/nats-server \
         | remote sh -ec 'umask 077; cat >"$1/bundle/nats"' _ "$base"
@@ -64,11 +71,13 @@ git -C "$root" archive "$stock" apps/gateway packages/php-sdk | remote tar -xf -
 
 remote bash -ec '
     for owner in stock-php rust; do
-        if [[ $owner == rust && $2 == stock ]]; then continue; fi
+        if [[ ($owner == rust && $2 == stock) || ($owner == stock-php && $2 == rust) ]]; then continue; fi
         tree="$1/$owner"
         cd "$tree/apps/gateway"
         cmp composer.lock /home/orbit/orbit/apps/gateway/composer.lock
         cp -a --reflink=auto /home/orbit/orbit/apps/gateway/vendor .
+        mkdir -p resources/mcp
+        cp /home/orbit/orbit/apps/gateway/resources/mcp/tools.json resources/mcp/tools.json
         ln -s /home/orbit/orbit/packages/php-sdk/vendor "$tree/packages/php-sdk/vendor"
     done
 ' _ "$base" "$mode"
@@ -92,6 +101,9 @@ remote bash -ec '
     export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
     export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
     mkdir "$base/outer" "$SWAMP_CONFIG_DIR"
+    if [[ -r /home/orbit/.config/swamp/auth_verified.json ]]; then
+        cp /home/orbit/.config/swamp/auth_verified.json "$SWAMP_CONFIG_DIR/"
+    fi
     cd "$base/outer"
     swamp repo init . --tool none --no-vault --no-telemetry >../runner-init.log 2>&1
     cp ../paired.yaml "workflows/workflow-$name.yaml"

@@ -54,8 +54,11 @@ final readonly class OperationBroadcaster
 
     private static function usesRustRecordOutbox(Operation $operation): bool
     {
-        // A native Swamp run admitted by Rust shares the admission publisher through settlement.
-        if ($operation->kind === 'analytics.update' && config()->boolean('orbit.rust_direct_broadcast')) {
+        // A native Swamp or Rust-engine run admitted by Rust shares the admission publisher through settlement.
+        if (in_array($operation->kind, [
+            'analytics.update', 'analytics.enable', 'analytics.disable',
+            'metrics.enable', 'metrics.disable', 'metrics.exporter_enable', 'metrics.exporter_disable',
+        ], true) && config()->boolean('orbit.rust_direct_broadcast')) {
             return data_get($operation->state, 'engine.owner') === 'rust'
                 || data_get($operation->state, 'swamp_start.broadcast') === 'rust';
         }

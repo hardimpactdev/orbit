@@ -6,6 +6,8 @@ use App\Domain\DatabaseServers\DatabaseDestroySafety;
 use App\Domain\Engine\Engine;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Shared\ResourceOperationException;
+use App\Http\Mcp\ApiDispatcher;
+use App\Http\Mcp\ToolManifest;
 use App\Http\Middleware\RecordCommandActivity;
 use App\Infrastructure\AgentCommands\AgentDelivery;
 use App\Infrastructure\Engine\RustFirewallStarts;
@@ -247,6 +249,79 @@ it('sets the Project merge admission cutoff from the remaining relay budget', fu
         return $cutoff > $before * 1000 && $cutoff <= (microtime(true) + 2.75) * 1000;
     });
 });
+
+dataset('publication writes', [
+    ['POST', '/api/v1/instances/1/analytics'], ['DELETE', '/api/v1/instances/1/analytics'],
+    ['POST', '/api/v1/metrics'], ['DELETE', '/api/v1/metrics'],
+    ['PUT', '/api/v1/metrics/exporters/1'], ['DELETE', '/api/v1/metrics/exporters/1'],
+]);
+
+it('refuses a multipart body consumed by PHP before relaying a publication write', function (string $method, string $path): void {
+    config(['orbit.rust_families' => 'analytics,metrics', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(fn () => Http::response([], 202));
+    $response = $this->call($method, $path, [], [], [], [
+        'CONTENT_TYPE' => 'multipart/form-data; boundary=example',
+        'CONTENT_LENGTH' => '128',
+    ], '');
+    $response->assertUnprocessable()->assertExactJson(['error' => [
+        'code' => 'validation.failed',
+        'message' => 'The request data is invalid.',
+        'details' => ['body' => ['The request content type is unsupported.']],
+    ]]);
+    expect(Activity::query()->sole()->status)->toBe('failed')
+        ->and(Operation::query()->count())->toBe(0);
+    Http::assertNothingSent();
+})->with('publication writes');
+
+it('records a declared oversized publication request rejected before a handler can audit it', function (string $method, string $path): void {
+    config(['orbit.rust_families' => 'analytics,metrics', 'orbit.rust_socket' => '/test/backend.sock']);
+    // The Rust HTTP kernel rejects a declared length over 2 MiB before it assigns a request ID.
+    Http::fake(fn () => Http::response([], 413));
+    $body = '{"padding":"'.str_repeat('a', 2 * 1024 * 1024).'"}';
+    $this->call($method, $path, [], [], [], ['CONTENT_TYPE' => 'application/json', 'CONTENT_LENGTH' => (string) strlen($body)], $body)
+        ->assertStatus(413);
+    expect(Activity::query()->where('status', 'failed')->count())->toBe(1)
+        ->and(Operation::query()->count())->toBe(0);
+})->with('publication writes');
+
+it('dispatches a bodyless MCP publication without declaring JSON', function (string $name, array $arguments): void {
+    config(['orbit.rust_families' => 'analytics,metrics', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(fn () => Http::response([], 202));
+    $tool = collect(ToolManifest::default()->definitions())->firstWhere('name', $name);
+    $caller = Illuminate\Http\Request::create('/mcp', server: ['REMOTE_ADDR' => $this->caller->wireguard_ip]);
+
+    expect(app(ApiDispatcher::class)->dispatch($tool, $arguments, $caller)->status)->toBe(202);
+    Http::assertSent(fn (Request $request) => $request->body() === '' && ! $request->hasHeader('Content-Type'));
+})->with([
+    ['instance-analytics-disable', ['instance' => 1]],
+    ['metrics-disable', []],
+    ['metrics-exporter-disable', ['node' => 1]],
+]);
+
+it('preserves an absent wire content type when Caddy supplies an empty form to FastCGI', function (string $method, string $path): void {
+    config(['orbit.rust_families' => 'analytics,metrics', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(fn () => Http::response([], 202));
+    $this->call($method, $path, server: [
+        'SERVER_SOFTWARE' => 'Caddy/v2.11.7', 'CONTENT_TYPE' => 'application/x-www-form-urlencoded', 'CONTENT_LENGTH' => '0',
+    ], content: '')->assertAccepted();
+
+    Http::assertSent(fn (Request $request) => $request->body() === '' && ! $request->hasHeader('Content-Type'));
+})->with('publication writes');
+
+it('sets the Analytics and Metrics admission cutoff from the remaining relay budget', function (string $method, string $path): void {
+    config(['orbit.rust_families' => 'analytics,metrics', 'orbit.rust_socket' => '/test/backend.sock']);
+    Http::fake(fn () => Http::response(['data' => ['id' => 77]], 202));
+    $before = microtime(true);
+    app(CommandDeadline::class)->within(3, fn () => $this->json($method, $path, [], [
+        'X-Orbit-Admission-Deadline-Ms' => '1',
+    ])->assertAccepted());
+
+    Http::assertSent(function (Request $request) use ($before): bool {
+        $cutoff = (int) ($request->header('X-Orbit-Admission-Deadline-Ms')[0] ?? 0);
+
+        return $cutoff > $before * 1000 && $cutoff <= (microtime(true) + 2.75) * 1000;
+    });
+})->with('publication writes');
 
 it('records Conn body rejections that happen before the Rust route runs', function (string $path): void {
     config(['orbit.rust_families' => 'conn', 'orbit.rust_socket' => '/test/backend.sock']);

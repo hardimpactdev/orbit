@@ -1,0 +1,215 @@
+{
+  "workflow": "metrics-enable-gateway-paired",
+  "run_id": "9e016424-9d64-4ce0-8428-397d7e3d13a0",
+  "status": "succeeded",
+  "stock_commit": "612c134218",
+  "candidate_commit": "d4c2c99065",
+  "stock_php": {
+    "owner": "stock-php",
+    "http_status": 202,
+    "status": "succeeded",
+    "result": {
+      "node_id": 1,
+      "ready": true,
+      "status": "active",
+      "publication_cleanup": null
+    },
+    "run_id": "8d5bd81d-7a81-499a-a3b8-30be9868f859",
+    "host_engine_steps": 0,
+    "same_receipt": true,
+    "fences_released": true,
+    "public_outputs_redacted": true,
+    "host": {
+      "grafana_login": true,
+      "prometheus_ready": true,
+      "exporters_ready": true,
+      "https_verified": true,
+      "owned_containers": 2,
+      "owned_volumes": 2
+    },
+    "reverb_operation": ["queued", "running", "succeeded"],
+    "reverb_activity_count": 13,
+    "extension_site_sha256": "8cac895054dd0314c3b0886a48b82a1ed6367670b18384a0426ab2aa1ba0d131",
+    "terminal_ms": 62676
+  },
+  "rust": {
+    "owner": "rust",
+    "http_status": 202,
+    "status": "succeeded",
+    "result": {
+      "node_id": 1,
+      "ready": true,
+      "status": "active",
+      "publication_cleanup": null
+    },
+    "run_id": "engine-1",
+    "host_engine_steps": 64,
+    "same_receipt": true,
+    "fences_released": true,
+    "public_outputs_redacted": true,
+    "host": {
+      "grafana_login": true,
+      "prometheus_ready": true,
+      "exporters_ready": true,
+      "https_verified": true,
+      "owned_containers": 2,
+      "owned_volumes": 2
+    },
+    "reverb_operation": ["queued", "running", "succeeded"],
+    "reverb_activity_count": 16,
+    "listener_outage": {
+      "http_status": 503,
+      "http_code": "metrics.gateway_unavailable",
+      "mcp_code": "metrics.gateway_unavailable",
+      "activities_per_request": 1
+    },
+    "php_switchback_replay": true,
+    "extension_site_sha256": "8cac895054dd0314c3b0886a48b82a1ed6367670b18384a0426ab2aa1ba0d131",
+    "terminal_ms": 32213
+  },
+  "leftovers": 0,
+  "post_merge": {
+    "run_id": "46d3437c-5478-4e65-b9d9-25d4cf69cdf8",
+    "status": "succeeded",
+    "stock_commit": "f367b3ac29bb3114b05a722350ca9551b5b825f0",
+    "candidate_commit": "a449f5931ce089a1cfc4c71d0ecb8c4c93d45dba",
+    "rust_binary_sha256": "a8c54a1b63581e4c484602b86487fdcc2a550d7d013d21d7ead5f16ac9b0341f",
+    "orbit_agent_sha256": "de6bb4dc0c8fc19c55a2cc7bd95c19eec7a6aba0a108d50ad3836e90a9fbd253",
+    "stock_php": {
+      "run_id": "e50318b6-d7b3-48ad-aa48-a16a530160c5",
+      "terminal_ms": 58460,
+      "host_engine_steps": 0
+    },
+    "rust": {
+      "run_id": "engine-1",
+      "terminal_ms": 32739,
+      "host_engine_steps": 64
+    },
+    "result": {
+      "node_id": 1,
+      "ready": true,
+      "status": "active",
+      "publication_cleanup": null
+    },
+    "host": {
+      "grafana_login": true,
+      "prometheus_ready": true,
+      "exporters_ready": true,
+      "https_verified": true,
+      "owned_containers": 2,
+      "owned_volumes": 2
+    },
+    "extension_site_sha256": "8cac895054dd0314c3b0886a48b82a1ed6367670b18384a0426ab2aa1ba0d131",
+    "dns_publishers": 0,
+    "leftovers": 0
+  },
+  "review_fixes": {
+    "run_id": "4994a302-ec7e-4a5f-b33c-1860d56ab24f",
+    "status": "failed",
+    "stock_commit": "6a8b9ef96aab3be401497b5e47b2b84b687d4b7a",
+    "candidate_commit": "6bf91d3dbe5bd6300763276394188a56cd5c3a72",
+    "rust_binary_sha256": "2e3fd33547c6bd34146d69fee7d43f8f4b4714729de3def4be3a4be2f3bc990d",
+    "stage": "Stock PHP failed the ordinary-terminal assertion after admission.",
+    "earlier_success_after_review": {
+      "run_id": "026e2646-386e-4852-b996-98fb3718d946",
+      "status": "succeeded",
+      "stock-php": {
+        "run_id": "14aa6afd-176e-48ec-b9a6-aac1f1f32a44",
+        "terminal_ms": 66711,
+        "host_engine_steps": 0,
+        "reverb_operation": [
+          "queued",
+          "running",
+          "succeeded"
+        ]
+      },
+      "rust": {
+        "run_id": "engine-1",
+        "terminal_ms": 42476,
+        "host_engine_steps": 64,
+        "reverb_operation": [
+          "queued",
+          "running",
+          "succeeded"
+        ]
+      },
+      "result": {
+        "node_id": 1,
+        "ready": true,
+        "status": "active",
+        "publication_cleanup": null
+      },
+      "leftovers": 0,
+      "candidate_commit": "1f79ced3a38b19b52199f5368456ea2ab7eea502"
+    }
+  },
+  "migration_base_retry": {
+    "stock_commit": "a7091e6ab556a7713e589434308111990e34fe98",
+    "candidate_commit": "c4ef964f0f849872447385497651b5055e4731ac",
+    "rust_binary_sha256": "7530b9fa3a8d02b1d9e4f9b5a9ec41852335578b470665bbc4d313f9410f1625",
+    "run_id": "14c37c18-799d-4c35-922d-81afb279050b",
+    "status": "failed",
+    "failure": "Stock PHP failed the reverb-operation-terminal assertion. Grafana and Prometheus were running.",
+    "leftovers": 0
+  },
+  "shared_front_door_retry": {
+    "stock_commit": "6f75490c18944f8f81a71baa49409b85140e045c",
+    "candidate_commit": "903640a9cbe0c117c2a0b70a03155c3145a37c53",
+    "rust_binary_sha256": "bf0cac560685d38ab6c75baf80b48ff986a87ef69dd96d16d0cab24f694d6eda",
+    "run_id": "2459c1dd-f2de-4421-98a9-a7986805a0a1",
+    "status": "succeeded",
+    "result": {
+      "node_id": 1,
+      "ready": true,
+      "status": "active",
+      "publication_cleanup": null
+    },
+    "stock-php": {
+      "run_id": "f0a64ec4-409a-4f79-ba55-144e56622fa2",
+      "terminal_ms": 95091,
+      "host_engine_steps": 0
+    },
+    "rust": {
+      "run_id": "engine-1",
+      "terminal_ms": 47507,
+      "host_engine_steps": 64
+    },
+    "leftovers": 0
+  },
+  "final_review": {
+    "stock_commit": "5b831221aaa06199f30e987db601970675cd6e03",
+    "candidate_commit": "544d5c6fb9f9b387b42281fe130af5ddd35a003c",
+    "rust_binary_sha256": "b4e07c814cf69ac1743b388437ba2c5eb701f50be84b4d6153cd649e1e78bd02",
+    "run_id": "84d28930-7257-4309-b0d2-d8d1da66a056",
+    "status": "succeeded",
+    "result": {
+      "node_id": 1,
+      "ready": true,
+      "status": "active",
+      "publication_cleanup": null
+    },
+    "stock-php": {
+      "run_id": "1844a531-23a0-41a4-9eb5-8489d60acd4b",
+      "terminal_ms": 76637,
+      "host_engine_steps": 0,
+      "reverb_operation": [
+        "queued",
+        "running",
+        "succeeded"
+      ],
+      "invalid_retry_http_status": 409
+    },
+    "rust": {
+      "run_id": "engine-1",
+      "terminal_ms": 52489,
+      "host_engine_steps": 64,
+      "reverb_operation": [
+        "queued",
+        "running",
+        "succeeded"
+      ],
+      "invalid_retry_http_status": 409
+    },
+    "leftovers": 0
+  }
+}

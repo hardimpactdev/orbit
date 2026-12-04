@@ -7,35 +7,41 @@ export SWAMP_HOME="$base/swamp" SWAMP_CONFIG_DIR="$base/config"
 export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
 export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
 mkdir "$base/repo" "$SWAMP_CONFIG_DIR" "$base/ssh"
+if [[ -r /home/orbit/.config/swamp/auth_verified.json ]]; then
+    cp /home/orbit/.config/swamp/auth_verified.json "$SWAMP_CONFIG_DIR/"
+fi
 ssh-keygen -q -t ed25519 -N '' -f "$base/host"
 ssh-keygen -q -t ed25519 -N '' -f "$base/id"
 read -r type key _ <"$base/host.pub"
 printf '10.44.0.1 %s %s\n' "$type" "$key" >"$base/ssh/known_hosts"
-if [[ $owner == stock-php ]]; then
-    cd "$base/repo"
-    swamp repo init . --tool none --no-vault --no-telemetry >"$base/init.log" 2>&1
-    mkdir -p "$SWAMP_HOME" grants
-    cp -a --reflink=auto /home/orbit/.swamp/{deno,deno-cache} "$SWAMP_HOME/"
-    export DENO_DIR="$SWAMP_HOME/deno-cache"
-    cp "$bundle/swamp/workflows/"workflow-*.yaml workflows/
-    cp -a "$bundle/swamp/"{extensions,ansible,manifest.yaml,proof,scripts} .
-    cp "$bundle/grants/"*.yaml grants/
-    printf 'trustedCollectives: [swamp, nckrtl]\n' >>.swamp.yaml
-    swamp extension pull @swamp/ssh@2026.10.23.1 --yes --json >"$base/ssh-pull.log" 2>&1
-    swamp extension pull @swamp/cfgmgmt@2026.11.01.1 --yes --json >"$base/cfgmgmt-pull.log" 2>&1
-    swamp vault create local_encryption orbit-control-inputs --config '{"auto_generate":true}' --json >"$base/vault.log" 2>&1
-    for token in serve-driver user-run user-read worker-access; do
-        case "$token" in
-            serve-driver) principal=user:nckrtl ;;
-            user-run) principal=user:orbit-gateway ;;
-            user-read) principal=user:orbit-gateway-read ;;
-            worker-access) principal=worker:analytics-enable ;;
-        esac
-        swamp access token mint "$token" --principal "$principal" --duration 1d --json >>"$base/mint.log" 2>&1
-        swamp access token reveal "$token" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/$token.token"
-    done
-    swamp worker token create analytics-enable-worker --duration 1d --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/enrollment.token"
-fi
+cd "$base/repo"
+swamp repo init . --tool none --no-vault --no-telemetry >"$base/init.log" 2>&1
+mkdir -p "$SWAMP_HOME" grants
+cp -a --reflink=auto /home/orbit/.swamp/{deno,deno-cache} "$SWAMP_HOME/"
+export DENO_DIR="$SWAMP_HOME/deno-cache"
+cp "$bundle/swamp/workflows/"workflow-*.yaml workflows/
+cp -a "$bundle/swamp/"{extensions,ansible,manifest.yaml,proof,scripts} .
+cp "$bundle/grants/"*.yaml grants/
+printf 'trustedCollectives: [swamp, nckrtl]\n' >>.swamp.yaml
+# Restore the installed artifacts, then let Swamp verify the fixture lockfile.
+for cache in pulled-extensions bundles; do
+    if [[ -d /home/orbit/orbit/swamp/.swamp/$cache ]]; then
+        cp -a --reflink=auto "/home/orbit/orbit/swamp/.swamp/$cache" .swamp/
+    fi
+done
+swamp extension install --json >"$base/extensions.log" 2>&1
+swamp vault create local_encryption orbit-control-inputs --config '{"auto_generate":true}' --json >"$base/vault.log" 2>&1
+for token in serve-driver user-run user-read worker-access; do
+    case "$token" in
+        serve-driver) principal=user:nckrtl ;;
+        user-run) principal=user:orbit-gateway ;;
+        user-read) principal=user:orbit-gateway-read ;;
+        worker-access) principal=worker:analytics-enable ;;
+    esac
+    swamp access token mint "$token" --principal "$principal" --duration 1d --json >>"$base/mint.log" 2>&1
+    swamp access token reveal "$token" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/$token.token"
+done
+swamp worker token create analytics-enable-worker --duration 1d --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' >"$base/enrollment.token"
 
 touch "$base/"{systemd,runtime,ssh-ready,swamp-ready,swamp-websocket,nats,rust,executor}.log
 sudo -n timeout --kill-after=5 535 bash -s "$base" "$owner" "$bundle" <<'OUTER'

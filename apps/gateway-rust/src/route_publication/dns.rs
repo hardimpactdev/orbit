@@ -352,6 +352,31 @@ struct RouteName {
     kind: String,
 }
 
+pub(crate) async fn snapshot(
+    tx: &mut AnyTransaction<'_>,
+    contributions: &[Hostname],
+) -> laravel::Result<serde_json::Value> {
+    // hostRecord takes the first equally ranked site in the Route projector's order.
+    let projected = super::catalog_routes::capture_scope(tx, None).await?;
+    let sites: Vec<_> = projected
+        .iter()
+        .map(|site| Site {
+            domain: &site.domain,
+            node: site.node_id,
+            proxy: !site.upstreams.is_empty()
+                || site.analytics_upstream.is_some()
+                || site.local_unix_upstream.is_some()
+                || site.local_http_upstream.is_some()
+                || site.managed_tls_upstream.is_some(),
+            secondary: site.secondary,
+        })
+        .collect();
+    let files = capture(tx, &sites, contributions).await?;
+    Ok(
+        serde_json::json!({"records":files.records,"catalog":files.catalog,"digest":files.digest,"retired":files.retired}),
+    )
+}
+
 /// Build the DNS files using the admission transaction's Node, role and Route state.
 /// Supply the before or projected fleet sites in publication order.
 pub async fn capture(

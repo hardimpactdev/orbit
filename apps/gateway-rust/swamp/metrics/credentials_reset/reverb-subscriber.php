@@ -5,6 +5,7 @@ declare(strict_types=1);
 use App\Infrastructure\AgentView\StreamWebSocketClient;
 use App\Infrastructure\AgentView\WebSocketEndpoint;
 use Illuminate\Contracts\Console\Kernel;
+use Illuminate\Http\Client\RequestException;
 use Illuminate\Support\Facades\Http;
 
 require getcwd().'/vendor/autoload.php';
@@ -14,10 +15,14 @@ $app->make(Kernel::class)->bootstrap();
 $base = $argv[1];
 $command = $argv[2] ?? 'metrics:credentials:reset';
 $kind = $argv[3] ?? 'metrics.credentials_reset';
-$api = static fn () => Http::acceptJson()->withoutRedirecting()->timeout(5)->withOptions(['proxy' => '']);
-$gateway = 'http://127.0.0.2:18431/api/v1/';
+$gateway = $argv[4] ?? 'http://127.0.0.2:18431/api/v1/';
+$api = static fn () => Http::acceptJson()->withoutRedirecting()->timeout(5)
+    ->withOptions(['proxy' => '', 'verify' => "$base/orbit/ca/root.pem"]);
 try {
     $realtime = $api()->get($gateway.'realtime')->throw()->json('data');
+    if (! is_string($realtime['key'] ?? null) || $realtime['key'] === '') {
+        throw new RuntimeException('Gateway has no confirmed Reverb app.');
+    }
     $socket = new StreamWebSocketClient;
     $socket->connect(new WebSocketEndpoint('127.0.0.7', 443, 'reverb.orbit',
         '/app/'.$realtime['key'].'?protocol=7&client=metrics-proof&version=1', "$base/orbit/ca/root.pem"), 5);
@@ -57,7 +62,9 @@ try {
             $asked[$channel] = true;
         }
     }
-} catch (Throwable) {
-    fwrite(STDERR, "Gateway Reverb subscriber failed\n");
+} catch (Throwable $failure) {
+    $status = $failure instanceof RequestException ? $failure->response->status() : (int) $failure->getCode();
+    fwrite(STDERR, sprintf("Gateway Reverb subscriber failed (%s, status %d, line %d)\n",
+        get_class($failure), $status, $failure->getLine()));
     exit(1);
 }

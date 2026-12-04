@@ -94,12 +94,24 @@ final readonly class RouteRustFamily
     private const array ANALYTICS_OPERATIONS = [
         'POST' => [
             'analytics:update' => ['analytics', 'analytics.update'],
+            'instance:analytics:enable' => ['analytics', 'analytics.enable'],
+        ],
+        'DELETE' => [
+            'instance:analytics:disable' => ['analytics', 'analytics.disable'],
         ],
     ];
 
     private const array METRICS_OPERATIONS = [
         'POST' => [
+            'metrics:enable' => ['metrics', 'metrics.enable'],
             'metrics:credentials:reset' => ['metrics', 'metrics.credentials_reset'],
+        ],
+        'PUT' => [
+            'metrics:exporter:enable' => ['metrics', 'metrics.exporter_enable'],
+        ],
+        'DELETE' => [
+            'metrics:disable' => ['metrics', 'metrics.disable'],
+            'metrics:exporter:disable' => ['metrics', 'metrics.exporter_disable'],
         ],
     ];
 
@@ -193,8 +205,17 @@ final readonly class RouteRustFamily
                 // Both listeners run on the Gateway. Leave time to finish the Activity and return the response.
                 $headers['X-Orbit-Merge-Deadline-Ms'] = (string) (int) ((microtime(true) + $timeout - 0.25) * 1000);
             }
-            if ($request->routeIs('conn:instance:create', 'conn:instance:destroy', 'conn:environment:renew')) {
+            $publication = $request->routeIs('instance:analytics:*', 'metrics:enable', 'metrics:disable', 'metrics:exporter:*');
+            $admissionDeadline = $publication || $request->routeIs('conn:instance:create', 'conn:instance:destroy', 'conn:environment:renew');
+            if ($admissionDeadline) {
                 $headers['X-Orbit-Admission-Deadline-Ms'] = (string) (int) ((microtime(true) + $timeout - 0.25) * 1000);
+            }
+            // Caddy supplies a default FastCGI form type on bodyless writes. HTTP_CONTENT_TYPE records the wire header.
+            if ($publication && str_starts_with($request->server->getString('SERVER_SOFTWARE'), 'Caddy/')
+                && ! $request->server->has('HTTP_CONTENT_TYPE')
+                && $request->server->getString('CONTENT_LENGTH') === '0'
+                && $request->headers->get('Content-Type') === 'application/x-www-form-urlencoded') {
+                unset($headers['Content-Type']);
             }
             $upstream = Http::withoutRedirecting()->connectTimeout(1)->timeout($timeout)
                 ->setHandler(new CurlHandler(['handle_factory' => new PassThroughCurlFactory($target)]))
@@ -217,9 +238,9 @@ final readonly class RouteRustFamily
             return ApiErrorResponse::make($request, $code, 'The Gateway could not reach the handler for this family.', [], 503);
         }
 
-        // A declared oversized body is refused by the Rust kernel before the Conn handler can audit it.
+        // A declared oversized body is refused by the Rust kernel before the handler can audit it.
         if ($upstream->status() === 413 && $upstream->header('X-Orbit-Request-Id') === ''
-            && $request->routeIs('conn:instance:create', 'conn:instance:destroy', 'conn:environment:renew')) {
+            && $admissionDeadline) {
             $request->attributes->set('orbit.audit_relay_failure', true);
             $request->attributes->set('orbit.error_code', 'http.413');
         }

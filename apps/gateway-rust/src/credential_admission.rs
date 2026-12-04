@@ -51,7 +51,25 @@ pub(crate) enum Operation {
     AnalyticsUpdate {
         version: String,
     },
+    AnalyticsEnable {
+        payload: crate::families::core_ops::analytics_admission::admit_enable::Request,
+    },
+    AnalyticsDisable {
+        payload: crate::families::core_ops::analytics_admission::admit_disable::Request,
+    },
     MetricsCredentialReset {},
+    MetricsEnable {
+        payload: crate::families::core_ops::metrics_admission::admit_enable::Request,
+    },
+    MetricsDisable {
+        payload: crate::families::core_ops::metrics_admission::admit_disable::Request,
+    },
+    MetricsExporterEnable {
+        payload: crate::families::core_ops::metrics_admission::admit_exporter::Request,
+    },
+    MetricsExporterDisable {
+        payload: crate::families::core_ops::metrics_admission::admit_exporter::Request,
+    },
     CaddyContributions {
         node: i64,
     },
@@ -126,19 +144,32 @@ pub(crate) enum Operation {
     },
 }
 
+impl Operation {
+    fn request_timeout(&self) -> Duration {
+        match self {
+            Self::AnalyticsEnable { payload } => payload.deadline.remaining(),
+            Self::AnalyticsDisable { payload } => payload.deadline.remaining(),
+            Self::MetricsEnable { payload } => payload.deadline.remaining(),
+            Self::MetricsDisable { payload } => payload.deadline.remaining(),
+            Self::MetricsExporterEnable { payload } | Self::MetricsExporterDisable { payload } => {
+                payload.deadline.remaining()
+            }
+            Self::ConnAliasCreate { deadline, .. }
+            | Self::ConnAliasDestroy { deadline, .. }
+            | Self::ConnEnvironmentRenew { deadline, .. } => deadline.remaining(),
+            Self::ProjectMergeEvidence { .. } => Duration::from_secs(120),
+            _ => Duration::from_secs(8),
+        }
+    }
+}
+
 async fn request_worker(request: &Request) -> Option<reqwest::Response> {
     let socket = std::env::var_os("ORBIT_RUST_ENGINE_SOCKET").filter(|p| !p.is_empty())?;
     let client = reqwest::Client::builder()
         .unix_socket(std::path::PathBuf::from(socket))
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(match &request.operation {
-            Operation::ProjectMergeEvidence { .. } => Duration::from_secs(120),
-            Operation::ConnAliasCreate { deadline, .. }
-            | Operation::ConnAliasDestroy { deadline, .. }
-            | Operation::ConnEnvironmentRenew { deadline, .. } => deadline.remaining(),
-            _ => Duration::from_secs(8),
-        })
+        .timeout(request.operation.request_timeout())
         .build()
         .ok()?;
     client
@@ -168,7 +199,6 @@ pub(crate) async fn caddy_contributions(
     Contributions::from_provider(node, &bytes).map_err(|_| contributions_unavailable())
 }
 
-#[allow(dead_code, reason = "Shared worker client for DNS admission families")]
 pub(crate) async fn dns_contributions(
     request_id: &str,
     caller: i64,
@@ -247,9 +277,155 @@ pub(crate) async fn admit(request: Result<Json<Request>, JsonRejection>) -> Resp
                 analytics_update::admit(&version, &request.request_id, request.replay).await
             }
             Operation::AnalyticsUpdate { .. } => Ok(invalid()),
+            Operation::AnalyticsEnable { payload } => Box::pin(
+                crate::families::core_ops::analytics_admission::admit_enable::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    payload,
+                ),
+            )
+            .await
+            .or_else(|cause| {
+                crate::public_http::report_failure(
+                    &request.request_id,
+                    "instance:analytics:enable",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("analytics.gateway_unavailable"),
+                    Some(&cause),
+                );
+                Ok(activity_http::error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "analytics.gateway_unavailable",
+                    "The Gateway could not reach the handler for this family.",
+                    json!({}),
+                ))
+            }),
+            Operation::AnalyticsDisable { payload } => Box::pin(
+                crate::families::core_ops::analytics_admission::admit_disable::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    payload,
+                ),
+            )
+            .await
+            .or_else(|cause| {
+                crate::public_http::report_failure(
+                    &request.request_id,
+                    "instance:analytics:disable",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("analytics.gateway_unavailable"),
+                    Some(&cause),
+                );
+                Ok(activity_http::error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "analytics.gateway_unavailable",
+                    "The Gateway could not reach the handler for this family.",
+                    json!({}),
+                ))
+            }),
             Operation::MetricsCredentialReset {} => {
                 metrics_credential_admission::commit(&request.request_id, request.replay).await
             }
+            Operation::MetricsEnable { payload } => Box::pin(
+                crate::families::core_ops::metrics_admission::admit_enable::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    payload,
+                ),
+            )
+            .await
+            .or_else(|cause| {
+                crate::public_http::report_failure(
+                    &request.request_id,
+                    "metrics:enable",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("metrics.gateway_unavailable"),
+                    Some(&cause),
+                );
+                Ok(activity_http::error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "metrics.gateway_unavailable",
+                    "The Gateway could not reach the handler for this family.",
+                    json!({}),
+                ))
+            }),
+            Operation::MetricsDisable { payload } => Box::pin(
+                crate::families::core_ops::metrics_admission::admit_disable::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    payload,
+                ),
+            )
+            .await
+            .or_else(|cause| {
+                crate::public_http::report_failure(
+                    &request.request_id,
+                    "metrics:disable",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("metrics.gateway_unavailable"),
+                    Some(&cause),
+                );
+                Ok(activity_http::error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "metrics.gateway_unavailable",
+                    "The Gateway could not reach the handler for this family.",
+                    json!({}),
+                ))
+            }),
+            Operation::MetricsExporterEnable { payload } => Box::pin(
+                crate::families::core_ops::metrics_admission::admit_exporter::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    payload,
+                    true,
+                ),
+            )
+            .await
+            .or_else(|cause| {
+                crate::public_http::report_failure(
+                    &request.request_id,
+                    "metrics:exporter:enable",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("metrics.gateway_unavailable"),
+                    Some(&cause),
+                );
+                Ok(activity_http::error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "metrics.gateway_unavailable",
+                    "The Gateway could not reach the handler for this family.",
+                    json!({}),
+                ))
+            }),
+            Operation::MetricsExporterDisable { payload } => Box::pin(
+                crate::families::core_ops::metrics_admission::admit_exporter::commit(
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    payload,
+                    false,
+                ),
+            )
+            .await
+            .or_else(|cause| {
+                crate::public_http::report_failure(
+                    &request.request_id,
+                    "metrics:exporter:disable",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("metrics.gateway_unavailable"),
+                    Some(&cause),
+                );
+                Ok(activity_http::error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "metrics.gateway_unavailable",
+                    "The Gateway could not reach the handler for this family.",
+                    json!({}),
+                ))
+            }),
             Operation::CaddyContributions { node } => {
                 if node <= 0 || request.replay.is_some() {
                     Ok(invalid())
@@ -563,6 +739,43 @@ mod tests {
                 StatusCode::BAD_REQUEST
             );
         }
+    }
+
+    #[test]
+    fn analytics_enable_round_trips_publication_descriptors() {
+        let caddy = Contributions::from_provider(1, br#"{"node_id":1,"sites":[]}"#).unwrap();
+        let request = Request {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            caller: 1,
+            replay: Some(Replay {
+                key: "key".into(),
+                fingerprint: "a".repeat(64),
+            }),
+            operation: Operation::AnalyticsEnable {
+                payload: crate::families::core_ops::analytics_admission::admit_enable::Request {
+                    deadline: crate::families::core_ops::publication_http::Deadline::from_headers(
+                        &Default::default(),
+                    ),
+                    instance: 1,
+                    instance_node: 1,
+                    input: crate::families::core_ops::analytics_admission::input::EnableInput {
+                        hosts: vec![],
+                        timezone: "UTC".into(),
+                        goals: vec![],
+                    },
+                    caddy: vec![(1, caddy)],
+                    dns: Some(
+                        dns::decode_contributions(
+                            br#"[{"name":"collector.example","address":"10.44.0.1"}]"#,
+                        )
+                        .unwrap(),
+                    ),
+                },
+            },
+        };
+        let encoded = serde_json::to_vec(&request).unwrap();
+        let decoded: Request = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(encoded, serde_json::to_vec(&decoded).unwrap());
     }
 
     #[test]
