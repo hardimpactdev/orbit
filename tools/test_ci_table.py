@@ -105,6 +105,9 @@ OTHER_DEPENDENCIES = {'required', 'cli-release', 'proof-run', 'delivery', 'main-
                       'agent-test-caches'}
 # Jobs that gate nothing and may pass the 4 minutes of a check: nobody waits for them.
 UNGATED_LIMITS = {'proof-run': 275, 'agent-test-caches': 5}
+# CI policy runs the whole tools/test_ci_*.py suite. On 4 December 2026 its test step took 1:49 to 2:48 on hosted runners (the suite
+# alone 100 s to 154 s), and the former 3-minute limit cancelled a passing merge queue run. 6 minutes keeps about twice the slowest run.
+CI_POLICY_TIMEOUT = 6
 PROOF_GATE_TIMEOUT = "${{ vars.ORBIT_PROOF_ENABLED == 'true' && github.event_name == 'pull_request' && needs.changes.outputs.proof_run == 'true' && 360 || 2 }}"
 FIXTURES_CONDITION = "${{ !inputs.changed-only && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}"
 
@@ -136,7 +139,7 @@ def budget_errors(workflows, checks, fixture_budget):
             if caller is None and name in NON_CHECKS:
                 # The policy tests took 73 to 106 seconds on hosted runners (19 November 2026): two minutes cut a passing run.
                 # The job on main that saves the Cargo cache builds from nothing after a compiler change, then saves.
-                expected = UNGATED_LIMITS[name] if name in UNGATED_LIMITS else 1 if name == 'proof-eligibility' else PROOF_GATE_TIMEOUT if name == 'required' else 3 if name == 'ci-policy' else 2
+                expected = UNGATED_LIMITS[name] if name in UNGATED_LIMITS else 1 if name == 'proof-eligibility' else PROOF_GATE_TIMEOUT if name == 'required' else CI_POLICY_TIMEOUT if name == 'ci-policy' else 2
             elif label in ('fixtures', 'self-hosted-fixtures'):
                 if 'shard_ceiling_seconds' not in fixture_budget:
                     reject(label, 'no entry in .github/ci/checks.toml')
@@ -171,7 +174,7 @@ def budget_errors(workflows, checks, fixture_budget):
             elif type(limit) is not int:
                 reject(label, 'timeout-minutes must be an integer')
             else:
-                if label != 'web' and label not in UNGATED_LIMITS and limit > 4:
+                if label not in ('web', 'ci-policy') and label not in UNGATED_LIMITS and limit > 4:
                     reject(label, 'timeout-minutes exceeds 4 minutes')
                 if expected is not None and limit != expected:
                     reject(label, f'timeout-minutes must equal ceiling rounded up: {expected}, got {limit}')
@@ -262,6 +265,14 @@ class CiBudgetTest(unittest.TestCase):
         changed = copy.deepcopy(self.workflows)
         changed['ci.yml']['jobs']['required']['timeout-minutes'] = 275
         self.assert_rejected(changed, 'required', 'only for blocking selected proof')
+
+    def test_ci_policy_keeps_its_measured_limit(self):
+        self.assertEqual(CI_POLICY_TIMEOUT, self.workflows['ci.yml']['jobs']['ci-policy']['timeout-minutes'])
+        for limit in (3, 7):
+            with self.subTest(timeout=limit):
+                changed = copy.deepcopy(self.workflows)
+                changed['ci.yml']['jobs']['ci-policy']['timeout-minutes'] = limit
+                self.assert_rejected(changed, 'ci-policy', f'must equal ceiling rounded up: {CI_POLICY_TIMEOUT}')
 
     def test_full_fixtures_cannot_enter_the_pr_path(self):
         changed = copy.deepcopy(self.workflows)
