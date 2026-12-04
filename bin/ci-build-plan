@@ -433,15 +433,28 @@ def proof_diff(ancestor, head):
 
 
 def git_file(rev, path):
-    """A file's text at a revision, or None only when the revision's tree has no such path. Any other read failure raises."""
-    process = subprocess.run(['timeout', '60', 'git', 'show', f'{rev}:{path}'], capture_output=True, text=True)
-    if process.returncode == 0:
-        return process.stdout
-    # `cat-file -e` exits 1 for a missing blob too, so only an empty tree listing proves the path is absent.
+    """A regular file's text at a revision, or None only when the revision's tree has no such path. Any other entry or read failure raises."""
+    def fail(detail):
+        raise ValueError(f'cannot read {path} at {rev}: {detail}')
     listing = subprocess.run(['timeout', '60', 'git', 'ls-tree', '-z', rev, '--', path], capture_output=True)
-    if listing.returncode == 0 and not listing.stdout:
+    if listing.returncode != 0:
+        fail(os.fsdecode(listing.stderr).strip() or 'git ls-tree failed')
+    if not listing.stdout:
         return None
-    raise ValueError(f'cannot read {path} at {rev}: ' + (process.stderr.strip() or os.fsdecode(listing.stderr).strip()))
+    entries = [entry for entry in listing.stdout.split(b'\0') if entry]
+    meta, _, name = entries[0].partition(b'\t')
+    mode, kind, oid = meta.decode().split(' ')
+    if len(entries) != 1 or os.fsdecode(name) != path or kind != 'blob' or mode not in ('100644', '100755'):
+        fail(f'not a regular file (mode {mode}, type {kind})')
+    blob = subprocess.run(['timeout', '60', 'git', 'cat-file', 'blob', oid], capture_output=True)
+    if blob.returncode != 0:
+        fail(os.fsdecode(blob.stderr).strip() or 'git cat-file failed')
+    # A damaged object store can return another valid blob under this ID, so the content must hash to the tree's ID.
+    hashed = subprocess.run(['timeout', '60', 'git', 'hash-object', '--stdin'], input=blob.stdout, capture_output=True)
+    if hashed.returncode != 0 or hashed.stdout.decode().strip() != oid:
+        fail(f'blob {oid} does not match its content')
+    # Same newline handling as the text-mode `git show` this replaced.
+    return blob.stdout.decode().replace('\r\n', '\n').replace('\r', '\n')
 
 
 def proof_history(ancestor, head):

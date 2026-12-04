@@ -698,6 +698,23 @@ class RegistryFastSelectionTest(unittest.TestCase):
         self.assertNotEqual(process.returncode, 0, process.stdout)
         self.assertIn(f'cannot read {deploy} at {shas[0]}', process.stderr)
 
+    def test_proof_fails_closed_when_an_earlier_selection_list_is_a_symlink(self):
+        proof = self.root / 'swamp/proof'
+        target, shas, _ = self.proof_commits(cases={'swamp/proof/demo/run.cases.yaml': 'demo:run'})
+        (proof / 'rules.txt').write_text('** skip\napps/gateway/** demo:run\n')
+        (proof / 'selection.txt').unlink()
+        (proof / 'selection.txt').symlink_to('rules.txt')
+        (self.root / 'apps/gateway/demo').mkdir(parents=True, exist_ok=True)
+        (self.root / 'apps/gateway/demo/run.py').write_text('pass\n')
+        earlier = self.commit(self.initial)
+        (proof / 'selection.txt').unlink()
+        (proof / 'selection.txt').write_text('** skip\napps/gateway/** demo:run\n')
+        self.commit(self.initial)
+        process = self.plan_process(target)
+        self.assertNotEqual(process.returncode, 0, process.stdout)
+        self.assertIn(f'cannot read swamp/proof/selection.txt at {earlier}', process.stderr)
+        self.assertIn('not a regular file', process.stderr)
+
     def test_proof_planner_rejects_an_unmapped_path_even_after_300_mapped_files(self):
         rules = self.root / plan.SELECTION
         rules.parent.mkdir(parents=True)
