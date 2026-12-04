@@ -118,7 +118,7 @@ it('retired 0197 reuse passes head-only and fails the merge check', function (bo
         docsMergeNavigation($root);
         docsMergeCommit($root, 'reuse 0197 on old branch');
         $environment = [];
-        $cacheContents = null;
+        $cacheHash = null;
         if ($cached) {
             // Generate a real Laravel cache pointing at a clean, different tree.
             // Keep all files under fixture .git, never in the tooling's workspace cache.
@@ -131,8 +131,9 @@ it('retired 0197 reuse passes head-only and fails the merge check', function (bo
                 ...$environment,
                 'ORBIT_DOCS_ROOT' => $clean.'/docs',
             ])->mustRun();
-            $cacheContents = file_get_contents($cache);
-            expect($cacheContents)->toBeString()->toContain($clean.'/docs');
+            // The cache can contain service credentials. Compare only the Docs root and a digest.
+            expect((require $cache)['librarian']['path'])->toBe($clean.'/docs');
+            $cacheHash = hash_file('sha256', $cache);
             // Confirm the cached configuration bypasses the requested root.
             $probe = new Process(['php', base_path('artisan'), 'orbit:docs-lint', '--format=text', '--strict'], $root, [
                 ...$environment,
@@ -150,7 +151,7 @@ it('retired 0197 reuse passes head-only and fails the merge check', function (bo
             ->and(docsMergeGit($root, ['rev-parse', 'HEAD']))->toBe($before)
             ->and(docsMergeGit($root, ['status', '--porcelain']))->toBe('');
         if ($cached) {
-            expect(file_get_contents($root.'/.git/cached-config.php'))->toBe($cacheContents);
+            expect(hash_file('sha256', $root.'/.git/cached-config.php'))->toBe($cacheHash);
         }
     });
 })->with(['uncached configuration' => false, 'cached configuration points at clean docs' => true]);

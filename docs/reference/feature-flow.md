@@ -31,6 +31,7 @@ The job selects and runs cases against the PR head without checking out the PR c
 - Orbit also checks each earlier commit of the PR, skipping merges.
 - For a path that still differs at head, it keeps the cases that commit’s own selection list chose.
 - Merges, such as syncs with the target branch, add nothing.
+- Each commit’s explicit names must match its own cases files. A renamed command runs under the head’s name.
 
 The proof run itself:
 
@@ -82,8 +83,10 @@ Matching rules:
 - Last matching line wins; documentation globs (`**/*.md`, `**/*.mdx`, `**/*.mmd`) stay at the bottom.
 - Unmapped paths fail with `proof.path_unmapped`; malformed lines fail with `proof.selection_invalid`.
 - Renames and deletes match both old and new paths; editing `selection.txt` alone selects nothing.
-- A comparison with 300 or more changed files, a missing selection list, or `--all` selects every cases file.
+- A final base-to-head comparison with 300 or more changed files, a missing selection list, or `--all` selects every cases file.
 - Each file supplies its `command`. An explicit mapping to a different command fails with `proof.selection_invalid`.
+- Two names that resolve to one cases file must both match it.
+- The check also applies to a cases file with no case yet.
 
 ### Case-level narrowing
 
