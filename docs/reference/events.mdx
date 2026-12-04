@@ -20,7 +20,7 @@ The Gateway broadcasts an event whenever a record changes so clients such as the
 
 ## JetStream replay
 
-The Gateway also publishes committed `orbit` record envelopes on `orbit.events.<type>`. The EVENTS stream retains up to one hour. Reverb keeps delivering during a bus outage. Conn profile updates stay on the private Reverb channel `conn-profile.<event_key>` with the payload `{profile_id, version}`.
+The Gateway also publishes committed `orbit` record envelopes on `orbit.events.<type>`. The EVENTS stream retains up to one hour. Reverb keeps delivering `orbit` record events during a bus outage. Conn profile updates are NATS-only on the `PROFILE_NOTICES` stream (`orbit.conn.profile.<event_key>.updated`) with the payload `{profile_id, version}`; no live profile notice arrives when NATS is unavailable.
 
 Set `ORBIT_NATS_WS_CERT` and `ORBIT_NATS_WS_KEY` to certificate and key files readable by the NATS service. The certificate must cover the Gateway WireGuard IP and chain to the Orbit root CA. The TLS listener uses that address and `ORBIT_NATS_WS_PORT` (default 4223). The Gateway and managed target realtime discovery responses include `nats_url` when configured. They repeat it as `relay_url`, which `conn-server 0.6.6` reads, until no Node runs `conn-server 0.6.6`.
 
@@ -223,11 +223,11 @@ On `private-operation.{id}`, output changes throttle to once per second while st
 
 Conn profile updates bypass the standard envelope and never publish on `orbit`:
 
-| Event | Channel | Fires when | Payload |
+| Event | NATS subject | Fires when | Payload |
 | --- | --- | --- | --- |
-| `conn.profile.updated` | `private-conn-profile.{key}` | A Conn profile write commits | `{ profile_id, version }` |
+| `conn.profile.updated` | `orbit.conn.profile.{key}.updated` (`PROFILE_NOTICES`) | A Conn profile write commits | `{ profile_id, version }` |
 
-Only `POST /api/v1/conn/broadcasting/auth` authorizes `private-conn-profile.{key}` for the bound Node ([Profile events](/reference/conn#profile-events)).
+Only the NATS auth callout as `conn-profile:{key}` (capped to the key's remaining 15-minute lifetime) authorizes profile update delivery for the bound Node ([Profile events](/reference/conn#profile-events)).
 
 ### Tasks
 

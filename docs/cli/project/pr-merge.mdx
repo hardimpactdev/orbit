@@ -4,7 +4,7 @@ sidebarTitle: "project:pr-merge"
 description: "Squash-merge a pull request that no task group watches, once its merge check is green on the exact head. API and MCP only."
 ---
 
-Merge a pull request of a Project straight into its base branch with a squash merge, when no Task group watches it. The Gateway first reads the PR and its checks with read-only tokens. It then mints a fresh write token. Swamp merges with the expected head SHA, so a moved head refuses. This is the merge step of [stage 4 of the command development pipeline](/reference/command-development-pipeline#4-pr-and-ci) for a PR outside a Task group; a task PR merges through [`task:pr-merge`](/cli/task/pr-merge). There is no merge queue and no GitHub auto-merge.
+Merge a pull request of a Project straight into its base branch with a squash merge, when no Task group watches it. The Gateway first reads the PR and its checks with read-only tokens, then starts the shared merge workflow without `group_id` or `merge_mode` so the workflow defaults to a SHA-bound direct squash (`PUT .../merge` with `merge_method=squash` and `sha`). The step mints a fresh write token when it runs, and a moved head refuses. This is the merge step of [stage 4 of the command development pipeline](/reference/command-development-pipeline#4-pr-and-ci) for a PR outside a Task group; a task PR merges through [`task:pr-merge`](/cli/task/pr-merge). Project intents do not use a merge queue or GitHub auto-merge.
 
 There is no `orbit` command yet. Use the API or the MCP tool `project-pr-merge`.
 

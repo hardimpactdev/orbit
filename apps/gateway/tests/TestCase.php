@@ -8,18 +8,90 @@ use App\Domain\RemotePrograms\RemoteProgramRunner;
 use App\Infrastructure\Swamp\SwampHandshakes;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Foundation\Application;
+use Illuminate\Foundation\Bootstrap\HandleExceptions;
 use Illuminate\Foundation\Testing\CachedState;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Foundation\Testing\RefreshDatabaseState;
 use Illuminate\Foundation\Testing\TestCase as BaseTestCase;
 use Illuminate\Foundation\Testing\WithCachedConfig;
 use Illuminate\Foundation\Testing\WithCachedRoutes;
+use Illuminate\Support\Facades\Facade;
+use RuntimeException;
 use Tests\Support\FakeRemoteProgramRunner;
 use Tests\Support\SeededAgentDigest;
 use Tests\Support\TestDatabaseGuard;
+use Tests\Support\TestDatabasePreparation;
 
 abstract class TestCase extends BaseTestCase
 {
     use WithCachedConfig;
     use WithCachedRoutes;
+
+    public static function setUpBeforeClass(): void
+    {
+        parent::setUpBeforeClass();
+
+        if (RefreshDatabaseState::$migrated) {
+            return;
+        }
+
+        if (! isset(class_uses_recursive(static::class)[RefreshDatabase::class])) {
+            return;
+        }
+
+        self::prepareInMemoryDatabase();
+    }
+
+    private static function prepareInMemoryDatabase(): void
+    {
+        $startedAt = hrtime(true);
+        $app = require Application::inferBasePath().'/bootstrap/app.php';
+        $app->loadEnvironmentFrom('.env.example');
+        TestDatabaseGuard::register($app);
+        SeededAgentDigest::register($app);
+
+        try {
+            $app->make(Kernel::class)->bootstrap();
+
+            $connectionName = $app['config']->get('database.default');
+
+            if (
+                ! is_string($connectionName)
+                || $connectionName === ''
+                || $app['config']->get("database.connections.{$connectionName}.database") !== ':memory:'
+            ) {
+                return;
+            }
+
+            $connection = $app->make('db')->connection($connectionName);
+            $dispatcher = $connection->getEventDispatcher();
+            $connection->unsetEventDispatcher();
+
+            try {
+                $status = $app->make(Kernel::class)->call('migrate:fresh');
+
+                if ($status !== 0) {
+                    throw new RuntimeException("Gateway test database preparation failed with exit code {$status}.");
+                }
+            } finally {
+                if ($dispatcher !== null) {
+                    $connection->setEventDispatcher($dispatcher);
+                }
+            }
+
+            RefreshDatabaseState::$inMemoryConnections[$connectionName] = $connection->getPdo();
+            RefreshDatabaseState::$migrated = true;
+
+            $elapsedSeconds = (hrtime(true) - $startedAt) / 1_000_000_000;
+            TestDatabasePreparation::report($elapsedSeconds);
+        } finally {
+            HandleExceptions::flushState();
+            Facade::clearResolvedInstances();
+            Facade::setFacadeApplication(null);
+            Application::setInstance(null);
+            $app->flush();
+        }
+    }
 
     public function createApplication(): Application
     {

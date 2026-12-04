@@ -127,7 +127,7 @@ Deno.test("zero actual revocations for any delivered pairing fail even when anot
             '{"revoked":true}',
         );
         for (
-            const statuses of [["succeeded"], ["failed"], [
+            const statuses of [["succeeded"], [
                 "succeeded",
                 "succeeded",
             ]]
@@ -157,6 +157,64 @@ Deno.test("zero actual revocations for any delivered pairing fail even when anot
                 ],
             )).valid,
             true,
+        );
+    } finally {
+        await Deno.remove(directory, { recursive: true });
+    }
+});
+
+Deno.test("a matched session whose revoke failed is a retryable failure, never unmatched", async () => {
+    const directory = await Deno.makeTempDir({
+        prefix: "orbit-conn-revoke.",
+        dir: "/tmp",
+    });
+    try {
+        const held = [{ id: 1900, delivered: true, indices: [0] }];
+        // A timeout, a refusal or a 5xx: curl fails the step and leaves no reply.
+        for (const status of ["failed", "cancelled", "skipped"]) {
+            assertEquals(
+                await readReplies(directory, "session", [status], held),
+                {
+                    valid: false,
+                    stdout: '{"valid":false,"completed":[],"revoked":0}',
+                },
+            );
+        }
+        // The request succeeded, but its reply is unreadable.
+        await Deno.writeTextFile(
+            `${directory}/session-0.json`,
+            "<html>502</html>",
+        );
+        assertEquals(
+            JSON.parse(
+                (await readReplies(directory, "session", ["succeeded"], held))
+                    .stdout,
+            ),
+            { valid: false, completed: [], revoked: 0 },
+        );
+        // One revoke answered that it found nothing, the other request failed: nothing is proven, so nothing is unmatched.
+        await Deno.writeTextFile(
+            `${directory}/session-0.json`,
+            '{"revoked":false}',
+        );
+        const partial = await readReplies(
+            directory,
+            "session",
+            ["succeeded", "failed"],
+            [
+                { id: mini.id, delivered: true, indices: [0] },
+                { id: conn.id, delivered: true, indices: [1] },
+            ],
+        );
+        assertEquals(partial.valid, false);
+        assertEquals(JSON.parse(partial.stdout).error_code, undefined);
+        // Every revoke answered and none revoked the pairing's session: that alone is unmatched.
+        assertEquals(
+            JSON.parse(
+                (await readReplies(directory, "session", ["succeeded"], held))
+                    .stdout,
+            ).error_code,
+            "conn.revocation_unmatched",
         );
     } finally {
         await Deno.remove(directory, { recursive: true });
@@ -224,4 +282,63 @@ Deno.test("a held pairing matches only its exact label, never an MCP session of 
     const held = { ...mini, id: 1900, label: "mini via Orbit h3ld0000", held: true };
     assertEquals(selectPairings(JSON.stringify(inventory), [held]).ids, ["held"]);
     assertEquals(selectPairings(JSON.stringify(inventory), [{ ...held, held: false }]).ids, ["held", "cli"]);
+});
+
+Deno.test("a held pairing matches its exact label as an Orbit-held session too, and a device pairing never does", () => {
+    const label = "mini via Orbit h3ld0001";
+    const inventory = [
+        { sessionId: "token", subject: "one-time-token", current: false, client: { label } },
+        { sessionId: "orbit", subject: "orbit-held-session", current: false, client: { label } },
+        { sessionId: "other", subject: "orbit-held-session", current: false, client: { label: "mini via Orbit other000" } },
+    ];
+    const held = { ...mini, id: 1901, label, held: true };
+    for (const row of inventory.slice(0, 2)) {
+        assertEquals(selectPairings(JSON.stringify([row, inventory[2]]), [held]).ids, [row.sessionId]);
+    }
+    assertEquals(selectPairings(JSON.stringify(inventory), [held]).ids, ["token", "orbit"]);
+    // A device pairing with the same label keeps matching only its token-exchange session.
+    assertEquals(selectPairings(JSON.stringify(inventory), [{ ...held, held: false }]).ids, ["token"]);
+});
+
+Deno.test("a held revoke fails, never unmatched, when an inventory row omits subject, current or client", async () => {
+    const label = "mini via Orbit h3ld0002";
+    const held = { ...mini, id: 1902, label, held: true };
+    const complete = { sessionId: "held", subject: "one-time-token", current: false, client: { label } };
+    assertEquals(selectPairings(JSON.stringify([complete]), [held]).ids, ["held"]);
+    const directory = await Deno.makeTempDir({
+        prefix: "orbit-conn-revoke.",
+        dir: "/tmp",
+    });
+    try {
+        for (
+            const row of [
+                { sessionId: "held", current: false, client: { label } },
+                { sessionId: "held", subject: "one-time-token", client: { label } },
+                { sessionId: "held", subject: "one-time-token", current: false },
+                { sessionId: "held", subject: "one-time-token", current: false, client: null },
+                { sessionId: "held", subject: 7, current: false, client: { label } },
+            ]
+        ) {
+            assertThrows(() => selectPairings(JSON.stringify([row]), [held]));
+            await Deno.writeTextFile(`${directory}/inventory.json`, JSON.stringify([complete, row].map((item, index) => ({ ...item, sessionId: `s${index}` }))));
+            const { context, getWrittenResources } = createModelTestContext();
+            await assertRejects(
+                () =>
+                    behavior.methods.select.execute({
+                        directory,
+                        intent: { url: "http://t3.test", labels: [], links: [], pairings: [held] },
+                    }, context),
+                Error,
+                "conn.revocation_failed",
+            );
+            assertEquals(getWrittenResources(), []);
+        }
+        // A device revoke keeps reading the rows it always read.
+        assertEquals(
+            selectPairings(JSON.stringify([{ sessionId: "token", subject: "one-time-token", client: { label } }]), [{ ...held, held: false }]).ids,
+            ["token"],
+        );
+    } finally {
+        await Deno.remove(directory, { recursive: true });
+    }
 });

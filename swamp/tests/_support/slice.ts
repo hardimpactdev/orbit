@@ -78,7 +78,8 @@ function timed(fn: Callback, row: typeof receipt.cases[number]): Callback {
 }
 function select(register: Callback, args: unknown[]) {
   const first = args[0];
-  const name = typeof first === "string" ? first : typeof first === "function" ? first.name : (first as { name: string; fn: Callback }).name ?? (first as { fn: Callback }).fn.name;
+  const definition = first as { name?: string; fn?: Callback };
+  const name = typeof first === "string" ? first : definition.name ?? (definition.fn ?? args[1] as Callback).name;
   pending.push({ register, args, name });
 }
 Object.defineProperty(Deno, "test", { value: Object.assign((...args: unknown[]) => select(register, args), {
@@ -101,8 +102,9 @@ addEventListener("load", () => {
   const selected = pending.filter((_, index) => index % n === k);
   if (!selected.length) throw new Error(`Fixture slice ${value} registered zero tests`);
   for (const test of selected) {
-    const options = test.args[0];
-    const ignored = test.register === register.ignore || typeof options === "object" && options && "ignore" in options && options.ignore;
+    const ignored = test.register === register.ignore || test.args.some((arg) =>
+      arg && typeof arg === "object" && "ignore" in arg && arg.ignore
+    );
     const row = { name: test.name, status: ignored ? "ignored" : "NOT RUN", seconds: 0 };
     receipt.cases.push(row);
     test.register(...test.args.map((arg) => {

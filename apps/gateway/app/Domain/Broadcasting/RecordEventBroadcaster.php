@@ -106,16 +106,16 @@ final class RecordEventBroadcaster
      *
      * @param  array<string, mixed>  $context
      */
-    public function deliver(RecordBroadcast|NamedBroadcast $event, array $context): void
+    public function deliver(RecordBroadcast $event, array $context): void
     {
         $this->deliverReverb($event, $context);
-        if ($event instanceof RecordBroadcast && $event->channel === 'orbit') {
+        if ($event->channel === 'orbit') {
             app(EngineBus::class)->publishEvent($event->type, $event->id, $event->at, $event->data);
         }
     }
 
     /** @param array<string, mixed> $context */
-    private function deliverReverb(RecordBroadcast|NamedBroadcast $event, array $context): void
+    private function deliverReverb(RecordBroadcast $event, array $context): void
     {
         try {
             $connections = $this->realtime->all();
@@ -138,7 +138,7 @@ final class RecordEventBroadcaster
                 $this->send(function () use ($connection, $event): void {
                     $this->realtime->configureBroadcasting($connection);
                     event($event);
-                    if ($event instanceof RecordBroadcast && getenv('ORBIT_TRACE_RECORD_BROADCAST') === '1') {
+                    if (getenv('ORBIT_TRACE_RECORD_BROADCAST') === '1') {
                         error_log('record-broadcast php '.json_encode([
                             $event->channel, $event->broadcastAs(), $event->id, $event->data['sequence'] ?? null,
                         ], JSON_THROW_ON_ERROR));

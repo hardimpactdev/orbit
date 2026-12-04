@@ -355,6 +355,13 @@ class BuildPlanTest(unittest.TestCase):
                 with self.subTest(name=name, main=main):
                     self.assertIn('php', self.selected([f'apps/gateway/resources/agent/{name}'], main))
 
+    def test_a_change_of_the_rust_pin_or_its_reader_selects_the_agent_checks(self):
+        # The agent jobs install the recipe's Rust version with bin/rust-pin, so moving the pin must run them.
+        for path in ('apps/gateway/resources/machine-software/core.yaml', 'bin/rust-pin', 'tools/check_rust_pins.py'):
+            with self.subTest(path=path):
+                self.assertIn('agent', self.selected([path]))
+        self.assertNotIn('agent', self.selected(['tools/test_ci_rust_pins.py']))
+
     def test_the_rust_check_tracks_agent_sources_and_the_node_version(self):
         self.assertIn('agent', self.selected(['apps/agent/src/main.rs']))
         self.assertNotIn('agent', self.selected(['apps/gateway/app/Thing.php']))

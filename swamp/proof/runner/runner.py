@@ -39,6 +39,7 @@ class Run:
         self.names, self.rules, self.baseline, self.sources = {}, {}, {}, {}
         self.log, self.calls, self.acted, self.timings = [], 0, time.time(), {}
         self.shimmed, self.background = set(), []
+        self.role_firewall_faults = set()
         self.failed_calls = []   # steps.failed_call of each CLI call whose expectation failed
         self.operation_wait = 0.0   # the seconds a Node Operation's CLI waited on its copy budget; the case timeout does not count them
         self.evidence.mkdir(parents=True, exist_ok=True)

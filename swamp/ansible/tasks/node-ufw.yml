@@ -1,0 +1,16 @@
+---
+# dpkg owns the diverted frontend across upgrades. All callers, including community.general.ufw,
+# continue to use /usr/sbin/ufw. Re-running these tasks completes an interrupted installation.
+- name: Divert the packaged UFW frontend
+  ansible.builtin.command:
+    argv: [dpkg-divert, --local, --add, --rename, --divert, /usr/sbin/ufw.distrib, /usr/sbin/ufw]
+  environment: { LC_ALL: C }
+  register: ufw_diversion
+  changed_when: ufw_diversion.stdout.startswith('Adding ')
+- name: Lock Node firewall calls before UFW loads its saved rules
+  ansible.builtin.copy:
+    src: node-ufw.py
+    dest: /usr/sbin/ufw
+    owner: root
+    group: root
+    mode: "0755"

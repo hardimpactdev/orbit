@@ -1,6 +1,6 @@
 order = 1470
 cases = [
-  "a publish names its group only for the content check, the import and the push",
+  "a publish names its group only for the content check, fetch, import and push",
   "the publish passes its group to every workspace phase",
   "a workspace phase names its group only for the phase itself",
   "a copy check names its group only for the merge, check, commit and commit-ref phases",

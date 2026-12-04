@@ -435,7 +435,8 @@ fn owned(input: Input) -> Result<(Tuple, bool), Refusal> {
 
 /// The words that delete the rule's record of one family. The specification names that rule, not its index.
 fn delete_args(tuple: &Tuple, family: IpFamily) -> Vec<String> {
-    let words = spec(tuple, family);
+    let mut words = spec(tuple, family);
+    words.extend(["comment".to_owned(), tuple.comment.clone()]);
     let (scope, rule) = words
         .split_first()
         .filter(|(first, _)| *first == "route")

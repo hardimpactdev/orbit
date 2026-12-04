@@ -409,7 +409,7 @@ jobs:
     needs: changes
     if: ${{ toJSON(fromJSON(needs.changes.outputs.jobs)['docs']) != 'false' }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 5
+    timeout-minutes: 3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -490,8 +490,6 @@ jobs:
           bin/docs-impact --gate --base "$DOCS_IMPACT_BASE" --pr-body-file "$RUNNER_TEMP/docs-impact-pr-body.txt"
       - name: Run the complete Docs Pest suite
         working-directory: apps/docs
-        env:
-          ORBIT_CHECK_PROCESSES: '2'
         run: composer test -- --fail-on-empty-test-suite
       - name: Check executor actions against the primitive catalogue
         env:
@@ -546,7 +544,7 @@ jobs:
     needs: changes
     if: ${{ toJSON(fromJSON(needs.changes.outputs.jobs)['web']) != 'false' }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 4
+    timeout-minutes: 12
     defaults:
       run:
         working-directory: apps/web
@@ -572,6 +570,13 @@ jobs:
       - name: Build API contracts
         working-directory: .
         run: composer install --working-dir=apps/gateway --no-dev --no-interaction --prefer-dist
+      - name: Cache installed Web dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            apps/web/node_modules
+            apps/web/tools/api-types/node_modules
+          key: web-deps-${{ runner.os }}-${{ runner.arch }}-bun-1.4.2-${{ hashFiles('apps/web/bun.lock', '.node-version') }}
       - run: bun install --frozen-lockfile
       - uses: ./.github/actions/web-browsers
       - name: Unit and verification tests

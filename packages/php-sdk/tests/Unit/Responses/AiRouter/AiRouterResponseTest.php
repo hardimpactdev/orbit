@@ -9,6 +9,7 @@ use Orbit\Sdk\Responses\AiRouter\AiRouterModelsResponse;
 use Orbit\Sdk\Responses\AiRouter\AiRouterProviderResponse;
 use Orbit\Sdk\Responses\AiRouter\AiRouterProvidersResponse;
 use Orbit\Sdk\Responses\AiRouter\AiRouterStatusResponse;
+use Orbit\Sdk\Responses\AiRouter\AiRouterWindowResponse;
 
 it('maps a fleet status without tokens or keys', function (): void {
     $response = AiRouterStatusResponse::fromGatewayData([
@@ -70,6 +71,37 @@ it('rejects a missing window shown as an invented zero row', function (): void {
         'error' => null,
     ], 'req'))->toThrow(GatewayApiException::class, 'invalid ai-router window');
 });
+
+it('accepts long multi-byte window labels without a length ceiling', function (string $label): void {
+    $window = AiRouterWindowResponse::fromGatewayData([
+        'label' => $label,
+        'used_percent' => 25.0,
+        'remaining_percent' => 75.0,
+        'resets_at' => '2026-09-27T00:00:00Z',
+    ], 'req');
+
+    expect($window->toArray())->toBe([
+        'label' => $label,
+        'used_percent' => 25.0,
+        'remaining_percent' => 75.0,
+        'resets_at' => '2026-09-27T00:00:00Z',
+    ]);
+})->with([
+    'antigravity label' => ['Claude and GPT models · Weekly limit'],
+    'over 128 characters' => [str_repeat('Antigravity quota window · ', 6)],
+]);
+
+it('rejects invalid window payloads', function (array $payload): void {
+    expect(fn () => AiRouterWindowResponse::fromGatewayData($payload, 'req'))
+        ->toThrow(GatewayApiException::class, 'invalid ai-router window');
+})->with([
+    'empty label' => [['label' => '', 'used_percent' => 25.0, 'remaining_percent' => 75.0, 'resets_at' => null]],
+    'non-string label' => [['label' => 123, 'used_percent' => 25.0, 'remaining_percent' => 75.0, 'resets_at' => null]],
+    'non-numeric used_percent' => [['label' => '7d', 'used_percent' => 'bad', 'remaining_percent' => 75.0, 'resets_at' => null]],
+    'non-numeric remaining_percent' => [['label' => '7d', 'used_percent' => 25.0, 'remaining_percent' => 'bad', 'resets_at' => null]],
+    'empty resets_at' => [['label' => '7d', 'used_percent' => 25.0, 'remaining_percent' => 75.0, 'resets_at' => '']],
+    'overlong resets_at' => [['label' => '7d', 'used_percent' => 25.0, 'remaining_percent' => 75.0, 'resets_at' => str_repeat('a', 65)]],
+]);
 
 it('maps a model list and drops fields the collector does not store', function (): void {
     $response = new AiRouterModelsResponse([

@@ -122,7 +122,7 @@ jobs:
     - {step: Protect the .env, condition: {type: always}}
     - {step: Run Project setup steps, condition: {type: always}}
     - {step: 'Create, start Processes', condition: {type: always}}
-    - {step: Hold the Route Nodes, condition: {type: or, conditions: [{type: succeeded}, {type: skipped}]}}
+    - {step: Hold the Route Nodes, condition: {type: succeeded}}
     guard: '${{ inputs.intent.route == null || steps.exists(k, steps[k].status == "failed") }}'
     task:
       type: workflow
@@ -132,27 +132,5 @@ jobs:
         node_id: '${{ inputs.node_id }}'
         parent_run_id: '${{ run.id }}'
         kind: route.create
-        intent: '${{ inputs.intent.route }}'
+        intent: '${{ bytes(steps["Hold the Route Nodes"].outputs.stdout).json().data.route }}'
         execution_secrets: '${{ inputs.intent.route_secrets }}'
-  - name: Release the Route Nodes
-    labels: {role: swamp}
-    queueTimeout: 30
-    writes: true
-    guard: '${{ !("Hold the Route Nodes" in steps) }}'
-    task:
-      type: behavior
-      behaviorType: command/shell
-      behaviorName: ${{ "route-hold-release" }}
-      methodName: execute
-      inputs:
-        run: "curl --fail --silent --show-error --proto =https --max-time 30 --retry 2 --retry-all-errors --retry-delay 1 \\\n  --cacert /usr/local/share/ca-certificates/orbit-managed-root-ca.crt \\\n  --header 'Content-Type: application/json' --header 'Accept: application/json' \\\n  --data \"$ORBIT_HOLD_REQUEST\" \"$ORBIT_HOLD_URL\" || true\n"
-        env:
-          ORBIT_HOLD_URL: ${{ "https://gateway.orbit/api/v1/direct-operations/" + string(inputs.operation_id) + "/route-release" }}
-          ORBIT_HOLD_REQUEST: '${{ "{\"run_id\":\"" + run.id + "\"}" }}'
-    dependsOn:
-    - step: Create the Route
-      condition:
-        type: always
-    - step: Hold the Route Nodes
-      condition:
-        type: always

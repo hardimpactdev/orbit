@@ -26,6 +26,7 @@ use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskEnd;
 use App\Jobs\Proof\CancelProofGroup;
 use App\Models\Operation;
+use App\Models\TaskPullRequestMergeQueue;
 use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -73,6 +74,12 @@ final readonly class CancelOperationAction
                     'status' => OperationStatus::Cancelled, 'finished_at' => now(), 'error_code' => null,
                     'current_step' => null, 'failed_step' => null, 'lock_key' => null,
                     ...($recovery === null ? [] : ['result' => [...($operation->result ?? []), 'recovery' => $recovery]])]);
+                if ($operation->kind === OperationKinds::TasksPrMerge) {
+                    TaskPullRequestMergeQueue::query()
+                        ->where('operation_id', $operation->id)
+                        ->where('status', TaskPullRequestMergeQueue::Pending)
+                        ->update(['status' => TaskPullRequestMergeQueue::Cancelled, 'reconciled_at' => now()]);
+                }
             } elseif ($operation->cancel_requested_at === null) {
                 $this->store->change($operation, ['cancel_requested_at' => now()]);
                 if (RustLocalOperation::owns($operation)) {

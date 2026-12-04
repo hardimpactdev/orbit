@@ -168,8 +168,9 @@ it('compares Project squash projection across a TLS forge', function (string $mo
                 'SSL_CERT_FILE' => $fixture.'/ca.crt',
                 'ORBIT_PATH' => 'repos/nckrtl/launch/pulls/42/merge',
                 'ORBIT_HEAD' => $head,
+                'ORBIT_MERGE_MODE' => 'squash',
             ];
-            $squash = projectForgeCommand('operation-task-pr-merge', 'Squash on expected head', $env, shortenWait: true);
+            $squash = projectForgeCommand('operation-task-pr-merge', 'Enqueue or squash on expected head', $env, shortenWait: true);
             $received = $mode === 'receipt';
             expect($squash->getExitCode())->toBe($received ? 0 : 124);
             $outputs = ['exitCode' => $squash->getExitCode(), 'stdout' => trim($squash->getOutput())];
@@ -180,11 +181,11 @@ it('compares Project squash projection across a TLS forge', function (string $mo
             $status = $received ? 'succeeded' : 'failed';
             if (! $received) {
                 $operation->update(['state' => [...$operation->state, 'native_failure' => [
-                    'failed_step' => 'Squash on expected head', 'detail' => 'Squash on expected head timed out after 1s', 'stderr_recorded' => false,
+                    'failed_step' => 'Enqueue or squash on expected head', 'detail' => 'Enqueue or squash on expected head timed out after 1s', 'stderr_recorded' => false,
                 ]]]);
             }
             projectForgeSettle($serve, $operation, $run, $status, [
-                ['name' => 'merge', 'steps' => [['name' => 'Squash on expected head', 'status' => $status, 'outputs' => $outputs]]],
+                ['name' => 'merge', 'steps' => [['name' => 'Enqueue or squash on expected head', 'status' => $status, 'outputs' => $outputs]]],
                 ['name' => 'cleanup', 'steps' => [['name' => 'Clean up the token', 'status' => 'succeeded'],
                     ['name' => 'Confirm the merge', 'status' => $status]]],
             ]);

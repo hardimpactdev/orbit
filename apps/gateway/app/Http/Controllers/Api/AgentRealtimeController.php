@@ -7,8 +7,6 @@ namespace App\Http\Controllers\Api;
 use App\Actions\Broadcasting\PresenceChannelSigner;
 use App\Actions\NodeFacts\AgentWatchListAction;
 use App\Actions\NodeFacts\RecordNodeFactAction;
-use App\Actions\Tasks\ListAgentWorkspacesAction;
-use App\Data\Tasks\AgentWorkspaceData;
 use App\Domain\Broadcasting\RealtimeConnection;
 use App\Domain\Logs\LogStream;
 use App\Domain\Logs\LogStreamStore;
@@ -57,18 +55,6 @@ final class AgentRealtimeController extends Controller
                 'log_channel' => "presence-node-logs.{$id}",
                 'member' => "agent.{$id}",
             ],
-            'meta' => ['request_id' => $request->attributes->getString('orbit.request_id')],
-        ]);
-    }
-
-    /** The task checkouts the caller's agent watches (ADR 0151). */
-    public function workspaces(Request $request, ManagedNodeEligibility $eligibility, ListAgentWorkspacesAction $action): JsonResponse
-    {
-        $node = $this->peer($request);
-        $this->ensureEligible($node, $eligibility);
-
-        return response()->json([
-            'data' => array_map(static fn (AgentWorkspaceData $workspace): array => $workspace->toArray(), $action->execute($node)),
             'meta' => ['request_id' => $request->attributes->getString('orbit.request_id')],
         ]);
     }

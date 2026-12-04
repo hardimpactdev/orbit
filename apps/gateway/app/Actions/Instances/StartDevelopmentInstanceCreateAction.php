@@ -116,7 +116,7 @@ final readonly class StartDevelopmentInstanceCreateAction
                 : app(DevelopmentInstanceBranchAdmission::class)->reserve($project, $observed, $selection, $instance, $caller);
             $created = ! $instance instanceof Instance;
             // A container Instance is the Project's default, or a clone of that default ($source).
-            [$container, $source] = $this->container($project, $node, $name, $instance, $data, $taskOwner instanceof Task, $agentDigest);
+            [$container, $source] = $this->container($project, $node, $name, $instance, $data, $agentDigest);
             InstancePlacement::place($project, $node, $container);
             if ($taskOwner instanceof Task && ($instance instanceof Instance || ! $source instanceof Instance)) {
                 throw new ResourceOperationException('tasks.copy_name_taken', "A task copy is a new clone of the default; Instance [{$name}] cannot be one.", 409);
@@ -386,12 +386,12 @@ final readonly class StartDevelopmentInstanceCreateAction
 
     /**
      * Whether this create makes a container Instance, and of which default (docs/reference/development-containers.md#lifecycle). The
-     * Project's one new `default` is a container, and every new non-default clones it on its Node. An existing checkout keeps
-     * its retry path until it migrates; no new checkout is reserved here.
+     * Project's one new `default` is a container, and every new non-default clones it on its Node or on another Node holding the
+     * default's current proof seed. An existing checkout keeps its retry path until it migrates; no new checkout is reserved here.
      *
      * @return array{0: bool, 1: Instance|null} Whether it is a container, and the default it clones
      */
-    private function container(Project $project, Node $node, string $name, ?Instance $instance, CreateInstanceData $data, bool $taskCopy, ?string $agentDigest = null): array
+    private function container(Project $project, Node $node, string $name, ?Instance $instance, CreateInstanceData $data, ?string $agentDigest = null): array
     {
         if ($instance instanceof Instance) {
             $runtime = $instance->runtime()->first();
@@ -404,10 +404,10 @@ final readonly class StartDevelopmentInstanceCreateAction
         }
         $default = $name === 'default' ? null : Instance::query()->where('project_id', $project->id)->where('name', 'default')->first();
         if ($default instanceof Instance && $default->runtime()->exists()) {
-            // A clone is made on its default's Node. A proof copy may go to another Node that holds the default's current seed
-            // (TaskStart::seed); the database keeps the same rule.
+            // A clone is made on its default's Node, or on another Node that holds the default's current seed
+            // (TaskStart::seed); the database keeps the same rule. CI-only Nodes stay gated in InstancePlacement::assert().
             $seeds = app(ProofSeeds::class);
-            if ($default->node_id !== $node->id && ! ($taskCopy && $seeds->source()?->instance_id === $default->id && $seeds->holder($node) !== null)) {
+            if ($default->node_id !== $node->id && ! ($seeds->source()?->instance_id === $default->id && $seeds->holder($node) !== null)) {
                 throw new ResourceOperationException('instance.default_missing',
                     "The Project's default Instance runs on Node [{$default->node_id}]. Create its other Instances there.", 409);
             }

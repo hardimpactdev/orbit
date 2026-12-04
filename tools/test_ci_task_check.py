@@ -435,6 +435,16 @@ class FixtureRunTest(unittest.TestCase):
         self.assertEqual(check['report']([part], 'a' * 40, 1)[-1],
                          'Task check PASSED with incomplete coverage (budget exhausted; CI must finish) against aaaaaaaaaaaa in 1.0s')
 
+    def test_all_ignored_units_are_named_in_the_fixtures_part(self):
+        part, calls = self.fixtures(self.plan(10), 200, 0, 'skipped')
+        self.assertIn('--allow-all-ignored', calls[0])
+        self.assertEqual(part.status, 'skipped')
+        self.assertEqual(part.detail, '0 of 3 planned units passed; all cases ignored: ' + ', '.join(self.UNITS))
+        a, b, c = self.UNITS
+        part, _ = self.fixtures(self.plan(10), 200, 1, {a: 'skipped', b: 'FAILED', c: 'passed'})
+        self.assertEqual(part.status, 'FAILED')
+        self.assertEqual(part.detail, f'1 of 3 planned units passed; failed: {b}; all cases ignored: {a}')
+
     def test_a_unit_that_ran_and_failed_fails_the_check(self):
         part, _calls = self.fixtures(self.plan(), 110, 1, {'swamp/tests/a_test.ts': 'FAILED'}, 'a failed')
         self.assertEqual((part.status, part.output), ('FAILED', 'a failed'))

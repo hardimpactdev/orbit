@@ -1797,9 +1797,9 @@ cases:
   expected: ["ufw route allow in on orbitinst0 out on orbit from 10.253.0.7 to 10.44.0.9 port 8443 proto tcp comment 'orbit:instance-7-websocket'"]
 - file: instance-connection-environment.yml
   task: Delete the websocket firewall rules the plan no longer names
-  field: vars.rule
+  field: ansible.builtin.command.cmd
   context: connection-websocket-route-rule
-  expected: [ufw, route, allow, in, 'on', orbitinst0, out, 'on', orbit, from, 10.253.0.7, to, 10.44.0.3, port, '8443', proto, tcp]
+  expected: "ufw --force route delete allow in on orbitinst0 out on orbit from 10.253.0.7 to 10.44.0.3 port 8443 proto tcp comment 'orbit:instance-7-websocket'"
 - file: instance-container-destroy.yml
   task: Delete the inner volume's snapshots
   field: loop
@@ -1836,14 +1836,14 @@ cases:
   expected: []
 - file: instance-container-destroy.yml
   task: Delete only this Instance's rules
-  field: vars.rule
+  field: ansible.builtin.command.cmd
   context: instance-destroy-firewall-route-rule
-  expected: [ufw, route, deny, in, 'on', orbit, out, 'on', orbitinst0, from, 10.44.0.128/25, to, 10.253.0.7, port, '3773', proto, tcp]
+  expected: "ufw --force route delete deny in on orbit out on orbitinst0 from 10.44.0.128/25 to 10.253.0.7 port 3773 proto tcp comment 'orbit:instance-7-t3-task-vms'"
 - file: instance-container-destroy.yml
   task: Delete only this Instance's rules
-  field: vars.rule
+  field: ansible.builtin.command.cmd
   context: instance-destroy-firewall-plain-rule
-  expected: [ufw, allow, in, 'on', orbitinst0, from, 10.253.0.7, to, 10.44.0.7, port, '3306', proto, tcp]
+  expected: "ufw --force delete allow in on orbitinst0 from 10.253.0.7 to 10.44.0.7 port 3306 proto tcp comment 'orbit:instance-7-database'"
 - file: ai-router-model-forwarder.yml
   task: Check that the forwarder's table dropped it
   field: ansible.builtin.assert.that
@@ -1924,8 +1924,8 @@ cases:
   field: loop
   context: ufw-numbered
   expected:
-  - 3
-  - 2
+  - ["3", "orbit:deny"]
+  - ["2", "orbit:allow"]
 - file: tasks/firewall.yml
   task: Find the Node allows of removed pairs
   field: ansible.builtin.set_fact.firewall_retire

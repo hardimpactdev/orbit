@@ -46,7 +46,7 @@ Physical slots do not belong to a database and never block removal. MySQL, Valke
 
 ## Native order
 
-The [Gateway engine](/reference/gateway-engine#instancedestroy) can remove a forced, non-default development clone with no other teardown in its plan. It first withdraws the clone's private Routes with [route.destroy's engine steps](/reference/gateway-engine#routedestroy), without the DNS grace. The Instance and its runtime remain recorded while the Node's removal receipt is missing. The same completion and retry rules apply after a receipt arrives.
+The [Gateway engine](/reference/gateway-engine#instancedestroy) can remove a forced, non-default development clone with no other teardown in its plan. It first withdraws the clone's private Routes with [route.destroy's engine steps](/reference/gateway-engine#routedestroy), without the DNS grace. Executor 0.56.0 checks the ownership comment when it reads the forwarding rule, then deletes by traffic tuple. Checking the comment again at deletion requires a published executor with that change and an updated Gateway pin. The Instance and its runtime remain recorded while the Node's removal receipt is missing. The same completion and retry rules apply after a receipt arrives.
 
 While a task copy's [sync on the engine](/reference/gateway-engine#taskssync) holds the copy's Instance lock, removal of that copy, including the one `task:cancel` starts, refuses with HTTP 409 `operation.target_busy` until the sync ends.
 
@@ -65,6 +65,8 @@ A database held open by an external client fails with `database.in_use`, `databa
 ## Retry and ownership
 
 Run budgets are 60 seconds (host) or 600 seconds (container), plus up to 540 seconds for teardown, 330 seconds per withdrawn Route, and 180 seconds for databases.
+
+When a task copy is destroyed, the Gateway deletes the rendered environment and the read credential for each of its publish operations from the execution vault.
 
 A failed or cancelled removal keeps its intent and `removing` status. Start a fresh `instance:destroy` with a new idempotency key to converge; retries skip an already-completed Route withdrawal and treat already-deleted parts as done. Failed container steps on Swamp record up to 4 KiB of redacted stderr in `error.detail`. On the engine, the container's removal composes catalogue primitives, which keep their detail in the Node's log, so `error.detail` usually holds a fixed sentence ([Gateway engine](/reference/gateway-engine#instancedestroy)).
 

@@ -105,7 +105,9 @@ Apply or remove the guard with `orbit ai-router:task-guard [--remove]` (`POST /a
 
 ### The guard follows its config
 
-Each guard or forwarder run records a config digest (Caddyfile, UFW rules, state, and playbooks; no secrets). After a Gateway release's fleet phase settles, its `ai_router_guard` [follow-up phase](/reference/gateway-recovery#follow-up-phases) compares the rendered digest and automatically re-applies the guard if it changed (reporting `current`, `pending`, `absent`, `disabled`, or `failed` with `release_follow_up_failed` on error).
+After a Gateway release's fleet phase settles, the `ai_router_guard` [follow-up phase](/reference/gateway-recovery#follow-up-phases) compares the installed guard's config digest and reapplies the guard if it changed. It then compares each installed Node forwarder's Caddyfile with the release's version and reapplies changed forwarders one at a time. This updates routes such as the GitHub token route even when the guard itself is current.
+
+After a forwarder fails, the phase stays `pending` while the release attempts the remaining Nodes. It then reaches `failed` and raises `release_follow_up_failed` for the first failure. A later release can retry the failed Nodes. The other settled states are `current`, `absent`, and `disabled`.
 
 ## Routed agent clients
 
@@ -180,7 +182,7 @@ The forwarder also proxies four exact paths from containers to the Gateway API o
 | `POST /orbit/v1/copy/handoff` | `/api/v1/copy/handoff` |
 | `GET /orbit/v1/github/token` | `/api/v1/github/token`, with a clone's [GitHub key](/reference/development-containers#github-read-token) |
 
-All other paths forward to the guard on port `8318`. Re-apply the forwarder on each agent Node if the Gateway's WireGuard IP changes.
+All other paths forward to the guard on port `8318`. Reapply the forwarder on an agent Node to pick up routing changes before the next Gateway release.
 
 ## Teardown
 
