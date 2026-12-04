@@ -411,7 +411,7 @@ final readonly class ProofRunIntent
                 $changes = $this->source->changes($commit);
             } else {
                 $range = $this->source->range($base, $commit);
-                $history = $range === null ? null : $this->source->history($base, $commit);
+                $history = $range === null ? null : $this->source->history($base, $commit, $range->changes->complete ? $range->changes->paths() : []);
                 if ($range === null || $history === null || ! in_array($range->status, [GitHubComparisonStatus::Ahead, GitHubComparisonStatus::Identical], true)
                     || $range->changes->mergeBase !== $base) {
                     throw new ResourceOperationException('proof.base_not_ancestor', 'The proof base must be an ancestor of the tested commit.', 409);
@@ -420,12 +420,9 @@ final readonly class ProofRunIntent
                 // Each PR commit keeps what its own rules selected for a change the head still holds. Merges, such as target syncs, add nothing.
                 $commits = [];
                 foreach ($history as $sha => $commitChanges) {
-                    if (! $commitChanges->complete) {
-                        $changes = new ProofChangedFiles($changes->mergeBase, $changes->files, false);
-                    }
                     $commits[] = ['list' => $this->source->file($sha, ProofSelectionList::Path), 'paths' => $commitChanges->paths()];
                 }
-                $earlier = ProofSelection::earlier($commits, $range->changes->paths());
+                $earlier = ProofSelection::earlier($commits, $changes->paths());
             }
             $list = $this->source->file($commit, ProofSelectionList::Path);
             $casesFiles = ProofSelection::casesFiles($this->source->proofPaths($commit));

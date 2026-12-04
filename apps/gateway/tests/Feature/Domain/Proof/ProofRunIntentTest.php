@@ -145,7 +145,7 @@ function proofSource(): object
         /** @var array<string,ProofChangedFiles>|null non-merge commit => its own diff; null when the base is not an ancestor */
         public ?array $history = [];
 
-        public function history(string $base, string $head): ?array
+        public function history(string $base, string $head, array $present = []): ?array
         {
             return $this->history;
         }
@@ -761,6 +761,29 @@ it('selects only the PR diff when the head merges a large target update', functi
 
     expect($proof->input['everything_because'])->toBeNull()
         ->and($proof->input['selected_commands'])->toBe(['firewall:allow']);
+});
+
+it('uses the CI case selection when a cleanup leaves one file from a capped commit', function (): void {
+    config(['proof.execution' => false]);
+    $source = proofSource();
+    $base = str_repeat('a', 40);
+    $middle = str_repeat('c', 40);
+    $file = 'swamp/proof/firewall/allow.cases.yaml';
+    $surviving = new ProofChangedFile($file, 'modified');
+    $reverted = array_map(static fn (int $i): ProofChangedFile => new ProofChangedFile("docs/{$i}.md", 'modified'), range(1, 299));
+    $source->history = [$middle => new ProofChangedFiles($base, [...$reverted, $surviving], false), PROOF_SHA => new ProofChangedFiles($middle, $reverted, true)];
+    $source->ranges[$base] = new ProofCommitRange(GitHubComparisonStatus::Ahead, new ProofChangedFiles($base, [$surviving], true));
+    $source->paths[] = 'swamp/proof/firewall/deny.cases.yaml';
+    $source->documents[PROOF_SHA.':swamp/proof/firewall/deny.cases.yaml'] = "command: firewall:deny\ncases:\n  - {id: deny, batch: fresh-fleet}\n";
+    $source->documents[PROOF_SHA.':'.$file] = "command: firewall:allow\ncases:\n  - {id: allow, batch: fresh-fleet}\n  - {id: other, batch: fresh-fleet}\n";
+    $selected = ['command' => 'firewall:allow', 'file' => $file, 'only' => ['allow'], 'reasons' => ['allow' => 'changed']];
+    $source->selection = ['version' => 1, 'base' => $base, 'head' => PROOF_SHA, 'files' => [$selected]];
+    proofWorld($source);
+
+    $proof = proofAdmitted(base: $base);
+
+    expect($proof->input['everything_because'])->toBeNull()
+        ->and($proof->input['cases'])->toBe([$selected]);
 });
 
 it('uses the historical selection list and current population for a whole-file selection', function (string $state): void {
