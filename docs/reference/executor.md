@@ -59,7 +59,7 @@ Before enabling `ORBIT_EXECUTOR_WAKE_ENABLED` or `ORBIT_EXECUTOR_POWER_ENABLED`,
 php artisan orbit:executor-parity [--json]
 ```
 
-The command inspects each executor Node over pinned SSH and exits `0` only when every Node runs the pinned binary on disk and in memory, has an active `orbit-executor.service`, and has no unrecorded frozen containers (`instance.frozen_unrecorded`). On `app-dev` Nodes that run Caddy, including those whose failed role still serves a site, parity also requires a readable Caddy configuration and checks each loaded [activation proxy](#activation-proxy).
+The command inspects each executor Node over pinned SSH and exits `0` only when every Node runs the pinned binary on disk and in memory, has an active `orbit-executor.service`, and has no unrecorded frozen containers (`instance.frozen_unrecorded`). If an active or provisioning role installs Caddy (including `app-dev` and `app-prod`), or the Node has a configured Caddy site, parity also requires a readable Caddy configuration and checks each loaded [activation proxy](#activation-proxy).
 
 | Problem | Fix |
 | --- | --- |

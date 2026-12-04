@@ -86,14 +86,14 @@ it('checks the pinned executor on every managed Linux Node, including a Node wit
     parityNode('mac', '10.45.0.7', RoleName::Agent)->forceFill(['platform' => 'macos'])->saveQuietly();
     $this->reports = ['10.45.0.2' => new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\ncaddy:\n", '', 1, false),
         '10.45.0.4' => new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\ncaddy:\n", '', 1, false),
-        '10.45.0.3' => new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\n", '', 1, false),
+        '10.45.0.3' => new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\ncaddy:\n", '', 1, false),
         '10.45.0.5' => new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\n", '', 1, false)];
 
     $this->artisan('orbit:executor-parity', ['--json' => true])
         ->expectsOutputToContain('"ok":true')
         ->assertSuccessful();
 
-    expect($this->probes['10.45.0.3'])->not->toContain('127.0.0.1:2019')
+    expect($this->probes['10.45.0.3'])->toContain('127.0.0.1:2019')
         ->and($this->probes['10.45.0.5'])->not->toContain('127.0.0.1:2019')
         ->and($this->probes)->not->toHaveKey('10.45.0.6')->not->toHaveKey('10.45.0.7');
 });
@@ -272,6 +272,17 @@ it('refuses a Node whose loaded Caddy config it could not read', function (): vo
         '10.45.0.1' => new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\ncaddy:\n", '', 1, false)];
 
     $this->artisan('orbit:executor-parity')->expectsOutputToContain("app-dev-1 (#{$this->first->id}): caddy.config_unreadable")->assertFailed();
+});
+
+it('refuses an active app-prod Node with a healthy executor when its Caddy config is unreadable', function (): void {
+    $prod = parityNode('app-prod', '10.45.0.3', RoleName::AppProd);
+    $healthy = new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\ncaddy:\n", '', 1, false);
+    $this->reports = ['10.45.0.2' => $healthy, '10.45.0.4' => $healthy,
+        '10.45.0.3' => new CommandResult(0, "{$this->pinned}\n{$this->pinned}\nactive\nfrozen:\n", '', 1, false)];
+
+    $this->artisan('orbit:executor-parity')
+        ->expectsOutputToContain("app-prod (#{$prod->id}): caddy.config_unreadable")
+        ->assertFailed();
 });
 
 it('requires a readable Caddy config when a failed role still serves a site', function (): void {

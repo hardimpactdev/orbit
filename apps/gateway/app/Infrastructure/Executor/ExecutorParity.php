@@ -236,7 +236,7 @@ final readonly class ExecutorParity
         if (! is_string($host) || $host === '') {
             return $unreachable;
         }
-        $checkCaddy = $node->roles->contains('role', RoleName::AppDev) && $this->caddy->applies($node);
+        $checkCaddy = $this->caddy->applies($node);
         try {
             $result = $this->ssh->execute(new SshConnection($host, $node->user, 22, $this->keys->privateKeyPath(), $this->knownHosts->path()),
                 new RemoteCommand(['sh', '-c', self::Read.($checkCaddy ? self::ReadCaddy : '')], maxOutputBytes: 1048576, timeout: 15.0));
