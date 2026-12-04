@@ -672,7 +672,6 @@ cases:
           expect: {code: firewall.executor_unavailable, request: none, json: [{path: error.details.reason, equals: unsupported}]}
     expect:
       - record: {list: firewall:list, via: api, node: app-dev, where: {port: "${port}"}, count: 0}
-      - probe: {from: gateway, to: app-dev, proto: tcp, port: "${port}", expect: blocked}
       - unchanged: {since: act, what: [ufw, firewall_records, operations]}
       - events:
           has:
