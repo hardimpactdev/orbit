@@ -5,6 +5,26 @@ declare(strict_types=1);
 use Illuminate\Filesystem\Filesystem;
 use Symfony\Component\Process\Process;
 
+/**
+ * Wait until stdout holds $count complete lines and return them. Matching single reads can miss
+ * a line split across them, and a partial first line is not a usable directory path.
+ *
+ * @return list<string>
+ */
+function pestPlainLines(Process $process, int $count): array
+{
+    $output = $process->getOutput();
+    if (substr_count($output, "\n") < $count) {
+        $process->waitUntil(function (string $type, string $chunk) use (&$output, $count): bool {
+            $output .= $type === Process::OUT ? $chunk : '';
+
+            return substr_count($output, "\n") >= $count;
+        });
+    }
+
+    return array_slice(explode("\n", $output), 0, $count);
+}
+
 it('owns temporary files before PHP starts and removes them even when the command fails', function (int $exit): void {
     $script = 'import json,os,pathlib,sys; root=os.environ["TMPDIR"]; '
         .'pathlib.Path(root,"123.php").write_text("fixture"); '
@@ -45,19 +65,24 @@ PY;
 })->skip(PHP_OS_FAMILY !== 'Linux', 'Orphan adoption uses Linux subreapers.');
 
 it('forwards the first interrupt and forces an uncooperative child to stop on the second', function (): void {
-    $script = 'import os,signal,time; signal.signal(signal.SIGTERM,lambda *_: print("interrupted",flush=True)); '
-        .'print(os.environ["TMPDIR"],flush=True); time.sleep(60)';
+    // The child blocks SIGTERM before it reports ready and then waits for it, so a forwarded signal
+    // stays pending until collected. A handler plus time.sleep() loses a signal that lands just
+    // before the sleep starts: the handler then waits for the full sleep.
+    $script = 'import os,signal,time; signal.pthread_sigmask(signal.SIG_BLOCK,{signal.SIGTERM}); '
+        .'print(os.environ["TMPDIR"],flush=True); signal.sigwait({signal.SIGTERM}); '
+        .'print("interrupted",flush=True); time.sleep(60)';
     $process = new Process([dirname(__DIR__, 4).'/bin/pest-plain', 'python3', '-c', $script], timeout: 10);
     $process->start();
-    $process->waitUntil(fn (string $type, string $output): bool => str_contains($output, 'run-'));
-    $directory = trim($process->getOutput());
+    $directory = pestPlainLines($process, 1)[0];
+    expect($directory)->toContain('/run-');
     $process->signal(SIGTERM);
-    $process->waitUntil(fn (string $type, string $output): bool => str_contains($output, 'interrupted'));
+    expect(pestPlainLines($process, 2)[1] ?? null)->toBe('interrupted');
     expect($process->isRunning())->toBeTrue();
     $process->signal(SIGTERM);
     $process->wait();
 
     expect($process->getExitCode())->toBe(143)
+        ->and($process->getOutput())->toBe($directory."\ninterrupted\n")
         ->and(is_dir($directory))->toBeFalse();
 });
 
@@ -187,20 +212,19 @@ it('lets the command finish its interrupt cleanup before removing temporary file
     $script = <<<'PYTHON'
 import os,signal,sys,time
 
-def cleanup(*_):
-    time.sleep(1.2)
-    assert os.path.isdir(os.environ['TMPDIR'])
-    print('cleanup finished',flush=True)
-    sys.exit(0)
-
-signal.signal(signal.SIGTERM,cleanup)
+# Block, report ready, then wait: a handler plus time.sleep() can miss a signal sent right after the print.
+signal.pthread_sigmask(signal.SIG_BLOCK,{signal.SIGTERM})
 print(os.environ['TMPDIR'],flush=True)
-time.sleep(60)
+signal.sigwait({signal.SIGTERM})
+time.sleep(1.2)
+assert os.path.isdir(os.environ['TMPDIR'])
+print('cleanup finished',flush=True)
+sys.exit(0)
 PYTHON;
     $process = new Process([dirname(__DIR__, 4).'/bin/pest-plain', 'python3', '-c', $script], timeout: 10);
     $process->start();
-    $process->waitUntil(fn (string $type, string $output): bool => str_contains($output, 'run-'));
-    $directory = trim($process->getOutput());
+    $directory = pestPlainLines($process, 1)[0];
+    expect($directory)->toContain('/run-');
     $process->signal(SIGTERM);
     $process->wait();
 
@@ -243,29 +267,27 @@ it('lets a worker finish interrupt cleanup after its leader exits', function (in
     $script = <<<'PYTHON'
 import os,pathlib,signal,subprocess,sys,time
 markers = pathlib.Path(sys.argv[1])
+# Both processes block the signals before they report ready and then wait for one, so a signal
+# that arrives early stays pending. The worker inherits the blocked mask.
+interrupts = {signal.SIGTERM,signal.SIGINT}
+signal.pthread_sigmask(signal.SIG_BLOCK,interrupts)
 worker = '''import os,pathlib,signal,sys,time
 markers = pathlib.Path(sys.argv[1])
-def cleanup(*_):
-    (markers/'started').touch()
-    time.sleep(1.4)
-    assert pathlib.Path(os.environ['TMPDIR']).is_dir()
-    (markers/'finished').touch()
-    sys.exit(0)
-signal.signal(signal.SIGTERM,cleanup)
-signal.signal(signal.SIGINT,cleanup)
 (markers/'ready').touch()
-time.sleep(60)
+signal.sigwait({signal.SIGTERM,signal.SIGINT})
+(markers/'started').touch()
+time.sleep(1.4)
+assert pathlib.Path(os.environ['TMPDIR']).is_dir()
+(markers/'finished').touch()
+sys.exit(0)
 '''
 detached = sys.argv[3]=='detached'
 child = subprocess.Popen([sys.executable,'-c',worker,str(markers)],stdout=None if sys.argv[2]=='held' else subprocess.DEVNULL,start_new_session=detached)
-def leader_cleanup(sig,_):
-    if detached: os.kill(child.pid,sig)
-    sys.exit(0)
-signal.signal(signal.SIGTERM,leader_cleanup)
-signal.signal(signal.SIGINT,leader_cleanup)
 while not (markers/'ready').exists(): time.sleep(0.01)
 print(os.environ['TMPDIR'],flush=True)
-time.sleep(60)
+sig = signal.sigwait(interrupts)
+if detached: os.kill(child.pid,sig)
+sys.exit(0)
 PYTHON;
     $process = new Process([dirname(__DIR__, 4).'/bin/pest-plain', 'python3', '-c', $script, $markers, $holdsOutput ? 'held' : 'closed', $detached ? 'detached' : 'group'], timeout: 10);
 
