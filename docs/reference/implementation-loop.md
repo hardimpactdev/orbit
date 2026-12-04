@@ -58,6 +58,8 @@ Local `bin/ci-units run` timing files (`ci-unit-times.json`) are ignored by Git 
 
 `.github/actions/php/action.yml` installs PHP 8.5 (`coverage: none`, no TIA) and Composer 2.10.3. Web jobs use Bun 1.4.2 and `.node-version`. Static PHP binary compilation (`bin/php-build`) validates pins on PRs and builds/publishes only on `main`.
 
+The Docs job removes `GITHUB_TOKEN`, `GH_TOKEN` and `COMPOSER_AUTH` before the impact gate and the Pest suite. The suite runs Composer with a fresh configuration directory.
+
 ### Full suites gate merges
 
 Pull requests run fast unit/static/control checks and selected proofs. The `merge_group` run adds the selected Swamp fixture shards. Every changed PHP project runs its full Pest suite in CI; Test Impact Analysis (`--tia`, `--locally`, `PEST_TIA`) is disabled.

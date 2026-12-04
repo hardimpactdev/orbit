@@ -486,6 +486,113 @@ describe('proof:run admission', function (): void {
         expect($proof->error_code)->toBe('proof.selection_invalid')
             ->and(proofFailureDetail($proof))->toBe('Selected command firewall:allow has no valid cases.');
     })->with(['head' => [false, false], 'range' => [true, false], 'capped head' => [false, true], 'capped range' => [true, true]]);
+    it('refuses an explicit mapping that disagrees with its cases file when the changed file list is incomplete', function (bool $range): void {
+        $source = proofSource();
+        $source->complete = false;
+        $deploy = 'swamp/proof/gateway/release-deploy.cases.yaml';
+        $code = new ProofChangedFile('apps/gateway/app/Actions/Fleet/DeployRelease.php', 'modified');
+        $source->files = [$code];
+        $source->paths = [$deploy];
+        $source->list = "apps/gateway/**  gateway:release-deploy\n";
+        $source->documents[PROOF_SHA.':'.$deploy] = "command: gateway:release:deploy\ncases:\n  - {id: deploy, batch: fresh-fleet}\n";
+        if ($range) {
+            $source->history = [PROOF_SHA => new ProofChangedFiles(str_repeat('a', 40), [$code], false)];
+            $source->ranges[str_repeat('a', 40)] = new ProofCommitRange(GitHubComparisonStatus::Ahead, new ProofChangedFiles(str_repeat('a', 40), $source->files, $source->complete));
+        }
+        proofWorld($source);
+
+        $proof = proofAdmitted(base: $range ? str_repeat('a', 40) : null);
+
+        expect($proof->error_code)->toBe('proof.selection_invalid')
+            ->and(proofFailureDetail($proof))->toBe('Selected command gateway:release-deploy has no valid cases.');
+    })->with(['head' => false, 'range with --base' => true]);
+
+    it('refuses two explicit names that resolve to one cases file when the file declares only one', function (bool $range): void {
+        $source = proofSource();
+        $deploy = 'swamp/proof/gateway/release-deploy.cases.yaml';
+        $actions = new ProofChangedFile('apps/gateway/app/Actions/Fleet/DeployRelease.php', 'modified');
+        $commands = new ProofChangedFile('apps/cli/app/Commands/Gateway/ReleaseDeployCommand.php', 'modified');
+        $source->files = [$actions, $commands];
+        $source->paths = [$deploy];
+        $source->list = "apps/gateway/**  gateway:release-deploy\napps/cli/**  gateway:release:deploy\n";
+        $source->documents[PROOF_SHA.':'.$deploy] = "command: gateway:release:deploy\ncases:\n  - {id: deploy, batch: fresh-fleet}\n";
+        if ($range) {
+            $source->history = [PROOF_SHA => new ProofChangedFiles(str_repeat('a', 40), [$actions, $commands], true)];
+            $source->ranges[str_repeat('a', 40)] = new ProofCommitRange(GitHubComparisonStatus::Ahead, new ProofChangedFiles(str_repeat('a', 40), $source->files, $source->complete));
+        }
+        proofWorld($source);
+
+        $proof = proofAdmitted(base: $range ? str_repeat('a', 40) : null);
+
+        expect($proof->error_code)->toBe('proof.selection_invalid')
+            ->and(proofFailureDetail($proof))->toBe('Selected command gateway:release-deploy has no valid cases.');
+    })->with(['head' => false, 'range with --base' => true]);
+
+    it('refuses an explicit mapping to a cases file with no case yet when the file declares a different command', function (bool $range): void {
+        $source = proofSource();
+        $source->complete = false;
+        $import = 'swamp/proof/database/import.cases.yaml';
+        $code = new ProofChangedFile('apps/gateway/app/Actions/Database/ImportDatabase.php', 'modified');
+        $source->files = [$code];
+        $source->paths = [$import];
+        $source->list = "apps/gateway/**  database:import\n";
+        $source->documents[PROOF_SHA.':'.$import] = "command: database:export\ncases: []\n";
+        if ($range) {
+            $source->history = [PROOF_SHA => new ProofChangedFiles(str_repeat('a', 40), [$code], false)];
+            $source->ranges[str_repeat('a', 40)] = new ProofCommitRange(GitHubComparisonStatus::Ahead, new ProofChangedFiles(str_repeat('a', 40), $source->files, $source->complete));
+        }
+        proofWorld($source);
+
+        $proof = proofAdmitted(base: $range ? str_repeat('a', 40) : null);
+
+        expect($proof->error_code)->toBe('proof.selection_invalid')
+            ->and(proofFailureDetail($proof))->toBe('Selected command database:import has no valid cases.');
+    })->with(['head' => false, 'range with --base' => true]);
+
+    it('runs a renamed command under --base: each commit checks its own mapping, the range runs the head command', function (): void {
+        config(['proof.execution' => false]);
+        $source = proofSource();
+        $earlier = str_repeat('b', 40);
+        $deploy = 'swamp/proof/gateway/release-deploy.cases.yaml';
+        $code = new ProofChangedFile('apps/gateway/app/Actions/Fleet/DeployRelease.php', 'modified');
+        $source->files = [$code];
+        $source->paths = [$deploy];
+        $source->documents[$earlier.':swamp/proof/selection.txt'] = "apps/gateway/**  gateway:release-deploy\n";
+        $source->documents[$earlier.':'.$deploy] = "command: gateway:release-deploy\ncases:\n  - {id: deploy, batch: fresh-fleet}\n";
+        $source->list = "apps/gateway/**  gateway:release:deploy\n";
+        $source->documents[PROOF_SHA.':'.$deploy] = "command: gateway:release:deploy\ncases:\n  - {id: deploy, batch: fresh-fleet}\n";
+        $source->history = [$earlier => new ProofChangedFiles(str_repeat('a', 40), [$code], true), PROOF_SHA => new ProofChangedFiles($earlier, [new ProofChangedFile('swamp/proof/selection.txt', 'modified')], true)];
+        $source->ranges[str_repeat('a', 40)] = new ProofCommitRange(GitHubComparisonStatus::Ahead, new ProofChangedFiles(str_repeat('a', 40), $source->files, true));
+        proofWorld($source);
+
+        $proof = proofAdmitted(base: str_repeat('a', 40));
+
+        expect($proof->error_code)->toBe('proof.execution_disabled')
+            ->and($proof->input['selected_commands'])->toBe(['gateway:release:deploy'])
+            ->and(array_column($proof->input['cases'], 'file'))->toBe([$deploy]);
+    });
+
+    it('refuses an earlier commit mapping that its own cases file does not declare under --base', function (): void {
+        $source = proofSource();
+        $earlier = str_repeat('b', 40);
+        $deploy = 'swamp/proof/gateway/release-deploy.cases.yaml';
+        $code = new ProofChangedFile('apps/gateway/app/Actions/Fleet/DeployRelease.php', 'modified');
+        $source->files = [$code];
+        $source->paths = [$deploy];
+        $source->documents[$earlier.':swamp/proof/selection.txt'] = "apps/gateway/**  gateway:release-deploy\n";
+        $source->documents[$earlier.':'.$deploy] = "command: gateway:release:deploy\ncases:\n  - {id: deploy, batch: fresh-fleet}\n";
+        // The head's file declares the earlier name, so only the check at the commit that named it can catch the mismatch.
+        $source->list = "apps/gateway/**  skip\n";
+        $source->documents[PROOF_SHA.':'.$deploy] = "command: gateway:release-deploy\ncases:\n  - {id: deploy, batch: fresh-fleet}\n";
+        $source->history = [$earlier => new ProofChangedFiles(str_repeat('a', 40), [$code], true), PROOF_SHA => new ProofChangedFiles($earlier, [new ProofChangedFile('swamp/proof/selection.txt', 'modified')], true)];
+        $source->ranges[str_repeat('a', 40)] = new ProofCommitRange(GitHubComparisonStatus::Ahead, new ProofChangedFiles(str_repeat('a', 40), $source->files, true));
+        proofWorld($source);
+
+        $proof = proofAdmitted(base: str_repeat('a', 40));
+
+        expect($proof->error_code)->toBe('proof.selection_invalid')
+            ->and(proofFailureDetail($proof))->toBe('Selected command gateway:release-deploy has no valid cases.');
+    });
 
     it('lists a cases file with no case as uncovered, for --all and when its command code changed', function (): void {
         config(['proof.execution' => false]);

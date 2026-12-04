@@ -39,7 +39,10 @@ PHP,
         }
         file_put_contents($root.'/apps/docs/artisan', '<?php');
 
-        $check = new Process(['composer', '--no-interaction', 'run-script', 'check'], $root);
+        $check = new Process(['composer', '--no-interaction', 'run-script', 'check'], $root, [
+            'COMPOSER_HOME' => $root.'/composer-home',
+        ]);
+        $check->disableOutput();
         $check->run();
 
         if ($failGenerator) {
@@ -47,7 +50,7 @@ PHP,
                 ->and(file_exists($root.'/gate-ran'))->toBeFalse()
                 ->and(file_get_contents($root.'/mcp'))->toBe('stale');
         } else {
-            expect($check->getExitCode())->toBe(0, $check->getErrorOutput())
+            expect($check->getExitCode())->toBe(0)
                 ->and(file_get_contents($root.'/gate-ran'))->toBe('yes')
                 ->and(file_get_contents($root.'/mcp'))->toBe('fresh')
                 ->and(file_get_contents($root.'/generations'))->toBe('openapi\nmcp\n');
