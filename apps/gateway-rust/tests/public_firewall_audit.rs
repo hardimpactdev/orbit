@@ -1,16 +1,19 @@
 use std::fs::{File, Permissions, read_to_string, set_permissions};
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use laravel::db::sqlx::{self, Connection as _};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
+use tokio::net::{UnixDatagram, UnixStream};
 
 const REQUEST_ID: &str = "11111111-2222-4333-8444-555555555555";
 const ALLOW: &str = "/api/v1/nodes/1/firewall-rules/allow";
 const QUERY: &str = "/api/v1/database-connections/sample/query";
 const IMPORT: &str = "/api/v1/database-connections/sample/import";
+/// How long a child Gateway may take to boot and bind its listener. Loaded CI runners need
+/// well over a second; a healthy child reports ready in milliseconds.
+const STARTUP_BUDGET: Duration = Duration::from_secs(60);
 
 struct Gateway {
     child: Child,
@@ -47,10 +50,14 @@ impl Gateway {
         .unwrap();
         let executable = std::env::var_os("NEXTEST_BIN_EXE_orbit-gateway")
             .unwrap_or_else(|| env!("CARGO_BIN_EXE_orbit-gateway").into());
+        // The listener sends READY=1 here once its socket is bound (firewall_ingress::notify_ready).
+        let notify_path = dir.path().join("notify.sock");
+        let notify = UnixDatagram::bind(&notify_path).unwrap();
         let child = Command::new(executable)
             .arg("serve")
             .env_clear()
             .env("ORBIT_HOME", dir.path())
+            .env("NOTIFY_SOCKET", &notify_path)
             .env("DB_DATABASE", database)
             .env("SPIKE_NATIVE_DB", dir.path().join("native.sqlite"))
             .env("ORBIT_RUST_LISTEN_SOCKET", dir.path().join("gateway.sock"))
@@ -60,21 +67,50 @@ impl Gateway {
             .stderr(File::create(dir.path().join("gateway.stderr")).unwrap())
             .spawn()
             .unwrap();
-        Self { child, dir, db }
+        let mut gateway = Self { child, dir, db };
+        gateway.wait_until_ready(notify).await;
+        gateway
+    }
+
+    /// Waits for the child's readiness notice. Fails fast if the child exits, and reports
+    /// the child's stderr either way.
+    async fn wait_until_ready(&mut self, notify: UnixDatagram) {
+        let started = Instant::now();
+        let child = &mut self.child;
+        let outcome = tokio::time::timeout(STARTUP_BUDGET, async {
+            let mut message = [0; 64];
+            loop {
+                tokio::select! {
+                    received = notify.recv(&mut message) => {
+                        if message[..received.unwrap()] == *b"READY=1" {
+                            return Ok(());
+                        }
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(50)) => {
+                        if let Some(status) = child.try_wait().unwrap() {
+                            return Err(format!("exited with {status}"));
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        let failure = match outcome {
+            Ok(Ok(())) => return,
+            Ok(Err(exit)) => exit,
+            Err(_) => format!("did not report READY=1 within {STARTUP_BUDGET:?}"),
+        };
+        let stderr = read_to_string(self.dir.path().join("gateway.stderr")).unwrap_or_default();
+        panic!(
+            "test Gateway {failure} after {:?}; stderr:\n{stderr}",
+            started.elapsed()
+        );
     }
 
     async fn connect(&self) -> UnixStream {
-        let socket = self.dir.path().join("gateway.sock");
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                if let Ok(stream) = UnixStream::connect(&socket).await {
-                    break stream;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap()
+        UnixStream::connect(self.dir.path().join("gateway.sock"))
+            .await
+            .expect("a ready Gateway accepts connections")
     }
 
     async fn request(&self, path: &str, peer: &str, content_length: usize) -> UnixStream {
