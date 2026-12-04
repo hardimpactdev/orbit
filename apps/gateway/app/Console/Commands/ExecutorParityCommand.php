@@ -19,7 +19,7 @@ final class ExecutorParityCommand extends Command
     protected $signature = 'orbit:executor-parity {--json : Print the rows as JSON}';
 
     #[\Override]
-    protected $description = 'Check that every app-dev Node runs the executor build this Gateway pins, holds no unrecorded freeze and proxies activations to this Gateway.';
+    protected $description = 'Check executor builds on managed Linux Nodes, unrecorded freezes and activation proxy configuration.';
 
     public function handle(ExecutorParity $parity): int
     {
