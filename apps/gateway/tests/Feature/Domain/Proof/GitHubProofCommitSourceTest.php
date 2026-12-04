@@ -284,6 +284,32 @@ it('reads all history pages and compares every non-merge commit to its parent', 
     Http::assertSentCount(102);
 });
 
+it('checks surviving paths omitted by a capped historical comparison against both Git trees', function (): void {
+    $base = str_repeat('a', 40);
+    $middle = str_repeat('c', 40);
+    $repo = 'api.github.com/repos/hardimpactdev/orbit';
+    $docs = array_map(static fn (int $i): array => ['filename' => "docs/{$i}.md", 'status' => 'modified'], range(1, 300));
+    $tree = static fn (array $entries) => Http::response(['tree' => $entries, 'truncated' => false]);
+    $entry = static fn (string $path, string $sha, string $mode = '100644'): array => ['path' => $path, 'sha' => $sha, 'type' => 'blob', 'mode' => $mode];
+    Http::fake([
+        $repo.'/compare/'.$base.'...'.SOURCE_SHA.'*' => Http::response(['status' => 'ahead', 'merge_base_commit' => ['sha' => $base], 'total_commits' => 2,
+            'commits' => [['sha' => $middle, 'parents' => [['sha' => $base]]], ['sha' => SOURCE_SHA, 'parents' => [['sha' => $middle]]]]]),
+        $repo.'/compare/'.$base.'...'.$middle.'*' => Http::response(['status' => 'ahead', 'merge_base_commit' => ['sha' => $base], 'files' => $docs]),
+        $repo.'/compare/'.$middle.'...'.SOURCE_SHA.'*' => Http::response(['status' => 'ahead', 'merge_base_commit' => ['sha' => $middle],
+            'files' => [['filename' => 'src/later', 'status' => 'modified']]]),
+        $repo.'/git/trees/'.$base => $tree([['path' => 'src', 'sha' => 'before', 'type' => 'tree', 'mode' => '040000']]),
+        $repo.'/git/trees/'.$middle => $tree([['path' => 'src', 'sha' => 'after', 'type' => 'tree', 'mode' => '040000']]),
+        $repo.'/git/trees/before' => $tree([$entry('old', 'blob1'), $entry('script', 'blob2'), $entry('later', 'blob3')]),
+        $repo.'/git/trees/after' => $tree([$entry('new', 'blob1'), $entry('script', 'blob2', '100755'), $entry('later', 'blob3')]),
+    ]);
+
+    $history = githubSource()->history($base, SOURCE_SHA, ['src/old', 'src/new', 'src/script', 'src/later']);
+
+    expect($history[$middle]->paths())->toContain('src/old', 'src/new', 'src/script')->not->toContain('src/later')
+        ->and($history[SOURCE_SHA]->paths())->toBe(['src/later']);
+    Http::assertSentCount(7);
+});
+
 it('refuses incomplete or malformed history rather than dropping a commit', function (string $fault): void {
     $base = str_repeat('a', 40);
     $head = SOURCE_SHA;

@@ -129,7 +129,7 @@ final class GitHubProofCommitSource implements ProofCommitSource
         return new ProofCommitRange($status, $this->comparisonFiles($response));
     }
 
-    public function history(string $base, string $head): ?array
+    public function history(string $base, string $head, array $present = []): ?array
     {
         $parents = [];
         $total = null;
@@ -186,10 +186,64 @@ final class GitHubProofCommitSource implements ProofCommitSource
             if ($range === null || $range->changes->mergeBase !== $parent) {
                 throw GitHubApiException::unavailable();
             }
-            $history[$sha] = $range->changes;
+            $changes = $range->changes;
+            $missing = $changes->complete ? [] : array_diff($present, $changes->paths());
+            if ($missing !== []) {
+                // A surviving path omitted by GitHub keeps its earlier mapping only if this commit actually changed it.
+                $before = $this->fileEntries($parent, $missing);
+                $after = $this->fileEntries($sha, $missing);
+                $files = $changes->files;
+                foreach ($missing as $path) {
+                    if (($before[$path] ?? null) !== ($after[$path] ?? null)) {
+                        $status = ! isset($before[$path]) ? 'added' : (! isset($after[$path]) ? 'removed' : 'modified');
+                        $files[] = new ProofChangedFile($path, $status);
+                    }
+                }
+                $changes = new ProofChangedFiles($parent, $files, false);
+            }
+            $history[$sha] = $changes;
         }
 
         return $history;
+    }
+
+    /**
+     * @param  array<int,string>  $paths
+     * @return array<string,array{string,string}> Git object and mode of each file present at this revision
+     */
+    private function fileEntries(string $revision, array $paths): array
+    {
+        $entries = [];
+        $trees = [];
+        foreach ($paths as $path) {
+            $tree = $revision;
+            $segments = explode('/', $path);
+            foreach ($segments as $index => $segment) {
+                if (! isset($trees[$tree])) {
+                    $listing = $this->tree($tree);
+                    if ($listing['truncated']) {
+                        throw GitHubApiException::unavailable();
+                    }
+                    $trees[$tree] = array_column($listing['tree'], null, 'path');
+                }
+                $entry = $trees[$tree][$segment] ?? null;
+                if ($entry === null) {
+                    break;
+                }
+                if (! is_string($entry['sha'] ?? null) || ! is_string($entry['mode'] ?? null) || ! is_string($entry['type'] ?? null)) {
+                    throw GitHubApiException::unavailable();
+                }
+                if ($entry['type'] !== 'tree') {
+                    if ($index === array_key_last($segments)) {
+                        $entries[$path] = [$entry['sha'], $entry['mode']];
+                    }
+                    break;
+                }
+                $tree = $entry['sha'];
+            }
+        }
+
+        return $entries;
     }
 
     private function comparisonFiles(Response $response): ProofChangedFiles
