@@ -27,9 +27,14 @@ STEPS = {
     'busy_node': (('setup',), {'on'}, {'command', 'seconds'}),
     'ipv6_addresses': (('setup',), {'nodes'}, set()),
     'cli': (('setup', 'act'), {'run'}, {'forms', 'tty', 'expect', 'as', 'save'}),
+    'api': (('setup', 'act'), {'method', 'path'}, {'body', 'key', 'expect', 'save'}),
+    'mcp': (('act',), {'tool'}, {'arguments', 'expect', 'save', 'is_error'}),
+    'events_listen': (('setup',), set(), set()),
+    'events': (('expect',), {'has'}, {'none', 'seconds'}),
+    'executor_families': (('setup',), {'on', 'without'}, set()),
     'probe': (SECTIONS, {'from', 'to', 'port', 'expect'}, {'id', 'proto', 'family'}),
     'ufw': (('expect',), {'on', 'rows'}, {'family', 'absent'}),
-    'record': (('expect',), {'list'}, {'node', 'where', 'count', 'min', 'order', 'args', 'section'}),
+    'record': (('expect',), {'list'}, {'node', 'where', 'count', 'min', 'order', 'args', 'section', 'via'}),
     'service': (('setup', 'act', 'expect'), {'on', 'name', 'state'}, set()),
     'package': (('expect',), {'on', 'any'}, set()),
     'ansible_changes': (('expect',), {'operation', 'phases', 'changed'}, set()),
@@ -40,7 +45,7 @@ STEPS = {
     'agent_report': (('setup',), {'node'}, set()),
     'node_down': (('setup',), {'node'}, set()),
     'node_access_remove': (('setup',), {'consumer', 'serving'}, set()),
-    'node_fixture': (('setup',), {'kind', 'as'}, {'consumer', 'serving'}),
+    'node_fixture': (('setup',), {'kind', 'as'}, {'consumer', 'serving', 'rule'}),
     'recorded_request': (('act',), {'node', 'caller', 'expect'}, {'agent', 'age'}),
     'executor_key': (('setup',), set(), set()),
     'executor_order': (('act', 'expect'), {'on', 'operation', 'expect'}, {'as', 'nonce', 'save'}),
@@ -122,7 +127,7 @@ READ_STEPS = {'probe', 'ufw', 'record', 'doctor', 'unchanged', 'package'}
 # Operation kind of its own: audit it without filters so an unexpected write is still seen.
 CLI_OPERATIONS = {'firewall:allow': ('firewall.allow', 'node_firewall'), 'firewall:deny': ('firewall.deny', 'node_firewall')}
 # Steps that name the Node they work on under `on` or `node`.
-NODE_WORK = {'listener', 'ufw_rule', 'ufw_delete', 'ufw', 'record', 'doctor', 'fault', 'busy_node', 'service', 'package'}
+NODE_WORK = {'listener', 'ufw_rule', 'ufw_delete', 'ufw', 'record', 'doctor', 'fault', 'busy_node', 'service', 'package', 'executor_families'}
 # Step keys whose list value means one step per item.
 EXPAND = {'probe': ('from', 'proto', 'port', 'family'), 'ufw_rule': ('proto', 'family')}
 
@@ -327,7 +332,7 @@ def bound_names(steps, extra):
     for step in steps:
         if step.name == 'node_fixture':
             names.update(f"{step.args['as']}.{part}" for part in ('id', 'name', 'cluster_name', 'tld'))
-        if step.name == 'cli':
+        if step.name in ('cli', 'api', 'mcp'):
             names.update((step.args.get('save') or {}).values())
         if step.name == 'listener':
             names.update(step.args.get('ports') or [])

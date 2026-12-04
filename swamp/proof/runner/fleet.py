@@ -321,6 +321,19 @@ class Fleet:
             parsed = None
         return {'rc': done.returncode, 'json': parsed, 'stdout': done.stdout, 'stderr': done.stderr}
 
+    def api(self, request, timeout=240):
+        """One public HTTP or MCP request to the nested Gateway as the operator, and the Operation it started when `request` asks to follow
+        one (tools/swamp-proof-guest/api_call.py, whose wait for the Operation lives outside the step code)."""
+        payload = {'url': f'https://{NESTED_GATEWAY}', 'ca': outer_ca(), **request}
+        done = subprocess.run([sys.executable, '-I', str(CHECKOUT / 'tools/swamp-proof-guest/api_call.py')], input=json.dumps(payload),
+                              capture_output=True, text=True, timeout=timeout, stdin=None)
+        if done.returncode:
+            raise FleetError(f"{request['method']} {request['path']}: {(done.stderr or done.stdout).strip()[-300:]}")
+        try:
+            return json.loads(done.stdout)
+        except ValueError as error:
+            raise FleetError(f"{request['method']} {request['path']}: the request helper printed no JSON") from error
+
     def incus_exec(self, node, argv, timeout=60):
         """A program as orbit with its primary and supplementary groups (work opens the checkout)."""
         return subprocess.run(['incus', 'exec', self.nodes[node]['instance'], '--cwd', NODE_HOME, '--env', 'HOME=' + NODE_HOME, '--env', 'COLUMNS=' + COLUMNS, '--', 'runuser', '-u', 'orbit', '--', *argv],
@@ -390,6 +403,12 @@ class Fleet:
                                    env=cli_env(), cwd='/', start_new_session=True)
         return Background(process)
 
+    def background(self, node, command, stop):
+        """Start a shell command on a Node that runs until the case ends; `stop` is a shell command on that Node that ends it."""
+        process = subprocess.Popen(['incus', 'exec', self.nodes[node]['instance'], '--', 'sh', '-c', command], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        return NodeBackground(process, lambda: self.sh(node, stop))
+
     def cli_tty(self, args, script, timeout=120):
         """Run the CLI in a terminal and answer its prompts (see terminal.py)."""
         started = time.time()
@@ -456,6 +475,18 @@ class Background:
             self.process.terminate()
             self.process.wait()
         self.process.stdout.close()
+
+
+class NodeBackground(Background):
+    """A program on a Node that runs until the case ends: `finish` stops it there first, then ends the local `incus exec`."""
+
+    def __init__(self, process, stop):
+        super().__init__(process)
+        self.stop = stop
+
+    def finish(self, seconds):
+        self.stop()
+        super().finish(min(seconds, 5))
 
 
 def incus_guests():

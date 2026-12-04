@@ -47,7 +47,7 @@ uncovered:
   "render:channels": "Need separate stdout/stderr and ANSI assertions to verify the CLI standard for human pipes and JSON."
   "prompt:end-of-input": "Need EOF input in the PTY step to check input.cancelled without an Operation at either prompt."
   "case:repair-misplaced-record": "Need setup-time ufw_delete, which plan currently refuses, to move an active recorded allow below a deny before repeating it. Check one reused active record, restored order and connectivity, and no duplicate lines."
-  "case:node-down": "Need the node_down setup step, which plan currently refuses, to prove an unreachable target leaves one failed rule and an operation.native_failed result."
+  "case:node-down": "Need a wait past the capability bucket's five minutes after stopping a live Node's executor to prove its report expires and an allow answers firewall.executor_unavailable with reason no_report. executor-without-report-refused proves the refusal on a Node that never reported."
   "case:node-access-required": "Need cli.as and node_access_remove, which the current runner lacks, to execute as a caller without a grant and prove refusal leaves UFW, rules and Operations unchanged."
 
 cases:
@@ -109,7 +109,7 @@ cases:
       - probe: {from: gateway, to: app-dev, proto: tcp, port: "${port}", expect: connect}
       - probe: {from: gateway, to: app-dev, proto: udp, port: "${port}", expect: blocked}
     act:
-      - cli: {run: [firewall:allow, "@rule"], expect: {exit: 0, status: succeeded, steps: {name: "Change the rules", count: 1}}}
+      - cli: {run: [firewall:allow, "@rule"], expect: {exit: 0, status: succeeded, steps: {name: ensure-0, count: 1}}}
     expect:
       - probe: {id: gateway-connects, from: gateway, to: app-dev, proto: [tcp, udp], port: "${port}", expect: connect}
       - probe: {from: app-prod, to: app-dev, proto: [tcp, udp], port: "${port}", expect: blocked}
@@ -249,7 +249,7 @@ cases:
       - fault: {on: app-dev, command: ufw, fail_after: {match: allow, count: 1}}
     stages:
       - act:
-          - cli: {run: [firewall:allow, "@rule"], expect: {exit: 1, status: failed, code: operation.native_failed}}
+          - cli: {run: [firewall:allow, "@rule"], expect: {exit: 1, status: failed, code: firewall.apply_failed}}
         expect:
           - record: {list: firewall:list, node: app-dev, where: {port: "${port}", status: failed}, count: 1}
           - ufw: {on: app-dev, family: 4, rows: [{to: "${port}/tcp", action: ALLOW, from: "${gateway.src}"}, {ref: deny}], absent: [{to: "${port}/udp", action: ALLOW, from: "${gateway.src}"}]}
@@ -625,3 +625,55 @@ cases:
           expect: {exit: 1, code: input.cancelled, request: none}
     expect:
       - unchanged: {since: act, what: [ufw, firewall_records, operations]}
+
+  - id: executor-without-report-refused
+    batch: fresh-fleet
+    covers: []
+    summary: A Linux Node with no executor report is refused with 409 firewall.executor_unavailable, reason no_report, and nothing is recorded.
+    setup:
+      - node_fixture: {kind: managed, as: bare, consumer: gateway}
+    act:
+      - api:
+          method: POST
+          path: "nodes/${bare.id}/firewall-rules/allow"
+          body: {port: "9443", protocol: tcp}
+          expect: {status: 409, code: firewall.executor_unavailable, request: none, json: [{path: error.details.reason, equals: no_report}]}
+      - api:
+          method: GET
+          path: "firewall-rules?node=${bare.id}"
+          expect: {status: 200, json: [{path: "data[0].rules", equals: []}]}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: executor-without-the-action-refused
+    batch: fresh-fleet
+    node: app-dev
+    covers: []
+    summary: A Node whose current report lacks ufw.ensure_rule is refused with 409 firewall.executor_unavailable, reason unsupported, before the protected-access skip.
+    setup:
+      - listener: {on: app-dev, proto: tcp, ports: [port]}
+      - executor_families: {on: app-dev, without: [firewall]}
+      - events_listen: {}
+    act:
+      - api:
+          method: POST
+          path: "nodes/${app-dev.id}/firewall-rules/allow"
+          body: {port: "${port}", protocol: tcp, source: "${gateway.src}"}
+          expect: {status: 409, code: firewall.executor_unavailable, request: none, json: [{path: error.details.reason, equals: unsupported}]}
+      - api:
+          method: POST
+          path: "nodes/${app-dev.id}/firewall-rules/allow"
+          body: {port: "22"}
+          expect: {status: 409, code: firewall.executor_unavailable, request: none, json: [{path: error.details.reason, equals: unsupported}]}
+      - mcp:
+          tool: firewall-allow
+          arguments: {node: "${app-dev.id}", port: "${port}", protocol: tcp, source: "${gateway.src}"}
+          is_error: true
+          expect: {code: firewall.executor_unavailable, request: none, json: [{path: error.details.reason, equals: unsupported}]}
+    expect:
+      - record: {list: firewall:list, via: api, node: app-dev, where: {port: "${port}"}, count: 0}
+      - probe: {from: gateway, to: app-dev, proto: tcp, port: "${port}", expect: blocked}
+      - unchanged: {since: act, what: [ufw, firewall_records, operations]}
+      - events:
+          has:
+            - {event: activity.updated, where: [{path: data.data.command, equals: "firewall:allow"}, {path: data.data.status, equals: failed}, {path: data.data.error_code, equals: firewall.executor_unavailable}]}
