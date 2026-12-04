@@ -199,21 +199,40 @@ pub(crate) async fn record_native_destroy(
     caller: &str,
     request_id: Option<&str>,
 ) -> laravel::Result<i64> {
+    record_destroy(tx, input, caller, request_id, None).await
+}
+
+pub(super) struct ConnDestroyKey<'a> {
+    pub caller_node: i64,
+    pub key: &'a str,
+    pub fingerprint: &'a str,
+}
+
+pub(super) async fn record_destroy(
+    tx: &mut AnyTransaction<'_>,
+    input: &Value,
+    caller: &str,
+    request_id: Option<&str>,
+    conn: Option<ConnDestroyKey<'_>>,
+) -> laravel::Result<i64> {
     let invalid = || crate::engine::fail("engine.instance_plan_mismatch");
     let instance = input["instance_id"].as_i64().ok_or_else(invalid)?;
     let node = input["node_id"].as_i64().ok_or_else(invalid)?;
     let budget = input["run_budget_seconds"].as_i64().ok_or_else(invalid)?;
+    let write_nodes =
+        serde_json::to_string(&super::alias_intents::write_nodes(input)).map_err(|_| invalid())?;
     let now = crate::engine::now();
     let mut child = tx.begin().await?;
     let operation = child
         .query("insert into operations
-            (kind,operation_version,child_versions,target_type,target_id,node_id,lock_key,input,state,
+            (kind,operation_version,child_versions,target_type,target_id,node_id,lock_key,input,write_nodes,state,
              status,sequence,attempts,triggered_by,request_id,created_at,updated_at)
-            values ('instance.destroy',1,'[]','instance',?,?,?,?,'[]','queued',1,0,?,?,?,?) returning id")
+            values ('instance.destroy',1,'[]','instance',?,?,?,?,?,'[]','queued',1,0,?,?,?,?) returning id")
         .bind(instance)
         .bind(node)
-        .bind(format!("instance:{instance}"))
+        .bind(conn.as_ref().is_none().then(|| format!("instance:{instance}")))
         .bind(input.to_string())
+        .bind(write_nodes)
         .bind(caller)
         .bind(request_id)
         .bind(&now)
@@ -222,6 +241,19 @@ pub(crate) async fn record_native_destroy(
         .await?
         .ok_or_else(invalid)?;
     bind_prepared(&mut child, operation, PreparedPlan::NativeDestroy, budget).await?;
+    if let Some(conn) = conn {
+        child
+            .query(
+                "update operations set idempotency_key=?,idempotency_fingerprint=?,
+                state=json_set(state,'$.conn_destroy_caller_node_id',?,'$.remove_native_schedules_at_start',json('true')) where id=?",
+            )
+            .bind(conn.key)
+            .bind(conn.fingerprint)
+            .bind(conn.caller_node)
+            .bind(operation)
+            .statement()
+            .await?;
+    }
     crate::firewall_notices::operation(&mut child, operation, true, true).await?;
     child.commit().await?;
     Ok(operation)
@@ -260,15 +292,23 @@ pub(crate) async fn bind_prepared(
         PreparedPlan::Wake => "instance.wake",
     };
     let invalid = || engine::fail("engine.instance_plan_mismatch");
-    let row = tx
-        .query(
-            "select target_id, node_id, input, triggered_by, state from operations
+    let sql = if matches!(plan, PreparedPlan::NativeDestroy) {
+        "select target_id, node_id, input, triggered_by, state from operations
+         where id=? and kind=? and operation_version=1 and target_type='instance'
+           and status='queued' and started_at is null and cancel_requested_at is null
+           and (lock_key is null or lock_key='instance:' || target_id)
+           and (kind='instance.create' or parent_operation_id is null)
+           and not exists(select 1 from operation_engine_steps where operation_id=?)"
+    } else {
+        "select target_id, node_id, input, triggered_by, state from operations
          where id=? and kind=? and operation_version=1 and target_type='instance'
            and status='queued' and started_at is null and cancel_requested_at is null
            and lock_key='instance:' || target_id
            and (kind='instance.create' or parent_operation_id is null)
-           and not exists(select 1 from operation_engine_steps where operation_id=?)",
-        )
+           and not exists(select 1 from operation_engine_steps where operation_id=?)"
+    };
+    let row = tx
+        .query(sql)
         .bind(operation)
         .bind(kind)
         .bind(operation)

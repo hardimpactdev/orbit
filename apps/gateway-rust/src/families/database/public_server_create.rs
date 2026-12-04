@@ -98,11 +98,11 @@ async fn prepare(
             return Ok(answer);
         }
     }
-    let input = match server_create::parse::<Input>(body) {
+    let input = match Input::parse(body) {
         Ok(input) => input,
         Err(answer) => return Ok(answer),
     };
-    if let Err(answer) = input.validate() {
+    if let Err(answer) = input.validated(&mut gateway_db()?.begin().await?).await? {
         return Ok(answer);
     }
     Ok(credential_admission::send(&Request {
@@ -417,10 +417,6 @@ pub(crate) async fn commit(
     replay: Option<Replay>,
     input: &Input,
 ) -> laravel::Result<Answer> {
-    let input = match input.validate() {
-        Ok(input) => input,
-        Err(answer) => return Ok(answer),
-    };
     let _writer = engine::WRITER.lock().await;
     let mut tx = gateway_db()?.begin().await?;
     tx.query("update database_servers set id=id where 0")
@@ -446,6 +442,10 @@ pub(crate) async fn commit(
     {
         return Ok(answer);
     }
+    let input = match input.validated(&mut tx).await? {
+        Ok(input) => input,
+        Err(answer) => return Ok(answer),
+    };
     let Some(node) = tx.query("select name,status,user,platform,wireguard_ip,lan_ip,instance_bridge from nodes where id=?")
         .bind(input.node_id).select_one_as::<Node>().await?
     else { return Ok(invalid("node_id", "The selected node id is invalid.")); };

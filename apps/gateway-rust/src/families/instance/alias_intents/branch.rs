@@ -24,6 +24,7 @@ struct Repository {
 #[derive(laravel::db::FromRow)]
 struct Holder {
     id: i64,
+    name: String,
     node_id: i64,
 }
 
@@ -117,16 +118,16 @@ pub(crate) async fn reserve(
     }
 
     let holder = tx.query(
-        "select i.id, i.node_id from instances i join projects p on p.id=i.project_id
+        "select i.id, i.name, i.node_id from instances i join projects p on p.id=i.project_id
          where i.project_id=? and i.id is not ?
          and coalesce(i.branch, i.branch_override, case when i.name='default' then p.default_branch else i.name end)=?
          order by i.id limit 1",
     ).bind(project).bind(existing).bind(&selection.target).select_one_as::<Holder>().await?;
     if let Some(holder) = holder {
         let details = if allows_serving(caller, holder.node_id).await? {
-            json!({"instance":{"id":holder.id}})
+            json!({"instance":{"id":holder.id,"name":holder.name}})
         } else {
-            json!([])
+            json!({})
         };
         return Ok(Err(refusal(
             StatusCode::CONFLICT,

@@ -1,5 +1,5 @@
 use laravel::routing::Routing;
-mod conn;
+pub(crate) mod conn;
 #[allow(
     unused_imports,
     reason = "The dependent Instance sleep worker calls this interface"

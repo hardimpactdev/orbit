@@ -50,10 +50,12 @@ final readonly class CommandActivityTargetResolver
             return null;
         }
 
+        $node = $request->routeIs('conn:environment:renew') ? $subject->getAttribute('node_id') : $this->targetNodeId($subject);
+
         return [
             'subject_type' => $subject->getMorphClass(),
             'subject_id' => StoredValue::integer($subject->getKey()),
-            'target_node_id' => $this->targetNodeId($subject),
+            'target_node_id' => is_int($node) ? $node : null,
         ];
     }
 
@@ -190,6 +192,17 @@ final readonly class CommandActivityTargetResolver
             if ($rule instanceof FirewallRule) {
                 return $rule;
             }
+        }
+
+        if ($request->routeIs('conn:instance:destroy')) {
+            $id = $request->route('instance_id');
+
+            return is_string($id) && ctype_digit($id) ? Instance::query()->find((int) $id) : null;
+        }
+        if ($request->routeIs('conn:environment:renew')) {
+            $environment = $request->route('environment');
+
+            return $environment instanceof Model ? $environment : null;
         }
 
         foreach ([

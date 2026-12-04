@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::activity_http::{self, Answer};
+use crate::families::conn_tasks::conn::public::relay::Deadline;
 use crate::families::core_ops::vault_public;
 use crate::families::core_ops::{analytics_http, analytics_update, metrics_credential_admission};
 use crate::families::database::{
@@ -98,10 +99,10 @@ pub(crate) enum Operation {
     CaddyContributions {
         node: i64,
     },
-    DnsContributions {},
     NodeWorkWaits {
         nodes: Vec<i64>,
     },
+    DnsContributions {},
     WebsocketAppCreate {
         name: String,
     },
@@ -170,6 +171,20 @@ pub(crate) enum Operation {
     },
     Conn {
         input: conn::Request,
+    },
+    ConnAliasCreate {
+        deadline: Deadline,
+        project_id: i64,
+        body: Vec<u8>,
+    },
+    ConnAliasDestroy {
+        deadline: Deadline,
+        instance_id: i64,
+        acknowledge_unsaved: bool,
+    },
+    ConnEnvironmentRenew {
+        deadline: Deadline,
+        environment_id: String,
     },
     ProjectMergeEvidence {
         project: i64,
@@ -310,12 +325,14 @@ fn contributions_unavailable() -> laravel::Error {
 }
 
 pub(crate) async fn send(request: &Request) -> Option<Answer> {
-    let timeout = if matches!(request.operation, Operation::ProjectMergeEvidence { .. }) {
-        120
-    } else {
-        8
+    let timeout = match &request.operation {
+        Operation::ProjectMergeEvidence { .. } => Duration::from_secs(120),
+        Operation::ConnAliasCreate { deadline, .. }
+        | Operation::ConnAliasDestroy { deadline, .. }
+        | Operation::ConnEnvironmentRenew { deadline, .. } => deadline.remaining(),
+        _ => Duration::from_secs(8),
     };
-    let response = post(PATH, request, Duration::from_secs(timeout)).await?;
+    let response = post(PATH, request, timeout).await?;
     let status = response.status();
     match response.json().await {
         Ok(body) => Some((status, body, None)),
@@ -366,11 +383,6 @@ async fn dispatch(request: Request) -> Response {
                         .map(|body| (StatusCode::OK, body, None))
                 }
             }
-            Operation::DnsContributions {} if request.replay.is_none() => dns::read_contributions()
-                .await
-                .and_then(|records| serde_json::to_value(records).map_err(Into::into))
-                .map(|body| (StatusCode::OK, body, None)),
-            Operation::DnsContributions {} => Ok(invalid()),
             Operation::NodeWorkWaits { nodes } => {
                 if nodes.is_empty()
                     || nodes.iter().any(|&node| node < 1)
@@ -383,6 +395,11 @@ async fn dispatch(request: Request) -> Response {
                         .map(|body| (StatusCode::OK, body, None))
                 }
             }
+            Operation::DnsContributions {} if request.replay.is_none() => dns::read_contributions()
+                .await
+                .and_then(|records| serde_json::to_value(records).map_err(Into::into))
+                .map(|body| (StatusCode::OK, body, None)),
+            Operation::DnsContributions {} => Ok(invalid()),
             Operation::WebsocketAppCreate { name } => Ok(
                 crate::families::core_ops::websocket_admission::commit_create(
                     &name,
@@ -597,6 +614,49 @@ async fn dispatch(request: Request) -> Response {
                 .await
             }
             Operation::Conn { input } => conn::apply(request.caller, request.replay, input).await,
+            Operation::ConnAliasCreate {
+                project_id,
+                body,
+                deadline,
+            } => {
+                crate::families::conn_tasks::conn::public::create_alias::commit(
+                    deadline,
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    project_id,
+                    body,
+                )
+                .await
+            }
+            Operation::ConnAliasDestroy {
+                deadline,
+                instance_id,
+                acknowledge_unsaved,
+            } => {
+                crate::families::conn_tasks::conn::public::destroy_alias::commit(
+                    deadline,
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    instance_id,
+                    acknowledge_unsaved,
+                )
+                .await
+            }
+            Operation::ConnEnvironmentRenew {
+                environment_id,
+                deadline,
+            } => {
+                crate::families::conn_tasks::conn::public::renew::commit(
+                    deadline,
+                    &request.request_id,
+                    request.caller,
+                    request.replay,
+                    &environment_id,
+                )
+                .await
+            }
             Operation::ProjectMergeEvidence {
                 project,
                 number,
@@ -674,7 +734,16 @@ async fn dispatch(request: Request) -> Response {
                 .await
             }
         }
-        .unwrap_or_else(|_| unavailable())
+        .unwrap_or_else(|err| {
+            crate::public_http::report_failure(
+                &request.request_id,
+                "credential_admission",
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("operation.admission_unavailable"),
+                Some(&err),
+            );
+            unavailable()
+        })
     } else {
         invalid()
     };
@@ -789,5 +858,47 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(duplicate.0, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn caddy_rpc_rejects_bad_nodes_and_operation_replay() {
+        for (node, replay) in [
+            (0, None),
+            (
+                7,
+                Some(Replay {
+                    key: "key".into(),
+                    fingerprint: "a".repeat(64),
+                }),
+            ),
+        ] {
+            let request = Request {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                caller: 1,
+                replay,
+                operation: Operation::CaddyContributions { node },
+            };
+            let encoded = serde_json::to_value(&request).unwrap();
+            assert_eq!(
+                encoded["operation"],
+                json!({"kind":"caddy_contributions","node":node})
+            );
+            assert_eq!(
+                admit(HeaderMap::new(), Ok(Json(request))).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+    }
+
+    #[test]
+    fn caddy_reply_requires_the_requested_node_and_a_complete_typed_envelope() {
+        for reply in [
+            br#"{"node_id":8,"sites":[]}"#.as_slice(),
+            br#"{"node_id":7,"error":"provider failed"}"#,
+            br#"{"node_id":7,"sites":null}"#,
+        ] {
+            assert!(Contributions::from_provider(7, reply).is_err());
+        }
+        assert!(Contributions::from_provider(7, br#"{"node_id":7,"sites":[]}"#).is_ok());
     }
 }

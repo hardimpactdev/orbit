@@ -205,7 +205,7 @@ def executor_intents(node_ids):
 
 
 def install_executors(fleet, manifest, controller, collections):
-    """Install and configure the delivery's executor on every nested Node whose roles enable a family, with the converge's own tasks
+    """Install and configure the delivery's executor on every nested Node, with the converge's own tasks
     (`tasks/node-executor.yml`), then verify that the file on disk and the running process are that executor. `{role: sha256}`."""
     want = manifest['artifacts'][EXECUTOR_KEY]['sha256']
     intents = executor_intents({role: node['node_id'] for role, node in fleet.nodes.items()})

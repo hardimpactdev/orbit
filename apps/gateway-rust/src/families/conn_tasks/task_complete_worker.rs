@@ -1607,7 +1607,7 @@ mod tests {
                 "create table instance_runtimes (id integer primary key, instance_id integer, node_id integer, incus_project text, container_name text, inner_volume text, clone_source_instance_id integer, workspace_baseline text)",
                 "create table routes (id integer primary key, domain text, status text, web_root text)",
                 "create table route_targets (id integer primary key, route_id integer, instance_id integer)",
-                "create table operations (id integer primary key, kind text, target_type text, target_id integer, node_id integer, lock_key text, input text, state text, result text, status text, error_code text, created_at text, started_at text, finished_at text, updated_at text, cancel_requested_at text, swamp_run_id text, operation_version integer, child_versions text, sequence integer, attempts integer, triggered_by text, request_id text, parent_operation_id integer)",
+                "create table operations (id integer primary key, kind text, target_type text, target_id integer, node_id integer, lock_key text, input text, write_nodes text, state text, result text, status text, error_code text, created_at text, started_at text, finished_at text, updated_at text, cancel_requested_at text, swamp_run_id text, operation_version integer, child_versions text, sequence integer, attempts integer, triggered_by text, request_id text, parent_operation_id integer)",
                 "create table activity_log (id integer primary key, log_name text, description text, subject_type text, subject_id integer, properties text, request_id text, command text, status text, created_at text, updated_at text)",
                 "create table rust_broadcast_outbox (event text, channel text, snapshot text)",
                 "insert into nodes (id, name, status, wireguard_ip) values (1, 'gateway', 'active', '10.44.0.1'), (2, 'ungranted', 'active', '10.44.0.209')",
@@ -1698,7 +1698,7 @@ mod tests {
                 .scalar::<Option<String>>().await?;
             assert_eq!(assistance, Some(None));
             assert_eq!(db.query("select count(*) from operations where kind='instance.destroy'
-                and target_id=41 and status='queued'").scalar::<i64>().await?, Some(1));
+                and target_id=41 and status='queued' and lock_key='instance:41'").scalar::<i64>().await?, Some(1));
             let refused = received.try_recv().unwrap().unwrap_err();
             assert_eq!(refused.as_database_error().and_then(|e| e.code()).as_deref(), Some("5"));
             Ok(())

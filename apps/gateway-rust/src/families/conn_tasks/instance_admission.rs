@@ -255,7 +255,7 @@ mod tests {
              create table child_removals (id integer primary key, instance_id integer, parent integer);
              create table rust_broadcast_outbox (event text, channel text, snapshot text);
              create table operations (id integer primary key, operation_version integer, child_versions text,
-                kind text, target_type text, target_id integer, node_id integer, lock_key text unique,
+                kind text, target_type text, target_id integer, node_id integer, lock_key text unique, write_nodes text,
                 input text, state text, status text, sequence integer, attempts integer, triggered_by text,
                 request_id text, idempotency_key text, idempotency_fingerprint text, created_at text,
                 updated_at text, result text, started_at text, current_step text);

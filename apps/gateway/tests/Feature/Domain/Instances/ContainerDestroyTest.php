@@ -459,7 +459,12 @@ it('starts the entire Swamp destroy if its admitted plan or executor is outside 
             'runtime' => 'systemd', 'runtime_config' => ['command' => ['node', 'worker.js']], 'status' => 'active']);
     }
     $bus = destroyBus();
-    $bus->shouldReceive('nodeActions')->with($clone->node_id)->times($case === 'not advertised' ? 1 : 0)->andReturn(['instance.stop']);
+    if ($case === 'missing ufw.rule.list') {
+        $bus->shouldReceive('nodeActions')->with($clone->node_id)->once()->andReturn(array_values(array_diff(DestroyActions, ['ufw.rule.list'])));
+        $bus->shouldReceive('nodeFeatures')->andReturn(DestroyFeatures);
+    } else {
+        $bus->shouldReceive('nodeActions')->with($clone->node_id)->times($case === 'not advertised' ? 1 : 0)->andReturn(['instance.stop']);
+    }
     $bus->shouldNotReceive('publishStart', 'publishOrder');
     $operation = signedDestroy($clone);
     app(StartSwampRun::class)->start($operation);
@@ -467,7 +472,7 @@ it('starts the entire Swamp destroy if its admitted plan or executor is outside 
     expect($run)->toHaveCount(1)->and($run[0]['payload']['workflowIdOrName'])->toBe('operation-instance-destroy')
         ->and(Engine::owns($operation->refresh()))->toBeFalse()
         ->and(OperationEngineStep::query()->where('operation_id', $operation->id)->exists())->toBeFalse();
-})->with(['not a clone', 'process', 'not advertised']);
+})->with(['not a clone', 'process', 'not advertised', 'missing ufw.rule.list']);
 
 it('does not select signed removal for other admitted obligations or altered ownership', function (string $path, mixed $value): void {
     $clone = destroyClone(destroyDefault());

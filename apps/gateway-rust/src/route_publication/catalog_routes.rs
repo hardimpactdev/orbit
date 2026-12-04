@@ -20,7 +20,7 @@ struct CheckoutTarget {
 
 /// Qualify every stored Route before a whole-Node publication. A Node with a Route
 /// that the Rust projectors cannot resolve must retain its last published build.
-pub(super) async fn capture(
+pub(crate) async fn capture(
     tx: &mut AnyTransaction<'_>,
     node_id: i64,
 ) -> laravel::Result<Vec<RouteSite>> {
@@ -83,13 +83,22 @@ pub(crate) async fn capture_tagged(
         } else {
             super::catalog_app::capture(tx, route, node_id).await?
         };
-        let binding = websocket(tx, route).await?;
-        for site in &mut projected {
-            site.websocket = binding.clone();
-        }
+        attach_websocket(tx, route, &mut projected).await?;
         sites.extend(projected.into_iter().map(|site| (route, site)));
     }
     Ok(sites)
+}
+
+pub(crate) async fn attach_websocket(
+    tx: &mut AnyTransaction<'_>,
+    route: i64,
+    sites: &mut [RouteSite],
+) -> laravel::Result<()> {
+    let binding = websocket(tx, route).await?;
+    for site in sites {
+        site.websocket = binding.clone();
+    }
+    Ok(())
 }
 
 pub(super) async fn websocket(
