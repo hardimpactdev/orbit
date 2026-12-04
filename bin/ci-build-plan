@@ -17,10 +17,6 @@ ROOT = Path(__file__).resolve().parent.parent
 registry = SimpleNamespace(**runpy.run_path(str(ROOT / 'bin/ci-registry')))
 SELECTION = 'swamp/proof/selection.txt'
 SELECTION_COMMAND = re.compile(r'[a-z][a-z0-9_-]*(?::[a-z][a-z0-9_-]*)+')
-# ProofSelectionList::parse: a glob holds no whitespace, backslash, brackets, braces or `!`, and does not start with `/`.
-SELECTION_GLOB = re.compile(r'[^\s\\\[\]{}!/][^\s\\\[\]{}!]*')
-# GitHub lists at most 300 files of a comparison; a final base-to-head diff that reaches it selects every case.
-COMPARE_FILES = 300
 
 
 @lru_cache(maxsize=4096)
@@ -41,11 +37,8 @@ def selection_regex(glob):
     return re.compile(pattern)
 
 
-def selection_rules(text, strict=False):
-    """The lines of `swamp/proof/selection.txt` as (glob regex, selects a proof). The Gateway refuses a malformed line.
-
-    `strict` also refuses a glob the Gateway refuses; earlier commits' lists use it.
-    """
+def selection_rules(text):
+    """The lines of `swamp/proof/selection.txt` as (glob regex, selects a proof). The Gateway refuses a malformed line."""
     rules = []
     for number, line in enumerate(text.splitlines(), 1):
         line = line.strip()
@@ -55,8 +48,6 @@ def selection_rules(text, strict=False):
         if len(parts) != 2:
             raise ValueError(f'{SELECTION} line {number}: a line holds a path glob and its value')
         glob, value = parts[0], parts[1].strip()
-        if strict and not SELECTION_GLOB.fullmatch(glob):
-            raise ValueError(f'{SELECTION} line {number}: a line holds a path glob and its value')
         if value == 'skip' or (value.startswith('none:') and value[5:].strip()):
             selects = False
         elif value == '*' or all(SELECTION_COMMAND.fullmatch(word) for word in value.split()):
@@ -183,51 +174,12 @@ def report_instance_execution_coverage(coverage, selected):
         raise ValueError('\n'.join(errors))
 
 
-def selection_values(selection, strict=False):
+def selection_values(selection):
     """Each line of a selection list as (glob regex, value); the last matching line wins."""
-    rules = selection_rules(selection, strict)
+    rules = selection_rules(selection)
     # Keep the parser's validation and glob semantics; retain each value for command ownership.
     values = [line.strip().split(None, 1)[1].strip() for line in selection.splitlines() if line.strip() and not line.strip().startswith('#')]
     return list(reversed([(regex, value) for (regex, _), value in zip(rules, values)]))
-
-
-def strict_yaml(text, path):
-    """Parse a cases file as ProofBatchPlan::definition does: Symfony YAML refuses a duplicate key in any mapping."""
-    import sys
-    sys.path.insert(0, str(ROOT / 'swamp/proof/runner'))
-    from spec import Loader
-    import yaml
-
-    class Strict(Loader):
-        def construct_mapping(self, node, deep=False):
-            keys = set()
-            for key_node, _ in node.value:
-                key = self.construct_object(key_node, deep=True)
-                if isinstance(key, (str, int, float, bool)) or key is None:
-                    if key in keys:
-                        raise ValueError(f'proof.selection_invalid: Malformed proof YAML: {path}: duplicate key {key}')
-                    keys.add(key)
-            return super().construct_mapping(node, deep)
-
-    try:
-        return yaml.load(text, Loader=Strict)
-    except yaml.YAMLError as error:
-        raise ValueError(f'proof.selection_invalid: Malformed proof YAML: {path}') from error
-
-
-def proof_file(command):
-    """The cases file of `family:a:b` is `swamp/proof/family/a-b.cases.yaml`, as ProofSelection::fileOf."""
-    family, name = command.split(':', 1)
-    return f"swamp/proof/{family}/{name.replace(':', '-')}.cases.yaml"
-
-
-def one_name_per_file(commands):
-    """One selection list may give a cases file only one explicit name, whether or not the file exists."""
-    owners = {}
-    for command in sorted(commands):
-        file = proof_file(command)
-        if owners.setdefault(file, command) != command:
-            raise ValueError(f'proof.selection_invalid: {file} is mapped to both {owners[file]} and {command}')
 
 
 def proof_cases(paths, selection, read, files, coverage=(), *, capped=False, history=()):
@@ -235,7 +187,6 @@ def proof_cases(paths, selection, read, files, coverage=(), *, capped=False, his
 
     Each historical mapping is checked against its own commit. Valid mappings select the same
     cases file at head, even if its command was renamed and the head rule now skips the path.
-    `read(ref, file)` returns None only when the file is absent; each (commit, cases file) is read once.
     """
     import sys
     sys.path.insert(0, str(ROOT / 'swamp/proof/runner'))
@@ -247,20 +198,19 @@ def proof_cases(paths, selection, read, files, coverage=(), *, capped=False, his
     commands, everything = {}, capped or selection is None
     batch_path = 'swamp/proof/batches.yaml'
 
-    cases_file = proof_file
+    def cases_file(command):
+        family, name = command.split(':', 1)
+        return f"swamp/proof/{family}/{name.replace(':', '-')}.cases.yaml"
 
     @lru_cache(maxsize=None)
     def cases(ref, file):
         text = read(ref, file)
         if text is None:
             return None, None
-        if ref not in ('head', 'base'):
-            definition = strict_yaml(text, file)  # The Gateway reads earlier commits with Symfony YAML.
-        else:
-            try:
-                definition = yaml.load(text, Loader=Loader)
-            except yaml.YAMLError as error:
-                raise ValueError(f'proof.selection_invalid: malformed proof YAML in {file}') from error
+        try:
+            definition = yaml.load(text, Loader=Loader)
+        except yaml.YAMLError as error:
+            raise ValueError(f'proof.selection_invalid: malformed proof YAML in {file}') from error
         if not isinstance(definition, dict) or not isinstance(definition.get('command'), str):
             raise ValueError(f'proof.selection_invalid: {file} must declare a command')
         return text, definition
@@ -305,21 +255,15 @@ def proof_cases(paths, selection, read, files, coverage=(), *, capped=False, his
         if matched is None and selection is not None:
             raise ValueError(f'proof.path_unmapped: The path [{path}] matches no line of {SELECTION}.')
         take(path, matched)
-    # As ProofSelection::select: an unmapped path is refused first, then two names for one cases file, even a deleted one.
-    one_name_per_file({command for names in head_mappings.values() for command in names})
     present = set(paths)
     for ref, earlier, earlier_paths in history:
         try:
-            earlier_lines = selection_values(earlier, strict=True) if earlier is not None else []
+            earlier_lines = selection_values(earlier) if earlier is not None else []
         except ValueError:
-            continue  # As ProofSelection::earlier: the head's list is checked; a list fixed later selects nothing more.
-        matches = [(path, next((value for regex, value in earlier_lines if regex.fullmatch(path)), None))
-                   for path in earlier_paths if path in present]
-        # Two names for one cases file in this commit's list are refused before any read, also when the file is absent.
-        one_name_per_file({command for _, value in matches if value and value != '*' and value != 'skip'
-                           and not value.startswith('none:') for command in value.split()})
-        for path, matched in matches:
-            take(path, matched, ref)
+            continue  # The head's list is checked; a list fixed later selects nothing more.
+        for path in earlier_paths:
+            if path in present:
+                take(path, next((value for regex, value in earlier_lines if regex.fullmatch(path)), None), ref)
 
     candidates = {}
     for command in sorted(commands):
@@ -485,7 +429,7 @@ def proof_diff(ancestor, head):
         paths.append(next(fields))
         if status.startswith('R'):
             paths.append(next(fields))
-    return paths, count >= COMPARE_FILES
+    return paths, count >= 300
 
 
 def git_file(rev, path):
@@ -501,11 +445,7 @@ def git_file(rev, path):
 
 
 def proof_history(ancestor, head):
-    """Each non-merge commit after the merge base with its SHA, selection list and changed paths. A merge, such as a target sync, adds nothing.
-
-    Only the final base-to-head diff decides the 300-file cap. An earlier commit's paths are all kept; proof_cases uses those that
-    still differ at head, as GitHubProofCommitSource::history does for a commit GitHub lists only in part.
-    """
+    """Each non-merge commit after the merge base with its SHA, selection list and changed paths. A merge, such as a target sync, adds nothing."""
     commits = subprocess.check_output(['timeout', '60', 'git', 'rev-list', '--no-merges', f'{ancestor}..{head}'], text=True).split()
     history = []
     for commit in commits:

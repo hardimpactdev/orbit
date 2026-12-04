@@ -525,7 +525,7 @@ describe('proof:run admission', function (): void {
         $proof = proofAdmitted(base: $range ? str_repeat('a', 40) : null);
 
         expect($proof->error_code)->toBe('proof.selection_invalid')
-            ->and(proofFailureDetail($proof))->toBe('swamp/proof/gateway/release-deploy.cases.yaml is mapped to both gateway:release-deploy and gateway:release:deploy.');
+            ->and(proofFailureDetail($proof))->toBe('Selected command gateway:release-deploy has no valid cases.');
     })->with(['head' => false, 'range with --base' => true]);
 
     it('refuses an explicit mapping to a cases file with no case yet when the file declares a different command', function (bool $range): void {

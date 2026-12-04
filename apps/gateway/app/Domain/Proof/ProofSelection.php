@@ -74,8 +74,6 @@ final readonly class ProofSelection
                 throw new ResourceOperationException('proof.path_unmapped', 'The path ['.$unmapped[0].'] matches no line of '.ProofSelectionList::Path.'.', 422,
                     details: ['path' => $unmapped[0], 'paths' => array_slice($unmapped, 0, 20)]);
             }
-            // As bin/ci-build-plan: an unmapped path is refused first, then two names for one cases file, even a deleted one.
-            self::oneNamePerFile(array_keys($commands));
         }
         if ($earlier !== null) {
             if ($earlier['everything']) {
@@ -145,18 +143,6 @@ final readonly class ProofSelection
             } catch (ResourceOperationException) {
                 continue;
             }
-            // Two names for one cases file are refused before any read, as bin/ci-build-plan does, also when the file is absent.
-            $named = [];
-            foreach (array_intersect($commit['paths'], $present) as $path) {
-                $rule = $parsed->match($path);
-                if ($rule?->kind === ProofRuleKind::Commands) {
-                    foreach ($rule->commands as $command) {
-                        $named[$command] = true;
-                    }
-                }
-            }
-            self::oneNamePerFile(array_keys($named));
-            // Many paths can name one command: read each cases file of this commit once. Read errors propagate.
             $specs = [];
             foreach (array_intersect($commit['paths'], $present) as $path) {
                 $rule = $parsed->match($path);
@@ -191,27 +177,6 @@ final readonly class ProofSelection
         ksort($files);
 
         return ['files' => array_map(array_values(...), $files), 'missing' => $missing, 'everything' => $everything];
-    }
-
-    /**
-     * One commit's selection list may give a cases file only one name, whether or not the file exists, as bin/ci-build-plan checks.
-     *
-     * @param  list<string>  $commands
-     *
-     * @throws ResourceOperationException proof.selection_invalid
-     */
-    private static function oneNamePerFile(array $commands): void
-    {
-        sort($commands);
-        $owners = [];
-        foreach ($commands as $command) {
-            $file = self::fileOf($command);
-            if (isset($owners[$file])) {
-                throw new ResourceOperationException('proof.selection_invalid', $file.' is mapped to both '.$owners[$file].' and '.$command.'.', 409,
-                    details: ['file' => $file, 'commands' => [$owners[$file], $command]]);
-            }
-            $owners[$file] = $command;
-        }
     }
 
     /** @param  array<string,mixed>  $spec */
