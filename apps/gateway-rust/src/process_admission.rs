@@ -21,6 +21,15 @@ use crate::{
     route_engine::{self, Step},
 };
 
+pub(crate) fn target_unavailable() -> crate::activity_http::Answer {
+    crate::activity_http::error(
+        laravel::axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "process.target_unavailable",
+        "The Process target is unavailable.",
+        json!({}),
+    )
+}
+
 #[derive(laravel::db::FromRow)]
 struct Registration {
     node_id: i64,

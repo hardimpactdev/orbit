@@ -181,6 +181,32 @@ foreach ([
     }
 }
 
+if (getenv('ORBIT_RUST_FAMILIES') === 'process') {
+    // Qualification finishes before the Node work check holds the writer past the relay cutoff.
+    $directory = getenv('ORBIT_HOME');
+    $deadline = (int) (microtime(true) * 1000) + 2000;
+    file_put_contents($directory.'/delay-admission', (string) $deadline);
+    $curl = curl_init("http://127.0.0.1/api/v1/processes");
+    curl_setopt_array($curl, [
+        CURLOPT_UNIX_SOCKET_PATH => getenv('ORBIT_RUST_SOCKET'),
+        CURLOPT_CUSTOMREQUEST => 'POST', CURLOPT_POSTFIELDS => $systemdJson, CURLOPT_HTTPHEADER => [
+            'Content-Type: application/json', 'X-Orbit-Ingress-Peer: 127.0.0.1',
+            'X-Orbit-Admission-Deadline-Ms: '.$deadline, 'Idempotency-Key: expired-create',
+        ],
+        CURLOPT_PROXY => '', CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 12,
+    ]);
+    $raw = curl_exec($curl);
+    unlink($directory.'/delay-admission');
+    if (! is_string($raw) || curl_getinfo($curl, CURLINFO_RESPONSE_CODE) !== 503
+        || json_decode($raw, flags: JSON_THROW_ON_ERROR)->error->code !== 'process.target_unavailable'
+        || ! is_file($directory.'/admission-waiting') || Operation::query()->exists()
+        || Process::query()->exists()) {
+        fprintf(STDERR, "Expired create HTTP %d, writer reached %d, Operations %d.\n",
+            curl_getinfo($curl, CURLINFO_RESPONSE_CODE), is_file($directory.'/admission-waiting'), Operation::query()->count());
+        throw new RuntimeException('Expired Process create did not roll back its Operation and Process state.');
+    }
+}
+
 // 2. Admit systemd Process, verify HTTP replay & MCP replay.
 [$admission, $body, $admitRequest] = callApi($kernel, 'POST', '/api/v1/processes', 'process-create-systemd', $systemdJson);
 if ($admission !== 202) {

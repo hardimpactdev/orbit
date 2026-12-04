@@ -17,7 +17,7 @@ use crate::{
     firewall_notices::committed_operation,
     node_work_admission::{self, Work},
     process_admission::{
-        owner, request as process_request,
+        self, owner, request as process_request,
         stage::{stage_receipt_plan, stage_swamp_with_lock},
         upgrade_target::{self, ExpectedArtifact, Target},
     },
@@ -168,7 +168,7 @@ async fn public_admit(
     {
         Ok(Ok(target)) => target,
         Ok(Err(answer)) => return Ok(answer),
-        Err(_) => return Ok(upgrade_target::unavailable()),
+        Err(_) => return Ok(process_admission::target_unavailable()),
     };
     let key = identity
         .as_ref()
@@ -350,16 +350,7 @@ async fn commit_upgrade(
         (op, false)
     };
 
-    let data = operation_data(&mut tx, op, false).await?;
-    if tokio::time::Instant::now() >= deadline {
-        return Ok(upgrade_target::unavailable());
-    }
-    tx.commit().await?;
-    if publish_engine {
-        // The start is durable. A slow worker acknowledgement cannot extend the relay deadline.
-        let _ = tokio::time::timeout_at(deadline, crate::engine_worker::request_start(op)).await;
-    }
-    Ok(accepted(data, request))
+    process_admission::stage::commit(tx, op, request, deadline, publish_engine).await
 }
 
 fn same_artifact(current: &ArtifactRow, expected: &ExpectedArtifact) -> bool {

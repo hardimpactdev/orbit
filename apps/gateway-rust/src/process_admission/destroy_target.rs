@@ -2,13 +2,11 @@ use std::{process::Stdio, time::Duration};
 
 use laravel::axum::{Json, http::StatusCode};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::io::AsyncWriteExt as _;
 
-use crate::{
-    activity_http::{Answer, error},
-    process_admission::stage::OrderedStep,
-};
+use super::target_unavailable;
+use crate::{activity_http::Answer, process_admission::stage::OrderedStep};
 
 pub(crate) const PATH: &str = "/engine/process/destroy-target";
 
@@ -49,13 +47,13 @@ pub(crate) async fn fetch(
     };
     let reply = crate::credential_admission::post(PATH, &query, Duration::from_secs(16))
         .await
-        .ok_or_else(unavailable)?;
+        .ok_or_else(target_unavailable)?;
     let status = reply.status();
-    let body: Value = reply.json().await.map_err(|_| unavailable())?;
+    let body: Value = reply.json().await.map_err(|_| target_unavailable())?;
     if status != StatusCode::OK {
         return Err((status, body, None));
     }
-    serde_json::from_value(body).map_err(|_| unavailable())
+    serde_json::from_value(body).map_err(|_| target_unavailable())
 }
 
 pub(crate) async fn qualify(Json(query): Json<Query>) -> (StatusCode, Json<Value>) {
@@ -94,15 +92,6 @@ async fn provider(query: &Query) -> Option<Reply> {
 }
 
 fn failed() -> (StatusCode, Json<Value>) {
-    let (status, body, _) = unavailable();
+    let (status, body, _) = target_unavailable();
     (status, Json(body))
-}
-
-pub(crate) fn unavailable() -> Answer {
-    error(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "process.target_unavailable",
-        "The Process target is unavailable.",
-        json!({}),
-    )
 }

@@ -17,6 +17,7 @@ use crate::{
     firewall::operation_data,
     node_work_admission::{self, Work},
     process_admission::{
+        self,
         destroy_target::{self, Target},
         owner::{self, DestroyReceipt},
         removal_guard, request as process_request,
@@ -161,7 +162,7 @@ async fn public_admit(
     let target = match tokio::time::timeout_at(deadline, qualification).await {
         Ok(Ok(target)) => target,
         Ok(Err(answer)) => return Ok(answer),
-        Err(_) => return Ok(destroy_target::unavailable()),
+        Err(_) => return Ok(process_admission::target_unavailable()),
     };
     let key = identity
         .as_ref()
@@ -284,15 +285,7 @@ async fn commit_destroy(
     .statement()
     .await?;
 
-    let data = operation_data(&mut tx, op, false).await?;
-    if tokio::time::Instant::now() >= deadline {
-        return Ok(destroy_target::unavailable());
-    }
-    tx.commit().await?;
-    if publish_engine {
-        let _ = tokio::time::timeout_at(deadline, crate::engine_worker::request_start(op)).await;
-    }
-    Ok(accepted(data, request))
+    process_admission::stage::commit(tx, op, request, deadline, publish_engine).await
 }
 
 fn parse_positive_id(raw: &str) -> Option<i64> {

@@ -181,14 +181,13 @@ final readonly class RouteRustFamily
                 'project:pr-merge' => 'X-Orbit-Merge-Deadline-Ms',
                 'process:upgrade' => 'X-Orbit-Upgrade-Deadline-Ms',
                 'process:destroy' => 'X-Orbit-Destroy-Deadline-Ms',
+                'process:create', 'process:update',
+                'conn:instance:create', 'conn:instance:destroy', 'conn:environment:renew' => 'X-Orbit-Admission-Deadline-Ms',
                 default => null,
             };
             if ($header !== null) {
                 // Both listeners run on the Gateway. Leave time to finish the Activity and return the response.
                 $headers[$header] = (string) (int) ((microtime(true) + $timeout - 0.25) * 1000);
-            }
-            if ($request->routeIs('conn:instance:create', 'conn:instance:destroy', 'conn:environment:renew')) {
-                $headers['X-Orbit-Admission-Deadline-Ms'] = (string) (int) ((microtime(true) + $timeout - 0.25) * 1000);
             }
             $upstream = Http::withoutRedirecting()->connectTimeout(1)->timeout($timeout)
                 ->setHandler(new CurlHandler(['handle_factory' => new PassThroughCurlFactory($target)]))

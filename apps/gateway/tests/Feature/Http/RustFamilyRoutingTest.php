@@ -62,17 +62,21 @@ it('forwards public Process create unchanged while keeping Process start and res
         'command' => ['/bin/true'],
     ], JSON_THROW_ON_ERROR);
 
+    $started = (int) (microtime(true) * 1000);
     $this->call('POST', '/api/v1/processes', server: [
         'REMOTE_ADDR' => $this->caller->wireguard_ip,
         'HTTP_ACCEPT' => 'application/json',
         'CONTENT_TYPE' => 'application/json',
         'HTTP_IDEMPOTENCY_KEY' => 'process-create-1',
+        'HTTP_X_ORBIT_ADMISSION_DEADLINE_MS' => '1',
     ], content: $body)->assertAccepted()->assertJsonPath('data.id', 95);
 
     Http::assertSent(fn (Request $request): bool => $request->method() === 'POST'
         && $request->url() === 'http://127.0.0.1/api/v1/processes'
         && $request->body() === $body
         && $request->hasHeader('Idempotency-Key', 'process-create-1')
+        && (int) ($request->header('X-Orbit-Admission-Deadline-Ms')[0] ?? 0) >= $started + 14000
+        && (int) $request->header('X-Orbit-Admission-Deadline-Ms')[0] < (int) (microtime(true) * 1000) + 15000
         && ! $request->hasHeader('X-Orbit-Ingress-Fingerprint')
         && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
     expect(Activity::query()->where('command', 'process:create')->count())->toBe(0);
@@ -102,17 +106,21 @@ it('forwards public Process update unchanged while leaving Process start and res
     Http::fake(['http://127.0.0.1/api/v1/processes/7' => Http::response(['data' => ['id' => 96]], 202)]);
 
     $body = json_encode(['command' => ['/bin/sleep', '30']], JSON_THROW_ON_ERROR);
+    $started = (int) (microtime(true) * 1000);
     $this->call('PATCH', '/api/v1/processes/7', server: [
         'REMOTE_ADDR' => $this->caller->wireguard_ip,
         'HTTP_ACCEPT' => 'application/json',
         'CONTENT_TYPE' => 'application/json',
         'HTTP_IDEMPOTENCY_KEY' => 'process-update-1',
+        'HTTP_X_ORBIT_ADMISSION_DEADLINE_MS' => '1',
     ], content: $body)->assertAccepted()->assertJsonPath('data.id', 96);
 
     Http::assertSent(fn (Request $request): bool => $request->method() === 'PATCH'
         && $request->url() === 'http://127.0.0.1/api/v1/processes/7'
         && $request->body() === $body
         && $request->hasHeader('Idempotency-Key', 'process-update-1')
+        && (int) ($request->header('X-Orbit-Admission-Deadline-Ms')[0] ?? 0) >= $started + 14000
+        && (int) $request->header('X-Orbit-Admission-Deadline-Ms')[0] < (int) (microtime(true) * 1000) + 15000
         && ! $request->hasHeader('X-Orbit-Ingress-Fingerprint')
         && $request->header('X-Orbit-Ingress-Peer') === [$this->caller->wireguard_ip]);
     expect(Activity::query()->where('command', 'process:update')->count())->toBe(0);

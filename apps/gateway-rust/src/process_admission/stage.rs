@@ -27,6 +27,25 @@ pub(crate) struct UnitTemplate {
     pub(crate) managed_env_body: Option<String>,
 }
 
+/// Keep the final write and its worker acknowledgement within the PHP relay budget.
+pub(crate) async fn commit(
+    mut tx: AnyTransaction<'_>,
+    op: i64,
+    request: &str,
+    deadline: tokio::time::Instant,
+    publish_engine: bool,
+) -> laravel::Result<Answer> {
+    let answer = public_http::accepted_operation(&mut tx, op, false, request).await?;
+    if tokio::time::Instant::now() >= deadline {
+        return Ok(super::target_unavailable());
+    }
+    tx.commit().await?;
+    if publish_engine {
+        let _ = tokio::time::timeout_at(deadline, crate::engine_worker::request_start(op)).await;
+    }
+    Ok(answer)
+}
+
 /// Mirror `ProcessOperationAdmission::assertNotUpgrading`.
 pub(crate) async fn assert_not_upgrading(
     tx: &mut AnyTransaction<'_>,

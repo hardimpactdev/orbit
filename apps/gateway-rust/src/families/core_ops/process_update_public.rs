@@ -16,7 +16,7 @@ use crate::{
     firewall::operation_data,
     node_work_admission::{self, Work},
     process_admission::{
-        owner,
+        self, owner,
         stage::{assert_fence_free, assert_not_upgrading, stage_receipt_plan, stage_swamp},
         update_target::{self, Target},
     },
@@ -113,6 +113,11 @@ async fn public_admit(
     request: &str,
     subject: &mut Option<Subject>,
 ) -> laravel::Result<Answer> {
+    let deadline = public_http::admission_deadline(
+        headers,
+        "x-orbit-admission-deadline-ms",
+        std::time::Duration::from_secs(15),
+    );
     let caller = match active_peer(peer).await? {
         Ok(caller) => caller,
         Err(answer) => return Ok(answer),
@@ -156,17 +161,17 @@ async fn public_admit(
         .get("content-type")
         .and_then(|value| value.to_str().ok())
         .unwrap_or("application/json");
-    let target =
-        match update_target::fetch(process_id, raw_body, content_type, query_string, caller.id)
-            .await
-        {
-            Ok(target) => target,
-            Err(answer) => return Ok(answer),
-        };
+    let qualification =
+        update_target::fetch(process_id, raw_body, content_type, query_string, caller.id);
+    let target = match tokio::time::timeout_at(deadline, qualification).await {
+        Ok(Ok(target)) => target,
+        Ok(Err(answer)) => return Ok(answer),
+        Err(_) => return Ok(process_admission::target_unavailable()),
+    };
     let key = identity
         .as_ref()
         .map(|value| (value.key.as_str(), value.fingerprint.as_str()));
-    commit_update(process_id, target, caller.id, key, request).await
+    commit_update(process_id, target, caller.id, key, request, deadline).await
 }
 
 async fn commit_update(
@@ -175,6 +180,7 @@ async fn commit_update(
     caller_id: i64,
     key: Option<(&str, &str)>,
     request: &str,
+    deadline: tokio::time::Instant,
 ) -> laravel::Result<Answer> {
     let db = gateway_db()?;
     let mut tx = db.begin().await?;
@@ -280,12 +286,7 @@ async fn commit_update(
         }
     };
 
-    let data = operation_data(&mut tx, op, false).await?;
-    tx.commit().await?;
-    if publish_engine {
-        crate::engine_worker::request_start(op).await;
-    }
-    Ok(accepted(data, request))
+    process_admission::stage::commit(tx, op, request, deadline, publish_engine).await
 }
 
 fn parse_positive_id(raw: &str) -> Option<i64> {
