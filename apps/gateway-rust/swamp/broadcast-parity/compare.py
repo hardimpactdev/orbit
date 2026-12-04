@@ -11,19 +11,38 @@ def lines(path):
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 
+def normalized_timestamp(record, field):
+    value = record.get(field)
+    assert isinstance(value, str) and re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-](?:[01][0-9]|2[0-3]):[0-5][0-9]", value
+    ), ("invalid record timestamp", field, value)
+    datetime.fromisoformat(value)  # Reject impossible dates and times.
+    return "timestamp"
+
+
 def normalize_record(payload, allocated_id):
     identifier = payload["id"]
     nested = payload["data"].get("id")
     assert type(identifier) is int and type(nested) is int and nested == identifier, (
         "record ID mismatch", identifier, nested
     )
-    at = payload.get("at")
-    assert isinstance(at, str) and re.fullmatch(
-        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-](?:[01][0-9]|2[0-3]):[0-5][0-9]", at
-    ), ("invalid record timestamp", at)
-    datetime.fromisoformat(at)  # Reject impossible dates and times.
+    payload["at"] = normalized_timestamp(payload, "at")
     payload["data"]["id"] = payload["id"] = allocated_id
-    payload["at"] = "timestamp"
+
+
+def normalize_activity(payload, allocated_request, activity_ids):
+    data = payload["data"]
+    request = data["request_id"]
+    identifier = payload["id"]
+    expected = activity_ids.setdefault(request, identifier)
+    assert identifier == expected, ("Activity ID mismatch", request, expected, identifier)
+    if data.get("occurred_at") != "":
+        data["occurred_at"] = normalized_timestamp(data, "occurred_at")
+    if data["duration_ms"] is not None:
+        assert type(data["duration_ms"]) is int
+        data["duration_ms"] = 0
+    data["request_id"] = allocated_request
+    return f"activity-{allocated_request}"
 
 
 def response_delta_us(path, frame, completed_us):
@@ -55,6 +74,7 @@ def capture(path):
         publishers[runtime, *json.loads(notice)] += 1
     records = []
     attributed = []
+    activity_ids = {}
     for frame in lines(path / "frames.jsonl"):
         channel, event = frame["channel"], frame["event"]
         payload = json.loads(frame["data"])
@@ -84,12 +104,7 @@ def capture(path):
         elif event.startswith("activity.") and data["request_id"] in requests:
             assert channel == "private-orbit", frame
             request = data["request_id"]
-            allocated_id = f"activity-{requests[request]}"
-            data["request_id"] = requests[request]
-            data["occurred_at"] = "timestamp"
-            if data["duration_ms"] is not None:
-                assert type(data["duration_ms"]) is int
-                data["duration_ms"] = 0
+            allocated_id = normalize_activity(payload, requests[request], activity_ids)
         else:
             continue
 
@@ -169,6 +184,7 @@ def project_capture(path, project_actions):
         _, runtime, notice = line.split(" ", 2)
         publishers[runtime, *json.loads(notice)] += 1
     frames = []
+    activity_ids = {}
     for frame in lines(path / "frames.jsonl"):
         event = frame["event"]
         payload = json.loads(frame["data"])
@@ -182,12 +198,7 @@ def project_capture(path, project_actions):
                 data["target_id"] = "pairing"
         elif event.startswith("activity.") and data["request_id"] in requests:
             action, attempt = requests[data["request_id"]]
-            data["request_id"] = f"{action}-{attempt}"
-            allocated_id = f"activity-{action}-{attempt}"
-            data["occurred_at"] = "timestamp"
-            if data["duration_ms"] is not None:
-                assert type(data["duration_ms"]) is int
-                data["duration_ms"] = 0
+            allocated_id = normalize_activity(payload, f"{action}-{attempt}", activity_ids)
         else:
             continue
         assert frame["channel"] == "private-orbit", frame
